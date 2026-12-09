@@ -3753,6 +3753,11 @@ void Verifier::pcie_balance_window(int64_t steps, int G) {
         M.sample(bal_nc_[i], bal_np_[i], bal_p_[i], (double) (tw - ta) * 1e-6);
     }
     M.solve();
+    // S3 (b): the plan's inputs, said on the server log every 128th balanced window (the bench's stats line
+    // says them at the end of a run; the survey's "check the plan's inputs on this card" reads THIS one off
+    // the mortar log): the fitted pool/GPU costs and whether the split follows the fits yet.
+    if (M.summary_due())
+        std::fprintf(stderr, "saguaro verify: pcie balance: %s\n", M.summary().c_str());
 }
 
 void Verifier::set_plan_slot(int grp) {

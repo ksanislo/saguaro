@@ -23,6 +23,10 @@
 #include "maya/core/glm_live_pf.hpp"   // (X8: the idle-link prefetch's credit and hand rules, host-only)
 #include "maya/core/glm_model.hpp"
 #include "maya/core/glm_numa_diag.hpp"   // (#1169's sibling: the numa-balancing note; the glm-dsa includes are ours to keep out)
+#include "maya/core/glm_residency_report.hpp"   // S3 (a): residency priced in experts, beside the pool line
+#include "maya/core/glm_lane_report.hpp"        // S3 (b): the realized CPU/PCIe split, SAGUARO_GLM_LANE_INFO
+#include "maya/core/glm_cold_quant_plan.hpp"    // S3 (c): the cold-quant residency plan, SAGUARO_GLM_COLD_QUANT
+#include "maya/core/glm_win_merge.hpp"          // S3 (d): the merged window rows, SAGUARO_GLM_MTP_LANE
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
@@ -2091,6 +2095,20 @@ bool Glm5Model::fast_setup(std::string& err) {
                      F->complete ? (" - complete: every expert, " + std::to_string(gf::kSpares) + " spares and " +
                                     std::to_string(k_extra) + " lendable slots a layer").c_str()
                                  : "");
+        // S3 (a): the same figure in EXPERTS - what the sized pool holds of the model, what the lane is left with,
+        // and the slope of freeing VRAM (docs/S3-9070-CPU-LANE.md (a)).  A complete pool already says so above.
+        if (!F->complete) {
+            maya::core::GlmResidencyReport rr;
+            rr.n_expert = g.n_expert;
+            for (int il = l0_; il < lt_; ++il)
+                if (F->L[(size_t) il].moe) {
+                    rr.slot_bytes.push_back((long long) slot_stride(il));
+                    rr.slots.push_back(nsl[(size_t) il]);
+                }
+            rr.pool_bytes = (long long) tot;
+            const std::string rl = rr.line();
+            if (!rl.empty()) std::fprintf(stderr, "glm fast: CUDA%d %s\n", dev_, rl.c_str());
+        }
         if (getenv("SAGUARO_GLM_TIMING") != nullptr) {
             std::string sl;
             for (int il = l0_; il < lt_; ++il)
@@ -3501,6 +3519,16 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
                 if (u == nu) ublob[nu++] = b;
                 u_ent[u][u_n[u]++] = e;
             }
+    // S3 (d): how often this window's step merged a read - the 2+-token experts and their rows (the blob
+    // reads saved is rows - groups), and the draft layer's lane entries under SAGUARO_GLM_MTP_LANE
+    const auto wmc = maya::core::count_win_merge(u_n, nu);
+    F->wm_groups.fetch_add((uint64_t) wmc.groups, std::memory_order_relaxed);
+    F->wm_rows.fetch_add((uint64_t) wmc.rows, std::memory_order_relaxed);
+    if (il == mtp_il_) {
+        uint64_t ent = 0;
+        for (int u = 0; u < nu; ++u) ent += (uint64_t) u_n[u];
+        F->mtp_lane.fetch_add(ent, std::memory_order_relaxed);
+    }
     const size_t act_b = kc::kNativeActBytes, h_b = kc::kNativeHBytes;
     if (!Ly.exl3)
         for (int j = 0; j < nb; ++j) kc::native_quant_act(nf, rq[j]->x, C.act.data() + (size_t) j * act_b);
@@ -3723,6 +3751,7 @@ void Glm5Model::win_lanes_make(std::shared_ptr<glmfast::Workers> p0, std::shared
                 std::atomic_thread_fence(std::memory_order_release);
                 j.ans->seq = j.seq;
                 F->cpu_experts.fetch_add((uint64_t) j.ne, std::memory_order_relaxed);
+                if (j.il == mtp_il_) F->mtp_lane.fetch_add((uint64_t) j.ne, std::memory_order_relaxed);   // S3 (d)
                 F->cpu_routes.fetch_add(1, std::memory_order_relaxed);
                 F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - c0).count(),
@@ -4138,10 +4167,15 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     if (threads <= 0 || g.n_embd > 4096 || g.n_exp_used > 8) return true;
     namespace kc = maya::kernels::cpu;
     F->cpu_fmt.assign(F->L.size(), kc::NativeFmt{});
+    // S3 (d) SAGUARO_GLM_MTP_LANE=1 (off by default): the draft (NextN) layer may take the CPU lane too.  It
+    // was kept off so a draft's latency never waits on a CPU call; on a compute-bound card whose lane the
+    // survey found PCIe-cheap (docs/S3-9070-CPU-LANE.md (b)), its RAM-tier misses streaming while the lane
+    // idles may be the loss - the lane's entries count into FastStats::mtp_lane either way.
+    static const bool mtp_lane = [] { const char* v = getenv("SAGUARO_GLM_MTP_LANE"); return v != nullptr && std::atoi(v) != 0; }();
     int il_cal = -1;
     for (int il = l0_; il < lt_; ++il) {
         const auto& Ly = F->L[(size_t) il];
-        if (!Ly.moe || Ly.mtp) continue;
+        if (!Ly.moe || (Ly.mtp && !mtp_lane)) continue;
         if (Ly.exl3) {
             // EXL3: the CPU kernel takes the mul1 codebook (the others stay on the PCIe lane); n_ff marks the layer
             if (Ly.xl.cb == 2) {
@@ -4681,6 +4715,9 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                     (pin_node >= 0 ? " (NUMA node " + std::to_string(pin_node) + ")" : std::string())).c_str(),
                  c_ms, p_ms, tab.c_str());
     if (cached && !redo) std::fprintf(stderr, "glm fast: CUDA%d CPU lane: those times from %s (not timed)\n", dev_, calf);
+    if (mtp_lane)
+        std::fprintf(stderr, "glm fast: CUDA%d MTP lane: the draft layer takes the CPU lane too (SAGUARO_GLM_MTP_LANE=1) - "
+                             "its lane entries count into the run's 'glm win' line\n", dev_);
     // SAGUARO_GLM_CPU_LANE_CHECK=1: the calibration expert on one normalised input three ways - the device's decode
     // kernels, the CPU lane, and a double-precision reference from ggml's dequantised rows - and their distances
     if (getenv("SAGUARO_GLM_CPU_LANE_CHECK") != nullptr && F->L[(size_t) il_cal].exl3) {
@@ -5299,6 +5336,44 @@ bool Glm5Model::fast_warm(std::string& err) {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "glm fast: CUDA%d tiers warm: %zu experts (%.1f GB) in %.0f s (%.2f GB/s)\n", dev_, jobs.size(),
                  (double) total_bytes / 1e9, s, (double) total_bytes / 1e9 / std::max(1e-9, s));
+    // S3 (c) SAGUARO_GLM_COLD_QUANT=<fraction> (off by default): the coldest residents at a smaller quant, the
+    // freed bytes buying more residents, KL-bounded (glm_cold_quant_plan.hpp).  Ranked by the seeded route counts
+    // - a loaded profile's heat, else index order - and REPORTED, not applied: the uniform-stride pool needs a
+    // sized-slot side and kernels for the second quant, both card work (docs/S3-9070-CPU-LANE.md (c)).
+    if (!F->complete) {
+        if (const char* qv = getenv("SAGUARO_GLM_COLD_QUANT"); qv != nullptr && std::atof(qv) > 0.0) {
+            const double frac = std::min(0.999, std::atof(qv));
+            static const double kl1 = [] {
+                const char* v = getenv("SAGUARO_GLM_COLD_KL");
+                return v != nullptr ? std::atof(v) : 0.0007;
+            }();
+            static const double klb = [] {
+                const char* v = getenv("SAGUARO_GLM_COLD_KL_BUDGET");
+                return v != nullptr ? std::atof(v) : 0.01;
+            }();
+            std::vector<long long> blob((size_t) lt_, 0);
+            std::vector<std::pair<int32_t, int32_t>> ranked;
+            bool any_heat = false;
+            for (int il = l0_; il < lt_; ++il)
+                if (F->L[(size_t) il].moe) {
+                    blob[(size_t) il] = (long long) F->lp[(size_t) il].stride;
+                    for (int e = 0; e < g.n_expert; ++e) {
+                        ranked.push_back({(int32_t) il, (int32_t) e});
+                        if (F->cnt[(size_t) il * g.n_expert + e] > 0) any_heat = true;
+                    }
+                }
+            std::stable_sort(ranked.begin(), ranked.end(), [&](const std::pair<int32_t, int32_t>& a,
+                                                               const std::pair<int32_t, int32_t>& b) {
+                return F->cnt[(size_t) a.first * g.n_expert + a.second] >
+                       F->cnt[(size_t) b.first * g.n_expert + b.second];
+            });
+            const auto cqp = maya::core::plan_cold_quant((long long) (F->pool_bytes - F->xpool_bytes), ranked, blob,
+                                                         frac, kl1, klb);
+            std::fprintf(stderr, "glm fast: CUDA%d cold quant: %s\n", dev_, cqp.summary().c_str());
+            std::fprintf(stderr, "glm fast: CUDA%d cold quant: no kernels for the second quant exist - the plan is "
+                                 "reported, not applied%s\n", dev_, any_heat ? "" : " (no route counts: the ranking is index order)");
+        }
+    }
     return true;
 }
 
@@ -5481,9 +5556,34 @@ static double plan_share(unsigned long long plan) {
 }
 
 void Glm5Model::lane_drift_check() {
+    // S3 (b) SAGUARO_GLM_LANE_INFO=1 (off by default): every 2,000 lane experts, the split as it RAN - CPU and
+    // PCIe experts a token, the lane's real ms an expert against what the plan was made with (glm_lane_report.hpp).
+    // The load line and lane_retime say what the split is; this says whether it holds on this card at work.
+    static const bool linfo = [] { const char* v = getenv("SAGUARO_GLM_LANE_INFO"); return v != nullptr && std::atoi(v) != 0; }();
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         FastState* F = m->fast_;
-        if (F == nullptr || F->cpu_pool == nullptr || F->cal_key.empty()) continue;
+        if (F == nullptr || F->cpu_pool == nullptr) continue;
+        if (linfo) {
+            const uint64_t e = F->cpu_experts.load();
+            if (e - F->li_e0 >= 2000) {
+                maya::core::GlmLaneReport lr;
+                lr.c_ms = F->rt_c_ms > 0.0 ? F->rt_c_ms : F->cpu_c_ms;   // the cost the split in use was planned with
+                lr.p_ms = F->cpu_p_ms;
+                lr.plan = F->cpu_plan;
+                lr.tokens = (long long) (F->tokens - F->li_t0);
+                lr.cpu_experts = (long long) (e - F->li_e0);
+                // the RAM-tier misses the lane did NOT compute: streamed over PCIe (the disk's reads are its own)
+                const long long dm = (long long) (F->misses.load() - F->li_m0), dd = (long long) (F->disk_reads.load() - F->li_d0);
+                lr.pcie_experts = dm - dd - lr.cpu_experts;
+                if (lr.pcie_experts < 0) lr.pcie_experts = 0;
+                lr.cpu_ms = (double) (F->cpu_us.load() - F->li_us0) / 1000.0;
+                F->li_e0 = e; F->li_us0 = F->cpu_us.load(); F->li_m0 = F->misses.load();
+                F->li_d0 = F->disk_reads.load(); F->li_t0 = F->tokens;
+                const std::string ll = lr.line();
+                if (!ll.empty()) std::fprintf(stderr, "glm fast: CUDA%d %s\n", m->dev_, ll.c_str());
+            }
+        }
+        if (F->cal_key.empty()) continue;
         const uint64_t e = F->cpu_experts.load(), us = F->cpu_us.load();
         if (e - F->drift_e0 < 2000) continue;
         const double ms = (double) (us - F->drift_us0) / 1000.0 / (double) (e - F->drift_e0);
@@ -5643,6 +5743,9 @@ Glm5Model::FastStats Glm5Model::fast_stats() const {
         s.disk_skips += F->disk_skips.load();
         s.promotions += F->promotions.load();
         s.cpu_experts += F->cpu_experts.load();
+        s.win_groups += F->wm_groups.load();   // S3 (d)
+        s.win_rows += F->wm_rows.load();
+        s.mtp_lane += F->mtp_lane.load();
         s.cpu_ms += (double) F->cpu_us.load() / 1000.0;
         s.miss_ms += (double) F->miss_us.load() / 1000.0;
         s.disk_ms += (double) F->disk_us.load() / 1000.0;
@@ -6347,6 +6450,7 @@ void Glm5Model::fast_service() {
                     fast_cpu_experts(rq->layer, ne, blob, w, rq->x, cpu_part);
                     for (int j = 0; j < g.n_embd; ++j) ans->part[j] += cpu_part[j];
                     F->cpu_experts.fetch_add((uint64_t) ne, std::memory_order_relaxed);
+                    if (rq->layer == mtp_il_) F->mtp_lane.fetch_add((uint64_t) ne, std::memory_order_relaxed);   // S3 (d)
                     F->cpu_routes.fetch_add(1, std::memory_order_relaxed);
                     F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                            std::chrono::steady_clock::now() - cpu_t0).count(), std::memory_order_relaxed);
@@ -6373,6 +6477,7 @@ void Glm5Model::fast_service() {
                 std::atomic_thread_fence(std::memory_order_release);
                 ans->seq = next;
                 F->cpu_experts.fetch_add((uint64_t) ne, std::memory_order_relaxed);
+                if (rq->layer == mtp_il_) F->mtp_lane.fetch_add((uint64_t) ne, std::memory_order_relaxed);   // S3 (d)
                 F->cpu_routes.fetch_add(1, std::memory_order_relaxed);
                 F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - t0).count(),

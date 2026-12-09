@@ -42,6 +42,8 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/core/vmm.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/residency_report.hpp"   // S3 (a): SAGUARO_QFN_RESIDENCY, the VRAM breakdown in expert slots
+#include "strata/core/cold_quant_plan.hpp"    // S3 (c): SAGUARO_QFN_COLD_QUANT, the mixed-precision residency plan
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
@@ -7700,6 +7702,22 @@ int main(int argc, char** argv) {
                      (long long) o.prefill_chunk, (long long) mib, (long long) (160 + (o.prefill_chunk * 680) / 1024));
         return mib + 64;   // a margin for the allocator
     };
+    // S3 (a): `prefill_mib` and `mtp_bind` hoisted out of the auto branch, same expressions and order, so the
+    // residency report (SAGUARO_QFN_RESIDENCY, below) can price an explicit --expert-cache too.
+    const int64_t prefill_mib = owned_prefill_mib();
+    // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
+    // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
+    int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
+                           ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                           : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
+    // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
+    if (stages.empty())
+        for (const auto& d : slot_mtp)
+            mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+#if defined(SAGUARO_HAVE_DFLASH2)
+    if (use_df2 && native_head.loaded()) mtp_bind += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits, bound after this
+    if (use_dm) mtp_bind += (int64_t) strata::core::DmtpDrafter::kTail * n_vocab * 4 + (8 << 20);   // DMTP's draft logits
+#endif
     if (o.expert_cache < 0) {
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
@@ -7808,20 +7826,7 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        const int64_t prefill_mib = owned_prefill_mib();
-        // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
-        // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
-        int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
-                               ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
-                               : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
-        // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
-        if (stages.empty())
-            for (const auto& d : slot_mtp)
-                mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
-#if defined(SAGUARO_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits, bound after this
-        if (use_dm) mtp_bind += (int64_t) strata::core::DmtpDrafter::kTail * n_vocab * 4 + (8 << 20);   // DMTP's draft logits
-#endif
+        // (prefill_mib and mtp_bind: hoisted above, just before this branch - S3 (a))
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
@@ -7991,6 +7996,70 @@ int main(int argc, char** argv) {
                                  "(layer, expert) pair lifts it - tools/make_profile.py)\n", o.expert_cache,
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
+    }
+    // S3 (a), opt-in (SAGUARO_QFN_RESIDENCY=1, default off): where the card's VRAM went at this sizing, priced
+    // IN EXPERT SLOTS - the survey's question (ref/SURVEY-single-card-20261203.md): is the 16 GB spent on
+    // anything that could go (scratch, staging, the K/V at short contexts), and what does the slot granularity
+    // cost.  The arithmetic lives in residency_report.hpp and is CPU-tested (tests/core/residency_report_test);
+    // this only feeds it.  Report lines, never a decision: the sizing above stands exactly as it was.
+    if (const char* rz = std::getenv("SAGUARO_QFN_RESIDENCY"); rz != nullptr && std::atoi(rz) != 0) {
+        strata::core::ResidencyReport rr;
+        rr.free_mib = (long long) (strata::core::device_free_bytes() >> 20);
+        rr.reserve_mib = o.vram_reserve_mib;
+        rr.prefill_mib = (long long) prefill_mib;
+        rr.mtp_mib = (long long) (mtp_bind >> 20);
+        rr.pipe_mib = (long long) (pipe_first >> 20);
+        rr.session_mib = (long long) (strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers) >> 20);
+        const auto& rl = strata::kernels::cpu::expert_layout();
+        rr.blob_bytes = (long long) rl.max_blob;
+        if (rl.native) {   // a native pack's blobs differ per layer: name the smallest against the uniform slot
+            uint64_t mn = rl.max_blob;
+            for (int64_t l = 0; l < g.n_layers; ++l) mn = std::min<uint64_t>(mn, rl.blob_bytes(l));
+            if (mn < rl.max_blob) rr.blob_min_bytes = (long long) mn;
+        }
+        if (!sized_slots.empty()) {
+            long long rbytes = 0;
+            for (const int64_t s : sized_slots) rbytes += strata::core::ExpertCache::slot_stride(s, slot_guard);
+            rr.cache_bytes = rbytes;
+        }
+        rr.n_layers = g.n_layers;
+        rr.slots = o.expert_cache;
+        for (const auto& s : rr.lines()) std::fprintf(stderr, "saguaro generate: %s\n", s.c_str());
+    }
+    // S3 (c), opt-in (SAGUARO_QFN_COLD_QUANT = the smaller quant's blob as a fraction of the pack's, e.g.
+    // 0.68 for IQ3_S over Q4_K_XL; default off): the mixed-precision residency PLAN - the coldest residents
+    // (the profile's tail) held at a smaller quant, the freed bytes buying more residents, bounded by KL
+    // (SAGUARO_QFN_COLD_KL = one downgrade's KL, default 0.0007 - QUANT-PLAN's 0.07 step scaled by a
+    // bottom-of-table routing share; SAGUARO_QFN_COLD_KL_BUDGET = the total, default 0.01).  The GPU kernels
+    // for the second quant are card work (the sized-slot arena could already hold mixed sizes), so until
+    // they exist the engine REPORTS the plan and does not apply it.  cold_quant_plan.hpp is CPU-tested
+    // (tests/core/cold_quant_plan_test); this only feeds it.
+    if (const char* cq = std::getenv("SAGUARO_QFN_COLD_QUANT"); cq != nullptr) {
+        const double cq_frac = std::atof(cq);
+        if (!(cq_frac > 0.0) || cq_frac >= 1.0) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_COLD_QUANT wants a fraction in (0,1): the "
+                                 "smaller quant's blob over the pack's (0.68 ~ IQ3_S over Q4_K_XL)\n");
+        } else if (profile.empty()) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_COLD_QUANT needs --expert-profile: the plan "
+                                 "downgrades the COLDEST residents, and only the profile ranks them\n");
+        } else {
+            const double cq_kl = [] { const char* v = std::getenv("SAGUARO_QFN_COLD_KL");
+                                     return v != nullptr ? std::atof(v) : 0.0007; }();
+            const double cq_klb = [] { const char* v = std::getenv("SAGUARO_QFN_COLD_KL_BUDGET");
+                                      return v != nullptr ? std::atof(v) : 0.01; }();
+            long long cq_budget = 0;
+            if (!sized_slots.empty())
+                for (const int64_t s : sized_slots) cq_budget += strata::core::ExpertCache::slot_stride(s, slot_guard);
+            else
+                cq_budget = (long long) o.expert_cache * (long long) strata::kernels::cpu::expert_layout().max_blob;
+            std::vector<long long> cq_blobf((size_t) g.n_layers);
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                cq_blobf[(size_t) l] = (long long) strata::kernels::cpu::expert_layout().blob_bytes(l);
+            const auto cqp = strata::core::plan_cold_quant(cq_budget, profile, cq_blobf, cq_frac, cq_kl, cq_klb);
+            std::fprintf(stderr, "saguaro generate: cold quant plan: %s\n", cqp.summary().c_str());
+            std::fprintf(stderr, "saguaro generate: cold quant: the GPU kernels for the second quant are not "
+                                 "built - the plan is reported, not applied (docs/S3-9070-CPU-LANE.md (c))\n");
+        }
     }
     // #533: --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU,
     // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.
@@ -29513,6 +29582,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                         drive.d.pcie_num);
+        if (rounds > 0 && drive.d.multi_groups > 0)   // S3 (d): the 2+-row steps' blob reads saved
+            std::printf("%-24s %lld CPU experts served 2+ token rows (%lld rows, %lld blob reads saved)\n",
+                        "multi-token rows", (long long) drive.d.multi_groups, (long long) drive.d.multi_rows,
+                        (long long) (drive.d.multi_rows - drive.d.multi_groups));
         if (rounds > 0 && ver.pcie_balance_on()) {
             const strata::core::PcieModel& pm = drive.d.pcie_model;
             std::printf("%-24s CPU %.0f us + %.0f an expert + %.0f a PCIe one, GPU %.0f us + %.0f a PCIe expert (the "

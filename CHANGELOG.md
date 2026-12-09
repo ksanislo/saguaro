@@ -64,6 +64,24 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   (ref/SURVEY-single-card-20261203.md) and int8 `__dp4a` is the fast instruction Pascal has. Other rounding, it
   changes the answers: off by default, other cards ignore it, `tools/qfn/kl.py` judges it on the card; the
   arithmetic is pinned CPU-side by the engine's `dp4a_tile_parity` test.
+- **The CPU lane's levers, measured before they are moved (S3):** `ref/SURVEY-single-card-20261203.md` found the RX
+   9070 XT's decode CPU-lane-bound for QFN and GLM (all eight cores busy computing the experts VRAM has no room
+   for: GLM 78 a token, 19.5 of 49 ms). `docs/S3-9070-CPU-LANE.md` prices the four levers on those numbers, and
+   every lever now ships as an INFO counter and an opt-in switch so a card test can A/B it (all default off, all
+   with CPU tests). QFN: `SAGUARO_QFN_RESIDENCY=1` says at the load what every region kept out of the expert
+   cache costs in expert slots and what a freed GiB buys; the `PcieModel` behind `SAGUARO_PCIE_BALANCE` prints
+   its fitted pool/GPU costs every 128th balanced window (`saguaro verify: pcie balance:` - it says whether the
+   split follows the fits yet on this box); `SAGUARO_QFN_COLD_QUANT=<fraction>` plans (not applies: the kernels
+   for a second quant are card work) the profile's coldest residents at a smaller quant, KL-bounded; and the
+   bench's stats gain a `multi-token rows:` line counting the verify windows' 2+-token CPU jobs and the blob
+   reads they saved. GLM: the pool's residency is now priced in experts beside the pool line (`residency: N of M
+   experts resident ... each 1 GiB freed buys S slots a layer`); `SAGUARO_GLM_LANE_INFO=1` reports every 2,000
+   lane experts what the CPU/PCIe split DOES - realized cost against the plan, with an over/under note;
+   `SAGUARO_GLM_COLD_QUANT=<fraction>` is the pool's cold-quant plan, ranked by the profile's heat, reported for
+   the same reason; and `SAGUARO_GLM_MTP_LANE=1` lets the draft layer take the lane while the new `glm win:` run
+   line counts the merged window rows and the draft layer's share. New CPU tests: `residency_report_test`,
+   `pcie_model_test`, `cold_quant_plan_test`, `multi_rows_test` (qfn), `glm_residency_report_test`,
+   `glm_lane_report_test`, `glm_cold_quant_plan_test`, `glm_win_merge_test`.
 
 ### Saguaro 1.3.5 (release candidate rc1, 2026-12-09)
 

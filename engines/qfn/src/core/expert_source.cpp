@@ -3,6 +3,7 @@
 #include "strata/core/compiled_geo.hpp"
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/multi_rows.hpp"   // S3 (d): counting the 2+-token CPU jobs (multi_groups / multi_rows)
 #include "strata/core/host_gate.hpp"
 #include "strata/core/host_ring.hpp"
 
@@ -5735,6 +5736,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     {
         const auto b0 = std::chrono::steady_clock::now();
         if (njobs > 0) {
+            // S3 (d): count the 2+-token jobs before the batch resets their slots (the INFO line's counters)
+            const auto mc = strata::core::count_multi_jobs(d.jobs_multi.data(), njobs);
+            d.multi_groups += mc.groups;
+            d.multi_rows += mc.rows;
             if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
             else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
             ++d.cold_batches;
@@ -5780,6 +5785,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (d.plan != nullptr) d.plan->cpu_jobs = njobs;
     pt("run", njobs);
     if (njobs > 0 && npend == 0) {
+        // S3 (d): the same count on the single-batch path (no cold overlap: the common decode case)
+        const auto mc = strata::core::count_multi_jobs(d.jobs_multi.data(), njobs);
+        d.multi_groups += mc.groups;
+        d.multi_rows += mc.rows;
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
     }

@@ -900,6 +900,42 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     add_test(NAME expert_profile_version_test COMMAND expert_profile_version_test)
     set_tests_properties(expert_profile_version_test PROPERTIES TIMEOUT 60)
   endif()
+  # S3 (a): the residency breakdown (SAGUARO_QFN_RESIDENCY) prices every kept-out VRAM region in expert slots -
+  # pure arithmetic on a host-only header (the batch_rows.hpp pattern), no GPU, no device call
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/residency_report_test.cpp")
+    enable_testing()
+    add_executable(residency_report_test tests/core/residency_report_test.cpp)
+    target_include_directories(residency_report_test PRIVATE include)
+    add_test(NAME residency_report_test COMMAND residency_report_test)
+    set_tests_properties(residency_report_test PROPERTIES TIMEOUT 30)
+  endif()
+  # S3 (b): the CPU / PCIe split model (SAGUARO_PCIE_BALANCE) - the plan it makes from the two measured shapes
+  # (a compute-bound lane streams most misses; a busy GPU or a DRAM-bound pool streams few). Same pattern.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/pcie_model_test.cpp")
+    enable_testing()
+    add_executable(pcie_model_test tests/core/pcie_model_test.cpp)
+    target_include_directories(pcie_model_test PRIVATE include)
+    add_test(NAME pcie_model_test COMMAND pcie_model_test)
+    set_tests_properties(pcie_model_test PROPERTIES TIMEOUT 30)
+  endif()
+  # S3 (c): the cold-quant residency plan (SAGUARO_QFN_COLD_QUANT) - coldest residents at a smaller quant,
+  # the freed bytes buying more residents, KL-bounded. Same pattern; the kernels are card work.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/cold_quant_plan_test.cpp")
+    enable_testing()
+    add_executable(cold_quant_plan_test tests/core/cold_quant_plan_test.cpp)
+    target_include_directories(cold_quant_plan_test PRIVATE include)
+    add_test(NAME cold_quant_plan_test COMMAND cold_quant_plan_test)
+    set_tests_properties(cold_quant_plan_test PROPERTIES TIMEOUT 30)
+  endif()
+  # S3 (d): counting the multi-token CPU-lane jobs (the 2+-row steps' blob reads saved) - the counter the
+  # pool dispatch rides. Same pattern.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/multi_rows_test.cpp")
+    enable_testing()
+    add_executable(multi_rows_test tests/core/multi_rows_test.cpp)
+    target_include_directories(multi_rows_test PRIVATE include)
+    add_test(NAME multi_rows_test COMMAND multi_rows_test)
+    set_tests_properties(multi_rows_test PROPERTIES TIMEOUT 30)
+  endif()
   if(SAGUARO_BUILD_TESTS AND SAGUARO_NATIVE_EXPERTS)
     # native_experts.txt v2-v4 (the real packs' copies and the per-role shard column) and the arena filled from
     # synthetic GGUF shards at the real expert dimensions
