@@ -12,15 +12,15 @@ and the real gap was one 16K prompt chunk read beside live slots.  The fix round
 | commit | what |
 |---|---|
 | `5172c5b1f` | the base tip's cherry-pick of `d047c29e0`: build_prompt's second sizing pass cast the scaled length to int (the workload fix) |
-| `e4e8e757f` | the round's engine: read-beside on a single card (`SAGUARO_READ_BESIDE`) + the detector's read labels (TODO 2+3) - **the read-beside half dropped by `74c51589f` below; the labels stay** |
+| `e4e8e757f` | the round's engine: read-beside on a single card (`SAGUARO_READ_BESIDE`) + the detector's read labels (TODO 2+3) - **the read-beside half dropped by `74c515898` below; the labels stay** |
 | `63442cfb3` | the gate's analysis test: the detector's read phase markers, on mock engine lines (TODO 4, the label) |
-| `0cf0296e5` | docs: the `SAGUARO_READ_BESIDE` row + the two guard lists - **reverted with the switch by `74c51589f`** |
-| `c5ee6ab20` | the 1.3.5 `CHANGELOG.md` line - **rewritten to the final state by `74c51589f`** |
+| `0cf0296e5` | docs: the `SAGUARO_READ_BESIDE` row + the two guard lists - **reverted with the switch by `74c515898`** |
+| `c5ee6ab20` | the 1.3.5 `CHANGELOG.md` line - **rewritten to the final state by `74c515898`** |
 | `00801cfe8` | this report's first version |
 | `481f3bc4a` / `565d65a60` / `ea0cfe7fc` | the review-fix round: the N1 mock line, the N2 monitor regex, the first FIX-REPORT |
 | `3fbae97cc` | **fix round (a)**: idle gaps are not stalls - the detector restarts its gap at the admission that ends the engine's idle stretch (detector + stall_gate.py + unit test) |
 | `945e2e1dd` | **fix round (b)**: a beside read's chunk is capped to ~1 s while >= 1 slot answers, labelled `prompt chunk beside` (pure cap + unit test) |
-| `74c51589f` | **fix round (c)**: drop the read-beside engine change - (b) does not need it; the docs row, the two guard entries and the CHANGELOG line follow the switch |
+| `74c515898` | **fix round (c)**: drop the read-beside engine change - (b) does not need it; the docs row, the two guard entries and the CHANGELOG line follow the switch |
 | `47dce0a22` | **fix round (d), item 5**: the test copy writes NOTHING into the install - every state path moves under `--out`, and a copy that still points into the install refuses to start |
 | (this file) | the report, updated for the fix round (tracked; a named-path add updates it past the shared `info/exclude`, the house way); the PLAN left uncommitted |
 
@@ -122,7 +122,7 @@ The GLM precedent's rule (`SAGUARO_GLM_PREFILL_BESIDE`: 1024-token chunks beside
 The chunk size changes the prompt's numerics beside live slots, as `--prefill N` does (the GLM precedent carries
 the same caveat), and the read slows to share - the plan accepts both ("the reader may slow").
 
-### (c) The read-beside engine change is dropped (`74c51589f`)
+### (c) The read-beside engine change is dropped (`74c515898`)
 
 The plan: "drop the read-beside engine change unless (b) needs it."  **It does not, so it is dropped.**  The
 CORRECTION's evidence shows the read ALREADY went beside on both gate hosts in the 1.3.5 base (the piecewise read's
@@ -195,12 +195,12 @@ are the three above; the round's choice + label tests ride along.
 
 ## 5. Docs and the CHANGELOG
 
-- `docs/SETTINGS.md`: the `SAGUARO_READ_BESIDE` row is REMOVED with the switch (`74c51589f`).  No new switch:
+- `docs/SETTINGS.md`: the `SAGUARO_READ_BESIDE` row is REMOVED with the switch (`74c515898`).  No new switch:
   (b)'s cap is a pure rule with constants in `batch_read.hpp`, not an env knob (the plan asks for the cap, not a
   knob; the GLM precedent's knob is the other engine's).
 - `tools/test_settings_doc.py` / `tools/test_repeatable_switches.py`: the switch's entries removed with it (both
   modules re-run green).
-- `CHANGELOG.md`: the 1.3.5 bullet rewritten to the final state (`74c51589f`): idle gaps are not stalls, a beside
+- `CHANGELOG.md`: the 1.3.5 bullet rewritten to the final state (`74c515898`): idle gaps are not stalls, a beside
   read's chunk stays ~1 s, the detector names the read - no switch.
 
 ---
@@ -302,7 +302,7 @@ engine binary was built or run; no GPU touched.
 
 *The round's six commits (`5172c5b1f`, `e4e8e757f`, `63442cfb3`, `0cf0296e5`, `c5ee6ab20`, `00801cfe8`), the
 review-fix round's three (`481f3bc4a`, `565d65a60`, `ea0cfe7fc`) and this fix round's four (`3fbae97cc`,
-`945e2e1dd`, `74c51589f`, `47dce0a22`) + this report, each named-path, no attribution lines; the PLAN left
+`945e2e1dd`, `74c515898`, `47dce0a22`) + this report, each named-path, no attribution lines; the PLAN left
 uncommitted; no GPU of any kind - no CUDA/HIP binary, no engine build or run, no `nvidia-smi`; every test
 CPU-only with `CUDA_VISIBLE_DEVICES` empty; nothing outside the worktree read, listed or written (the evidence
 logs remain unreadable from here and were not read; the manager's readings of them ride in the plan).*
