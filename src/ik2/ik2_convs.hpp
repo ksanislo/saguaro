@@ -457,7 +457,13 @@ public:
     // never above its pool.  The live conversation is never touched (it is not in `parked`), and neither is
     // the one being restored: ik2_main.cu's unpark lifts its entry out of the table for the read-back's own
     // grow (the review's H1), so a grow's ask never reaches the very conversation it is making room for.
-    // The bytes a drain() above already freed are the RAM's to keep - the returned figure is this call's own.
+    // The bytes a drain() above already freed are the RAM's to keep - the returned figure is this call's
+    // own.  The review's N3, documented not changed: the drain runs once at the entry, so a background
+    // write finishing DURING this call stays 'writing' - its payload in RAM, the scan skips it - until
+    // the next drain (the next request's top, trim_parked): the floor can be reached short of `need` on
+    // this call alone, self-healing on the next grow.  Draining per iteration would free that RAM
+    // uncounted (the figure above is this call's evictions') and could over-evict - not worth it for a
+    // bounded, self-healing gap.
     uint64_t evict_for(uint64_t need) {
         if (need == 0 || !on_) return 0;
         drain();
