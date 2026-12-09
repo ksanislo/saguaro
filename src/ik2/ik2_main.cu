@@ -705,6 +705,11 @@ bool kv_relief(Model& M, size_t bytes, std::string& err, bool note, size_t* gave
         //    the very conversation it is making room for - and the pool is never above itself (the step empties it)
         if (g_kvp_parks) {
             const uint64_t ram = g_kvp_parks->evict_for(bytes - tier_gave);
+            // (the review's N1: the figure is the walk's own - VRAM and RAM alike, as this function's contract
+            //  above says - so the grow's "the caches gave" line counts the RAM the parked conversations gave
+            //  too, and not only the tier's VRAM.  The local tier_gave above is untouched: the ask below is
+            //  what the tier still owes after its own first give)
+            if (gave_b) *gave_b += (size_t) ram;
             if (ram) {
                 std::fprintf(stderr, "saguaro ik2 kv: the parked conversations gave %.2f MiB of host RAM back to a"
                                      " growing conversation's K/V (their files stay in the folder; a later request"
@@ -882,7 +887,8 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
     if (gave) {
         // (the batch 6's growth-row witness: the caches moved, the chunks landed - and the free figure that
         //  proves the freed VRAM reached the card, not only the counters.  kv-priority: the figure is the
-        //  walk's own - the tier's and, where it reached, the drafter's room alike)
+        //  walk's own - the tier's, the parked conversations' RAM where the walk reached them, and the
+        //  drafter's room alike (the review's N1: *gave_b now counts the RAM too, as the contract says))
         size_t fr3 = 0, tot3 = 0;
         mem_info(&fr3, &tot3);
         std::fprintf(stderr, "saguaro ik2 kv: grew to %d chunks (%d positions) after the caches gave %.2f GiB;"
