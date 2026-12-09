@@ -18,11 +18,18 @@ speed lines; nothing is sent anywhere by itself. The engine's own log is `saguar
   instead (delete the old entry from this cache and pass -DSAGUARO_USE_HIP=...)`, for the old HIP switch): delete that build folder or its
   old cache entries, and pass the new names.
 - **Slow, with the SSD busy all the time:** not enough free RAM for the experts. Close programs or add RAM.
+- **Windows: a "missing DLL" message, or exit 0xC0000135, when Saguaro starts:** the console was opened before CUDA
+  / the Build Tools / LLVM were installed, so its PATH does not have them. Close it, open a **new** console, and run
+  `START-SAGUARO.bat` again ([WINDOWS.md](WINDOWS.md)).
 - **Windows: answers suddenly several times slower:** the card is too full and Windows moves GPU memory to RAM.
   Leave more of it free: `START-SAGUARO.bat --setup --vram-reserve-mib 2048`
   ([the expert pool's size](SETTINGS.md#the-expert-pools-size)).
 - **Windows on a Strix Halo / Gorgon Halo: other programs run out of memory, or the setup warns about the page
   file:** set the page file to the size the setup prints ([AMD_SAGUARO.md](AMD_SAGUARO.md)).
+- **An RTX 30 / 40 / 50 card: a chat with a longer prompt dies with "unspecified launch failure":** before 1.3.5
+  the Qwen4 / Flash-Next engine was built for the wrong GPU architecture, so the card's tensor-core kernels
+  trapped. Fixed in 1.3.5 (the engine is built for the card's own architecture; `--update` rebuilds it). On an older build, set
+  `SAGUARO_QSA_WARP=1` (the pre-sm_80 kernels) or rebuild with `--cuda-arch <the card's, e.g. 86>`.
 - **The download stopped:** run `./saguaro.sh` again; it continues where it stopped.
 - **Port 8080 is in use:** Saguaro is already running, or `--port 8081` starts another one. Settings > Port moves
   Saguaro to another port for good (it starts again there).
