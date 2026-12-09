@@ -9735,6 +9735,22 @@ def make_handler(svc: Service):
                 return
             self._json(code, {"error": {"type": kind, "message": message}})
 
+        def _shutdown_503(self, message):
+            """The server is stopping (PLAN-shutdown-inflight): a request its stop cut - or one still waiting - gets
+            a 503 that says so, with a Retry-After the client may honour against the next start.  Never a 400:
+            nothing was wrong with the request.  Once an answer has begun (a stream), only the log has it, as _fail."""
+            if self.answer_started:
+                print(f"[saguaro] request ended by the stop: {message}", file=sys.stderr, flush=True)
+                self.close_connection = True
+                return
+            body = json.dumps({"error": {"type": "server_error", "message": message}}).encode()
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", "5")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self):
             if not self._authorized() or self._foreign_page():
                 return
@@ -9924,10 +9940,22 @@ def make_handler(svc: Service):
             except ValueError as e:                          # (a ContextOverflow with its code: #432)
                 if self.answer_started:
                     self._fail(400, "invalid_request_error", str(e))
+                elif svc.stopping and not isinstance(e, ContextOverflow):
+                    # (PLAN-shutdown-inflight: the server's stop ended this request - its engine pipe closed under
+                    #  it, or the engine's last word came with the STOP/QUIT: a 503 the client may retry, and the
+                    #  reason in the log - never a 400 carrying the exception's text)
+                    print(f"[saguaro] a request ended by the stop ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+                    self._shutdown_503(svc.stop_why or "the server is shutting down")
                 else:
                     self._json(400, error_body(e))
             except EngineDied as e:
-                self._fail(503, "server_error", f"{e}; the next request restarts it")
+                if svc.stopping:
+                    # (the server's own stop cut it - EngineStopped - or its engine pipe closed under it: a 503 that
+                    #  says the server is shutting down, with a Retry-After; not "; the next request restarts it",
+                    #  for here there is no next request)
+                    self._shutdown_503(str(e))
+                else:
+                    self._fail(503, "server_error", f"{e}; the next request restarts it")
             except (KeyError, TypeError, AttributeError, IndexError) as e:
                 # a field of the wrong shape (Strata: a 400 with the traceback in the log, not a dropped connection)
                 traceback.print_exc()
@@ -10306,7 +10334,9 @@ def make_handler(svc: Service):
                 cancel.set()                                 # client went away: stop the engine
                 chunks.close()
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
-                err = {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}}
+                # (PLAN-shutdown-inflight: the server's stop cut it - no "the next request restarts it" for that)
+                why = str(e) if svc.stopping else f"{e}; the next request restarts it"
+                err = {"error": {"type": "server_error", "message": why}}
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
@@ -10397,7 +10427,9 @@ def make_handler(svc: Service):
                 cancel.set()
                 events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
-                err = {"type": "error", "error": {"type": "api_error", "message": f"{e}; the next request restarts it"}}
+                # (PLAN-shutdown-inflight: the server's stop cut it - no "the next request restarts it" for that)
+                why = str(e) if svc.stopping else f"{e}; the next request restarts it"
+                err = {"type": "error", "error": {"type": "api_error", "message": why}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
