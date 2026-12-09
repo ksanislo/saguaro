@@ -312,9 +312,12 @@ The MiniMax-M3.1-Flash engine (saguaro-mm3), our proof-of-concept profile on May
 6. **Saved conversations.** Why: llama-swap unloads the model between chats; a 25.7K read costs ~60 s of re-read.
    Where: the slot store in `src/mm3/mm3_main.cpp:389`/`:584`, the rule in `src/mm3/mm3_state_gate.hpp`
    (`Model::state_ok` / `state_refusal` in `mm3_model.hpp`), the rows of both layouts in `mm3_model.cu`, the
-   draft's ring rows in `src/mm3/mm3_dspark.cu`.
+   draft's ring rows in `src/mm3/mm3_dspark.cu`, the tensor-parallel path's rows in `src/mm3/mm3_tp.cu`.
    Switch and default: `SAGUARO_MM3_SLOT_DIR=/opt/llm/var/<model>/sessions` with `SAGUARO_MM3_SLOT_GB` /
-   `_MIN` / `_DAYS`; off when unset, and refused (a note, not silence) with `--tp`. Since bl4 a run with the
+   `_MIN` / `_DAYS`; off when unset. Since bl5 the tensor-parallel path (`--tp`) saves too: its TpEngine
+   gathers the members' head shards into the file's full rows (member m holds the global KV heads
+   `[m*mkv, (m+1)*mkv)`, mkv = n_kv / tp), so a file written under `--tp` restores on a layer-split start
+   and the reverse, and the park trio rides the same rows. Since bl4 a run with the
    DSpark drafter loaded saves too: the draft's ring rows ride the file's trailing "dspark" section (a 40-byte
    header, then the rows in position order, placed at their positions by the run that reads them); a file saved
    without the drafter, or an old file with no section, restores with the window reset - the drafts are weak

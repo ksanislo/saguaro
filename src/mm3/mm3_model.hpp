@@ -133,9 +133,10 @@ public:
     /// section follows the layers - the draft's ring rows for the last min(n, window) positions (mm3_state_gate.hpp's
     /// codec, mm3_dspark.hpp's state_save / state_load); an old file without it (or one whose section is not the
     /// loaded draft's) restores with the draft's window reset.  `id`: what makes a file this model's (the formats,
-    /// the layers) - and nothing else: a file written under one layout restores under the other, and a conversation
-    /// moves between drafter on / off.  state_refusal(): the
-    /// engine's own words when state_ok() says no (--tp is the whole story; mm3_state_gate.hpp).
+    /// the layers) - and nothing else: a file written under one layout restores under the other, a conversation
+    /// moves between drafter on / off, and the tensor-parallel path (--tp) writes and reads the same rows - its
+    /// TpEngine gathers the members' head shards into them and back (bl5, mm3_tp.cu).  state_refusal(): the
+    /// engine's own words when state_ok() says no (no engine says no now - bl5; mm3_state_gate.hpp).
     bool state_ok() const;
     std::string state_refusal() const;
     std::string state_id() const;

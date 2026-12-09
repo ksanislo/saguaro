@@ -10,13 +10,14 @@
 // --parallel it is per conversation: every sequence's cache is set aside as it is displaced and read
 // back into a sequence whose prompt continues it.
 //
-// Left out on purpose: the tensor-parallel path only (the caches live in the --tp engine's own body,
-// which carries no state_save).  The DSpark drafter no longer stands in the way (bl4): its ring rows
-// ride the file's trailing "dspark" section (below), placed at their positions by the run that reads
-// them - a restored conversation drafts against its own rows, and a file saved without the drafter
-// restores with the window reset (the drafts are weak until `window` new positions were read, not
-// wrong - the target verifies them); --parallel runs without the drafter anyway, the load turns it
-// off with a NOTE.
+// The tensor-parallel path saves too (bl5): its caches live in the --tp engine's own body, whose
+// state_save / state_load gather the members' head shards into these same rows (mm3_tp.cu), so a file
+// written under --tp restores on a layer-split start and the reverse.  The DSpark drafter no longer
+// stands in the way (bl4): its ring rows ride the file's trailing "dspark" section (below), placed at
+// their positions by the run that reads them - a restored conversation drafts against its own rows,
+// and a file saved without the drafter restores with the window reset (the drafts are weak until
+// `window` new positions were read, not wrong - the target verifies them); --parallel runs without the
+// drafter anyway, the load turns it off with a NOTE.
 //
 // Host-only on purpose - tests/mm3_state_gate_test.cpp pins the rule, the notes and the sizes without a card.
 #pragma once
@@ -29,15 +30,15 @@
 
 namespace mm3 {
 
-/// whether this loaded engine saves and restores conversations: not the tensor-parallel path (bl4:
-/// the drafter is not asked - its ring rows ride the file's trailing "dspark" section).
-inline bool state_ok_rule(bool tp) { return !tp; }
+/// whether this loaded engine saves and restores conversations: every engine does now - the layouts are
+/// not asked (above), the drafter is not asked (bl4: its ring rows ride the file's trailing "dspark"
+/// section), and the tensor-parallel path carries state_save / state_load of its own (bl5: TpEngine
+/// gathers the members' head shards into these same rows, mm3_tp.cu).
+inline bool state_ok_rule() { return true; }
 
 /// the engine's own words when it may not ("" when it may): SAGUARO_MM3_SLOT_DIR is ignored, and why.
-inline std::string state_refusal_note(bool tp) {
-    if (tp) return "the tensor-parallel path (--tp) does not save conversations (SAGUARO_MM3_SLOT_DIR ignored)";
-    return "";
-}
+/// No engine refuses now (bl5), so the words are empty - the shape stays for the caller's sake.
+inline std::string state_refusal_note() { return ""; }
 
 /// One layer's per-position file rows: K's codes, K's scales (0: a BF16 K has none), V's codes, V's
 /// scales and the index keys - the .bin's order within a layer, and the park image's order alike
@@ -54,6 +55,34 @@ inline std::size_t state_layer_bytes(const StateRows& r, std::size_t n) { return
 /// the bytes of a conversation's .bin (and of its park's staged image): every layer's rows, back to back.
 inline std::size_t state_file_bytes(const StateRows& r, std::size_t n, std::size_t layers) {
     return state_layer_bytes(r, n) * layers;
+}
+
+// ---- (bl5) the tensor-parallel head order.  The .bin's rows hold every layer's ALL n_kv KV heads per
+// position (the layer-split path's caches do); a --tp run's caches hold them cut over the group's
+// members - member m the global heads [m*mkv, (m+1)*mkv) (mkv = n_kv / t: the cut upload_slice makes
+// of k_proj / v_proj), its cache rows [rows][mkv][cb], cb one head's bytes of the array.  The gather /
+// scatter helpers below move one position's rows between the file's full rows and the members'
+// shards - the one rule the --tp path's save and load share (mm3_tp.cu), so a file written under
+// --tp restores on a layer-split start and the reverse.  Host-only, pinned in the test below.
+
+/// the bytes of one member's shard of a row: mkv heads of cb bytes each.
+inline std::size_t tp_shard_bytes(int mkv, std::size_t cb) { return (std::size_t) mkv * cb; }
+
+/// the offset of member m's shard within a full row: the members' shards sit back to back in member
+/// order, member m's at m * mkv * cb.
+inline std::size_t tp_shard_at(int m, int mkv, std::size_t cb) {
+    return (std::size_t) m * tp_shard_bytes(mkv, cb);
+}
+
+/// gather one position's full row - every KV head, the t members' shards back to back in member order
+/// (src[m]: that member's shard of mkv * cb bytes) - into dst.
+inline void tp_gather_row(std::uint8_t* dst, std::uint8_t* const* src, int t, int mkv, std::size_t cb) {
+    for (int m = 0; m < t; ++m) std::memcpy(dst + tp_shard_at(m, mkv, cb), src[m], tp_shard_bytes(mkv, cb));
+}
+
+/// the reverse: one position's full row from the file scattered back into the t members' shards.
+inline void tp_scatter_row(std::uint8_t* const* dst, const std::uint8_t* src, int t, int mkv, std::size_t cb) {
+    for (int m = 0; m < t; ++m) std::memcpy(dst[m], src + tp_shard_at(m, mkv, cb), tp_shard_bytes(mkv, cb));
 }
 
 // ---- (bl4) the trailing "dspark" section: the DSpark drafter's ring rows, after the target's
