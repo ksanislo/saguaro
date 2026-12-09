@@ -603,6 +603,47 @@ static void arena_threads(int n, const std::vector<std::vector<int>>& node_cpus,
 }
 #endif
 
+// A start's quiet stretches - backing the expert pool, pinning the RAM tier - can run for minutes on a slow driver
+// or a full disk and print nothing at all: the 12-09 GLM start on mortar (RX 9070 XT, 96 GB) printed nothing between
+// the expert profile's line and the pool's, and the server's "still starting" was all anyone had for 1200 s.  A
+// heartbeat narrates the stretch it guards: one line every SAGUARO_GLM_START_HEARTBEAT_S seconds (default 20,
+// 0 = off) saying what is running and for how long.  Silent when the stretch finishes first, so a normal start's
+// log is unchanged.
+namespace {
+class StartHeartbeat {
+public:
+    StartHeartbeat(int dev, const char* what) : dev_(dev), what_(what) {
+        const char* v = getenv("SAGUARO_GLM_START_HEARTBEAT_S");
+        every_ = v != nullptr ? std::atoi(v) : 20;
+        if (every_ <= 0) return;
+        every_ = std::min(every_, 86400);   // (a day at most: every_ * 10 below stays in int)
+        th_ = std::thread([this] {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (!done_.load(std::memory_order_acquire)) {
+                for (int i = 0; i < every_ * 10 && !done_.load(std::memory_order_acquire); ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (done_.load(std::memory_order_acquire)) break;
+                std::fprintf(stderr, "glm fast: CUDA%d %s - still running (%.0f s)\n", dev_, what_.c_str(),
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            }
+        });
+    }
+    ~StartHeartbeat() {
+        done_.store(true, std::memory_order_release);
+        if (th_.joinable()) th_.join();
+    }
+    StartHeartbeat(const StartHeartbeat&) = delete;
+    StartHeartbeat& operator=(const StartHeartbeat&) = delete;
+
+private:
+    int dev_;
+    std::string what_;
+    int every_ = 20;
+    std::atomic<bool> done_{false};
+    std::thread th_;
+};
+}  // namespace
+
 static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr, int par_parts = 1) {
 #ifdef __linux__
     const char* v = getenv("SAGUARO_GLM_NUMA");
@@ -614,6 +655,9 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr, int par_pa
         cudaGetLastError();
         return nullptr;
     }
+    char hb_what[128];   // (the fault-in of a tier of many GB and its registration are quiet too: they say so)
+    std::snprintf(hb_what, sizeof hb_what, "pinning the RAM tier (%.2f GB)", (double) bytes / 1073741824.0);
+    const StartHeartbeat hb_reg(dev, hb_what);
     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return nullptr;
     unsigned long mask[4] = {0, 0, 0, 0};
@@ -1974,53 +2018,60 @@ bool Glm5Model::fast_setup(std::string& err) {
         const size_t main_bytes = tot - xtot;
         // elastic contexts: the main slots in a reservation backed granule by granule (glm_multi.cu, ElPool)
         std::vector<size_t> el_off;
-        const char* elp_env = getenv("SAGUARO_GLM_ELASTIC_POOL");
-        if (!el_.empty() && (elp_env == nullptr || std::atoi(elp_env) != 0)) {
-            std::vector<std::array<size_t, 3>> lys;
-            for (int il = l0_; il < lt_; ++il)
-                if (F->L[(size_t) il].moe) lys.push_back({(size_t) il, (size_t) (nsl[(size_t) il] - k_extra), slot_stride(il)});
-            std::string pe;
-            if (uint8_t* eb = el_pool_alloc(lys, el_off, pe)) segs.push_back(eb);
-            else std::fprintf(stderr, "%s - the expert pool is fixed\n", pe.empty() ? "glm elastic pool: unavailable" : pe.c_str());
-        }
-        if (!segs.empty()) {
-        } else if (uint8_t* one = nullptr; cudaMalloc(&one, main_bytes) == cudaSuccess) {
-            segs.push_back(one);
-        } else {
-            cudaGetLastError();
-            size_t layer_max = 0;
-            for (int il = l0_; il < lt_; ++il)
-                if (F->L[(size_t) il].moe)
-                    layer_max = std::max(layer_max, (size_t) (nsl[(size_t) il] - k_extra) * slot_stride(il));
-            for (size_t cap = main_bytes / 2; segs.empty() && cap >= layer_max && layer_max > 0; cap /= 2) {
-                std::vector<size_t> sizes(1, 0);
-                for (int il = l0_; il < lt_; ++il) {
-                    if (!F->L[(size_t) il].moe) continue;
-                    const size_t lb = (size_t) (nsl[(size_t) il] - k_extra) * slot_stride(il);
-                    if (sizes.back() > 0 && sizes.back() + lb > cap) sizes.push_back(0);
-                    sizes.back() += lb;
-                    seg_of[(size_t) il] = (int) sizes.size() - 1;
-                }
-                for (size_t sz : sizes) {
-                    uint8_t* p = nullptr;
-                    if (cudaMalloc(&p, sz) != cudaSuccess) {
-                        cudaGetLastError();
-                        for (uint8_t* q : segs) cudaFree(q);
-                        segs.clear();
-                        break;
-                    }
-                    segs.push_back(p);
-                }
+        {   // (the backing - the elastic pool's granule loop or the cudaMalloc's - is the start's first quiet
+             // stretch: mortar 12-09's log ends here, at the expert profile's line, for 1200 s)
+            char hb_what[128];
+            std::snprintf(hb_what, sizeof hb_what, "backing the expert pool (%.2f GB)",
+                          (double) main_bytes / 1073741824.0);
+            const StartHeartbeat hb_pool(dev_, hb_what);
+            const char* elp_env = getenv("SAGUARO_GLM_ELASTIC_POOL");
+            if (!el_.empty() && (elp_env == nullptr || std::atoi(elp_env) != 0)) {
+                std::vector<std::array<size_t, 3>> lys;
+                for (int il = l0_; il < lt_; ++il)
+                    if (F->L[(size_t) il].moe) lys.push_back({(size_t) il, (size_t) (nsl[(size_t) il] - k_extra), slot_stride(il)});
+                std::string pe;
+                if (uint8_t* eb = el_pool_alloc(lys, el_off, pe)) segs.push_back(eb);
+                else std::fprintf(stderr, "%s - the expert pool is fixed\n", pe.empty() ? "glm elastic pool: unavailable" : pe.c_str());
             }
-            if (!segs.empty())
-                std::fprintf(stderr, "glm fast: CUDA%d one allocation of %.2f GB did not allocate: the expert pool is in "
-                                     "%zu\n", dev_, (double) main_bytes / 1073741824.0, segs.size());
-        }
-        if (segs.empty() || (xtot > 0 && cudaMalloc(&F->xpool, xtot) != cudaSuccess)) {
-            if (elp_ != nullptr) el_pool_free();
-            else for (uint8_t* q : segs) cudaFree(q);
-            err = "glm fast: the expert pool (" + std::to_string(tot >> 20) + " MB) did not allocate";
-            return false;
+            if (!segs.empty()) {
+            } else if (uint8_t* one = nullptr; cudaMalloc(&one, main_bytes) == cudaSuccess) {
+                segs.push_back(one);
+            } else {
+                cudaGetLastError();
+                size_t layer_max = 0;
+                for (int il = l0_; il < lt_; ++il)
+                    if (F->L[(size_t) il].moe)
+                        layer_max = std::max(layer_max, (size_t) (nsl[(size_t) il] - k_extra) * slot_stride(il));
+                for (size_t cap = main_bytes / 2; segs.empty() && cap >= layer_max && layer_max > 0; cap /= 2) {
+                    std::vector<size_t> sizes(1, 0);
+                    for (int il = l0_; il < lt_; ++il) {
+                        if (!F->L[(size_t) il].moe) continue;
+                        const size_t lb = (size_t) (nsl[(size_t) il] - k_extra) * slot_stride(il);
+                        if (sizes.back() > 0 && sizes.back() + lb > cap) sizes.push_back(0);
+                        sizes.back() += lb;
+                        seg_of[(size_t) il] = (int) sizes.size() - 1;
+                    }
+                    for (size_t sz : sizes) {
+                        uint8_t* p = nullptr;
+                        if (cudaMalloc(&p, sz) != cudaSuccess) {
+                            cudaGetLastError();
+                            for (uint8_t* q : segs) cudaFree(q);
+                            segs.clear();
+                            break;
+                        }
+                        segs.push_back(p);
+                    }
+                }
+                if (!segs.empty())
+                    std::fprintf(stderr, "glm fast: CUDA%d one allocation of %.2f GB did not allocate: the expert pool is in "
+                                         "%zu\n", dev_, (double) main_bytes / 1073741824.0, segs.size());
+            }
+            if (segs.empty() || (xtot > 0 && cudaMalloc(&F->xpool, xtot) != cudaSuccess)) {
+                if (elp_ != nullptr) el_pool_free();
+                else for (uint8_t* q : segs) cudaFree(q);
+                err = "glm fast: the expert pool (" + std::to_string(tot >> 20) + " MB) did not allocate";
+                return false;
+            }
         }
         F->pool = segs[0];
         F->pool_more.assign(segs.begin() + 1, segs.end());
@@ -2350,6 +2401,11 @@ bool Glm5Model::fast_setup(std::string& err) {
                                                                           : glm_gb_on() ? 1024 : 0;
 #endif
         const auto pin_tier = [&](FastState::RamClass& R, int64_t n) -> void* {
+            char hb_what[128];   // (the tier's pin is the start's other quiet stretch: one cudaHostAlloc of
+                                 // tens of GB, minutes on a box at its memory limit - it says so every 20 s)
+            std::snprintf(hb_what, sizeof hb_what, "pinning the RAM tier (%.2f GB)",
+                          (double) std::max<int64_t>(0, n) * (double) R.stride / 1073741824.0);
+            const StartHeartbeat hb_pin(dev_, hb_what);
             if (R.per_part <= 0) {
                 void* q = nullptr;
                 return pin_alloc(&q, (size_t) n * R.stride, cudaHostAllocPortable) == cudaSuccess ? q : nullptr;
