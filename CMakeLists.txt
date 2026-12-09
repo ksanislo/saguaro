@@ -2588,7 +2588,17 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
   set(_qfn_old)
   set(_qfn_new OFF)
   set(_qfn_new_archs)
-  foreach(_a IN LISTS _maya_archs)
+  # ("all" / "all-major" expand to the compiler's own list before the filter below sees them, as the saguaro-ik2
+  #  and saguaro-ling arch filters do: the word would otherwise reach engines/qfn verbatim - a build for every
+  #  arch the toolkit knows - where the sibling sub-builds are handed the concrete list.  With no list to expand
+  #  to, the word goes through as those filters hand it on.)
+  set(_qfn_in "${_maya_archs}")
+  if(_qfn_in STREQUAL "all" AND CMAKE_CUDA_ARCHITECTURES_ALL)
+    set(_qfn_in "${CMAKE_CUDA_ARCHITECTURES_ALL}")
+  elseif(_qfn_in STREQUAL "all-major" AND CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR)
+    set(_qfn_in "${CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR}")
+  endif()
+  foreach(_a IN LISTS _qfn_in)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")
     if(_base MATCHES "^[0-9]+$" AND _base LESS 75)
       list(APPEND _qfn_old "${_base}")
