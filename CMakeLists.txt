@@ -551,6 +551,10 @@ if(MAYA_BUILD_TESTS)
   add_executable(ik2_slot_persist_test tests/ik2_slot_persist_test.cpp)
   target_include_directories(ik2_slot_persist_test PRIVATE include)
   add_test(NAME ik2_slot_persist_test COMMAND ik2_slot_persist_test)
+  # saguaro-ik2's CPU lane's size trial: a block's value, the first round's climb cut, the sizes that leave, the
+  # trial's end and the size kept, on synthetic block timings (src/ik2/ik2_lane_tune.hpp; no GPU, no clock)
+  add_executable(ik2_lane_tune_test tests/ik2_lane_tune_test.cpp)
+  add_test(NAME ik2_lane_tune_test COMMAND ik2_lane_tune_test)
   # the Metal engine's CPU reference: every op and block type against a hand-worked value, and (on an x86 that builds
   # it) the NVFP4 row dots and the whole routed expert against the CPU lane (src/ik2/metal/ik2_metal_ref.hpp; no GPU)
   add_executable(ik2_metal_ref_test tests/ik2_metal_ref_test.cpp)
