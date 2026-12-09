@@ -139,9 +139,10 @@ HIP_ARCHS_UNVALIDATED = ("gfx1030",)               # RDNA 2 (RX 6800 / 6900, Rad
                                                    # PRO V620 (ROCm 7) only, on no other RDNA 2 card yet; it builds
                                                    # with the portable kernels; no matrix cores; compiled only when
                                                    # such a GPU is chosen
-HIP_ARCHS_WAVE64 = ("gfx908", "gfx906", "gfx942", "gfx950")  # CDNA 1 (MI100), Vega 20 (gfx906), CDNA 3 (MI300X / MI325X),
-                                                   # CDNA 4 (MI350X / MI355X): wave64, run through the hip_compat
-                                                   # layer's logical-32-lane half-wavefront warp mapping
+HIP_ARCHS_WAVE64 = ("gfx908", "gfx90a", "gfx906", "gfx942", "gfx950")  # CDNA 1 (MI100), CDNA 2 (MI200 / MI210),
+                                                   # Vega 20 (gfx906), CDNA 3 (MI300X / MI325X), CDNA 4 (MI350X /
+                                                   # MI355X): wave64, run through the hip_compat layer's
+                                                   # logical-32-lane half-wavefront warp mapping
 PY_PACKAGES = list(S.PY_PACKAGES)                  # (pillow: pictures in formats other than JPEG/PNG/BMP/GIF)
 # GLM-5.3-Flash reaches 1M positions as its own model card says and its benchmark rows ran (README.md); since 1.2.5
 # the engine keeps a context's caches elastic by default (SAGUARO_GLM_ELASTIC=0 off), so positions the chat does not

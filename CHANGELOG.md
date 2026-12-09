@@ -21,6 +21,18 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.6 (unreleased)
 
+- **The HIP build takes gfx90a** (upstream #1449): AMD Instinct MI200 / MI210 (CDNA2) is a registered wave64 target -
+  it runs through the same logical-32-lane half-wavefront mapping as the MI100. Upstream validated it on one MI210;
+  no such card is in this fleet (ours is the gfx1201 RX 9070 XT), and the card check is owed.
+- **Setup and the Monitor survive a GPU whose `product_name` is not UTF-8** (upstream #1449): the read falls back to
+  the arch's "AMD Radeon" name instead of failing on the decode error.
+- **One line for the opt-ins, all off by default:** the GLM CPU lane's 1-socket 1-to-1 core pinning
+  `SAGUARO_GLM_CPU_PIN_1S` and the `SAGUARO_GLM_X3_OVERSUB` column-split oversubscription (upstream #1446), and the
+  DeepSeek decode-window one-launch fusions `SAGUARO_DS4_HC_MSN` (upstream #1461), `DS4_ROUTE_WARP`,
+  `SAGUARO_DS4_X_EARLY`, `DS4_PUB_FOLD` and `SAGUARO_DS4_KV_ONE`, `SAGUARO_DS4_FIN_FOLD` (upstream #1462, #1463) -
+  upstream claims the same bits, picks and bytes with them on; the RX 9070 XT A/B of every one is owed, and with
+  them off nothing changes.
+
 ### Saguaro 1.3.5 (release candidate rc1, 2026-12-09)
 
 - **Qwen4: the elastic-idle park no longer stops the batch (1.3.4 regression).** `SAGUARO_ELASTIC_IDLE_FAST_S` defaults to 0 again (1.3.4's 2 s evicted idle agent slots in their tool-call gaps - mangonel 12-07: 417 parks, 355 of them 3 s or more, and every park wrote the conversation straight from the GPU to disk on the batch loop, up to 37.5 s with every slot stopped), and the elastic-idle save itself no longer blocks: the slot's conversation is captured to host memory and handed to the session folder's background writer, the VRAM goes back once the copy is done, and a slot the host has no room for is KEPT rather than evicted with a direct-to-disk write.

@@ -41,9 +41,15 @@ class HipArchitectureTests(unittest.TestCase):
         self.assertIn("compiler=gfx1100:xnack-;gfx1201;gfx1151;runtime=gfx1100,gfx1201,gfx1151", r.stdout)
 
     def test_rejects_unsupported_and_prefix_matches(self):
-        for value in ("gfx12010", "gfx90a", "gfx1100;gfx1036"):
+        for value in ("gfx12010", "gfx1100;gfx1036"):
             with self.subTest(value=value):
                 self.assertNotEqual(self.probe(value).returncode, 0)
+
+    def test_wave64_archs_accepted(self):
+        # (gfx90a - MI200 / MI210, CDNA2 - joined the wave64 set with upstream #1449: it parses like the MI100)
+        r = self.probe("gfx908;gfx90a;gfx906")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("runtime=gfx908,gfx90a,gfx906", r.stdout)
 
     def test_rejects_whitespace_only(self):
         r = self.probe("   ")

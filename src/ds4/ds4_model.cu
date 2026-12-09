@@ -680,6 +680,11 @@ struct Dev {
     // lagged pre): their stream, the stream's go (st -> st2) and its done (st2 -> st)
     cudaStream_t st2 = nullptr;
     cudaEvent_t hc_go = nullptr, hc_done = nullptr;
+    unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: route_pair's arrival count, zero between launches)
+    // (DS4_FIN_FOLD) q's rotation left to attn_core's kv_rows launch: its Finish and vector count
+    bool q_fin_on = false;
+    int q_fin_n = 0;
+    Finish q_fin;
     unsigned* hc_cnt = nullptr;   // (DS4_HC_MIX_SPLIT) hc_mix_split's counters: kWin for st, then kWin for st2
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     // (#1026) the VRAM this PC's start and requests allocate after the experts' plan (measured, kept in
@@ -1747,6 +1752,21 @@ struct Model::Impl {
     // input's rows rounded there for its GEMVs (PreQ8::rows); and the FFN's split rounds its input too, for the shared
     // expert's w1 / w3 - checked at load on 1 and kWin rows (hc_fuse_check's T, ffn_q8)
     bool hc_fuse_win = false;
+    // DS4_HC_MSN=1 (with DS4_HC_FUSE=2): a decode window's hc_mix and hc_split_pre_norm - the attention's and the
+    // FFN's, after their hc_post - in one launch each (hc_msn), the same bits (hc_msn_check compares them at load)
+    bool hc_msn_on = false;
+    // DS4_X_EARLY=1 (opt-in): a decode window's lead copies its rows' x into the request (host memory, for the CPU lane
+    // and the helper) in the router GEMV's own launch - extra blocks beside the dots - instead of route_pair_kernel's
+    // stores after the routing (333a / 334a: route_pair grows ~3.4 us a row, the x4 link's rate).  336a: a DMA copy on
+    // st2 with events cost more than it hid (+18 us a layer at T 3).  The same bytes; every row's x, not only the rows
+    // with a pick off the card
+    bool x_early = false;
+    // DS4_KV_ONE=1 (opt-in): attn_core's ring_to_ext, KV rows' finish and ext_to_ring in one launch (kv_rows), the same
+    // bits - two launches fewer a layer (333a-337a: 3.1 + 4.8 + 3.0 us of kernels and two ~3 us gaps at T 3)
+    bool kv_one = false;
+    // DS4_FIN_FOLD=1 (opt-in): q's rotation (finish) in the kv_rows launch (with DS4_KV_ONE) and the attention output's
+    // finish in the few-queries sparse attention's launch - the same functions on the same vectors, two launches fewer
+    bool fin_fold = false;
     // DS4_ROUTE_FUSE=1: a decoded token's (T 1) router stage on a group's lead with a next layer to guess
     // (route_fusable) - its gate and the next layer's in one launch (gemv_f32_pair), the routing and the guesses in
     // another (route_pair), publish as before - checked at load (route_fuse_check).  The load refuses it with
@@ -4466,6 +4486,50 @@ struct Model::Impl {
                                            "(DS4_HC_FUSE=2)"
                                          : "");
         }
+        if (const char* v = saguaro_env("DS4_HC_MSN")) {   // (SAGUARO_DS4_HC_MSN)
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_HC_MSN=") + v + ": 1 or 0";
+                return false;
+            }
+            hc_msn_on = std::strcmp(v, "1") == 0;
+            if (hc_msn_on && !hc_fuse_win) {   // (its split and norm are DS4_HC_FUSE=2's, on a window's rows)
+                err = "DS4_HC_MSN=1 needs DS4_HC_FUSE=2";
+                return false;
+            }
+            if (hc_msn_on && (2 + g.hc) * g.hc > 32) {
+                err = "DS4_HC_MSN=1: more than 32 HC mixes a row";
+                return false;
+            }
+            if (hc_msn_on)
+                std::fprintf(stderr, "saguaro ds4: a decode window's HC mix, split and norm in one launch, the attention's "
+                                     "and the FFN's (DS4_HC_MSN)\n");
+        }
+        if (const char* v = saguaro_env("DS4_X_EARLY")) {   // (SAGUARO_DS4_X_EARLY)
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_X_EARLY=") + v + ": 1 or 0";
+                return false;
+            }
+            x_early = v[0] == '1';
+            if (x_early)
+                std::fprintf(stderr, "saguaro ds4: a decode window's x into the request beside the router's dots (DS4_X_EARLY=1)\n");
+        }
+        if (const char* v = saguaro_env("DS4_FIN_FOLD")) {   // (SAGUARO_DS4_FIN_FOLD)
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_FIN_FOLD=") + v + ": 1 or 0";
+                return false;
+            }
+            fin_fold = v[0] == '1';
+            if (fin_fold)
+                std::fprintf(stderr, "saguaro ds4: q's and the attention output's finish in their neighbours' launches (DS4_FIN_FOLD=1)\n");
+        }
+        if (const char* v = saguaro_env("DS4_KV_ONE")) {   // (SAGUARO_DS4_KV_ONE)
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_KV_ONE=") + v + ": 1 or 0";
+                return false;
+            }
+            kv_one = v[0] == '1';
+            if (kv_one) std::fprintf(stderr, "saguaro ds4: the window's KV rows in one launch (DS4_KV_ONE=1)\n");
+        }
         if (const char* v = saguaro_env("DS4_HC_MIX_SPLIT")) {   // (SAGUARO_DS4_HC_MIX_SPLIT)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_HC_MIX_SPLIT=") + v + ": 2, 1 or 0";
@@ -5187,6 +5251,7 @@ struct Model::Impl {
             if ((decode_trim & 1) && !(dalloc(d, d.shq8, (size_t) kWin * g.ff, err) &&
                                        dalloc(d, d.shd8, (size_t) kWin * g.ff / 32, err)))
                 return false;
+            if (!dalloc(d, d.pub_cnt, 1, err)) return false;   // (DS4_PUB_FOLD's count: zeroed)
             if ((decode_trim & 2) && !(dalloc(d, d.qrq8, (size_t) kWin * g.q_lora, err) &&
                                        dalloc(d, d.qrd8, (size_t) kWin * g.q_lora / 32, err)))
                 return false;
@@ -5866,6 +5931,8 @@ struct Model::Impl {
             if (hc_fuse && !hc_fuse_win && !hc_fuse_check(err)) return false;   // (no request yet)
             if (hc_fuse_win && !(hc_fuse_check(err, 1, true) && hc_fuse_check(err, kWin, true)))   // (=2: a window too)
                 return false;
+            if (hc_msn_on && !(hc_msn_check(err, 1) && hc_msn_check(err, 3) && hc_msn_check(err, kWin)))
+                return false;   // (DS4_HC_MSN: no request yet)
             if (route_fuse && !route_fuse_check(err)) return false;   // (no request yet)
             if (saguaro_env("DS4_ROUTER_CHECK") != nullptr && std::atoi(saguaro_env("DS4_ROUTER_CHECK")) != 0 && !router_check(err))
                 return false;   // (SAGUARO_DS4_ROUTER_CHECK=1: at load, no request yet)
@@ -15390,6 +15457,141 @@ struct Model::Impl {
         std::fflush(stderr);
         std::fflush(stdout);
         std::_Exit(kExitUnknown);
+    }
+    // DS4_HC_MSN's check at load (no request yet): hc_msn against hc_mix + hc_split_pre_norm on T rows of random and
+    // edge values - each device's first and last trunk layer, the attention's and the FFN's HC weights and norm -
+    // every output byte for byte: the mixes, pre / post / comb, the pre copy (the FFN's), x with its q / qd
+    bool hc_msn_check(std::string& err, int T) {
+        const int D = g.dim, H = g.hc, NM = (2 + H) * H;
+        const std::string rows = " (" + std::to_string(T) + " rows)";
+        const size_t i_lag = (size_t) T * H * D, n_in = i_lag + 8 * (size_t) T;   // h [T H D] | lag [T 8]
+        // a set of outputs (floats, then q's bytes): mixes [T 32] | pre, post [T 8] | comb [T 64] | copy [T 8] |
+        // x [T D] | qd [T D/32] | q [T D]
+        const size_t o_pre = 32 * (size_t) T, o_post = o_pre + 8 * (size_t) T, o_comb = o_post + 8 * (size_t) T,
+                     o_copy = o_comb + 64 * (size_t) T, o_x = o_copy + 8 * (size_t) T, o_qd = o_x + (size_t) T * D,
+                     n_f = o_qd + (size_t) T * (D / 32);
+        const size_t set_bytes = (n_f * 4 + (size_t) T * D + 255) / 256 * 256;
+        uint32_t st = 0x7f4a7c15u;
+        auto rnd = [&]() {
+            st = st * 1664525u + 1013904223u;
+            return (float) (int) (st % 2001u - 1000u) / 250.0f;   // -4 .. 4
+        };
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& d = devs[di];
+            const Layer *first = nullptr, *last = nullptr;
+            for (const Layer& l0 : L)
+                if (!l0.mtp)
+                    for (int m = 0; m < l0.nm; ++m)
+                        if (member(l0, m).dev == (int) di) {
+                            if (first == nullptr) first = &member(l0, m);
+                            last = &member(l0, m);
+                        }
+            if (first == nullptr) continue;
+            auto fail_at = [&](const std::string& why) {
+                err = "HC msn check" + rows + " on CUDA" + std::to_string(d.id) + ": " + why;
+                std::fprintf(stderr, "saguaro ds4: CUDA%d HC msn check%s FAILED: %s\n", d.id, rows.c_str(), why.c_str());
+                return false;
+            };
+            if (cudaSetDevice(d.id) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return fail_at("cudaSetDevice failed");
+            }
+            const cudaStream_t s = d.st;
+            float* in = nullptr;
+            uint8_t *out = nullptr, *back = nullptr;
+            unsigned* cnt = nullptr;
+            if (cudaMalloc((void**) &in, n_in * 4) != cudaSuccess || cudaMalloc((void**) &out, 2 * set_bytes) != cudaSuccess ||
+                cudaMalloc((void**) &cnt, (size_t) T * 4) != cudaSuccess ||
+                cudaMallocHost((void**) &back, 2 * set_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (in != nullptr) cudaFree(in);
+                if (out != nullptr) cudaFree(out);
+                if (cnt != nullptr) cudaFree(cnt);
+                return fail_at("its buffers");
+            }
+            std::vector<float> hin(n_in);
+            std::string bad;
+            int runs = 0;
+            for (const Layer* lp : {first, last})
+                for (int kind = 0; kind < 6 && bad.empty(); ++kind) {
+                    const Layer& l = *lp;
+                    const bool ffn = kind >= 3;
+                    const int kd = kind % 3;
+                    for (size_t i = 0; i < i_lag; ++i) {   // h: random; edges by 32-blocks; large
+                        const int blk = (int) (i % D) / 32;
+                        float v = rnd() * (float) (1 + (i / D) % H);
+                        if (kd == 1) switch (blk % 6) {
+                                case 0: v = 0.0f; break;
+                                case 1: v = -0.0f; break;
+                                case 2: v = rnd() * 1e-20f; break;
+                                case 3: v = rnd() * 1e15f; break;
+                                default: break;
+                            }
+                        if (kd == 2) v = rnd() * 64.0f;
+                        hin[i] = v;
+                    }
+                    for (int t = 0; t < T; ++t)
+                        for (int k = 0; k < 8; ++k) hin[i_lag + 8 * t + k] = k < H ? 1.0f + rnd() / 5.0f : 0.0f;
+                    float* f0 = (float*) out;
+                    float* f1 = (float*) (out + set_bytes);
+                    const bool q8 = true;   // (msn needs DS4_HC_FUSE=2: attention and FFN rows round x here, as at the launches)
+                    auto args = [&](float* f) {
+                        return hc_args(l, ffn, f, in, in + i_lag, f + o_x, q8 ? (int8_t*) (f + n_f) : nullptr,
+                                       q8 ? f + o_qd : nullptr, f + o_pre, f + o_post, f + o_comb,
+                                       ffn ? f + o_copy : nullptr);
+                    };
+                    // (outputs NaN-filled - 0xFF bytes - before the launches: a split that read its mixes before the
+                    //  row's last block stored them would read NaN and differ every time, not by luck)
+                    bool ok = cudaMemcpyAsync(in, hin.data(), n_in * 4, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                              cudaMemsetAsync(out, 0xFF, 2 * set_bytes, s) == cudaSuccess &&
+                              cudaMemsetAsync(cnt, 0, (size_t) T * 4, s) == cudaSuccess;
+                    if (ok) {
+                        hc_mix(in, ffn ? l.hcf_fn : l.hca_fn, H * D, NM, T, g.eps, f0, s);   // the two launches
+                        hc_split_pre_norm(args(f0), s, T);
+                        HcMsn ma;   // the one
+                        ma.fn = ffn ? l.hcf_fn : l.hca_fn;
+                        ma.n_mix = NM;
+                        ma.mix_eps = g.eps;
+                        ma.cnt = cnt;
+                        ma.f = args(f1);
+                        hc_msn(ma, s, T);
+                        ok = cudaGetLastError() == cudaSuccess &&
+                             cudaMemcpyAsync(back, out, 2 * set_bytes, cudaMemcpyDeviceToHost, s) == cudaSuccess &&
+                             cudaStreamSynchronize(s) == cudaSuccess;
+                    }
+                    if (!ok) {
+                        (void) cudaGetLastError();
+                        bad = "a launch or copy failed";
+                        break;
+                    }
+                    ++runs;
+                    if (std::memcmp(back, back + set_bytes, set_bytes) != 0) {
+                        size_t at = 0;
+                        while (back[at] == back[set_bytes + at]) ++at;
+                        const char* what = at < o_pre * 4    ? "the mixes"
+                                           : at < o_post * 4 ? "pre"
+                                           : at < o_comb * 4 ? "post"
+                                           : at < o_copy * 4 ? "comb"
+                                           : at < o_x * 4    ? "the pre copy"
+                                           : at < o_qd * 4   ? "x"
+                                           : at < n_f * 4    ? "qd"
+                                                             : "q";
+                        bad = std::string(what) + " differs (layer " + std::to_string(l.il) + (ffn ? " FFN" : " attention") +
+                              ", inputs " + (kd == 0 ? "random" : kd == 1 ? "edges" : "large") + ", byte " +
+                              std::to_string(at) + ")";
+                    }
+                }
+            cudaFree(in);
+            cudaFree(out);
+            cudaFree(cnt);
+            cudaFreeHost(back);
+            if (!bad.empty()) return fail_at(bad);
+            std::fprintf(stderr, "saguaro ds4: CUDA%d HC msn check%s: %d runs (layers %d %d; attention and FFN; random / edges / "
+                                 "large): the mixes, pre, post, comb, the pre copy, x%s the two launches' bit for bit "
+                                 "(DS4_HC_MSN)\n",
+                         d.id, rows.c_str(), runs, first->il, last->il, ", q, qd");
+        }
+        return true;
     }
     bool hc_fuse_check(std::string& err, int T = 1, bool ffn_q8 = false) {
         const int D = g.dim, HD = g.hd, QL = g.q_lora, FF = g.ff;
@@ -25055,7 +25257,6 @@ struct Model::Impl {
         // the window rows: the ring's (positions p0 - win ..) then this window's, each query its own 128.  A DSpark
         // block's ring holds the trunk's main KV (positions <= p0 - 1, seeded); its block of drafts attends to all of
         // that ring and to the whole block, and leaves the ring as it was
-        ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
         Finish fk;
         fk.w = l.kv_norm;
         fk.eps = g.eps;
@@ -25065,8 +25266,20 @@ struct Model::Impl {
         fk.quant = 1;
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
-        finish(kvr, T, HD, HD, fk, s);
-        if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        // (DS4_KV_ONE: the three in one launch where it covers the case; a DSpark block keeps its ring as it was;
+        //  DS4_FIN_FOLD: q's rotation the layer left pending in the same launch, else here first, as before)
+        const bool qp = d.q_fin_on;
+        d.q_fin_on = false;
+        if (!(kv_one && !l.mtp &&
+              kv_rows(A.win, d.ext, p0, g.win, HD, kvr, T, HD, HD, fk,
+                      spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr, s, qp ? d.q : nullptr,
+                      qp ? d.q_fin_n : 0, HD, qp ? &d.q_fin : nullptr))) {
+            if (qp) finish(d.q, d.q_fin_n, HD, HD, d.q_fin, s);
+            ring_to_ext(A.win, d.ext, l.mtp ? (int64_t) g.win : p0, g.win, HD, s);   // (a block's ring: its rows as they lie)
+            finish(kvr, T, HD, HD, fk, s);
+            if (!l.mtp)
+                ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
+        }
         AttnRows ar;
         for (int t = 0; t < T; ++t) {
             if (l.mtp) {
@@ -25089,8 +25302,6 @@ struct Model::Impl {
             iota_rows(topk_r, T, T, (int) topk_stride(), s);
         }
         if (NHL > 0) {
-            sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
-                        1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr);
             Finish fo;
             fo.rd = g.rd;
             fo.pos = (int) p0;
@@ -25098,7 +25309,10 @@ struct Model::Impl {
             fo.freqs = freqs;
             fo.inverse = 1;
             fo.quant = g.ernie ? 0 : 1;   // (ERNIE-5.5: VHA mixes the heads first; V4.1's reference rounds them here)
-            finish(o_r, T * NHL, HD, HD, fo, s);
+            bool fd = false;   // (DS4_FIN_FOLD: the few-queries kernel finished the output itself)
+            sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
+                        1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, 0, &d.attn_scr, fin_fold ? &fo : nullptr, &fd);
+            if (!fd) finish(o_r, T * NHL, HD, HD, fo, s);
         }
         return true;
     }
@@ -26059,15 +26273,27 @@ struct Model::Impl {
             CK(cudaEventRecord(d.hc_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.hc_go, 0));
         }
-        if (ms)
+        // (DS4_HC_MSN: the mix, split and norm below in one launch - fuse, so on st with no mix-split launch)
+        const bool msn = fuse && hc_msn_on && T <= kWin;
+        if (msn) {
+            HcMsn ma;
+            ma.fn = l.hca_fn;
+            ma.n_mix = (2 + H) * H;
+            ma.mix_eps = g.eps;
+            ma.cnt = d.hc_cnt;   // (hc_mix_split's st counters: unused with fuse)
+            ma.f = hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr);
+            hc_msn(ma, s, T);
+        } else if (ms)
             hc_mix_split(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcc, l.hca_scale, l.hca_base, H,
                          g.sinkhorn, g.hc_eps, d.a_pre, d.a_post, d.a_comb, hcs);
         else
             hc_mix(d.h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcs);
         gg::PreQ8 xq8;
         if (fuse) {
-            hc_split_pre_norm(
-                hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr), s, T);
+            if (!msn)
+                hc_split_pre_norm(
+                    hc_args(l, false, d.mix, d.h, d.pre, d.x, d.xq8, d.xd8, d.a_pre, d.a_post, d.a_comb, nullptr), s,
+                    T);
             xq8.x = d.x;
             xq8.q = d.xq8;
             xq8.d = d.xd8;
@@ -26107,8 +26333,14 @@ struct Model::Impl {
             fr.pos = (int) p0;
             fr.vpp = NHL;
             fr.freqs = freqs;
-            if (wp.nrow == 0) finish(d.q, T * NHL, HD, HD, fr, s);
-            else if (ma) {   // (DS4_MULTI_ATTN: every row by its own position, one launch)
+            if (wp.nrow == 0) {
+                if (fin_fold && kv_one && !l.mtp) {   // (DS4_FIN_FOLD: attn_core's kv_rows launch rotates q)
+                    d.q_fin = fr;
+                    d.q_fin_n = T * NHL;
+                    d.q_fin_on = true;
+                } else
+                    finish(d.q, T * NHL, HD, HD, fr, s);
+            } else if (ma) {   // (DS4_MULTI_ATTN: every row by its own position, one launch)
                 FinishRows fp;
                 for (int t = 0; t < T; ++t) fp.pos[t] = (int) wp.rpos[t];
                 if (!finish_rows(d.q, T * NHL, HD, HD, fr, fp, s)) {
@@ -26157,12 +26389,22 @@ struct Model::Impl {
             CK(cudaEventRecord(d.hc_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.hc_go, 0));
         }
-        if (ms)
+        if (msn) {   // (DS4_HC_MSN: the FFN's mix, split and norm in one launch)
+            HcMsn ma;
+            ma.fn = l.hcf_fn;
+            ma.n_mix = (2 + H) * H;
+            ma.mix_eps = g.eps;
+            ma.cnt = d.hc_cnt;
+            ma.f = hc_args(l, true, d.mix, d.h, d.a_pre, d.x, hc_fuse_win ? d.xq8 : nullptr,
+                           hc_fuse_win ? d.xd8 : nullptr, d.f_pre, d.f_post, d.f_comb, d.pre);
+            hc_msn(ma, s, T);
+        } else if (ms)
             hc_mix_split(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcc, l.hcf_scale, l.hcf_base, H,
                          g.sinkhorn, g.hc_eps, d.f_pre, d.f_post, d.f_comb, hcs);
         else
             hc_mix(d.h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, d.mix, hcs);
-        if (fuse)   // (d.pre's copy of f_pre now: nothing here reads d.pre before the layer's end)
+        if (msn) {   // (above)
+        } else if (fuse)   // (d.pre's copy of f_pre now: nothing here reads d.pre before the layer's end)
             hc_split_pre_norm(
                 hc_args(l, true, d.mix, d.h, d.a_pre, d.x, hc_fuse_win ? d.xq8 : nullptr, hc_fuse_win ? d.xd8 : nullptr,
                         d.f_pre, d.f_post, d.f_comb, d.pre),
@@ -26218,6 +26460,7 @@ struct Model::Impl {
                 rp.a_n = nx1->n_exp;
                 rp.m = m1;
                 rp.T = T;
+                rp.pub_cnt = d.pub_cnt;   // (route_pair uses it only with DS4_PUB_FOLD=1)
                 rp.pf = xp_dist > 0 ? 1 : 0;
                 rp.tr = tr;
                 // (DS4_PREFETCH=2: the layer after's guesses too, written before route_pair publishes them)
@@ -26230,9 +26473,14 @@ struct Model::Impl {
                 }
             }
             if (route_fusable(l, nx1, m1, D)) {   // (a GEMV not gone in reaches no routing; a routing, no publish)
-                if (!gemv_f32_pair(l.gate_w, l.n_exp, d.glog, nx1->gate_w, nx1->n_exp, d.glog_a, d.x, D, s, T,
-                                   1024) ||
-                    !route_pair(rp, s)) {
+                // (DS4_X_EARLY: x into the request by the GEMV launch's extra blocks - upstream's !rh_lead clause is
+                //  void here, this tree carries no mixed-helper lead: the published request is always reqs + slot)
+                const bool xe = x_early && wp.nrow == 0;
+                bool xc = false;
+                const bool gv = gemv_f32_pair(l.gate_w, l.n_exp, d.glog, nx1->gate_w, nx1->n_exp, d.glog_a, d.x, D, s, T,
+                                              1024, xe ? &(reqs + slot)->x[0][0] : nullptr, xe ? (size_t) kMaxDim : 0, &xc);
+                rp.x_sent = xc ? 1 : 0;
+                if (!gv || !route_pair(rp, s)) {
                     err = "the fused router stage: a launch did not go in";
                     return false;
                 }
