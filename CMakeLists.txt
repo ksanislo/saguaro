@@ -1545,6 +1545,11 @@ int main() {
     # (the kernels against a double reference, no model: the card check tools/ik2/t4_check.sh runs it)
     add_executable(ik2_kernels_test tests/ik2_kernels_test.cu)
     target_link_libraries(ik2_kernels_test PRIVATE ik2_kernels)
+    # (in ctest's list too, as the Intel build's is above: built but unregistered here, its failures could hide -
+    #  moe_rows_combine's NVFP4 case ran only by hand and stayed red on mortar's gfx1201.  The card check's own
+    #  1800 s for the whole run, as its timeout)
+    add_test(NAME ik2_kernels_test COMMAND ik2_kernels_test)
+    set_tests_properties(ik2_kernels_test PROPERTIES TIMEOUT 1800)
     # (a Strata pack's weights through the kernels against Strata's own decode: tests/strata_fmt_gpu_test.cu)
     add_executable(strata_fmt_gpu_test tests/strata_fmt_gpu_test.cu)
     target_link_libraries(strata_fmt_gpu_test PRIVATE ik2_kernels strata_fmt)
