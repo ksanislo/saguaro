@@ -70,7 +70,7 @@ HELPER="$(dirname "$0")/ds4_w4a8_kl.py"
 SWITCH=SAGUARO_DS4_MXFP4_WMMA_FP8
 . "$(dirname "$0")/health.sh"         # readiness: ready / loading / failed (PLAN-p124t2)
 WORK=$OUT
-CFG_SRC=${CFG:-$(ls -t saguaro-*.json 2>/dev/null | head -1 || true)}
+CFG_SRC=${CFG:-$(ls -t saguaro-*.json 2>/dev/null | grep -v -e '\.conv-sessions\.json$' -e '\.shared-settings\.json$' -e '\.turbo\.json$' -e 'saguaro-bench\.json$' | head -1 || true)}   # (the sidecars beside a config are not configs: tools/config_names.py's name rules)
 [ -n "$CFG_SRC" ] || { echo "no saguaro-<model>.json here: set the model up first, or point CFG= at the DeepSeek config (see the header)"; exit 1; }
 [ -f "$CFG_SRC" ] || { echo "CFG=$CFG_SRC is not a file"; exit 1; }
 

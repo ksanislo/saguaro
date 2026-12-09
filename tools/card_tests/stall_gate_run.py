@@ -46,6 +46,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cardrun as CR  # noqa: E402
 import stall_gate as SG  # noqa: E402
+sys.path.insert(0, str(ROOT / "tools"))
+import config_names  # noqa: E402  (the configs' name family: the sidecars beside one are not configs)
 
 # The filler a long prompt is built from: repeated, then sized to the target with the server's own /tokenize.
 _FILLER = ("The quick brown fox jumps over the lazy dog while the server keeps decoding every slot beside it. "
@@ -187,9 +189,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     else:
         # no config named: the newest saguaro-<model>.json in the repo root (naming one avoids a stale/newest
-        # mix-up running the wrong model silently - REVIEW-RESULT finding 6)
-        cfg_src = next((Path(p) for p in sorted(ROOT.glob("saguaro-*.json"),
-                                                key=lambda p: p.stat().st_mtime, reverse=True)), None)
+        # mix-up running the wrong model silently - REVIEW-RESULT finding 6), by the install's own config list
+        # (tools/config_names.py): a sidecar beside a config - the server's conversation labels - is never taken
+        # for one (12-09's --update bug: it is not a config, it carries no engine)
+        cfgs = config_names.list_configs(ROOT)
+        cfg_src = max(cfgs, key=lambda p: p.stat().st_mtime) if cfgs else None
         if cfg_src is None:
             print("no saguaro-<model>.json in the repo root: set the model up first", file=sys.stderr)
             return 2

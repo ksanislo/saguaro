@@ -185,7 +185,9 @@ class MonitorStep(unittest.TestCase):
     def test_the_cli_and_the_config_resolution(self):
         s = steps()["monitor"]
         self.assertIn("./saguaro.sh monitor --once --config \"$CFG\"", s)
-        self.assertIn('CFG=$(ls -t "$BETA"/saguaro-*.json 2>/dev/null | grep -v "/saguaro-bench.json$" | head -1)', s)   # (the most recently used)
+        self.assertIn('CFG=$("$BETA/.venv/bin/python" -c \'import sys; sys.path.insert(0, "tools"); import config_names; '
+                      'ps = config_names.list_configs("."); '
+                      'print(max(ps, key=lambda p: p.stat().st_mtime) if ps else "")\' 2>/dev/null)', s)   # (the most recently used, by the install's own list: the sidecars beside a config are not configs)
         self.assertIn("/health", s)
 
     def test_an_explicit_config_is_used_as_given_and_must_exist(self):
@@ -237,7 +239,9 @@ class PageStep(unittest.TestCase):
         self.assertIn('json.load(open(sys.argv[1])).get("port", 8080)', s)      # (the port from the config)
 
     def test_the_config_resolution_is_the_monitor_step_s(self):
-        self.assertIn('CFG=$(ls -t "$BETA"/saguaro-*.json 2>/dev/null | grep -v "/saguaro-bench.json$" | head -1)', steps()["page"])
+        self.assertIn('CFG=$("$BETA/.venv/bin/python" -c \'import sys; sys.path.insert(0, "tools"); import config_names; '
+                      'ps = config_names.list_configs("."); '
+                      'print(max(ps, key=lambda p: p.stat().st_mtime) if ps else "")\' 2>/dev/null)', steps()["page"])
         s = steps(config="/opt/llm/saguaro-beta/saguaro-qwen4.json")["page"]
         self.assertIn('CFG=/opt/llm/saguaro-beta/saguaro-qwen4.json', s)
         self.assertIn("is not on the host", s)

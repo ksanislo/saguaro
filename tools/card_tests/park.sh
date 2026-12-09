@@ -45,7 +45,7 @@ HOLD_S=${HOLD_S:-5}                 # idle between the switch away and back: lon
 PY=${PY:-$([ -x .venv/bin/python ] && echo .venv/bin/python || echo python3)}
 . "$(dirname "$0")/health.sh"          # readiness: ready / loading / failed (PLAN-p124t2: stop at a failed load)
 WORK=$OUT
-CFG_SRC=$(ls -t saguaro-*.json 2>/dev/null | head -1 || true)
+CFG_SRC=$(ls -t saguaro-*.json 2>/dev/null | grep -v -e '\.conv-sessions\.json$' -e '\.shared-settings\.json$' -e '\.turbo\.json$' -e 'saguaro-bench\.json$' | head -1 || true)   # (the sidecars beside a config are not configs: tools/config_names.py's name rules)
 [ -n "$CFG_SRC" ] || { echo "no saguaro-<model>.json here: set the model up first (or run this from the Saguaro folder)"; exit 1; }
 rm -rf "$WORK"; mkdir -p "$WORK/sessions"
 LOG=$WORK/engine.log; SRV=$WORK/server.log

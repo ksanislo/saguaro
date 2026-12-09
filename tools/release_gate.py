@@ -365,13 +365,18 @@ test -f saguaro-report.txt || {{ echo "saguaro-report.txt was not written"; exit
 
 def _config_pick(a) -> str:
     """The CFG block shared by the steps that run against the install's own server (monitor, page): the config
-    named with --config when there is one (and it must exist), else the beta install's most recently used
-    saguaro-*.json - no config means the install is not set up, and the step says so."""
+    named with --config when there is one (and it must exist), else the beta install's most recently used config -
+    listed by the install's own tools/config_names.py (the house idiom of the page step's browser gate), so the
+    sidecars beside a config are never taken for one (its conversation labels - 1.3.5's <config>.conv-sessions.json -
+    or a bench result: the list skips them by name and by content).  No config means the install is not set up,
+    and the step says so."""
     cfg = shlex.quote(a.config) if a.config else ""
     return (f'if [ ! -f {cfg} ]; then echo "the config {a.config} is not on the host"; exit 1; fi\n'
             f'CFG={cfg}\n' if a.config else
-            'CFG=$(ls -t "$BETA"/saguaro-*.json 2>/dev/null | grep -v "/saguaro-bench.json$" | head -1)\n'
-            'if [ -z "$CFG" ]; then echo "no run config (saguaro-*.json) in $BETA: the beta install is not set '
+            'CFG=$("$BETA/.venv/bin/python" -c \'import sys; sys.path.insert(0, "tools"); import config_names; '
+            'ps = config_names.list_configs("."); '
+            'print(max(ps, key=lambda p: p.stat().st_mtime) if ps else "")\' 2>/dev/null)\n'
+            'if [ -z "$CFG" ]; then echo "no run config in $BETA: the beta install is not set '
             'up"; exit 1; fi\n')
 
 

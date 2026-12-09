@@ -62,7 +62,9 @@ READ=${READ:-20000}
 GROW=${GROW:-60000}
 PY=${PY:-$([ -x .venv/bin/python ] && echo .venv/bin/python || echo python3)}
 CFG_SRC=""
-for f in $(ls -t saguaro-*.json 2>/dev/null); do
+# the sidecars beside a config are filtered out (the name rules of tools/config_names.py: the server's
+# conversation labels, the dashboard settings, the live Turbo sidecar and --bench's result are not configs)
+for f in $(ls -t saguaro-*.json 2>/dev/null | grep -v -e '\.conv-sessions\.json$' -e '\.shared-settings\.json$' -e '\.turbo\.json$' -e 'saguaro-bench\.json$'); do
     if grep -qE '"[^"]*(saguaro|maya)-ik2"' "$f" 2>/dev/null; then CFG_SRC=$f; break; fi
 done
 [ -n "$CFG_SRC" ] || { echo "no saguaro-ik2 config here: set Inkling 2 Mini up first (or run from the Saguaro folder)"; exit 1; }

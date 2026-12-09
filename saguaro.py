@@ -962,8 +962,11 @@ def read_json(path: Path) -> dict:
 def configs() -> list:
     """The installed models' configs, the most recently used first - both name families (config_names: the new
     saguaro-<model>.json first, the older maya-<model>.json still found, a model under both names is the new one),
-    and not the files the server keeps beside each: its dashboard settings (<config>.shared-settings.json, which a
-    restart once took for a config of the CUDA backend) and the live Turbo sidecar (<config>.turbo.json)."""
+    and not the files kept beside each: the server's dashboard settings (<config>.shared-settings.json, which a
+    restart once took for a config of the CUDA backend), its live Turbo sidecar (<config>.turbo.json) and its
+    conversation labels (<config>.conv-sessions.json, 1.3.5 - which an --update once took for a config and died
+    on: no "exe" in it).  Nor is any json a config whose content carries neither the engine ("exe") nor its
+    arguments ("args") - the list's own rule (config_names.list_configs), every caller's."""
     return sorted(CN.list_configs(ROOT), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
