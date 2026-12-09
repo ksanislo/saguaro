@@ -1558,6 +1558,23 @@ class ReserveRule(unittest.TestCase):
         apu = {"arch": "gfx1151", "name": "AMD Radeon 8060S", "vram_gb": 96}
         self.assertEqual(self.written([apu], backend="hip"), "1024")          # (the Linux APU case, unchanged)
 
+    def test_small_cards_scale_the_reserve(self):
+        """reserve-small-card (12-09, an RTX 3070 8 GB with the desktop on it): the config wrote 3072, the engine
+        saw ~3 GiB free, the reserve took it all and serve's verify - which needs the profile-filled VRAM expert
+        tier - ended the start.  On every card of 12 GB or less the written reserve is the engine's own
+        small-card floor (300).  The measured hosts keep today's values (the 9070 XT's 15.9 -> 3072 in
+        test_amd, a T4's 15 -> 3072 in test_nvidia, a headless P40 -> 1024 below), a mixed list keeps the 3072,
+        and --vram-reserve-mib still wins above the rule."""
+        r3070 = {"name": "NVIDIA GeForce RTX 3070", "vram_gb": 8.0, "arch": "86", "display": True}
+        p40 = {"name": "Tesla P40", "vram_gb": 24.0, "arch": "61", "display": False}
+        self.assertEqual(self.written([r3070]), "300")
+        self.assertEqual(self.written([{**r3070}, {**r3070, "index": 1}]), "300")     # (every card small)
+        self.assertEqual(self.written([r3070], vram_reserve_mib=1234), "1234")        # (asked for: above the rule)
+        self.assertEqual(self.written([r3070, {**p40, "display": True}]), "3072")     # (mixed: the 3072)
+        self.assertEqual(self.written([p40]), "1024")                                 # (the measured P40 host)
+        self.assertEqual(self.written([{**r3070, "display": False, "vram_used_gb": 0.1}]), "512")
+                                                                                       # (headless: the 512)
+
 
 class NvidiaConfig(unittest.TestCase):
     def test_the_live_t4_settings_on_four_tesla_t4s(self):

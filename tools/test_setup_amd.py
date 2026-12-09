@@ -320,6 +320,28 @@ class Reserve(unittest.TestCase):
         self.assertFalse(maya.gpu_sm6x([{"arch": "gfx1201"}]))                # (AMD: no)
         self.assertFalse(maya.gpu_sm6x([]))
 
+    def test_small_cards_scale_the_desktops_room(self):
+        """reserve-small-card (12-09, an RTX 3070 8 GB with the desktop on it): 3072 left the card's expert pool
+        no slot and serve's verify - which needs the profile-filled VRAM expert tier - ended the start, so on
+        every card of 12 GB or less the desktop's room scales to the engine's own small-card floor (300).  The
+        measured hosts keep their values (an RX 9070 XT's 16, a T4's 15+), a mixed list keeps the 3072, a card
+        that reports no VRAM is the unknown case, and a headless small card keeps the measured headless 512."""
+        r3070 = {**rx9070(gb=8.0), "display": True}          # (the tester's shape: 8 GB driving the desktop)
+        with patch.object(maya, "WIN", False):
+            self.assertEqual(maya.gpu_reserve_mib([r3070]), 300)
+            why = maya.gpu_reserve_why([r3070])
+            self.assertIn("300", why)
+            self.assertIn("12 GB", why)
+            self.assertEqual(maya.gpu_reserve_mib([{**rx9070(gb=12.0), "display": True}]), 300)
+            self.assertEqual(maya.gpu_reserve_mib([rx9070(gb=16.0)]), 3072)           # (the 9070 XT keeps 3072)
+            self.assertEqual(maya.gpu_reserve_mib([{**rx9070(gb=15.0), "display": True}]), 3072)  # (a T4's)
+            self.assertEqual(maya.gpu_reserve_mib([r3070, {**rx9070(gb=24.0), "display": True}]), 3072)
+            self.assertEqual(maya.gpu_reserve_mib([{**rx9070(gb=8.0), "display": False, "vram_used_gb": 0.1}]), 512)
+            self.assertTrue(maya.gpu_small_card(r3070))
+            self.assertFalse(maya.gpu_small_card({"name": "no VRAM fact"}))           # (unknown: not small)
+            self.assertFalse(maya.gpu_small_card({**r3070, "vram_gb": None}))
+            self.assertFalse(maya.gpu_small_card({**r3070, "vram_gb": "x"}))          # (a junk fact: unknown)
+
     def test_card_name_from_the_pci_revision(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(S.amd_pci_name(sysfs_card(Path(d), {}, 0)), "AMD Radeon RX 9070 XT (gfx1201)")
