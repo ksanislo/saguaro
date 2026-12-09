@@ -10,9 +10,13 @@ CPU only, no GPU: the warning is a start line, the table a scan of the sources, 
 """
 from __future__ import annotations
 
+import contextlib
+import io
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -20,7 +24,7 @@ if str(ROOT) not in sys.path:
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
-from serve import env_switches  # noqa: E402
+from serve import env_switches, server  # noqa: E402
 
 
 class TableCurrent(unittest.TestCase):
@@ -37,6 +41,63 @@ class TableCurrent(unittest.TestCase):
         #  getenv("SAGUARO_X"): the same file's std::getenv("SAGUARO_DS4_COPY_DIRECT"))
         self.assertIn("SAGUARO_DS4_PICK_LOG", env_switches.SWITCHES)
         self.assertIn("SAGUARO_DS4_COPY_DIRECT", env_switches.SWITCHES)
+
+
+def _cfg(env, **extra):
+    """A DeepSeek config (the plan's example family): child_env's hy4 / ik2 / glm branches stay out of it."""
+    return {"exe": "/saguaro/bin/saguaro-ds4", "model_name": "DeepSeek-V4.1-Flash",
+            "args": ["--model", "/models/DeepSeek-V4.1-Flash.gguf"],
+            **({"env": env} if env is not None else {}), **extra}
+
+
+class LegacyEnvWarning(unittest.TestCase):
+    def start(self, cfg):
+        """child_env's output: (the engine's environment, stdout, stderr)."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            env = server.child_env(cfg)
+        return env, out.getvalue(), err.getvalue()
+
+    def test_old_name_warns_loudly(self):
+        env, out, err = self.start(_cfg({"DS4_COPY_DIRECT": "1"}))
+        self.assertIn("[saguaro] config DeepSeek-V4.1-Flash: 1 settings use old names the engine ignores: "
+                      "DS4_COPY_DIRECT -> SAGUARO_DS4_COPY_DIRECT", out)
+        self.assertIn("tools/migrate_env_names.py", out)
+        self.assertEqual(env["DS4_COPY_DIRECT"], "1")                 # (the value still reaches the engine's env ...)
+        self.assertNotIn("DS4_COPY_DIRECT is not read any more", err)  # (... and the one line is the whole complaint)
+
+    def test_new_name_does_not_warn(self):
+        _, out, err = self.start(_cfg({"SAGUARO_DS4_COPY_DIRECT": "1"}))
+        self.assertNotIn("old names", out)
+        self.assertNotIn("is not read any more", err)
+
+    def test_keys_of_neither_kind_untouched(self):
+        _, out, err = self.start(_cfg({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "OMP_NUM_THREADS": "4",
+                                       "HIP_VISIBLE_DEVICES": "0", "PATH": "/usr/bin"}))
+        self.assertNotIn("old names", out)
+        self.assertNotIn("is not read any more", err)
+
+    def test_one_line_for_all_the_keys(self):
+        _, out, _ = self.start(_cfg({"DS4_COPY_DIRECT": "1", "DS4_BORROW": "1", "HY4_HOT": "0"}))
+        self.assertEqual(out.count("[saguaro] config"), 1)
+        self.assertIn("3 settings use old names", out)
+        for pair in ("DS4_COPY_DIRECT -> SAGUARO_DS4_COPY_DIRECT", "DS4_BORROW -> SAGUARO_DS4_BORROW",
+                     "HY4_HOT -> SAGUARO_HY4_HOT"):
+            self.assertIn(pair, out)
+
+    def test_names_and_note(self):
+        self.assertEqual(server.legacy_env_names(_cfg({"DS4_COPY_DIRECT": "1", "CUDA_VISIBLE_DEVICES": "0"})),
+                         ["DS4_COPY_DIRECT"])
+        self.assertIsNone(server.legacy_env_names_note(_cfg({"SAGUARO_GLM_SPLIT": "1"})))
+        self.assertIsNone(server.legacy_env_names_note(_cfg(None)))
+
+    def test_shell_bare_ds4_keeps_its_own_note(self):
+        # (a bare DS4_X whose SAGUARO_ form the engines never read - gone for good - from the SHELL: the per-key
+        #  NOTE stays; the config's one line is the config's alone)
+        with mock.patch.dict(os.environ, {"DS4_GONE_FOR_GOOD": "1"}):
+            _, out, err = self.start(_cfg({}))
+        self.assertNotIn("old names", out)
+        self.assertIn("DS4_GONE_FOR_GOOD is not read any more", err)
 
 
 if __name__ == "__main__":

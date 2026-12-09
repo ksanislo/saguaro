@@ -196,6 +196,7 @@ from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
+from serve.env_switches import SWITCHES as ENGINE_ENV_SWITCHES  # noqa: E402  (generated: the engines' SAGUARO_* reads)
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
@@ -3568,6 +3569,32 @@ def ik2_lt_store(cfg: dict) -> Path | None:
     return path
 
 
+def legacy_env_names(cfg: dict) -> list:
+    """A config's "env" keys the engines no longer read under those names: every key that is NOT SAGUARO_-prefixed
+    whose SAGUARO_<key> form is a switch the engines do read (ENGINE_ENV_SWITCHES, generated from the source -
+    serve/env_switches.py).  A pre-1.3.2 config (mangonel's DeepSeek hand configs: 25 / 10 keys DS4_*) kept working
+    with every such switch silently OFF - DeepSeek's load went 43 s -> 18.6 min (DS4_COPY_DIRECT ignored).  Keys of
+    neither kind (CUDA_*, HIP_*, OMP_*, ...) are not these, nor are the old MAYA_* / STRATA_* names
+    (tools/saguaro/migrate_configs.py's).  Sorted, for the one start line's list."""
+    e = cfg.get("env")
+    if not isinstance(e, dict):
+        return []
+    return sorted(str(k) for k in e
+                  if not str(k).startswith("SAGUARO_") and "SAGUARO_" + str(k) in ENGINE_ENV_SWITCHES)
+
+
+def legacy_env_names_note(cfg: dict) -> str | None:
+    """The ONE loud start line for a config whose "env" carries old setting names (legacy_env_names): every key and
+    its new name, and the tool that renames them.  The text to print, else None.  Message only."""
+    old = legacy_env_names(cfg)
+    if not old:
+        return None
+    name = cfg.get("model_name") or Path(str(cfg.get("exe") or "")).stem or "this config"
+    pairs = ", ".join(f"{k} -> SAGUARO_{k}" for k in old)
+    return (f"[saguaro] config {name}: {len(old)} settings use old names the engine ignores: {pairs} "
+            "(rename them; tools/migrate_env_names.py <config> does it, keeping a .bak)")
+
+
 def child_env(cfg: dict) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -3578,11 +3605,19 @@ def child_env(cfg: dict) -> dict:
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     # engine settings the config carries (AMD: the GEMM tuning table): each setting has one name (issue #686)
-    for k, v in (cfg.get("env") or {}).items():
+    cfg_env = cfg.get("env") or {}
+    for k, v in cfg_env.items():
         env[str(k)] = str(v)
-    # DeepSeek's / Hy4's bare DS4_X / HY4_X (before 1.3.x): the engines read only SAGUARO_DS4_X / SAGUARO_HY4_X now -
-    # say so instead of dropping them silently (saguaro.py's start rewrites a config's; this catches the shell's too)
-    for k in [k for k in env if re.fullmatch(r"(?:DS4|HY4)_[A-Z0-9_]+", k)]:
+    # Old setting names the engines no longer read (a pre-1.3.2 config's env: the engines read only SAGUARO_*
+    # since): ONE loud start line per config naming every key and its new name, instead of the setting going
+    # silently OFF (legacy_env_names_note; tools/migrate_env_names.py renames them)
+    if note := legacy_env_names_note(cfg):
+        print(note, flush=True)
+    # DeepSeek's / Hy4's bare DS4_X / HY4_X the start line above does not name (from the shell, or a name whose
+    # SAGUARO_ form is gone for good): the engines read only SAGUARO_DS4_X / SAGUARO_HY4_X now - say so instead of
+    # dropping them silently (saguaro.py's start rewrites a config's)
+    covered = set(legacy_env_names(cfg))
+    for k in [k for k in env if re.fullmatch(r"(?:DS4|HY4)_[A-Z0-9_]+", k) and k not in covered]:
         print(f"[saguaro] NOTE: {k} is not read any more: the engine reads SAGUARO_{k}"
               + (" (set too, that value is used)" if "SAGUARO_" + k in env else ""), file=sys.stderr, flush=True)
     # Hy4-flash: what its engine measures once on this PC (the CPU lane's 4-bit copies, the prompt route's rates,
