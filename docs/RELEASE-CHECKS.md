@@ -97,10 +97,18 @@ build: maya-ik2
 Python suites (always): python -m unittest discover -s serve -p "test_*.py" -t .; python -m unittest discover -s tools -p "test_*.py"
 ```
 
-The tools command runs the suite's 1849 tests in full - since C2 that includes the 154 in `tools/card_tests/`
+The tools command runs the suite's 2371 tests in full - since C2 that includes the 182 in `tools/card_tests/`
 (the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools): the folder carries an `__init__.py`,
 without which discovery skips it since 3.11 and those tests ran only module by module. All of them are CPU-only and
 write only under the ignored `scratch/` or the temp dir.
+
+**The tools suite has one command now:** `python3 tools/run_tests.py` - it runs the same discovery on the
+checkout's `.venv` python, the one `./saguaro.sh --setup` makes and pip-installs the suite's packages into
+(jinja2, regex, ...: a system python without them errors the suite's optional-module tests or fails to import
+them), re-execs onto it, and ends with one verdict line on stdout - `tools: 2371 tests in 558.7s - 2332 ok,
+33 skipped, 6 failed` - exiting nonzero on any failure or error. A test whose optional module is missing skips
+with the module named instead of erroring. Discovery runs with `tools/` itself the top level: `discover -s tools
+-t .` cannot work - a start directory without an `__init__.py` is not importable as a package.
 
 How a path is mapped:
 
