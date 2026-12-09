@@ -72,6 +72,11 @@ built or run on a Windows PC ([below](#qwen4-qwen38-flash-next-and-hy4-flash-on-
   (`LOW` below 256 MiB). A drafter (DFlash2) takes a few hundred MB more on its first request. If it warns, or
   answers slow down after the first one, add `"--vram-reserve-mib", "1500"` (say) to the config's `"args"`, or set up
   again with `--vram-reserve-mib 1500` ([the expert pool's size](SETTINGS.md#the-expert-pools-size)).
+- **A small desktop card (8-12 GB):** `--vram-reserve-mib` is the VRAM left free beside the expert pool, for the
+  desktop and the engine's later allocations; the setup writes 1536 MiB on a card this size. The engine's start line
+  suggests a number when the reserve needs changing - raise it when that number is larger (or when answers slow down
+  after the first one, Windows paging), and lower it when the number is smaller (the reserve left the expert pool no
+  room).
 - With several CUDA toolkits installed, setup chooses the newest compatible one. To select one explicitly, add
   `--nvcc "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe"` to the setup command.
 - After setup, stop any running Saguaro server and run `.\START-SAGUARO.bat --calibrate --no-start` to tune the CPU/PCIe
