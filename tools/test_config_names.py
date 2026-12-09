@@ -49,7 +49,8 @@ class Names(unittest.TestCase):
     def test_is_config_name(self):
         for name in ("maya-maya-m.json", "saguaro-mm3.json", "saguaro-x.turbo.json.json"):
             self.assertTrue(CN.is_config_name(name), name)
-        for name in ("maya-x.shared-settings.json", "saguaro-x.turbo.json", "run-saguaro-x.sh", ".saguaro-switch.json",
+        for name in ("maya-x.shared-settings.json", "saguaro-x.turbo.json", "saguaro-x.conv-sessions.json",
+                     "run-saguaro-x.sh", ".saguaro-switch.json",
                      "not-a-config.json", "maya-x.json.prev", "saguaro-bench.json", ""):
             self.assertFalse(CN.is_config_name(name), name)
 
@@ -108,6 +109,32 @@ class Listing(unittest.TestCase):
             (d / "maya-ds4.shared-settings.json").write_text("{}")             #  as serve/models.py always said)
             with mock.patch.object(maya, "ROOT", d):
                 self.assertEqual([p.name for p in maya.configs()], ["maya-ds4.json"])
+
+    def test_the_sidecars_and_old_copies_beside_a_config_are_no_configs(self):
+        """12-09's --update bug, in a folder: the server's conversation-labels sidecar (1.3.5's
+        <config>.conv-sessions.json, written beside the config on every labelled conversation - and the NEWEST
+        file in the folder, as after a chat), the backup and the settings copy the rename and the dashboard keep
+        beside a config, --bench's result, and a json named like a config that carries no engine of its own: the
+        list - the Models page's and saguaro.py's configs(), and so --update's scan - returns the config alone,
+        the sidecar never coming back as the most recently used "config" the update died on (KeyError: 'exe')."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            cfg_file(d, "saguaro-maya-m.json")
+            labels = d / "saguaro-maya-m.conv-sessions.json"
+            labels.write_text(json.dumps({"sessions": {"s1": {"label": "the run", "at": 1.0}}}))
+            (d / "saguaro-maya-m.json.bak-20261209-pre-env-rename").write_text(json.dumps({"exe": "/b/old"}))
+            (d / "saguaro-maya-m.json.prev").write_text("{}")
+            (d / "saguaro-maya-m.shared-settings.json").write_text('{"temperature": 0.7}')
+            (d / "saguaro-maya-m.turbo.json").write_text('{"drop": 1}')
+            (d / "saguaro-bench.json").write_text("{}")
+            (d / "saguaro-stray.json").write_text(json.dumps({"sessions": {"s9": {"label": "no engine"}}}))
+            now = time.time() + 2                                              # the server wrote its labels last,
+            os.utime(labels, (now, now))                                       #  as after a chat: newest in the folder
+            self.assertEqual([p.name for p in models.config_paths(d)], ["saguaro-maya-m.json"])
+            with mock.patch.object(maya, "ROOT", d):
+                self.assertEqual([p.name for p in maya.configs()], ["saguaro-maya-m.json"])
+            self.assertEqual([p.name for p in CN.list_configs(d)], ["saguaro-maya-m.json"])
+            self.assertEqual(model_api.find_config(d, "maya-m"), d / "saguaro-maya-m.json")   # the page's find too
 
 
 class Api(unittest.TestCase):
