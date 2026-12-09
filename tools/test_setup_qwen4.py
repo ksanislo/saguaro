@@ -21,7 +21,12 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 import saguaro as maya  # noqa: E402
 import maya_quants as Q  # noqa: E402
 import qwen4_fit as F  # noqa: E402
-import qwen4_dayone as D  # noqa: E402
+try:
+    import qwen4_dayone as D  # noqa: E402
+except ModuleNotFoundError as _e:      # (regex, via strata_tokenizer: without it this module fails to import)
+    D, _dayone_missing = None, _e.name
+else:
+    _dayone_missing = ""
 
 
 # (a test that leaves ROOT as the checkout keeps the model state it writes in a scratch folder, not <checkout>/var)
@@ -441,7 +446,10 @@ class Bench(unittest.TestCase):
 
     def test_prompt(self):
         with tempfile.TemporaryDirectory() as t:
-            fmt = maya.bench_chat(maya.setup_family(self.CFG), Path(t))
+            try:
+                fmt = maya.bench_chat(maya.setup_family(self.CFG), Path(t))
+            except ModuleNotFoundError as e:               # (jinja2, via serve.frontend inside bench_chat)
+                self.skipTest(f"{e.name} is not installed (./saguaro.sh --setup installs it into .venv)")
         self.assertEqual(fmt("hi"), "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
                                     "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>")
 
@@ -1523,6 +1531,7 @@ class Metal(unittest.TestCase):
         self.assertFalse(maya.migrate_qwen4_engine({"exe": "/i/build/qfn/saguaro-qfn", "backend": "cuda"}))
 
 
+@unittest.skipIf(D is None, f"{_dayone_missing} is not installed (./saguaro.sh --setup installs it into .venv)")
 class DayOne(unittest.TestCase):
     def run_dry(self, argv, env=None):
         out = io.StringIO()
