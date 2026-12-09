@@ -49,6 +49,14 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   earlier, never chooses which expert computes a token; the rules are CPU-tested (`tests/glm_live_pf_test.cpp`); the
   engine says the switch at start and counts passes, copies and MiB in `glm idle prefetch:` lines and the existing
   `glm conv: ... preload` report.
+- **Batched int8 mat-vec rows for the Tesla P40 (`SAGUARO_SM61_Q8IL`, on by default on sm_61):** the P40's QFN
+  decodes are compute-bound (no tensor cores), so a second chat doubled the Q8_0 mat-vec arithmetic - each row of
+  a verify window (the decoding chats + MTP draft rows) ran its own pass over the same weights. Q8_0 now joins
+  the interleaved multi-row (IL) family: `IlQ8_0` loads each weight block once and `__dp4a`s it against every
+  interleaved column, 2..8 rows, bitwise the per-row kernel's outputs (`q8il_rows_test` pins the walk and the dot
+  on the CPU, `mmvq_il_parity`'s Q8_0 cases the whole call on a card; every rows-a-warp cell is speed alone and
+  the sm_61 tables' Q8_0 cells are design defaults until the P40 measures them). `=0` opts out, byte-identical;
+  no other card has Q8_0 rows. The engine says `saguaro q8 rows sm61:` on the first take and every 8192 takes.
 
 ### Saguaro 1.3.5 (release candidate rc1, 2026-12-09)
 
