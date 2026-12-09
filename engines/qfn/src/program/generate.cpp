@@ -7243,21 +7243,29 @@ int main(int argc, char** argv) {
                              ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
                              std::chrono::duration<double>(Clock::now() - tr0).count());
         }
-        // PLAN-ple-auto-oom: the mlock failure also downgrades.  A table that could not be locked and leaves
-        // the process under the plan's margin is pushing it over the machine's RAM - the pages are faulted in
-        // and the lock failed (mlock's ENOMEM on a full machine; the 1.3.5-rc1 gate's Paul box: the table
-        // loaded unlocked, 9 s later the kernel OOM-killed the engine).  A PLE table in RAM is a cache
-        // (memory: context-wins-over-caches), so downgrade it to direct: reopen it with the rule's own row
-        // cache for the RAM left, and say the line.  An unlocked table over the margin is left as it is: its
-        // pages are reclaimable and the OS gives them back under pressure.  An explicit --ple-io never comes
-        // here - the user's choice stands.
+        // PLAN-ple-auto-oom / PLAN-ple-auto-oom2: the mlock failure also downgrades.  A table that could not be
+        // locked and leaves the process without room for what comes NEXT is pushing it over the machine's RAM -
+        // the pages are faulted in and the lock failed (mlock's ENOMEM on a full machine; the 1.3.5-rc1 gate's
+        // Paul box: the table loaded unlocked, 9 s later the kernel OOM-killed the engine).  The rc2 gate's box
+        // showed the old gate's hole: the table's pages are the shard's file-backed ones (reclaimable, so
+        // MemAvailable still counts them - the 10.73 GiB table left ~19 GiB "available", over the plan's 4 GiB
+        // margin) and `left` alone over the margin did not fire the downgrade; the expert RAM the decision
+        // counted - the stock config's arena: every expert in one anonymous, driver-registered load - then took
+        // what was left and the kernel killed the engine (anon-rss 21.99 GB) with the table's cache still held.
+        // The table's bytes are already faulted in, so what `left` must still hold is the tier the decision
+        // counted beside the table, the committed K/V and the margin; under that sum the table gives way.  A PLE
+        // table in RAM is a cache (memory: context-wins-over-caches), so downgrade it to direct: reopen it with
+        // the rule's own row cache for the RAM left, and say the line.  An explicit --ple-io never comes here -
+        // the user's choice stands.
         if (ch.ram && !ple_table.locked()) {
             strata::core::detail::HostMemory hm2;
             if (strata::core::detail::host_available_memory(hm2)) {
                 const uint64_t left = std::min(hm2.available, hm2.commit);
-                if (left < strata::core::hostram::kReserveBytes) {
+                const uint64_t need = strata::core::hostram::detail::sat_add(
+                    strata::core::hostram::detail::sat_add(pf.tier, pf.kv), strata::core::hostram::kReserveBytes);
+                if (left < need) {
                     pf.available = left;
-                    const auto ch2 = strata::core::pleauto::decide(pf);   // no room under the margin: direct
+                    const auto ch2 = strata::core::pleauto::decide(pf);   // the tier's share no longer fits: direct
                     const uint64_t down_cache =
                         o.ple_row_cache_explicit ? (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) : ch2.row_cache;
                     const auto pio2 = rebuild(false, down_cache);
@@ -7267,10 +7275,10 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     std::fprintf(stderr, "saguaro generate: --ple-io auto: PLE table downgraded to direct: the table "
-                                         "could not be locked and %.2f GiB are left, under the plan's %.2f GiB margin "
-                                         "(%s)\n",
+                                         "could not be locked and %.2f GiB are left, under the %.2f GiB the expert tier "
+                                         "and the plan's margin need (%s)\n",
                                  (double) left / 1073741824.0,
-                                 (double) strata::core::hostram::kReserveBytes / 1073741824.0, ch2.why.c_str());
+                                 (double) need / 1073741824.0, ch2.why.c_str());
                 }
             }
         }
