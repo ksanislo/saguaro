@@ -451,9 +451,10 @@ class ProductionIsNeverTouched(unittest.TestCase):
         s = steps(host="paul")["served-smoke"]
         self.assertIn(RG.P40_LOG, s)
         self.assertEqual(s.count("/opt/llm/saguaro/"), 1)          # (the log alone)
-        for host in ("mangonel", "mortar"):
-            for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs(load=True)):
-                self.assertIsNone(PROD_RE.search(script), f"{host}/{name}")
+        for name, script in RG.steps_for("mortar", "v1.3.0-rc8", knobs(load=True)):
+            self.assertIsNone(PROD_RE.search(script), f"mortar/{name}")
+        for name, script in RG.steps_for("mangonel", "v1.3.0-rc8", knobs(load=True)):   # its log alone, read for the quiet wait
+            self.assertIsNone(PROD_RE.search(script.replace(RG.MANGONEL_LOG, "")), f"mangonel/{name}")
 
     def test_the_production_dir_is_refused_as_beta(self):
         rc, out = run_main("mangonel", "v1.3.0-rc8", "--dry-run", "--gguf", GGUF, "--beta", RG.PRODUCTION)

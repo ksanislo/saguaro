@@ -96,6 +96,7 @@ HOSTS = {
 # The steps that load the model (the plan gate-prod-stop): around them the gate claims the cards, stops
 # production and ALWAYS restores it.  The Mac runs its own gate locally: never wrapped.
 MODEL_STEPS = ("served-smoke", "monitor", "page", "restart-saves", "load")   # monitor/page start the server when none is up
+MANGONEL_LOG = "/opt/llm/saguaro/saguaro-qwen4-35b-a3b-ud-q4_k_xl.log"   # read only: the quiet wait before the stop
 STATUS_FILE = "/tmp/gpu-status"    # the host's card log: one CLAIM line per run, removed after
 AWAY_RC = 254                      # a step's "cannot run here now" verdict: the host is recorded AWAY with the script's reason
 # Paul's box: production is the Qwen4 server llama-swap pins (ttl 0 - it never unloads by itself).
@@ -200,7 +201,11 @@ def _hold_block(host: str) -> str:
 def _stop_block(host: str) -> str:
     """Production stopped, per host - the plan's ways, never anything else's."""
     if host == "mangonel":
-        return ('sudo -n systemctl stop llama-swap || { echo "could not stop llama-swap (sudo -n refused?)"; exit 1; }\n')
+        # an answer in flight is never cut: the agents are held above, so wait (<= 5 min) for production's log to go
+        # quiet for 20 s - a stop mid-answer ends it with an error (12-09 03:10 / 03:23)
+        return (f'PLOG={MANGONEL_LOG}\n'
+                'for _ in $(seq 1 60); do [ -z "$(find "$PLOG" -newermt "-20 seconds" 2>/dev/null)" ] && break; sleep 5; done\n'
+                'sudo -n systemctl stop llama-swap || { echo "could not stop llama-swap (sudo -n refused?)"; exit 1; }\n')
     if host == "mortar":
         return ('GATE_WAS_ACTIVE=""\n'
                 "if sudo -n systemctl is-active --quiet saguaro; then GATE_WAS_ACTIVE=1; fi\n"
