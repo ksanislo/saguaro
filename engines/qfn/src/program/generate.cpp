@@ -10242,8 +10242,14 @@ int main(int argc, char** argv) {
         // machine's available RAM by cutting from the bottom of the order: context first, the caches give way
         // (the memory rule).  The decision above already counted the tier beside the table; whichever runs
         // first, the sum stays under available.  Direct keeps the row cache's want, as before.
+        // PLAN-ple-locked-double-count: count the table ONLY when its bytes are NOT already out of the pin-time
+        // reading - an UNLOCKED Mmap table.  A LOCKED table (mlock OK, ram mode mlocks the mapping) has its pages
+        // unevictable, so MemAvailable - what pin_cache_complement re-reads - already excludes them; counting them
+        // as a want again double-counts and prints an over-committed "cut the PLE row cache" line on a machine
+        // with room (the review's LOW-1; the tier cut cannot fire there - the ple want absorbs the overage).  The
+        // table's own locked() flag says which; a locked table keeps the row cache's want, as Direct does.
         strata::core::hostram::Wants ram_others;
-        ram_others.ple = ple_table.is_open() && ple_table.mode() == strata::kernels::PleIo::Mmap
+        ram_others.ple = ple_table.is_open() && ple_table.mode() == strata::kernels::PleIo::Mmap && !ple_table.locked()
                              ? ple_table.rows() * (uint64_t) ple_table.row_bytes()
                              : (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) * (uint64_t) strata::kernels::PLE_ROW_BYTES;
         ram_others.conversation = o.conversation_cache_mib > 0 ? ((uint64_t) o.conversation_cache_mib << 20) : 0;
