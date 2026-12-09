@@ -3106,16 +3106,6 @@ class StrataEngine:
                 continue
             raise out_of_step(line)
 
-    def stop(self):
-        """End the request in flight at its next step (its answer is cut there): the server's shutdown sends this and
-        waits for the request to finish before QUIT - the line driver's stop() is the same (PLAN-shutdown-inflight).
-        Best-effort: a pipe already closed by a stop says nothing new."""
-        if self.can_stop:
-            try:
-                self._send("STOP")
-            except EngineDied:
-                pass
-
     def close(self):
         """End the engine process: STOP + QUIT first (the engine saves its conversations and frees its memory itself),
         waited for SAGUARO_SHUTDOWN_S (15 s, P125d) - and, once the engine says what its exit save holds (INFO
