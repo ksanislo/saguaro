@@ -7180,13 +7180,27 @@ int main(int argc, char** argv) {
         strata::core::pleauto::Facts pf;
         pf.row_bytes = ple_table.row_bytes();
         pf.table_bytes = ple_table.rows() * (uint64_t) pf.row_bytes;
-        {
-            strata::core::detail::HostMemory hm;
-            // (the same reading the pressure monitor's takes: MemAvailable under the cgroup limits, and on
-            // Windows the commit capacity beside it)
-            if (strata::core::detail::host_available_memory(hm)) pf.available = std::min(hm.available, hm.commit);
-        }
+        strata::core::detail::HostMemory hm;
+        // (the same reading the pressure monitor's takes: MemAvailable under the cgroup limits, and on
+        // Windows the commit capacity beside it)
+        const bool hm_ok = strata::core::detail::host_available_memory(hm);
+        if (hm_ok) pf.available = std::min(hm.available, hm.commit);
         pf.tier = o.resident_budget;
+        // PLAN-ple-auto-oom: when the config leaves the expert RAM tier on auto - the resident mode is on
+        // (--resident-cpu-experts / --resident-experts) and --resident-budget-gib was not given - the tier
+        // is sized AFTER this decision: FileExpertSource's what-fits path takes the RAM available there less
+        // the resident headroom and the clamp's 256 MiB, and it takes the RAM the PLE table already holds
+        // (the table's pages, unlocked when its lock failed, are reclaimable: MemAvailable still counts them
+        // - a 31 GB PC chose ram on 19.96 GiB available with the tier counted as 0, the table then loaded
+        // and the tier pinned over it, and the kernel OOM-killed the engine).  The decision counts what the
+        // tier WILL take, not 0: the tier's own sizing - the same clamp its what-fits path calls, on the same
+        // figures - so one plan covers both.  The rule (memory: context-wins-over-caches): K/V first, then
+        // the caches; the PLE table in RAM is a cache - it never pushes the process over the machine's RAM.
+        // The complement's own bytes are not known here (the GPU cache fills below), so the figure counted is
+        // the most the auto tier can take; an unreadable RAM keeps the tier's want at 0, as before.
+        if (pf.tier == 0 && o.resident_cpu_experts && hm_ok)
+            pf.tier = strata::core::detail::clamp_resident_budget(
+                strata::core::FileExpertSource::kResidentWhatFits, hm.available, hm.commit, o.resident_headroom);
         pf.kv = strata::core::resident::committed_kv_bytes(strata::core::qsa_kv_host_bytes(),
                                                            strata::core::qsa_kv_host_step_bytes());
         const auto ch = strata::core::pleauto::decide(pf);
