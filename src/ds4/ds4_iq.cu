@@ -4,6 +4,7 @@
 #include "ds4_iq1_codes.hpp"
 #include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
+#include "ds4_q6k_mmv.hpp"            // the tuned dense Q6_K mat-vec's arithmetic (X11, SAGUARO_DS4_Q6K_MMV)
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
 #include "maya/prefill/moe_mmq.hpp"
@@ -1422,6 +1423,117 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
     }
 }
 
+// ---------------------------------------------------------------- the tuned dense Q6_K mat-vec (X11)
+// mv_kernel's shape for one type - R rows a warp, lane l the sub-blocks l, l + 32, ..., its accumulator in that
+// order, the same warp_sum and write - and the generic decode's same bytes, shifts, codes and dot (ds4_q6k_mmv.hpp,
+// tests/ds4_q6k_mmv_test.cpp pins the two bodies bit for bit), but the per-lane state is loop-invariant for this
+// type: kb = lane + 32t keeps kb & 7, the quarter, the funnel shift (four superblocks step 840 bytes, a multiple
+// of 4) and the scale pair, so the kernel sets the window addresses once a row and walks them - what the generic
+// GEMV re-computes a sub-block and what binds a T4's unpack.  No codebook, no dispatch, and the loads' envelope is
+// mv_kernel's.  R > 2 stays on mv_kernel (its registers; the T4 loses from R 2 at these shapes anyway - mv_nc).
+namespace q6kmm = ds4::q6k;
+
+template <int NC, int R, bool PK>
+__global__ void __launch_bounds__(kThreads) q6k_mmv_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
+    if (row0 >= b.n) return;
+    const int nsb = b.k / 32;
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    q6kmm::Q6kLane ln[R];
+    bool live[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {   // (the lane's first sub-block kb = lane sits in block lane >> 3 of the row;
+                                    //  a lane at or past the row's last sub-block is dead - the kb loop below
+                                    //  never runs for it and never reads ln[r] - and mv_kernel never forms a
+                                    //  past-the-row address either, so its block index clamps to the row's last)
+        live[r] = row0 + r < b.n;
+        if (live[r]) {
+            const int blk = (lane >> 3) < (nsb >> 3) ? (lane >> 3) : (nsb >> 3) - 1;
+            ln[r] = q6kmm::q6k_lane(b.w + (size_t) (row0 + r) * b.ld + (size_t) blk * q6kmm::kBlockBytes,
+                                    lane & 7);
+        }
+    }
+    for (int kb = lane; kb < nsb; kb += 32) {
+        q6kmm::Q6kSub s[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (live[r]) q6kmm::q6k_sub_tuned(ln[r], s[r]);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                const int4 xa = xp[0], xb = xp[1];
+                const float xd = b.xd[(size_t) c * nsb + kb];
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    if (live[r])
+                        acc[r][c] = fmaf(xd, q6kmm::q6k_sub_dot(s[r], (const int32_t*) &xa, (const int32_t*) &xb),
+                                         acc[r][c]);
+            }
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (live[r]) q6kmm::q6k_lane_step(ln[r]);
+    }
+    if constexpr (PK && R * NC > 1) {
+        constexpr int N = R * NC;
+        const float v = warp_sum_n<N>(&acc[0][0], lane);
+        const int j = mv_held<N>(lane), r = j / NC, c = j % NC;
+        if ((lane & (32 / N - 1)) == 0 && c < b.ncol && row0 + r < b.n) {
+            const int row = row0 + r;
+            b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r >= b.n) break;
+            const int row = row0 + r;
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (c < b.ncol) {
+                    const float v = warp_sum(acc[r][c]);
+                    if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+                }
+        }
+    }
+}
+
+// the switch (default off until the card test: with it off no instruction below runs, mv takes mv_kernel as ever)
+// and the counters that prove it ran (INFO line once, q6k_mmv_taken() for the engine's log). set_q6k_mmv is the
+// bench's and the tests' override over the environment (as set_persist is for the persistent grids)
+std::atomic<int> g_q6k_mmv_set{-1};
+bool q6k_mmv_on() {
+    const int s = g_q6k_mmv_set.load(std::memory_order_relaxed);
+    if (s >= 0) return s != 0;
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_DS4_Q6K_MMV");
+        if (v == nullptr) v = std::getenv("DS4_Q6K_MMV");   // (the short alias, as the other IQ knobs)
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+std::atomic<unsigned long long> g_q6k_mmv_launches{0}, g_q6k_mmv_jobs{0};
+// (note() runs after the launch is issued, not before: a launch that failed to start does not count itself into
+//  the INFO lines and the taken() proof - on() alone decides the kernel choice, so the off path is still one
+//  relaxed load and a static bool, and the INFO cadence (once, then every 8192) and the fetch_add-unique n are
+//  exactly as before)
+void q6k_mmv_note(int nj) {
+    const unsigned long long n = g_q6k_mmv_launches.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_q6k_mmv_jobs.fetch_add((unsigned long long) nj, std::memory_order_relaxed);
+    if (n == 1)
+        std::fprintf(stderr, "saguaro ds4: Q6_K mmv on (SAGUARO_DS4_Q6K_MMV): the tuned dense Q6_K GEMV took its "
+                             "first jobs - the generic GEMV's bits (ds4_q6k_mmv_test)\n");
+    else if (n % 8192 == 0)
+        std::fprintf(stderr, "saguaro ds4: Q6_K mmv: %llu GEMV launches, %llu jobs\n", n,
+                     g_q6k_mmv_jobs.load(std::memory_order_relaxed));
+}
+
 // ---------------------------------------------------------------- the prompt sets' light experts
 // A set's experts of a few rows (<= kLightRows: a prompt of a few hundred tokens spreads ~10 over most of 384 experts)
 // in the token kernels' form: each weight sub-block decoded once and dotted with every row's int8 input (rounded per 32
@@ -1935,7 +2047,19 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
     }();
     const int R = max_c <= 1 ? 1 : max_c > (pk ? 8 : 4) ? std::min(rw, 2) : rw;   // (16 activations: R 4's registers spill)
     const dim3 grid((unsigned) ((max_n + kWarps * R - 1) / (kWarps * R)), (unsigned) nj);
-#define MVL_(NC, RR, P) pdl_launch(mv_kernel<T, NC, RR, P>, grid, kThreads, 0, s, J)
+    // (X11: with SAGUARO_DS4_Q6K_MMV=1 the Q6_K jobs take q6k_mmv_kernel, the same bits by the test's pin and the
+    //  counter's proof; R > 2 and a switch off keep mv_kernel)
+#define MVL_(NC, RR, P)                                                        \
+    do {                                                                       \
+        if constexpr (T == kQ6_K) {                                            \
+            if (RR <= 2 && q6k_mmv_on()) {                                     \
+                pdl_launch(q6k_mmv_kernel<NC, RR, P>, grid, kThreads, 0, s, J); \
+                q6k_mmv_note(nj);                                              \
+                break;                                                         \
+            }                                                                  \
+        }                                                                      \
+        pdl_launch(mv_kernel<T, NC, RR, P>, grid, kThreads, 0, s, J);          \
+    } while (0)
 #define MVR_(NC, P)                       \
     do {                                  \
         if (R == 4) MVL_(NC, 4, P);       \
@@ -2679,6 +2803,13 @@ void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16
 void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h, int ldh, cudaStream_t s) {
     pdl_launch(swiglu_f16_kernel, grid_for((long long) n * ff), kThreads, 0, s, gu, ld, n, ff, limit, h, ldh);
 }
+
+// the X11 tuned dense Q6_K GEMV: the switch's state and the launches it has taken since process start
+// (taken() > 0 proves the kernel ran; it stays 0 with the switch off, and off is the default).
+// set_q6k_mmv(1 / 0): on / off for the calls after it, -1: the environment's again (the bench, tests)
+bool q6k_mmv_enabled() { return q6k_mmv_on(); }
+void set_q6k_mmv(int on) { g_q6k_mmv_set.store(on < 0 ? -1 : on != 0 ? 1 : 0, std::memory_order_relaxed); }
+unsigned long long q6k_mmv_taken() { return g_q6k_mmv_launches.load(std::memory_order_relaxed); }
 
 bool decode_values(int type, const uint8_t* w, int k, int n, float* sub, float* tile, cudaStream_t s) {
     if (k % block_values(type) != 0 || k % 32 != 0 || n < 1) return false;

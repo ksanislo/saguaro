@@ -1136,6 +1136,21 @@ int main() {
     target_include_directories(ds4_iq_host_test PRIVATE third_party/ggml)
     target_link_libraries(ds4_iq_host_test PRIVATE maya_kernels_cpu)
     add_test(NAME ds4_iq_host_test COMMAND ds4_iq_host_test)
+    # X11: the tuned dense Q6_K mat-vec's bits (ds4_q6k_mmv.hpp, SAGUARO_DS4_Q6K_MMV): the two bodies' codes, their
+    # per-value ggml-order decode, whole rows through the lane walk and the warp butterfly, and the lane invariants,
+    # bit for bit - host code only, no GPU, no model, no ggml.  -ffp-contract=off pins the roundings (the device pins
+    # the same steps with __fmul_rn / fmaf)
+    add_executable(ds4_q6k_mmv_test tests/ds4_q6k_mmv_test.cpp)
+    # (ds4_q6k_mmv.hpp reaches maya/kernels/f16_bits.hpp by an angle-include: the test links no target whose PUBLIC
+    #  include would supply it, so add include/ itself)
+    target_include_directories(ds4_q6k_mmv_test PRIVATE include)
+    if(NOT MSVC)
+      target_compile_options(ds4_q6k_mmv_test PRIVATE -ffp-contract=off)
+    else()
+      target_compile_options(ds4_q6k_mmv_test PRIVATE /fp:strict)
+    endif()
+    add_test(NAME ds4_q6k_mmv_test COMMAND ds4_q6k_mmv_test)
+    set_tests_properties(ds4_q6k_mmv_test PROPERTIES TIMEOUT 120)
     # the GGUF kernels (BF16 matrices, MXFP4 experts) against a double-precision reference, and the packed KV caches
     # against the BF16 rows bit for bit (needs a GPU, no model)
     add_executable(ds4_gguf_test tests/ds4_gguf_test.cu src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu
@@ -1145,6 +1160,18 @@ int main() {
     target_link_libraries(ds4_gguf_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     if(MAYA_ENABLE_HIP)
       target_link_libraries(ds4_gguf_test PRIVATE maya_mmq)
+    endif()
+    # X11: the tuned dense Q6_K GEMV (q6k_mmv_kernel, SAGUARO_DS4_Q6K_MMV) against the generic low-bit GEMV on the
+    # card: the outputs bit for bit and each arm's time at the DS4 dense shapes (needs a GPU, no model; built by
+    # name - the manager's T4 / P40 check for the plan)
+    add_executable(ds4_q6k_mmv_bench EXCLUDE_FROM_ALL tests/ds4_q6k_mmv_bench.cu tests/ds4_q6k_mmv_bench_pdl.cpp src/ds4/ds4_iq.cu)
+    # include/ for ds4_iq.cu's and ds4_q6k_mmv.hpp's maya/ headers (lane_xor, f16_bits, the HIP arm's moe_mmq -
+    # nothing linked supplies them: maya_mmq's include dirs are PRIVATE), src/ds4 for the ds4 headers by name
+    target_include_directories(ds4_q6k_mmv_bench PRIVATE ${_maya_gpu_include_directories} third_party/ggml
+                               include src/ds4)
+    target_link_libraries(ds4_q6k_mmv_bench PRIVATE ${_maya_gpu_runtime_target})
+    if(MAYA_ENABLE_HIP)
+      target_link_libraries(ds4_q6k_mmv_bench PRIVATE maya_mmq)
     endif()
     # DS4_MULTI_ATTN: a multi step's attention for all its rows in one launch a step against each conversation's run
     # alone (attn_core's launches), bit for bit on random rings and caches - decode rows, verify windows, drafter

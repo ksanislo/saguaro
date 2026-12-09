@@ -32,6 +32,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   `SAGUARO_DS4_X_EARLY`, `DS4_PUB_FOLD` and `SAGUARO_DS4_KV_ONE`, `SAGUARO_DS4_FIN_FOLD` (upstream #1462, #1463) -
   upstream claims the same bits, picks and bytes with them on; the RX 9070 XT A/B of every one is owed, and with
   them off nothing changes.
+- **DeepSeek: a tuned dense Q6_K mat-vec, off until the card test:** a GGUF that keeps its attention and shared
+  experts in Q6_K sent those GEMVs through the generic low-bit GEMV, whose per-sub-block window loads and address
+  setups bind a T4 on this type. `SAGUARO_DS4_Q6K_MMV=1` (`DS4_Q6K_MMV`) takes a dedicated kernel that keeps the
+  generic one's lane walk, dots and sums to the bit (`ds4_q6k_mmv_test`, no GPU) but sets each lane's window
+  addresses, shift and scales once a row - they never change for a lane of this type. `ds4_q6k_mmv_bench` times it,
+  `tools/ds4/requant_q6k.py` writes the Q6_K dense itself (from a pack's Q8_0 / BF16 weights, optionally with an
+  imatrix); T4, P40 and the AMD builds are the manager's.
 
 ### Saguaro 1.3.5 (release candidate rc1, 2026-12-09)
 
