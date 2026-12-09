@@ -216,6 +216,82 @@ static void check_hip_alloc_step() {
     }
 }
 
+// k4b (PLAN-k4b-glm-hip-58-granules): the grant plan a HIP grow's access takes (glmfast::glm_vmm_grant_plan,
+// src/core/glm_memory.hpp).  The 12-05 card batch hung every GLM Maya-L start at the expert pool's ~58th granule:
+// a whole-prefix hipMemSetAccess over many mappings was not applied past some count on the RX 9070 XT, so the fix
+// grants each grow's OWN newly mapped span in chunks of at most kGlmVmmGrantChunkGranules granules - the ik2
+// card-batch-6 / QFN commit_run shape this card proved.  The plan's invariants: the chunks cover [off, off + bytes)
+// exactly and in order, each is a whole number of granules, none is longer than the cap, and the pool's
+// one-granule grow is a single grant.
+static void check_vmm_grant_plan() {
+    using namespace maya::core::glmfast;
+    const size_t g = 2u << 20;   // (the 2 MiB granule gfx1201's elastic grows in)
+    assert(kGlmVmmGrantChunkGranules == 32);
+    // the pool's grow - one granule - is one grant of that granule, wherever it sits in the reservation
+    {
+        const auto p = glm_vmm_grant_plan(57 * g, g, g);
+        assert(p.size() == 1 && p[0].off == 57 * g && p[0].bytes == g);
+        const auto p0 = glm_vmm_grant_plan(0, g, g);
+        assert(p0.size() == 1 && p0[0].off == 0 && p0[0].bytes == g);
+    }
+    // a grow under the cap is one chunk; the cap itself is one chunk; one granule over is two
+    assert(glm_vmm_grant_plan(0, 31 * g, g).size() == 1);
+    assert(glm_vmm_grant_plan(0, 32 * g, g).size() == 1);
+    assert(glm_vmm_grant_plan(0, 32 * g, g)[0].bytes == 32 * g);
+    {
+        const auto p = glm_vmm_grant_plan(0, 33 * g, g);
+        assert(p.size() == 2 && p[0].bytes == 32 * g && p[1].off == 32 * g && p[1].bytes == g);
+    }
+    // the 12-05 wall's 58-granule span grown at once: 32 + 26, never one 58-granule grant
+    {
+        const auto p = glm_vmm_grant_plan(0, 58 * g, g);
+        assert(p.size() == 2 && p[0].bytes == 32 * g && p[1].bytes == 26 * g);
+    }
+    // a large grow that maps many granules in one vmm_back (the elastic state's fixed part does this, ~1500
+    // granules; 3202 here as a round size): 101 chunks, the last the residue, none over the cap
+    {
+        const auto p = glm_vmm_grant_plan(0, 3202 * g, g);
+        assert(p.size() == (3202 + 31) / 32);
+        size_t covered = 0;
+        for (const auto& r : p) {
+            assert(r.off == covered && r.bytes <= 32 * g && r.bytes % g == 0);
+            covered += r.bytes;
+        }
+        assert(covered == 3202 * g);
+    }
+    // a mid-reservation grow starts at its own off, never at the base (the prefix forms are gone): under the cap
+    // it is one chunk of its own, and granule-by-granule (cap 1) it walks up from its own off
+    {
+        const auto p = glm_vmm_grant_plan(100 * g, 3 * g, g);
+        assert(p.size() == 1 && p[0].off == 100 * g && p[0].bytes == 3 * g);
+        const auto q = glm_vmm_grant_plan(100 * g, 3 * g, g, 1);
+        assert(q.size() == 3);
+        for (size_t i = 0; i < q.size(); ++i) assert(q[i].off == (100 + i) * g && q[i].bytes == g);
+    }
+    // the chunk cap is a parameter: 1 granule a chunk grants granule by granule; 0 asks the default
+    assert(glm_vmm_grant_plan(0, 4 * g, g, 1).size() == 4);
+    assert(glm_vmm_grant_plan(0, 4 * g, g, 0).size() == 1);
+    assert(glm_vmm_grant_plan(0, 64 * g, g, 16).size() == 4);
+    // nothing to grant: an empty grow (or no granule) plans no ranges
+    assert(glm_vmm_grant_plan(0, 0, g).empty());
+    assert(glm_vmm_grant_plan(5 * g, 0, g).empty());
+    assert(glm_vmm_grant_plan(0, g, 0).empty());
+    // the coverage invariant over a sweep of granules, sizes and offsets: contiguous from off to off + bytes,
+    // whole granules, none over the cap (the property the driver's "applied past some count" wall turns on)
+    for (const size_t gran : {static_cast<size_t>(4096), g, static_cast<size_t>(3u << 20)}) {
+        for (size_t n = 1; n <= 200; ++n) {
+            const size_t off = (n % 7) * gran;
+            const auto p = glm_vmm_grant_plan(off, n * gran, gran);
+            size_t covered = off;
+            for (const auto& r : p) {
+                assert(r.off == covered && r.bytes <= 32 * gran && r.bytes % gran == 0 && r.bytes > 0);
+                covered += r.bytes;
+            }
+            assert(covered == off + n * gran);
+        }
+    }
+}
+
 // P125w: how deep the prompt path may lend the pool's tail (glmfast::lend_keep_floor, src/core/glm_memory.hpp)
 static void check_lend_keep_floor() {
     using maya::core::glmfast::lend_keep_floor;
@@ -263,6 +339,7 @@ int main() {
     check_kv_ring_backed();
     check_elastic_words();
     check_hip_alloc_step();
+    check_vmm_grant_plan();
     check_lend_keep_floor();
     check_prompt_lend_keep();
     using maya::core::glmfast::expert_pool_budget;
