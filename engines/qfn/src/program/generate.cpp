@@ -21988,6 +21988,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // line when it lands, and the rate limit is this ask's.
                 if (tier_movable && src.has_trims() && !src.take_back_busy() &&
                     now - gb_last_take >= std::chrono::milliseconds((int64_t) (gb_take_s * 1000.0))) {
+                    // PLAN-repin-off-batch: the detector names the re-pin.  The round itself runs on the tier's
+                    // background thread now, so the only re-pin work left on this thread is the ask - and should
+                    // it ever hold the loop, the stall line says "expert re-pin" instead of the tick it rides in.
+                    BatchStallPhase _repin(stall_watch, "expert re-pin");
                     const uint64_t want = gb::tier_take_back_bytes(tier_live, src.tier_target_bytes(), mem,
                                                                    park_lim, gb_lim);
                     if (want > 0 && src.take_back_request(want)) gb_last_take = now;
