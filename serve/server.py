@@ -2531,7 +2531,8 @@ class StrataEngine:
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
-        except OSError:                                  # the pipe is gone: the engine died (not the client)
+        except (OSError, ValueError):                  # the pipe is gone (or a stop closed it under this request,
+            #  PLAN-shutdown-inflight): the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
         heard, stall = time.monotonic(), {}               # the last line's time; the stall watchdog's samples
@@ -2646,7 +2647,7 @@ class StrataEngine:
                     try:
                         self.proc.stdin.write("STOP\n")
                         self.proc.stdin.flush()
-                    except OSError:
+                    except (OSError, ValueError):         # (a stop closed the pipe under this request: nothing to stop)
                         pass
                 # Not bounded like the multi one: one conversation shares one line queue, so going on before this
                 # request's DONE handed its lines (T ... DONE) to the next request, and every request after it read
@@ -2737,7 +2738,8 @@ class StrataEngine:
         try:
             self.proc.stdin.write(line + "\n")
             self.proc.stdin.flush()
-        except OSError:
+        except (OSError, ValueError):                    # the pipe is gone (or a stop closed it: the caller between
+            #  requests hears the engine's end, not a raw ValueError - PLAN-shutdown-inflight)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         end = time.time() + timeout
         while True:
@@ -2759,7 +2761,7 @@ class StrataEngine:
         try:
             self.proc.stdin.write("WRAP\n")
             self.proc.stdin.flush()
-        except OSError:
+        except (OSError, ValueError):                    # (the pipe is gone or already closed by a stop: nothing to wrap)
             pass
 
     def _generate_multi(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -2785,7 +2787,8 @@ class StrataEngine:
             try:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
                 self.proc.stdin.flush()
-            except OSError:
+            except (OSError, ValueError):                # the pipe is gone (or a stop closed it under this request,
+                #  PLAN-shutdown-inflight): the engine died (not the client)
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             heard, stall = time.monotonic(), {}
             # how long a wait before the checks (the engine-wide stall watchdog, this request's own quiet): 10 s, or
@@ -2818,7 +2821,7 @@ class StrataEngine:
                         try:
                             self.proc.stdin.write(f"STOP {rid}\n")
                             self.proc.stdin.flush()
-                        except OSError:
+                        except (OSError, ValueError):     # (a stop closed the pipe under this request: nothing to stop)
                             pass
                         done = True                        # nothing of its own to drain: later lines are dropped
                         raise ValueError(f"the engine never answered this request ({quiet:.0f} s without a line of "
@@ -2895,7 +2898,7 @@ class StrataEngine:
                 try:
                     self.proc.stdin.write(f"STOP {rid}\n")
                     self.proc.stdin.flush()
-                except OSError:
+                except (OSError, ValueError):             # (a stop closed the pipe under this request: nothing to stop)
                     pass
                 # The drain is bounded: an engine that does not honour the STOP (or whose DONE for this rid was
                 # already dropped) left this loop waiting for a line that never came, holding the request's place in
@@ -2944,7 +2947,7 @@ class StrataEngine:
             else:
                 self.proc.stdin.write("PAUSE keep\n" if keep else "PAUSE\n")
             self.proc.stdin.flush()
-        except OSError:
+        except (OSError, ValueError):                     # (a stop closed the pipe under this request: nothing to pause)
             pass
 
     def stop(self):
@@ -2953,7 +2956,7 @@ class StrataEngine:
             try:
                 self.proc.stdin.write("STOP\n")
                 self.proc.stdin.flush()
-            except OSError:
+            except (OSError, ValueError):                 # (a stop closed the pipe already: nothing to stop)
                 pass
 
     def close(self):
