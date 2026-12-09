@@ -18,6 +18,9 @@ speed lines; nothing is sent anywhere by itself. The engine's own log is `saguar
   instead (delete the old entry from this cache and pass -DSAGUARO_USE_HIP=...)`, for the old HIP switch): delete that build folder or its
   old cache entries, and pass the new names.
 - **Slow, with the SSD busy all the time:** not enough free RAM for the experts. Close programs or add RAM.
+- **Windows: a "missing DLL" message, or exit 0xC0000135, when Saguaro starts:** the console was opened before CUDA
+  / the Build Tools / LLVM were installed, so its PATH does not have them. Close it, open a **new** console, and run
+  `START-SAGUARO.bat` again ([WINDOWS.md](WINDOWS.md)).
 - **Windows: answers suddenly several times slower:** the card is too full and Windows moves GPU memory to RAM.
   Leave more of it free: `START-SAGUARO.bat --setup --vram-reserve-mib 2048`
   ([the expert pool's size](SETTINGS.md#the-expert-pools-size)).

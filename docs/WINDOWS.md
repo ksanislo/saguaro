@@ -32,8 +32,9 @@ built or run on a Windows PC ([below](#qwen4-qwen38-flash-next-and-hy4-flash-on-
    - **64-bit Python 3.10+**, for example `winget install -e --id Python.Python.3.12 --scope user`.
    - [Git for Windows](https://git-scm.com/download/win) to clone and update the repository, or download and extract
      its source zip instead.
-2. Open a **new PowerShell or Command Prompt** after installing the prerequisites. Clone the repository (or open
-   the extracted folder), then check the PC:
+2. Open a **new PowerShell or Command Prompt** after installing the prerequisites - a console opened before an
+   install does not see the new PATH, and a "missing DLL" message (exit 0xC0000135) when Saguaro starts means this.
+   Clone the repository (or open the extracted folder), then check the PC:
 
    ```powershell
    git clone https://github.com/ksanislo/saguaro.git
