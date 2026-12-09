@@ -29,7 +29,7 @@ The candidate that bites is the first and third together:
   - "the backup taken after the build started" - is not it; the backup is simply kept in a place the build can
   destroy.)
 
-Reproduced exactly: the new test, run against the pre-fix `saguaro.py`, errors with
+Reproduced exactly: the new test's folder-deleting build, run against the pre-fix `saguaro.py`, errors with
 `FileNotFoundError: [Errno 2] No such file or directory: '.../build/qfn/saguaro-qfn.update-prev' -> '.../build/qfn/saguaro-qfn'`
 - the gate's own `[Errno 2]`, from the rollback's `os.replace`.
 
@@ -41,7 +41,7 @@ only the engine binary, so even a restored engine could be left without the libr
 
 ## What changed
 
-`saguaro.py` (commit 5e27f3629):
+`saguaro.py` (commits 5e27f3629 + 909c819ab):
 
 - **The copies move out of the build's reach.** `UPDATE_PREV_DIR = "update-prev-backup"`: `do_update` now stages
   the files from before in `<BUILD>/update-prev-backup/` - the build folder's **own root**, a subfolder no build
@@ -58,13 +58,20 @@ only the engine binary, so even a restored engine could be left without the libr
   that restore landed; if it could not (an `OSError`), it says the engine "could not be put back" and names
   `--setup --rebuild` instead of claiming a restore that did not happen. The staging folder is removed on every
   path (failed build, reader refusal, success).
+- **The restore makes the config's folder back if the build took it with it** (909c819ab). A failed compile leaves
+  the engine AT the config's path even when the build removed the folder itself, not just its target - a compile
+  that stops before the output dir is made, or the reader's `bin/` (created at link time, gone if
+  `fresh_qfn_build` dropped `build-vision-qfn` and the build died before relinking). The engine's and the reader's
+  folder is `mkdir(parents=True, exist_ok=True)`d before the files from before go back - a no-op in the usual flow
+  (cmake re-creates the build dir), the guarantee the plan's "ALWAYS ... at the config's path" asks for.
 - The `do_update` docstring and the new constants carry the why (the rc4 gate's `[Errno 2]`).
 
 Every platform and every user runs this one path: on Linux `aside_if_in_use` returns the file itself (the
 file-in-use rename is Windows-only), so this is the single code path there - the plan's "Linux too: the same path
 runs for every user".
 
-`tools/test_update_cli.py` (commit d607d29f9): the new test class `UpdateKeepsTheEngineFromBefore`, below.
+`tools/test_update_cli.py` (commits d607d29f9 + 909c819ab): the new test class
+`UpdateKeepsTheEngineFromBefore` (two tests), below.
 
 `CHANGELOG.md` (commit a786bcd02): one line under **Saguaro 1.3.5**, beside the Windows `--update` bullet it
 belongs to.
@@ -73,7 +80,7 @@ belongs to.
 
 - `saguaro.py` - the fix (new `UPDATE_PREV_DIR`, `ENGINE_RUNTIMES`, `engine_runtimes()`, `stage_update_prev()`;
   `do_update`'s backup/restore reworked; docstring).
-- `tools/test_update_cli.py` - the new test.
+- `tools/test_update_cli.py` - the two new tests (commit d607d29f9 + 909c819ab).
 - `CHANGELOG.md` - the one line under 1.3.5.
 
 `serve/qfn_engine.py` untouched (the fix is in the update path, not the server); `engines/qfn/serve/server.py`
@@ -85,21 +92,26 @@ past the shared exclude that names it (house way).
 The plan names the update's existing tests; one module, run one at a time, CPU-only, `CUDA_VISIBLE_DEVICES=`
 empty, the repo venv (`/opt/llm/saguaro/.venv/bin/python`). cmake is replaced throughout - no compiler, no GPU.
 
-- `python -m unittest tools.test_update_cli -v` - **Ran 50 tests ... OK** (the 49 standing + 1 new). The 49
+- `python -m unittest tools.test_update_cli -v` - **Ran 51 tests ... OK** (the 49 standing + 2 new). The 49
   standing are the Linux/Windows-aside identity check: they pass unchanged, so the reworked backup/restore keeps
   every existing behaviour (the failed-build restore, the stamp going back with the engine, the reader rollback,
   the Windows move-aside rule, the two-installs independence).
-- The new test, `UpdateKeepsTheEngineFromBefore.test_a_build_that_deletes_its_folder_keeps_the_engine_and_its_libraries`:
-  a Qwen3.8-Flash-Next-style fake install (`saguaro-qfn` in `build/qfn/` with `libstrata_kq.so` +
-  `libstrata_kq_tab.so` beside it), whose build is faked to do what the gate's did - `rmtree` the engine's whole
-  folder, write a partial output, `SystemExit(1)`. Checks: rc 1; the engine byte-identical (`b"engine-qfn-before"`,
-  over the partial); **both** kq libraries byte-identical; the "back in place" line said and no "could not be put
-  back"; the staging folder cleaned; no `.update-prev` left beside the engine. **ok.**
-- **Genuine regression test, verified:** with the new test run against the pre-fix `saguaro.py` (restored from
-  `git show HEAD:saguaro.py` into the worktree, then the fixed file restored from `scratch/`), the test **errors**
-  with the gate's own `FileNotFoundError [Errno 2]` on `build/qfn/saguaro-qfn.update-prev` - the old beside-copy
-  was taken with the folder the build deleted. The fix is what makes it pass.
-- `py_compile saguaro.py` - clean.
+- The new tests, in `UpdateKeepsTheEngineFromBefore` - a Qwen3.8-Flash-Next-style fake install (`saguaro-qfn` in
+  `build/qfn/` with `libstrata_kq.so` + `libstrata_kq_tab.so` beside it), its build faked to do what the gate's
+  did:
+  - `test_a_build_that_deletes_its_folder_keeps_the_engine_and_its_libraries`: the build `rmtree`s the engine's
+    whole folder, writes a partial output, `SystemExit(1)`. Checks: rc 1; the engine byte-identical
+    (`b"engine-qfn-before"`, over the partial); **both** kq libraries byte-identical; the "back in place" line
+    said and no "could not be put back"; the staging folder cleaned; no `.update-prev` left beside the engine.
+  - `test_a_build_that_takes_the_folder_with_it_still_puts_the_engine_back_at_its_path`: the build `rmtree`s the
+    folder and leaves it GONE. Checks: the folder is made back, the engine and its library set come back
+    byte-identical AT the config's path, the message true. This is the one that pins the restore's folder
+    re-creation (only the restore can make the folder back - the fake build left it gone).
+- **Genuine regression test, verified:** the first test run against the pre-fix `saguaro.py` (restored from
+  `git show HEAD:saguaro.py` into the worktree, then the fixed file restored from `scratch/`) **errors** with the
+  gate's own `FileNotFoundError [Errno 2]` on `build/qfn/saguaro-qfn.update-prev` - the old beside-copy was taken
+  with the folder the build deleted. The fix is what makes it pass.
+- `py_compile saguaro.py tools/test_update_cli.py` - clean.
 
 No other test module was run (the plan names only the update's); nothing else in `saguaro.py` changed, so no other
 module's subject moved. `scratch/` holds the two backups taken for the regression check (gitignored).
