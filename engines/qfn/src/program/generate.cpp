@@ -7185,22 +7185,25 @@ int main(int argc, char** argv) {
         // Windows the commit capacity beside it)
         const bool hm_ok = strata::core::detail::host_available_memory(hm);
         if (hm_ok) pf.available = std::min(hm.available, hm.commit);
-        pf.tier = o.resident_budget;
-        // PLAN-ple-auto-oom: when the config leaves the expert RAM tier on auto - the resident mode is on
-        // (--resident-cpu-experts / --resident-experts) and --resident-budget-gib was not given - the tier
-        // is sized AFTER this decision: FileExpertSource's what-fits path takes the RAM available there less
-        // the resident headroom and the clamp's 256 MiB, and it takes the RAM the PLE table already holds
-        // (the table's pages, unlocked when its lock failed, are reclaimable: MemAvailable still counts them
-        // - a 31 GB PC chose ram on 19.96 GiB available with the tier counted as 0, the table then loaded
-        // and the tier pinned over it, and the kernel OOM-killed the engine).  The decision counts what the
-        // tier WILL take, not 0: the tier's own sizing - the same clamp its what-fits path calls, on the same
-        // figures - so one plan covers both.  The rule (memory: context-wins-over-caches): K/V first, then
-        // the caches; the PLE table in RAM is a cache - it never pushes the process over the machine's RAM.
-        // The complement's own bytes are not known here (the GPU cache fills below), so the figure counted is
-        // the most the auto tier can take; an unreadable RAM keeps the tier's want at 0, as before.
-        if (pf.tier == 0 && o.resident_cpu_experts && hm_ok)
-            pf.tier = strata::core::detail::clamp_resident_budget(
-                strata::core::FileExpertSource::kResidentWhatFits, hm.available, hm.commit, o.resident_headroom);
+        // PLAN-ple-auto-oom / PLAN-ple-auto-oom2: the decision counts the host RAM the engine's expert RAM WILL
+        // take for this config, not 0 - the tier is sized AFTER this decision, and it takes the RAM the PLE table
+        // already holds (the table's pages, unlocked when its lock failed, are reclaimable: MemAvailable still
+        // counts them).  ONE function (expert_source.hpp's expert_tier_want) gives the figure for every config
+        // shape, the tier's own sizing sharing it, so the log line's "less the X GiB expert tier" is the real
+        // number: the named budget (--resident-budget-gib, capped above); the what-fits clamp when the resident
+        // mode is on and no budget was given (the rc1 gate's Paul box: counted 0 there, the 10.73 GiB table chose
+        // ram on 19.96 GiB available, the tier pinned over it and the kernel OOM-killed the engine); or - the
+        // STOCK config's shape, no resident flag and no --mmap-experts (rc2's Paul box, same kill: anon-rss
+        // 21.99 GB) - the expert ARENA's whole load, every expert in one RAM arena (the layout's bytes plus one
+        // blob of slack, the figure ArenaExpertSource::open's #633 check uses); --mmap-experts with no budget
+        // claims nothing up front (the file cache is the tier).  The rule (memory: context-wins-over-caches):
+        // K/V first, then the caches; the PLE table in RAM is a cache - it never pushes the process over the
+        // machine's RAM.  The auto tier's own bytes are not known here (the GPU cache fills below), so the figure
+        // counted is the most it can take; an unreadable RAM keeps the want at 0, as before.
+        pf.tier = strata::core::detail::expert_tier_want(
+            o.resident_cpu_experts, o.resident_budget, o.mmap_experts,
+            strata::kernels::cpu::expert_layout().total, strata::kernels::cpu::expert_layout().max_blob,
+            hm.available, hm.commit, o.resident_headroom);
         pf.kv = strata::core::resident::committed_kv_bytes(strata::core::qsa_kv_host_bytes(),
                                                            strata::core::qsa_kv_host_step_bytes());
         const auto ch = strata::core::pleauto::decide(pf);
@@ -7240,21 +7243,29 @@ int main(int argc, char** argv) {
                              ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
                              std::chrono::duration<double>(Clock::now() - tr0).count());
         }
-        // PLAN-ple-auto-oom: the mlock failure also downgrades.  A table that could not be locked and leaves
-        // the process under the plan's margin is pushing it over the machine's RAM - the pages are faulted in
-        // and the lock failed (mlock's ENOMEM on a full machine; the 1.3.5-rc1 gate's Paul box: the table
-        // loaded unlocked, 9 s later the kernel OOM-killed the engine).  A PLE table in RAM is a cache
-        // (memory: context-wins-over-caches), so downgrade it to direct: reopen it with the rule's own row
-        // cache for the RAM left, and say the line.  An unlocked table over the margin is left as it is: its
-        // pages are reclaimable and the OS gives them back under pressure.  An explicit --ple-io never comes
-        // here - the user's choice stands.
+        // PLAN-ple-auto-oom / PLAN-ple-auto-oom2: the mlock failure also downgrades.  A table that could not be
+        // locked and leaves the process without room for what comes NEXT is pushing it over the machine's RAM -
+        // the pages are faulted in and the lock failed (mlock's ENOMEM on a full machine; the 1.3.5-rc1 gate's
+        // Paul box: the table loaded unlocked, 9 s later the kernel OOM-killed the engine).  The rc2 gate's box
+        // showed the old gate's hole: the table's pages are the shard's file-backed ones (reclaimable, so
+        // MemAvailable still counts them - the 10.73 GiB table left ~19 GiB "available", over the plan's 4 GiB
+        // margin) and `left` alone over the margin did not fire the downgrade; the expert RAM the decision
+        // counted - the stock config's arena: every expert in one anonymous, driver-registered load - then took
+        // what was left and the kernel killed the engine (anon-rss 21.99 GB) with the table's cache still held.
+        // The table's bytes are already faulted in, so what `left` must still hold is the tier the decision
+        // counted beside the table, the committed K/V and the margin; under that sum the table gives way.  A PLE
+        // table in RAM is a cache (memory: context-wins-over-caches), so downgrade it to direct: reopen it with
+        // the rule's own row cache for the RAM left, and say the line.  An explicit --ple-io never comes here -
+        // the user's choice stands.
         if (ch.ram && !ple_table.locked()) {
             strata::core::detail::HostMemory hm2;
             if (strata::core::detail::host_available_memory(hm2)) {
                 const uint64_t left = std::min(hm2.available, hm2.commit);
-                if (left < strata::core::hostram::kReserveBytes) {
+                const uint64_t need = strata::core::hostram::detail::sat_add(
+                    strata::core::hostram::detail::sat_add(pf.tier, pf.kv), strata::core::hostram::kReserveBytes);
+                if (left < need) {
                     pf.available = left;
-                    const auto ch2 = strata::core::pleauto::decide(pf);   // no room under the margin: direct
+                    const auto ch2 = strata::core::pleauto::decide(pf);   // the tier's share no longer fits: direct
                     const uint64_t down_cache =
                         o.ple_row_cache_explicit ? (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) : ch2.row_cache;
                     const auto pio2 = rebuild(false, down_cache);
@@ -7264,10 +7275,10 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     std::fprintf(stderr, "saguaro generate: --ple-io auto: PLE table downgraded to direct: the table "
-                                         "could not be locked and %.2f GiB are left, under the plan's %.2f GiB margin "
-                                         "(%s)\n",
+                                         "could not be locked and %.2f GiB are left, under the %.2f GiB the expert tier "
+                                         "and the plan's margin need (%s)\n",
                                  (double) left / 1073741824.0,
-                                 (double) strata::core::hostram::kReserveBytes / 1073741824.0, ch2.why.c_str());
+                                 (double) need / 1073741824.0, ch2.why.c_str());
                 }
             }
         }
@@ -10225,8 +10236,16 @@ int main(int argc, char** argv) {
         // and the pinned extras' pin reserve (the same figures pin_budget.hpp holds: Windows CUDA 640 soft +
         // its quarter as hard, at least 64; Linux holds none, and the staging / hand-off buffers size
         // themselves at first use).
+        // PLAN-ple-auto-oom2: the PLE table's own bytes when the table is IN RAM (the --ple-io ram mode, or
+        // auto's choice): ram mode carries no row cache - the table itself is the PLE consumer's RAM - so the
+        // plan counts the table, not the cache, and keeps the sum of PLE-in-RAM + the tier + the room under the
+        // machine's available RAM by cutting from the bottom of the order: context first, the caches give way
+        // (the memory rule).  The decision above already counted the tier beside the table; whichever runs
+        // first, the sum stays under available.  Direct keeps the row cache's want, as before.
         strata::core::hostram::Wants ram_others;
-        ram_others.ple = (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) * (uint64_t) strata::kernels::PLE_ROW_BYTES;
+        ram_others.ple = ple_table.is_open() && ple_table.mode() == strata::kernels::PleIo::Mmap
+                             ? ple_table.rows() * (uint64_t) ple_table.row_bytes()
+                             : (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) * (uint64_t) strata::kernels::PLE_ROW_BYTES;
         ram_others.conversation = o.conversation_cache_mib > 0 ? ((uint64_t) o.conversation_cache_mib << 20) : 0;
         {
             const uint64_t soft_mib = strata::core::pin_detail::soft_reserve_default_mib();
