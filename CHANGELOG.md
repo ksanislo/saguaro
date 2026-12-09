@@ -19,6 +19,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.6 (unreleased)
+
+- **Fixed: on a small desktop card (12 GB or less) the setup's `--vram-reserve-mib` left the expert pool nothing and serve exited.** The display rule wrote 3072 MiB whatever the card's size: on an RTX 3070 8 GB with the desktop on it (5 GiB already in use) the engine saw ~3 GiB free, the reserve took it all, `--expert-cache auto` gave 0 slots and serve's verify - which needs the profile-filled VRAM expert tier - exited 1. The setup now scales the reserve to the engine's own small-card floor (300 MiB) where every card is 12 GB or less - the hosts it was measured on (16 GB and up: T4, RX 9070 XT, P40) keep their written values - and the engine's auto sizing, when a reserve leaves the tier no slot at all (a given one included), shrinks the reserve to what leaves the working cache, said in one line naming `--vram-reserve-mib` and the number that fits; the cache's size changes no output bit, so no answer moves.
+
 ### Saguaro 1.3.5 (release candidate rc5, 2026-12-09)
 
 - **Fixed: on a Mac, `--ple-io auto` could lock the PLE table in RAM and then be killed.** The Metal decode window's expert arena (or the mapped pack) is allocated after the choice and was counted as 0, so a start with more free RAM chose `ram` and the arena then pushed the Mac out of memory (rc4 gate: chosen on 16.9 GiB, killed). The choice now counts it, from the same figure the stream plan uses, and the stream plan sizes a mapped table by its real row bytes (was a 192-byte guess: 30.7 GB planned for a 10.7 GB table). Mac only.
