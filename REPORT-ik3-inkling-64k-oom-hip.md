@@ -29,7 +29,11 @@ files:
   BEFORE the free figure is read, so the hipBLASLt workspace is reserved first; `work_need` is the chunk's rows
   when any layer's experts sit on the grouped AMD path (`1bef252e2`: the check walks every layer, `M.L`, not just
   one - :686-687); the floor feeds `short_of()` (:705-709), so a tier that cannot give that much fails the request
-  with the existing message (:739-752) instead of crashing. `kv_lazy_work_have` (:3263-3265) reports the rows
+  with the existing message (:739-752) instead of crashing - when the driver also refuses the commit: `kv_take`
+  may give partially (its walk ends at the floor, :741-743) and if the commit then lands anyway (free still
+  >= `need_b`) the grow returns true with free < `floor_b` and the request proceeds. That corner predates the
+  fix (the old flat 64 MiB floor fed `short_of` the same way) and the fix widens the margin rather than changing
+  the shape (review L2). `kv_lazy_work_have` (:3263-3265) reports the rows
   already grown so a re-grow costs nothing for them. On CUDA the `#ifdef MAYA_USE_HIP` block compiles out
   (`work_need = 0`), but the floor itself is computed unconditionally (:693): there `kv_grow_floor(0, 0, 0)` =
   `kKvGrowRoom` + `kBlasFallbackSlack` = 192 MiB (src/ik2/ik2_plan.hpp:82-87), where the pre-fix floor was a flat
