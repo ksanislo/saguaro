@@ -7903,6 +7903,12 @@ class Service:
                                           "was cut there (not the token limit)") from e
                     else:
                         finish = "error"
+                        if self.stopping:                 # (PLAN-shutdown-inflight: the server's own stop ended this
+                            #  request - its engine pipe closed under it, or the engine's last word came with the
+                            #  STOP/QUIT: an end the server chose, said as one, never a 400 carrying the text)
+                            print(f"[saguaro] a request ended: {self.stop_why or 'the server is shutting down'}"
+                                  f" (the engine's last word: {e})", flush=True)
+                            raise EngineStopped(f"stopped: {self.stop_why or 'the server is shutting down'}") from e
                         print(f"[saguaro] the engine reported an error: {e}", flush=True)
                         if getattr(e, "body", None):                    # (a malformed tool call: the whole of it, #613)
                             print(f"[saguaro] the malformed tool call, whole ({len(e.body)} characters): {e.body!r}", flush=True)
