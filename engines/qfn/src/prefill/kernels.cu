@@ -8,6 +8,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/image_arch.hpp"
 #include "strata/core/sm75_series.hpp"
 
 #include <cuda_fp16.h>
@@ -2556,14 +2557,25 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     check("gr_upmix");
     return true;
 #else
-    static int ok_dev[64] = {};   // per device: 0 not asked yet, 1 sm_80+, 2 no
+    static int ok_dev[64] = {};   // per device: 0 not asked yet, 1 sm_80+ card with sm_80+ code, 2 no
     int dev = 0;
     if (T <= 0 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (ok_dev[dev] == 0) {
         int major = 0;
-        ok_dev[dev] = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                      strata::cc_major_of(major) >= 8 ? 1 : 2;
+        // The kernel's code (cp.async, bf16 mma) is sm_80+ and the kernel is empty below it (strata/core/
+        // image_arch.hpp): a build whose newest code is older JIT-compiles its PTX on this card, whose copy of this
+        // kernel writes nothing and the upmix result is garbage.  The function's PTX / binary versions say which
+        // image the device runs; without sm_80 code the caller's non-upmix path runs.
+        cudaFuncAttributes fa{};
+        const bool got = cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel) == cudaSuccess;
+        const bool code = got && strata::image_sm80_or_newer(fa.ptxVersion, fa.binaryVersion);
+        const bool card = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          strata::cc_major_of(major) >= 8;
+        ok_dev[dev] = card && code ? 1 : 2;
         cudaGetLastError();
+        if (ok_dev[dev] != 1 && card && !code)
+            std::fprintf(stderr, "gr_upmix: keeping the non-upmix path - the loaded upmix kernel code is%s\n",
+                         got ? " built below sm_80" : " missing for this card");
     }
     if (ok_dev[dev] != 1) return false;
     gr_upmix_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
