@@ -46,7 +46,10 @@ INT_OLD, INT_NEW = "st" + "rata", "ma" + "ya"          # upstream v1.1.75's own 
 UP = INT_OLD.upper()
 
 # lowercase words that are code names upstream renamed (cmake targets, a few helpers); others (the Strata pack
-# format's strata_fmt / strata_pack / strata_inkling, libstrata_kq) stay
+# format's strata_fmt / strata_pack / strata_inkling - they name files on users' disks -) stay.  The kq libraries'
+# old name was on this list until the kq-lib-rename (1.3.5): the QFN kernel libraries are OUR build artifacts,
+# renamed libsaguaro_kq* / saguaro_kq*.dll, so the old name names nothing that stays (the CHANGELOG's history
+# line is skipped with the register; a stray old name in a CMake file should not survive a rename pass as it is)
 INT_CODE_WORDS = {"mmq", "cpu_pause", "store_fence", "engine", "mmq_pool_slab", "dp4a_sm60", "q2_kernel",
                   "kernels_cpu", "kernels", "hipblas_set_workspace_noop", "profile_version_test",
                   "profile_save_test", "ik_oracle", "ik_oracle_help", "glm_maya_sync_test", "gguf_reader_test",
@@ -54,7 +57,7 @@ INT_CODE_WORDS = {"mmq", "cpu_pause", "store_fence", "engine", "mmq_pool_slab", 
                   "core", "spec", "program", "artifact", "ngram", "plan"}
 # engines/qfn's own CMake option names, quoted where they stay STRATA_ (docs/FEATURES.md: the gone Pascal gate)
 INT_KEEP_UPPER = {"STRATA_EXPERIMENTAL_SM60"}
-INT_KEEP_LOWER = re.compile(r"^(fmt|pack|inkling|kq|kq_tab|fmt_test|fmt_gpu_test|ref|tokenizer)\b")
+INT_KEEP_LOWER = re.compile(r"^(fmt|pack|inkling|fmt_test|fmt_gpu_test|ref|tokenizer)\b")
 
 # engines/qfn keeps its own include/strata tree (INTERNAL_SKIP_PATHS): a path into it named from OUR tree
 # (engines/qfn/include/strata/program/x.hpp) says where the file really lives - not residue, never rewritten

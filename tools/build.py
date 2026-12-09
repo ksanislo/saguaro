@@ -21,8 +21,8 @@ engine without setting a model up.
     --print                                                      the configure and build lines each part gets,
                                                                 without running anything (no compiler, no GPU)
 
-Output: <dir>/qfn/saguaro-qfn, Qwen3.8-Flash-Next and Qwen4-35B-A3B in one binary (+ libstrata_kq.so,
-libstrata_kq_tab.so on CUDA; the Metal engine lands in <dir>/qfn as well), the stamp in <dir>/QFN-BUILD.json -
+Output: <dir>/qfn/saguaro-qfn, Qwen3.8-Flash-Next and Qwen4-35B-A3B in one binary (+ libsaguaro_kq.so,
+libsaguaro_kq_tab.so on CUDA; the Metal engine lands in <dir>/qfn as well), the stamp in <dir>/QFN-BUILD.json -
 the live build/'s stamp is never touched."""
 from __future__ import annotations
 

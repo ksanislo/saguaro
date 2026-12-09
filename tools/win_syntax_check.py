@@ -36,7 +36,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 QFN = REPO / "engines" / "qfn"
 COMPAT = REPO / "include" / "maya" / "hip_compat"
-QFN_TARGETS = ("saguaro-qfn", "strata_kq", "strata_kq_tab")
+QFN_TARGETS = ("saguaro-qfn", "saguaro_kq", "saguaro_kq_tab")
 # engines/qfn's HIP prompt-MMQ library (its CMakeLists.txt, SAGUARO_PREFILL_MMQ on HIP: ggml's HIP vendor header, no shims;
 # moe_fused*/moe_f16_kq* also see the compat dir) and the files only its CUDA targets compile
 QFN_HIP_GGML = {"moe_mmq.cu", "ggml_cuda_host.cu", "moe_fused.cu", "moe_fused_iq.cu", "moe_fused_iq_qwen4.cu",

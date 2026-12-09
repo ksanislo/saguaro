@@ -8,7 +8,7 @@ it like src/ik2/ik2_off.cu); GitHub's runners cannot build CUDA for sm_61, so th
 The scanned set is the CMakeLists.txt targets the Pascal builds compile - saguaro-ik2 (and the ik2_kernels library it
 links) and saguaro-ling with its CUDA tests ling_kernels_test / ling_mixed_gu_test / ling_mv_heads_parity_test (and the
 maya_kernels / maya_kernels_cpu libraries they link) and maya-ds4 / saguaro-ds4 (saguaro.py's DS4_MIN_CC, Pascal
-on again since 1.2.8 P3, with its linked libraries) from the root CMakeLists.txt, strata / strata_kq / strata_kq_tab
+on again since 1.2.8 P3, with its linked libraries) from the root CMakeLists.txt, strata / saguaro_kq / saguaro_kq_tab
 (qfn_engine's build targets) from engines/qfn/CMakeLists.txt - each target's .cu sources and the .cu / .cuh files they
 pull in through #include "...".
 
@@ -54,7 +54,7 @@ WORLD_LING = {"__CUDA_ARCH__": "610", "MAYA_DS4_IQ_ONLY": "1", "DS4_IQ_MIN_FORMS
               "MAYA_LING_SWIGLU": "1"}   # (saguaro-ling and its CUDA tests' target_compile_definitions)
 WORLD_DS4 = {"__CUDA_ARCH__": "610"}   # (maya-ds4's Pascal pass defines nothing on the command line, 1.2.8 P3)
 
-QFN_TARGETS = ("strata", "strata_kq", "strata_kq_tab")   # (qfn_engine's BUILD_COMMAND target list)
+QFN_TARGETS = ("strata", "saguaro_kq", "saguaro_kq_tab")   # (qfn_engine's BUILD_COMMAND target list)
 IK2_TARGETS = ("saguaro-ik2",)                            # (pulls ik2_kernels in through its link line)
 # (the engine and the three CUDA tests of its block, sm_61 included: each pulls its linked libraries' sources in too)
 LING_TARGETS = ("saguaro-ling", "ling_kernels_test", "ling_mixed_gu_test", "ling_mv_heads_parity_test")
