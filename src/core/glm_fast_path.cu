@@ -672,7 +672,7 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr, int par_pa
     }
 #endif
     char hb_what[128];   // (the fault-in of a tier of many GB and its registration are quiet too: they say so)
-    std::snprintf(hb_what, sizeof hb_what, "pinning the RAM tier (%.2f GB)", (double) bytes / 1073741824.0);
+    std::snprintf(hb_what, sizeof hb_what, "pinning the RAM tier (%.2f GB, registered path)", (double) bytes / 1073741824.0);
     const StartHeartbeat hb_reg(dev, hb_what);
     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return nullptr;
@@ -2422,7 +2422,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         const auto pin_tier = [&](FastState::RamClass& R, int64_t n) -> void* {
             char hb_what[128];   // (the tier's pin is the start's other quiet stretch: one cudaHostAlloc of
                                  // tens of GB, minutes on a box at its memory limit - it says so every 20 s)
-            std::snprintf(hb_what, sizeof hb_what, "pinning the RAM tier (%.2f GB)",
+            std::snprintf(hb_what, sizeof hb_what, "pinning the RAM tier (%.2f GB, allocator)",
                           (double) std::max<int64_t>(0, n) * (double) R.stride / 1073741824.0);
             const StartHeartbeat hb_pin(dev_, hb_what);
             if (R.per_part <= 0) {
