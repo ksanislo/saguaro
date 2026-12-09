@@ -183,7 +183,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include <immintrin.h>
 #endif
 #if defined(SAGUARO_GPU_METAL)
-namespace strata::metal_engine { void set_model_shard(const char* shard1); void stream_exit(); }   // metal/src/engine/window.cpp
+namespace strata::metal_engine { void set_model_shard(const char* shard1); void stream_exit(); uint64_t ple_auto_window_bytes(); }   // metal/src/engine/window.cpp
 #endif
 
 #include <array>
@@ -7204,6 +7204,11 @@ int main(int argc, char** argv) {
             o.resident_cpu_experts, o.resident_budget, o.mmap_experts,
             strata::kernels::cpu::expert_layout().total, strata::kernels::cpu::expert_layout().max_blob,
             hm.available, hm.commit, o.resident_headroom);
+#if defined(SAGUARO_GPU_METAL)
+        // Metal: the decode window's arena / mapped pack lands after this choice (1.3.5-rc4 Mac gate: ram chosen on 16.9 GiB,
+        // then the 14.4 GB arena -> killed); counted with the tier, so the line's "expert tier" shows it.
+        pf.tier += strata::metal_engine::ple_auto_window_bytes();
+#endif
         pf.kv = strata::core::resident::committed_kv_bytes(strata::core::qsa_kv_host_bytes(),
                                                            strata::core::qsa_kv_host_step_bytes());
         const auto ch = strata::core::pleauto::decide(pf);
