@@ -2558,6 +2558,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     return true;
 #else
     static int ok_dev[64] = {};   // per device: 0 not asked yet, 1 sm_80+ card with sm_80+ code, 2 no
+    static std::atomic<bool> said[64] = {};   // the line is said once per device (two threads can ask together)
     int dev = 0;
     if (T <= 0 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (ok_dev[dev] == 0) {
@@ -2573,7 +2574,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
                           strata::cc_major_of(major) >= 8;
         ok_dev[dev] = card && code ? 1 : 2;
         cudaGetLastError();
-        if (ok_dev[dev] != 1 && card && !code)
+        if (ok_dev[dev] != 1 && card && !code && !said[dev].exchange(true))
             std::fprintf(stderr, "gr_upmix: keeping the non-upmix path - the loaded upmix kernel code is%s\n",
                          got ? " built below sm_80" : " missing for this card");
     }

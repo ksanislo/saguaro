@@ -2234,12 +2234,13 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         // body) - "unspecified launch failure" before the first token (RTX 3070 / sm_86, Windows).  The function's
         // PTX / binary versions say which image the device runs; without sm_80 code the caller's warp kernel scores.
         static int code[64] = {};   // per device: 0 not queried, 1 sm_80+ code, 2 older code (the trap)
+        static std::atomic<bool> said[64] = {};   // the line is said once per device (two threads can query together)
         if (code[dev] == 0) {
             cudaFuncAttributes fa{};
             const bool got = cudaFuncGetAttributes(&fa, block_scores_tc_kernel) == cudaSuccess;
             code[dev] = strata::sm80_kernel_selected(cc_major[dev], fa.ptxVersion, fa.binaryVersion) ? 1 : 2;
             cudaGetLastError();
-            if (code[dev] != 1)
+            if (code[dev] != 1 && !said[dev].exchange(true))
                 std::fprintf(stderr, "qsa select: keeping the warp kernel - the loaded tensor-core scorer code is%s\n",
                              got ? " built below sm_80" : " missing for this card");
         }

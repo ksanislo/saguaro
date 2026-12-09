@@ -2550,6 +2550,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             // below __CUDA_ARCH__ >= 800).  The function's PTX / binary versions say which image the device runs;
             // launch_i8's code below sm_80 stages through registers instead of cp.async, so it runs there.
             static int v3[64] = {};   // per device: 0 not queried, 1 sm_80+ code, 2 older code (the trap)
+            static std::atomic<bool> said[64] = {};   // the line is said once per device (two threads can query together)
             int vdev = 0;
             bool v3_ok = false;
             if (cudaGetDevice(&vdev) == cudaSuccess && vdev >= 0 && vdev < 64) {
@@ -2558,7 +2559,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                     const bool got = cudaFuncGetAttributes(&fa, prompt_attn_i8v3_kernel) == cudaSuccess;
                     v3[vdev] = strata::image_sm80_or_newer(fa.ptxVersion, fa.binaryVersion) ? 1 : 2;
                     cudaGetLastError();
-                    if (v3[vdev] != 1)
+                    if (v3[vdev] != 1 && !said[vdev].exchange(true))
                         std::fprintf(stderr, "qsa_prompt_attn_batch: keeping the FP16 kernel - the loaded INT8 kernel code is%s\n",
                                      got ? " built below sm_80" : " missing for this card");
                 }
