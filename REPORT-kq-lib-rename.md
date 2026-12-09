@@ -151,3 +151,20 @@ Every run: `/opt/llm/saguaro/.venv/bin/python`, `CUDA_VISIBLE_DEVICES=` (empty),
 4. The tools suite's three load flakes and the serve suite's two Real* errors are pre-existing and were
    attributed by isolated re-runs (and, for ling, a base-tree comparison); no second full-suite run was
    made - the attribution stands on the alone-runs, which is how the earlier reports carried the same two.
+
+## House state at the end of the run
+
+- The worktree is clean; the branch carries the four commits above plus this report's (force-added past
+  the shared exclude that names it; the disclosure section below is its second commit).  PLAN-kq-lib-rename.md
+  stays untracked (the exclude names it), as on the earlier tasks.
+- `tools/test_repo_tidy` is RED on this report alone until the merge drops it (`Ran 1 test - FAILED`
+  here, verified): the house state the u2c/u3 reports disclosed - green at the drop commit, red on a
+  tracked REPORT-*.md in between.  The tools-suite run above predates this report's commit, when it was
+  green.
+- The plan's grep bar is about the product tree: this report and the PLAN quote the old names to describe
+  the rename (the convention rename_rules.py's SKIP_NAME_RE codifies - plans, reports and review notes are
+  skipped by every rename family for exactly that).  In the tracked product tree, `git grep -n strata_kq`
+  finds only the CHANGELOG register line.
+- scratch/ holds the runs' evidence (tools-suite.log, serve-suite.log, build-kq-rename.log,
+  build-sh-rerun.log, the build itself under build-kq-rename/); the base copy used for the ling
+  attribution was removed after.
