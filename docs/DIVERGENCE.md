@@ -161,7 +161,11 @@ upstream reads are renamed in the engine; a config's bare keys are rewritten at 
     `SAGUARO_DS4_ELASTIC_BUDGET_MB`, `SAGUARO_DS4_ELASTIC_CONV_TOKENS` (1048576 positions) or `_MB` overruling it), `SAGUARO_DS4_ELASTIC_TAKE`
     on unless `=0` (256 MiB a card); shipped by the 11-11 / 11-12 installs (ref/ROLLBACK.md:258-259). Gain: n2 +4.6 % vs the elastic live build,
    +10.9 % vs pre-elastic, reads +0.4 %, experts 4.30 -> 4.93 GB (ref/PERF-LEDGER.md:45). Exact (a memory-layout
-   change).
+   change). Under `--tp` the take now reaches a tensor-parallel group giving its tail as one (bl20): every member
+   gives the same granule count at once and the group's head drives the take and the give-back, so a `--tp` box's
+   conversations no longer carve their whole context at load. A group qualifies when its members split evenly and
+   its layers are GGUF MXFP4 with one class (`src/ds4/ds4_elastic_group.hpp`); an uneven or EXL3 group's caches
+   stand whole as before, and one GPU is untouched. The `--tp 2` card runs are with the manager.
 4. **NUMA staging: every card's pinned hand-off and staging buffers on its own NUMA node.**
    Where: `numa_stage()` in `src/ds4/ds4_model.cu`. Switch and default: `SAGUARO_DS4_NUMA_STAGE=1` (off by default, live
    since 11-15; 56-60 pinned buffers, 18.1 GB with the reader and shadows). Gain: solo +4.4 %, n2 +6.3 %, reads

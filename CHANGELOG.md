@@ -81,7 +81,19 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
    the same reason; and `SAGUARO_GLM_MTP_LANE=1` lets the draft layer take the lane while the new `glm win:` run
    line counts the merged window rows and the draft layer's share. New CPU tests: `residency_report_test`,
    `pcie_model_test`, `cold_quant_plan_test`, `multi_rows_test` (qfn), `glm_residency_report_test`,
-   `glm_lane_report_test`, `glm_cold_quant_plan_test`, `glm_win_merge_test`.
+    `glm_lane_report_test`, `glm_cold_quant_plan_test`, `glm_win_merge_test`.
+- **DeepSeek: elastic K/V reaches a tensor-parallel group (`--tp`), so an eligible two-card config no longer
+  carves every conversation's whole context at load:** the setup writes `--tp 2` on every multi-GPU box, and until
+  now that turned elastic K/V off - a 1M config paid for 1M per conversation whether it was used or not. The expert
+  tail's take (`DS4_ELASTIC_CONV`, on by default) now extends to a group giving its tail as one: every member gives
+  the same granule count of its tail to the pool at once, the group's head drives the take and the give-back, and
+  the loan guard sees the whole group, so a conversation's caches grow with it and a context not in use costs
+  nothing. A group qualifies when its members split evenly and its layers are GGUF MXFP4 with one class
+  (`src/ds4/ds4_elastic_group.hpp`, checked on the CPU by `tests/ds4_elastic_group_test.cpp`); an uneven or EXL3
+  group's caches stand whole as before, and one GPU is untouched. A taken tensor-parallel expert computes from the
+  file - its bytes are split across its members' tails, and the RAM tier would hold one member's part alone. The
+  `--tp 2` card runs - the 262144-vs-1048576 load, a 2-chat run, a 60K read, decode tok/s against `--tp` without
+  the pool - are with the manager; it ships only if decode and read are within noise.
 
 ### Saguaro 1.3.5 (release candidate rc1, 2026-12-09)
 
