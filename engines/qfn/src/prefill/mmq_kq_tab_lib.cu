@@ -1,8 +1,8 @@
-// src/prefill/mmq_kq_tab_lib.cu - strata_kq_tab: the pointer-table MMQ (moe_mmq_tab.cuh) for the K-quant experts
+// src/prefill/mmq_kq_tab_lib.cu - saguaro_kq_tab: the pointer-table MMQ (moe_mmq_tab.cuh) for the K-quant experts
 // (and any type CMake's SAGUARO_MMQ_TAB_KQ_TYPES adds), so SAGUARO_MMQ_DIRECT=1 reads resident UD-Q4/Q5/Q6_K_XL experts
-// in their cache slots.  A library of its own, like strata_kq: the engine loads every kernel of a module at start
+// in their cache slots.  A library of its own, like saguaro_kq: the engine loads every kernel of a module at start
 // (CUDA_MODULE_LOADING=EAGER), and these load only when the switch is on.  Built from the same mmq.cuh, flags and
-// architectures as strata_kq, whose mul_mat_q_case runs the gathered products: same tiles, same launch, same bits.
+// architectures as saguaro_kq, whose mul_mat_q_case runs the gathered products: same tiles, same launch, same bits.
 #include "moe_mmq_tab.hpp"
 
 #include "strata/prefill/mmq_kq_abi.hpp"
@@ -51,17 +51,17 @@ int dispatch(ggml_backend_cuda_context* ctx, ggml_type t, const mmq_args* a, con
 }
 }  // namespace
 
-STRATA_KQ_EXPORT int strata_kq_tab_abi() { return STRATA_KQ_ABI_VERSION * 100000 + (int) sizeof(mmq_args); }
+STRATA_KQ_EXPORT int saguaro_kq_tab_abi() { return STRATA_KQ_ABI_VERSION * 100000 + (int) sizeof(mmq_args); }
 
-STRATA_KQ_EXPORT int strata_kq_tab_init(int device) {
+STRATA_KQ_EXPORT int saguaro_kq_tab_init(int device) {
     cudaError_t e = cudaSetDevice(device);
     if (e == cudaSuccess) e = cudaFree(nullptr);
     return (int) e;
 }
 
-STRATA_KQ_EXPORT int strata_kq_tab_has(int type) { return dispatch(nullptr, (ggml_type) type, nullptr, nullptr, nullptr) > 0; }
+STRATA_KQ_EXPORT int saguaro_kq_tab_has(int type) { return dispatch(nullptr, (ggml_type) type, nullptr, nullptr, nullptr) > 0; }
 
-STRATA_KQ_EXPORT int strata_kq_tab_run(int device, int type, const void* args, const void* const* ptrs, void* stream) {
+STRATA_KQ_EXPORT int saguaro_kq_tab_run(int device, int type, const void* args, const void* const* ptrs, void* stream) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return -1;
     if (const cudaError_t e = cudaSetDevice(device); e != cudaSuccess) return (int) e;
     sm::mmq_x_tab tab{};

@@ -2528,7 +2528,7 @@ endif()
 # ---- saguaro-qfn: Qwen3.8-Flash-Next's engine (engines/qfn, Strata's tree with its own CMake project - its targets share
 # names with this project's, so it builds as an external project) with the live QFN build's options (tools/qfn/build.sh;
 # the same compiler, flags, ggml checkout and kq-library types, so the same compiled code). Output in <build>/qfn:
-# saguaro-qfn (the strata target's OUTPUT_NAME - no renaming), libstrata_kq.so + libstrata_kq_tab.so (one set, loaded
+# saguaro-qfn (the strata target's OUTPUT_NAME - no renaming), libsaguaro_kq.so + libsaguaro_kq_tab.so (one set, loaded
 # from the binary's folder).
 option(SAGUARO_QFN "Build the QFN engine (engines/qfn) as saguaro-qfn" OFF)
 set(SAGUARO_QFN_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp" CACHE PATH "the llama.cpp checkout engines/qfn takes ggml from")
@@ -2583,7 +2583,7 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
   if(CMAKE_CUDA_HOST_COMPILER)
     list(APPEND _qfn_extra -DCMAKE_CUDA_HOST_COMPILER=${CMAKE_CUDA_HOST_COMPILER})
   endif()
-  set(_qfn_build ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata strata_kq strata_kq_tab)
+  set(_qfn_build ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata saguaro_kq saguaro_kq_tab)
   if(_qfn_old AND NOT _qfn_new)
     list(JOIN _qfn_old "$<SEMICOLON>" _qfn_archs)
     set(_qfn_gen "${CMAKE_GENERATOR}")
@@ -2599,7 +2599,7 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     message(STATUS "Saguaro: saguaro-qfn for sm_${_qfn_old} (engines/qfn's Pascal / Volta tier)")
   endif()
   if(_qfn_gen MATCHES "Makefiles")   # (the outer make's jobserver: `cmake --build` would start a serial make)
-    set(_qfn_build $(MAKE) strata strata_kq strata_kq_tab)
+    set(_qfn_build $(MAKE) strata saguaro_kq saguaro_kq_tab)
   endif()
   if(_qfn_gen MATCHES "Ninja")
     set(_qfn_make_arg ${_qfn_make})

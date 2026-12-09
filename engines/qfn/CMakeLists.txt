@@ -87,7 +87,7 @@ option(SAGUARO_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1100, g
 option(SAGUARO_PREFILL_MMQ "Build the optional GGML MMQ prefill path for HIP" OFF)
 # MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K (Unsloth's UD-Q4/Q5/Q6_K_XL experts; on HIP also the dense GGUF
 # projections, SAGUARO_DENSE_MMQ).  On by default since MODEL-UPDATE Phase 1: on CUDA they are their own library
-# (strata_kq, loaded only for a model with these formats: the engine loads every kernel of its own binary at start,
+# (saguaro_kq, loaded only for a model with these formats: the engine loads every kernel of its own binary at start,
 # CUDA_MODULE_LOADING=EAGER, and these took ~3.8 MB of VRAM - 3 IQ3_XXS expert slots on a P100 - from every model); on
 # HIP a code object loads on first use, so they cost other models nothing there (R9700: the same slots).  Used at run
 # time with SAGUARO_MMQ_KQ=1 (opt-in: it changes the prompt's rounding against the FP16 path).
@@ -111,13 +111,13 @@ option(SAGUARO_ORCA_Q4KS_MMQ "Build the GGML Q5_0 MMQ instance for OrcaRouter Q4
 # was verified against.
 option(SAGUARO_MMQ_TAB "Build the pointer-table prompt MMQ for SAGUARO_MMQ_DIRECT=1 (CUDA; ~37 MiB VRAM per GPU)" OFF)
 # Which types get a pointer table: SAGUARO_MMQ_TAB_TYPES in the engine itself (loaded at start, switch on or off), and
-# SAGUARO_MMQ_TAB_KQ_TYPES in strata_kq_tab, a library next to strata_kq opened only with SAGUARO_MMQ_KQ=1 and
+# SAGUARO_MMQ_TAB_KQ_TYPES in saguaro_kq_tab, a library next to saguaro_kq opened only with SAGUARO_MMQ_KQ=1 and
 # SAGUARO_MMQ_DIRECT=1 (CUDA, not gfx906).  A K-quant model wants its down type there too (q8_0 for UD-Q4_K_XL) and
 # may empty the engine's list: then a build with the option on costs no VRAM while the switch is off.
 set(SAGUARO_MMQ_TAB_TYPES "q2_0;iq2_xxs;iq2_xs;iq2_s;iq3_xxs;iq3_s;iq4_nl;iq4_xs;q8_0" CACHE STRING
     "SAGUARO_MMQ_TAB: pointer-table MMQ types compiled into the engine (subset of the nine native-pack types)")
 set(SAGUARO_MMQ_TAB_KQ_TYPES "q4_k;q5_k;q5_1;q6_k" CACHE STRING
-    "SAGUARO_MMQ_TAB: pointer-table MMQ types in strata_kq_tab (q4_k q5_k q5_1 q6_k q8_0)")
+    "SAGUARO_MMQ_TAB: pointer-table MMQ types in saguaro_kq_tab (q4_k q5_k q5_1 q6_k q8_0)")
 if(SAGUARO_PREFILL_MMQ AND NOT SAGUARO_ENABLE_HIP)
   message(FATAL_ERROR "SAGUARO_PREFILL_MMQ requires SAGUARO_ENABLE_HIP=ON")
 endif()
@@ -2105,17 +2105,17 @@ if(SAGUARO_NATIVE_EXPERTS)
                 src/prefill/ggml_cuda_host.cu ${_strata_quantize_cu})
     # q8_0: the drafter's matrices (E-9); SAGUARO_ORCA_Q4KS_MMQ adds q5_0 (#296, in _strata_mmq_types), and
     # SAGUARO_MMQ_KQUANTS q4_k q5_k q5_1 q6_k, the experts of Unsloth's UD-Q4/Q5/Q6_K_XL (docs/QUANTS.md; the dispatch
-    # follows eddoursul/Strata 7706c1b).  MODEL-UPDATE Phase 1: on CUDA they are a library of their own, strata_kq
+    # follows eddoursul/Strata 7706c1b).  MODEL-UPDATE Phase 1: on CUDA they are a library of their own, saguaro_kq
     # (below), loaded only for a model with these experts: the engine loads every kernel of its own binary at start
     # (CUDA_MODULE_LOADING=EAGER), and these four took ~3.8 MB of VRAM (3 expert slots of IQ3_XXS on a P100) from every
     # model.  gfx906 (HIP: code objects load on first use) keeps them in strata_mmq.
     set(_strata_mmq_cuda_types ${_strata_mmq_types})
-    set(_strata_kq_types q4_k q5_k q5_1 q6_k)
-    set(_strata_kq_dso OFF)
+    set(_saguaro_kq_types q4_k q5_k q5_1 q6_k)
+    set(_saguaro_kq_dso OFF)
     if(SAGUARO_MMQ_KQUANTS AND SAGUARO_HIP_GFX906)
-      list(APPEND _strata_mmq_cuda_types ${_strata_kq_types})
+      list(APPEND _strata_mmq_cuda_types ${_saguaro_kq_types})
     elseif(SAGUARO_MMQ_KQUANTS)
-      set(_strata_kq_dso ON)
+      set(_saguaro_kq_dso ON)
     endif()
     foreach(_t IN LISTS _strata_mmq_cuda_types)
       target_sources(strata_mmq PRIVATE ${_strata_mmq}/template-instances/mmq-instance-${_t}.cu)
@@ -2177,7 +2177,7 @@ if(SAGUARO_NATIVE_EXPERTS)
     if(_strata_mmq_tab_on)
       set(_strata_tab_cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_mmq_tab.cuh)
       # the engine's instances: of the native packs' nine types (SAGUARO_MMQ_TAB_TYPES), the ones prefill_mmq_tab_test
-      # checks bit for bit; the K-quants (and optionally Q8_0) go to strata_kq_tab below; Q5_0 keeps the gather
+      # checks bit for bit; the K-quants (and optionally Q8_0) go to saguaro_kq_tab below; Q5_0 keeps the gather
       set(_strata_mmq_tab_types ${SAGUARO_MMQ_TAB_TYPES})
       foreach(_t IN LISTS _strata_mmq_tab_types)
         if(NOT _t MATCHES "^(q2_0|iq2_xxs|iq2_xs|iq2_s|iq3_xxs|iq3_s|iq4_nl|iq4_xs|q8_0)$")
@@ -2205,66 +2205,66 @@ if(SAGUARO_NATIVE_EXPERTS)
     if(SAGUARO_MMQ_KQUANTS)
       target_compile_definitions(strata_mmq PRIVATE SAGUARO_MMQ_KQUANTS=1)
     endif()
-    if(_strata_kq_dso)
-      # strata_kq: the K-quant MMQ instances with their own copy of ggml_cuda_host.cu's symbols and the static CUDA
-      # runtime, next to the engine (libstrata_kq.so / strata_kq.dll); moe_mmq.cu opens it when a model asks for one
+    if(_saguaro_kq_dso)
+      # saguaro_kq: the K-quant MMQ instances with their own copy of ggml_cuda_host.cu's symbols and the static CUDA
+      # runtime, next to the engine (libsaguaro_kq.so / saguaro_kq.dll); moe_mmq.cu opens it when a model asks for one
       # of these formats (SAGUARO_MMQ_KQ=1).  Without the file the engine runs them on the FP16 prompt path, as before.
       target_compile_definitions(strata_mmq PRIVATE SAGUARO_KQ_DSO=1)
       target_sources(strata_mmq PRIVATE src/prefill/mmq_kq_loader.cpp)
       if(NOT WIN32)
         target_link_libraries(strata_mmq PUBLIC ${CMAKE_DL_LIBS})
       endif()
-      add_library(strata_kq SHARED src/prefill/mmq_kq_lib.cu src/prefill/ggml_cuda_host.cu)
-      foreach(_t IN LISTS _strata_kq_types)
-        target_sources(strata_kq PRIVATE ${_strata_mmq}/template-instances/mmq-instance-${_t}.cu)
+      add_library(saguaro_kq SHARED src/prefill/mmq_kq_lib.cu src/prefill/ggml_cuda_host.cu)
+      foreach(_t IN LISTS _saguaro_kq_types)
+        target_sources(saguaro_kq PRIVATE ${_strata_mmq}/template-instances/mmq-instance-${_t}.cu)
       endforeach()
-      target_include_directories(strata_kq PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}
+      target_include_directories(saguaro_kq PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}
                                  ${CMAKE_CURRENT_SOURCE_DIR}/include)
-      target_compile_options(strata_kq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+      target_compile_options(saguaro_kq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
       if(MSVC)
-        target_compile_options(strata_kq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+        target_compile_options(saguaro_kq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
       endif()
-      set_target_properties(strata_kq PROPERTIES CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON
+      set_target_properties(saguaro_kq PROPERTIES CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON
                             CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden)
       # ggml-base is static: position-independent so a shared library can hold it (the same code otherwise)
       set_target_properties(ggml-base PROPERTIES POSITION_INDEPENDENT_CODE ON)
-      target_link_libraries(strata_kq PRIVATE ggml-base)
+      target_link_libraries(saguaro_kq PRIVATE ggml-base)
       if(TARGET CUDA::cuda_driver)
-        target_link_libraries(strata_kq PRIVATE CUDA::cuda_driver)
+        target_link_libraries(saguaro_kq PRIVATE CUDA::cuda_driver)
       endif()
-      add_dependencies(strata_mmq strata_kq)
-      # SAGUARO_MMQ_DIRECT=1 for these types: strata_kq_tab, the pointer-table MMQ (moe_mmq_tab.cuh) built exactly as
-      # strata_kq is (same mmq.cuh, flags, architectures), opened by mmq_kq_loader.cpp with strata_kq when the switch
+      add_dependencies(strata_mmq saguaro_kq)
+      # SAGUARO_MMQ_DIRECT=1 for these types: saguaro_kq_tab, the pointer-table MMQ (moe_mmq_tab.cuh) built exactly as
+      # saguaro_kq is (same mmq.cuh, flags, architectures), opened by mmq_kq_loader.cpp with saguaro_kq when the switch
       # is on; without the file those experts keep the gather
-      set(_strata_kq_tab_types "")
+      set(_saguaro_kq_tab_types "")
       if(_strata_mmq_tab_on)
-        set(_strata_kq_tab_types ${SAGUARO_MMQ_TAB_KQ_TYPES})
+        set(_saguaro_kq_tab_types ${SAGUARO_MMQ_TAB_KQ_TYPES})
       endif()
-      if(_strata_kq_tab_types)
-        add_library(strata_kq_tab SHARED src/prefill/mmq_kq_tab_lib.cu src/prefill/ggml_cuda_host.cu)
-        foreach(_t IN LISTS _strata_kq_tab_types)
+      if(_saguaro_kq_tab_types)
+        add_library(saguaro_kq_tab SHARED src/prefill/mmq_kq_tab_lib.cu src/prefill/ggml_cuda_host.cu)
+        foreach(_t IN LISTS _saguaro_kq_tab_types)
           if(NOT _t MATCHES "^(q4_k|q5_k|q5_1|q6_k|q8_0)$")
             message(FATAL_ERROR "SAGUARO_MMQ_TAB_KQ_TYPES: ${_t} is not one of q4_k q5_k q5_1 q6_k q8_0")
           endif()
           string(TOUPPER ${_t} _strata_tab_T)
           configure_file(src/prefill/mmq_tab_instance.cu.in ${CMAKE_BINARY_DIR}/mmq_tab_kq/mmq-tab-${_t}.cu @ONLY)
-          target_sources(strata_kq_tab PRIVATE ${CMAKE_BINARY_DIR}/mmq_tab_kq/mmq-tab-${_t}.cu)
-          target_compile_definitions(strata_kq_tab PRIVATE SAGUARO_KQ_TAB_HAS_${_strata_tab_T}=1)
+          target_sources(saguaro_kq_tab PRIVATE ${CMAKE_BINARY_DIR}/mmq_tab_kq/mmq-tab-${_t}.cu)
+          target_compile_definitions(saguaro_kq_tab PRIVATE SAGUARO_KQ_TAB_HAS_${_strata_tab_T}=1)
         endforeach()
-        target_include_directories(strata_kq_tab PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}
+        target_include_directories(saguaro_kq_tab PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}
                                    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill)
-        target_compile_options(strata_kq_tab PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+        target_compile_options(saguaro_kq_tab PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
         if(MSVC)
-          target_compile_options(strata_kq_tab PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+          target_compile_options(saguaro_kq_tab PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
         endif()
-        set_target_properties(strata_kq_tab PROPERTIES CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON
+        set_target_properties(saguaro_kq_tab PROPERTIES CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON
                               CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden)
-        target_link_libraries(strata_kq_tab PRIVATE ggml-base)
+        target_link_libraries(saguaro_kq_tab PRIVATE ggml-base)
         if(TARGET CUDA::cuda_driver)
-          target_link_libraries(strata_kq_tab PRIVATE CUDA::cuda_driver)
+          target_link_libraries(saguaro_kq_tab PRIVATE CUDA::cuda_driver)
         endif()
-        add_dependencies(strata_mmq strata_kq_tab)
-        message(STATUS "SAGUARO_MMQ_TAB on: pointer-table MMQ in strata_kq_tab for ${_strata_kq_tab_types}")
+        add_dependencies(strata_mmq saguaro_kq_tab)
+        message(STATUS "SAGUARO_MMQ_TAB on: pointer-table MMQ in saguaro_kq_tab for ${_saguaro_kq_tab_types}")
       endif()
     endif()
     if(SAGUARO_ORCA_Q4KS_MMQ)
@@ -2297,15 +2297,15 @@ if(SAGUARO_NATIVE_EXPERTS)
       # SAGUARO_MMQ_DIRECT: the pointer-table MMQ bit for bit against the gathered MMQ (exit 77 below sm_80)
       add_executable(prefill_mmq_tab_test tests/cuda/prefill_mmq_tab_test.cu)
       target_link_libraries(prefill_mmq_tab_test PRIVATE strata_mmq ggml-base ${_strata_gpu_runtime_target})
-      # the types that must have a pointer table (the engine's, and strata_kq_tab's when it is built)
+      # the types that must have a pointer table (the engine's, and saguaro_kq_tab's when it is built)
       set(_strata_tab_test_types ${_strata_mmq_tab_types})
-      if(_strata_kq_tab_types)
-        list(APPEND _strata_tab_test_types ${_strata_kq_tab_types})
+      if(_saguaro_kq_tab_types)
+        list(APPEND _strata_tab_test_types ${_saguaro_kq_tab_types})
       endif()
       string(REPLACE ";" "," _strata_tab_test_types "${_strata_tab_test_types}")
       target_compile_definitions(prefill_mmq_tab_test PRIVATE "SAGUARO_TAB_TEST_TYPES=\"${_strata_tab_test_types}\"")
       add_test(NAME prefill_mmq_tab_test COMMAND prefill_mmq_tab_test)
-      # strata_kq_tab opens only with both switches (and strata_kq next to the test)
+      # saguaro_kq_tab opens only with both switches (and saguaro_kq next to the test)
       set_tests_properties(prefill_mmq_tab_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
                            ENVIRONMENT "SAGUARO_MMQ_KQ=1;SAGUARO_MMQ_DIRECT=1")
     endif()
@@ -2314,7 +2314,7 @@ if(SAGUARO_NATIVE_EXPERTS)
       add_executable(prefill_mmq_kquant_test tests/cuda/prefill_mmq_kquant_test.cpp)
       target_link_libraries(prefill_mmq_kquant_test PRIVATE strata_mmq ggml-base ${_strata_gpu_runtime_target})
       add_test(NAME prefill_mmq_kquant_test COMMAND prefill_mmq_kquant_test)
-      # the K-quant MMQ is opt-in at run time (SAGUARO_MMQ_KQ=1), and on CUDA it is strata_kq next to the test
+      # the K-quant MMQ is opt-in at run time (SAGUARO_MMQ_KQ=1), and on CUDA it is saguaro_kq next to the test
       set_tests_properties(prefill_mmq_kquant_test PROPERTIES TIMEOUT 120 ENVIRONMENT SAGUARO_MMQ_KQ=1)
     endif()
     # the NVFP4 expert products (w4a8 / w4a4, SAGUARO_PREFILL_NVFP4) against a double-precision reference

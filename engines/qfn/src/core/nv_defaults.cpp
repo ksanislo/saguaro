@@ -51,7 +51,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"SAGUARO_SM75_Q8ROWS1", "1"},   // dense Q8_0 GEMVs: one row per block at n_out >= 2048 (sm_86's rule)
             {"SAGUARO_MMQ_DIRECT", "1"},     // K3: prompt MMQ reads resident experts in place, no per-chunk gather
                                              // (bitwise; the live T4 configs' env since 11-13, Qwen4's K-quant types
-                                             // all in strata_kq_tab; a build without SAGUARO_MMQ_TAB ignores it)
+                                             // all in saguaro_kq_tab; a build without SAGUARO_MMQ_TAB ignores it)
         };
     } else if (mj == 6 && mn == 0) {
         if (off("SAGUARO_SM60_PERF")) return t;
