@@ -9332,6 +9332,26 @@ void attn_decode_f16_at(const float* q, const float* r, const float* sink, const
     attn_combine_kernel<<<dim3(H, 1), 128, 0, s>>>(sink, scratch, H, P, 1.0f, out);
     check("attn_decode_f16_at (combine)");
 }
+void attn_decode_rows_f16(const float* q, int q_ld, const float* r, int r_ld, const float* sink, const uint16_t* kc,
+                          const uint16_t* vc, int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale,
+                          const float* proj, int d_rel, int extent, int window, int R, float* scratch, float* out,
+                          cudaStream_t s) {
+#ifdef SAGUARO_IK2_PASCAL
+    if (pascal::attn_rows_on() &&
+        pascal::attn_split_rows_f16(q, q_ld, r, r_ld, kc, vc, kv_cap, H, Hkv, pos, P, qk_scale, proj, d_rel, window,
+                                    extent, R, scratch, s)) {
+        attn_combine_kernel<<<dim3((unsigned) H, (unsigned) R), 128, 0, s>>>(sink, scratch, H, P, 1.0f, out);
+        check("attn_decode_rows_f16 (combine)");
+        return;
+    }
+#endif
+    // (where the rows kernel does not take the case - R above 4, the shapes, the switch off - today's per-row path,
+    //  the scratch strided a row's H x P x 130)
+    for (int t = 0; t < R; ++t)
+        attn_decode_f16_at(q + (size_t) t * q_ld, r + (size_t) t * r_ld, sink + (size_t) t * H, kc, vc, kv_cap, H, Hkv,
+                           pos + t, P, qk_scale, proj, d_rel, extent, window, scratch + (size_t) t * H * P * 130,
+                           out + (size_t) t * H * 128, s);
+}
 void attn_combine_rows(const float* sink, const float* part, int H, int P, int T, float* out, cudaStream_t s) {
     if (T <= 0 || P <= 0 || H <= 0) return;
     attn_combine_kernel<<<dim3((unsigned) H, (unsigned) T), 128, 0, s>>>(sink, part, H, P, 1.0f, out);

@@ -7897,9 +7897,25 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T,
                                         c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding,
                                         c.alpha, c.n_floor, wcap, nullptr, g_s, Ly.sink16, W.xq, C, W.sink);
-                if (k::pascal::attn_split_f16_block(q_p, q_ld, r_p, r_ld, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, P,
+                // (SAGUARO_IK2_ATTN_ROWS=1 (bl37, off by default until the card batch's A/B): the window's rows'
+                //  attention in one pass instead - every row's K and V above, so each key's K and V is read once for
+                //  all the T rows that may see it (the rows' union of key ranges split, k::pascal::attn_split_rows_f16)
+                //  and one combine over the rows joins the partials; the answers near-exact, not this path's to the
+                //  bit - KL is the bar.  T above 4 (the rows kernel's bound), the shapes, or the switch off: the
+                //  block kernel below, as ever - the two share this gate and the prep above, same inputs, same W.o)
+                bool took = false;
+                if (T <= 4 && k::pascal::attn_rows_on() &&
+                    k::pascal::attn_split_rows_f16(q_p, q_ld, r_p, r_ld, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, P,
+                                                   qk_scale, Ly.rel_proj, c.d_rel, window, extent, T, W.lg, g_s)) {
+                    k::attn_combine_rows(W.sink, W.lg, c.H, P, T, W.o, g_s);
+                    took = true;
+                }
+                if (!took &&
+                    k::pascal::attn_split_f16_block(q_p, q_ld, r_p, r_ld, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, P,
                                                     qk_scale, Ly.rel_proj, c.d_rel, window, extent, W.lg, W.sink, W.o,
-                                                    g_s)) {
+                                                    g_s))
+                    took = true;
+                if (took) {
                     for (int t = 0; t < T; ++t)
                         k::gate_mul_f16(W.o + (size_t) t * HD, gate_p + (size_t) t * gate_ld, (size_t) HD,
                                         W.x16 + (size_t) t * HD, true, g_s);

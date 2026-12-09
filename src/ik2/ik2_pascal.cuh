@@ -17,6 +17,9 @@ namespace ik2::k::pascal {
 bool experts_on();
 bool q8_on();
 bool attn_on();
+/// SAGUARO_IK2_ATTN_ROWS=1 and attn_on()'s: the verify window's rows' attention in one pass (attn_split_rows_f16) -
+/// off by default until the card batch has checked it
+bool attn_rows_on();
 /// the verify window's kernels on this GPU (SAGUARO_IK2_PASCAL_BLOCK, on by default)
 bool block_on();
 /// (the window's init: this GPU a real Pascal one - compute capability 6.x by its own attributes, not arch_class()'s
@@ -61,5 +64,15 @@ bool attn_split_f16_block(const float* q, int q_ld, const float* r, int r_ld, co
                           int kv_cap, int H, int Hkv, const int* pos, int T, int P, float qk_scale, const float* proj,
                           int d_rel, int window, int extent, float* part, const float* sink, float* out,
                           cudaStream_t s);
+
+/// attn_split_f16's job for a verify window's R (1 .. 4) rows at once: a block a KV head and a split of the rows'
+/// union of key ranges, each key's K and V read once for the R x G queries that may see it (a row t sees the keys at
+/// most pos_d[t] and within its window; the positions on the device, pos_d[t] row t's).  q / r's rows at q_ld / r_ld
+/// floats' stride; partials in the rows' [R][H][P][130] layout attn_combine_kernel reads (one combine, grid H, R);
+/// scratch: R x H x P x 130 floats.  false otherwise (R above 4, the shapes, the alignments) - the caller runs the
+/// per-row path.
+bool attn_split_rows_f16(const float* q, int q_ld, const float* r, int r_ld, const uint16_t* kc, const uint16_t* vc,
+                         int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, const float* proj,
+                         int d_rel, int window, int extent, int R, float* part, cudaStream_t s);
 
 }  // namespace ik2::k::pascal
