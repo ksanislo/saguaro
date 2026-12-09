@@ -28,4 +28,11 @@ include/maya/spec/suffix_drafter.hpp (with src/spec/suffix_drafter_test.cpp's un
 (MIT License, Copyright (c) 2026 Jesús Gulfo - https://github.com/jesdga95/basalt, commits 97bf1f16, d7558e4e and
 f790236b).
 
+PLE reader robustness (engines/qfn/src/ngram/ple_reader.cpp and its selftest): ported from Basalt
+(https://github.com/jesdga95/basalt, MIT License, Copyright (c) 2026 Jesús Gulfo), commit ce7c648a's PLE reader
+fixes - the row cache inserts with a single lookup, a row straddling two pages is planned as one slice per page so
+its second page coalesces with the rows starting there and is read once, `open`'s table-size check is in difference
+form and cannot wrap 64 bits, and the I/O worker naps until a fault-injected completion is due (no busy spin) and
+unwinds in-flight tickets if the read wait ever ends early.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

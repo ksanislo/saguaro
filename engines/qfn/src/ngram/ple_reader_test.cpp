@@ -521,6 +521,88 @@ int selftest(const std::string& dir, uint32_t rb) {
         CHECK(now_us() - t0 >= 3000, "injected delay not observed (%.0f us)", now_us() - t0);
         CHECK(rd.stats().late_injected > 0, "no read was held back");
     }
+    // ---- basalt ce7c648a (PLE reader robustness): one block per failure case the port handles ----
+    // 1. open()'s size check in difference form: a row count whose `offset + rows * row_bytes` wraps 64 bits, and a
+    //    table starting past the end, are refused with a message and leave the reader closed.
+    {
+        ng::PleReader rd;
+        std::string err;
+        const uint64_t fsize = HEADER + (uint64_t) N * rb;
+        CHECK(!rd.open(path, HEADER, ~0ull, 16, 0, err, false, rb), "a row count that wraps 2^64 was accepted");
+        CHECK(!err.empty(), "the wrapping row count was refused without a message");
+        CHECK(!rd.is_open(), "left open after refusing the wrapping row count");
+        CHECK(!rd.open(path, fsize + ng::PAGE, 1, 16, 0, err, false, rb), "a table starting past the end was accepted");
+        CHECK(!err.empty(), "the past-the-end table was refused without a message");
+        CHECK(!rd.is_open(), "left open after refusing the past-the-end table");
+    }
+    // 2. a straddling row and the row that starts on its second page: that page is read ONCE (the straddle's tail
+    //    coalesces with the rows starting there; before the port it was read twice), and the bytes stay exact
+    for (bool thr : {false, true}) {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 0, err, thr, rb), "open: %s", err.c_str());
+        uint32_t pair[2] = {0, 1};
+        bool found = false;
+        for (uint32_t r = 0; r + 1 < N; ++r) {
+            const uint64_t a = HEADER + (uint64_t) r * rb;
+            if (a / ng::PAGE != (a + rb - 1) / ng::PAGE && (a + rb) % ng::PAGE != 0) { pair[0] = r; pair[1] = r + 1; found = true; break; }
+        }
+        CHECK(found, "no straddling row whose next row starts on the same page");
+        rd.reset_stats();
+        check_rows(rd, {pair[0], pair[1]}, N, rb, "straddle pair");
+        CHECK(rd.stats().bytes == 2 * (uint64_t) ng::PAGE,
+              "the straddle pair read %llu bytes, want %u (its second page read twice?)",
+              (unsigned long long) rd.stats().bytes, 2 * ng::PAGE);
+    }
+    // 3. a straddling row arrives in two page slices: it still enters the row cache (assembled on `collect`), and
+    //    the next ask for it is served from the cache with no read
+    {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 64, err, true, rb), "open: %s", err.c_str());
+        uint32_t s = N;
+        for (uint32_t r = 0; r < N; ++r) {
+            const uint64_t a = HEADER + (uint64_t) r * rb;
+            if (a / ng::PAGE != (a + rb - 1) / ng::PAGE) { s = r; break; }
+        }
+        CHECK(s < N, "no straddling row");
+        check_rows(rd, {s}, N, rb, "straddle, first");
+        CHECK(rd.cache_size() == 1, "the straddling row did not enter the cache (cache_size %llu)",
+              (unsigned long long) rd.cache_size());
+        const uint64_t reads1 = rd.snapshot().reads;
+        check_rows(rd, {s}, N, rb, "straddle, cached");
+        CHECK(rd.snapshot().reads == reads1, "the cached straddling row was read again");
+        CHECK(rd.snapshot().cache_hits == 1, "the cached straddling row was not counted as a hit");
+    }
+    // 4. fault injection below a millisecond: the worker naps until the earliest held completion is due instead of
+    //    spinning at timeout 0; the reads still complete, held and counted
+    {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 16, 0, err, true, rb), "open: %s", err.c_str());
+        rd.set_injected_delay_us(400);
+        std::vector<uint32_t> rows(16);
+        for (auto& r : rows) r = rng() % N;
+        const double t0 = now_us();
+        check_rows(rd, rows, N, rb, "sub-ms delay");
+        CHECK(now_us() - t0 >= 400, "injected sub-ms delay not observed (%.0f us)", now_us() - t0);
+        CHECK(rd.stats().late_injected > 0, "no read was held back");
+    }
+    // 5. close() with a ticket's reads still in flight (worker mode): the in-flight reads drain, close returns,
+    //    and a reopened reader serves rows again
+    {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path, HEADER, N, 4, 0, err, true, rb), "open: %s", err.c_str());
+        std::vector<uint32_t> rows(64);
+        for (auto& r : rows) r = rng() % N;
+        std::vector<uint8_t> out(rows.size() * rb);
+        rd.issue(rows.data(), rows.size(), out.data());   // never collected
+        rd.close();
+        CHECK(!rd.is_open(), "still open after close");
+        CHECK(rd.open(path, HEADER, N, 16, 0, err, true, rb), "reopen after close: %s", err.c_str());
+        check_rows(rd, {0, 1, 2, N - 1}, N, rb, "after reopen");
+    }
     // keep-alive: while rows are asked for, a page goes out after `period` without a read; it stops once the
     // window after the last issue has passed, starts again with the next issue (even one the row cache serves),
     // and never shows up as a row read or changes a row
