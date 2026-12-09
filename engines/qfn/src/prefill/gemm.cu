@@ -882,6 +882,7 @@ Gemm::~Gemm() {
     if (tc_x_) cudaFree(tc_x_);
     if (unpadded_x_) cudaFree(unpadded_x_);
     release_retired();
+    if (h16_part_) cudaFree(h16_part_);
     if (!external_) {
         if (scratch_) cudaFree(scratch_);
         if (workspace_) cudaFree(workspace_);
@@ -1097,13 +1098,121 @@ int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
     return 0;
 }
+
+// ---- Tesla P100 (sm_60): the FP16 GEMMs on HFMA2 (SAGUARO_HGEMM_SM60, on by default on compute capability 6.0) -----
+// GP100 runs FP16 at twice its FP32 rate (packed half2 FMA) and has no tensor cores; cuBLAS's FP16-operand call with
+// FP32 sums (CUBLAS_COMPUTE_32F) runs at the FP32 rate there.  Here the product is cuBLAS's FP16-compute GEMM
+// (CUBLAS_COMPUTE_16F: FP16 sums), cut along K into chunks of `kc` values as one strided-batched call - chunk c is
+// W[:, c kc .. (c+1) kc) . X[:, same]^T into its own FP16 slab - and a second kernel adds the chunks' sums in FP32, in
+// chunk order (and the caller's beta).  So no FP16 sum runs over more than kc products; a chunk whose FP16 sum is not
+// finite (it passed 65504) is recomputed from W and X in FP32 by that kernel.  Not bitwise the FP32-accumulate call:
+// the KL is measured against it (docs/P100-TESTING.md).  The idea is the P100 community's FP16 prompt GEMM;
+// this is our own code on cuBLAS.  The slabs are this Gemm's own buffer, at most kHgemmPartElems halves; T is cut
+// into row slices that fit.
+constexpr int64_t kHgemmPartElems = 32ll << 20;   // 64 MiB of FP16 partial sums
+int g_hgemm_sm60 = -1;   // gemm_set_hgemm_sm60 (tests): -1 = SAGUARO_HGEMM_SM60, 0 off, 1 on (cc 6.0), 2 any card
+int hgemm_sm60_mode() {
+    static const int env = [] {   // -1 unset (= on for 6.0), 0, 1, 2 (force)
+        const char* v = std::getenv("SAGUARO_HGEMM_SM60");
+        if (v == nullptr || v[0] == '\0') return -1;
+        if (std::strcmp(v, "force") == 0) return 2;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    return g_hgemm_sm60 >= 0 ? g_hgemm_sm60 : env < 0 ? 1 : env;
+}
+bool hgemm_sm60_for(int cc) {
+    const int m = hgemm_sm60_mode();
+    return m == 2 ? cc > 0 : m == 1 && cc == 60;
+}
+int64_t hgemm_sm60_kc(int64_t K) {
+    static const int64_t want = [] {
+        const char* v = std::getenv("SAGUARO_HGEMM_SM60_KC");
+        const int64_t k = v ? (int64_t) std::atoll(v) : 512;
+        return k >= 32 ? k : (int64_t) 512;
+    }();
+    for (int64_t kc = want; kc >= 32; kc /= 2)
+        if (K % kc == 0) return kc;
+    return 0;
+}
+// Y[t, n] = beta Y[t, n] + sum over the chunks of part[c][t][n] (FP32, chunk order); a non-finite chunk sum is that
+// chunk's dot product again in FP32 from W (N x K) and X (the slice's T x K)
+__global__ void hgemm_sm60_sum_kernel(const __half* __restrict__ part, int nch, int64_t T, int64_t N, int64_t kc,
+                                      const __half* __restrict__ W, const __half* __restrict__ X, int64_t K,
+                                      float* __restrict__ Y, int64_t ldy, float beta) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * N) return;
+    const int64_t t = i / N, n = i - t * N;
+    float acc = beta != 0.0f ? beta * Y[t * ldy + n] : 0.0f;
+    for (int c = 0; c < nch; ++c) {
+        float p = __half2float(part[(int64_t) c * T * N + i]);
+        if (!isfinite(p)) {
+            const __half* w = W + n * K + c * kc;
+            const __half* x = X + t * K + c * kc;
+            p = 0.0f;
+            for (int64_t k = 0; k < kc; ++k) p = fmaf(__half2float(w[k]), __half2float(x[k]), p);
+        }
+        acc += p;
+    }
+    Y[t * ldy + n] = acc;
+}
 #endif
 }  // namespace
 #endif
 #if !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
 void gemm_set_dense_f32(int mode) { g_dense_f32 = mode; }
+void gemm_set_hgemm_sm60(int mode) { g_hgemm_sm60 = mode; }
+bool gemm_hgemm_sm60_on() { return hgemm_sm60_for(current_cc()); }
+bool gemm_hgemm_sm60_all_devices() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) { cudaGetLastError(); return false; }
+    for (int d = 0; d < n; ++d) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (!hgemm_sm60_for(10 * major + minor)) return false;
+    }
+    return true;
+}
+bool Gemm::hgemm_sm60(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                      float beta) {
+    if (T < 8 || N < 32 || !hgemm_sm60_for(current_cc())) return false;
+    const int64_t kc = hgemm_sm60_kc(K);
+    if (kc == 0) return false;
+    const int nch = (int) (K / kc);
+    const int64_t rows = std::min<int64_t>(T, std::max<int64_t>(1, kHgemmPartElems / (nch * N)));
+    if (h16_part_elems_ < nch * N * rows) {
+        cudaStreamSynchronize((cudaStream_t) stream_);   // (an earlier call on this stream may still read the old one)
+        if (!grow(h16_part_, h16_part_elems_, nch * N * rows, retired_)) return false;
+    }
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "prefill gemm: FP16 GEMMs on HFMA2 (SAGUARO_HGEMM_SM60, on by default on compute capability "
+                             "6.0; =0 off): FP16 sums over K chunks of %lld, added in FP32\n", (long long) kc);
+    const __half one = __float2half(1.0f), zero = __float2half(0.0f);
+    for (int64_t t0 = 0; t0 < T; t0 += rows) {
+        const int64_t n = std::min<int64_t>(rows, T - t0);
+        const cublasStatus_t st = cublasGemmStridedBatchedEx(
+            (cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) kc, &one, W, CUDA_R_16F, (int) K,
+            (long long) kc, X + t0 * K, CUDA_R_16F, (int) K, (long long) kc, &zero, h16_part_, CUDA_R_16F, (int) N,
+            (long long) (N * n), nch, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            if (t0 == 0) return false;   // (nothing written yet: the FP32-accumulate call takes it)
+            ck(st, "cublasGemmStridedBatchedEx (HFMA2, SAGUARO_HGEMM_SM60)");
+        }
+        hgemm_sm60_sum_kernel<<<(unsigned) ((n * N + 255) / 256), 256, 0, (cudaStream_t) stream_>>>(
+            reinterpret_cast<const __half*>(h16_part_), nch, n, N, kc, reinterpret_cast<const __half*>(W),
+            reinterpret_cast<const __half*>(X + t0 * K), K, Y + t0 * ldy, ldy, beta);
+    }
+    return true;
+}
 #else
 void gemm_set_dense_f32(int) {}
+void gemm_set_hgemm_sm60(int) {}
+bool gemm_hgemm_sm60_on() { return false; }
+bool gemm_hgemm_sm60_all_devices() { return false; }
 #endif
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__) && defined(SAGUARO_HIPBLASLT_AVAILABLE)
@@ -1432,6 +1541,8 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     }
 #endif
 #if !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
+    // Tesla P100 (cc 6.0): the HFMA2 route (SAGUARO_HGEMM_SM60, hgemm_sm60 above); false: the calls below
+    if (hgemm_sm60(X, W, Y, T, N, K, ldy, beta)) return;
     // Pascal, SAGUARO_DENSE_F32=1: cublasSgemm on FP32 copies (dense_f32_on above: where it is bitwise the FP16 call)
     // SAGUARO_GEMM_AUTOTUNE: a loaded table's winner for the shape decides too - "fp32" takes the route without
     // SAGUARO_DENSE_F32 (the bitwise gate min_t stays: below it the two kernels' sums differ and the FP16 call

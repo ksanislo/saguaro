@@ -1414,7 +1414,15 @@ const MmqPlan& mmq_plan() {
         MmqPlan p;
         const auto& lay = strata::kernels::cpu::expert_layout();
         const char* env = std::getenv("SAGUARO_PREFILL_MMQ");
-        const bool on = mmq::built() && (env == nullptr || std::atoi(env) != 0);
+        // Tesla P100 (every card cc 6.0, SAGUARO_HGEMM_SM60 on): no dp4a for MMQ's int8 dots there, so the experts take
+        // the FP16 route on HFMA2 unless SAGUARO_PREFILL_MMQ=1 asks for MMQ.  Gated on mmq::built(): without MMQ the
+        // experts were already on the FP16 route and there is nothing to announce (SAGUARO_HGEMM_SM60=force on another
+        // card reaches the line too, so it must not claim compute capability 6.0)
+        const bool sm60_f16 = env == nullptr && mmq::built() && gemm_hgemm_sm60_all_devices();
+        const bool on = mmq::built() && (env == nullptr ? !sm60_f16 : std::atoi(env) != 0);
+        if (sm60_f16)
+            std::fprintf(stderr, "prefill: the routed experts' prompt products take the FP16 route on HFMA2 (SAGUARO_HGEMM_SM60 "
+                                 "is on for every card here; SAGUARO_PREFILL_MMQ=1 keeps MMQ)\n");
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fo.assign(p.layer.size(), 0);

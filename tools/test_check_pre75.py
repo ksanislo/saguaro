@@ -199,6 +199,27 @@ class CheckPre75(unittest.TestCase):
         self.assertEqual(sorted(name for _, name, _ in C.offenders("x.cu", src, C.WORLD_IK2)),
                          ["__nanosleep", "grid sync"])
 
+    def test_the_sm60_pass_flags_a_raw_dp4a(self):
+        """GP100 (cc 6.0) has no __dp4a: the sm_60 world flags a raw call, the sm_61 world and STRATA_DP4A do not"""
+        src = ("#include \"strata/kernels/dp4a.hpp\"\n"
+               "__device__ int f(int a, int b) {\n"
+               "    int s = STRATA_DP4A(a, b, 0);          // the house form: fine\n"
+               "#if __CUDA_ARCH__ >= 610\n"
+               "    s = __dp4a(a, b, s);                   // guarded to 6.1+: fine\n"
+               "#endif\n"
+               "    return __dp4a(a, b, s);                // raw: an sm_60 offender\n"
+               "}\n")
+        self.assertEqual([(no, name) for no, name, _ in C.offenders("x.cu", src, C.WORLD_QFN60)], [(7, "__dp4a")])
+        self.assertEqual([(no, name) for no, name, _ in C.offenders("x.cu", src, C.WORLD_IK2_60)], [(7, "__dp4a")])
+        self.assertEqual(C.offenders("x.cu", src, C.WORLD_QFN), [])
+        # every engines/qfn source is read in the sm_60 world too, and the real dp4a header's sm_60 branch is clean
+        files = C.cuda_files(REPO)
+        qfn = {f for f, worlds in files.items() if C.WORLD_QFN in worlds}
+        self.assertTrue(qfn)
+        self.assertEqual({f for f in qfn if C.WORLD_QFN60 not in files[f]}, set())
+        hdr = "engines/qfn/include/strata/kernels/dp4a.hpp"
+        self.assertEqual(C.offenders(hdr, (REPO / hdr).read_text(), C.WORLD_QFN60), [])
+
 
 if __name__ == "__main__":
     unittest.main()
