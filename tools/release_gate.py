@@ -236,7 +236,7 @@ def _stop_block(host: str) -> str:
             "    tr '\\0' ' ' < \"/proc/$p/cmdline\" 2>/dev/null | grep -q saguaro-beta && continue\n"
             '    pids="$pids $p"\n'
             "  done\n"
-            '  [ -n "$pids" ] || return 1\n'
+            '  [ -n "$pids" ] || { echo "no production Qwen4 server process running - nothing to stop"; return 0; }\n'
             '  echo "stopping production Qwen4:$pids (SIGTERM, waiting)"\n'
             "  kill $pids 2>/dev/null\n"
             "  for _ in $(seq 1 45); do\n"
