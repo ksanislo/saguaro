@@ -8285,12 +8285,69 @@ int main(int argc, char** argv) {
         }
         std::vector<int64_t> sized;
         int64_t used = 0;
-        for (const auto& pr : st.profile) {
-            const int64_t b = native_pack ? strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard)
-                                          : (int64_t) lay.max_blob;
-            if (used + b > room) break;
-            used += b;
-            sized.push_back((int64_t) lay.blob_bytes(pr.first));
+        auto fill_sized = [&](int64_t r) {
+            sized.clear();
+            used = 0;
+            for (const auto& pr : st.profile) {
+                const int64_t b = native_pack ? strata::core::ExpertCache::slot_stride((int64_t) lay.blob_bytes(pr.first), slot_guard)
+                                              : (int64_t) lay.max_blob;
+                if (used + b > r) break;
+                used += b;
+                sized.push_back((int64_t) lay.blob_bytes(pr.first));
+            }
+        };
+        fill_sized(room);
+        // ---- qfn-prompt-reserve: a cache below the loan floor must not size the prompt path out of its card.
+        // With borrowing the stage caches are sized with no room held for the prompt path (split_pf_mib = 0), so a
+        // cache can come out below the loan floor - the slots a chunk's buffers need, plus the 128 a loan keeps
+        // (serve's `fits_one` rule, and the same floor the single-GPU sizing holds with #496's min_slots at 256
+        // tokens, the bottom of the lend scan).  A cache below it cannot lend ANY chunk the scan reaches, so the
+        // scan returns 0, every stage falls back to its own buffers - which were never reserved - and the engine
+        // dies in prompt-path init ("device buffers ... do not fit", the card left with a few MiB).  So when the
+        // cache would come out below the floor, the prompt path's own `bytes_needed` - for 512 tokens, the bottom
+        // of kStepChunks, the smallest chunk `own_fits` and init must afford, plus the headroom `own_fits` asks
+        // for - are reserved on the card BEFORE the cache is sized: the cache shrinks and the prompt path's
+        // buffers fit.  If the card cannot even hold that reservation, refuse at start, naming the card, the free
+        // VRAM, what the prompt path needs and what makes room.  A card whose cache can lend keeps its cache
+        // exactly as it was (production's shape unchanged): the new path engages only below the floor.
+        if (multi_gpu && pf_borrow && !st.profile.empty()) {
+            constexpr int64_t kFloorChunk = 256;          // the bottom of the lend scan, as #496's min_slots
+            constexpr int64_t kLastResort = 512;          // the bottom of kStepChunks: the chunk the prompt path always runs
+            constexpr int64_t kPfHeadroom = 512ll << 20;  // own_fits's headroom (a chunk that fits to the last MiB leaves the GEMMs nothing)
+            const int64_t avg = !sized.empty() ? used / (int64_t) sized.size() : (int64_t) lay.max_blob;
+            const int64_t cn_floor = (int64_t) strata::prefill::Prefill::bytes_needed(g, st.ss, kFloorChunk, srcp != nullptr);
+            const int64_t cn_run = (int64_t) strata::prefill::Prefill::bytes_needed(g, st.ss, kLastResort, srcp != nullptr);
+            const int64_t k_est = strata::program::split_rules::loan_slots(cn_floor, avg);
+            if (strata::program::split_rules::below_loan_floor((int64_t) sized.size(), cn_floor, avg)) {
+                const int64_t reserve = strata::program::split_rules::prompt_reserve_bytes(cn_run, kPfHeadroom);
+                size_t fb0 = 0, tb0 = 0;
+                cudaMemGetInfo(&fb0, &tb0);
+                (void) cudaGetLastError();
+                if (room - reserve <= 0) {
+                    std::fprintf(stderr, "saguaro generate: layer split, CUDA%d: refusing to start - the prompt path "
+                                         "cannot run on this card: a %lld-token chunk needs %lld MiB of its own "
+                                         "buffers (+512 MiB headroom), %lld MiB is left for them after the session, "
+                                         "the windows and this card's share of the split (%.2f GiB free of %.2f), and "
+                                         "the expert cache would come out below the loan floor (a %lld-token chunk's "
+                                         "buffers need %lld of the cache's slots, which must keep 128). To make room: "
+                                         "a smaller --max-context (the session, mostly its KV cache, grows with it), "
+                                         "images off the GPU (setup: --vision no), or close other programs that use "
+                                         "the GPU\n",
+                                 st.dev, (long long) kLastResort, (long long) (cn_run >> 20), (long long) (room >> 20),
+                                 (double) fb0 / 1073741824.0, (double) tb0 / 1073741824.0, (long long) kFloorChunk,
+                                 (long long) k_est);
+                    return 1;
+                }
+                std::fprintf(stderr, "saguaro generate: layer split, CUDA%d: the expert cache would come out below "
+                                     "the prompt path's loan floor (a %lld-token chunk's buffers need %lld of the "
+                                     "cache's %zu slots, which must keep 128): reserving the prompt path's own %lld "
+                                     "MiB (its buffers for a %lld-token chunk + 512 MiB headroom) before the cache "
+                                     "is sized - the cache shrinks and the prompt path reads in its own buffers\n",
+                             st.dev, (long long) kFloorChunk, (long long) k_est, sized.size(),
+                             (long long) (reserve >> 20), (long long) kLastResort);
+                room -= reserve;
+                fill_sized(room);
+            }
         }
         // #841: a stage's cache can fail to open with the VRAM free (the card's allocation is also charged to the
         // Windows commit, or the free figure ran high): it is tried again with 90% of the slots, up to 3 times, each
@@ -10832,6 +10889,14 @@ int main(int argc, char** argv) {
                                          "%lld MiB free: %lld-token chunks\n", (long long) o.prefill_chunk,
                                  (long long) (need >> 20), dev, (long long) (fb >> 20), (long long) c);
                     o.prefill_chunk = c;
+                } else {
+                    // qfn-prompt-reserve: own_fits used to fail silently here - the card, the need and the free
+                    // figure were read and dropped unless a smaller chunk happened to fit.  Say why it fails.
+                    std::fprintf(stderr, "saguaro serve: the prompt path's own buffers do not fit: a %lld-token chunk "
+                                         "needs %lld MiB on CUDA%d, %lld MiB free (the check asks for the buffers "
+                                         "plus 512 MiB of headroom), and no smaller chunk fits either - that card's "
+                                         "expert cache left no room for them\n", (long long) o.prefill_chunk,
+                                 (long long) (need >> 20), dev, (long long) (fb >> 20));
                 }
             }
         }
