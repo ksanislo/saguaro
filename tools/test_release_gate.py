@@ -196,12 +196,24 @@ class MonitorStep(unittest.TestCase):
 
     def test_the_start_guard_and_the_stop(self):
         s = steps()["monitor"]
+        self.assertIn('setsid nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &', s)
+        self.assertIn("command -v setsid", s)                        # (Linux keeps setsid; the choice is made on the host)
+        self.assertIn("os.setsid(); os.execvp", s)                   # (macOS has no setsid(1): the install's python leads its own group - 1.3.5-rc4's Mac gate left its server on :8091)
         self.assertIn('nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &', s)
         self.assertIn("started=$!", s)
         self.assertIn("kill -- -\"$started\"", s)                        # (the stock start's stop: SIGTERM, then -9)
         self.assertIn("kill -9", s)
         self.assertIn("seq 1 300", s)                                  # (600 s / 2 s: the default start timeout)
         self.assertIn("seq 1 60", steps(start_timeout=120)["monitor"])
+
+    def test_the_stop_verifies_the_port_is_free_and_names_what_holds_it(self):
+        s = steps()["monitor"]
+        self.assertIn('lsof -ti ":$PORT"', s)                        # (the port check after the group stop)
+        self.assertIn("still held after the stop", s)
+        self.assertIn("ps -p", s)                                    # (the holder is named, not just killed)
+        self.assertIn("kill $holders", s)
+        self.assertIn("kill -9 $holders", s)
+        self.assertGreater(s.rindex('lsof -ti ":$PORT"'), s.rindex('kill -9 -- -"$started"'))   # (the stop's check runs after the group stop)
 
     def test_the_port_comes_from_the_config(self):
         s = steps()["monitor"]
@@ -229,11 +241,16 @@ class PageStep(unittest.TestCase):
 
     def test_the_server_is_started_and_stopped_as_the_monitor_step_does(self):
         s = steps()["page"]
+        self.assertIn('setsid nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &', s)
+        self.assertIn("command -v setsid", s)
+        self.assertIn("os.setsid(); os.execvp", s)                   # (the Mac path: no setsid(1) on macOS)
         self.assertIn('nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &', s)
         self.assertIn("started=$!", s)
         self.assertIn("/health", s)
         self.assertIn('kill -- -"$started"', s)
         self.assertIn("kill -9", s)
+        self.assertIn('lsof -ti ":$PORT"', s)                        # (the port verified free after the stop)
+        self.assertIn("ps -p", s)                                    # (whatever holds it is named)
         self.assertIn('json.load(open(sys.argv[1])).get("port", 8080)', s)      # (the port from the config)
 
     def test_the_config_resolution_is_the_monitor_step_s(self):
