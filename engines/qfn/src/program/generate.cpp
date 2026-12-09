@@ -7935,23 +7935,35 @@ int main(int argc, char** argv) {
         // after the cache - the prompt path's own part, the verify buffers, the draft head - comes out of the reserve,
         // and below ~550 MiB a card ends with less than the 256 MiB the serve check calls LOW (IQ3_XXS, 32K, a 300 MiB
         // reserve: 5 MiB left), so the cache gets no more than it needs, and the serve check says so plainly when it
-        // ends LOW (`reserve_adapted`).  A reserve given on the command line is kept.  No slot at all: the start
-        // stops, saying what is short and what makes room.  A card the default reserve leaves that much is sized as
-        // before.
+        // ends LOW (`reserve_adapted`).  A reserve given on the command line is kept - except when it leaves the
+        // tier no slot at all (reserve-small-card, 12-09's RTX 3070): serve's verify needs the profile-filled VRAM
+        // expert tier (verify.cpp's Verifier::init), so the start would exit 1 with the cache empty; then the
+        // reserve shrinks to what leaves the working cache (vram_policy.hpp's reserve_fit, the engine's own floor),
+        // said in one line naming --vram-reserve-mib and the number that fits - the cache's size changes no output
+        // bit, so the tokens do not move.  No slot at all even at the floor: the start stops, saying what is short
+        // and what makes room.  A card the default reserve leaves that much is sized as before.
         constexpr int kSmallReserveMib = 300;
         const int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
             ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + 128 : 1;
-        if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
-            // the largest reserve (in MiB) that still leaves min_slots
-            const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
-            if (fit_mib >= kSmallReserveMib) {
-                const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                int64_t s2 = ((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
+        const bool starved = o.expert_cache == 0;   // (the reserve left the tier no slot: serve's verify would end it)
+        if (o.expert_cache < min_slots && (starved || !o.vram_reserve_given) && o.vram_reserve_mib > kSmallReserveMib) {
+            const auto fit = strata::core::vram::reserve_fit((int64_t) free_b, prefill_mib, mtp_bind + pipe_first,
+                                                             min_slots, blob, o.vram_reserve_mib, kSmallReserveMib);
+            if (fit.reserve_mib >= 0) {
+                int64_t s2 = fit.slots;
                 if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
-                std::fprintf(stderr, "saguaro generate: expert cache auto: the %d MiB reserve leaves too few slots on "
-                                     "this card (a working cache needs %lld): a %d MiB reserve instead -> %lld slots\n",
-                             o.vram_reserve_mib, (long long) min_slots, r, (long long) s2);
-                o.vram_reserve_mib = r;
+                if (o.vram_reserve_given) {
+                    std::fprintf(stderr, "saguaro generate: expert cache auto: --vram-reserve-mib %d leaves no slot "
+                                         "for the expert cache on this card (a working cache needs %lld): "
+                                         "--vram-reserve-mib %lld instead -> %lld slots\n",
+                                 o.vram_reserve_mib, (long long) min_slots, (long long) fit.reserve_mib,
+                                 (long long) s2);
+                } else {
+                    std::fprintf(stderr, "saguaro generate: expert cache auto: the %d MiB reserve leaves too few slots on "
+                                         "this card (a working cache needs %lld): a %d MiB reserve instead -> %lld slots\n",
+                                 o.vram_reserve_mib, (long long) min_slots, (int) fit.reserve_mib, (long long) s2);
+                }
+                o.vram_reserve_mib = (int) fit.reserve_mib;
                 o.expert_cache = (int) s2;
                 reserve_adapted = true;
             }
