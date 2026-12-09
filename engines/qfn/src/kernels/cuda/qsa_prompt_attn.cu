@@ -2540,6 +2540,10 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             const char* v = std::getenv("SAGUARO_PROMPT_ATTN_IMMA");
             g_pa_imma = v != nullptr && v[0] == '1' ? 1 : 0;
         }
+#if !defined(__HIPCC__)
+        // (CUDA-only: the AMD build returned above at the HIP early return, and the HIP compat shim declares no
+        //  cudaFuncAttributes / cudaFuncGetAttributes - the wave32 build compiles this file too, so the names
+        //  would be a hard error even though the block is unreachable there)
         if (g_pa_imma == 1 && !turing) {
             // The loaded image must be built for sm_80+ (strata/core/image_arch.hpp): a build whose newest code is
             // older JIT-compiles its PTX on this card, whose copy of this kernel is a trap (imma16832 is __trap()
@@ -2564,6 +2568,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             }
             if (v3_ok) return launch_i8v3(q, pools, ids, steps, cap, s, attn, n_q, st);
         }
+#endif
         return launch_i8(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (!pools.k_pool || !pools.v_pool) return false;
