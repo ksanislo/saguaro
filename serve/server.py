@@ -7864,6 +7864,17 @@ class Service:
                                       f"{' (blocked)' if blocked else ''}: the turn ends with the note", flush=True)
                             # never end empty: an agent client retries an empty turn (the loop guard says its own line)
                             yield "event", Event("content", THINK_STOP_NOTE)
+                    # The engine's own word on how this answer ended (its DONE, or the batch slot's BDONE): when the
+                    # token-level checks above never set finish - it is still the opening "length" - the engine's
+                    # finish wins, so an answer the engine ended on its stop/EOS is recorded "stop" and not "length"
+                    # (the Monitor's "Max tokens" while the engine logged "(stop, cancel=False)").  A batch slot's
+                    # answer can end this way: the slot's last token is one none of those checks reads as the turn's
+                    # end.  Only this request's own DONE counts - engine.last is still engine_last0 when none of its
+                    # calls reported one, as after a death, an error or a disconnect.
+                    eng_last = getattr(self.engine, "last", None)
+                    if finish == "length" and eng_last is not engine_last0 \
+                            and isinstance(eng_last, dict) and eng_last.get("finish") == "stop":
+                        finish = "stop"
                     if cancel.is_set():
                         finish = "cancel"
                 except EngineDied as e:
