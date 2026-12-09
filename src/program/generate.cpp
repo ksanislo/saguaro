@@ -1672,6 +1672,16 @@ static int glm_pack_generate(const Options& o) {
             restores.forget(slots[i].path);
         }
         slots.erase(slots.begin() + (long) i);
+        // PLAN-nhs-other-engines (evict-skip-saved, QFN's way): the dropped slot may be the one holding the
+        // model's snapshot - a failed background write's slot goes through slot_reap, and the flag would go stale,
+        // every later set-aside and the exit's save skipping a conversation no slot keeps any more.  Recomputed
+        // exactly, the way QFN's already_saved compares contents: the snapshot is in a slot when a slot holds its
+        // tokens and its pictures' hash exactly.  Rare path (drops are), so the comparison is cheap beside a save.
+        if (snap_in_slot)
+            snap_in_slot = std::any_of(slots.begin(), slots.end(), [&](const Slot& s) {
+                return s.img == snap_img_hash && s.tokens.size() == snap_tokens.size() &&
+                       std::equal(s.tokens.begin(), s.tokens.end(), snap_tokens.begin());
+            });
     };
     // SAGUARO_GLM_SLOT_FAST: slots whose background write or commit failed leave the list (their files are gone)
     const auto slot_reap = [&] {
