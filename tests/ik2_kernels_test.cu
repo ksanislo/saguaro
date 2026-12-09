@@ -2766,8 +2766,18 @@ void test_experts_rdna() {
         for (int t = 0; t < T; ++t)
             for (int kk = 0; kk < K; ++kk)
                 for (int c = 0; c < C; ++c) want_o[(size_t) t * C + c] += (double) wtr[inv[t * K + kk]] * yv[(size_t) inv[t * K + kk] * C + c];
+        double worst_o = 0;   // (the outputs' largest sum of |terms|: the kernel's K fma roundings are each within
+                              // half an ulp of it, as down's are - NVFP4's random scales reach 240 and its ~1e6 rows
+                              // cancel to near zero, where a fixed 1e-5 lost to that rounding, not to the kernel)
+        for (int t = 0; t < T; ++t)
+            for (int c = 0; c < C; ++c) {
+                double m = 0;
+                for (int kk = 0; kk < K; ++kk)
+                    m += std::fabs((double) wtr[inv[t * K + kk]] * yv[(size_t) inv[t * K + kk] * C + c]);
+                worst_o = std::max(worst_o, m);
+            }
         std::snprintf(name, sizeof name, "moe_rows_combine %s", nm);
-        expect(name, host(dout, want_o.size()), want_o, 1e-5, 1e-5);
+        expect(name, host(dout, want_o.size()), want_o, 1e-5, 1e-6 * worst_o);
         for (void* p : {(void*) dpool, (void*) deptr, (void*) dtiles, (void*) dx, (void*) dh, (void*) dsg, (void*) dsu,
                         (void*) dy, (void*) dinv, (void*) dw, (void*) dout})
             cudaFree(p);
