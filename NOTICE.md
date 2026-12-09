@@ -43,4 +43,10 @@ its second page coalesces with the rows starting there and is read once, `open`'
 form and cannot wrap 64 bits, and the I/O worker naps until a fault-injected completion is due (no busy spin) and
 unwinds in-flight tickets if the read wait ever ends early.
 
+engines/qfn's draft policy carries two ports from jesdga95/basalt (MIT License, Copyright (c) 2026 Jesús Gulfo -
+https://github.com/jesdga95/basalt): the calibrated draft-acceptance bins (draft_cum.hpp's a6052564, as the optional
+SAGUARO_SPEC_CAL prior) and the cost-aware draft rule's survival estimate and log-odds blend (the DraftRule controller,
+behind SAGUARO_SPEC_DRAFT_RULE), itself a port of NInfer's speculative controller (https://github.com/Neroued/ninfer,
+Neroued and contributors, Apache-2.0).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

@@ -62,6 +62,16 @@ public:
     /// SAGUARO_SPEC_COST: a round time far above what is known for that width (the first use of a width captures its graph; a stalled
     /// round) counts as a tenth of a sample, so one capture cannot price a width out of use.  Off: the cost EMA as it always was.
     void set_robust(bool on) { robust_ = on; }
+    /// SAGUARO_SPEC_CAL: draft_rate()'s prior becomes the acceptance basalt's verified windows measured for a draft's
+    ///   probability bin (draft_cum.hpp's calibrated table, a6052564) instead of the draft's own probability.  Their
+    ///   model and hardware - a starting prior, not our measurement.  Off: the prior as it always was.
+    void set_cal_prior(bool on) { cal_prior_ = on; }
+    /// SAGUARO_SPEC_DRAFT_RULE: the chain's chance becomes basalt's DraftRule controller's (a NInfer port, Apache-2.0):
+    ///   the measured survival at that depth blended with the draft's own probability in log-odds (0.35 / 0.65).
+    ///   Off: draft_rate()'s blend.  Takes precedence over set_cal_prior in the chain.
+    void set_draft_rule(bool on) { draft_rule_ = on; }
+    /// The chance keep_draft() gives draft idx at probability p under the current switches (the trace and the tests).
+    double chain_chance(int idx, float p) const;
 
     /// COST-AWARE MTP WINDOW (SAGUARO_SPEC_COST=1): the MTP chain is drafted one step at a time; after draft j (probability p_j)
     ///   E_j = 1 + q_0 + .. + q_j,  q_i = prod_{k<=i} a(p_k)   a() = the acceptance measured for MTP drafts of that probability
@@ -78,7 +88,8 @@ public:
     /// Draft `idx` (0-based, probability p) was just computed: update `st` and say whether to compute draft idx + 1.
     /// idx == 0 starts a new chain.  `cap` = the widest window (rows).
     bool keep_draft(ChainState& st, int idx, float p, int cap) const;
-    /// After a round of the MTP window T whose drafts were p[0..T-1): `accepted` of them held.  Teaches draft_rate().
+    /// After a round of the MTP window T whose drafts were p[0..T-1): `accepted` of them held.  Teaches draft_rate(),
+    /// and with set_draft_rule on the DraftRule controller's attempts and accepts by depth.
     void observe_probs(const float* p, int n_window_drafts, int accepted);
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
 
@@ -118,6 +129,7 @@ private:
     bool stale(int t) const;               // a size not measured for a long stretch of rounds
     void bet_update(bool lookup, int t, int accepted, int match, double round_ms, double priced);
     void bet_reset();
+    float rule_surv(int j) const;          // the DraftRule controller's measured survival at depth j
 
     int max_t_;
     double margin_;
@@ -137,6 +149,9 @@ private:
     bool bet_on_ = false;               // SAGUARO_BURST_BET: the AIMD bet over the lookup window's width
     int t_bet_ = 0;                     // the bet's current width (set_bet; 0 until armed)
     int bet_hold_ = 0;                  // a decrease holds the width this many rounds (no increase)
+    bool cal_prior_ = false;                               // SAGUARO_SPEC_CAL: the prior is the measured bin table
+    bool draft_rule_ = false;                              // SAGUARO_SPEC_DRAFT_RULE: the chain's chance is the survival blend
+    std::array<float, kMaxT> ra_att_{}, ra_acc_{};         // the DraftRule controller's attempts / accepts by depth (decayed)
 };
 
 }  // namespace strata::spec

@@ -2,6 +2,7 @@
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace strata::spec {
@@ -41,6 +42,23 @@ constexpr int kBetStep = 8;                       // the additive increase
 constexpr double kBetSlack = 0.25;                // round_ms <= priced * (1 + slack)
 constexpr int kBetHold = 4;                       // a decrease holds the width this many rounds
 constexpr int kBetFloor = strata::kernels::kVerifyMaxT;   // where the bet starts and a decrease bottoms out
+
+// SAGUARO_SPEC_CAL: basalt a6052564's calibrated acceptance bins (draft_cum.hpp's draft_cum_acc, the DFlash2 row):
+// the acceptance 76,100 verified windows measured for a draft's probability, stable across the log's halves; the bin
+// below 0.30 was never observed and keeps the old value.  Their model and their hardware - a starting prior, not our
+// measurement (REPORT-up-basalt-1207 item 10).
+double cal_acc(double p) {
+    return p < 0.30 ? 0.12 : p < 0.50 ? 0.32 : p < 0.70 ? 0.50 : p < 0.80 ? 0.64
+         : p < 0.90 ? 0.75 : p < 0.95 ? 0.85 : p < 0.99 ? 0.93 : 0.99;
+}
+// SAGUARO_SPEC_DRAFT_RULE: basalt's DraftRule controller (a NInfer port, Apache-2.0): a draft's chance of acceptance
+// given its prefix blends the measured survival at that depth with the draft's own probability in log-odds (0.35/0.65)
+float rule_chance(float hist, float p) {
+    const float pc = p < 0.01f ? 0.01f : p > 0.99f ? 0.99f : p;
+    const float x = 0.35f * std::logf(hist / (1.0f - hist)) + 0.65f * std::logf(pc / (1.0f - pc));
+    return 1.0f / (1.0f + std::expf(-x));
+}
+constexpr float kRulePriorAlpha = 2.4f, kRulePriorMass = 3.4f;   // NInfer's SequenceSpeculativeState's Beta(2.4, 1) prior
 
 }  // namespace
 
@@ -250,9 +268,10 @@ int p_bucket(double p) {
 
 // Until a bucket has data a draft is as likely to hold as the MTP says (worth kPriorN observations); measured
 // acceptance of the MTP chain is not the same as its own softmax (code and thinking text are over-confident).
+// SAGUARO_SPEC_CAL: the prior is basalt's measured acceptance for the probability instead (cal_acc).
 double DraftPolicy::draft_rate(double p) const {
     const int b = p_bucket(p);
-    const double centre = std::clamp(p, 0.0, 1.0);
+    const double centre = cal_prior_ ? cal_acc(p) : std::clamp(p, 0.0, 1.0);
     return (pa_ok_[b] + kPriorN * centre) / (pa_n_[b] + kPriorN);
 }
 
@@ -263,6 +282,33 @@ void DraftPolicy::observe_probs(const float* p, int n, int accepted) {
         pa_ok_[b] = kCalDecay * pa_ok_[b] + (j < accepted ? 1.0 : 0.0);
         pa_n_[b] = kCalDecay * pa_n_[b] + 1.0;
     }
+    if (draft_rule_) {   // the DraftRule controller's state: decayed attempts and accepts by depth (NInfer's observe)
+        const float d = n > 0 ? 0.92f : 0.95f;
+        for (int j = 0; j < kMaxT; ++j) {
+            ra_att_[j] *= d;
+            ra_acc_[j] *= d;
+        }
+        const int tested = n < accepted + 1 ? n : accepted + 1;
+        for (int j = 0; j < tested && j < kMaxT; ++j) {
+            ra_att_[j] += 1.0f;
+            ra_acc_[j] += j < accepted ? 1.0f : 0.0f;
+        }
+    }
+}
+
+double DraftPolicy::chain_chance(int idx, float p) const {
+    if (draft_rule_) return rule_chance(rule_surv(idx), p);
+    return draft_rate(p);
+}
+
+// NInfer's SequenceSpeculativeState: the decayed attempts and accepts by depth under a Beta(2.4, 1) prior; deeper
+// depths take a weaker prior when the first is weak (basalt's DraftRuleAdapt::fill, without its top1 correction)
+float DraftPolicy::rule_surv(int j) const {
+    j = std::clamp(j, 0, kMaxT - 1);
+    const float emp0 = (kRulePriorAlpha + ra_acc_[0]) / (kRulePriorMass + ra_att_[0]);
+    const float deeper = emp0 < kRulePriorAlpha / kRulePriorMass ? kRulePriorMass * emp0 : kRulePriorAlpha;
+    const float e = j == 0 ? emp0 : (deeper + ra_acc_[j]) / (kRulePriorMass + ra_att_[j]);
+    return e < 0.02f ? 0.02f : e > 0.98f ? 0.98f : e;
 }
 
 bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
@@ -271,7 +317,7 @@ bool DraftPolicy::keep_draft(ChainState& st, int idx, float p, int cap) const {
         st = ChainState{};
         st.best_v = 1.0 / cost_ms(1);
     }
-    const double a = draft_rate(p);
+    const double a = chain_chance(idx, p);   // draft_rate's blend, or the DraftRule controller's survival blend
     st.q *= a;
     st.e += st.q;
     const int rows = idx + 2;
