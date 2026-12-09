@@ -30,7 +30,13 @@ files:
   when any layer's experts sit on the grouped AMD path (`1bef252e2`: the check walks every layer, `M.L`, not just
   one - :686-687); the floor feeds `short_of()` (:705-709), so a tier that cannot give that much fails the request
   with the existing message (:739-752) instead of crashing. `kv_lazy_work_have` (:3263-3265) reports the rows
-  already grown so a re-grow costs nothing for them. On CUDA the whole block compiles out (`work_need = 0`).
+  already grown so a re-grow costs nothing for them. On CUDA the `#ifdef MAYA_USE_HIP` block compiles out
+  (`work_need = 0`), but the floor itself is computed unconditionally (:693): there `kv_grow_floor(0, 0, 0)` =
+  `kKvGrowRoom` + `kBlasFallbackSlack` = 192 MiB (src/ik2/ik2_plan.hpp:82-87), where the pre-fix floor was a flat
+  64 MiB - so a CUDA grow now keeps 128 MiB more free than before, tighter reach on a card that was already at
+  the edge, where a grow that used to land can now fail the request with the message. That is conservative, not
+  a bug, and within the plan's cuBLAS scope (`kBlasFallbackSlack`'s comment names cuBLAS at ik2_plan.hpp:83-84);
+  the floor's rise is not a HIP-only effect (review L1).
 - `tests/ik2_plan_test.cpp:260-275` - the ik3 section: the floor's terms (nothing pending = 192 MiB; a pending
   workspace is kept free; rows not yet grown are kept free; grown/larger rows cost nothing), `rdna_moe_bytes`'
   arithmetic at the mortar's shape (8192 rows, E=128, C=2304, F=1024), and the 64K card row's own floor above the
