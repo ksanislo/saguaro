@@ -753,6 +753,11 @@ struct Options {
     bool no_host_worker = false;
     bool coupled_draft = strata::core::coupled_draft_env(); ///< Coupled draft sampling for MTP drafter under sampling
     bool mmap_experts = false;    ///< R2.1: opt OUT of the resident arena, back to MapViewOfFile
+    int64_t ssd_expert_cache_mib = 0;      ///< --ssd-expert-cache-mib: cap mapped SSD-expert file pages (0 = off)
+    int64_t ssd_expert_cache_headroom_mib = 0; ///< --ssd-expert-cache-headroom-mib: keep N MiB free besides that cache (0 = off)
+    /// --drop-expert-pages: an SSD expert's file pages leave the OS file cache once the engine stops using it, so the
+    /// cache cannot grow past what the engine counts; the next use re-reads them from the file.
+    bool drop_expert_pages = false;
     std::string shared_expert_arena; ///< Linux: optional file backing for the resident arena shared by processes
     bool resident_cpu_experts = false; ///< mmap-backed static-cache misses copied into ordinary RAM
     /// `--resident-experts` (the low-RAM PC's resident mode, chosen by setup): `--resident-cpu-experts` with the copy
@@ -1404,6 +1409,11 @@ void usage() {
                  "  --mmap-experts       R2.1: opt OUT of the resident expert arena, back to MapViewOfFile.\n"
                  "                       The A/B arm: the mmap's rate depends on the OS page cache holding\n"
                  "                       34 GB, and measured 71.97 vs 34.78 ms/token cold vs warm.\n"
+                 "  --ssd-expert-cache-mib N   cap mapped file pages kept for SSD (non-resident) experts at N MiB (0 = off)\n"
+                 "  --ssd-expert-cache-headroom-mib N  drop cached SSD experts to keep N MiB free besides the cache (0 = off)\n"
+                 "  --drop-expert-pages      give an SSD expert's file pages back to the file once the engine stops using\n"
+                 "                       them, so the OS file cache cannot crowd the rest of the system;\n"
+                 "                       the next use re-reads them from the SSD.\n"
                  "  --shared-expert-arena FILE  Linux: back the resident arena with one MAP_SHARED file.\n"
                  "                       Put this file on /dev/shm, not ordinary SSD storage.\n"
                  "                       A small header binds an existing backing file to the same pack.\n"
@@ -3609,6 +3619,11 @@ int main(int argc, char** argv) {
             o.expert_profile_save_min = std::atof(next("--expert-profile-save-every"));
         else if (a == "--gpu-stages") o.gpu_stages = true;
         else if (a == "--mmap-experts") o.mmap_experts = true;
+        else if (a == "--ssd-expert-cache-mib")
+            o.ssd_expert_cache_mib = std::max<int64_t>(0, std::atoll(next("--ssd-expert-cache-mib")));
+        else if (a == "--ssd-expert-cache-headroom-mib")
+            o.ssd_expert_cache_headroom_mib = std::max<int64_t>(0, std::atoll(next("--ssd-expert-cache-headroom-mib")));
+        else if (a == "--drop-expert-pages") o.drop_expert_pages = true;
         else if (a == "--shared-expert-arena") o.shared_expert_arena = next("--shared-expert-arena");
         else if (a == "--resident-cpu-experts") o.resident_cpu_experts = o.resident_cpu_explicit = true;
         else if (a == "--resident-experts") {
@@ -7263,6 +7278,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
             return 1;
         }
+        // CS-T (basalt PR 1781): the SSD page budget and the give-back flag - the mapped file's pages are capped
+        // (least recently used experts give theirs back and are read from the file on their next use) and/or handed
+        // back to the file itself when the engine stops using an expert.  Both default to off.
+        const int64_t ssd_cache_mib = std::max<int64_t>(0, o.ssd_expert_cache_mib);
+        const int64_t ssd_headroom_mib = std::max<int64_t>(0, o.ssd_expert_cache_headroom_mib);
+        src.set_ssd_expert_cache((uint64_t) ssd_cache_mib << 20, (uint64_t) ssd_headroom_mib << 20);
+        if (ssd_cache_mib > 0 || ssd_headroom_mib > 0)
+            std::fprintf(stderr, "saguaro generate: SSD expert cache: budget %lld MiB, headroom %lld MiB\n",
+                         (long long) ssd_cache_mib, (long long) ssd_headroom_mib);
+        src.set_drop_expert_pages(o.drop_expert_pages);
+        if (o.drop_expert_pages)
+            std::fprintf(stderr, "saguaro generate: expert file pages are given back on release (--drop-expert-pages)\n");
         std::fprintf(stderr, "saguaro generate: experts via mmap (--mmap-experts; %s)\n",
                      src.gguf_mode() ? "the GGUF shards in place, no experts.bin" : "the A/B arm of R2.1");
         // #286: with a RAM budget the hottest experts live in it, and the rest are read from the drive unbuffered
@@ -7507,6 +7534,9 @@ int main(int argc, char** argv) {
         }
 #endif
         srcp = &arena_src;
+        if (o.drop_expert_pages)
+            std::fprintf(stderr, "saguaro generate: WARNING: --drop-expert-pages needs --mmap-experts or "
+                                 "--resident-experts: the arena path reads each expert once\n");
     }
 #if defined(__linux__)
     // 0.1.43.1: on by default (SAGUARO_ADAPT_CALLBACK_WARMUP=0 turns it off).  Linux threads inherit the creator's CPU mask, and

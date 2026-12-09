@@ -1663,6 +1663,19 @@ void FileExpertSource::close() {
     io_cached_.store(0); io_uncached_.store(0); io_pread_bytes_.store(0); io_pread_us_.store(0); io_pread_n_.store(0);
     io_pf_jobs_.store(0); io_pf_blobs_.store(0); io_pf_skips_.store(0); io_pf_dropped_.store(0);
     io_pf_used_.store(0); io_pf_unused_.store(0); io_crit_us_.store(0); io_crit_n_.store(0);
+    {
+        std::lock_guard<std::mutex> g(ssd_cache_mu_);
+        ssd_cache_budget_ = 0;
+        ssd_cache_headroom_ = 0;
+        ssd_cache_bytes_ = 0;
+        ssd_cache_tick_ = 0;
+        ssd_cache_lru_.clear();
+        ssd_cache_map_.clear();
+        ssd_cache_in_.clear();
+        ssd_cache_headroom_tick_ = 0;
+        ssd_cache_on_.store(false, std::memory_order_relaxed);
+    }
+    ssd_cache_evictions_.store(0, std::memory_order_relaxed);
 #if defined(_WIN32)
     if (base_ != nullptr && !unmapped_) UnmapViewOfFile((LPCVOID) base_);
     unmapped_ = false;
@@ -3458,12 +3471,21 @@ const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) cons
 }
 
 uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    const uint64_t bytes = blob_bytes(layer);
+    bool drop_pages = false;
+    {
+        std::lock_guard<std::mutex> g(ssd_cache_mu_);
+        (void) drop_ssd_expert_locked(layer, expert, true);
+        drop_pages = drop_expert_pages_;
+    }
 #if defined(_WIN32)
+    (void) bytes; (void) drop_pages;   // Windows hands the file cache back through its own working-set trim, below
     static const bool enabled = [] {
         const char* v = std::getenv("SAGUARO_FILE_RELEASE");
         return v != nullptr && std::strcmp(v, "1") == 0;
     }();
-    if (!enabled || base_ == nullptr || unmapped_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
+    if (!enabled || base_ == nullptr || unmapped_)
         return 0;
     static const uint64_t page = [] {
         SYSTEM_INFO info{};
@@ -3472,11 +3494,11 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
     }();
     // These read-only file views are not CUDA-registered. blob() may instead return pinned RAM or an exchange
     // buffer, so resolve the file spans directly. A shared boundary page stays for the neighboring expert.
-    auto trim = [&](const uint8_t* p, uint64_t bytes) -> uint64_t {
+    auto trim = [&](const uint8_t* p, uint64_t whole_bytes) -> uint64_t {
         const uint64_t misalignment = (uintptr_t) p % page;
         const uint64_t skip = misalignment == 0 ? 0 : page - misalignment;
-        if (bytes <= skip) return 0;
-        const uint64_t whole = (bytes - skip) / page * page;
+        if (whole_bytes <= skip) return 0;
+        const uint64_t whole = (whole_bytes - skip) / page * page;
         if (whole == 0) return 0;
         SetLastError(ERROR_SUCCESS);
         if (!VirtualUnlock((LPVOID) (p + (size_t) skip), (SIZE_T) whole)) {
@@ -3497,15 +3519,28 @@ uint64_t FileExpertSource::release(int64_t layer, int64_t expert) {
         const uint8_t* p = mapped_blob(layer, expert);
         return p == nullptr ? 0 : trim(p, layer_blob_bytes_[(size_t) layer]);
     }
-    uint64_t bytes = 0;
+    uint64_t trimmed = 0;
     for (int r = 0; r < 3; ++r) {
         const size_t i = (size_t) (3 * layer + r);
-        bytes += trim(role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]), role_bytes_[i]);
+        trimmed += trim(role_ptr_[i] + (size_t) ((uint64_t) expert * role_bytes_[i]), role_bytes_[i]);
     }
-    return bytes;
+    return trimmed;
 #else
-    (void) layer; (void) expert;
-    return 0;
+    // Drop the pages of this blob's range (safe even if it is not tracked as SSD-cached).  The place comes from
+    // `mapped_blob`, whose bounds, zero-blob and multiply checks and its check that the range lies inside the
+    // mapping cover the drop too: a range it refuses is not handed to the madvise and the fadvise.
+    const uint8_t* b = mapped_blob(layer, expert);
+    if (b == nullptr || bytes == 0) return 0;
+    const uint64_t off = (uint64_t) (b - base_);
+    const bool dropped = drop_mapped_blob_pages(off, bytes);
+#if !defined(__APPLE__)   // macOS has no posix_fadvise; the madvise above already released the mapping
+    // The hint after the drop takes the clean pages out of the file cache too (`--drop-expert-pages`), so the OS
+    // keeps only what the engine still counts; the next use re-reads them from the file.
+    if (drop_pages && fd_ >= 0) (void) posix_fadvise(fd_, (off_t) off, (off_t) bytes, POSIX_FADV_DONTNEED);
+#else
+    (void) drop_pages;
+#endif
+    return dropped ? bytes : 0;
 #endif
 }
 
@@ -5082,7 +5117,10 @@ const uint8_t* FileExpertSource::blob_stable(int64_t layer, int64_t expert) {
             if (resident_blob(index) != nullptr || (!override_.empty() && override_[index] != nullptr)) return blob(layer, expert);
         }
         const uint8_t* b = mapped_blob(layer, expert);
-        if (b != nullptr) file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+        if (b != nullptr) {
+            file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
+            note_file_expert(layer, expert);   // CS-T (basalt PR 1781): handed out from the mapping, the budget counts it
+        }
         return b;
     }
     return blob(layer, expert);
@@ -5142,6 +5180,11 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
             }
         }
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
+        // CS-T (basalt PR 1781): served from the mapped file - the SSD page budget counts it.  The staging buffers,
+        // the exchange buffers and the RAM complement are ordinary memory outside the mapping and do not count.
+        if (result != nullptr && base_ != nullptr && result >= base_ &&
+            (uint64_t) (result - base_) < mapped_bytes_)
+            note_file_expert(layer, expert);
     }
     if (result != nullptr) reads_.fetch_add(1, std::memory_order_relaxed);
     return result;
@@ -5174,6 +5217,146 @@ bool FileExpertSource::pcie_layer(int64_t layer) const {
     if (complement_ready_ && complement_pinned_ && complement_device_ != nullptr)
         return layer >= 0 && layer < n_layers_;
     return device_alias(layer, 0) != nullptr;
+}
+
+#if !defined(_WIN32)
+// MADV_DONTNEED over the blob's whole-page range within the mapping: the first page boundary at or after the blob
+// to the last page boundary within it - a page shared with a neighbour the CPU may still read stays, as
+// ArenaExpertSource::release keeps it and the Windows trim in release() does.  The mapping is a read-only file
+// view, so a dropped page faults back from the file with the same bytes (the eviction is a CPU miss, not a change).
+bool FileExpertSource::drop_mapped_blob_pages(uint64_t off, uint64_t bytes) const {
+    static const uint64_t page = [] {
+        const long ps = sysconf(_SC_PAGESIZE);
+        return ps > 0 ? (uint64_t) ps : 4096u;
+    }();
+    const uint64_t lo = (off + page - 1) / page * page;
+    const uint64_t hi = (off + bytes) / page * page;
+    if (hi <= lo) return false;   // no whole page inside the blob
+    return madvise((void*) (base_ + (size_t) lo), (size_t) (hi - lo), MADV_DONTNEED) == 0;
+}
+#endif
+
+void FileExpertSource::set_ssd_expert_cache(uint64_t budget_bytes, uint64_t headroom_bytes) {
+    {
+        std::lock_guard<std::mutex> g(ssd_cache_mu_);
+        ssd_cache_budget_ = budget_bytes;
+        ssd_cache_headroom_ = headroom_bytes;
+        ssd_cache_bytes_ = 0;
+        ssd_cache_tick_ = 0;
+        ssd_cache_headroom_tick_ = 0;
+        ssd_cache_lru_.clear();
+        ssd_cache_map_.clear();
+        ssd_cache_in_.clear();
+        if ((budget_bytes != 0 || headroom_bytes != 0) && n_layers_ > 0 && n_expert_ > 0) {
+            const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+            ssd_cache_map_.assign(n, {ssd_cache_lru_.end(), 0});
+            ssd_cache_in_.assign(n, 0);
+        }
+        ssd_cache_on_.store(budget_bytes != 0 || headroom_bytes != 0, std::memory_order_relaxed);
+        ssd_cache_evictions_.store(0, std::memory_order_relaxed);
+    }
+}
+
+uint64_t FileExpertSource::ssd_expert_cache_bytes() const {
+    std::lock_guard<std::mutex> g(ssd_cache_mu_);
+    return ssd_cache_bytes_;
+}
+
+void FileExpertSource::set_drop_expert_pages(bool on) {
+    std::lock_guard<std::mutex> g(ssd_cache_mu_);
+    drop_expert_pages_ = on;
+}
+
+uint64_t FileExpertSource::drop_ssd_expert_locked(int64_t layer, int64_t expert, bool forget) {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return 0;
+    const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    uint64_t bytes = 0;
+    if (i < ssd_cache_in_.size() && ssd_cache_in_[i]) {
+        auto it = ssd_cache_map_[i].first;
+        if (it != ssd_cache_lru_.end()) {
+            bytes = it->bytes;
+            if (ssd_cache_bytes_ >= bytes) ssd_cache_bytes_ -= bytes;
+            else ssd_cache_bytes_ = 0;
+            ssd_cache_lru_.erase(it);
+        }
+        ssd_cache_map_[i] = {ssd_cache_lru_.end(), 0};
+        ssd_cache_in_[i] = 0;
+    }
+    if (forget || base_ == nullptr) return bytes;
+    const uint64_t blob_sz = blob_bytes(layer);
+    const uint8_t* b = mapped_blob(layer, expert);
+    if (b == nullptr) return bytes;   // no pages mapped for this blob; its node is already gone
+    const uint64_t off = (uint64_t) (b - base_);
+#if !defined(_WIN32)
+    (void) drop_mapped_blob_pages(off, blob_sz);
+#if !defined(__APPLE__)   // macOS has no posix_fadvise; the madvise above already released the mapping
+    // The hint after the drop takes the clean pages out of the file cache too, so the OS keeps only what the engine
+    // still counts; the next use re-reads them from the file.
+    if (drop_expert_pages_ && fd_ >= 0) (void) posix_fadvise(fd_, (off_t) off, (off_t) blob_sz, POSIX_FADV_DONTNEED);
+#endif
+#else
+    // Windows: the working-set trim lives in release() behind SAGUARO_FILE_RELEASE; an eviction here forgets the
+    // node and gives the bytes back to the budget without touching the working set.
+#endif
+    ssd_cache_evictions_.fetch_add(1, std::memory_order_relaxed);
+    return bytes;
+}
+
+void FileExpertSource::evict_ssd_cache_headroom_locked() {
+    if (ssd_cache_headroom_ == 0 || ssd_cache_lru_.empty()) return;
+    // MemAvailable counts this cache's clean mapped pages as reclaimable, so they are subtracted: the floor is the
+    // RAM free for the rest of the system once these experts are dropped, which is what the growth was crowding out.
+    for (int round = 0; round < 8 && !ssd_cache_lru_.empty(); ++round) {
+        uint64_t avail = 0;
+        if (!available_memory_bytes(avail)) return;
+        if (avail == 0) return;
+        const uint64_t elsewhere = avail > ssd_cache_bytes_ ? avail - ssd_cache_bytes_ : 0;
+        if (elsewhere >= ssd_cache_headroom_) return;
+        uint64_t need = ssd_cache_headroom_ - elsewhere;
+        while (need > 0 && !ssd_cache_lru_.empty()) {
+            const SsdCacheNode victim = ssd_cache_lru_.front();
+            const uint64_t freed = drop_ssd_expert_locked(victim.layer, victim.expert, false);
+            need = freed >= need ? 0 : need - freed;
+        }
+    }
+}
+
+void FileExpertSource::note_file_expert(int64_t layer, int64_t expert) {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return;
+    const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    const uint64_t b = blob_bytes(layer);
+    std::lock_guard<std::mutex> g(ssd_cache_mu_);
+    if (!ssd_cache_on_.load(std::memory_order_relaxed)) return;
+    const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+    if (ssd_cache_map_.size() != n) {
+        ssd_cache_map_.assign(n, {ssd_cache_lru_.end(), 0});
+        ssd_cache_in_.assign(n, 0);
+        ssd_cache_lru_.clear();
+        ssd_cache_bytes_ = 0;
+        ssd_cache_tick_ = 0;
+        ssd_cache_headroom_tick_ = 0;
+    }
+    if (ssd_cache_in_[i]) {   // touched again: most recent, and its size is the layer's
+        auto it = ssd_cache_map_[i].first;
+        if (it != ssd_cache_lru_.end()) {
+            ssd_cache_lru_.splice(ssd_cache_lru_.end(), ssd_cache_lru_, it);
+        } else {
+            ssd_cache_in_[i] = 0;
+        }
+    }
+    if (!ssd_cache_in_[i]) {
+        ssd_cache_lru_.push_back(SsdCacheNode{layer, expert, b});
+        ssd_cache_map_[i] = {std::prev(ssd_cache_lru_.end()), 0};
+        ssd_cache_in_[i] = 1;
+        ssd_cache_bytes_ += b;
+    }
+    while (ssd_cache_budget_ != 0 && ssd_cache_bytes_ > ssd_cache_budget_ && !ssd_cache_lru_.empty()) {
+        const SsdCacheNode victim = ssd_cache_lru_.front();
+        (void) drop_ssd_expert_locked(victim.layer, victim.expert, false);
+    }
+    // The meminfo read is not free: the floor is checked every 32 touches, which is well under a decode step.
+    if (ssd_cache_headroom_ != 0 && (++ssd_cache_headroom_tick_ & 31u) == 0)
+        evict_ssd_cache_headroom_locked();
 }
 
 // ================================ THE ADAPTER ================================
