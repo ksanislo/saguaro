@@ -210,6 +210,8 @@ def test_config(cfg: dict, out_dir: Path, port: int, exe: str | None = None) -> 
     when one is given.  The config itself is only read.  Raises ValueError when a state path the rewrite
     set does not know still points under the install (install_state_refusal): the copy refuses to start
     rather than let the engine write into the production var dir."""
+    out_dir = Path(out_dir).resolve()        # absolute: the engine runs from the INSTALL's engines/qfn, so a
+                                             # relative folder landed inside the install (mortar/Paul 12-08)
     c = json.loads(json.dumps(cfg))          # a deep copy over JSON: what a config file can carry
     c.pop("api_key", None)
     c["port"] = int(port)
@@ -249,7 +251,7 @@ def test_config(cfg: dict, out_dir: Path, port: int, exe: str | None = None) -> 
 def ensure_slot_dir(cfg: dict, out_dir: Path) -> str:
     """save_restore.py needs the engine to save conversations: point the family's slot folder (or QFN's
     --session-dir) at the out folder, setting it when the config has none.  Returns the folder."""
-    out_dir = Path(out_dir)
+    out_dir = Path(out_dir).resolve()        # absolute, as in test_config
     fam = family_of(cfg)
     args = list(cfg.get("args") or [])
     if fam == "qfn":
