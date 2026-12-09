@@ -2,8 +2,12 @@
 // ple_auto.hpp), the pure half.  The engine's own half (generate.cpp: the facts read at start, the close and
 // reopen, the one log line) needs the model and the card; this module drives the rule with synthetic facts only.
 //
-// CPU only, no model, no GPU, no temp file: the decision is a function of five numbers.  Run: ./ple_auto_test
+// CPU only, no model, no GPU, no temp file: the decision is a function of five numbers.  PLAN-ple-auto-oom
+// adds the stock config's knobs: the expert RAM tier left on auto, whose size the decision counts - the same
+// clamp FileExpertSource's what-fits path sizes the tier with (expert_source.hpp's clamp_resident_budget,
+// inline so this module links the one definition the engine's decision calls).  Run: ./ple_auto_test
 #include "strata/core/ple_auto.hpp"
+#include "strata/core/expert_source.hpp"   // PLAN-ple-auto-oom: the tier's own clamp, the decision counts it with
 
 #include <cstdio>
 #include <cstdlib>
@@ -164,6 +168,72 @@ int main() {
         f.kv = 0;
         c = pa::decide(f);
         check(c.ram, "mangonel's shape (146 GB available, Qwen4's 10.73 GiB table): ram - the mode production runs by hand");
+    }
+
+    // ---- PLAN-ple-auto-oom: the stock config's knobs - the expert RAM tier left on auto --------------------
+    // When the config names no --resident-budget-gib, the tier is sized AFTER the decision (FileExpertSource's
+    // what-fits path: the RAM available there less the resident headroom and the clamp's 256 MiB) and it takes
+    // the RAM the PLE table already holds - the table's pages, unlocked when its lock failed, are reclaimable,
+    // so MemAvailable still counts them.  The decision counts the tier's auto size instead of 0: the SAME clamp
+    // the tier's path calls, which is what generate.cpp now hands over (the 1.3.5-rc1 gate's Paul box: the tier
+    // counted 0, the 10.73 GiB table chose ram on 19.96 GiB available, the tier pinned over it and the kernel
+    // OOM-killed the engine).  The fake hosts drive the rule with that figure, the way the engine does.
+    {
+        constexpr uint64_t HEADROOM = 4 * G;   // --resident-experts / --resident-budget-gib's resident headroom
+        // The auto tier's size on `available`: the clamp FileExpertSource's what-fits path sizes it with.
+        const auto auto_tier = [](uint64_t available) {
+            return strata::core::detail::clamp_resident_budget(
+                strata::core::FileExpertSource::kResidentWhatFits, available, ~uint64_t{0}, HEADROOM);
+        };
+        // Paul's P40 box, the evidence's shape rounded to whole GiB: 31 GiB of RAM, 20 GiB available at start
+        // (19.96 read), 1 GiB of committed K/V (0.74 read), Qwen4's 10.73 GiB IQ4_NL table, the tier on auto.
+        // The auto tier takes 20 - 4 - 0.25 = 15.75; the room is 20 - 15.75 - 1 - 4 < 0, so 0: direct, the
+        // line carrying the tier's size.  (Counted as 0 - the bug - the room was 15 and the box chose ram.)
+        pa::Facts f;
+        f.table_bytes = 160003584ull * 72;
+        f.row_bytes = 72;
+        f.available = 20 * G;
+        f.tier = auto_tier(f.available);
+        f.kv = 1 * G;
+        check(f.tier == 15 * G + (3 * G / 4), "the auto tier's size is the clamp's: 20 - 4 - 0.25 = 15.75 GiB");
+        auto c = pa::decide(f);
+        check(!c.ram, "a 31 GiB host with the stock knobs (the tier on auto): no room under the margin - direct");
+        check(c.why.find("15.75 GiB expert tier") != std::string::npos,
+              "the decision is printed with the tier's size in it (15.75 GiB, the auto size)");
+        check(c.row_cache == pa::kRowCacheFloorRows, "the direct arm's cache is the rule's floor (no room)");
+        std::printf("ple_auto_test: 31 GiB host, stock knobs (tier auto): %s\n", c.why.c_str());
+        // ... or ram with a tier small enough that the sum stays under available - margin: the same box with a
+        // 2 GiB tier named (the production shape - Paul's at 8 GiB): 10.73 + 2 + 1 = 13.73 stays under 16,
+        // the room is 13 and the table fits: ram.
+        f.tier = 2 * G;
+        c = pa::decide(f);
+        check(c.ram, "a tier small enough (2 GiB named) keeps the sum under available - margin: ram");
+        std::printf("ple_auto_test: 31 GiB host, 2 GiB tier named: %s\n", c.why.c_str());
+        // A 251 GiB host still chooses ram - the fix must not turn auto into never-ram.  The big boxes run no
+        // tier (every expert in VRAM; the setup writes none where the page cache holds them): Qwen4's table
+        // beside 1 GiB of K/V and the margin, 245 of room.
+        pa::Facts g;
+        g.table_bytes = 160003584ull * 72;
+        g.row_bytes = 72;
+        g.available = 250 * G;
+        g.tier = 0;
+        g.kv = 1 * G;
+        auto d = pa::decide(g);
+        check(d.ram, "a 251 GiB host with no tier still chooses ram");
+        std::printf("ple_auto_test: 251 GiB host, no tier: %s\n", d.why.c_str());
+        // ... and with a tier named that fits beside it (the production shape on a big box): ram too.
+        g.tier = 71 * G;
+        d = pa::decide(g);
+        check(d.ram, "a 251 GiB host with a 71 GiB tier named: the table still fits the room - ram");
+        // The consequence, pinned: a config that leaves the tier on auto counts the tier's what-fits size -
+        // the most it can take, the complement's own bytes being unknown at the decision - so the table goes
+        // direct even on a big host.  Conservative by design (the table is a cache: it never pushes the
+        // process over the machine's RAM); --ple-io ram or a named tier are the ways to ask for it in RAM.
+        g.tier = auto_tier(g.available);
+        g.kv = 1 * G;
+        d = pa::decide(g);
+        check(!d.ram, "the tier on auto counts its what-fits size even on a 251 GiB host: direct (conservative)");
+        std::printf("ple_auto_test: 251 GiB host, tier auto: %s\n", d.why.c_str());
     }
 
     std::printf("ple_auto_test: %d checks passed\n", checks);
