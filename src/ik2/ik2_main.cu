@@ -739,7 +739,11 @@ bool kv_relief(Model& M, size_t bytes, std::string& err, bool note, size_t* gave
             err.clear();
             return true;
         }
-        err = terr;   // (the first ask's why: what stopped the tier before the RAM gave is the story)
+        // (the review's N4: the SECOND ask's why - the stop that finally ended the tier - not the first ask's:
+        //  where the RAM gave and the tier then stopped elsewhere (kFloor at its quarter, the driver refusing
+        //  the unmaps), the first ask's "the host RAM would not pin" is stale.  kv_take sets err on every
+        //  false path this walk can reach, so terr2 is never empty here)
+        err = terr2;
         stop = stop2;
     }
     // 5. the drafter caches - the last room: its whole VRAM, drafting ends for this run
