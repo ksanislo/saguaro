@@ -7,6 +7,13 @@ release gate reads off a card run:
 
   parse_stall_lines - every 'saguaro batch: stall N ms: <step>' line, in order, with its step verbatim; ordinary
                       lines (BT / BDONE / INFO / the detector's start-up line) skipped; a fractional ms still parses;
+  TestReadLabels     - PLAN-gate-read-stall: the detector's read phase markers ("a prompt read", "a prompt read's
+                      piece", "a prompt read beside the slots", "prompt chunk beside") parse, and the gate names
+                      the read that held the batch - not the next wrapped operation to exit after it (the 1.3.5
+                      'turn save capture' mislabel);
+  TestIdleGap        - PLAN-gate-read-stall (a), CORRECTION 12-08 13:10: the workload's pause between one answer's
+                      end and the next request's admission is idle time, not a stall - it produces no detector line
+                      and the gate PASSes the run; a real gap after the pause still fails;
   worst / verdict   - PASS when no gap is over the gate, FAIL naming the worst over-gap and the step that held it;
                       a run with no stalls PASSes; the gate bar is exclusive (a gap exactly at it passes);
   report            - carries every detector line whatever the verdict, so a PASS still says what happened between
@@ -69,6 +76,88 @@ class TestParse(unittest.TestCase):
         log = "saguaro batch: stall 3000 ms: copy a slot's state into a slot (slot 13)\n"
         stalls = SG.parse_stall_lines(log)
         self.assertEqual(stalls[0].step, "copy a slot's state into a slot (slot 13)")
+
+
+class TestReadLabels(unittest.TestCase):
+    """PLAN-gate-read-stall TODO (3)+(4) + fix round (b): the detector names the prompt read that held the batch,
+    not the next wrapped operation to exit after it (the 1.3.5 mislabel: a 90K read held mortar 10 s and Paul 56 s
+    and the gap was named 'turn save capture').  The engine wraps the read itself - a whole read, each piece, and
+    the concurrent read's main loop - with these phase markers; a capped beside chunk (fix round (b): the chunk
+    stays under ~1 s while a slot answers) is named 'prompt chunk beside', the manager's label for the real 3.2 s
+    gap.  Pinned here off-card (mock engine lines) so the gate reports the read."""
+
+    READ_LABELS = ("a prompt read", "a prompt read's piece", "a prompt read beside the slots", "prompt chunk beside")
+
+    def test_every_read_label_parses(self):
+        for label in self.READ_LABELS:
+            stalls = SG.parse_stall_lines(f"saguaro batch: stall 9000 ms: {label}\n")
+            self.assertEqual(len(stalls), 1, label)
+            self.assertEqual(stalls[0].step, label)
+            self.assertAlmostEqual(stalls[0].ms, 9000.0)
+
+    def test_the_read_is_named_as_the_holder(self):
+        # the mortar shape: a long read held the batch while slots decoded, then the turn save ran.  The detector
+        # names the read (the operation that held), and the gate's verdict quotes it - not the save that followed.
+        log = (
+            "BT 0 5\n"
+            "saguaro batch: stall 10051 ms: a prompt read's piece\n"
+            "saguaro batch: stall 3176 ms: slot grow or end\n"
+            "BDONE 0 96 stop 12345.0\n"
+        )
+        stalls = SG.parse_stall_lines(log)
+        self.assertEqual([s.step for s in stalls], ["a prompt read's piece", "slot grow or end"])
+        ok, why = SG.verdict(stalls, 2000.0)
+        self.assertFalse(ok)                      # 10051 and 3176 are both over the 2 s gate
+        self.assertIn("10051", why)
+        self.assertIn("a prompt read's piece", why)   # the read is named, not 'turn save capture'
+        rep = SG.report(stalls, 2000.0)
+        self.assertIn("a prompt read's piece", rep)
+        self.assertIn("slot grow or end", rep)        # the under-cause line is still reported
+
+    def test_concurrent_read_label_names_the_read_beside(self):
+        # the read-beside path's own marker: if the windows cannot run beside the read, the gap names the read
+        stalls = SG.parse_stall_lines("saguaro batch: stall 56000 ms: a prompt read beside the slots\n")
+        self.assertEqual(stalls[0].step, "a prompt read beside the slots")
+        ok, why = SG.verdict(stalls, 2000.0)
+        self.assertFalse(ok)
+        self.assertIn("a prompt read beside the slots", why)
+
+
+class TestIdleGap(unittest.TestCase):
+    """PLAN gate-read-stall (a), CORRECTION 12-08 13:10: the three gaps that failed the 1.3.5 gate were the
+    workload's pause between one answer's end and the next request's admission - idle time the old detector
+    counted as a stall (Paul's 55,871 ms and 113,306 ms, mortar's 10,051 ms, each between one answer's end and
+    the next request's admission, nothing decoded in between).  The detector now counts a gap only while a slot
+    has an answer in progress (it restarts the gap at the admission that ends the pause), so the pause produces
+    no line and the gate PASSes the run - while a real gap after the pause still fails."""
+
+    def test_the_workload_pause_says_nothing_and_passes(self):
+        # the pause-era log: an answer ends, the engine sits idle for the agents' pause, the next request is
+        # admitted - no window ran and no slot answered in between, so the detector says nothing
+        log = (
+            "BDONE 3 966 stop 12345.0\n"
+            "INFO sess_event=parked\n"
+            "BT 2 1234\n"
+            "BDONE 2 966 stop 23456.0\n"
+        )
+        stalls = SG.parse_stall_lines(log)
+        self.assertEqual(stalls, [])
+        ok, why = SG.verdict(stalls, 2000.0)
+        self.assertTrue(ok)
+        self.assertIn("never stalled", why)
+
+    def test_a_real_gap_after_the_pause_still_fails(self):
+        # the pause ends at the next admission; a gap over the gate after it is the operation's own, and named
+        log = (
+            "BDONE 3 966 stop 12345.0\n"
+            "BT 2 1234\n"
+            "saguaro batch: stall 3176 ms: a prompt read's piece\n"
+        )
+        stalls = SG.parse_stall_lines(log)
+        self.assertEqual([s.ms for s in stalls], [3176.0])
+        ok, why = SG.verdict(stalls, 2000.0)
+        self.assertFalse(ok)
+        self.assertIn("3176", why)
 
 
 class TestVerdict(unittest.TestCase):

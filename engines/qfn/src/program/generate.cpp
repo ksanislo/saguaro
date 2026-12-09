@@ -524,6 +524,16 @@ struct BatchStallWatch {
     std::function<bool()> decoding;   ///< whether slots were decoding; null until the slots exist (nothing to stall)
     /// A batch window completed: the gap and the one-line latch reset.
     void window_done(Clock::time_point t) { last_window = t; armed = true; said = false; }
+    /// A new answer is admitted (PLAN gate-read-stall (a)): `was_idle` - no slot decoding and nothing in flight
+    /// until it - restarts the gap from the admission: the stretch since the last window was the workload's
+    /// pause, which is not a stall (CORRECTION 12-08 13:10: the gate's 55,871 / 113,306 / 10,051 ms gaps were
+    /// exactly this, counted against the first wrapped operation to exit after the next admission).  The one-line
+    /// latch restarts with it: the pause ended the stall period, so the next one is a new one and gets its line.
+    void answer_admitted(Clock::time_point t, bool was_idle) {
+        if (warn_ms <= 0) return;   // (the detector is off: nothing to keep)
+        last_window = strata::program::gap_anchor_after_admit(last_window, t, was_idle);
+        if (was_idle) said = false;
+    }
     /// A wrapped operation is on its way out: say the line if a stall is due now.
     void check(const char* phase) {
         if (warn_ms <= 0 || !armed) return;   // (off, or no window has run yet: the gap means nothing)
@@ -18525,6 +18535,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sl.draft_ready = true;
             }
             sl.reading = false;
+            // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
+            stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
             sl.active = true;
             std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens (copied in %.1f ms, the restore on its "
                                  "own thread)%s\n", b, (long long) j.ids.size(), ms, j.note.c_str());
@@ -20349,6 +20361,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
             sl = BSlot{};
             strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
+            // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
+            stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
             sl.active = true;
             sl.cache0 = drive.d.cache_hits;   // the request's own expert-cache figures (the tail of its BDONE)
             sl.look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
@@ -20536,6 +20550,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl = BSlot{};
             sl.checks = std::move(lane_kept);
             strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
+            // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
+            stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
             sl.active = true;
             sl.cache0 = drive.d.cache_hits;   // the request's own expert-cache figures (the tail of its BDONE)
             sl.look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
@@ -20806,7 +20822,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (cy_on && cy_held_n > 0)
                     std::fprintf(stderr, "saguaro batch: SAGUARO_READ_YIELD: the loan was lent again under held reads\n");
             }
-            const int64_t P = std::max<int64_t>(1, std::min(sp.chunk(), cy_on && cy_chunk > 0 ? std::min(piece, cy_chunk) : piece));
+            int64_t P = std::max<int64_t>(1, std::min(sp.chunk(), cy_on && cy_chunk > 0 ? std::min(piece, cy_chunk) : piece));
+            // PLAN gate-read-stall (b), REVIEW-RESULT F2: the real 3.2 s gap's chunk went through THIS admission
+            // path - the "KV staged" line the manager's finding dates it by is printed by this run's finish, not by
+            // read_part's PP line - and (b)'s cap in read_part's piece loop does not reach the pieces enqueued here
+            // (queue_pieces / br_feed / cy_feed all cut by P).  While >= 1 slot has an answer in progress, the same
+            // beside_chunk rule caps them; at sizing time nothing of this run has been measured (the pieces are cut
+            // before any is read), so the conservative unmeasured default stands in - 512 tok/s, under the slowest
+            // rate the gate's hosts measured, so one piece stays well under ~1 s on both.  A run that starts while
+            // nothing answers keeps the big chunk (the plan: a solo read keeps the big chunk).  The cap is the pure
+            // rule with constants (batch_read.hpp), not a knob; SAGUARO_SLOT_ADMIT_CHUNK stays the static loan bound
+            // it is.
+            if (batch_on()) P = strata::program::beside_chunk(P, 0.0);
             auto take = [&](const std::string& l) -> bool {
                 auto j = std::make_unique<AdmJob>();
                 if (!adm_parse(l, j->r) || j->r.slot < 0 || j->r.slot >= (int) bs.size()) {
@@ -21163,6 +21190,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                 sl = BSlot{};
                 strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
+                // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
+                stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
                 sl.active = true;
                 sl.cache0 = drive.d.cache_hits;   // the request's own expert-cache figures (the tail of its BDONE)
                 sl.look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
@@ -24848,9 +24877,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // the expert source recycles the buffers it hands out (the GGUF in place, an unbuffered source, the
                 // I/O read-ahead: one thread at a time).  Pictures are read the usual way (their rows go up through
                 // pinned slots of a size known only then).
-                static const bool pr_conc = [&] {
-                    const char* v = std::getenv("SAGUARO_PIPED_CONCURRENT");
-                    if (v == nullptr || std::atoi(v) == 0) return false;
+                // The concurrent read's blockers: the first reason the read cannot run on a thread of its own, or
+                // nullptr when it can.
+                static const char* const conc_off = [&] {
                     auto env_on = [](const char* k) {
                         const char* x = std::getenv(k);
                         return x != nullptr && std::atoi(x) != 0;
@@ -24865,8 +24894,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (int r = 0; r < 3; ++r) s.helper_caches |= o.expert_cache_remote[(size_t) r] > 0;
                     s.staged_source = srcp == &src && src.stages_blobs();
                     s.other_source = srcp != &src && srcp != &arena_src;
-                    if (const char* why = strata::program::concurrent_read_off(s)) {
-                        std::fprintf(stderr, "saguaro batch: SAGUARO_PIPED_CONCURRENT is off beside %s\n", why);
+                    return strata::program::concurrent_read_off(s);
+                }();
+                static const bool pr_conc = [&] {
+                    const char* v = std::getenv("SAGUARO_PIPED_CONCURRENT");
+                    if (v == nullptr || std::atoi(v) == 0) return false;
+                    if (conc_off != nullptr) {
+                        std::fprintf(stderr, "saguaro batch: SAGUARO_PIPED_CONCURRENT is off beside %s\n", conc_off);
                         return false;
                     }
                     return true;
@@ -25057,6 +25091,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                         bool pend_said = false;           // (the "a read cannot settle in 0.5 s" line is said once)
                         while (!done.load(std::memory_order_acquire)) {
                             vlen_consume();   // review 4: take a lend the reader read now (this loop owns stdin meanwhile)
+                            // PLAN-no-hard-stalls: the read is the operation that can hold the loop while it runs -
+                            // if no window can run beside it (a slot held out for its backing, a group waiting), the
+                            // gap grows and this line names the read, not the next wrapped operation to exit after
+                            // it (the gate's 1.3.5 mislabel: 'turn save capture' was named after a 90K read had
+                            // held the batch for 10 s)
+                            stall_watch.check("a prompt read beside the slots");
                             const bool decoding = pump_ok && (batch_on() || pipe_inflight());
                             if (decoding) pump_ok = pump(true);
                             // review 4 point 2: a step the read on CUDA0 keeps from its settle is said once after 0.5 s
@@ -25225,11 +25265,39 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 }
                 int64_t piece = piece_now();
-                if (piece <= 0) return run1(a0, b0);
+                // PLAN-no-hard-stalls: the read itself is wrapped, so the line names the read instead of the next
+                // wrapped operation to exit after it (the gate's 1.3.5 mislabel: a 90K read held the batch 10 s on
+                // mortar and 56 s on Paul and the gap was named 'turn save capture', the save at the request's end)
+                if (piece <= 0) {
+                    BatchStallPhase _stp(stall_watch, "a prompt read");   // PLAN-no-hard-stalls: phase marker
+                    return run1(a0, b0);
+                }
+                // PLAN gate-read-stall (b), MANAGER FINDING 12-08 13:20: the real 3.2 s gap of the 1.3.5 gate was
+                // one 16K prompt chunk read beside live slots - the slots get a window only between chunks.  While
+                // >= 1 slot has an answer in progress, the read's chunk is capped to ~1 s at the read's own
+                // measured rate (beside_chunk, batch_read.hpp - the GLM precedent SAGUARO_GLM_PREFILL_BESIDE's
+                // rule); a solo read (nothing answering) keeps the big chunk.  The planned grid stands (a
+                // --prefill-pipe plan's chunks are the plan's) and the pipelined groups' pieces are sized by
+                // SAGUARO_PIPED_READ_PIECE - neither is capped here.  A capped piece is labelled 'prompt chunk
+                // beside' (the manager's label for the gap: the 3.2 s one's old label 'slot grow or end' named
+                // the wrong step).
+                const auto t_beside = Clock::now();
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t r = std::min(b0, q + piece);
+                    int64_t piece_i = piece;
+                    bool capped = false;
+                    if (!piped && !planned && batch_on()) {
+                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_beside).count();
+                        const double rate = q > a0 ? (double) (q - a0) * 1000.0 / ms : 0.0;
+                        piece_i = strata::program::beside_chunk(piece, rate);
+                        capped = piece_i < piece;
+                    }
+                    const int64_t r = std::min(b0, q + piece_i);
                     const auto tq = Clock::now();
-                    if (!run1(q, r)) return false;
+                    {   // (the guard ends with the piece: the decode budget below runs windows that would reset the
+                         // gap and hide a piece that held the batch)
+                        BatchStallPhase _stp(stall_watch, capped ? "prompt chunk beside" : "a prompt read's piece");
+                        if (!run1(q, r)) return false;
+                    }
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     if (pr_on && r < b0) pr_prev_piece_ms = piece_ms;
                     const int64_t piece_tokens = r - q;
@@ -27565,6 +27633,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // PLAN-slot-takeover-stall: with the handoff off this thread the slot joins when its restore
                     // lands (takeover_land): until then it is reading - no window pads it, no settle, park or
                     // reclaim fits it - and not active.
+                    // PLAN gate-read-stall (a), REVIEW-RESULT F1: the serial read's slot joins the batch here - the
+                    // fifth site a slot goes active ((a) covered the four `= true` sites: the takeover's landing and
+                    // the three admissions).  With the handoff on the slot stays reading until it lands
+                    // (takeover_land, covered), so the reset is for !takeover only: without it, a serial-path
+                    // request read during an idle stretch carries the whole pause into the first check after the
+                    // slot goes active (the next no-line iteration's elastic-idle tick names it).
+                    if (!takeover)
+                        stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
                     sl.active = !takeover;
                     sl.reading = takeover;
                     sl.cache0 = drive.d.cache_hits;   // the request's own expert-cache figures (the tail of its BDONE)

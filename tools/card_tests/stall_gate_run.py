@@ -208,7 +208,14 @@ def main(argv: list[str] | None = None) -> int:
     # SAGUARO_TEST_EXE names the candidate engine (the shape p40_repeatability.py / dflash_vs_mtp.py use): without
     # it the run would silently measure the INSTALLED engine, and the gate could never pass or fail this branch.
     exe = CR.test_exe(cfg)
-    test = CR.test_config(cfg, out, a.port, exe=exe)
+    try:
+        test = CR.test_config(cfg, out, a.port, exe=exe)
+    except ValueError as e:
+        # PLAN gate-read-stall item 5: the test copy writes NOTHING into the standard install - a state
+        # path left under the install's var/ (or a folder the live config names its state in) refuses the
+        # start here, before the server is started (cardrun.install_state_refusal)
+        print(f"stall gate: {e}", file=sys.stderr)
+        return 2
     targs = test.setdefault("args", [])
     if "--batch" in targs:
         i = targs.index("--batch") + 1

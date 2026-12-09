@@ -9,6 +9,13 @@ What a test copy is (the same surgery tools/card_tests/layer_pause.sh does with 
   * its OWN session / slot folder - a --session-dir in args (QFN) or the family's slot-dir env
     (SAGUARO_HY4_SLOT_DIR, SAGUARO_MM3_SLOT_DIR, SAGUARO_IK2_SLOT_DIR, SAGUARO_DS4_SLOT_DIR) moves under the out
     folder too, so the check never reads or writes the live box's saved conversations;
+  * its OWN expert profile and learned-state files - the "expert_profile_save" key, the
+    --expert-profile-save argument and the state env (STATE_ENV: the GLM family's usage and cpu-lane cal,
+    Hy4's cpu-lane/route/draft/hot files, Inkling 2's drafting choice and lt picks) move under the out
+    folder (PLAN gate-read-stall item 5: on mortar the gate's test copy saved the expert profile into the
+    production var dir) - and a state path the rewrite set does not know that still points under the
+    install's var/ or a folder the live config names its state in REFUSES the start
+    (install_state_refusal): the test copy writes NOTHING into the standard install;
   * NO api_key - the readiness poll and the requests send none;
   * the port on the command line (--port), not only in the config.
 
@@ -50,6 +57,17 @@ ROOT = Path(__file__).resolve().parents[2]
 SLOT_ENV = {"hy4": "SAGUARO_HY4_SLOT_DIR", "minimax": "SAGUARO_MM3_SLOT_DIR", "ik2": "SAGUARO_IK2_SLOT_DIR",
             "deepseek": "SAGUARO_DS4_SLOT_DIR"}
 
+# The learned-state files a config can name besides the conversations (PLAN gate-read-stall item 5, ADDED
+# 12-08: the gate's test copy must write NOTHING into the standard install - on mortar it saved the expert
+# profile into the production var dir).  Each is a file the engine WRITES (the GLM family's usage and
+# cpu-lane cal, Hy4's cpu-lane/route/draft/hot files, Inkling 2's drafting choice and lt picks); the test
+# copy moves every one under its own out folder.  The conversations are SLOT_ENV and --session-dir; the
+# expert profile is the "expert_profile_save" key (and the --expert-profile-save argument); the log is
+# "log".  What is left is the backstop: install_state_refusal refuses a copy that still points under the
+# install.
+STATE_ENV = ("SAGUARO_GLM_USAGE", "SAGUARO_GLM_CPU_CAL", "SAGUARO_HY4_Q4X_FILE", "SAGUARO_HY4_ROUTE_FILE",
+             "SAGUARO_HY4_DRAFT_FILE", "SAGUARO_HY4_HOT_FILE", "SAGUARO_IK2_DRAFT_FILE", "SAGUARO_IK2_LT_STORE")
+
 # the turn-end marker each family answers with (serve/server.py's stop lists): the text that must NOT
 # appear in an answer that ended naturally (end_marker.py).  hy4's carries the pack's tag (<｜hy_end:..｜>),
 # which no fixed string can name - end_marker.py also fails any answer that leaks a "<|" ... "|>" token.
@@ -88,9 +106,110 @@ def test_exe(cfg: dict, env: dict | None = None) -> str | None:
     return str(p)
 
 
+def _under_out(value: str, out_dir: Path) -> str:
+    """A state path moved under the out folder, keeping its file name (the copy's own folder is where its
+    state goes: PLAN gate-read-stall item 5)."""
+    name = Path(str(value)).name
+    return str(Path(out_dir) / (name if name else "state"))
+
+
+def _resolved_path(value: str, root: Path) -> Path:
+    p = Path(str(value))
+    return p if p.is_absolute() else root / p
+
+
+def _is_path_like(value: str) -> bool:
+    """A value that looks like a path (a bare flag or a number is not one)."""
+    s = str(value)
+    return s.startswith(("/", "~")) or "/" in s or "\\" in s
+
+
+def _state_arg_values(args: list, flag: str) -> list:
+    """The value a state argument carries (a bare flag at the end carries none: the config's own bad shape,
+    left for the engine's words, as --session-dir's is)."""
+    out = []
+    args = list(args)
+    for i, a in enumerate(args):
+        if a == flag and i + 1 < len(args) and not str(args[i + 1]).startswith("-"):
+            out.append(str(args[i + 1]))
+    return out
+
+
+def _live_state_values(cfg: dict) -> list:
+    """Every state path the LIVE config carries: its log, the expert profile (key and argument), the
+    conversations (--session-dir, the slot-folder env) and the learned-state files (STATE_ENV)."""
+    vals = []
+    for key in ("log", "expert_profile_save"):
+        v = cfg.get(key)
+        if isinstance(v, str) and v.strip():
+            vals.append(v)
+    args = cfg.get("args") or []
+    vals += _state_arg_values(args, "--session-dir") + _state_arg_values(args, "--expert-profile-save")
+    env = cfg.get("env") or {}
+    for fam, var in SLOT_ENV.items():
+        for key in (var, var.removeprefix("SAGUARO_")):   # the engines read both spellings
+            if env.get(key):
+                vals.append(str(env[key]))
+    for key in STATE_ENV:
+        if env.get(key):
+            vals.append(str(env[key]))
+    return vals
+
+
+def install_state_refusal(tc: dict, live: dict, out_dir: Path) -> str:
+    """'' when the test copy `tc` (test_config's output from the live config `live`) names no state path under
+    the install: the install's var/ (ROOT/var - server.py's VAR_DIR, the production var dir: mortar 12-08's
+    gate run saved the expert profile into it) or any folder the live config names its own state in (the
+    parents of the state paths `live` carries).  PLAN gate-read-stall item 5: the gate's test copy writes
+    NOTHING into the standard install.  test_config rewrites every state path it knows under the out folder
+    first; this is the backstop for the ones it does not know - the start is refused, naming the first path
+    left under the install, instead of letting the engine write into it.  The copy's own out folder is
+    exempt (that is where its state goes)."""
+    root = ROOT
+    out = _resolved_path(str(out_dir), root)
+    var = root / "var"
+    live_dirs = {_resolved_path(v, root).parent for v in _live_state_values(live)}
+
+    def under(p: Path, x: Path) -> bool:
+        return p == x or x in p.parents
+
+    def check(where: str, value) -> str:
+        if not _is_path_like(value):
+            return ""
+        p = _resolved_path(value, root)
+        if under(p, out):
+            return ""                                   # the copy's own folder
+        if under(p, var):
+            return f"{where} still points into the install's var dir: {value}"
+        for d in sorted(live_dirs):
+            if under(p, d):
+                return f"{where} still points into a folder the live config names its state in: {value}"
+        return ""
+
+    for key in ("log", "expert_profile_save"):
+        if key in tc:
+            why = check(f'the config\'s "{key}"', tc[key])
+            if why:
+                return why
+    for flag in ("--session-dir", "--expert-profile-save"):
+        for v in _state_arg_values(tc.get("args") or [], flag):
+            why = check(f"the argument {flag}", v)
+            if why:
+                return why
+    for k, v in (tc.get("env") or {}).items():
+        why = check(f'the environment\'s {k}', v)
+        if why:
+            return why
+    return ""
+
+
 def test_config(cfg: dict, out_dir: Path, port: int, exe: str | None = None) -> dict:
-    """The test copy of a run config: its own log and session/slot folder under out_dir, no api_key, the
-    port set, and the exe moved to the TEST build when one is given.  The config itself is only read."""
+    """The test copy of a run config: its own log, session/slot folder and learned-state files under
+    out_dir (the expert profile - the "expert_profile_save" key and the --expert-profile-save argument -
+    included: PLAN gate-read-stall item 5), no api_key, the port set, and the exe moved to the TEST build
+    when one is given.  The config itself is only read.  Raises ValueError when a state path the rewrite
+    set does not know still points under the install (install_state_refusal): the copy refuses to start
+    rather than let the engine write into the production var dir."""
     c = json.loads(json.dumps(cfg))          # a deep copy over JSON: what a config file can carry
     c.pop("api_key", None)
     c["port"] = int(port)
@@ -100,16 +219,30 @@ def test_config(cfg: dict, out_dir: Path, port: int, exe: str | None = None) -> 
         i = args.index("--session-dir")
         if i + 1 < len(args):                # a bare --session-dir is the config's own bad shape: leave
             args[i + 1] = str(Path(out_dir) / "sessions")   # it for the engine's words, do not IndexError
+    for i, a in enumerate(args):
+        # the expert profile the engine saves to (a bare flag at the end is the config's own bad shape: left
+        # for the engine's words, as --session-dir's is)
+        if a == "--expert-profile-save" and i + 1 < len(args) and not str(args[i + 1]).startswith("-"):
+            args[i + 1] = _under_out(args[i + 1], out_dir)
     c["args"] = args
+    save = c.get("expert_profile_save")
+    if isinstance(save, str) and save.strip():
+        c["expert_profile_save"] = _under_out(save, out_dir)
     env = dict(c.get("env") or {})
     for fam, var in SLOT_ENV.items():
         for key in (var, var.removeprefix("SAGUARO_")):   # the engines read both spellings
             if env.get(key):
                 env[key] = str(Path(out_dir) / "sessions")
+    for key in STATE_ENV:                    # the learned-state files (usage, cpu-lane cal, ...)
+        if env.get(key):
+            env[key] = _under_out(env[key], out_dir)
     if env:
         c["env"] = env
     if exe:
         c["exe"] = exe
+    why = install_state_refusal(c, cfg, out_dir)
+    if why:
+        raise ValueError(f"the test copy would write into the install - refusing to start: {why}")
     return c
 
 
