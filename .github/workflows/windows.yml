@@ -67,7 +67,7 @@ jobs:
       # vcvars64.bat
       - uses: ilammy/msvc-dev-cmd@v1
       # the setup's own configure (saguaro.py compile_engine): the top project with -DSAGUARO_QFN=ON, which builds
-      # engines/qfn as its external project (<build>/qfn/saguaro-qfn.exe + strata_kq*.dll; on Windows with the AVX2
+      # engines/qfn as its external project (<build>/qfn/saguaro-qfn.exe + saguaro_kq*.dll; on Windows with the AVX2
       # floor and no test programs - CMakeLists.txt's saguaro-qfn block), and saguaro-hy4 beside it (the CMake target
       # maya-hy4) - the two engines the Windows setup offers since 1.3.5 besides GLM / DeepSeek / MiniMax
       - name: Configure (the setup's line)

@@ -21,6 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.5 (unreleased)
 
+- **QFN's kernel libraries are named libsaguaro_kq\*.** The K-quant MMQ prompt kernels load from `libsaguaro_kq.so` + `libsaguaro_kq_tab.so` beside the engine (`saguaro_kq*.dll` on Windows; the CMake targets are `saguaro_kq` / `saguaro_kq_tab`): our own build artifacts carry our name now. A rebuild removes an older install's copies from beside the engine so they are never loaded, and a build without the file leaves the K-quant experts on the FP16 prompt path, as before.
 - **Windows: Qwen4-35B-A3B, Qwen3.8-Flash-Next and Hy4-Flash can be set up on Windows (source build).** `START-SAGUARO.bat` builds their engines with MSVC (NVIDIA) or AMD's HIP SDK; the setup says they are written for Windows and not yet built or run on a Windows PC until the first runs pass. QFN's conversation memory grows with the conversation on Windows too, and reads Windows' memory pressure.
 
 ### Saguaro 1.3.4 (2026-12-06)
