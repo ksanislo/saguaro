@@ -438,6 +438,68 @@ class UpdateWithAPictureReader(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_GIT, "git is not installed")
+class UpdateKeepsTheEngineFromBefore(unittest.TestCase):
+    """(1.3.5-rc4's Mac gate: a failed engine compile during --update left NO engine.  The build's own steps take
+    the folder they rebuild with them - a linker deletes its target before writing it, and fresh_qfn_build drops a
+    whole build folder whose cache names the old STRATA_* options - so the copy from before kept BESIDE the engine
+    (the old `.update-prev`, inside the build folder) could be gone by the time the failed build's rollback needed
+    it, and "the engine from before is back in place" was a message with nothing to put back.  The update now keeps
+    the engine from before AND the runtime libraries beside it (QFN's K-quant MMQ's, which the engine dlopens from
+    its own folder) at the build folder's own root - UPDATE_PREV_DIR, out of the build's reach - and restores them.
+    This fakes the build that fails worst: one that deletes the engine's whole folder, leaves a partial output, and
+    exits 1.  No GPU, no real compile: the build is replaced.)"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.inst = FakeInstall(self.tmp / "prod", models=())        # (no glm/ds4: a Qwen3.8-Flash-Next install)
+        self.qdir = self.inst.build / "qfn"
+        self.qdir.mkdir()
+        self.exe = self.qdir / "saguaro-qfn"
+        self.exe.write_bytes(b"engine-qfn-before")
+        self.kq = self.qdir / "libstrata_kq.so"                       # (the K-quant MMQ's, beside the engine)
+        self.kq.write_bytes(b"kq-lib-before")
+        self.kqtab = self.qdir / "libstrata_kq_tab.so"
+        self.kqtab.write_bytes(b"kq-tab-lib-before")
+        self.inst.configs["qfn"] = self.inst.root / "saguaro-qfn.json"
+        self.inst.configs["qfn"].write_text(json.dumps(
+            {"exe": str(self.exe), "gpu": [0], "model_name": "qwen38-flash-next"}))
+        self.inst.write_stamp({"src": "old", "archs": ["75"], "nvcc": str(self.inst.nvcc), "gpu_ids": [0],
+                               "llama": str(self.inst.root / "llama"), "targets": ["maya"]})
+
+    def run_update_captured(self):
+        import contextlib
+        warns, oks = [], []
+        with contextlib.ExitStack() as stack:
+            for p in self.inst.patches([]):
+                stack.enter_context(p)
+            stack.enter_context(patch.object(SG, "compile_engine", side_effect=self.failing_build))
+            stack.enter_context(patch.object(SG, "say"))
+            stack.enter_context(patch.object(SG, "ok", side_effect=oks.append))
+            stack.enter_context(patch.object(SG, "warn", side_effect=warns.append))
+            rc = SG.do_update(self.inst.args())
+        return rc, warns, oks
+
+    def failing_build(self, *args, **kwargs):
+        shutil.rmtree(self.qdir, ignore_errors=True)      # (the build takes its whole folder with it: the
+        self.qdir.mkdir()                                  #  linker's target deletion, fresh_qfn_build's drop)
+        self.exe.write_bytes(b"partial")                   # (the partial output the failed link left behind)
+        raise SystemExit(1)                                # (fail()'s exit: the build stopped)
+
+    def test_a_build_that_deletes_its_folder_keeps_the_engine_and_its_libraries(self):
+        rc, warns, oks = self.run_update_captured()
+        self.assertEqual(rc, 1)                                           # (the update did not happen)
+        self.assertEqual(self.exe.read_bytes(), b"engine-qfn-before")      # (the engine from before, byte-identical,
+        self.assertEqual(self.kq.read_bytes(), b"kq-lib-before")           #  over the partial the build left)
+        self.assertEqual(self.kqtab.read_bytes(), b"kq-tab-lib-before")    # (its K-quant library set is back too)
+        # (the message is true: the engine IS back in place, not a claim - and the run does not say it could not be)
+        self.assertTrue(any("the engine from before is back in place" in w for w in warns), warns)
+        self.assertFalse(any("could not be put back" in w for w in warns), warns)
+        self.assertFalse((self.inst.build / SG.UPDATE_PREV_DIR).exists())   # (the staging folder is cleaned up)
+        self.assertFalse(list(self.inst.build.glob("*.update-prev")))       # (no copy left beside the engine)
+
+
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
 class UpdateWithAnEngineInUse(unittest.TestCase):
     """(H: the stock update path on Windows - START-SAGUARO.bat --update: a running engine .exe cannot be
     replaced in place there, though it can be renamed, so --update moves the one from before aside
