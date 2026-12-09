@@ -112,6 +112,33 @@ inline uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uin
     return room > margin ? room - margin : 0;
 }
 
+/// PLAN-ple-auto-oom2: the host RAM bytes the engine's expert RAM takes for THIS config - the one figure the
+/// --ple-io auto decision counts (generate.cpp), computed BEFORE the decision with the tier's own sizing functions,
+/// so the decision line's "less the X GiB expert tier" is the real number and nothing is counted twice by formula:
+///   * a budget named (--resident-budget-gib N, after the cap generate.cpp applies above the decision): N;
+///   * the resident mode left on auto (no --resident-budget-gib): the what-fits clamp - the size
+///     pin_cache_complement's soft retry takes (available less the headroom and the clamp's 256 MiB);
+///   * no resident mode and no --mmap-experts - the stock config's shape: the expert ARENA, every expert in one RAM
+///     arena, the layout's total bytes plus one blob of slack (the same figure ArenaExpertSource::open's #633 check
+///     uses).  The 1.3.5-rc2 gate's Paul box took this shape with no resident flag at all: the decision counted 0,
+///     the 10.73 GiB table chose ram on 15.29 GiB of room, the arena then loaded over it and the kernel OOM-killed
+///     the engine (anon-rss 21.99 GB);
+///   * --mmap-experts with no budget: 0 - the file cache IS the tier, nothing is claimed up front.
+/// `expert_bytes` / `max_blob` are the loaded expert layout's figures (0 when the layout is not loaded, or the model
+/// has no experts: the arena's claim is then unknown and counted as 0, as before).  Inline in the header so every
+/// caller shares the ONE definition - the decision, the CPU tests and (through the clamp) the tier's own sizing.
+inline uint64_t expert_tier_want(bool resident_cpu_experts, uint64_t resident_budget, bool mmap_experts,
+                                 uint64_t expert_bytes, uint64_t max_blob,
+                                 uint64_t physical, uint64_t commit, uint64_t headroom) {
+    if (resident_budget > 0) return resident_budget;   // the named tier (its cap is the caller's, applied above)
+    if (!resident_cpu_experts) {
+        if (mmap_experts) return 0;                    // the file cache is the tier
+        return expert_bytes > 0 ? expert_bytes + max_blob : 0;   // the arena: every expert in RAM
+    }
+    // the auto tier: FileExpertSource::kResidentWhatFits (~0ull) through the same clamp its path calls
+    return clamp_resident_budget(~uint64_t{0}, physical, commit, headroom);
+}
+
 /// #1250: one cudaHostAlloc of the whole page-locked complement has no way back when the kernel does not give the
 /// pages as fast as the driver takes them (the process is OOM-killed, even with MemAvailable high: clean file cache
 /// that cannot be reclaimed at that moment).  `free_now` is MemFree (pages that are really free), `bytes` the

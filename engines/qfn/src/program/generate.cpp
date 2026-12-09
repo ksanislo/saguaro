@@ -7185,22 +7185,25 @@ int main(int argc, char** argv) {
         // Windows the commit capacity beside it)
         const bool hm_ok = strata::core::detail::host_available_memory(hm);
         if (hm_ok) pf.available = std::min(hm.available, hm.commit);
-        pf.tier = o.resident_budget;
-        // PLAN-ple-auto-oom: when the config leaves the expert RAM tier on auto - the resident mode is on
-        // (--resident-cpu-experts / --resident-experts) and --resident-budget-gib was not given - the tier
-        // is sized AFTER this decision: FileExpertSource's what-fits path takes the RAM available there less
-        // the resident headroom and the clamp's 256 MiB, and it takes the RAM the PLE table already holds
-        // (the table's pages, unlocked when its lock failed, are reclaimable: MemAvailable still counts them
-        // - a 31 GB PC chose ram on 19.96 GiB available with the tier counted as 0, the table then loaded
-        // and the tier pinned over it, and the kernel OOM-killed the engine).  The decision counts what the
-        // tier WILL take, not 0: the tier's own sizing - the same clamp its what-fits path calls, on the same
-        // figures - so one plan covers both.  The rule (memory: context-wins-over-caches): K/V first, then
-        // the caches; the PLE table in RAM is a cache - it never pushes the process over the machine's RAM.
-        // The complement's own bytes are not known here (the GPU cache fills below), so the figure counted is
-        // the most the auto tier can take; an unreadable RAM keeps the tier's want at 0, as before.
-        if (pf.tier == 0 && o.resident_cpu_experts && hm_ok)
-            pf.tier = strata::core::detail::clamp_resident_budget(
-                strata::core::FileExpertSource::kResidentWhatFits, hm.available, hm.commit, o.resident_headroom);
+        // PLAN-ple-auto-oom / PLAN-ple-auto-oom2: the decision counts the host RAM the engine's expert RAM WILL
+        // take for this config, not 0 - the tier is sized AFTER this decision, and it takes the RAM the PLE table
+        // already holds (the table's pages, unlocked when its lock failed, are reclaimable: MemAvailable still
+        // counts them).  ONE function (expert_source.hpp's expert_tier_want) gives the figure for every config
+        // shape, the tier's own sizing sharing it, so the log line's "less the X GiB expert tier" is the real
+        // number: the named budget (--resident-budget-gib, capped above); the what-fits clamp when the resident
+        // mode is on and no budget was given (the rc1 gate's Paul box: counted 0 there, the 10.73 GiB table chose
+        // ram on 19.96 GiB available, the tier pinned over it and the kernel OOM-killed the engine); or - the
+        // STOCK config's shape, no resident flag and no --mmap-experts (rc2's Paul box, same kill: anon-rss
+        // 21.99 GB) - the expert ARENA's whole load, every expert in one RAM arena (the layout's bytes plus one
+        // blob of slack, the figure ArenaExpertSource::open's #633 check uses); --mmap-experts with no budget
+        // claims nothing up front (the file cache is the tier).  The rule (memory: context-wins-over-caches):
+        // K/V first, then the caches; the PLE table in RAM is a cache - it never pushes the process over the
+        // machine's RAM.  The auto tier's own bytes are not known here (the GPU cache fills below), so the figure
+        // counted is the most it can take; an unreadable RAM keeps the want at 0, as before.
+        pf.tier = strata::core::detail::expert_tier_want(
+            o.resident_cpu_experts, o.resident_budget, o.mmap_experts,
+            strata::kernels::cpu::expert_layout().total, strata::kernels::cpu::expert_layout().max_blob,
+            hm.available, hm.commit, o.resident_headroom);
         pf.kv = strata::core::resident::committed_kv_bytes(strata::core::qsa_kv_host_bytes(),
                                                            strata::core::qsa_kv_host_step_bytes());
         const auto ch = strata::core::pleauto::decide(pf);
