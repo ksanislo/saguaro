@@ -834,8 +834,26 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     return strata::metal_engine::window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_,
                                              err);
 #endif
-    if (max_t < 2 || max_t > strata::kernels::kVerifyMaxT || max_t > strata::kernels::cpu::MAXT) {
-        err = "verify: the window must hold 2.." + std::to_string(strata::kernels::kVerifyMaxT) + " tokens";
+    // burst-b1 (SAGUARO_BURST_WIDE): the wide window's cap; off, the ceiling is kVerifyMaxT as before.
+    const int cap_t = strata::kernels::burst_wide_on() ? strata::kernels::kVerifyWideMaxT : strata::kernels::kVerifyMaxT;
+    if (max_t < 2 || max_t > cap_t || max_t > strata::kernels::cpu::MAXT) {
+        err = "verify: the window must hold 2.." + std::to_string(cap_t) + " tokens";
+        return false;
+    }
+    // The device plan's entries (resident_plan_kernel: one thread per row x top-k, kResidentPlanEntries) bound
+    // the wide window per geometry: Qwen4's 64 x 8 fits exactly (burst-b2; 16 x 8 before), a 10-expert
+    // geometry's 64 x 10 would not - refused here, not dropped.
+    if (max_t > strata::kernels::kVerifyMaxT &&
+        (int64_t) max_t * (int64_t) ss.k > strata::kernels::kResidentPlanEntries) {
+        err = "verify: a wide window's device plan needs at most " + std::to_string(strata::kernels::kResidentPlanEntries) +
+              " entries (rows x top-k); this geometry's top-k does not fit one";
+        return false;
+    }
+    // burst-b1: the s2 grouped expert path holds 8 entries per expert group (GMAX, s2_expert_grouped.cu); a
+    // wide window's rows could exceed it, so the wide window needs the native expert kernels - which walk a
+    // group's entries at run time (iq_kernels.cu).
+    if (max_t > strata::kernels::kVerifyMaxT && !strata::kernels::cpu::expert_layout().native) {
+        err = "verify: a wide window needs the native expert kernels (the s2 grouped path holds 8 entries per expert group)";
         return false;
     }
     if (hits.d_res == nullptr || hits.cache_base == nullptr || hits.blob <= 0) {
@@ -886,7 +904,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
-              mapped((size_t) strata::kernels::kVerifyMaxT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
+              mapped((size_t) strata::kernels::kVerifyWideMaxT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
                      (void**) &m_nf_) &&
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
               mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
@@ -1027,9 +1045,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); xn_ = b.take<float>(T * HC * N);
-        xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T));
-        sh_xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes(max_in, (int) T));
-        xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::max(4, (int) T)));   // 147-verify: 5-8 columns too
+        // burst-b1: the q8_1 images hold the wide window's T columns - native_q8_1_bytes()'s ncols check stops
+        // at 8, so the size is T columns of one (the same bytes the call would size: ncols * n_in/32 * 36).
+        // xil_ stays within the interleaved form's 8 columns (the IL kernels never run past them).
+        xq_ = b.take<uint8_t>((size_t) T * strata::kernels::native_q8_1_bytes(max_in, 1));
+        sh_xq_ = b.take<uint8_t>((size_t) T * strata::kernels::native_q8_1_bytes(max_in, 1));
+        xil_ = b.take<uint8_t>(strata::kernels::native_q8_1_il_bytes(max_in, std::min(8, std::max(4, (int) T))));   // 147-verify: 5-8 columns too
         qkv_L_ = b.take<float>(nG * T * C); h_L_ = b.take<float>(nG * T * C);
         gate_L_ = b.take<float>(nG * T * HV); beta_L_ = b.take<float>(nG * T * HV);
         z_ = b.take<float>(T * ZV); y_ = b.take<float>(T * ZV); y_dummy_ = b.take<float>(T * ZV);
@@ -1258,6 +1279,36 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
 const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
 
+// burst-b1 (SAGUARO_BURST_WIDE): native_mmvq's multi-column contract is 1..8 columns (native_mmvq.hpp,
+// MAX_NCOLS); a wide window's rows run in column groups of 8, each group one call.  The exact multi-column
+// layout is per-column bitwise equal to a single-column call, so the result is bitwise the n single-column
+// calls at any group count (docs/design/burst-b.md 3.1) - the greedy output is unchanged for any T.  The
+// q8_1 image is packed column-contiguous at n_in's stride (quant_in writes each group at its offset), and
+// the output column j is y + j*n_out, so a group is a pointer offset on both sides.
+static void mmvq_columns(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                         int n_in, int n_out, int ncols, cudaStream_t stream) {
+    const size_t col = strata::kernels::native_q8_1_bytes(n_in, 1);
+    const auto* x8 = static_cast<const uint8_t*>(x_q8_1);
+    for (int c0 = 0; c0 < ncols; c0 += strata::kernels::kVerifyMaxT) {
+        const int m = ncols - c0 < strata::kernels::kVerifyMaxT ? ncols - c0 : strata::kernels::kVerifyMaxT;
+        strata::kernels::native_mmvq(ggml_type, weights, x8 + (size_t) c0 * col, y + (size_t) c0 * n_out,
+                                     n_in, n_out, m, stream);
+    }
+}
+
+// burst-b1: fused_gr_read_multi takes up to kFusedGrMaxT rows (its arg array and the up kernel's staging);
+// a wider window's rows run in groups of kFusedGrMaxT, each group one call - every token's outputs are
+// bitwise the single read's (the contract), so the window's result is unchanged.  `a` holds `n` rows' args;
+// `xn` the scratch, xn_row floats per row.  n <= kFusedGrMaxT: one call, as before.
+static void fused_gr_read_rows(const strata::kernels::FusedGrArgs* a, int n, float* xn, int64_t xn_row, void* stream) {
+    for (int c0 = 0; c0 < n; c0 += strata::kernels::kFusedGrMaxT) {
+        const int m = n - c0 < strata::kernels::kFusedGrMaxT ? n - c0 : strata::kernels::kFusedGrMaxT;
+        strata::kernels::FusedGrArgs fa[strata::kernels::kFusedGrMaxT];
+        for (int i = 0; i < m; ++i) fa[i] = a[c0 + i];
+        strata::kernels::fused_gr_read_multi(fa, m, xn + (size_t) c0 * xn_row, stream);
+    }
+}
+
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
 // Plan v0.3 P6 (split window): with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
@@ -1444,10 +1495,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const bool batched = !ple_batch_kv && ple_batch && n > 1 && (pw.key_bf16 != nullptr || nkey) && ple_native_bf16_enabled();
             if (ple_batch_kv) {
                 try {
-                    bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
-                                              xn_ + (size_t) tb * HC * N, HC * N, N, HC * N, n, cs);
-                    bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.value_bf16,
-                                              z_ + (size_t) tb * N, N, N, N, n, cs);
+                    // burst-b1: the cols form chunks the window's rows in groups of 8 itself (the multi form's
+                    // 1..8 contract); every row's arithmetic is the single-row call's, as before
+                    bf16_gemv_fp32_mmvf_cols(ple_ + (size_t) tb * N, ss.ple.w.key_bf16,
+                                             xn_ + (size_t) tb * HC * N, N, HC * N, n, cs);
+                    bf16_gemv_fp32_mmvf_cols(ple_ + (size_t) tb * N, ss.ple.w.value_bf16,
+                                             z_ + (size_t) tb * N, N, N, n, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE multi: ") + e.what();
                     return false;
@@ -1455,17 +1508,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else if (batched) {
                 try {
                     if (pw.key_bf16 != nullptr)
-                        bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * NG_HC_DIM,
-                                                  NG_HC_DIM, N, NG_HC_DIM, n, cs);
+                        bf16_gemv_fp32_mmvf_cols(ple_ + tb * N, pw.key_bf16, ple_key_ + (size_t) tb * NG_HC_DIM,
+                                                 N, NG_HC_DIM, n, cs);
                     else {
-                        native_quantize_q8_1(ple_ + tb * N, xq_, (int) N, n, cs);
-                        native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
-                                    (int) N, NG_HC_DIM, n, cs);
+                        const size_t col = native_q8_1_bytes((int) N, 1);   // burst-b1: the wide window's rows in column groups of 8
+                        for (int c0 = 0; c0 < n; c0 += strata::kernels::kVerifyMaxT) {
+                            const int m = n - c0 < strata::kernels::kVerifyMaxT ? n - c0 : strata::kernels::kVerifyMaxT;
+                            native_quantize_q8_1(ple_ + tb * N + (size_t) c0 * N, xq_ + (size_t) c0 * col, (int) N, m, cs);
+                        }
+                        mmvq_columns(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
+                                     (int) N, NG_HC_DIM, n, cs);
                     }
                     if (pw.value_native_data != nullptr && pw.key_bf16 == nullptr)   // (xq_: the rows' q8_1, made above)
-                        native_mmvq(pw.value_native_type, pw.value_native_data, xq_, ple_val_ + tb * N, (int) N, (int) N, n, cs);
+                        mmvq_columns(pw.value_native_type, pw.value_native_data, xq_, ple_val_ + tb * N, (int) N, (int) N, n, cs);
                     else
-                        bf16_gemv_fp32_mmvf_multi(ple_ + tb * N, N, pw.value_bf16, ple_val_ + tb * N, N, N, N, n, cs);
+                        bf16_gemv_fp32_mmvf_cols(ple_ + tb * N, pw.value_bf16, ple_val_ + tb * N, N, N, n, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE batch: ") + e.what();
                     return false;
@@ -1524,28 +1581,39 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             pending = false;
         }
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
-            FusedGrArgs fa[kFusedGrMaxT];
-            for (int t = tb; t < te; ++t) {
-                FusedGrArgs& a = fa[t - tb];
-                a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
-                a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
-                a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
-                a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
-                a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
-                a.up_type = wu[half]->hc_q8_type;
-                a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
-                a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
-                a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
-                a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
-                if (qcnt_ != nullptr) {   // S26 SAGUARO_QFUSE: the consumer's q8_1 image written by the read itself
-                    a.q8_cnt = qcnt_;
-                    if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
-                    else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
+            // burst-b1: the multi read's contract is up to kFusedGrMaxT rows (its arg array and the up
+            // kernel's staging); a wide window's rows run in groups of kFusedGrMaxT, each group one call -
+            // every token's outputs are bitwise the single read's (the contract), so the window's result is
+            // unchanged.  n <= kFusedGrMaxT: one call, as before.
+            bool q8_all = true, persist_ran = false;
+            for (int c0 = tb; c0 < te; c0 += strata::kernels::kFusedGrMaxT) {
+                const int m = te - c0 < strata::kernels::kFusedGrMaxT ? te - c0 : strata::kernels::kFusedGrMaxT;
+                FusedGrArgs fa[strata::kernels::kFusedGrMaxT];
+                for (int t = c0; t < c0 + m; ++t) {
+                    FusedGrArgs& a = fa[t - c0];
+                    a.R = Rt(t); a.R_out = Rt(t); a.apply = apply;
+                    a.bo_prev = bo_ + t * N; a.inj_prev = inj_prev + t * HC;
+                    a.w_norm = (const float*) wn[half]->data; a.w_down = (const uint16_t*) wd[half]->data;
+                    a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
+                    a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
+                    a.up_type = wu[half]->hc_q8_type;
+                    a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
+                    a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
+                    a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
+                    a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
+                    if (qcnt_ != nullptr) {   // S26 SAGUARO_QFUSE: the consumer's q8_1 image written by the read itself
+                        a.q8_cnt = qcnt_;
+                        if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
+                        else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
+                    }
                 }
+                if (strata::kernels::fused_gr_read_persist(fa, m, cs)) { persist_ran = true; continue; }   // SAGUARO_HC_PERSIST=1; q8_mixed is never set there
+                const bool q8 = fused_gr_read_multi(fa, m, xn_ + (size_t) c0 * HC * N, cs,
+                                                    (prof_on_ && grp == 0) ? prof_ : nullptr,
+                                                    (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+                q8_all = q8_all && q8;
             }
-            if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // SAGUARO_HC_PERSIST=1; q8_mixed is never set there
-            return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
-                                (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+            return persist_ran ? false : q8_all;
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (SAGUARO_QFUSE)
 #if defined(SAGUARO_HAVE_DFLASH2)
@@ -1581,14 +1649,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return;
             }
 #endif
-            native_quantize_q8_1(x, xq_, n_in, n, cs);
+            // burst-b1: the quantizer's ncols contract is 1..8 (native_mmvq.hpp) - a wide window's rows are
+            // quantized in column groups of 8 into the same packed image (column j's blocks at j * n_in/32),
+            // so the projections below read one contiguous image either way.  n <= 8: one call, as before.
+            const size_t col = strata::kernels::native_q8_1_bytes(n_in, 1);
+            for (int c0 = 0; c0 < n; c0 += strata::kernels::kVerifyMaxT) {
+                const int m = n - c0 < strata::kernels::kVerifyMaxT ? n - c0 : strata::kernels::kVerifyMaxT;
+                native_quantize_q8_1(x + (size_t) c0 * n_in, xq_ + (size_t) c0 * col, n_in, m, cs);
+            }
             il_ready = false;
         };
         // a projection of the rows xq_ holds: native_mmvq on the q8_1 image, or (native_type 30, Qwen4 UD-Q8_K_XL's BF16
         // rows) the BF16 GEMV on the float rows the image was made from (xf_, n rows of n_in)
         auto nm = [&](const WeightRef* w, float* out, int n_in, int n_out, cudaStream_t st) {
             if (w->native_type == 30)
-                bf16_gemv_fp32_mmvf_multi(xf_, n_in, (const uint16_t*) w->native_data, out, n_out, n_in, n_out, n, st);
+                bf16_gemv_fp32_mmvf_cols(xf_, (const uint16_t*) w->native_data, out, n_in, n_out, n, st);   // burst-b1: it chunks the rows in groups of 8 itself
+            else if (n > strata::kernels::kVerifyMaxT)
+                mmvq_columns(w->native_type, w->native_data, xq_, out, n_in, n_out, n, st);   // burst-b1: column groups of 8
             else
                 native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, st);
         };
@@ -1600,9 +1677,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     il_ready = true;
                 }
                 strata::kernels::native_mmvq_il(w->native_type, w->native_data, xq_, xil_, out, n_in, n_out, n, cs);
-            } else {
+            } else if (n > strata::kernels::kVerifyMaxT)
+                mmvq_columns(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);   // burst-b1: column groups of 8
+            else
                 native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);
-            }
         };
         try {
             if (!is_qsa_layer(g, l)) {
@@ -1617,7 +1695,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool ab_q8 = wa->hc_q8 != nullptr && wb->hc_q8 != nullptr;
                 auto gdn_ab = [&](const float* x_, const uint16_t*, const uint16_t*, const float* dt_, const float* sa_, float* g_,
                                   float* b_, int n_, int hv_, int nt_, void* st_) {
-                    if (g_gdnab_splitk() > 0 && nt_ >= 2 && splitk_ != nullptr) {
+                    // burst-b1: the split-K a/b keeps the <= kVerifyMaxT-row path (its per-token accumulator
+                    // chains are 8 wide, splitk.hpp) - a wide window's rows take the kernels below, in groups
+                    // of 8: the a/b dot is per column (token), so each group's gate/beta are bitwise the
+                    // whole window's (the kernels' own per-token contract).
+                    if (g_gdnab_splitk() > 0 && nt_ >= 2 && nt_ <= strata::kernels::kVerifyMaxT && splitk_ != nullptr) {
                         // qe7: a wide window's a/b inner dimension split (SAGUARO_GDNAB_SPLITK, kernels/splitk.hpp);
                         // a one-row window keeps the single launch - the split's gain scales with the rows and its
                         // extra reduce launch would cost more than it gives there.  The partials' combine reorders
@@ -1630,8 +1712,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                            dt_, sa_, g_, b_, n_, hv_, nt_, g_gdnab_splitk(), splitk_, st_);
                         return;
                     }
-                    if (ab_q8) strata::kernels::gdn_ab_multi_q8(x_, wa->hc_q8, wb->hc_q8, dt_, sa_, g_, b_, n_, hv_, nt_, st_);
-                    else gdn_ab_multi(x_, (const uint16_t*) wa->data, (const uint16_t*) wb->data, dt_, sa_, g_, b_, n_, hv_, nt_, st_);
+                    for (int c0 = 0; c0 < nt_; c0 += strata::kernels::kVerifyMaxT) {
+                        const int m = nt_ - c0 < strata::kernels::kVerifyMaxT ? nt_ - c0 : strata::kernels::kVerifyMaxT;
+                        const float* xc = x_ + (size_t) c0 * n_;
+                        float* gc = g_ + (size_t) c0 * hv_;
+                        float* bc = b_ + (size_t) c0 * hv_;
+                        if (ab_q8) strata::kernels::gdn_ab_multi_q8(xc, wa->hc_q8, wb->hc_q8, dt_, sa_, gc, bc, n_, hv_, m, st_);
+                        else gdn_ab_multi(xc, (const uint16_t*) wa->data, (const uint16_t*) wb->data, dt_, sa_, gc, bc, n_, hv_, m, st_);
+                    }
                 };
                 if (!native_of(wqkv, v.name("attn_qkv.weight"), err) || !native_of(wg, v.name("attn_gate.weight"), err) ||
                     !native_of(wout, v.name("ssm_out.weight"), err))
@@ -1676,7 +1764,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fork(1);
                     nm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV, df_side_[1]);
                 }
-                const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem && !ab_q8;   // the side mixer computes the gates on its branch
+                // burst-b1: the fused kernel's a/b half carries the window's rows in MAX_T = kVerifyMaxT
+                // register accumulators - a wide window keeps the two kernels apart (the fusion's own contract:
+                // "each exactly as its own kernel", bitwise)
+                const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem && !ab_q8 &&
+                                     n <= strata::kernels::kVerifyMaxT;   // the side mixer computes the gates on its branch
                 if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
@@ -1818,8 +1910,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
                     if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
                     fork(1);
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
-                                              IQ * ID, N, IQ * ID, n, df_side_[1]);
+                    bf16_gemv_fp32_mmvf_cols(mixed_ + tb * N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                             N, IQ * ID, n, df_side_[1]);   // burst-b1: chunks the rows in groups of 8
                     norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
                 }
                 // SAGUARO_SIDE_MIXER=1 / =2 (fork Eddoursul 34a35db + b063c13): the indexer's key projection,
@@ -1837,7 +1929,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     norm_rope_on(data, norm, rows, cols, pos, ns);
                 };
                 auto idx_key = [&](cudaStream_t ns) {
-                    if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, ns);
+                    if (qb) bf16_gemv_fp32_mmvf_cols(mixed_ + tb * N, (const uint16_t*) wik->data, idx_raw + tb * ID, N, ID, n, ns);   // burst-b1: groups of 8
                     else for (int t = tb; t < te; ++t)
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ns);
                 };
@@ -1869,8 +1961,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 auto idx_query = [&](cudaStream_t ns) {
                     if (qb) {
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
-                                                  N, IQ * ID, n, ns);
+                        bf16_gemv_fp32_mmvf_cols(mixed_ + tb * N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                                 N, IQ * ID, n, ns);   // burst-b1: groups of 8
                         norm_rope_s(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, ns);
                     } else
                         for (int t = tb; t < te; ++t) {
@@ -2173,7 +2265,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool nat = native_router_enabled() && native_router_geo_fits(NE, K);
         if (dec_batch && n > 1 && w_router != nullptr && nat) {
             try {
-                if (g_router_splitk() > 0 && splitk_ != nullptr) {
+                if (g_router_splitk() > 0 && splitk_ != nullptr && n <= strata::kernels::kVerifyMaxT) {   // burst-b1: the split keeps the <= 8-row path (kPartK)
                     // qe7: the router projection's inner dimension split (SAGUARO_ROUTER_SPLITK, kernels/splitk.hpp).
                     // The aux fusion (SAGUARO_LFUSE's shared-expert gate riding this launch) does not ride it: with
                     // the split the gate takes shared_expert_multi's own path (sg_ready stays false, as without
@@ -2187,8 +2279,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                                  logits_ + tb * NE, NE, N, NE, n,
                                                                  (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
                     if (!sg_ready)
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                              NE, n, cs);
+                    bf16_gemv_fp32_mmvf_cols(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                             N, NE, n, cs);   // burst-b1: chunks the rows in groups of 8 (the aux fusion above refuses them past 8)
                 }
                 native_router_geo_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, &trv);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
@@ -2287,10 +2379,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
             try {
-                shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
-                                    qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
-                                    (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0));
+                // burst-b1: shared_expert_multi's contract is 1..8 tokens - a wide window's rows run in
+                // groups of 8, each group one call; every token is bitwise shared_expert on that token (the
+                // contract), so the window's result is unchanged.  n <= 8: one call, as before.
+                const void* xq_ready = qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr;
+                const int sflags = (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0);
+                for (int c0 = 0; c0 < n; c0 += strata::kernels::kVerifyMaxT) {
+                    const int m = n - c0 < strata::kernels::kVerifyMaxT ? n - c0 : strata::kernels::kVerifyMaxT;
+                    shared_expert_multi(m, xm + (size_t) c0 * N, sh_bf16_ + (size_t) (tb + c0) * N, nsw,
+                                        (const uint16_t*) wgi->data, sh_gate_ + (size_t) (tb + c0) * g.n_ff,
+                                        sh_up_ + (size_t) (tb + c0) * g.n_ff, sh_g_ + tb + c0,
+                                        shared_ + (size_t) (tb + c0) * N, N, g.n_ff, sh_stream,
+                                        xq_ready != nullptr ? (const void*) ((const uint8_t*) xq_ready + (size_t) c0 * (N / 32) * 36)
+                                                            : nullptr,
+                                        sflags);
+                }
                 sg_gated_[grp] = sg_ready;
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
@@ -2526,7 +2629,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // (no pending write, no inject)
         const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
         if (mix_q8) {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[strata::kernels::kVerifyWideMaxT];   // burst-b1: the wide window's rows
             for (int t = 0; t < T; ++t) {
                 FusedGrArgs& a = fa[t];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = false;
@@ -2536,10 +2639,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.mixed = head_mixed_ + t * N;
             }
-            fused_gr_read_multi(fa, T, xn_, cs);
+            fused_gr_read_rows(fa, T, xn_, HC * N, cs);   // burst-b1: groups of kFusedGrMaxT
         }
         else if (fuse_head_gr) {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[strata::kernels::kVerifyWideMaxT];   // burst-b1: the wide window's rows
             for (int t = 0; t < T; ++t) {
                 FusedGrArgs& a = fa[t];
                 a.R = Rt(t); a.R_out = Rt(t); a.apply = true;
@@ -2554,7 +2657,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.inject_out = head_inj_;
                 a.mixed = head_mixed_ + t * N;
             }
-            fused_gr_read_multi(fa, T, xn_, cs);
+            fused_gr_read_rows(fa, T, xn_, HC * N, cs);   // burst-b1: groups of kFusedGrMaxT
         } else if (head_mix_multi_enabled() && head_ != nullptr && head_->loaded()) {
             // the final mixer, the window's tokens in one read (fused_gr_read_multi without the pending write: the
             // last layer's write was done above; its sums are gr_read's)
@@ -2562,14 +2665,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 err = "verify: the output_hc_* weights have the wrong engine forms";
                 return false;
             }
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[strata::kernels::kVerifyWideMaxT];   // burst-b1: the wide window's rows
             for (int t = 0; t < T; ++t) {
                 fa[t].R = Rt(t); fa[t].R_out = Rt(t); fa[t].apply = false;
                 fa[t].w_norm = (const float*) hn->data; fa[t].w_down = (const uint16_t*) hd->data;
                 fa[t].w_up = (const uint16_t*) hu->data; fa[t].eps = EPS;
                 fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC; fa[t].mixed = head_mixed_ + t * N;
             }
-            fused_gr_read_multi(fa, T, xn_, cs);
+            fused_gr_read_rows(fa, T, xn_, HC * N, cs);   // burst-b1: groups of kFusedGrMaxT
         } else {
             for (int t = 0; t < T; ++t) {
                 BlockBuffers bb = ss.block;
@@ -2589,13 +2692,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         if (head_ != nullptr && head_->loaded()) {
             try {
-                native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
+                // burst-b1: the quantizer's and native_mmvq's ncols contract is 1..8 - a wide window's rows are
+                // quantized and projected in column groups of 8 into the same packed image (the exact
+                // multi-column layout is per-column bitwise the single-column call's).  T <= 8: one call each.
+                const size_t col = native_q8_1_bytes((int) N, 1);
+                for (int c0 = 0; c0 < T; c0 += strata::kernels::kVerifyMaxT) {
+                    const int m = T - c0 < strata::kernels::kVerifyMaxT ? T - c0 : strata::kernels::kVerifyMaxT;
+                    native_quantize_q8_1(head_mixed_ + (size_t) c0 * N, xq_ + (size_t) c0 * col, (int) N, m, cs);
+                }
                 if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) T, (int) n_vocab_)) {
                     if (T >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) T, cs);
                     strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, head_logits_, (int) N,
                                                     (int) n_vocab_, (int) T, cs);
-                } else
-                native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                } else if (T > strata::kernels::kVerifyMaxT)
+                    mmvq_columns(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                else
+                    native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;
@@ -3181,7 +3293,7 @@ void Verifier::drop_host_graphs() {
     (void) cudaStreamSynchronize(cs_);   // never destroy an executing graph (the rare path pays a sync)
     (void) cudaGetLastError();
     for (int l = 0; l < 2; ++l) {
-        for (int t = 1; t <= max_t_ && t < 9; ++t) {
+        for (int t = 1; t <= max_t_ && t < strata::kernels::kVerifyGraphSlots; ++t) {
             if (exec_[l][t] != nullptr) cudaGraphExecDestroy(exec_[l][t]);
             if (exec_nr_[l][t] != nullptr) cudaGraphExecDestroy(exec_nr_[l][t]);
             exec_[l][t] = nullptr;
@@ -3364,7 +3476,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
     const bool do_ple = ss.ple.ready() && ple_stage();
-    uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
+    uint32_t ple_rows[strata::kernels::kVerifyWideMaxT * PLE_N_HEADS];   // burst-b1: the wide window's rows
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
@@ -3688,16 +3800,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         sp.counter = (uint64_t) pos0;
         // SAGUARO_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
-        if (sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT) {
+        if (sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= strata::kernels::kVerifyWideMaxT) {   // burst-b1: the wide window's rows
             if (d_spec_ == nullptr &&
-                cudaMalloc((void**) &d_spec_, (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
+                cudaMalloc((void**) &d_spec_, (size_t) strata::kernels::kVerifyWideMaxT * (1 + strata::core::kSpecQStride) * sizeof(int32_t)) !=
                     cudaSuccess) {
                 (void) cudaGetLastError();
                 d_spec_ = nullptr;
             }
             if (d_spec_ != nullptr) {
                 const int nq = std::min(spec_nq_, T - 1);
-                int32_t* d_q = d_spec_ + kVerifyMaxT;
+                int32_t* d_q = d_spec_ + strata::kernels::kVerifyWideMaxT;
                 if (cudaMemcpyAsync(d_spec_, tokens + 1, (size_t) (T - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) ==
                         cudaSuccess &&
                     cudaMemcpyAsync(d_q, spec_q_, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
@@ -4261,9 +4373,9 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     int victim = 0, level = 1 - cur;
     for (int pass = 0; pass < 2 && victim == 0; ++pass) {
         level = pass == 0 ? 1 - cur : cur;
-        bool have[9] = {};
-        for (int t = 1; t <= max_t_ && t < 9; ++t) have[t] = (ar_off_ ? exec_nr_[level][t] : exec_[level][t]) != nullptr;
-        victim = strata::core::pick_window_victim(have, std::min(max_t_, 8), pass == 0 ? -1 : keep_t,
+        bool have[strata::kernels::kVerifyGraphSlots] = {};
+        for (int t = 1; t <= max_t_ && t < strata::kernels::kVerifyGraphSlots; ++t) have[t] = (ar_off_ ? exec_nr_[level][t] : exec_[level][t]) != nullptr;
+        victim = strata::core::pick_window_victim(have, std::min(max_t_, strata::kernels::kVerifyWideMaxT), pass == 0 ? -1 : keep_t,
                                                   prelaunched_);
     }
     if (victim == 0) return true;
@@ -5207,7 +5319,7 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     nf_pos_ = -1;
     nf_mask_ = 0;
     if (!nan_guard_on() || h_nf_ == nullptr || !last_stage()) return;   // (a stage without the head checks nothing)
-    const int rows = T < strata::kernels::kVerifyMaxT ? T : strata::kernels::kVerifyMaxT;
+    const int rows = T < strata::kernels::kVerifyWideMaxT ? T : strata::kernels::kVerifyWideMaxT;   // burst-b1: the wide window's rows
     nf_mask_ = strata::core::nonfinite_rows_mask(h_nf_, rows, strata::kernels::kNonfiniteBlocks);
     const std::vector<long long>& inject = nan_inject_list();
     if (!inject.empty()) {

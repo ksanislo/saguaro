@@ -7,6 +7,9 @@
 //   4. match-length buckets learn separately (short matches failing does not stop long ones);
 //   5. the policy never proposes a window beyond its cap.
 // burst-a adds the streak trigger's checks and the on/off greedy-identity simulation (SAGUARO_BURST_EDIT).
+// burst-b1 adds the wide cap's checks (SAGUARO_BURST_WIDE): the tables reach kVerifyWideMaxT, the unmeasured
+// wide window probes and is priced by its measurements, the streak's "full" is the wide cap.  burst-b2 raises
+// the cap to 64 and adds the AIMD bet's checks (SAGUARO_BURST_BET).
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -27,22 +30,27 @@ double cost(int t) { return 19.0 + 10.5 * (t - 1); }   // ms per round, measured
 // burst-a: the engine's no-MTP solo loop under simulate()'s round semantics - propose, the policy picks the
 // window, verify accepts the longest matching draft prefix, commit a + 1.  Both arms commit exactly the
 // target (verify is exact), so the committed streams must be identical with the switch on vs off; only the
-// round counts may move.
-struct BurstSim { std::vector<int32_t> toks; long rounds = 0; long armed = 0; };
+// round counts may move.  burst-b2: `bet` arms the AIMD bet at the wide cap - the committed stream must not
+// move there either (the bet only chooses which window is verified), and max_width says how far the bet carried
+// the window.
+struct BurstSim { std::vector<int32_t> toks; long rounds = 0; long armed = 0; long max_width = 0; };
 
-BurstSim simulate_burst(const std::vector<int32_t>& history, const std::vector<int32_t>& target, bool burst) {
-    SuffixDrafter d(3, 32, history.size() + target.size() + 16);
-    DraftPolicy p(8);
+BurstSim simulate_burst(const std::vector<int32_t>& history, const std::vector<int32_t>& target, bool burst,
+                        bool bet = false) {
+    const int cap = bet ? strata::kernels::kVerifyWideMaxT : 8;
+    SuffixDrafter d(3, bet ? 64 : 32, history.size() + target.size() + 16);
+    DraftPolicy p(cap);
     if (burst) { d.set_burst_edit(true); p.set_burst_edit(true); }
+    if (bet) p.set_bet(true);
     d.append(history.data(), history.size());
     BurstSim s;
-    std::vector<int32_t> draft(8);
+    std::vector<int32_t> draft((size_t) cap);
     size_t i = 0;
     while (i < target.size()) {
         d.set_burst_active(p.burst_active());
         if (d.burst_active()) ++s.armed;   // the re-lock was consulted this round
         int T = 1;   // no --mtp: one token a round unless a lookup draft fires
-        const int k = d.propose(7, draft.data());
+        const int k = d.propose(bet ? 63 : 7, draft.data());
         const int match = d.last_match();
         if (k > 0) {
             const DraftPolicy::Pick pk = p.choose(1, k, match);
@@ -54,6 +62,7 @@ BurstSim simulate_burst(const std::vector<int32_t>& history, const std::vector<i
         d.append(&target[i], commit);
         i += commit;
         s.toks.insert(s.toks.end(), &target[i - commit], &target[i]);
+        s.max_width = std::max(s.max_width, (long) T);
         ++s.rounds;
         p.observe(T > 1, T, a, match, cost(T));
     }
@@ -222,6 +231,119 @@ int main() {
         check(non.toks == target && n_off.toks == target && non.toks == n_off.toks,
               "burst: novel text commits the same tokens on vs off");
         std::printf("    novel corpus: %ld rounds off, %ld rounds on\n", n_off.rounds, non.rounds);
+    }
+    {
+        // burst-b1 (SAGUARO_BURST_WIDE): the policy at the wide window's cap - the tables reach kVerifyWideMaxT,
+        // the unmeasured wide size is probed for a confident lookup and priced by its measurements, the streak
+        // trigger's "full" is the wide cap, and no pick ever passes it.  burst-b2: the cap is 64.
+        static_assert(DraftPolicy::kMaxT == strata::kernels::kVerifyWideMaxT, "the policy's tables reach the wide cap");
+        static_assert(strata::kernels::kVerifyGraphSlots == strata::kernels::kVerifyWideMaxT + 1,
+                      "one window-graph slot per width up to the wide cap");
+        static_assert(strata::kernels::kResidentPlanEntries == 512, "the resident device plan's entries (Qwen4: 64 x 8)");
+        static_assert(strata::kernels::kVerifyWideMaxT == 64, "burst-b2: the wide window reaches 64 rows");
+        DraftPolicy p(strata::kernels::kVerifyWideMaxT);
+        check(p.choose(4, 100, 40).t <= strata::kernels::kVerifyWideMaxT, "wide: never beyond the wide cap");
+        DraftPolicy r(strata::kernels::kVerifyWideMaxT);
+        for (int i = 0; i < 50; ++i) r.observe(false, 4, 3, 0, cost(4));        // a near-perfect MTP, only size 4 seen
+        const int WT = strata::kernels::kVerifyWideMaxT;
+        const DraftPolicy::Pick pk = r.choose(4, WT - 1, 40);                   // a confident long-match lookup
+        check(pk.lookup && pk.t == WT, "wide: the unmeasured wide window is probed for a confident lookup");
+        for (int i = 0; i < 3; ++i) r.observe(true, WT, WT - 1, 40, 8.0 * cost(WT));  // it turns out very expensive
+        check(!r.choose(4, WT - 1, 40).lookup, "wide: after the probes, the measured cost decides");
+        DraftPolicy q(WT);   // the streak trigger's "full" is the wide cap
+        q.set_burst_edit(true);
+        q.observe(true, WT, WT - 1, 40, cost(WT));
+        q.observe(true, WT, WT - 1, 40, cost(WT));
+        check(q.burst_active(), "wide: the streak's full window is the wide cap");
+        q.observe(true, WT - 1, WT - 2, 40, cost(WT - 1));
+        check(!q.burst_active(), "wide: one row below the cap ends the streak");
+    }
+    {
+        // burst-b2 (SAGUARO_BURST_BET): the AIMD bet over the lookup window's width - armed with
+        // SAGUARO_BURST_EDIT, the width starts at the ordinary cap, only a full-width lookup round moves it,
+        // a profitable one adds a step toward the cap, a miss halves it and holds, and an ended streak resets it.
+        DraftPolicy p(strata::kernels::kVerifyWideMaxT);
+        check(!p.bet() && p.bet_width() == strata::kernels::kVerifyWideMaxT,
+              "bet: off by default, the ceiling is the policy's cap");
+        p.set_burst_edit(true);
+        p.set_bet(true);
+        check(p.bet() && p.bet_width() == strata::kernels::kVerifyMaxT,
+              "bet: armed, the width starts at the ordinary cap");
+        for (int i = 0; i < 50; ++i) p.observe(false, 4, 3, 0, cost(4));   // MTP rounds: no streak, no movement
+        check(p.bet_width() == strata::kernels::kVerifyMaxT, "bet: no streak, the width stays at the floor");
+        const DraftPolicy::Pick kp = p.choose(4, 63, 40);   // a confident long-match lookup
+        check(kp.lookup && kp.t <= strata::kernels::kVerifyMaxT, "bet: without a streak, no window past the floor");
+        // the streak's "full" is the bet's width, and a profitable full-width round raises it
+        DraftPolicy q(strata::kernels::kVerifyWideMaxT);
+        q.set_burst_edit(true);
+        q.set_bet(true);
+        q.observe(true, 8, 7, 40, cost(8));
+        check(q.burst_streak() == 1 && q.bet_width() == 8, "bet: one full window is not a streak, width holds");
+        q.observe(true, 8, 7, 40, cost(8));
+        check(q.burst_streak() == 2 && q.bet_width() == 16, "bet: a profitable full-width round raises by a step");
+        for (int t = 16; t < strata::kernels::kVerifyWideMaxT; t += 8) {
+            q.observe(true, t, t - 1, 40, cost(t));
+            check(q.bet_width() == t + 8, "bet: the width climbs to the cap");
+        }
+        q.observe(true, strata::kernels::kVerifyWideMaxT, strata::kernels::kVerifyWideMaxT - 1, 40,
+                 cost(strata::kernels::kVerifyWideMaxT));
+        check(q.bet_width() == strata::kernels::kVerifyWideMaxT, "bet: the width stops at the cap");
+        // a miss halves the width and holds it for a few rounds
+        DraftPolicy r(strata::kernels::kVerifyWideMaxT);
+        r.set_burst_edit(true);
+        r.set_bet(true);
+        r.observe(true, 8, 7, 40, cost(8));
+        r.observe(true, 8, 7, 40, cost(8));   // width 16
+        r.observe(true, 16, 2, 40, cost(16));   // misses at 16: only 3 tokens
+        check(r.bet_width() == 8, "bet: a missed round halves the width");
+        for (int i = 0; i < 4; ++i) r.observe(true, 8, 7, 40, cost(8));
+        check(r.bet_width() == 8, "bet: a decrease holds the width");
+        r.observe(true, 8, 7, 40, cost(8));
+        check(r.bet_width() == 16, "bet: after the hold, a profitable round raises again");
+        // an ended streak resets the width to the floor
+        DraftPolicy s(strata::kernels::kVerifyWideMaxT);
+        s.set_burst_edit(true);
+        s.set_bet(true);
+        s.observe(true, 8, 7, 40, cost(8));
+        s.observe(true, 8, 7, 40, cost(8));   // width 16
+        s.observe(true, 16, 15, 40, cost(16));   // width 24
+        check(s.bet_width() == 24, "bet: the width climbs through the burst");
+        s.observe(false, 4, 2, 0, cost(4));   // an MTP round ends the streak
+        check(s.bet_width() == strata::kernels::kVerifyMaxT, "bet: an ended streak resets the width");
+        // a chained window ends the streak with it
+        DraftPolicy c(strata::kernels::kVerifyWideMaxT);
+        c.set_burst_edit(true);
+        c.set_bet(true);
+        c.observe(true, 8, 7, 40, cost(8));
+        c.observe(true, 8, 7, 40, cost(8));   // width 16
+        c.observe_chain(4, 4, 7, 40, cost(8));
+        check(c.burst_streak() == 0 && c.bet_width() == strata::kernels::kVerifyMaxT,
+              "bet: a chained window resets the width");
+        // the chain's ceiling is the bet's width
+        DraftPolicy ch(strata::kernels::kVerifyWideMaxT);
+        DraftPolicy ch2(strata::kernels::kVerifyWideMaxT);
+        for (DraftPolicy* d : {&ch, &ch2}) {
+            for (int i = 0; i < 50; ++i) d->observe(false, 4, 3, 0, cost(4));
+            for (int t = 5; t <= 40; ++t) d->observe(false, t, t - 2, 0, 20.0);   // wide MTP windows, cheap
+        }
+        ch.set_bet(true);
+        const int k_bet = ch.chain(4, 1.0, 60, 40);
+        check(k_bet <= strata::kernels::kVerifyMaxT - 4, "bet: the chain stays within the bet's ceiling");
+        const int k_free = ch2.chain(4, 1.0, 60, 40);
+        check(k_free > strata::kernels::kVerifyMaxT - 4, "bet: without the bet, the chain uses the full cap");
+    }
+    {
+        // burst-b2: the bet's greedy identity - the copy corpus commits the same tokens with the bet armed,
+        // and the bet carries the window past the ordinary cap (the identity test is not vacuous)
+        std::vector<int32_t> history(800), target;
+        for (size_t i = 0; i < history.size(); ++i) history[i] = (int32_t) (i * 37 + 11);
+        target.assign(history.begin() + 100, history.begin() + 500);
+        const BurstSim bet = simulate_burst(history, target, true, true);
+        const BurstSim ref = simulate_burst(history, target, true, false);
+        check(bet.toks == target && ref.toks == target && bet.toks == ref.toks,
+              "bet: the copy corpus commits the same tokens with the bet armed");
+        check(bet.max_width > strata::kernels::kVerifyMaxT, "bet: the bet carries the window past the floor");
+        std::printf("    bet corpus: %ld rounds, widest window %ld\n", bet.rounds, bet.max_width);
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

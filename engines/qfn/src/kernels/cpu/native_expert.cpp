@@ -290,6 +290,19 @@ int native_gu_mt_min(int gu_type) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    // burst-b1: the dispatch below and the kernels it reaches are the <=8-token forms the window runs today
+    // (cpu::MAXT was 8) - a wide window's tokens (up to MAXT = 16, SAGUARO_BURST_WIDE) run in groups of 8,
+    // one call each, so every group's rows are bitwise the <=8-token call's (docs/design/burst-b.md 3.2:
+    // "the CPU expert path must chunk into <=8-row groups").  The recursion stops at m <= 8.  nt <= 8: one
+    // call, exactly as before.  (Cost: the weights decode per group - the wide window's trade, §2's read
+    // saving is the point, not this.)
+    if (nt > 8) {
+        for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int m = nt - t0 < 8 ? nt - t0 : 8;
+            native_gu_rows(f, blob, act + t0, m, ff + t0, r0, r1);
+        }
+        return;
+    }
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  SAGUARO_NO_IQ512 drops an AVX-512 CPU to the
@@ -407,6 +420,15 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    // burst-b1: as native_gu_rows - a wide window's tokens run in groups of 8 (each group's rows are
+    // bitwise the <=8-token call's), the recursion stops at m <= 8, and nt <= 8 is one call as before.
+    if (nt > 8) {
+        for (int t0 = 0; t0 < nt; t0 += 8) {
+            const int m = nt - t0 < 8 ? nt - t0 : 8;
+            native_down_rows(f, blob, hq + t0, m, out + t0, r0, r1);
+        }
+        return;
+    }
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  SAGUARO_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("SAGUARO_NO_IQ4NL") == nullptr;
