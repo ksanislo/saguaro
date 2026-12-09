@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import sys
 import unittest
@@ -25,6 +26,7 @@ if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
 from serve import env_switches, server  # noqa: E402
+import migrate_env_names as M           # noqa: E402  (tools/) the rename the start line points at
 
 
 class TableCurrent(unittest.TestCase):
@@ -98,6 +100,60 @@ class LegacyEnvWarning(unittest.TestCase):
             _, out, err = self.start(_cfg({}))
         self.assertNotIn("old names", out)
         self.assertIn("DS4_GONE_FOR_GOOD is not read any more", err)
+
+
+class MigrateRoundTrip(unittest.TestCase):
+    """tools/migrate_env_names.py: the rename the start line points at, JSON in/out, values unchanged, a .bak kept."""
+
+    def test_rename_in_memory(self):
+        cfg = _cfg({"DS4_COPY_DIRECT": "1", "DS4_BORROW": "0:2,1:3", "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+                    "OMP_NUM_THREADS": "4", "MAYA_GLM_SPLIT": "1", "SAGUARO_DS4_READER": "1"})
+        new, changes = M.migrate(cfg)
+        self.assertEqual(changes, [("DS4_COPY_DIRECT", "SAGUARO_DS4_COPY_DIRECT"),
+                                   ("DS4_BORROW", "SAGUARO_DS4_BORROW")])
+        self.assertEqual(new["env"], {"SAGUARO_DS4_COPY_DIRECT": "1", "SAGUARO_DS4_BORROW": "0:2,1:3",
+                                      "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "OMP_NUM_THREADS": "4",
+                                      "MAYA_GLM_SPLIT": "1", "SAGUARO_DS4_READER": "1"})
+        self.assertEqual(cfg["env"]["DS4_COPY_DIRECT"], "1")            # (the old dict is not touched)
+        self.assertEqual(new["model_name"], cfg["model_name"])
+
+    def test_twin_keeps_its_value(self):
+        new, changes = M.migrate({"env": {"DS4_READ_HELP": "bare", "SAGUARO_DS4_READ_HELP": "prefixed"}})
+        self.assertEqual(changes, [("DS4_READ_HELP", None)])
+        self.assertEqual(new["env"], {"SAGUARO_DS4_READ_HELP": "prefixed"})
+
+    def test_nothing_to_do(self):
+        for cfg in (_cfg(None), _cfg({}), _cfg({"SAGUARO_DS4_COPY_DIRECT": "1", "CUDA_VISIBLE_DEVICES": "0"})):
+            self.assertEqual(M.migrate(cfg)[1], [])
+
+    def test_file_round_trip(self):
+        import tempfile
+        scratch = ROOT / "scratch"
+        scratch.mkdir(exist_ok=True)
+        old_text = json.dumps({"exe": "/saguaro/bin/saguaro-ds4", "model_name": "DeepSeek-V4.1-Flash",
+                               "env": {"DS4_COPY_DIRECT": "1", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"},
+                               "args": ["--model", "/models/x.gguf"]}, indent=1)
+        with tempfile.TemporaryDirectory(dir=scratch) as d:
+            p = Path(d) / "maya-deepseek.json"
+            p.write_text(old_text, encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(M.main([str(p)]), 0)                    # (default: prints, writes nothing)
+            self.assertEqual(p.read_text(encoding="utf-8"), old_text)
+            self.assertIn("DS4_COPY_DIRECT -> SAGUARO_DS4_COPY_DIRECT", out.getvalue())
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(M.main(["--write", str(p)]), 0)
+            new = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(new["env"], {"SAGUARO_DS4_COPY_DIRECT": "1", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"})
+            self.assertEqual(new["args"], ["--model", "/models/x.gguf"])
+            baks = sorted(Path(d).glob("*.bak-*-pre-env-names"))
+            self.assertEqual(len(baks), 1)
+            self.assertEqual(baks[0].read_text(encoding="utf-8"), old_text)   # (the old copy, word for word)
+            M.verify(json.loads(old_text), new)
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(M.main(["--write", str(p)]), 0)        # (idempotent: nothing to do the second time)
+            self.assertIn("nothing to do", out.getvalue())
+            self.assertEqual(len(sorted(Path(d).glob("*.bak-*-pre-env-names"))), 1)   # (no second .bak)
 
 
 if __name__ == "__main__":
