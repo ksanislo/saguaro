@@ -27,6 +27,7 @@
 #include "strata/core/pinned.hpp"
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
+#include "strata/core/ram_giveback_policy.hpp"   // PLAN-repin-off-batch: the take-back's step knob and round driver
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -38,6 +39,7 @@
 #include <cstddef>
 #include <condition_variable>
 #include <deque>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -955,11 +957,27 @@ public:
     /// registration retaken best-effort.  A place the adaptive tier gave another expert since is left alone, and
     /// so is one the staged promotions queue holds.  The caller's thread, between windows, with no relief or
     /// exchange in flight (park_tick's quiet path).  Returns the bytes taken back; `experts_taken` counts them.
-    uint64_t restore_resident(uint64_t bytes, int64_t* experts_taken = nullptr);
+    /// PLAN-repin-off-batch: `stop`, when given, is checked before every expert - the background round's cancel
+    /// (the give-way wins over the growth, close() stops the worker) lands at the next expert, not the next step.
+    uint64_t restore_resident(uint64_t bytes, int64_t* experts_taken = nullptr,
+                              const std::atomic<bool>* stop = nullptr);
     /// Whether the give-way holds trimmed experts a take-back could restore.
     bool has_trims() const { return complement_trim_n_.load(std::memory_order_relaxed) > 0; }
     /// The tier's size as the pin built it: the figure a take-back grows back toward (0 without a copy).
     uint64_t tier_target_bytes() const { return complement_ready_ ? complement_bytes_ : 0; }
+    /// PLAN-repin-off-batch: the take-back runs on THIS source's own background thread ("saguaro-repin"), in
+    /// steps of at most take_back_step_bytes() - the serve thread never re-pins (the 1.3.5 gate stall: 587
+    /// experts / 1.15 GiB re-read on the batch thread, 2676 ms with a slot answering).  `take_back_request` is
+    /// the serve tick's ask: non-blocking, refused while a round runs (take_back_busy) or after close(); the
+    /// worker re-reads the hottest trims (giveback::take_back_round), publishing each expert's offset as its
+    /// bytes land - the decode reads a not-yet-restored expert from the files meanwhile, so the round never
+    /// blocks a growing K/V.  `take_back_cancel` stops a running round at its next expert.
+    bool take_back_request(uint64_t bytes);
+    void take_back_cancel();
+    bool take_back_busy() const { return tb_active_.load(std::memory_order_relaxed); }
+    /// One step's bytes (SAGUARO_REPIN_STEP_MIB, default 64 MiB): no single step's file reads - and with them
+    /// the complement_mu_ holds - run past it.
+    uint64_t take_back_step_bytes() const { return tb_step_; }
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
@@ -1279,6 +1297,20 @@ private:
     /// blob may not straddle the registration), and set the pinned/registered flags on success.  Under
     /// complement_mu_; used by pin_cache_complement's paced path, give-way's re-register and the take-back's.
     bool re_register_prefix(uint64_t want);
+    // PLAN-repin-off-batch: the take-back's own thread.  The serve tick only asks (take_back_request); the
+    // worker ("saguaro-repin") runs the round in steps and says the tier's line when it lands.  tb_want_ is the
+    // ask under tb_mu_ (tb_active_ is atomic so take_back_busy reads it lock-free); tb_stop_ is the cancel -
+    // set between steps and per expert inside restore_resident; close() joins the worker before the arena goes.
+    std::mutex tb_mu_;
+    std::condition_variable tb_cv_;
+    std::thread tb_thread_;
+    uint64_t tb_want_ = 0;
+    std::atomic<bool> tb_active_{false};
+    std::atomic<bool> tb_stop_{false};
+    bool tb_quit_ = false;
+    uint64_t tb_step_ = giveback::repin_step_bytes(std::getenv("SAGUARO_REPIN_STEP_MIB"));
+    void take_back_worker();
+    void take_back_stop();
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
     std::vector<const uint8_t*> override_;    ///< staged exchanges: an evicted expert read from its exchange buffer
     struct Exchange { size_t in, out; int64_t q; uint64_t bytes; };

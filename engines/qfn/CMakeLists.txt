@@ -200,6 +200,13 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(giveback_policy_test src/core/giveback_policy_test.cpp)
   target_include_directories(giveback_policy_test PRIVATE include)
   add_test(NAME giveback_policy_test COMMAND giveback_policy_test)
+  # PLAN-repin-off-batch: the take-back's stepping and its lock holds - the step knob and the round driver
+  # (ram_giveback_policy.hpp), and one threaded model of the round against the lock a batch window needs
+  # (header-only, CPU)
+  add_executable(take_back_test src/core/take_back_test.cpp)
+  target_include_directories(take_back_test PRIVATE include)
+  target_link_libraries(take_back_test PRIVATE Threads::Threads)
+  add_test(NAME take_back_test COMMAND take_back_test)
   # PLAN-qe4-vram-giveway (idea 5): the VRAM give-way when another process takes the card - give in steps under the
   # trigger, grow back above the band top, the answered check (header-only, CPU)
   add_executable(vram_giveway_test src/core/vram_giveway_test.cpp)

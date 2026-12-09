@@ -21981,20 +21981,20 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // hottest of the experts it trimmed, re-read from the files, rate-limited, and only now: this
                 // branch is what calm means (tier_take_back_bytes re-checks the swap bar, the stalls, and that
                 // the step itself would not take available RAM under the park's free floor).
-                if (tier_movable && src.has_trims() &&
+                // PLAN-repin-off-batch: the round runs on the tier's OWN background thread ("saguaro-repin"),
+                // in steps of at most SAGUARO_REPIN_STEP_MIB - the serve thread never re-pins (the 12-08 gate's
+                // last stall: 587 experts / 1.15 GiB re-read HERE, 2676 ms with a slot answering, "stall 2676 ms:
+                // park tick").  The ask is non-blocking and refused while a round runs; the round says the tier's
+                // line when it lands, and the rate limit is this ask's.
+                if (tier_movable && src.has_trims() && !src.take_back_busy() &&
                     now - gb_last_take >= std::chrono::milliseconds((int64_t) (gb_take_s * 1000.0))) {
+                    // PLAN-repin-off-batch: the detector names the re-pin.  The round itself runs on the tier's
+                    // background thread now, so the only re-pin work left on this thread is the ask - and should
+                    // it ever hold the loop, the stall line says "expert re-pin" instead of the tick it rides in.
+                    BatchStallPhase _repin(stall_watch, "expert re-pin");
                     const uint64_t want = gb::tier_take_back_bytes(tier_live, src.tier_target_bytes(), mem,
                                                                    park_lim, gb_lim);
-                    int64_t kn = 0;
-                    const uint64_t got = want > 0 ? src.restore_resident(want, &kn) : 0;
-                    if (got > 0) {
-                        gb_last_take = now;
-                        std::fprintf(stderr, "saguaro serve: expert RAM tier takes back %.2f GiB (re-pins %lld hot "
-                                             "experts from the files): the RAM tier is %.2f of its %.2f GiB again "
-                                             "(%.1f GiB free)\n", (double) got / 1073741824.0, (long long) kn,
-                                     (double) (tier_live + got) / 1073741824.0,
-                                     (double) src.tier_target_bytes() / 1073741824.0, free_gib);
-                    }
+                    if (want > 0 && src.take_back_request(want)) gb_last_take = now;
                 }
                 return;
             }
@@ -22022,6 +22022,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             int64_t tier_gave_n = 0;
             if (tier_movable && (pressed || hard) && gb_fake < 2 && !conc_serving && !in_prompt_read && !share_live &&
                 cy_held_n == 0 && !adm_active && !pipe_inflight()) {
+                // PLAN-repin-off-batch: the give-way wins over the growth - a re-pin round in flight stops at
+                // its next expert (the bytes it has landed stay; the trims it has not read are this call's)
+                src.take_back_cancel();
                 uint64_t left = pk::pressure_need(mem, park_lim);
                 if (left == 0 && hard && mem.available)
                     left = park_lim.severe_bytes > *mem.available ? park_lim.severe_bytes - *mem.available : 1;
