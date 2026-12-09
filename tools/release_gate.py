@@ -147,7 +147,7 @@ def _prod_wrap(host: str, ref: str) -> str:
             + _hold_block(host)
             + _stop_block(host)
             + (_paul_recheck() if host == "paul" else "")
-            + _vram_block())
+            + _vram_block(host))
 
 
 def _claim_block(ref: str) -> str:
@@ -279,7 +279,7 @@ def _paul_recheck() -> str:
             "fi\n")
 
 
-def _vram_block() -> str:
+def _vram_block(host: str = "") -> str:
     """The cards are the gate's now: a process holding most of a card's VRAM is a fail-fast, naming it (the
     plan; served_smoke.py already NOTEs it - the gate does not merely note it).  nvidia-smi where there is one,
     rocm-smi on the AMD box; neither here is a NOTE, not a verdict."""
@@ -290,7 +290,8 @@ def _vram_block() -> str:
             "fi\n"
             "gate_vram_held() {\n"
             "  if command -v nvidia-smi >/dev/null 2>&1; then\n"
-            "    nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null |\n"
+            "    nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits"
+            + (" -i 1" if host == "paul" else "") + " 2>/dev/null |\n"   # Paul: GPU 1 only - GPU 0 is his own
             "      awk -F', *' '$2+0 > ($3+0)/2 { print \"GPU \" $1 \": \" $2 \" MiB used of \" $3 \" MiB\" }'\n"
             "  elif command -v rocm-smi >/dev/null 2>&1; then\n"
             "    rocm-smi --showmeminfo vram --csv 2>/dev/null | awk -F', *' '\n"
