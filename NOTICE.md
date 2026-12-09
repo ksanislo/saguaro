@@ -23,11 +23,4 @@ https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): the byte-range patch's logic
 blk.40 range, the ranged download, the two sha256 checks, the in-place patch and its read-back), adapted to this
 project's catalog, tables and records.
 
-Q5_0 expert dots (engines/qfn/src/kernels/cuda/iq_kernels.cu's vec_dot_q5_0_q8_1): ported from Basalt
-(https://github.com/jesdga95/basalt, MIT License, Copyright (c) 2026 Jesus Gulfo), commit f8cefca6 "kernels: the
-Q5_0 expert dot takes its -16 offset against the quantized activations": the constant -16 per-weight offset now
-multiplies the sum of the quantized activations the codes meet (the dp4a chain's own sum, as Q5_1's min term does),
-not the q8_1 block's float sum (ds.y), which misses the activations' rounding - SwiGLU outputs are not zero-mean, so
-a Q5_0 expert down came out with about twice the error of every other down type.
-
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
