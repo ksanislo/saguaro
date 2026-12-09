@@ -32,7 +32,7 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 next turn read from disk
   load          (--load only, for the engines that changed) tools/parity_load.py --steady-s <n>
 
-Around the steps that load a model - served-smoke, restart-saves and the load step (1.3.4: its mangonel rc1 and
+Around the steps that load a model - served-smoke, monitor, page, restart-saves and the load step (1.3.4: its mangonel rc1 and
 mortar rc2 failed served-smoke because production was loaded beside the beta engine; Paul had to stop his Qwen4
 by hand) - the gate clears production off the cards first, per host: a CLAIM line in the host's /tmp/gpu-status
 (removed after), the host's agents held, production stopped, and ALWAYS restored (a trap EXIT - the script's
@@ -95,7 +95,7 @@ HOSTS = {
 
 # The steps that load the model (the plan gate-prod-stop): around them the gate claims the cards, stops
 # production and ALWAYS restores it.  The Mac runs its own gate locally: never wrapped.
-MODEL_STEPS = ("served-smoke", "restart-saves", "load")
+MODEL_STEPS = ("served-smoke", "monitor", "page", "restart-saves", "load")   # monitor/page start the server when none is up
 STATUS_FILE = "/tmp/gpu-status"    # the host's card log: one CLAIM line per run, removed after
 AWAY_RC = 254                      # a step's "cannot run here now" verdict: the host is recorded AWAY with the script's reason
 # Paul's box: production is the Qwen4 server llama-swap pins (ttl 0 - it never unloads by itself).
@@ -751,7 +751,7 @@ def main(argv=None) -> int:
         print(f"the gate on {a.host} ({HOSTS[a.host]['desc']}): {a.ref}")
         print(f"beta install: {a.beta} - the gate never writes into the production install, nor uses its ports")
         if a.host != "mac":
-            print("around the model steps (served-smoke, restart-saves, load): the cards are claimed "
+            print("around the model steps (served-smoke, monitor, page, restart-saves, load): the cards are claimed "
                   f"(a CLAIM line in the host's {STATUS_FILE}, removed after), production is stopped "
                   "(mangonel: llama-swap; mortar: the saguaro service, only if it was active; "
                   "Paul's box: ONLY its production Qwen4 server process, once its own log shows no request "

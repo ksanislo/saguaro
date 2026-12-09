@@ -217,7 +217,7 @@ class PageStep(unittest.TestCase):
         s = steps()["page"]
         self.assertIn('"$BETA/.venv/bin/python" tools/page_check.py "http://127.0.0.1:$PORT"', s)
         self.assertIn(f'BETA={BETA}', s)
-        self.assertTrue(s.startswith(f"BETA={BETA}\ncd \"$BETA\" || exit 1\n"))
+        self.assertIn(f"BETA={BETA}\ncd \"$BETA\" || exit 1\n", s)   # (after the prod-clear block: page starts a server)
 
     def test_the_browser_gate_skips_cleanly_before_any_start(self):
         s = steps()["page"]
@@ -277,7 +277,7 @@ class ProdClear(unittest.TestCase):
     def test_only_the_model_steps_are_wrapped(self):
         for host in ("mangonel", "mortar", "paul"):
             for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs()):
-                self.assertEqual("CLAIM release-gate" in script, name in ("served-smoke", "restart-saves"),
+                self.assertEqual("CLAIM release-gate" in script, name in ("served-smoke", "monitor", "page", "restart-saves"),
                                  (host, name))
             d = dict(RG.steps_for(host, "v1.3.0-rc8", knobs(load=True)))
             self.assertIn("CLAIM release-gate", d["load"])
@@ -388,7 +388,7 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(rows[-1]["verdict"], "PASS")
         holds = [s for h, s in self.calls if h == "mangonel"]
-        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 3)   # (3 model steps)
+        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 5)   # (5 model steps: smoke, monitor, page, saves, load)
         # (the hold pairs around each model step, in order)
         for tool in ("served_smoke.py", "vision_smoke.py", "parity_load.py"):
             i = next(i for i, (h, s) in enumerate(self.calls) if h == "paul" and tool in s)
