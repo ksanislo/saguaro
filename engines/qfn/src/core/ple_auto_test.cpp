@@ -5,7 +5,9 @@
 // CPU only, no model, no GPU, no temp file: the decision is a function of five numbers.  PLAN-ple-auto-oom
 // adds the stock config's knobs: the expert RAM tier left on auto, whose size the decision counts - the same
 // clamp FileExpertSource's what-fits path sizes the tier with (expert_source.hpp's clamp_resident_budget,
-// inline so this module links the one definition the engine's decision calls).  Run: ./ple_auto_test
+// inline so this module links the one definition the engine's decision calls).  PLAN-ple-auto-oom2 adds the
+// stock config's real shape - no resident flag at all, the expert RAM being the ARENA's whole load - which
+// expert_source.hpp's expert_tier_want sizes for every shape, the decision counting it.  Run: ./ple_auto_test
 #include "strata/core/ple_auto.hpp"
 #include "strata/core/expert_source.hpp"   // PLAN-ple-auto-oom: the tier's own clamp, the decision counts it with
 
@@ -25,6 +27,7 @@ void check(bool ok, const char* label) {
 constexpr uint64_t G = 1ull << 30;
 constexpr uint64_t M = 1ull << 20;
 namespace pa = strata::core::pleauto;
+namespace hr = strata::core::hostram;   // PLAN-ple-auto-oom2: the host-RAM plan's side of the sum check
 
 // The facts of a known machine: `available` GiB of free RAM, no tier, no committed K/V, unless said otherwise.
 pa::Facts facts(uint64_t table_gib, uint64_t available_gib, uint64_t tier_gib = 0, uint64_t kv_gib = 0,
@@ -234,6 +237,109 @@ int main() {
         d = pa::decide(g);
         check(!d.ram, "the tier on auto counts its what-fits size even on a 251 GiB host: direct (conservative)");
         std::printf("ple_auto_test: 251 GiB host, tier auto: %s\n", d.why.c_str());
+    }
+
+    // ---- PLAN-ple-auto-oom2: the STOCK config's shape - no resident flag, no --mmap-experts ------------------
+    // The rc2 gate's Paul box (31 GiB, the stock beta config, --expert-cache auto and no --resident-* flag): the
+    // engine's expert RAM is then the ARENA - every expert in one anonymous, driver-registered load (the layout's
+    // total bytes plus one blob of slack, the figure ArenaExpertSource::open's #633 check uses) - and it is
+    // claimed AFTER the decision, with no resident mode on to size it.  The decision counted 0 (ple-auto-oom's
+    // step 1 counted the tier only with the resident mode on), the 10.73 GiB table chose ram on 15.29 GiB of
+    // room, the arena then loaded over it and the kernel OOM-killed the engine (anon-rss 21.99 GB).  The one
+    // function (expert_source.hpp's expert_tier_want) gives the figure for every shape - the decision, the
+    // tier's own sizing and this module share it - and the decision counts it: the log line's "less the X GiB
+    // expert tier" is the real number.
+    {
+        // The Qwen4-35B-A3B UD-Q4_K_XL shape, rounded: the arena's experts ~18 GiB plus a 0.25 GiB slack blob,
+        // the 10.73 GiB IQ4_NL table (160,003,584 rows x 72 B), a 31.25 GiB host with 20 GiB available at start.
+        constexpr uint64_t ARENA = 18 * G + (G / 4);
+        // The stock shape's tier: no resident mode, no mmap -> the arena's whole load.
+        const auto stock_tier = [](uint64_t available, uint64_t expert_bytes, uint64_t max_blob) {
+            return strata::core::detail::expert_tier_want(
+                false, 0, false, expert_bytes, max_blob, available, ~uint64_t{0}, 4 * G);
+        };
+        check(stock_tier(20 * G, 18 * G, G / 4) == ARENA,
+              "the stock shape counts the arena: the experts plus one blob of slack");
+        check(strata::core::detail::expert_tier_want(false, 0, true, 18 * G, G / 4, 20 * G, ~uint64_t{0}, 4 * G) == 0,
+              "--mmap-experts with no budget claims nothing up front (the file cache is the tier)");
+        check(strata::core::detail::expert_tier_want(true, 0, true, 18 * G, G / 4, 20 * G, ~uint64_t{0}, 4 * G) ==
+                  15 * G + (3 * G / 4),
+              "the resident mode on auto counts the what-fits clamp, as ple-auto-oom's step 1 did");
+        check(strata::core::detail::expert_tier_want(true, 8 * G, true, 18 * G, G / 4, 20 * G, ~uint64_t{0}, 4 * G) ==
+                  8 * G,
+              "the named budget is the tier, whatever the layout says");
+        check(strata::core::detail::expert_tier_want(false, 0, false, 0, G / 4, 20 * G, ~uint64_t{0}, 4 * G) == 0,
+              "an unloaded layout (or a model with no experts) counts no arena claim, as before");
+        // Paul's rc2 box, the decision's figures: 20 GiB available, the arena's 18.25 GiB counted, no K/V yet.
+        // Room = 20 - 18.25 - 0 - 4 < 0, so 0: the 10.73 GiB table goes direct.  (Counted as 0 - the bug - the
+        // room was 16 and the box chose ram, the arena then loaded over it and the kernel killed the engine.)
+        pa::Facts f;
+        f.table_bytes = 160003584ull * 72;
+        f.row_bytes = 72;
+        f.available = 20 * G;
+        f.tier = stock_tier(f.available, 18 * G, G / 4);
+        f.kv = 0;
+        auto c = pa::decide(f);
+        check(!c.ram, "a 31.25 GiB host with the stock knobs (the arena counted): no room under the margin - direct");
+        check(c.why.find("18.25 GiB expert tier") != std::string::npos,
+              "the decision is printed with the arena's size in it (18.25 GiB, the real number)");
+        check(c.row_cache == pa::kRowCacheFloorRows, "the direct arm's cache is the rule's floor (no room)");
+        std::printf("ple_auto_test: 31.25 GiB host, stock knobs (arena counted): %s\n", c.why.c_str());
+        // The sum check the plan asks: the decision's room IS available less the tier, the K/V and the margin,
+        // and ram needs the table under it - so ram means PLE-in-RAM + tier + K/V + margin under available, and
+        // direct is what a host whose sum is over gets.  Pinned on the rc2 box's figures: the sum 32.98 GiB is
+        // over the 20 available, and the choice is direct.
+        check(f.table_bytes + f.tier + f.kv + (4 * G) > f.available,
+              "the stock box's sum (table + arena + margin) is over the available RAM: ram would OOM");
+        // ... or ram with a tier small enough that the sum stays under available - margin: the same box with the
+        // cards holding most experts and a 4 GiB arena: room = 20 - 4 - 0 - 4 = 12, the 10.73 GiB table fits: ram.
+        f.tier = 4 * G;
+        check(f.table_bytes + f.tier + f.kv + (4 * G) <= f.available,
+              "the small-tier box's sum (table + arena + margin) stays under the available RAM");
+        c = pa::decide(f);
+        check(c.ram, "a tier small enough (4 GiB arena) keeps the sum under available - margin: ram");
+        std::printf("ple_auto_test: 31.25 GiB host, 4 GiB arena: %s\n", c.why.c_str());
+        // A 251 GiB host still chooses ram - the fix must not turn auto into never-ram: the arena's 18.25 GiB
+        // beside 1 GiB of K/V and the margin leaves 226 of room for the 10.73 GiB table.
+        pa::Facts g;
+        g.table_bytes = 160003584ull * 72;
+        g.row_bytes = 72;
+        g.available = 250 * G;
+        g.tier = stock_tier(g.available, 18 * G, G / 4);
+        g.kv = 1 * G;
+        auto d = pa::decide(g);
+        check(d.ram, "a 251 GiB host with the stock knobs (the arena counted) still chooses ram");
+        std::printf("ple_auto_test: 251 GiB host, stock knobs (arena counted): %s\n", d.why.c_str());
+        // The downgrade's gate (generate.cpp, PLAN-ple-auto-oom step 2's fix): a table that could not be locked
+        // must leave the tier the decision counted and the margin beside it - the old gate (the margin ALONE)
+        // missed the rc2 log's shape.  The table's pages are the shard's file-backed ones, so MemAvailable still
+        // counts them and `left` reads near the start's figure: under the tier + margin the table gives way.
+        // Pinned on the rc2 box's figures: 19.3 GiB left, the 18.25 arena + 4 margin = 22.25 needed - the
+        // downgrade fires; the old gate (19.3 < 4) passed it and the engine was killed.
+        {
+            const uint64_t left = 193 * G / 10;   // 19.3 GiB, the rc2 box's reading after the table load
+            const uint64_t need = ARENA + 4 * G;
+            check(left < need, "the rc2 box: 19.3 GiB left under the arena + margin (22.25): the downgrade fires");
+            check(left >= 4 * G, "the rc2 box: 19.3 GiB left is over the old gate's 4 GiB margin: the old gate missed it");
+        }
+        // The plan's side (PLAN-ple-auto-oom2 step 2): FileExpertSource's host-RAM plan counts the PLE table's
+        // bytes when the table is IN RAM (ram mode carries no row cache - the table IS the PLE consumer's RAM),
+        // so the sum of PLE-in-RAM + tier + the room stays under the machine's available RAM, cutting from the
+        // bottom of the order: context first, the caches give way (the memory rule).
+        {
+            const uint64_t table = 160003584ull * 72;   // 10.73 GiB, in RAM (the ram mode's table)
+            hr::Wants w;
+            w.tier = 8 * G;          // the production shape's named tier
+            w.ple = table;           // the table's bytes, not the 0.09 GiB row cache
+            const hr::Plan p = hr::plan_host_ram(32 * G, 20 * G, w);
+            check(p.over, "the plan sees the table beside the tier: over-committed on a 20 GiB-available host");
+            check(p.tier.bytes + p.ple.bytes <= p.room,
+                  "after the plan's cuts the sum of the consumers is under the room (the tier's share kept)");
+            check(p.ple.bytes < table && p.ple.cut && !p.tier.cut,
+                  "the PLE cache gives way first, the tier (context) keeps its ask");
+            check(p.said.find("host RAM plan") != std::string::npos,
+                  "the plan says its line (the engine prints it beside the tier's)");
+        }
     }
 
     std::printf("ple_auto_test: %d checks passed\n", checks);
