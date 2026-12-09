@@ -5511,15 +5511,18 @@ int main(int argc, char** argv) {
         strata::prefill::Prefill::set_pipe_auto(o.prefill_pipe_seed, path,
                                                 o.pack + " split " + o.layer_split + " on 0" + devs);
     }
-    // SAGUARO_GEMM_AUTOTUNE: the autotune table's home is the same - beside the expert profile (gemm.cu loads
-    // it at the prefill's init, fingerprint-gated, and a first start measures this card's GEMM winners into it)
+    // SAGUARO_GEMM_AUTOTUNE: the table's home is the config's var dir - the one --session-dir's sessions are
+    // under - not the expert profile's folder: a test config reusing a production expert profile used to write
+    // gemm-autotune.txt into the production var dir (bl38fix step 2).  gemm.cu still loads it at the prefill's
+    // init, fingerprint-gated, and a first start measures this card's GEMM winners into it; with no --session-dir
+    // the expert profile's folder stands, as before.
     if (const char* autotune = std::getenv("SAGUARO_GEMM_AUTOTUNE"); autotune != nullptr && autotune[0] == '1') {
 #ifdef SAGUARO_GPU_METAL   // (the GEMM autotune is the CUDA / HIP prefill's: off on a Mac)
         std::fprintf(stderr, "NOTE saguaro: SAGUARO_GEMM_AUTOTUNE is CUDA / HIP only - off on Metal\n");
 #else
         const std::string& prof = !o.expert_profile_save.empty() ? o.expert_profile_save : o.expert_profile;
         strata::prefill::gemm_autotune_set_table_path(
-            strata::prefill::gemm_autotune::beside_profile(prof, "gemm-autotune.txt"));
+            strata::prefill::gemm_autotune::table_home(o.session_dir, prof, "gemm-autotune.txt"));
 #endif
     }
     const int64_t split_pf_mib =
