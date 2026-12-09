@@ -2581,17 +2581,30 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
   include(ExternalProject)
   # (Pascal / Volta are a supported tier of engines/qfn since 1.2.5: its build takes the sm_6x / sm_70 archs when its
   #  arch list names them (CUDA 12.x) - for those archs, with this build's generator and compilers;
-  #  any other arch list keeps the live T4 build's options exactly)
+  #  any other arch list builds the engine for the 75+ archs of that list itself, its generator, ISA floor, tests and
+  #  compilers kept as the live T4 build's)
   set(_qfn_gen Ninja)
   set(_qfn_archs 75)
   set(_qfn_old)
   set(_qfn_new OFF)
-  foreach(_a IN LISTS _maya_archs)
+  set(_qfn_new_archs)
+  # ("all" / "all-major" expand to the compiler's own list before the filter below sees them, as the saguaro-ik2
+  #  and saguaro-ling arch filters do: the word would otherwise reach engines/qfn verbatim - a build for every
+  #  arch the toolkit knows - where the sibling sub-builds are handed the concrete list.  With no list to expand
+  #  to, the word goes through as those filters hand it on.)
+  set(_qfn_in "${_maya_archs}")
+  if(_qfn_in STREQUAL "all" AND CMAKE_CUDA_ARCHITECTURES_ALL)
+    set(_qfn_in "${CMAKE_CUDA_ARCHITECTURES_ALL}")
+  elseif(_qfn_in STREQUAL "all-major" AND CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR)
+    set(_qfn_in "${CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR}")
+  endif()
+  foreach(_a IN LISTS _qfn_in)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")
     if(_base MATCHES "^[0-9]+$" AND _base LESS 75)
       list(APPEND _qfn_old "${_base}")
     else()
       set(_qfn_new ON)
+      list(APPEND _qfn_new_archs "${_a}")
     endif()
   endforeach()
   set(_qfn_isa -DSAGUARO_ISA_FLOOR=avx)   # (the T4 box's Ivy Bridge)
@@ -2630,6 +2643,14 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
       set(_qfn_isa -DSAGUARO_ISA_FLOOR=${SAGUARO_QFN_ISA_FLOOR})
     endif()
     message(STATUS "Saguaro: saguaro-qfn for sm_${_qfn_old} (engines/qfn's Pascal / Volta tier)")
+  elseif(_qfn_new)
+    # (This build's own 75+ arch list, not the hardcoded sm_75: engines/qfn used to be built for sm_75 alone on any
+    #  list with a 75-or-newer card, and an sm_86 card then ran the compute_75 PTX its driver JIT-compiles - whose
+    #  copy of the kernels gated on __CUDA_ARCH__ >= 800 is a trap (qsa_block_scores_tc's "unspecified launch
+    #  failure" before the first token, the RTX 3070 / sm_86 Windows report).  A mixed list keeps its pre-Turing
+    #  cards out of the engine, as before - saguaro.py warns about that list when it picks it.)
+    list(JOIN _qfn_new_archs "$<SEMICOLON>" _qfn_archs)
+    message(STATUS "Saguaro: saguaro-qfn for sm_${_qfn_new_archs} (this build's arch list)")
   endif()
   if(_qfn_gen MATCHES "Makefiles")   # (the outer make's jobserver: `cmake --build` would start a serial make)
     set(_qfn_build $(MAKE) strata strata_kq strata_kq_tab)

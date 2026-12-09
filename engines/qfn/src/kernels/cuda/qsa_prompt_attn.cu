@@ -2,6 +2,7 @@
 #define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
 #include "strata/core/kernel_geo.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/image_arch.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
@@ -2539,7 +2540,36 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             const char* v = std::getenv("SAGUARO_PROMPT_ATTN_IMMA");
             g_pa_imma = v != nullptr && v[0] == '1' ? 1 : 0;
         }
-        if (g_pa_imma == 1 && !turing) return launch_i8v3(q, pools, ids, steps, cap, s, attn, n_q, st);
+#if !defined(__HIPCC__)
+        // (CUDA-only: the AMD build returned above at the HIP early return, and the HIP compat shim declares no
+        //  cudaFuncAttributes / cudaFuncGetAttributes - the wave32 build compiles this file too, so the names
+        //  would be a hard error even though the block is unreachable there)
+        if (g_pa_imma == 1 && !turing) {
+            // The loaded image must be built for sm_80+ (strata/core/image_arch.hpp): a build whose newest code is
+            // older JIT-compiles its PTX on this card, whose copy of this kernel is a trap (imma16832 is __trap()
+            // below __CUDA_ARCH__ >= 800).  The function's PTX / binary versions say which image the device runs;
+            // launch_i8's code below sm_80 stages through registers instead of cp.async, so it runs there.
+            static int v3[64] = {};   // per device: 0 not queried, 1 sm_80+ code, 2 older code (the trap)
+            static std::atomic<bool> said[64] = {};   // the line is said once per device (two threads can query together)
+            int vdev = 0;
+            bool v3_ok = false;
+            if (cudaGetDevice(&vdev) == cudaSuccess && vdev >= 0 && vdev < 64) {
+                if (v3[vdev] == 0) {
+                    cudaFuncAttributes fa{};
+                    const bool got = cudaFuncGetAttributes(&fa, prompt_attn_i8v3_kernel) == cudaSuccess;
+                    v3[vdev] = strata::image_sm80_or_newer(fa.ptxVersion, fa.binaryVersion) ? 1 : 2;
+                    cudaGetLastError();
+                    if (v3[vdev] != 1 && !said[vdev].exchange(true))
+                        std::fprintf(stderr, "qsa_prompt_attn_batch: keeping the FP16 kernel - the loaded INT8 kernel code is%s\n",
+                                     got ? " built below sm_80" : " missing for this card");
+                }
+                v3_ok = v3[vdev] == 1;
+            } else {
+                cudaGetLastError();
+            }
+            if (v3_ok) return launch_i8v3(q, pools, ids, steps, cap, s, attn, n_q, st);
+        }
+#endif
         return launch_i8(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (!pools.k_pool || !pools.v_pool) return false;

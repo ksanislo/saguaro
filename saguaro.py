@@ -2540,8 +2540,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "with drafting); the engines not named here are not measured on a Pascal card yet - tell us how it "
              "goes in an issue")
     # (v1.2.1-B review finding 4: CMakeLists.txt's qfn_engine rule takes engines/qfn's pre-Turing (Pascal / Volta)
-    #  arch list only when EVERY arch of the list is < 75 - a mixed list keeps _qfn_archs 75, so the build
-    #  serves the newer cards and the pre-Turing one gets a binary with no kernel image for it.  The engine's C++
+    #  arch list only when EVERY arch of the list is < 75 - a mixed list builds the engine for the 75+ archs of
+    #  that list alone (a hardcoded 75 before 1.3.5, wrong for both cards), so the build serves the newer cards
+    #  and the pre-Turing one gets a binary with no kernel image for it.  The engine's C++
     #  is off-limits to this branch, so check_pc says it plainly; a refusal would strand a PC that runs fine on
     #  either class alone, so this is a warning with the way out)
     if family in ("qfn", "qwen4") and min(archs) < QF.SM75 <= max(archs):
