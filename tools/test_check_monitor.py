@@ -81,6 +81,17 @@ class ParseEngineLog(unittest.TestCase):
         res = cm.check("\n".join(clean_ui()) + "\n", log)
         self.assertEqual(len(bad_in(res, "engine-log")), 1)
 
+    def test_the_read_beside_thread_line(self):
+        # (the single-card concurrent read's tag: its "to q of n" figure parses like the piped one's)
+        log = ("2026-11-19 10:00:30 strata batch: read 2048 tokens on a thread of its own in 4000 ms "
+               "(read beside, to 2048 of 90000); the slots decoded 40 rows meanwhile (10.0 rows/s; "
+               "stage 1: 0 windows, 0.0 ms host each)\n")
+        reads, _, errors = cm.parse_engine_log(log)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(reads[0].kind, "thread")
+        self.assertEqual((reads[0].tokens, reads[0].ms, reads[0].target), (2048, 4000.0, 2048))
+
 
 class CleanPair(unittest.TestCase):
     def test_everything_agrees(self):

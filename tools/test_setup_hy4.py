@@ -59,8 +59,27 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.resolve("hy4"), ("hy4", None))
         self.assertEqual(Q.shown("hy4", "maya-s", 117.1), "Hy4-Flash · Maya-S (117 GB)")
         self.assertEqual(Q.config_stem("hy4", "maya-s"), "maya-hy4-flash-maya-s")
-        self.assertEqual((maya.HY4_EXE.name, maya.HY4_TARGET, maya.HY4_PACK), ("saguaro-hy4", "maya-hy4", "saguaro-hy4"))
+        self.assertEqual((maya.HY4_EXE.name, maya.HY4_TARGET, maya.HY4_PACK),
+                         ("saguaro-hy4.exe" if maya.WIN else "saguaro-hy4", "maya-hy4", "saguaro-hy4"))
         self.assertIn("OUTPUT_NAME saguaro-hy4", (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"))
+
+    def test_the_engine_path_derives_exe_on_windows(self):
+        """saguaro-hy4 builds as build/saguaro-hy4.exe on Windows (windows.yml compiles maya-hy4 and runs that .exe),
+        and set_up_hy4's "the engine was not built" gate checks HY4_EXE.exists() - so HY4_EXE, like EXE / DS4_EXE /
+        MM3_EXE / qfn_exe(), has to carry the .exe there, or the setup stops on an engine it has just compiled.  IK2 is
+        refused on Windows (never built) and Ling is another family's, so neither is re-read here."""
+        saved = {n: getattr(maya, n) for n in ("BUILD", "EXE", "STAMP", "DS4_EXE", "MM3_EXE", "HY4_EXE",
+                                               "IK2_EXE", "LING_EXE")}
+
+        def restore():
+            for n, v in saved.items():
+                setattr(maya, n, v)
+        self.addCleanup(restore)              # (select_build_backend writes module globals: nothing leaks onward)
+        with tempfile.TemporaryDirectory() as root:
+            for win, name in ((True, "saguaro-hy4.exe"), (False, "saguaro-hy4")):
+                with patch.object(maya, "ROOT", Path(root)), patch.object(maya, "WIN", win):
+                    maya.select_build_backend("cuda")
+                    self.assertEqual(maya.HY4_EXE, Path(root) / "build" / name)
 
     def test_model_option(self):
         a = args(model="hy4-flash-maya-m")

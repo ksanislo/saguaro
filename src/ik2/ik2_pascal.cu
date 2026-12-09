@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -744,6 +745,114 @@ attn_gqa_block_kernel(const float* q, int q_ld, const float* r, int r_ld, const 
     (void) H;
 }
 
+// A verify window's R rows in one pass (SAGUARO_IK2_ATTN_ROWS): a block a KV head and a split of the keys as
+// attn_gqa_kernel's, but the splits cover the rows' union of key ranges and each key's K and V is read and converted
+// once, dotted with the R x G queries that may see it - a row t sees the keys at most pos_t and within its window
+// (the per-row causal ends and windows, so a ragged window's rows fall where they may; a key no row sees is not read
+// at all).  The per (row, head) online softmax, the cross-warp merge and the partials' arithmetic are attn_gqa_kernel's
+// per row, in the rows' [R][H][P][130] layout attn_combine_kernel reads (one combine, grid H, R); only the keys' order
+// within a row's sums moves (the splits' bounds differ from a row's own), so the answers are near-exact, not the
+// per-row path's to the bit.  The positions from the device (a CUDA graph's tokens): pos_d[t] is row t's.
+template <int G, int R, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+attn_gqa_rows_kernel(const float* q, int q_ld, const float* r, int r_ld, const uint16_t* kc, const uint16_t* vc,
+                     int kv_cap, int Hkv, float qk_scale, const float* proj, int d_rel, int extent, int window,
+                     float* part, const int* pos_d) {
+    if (IK2P_STUB) __trap();   // (never launched on sm_70+: pascal_gpu() - a launch there is a bug)
+    __shared__ float sm_m[WARPS][R * G], sm_s[WARPS][R * G];
+    __shared__ __align__(16) float sm_o[WARPS][R * G][128];
+    const int g = blockIdx.x, p = blockIdx.y, P = gridDim.y, H = Hkv * G, KD = Hkv * 128;
+    int pos[R];
+    int lo = INT_MAX, hi = INT_MIN;
+#pragma unroll
+    for (int t = 0; t < R; ++t) {
+        pos[t] = pos_d[t];
+        const int k0 = window < (1 << 30) ? max(0, pos[t] - window + 1) : 0;
+        lo = min(lo, k0), hi = max(hi, pos[t]);
+    }
+    const int nk = hi - lo + 1, len = (nk + P - 1) / P, j0 = p * len, j1 = min(nk, j0 + len);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, o = lane * 4;
+    float4 q4[R][G];
+    float rl[R][G], m[R][G], sum[R][G];
+    float4 acc[R][G];
+#pragma unroll
+    for (int t = 0; t < R; ++t) {
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const int hh = g * G + h;
+            q4[t][h] = __ldg((const float4*) (q + (size_t) t * q_ld + (size_t) hh * 128 + o));
+            rl[t][h] = lane < d_rel ? __ldg(r + (size_t) t * r_ld + (size_t) hh * d_rel + lane) : 0.0f;
+            m[t][h] = -INFINITY, sum[t][h] = 0.0f, acc[t][h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    for (int j = j0 + warp; j < j1; j += WARPS) {
+        const int posk = lo + j;
+        int dist[R];
+        bool see[R], any = false;
+#pragma unroll
+        for (int t = 0; t < R; ++t) {
+            dist[t] = pos[t] - posk;
+            see[t] = dist[t] >= 0 && dist[t] < window;
+            any |= see[t];
+        }
+        if (!any) continue;   // (a key no row may see: not read at all)
+        const size_t off = (size_t) (kv_cap > 0 ? posk % kv_cap : posk) * KD + (size_t) g * 128 + o;
+        const uint2 ku = __ldg((const uint2*) (kc + off)), vu = __ldg((const uint2*) (vc + off));
+        const float2 k01 = u32_to_f2(ku.x), k23 = u32_to_f2(ku.y);
+        const float2 v01 = u32_to_f2(vu.x), v23 = u32_to_f2(vu.y);
+#pragma unroll
+        for (int t = 0; t < R; ++t) {
+            if (!see[t]) continue;
+            const float pr = dist[t] < extent && lane < d_rel ? __ldg(proj + (size_t) dist[t] * d_rel + lane) : 0.0f;
+            float a[G];
+#pragma unroll
+            for (int h = 0; h < G; ++h)
+                a[h] = (q4[t][h].x * k01.x + q4[t][h].y * k01.y + q4[t][h].z * k23.x + q4[t][h].w * k23.y) * qk_scale +
+                       rl[t][h] * pr;
+#pragma unroll
+            for (int s = 16; s > 0; s >>= 1)
+#pragma unroll
+                for (int h = 0; h < G; ++h) a[h] += __shfl_xor_sync(0xffffffffu, a[h], s);
+#pragma unroll
+            for (int h = 0; h < G; ++h) {
+                if (!(a[h] > -INFINITY)) continue;   // (attn_split_kernel's guard: a key no head may see)
+                const float mn = fmaxf(m[t][h], a[h]);
+                const float al = m[t][h] == -INFINITY ? 0.0f : expf(m[t][h] - mn), be = expf(a[h] - mn);
+                m[t][h] = mn, sum[t][h] = sum[t][h] * al + be;
+                acc[t][h].x = acc[t][h].x * al + v01.x * be, acc[t][h].y = acc[t][h].y * al + v01.y * be;
+                acc[t][h].z = acc[t][h].z * al + v23.x * be, acc[t][h].w = acc[t][h].w * al + v23.y * be;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < R; ++t) {
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            if (lane == 0) sm_m[warp][t * G + h] = m[t][h], sm_s[warp][t * G + h] = sum[t][h];
+            *(float4*) &sm_o[warp][t * G + h][o] = acc[t][h];
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < R * G * 128; i += WARPS * 32) {
+        const int th = i >> 7, d = i & 127, t = th / G, h = th - t * G;
+        float M = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) M = fmaxf(M, sm_m[w][th]);
+        float sm = 0.0f, ov = 0.0f;
+        if (M > -INFINITY) {
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+                if (sm_m[w][th] == -INFINITY) continue;
+                const float f = expf(sm_m[w][th] - M);
+                sm += sm_s[w][th] * f, ov += sm_o[w][th][d] * f;
+            }
+        }
+        float* pp = part + (((size_t) t * H + g * G + h) * P + p) * 130;
+        if (d == 0) pp[0] = M, pp[1] = sm;
+        pp[2 + d] = ov;
+    }
+}
+
 }  // namespace
 
 static bool split_off() {   // (SAGUARO_IK2_PASCAL_Q8_SPLIT=0: a warp a row everywhere - the bench's comparison)
@@ -774,6 +883,14 @@ static bool pascal_gpu() {
 
 bool attn_on() {
     static const bool on = env_on("SAGUARO_IK2_PASCAL_ATTN");
+    return on && pascal_gpu();
+}
+
+// SAGUARO_IK2_ATTN_ROWS=1: the verify window's rows' attention in one pass (attn_gqa_rows_kernel) - off by default
+// until the card batch has checked it; a real Pascal GPU and the Pascal attention path's switch as attn_on()'s
+bool attn_rows_on() {
+    static const bool on = getenv("SAGUARO_IK2_ATTN_ROWS") && atoi(getenv("SAGUARO_IK2_ATTN_ROWS")) != 0 &&
+                           env_on("SAGUARO_IK2_PASCAL_ATTN");
     return on && pascal_gpu();
 }
 
@@ -914,6 +1031,43 @@ bool attn_split_f16_block(const float* q, int q_ld, const float* r, int r_ld, co
         q, q_ld, r, r_ld, kc, vc, kv_cap, Hkv, pos, qk_scale, proj, d_rel, extent, window, part);
     check("attn_split_f16_block (split)");
     k::attn_combine_rows(sink, part, H, P, T, out, s);
+    return true;
+}
+
+bool attn_split_rows_f16(const float* q, int q_ld, const float* r, int r_ld, const uint16_t* kc, const uint16_t* vc,
+                         int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, const float* proj,
+                         int d_rel, int window, int extent, int R, float* part, cudaStream_t s) {
+    if (Hkv <= 0 || H != 3 * Hkv || d_rel > 32 || R < 1 || R > 4 || P < 1 ||
+        (((uintptr_t) q | (uintptr_t) kc | (uintptr_t) vc) & 15) || (q_ld & 3))
+        return false;
+    const dim3 g((unsigned) Hkv, (unsigned) P);
+    // (the warps' rule as attn_split_f16's, where the partials fit: 8 warps' R x G x 128 floats over the 48 KB -
+    //  R 4's would be 48 KB plus the maxima, so 4 warps at every split count)
+    switch (R) {
+    case 1:
+        if (P <= 32) attn_gqa_rows_kernel<3, 1, 8><<<g, 256, 0, s>>>(
+            q, q_ld, r, r_ld, kc, vc, kv_cap, Hkv, qk_scale, proj, d_rel, extent, window, part, pos);
+        else attn_gqa_rows_kernel<3, 1, 4><<<g, 128, 0, s>>>(
+            q, q_ld, r, r_ld, kc, vc, kv_cap, Hkv, qk_scale, proj, d_rel, extent, window, part, pos);
+        break;
+    case 2:
+        if (P <= 32) attn_gqa_rows_kernel<3, 2, 8><<<g, 256, 0, s>>>(
+            q, q_ld, r, r_ld, kc, vc, kv_cap, Hkv, qk_scale, proj, d_rel, extent, window, part, pos);
+        else attn_gqa_rows_kernel<3, 2, 4><<<g, 128, 0, s>>>(
+            q, q_ld, r, r_ld, kc, vc, kv_cap, Hkv, qk_scale, proj, d_rel, extent, window, part, pos);
+        break;
+    case 3:
+        if (P <= 32) attn_gqa_rows_kernel<3, 3, 8><<<g, 256, 0, s>>>(
+            q, q_ld, r, r_ld, kc, vc, kv_cap, Hkv, qk_scale, proj, d_rel, extent, window, part, pos);
+        else attn_gqa_rows_kernel<3, 3, 4><<<g, 128, 0, s>>>(
+            q, q_ld, r, r_ld, kc, vc, kv_cap, Hkv, qk_scale, proj, d_rel, extent, window, part, pos);
+        break;
+    default:
+        attn_gqa_rows_kernel<3, 4, 4><<<g, 128, 0, s>>>(
+            q, q_ld, r, r_ld, kc, vc, kv_cap, Hkv, qk_scale, proj, d_rel, extent, window, part, pos);
+        break;
+    }
+    check("attn_split_rows_f16");
     return true;
 }
 

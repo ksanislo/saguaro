@@ -838,13 +838,22 @@ def session_event_text(f: dict, state: dict | None) -> str | None:
     if what == "wrote":
         if why == "appended":                           # an appending session file: only what changed was written
             return f"saved {conv} to disk: {human_bytes(size)} appended to its file ({ms / 1000:.1f} s)"
-        where = {"exit": "on shutdown", "direct": "straight from the GPU (no RAM to park it)",
+        where = {"exit": "on shutdown", "direct": "straight from the GPU (its RAM copy was not kept)",
                  "background": "in the background"}.get(why, "")
         return f"saved {conv} to disk {where} ({took})".replace("  ", " ")
     if what == "turn_saved":                            # SAGUARO_TURN_SAVE: where it sits (main / slotN), no park
         return f"saved {conv} after its turn ({why}): {human_bytes(size)} appended ({ms / 1000:.1f} s, in the background)"
     if what == "turn_skipped":
         return f"could not append the turn of {conv} ({why}); its next turn is saved whole"
+    if what == "turn_dropped":                          # save-tuning: a turn save the policy dropped - the
+        return (f"dropped the turn save of {conv} ({why}); "
+                f"its next save re-bases on the file")   # write-behind delay (went on / went away), the minimum
+    if what == "ckpt_use":                              # length, or the day's write budget (PLAN-save-tuning)
+        kinds = {"disk_live": "the whole conversation from disk",   # the checkpoint kind a restore actually used
+                 "disk_ckpt": "a checkpoint read back from disk",   # (the disk saves' checkpoint density,
+                 "slot_grid": "the checkpoint a slot keeps",        # SAGUARO_CKPT_SPREAD, is set from these)
+                 "rewind": "its own reply rewritten"}
+        return f"restore used {kinds.get(why, why)}"
     if what == "dropped":                               # the parked cache gave RAM back (park_policy.hpp)
         reasons = {"pressure": "the host is short of RAM", "budget": "the live conversations need its room",
                    "idle": "it was idle past the limit",
@@ -1509,7 +1518,15 @@ class StrataEngine:
 
     def _parse_stat(self, line):
         """`STAT key=value ...` (the engine while its batch windows run, at most once a second): the live expert-tier
-        counters for the Monitor, kept like the GLM driver does - the latest reading and a recent history."""
+        counters for the Monitor, kept like the GLM driver does - the latest reading and a recent history.
+
+        ui-drafts-kept2: the engine reports draft_acc / draft_off as the DELTAS of its batch windows since its
+        previous STAT line (its window resets with each line, about once a second), and in a batch MTP drafts only
+        while a piped MTP group runs or a lookup window fires - so most seconds read 0 / 0 and the Monitor's
+        Speculation tile blanked to "-" between the seconds that drafted.  The deltas are therefore also summed
+        here into a running total (draft_acc_run / draft_off_run, over the window draft_run_since: the first STAT
+        line this engine has printed) and carried on every reading, so the tile shows the cumulative kept share
+        and a 0 second never blanks it."""
         st = {}
         for kv in line.split()[1:]:
             k, _, v = kv.partition("=")
@@ -1518,6 +1535,15 @@ class StrataEngine:
             except ValueError:
                 st[k] = v
         st["time"] = time.time()
+        run = getattr(self, "stat_run", None)          # (kept across an engine restart - restart() re-inits this
+        if run is None:                                #  same instance - though a new server process starts fresh)
+            run = self.stat_run = {"acc": 0.0, "off": 0.0, "since": st["time"]}
+        for key, tot in (("draft_acc", "acc"), ("draft_off", "off")):
+            try:
+                run[tot] += float(st.get(key) or 0)
+            except (TypeError, ValueError):
+                pass
+        st["draft_acc_run"], st["draft_off_run"], st["draft_run_since"] = run["acc"], run["off"], run["since"]
         self.stat = st
         hist = getattr(self, "stat_history", None)
         if hist is None:
@@ -2172,7 +2198,7 @@ class StrataEngine:
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
-        to_solo = False     # an admission the slot had no RAM for goes on in the solo session
+        to_solo = False     # a memory-refused admission (BADM 0 ram / solo) goes on in the solo session
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
@@ -2430,15 +2456,22 @@ class StrataEngine:
                         yield t
                     if not cont:
                         raise_bad_finish(self._done_finish())   # #879 / no VRAM
-                    if not cont and self._ctl_result and self._ctl_result[2:3] == ("ram",):
-                        # no RAM for the slot to hold it, but the solo session does: on there when nothing else
-                        # decodes (it reads nothing again), else the request ends with the 503 that says why
+                    # batch-admit-fallback: the slot could not hold the conversation, but the solo session
+                    # does - it read the prompt and made the first token, and its K/V streams from the host
+                    # with the resident window.  The engine's marker says which refusal: 'ram' (no RAM to
+                    # pin the slot's context) or 'solo' (no VRAM / no slot budget - the card's expert cache
+                    # gave all it can).  On with the solo path when nothing else decodes (it reads nothing
+                    # again), else the request ends with the 503 that says why - never with its one token
+                    # and finish length (1.3.4 on Paul's P40: every conversation over ~130K ended there).
+                    adm_why = self._ctl_result[2] if self._ctl_result and len(self._ctl_result) >= 3 else None
+                    if not cont and adm_why in ("ram", "solo"):
                         with self.slot_cv:
                             alone = not any(v for b, v in enumerate(self.slot_busy) if b != slot) and self.waiting == 0
                         if not alone or cancel.is_set() or int(max_new) - len(out) <= 1:
-                            raise_bad_finish("ram")
-                        print(f"[saguaro] slot {slot} has no RAM for this conversation: it goes on in the solo session",
-                              flush=True)
+                            raise_bad_finish("ram" if adm_why == "ram" else "vram")
+                        print(f"[saguaro] slot {slot} could not hold this conversation"
+                              f" ({'no RAM' if adm_why == 'ram' else 'no VRAM / no slot budget'}): it goes on "
+                              "in the solo session (batch-admit fallback)", flush=True)
                         carry_leg(carry, self.last)
                         self.slot_live[slot] = None
                         with self.slot_cv:
@@ -2447,6 +2480,13 @@ class StrataEngine:
                             self.slot_cv.notify_all()
                         slot, gen0 = None, None
                         prompt, left = list(ids) + out, int(max_new) - len(out)
+                        # the main context holds this conversation now - the fallback's own premise - so book
+                        # it: the clear above leaves main_held empty, which tells the next request's
+                        # SAGUARO_SLOT_SOLO routing the main context is free when it is not, and would hand
+                        # this request back to the slot just freed should that routing ever read it before
+                        # the solo leg overwrites it.  (The [:-1] is the driver's own held-stream convention,
+                        # as a solo DONE leaves it: every token fed but the last.)
+                        self.main_held = prompt[:-1] if out else list(prompt)
                         solo_again += 1
                         to_solo = True
                         break

@@ -1,9 +1,12 @@
 """tools/test_release_gate.py - the deployment gate's pure parts: the steps' command generation (the stock commands
-only, inside the beta install, on the gate's own ports - production and its ports never named), the record (the
-newest run per host wins), the table's verdicts (a host with no recorded run is NOT RUN; a reachable host that was
-not run is a FAIL, not an AWAY) and the release plan (the release commands and the notes' check line ONLY for an rc
-whose table passed; the refusal for every other case).  No ssh (ssh_run is never called), no GPU, nothing written
-outside the temp dirs; the generated scripts are syntax-checked with `bash -n` where bash is there.
+only, inside the beta install, on the gate's own ports - production and its ports never named), the prod-clear
+around the model steps (the claim, the per-host production stop, the always-restore trap, the VRAM check - the plan
+gate-prod-stop), the record (the newest run per host wins), the table's verdicts (a host with no recorded run is
+NOT RUN; a reachable host that was not run is a FAIL, not an AWAY), the release plan (the release commands and the
+notes' check line ONLY for an rc whose table passed; the refusal for every other case) and run_host's own logic
+with ssh_run mocked.  No ssh and no systemctl is ever really called and no GPU is touched: the generated scripts
+are asserted as text and syntax-checked with `bash -n` where bash is there, and run_host is tested with a fake
+ssh_run; nothing is written outside the temp dirs.
 
     python -m unittest tools.test_release_gate -v
 """
@@ -40,9 +43,9 @@ def knobs(**kw) -> argparse.Namespace:
     return argparse.Namespace(**d)
 
 
-def steps(**kw) -> dict:
+def steps(host: str = "mangonel", **kw) -> dict:
     a = knobs(**kw)
-    return dict(RG.steps_for("mangonel", "v1.3.0-rc8", a))
+    return dict(RG.steps_for(host, "v1.3.0-rc8", a))
 
 
 def row(ref, host, verdict, reason="", steps=None, ts="2026-12-05T01:00:00+00:00"):
@@ -195,7 +198,7 @@ class MonitorStep(unittest.TestCase):
         s = steps()["monitor"]
         self.assertIn('nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &', s)
         self.assertIn("started=$!", s)
-        self.assertIn("kill \"$started\"", s)                          # (the stock start's stop: SIGTERM, then -9)
+        self.assertIn("kill -- -\"$started\"", s)                        # (the stock start's stop: SIGTERM, then -9)
         self.assertIn("kill -9", s)
         self.assertIn("seq 1 300", s)                                  # (600 s / 2 s: the default start timeout)
         self.assertIn("seq 1 60", steps(start_timeout=120)["monitor"])
@@ -214,7 +217,7 @@ class PageStep(unittest.TestCase):
         s = steps()["page"]
         self.assertIn('"$BETA/.venv/bin/python" tools/page_check.py "http://127.0.0.1:$PORT"', s)
         self.assertIn(f'BETA={BETA}', s)
-        self.assertTrue(s.startswith(f"BETA={BETA}\ncd \"$BETA\" || exit 1\n"))
+        self.assertIn(f"BETA={BETA}\ncd \"$BETA\" || exit 1\n", s)   # (after the prod-clear block: page starts a server)
 
     def test_the_browser_gate_skips_cleanly_before_any_start(self):
         s = steps()["page"]
@@ -229,7 +232,7 @@ class PageStep(unittest.TestCase):
         self.assertIn('nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &', s)
         self.assertIn("started=$!", s)
         self.assertIn("/health", s)
-        self.assertIn('kill "$started"', s)
+        self.assertIn('kill -- -"$started"', s)
         self.assertIn("kill -9", s)
         self.assertIn('json.load(open(sys.argv[1])).get("port", 8080)', s)      # (the port from the config)
 
@@ -265,11 +268,193 @@ class LoadStep(unittest.TestCase):
         self.assertIn("--steady-s 300", steps(load=True, steady_s=300)["load"])
 
 
+class ProdClear(unittest.TestCase):
+    """The plan gate-prod-stop: around the steps that load a model (served-smoke, restart-saves, load) the gate
+    claims the cards, stops production and ALWAYS restores it (a trap EXIT - the script's try/finally).  No ssh
+    and no systemctl is ever really called: the scripts are asserted as text and syntax-checked
+    (SyntaxOfTheGeneratedScripts); run_host's own logic is tested with ssh_run mocked (RunHost)."""
+
+    def test_only_the_model_steps_are_wrapped(self):
+        for host in ("mangonel", "mortar", "paul"):
+            for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs()):
+                self.assertEqual("CLAIM release-gate" in script, name in ("served-smoke", "monitor", "page", "restart-saves"),
+                                 (host, name))
+            d = dict(RG.steps_for(host, "v1.3.0-rc8", knobs(load=True)))
+            self.assertIn("CLAIM release-gate", d["load"])
+
+    def test_the_mac_is_unchanged(self):
+        for name, script in RG.steps_for("mac", "v1.3.0-rc8", knobs(load=True)):
+            self.assertNotIn("CLAIM release-gate", script)
+            self.assertNotIn("systemctl", script)
+            self.assertNotIn("gpu-status", script)
+
+    def test_the_claim_line_and_its_removal(self):
+        s = steps()["served-smoke"]
+        self.assertIn("GATE_REF=v1.3.0-rc8", s)
+        self.assertIn('GATE_CLAIM="CLAIM release-gate: $GATE_REF $(date', s)
+        self.assertIn("touch /tmp/gpu-status", s)
+        self.assertIn('echo "$GATE_CLAIM" >> /tmp/gpu-status', s)
+        self.assertIn('grep -vxF "$GATE_CLAIM" /tmp/gpu-status', s)     # (the claim.sh pattern: the exact line out)
+        self.assertIn("trap gate_restore EXIT", s)                      # (the try/finally: restored however it ends)
+
+    def test_the_ref_is_quoted_where_the_claim_builds(self):
+        s = dict(RG.steps_for("mangonel", "v1.0; rm -rf /", knobs()))["served-smoke"]
+        self.assertIn("GATE_REF='v1.0; rm -rf /'", s)                   # (a plain assignment: never re-parsed)
+        self.assertNotIn('GATE_CLAIM="CLAIM release-gate: v1.0', s)     # (the claim reads $GATE_REF, never the text)
+
+    def test_mangonel_stops_and_starts_llama_swap_and_holds_its_agent(self):
+        s = steps()["served-smoke"]
+        self.assertIn("sudo -n systemctl stop llama-swap", s)
+        self.assertIn("sudo -n systemctl start llama-swap", s)
+        self.assertIn("touch /tmp/mangonel.hold", s)
+        self.assertIn("rm -f /tmp/mangonel.hold", s)
+        self.assertLess(s.index("systemctl stop llama-swap"), s.index("served_smoke.py"))
+        self.assertLess(s.index("trap gate_restore EXIT"), s.index("served_smoke.py"))
+
+    def test_mortar_stops_saguaro_only_if_it_was_active(self):
+        s = steps(host="mortar")["served-smoke"]
+        self.assertIn("sudo -n systemctl is-active --quiet saguaro", s)
+        self.assertIn("sudo -n systemctl stop saguaro", s)
+        self.assertIn('if [ "$GATE_WAS_ACTIVE" = 1 ]; then', s)
+        self.assertIn("sudo -n systemctl start saguaro", s)
+        self.assertNotIn("mangonel.hold", s)                            # (the plan names no hold for mortar)
+
+    def test_paul_stops_only_its_qwen4_process_never_llama_swap(self):
+        s = steps(host="paul")["served-smoke"]
+        self.assertNotIn("systemctl", s)                                # (never the service, never the unload API)
+        self.assertNotIn("api/models/unload", s)
+        self.assertIn('pgrep -f "serve/server.py.*$P40_CFG"', s)
+        self.assertIn("P40_CFG=saguaro-qwen4-35b-a3b-ud-q4_k_xl.json", s)
+        self.assertIn("kill $pids", s)                                  # (SIGTERM, wait, then -9)
+        self.assertIn("kill -9", s)
+        self.assertIn("grep -q saguaro-beta && continue", s)            # (never the gate's own beta install)
+
+    def test_paul_waits_for_a_quiet_log(self):
+        s = steps(host="paul")["served-smoke"]
+        self.assertIn(f"P40_LOG={RG.P40_LOG}", s)
+        self.assertIn('-ge 300 ]; then quiet=1', s)                     # (no REQUEST line in its log for 5 min)
+        self.assertIn(f"exit {RG.AWAY_RC}", s)                          # (still busy: AWAY, never cut a request off)
+
+    def test_paul_rechecks_gpu1_right_before_the_step(self):
+        s = steps(host="paul")["served-smoke"]
+        self.assertIn("-i 1", s)                                        # (GPU 1: production's card)
+        self.assertIn("p40_stop || true", s)                            # (back: stop once more)
+        self.assertIn("AWAY: GPU 1 still shows", s)
+        self.assertLess(s.index("p40_gpu1_used"), s.index("tools/qwen4/served_smoke.py"))
+        self.assertLess(s.index("p40_gpu1_used"), s.index("gate_vram_held"))
+
+    def test_the_vram_check_fails_fast_naming_the_holder(self):
+        for host in ("mangonel", "mortar", "paul"):
+            s = steps(host=host)["served-smoke"]
+            self.assertIn("nvidia-smi --query-gpu=index,memory.used,memory.total", s)
+            self.assertIn("rocm-smi --showmeminfo vram", s)
+            self.assertIn("another process holds most of a card", s)
+            self.assertIn("--query-compute-apps=pid,process_name,used_memory", s)   # (the holder is named)
+            self.assertLess(s.index("held=$(gate_vram_held)"),                  # (before the step's command)
+                            s.index("tools/qwen4/served_smoke.py"))
+
+
+class RunHost(unittest.TestCase):
+    """run_host with ssh_run mocked (the plan: the tests mock the ssh/systemctl calls): around Paul's box's
+    model steps the agents are held over ssh to mangonel (touch before, rm after - also when the step fails or
+    the host is unreachable), a step's exit 254 is an AWAY with the script's reason, and an unreachable host is
+    still an AWAY.  The restoration itself is the script's own trap (asserted in ProdClear)."""
+
+    def setUp(self):
+        self.calls = []
+        self.replies = {}                       # host -> a list of (rc, out) consumed in order
+
+        def fake_ssh_run(host, script):
+            self.calls.append((host, script))
+            seq = self.replies.get(host)
+            if seq:
+                return seq.pop(0)
+            return 0, ""
+
+        self._orig = RG.ssh_run
+        RG.ssh_run = fake_ssh_run
+        self.addCleanup(setattr, RG, "ssh_run", self._orig)
+
+    def run_host(self, host, **kw) -> tuple:
+        with tempfile.TemporaryDirectory() as t:
+            j = Path(t) / "gate.jsonl"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = RG.run_host(host, "v1.3.0-rc8", knobs(**kw), j)
+            return rc, RG.load_rows(j), out.getvalue()
+
+    def test_paul_holds_its_agents_around_every_model_step(self):
+        rc, rows, _ = self.run_host("paul", load=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(rows[-1]["verdict"], "PASS")
+        holds = [s for h, s in self.calls if h == "mangonel"]
+        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 5)   # (5 model steps: smoke, monitor, page, saves, load)
+        # (the hold pairs around each model step, in order)
+        for tool in ("served_smoke.py", "vision_smoke.py", "parity_load.py"):
+            i = next(i for i, (h, s) in enumerate(self.calls) if h == "paul" and tool in s)
+            self.assertEqual(self.calls[i - 1], ("mangonel", "touch /tmp/paul.hold"), tool)
+            self.assertEqual(self.calls[i + 1], ("mangonel", "rm -f /tmp/paul.hold"), tool)
+
+    def test_the_other_hosts_need_no_hold_over_ssh(self):
+        for host in ("mangonel", "mortar", "mac"):
+            self.calls.clear()
+            rc, rows, _ = self.run_host(host)
+            self.assertEqual(rc, 0, host)
+            self.assertEqual(rows[-1]["verdict"], "PASS", host)
+            self.assertFalse([s for h, s in self.calls if h == "mangonel" and "paul.hold" in s], host)
+
+    def test_a_step_exit_254_is_an_away_with_its_reason(self):
+        # (the three cheap steps pass, then served-smoke - a model step - says AWAY)
+        self.replies["paul"] = [(0, ""), (0, ""), (0, ""),
+                                (RG.AWAY_RC, "the step refused\nAWAY: GPU 1 still shows 20000 MiB")]
+        rc, rows, out = self.run_host("paul")
+        self.assertEqual(rc, 2)
+        self.assertEqual(rows[-1]["verdict"], "AWAY")
+        self.assertEqual(rows[-1]["reason"], "AWAY: GPU 1 still shows 20000 MiB")
+        self.assertEqual([s for h, s in self.calls if h == "mangonel"],
+                         ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"])   # (the hold is removed again)
+        self.assertIn("AWAY paul:", out)
+
+    def test_the_hold_is_removed_even_when_the_host_is_unreachable(self):
+        self.replies["paul"] = [(0, ""), (0, ""), (0, ""),
+                                (255, "ssh: connect to host paul port 22: Connection refused")]
+        rc, rows, _ = self.run_host("paul")
+        self.assertEqual(rc, 2)
+        self.assertEqual([s for h, s in self.calls if h == "mangonel"],
+                         ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"])
+        self.assertEqual(rows[-1]["verdict"], "AWAY")
+        self.assertIn("unreachable", rows[-1]["reason"])
+
+    def test_a_failed_step_stops_the_run_and_is_recorded(self):
+        self.replies["mangonel"] = [(0, ""), (1, "the compile stopped\nbuild-engine.log: error: no such kernel")]
+        rc, rows, out = self.run_host("mangonel")
+        self.assertEqual(rc, 1)
+        self.assertEqual(rows[-1]["verdict"], "FAIL")
+        self.assertIn("build-log", rows[-1]["reason"])
+        self.assertIn("FAIL build-log", out)
+
+
 class ProductionIsNeverTouched(unittest.TestCase):
     def test_no_generated_script_names_the_production_install(self):
+        """The steps the gate does not clear production around (every step on the Mac, every non-model step
+        everywhere) never name the production install."""
         for kw in ({}, {"load": True}, {"config": "/x/c.json"}, {"beta": BETA}):
-            for name, script in RG.steps_for("mortar", "v1.3.0-rc8", knobs(**kw)):
-                self.assertIsNone(PROD_RE.search(script), f"{name} names the production install")
+            for host in RG.HOSTS:
+                for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs(**kw)):
+                    if host == "mac" or name not in RG.MODEL_STEPS:
+                        self.assertIsNone(PROD_RE.search(script), f"{host}/{name} names the production install")
+
+    def test_paul_s_clear_names_only_the_plans_production_log(self):
+        """The one production path the plan gives by name: Paul's production server's log (the requests are its
+        lines - llama-swap's journal does NOT log requests).  Nothing else of the production install is named,
+        and mangonel's and mortar's clears name no production path at all (they stop services by name)."""
+        s = steps(host="paul")["served-smoke"]
+        self.assertIn(RG.P40_LOG, s)
+        self.assertEqual(s.count("/opt/llm/saguaro/"), 1)          # (the log alone)
+        for name, script in RG.steps_for("mortar", "v1.3.0-rc8", knobs(load=True)):
+            self.assertIsNone(PROD_RE.search(script), f"mortar/{name}")
+        for name, script in RG.steps_for("mangonel", "v1.3.0-rc8", knobs(load=True)):   # its log alone, read for the quiet wait
+            self.assertIsNone(PROD_RE.search(script.replace(RG.MANGONEL_LOG, "")), f"mangonel/{name}")
 
     def test_the_production_dir_is_refused_as_beta(self):
         rc, out = run_main("mangonel", "v1.3.0-rc8", "--dry-run", "--gguf", GGUF, "--beta", RG.PRODUCTION)
@@ -440,8 +625,25 @@ class MainModes(unittest.TestCase):
         for name in STEP_NAMES:
             self.assertIn(f"--- {name} ---", out)
         self.assertIn(f"the gate on mangonel ({RG.HOSTS['mangonel']['desc']}): v1.3.0-rc8", out)
-        self.assertIn("production and its ports are never touched", out)
+        self.assertIn("the gate never writes into the production install, nor uses its ports", out)
         self.assertIn("./saguaro.sh --yes --no-start", out)
+
+    def test_dry_run_prints_the_prod_clear_actions(self):
+        """The plan: --dry-run prints the claim / stop / restore / hold actions too."""
+        rc, out = run_main("mangonel", "v1.3.0-rc8", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("ALWAYS restored", out)
+        self.assertIn(f"a CLAIM line in the host's {RG.STATUS_FILE}", out)
+        self.assertIn("sudo -n systemctl stop llama-swap", out)
+        self.assertIn("touch /tmp/mangonel.hold", out)
+        rc, out = run_main("paul", "v1.3.0-rc8", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("/tmp/paul.hold on mangonel", out)
+        self.assertIn(RG.P40_LOG, out)
+        rc, out = run_main("mac", "v1.3.0-rc8", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("ALWAYS restored", out)                    # (the Mac runs its own gate locally)
+        self.assertNotIn("CLAIM release-gate", out)
 
     def test_away_records_and_the_table_shows_it(self):
         with tempfile.TemporaryDirectory() as t:

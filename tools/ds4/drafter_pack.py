@@ -158,12 +158,21 @@ def requant(d: pathlib.Path, name: str, experts: str, dense: str, lib: str, jobs
                 entries.append([t, odt, off, q.nbytes, shape])
                 off += q.nbytes
                 prev = role
+    del raw   # (dspark.bin's read mapping: released before the .part moves over dspark-<name>.bin - on Windows
+              # an open memmap holds its file, so nothing of the source may still be mapped at a replace)
     (o / ("dspark-%s.bin.part" % name)).replace(o / ("dspark-%s.bin" % name))
     (o / ("dspark-%s.json" % name)).write_text(json.dumps({"from": "dspark.bin", "experts": experts, "dense": dense,
                                                           "tensors": entries,
                                                           **({"config": src["config"]} if src.get("config") else {})}))
     print("dspark-%s.bin: %d tensors, %.2f GB (experts %s, dense %s)" % (name, len(entries), off / 1e9, experts, dense))
     return 0
+
+
+def default_lib() -> str:
+    """(--requant) libggml-base from a ~/llama.cpp build: ggml-base.dll on Windows (llama.cpp's CMake names it
+    without the lib prefix there), libggml-base.so elsewhere."""
+    name = "ggml-base.dll" if sys.platform == "win32" else "libggml-base.so"
+    return str(pathlib.Path(f"~/llama.cpp/build/bin/{name}").expanduser())
 
 
 def main() -> int:
@@ -173,8 +182,8 @@ def main() -> int:
                     help="from dspark.bin there: dspark-NAME.bin with --experts / --dense types (ggml's quantizers)")
     ap.add_argument("--experts", default="IQ4_XS", help="(--requant) the routed experts' type, or keep")
     ap.add_argument("--dense", default="Q8_0", help="(--requant) the dense matrices' type, or keep")
-    ap.add_argument("--lib", default=str(pathlib.Path("~/llama.cpp/build/bin/libggml-base.so").expanduser()),
-                    help="(--requant) libggml-base")
+    ap.add_argument("--lib", default=default_lib(),
+                    help="(--requant) ggml-base: libggml-base.so, or ggml-base.dll on Windows")
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--out", help="(--requant) the folder to write to (default: --dir)")
     a = ap.parse_args()

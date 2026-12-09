@@ -22,6 +22,8 @@ void host_ring_record_arena(int op, int dev, uint64_t base, uint64_t size, const
 #include "strata/core/pinned.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/numa_cpus.hpp"
+#include "strata/core/conversation_memory.hpp"   // PLAN-repin-off-batch: the take-back worker's free-RAM figure
+#include "strata/core/ram_giveback_policy.hpp"   // PLAN-repin-off-batch: giveback::take_back_round
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -103,13 +105,9 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
     return true;
 }
 
-uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t commit, uint64_t headroom) {
-    const uint64_t available = std::min(physical, commit);
-    const uint64_t room = available > headroom ? available - headroom : 0;
-    if (requested <= room) return requested;
-    const uint64_t margin = 256ull << 20;
-    return room > margin ? room - margin : 0;
-}
+// clamp_resident_budget moved to the header (expert_source.hpp) as an inline: --ple-io auto's decision counts
+// an auto-sized tier's bytes with the tier's own clamp (PLAN-ple-auto-oom), and the CPU-only ple_auto_test
+// drives the same function - one definition, no drift.
 
 bool pin_depends_on_reclaim(uint64_t free_now, uint64_t bytes, uint64_t reserve) {
     return bytes > 0 && free_now < bytes + reserve;
@@ -1557,6 +1555,7 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
 void FileExpertSource::close() {
     prefetch_end();
     ram_stop();
+    take_back_stop();   // PLAN-repin-off-batch: the take-back worker is joined before the arena and the mapping go
     io_stop();
     inputs_.clear();
     if (complement_arena_ != nullptr) {
@@ -3753,19 +3752,24 @@ bool FileExpertSource::re_register_prefix(uint64_t want) {
 }
 
 // P125y 3): the tier grows back.  The give-way trimmed its coldest experts (complement_trims_, cold to hot); the
-// take-back re-reads them from the files back into their places, HOTTEST first, up to `bytes` per round - and only
-// ever from its own thread while the engine is quiet (park_tick's calm path): between windows, no relief in flight
-// (relief serialises on layer.cpp's g_host_mu, but the calm path never runs while a grow asks for room), no
-// exchange staged past these places.  The bytes go in BEFORE the offset is re-published (a reader that sees the
-// offset must find the weights, never the zero page a give-way's MADV_DONTNEED left there), and the place is
-// re-checked under complement_mu_ at the flip: the adaptive tier may have given this expert a NEW place in the
-// copy meanwhile (exchange_cache_complement), in which case its old place is not its to retake and the record is
-// dropped.  Nothing writes into a kNoComplement place but this function: no relief snapshot can name one, and the
-// staged exchanges and promotions only ever write into live places - so the copy-outside/flip-inside split cannot
-// lose a race to a zeroing.  The working-set lock is retaken over each run inside the span the pin asked for
+// take-back re-reads them from the files back into their places, HOTTEST first, up to `bytes` per call.
+// PLAN-repin-off-batch: the caller is the source's OWN background thread (take_back_worker, "saguaro-repin"),
+// never the serve loop's - the 1.3.5 gate stall was this call running whole on the batch thread (587 experts /
+// 1.15 GiB, 2676 ms with a slot answering).  It runs beside a decoding engine now: the worker asks it in steps
+// of at most one step's bytes, `stop` is checked before every expert (the give-way's cancel lands at the next
+// expert), and every expert the call has not reached yet is still kNoComplement - its reads go to the files meanwhile,
+// so the round never blocks a decode or a growing K/V.  No relief runs against these places while a round is
+// in flight (relief serialises on layer.cpp's g_host_mu and trims LIVE places only), and no exchange is staged
+// past them.  The bytes go in BEFORE the offset is re-published (a reader that sees the offset must find the
+// weights, never the zero page a give-way's MADV_DONTNEED left there), and the place is re-checked under
+// complement_mu_ at the flip: the adaptive tier may have given this expert a NEW place in the copy meanwhile
+// (exchange_cache_complement), in which case its old place is not its to retake and the record is dropped.
+// Nothing writes into a kNoComplement place but this function: no relief snapshot can name one, and the staged
+// exchanges and promotions only ever write into live places - so the copy-outside/flip-inside split cannot lose
+// a race to a zeroing.  The working-set lock is retaken over each run inside the span the pin asked for
 // (best-effort: where the ulimit refused it at start, it refuses again and the bytes stay pageable, as they were)
 // and a prefix this call unregistered is registered again once the tier is back to it.
-uint64_t FileExpertSource::restore_resident(uint64_t bytes, int64_t* experts_taken) {
+uint64_t FileExpertSource::restore_resident(uint64_t bytes, int64_t* experts_taken, const std::atomic<bool>* stop) {
     if (experts_taken != nullptr) *experts_taken = 0;
     if (bytes == 0 || !complement_ready_ || complement_host_ == nullptr || exchange_storage_.active()) return 0;
 #if defined(_WIN32)
@@ -3790,6 +3794,9 @@ uint64_t FileExpertSource::restore_resident(uint64_t bytes, int64_t* experts_tak
     uint64_t got = 0;
     int64_t taken = 0;
     for (size_t r = todo.size(); r > 0 && got < bytes; --r) {
+        // PLAN-repin-off-batch: the cancel (the give-way wins over the growth, close() stops the worker) lands
+        // at the next expert; the trims left are remembered for the round after it
+        if (stop != nullptr && stop->load(std::memory_order_relaxed)) break;
         const Trim& t = todo[r - 1];
         {
             std::lock_guard<std::mutex> cmu_lk(complement_mu_);
@@ -3838,6 +3845,94 @@ uint64_t FileExpertSource::restore_resident(uint64_t bytes, int64_t* experts_tak
     if (experts_taken != nullptr) *experts_taken = taken;
     return got;
 #endif
+}
+
+// PLAN-repin-off-batch: the take-back's ask - the serve tick's (park_tick's calm branch) NON-BLOCKING request.
+// Refused while a round runs (the round rate is the serve tick's own gb_take_s limit), after close(), or without
+// a copy; the round runs on this source's thread ("saguaro-repin") in steps of take_back_step_bytes().  The
+// cancel flag is cleared HERE, under tb_mu_ with the ask: a round a give-way cancelled stops at its next
+// expert, and the ask that follows starts clean.
+bool FileExpertSource::take_back_request(uint64_t bytes) {
+    if (bytes == 0 || !complement_ready_ || complement_host_ == nullptr) return false;
+    bool spawn = false;
+    {
+        std::lock_guard<std::mutex> lk(tb_mu_);
+        if (tb_active_ || tb_quit_) return false;
+        tb_stop_.store(false, std::memory_order_relaxed);
+        tb_active_.store(true, std::memory_order_relaxed);
+        tb_want_ = bytes;
+        spawn = !tb_thread_.joinable();
+    }
+    if (spawn) tb_thread_ = std::thread([this] { take_back_worker(); });
+    tb_cv_.notify_one();
+    return true;
+}
+
+// The give-way wins over the growth: a running round stops at its next expert (the worker checks between steps
+// too).  No lock: the flag is atomic, and the next ask clears it.
+void FileExpertSource::take_back_cancel() { tb_stop_.store(true, std::memory_order_relaxed); }
+
+// PLAN-repin-off-batch: the take-back's own thread.  The round is giveback::take_back_round's - steps of at
+// most tb_step_ bytes, each one restore_resident call capped at the step (the file reads run OUTSIDE
+// complement_mu_; the per-expert check/flip/lock inside it is all a batch window ever waits on) - and the
+// cancel lands between steps and per expert.  The line it says when it lands is the serve thread's old one,
+// from here: the tier's live bytes and the host's free RAM are sampled at the round's end, on this thread.
+void FileExpertSource::take_back_worker() {
+    strata::platform::name_this_thread("saguaro-repin");
+    for (;;) {
+        uint64_t want = 0;
+        {
+            std::unique_lock<std::mutex> lk(tb_mu_);
+            tb_cv_.wait(lk, [this] { return tb_quit_ || tb_want_ > 0; });
+            if (tb_quit_) return;
+            want = tb_want_;
+            tb_want_ = 0;
+        }
+        uint64_t got = 0;
+        int64_t taken = 0;
+        got = strata::core::giveback::take_back_round(
+            want, tb_step_,
+            [&](uint64_t step) {
+                int64_t kn = 0;
+                const uint64_t g = restore_resident(step, &kn, &tb_stop_);
+                taken += kn;
+                return g;
+            },
+            [this] { return tb_stop_.load(std::memory_order_relaxed); });
+        tb_active_.store(false, std::memory_order_relaxed);
+        if (got > 0) {
+            int64_t tier_experts = 0;
+            uint64_t tier_live = 0;
+            resident_expert_stats(tier_experts, tier_live);
+            double free_gib = -1.0;
+            if (const auto reading = strata::core::sample_host_memory(); reading)
+                free_gib = (double) reading->available / 1073741824.0;
+            std::fprintf(stderr, "saguaro serve: expert RAM tier takes back %.2f GiB (re-pins %lld hot "
+                                 "experts from the files): the RAM tier is %.2f of its %.2f GiB again "
+                                 "(%.1f GiB free)\n",
+                         (double) got / 1073741824.0, (long long) taken, (double) tier_live / 1073741824.0,
+                         (double) tier_target_bytes() / 1073741824.0, free_gib);
+            std::fflush(stderr);
+        }
+    }
+}
+
+// close(): the round stops at its next expert (tb_stop_), the worker is joined BEFORE the arena and the mapping
+// go, and the ask's state is reset for a source opened again.
+void FileExpertSource::take_back_stop() {
+    {
+        std::lock_guard<std::mutex> lk(tb_mu_);
+        tb_quit_ = true;
+        tb_stop_.store(true, std::memory_order_relaxed);
+    }
+    tb_cv_.notify_all();
+    if (tb_thread_.joinable()) tb_thread_.join();
+    {
+        std::lock_guard<std::mutex> lk(tb_mu_);
+        tb_active_.store(false, std::memory_order_relaxed);
+        tb_want_ = 0;
+        tb_quit_ = false;
+    }
 }
 
 bool FileExpertSource::pin_cache_complement(

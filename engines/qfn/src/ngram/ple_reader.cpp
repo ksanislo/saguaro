@@ -96,6 +96,10 @@ struct TicketState {
 // and reaps completions, so `issue` on the caller's thread only builds jobs and wakes it (~11 us per ReadFile
 // no longer lands on the host loop). `mu` guards everything below except `file`, which only the worker touches
 // (plus `wake`, which is thread-safe). Without `io_thread` the caller does all of it, as before.
+// (PLAN-ple-disk-stalls item 2: this worker's reads stay at the thread's own - normal - I/O priority.  The
+// session folder's writer, preloader and reader pool (strata/platform/io_prio.hpp) are the ones that give way
+// to these, so a 2-3 GB session save or a 5 GB conversation pre-read cannot hold a decode's row reads in D
+// behind it.)
 struct PleReader::Impl {
     DirectFile file;
     uint64_t table_offset = 0;

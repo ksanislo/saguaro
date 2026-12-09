@@ -140,6 +140,40 @@ int main() {
         CHECK(!floors_exceed_minimum(share_floors({0, 0}, L)));
         CHECK(!below_floors({}, 48, {}));
     }
+    // qfn-prompt-reserve: the loan floor a stage cache is checked against, and the reservation the prompt path
+    // takes when the cache would come out below it.  The floor is `fits_one`'s rule: the loan's slots plus the 128
+    // a loan keeps must fit in the cache (k <= 0 || k + 128 > slots is below).
+    {
+        const int64_t MiB = 1 << 20;
+        // the slots a chunk's buffers take: ceil(need / avg), and -1 when the average is not a size
+        CHECK(loan_slots(0, MiB) == 0);
+        CHECK(loan_slots(2 * MiB, MiB) == 2);
+        CHECK(loan_slots(2 * MiB + 1, MiB) == 3);
+        CHECK(loan_slots(1741 * MiB, MiB) == 1741);
+        CHECK(loan_slots(MiB, 0) == -1 && loan_slots(MiB, -5) == -1);
+        // the 1.3.4-rc1 gate's shape: --max-context 1048576 on a 4x T4, the prompt path needs ~1.7 GiB whatever
+        // the chunk, and a cache that comes out under the loan (1244 slots at ~1.4 MiB) plus 128 cannot lend
+        const int64_t cn = (int64_t) (1.7 * 1073741824.0);
+        const int64_t avg = (int64_t) (1.4 * 1024 * 1024);
+        const int64_t k = loan_slots(cn, avg);
+        CHECK(k == 1244);   // ceil(1.7 GiB / 1.4 MiB)
+        CHECK(below_loan_floor(k + 127, cn, avg));    // one slot short of the floor
+        CHECK(!below_loan_floor(k + 128, cn, avg));   // the floor itself: loan + 128 fits
+        CHECK(!below_loan_floor(k + 129, cn, avg));
+        CHECK(below_loan_floor(k + 128 - 1, cn, avg));
+        // a cache too small to hold the loan at all, an empty cache, and an average that is not a size
+        CHECK(below_loan_floor(0, cn, avg));
+        CHECK(below_loan_floor(128, cn, avg));
+        CHECK(below_loan_floor(100000, cn, avg) == false);
+        CHECK(below_loan_floor(100000, cn, 0));
+        CHECK(below_loan_floor(100000, 0, avg));   // k <= 0: nothing to lend (fits_one's own rule)
+        // the reservation: the prompt path's own buffers plus the headroom own_fits asks for
+        CHECK(prompt_reserve_bytes(cn, 512 * MiB) == cn + 512 * MiB);
+        CHECK(prompt_reserve_bytes(0, 512 * MiB) == 512 * MiB);
+        std::printf("split_rules_test: qfn-prompt-reserve: 1.7 GiB at 1.4 MiB/slot loans %lld slots; a %lld-slot "
+                    "cache is below the floor, %lld is not\n", (long long) k, (long long) (k + 127),
+                    (long long) (k + 128));
+    }
     if (failed == 0) std::printf("split_rules_test: ok\n");
     return failed ? 1 : 0;
 }

@@ -1,6 +1,7 @@
 // --session-dir: a folder of session files, one per conversation (session_dir.hpp).
 #include "strata/core/session_dir.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/platform/io_prio.hpp"
 #include "strata/platform/thread_name.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <random>
 #include <system_error>
@@ -22,6 +24,28 @@ namespace fs = std::filesystem;
 
 namespace strata::core {
 namespace {
+
+// PLAN-ple-disk-stalls item 2: the folder's threads - the writer, the preloader and the reader pool - move
+// conversation files over the drive decode's PLE row reads live on, so they run at idle I/O priority: their
+// requests go only when the drive has nothing else pending, and a 2-3 GB session save or a 5 GB conversation
+// pre-read cannot hold a decoding slot's row reads in D (__iomap_dio_rw) behind it (the 12-07 captures'
+// finding E).  SAGUARO_SESSION_IO_PRIO: "idle" (the default), "be" (the lowest best-effort) or "normal" (the
+// old behaviour - the card script's A/B arm).  The PLE reader's own threads keep their normal priority: the
+// session I/O gives way, decode does not.
+strata::platform::IoPrio session_io_prio() {
+    // (review N5: read once per run - the writer, the fetch pool and the preloader all take the run's one arm,
+    //  unambiguous by construction even if the environment were to change underfoot; a function-local static's
+    //  init is thread-safe, and open() reads it before the threads are spawned anyway)
+    static const strata::platform::IoPrio prio = [] {
+        const char* v = std::getenv("SAGUARO_SESSION_IO_PRIO");
+        if (v != nullptr) {
+            if (std::strcmp(v, "normal") == 0) return strata::platform::IoPrio::Normal;
+            if (std::strcmp(v, "be") == 0) return strata::platform::IoPrio::BeLow;
+        }
+        return strata::platform::IoPrio::Idle;
+    }();
+    return prio;
+}
 
 bool same_head(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
     return a.ids == b.ids && a.imgs == b.imgs;
@@ -111,7 +135,26 @@ SessionDirCap session_dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t fre
     return c;
 }
 
-SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits) { preload_limits_.admit_mapped = nullptr; }
+SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits) {
+    preload_limits_.admit_mapped = nullptr;
+    // SAGUARO_CKPT_LIVE_REUSE (session_log.hpp): a checkpoint state the file already holds as its previous live
+    // state is reused instead of written again - off by default (save-write-volume: ~118 MB of state per turn)
+    if (const char* v = std::getenv("SAGUARO_CKPT_LIVE_REUSE")) o_.log_format.checkpoint_live_reuse = std::atoi(v) != 0;
+    // save-tuning (PLAN-save-tuning): the write-behind delay, the minimum length for a turn save and the day's
+    // write budget - all off (today's behaviour) unless set; a negative or garbage value is off too
+    if (const char* v = std::getenv("SAGUARO_TURN_SAVE_DELAY_S")) {
+        const long long s = std::atoll(v);
+        o_.turn_save_delay = std::chrono::seconds(s > 0 ? s : 0);
+    }
+    if (const char* v = std::getenv("SAGUARO_TURN_SAVE_MIN_TOKENS")) {
+        const long long n = std::atoll(v);
+        o_.turn_save_min_tokens = n > 0 ? (uint64_t) n : 0;
+    }
+    if (const char* v = std::getenv("SAGUARO_WRITE_BUDGET_GIB")) {
+        const double g = std::atof(v);
+        o_.write_budget_bytes = g > 0.0 ? (uint64_t) (g * double(1ull << 30)) : 0;
+    }
+}
 
 SessionDir::~SessionDir() {
     {
@@ -218,7 +261,16 @@ void SessionDir::open() {
         say(std::to_string((u.total - total) >> 20) + " MiB of other files in the folder count toward its cap");
     state_locked();   // first: the server's "opened" line names the count from it
     note_locked("opened", 0, total, 0, "start");
-    writer_ = std::thread([this] { writer_loop(); });
+    // (PLAN-ple-disk-stalls item 2: the folder's own threads give way to decode's I/O - one line says so, the
+    //  "normal" arm of the card script's A/B is silent, and where the platform has no per-thread block-I/O knob
+    //  (Windows, macOS: set_thread_io_prio is a no-op there) the line is silent too - the class was never set,
+    //  and docs/SETTINGS.md's row says the knob is Linux's)
+    if (session_io_prio() != strata::platform::IoPrio::Normal &&
+        strata::platform::thread_io_prio_available())
+        say(std::string("the folder's writer, preloader and reader pool run at ") +
+            (session_io_prio() == strata::platform::IoPrio::Idle ? "idle" : "lowest best-effort") +
+            " I/O priority: decode's PLE reads go first (SAGUARO_SESSION_IO_PRIO=normal keeps the old behaviour)");
+    writer_ = std::thread([this] { strata::platform::set_thread_io_prio(session_io_prio()); writer_loop(); });
     // F10: the reader pool (fetch_threads > 0): threads waiting on submit_fetch's queue, reading returning
     // conversations' files while the serve loop is elsewhere.  Started here, next to the writer.
     for (size_t i = 0; i < o_.fetch_threads; ++i) {
@@ -226,6 +278,7 @@ void SessionDir::open() {
 #if !defined(_WIN32)
             strata::platform::name_this_thread("saguaro-sessrd", (int) i);
 #endif
+            strata::platform::set_thread_io_prio(session_io_prio());
             fetch_loop();
         });
     }
@@ -233,7 +286,7 @@ void SessionDir::open() {
 
 void SessionDir::start_preload() {
     if (o_.preload_bytes == 0 || o_.preload_files == 0) return;
-    preloader_ = std::thread([this] { preload_loop(); });
+    preloader_ = std::thread([this] { strata::platform::set_thread_io_prio(session_io_prio()); preload_loop(); });
 }
 
 void SessionDir::write(std::shared_ptr<const SavedConversation> image) {
@@ -405,18 +458,46 @@ SessionWriteOptions SessionDir::write_options() {
 void SessionDir::writer_loop() {
     std::unique_lock<std::mutex> lk(mu_);
     for (;;) {
-        if (!turn_jobs_.empty()) {   // a turn's save never waits out the delay
-            turn_write(lk);
-            continue;
+        const auto now = std::chrono::steady_clock::now();
+        if (!turn_jobs_.empty()) {
+            // save-tuning (SAGUARO_WRITE_BUDGET_GIB): the day's budget is spent - the oldest queued turn save
+            // goes first (the conversation least likely to return: an active one's next turn queues a new
+            // save), its track gapped so the conversation's next one re-bases on the file.  (flushing_: at
+            // exit and in the destructor every queued save is written, budget or not.)
+            if (!flushing_ && over_budget_locked()) {
+                SessionTurnJob j = std::move(turn_jobs_.front());
+                turn_jobs_.pop_front();
+                j.track->gapped = true;
+                char b[240];
+                std::snprintf(b, sizeof b, "turn save (%s) dropped: the day's write budget (%.1f GiB) is spent; "
+                                 "the conversation's next save re-bases on its file", j.label.c_str(),
+                              double(o_.write_budget_bytes) / double(1ull << 30));
+                say(b);
+                note_locked("turn_dropped", j.turn->meta.live.ids.size(), 0, 0, "budget");
+                cv_.notify_all();
+                continue;
+            }
+            // save-tuning (SAGUARO_TURN_SAVE_DELAY_S): a write-behind save waits out its delay - a not-yet-due
+            // one does not hold the writer (a background write whose own delay ran goes first) and the writer
+            // waits for the delay instead of spinning.  (delay 0 - today: due at once, written as before.)
+            if (flushing_ || turn_jobs_.front().due <= now) {
+                turn_write(lk);
+                continue;
+            }
         }
         if (jobs_.empty()) {
-            if (stop_) return;
-            cv_.wait(lk);
+            if (turn_jobs_.empty()) {
+                if (stop_) return;
+                cv_.wait(lk);
+            } else {
+                cv_.wait_until(lk, turn_jobs_.front().due);   // the write-behind save's due (a notify wakes it too)
+            }
             continue;
         }
-        const auto now = std::chrono::steady_clock::now();
         if (!flushing_ && jobs_.front().due > now) {
-            cv_.wait_until(lk, jobs_.front().due);   // (a turn job's notify wakes it too)
+            auto until = jobs_.front().due;
+            if (!turn_jobs_.empty() && turn_jobs_.front().due < until) until = turn_jobs_.front().due;
+            cv_.wait_until(lk, until);   // (a turn job's due or notify wakes it too)
             continue;
         }
         Job job = std::move(jobs_.front());
@@ -497,9 +578,52 @@ void SessionDir::write_turn(SessionTurnJob job) {
         tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), [](const auto& w) { return w.expired(); }), tracks_.end());
         if (std::none_of(tracks_.begin(), tracks_.end(), [&](const auto& w) { return w.lock() == job.track; }))
             tracks_.push_back(job.track);
+        // save-tuning: a save the policy refuses leaves the track gapped - the conversation's next capture
+        // re-bases on the file's last landed save instead of continuing a chain that never landed
+        if (o_.turn_save_min_tokens > 0 && job.turn->meta.live.ids.size() < o_.turn_save_min_tokens) {
+            job.track->gapped = true;
+            say("turn save (" + job.label + ") dropped: shorter than " + std::to_string(o_.turn_save_min_tokens) +
+                " tokens (SAGUARO_TURN_SAVE_MIN_TOKENS); its next turn is saved when it is longer");
+            note_locked("turn_dropped", job.turn->meta.live.ids.size(), 0, 0, "min tokens");
+            cv_.notify_all();
+            return;
+        }
+        if (over_budget_locked()) {
+            job.track->gapped = true;
+            char b[240];
+            std::snprintf(b, sizeof b, "turn save (%s) dropped: the day's write budget (%.1f GiB) is spent; "
+                             "the conversation's next save re-bases on its file", job.label.c_str(),
+                          double(o_.write_budget_bytes) / double(1ull << 30));
+            say(b);
+            note_locked("turn_dropped", job.turn->meta.live.ids.size(), 0, 0, "budget");
+            cv_.notify_all();
+            return;
+        }
+        job.due = std::chrono::steady_clock::now() + o_.turn_save_delay;   // (delay 0 - today: due at once)
         turn_jobs_.push_back(std::move(job));
     }
     cv_.notify_all();
+}
+
+void SessionDir::cancel_turn(SessionTurnTrack* track, const char* why, bool only_deltas) {
+    if (!track) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto now = std::chrono::steady_clock::now();
+    bool dropped = false;
+    for (auto it = turn_jobs_.begin(); it != turn_jobs_.end();) {
+        // a due save is left to the writer (it is about to land, or lands now); only the write-behind ones go
+        if (it->track.get() == track && it->due > now && (!only_deltas || it->turn->delta())) {
+            note_locked("turn_dropped", it->turn->meta.live.ids.size(), 0, 0, why);
+            it = turn_jobs_.erase(it);
+            dropped = true;
+        } else {
+            ++it;
+        }
+    }
+    if (dropped) {
+        track->gapped = true;   // the file holds only what landed: the next capture re-bases on it
+        cv_.notify_all();
+    }
 }
 
 void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
@@ -510,7 +634,11 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     std::string path, why;
     auto take = [&](size_t i) { entries_[i].state = State::writing; path = entries_[i].path; };
     if (delta) {
-        if (j.track->broken.load() || j.track->written_seq.load() != j.base_seq || j.track->path.empty())
+        // save-tuning: a rebased capture (its track was gapped - a write-behind save was dropped) re-based its
+        // keep mask on the file's last landed save, so the written_seq check does not apply: save_core verifies
+        // the chunks the delta leaves out are in the file (chunk hashes are content-addressed per position, and
+        // K/V cells below the landed save are the same bytes in any later commit of the same conversation)
+        if (j.track->broken.load() || (!j.rebased && j.track->written_seq.load() != j.base_seq) || j.track->path.empty())
             why = "the turn save before it did not land";
         else {
             for (size_t i = 0; i < entries_.size() && path.empty(); ++i)
@@ -564,6 +692,7 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
         j.track->written_seq = j.seq;
         j.track->saved_tokens = (int64_t) meta.live.ids.size();
         j.track->broken = false;
+        j.track->gapped = false;   // save-tuning: the file holds this save now - the gap is closed
         char b[360];
         std::snprintf(b, sizeof b, "turn save (%s): %zu tokens, %llu MiB written, %llu MiB already in its file, %llu MiB "
                       "hashed, %.0f ms in the background; the capture took the serve thread %.0f ms%s", j.label.c_str(),
@@ -740,6 +869,29 @@ int64_t SessionDir::best_tokens(const std::vector<int32_t>& ids, const std::vect
     for (const Job& j : jobs_) t = std::max(t, match_image(*j.image, ids, imgs, cvec));
     if (writing_img_) t = std::max(t, match_image(*writing_img_, ids, imgs, cvec));
     return t;
+}
+
+bool SessionDir::already_saved(const std::shared_ptr<SessionTurnTrack>& track, const std::vector<int32_t>& ids,
+                               const std::vector<ConversationImageKey>& imgs, bool cvec) const {
+    if (ids.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::string path = track ? track->path : std::string();
+    for (const auto& e : entries_) {
+        if (!path.empty() && e.path != path) continue;
+        if (e.peek.cvec != cvec) continue;
+        if (e.peek.live.ids != ids) continue;
+        if (e.peek.live.imgs != imgs) continue;
+        return true;
+    }
+    return false;
+}
+
+bool SessionDir::turn_in_flight(const std::shared_ptr<SessionTurnTrack>& track) const {
+    if (!track) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& j : turn_jobs_)
+        if (j.track == track) return true;
+    return false;
 }
 
 // F10: the reader pool (submit_fetch / take_fetch_job / fetch_loop).  A returning conversation's file is read on a
@@ -1069,7 +1221,18 @@ bool SessionDir::read_file(const std::string& path, SavedConversation& image, st
         return log ? session_log_read(path, id, image, bytes, error, limits, &st, o_.log_format)
                    : session_file_map(path, id, image, bytes, error, limits, &st);
     };
-    if (read(o_.id)) return true;
+    // ckpt-usage (Ken 12-07): the file's mtime is what the restore log's age_s reports - when the conversation was
+    // last written.  The filesystem time is moved onto the system clock's epoch with a now-against-now difference
+    // (the portable conversion; clock_cast would need <chrono>'s C++20 extra).  Unreadable mtime: saved_at stays 0.
+    auto stamp = [&] {
+        std::error_code ec;
+        const auto mt = fs::last_write_time(path, ec);
+        if (ec) return;
+        const auto delta = std::chrono::duration_cast<std::chrono::milliseconds>(mt - fs::file_time_type::clock::now());
+        image.saved_at = (double) std::chrono::duration_cast<std::chrono::milliseconds>(
+                             delta + std::chrono::system_clock::now().time_since_epoch()).count() / 1000.0;
+    };
+    if (read(o_.id)) { stamp(); return true; }
     if (st.error == SessionError::memory) {   // the RAM admission refused it: the file is fine, try again later
         if (transient) *transient = true;
         return false;
@@ -1093,6 +1256,7 @@ bool SessionDir::read_file(const std::string& path, SavedConversation& image, st
         si.live.rope_level = 1;
         for (auto& c : si.checkpoints) c.rope_level = 1;
     }
+    stamp();
     return true;
 }
 
@@ -1157,6 +1321,29 @@ void SessionDir::note_rate_locked(uint64_t bytes, double s) {
     if (bytes == 0 || !(s > 0.0)) return;
     rate_bytes_ += bytes;
     rate_s_ += s;
+    // save-tuning (SAGUARO_WRITE_BUDGET_GIB): every landed write counts against the local day's budget.
+    // (The day rolls over on the first write after midnight - a run that writes nothing never needs the
+    // roll, and then it owes no budget either.)
+    if (o_.write_budget_bytes > 0) {
+        const std::time_t tt = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+        std::tm tm{};
+#ifndef _WIN32
+        localtime_r(&tt, &tm);
+#else
+        localtime_s(&tm, &tt);   // (the MSVC CRT has no localtime_r; localtime_s takes the buffer first)
+#endif
+        char day[40];   // (-Wformat-truncation: the %d fields are ints, however wide a year gets)
+        std::snprintf(day, sizeof day, "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+        if (budget_day_ != day) {
+            budget_day_ = day;
+            budget_written_ = 0;
+        }
+        budget_written_ += bytes;
+    }
+}
+
+bool SessionDir::over_budget_locked() const {
+    return o_.write_budget_bytes > 0 && budget_written_ >= o_.write_budget_bytes;
 }
 
 double SessionDir::write_rate() const {

@@ -14,6 +14,7 @@ A fourth (section 4) keeps a load from holding memory that no context is using.
 | `tools/refresh_prices.py` | before cutting the release: refill the shipped Saved-line price fallback `data/api-prices.json` from OpenRouter's public model list (the file's `match`, `api`, `peak` and ids stay as written; docs/SETTINGS.md) | no |
 | `tools/check_pre75.py` | do the CUDA sources the Pascal builds compile (saguaro-ik2, engines/qfn) keep every sm_70+ device intrinsic (`__nanosleep`, wmma, mma.sync / cp.async PTX, ...) inside a guard that excludes `__CUDA_ARCH__ < 700` - run it in CI (every push, `tests.yml`), and build QFN and ik2 for sm_61 on the P40 box before cutting a release: GitHub's runners cannot build CUDA for sm_61, and 1.2.5 shipped an unguarded `__nanosleep` in saguaro-ik2 that way | no |
 | `tools/release_gate.py <host> <ref>` | the deployment gate (below) on one test host: the candidate installed/updated with the STOCK commands into `/opt/llm/saguaro-beta` over ssh, the per-host steps run, a PASS / FAIL / AWAY table; `--release <ref>` prints the release commands only for a commit whose rc passed the gate on every host | no (it drives the hosts; the steps run there) |
+| `tools/card_tests/stall_gate.sh [config]` | the no-hard-stalls gate (PLAN-no-hard-stalls step 3): an agent-like run on the cards - 8-16 slots with 3-120 s pauses, a ~90K-token read, one mid-run restart - FAILS if any all-slot gap exceeds 2 s; the engine's stall detector (SAGUARO_STALL_WARN_MS) names every gap in the run's report | yes (the manager runs it) |
 
 The first three sit on `./saguaro.sh --bench` (the speed-test standard: quiet machine, GPU lock, warm-up, 3 answers of
 256 tokens, the 2K / 8K prompts, greedy, thinking off, and after them 1 / 2 / 4 different 2K prompts sent together
@@ -30,7 +31,8 @@ channel - a production install never sees an rc. `tools/release_gate.py` **refus
 commit with no passing rc**.
 
 The candidate (a branch or an rc tag) is installed/updated with the STOCK commands into `/opt/llm/saguaro-beta` -
-a second install beside production, which the gate never touches, nor its ports - on every test host:
+a second install beside production (around the steps that load a model production is stopped and ALWAYS restored,
+but the gate never writes into it, nor uses its ports) - on every test host:
 
 | Host | What it is |
 |---|---|
@@ -56,6 +58,18 @@ Each host, in order:
    (`tools/qwen4/vision_smoke.py --config <the run config> --saves`),
 7. for the engines that changed, a short load run (`--load`: `tools/parity_load.py --steady-s 120`, SKIP where the
    tree has no such tool).
+
+**Production comes off the cards before the model steps** (the plan gate-prod-stop: 1.3.4's mangonel rc1 and
+mortar rc2 failed served-smoke because production was loaded beside the beta engine). Around served-smoke,
+restart-saves and the load step, per host: the cards are claimed (a `CLAIM release-gate: <ref> <date>` line in the
+host's `/tmp/gpu-status`, removed after), production is stopped - mangonel: `sudo -n systemctl stop llama-swap`
+(with `/tmp/mangonel.hold` holding its agents), mortar: the `saguaro` service, stopped only if it was active,
+Paul's box: ONLY its production Qwen4 server process (SIGTERM, once its own log shows no request for 5 min; never
+llama-swap's unload API; `/tmp/paul.hold` on mangonel holds the agents) - and it is ALWAYS restored (a trap
+EXIT, however the step ends; llama-swap reloads Paul's pinned model on demand afterwards). Before a model step, a
+card whose VRAM another process holds mostly fails the step naming it; on Paul's box GPU 1 is re-checked right
+before the step (llama-swap may reload for an in-flight request: stopped once more, else the host is AWAY with
+the reason). The Mac runs its own gate locally: unchanged. `--dry-run` prints all of it.
 
 Only when every available host passes (Away hosts, below): tag, release, then update production with the same commands.
 

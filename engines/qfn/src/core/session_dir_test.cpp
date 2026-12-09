@@ -1186,6 +1186,65 @@ int main() {
         check(fs::exists(dt / "keep.txt"), "open: another file in the folder stays");
         fs::remove_all(dt);
     }
+    {   // evict-skip-saved: already_saved / turn_in_flight - the "already saved at N tokens: no write" decision
+        const fs::path de = fs::temp_directory_path() / ("strata-sessiondir-evictskip-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(de);
+        {
+            SessionDir sd(opts(de, id));
+            sd.open();
+            const auto ids = tokens(200000, 500);
+            auto longer = ids; longer.push_back(1); longer.push_back(2);
+            const auto shorter = std::vector<int32_t>(ids.begin(), ids.begin() + 400);
+            const auto other = tokens(300000, 500);
+
+            // nothing saved yet: already_saved is false for any ids
+            auto track = std::make_shared<SessionTurnTrack>();
+            check(!sd.already_saved(track, ids, {}, false), "already_saved: nothing saved yet");
+            check(!sd.already_saved(nullptr, ids, {}, false), "already_saved: null track, nothing saved");
+
+            // write the conversation (as a park would: via write so it lands in the folder)
+            sd.write(std::make_shared<SavedConversation>(conv(ids, 1)));
+            sd.flush();
+            check(sd.files() == 1, "write: the conversation is in the folder");
+
+            // same length, same ids: already_saved is true -> skip the write (null track: check all entries)
+            check(sd.already_saved(nullptr, ids, {}, false), "already_saved: same ids, same length -> skip");
+            // longer: the conversation changed since the last save -> write
+            check(!sd.already_saved(nullptr, longer, {}, false), "already_saved: longer -> write");
+            // shorter: rewound -> write
+            check(!sd.already_saved(nullptr, shorter, {}, false), "already_saved: shorter -> write");
+            // different identity (different ids): write
+            check(!sd.already_saved(nullptr, other, {}, false), "already_saved: different ids -> write");
+            // different steering mode: write
+            check(!sd.already_saved(nullptr, ids, {}, true), "already_saved: different cvec -> write");
+
+            // turn_in_flight: no job queued -> false
+            check(!sd.turn_in_flight(track), "turn_in_flight: no job queued -> false");
+            check(!sd.turn_in_flight(nullptr), "turn_in_flight: null track -> false");
+
+            // in-flight: a queued turn job -> turn_in_flight true.  The folder is NOT opened, so no writer thread
+            // runs and the job stays queued (deterministic); the destructor joins nothing (no thread was started).
+            {
+                SessionDir sd2(opts(de, id));
+                auto turn = std::make_shared<SessionLogTurn>();
+                turn->meta.live.ids = ids;
+                turn->meta.cvec = false;
+                auto trk = std::make_shared<SessionTurnTrack>();
+                SessionTurnJob job;
+                job.turn = turn;
+                job.track = trk;
+                job.seq = 1;
+                job.base_seq = 0;
+                job.label = "inflight";
+                sd2.write_turn(std::move(job));
+                check(sd2.turn_in_flight(trk), "turn_in_flight: a queued job -> true (skip the redundant write)");
+                auto trk2 = std::make_shared<SessionTurnTrack>();
+                check(!sd2.turn_in_flight(trk2), "turn_in_flight: a different track's job -> false");
+            }
+        }
+        fs::remove_all(de);
+    }
     fs::remove_all(dir);
     std::printf("session_dir_test: %d checks passed\n", checks);
     return 0;

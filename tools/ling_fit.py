@@ -379,12 +379,12 @@ def recommended_context(vram_gbs: list[float] | float, kv: str = DEFAULT_KV, qua
 def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0) -> str | None:
     """Clear refusal message for unsupported machines (None = supported).  AMD (backend "hip"): the setup's amd_gpus
     entries ({"arch": "gfx1151", "vram_gb", "unified_memory": an APU whose memory is the RAM - no VRAM minimum}).
-    Windows: NVIDIA only (saguaro-ling is not built for AMD there).  The CPU is never a refusal: without AVX2 the
-    CPU lane runs its AVX1 rows (iq_avx1_kern.inc, bit-identical to ggml-cpu's dot) for the Maya quants' types
-    (IQ2_XXS / IQ2_S / IQ3_S among them), exactly as saguaro-hy4's lane does - check_pc says which lane a CPU gets."""
+    Windows: NVIDIA, and AMD since 1.3.6 on the same card rules - its engine is written for Windows, not yet built
+    or run on a Windows PC (the setup warns at its step 1, as it does for saguaro-qfn and saguaro-hy4).  The CPU is
+    never a refusal: without AVX2 the CPU lane runs its AVX1 rows (iq_avx1_kern.inc, bit-identical to ggml-cpu's dot)
+    for the Maya quants' types (IQ2_XXS / IQ2_S / IQ3_S among them), exactly as saguaro-hy4's lane does - check_pc says
+    which lane a CPU gets."""
     if backend == "hip":
-        if win:
-            return ("Ling-3.2-air on AMD runs on Linux only for now; on Windows saguaro-ling runs on NVIDIA GPUs only")
         if len(gpus) > 1:
             return "Ling-3.2-air on AMD runs on one GPU for now: pick one (--gpu N)"
         if gpus and not str(gpus[0].get("arch") or "").startswith(AMD_ARCHS):

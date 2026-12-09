@@ -212,6 +212,49 @@ int64_t session_backed_cells(const SessionState& s) {
     return std::min(n, s.max_cells);
 }
 
+// SAGUARO_KV_RESIDENT_ELASTIC: the resident window's fit - SOFT, and called AFTER the correctness arrays are
+// backed (design 3.6's priority rule): a refused window grow leaves the conversation decoding with the window it
+// has, exactly as today.  The settle's round (generate.cpp's kv_window_step) is the backstop for a conversation
+// the fits did not reach.  The drafter's ring (host_follow, mode 2) is not the window's - out of scope.
+static void session_window_fit(const SessionState& s, int64_t cells) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        (void) qsa_window_grow(s.qsa_states[s.qsa_ord0 + j], cells);
+}
+
+// SAGUARO_KV_RESIDENT_ELASTIC: design 3.6's priority rule - a budget shortfall for the correctness arrays
+// takes the window's chunks FIRST.  Give the session's window states' chunks back (the budget's chunks to the
+// budget's free list first, design 3.5 step 4) until the budget can meet the slots' need, so qsa_slots_grow
+// can retry.  Best effort - the caller retries and answers false if the budget is still short.  A no-op when
+// no state has a window (the switch off): byte-identical to today.
+// The design 3.6 freeze (the window FROZEN while a prompt chunk is being read on its card, and a shrink
+// waiting for it) is NOT applied here, on purpose: this give IS the budget-shortfall emergency the freeze
+// yields to - 3.6's priority rule says the window's chunks go first so the correctness arrays get backed,
+// and a quiet-card gate would refuse the very fit that needs the memory.  It is safe mid-read all the same:
+// kv_window_shrink_slots device_syncs before the evict and before the unmap, the serve thread is the only
+// kernel launcher, and the host copy is authoritative (a re-staged miss is always correct).  The design is
+// internally tensioned here (3.6's freeze vs 3.5 trigger 3's emergency give); this implementation sides
+// with the emergency give, and card-check 7c (the prompt-loan freeze) is where the trade is watched.
+static void session_window_give_for_budget(const SessionState& s, int64_t cells) {
+    std::vector<const QsaState*> sts;
+    int dev = -1;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+        sts.push_back(&s.qsa_states[s.qsa_ord0 + j]);
+        const int d = qsa_window_device(s.qsa_states[s.qsa_ord0 + j]);
+        if (d >= 0 && dev < 0) dev = d;
+    }
+    if (dev < 0 || sts.empty()) return;   // no window state: nothing the window can give
+    const int64_t need = qsa_slots_need(sts, cells);
+    int64_t fr = 0, made = 0;
+    qsa_slot_budget_chunks(dev, &fr, &made);
+    if (need <= fr) return;   // the budget already meets the need
+    uint64_t shortfall = (uint64_t) (need - fr) * vmm_granularity(dev);
+    for (const QsaState* st : sts) {
+        if (shortfall == 0) break;
+        const uint64_t gave = qsa_window_give(*st, shortfall, shortfall);
+        shortfall = shortfall > gave ? shortfall - gave : 0;
+    }
+}
+
 bool session_slot_fit(SessionState& s, int64_t cells, bool trim) {
     if (s.slot_cells < 0) {
         // P124e (manager card test, 11-26): not an elastic-VRAM slot (SAGUARO_ELASTIC_SLOTS off, or no VMM on the
@@ -225,6 +268,7 @@ bool session_slot_fit(SessionState& s, int64_t cells, bool trim) {
             for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
                 qsa_host_trim(s.qsa_states[s.qsa_ord0 + j], cells);
                 qsa_follow_trim(s.qsa_states[s.qsa_ord0 + j], cells);   // P124e round 4: the device half too
+                qsa_window_trim(s.qsa_states[s.qsa_ord0 + j], cells);   // SAGUARO_KV_RESIDENT_ELASTIC: the window trims too (design 3.5 trigger 4)
             }
             if (s.host_follow != nullptr) {
                 qsa_host_trim(*s.host_follow, cells);
@@ -246,6 +290,7 @@ bool session_slot_fit(SessionState& s, int64_t cells, bool trim) {
     for (int64_t j = 0; j < s.qsa_alloc; ++j) sts.push_back(&s.qsa_states[s.qsa_ord0 + j]);
     if (trim) {
         for (const QsaState* st : sts) {
+            qsa_window_trim(*st, cells); // SAGUARO_KV_RESIDENT_ELASTIC: a parked slot's window trims to the floor first (design 3.5 trigger 4, 3.6)
             qsa_slot_trim(*st, cells);
             qsa_host_trim(*st, cells);   // SAGUARO_KV_HOST_ELASTIC: the host copy too
             qsa_follow_trim(*st, cells); // P124e round 4: ... and the context's device state
@@ -259,7 +304,14 @@ bool session_slot_fit(SessionState& s, int64_t cells, bool trim) {
     }
     if (!sts.empty() && !qsa_rope_grow(*sts[0], cells)) return false;   // (the stage's table, shared)
     if (!sts.empty() && s.rope_level && !qsa_rope_yarn_fit(*sts[0], cells)) return false;   // its YaRN rows too
-    if (!qsa_slots_grow(sts, cells)) return false;
+    if (!qsa_slots_grow(sts, cells)) {
+        // SAGUARO_KV_RESIDENT_ELASTIC: a budget shortfall for the correctness arrays takes the window's chunks
+        // FIRST (design 3.6): give them back to the budget and retry once.  Off (the default): exactly today's
+        // behaviour - one grow, no retry.  (No quiet-card gate here, on purpose - see session_window_give_for_budget.)
+        if (!qsa_kv_resident_elastic()) return false;
+        session_window_give_for_budget(s, cells);
+        if (!qsa_slots_grow(sts, cells)) return false;
+    }
     if (!qsa_scores_grow(s.scores_elastic, cells)) return false;   // P124e round 4: the scratch follows the same fit
     for (const QsaState* st : sts) {   // the cells past the VRAM ring live in the host copy only
         if (!qsa_follow_grow(*st, cells)) return false;   // P124e round 4: page table and pooled keys on the card
@@ -268,6 +320,7 @@ bool session_slot_fit(SessionState& s, int64_t cells, bool trim) {
     if (s.host_follow != nullptr &&
         (!qsa_follow_grow(*s.host_follow, cells) || !qsa_host_grow(*s.host_follow, cells))) return false;
     s.slot_cells = std::max(s.slot_cells, cells);
+    session_window_fit(s, cells);   // SAGUARO_KV_RESIDENT_ELASTIC: soft, after the correctness arrays (design 3.6)
     return true;
 }
 
@@ -289,6 +342,7 @@ bool session_host_fit(SessionState& s, int64_t cells) {
         const QsaState& p0 = s.qsa_states[s.qsa_ord0];
         if (!qsa_rope_grow(p0, cells) || (s.rope_level && !qsa_rope_yarn_fit(p0, cells))) return false;
     }
+    session_window_fit(s, cells);   // SAGUARO_KV_RESIDENT_ELASTIC: soft, after the correctness arrays (design 3.6)
     return true;
 }
 
@@ -321,9 +375,11 @@ bool session_vram_fit(SessionState& s, int64_t cells, int64_t rope_cells) {
     // table at the YaRN switch (0.75 GiB at load's accounting) - the rows past `rope_cells` arrive as the
     // conversation reaches them, chunk by chunk, from the fits that track its position.
     rope_cells = rope_cells <= 0 ? cells : std::min(std::max(rope_cells, (int64_t) 1), cells);
-    return (sts.empty() || (qsa_rope_grow(*sts[0], rope_cells) &&
+    const bool ok = (sts.empty() || (qsa_rope_grow(*sts[0], rope_cells) &&
                             (!s.rope_level || qsa_rope_yarn_fit(*sts[0], rope_cells)))) &&
            qsa_slots_grow(sts, cells);
+    if (ok) session_window_fit(s, cells);   // SAGUARO_KV_RESIDENT_ELASTIC: soft, after the correctness arrays (design 3.6)
+    return ok;
 }
 
 int64_t session_vram_need(const SessionState& s, int64_t cells, int64_t rope_cells) {

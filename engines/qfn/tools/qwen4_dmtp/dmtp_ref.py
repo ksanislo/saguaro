@@ -21,7 +21,7 @@ tools/qwen4_dflash/dflash2_ref.py (RadixArk DFlash2) with what DMTP changes:
   python dmtp_ref.py accept DMTP_DIR DUMP          acceptance per anchor over a dump (dump_dmtp_taps.cpp)
   python dmtp_ref.py case DMTP_DIR DUMP OUT.bin     one anchor's block, for the engine's GPU check
 
-The target's embedding / head: DMTP_NPY_DIR (embd.npy, head.npy dequantized from the GGUF), default below.
+The target's embedding / head: DMTP_NPY_DIR (embd.npy, head.npy dequantized from the GGUF); npy_dir() resolves it.
 """
 import json
 import os
@@ -30,7 +30,20 @@ import sys
 
 import numpy as np
 
-NPY = os.environ.get("DMTP_NPY_DIR", "/data/llm/saguaro-dm1-dmtp-data/npy")
+_LEGACY_NPY = "/data/llm/saguaro-dm1-dmtp-data/npy"
+
+
+def npy_dir() -> str:
+    """The folder with embd.npy / head.npy (the target's embedding and head, dequantized from the GGUF):
+    DMTP_NPY_DIR, else the dev tree's own folder - a hardcoded Linux path, useless everywhere else - while it
+    is there; with neither, says so instead of failing on a path that cannot exist on this machine."""
+    d = os.environ.get("DMTP_NPY_DIR", "").strip()
+    if d:
+        return d
+    if os.path.isdir(_LEGACY_NPY):
+        return _LEGACY_NPY
+    raise SystemExit("DMTP_NPY_DIR is not set: point it at the folder with embd.npy and head.npy "
+                     "(the target's embedding and head, dequantized from the GGUF)")
 
 
 def load_safetensors(path):
@@ -91,7 +104,8 @@ def sigmoid(x):
 
 class DMTP:
     def __init__(self, ddir, embed, head, score_start=None, emulate=False, full_window=None):
-        cfg = json.load(open(os.path.join(ddir, "config.json")))
+        with open(os.path.join(ddir, "config.json")) as f:
+            cfg = json.load(f)
         dc = cfg["dflash_config"]
         self.N, self.L = cfg["hidden_size"], cfg["num_hidden_layers"]
         self.NH, self.NKV, self.HD = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
@@ -308,7 +322,8 @@ def read_dump(path):
 
 
 def target():
-    return np.load(os.path.join(NPY, "embd.npy"), mmap_mode="r"), np.load(os.path.join(NPY, "head.npy"))
+    d = npy_dir()
+    return np.load(os.path.join(d, "embd.npy"), mmap_mode="r"), np.load(os.path.join(d, "head.npy"))
 
 
 def main():

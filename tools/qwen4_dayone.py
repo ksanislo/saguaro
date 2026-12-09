@@ -39,6 +39,17 @@ WANT = (".safetensors", ".json", ".jinja", ".txt", ".model", ".tiktoken", ".py")
 SKIP_DIRS = ("original/",)
 
 
+def exe(name: str) -> str:
+    """A build's program as this OS names it: Windows' CMake build appends .exe (saguaro-qfn.exe,
+    llama-quantize.exe); every other OS runs the bare name."""
+    return name + ".exe" if sys.platform == "win32" else name
+
+
+def engine_default() -> str:
+    """--engine's default: the QFN engine this tree's build makes (saguaro.py spells its Windows name too)."""
+    return str(ROOT / "build" / "qfn" / exe("saguaro-qfn"))
+
+
 class Plan:
     """The steps, run or (dry-run) printed."""
 
@@ -50,10 +61,14 @@ class Plan:
         self.lines.append(text)
 
     def run(self, cmd: list, stdin: str | None = None, cwd: Path | None = None):
+        """One step, run or (dry-run) printed.  stdin goes to the child as UTF-8 bytes, never in text mode:
+        Windows would translate its newlines there (curl's --config reads the token's header line off stdin),
+        and the bytes are the same on every OS."""
         shown = " ".join(shlex.quote(str(c)) for c in cmd)
         self.say(("  would run: " if self.dry else "  running: ") + shown)
         if not self.dry:
-            subprocess.run([str(c) for c in cmd], input=stdin, text=True, check=True, cwd=cwd)
+            subprocess.run([str(c) for c in cmd],
+                           input=None if stdin is None else stdin.encode("utf-8"), check=True, cwd=cwd)
 
 
 def token() -> str | None:
@@ -186,11 +201,12 @@ def fetch_commands(llama: Path) -> list:
 
 
 def quantize_bin(llama: Path) -> Path:
+    name = exe("llama-quantize")
     for b in ("build-qwen4", "build"):
-        p = llama / b / "bin" / "llama-quantize"
+        p = llama / b / "bin" / name
         if p.is_file():
             return p
-    return llama / "build-qwen4" / "bin" / "llama-quantize"
+    return llama / "build-qwen4" / "bin" / name
 
 
 def sha256(path: Path) -> str:
@@ -215,7 +231,7 @@ def main(argv=None) -> int:
                     help="clone / fetch / check out the pinned commit there and build llama-quantize (CPU only)")
     ap.add_argument("--any-llama", action="store_true", help="convert with a checkout other than the pinned commit")
     ap.add_argument("--python", default=sys.executable, help="the Python with llama.cpp's converter requirements")
-    ap.add_argument("--engine", default=str(ROOT / "build" / "qfn" / "saguaro-qfn"),
+    ap.add_argument("--engine", default=engine_default(),
                     help="saguaro-qfn, asked each quant's path (--print-path: compiled = with a pack, "
                          "refused = not for this engine)")
     ap.add_argument("--keep-bf16", action="store_true", help="keep the BF16 GGUF the quants are made from")

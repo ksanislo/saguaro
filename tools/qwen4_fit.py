@@ -259,19 +259,25 @@ def max_cards(key: str) -> int:
     return MAX_GROUP
 
 
-def print_path(exe, gguf) -> dict:
+def print_path(exe, gguf, env=None) -> dict:
     """saguaro-qfn --print-path <gguf>: {"path": compiled|runtime|refused, "row", "reason", "dims"}; a file it
-    refuses (exit 1) says so in "path" - and an engine without the flag reads {"path": None, "reason": ...}."""
+    refuses (exit 1) says so in "path" - and an engine without the flag reads {"path": None, "reason": ...}.
+    env: the environment to run it in - the setup passes the build's library folders first on the search path
+    (saguaro.py's engine_env): on Windows the engine imports CUDA's DLLs at load, and a console whose PATH lacks
+    the toolkit's bin (CUDA installed in the same session) ends it with 0xC0000135 before it prints a line -
+    "exit" then carries the code, for the caller's decoder (saguaro.py's win_exit_note)."""
     import subprocess
     try:
-        r = subprocess.run([str(exe), "--print-path", str(gguf)], capture_output=True, text=True, timeout=300)
+        r = subprocess.run([str(exe), "--print-path", str(gguf)], capture_output=True, text=True, timeout=300,
+                           env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         return {"path": None, "reason": f"{exe} --print-path did not run: {e}"}
     line = next((ln for ln in reversed(r.stdout.splitlines()) if ln.strip().startswith("{")), "")
     try:
         got = json.loads(line)
     except ValueError:
-        return {"path": None, "reason": f"{exe} --print-path printed no JSON line (exit {r.returncode})"}
+        return {"path": None, "reason": f"{exe} --print-path printed no JSON line (exit {r.returncode})",
+                "exit": r.returncode}
     if r.returncode != 0:
         got["path"] = "refused"
     return got

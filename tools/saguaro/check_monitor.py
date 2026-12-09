@@ -9,7 +9,7 @@
 reads and answers are the ground truth -
 
     saguaro batch: slot S admitted beside the decoding slots: N prompt tokens (R reused) read in M ms ...
-    saguaro batch: read K tokens on a thread of its own in M ms (concurrent, to q of n) ...
+    saguaro batch: read K tokens on a thread of its own in M ms (concurrent|read beside, to q of n) ...
     [saguaro] done: n tokens in s s (r tok/s) ...
 
 Three checks, every discrepancy above --tol (25 %) reported:
@@ -45,7 +45,7 @@ STAMP_RE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?)\b")
 ADMITTED_RE = re.compile(r"admitted beside the decoding slots:\s*(\d+) prompt tokens \((\d+) reused\) "
                          r"read in (\d+(?:\.\d+)?) ms")
 THREAD_RE = re.compile(r"read (\d+) tokens on a thread of its own in (\d+(?:\.\d+)?) ms"
-                       r"(?:\s*\(concurrent, to (\d+) of (\d+)\))?")
+                       r"(?:\s*\((?:concurrent|read beside), to (\d+) of (\d+)\))?")
 DONE_RE = re.compile(r"\[saguaro\] done:\s*(\d+) tokens in (\d+(?:\.\d+)?) s(?:\s*\((\d+(?:\.\d+)?) tok/s\))?")
 
 

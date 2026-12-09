@@ -163,9 +163,9 @@ class Backend(unittest.TestCase):
 
     def test_two_gpus_refused(self):
         import ik2_fit as F
-        self.assertIn("one GPU", F.unsupported("intel", True, 2, []))
-        self.assertIsNone(F.unsupported("intel", True, 1, []))
-        self.assertIsNone(F.unsupported("intel", False, 0, []))
+        self.assertIn("one GPU", F.unsupported("intel", 2, []))
+        self.assertIsNone(F.unsupported("intel", 1, []))
+        self.assertIsNone(F.unsupported("intel", 0, []))
 
     def test_oneapi_found(self):
         win = S.WIN

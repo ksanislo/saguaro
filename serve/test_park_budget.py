@@ -148,6 +148,21 @@ class Notes(unittest.TestCase):
         self.assertEqual(svc._engine_context([])["turn_saves"]["slot4"]["tokens"], 149134)
         svc.metrics()
 
+    def test_turn_dropped(self):                          # save-tuning: a turn save the policy dropped
+        t = self.text(sess_event="turn_dropped", sess_tokens=149134, sess_bytes=0, sess_ms=0, sess_why="went on")
+        self.assertEqual(t, "dropped the turn save of a 149,134-token conversation (went on); "
+                            "its next save re-bases on the file")
+        self.assertIn("budget", self.text(sess_event="turn_dropped", sess_tokens=5, sess_bytes=0, sess_ms=0,
+                                          sess_why="budget"))
+
+    def test_ckpt_use(self):                              # save-tuning: the checkpoint kind a restore used
+        base = dict(sess_event="ckpt_use", sess_tokens=120000, sess_bytes=0, sess_ms=0)
+        self.assertEqual(self.text(**base, sess_why="disk_live"), "restore used the whole conversation from disk")
+        self.assertEqual(self.text(**base, sess_why="disk_ckpt"), "restore used a checkpoint read back from disk")
+        self.assertEqual(self.text(**base, sess_why="slot_grid"), "restore used the checkpoint a slot keeps")
+        self.assertEqual(self.text(**base, sess_why="rewind"), "restore used its own reply rewritten")
+        self.assertEqual(self.text(**base, sess_why="something_else"), "restore used something_else")
+
     def test_unknown_event(self):
         self.assertIsNone(self.text(sess_event="something_new", sess_tokens=1, sess_bytes=1, sess_ms=1, sess_why="x"))
 

@@ -1,6 +1,6 @@
 // serve/web/monitor.js - the Monitor: the model's speed and what it is doing now, where its experts live, what fills each
 // GPU, the hardware, and the recent requests - all from the server's /metrics (every second) and the engine's STAT lines.
-import {html, useState} from "./preact.js";
+import {html, useState, Fragment} from "./preact.js";
 import {GIB, agoShort, api, clock, compact, ctxfmt, fmt, gb, isPhone, kfmt, mbps, modelLabel, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
 import {turboBadge} from "./turbo-core.js";
@@ -8,6 +8,11 @@ import {fetchReport, loadNow, reqAll, speculationView, tierShares, waking} from 
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
+
+// PLAN-conv-titles: the name a conversation is shown by - the client's title or its session's label (`title`,
+// which opencode's compactions keep across the session and the summary request carries marked "(compaction)"),
+// else the first user message's first words (`words`, as before).  Pure: a page-logic test can run it.
+export const convLabel = (c) => ((c && (c.title || c.words)) || "").replace(/^"/, "");
 
 // ------------------------------------------------------------------ a sparkline (nothing drawn when idle: all zeros)
 function sparkPath(values, max) {
@@ -204,8 +209,10 @@ function Throughput({m}) {
   const pSub = readingN ? `${fmt(readingN)} chat${readingN === 1 ? "" : "s"}` : `last ${last && last.prefill_tok_s != null ? fmt(last.prefill_tok_s) : "–"}`;
   const dn = spec.state === "none" || !spec.name || spec.name === "off" ? "" : drafterName(spec.name);
   const specVal = spec.state === "kept" ? fmt(spec.pct, 0) : spec.state === "off" ? "off" : "–";
+  // (ui-drafts-kept2: the label is short - "Drafts kept · MTP" was clipped at the KPI width - and the whole
+  //  explanation lives in the tooltip: which path drafts, and why a dash can mean nothing drafted yet)
   const specTip = spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
-    : `Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet.${spec.state === "kept" && spec.detail ? ` This answer: ${spec.detail}.` : ""}`;
+    : `Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's - or, when that answer offered none, the engine's totals since it started. A dash: nothing drafted yet - MTP drafts on its own for a single chat, but in a batch only while a piped MTP group runs (a few chats at once) or a lookup window fires, so most seconds draft nothing and the figure keeps the running share.${spec.state === "kept" && spec.detail ? ` This answer: ${spec.detail}.` : ""}`;
   return html`<section class="card card--wide" aria-label="Throughput">
     <div class="speeds">
       <div class="speed" title=${dTitle}><span class="lbl"><i class="key key--line"></i>Decode · tok/s</span>
@@ -227,7 +234,7 @@ function Throughput({m}) {
         <span class="kval"><span class="slot">${ms == null ? "–" : fmt(ms, 1)}</span><span class="u">ms</span></span></div>
       <div class="kpi" title="Share of the routed experts already in VRAM while the answer is written, live from the engine's STAT line, else the last answer's"><span class="lbl">VRAM hit</span>
         <span class="kval"><span class="slot">${hit == null ? "–" : fmt(hit, 1)}</span><span class="u">%</span></span></div>
-      <div class="kpi" title=${specTip}><span class="lbl">Drafts kept${dn ? ` · ${dn}` : ""}</span>
+      <div class="kpi" title=${specTip}><span class="lbl">Kept${dn ? ` · ${dn}` : ""}</span>
         <span class="kval"><span class="slot">${specVal}</span>${spec.state === "kept" ? html`<span class="u">%</span>` : null}</span></div>
       <div class="kpi" title="Requests this server has answered since it started"><span class="lbl">Requests</span>
         <span class="kval"><span class="slot">${m.totals && m.totals.requests != null ? fmt(m.totals.requests) : "–"}</span></span></div>
@@ -277,7 +284,7 @@ function Now({m}) {
     // the conversation id when the server gives one: a resumed turn keeps its chat's label across turns
     const who = c.conv != null ? `#${c.conv}` : (API_NAMES[c.label] || c.label || `chat ${c.id != null ? c.id : ""}`).trim();
     const conv = convs[c.conv];
-    const words = conv && conv.words ? conv.words.replace(/^"/, "") : "";
+    const words = convLabel(conv);
     const [tone, text, btitle] = pausedBadge(c) || CHAT_STATES[c.state] || ["muted", c.state];
     const reading = c.state === "reading";
     let pct = null, rate = null, meta, metaDim = "";
@@ -1078,13 +1085,78 @@ export function convFold(convs) {
   const shown = run.concat(idle.slice(0, Math.max(0, 5 - run.length)));
   return {shown, more: shown.length < all.length ? all.slice(shown.length) : []};
 }
+// PLAN-conv-titles step 4: the Conversations rows grouped by the client's session id - one entry per session
+// (its CURRENT engine conversation, the turn count continuing across compactions, and its compaction story),
+// the session's earlier conversations kept in `convs` for the expanded row; rows without a session id pass
+// through untouched, in the server's order.  Pure: a page-logic test can run it.
+export function convGroups(convs, sessions) {
+  const byId = {};
+  for (const s of sessions || []) byId[s.session] = s;
+  const seen = {}, out = [];
+  for (const c of convs || []) {
+    const sid = c.session;
+    if (sid && byId[sid]) {
+      if (seen[sid]) continue;                 // (the session's earlier rows live in the group's `convs`)
+      seen[sid] = true;
+      const s = byId[sid];
+      out.push({kind: "session", session: sid, label: s.label || convLabel(c), current: c,
+                turns: s.turns != null ? s.turns : c.turns, compacted: s.compacted || 0,
+                last_compaction_at: s.last_compaction_at, last_compaction_ctx: s.last_compaction_ctx,
+                convs: s.convs || []});
+    } else {
+      out.push({kind: "conv", row: c});
+    }
+  }
+  return out;
+}
+// the fold over the grouped entries: five at most, the active ones (a group whose current conversation is
+// running, a plain row that is running) first, the rest behind "Show N more".  Pure: a page-logic test can run it.
+// (the rest are the fold's OWN leftovers - slicing the original list would duplicate a running entry that sits
+// behind an idle one and drop an idle one the fold never showed)
+export function convFoldGroups(items) {
+  const all = items || [];
+  const live = (x) => (x.kind === "session" ? x.current : x.row);
+  const run = all.filter((x) => live(x).turn), idle = all.filter((x) => !live(x).turn);
+  const shown = run.concat(idle.slice(0, Math.max(0, 5 - run.length)));
+  const rest = idle.slice(shown.length - run.length);
+  return {shown, more: rest};
+}
+// where a conversation's cache still sits, as the session's summary last saw it (VRAM / RAM)
+function convCacheWhere(s) {
+  const v = s.vram || 0, r = s.ram || 0;
+  if (!v && !r) return html`<span class="muted">–</span>`;
+  return html`<span class="conv-cache">${[
+    v ? html`<span class="slot">${gb(v)}</span><span class="u">GB VRAM</span>` : null,
+    r ? html`<span class="slot">${gb(r)}</span><span class="u">GB RAM</span>` : null]}</span>`;
+}
+// the expanded session row: its earlier engine conversations (the compaction summary request included), each with
+// its turns, its context and where its cache still sits
+export function ConvSessionDetail({x}) {
+  const earlier = (x.convs || []).filter((s) => s.id !== x.current.id);
+  if (!earlier.length) return null;
+  return html`<tr class="conv-detail" key=${"d" + x.session}><td colspan="10">
+    <div class="conv-detail__head">Earlier conversations of this session</div>
+    <div class="conv-detail__list">${earlier.map((s) => html`<div class="conv-detail__row" key=${s.id}>
+      <span class="ell"><b class="cid">#${s.id}</b>${s.label}</span>
+      <span class="muted">${fmt(s.turns)} turn${s.turns === 1 ? "" : "s"}</span>
+      <span>${s.ctx != null ? `${compact(s.ctx)} ctx` : "–"}</span>
+      ${convCacheWhere(s)}
+      ${s.compaction ? html`<span class="conv-mark conv-mark--compaction">compaction</span>` : null}</div>`)}</div>
+  </td></tr>`;
+}
 function Conversations({m}) {
   const [show, setShow] = useState(false);
+  const [open, setOpen] = useState({});          // (PLAN-conv-titles step 4: which session rows are expanded)
   const convs = (m.live || {}).conversations || [];
   if (!convs.length) return null;
-  const {shown, more} = convFold(convs);
+  const items = convGroups(convs, (m.live || {}).conversation_sessions);
+  const {shown, more} = convFoldGroups(items);
   const nRun = convs.filter((c) => c.turn).length;
-  const row = (c) => {
+  const now = m.time || Date.now() / 1000;
+  // one conversation's row: `label` is what the Conversation cell names it by and `turns` the turn count it
+  // shows (a session group shows its label and the session's turns across compactions); `extra` is what sits
+  // beside the label (a group's compaction mark and its expand toggle).  A plain row passes null/its own.
+  const convRow = (c, label, turns, extra) => {
     const t = c.turn;
     const [tone, text, btitle] = convState(c);
     const cache = (c.cache_vram_bytes || 0) + (c.cache_ram_bytes || 0);
@@ -1095,9 +1167,8 @@ function Conversations({m}) {
     return html`<tr class=${t ? "" : "is-idle"} key=${c.id}>
       <td><${PrioCell} c=${c}/></td>
       <td class="l"><${StateBadge} tone=${tone} text=${text} title=${btitle}/></td>
-      <td class="l"><span class="ell"><b class="cid">#${c.id}</b>${c.words ? c.words.replace(/^"/, "")
-        : API_NAMES[c.api] || c.api || ""}</span></td>
-      <td>${fmt(c.turns)}</td>
+      <td class="l"><span class="ell"><b class="cid">#${c.id}</b>${label}</span>${extra || null}</td>
+      <td>${fmt(turns)}</td>
       <td>${c.context_used != null ? compact(c.context_used) : "–"}</td>
       <td>${cache ? html`<span class="slot">${gb(cache)}</span><span class="u">GB</span>` : "–"}</td>
       <td>${t ? html`<span class="cprog"><span class="nmeter" aria-hidden="true"><i style=${`width:${pct || 0}%`}></i></span><span
@@ -1109,6 +1180,22 @@ function Conversations({m}) {
         : c.idle_s != null ? html`<span class="muted">${agoShort(c.idle_s)}</span>` : "–"}</td>
       <td class="l"><${FlagsCell} x=${t || c}/></td></tr>`;
   };
+  const row = (c) => convRow(c, convLabel(c) || API_NAMES[c.api] || c.api || "", c.turns, null);
+  // a session group's row: its current conversation's state/context/cache/tok-s, the session's label and its
+  // turn count continuing across compactions, and beside the label the "compacted N x" mark and the toggle
+  const groupExtra = (x) => {
+    const earlier = x.convs.filter((s) => s.id !== x.current.id);
+    const mark = x.compacted ? html`<span class="conv-mark" title=${`compacted ${fmt(x.compacted)}× · the last ${x.last_compaction_at ? agoShort(now - x.last_compaction_at) : "a while"} ago${x.last_compaction_ctx != null ? `, at ${ctxfmt(x.last_compaction_ctx)} of context` : ""}`}>compacted ${fmt(x.compacted)}×</span>` : null;
+    const toggle = earlier.length ? html`<button type="button" class="conv-toggle" aria-expanded=${String(!!open[x.session])}
+        aria-label=${`Show this session's ${fmt(earlier.length)} earlier conversation${earlier.length === 1 ? "" : "s"}`}
+        onClick=${() => setOpen({...open, [x.session]: !open[x.session]})}><${Icon} name="chevron" sm
+        cls=${open[x.session] ? "chev" : "chev is-closed"}/></button>` : null;
+    return mark || toggle ? html`<span class="conv-extra">${mark}${toggle}</span>` : null;
+  };
+  const groupRow = (x) => convRow(x.current, x.label, x.turns, groupExtra(x));
+  const entry = (x) => x.kind === "session"
+    ? html`<${Fragment} key=${"s" + x.session}>${groupRow(x)}${open[x.session] ? html`<${ConvSessionDetail} x=${x}/>` : null}<//>`
+    : row(x.row);
   return html`<section class=${`card${show && more.length ? " show-more" : ""}`} aria-label="Conversations">
     <div class="card__head"><span class="card__title">Conversations</span>
       <span class="card__sub">${`${nRun ? `${fmt(nRun)} active` : "none active"} · ${fmt(convs.length)} in slots or parked`}</span></div>
@@ -1121,11 +1208,11 @@ function Conversations({m}) {
         <th title="What its K/V cache costs: in VRAM and streamed in RAM">Cache</th><th>Output</th>
         <th title="This conversation's own tokens per second (prompt tokens while it reads) - the engine's total is Decode above; an idle row shows its last turn's">tok/s</th>
         <th title="Running: time in this turn. Idle: time since its last turn">Time</th><th class="l">Flags</th></tr></thead>
-      <tbody>${shown.map(row)}</tbody>
-      ${more.length ? html`<tbody class="more-rows">${more.map(row)}</tbody>` : null}
+      <tbody>${shown.map(entry)}</tbody>
+      ${more.length ? html`<tbody class="more-rows">${more.map(entry)}</tbody>` : null}
     </table></div>
     ${more.length ? html`<button type="button" class="btn btn--secondary btn--sm more" aria-expanded=${String(show)}
-      onClick=${() => setShow(!show)}>${show ? "Show fewer" : `Show ${fmt(more.filter((c) => !c.turn).length)} more idle`}</button>` : null}
+      onClick=${() => setShow(!show)}>${show ? "Show fewer" : `Show ${fmt(more.filter((x) => !(x.kind === "session" ? x.current : x.row).turn).length)} more idle`}</button>` : null}
   </section>`;
 }
 

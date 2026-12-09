@@ -100,7 +100,12 @@ int main() {
         check(hp::pressure_now(low_ram_sample(2 * G - 1)), "MemAvailable under 2 GiB is pressure");
         check(!hp::pressure_now(low_ram_sample(2 * G)), "MemAvailable AT the 2 GiB floor is not under it");
         check(!hp::pressure_now(low_ram_sample(3 * G)), "room above the floor is not pressure");
-        check(hp::pressure_now(swapin_sample(1001, 1000)), "pswpin rising is pressure");
+        check(hp::pressure_now(swapin_sample(1000 + hp::kSwapinBarPages, 1000)),
+              "pswpin rising by the bar (256 pages per 1 Hz sample) is pressure");
+        check(!hp::pressure_now(swapin_sample(1000 + hp::kSwapinBarPages - 1, 1000)),
+              "a rise one page under the bar is not pressure");
+        check(!hp::pressure_now(swapin_sample(1001, 1000)),
+              "a lone swapped-in page is noise, not pressure (PLAN-ple-disk-stalls item 3: the 12-07 incident was +1)");
         check(!hp::pressure_now(swapin_sample(1000, 1000)), "pswpin that only sits there is not (P125y c3)");
         check(!hp::pressure_now(swapin_sample(999, 1000)), "pswpin falling is not pressure");
         {
@@ -114,6 +119,27 @@ int main() {
             hp::PressureSample s = calm_sample();
             s.available = 1 * G;
             check(hp::pressure_now(s), "low MemAvailable alone enters, with PSI and swap calm");
+        }
+        // PLAN-slot-takeover-stall's question, pinned: the 12-07 "RAM pressure stage 1/2" lines on a box
+        // with 146 GiB free - which signal can fire there?  MemAvailable cannot (the floor is 2 GiB); it
+        // is PSI over the bar or a pswpin that rises AT ALL (one page between two 1 Hz samples).  Session
+        // saves' page-cache churn reaches the rule only through PSI (writeback and reclaim stalls count
+        // as memory stalls), never through the box's free RAM.
+        {
+            hp::PressureSample big = calm_sample();
+            big.available = 146 * G;
+            check(!hp::pressure_now(big), "146 GiB available, PSI calm, swap flat: no pressure");
+            check(hp::pressure_stage(big, 0, 0.0) == 0, "the calm big-RAM sample holds stage 0");
+            hp::PressureSample big_psi = big;
+            big_psi.psi_some10 = 10.5;
+            check(hp::pressure_now(big_psi), "146 GiB available but memory stalls over the bar: pressure - the "
+                                             "churn's route into the rule");
+            check(hp::pressure_stage(big_psi, 0, 0.0) == 1, "and it enters stage 1 like any pressure sample");
+            hp::PressureSample big_swap = big;
+            big_swap.pswpin = 12345;
+            big_swap.pswpin_prev = 12344;
+            check(hp::pressure_now(big_swap), "146 GiB available and ONE swapped-in page since the last sample: "
+                                             "pressure - the rise is the signal, not the level");
         }
     }
 
@@ -190,11 +216,11 @@ int main() {
         short_ram.available = 512 * 1024 * 1024;
         check(hp::pressure_now(short_ram), "no PSI: MemAvailable under 2 GiB still enters");
         check(hp::pressure_stage(short_ram, 2, 0.0) == 3, "no PSI: the low-MemAvailable sample climbs the ladder");
-        // PSI missing but /proc/vmstat there: the swap-in signal still decides
+        // PSI missing but /proc/vmstat there: the swap-in signal still decides (over the bar)
         hp::PressureSample no_psi_vmstat = no_psi;
-        no_psi_vmstat.pswpin = 5000;
+        no_psi_vmstat.pswpin = 4999 + hp::kSwapinBarPages;
         no_psi_vmstat.pswpin_prev = 4999;
-        check(hp::pressure_now(no_psi_vmstat), "no PSI: a rising pswpin still enters (the plan's signals are independent)");
+        check(hp::pressure_now(no_psi_vmstat), "no PSI: a pswpin rise over the bar still enters (the plan's signals are independent)");
     }
 
     // ---- read_pswpin: the /proc/vmstat reader ---------------------------------------------------

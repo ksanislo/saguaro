@@ -7,9 +7,11 @@ parsing, on CPU, with no card, no server and no GPU (PLAN-c1-card-checks, plus t
 Two halves, as the plan asks:
 
   * the arguments and the config surgery: every tool takes a run config and a port (a missing one is an
-    argparse exit 2); the test copy drops the api_key, moves the log and the session/slot folder under the
-    out folder, and points "exe" at the TEST build when SAGUARO_TEST_EXE names one; --kv-streaming must
-    carry its value; --ctx is only ever raised, never shrunk under the prompt (context_guard says so).
+    argparse exit 2); the test copy drops the api_key, moves the log, the session/slot folder and the
+    expert profile / learned-state files under the out folder (PLAN gate-read-stall item 5: the copy
+    writes NOTHING into the install - a state path left under it refuses the start), and points "exe" at
+    the TEST build when SAGUARO_TEST_EXE names one; --kv-streaming must carry its value; --ctx is only
+    ever raised, never shrunk under the prompt (context_guard says so).
   * the PASS/FAIL parsing on RECORDED log snippets - the lines the 12-02 hand runs actually saw
     (ref/pause_check.py's mechanism, src/mm3/mm3_main.cpp's read-back note, serve/qfn_engine.py's session
     events, src/ling/ling_model.cu's elastic line, the <|role_end|> leak of the l10 incident): the evidence
@@ -34,6 +36,10 @@ import dflash_vs_mtp    # noqa: E402
 
 
 # ---------------------------------------------------------------- the arguments and the config surgery
+
+
+def A(p):          # the test copy resolves its out folder to an absolute path (cardrun.test_config)
+    return str(Path(p).resolve())
 
 class Arguments(unittest.TestCase):
     def test_every_tool_wants_a_config_and_a_port(self):
@@ -75,14 +81,63 @@ class Arguments(unittest.TestCase):
         self.assertNotIn("api_key", tc)
         self.assertEqual(tc["port"], 8091)
         self.assertTrue(tc["log"].endswith("out/engine.log"))
-        self.assertEqual(tc["env"]["SAGUARO_MM3_SLOT_DIR"], "scratch/out/sessions")
+        self.assertEqual(tc["env"]["SAGUARO_MM3_SLOT_DIR"], A("scratch/out/sessions"))
         self.assertEqual(tc["exe"], "/b/saguaro-mm3")
         self.assertEqual(cfg["api_key"], "secret")          # the run config itself is only read
 
     def test_test_copy_moves_qfn_session_dir(self):
         cfg = {"exe": "bin/saguaro-qfn", "args": ["--session-dir", "var/live/sessions"]}
         tc = cardrun.test_config(cfg, Path("scratch/out"), 8091)
-        self.assertEqual(tc["args"][tc["args"].index("--session-dir") + 1], "scratch/out/sessions")
+        self.assertEqual(tc["args"][tc["args"].index("--session-dir") + 1], A("scratch/out/sessions"))
+
+    def test_every_state_key_moves_under_out(self):
+        # PLAN gate-read-stall item 5 (ADDED 12-08): a config with each such key -> the copy has none
+        # left under the install (mortar 12-08: the gate's test copy saved the expert profile into the
+        # production var dir /opt/llm/saguaro/var/models/...)
+        cfg = {
+            "exe": "bin/saguaro-qfn",
+            "log": "var/Qwen4-35B-A3B/engine.log",
+            "expert_profile_save": "var/Qwen4-35B-A3B/expert-profile.bin",
+            "args": ["--session-dir", "var/Qwen4-35B-A3B/sessions",
+                     "--expert-profile-save", "var/Qwen4-35B-A3B/expert-profile.bin"],
+            "env": {"SAGUARO_HY4_SLOT_DIR": "var/live/sessions",
+                    "SAGUARO_GLM_USAGE": "var/Qwen4-35B-A3B/expert-usage.txt",
+                    "SAGUARO_GLM_CPU_CAL": "var/Qwen4-35B-A3B/cpu-cal.txt",
+                    "SAGUARO_HY4_Q4X_FILE": "var/Hy4-Flash/hy4-cpu-lane.txt",
+                    "SAGUARO_IK2_LT_STORE": "var/Inkling/lt-picks.txt"},
+        }
+        tc = cardrun.test_config(cfg, Path("scratch/out"), 8091)
+        var = cardrun.ROOT / "var"
+        vals = [tc["log"], tc["expert_profile_save"]] + list(tc["args"]) + list(tc["env"].values())
+        for v in vals:
+            p = cardrun._resolved_path(v, cardrun.ROOT)
+            self.assertFalse(var == p or var in p.parents, f"still under the install: {v}")
+        self.assertEqual(tc["expert_profile_save"], A("scratch/out/expert-profile.bin"))
+        self.assertEqual(tc["args"][tc["args"].index("--expert-profile-save") + 1],
+                         A("scratch/out/expert-profile.bin"))
+        self.assertEqual(tc["env"]["SAGUARO_GLM_USAGE"], A("scratch/out/expert-usage.txt"))
+        self.assertEqual(tc["env"]["SAGUARO_GLM_CPU_CAL"], A("scratch/out/cpu-cal.txt"))
+        self.assertEqual(tc["env"]["SAGUARO_HY4_Q4X_FILE"], A("scratch/out/hy4-cpu-lane.txt"))
+        self.assertEqual(tc["env"]["SAGUARO_IK2_LT_STORE"], A("scratch/out/lt-picks.txt"))
+        self.assertEqual(tc["env"]["SAGUARO_HY4_SLOT_DIR"], A("scratch/out/sessions"))
+
+    def test_a_state_path_left_under_the_install_refuses_the_start(self):
+        # the backstop (PLAN gate-read-stall item 5): a state path the rewrite set does not know, still
+        # pointing under the install's var/ -> the copy refuses to start rather than let the engine write
+        # into the production var dir
+        cfg = {"exe": "bin/saguaro-qfn", "env": {"SAGUARO_SOMETHING_FILE": "var/Qwen4-35B-A3B/other.bin"}}
+        with self.assertRaises(ValueError) as cm:
+            cardrun.test_config(cfg, Path("scratch/out"), 8091)
+        self.assertIn("var/Qwen4-35B-A3B/other.bin", str(cm.exception))
+
+    def test_a_path_in_a_folder_the_live_config_names_its_state_in_refuses(self):
+        # ... or under a folder the live config itself names its state in (here its log's folder): the
+        # copy's own log moves, but a state path still pointing there refuses the start
+        cfg = {"exe": "bin/saguaro-qfn", "log": "logs/live.log",
+               "env": {"SAGUARO_X_LOG": "logs/other.log"}}
+        with self.assertRaises(ValueError) as cm:
+            cardrun.test_config(cfg, Path("scratch/out"), 8091)
+        self.assertIn("logs/other.log", str(cm.exception))
 
     def test_a_rerun_starts_with_no_saved_conversations(self):
         # the stale-evidence rule: a re-run over the same --out must not find the PREVIOUS run's
@@ -106,16 +161,16 @@ class Arguments(unittest.TestCase):
         self.assertEqual(tc["args"], ["--pack", "p", "--session-dir"])   # for the engine, not an IndexError
         q = {"exe": "bin/saguaro-qfn", "args": ["--session-dir"]}  # save_restore's slot step gives it
         slot = cardrun.ensure_slot_dir(q, Path("scratch/out"))     # its value, no IndexError
-        self.assertEqual(slot, "scratch/out/sessions")
-        self.assertEqual(q["args"], ["--session-dir", "scratch/out/sessions"])
+        self.assertEqual(slot, A("scratch/out/sessions"))
+        self.assertEqual(q["args"], ["--session-dir", A("scratch/out/sessions")])
 
     def test_ensure_slot_dir_sets_the_family_folder(self):
         cfg = {"exe": "bin/saguaro-hy4", "args": []}
         slot = cardrun.ensure_slot_dir(cfg, Path("scratch/out"))
-        self.assertEqual(slot, "scratch/out/sessions")
+        self.assertEqual(slot, A("scratch/out/sessions"))
         self.assertEqual(cfg["env"]["SAGUARO_HY4_SLOT_DIR"], slot)
         q = {"exe": "bin/saguaro-qfn", "args": []}
-        self.assertEqual(cardrun.ensure_slot_dir(q, Path("scratch/out")), "scratch/out/sessions")
+        self.assertEqual(cardrun.ensure_slot_dir(q, Path("scratch/out")), A("scratch/out/sessions"))
         self.assertIn("--session-dir", q["args"])
         with self.assertRaises(ValueError):
             cardrun.ensure_slot_dir({"exe": "saguaro-glm", "args": []}, Path("scratch/out"))

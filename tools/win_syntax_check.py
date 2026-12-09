@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""tools/win_syntax_check.py - an engine's sources through clang for x86_64-pc-windows-msvc with -fsyntax-only, from
+"""tools/win_syntax_check.py - a project's sources through clang for x86_64-pc-windows-msvc with -fsyntax-only, from
 Linux: the Windows build's compile errors show without a Windows PC (macros windows.h defines, an MSVC STL gap, a
 POSIX header or call without its Windows branch).  Each file takes its own -I/-D flags from a Linux configure's
-compile_commands.json, against the MSVC CRT + Windows SDK headers `xwin splat` writes.
+compile_commands.json - any project's (engines/qfn, the top project, another CMake build) -, against the MSVC CRT +
+Windows SDK headers `xwin splat` writes.
 
     cmake -S engines/qfn -B <cfg> -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DSAGUARO_ENABLE_CUDA=ON \\
           -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_GGML_DIR=$PWD/third_party/llama.cpp     (configure only: saguaro-qfn)
@@ -14,9 +15,12 @@ compile_commands.json, against the MSVC CRT + Windows SDK headers `xwin splat` w
 Modes: host C++ of the CUDA build (default); --cu adds the .cu files' host side (clang's CUDA mode, --cuda-host-only;
 clang-CUDA rejects a few device constructs nvcc takes - the same files fail with a Linux target too, so read a failure
 against that); --hip: the AMD build's host side, every file as HIP with the shims each project forces in
-(engines/qfn: cmake/hip_backend.cmake's three -includes; the top project: include/maya/hip_compat/cuda_runtime.h and
-tools/hip_syntax_check.py's defines).  Files: the sources of --targets (ninja -t inputs; default saguaro-qfn + its kq
-libraries), --all (the whole database, tests too), or the FILEs named.  Exit 1 and the errors when a file fails.
+(engines/qfn: cmake/hip_backend.cmake's three -includes; the top project: include/maya/hip_compat/cuda_runtime.h,
+tools/hip_syntax_check.py's defines - MAYA_NATIVE_EXPERTS among them - and its third_party/ggml include).  Files: the
+sources of --targets (ninja -t inputs; the default is the database's project's engine targets - saguaro-qfn + its kq
+libraries for engines/qfn's build, the top project's maya / maya-ds4 / maya-mm3 / maya-hy4 / saguaro-ling /
+saguaro-ik2; a database with neither falls back to its whole content), --all (the whole database, tests too), or the
+FILEs named (a FILE that is a directory: every database source under it).  Exit 1 and the errors when a file fails.
 
 xwin: its release binary, `xwin --accept-license --arch x86_64 --sdk-version 10.0.22621 splat --output <dir>` (the
 default SDK 10.0.26100 has no x86_64 headers in xwin 0.6.5).  clang: any clang 18+, e.g. ROCm's llvm/bin/clang.
@@ -37,6 +41,11 @@ REPO = Path(__file__).resolve().parents[1]
 QFN = REPO / "engines" / "qfn"
 COMPAT = REPO / "include" / "maya" / "hip_compat"
 QFN_TARGETS = ("saguaro-qfn", "strata_kq", "strata_kq_tab")
+# the top project's engine targets (CMakeLists.txt: maya's program is named saguaro-glm, the target keeps its old
+# one - ninja -t inputs takes both a target's name and its output).  saguaro-ik2 is among them since win2-ik2: its
+# build no longer refuses Windows (the NOT WIN32 gate is gone), so there is a Windows side to check
+TOP_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "saguaro-ling", "saguaro-ik2")
+QFN_MARK = "/engines/qfn/"   # (a database whose sources sit under engines/qfn is that project's configure)
 # engines/qfn's HIP prompt-MMQ library (its CMakeLists.txt, SAGUARO_PREFILL_MMQ on HIP: ggml's HIP vendor header, no shims;
 # moe_fused*/moe_f16_kq* also see the compat dir) and the files only its CUDA targets compile
 QFN_HIP_GGML = {"moe_mmq.cu", "ggml_cuda_host.cu", "moe_fused.cu", "moe_fused_iq.cu", "moe_fused_iq_qwen4.cu",
@@ -45,7 +54,7 @@ QFN_HIP_SKIP = {"mmq_kq_lib.cu", "mmq_kq_tab_lib.cu", "mmq_nvfp4_w4a4.cu", "mmq_
 # the top project's ggml-cuda sources on HIP (tools/hip_syntax_check.py GGML_FILES) and its CUDA-only file
 MAYA_HIP_GGML = {"src/prefill/ggml_cuda_host.cu", "src/prefill/moe_fused_rdna4.cu", "src/prefill/moe_mmq.cu"}
 MAYA_HIP_SKIP = {"src/kernels/peer_probe.cu"}
-MAYA_HIP_DEFS = ["-DMAYA_USE_HIP=1", "-DMAYA_HAS_WMMA=1", "-DMAYA_HIPBLASLT_AVAILABLE=1",
+MAYA_HIP_DEFS = ["-DMAYA_USE_HIP=1", "-DMAYA_HAS_WMMA=1", "-DMAYA_NATIVE_EXPERTS=1", "-DMAYA_HIPBLASLT_AVAILABLE=1",
                  "-DMAYA_PREFILL_MMQ=1", "-DMAYA_HIP_PREFILL_FUSED=1", "-DDS4_CUDA_PEER_AR=1",
                  "-DHIPBLASLT_USE_ROCROLLER"]
 KEEP_PREFIX = ("-I", "-D", "-U", "-std=", "-include", "-m")
@@ -57,13 +66,41 @@ WIN_BASE = ["--target=x86_64-pc-windows-msvc", "-fms-compatibility", "-fms-exten
 
 
 def target_sources(cfg: Path, targets) -> set:
-    """The .cpp/.c/.cu files ninja builds for `targets` in the configured `cfg` (recursively)."""
-    out = set()
+    """The .cpp/.c/.cu files ninja builds for `targets` in the configured `cfg` (recursively); a target the build does
+    not know is said on stderr, not passed over in silence (an empty set then means nothing was checked)."""
+    out, unknown = set(), []
     for t in targets:
         r = subprocess.run(["ninja", "-C", str(cfg), "-t", "inputs", t], capture_output=True, text=True)
+        if r.returncode:
+            unknown.append(t)
+            continue
         out |= {l if l.startswith("/") else str((cfg / l).resolve()) for l in r.stdout.split()
                 if l.endswith((".cpp", ".c", ".cu"))}
+    if unknown:
+        print("note: this build has no such target: " + ", ".join(unknown), file=sys.stderr)
     return out
+
+
+def default_targets(by_file: dict) -> tuple:
+    """What a bare run checks: engines/qfn's database its engine + kq libraries, the top project's its engine targets;
+    any other database the top project's - whose target sources come back empty, and main() then checks the whole
+    database instead (an unknown project's targets are not this tool's to guess)."""
+    return QFN_TARGETS if any(QFN_MARK in f for f in by_file) else TOP_TARGETS
+
+
+def chosen(by_file: dict, files, targets, cfg: Path) -> set:
+    """The database files the FILE arguments name (a FILE that is a directory: every database source under it) or,
+    with no FILEs, the sources of `targets`."""
+    if files:
+        out = set()
+        for f in files:
+            p = Path(f).resolve()
+            if p.is_dir():
+                out |= {k for k in by_file if Path(k).is_relative_to(p)}
+            else:
+                out.add(str(p))
+        return out
+    return target_sources(cfg, targets)
 
 
 def flags_of(entry: dict) -> list:
@@ -121,7 +158,10 @@ def hip_flags(f: str, arch: str, rocm: Path) -> list:
         return out
     if r in MAYA_HIP_GGML or "/strata-ggml-cuda/" in f:   # (ggml-cuda's own sources, copied into the build dir)
         return out + ["-DGGML_USE_HIP=1"]
-    return out + MAYA_HIP_DEFS + [f'-DMAYA_HIP_ARCHS="{arch}"', f"-I{COMPAT}", "-include", str(COMPAT / "cuda_runtime.h")]
+    # (the top project's HIP flags are tools/hip_syntax_check.py's command()'s: its defines - MAYA_VERSION and the
+    #  generated maya_build_id.h's -I come from the database's own flags there - plus the compat dir and its shim)
+    return out + MAYA_HIP_DEFS + [f'-DMAYA_HIP_ARCHS="{arch}"', f"-I{COMPAT}", f"-I{REPO / 'third_party' / 'ggml'}",
+                                  "-include", str(COMPAT / "cuda_runtime.h")]
 
 
 def command(f: str, entry: dict, clang: str, sysinc: list, cuda: Path | None = None, hip: Path | None = None,
@@ -150,7 +190,10 @@ def main(argv=None) -> int:
     ap.add_argument("--cu", action="store_true", help="also .cu files (clang CUDA mode, host side only)")
     ap.add_argument("--hip", type=Path, help="a ROCm tree (include/, share/hip/version): the AMD build's host side")
     ap.add_argument("--hip-arch", default="gfx1201")
-    ap.add_argument("--targets", nargs="+", default=list(QFN_TARGETS), help="ninja targets whose sources to check")
+    ap.add_argument("--targets", nargs="+", default=None,
+                    help="ninja targets whose sources to check (default: the database's project's engine targets - "
+                         "saguaro-qfn + its kq libraries for engines/qfn's build, maya / maya-ds4 / maya-mm3 / "
+                         "maya-hy4 / saguaro-ling for the top project's; a build with neither: every source in it)")
     ap.add_argument("--all", action="store_true", help="every file in the compile database, tests included")
     ap.add_argument("-j", type=int, default=16)
     ap.add_argument("--show", action="store_true", help="print each clang command")
@@ -161,11 +204,18 @@ def main(argv=None) -> int:
     for e in db:
         by_file.setdefault(str(Path(e["directory"], e["file"]).resolve()), e)
     if a.files:
-        want = {str(Path(f).resolve()) for f in a.files}
+        want = chosen(by_file, a.files, None, a.compdb)
     elif a.all:
         want = set(by_file)
     else:
-        want = target_sources(a.compdb, a.targets)
+        targets = a.targets if a.targets is not None else default_targets(by_file)
+        want = chosen(by_file, (), targets, a.compdb)
+        if not want:
+            if a.targets is not None:
+                ap.error("none of the --targets are sources of this build")
+            print("note: this build has none of the project's known targets - every source in the database instead",
+                  file=sys.stderr)
+            want = set(by_file)
     want = sorted(f for f in want if f in by_file and "/third_party/" not in f
                   and (a.cu or a.hip or not f.endswith(".cu")) and not (a.hip and hip_skipped(f)))
     sdk = a.xwin / "sdk" / "include"

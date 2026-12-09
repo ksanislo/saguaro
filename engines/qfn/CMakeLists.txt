@@ -13,6 +13,12 @@ cmake_minimum_required(VERSION 3.24)
 # still holds one) is refused here, one line per name naming its SAGUARO_* replacement
 include(cmake/saguaro_old_names.cmake)
 project(strata VERSION 0.1.49.2 LANGUAGES CXX)
+
+# windows.h defines min/max macros that break std::min/std::max wherever it is included before <algorithm>;
+# some headers set NOMINMAX themselves, but the include order cannot be relied on - set it for every target.
+if(WIN32)
+  add_compile_definitions(NOMINMAX)
+endif()
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(SAGUARO_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -194,6 +200,13 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(giveback_policy_test src/core/giveback_policy_test.cpp)
   target_include_directories(giveback_policy_test PRIVATE include)
   add_test(NAME giveback_policy_test COMMAND giveback_policy_test)
+  # PLAN-repin-off-batch: the take-back's stepping and its lock holds - the step knob and the round driver
+  # (ram_giveback_policy.hpp), and one threaded model of the round against the lock a batch window needs
+  # (header-only, CPU)
+  add_executable(take_back_test src/core/take_back_test.cpp)
+  target_include_directories(take_back_test PRIVATE include)
+  target_link_libraries(take_back_test PRIVATE Threads::Threads)
+  add_test(NAME take_back_test COMMAND take_back_test)
   # PLAN-qe4-vram-giveway (idea 5): the VRAM give-way when another process takes the card - give in steps under the
   # trigger, grow back above the band top, the answered check (header-only, CPU)
   add_executable(vram_giveway_test src/core/vram_giveway_test.cpp)
@@ -210,10 +223,21 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   target_link_libraries(host_pressure_test PRIVATE Threads::Threads)
   add_test(NAME host_pressure_test COMMAND host_pressure_test)
   set_tests_properties(host_pressure_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # PLAN-ple-disk-stalls item 1: --ple-io auto's decision (header-only, CPU) - the ram/direct choice and the
+  # direct arm's row cache from the machine's facts; the engine's own half (generate.cpp) needs the model
+  add_executable(ple_auto_test src/core/ple_auto_test.cpp)
+  target_include_directories(ple_auto_test PRIVATE include)
+  add_test(NAME ple_auto_test COMMAND ple_auto_test)
   # P124e: the streamed host K/V's growth sizing (header-only, CPU)
   add_executable(kv_host_growth_test src/core/kv_host_growth_test.cpp)
   target_include_directories(kv_host_growth_test PRIVATE include)
   add_test(NAME kv_host_growth_test COMMAND kv_host_growth_test)
+  # docs/design/kv-vram-elastic.md: the elastic resident window's grow/shrink bookkeeping - start/step/floor/
+  # ceiling, the whole-step grow target, the chunk counts, the over-carve, the giveway band's asks, the tail
+  # shrink target and the coldness order (header-only, CPU; the slot_sizing_test / kv_host_growth_test pattern)
+  add_executable(kv_resident_elastic_test src/core/kv_resident_elastic_test.cpp)
+  target_include_directories(kv_resident_elastic_test PRIVATE include)
+  add_test(NAME kv_resident_elastic_test COMMAND kv_resident_elastic_test)
   # P124e (round 6): the device-state grow's order (give way before the map) and its failure line (header-only, CPU)
   add_executable(vmm_grow_test src/core/vmm_grow_test.cpp)
   target_include_directories(vmm_grow_test PRIVATE include)
@@ -393,10 +417,19 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
+  # PLAN-slot-takeover-stall: the slot takeover's pure policy - a burst's take-in budget and the background
+  # host-copy grow's target (header-only, CPU; the takeover's threads, pins and copies are the manager's card test)
+  add_executable(slot_takeover_test tests/program/slot_takeover_test.cpp)
+  target_include_directories(slot_takeover_test PRIVATE include)
+  add_test(NAME slot_takeover_test COMMAND slot_takeover_test)
   # why --batch is off, the Mac refusal included (batch_gate.hpp, MP2 / audit B8): header-only rule, no GPU
   add_executable(batch_gate_test tests/program/batch_gate_test.cpp)
   target_include_directories(batch_gate_test PRIVATE include)
   add_test(NAME batch_gate_test COMMAND batch_gate_test)
+  # SAGUARO_SOLO_IN_PLACE: a lone slot's chain window's two rules (solo_in_place.hpp): header-only, no GPU
+  add_executable(solo_in_place_test tests/program/solo_in_place_test.cpp)
+  target_include_directories(solo_in_place_test PRIVATE include)
+  add_test(NAME solo_in_place_test COMMAND solo_in_place_test)
   # B1: the batched read's queue gate - signalled release, live holds, and the urgent piece that goes on at once
   add_executable(br_gate_test tests/program/br_gate_test.cpp)
   target_include_directories(br_gate_test PRIVATE include)
@@ -487,6 +520,12 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(host_ram_plan_test tests/core/host_ram_plan_test.cpp)
   target_include_directories(host_ram_plan_test PRIVATE include)
   add_test(NAME host_ram_plan_test COMMAND host_ram_plan_test)
+  # PLAN-kv-elastic-vram: the resident K/V as the lowest-priority borrower of the elastic pool
+  # (kv_elastic_vram.hpp) - the grow/shrink bounds, the longest-active-first order and split, the rate-limit
+  # gate: header-only, no GPU
+  add_executable(kv_elastic_vram_test tests/program/kv_elastic_vram_test.cpp)
+  target_include_directories(kv_elastic_vram_test PRIVATE include)
+  add_test(NAME kv_elastic_vram_test COMMAND kv_elastic_vram_test)
   # P124x (b): the VRAM floor the ROCm expert cache sizes against (vram_policy.hpp): header-only, no GPU
   add_executable(vram_policy_test tests/program/vram_policy_test.cpp)
   target_include_directories(vram_policy_test PRIVATE include)
@@ -1683,6 +1722,9 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(sm75_series_test src/core/sm75_series_test.cpp)
   target_include_directories(sm75_series_test PRIVATE include)
   add_test(NAME sm75_series_test COMMAND sm75_series_test)
+  add_executable(image_arch_test src/core/image_arch_test.cpp)
+  target_include_directories(image_arch_test PRIVATE include)
+  add_test(NAME image_arch_test COMMAND image_arch_test)
   add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)
   target_link_libraries(suffix_drafter_test PRIVATE strata_spec)
   add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
@@ -1817,6 +1859,16 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(idle_reclaim_test src/program/idle_reclaim_test.cpp)
   target_include_directories(idle_reclaim_test PRIVATE include)
   add_test(NAME idle_reclaim_test COMMAND idle_reclaim_test)
+  # PLAN-no-hard-stalls step 2: the batch stall detector's policy - the bar's parsing and the one-line-per-stall
+  # decision (header-only, CPU)
+  add_executable(stall_watch_test src/program/stall_watch_test.cpp)
+  target_include_directories(stall_watch_test PRIVATE include)
+  add_test(NAME stall_watch_test COMMAND stall_watch_test)
+  # 1.3.5 (eidle-nonblocking): the elastic-idle save's decisions - the fast wait's default off (the timer alone)
+  # and the room check (no host room for the capture: KEEP the slot, never a direct-to-disk write) (header-only, CPU)
+  add_executable(eidle_park_test src/program/eidle_park_test.cpp)
+  target_include_directories(eidle_park_test PRIVATE include)
+  add_test(NAME eidle_park_test COMMAND eidle_park_test)
   # bl33 --repeatable (level 1): the overrides and the refusals, each naming the flag it refuses (header-only, CPU)
   add_executable(repeatable_test src/program/repeatable_test.cpp)
   target_include_directories(repeatable_test PRIVATE include)
@@ -1832,7 +1884,13 @@ add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu
 target_include_directories(strata_kernels_cpu PUBLIC include)
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
-if(MSVC)
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  # clang-cl takes MSVC's spelling but, unlike cl, checks intrinsics against the enabled features: /arch:AVX512
+  # leaves VNNI / VBMI (and F16C / FMA) off, so name them through /clang: as the GCC branch does.
+  set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS
+                              "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mf16c;/clang:-mfma")
+  set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mfma;/clang:-mf16c")
+elseif(MSVC)
   set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 else()
@@ -2581,9 +2639,15 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
   target_link_libraries(expert_parity PRIVATE strata_kernels_cpu)
   # The pack is a REQUIRED input, not an optional one: this test compares against a real expert blob, and a
-  # missing file would otherwise be reported as a pass by a test that skipped everything.
-  add_test(NAME expert_parity COMMAND expert_parity --selftest
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # missing file would otherwise be reported as a pass by a test that skipped everything.  So the test is
+  # registered ONLY where the pack exists (the expert_arena_load pattern above in this file): a test that
+  # silently skips is a test that stops running; an absent registration is visible in the configure output.
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin)
+    add_test(NAME expert_parity COMMAND expert_parity --selftest
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  else()
+    message(STATUS "strata: pack/full/experts.bin absent - the expert parity test is NOT registered")
+  endif()
 
   add_executable(pool_test src/kernels/cpu/pool_test.cpp)
   target_link_libraries(pool_test PRIVATE strata_kernels_cpu)
@@ -2717,4 +2781,34 @@ if(SAGUARO_HIP_GFX906)
                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_f16_kq_qwen4.cu)
   endif()
   set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)
+endif()
+
+# clang-cl (CMake: MSVC + Clang) takes cl's /arch: spelling but, unlike cl, checks intrinsics against the enabled
+# features - /arch:AVX512 leaves VNNI/VBMI off, /arch:AVX2 leaves FMA/F16C off. Give every CPU kernel file the
+# same feature set the GCC/Clang branch names, read from the /arch: level its MSVC options already carry. Flags
+# the P6 block above already named for the file are not repeated (review N2): the net set is the same, said once.
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  file(GLOB _saguaro_cpu_kernels "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/*.cpp")
+  foreach(_f IN LISTS _saguaro_cpu_kernels)
+    get_source_file_property(_o "${_f}" COMPILE_OPTIONS)
+    if(NOT _o)
+      continue()
+    endif()
+    set(_add)
+    if(_o MATCHES "/arch:AVX512")
+      set(_add "/clang:-mavx512f" "/clang:-mavx512bw" "/clang:-mavx512vl" "/clang:-mavx512dq"
+               "/clang:-mavx512vnni" "/clang:-mavx512vbmi" "/clang:-mavx512vpopcntdq" "/clang:-mbmi2"
+               "/clang:-mf16c" "/clang:-mfma")
+    elseif(_o MATCHES "/arch:AVX2")
+      set(_add "/clang:-mavx2" "/clang:-mfma" "/clang:-mf16c")
+    elseif(_o MATCHES "/arch:AVX")
+      set(_add "/clang:-mavx")
+    endif()
+    foreach(_flag IN LISTS _add)   # (the P6 block may have named some already)
+      if(NOT _flag IN_LIST _o)
+        list(APPEND _o "${_flag}")
+      endif()
+    endforeach()
+    set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o}")
+  endforeach()
 endif()

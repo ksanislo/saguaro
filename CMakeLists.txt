@@ -1463,13 +1463,14 @@ int main() {
       message(STATUS "Saguaro: saguaro-ik2 not built - it needs sm_60 or newer, arch ${_maya_archs}")
     endif()
   endif()
-  # (AMD: HIP on Linux through include/maya/hip_compat as the other engines - RDNA's prompt attention and experts on
-  #  its matrix cores, the prompt's GEMMs on hipBLASLt; no offload path there: ik2_off_test is NVIDIA's)
+  # (AMD: HIP through include/maya/hip_compat as the other engines - Linux and Windows (Windows: written for it, not
+  #  yet built or run on a Windows PC); RDNA's prompt attention and experts on its matrix cores, the prompt's GEMMs on
+  #  hipBLASLt; no offload path there: ik2_off_test is NVIDIA's)
   set(_ik2_hip OFF)
-  if(MAYA_ENABLE_HIP AND NOT WIN32)
+  if(MAYA_ENABLE_HIP)
     set(_ik2_hip ON)
   endif()
-  if((MAYA_ENABLE_CUDA AND NOT WIN32 AND (_ik2_archs OR NOT _ik2_filter)) OR _ik2_hip)
+  if((MAYA_ENABLE_CUDA AND (_ik2_archs OR NOT _ik2_filter)) OR _ik2_hip)
     # (ik2_off.cu: the offload token path's GPU fetch - a tier of the experts in VRAM, the rest copied in by the GPU)
     add_library(ik2_kernels STATIC src/ik2/ik2_kernels.cu src/ik2/ik2_off.cu)
     target_include_directories(ik2_kernels PUBLIC ${_maya_gpu_include_directories} include src/ik2 src/strata_fmt third_party/ggml)
@@ -1481,7 +1482,11 @@ int main() {
     # (the offload path's exact CPU lane, ik2_lane.cpp, on saguaro-hy4's lane threads and src/hy4/ds4's CPU rows, as
     #  saguaro-hy4 builds them; built without contraction)
     set(_ik2_lane_sources src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/hy4/ds4/ds4_iq_cpu.cpp src/hy4/ds4/ds4_gguf_cpu.cpp)
-    set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    if(MSVC)   # (no contraction either way: the CPU lane's rows must match the GPU's bit for bit, as saguaro-ling's)
+      set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
+    else()
+      set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    endif()
     add_executable(saguaro-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp ${_ik2_lane_sources})
     target_include_directories(saguaro-ik2 PRIVATE include src/hy4 src/hy4/ds4 src/ds4 src/mm3 third_party/ggml)
     target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target}
@@ -1569,7 +1574,13 @@ int main() {
     # (the Pascal kernels against the generic ones at Inkling-2-Mini's sizes, and their GB/s: run by hand on a P40)
     add_executable(ik2_pascal_bench EXCLUDE_FROM_ALL tests/ik2_pascal_bench.cu)
     target_link_libraries(ik2_pascal_bench PRIVATE ik2_kernels ${_maya_gpu_blas_target})
-    list(APPEND _ik2_targets ik2_off_test ik2_pascal_bench)
+    # (the verify window's rows' attention against the per-row path at Inkling-2-Mini's sizes (bl37): a GPU's, the
+    #  rows kernel's own check a Pascal card's)
+    add_executable(ik2_attn_rows_test tests/ik2_attn_rows_test.cu)
+    target_link_libraries(ik2_attn_rows_test PRIVATE ik2_kernels)
+    set_target_properties(ik2_attn_rows_test PROPERTIES CXX_STANDARD 20)
+    add_test(NAME ik2_attn_rows_test COMMAND ik2_attn_rows_test)
+    list(APPEND _ik2_targets ik2_off_test ik2_pascal_bench ik2_attn_rows_test)
     endif()
     if(_ik2_filter)
       set_property(TARGET ${_ik2_targets} PROPERTY CUDA_ARCHITECTURES ${_ik2_archs})
@@ -1589,9 +1600,11 @@ int main() {
   # windows take attn2_kernel's F32 sums and the prompt path its two GEMMs) and its TP wait spinning without
   # __nanosleep; an sm_61 build needs a CUDA older than 13, which dropped Pascal), AMD
   # (HIP, through include/maya/hip_compat as saguaro-hy4 / saguaro-ds4; the tensor-core MLA decode
-  # kernel is CUDA's, AMD's decode attention is glmd::mla_dec) on Linux.  Windows + NVIDIA: built by default with MSVC + CUDA, as saguaro-hy4 -
+  # kernel is CUDA's, AMD's decode attention is glmd::mla_dec) on Linux and Windows.  Windows: built by default,
+  # NVIDIA with MSVC + CUDA and AMD with the HIP SDK (ROCm's clang for the host code too, and its ROCm root and
+  # device-library flags, as the setup hands them to the whole build - saguaro.py's compile_engine_hip), as saguaro-hy4 -
   # SAGUARO_LING_WINDOWS=OFF leaves it out; its Windows OS layer: src/ling/ling_sys.hpp
-  option(SAGUARO_LING_WINDOWS "Build saguaro-ling on Windows with NVIDIA" ON)
+  option(SAGUARO_LING_WINDOWS "Build saguaro-ling on Windows (NVIDIA and AMD)" ON)
   # All seven ling targets are in the default build (as upstream v1.1.84's maya-ling block had them) since L0 - the
   # engine, U84b's four tests, and the two mv_heads tests the review round added (ling_mv_heads_test, which holds the
   # head offsets to their units with no card, and ling_mv_heads_parity_test, which compares the calls on one):
@@ -1603,7 +1616,8 @@ int main() {
   # Nothing here is EXCLUDE_FROM_ALL; if a target breaks again, exclude it and say why here, the way U84b step 3 had
   # to.  The HIP path of src/ling has been compiled and run since L6 (1.2.8): tools/hip_syntax_check.py covers the
   # whole build's configs (gfx1100 / gfx1201), an RX 9070 XT built it in build-hip and ran the setup end to end, and
-  # saguaro.py offers a Ling setup on one AMD GPU under Linux (AMD Windows still refused).
+  # saguaro.py offers a Ling setup on one AMD GPU under Linux - and on Windows too since 1.3.6, written for Windows,
+  # not yet built or run on a Windows PC.
   set(_ling_os OFF)
   if(NOT WIN32 OR SAGUARO_LING_WINDOWS)
     set(_ling_os ON)
@@ -1636,10 +1650,10 @@ int main() {
   elseif(MAYA_ENABLE_CUDA AND NOT _ling_os)
     message(STATUS "Saguaro: saguaro-ling not built on Windows (SAGUARO_LING_WINDOWS=OFF)")
   endif()
-  if(MAYA_ENABLE_HIP AND WIN32)
-    message(STATUS "Saguaro: saguaro-ling not built for AMD on Windows for now")
-  endif()
-  if(_ling_os AND ((MAYA_ENABLE_CUDA AND (_ling_archs OR NOT _ling_filter)) OR (MAYA_ENABLE_HIP AND NOT WIN32)))
+  # (AMD on Windows since 1.3.6: the HIP build's ROCm clang and its HIP flags reach every target from the one
+  #  configure - saguaro.py's compile_engine_hip passes them for the whole build - so saguaro-ling needs no
+  #  forwarding of its own, the way engines/qfn's ExternalProject does)
+  if(_ling_os AND ((MAYA_ENABLE_CUDA AND (_ling_archs OR NOT _ling_filter)) OR MAYA_ENABLE_HIP))
     add_executable(saguaro-ling src/ling/ling_main.cu src/ling/ling_model.cu src/ling/ling_kernels.cu src/ling/ling_vision.cu
                                 src/ling/ling_parity.cpp src/ling/ling_ds4_compat.cu
                                 src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
@@ -1670,7 +1684,12 @@ int main() {
                           #  growing caches do; where a piece is missing the engine keeps the static per-layer
                           #  caches it has always kept on AMD and the startup line says why)
       set(_ling_hip_vmm OFF)
-      if(TARGET hip::host)
+      if(WIN32)
+        # (1.3.6: HIP on Windows ships no hipMemCreate / hipMemMap - the GPU-VMM K/V growth has no API there - so
+        #  the check is not run and the engine keeps the whole-carve static caches it has always kept on AMD; the
+        #  configure line below and the engine's own startup line say why)
+        message(STATUS "Saguaro: HIP on Windows has no hipMemCreate / hipMemMap - saguaro-ling keeps its K / V one carve")
+      elseif(TARGET hip::host)
         include(CheckCXXSourceCompiles)
         get_target_property(_ling_hip_inc hip::host INTERFACE_INCLUDE_DIRECTORIES)
         if(NOT _ling_hip_inc OR _ling_hip_inc MATCHES "NOTFOUND")
@@ -1700,7 +1719,7 @@ int main() {
       if(_ling_hip_vmm)
         target_compile_definitions(saguaro-ling PRIVATE SAGUARO_LING_HIP_VMM=1)
         message(STATUS "Saguaro: saguaro-ling grows its K / V on HIP virtual memory")
-      else()
+      elseif(NOT WIN32)   # (Windows said so above; here a ROCm that ships no VMM)
         message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-ling keeps its K / V one carve")
       endif()
     endif()
@@ -2477,9 +2496,16 @@ if(MAYA_BUILD_TESTS)
   add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
   target_link_libraries(expert_parity PRIVATE maya_kernels_cpu)
   # The pack is a REQUIRED input, not an optional one: this test compares against a real expert blob, and a
-  # missing file would otherwise be reported as a pass by a test that skipped everything.
-  add_test(NAME expert_parity COMMAND expert_parity --selftest
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # missing file would otherwise be reported as a pass by a test that skipped everything.  So the test is
+  # registered ONLY where the pack exists (the expert_arena_load pattern in engines/qfn/CMakeLists.txt): a
+  # test that silently skips is a test that stops running; an absent registration is visible in the
+  # configure output.
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin)
+    add_test(NAME expert_parity COMMAND expert_parity --selftest
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  else()
+    message(STATUS "maya: pack/full/experts.bin absent - the expert parity test is NOT registered")
+  endif()
 
   add_executable(pool_test src/kernels/cpu/pool_test.cpp)
   target_link_libraries(pool_test PRIVATE maya_kernels_cpu)
@@ -2555,17 +2581,30 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
   include(ExternalProject)
   # (Pascal / Volta are a supported tier of engines/qfn since 1.2.5: its build takes the sm_6x / sm_70 archs when its
   #  arch list names them (CUDA 12.x) - for those archs, with this build's generator and compilers;
-  #  any other arch list keeps the live T4 build's options exactly)
+  #  any other arch list builds the engine for the 75+ archs of that list itself, its generator, ISA floor, tests and
+  #  compilers kept as the live T4 build's)
   set(_qfn_gen Ninja)
   set(_qfn_archs 75)
   set(_qfn_old)
   set(_qfn_new OFF)
-  foreach(_a IN LISTS _maya_archs)
+  set(_qfn_new_archs)
+  # ("all" / "all-major" expand to the compiler's own list before the filter below sees them, as the saguaro-ik2
+  #  and saguaro-ling arch filters do: the word would otherwise reach engines/qfn verbatim - a build for every
+  #  arch the toolkit knows - where the sibling sub-builds are handed the concrete list.  With no list to expand
+  #  to, the word goes through as those filters hand it on.)
+  set(_qfn_in "${_maya_archs}")
+  if(_qfn_in STREQUAL "all" AND CMAKE_CUDA_ARCHITECTURES_ALL)
+    set(_qfn_in "${CMAKE_CUDA_ARCHITECTURES_ALL}")
+  elseif(_qfn_in STREQUAL "all-major" AND CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR)
+    set(_qfn_in "${CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR}")
+  endif()
+  foreach(_a IN LISTS _qfn_in)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")
     if(_base MATCHES "^[0-9]+$" AND _base LESS 75)
       list(APPEND _qfn_old "${_base}")
     else()
       set(_qfn_new ON)
+      list(APPEND _qfn_new_archs "${_a}")
     endif()
   endforeach()
   set(_qfn_isa -DSAGUARO_ISA_FLOOR=avx)   # (the T4 box's Ivy Bridge)
@@ -2583,6 +2622,15 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
   if(CMAKE_CUDA_HOST_COMPILER)
     list(APPEND _qfn_extra -DCMAKE_CUDA_HOST_COMPILER=${CMAKE_CUDA_HOST_COMPILER})
   endif()
+  # (the C and C++ compilers go to the sub-build the same way: ExternalProject does not pass them down by itself -
+  #  unnamed here, engines/qfn configures itself fresh in the build environment and self-detects.  Windows: the
+  #  setup's clang-cl pick (the 12-08 hand build's split - the engine's C++ by clang-cl, nvcc's host by cl) must
+  #  reach the sub-build on every arch list, a Turing-or-newer card included; elsewhere only on the all-pre-Turing
+  #  list, as before)
+  if(WIN32 OR (_qfn_old AND NOT _qfn_new))
+    list(APPEND _qfn_extra -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+                           -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
+  endif()
   set(_qfn_build ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata strata_kq strata_kq_tab)
   if(_qfn_old AND NOT _qfn_new)
     list(JOIN _qfn_old "$<SEMICOLON>" _qfn_archs)
@@ -2594,9 +2642,15 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     if(SAGUARO_QFN_ISA_FLOOR)
       set(_qfn_isa -DSAGUARO_ISA_FLOOR=${SAGUARO_QFN_ISA_FLOOR})
     endif()
-    list(APPEND _qfn_extra -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-                           -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
     message(STATUS "Saguaro: saguaro-qfn for sm_${_qfn_old} (engines/qfn's Pascal / Volta tier)")
+  elseif(_qfn_new)
+    # (This build's own 75+ arch list, not the hardcoded sm_75: engines/qfn used to be built for sm_75 alone on any
+    #  list with a 75-or-newer card, and an sm_86 card then ran the compute_75 PTX its driver JIT-compiles - whose
+    #  copy of the kernels gated on __CUDA_ARCH__ >= 800 is a trap (qsa_block_scores_tc's "unspecified launch
+    #  failure" before the first token, the RTX 3070 / sm_86 Windows report).  A mixed list keeps its pre-Turing
+    #  cards out of the engine, as before - saguaro.py warns about that list when it picks it.)
+    list(JOIN _qfn_new_archs "$<SEMICOLON>" _qfn_archs)
+    message(STATUS "Saguaro: saguaro-qfn for sm_${_qfn_new_archs} (this build's arch list)")
   endif()
   if(_qfn_gen MATCHES "Makefiles")   # (the outer make's jobserver: `cmake --build` would start a serial make)
     set(_qfn_build $(MAKE) strata strata_kq strata_kq_tab)

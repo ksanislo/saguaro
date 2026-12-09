@@ -56,6 +56,9 @@
 namespace strata::prefill::mmq {
 
 // A second net behind the configure fingerprint: the upstream templates this copy calls keep their signatures.
+// Not under MSVC: it keeps __restrict__ in a function type (GCC/Clang drop it), so the types never compare equal
+// there; the configure fingerprint (SHA-256 of the mirrored region) still guards every build.
+#if !defined(_MSC_VER)
 static_assert(std::is_same<decltype(&mul_mat_q_process_tile<GGML_TYPE_Q8_0, 8, false, false>),
                            void (*)(const char*, int, const int*, const int*, float*, float*, const float*, int, int, int,
                                     int, int, int, int)>::value,
@@ -64,6 +67,7 @@ static_assert(std::is_same<decltype(&mul_mat_q_stream_k_fixup<GGML_TYPE_Q8_0, 8,
                            void (*)(const int32_t*, const int32_t*, float*, float*, uint3, int, int, int, uint3, int,
                                     uint3, int, uint3)>::value,
               "mmq.cuh: mul_mat_q_stream_k_fixup changed - re-sync src/prefill/moe_mmq_tab.cuh");
+#endif
 
 // The table reaches the kernel as 16 separate `const char * __restrict__` parameters, like upstream's `x`, and an
 // expert's entry is picked with a select chain: a pointer picked from read-only kernel parameters keeps upstream's

@@ -120,22 +120,10 @@ class Picker(unittest.TestCase):
             self.assertIsNone(maya.family_unavailable("hy4", "cuda"))
             self.assertIn("GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4 and Inkling 2 Mini only", maya.family_unavailable("deepseek", "metal"))
         with patch.object(maya, "WIN", True):   # (1.3.5: saguaro-hy4 is written for Windows - offered, not yet built or run
-            self.assertIsNone(maya.family_unavailable("hy4", "cuda"))          #  on a Windows PC; saguaro-ik2 does not build there yet)
+            self.assertIsNone(maya.family_unavailable("hy4", "cuda"))          #  on a Windows PC; saguaro-ik2 since 1.3.6)
             self.assertIsNone(maya.family_unavailable("hy4", "hip"))
-            self.assertIn("Linux only", maya.family_unavailable("ik2", "cuda"))
-            self.assertIn("Linux only", maya.family_unavailable("ik2", "hip"))
-
-    def test_check_pc_refusal_is_not_a_fix_list(self):
-        # (G11: on AMD check_pc("hy4") runs on to the PC check - the HIP card rules are check_hip_pc's; the early,
-        #  plain refusal stays where the engine really is not there: Inkling 2 Mini on Windows, 1.3.5)
-        a = SimpleNamespace(backend="hip", gpu=None, gpus=None, check=True, yes=True)
-        with patch.object(maya.S, "amd_gpus", side_effect=AssertionError("refused before any GPU is read")), \
-                patch.object(maya, "WIN", True):
-            text, stopped = output(lambda: maya.check_pc(a, "ik2"))
-        self.assertTrue(stopped)
-        self.assertIn("Linux only", text)
-        self.assertIn("not supported on this PC's GPU yet", text)
-        self.assertNotIn("Fix the item above", text)
+            self.assertIsNone(maya.family_unavailable("ik2", "cuda"))
+            self.assertIsNone(maya.family_unavailable("ik2", "hip"))
 
 
 class EnginePaths(unittest.TestCase):
@@ -331,6 +319,28 @@ class Reserve(unittest.TestCase):
         self.assertTrue(maya.gpu_sm6x([p40, {"arch": 60}]))                   # (the int arch reads too)
         self.assertFalse(maya.gpu_sm6x([{"arch": "gfx1201"}]))                # (AMD: no)
         self.assertFalse(maya.gpu_sm6x([]))
+
+    def test_small_cards_scale_the_desktops_room(self):
+        """reserve-small-card (12-09, an RTX 3070 8 GB with the desktop on it): 3072 left the card's expert pool
+        no slot and serve's verify - which needs the profile-filled VRAM expert tier - ended the start, so on
+        every card of 12 GB or less the desktop's room scales to the engine's own small-card floor (300).  The
+        measured hosts keep their values (an RX 9070 XT's 16, a T4's 15+), a mixed list keeps the 3072, a card
+        that reports no VRAM is the unknown case, and a headless small card keeps the measured headless 512."""
+        r3070 = {**rx9070(gb=8.0), "display": True}          # (the tester's shape: 8 GB driving the desktop)
+        with patch.object(maya, "WIN", False):
+            self.assertEqual(maya.gpu_reserve_mib([r3070]), 1536)
+            why = maya.gpu_reserve_why([r3070])
+            self.assertIn("1536", why)
+            self.assertIn("12 GB", why)
+            self.assertEqual(maya.gpu_reserve_mib([{**rx9070(gb=12.0), "display": True}]), 1536)
+            self.assertEqual(maya.gpu_reserve_mib([rx9070(gb=16.0)]), 3072)           # (the 9070 XT keeps 3072)
+            self.assertEqual(maya.gpu_reserve_mib([{**rx9070(gb=15.0), "display": True}]), 3072)  # (a T4's)
+            self.assertEqual(maya.gpu_reserve_mib([r3070, {**rx9070(gb=24.0), "display": True}]), 3072)
+            self.assertEqual(maya.gpu_reserve_mib([{**rx9070(gb=8.0), "display": False, "vram_used_gb": 0.1}]), 512)
+            self.assertTrue(maya.gpu_small_card(r3070))
+            self.assertFalse(maya.gpu_small_card({"name": "no VRAM fact"}))           # (unknown: not small)
+            self.assertFalse(maya.gpu_small_card({**r3070, "vram_gb": None}))
+            self.assertFalse(maya.gpu_small_card({**r3070, "vram_gb": "x"}))          # (a junk fact: unknown)
 
     def test_card_name_from_the_pci_revision(self):
         with tempfile.TemporaryDirectory() as d:

@@ -391,7 +391,10 @@ answers of this quant: 3.99 tokens per verify step on code, 2.74 on prose, where
 The setup's quant menu is a ladder, one row per card size (`--qwen4-quant <name>`, or `q4` / `q8`). The default is
 UD-Q4_K_XL wherever RAM holds the experts the card does not, its n-gram table and 8 GB to spare - the CPU keeps this
 3B-active model fast with most of its experts in RAM (one Tesla T4 with 70 % of them in pinned RAM writes 43.6
-tokens/s); with less RAM the setup recommends the largest row RAM and VRAM hold:
+tokens/s); with less RAM the setup recommends the largest row RAM and VRAM hold, but never under UD-IQ3_XXS where
+that runs - the sizes below it answer noticeably worse, so they are picked only where UD-IQ3_XXS cannot run
+(UD-IQ1_M last) - and above the floor the page cache decides: a larger row is recommended even if some of its
+experts are read from the SSD, as long as that share fits the page cache the PC can spare:
 
 | Files | Download | Picked for | Quality |
 | --- | ---: | --- | --- |
@@ -456,7 +459,7 @@ the 35B splits its layers across the cards when one card does not hold its exper
   1.0, top_p 0.95, top_k 20); with thinking off Qwen recommends temperature 0.7, top_p 0.8, presence_penalty 1.5 - set
   those in the chat settings, the server does not switch sampling by thinking mode.
 - **Drafting and pictures:** the engine drafts with QFN's MTP drafter, built at load from the MTP block inside every
-  unsloth quant (blk.40, `--mtp <shard 1>`, beside `--spec 3 --spec-min-p 0.7`); ggml-org's Q8_0 has none, so for it the
+  unsloth quant (blk.40, `--mtp <shard 1>`, beside `--spec 3 --spec-min-p 0.5`); ggml-org's Q8_0 has none, so for it the
   setup downloads the drafter's own file (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2 GB, `--mtp FILE`). Every backend drafts.
   `--drafting off` leaves it out. Pictures are on: the setup downloads the vision tower (`mmproj-F16.gguf`, 0.9 GB) and
   builds the picture reader (vision-qfn) as for Qwen3.8-Flash-Next; the engine lends it room from its batch slots

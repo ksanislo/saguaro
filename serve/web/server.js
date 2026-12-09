@@ -300,6 +300,11 @@ document.addEventListener("visibilitychange", async () => {
 //   off      no drafter is configured, or the running request asked for none (spec=1)  -> "off", "off"
 //   waiting  drafting is on, nothing drafted yet                                       -> the mode, "-"
 //   kept     drafting is on and drafts were offered                                    -> the mode, "62% (124 of 200)"
+// ui-drafts-kept2: QFN's STAT draft_acc / draft_off are the DELTAS since its previous line (about once a second) and a
+// batch second without drafts reads 0 / 0, so the tile flashed a % then returned to "-" (and after the answer, a last
+// request whose BDONE offered 0 was a "-" too).  The driver's running totals (draft_acc_run / draft_off_run: the sum of
+// the deltas, with the window draft_run_since) are preferred while writing - a 0 second never blanks it - and an idle
+// tile whose last answer offered nothing falls back to them as well.
 export function speculationView(m, now = Date.now() / 1000) {
   const eng = (m && m.engine) || {}, live = (m && m.live) || {}, tn = m && m.tiers && m.tiers.now, last = ((m && m.requests) || [])[0];
   const modes = Array.isArray(eng.speculation) ? eng.speculation : null;
@@ -314,11 +319,17 @@ export function speculationView(m, now = Date.now() / 1000) {
   const since = running && live.elapsed_s != null ? now - live.elapsed_s - 1 : null;
   if (running) {
     if (tn && tn.time && (since == null || tn.time >= since) && now - tn.time <= 30) {
-      if (tn.draft_off != null) { offered = +tn.draft_off; acc = +tn.draft_acc || 0; }
+      // (ui-drafts-kept2: the driver's running totals first - the engine's draft_acc / draft_off are the deltas of
+      //  one ~1 s window, and a batch second without drafts reads 0 / 0, which used to blank the tile)
+      if (tn.draft_off_run != null) { offered = +tn.draft_off_run; acc = +tn.draft_acc_run || 0; }
+      else if (tn.draft_off != null) { offered = +tn.draft_off; acc = +tn.draft_acc || 0; }
       else if (tn.drafts != null) pct = 100 * tn.drafts;                              // (an engine that gives the share only)
     }
   } else if (last && !reqOff && last.drafts_offered != null) {
     offered = +last.drafts_offered; acc = +last.drafts_accepted || 0;
+    if (!(offered > 0) && tn && tn.draft_off_run != null && +tn.draft_off_run > 0) {
+      offered = +tn.draft_off_run; acc = +tn.draft_acc_run || 0;                      // (the last answer offered nothing: the running totals still speak)
+    }
   }
   const name = modes.join(" + ");
   if (reqOff && !running) return {state: "off", name, text: "off", pct: null};      // (the last answer asked for no drafting)

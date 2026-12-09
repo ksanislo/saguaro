@@ -342,6 +342,34 @@ class Settings(unittest.TestCase):
         self.assertEqual((out["models"][0]["contexts"], mm["contexts"]), (M.DS4_CONTEXTS, M.CONTEXTS))
         self.assertEqual([x["index"] for x in out["gpus"]], [0, 1])               # (GPU 1: named by a config only)
 
+    def test_glm_on_a_mac_reads_its_gguf(self):
+        """GLM-5.3-Flash on Metal: maya-metal reads the GGUF files in place (--gguf, no --glm-pack/--pack), so a
+        complete config starts (missing() None, the card lists its folder and size) where the pack path said
+        "its engine or pack is not set" - as the ik2 and Ling cases already do."""
+        folder = self.d / "GLM-5.3-Flash" / "Maya-S-v2-IQ2_XXS"
+        folder.mkdir(parents=True)
+        shard = folder / "GLM-5.3-Flash-Maya-S-v2-IQ2_XXS-00001-of-00003.gguf"
+        for i in (1, 2, 3):
+            (folder / f"GLM-5.3-Flash-Maya-S-v2-IQ2_XXS-{i:05d}-of-00003.gguf").write_bytes(b"g" * 1000)
+        cfg = {"exe": str(self.d / "build-metal" / "maya-metal"),
+               "args": ["--gguf", str(shard), "--max-context", "131072",
+                        "--expert-profile-save", str(folder / "pack" / "expert-profile.bin")],
+               "model_name": "glm-5.3-flash", "backend": "metal", "gpu": [], "port": 8080,
+               "installer": {"models_dir": str(self.d), "quant": "Maya-S-v2-IQ2_XXS", "written": "2026-12-01 09:00"}}
+        p = self.d / "saguaro-s-v2-iq2_xxs-metal.json"
+        p.write_text(json.dumps(cfg))
+        self.assertIsNone(M.missing(M.read(p)))
+        d = M.describe(p, None)
+        self.assertEqual((d["ok"], d["missing"], d["backend"], d["family"]), (True, None, "metal", "glm"))
+        self.assertEqual((d["folder"], d["size"]), (str(folder), 3000))
+        no_gguf = cfg["args"][:]
+        i = no_gguf.index("--gguf")
+        del no_gguf[i:i + 2]
+        self.assertIn("not set", M.missing({**cfg, "args": no_gguf}))
+        self.assertIn("not set", M.missing({**cfg, "exe": ""}))
+        self.assertEqual(M.missing({**cfg, "args": ["--gguf", str(self.d / "gone.gguf")]}),
+                         f"its model file is not on this PC ({self.d / 'gone.gguf'})")
+        self.assertIsNone(M.missing(M.read(glm_cfg(self.d))))     # (a CUDA GLM config still reads through its pack)
 
     def test_context_range_per_model(self):
         # the Engine settings' Context size slider: Settings > Model's range for each model - up to what the model was

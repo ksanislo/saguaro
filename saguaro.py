@@ -5,7 +5,7 @@ engine saguaro-qfn: one AMD RDNA 3 / 4 GPU, or one NVIDIA card up to four equal 
 not yet built or run on a Windows PC); pictures too.
 Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA and AMD (HIP) on Linux (Windows: written for it, not yet
 built or run on a Windows PC).  Inkling 2 Mini (--model inkling-2-mini; one or two
-16 GB cards): Linux, NVIDIA from V100 / Tesla T4 on, or one AMD RDNA 3 / 4 GPU of 12 GB or more (the experts the card
+16 GB cards): Linux (Windows: written for it, not yet built or run on a Windows PC), NVIDIA from V100 / Tesla T4 on, or one AMD RDNA 3 / 4 GPU of 12 GB or more (the experts the card
 does not hold in RAM: the offload path).  Each on its own engine (build/saguaro-hy4, build/saguaro-ik2) -
 docs/HY4-FLASH.md, docs/INKLING2-MINI.md.
 GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030: run on a Radeon PRO V620, on no other
@@ -818,7 +818,7 @@ def qfn_vision_exe(hip: bool) -> Path:
 # vision tower's mmproj), packed by tools/hy4/pack_gguf.py.  NVIDIA on Linux; measured on 4x Tesla T4 (hy4_fit.py)
 HY4 = Q.MODEL["hy4"]                               # "Hy4-Flash" (its id: the installer record, --model)
 HY4_SHOWN = Q.SHOWN["hy4"]
-HY4_EXE = BUILD / "saguaro-hy4"
+HY4_EXE = BUILD / ("saguaro-hy4.exe" if WIN else "saguaro-hy4")   # (.exe on Windows, as EXE / DS4_EXE / MM3_EXE / qfn_exe(): windows.yml builds and runs build/saguaro-hy4.exe)
 HY4_TARGET = "maya-hy4"                            # (the CMake target keeps its old name; the program is saguaro-hy4)
 HY4_MANIFEST = ROOT / "tools" / "hy4" / "download.json"
 HY4_PACK_TOOLS = ("tools/hy4/pack_gguf.py", "tools/ds4/pack_gguf.py", "tools/strata_tokenizer.py")
@@ -833,7 +833,7 @@ HY4_MODEL_NAME = "hy4-flash"
 # RAM: the offload path), or one AMD RDNA 3 / 3.5 / 4 GPU of 12 GB or more (the same: ik2_fit.py)
 IK2 = Q.MODEL["ik2"]                               # "Inkling-2-Mini"
 IK2_SHOWN = Q.SHOWN["ik2"]
-IK2_EXE = BUILD / "saguaro-ik2"
+IK2_EXE = BUILD / ("saguaro-ik2.exe" if WIN else "saguaro-ik2")   # (.exe on Windows, as EXE / DS4_EXE / MM3_EXE / qfn_exe(): the build lands build/saguaro-ik2.exe there)
 IK2_TARGET = "saguaro-ik2"
 IK2_MANIFEST = ROOT / "tools" / "ik2" / "download.json"
 IK2_TEMPLATE = ROOT / "tools" / "ik2" / "chat_template.jinja"
@@ -1411,7 +1411,8 @@ def select_build_backend(backend: str) -> None:
     EXE = BUILD / ("maya-metal" if backend == "metal" else "saguaro-glm.exe" if WIN else "saguaro-glm")
     DS4_EXE = BUILD / ("saguaro-ds4.exe" if WIN else "saguaro-ds4")
     MM3_EXE = BUILD / ("saguaro-mm3.exe" if WIN else "saguaro-mm3")
-    HY4_EXE, IK2_EXE = BUILD / "saguaro-hy4", BUILD / "saguaro-ik2"
+    HY4_EXE = BUILD / ("saguaro-hy4.exe" if WIN else "saguaro-hy4")   # (.exe on Windows: saguaro-hy4 is built and offered there - 1.3.5; Ling is another family's)
+    IK2_EXE = BUILD / ("saguaro-ik2.exe" if WIN else "saguaro-ik2")   # (.exe on Windows since win2-ik2: the build lands build/saguaro-ik2.exe there, as every other engine path does)
     LING_EXE = BUILD / "saguaro-ling"
     STAMP = BUILD / "MAYA-BUILD.json"
 
@@ -1445,6 +1446,22 @@ def gpu_sm6x(gpus) -> bool:
     return bool(gpus) and all(60 <= cc(g) < 70 for g in gpus)
 
 
+SMALL_CARD_VRAM_GB = 12.0     # (a card of this size or less - an RTX 3070's 8: the desktop's room scales down)
+SMALL_CARD_RESERVE_MIB = 1536 # (RTX 3070 8 GB desktop, 12-09: 3072 left the expert pool nothing, 300 left 3-50 MB free,
+                              #  1350 ran with ~650 MB free, the engine suggested 1728; too large is rescued at start)
+
+
+def gpu_small_card(g) -> bool:
+    """True when a card reports its whole VRAM and holds SMALL_CARD_VRAM_GB or less (an RTX 3070's 8): the
+    desktop's room on it scales to the engine's own small-card floor (gpu_reserve_mib).  A card that reports no
+    VRAM is not small - the rule's unknown case keeps the desktop's room."""
+    try:
+        vram = float(g.get("vram_gb") or 0)
+    except (TypeError, ValueError):
+        return False
+    return 0 < vram <= SMALL_CARD_VRAM_GB
+
+
 def gpu_reserve_mib(gpus) -> int:
     """The VRAM (MiB) an engine on these GPUs leaves free on each, AMD and NVIDIA alike: 3072 where the desktop may
     run on one (it allocates after the engine has filled its expert pool); 1024 on a Linux AMD APU (its pool is
@@ -1452,11 +1469,15 @@ def gpu_reserve_mib(gpus) -> int:
     display (compute only: only the engine's own late allocations come after the pool, and the engine keeps the
     margin it measured for them), 1024 on those when every card is Pascal sm_6x - the 2026-11-23 P40 batch: with
     512 the P40's warm-up graph captures fell to 264-302 MiB free, below the engine's own 512 warning, while runs
-    at 1024 held above 760 MiB."""
+    at 1024 held above 760 MiB.  Where every card is small (12 GB or less) the desktop's room scales to
+    SMALL_CARD_RESERVE_MIB: 3072 on an 8 GB card left its expert pool nothing
+    and serve's verify - which needs the profile-filled VRAM expert tier - ended the start (reserve-small-card)."""
     if any(hip_unified_memory(g) for g in gpus) and not WIN:
         return 1024
     if gpus and all(gpu_headless(g) for g in gpus):
         return 1024 if gpu_sm6x(gpus) else 512
+    if gpus and all(gpu_small_card(g) for g in gpus):
+        return SMALL_CARD_RESERVE_MIB
     return 3072
 
 
@@ -1468,6 +1489,10 @@ def gpu_reserve_why(gpus) -> str:
             return ("no display is connected to the GPU, and these are Pascal (sm_6x) cards: their warm-up "
                     "graph captures fell to 264 MiB free with a 512 MiB reserve and held above 760 with 1024")
         return "no display is connected to the GPU"
+    if gpus and all(gpu_small_card(g) for g in gpus):
+        return (f"the desktop may run on the GPU and these are small cards ({SMALL_CARD_VRAM_GB:.0f} GB or less): "
+                f"the reserve is {SMALL_CARD_RESERVE_MIB} MiB - 3072 would "
+                "leave its expert pool nothing, and much less leaves the desktop no room")
     return "the desktop may run on the GPU and allocate beside the engine"
 
 
@@ -2181,6 +2206,53 @@ def cuda_lib_dirs(nvcc: str) -> list:
     return [str(p) for p in (base / "lib64", base / "targets" / "x86_64-linux" / "lib") if p.is_dir()]
 
 
+def engine_env(lib_dirs: list | None = None) -> dict:
+    """The environment the setup runs an engine exe in when it starts it itself - the path probe, the report's
+    --version: os.environ with the library folders first on the search path.  The server starts the engine with
+    serve/qfn_engine.py's child_env, which puts the config's lib_dirs the same way (Windows' PATH, Linux's
+    LD_LIBRARY_PATH); this is that rule in one helper, for the starts that happen before a config exists.  It
+    matters on Windows, where the engine imports CUDA's (or ROCm's) DLLs at load, before it prints a line: a
+    console whose PATH lacks the toolkit's bin - CUDA installed in the same session (tester report 12-09) - ends
+    the exe with 0xC0000135 (win_exit_note decodes it) and the setup read the silence as the model file's fault.
+    lib_dirs: the build stamp's / the config's (the toolkit that compiled the engine - nvcc's bin folder on
+    Windows, the HIP SDK's bin beside it); folders that are not there are left out, as child_env leaves them
+    out."""
+    env = dict(os.environ)
+    dirs = [str(d) for d in lib_dirs or [] if d and Path(d).is_dir()]
+    if dirs:
+        var = "PATH" if WIN else "LD_LIBRARY_PATH"
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    return env
+
+
+# Windows ends a process that cannot start with an NTSTATUS code as its exit status: 3221225781 is 0xC0000135,
+# STATUS_DLL_NOT_FOUND - the engine's imports (cudart64_12.dll, cublas64_12.dll, ...) are resolved at load, so a
+# missing one ends the exe before it prints anything.  The notes for the codes an engine start meets (the serve
+# side decodes the same ones for its starts, serve/qfn_engine.py's _WIN_CRASH); the DLL notes name the folders
+# the engine's own PATH searched (engine_env's lib_dirs).
+WIN_NTSTATUS_NOTES = {
+    0xC0000135: "a DLL the engine needs was not found (searched: {dirs}); open a new console after installing "
+                "CUDA - its bin folder goes on PATH only at install - or copy the DLLs next to the engine",
+    0xC0000139: "entry point not found in a DLL the engine needs: it was built against a different CUDA than the "
+                "one installed here - install the CUDA it was built with, or rebuild the engine (searched: {dirs})",
+    0xC0000005: "access violation - the engine crashed reading memory it does not own; report it with --report",
+    0xC0000409: "the engine's runtime aborted it (stack buffer overrun / fast-fail); report it with --report",
+}
+
+
+def win_exit_note(rc, lib_dirs: list | None = None) -> str | None:
+    """What a Windows exit code says when the engine died before it could print (the setup's own probe, --version):
+    the note above for the NTSTATUS codes there, naming the folders the DLL search covered (lib_dirs); None off
+    Windows, for a code with no note, or without a status - the caller keeps its own words."""
+    if not WIN or rc is None:
+        return None
+    note = WIN_NTSTATUS_NOTES.get(rc & 0xFFFFFFFF)
+    if note is None:
+        return None
+    dirs = ", ".join(str(d) for d in lib_dirs or []) or "only the folders on PATH"
+    return note.format(dirs=dirs)
+
+
 # ------------------------------------------------------------------------------------------------ 1. the PC
 def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
     """The GPUs the model runs on: --gpu / --gpus, else asked when several can share it (all of them recommended)."""
@@ -2265,7 +2337,7 @@ def ik2_gpus_asked(a) -> int:
 def choose_ik2_gpus(a, usable: list) -> list:
     """Inkling 2 Mini's cards: one where the largest holds every expert, else two where the PC has them (the split:
     the larger first), else one with the offload path - asked when both are possible (ik2_fit.layout)."""
-    why = IK2F.unsupported("cuda", WIN, 0, usable or [{"arch": 0, "vram_gb": 0}], mem_gb()[0])
+    why = IK2F.unsupported("cuda", 0, usable or [{"arch": 0, "vram_gb": 0}], mem_gb()[0])
     if why:
         fail(why, f"a card with 8 GB or more of VRAM runs it; {ME} --check lists this PC's")
     best = IK2F.layout(usable)
@@ -2339,10 +2411,10 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     if family == "qwen4" and family_unavailable("qwen4", a.backend):   # (said before anything is built)
         fail(family_unavailable("qwen4", a.backend), "it runs on a Linux PC with NVIDIA or AMD GPUs", end=NOT_HERE)
     if family in ("hy4", "ik2"):   # (said before anything is built or downloaded)
-        why = IK2F.unsupported(a.backend, WIN, ik2_gpus_asked(a), []) if family == "ik2" else \
+        why = IK2F.unsupported(a.backend, ik2_gpus_asked(a), []) if family == "ik2" else \
             family_unavailable(family, a.backend)
         if why:
-            fail(why, ("it runs on a Linux PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
+            fail(why, ("it runs on a PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
                        "RDNA 3 / 4 GPU of 12 GB or more" if family == "ik2" else
                        # (review finding 2: on Windows this refusal is where the engine is not there at all, and
                        #  plain "--backend hip" there only meets the same Linux-only refusal - so Linux is said)
@@ -2397,7 +2469,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              ("install the NVIDIA driver (https://www.nvidia.com/drivers)" if WIN else
               "install the NVIDIA driver (Ubuntu: sudo ubuntu-drivers install)") + f", restart, and run {ME} again")
     if family == "ik2":                                # (no card new or large enough, or too little RAM: one line first)
-        why = IK2F.unsupported("cuda", WIN, 0, found, mem_gb()[0])
+        why = IK2F.unsupported("cuda", 0, found, mem_gb()[0])
         if why:
             fail(why)
     if family == "qfn":                                        # (v1.2.1-B: cards under the measured 16 GB run,
@@ -2428,7 +2500,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         say(f"    {gpu_label(g)} - " + line)
     chosen = choose_gpus(a, found, min_cc, family)
     if family == "ik2":                                # (the cards picked: 8 GB or more each)
-        why = IK2F.unsupported("cuda", WIN, len(chosen), chosen, mem_gb()[0])
+        why = IK2F.unsupported("cuda", len(chosen), chosen, mem_gb()[0])
         if why:
             fail(why)
     if family == "qfn":                                # (the cards picked: above the true minimum - --gpus can
@@ -2468,8 +2540,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "with drafting); the engines not named here are not measured on a Pascal card yet - tell us how it "
              "goes in an issue")
     # (v1.2.1-B review finding 4: CMakeLists.txt's qfn_engine rule takes engines/qfn's pre-Turing (Pascal / Volta)
-    #  arch list only when EVERY arch of the list is < 75 - a mixed list keeps _qfn_archs 75, so the build
-    #  serves the newer cards and the pre-Turing one gets a binary with no kernel image for it.  The engine's C++
+    #  arch list only when EVERY arch of the list is < 75 - a mixed list builds the engine for the 75+ archs of
+    #  that list alone (a hardcoded 75 before 1.3.5, wrong for both cards), so the build serves the newer cards
+    #  and the pre-Turing one gets a binary with no kernel image for it.  The engine's C++
     #  is off-limits to this branch, so check_pc says it plainly; a refusal would strand a PC that runs fine on
     #  either class alone, so this is a warning with the way out)
     if family in ("qfn", "qwen4") and min(archs) < QF.SM75 <= max(archs):
@@ -2514,6 +2587,16 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                                 if nv and nv < (13, 2) else "2026 works with CUDA 13.2 and newer") + ")"))
         else:
             ok(f"C++ compiler: Visual Studio Build Tools ({vcvars})")
+        if family in ("qfn", "qwen4"):
+            # (saguaro-qfn's C++ is compiled by clang-cl on Windows - cl alone fails on generate.cpp's nested
+            #  generic lambdas; nvcc's host code stays Visual Studio's cl above)
+            clang_cl = find_clang_cl()
+            if clang_cl is None:
+                problems.append(("the C++ compiler for saguaro-qfn's sources (clang-cl, from LLVM) is not installed - "
+                                 "MSVC's cl alone does not compile them", LLVM_GET))
+            else:
+                ok(f"C++ compiler for the engine's C++: clang-cl ({clang_cl}); CUDA's host code stays "
+                   "Visual Studio's cl")
     elif a.host_compiler:
         if shutil.which(a.host_compiler) is None:
             problems.append((f"--host-compiler {a.host_compiler} is not installed",
@@ -3120,12 +3203,31 @@ def toolkit_root_defs(nvcc) -> list:
     return [] if root == Path("/usr") else [f"-DCUDAToolkit_ROOT={root}"]
 
 
+LLVM_GET = ("winget install -e --id LLVM.LLVM (or LLVM's own installer: "
+            "https://github.com/llvm/llvm-project/releases - the LLVM core install), then run this again")
+
+
+def find_clang_cl():
+    """The clang-cl a Windows build's C++ is compiled by (LLVM's MSVC-compatible driver - cl alone fails on
+    generate.cpp's nested generic lambdas, so the .cpp files go to clang-cl while nvcc's host code stays cl in
+    Visual Studio's vcvars64 environment), or None: LLVM's folder under the 64-bit Program Files first, then
+    PATH.  The key is ProgramW6432, not ProgramFiles (review N1): under a 32-bit (WoW64) Python ProgramFiles
+    names 'Program Files (x86)' and a 64-bit LLVM under 'C:\\Program Files' would be missed; ProgramW6432 is
+    the 64-bit one on any Windows bitness, and on a 32-bit Windows it is unset, so ProgramFiles takes over."""
+    pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles", r"C:\Program Files")
+    p = Path(pf) / "LLVM" / "bin" / "clang-cl.exe"
+    if p.is_file():
+        return str(p)
+    return shutil.which("clang-cl")
+
+
 def host_compiler_defs(host_compiler) -> list:
     """The cmake flags putting a CUDA build on one host compiler: nvcc's (-DCMAKE_CUDA_HOST_COMPILER) and, on a POSIX
     box, the plain C and C++ on the same one - as the known P40 build (build-qfn.sh: gcc-12 / g++-12 for C, C++ and
     CUDA's host code).  engines/qfn's ExternalProject inherits these from the top project, and a plain C++ from a
     newer default g++ linked beside CUDA's older host compiler is what the 'unsupported GNU version' mess hides.
-    Windows: only the CUDA host one, as before (Visual Studio's environment decides the rest)."""
+    Windows: only the CUDA host one, as before (Visual Studio's environment decides the rest; the engine's C++ is
+    clang-cl's - see find_clang_cl and compile_engine)."""
     if not host_compiler:
         return []
     hc = shutil.which(host_compiler) or host_compiler
@@ -3182,6 +3284,17 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     conf += host_compiler_defs(host_compiler)
+    if WIN and target == QFN_TARGET:
+        # (the first working Windows build of saguaro-qfn, 12-08: the engine's C++ by clang-cl - cl alone fails on
+        #  generate.cpp's nested generic lambdas - while nvcc's host code stays cl in the vcvars64 environment, so
+        #  no -DCMAKE_CUDA_HOST_COMPILER here; the top CMakeLists forwards the two compilers to engines/qfn's
+        #  ExternalProject on Windows - it does not pass them down by itself - and engines/qfn's CMakeLists gives
+        #  clang-cl the /arch: feature flags)
+        clang_cl = find_clang_cl()
+        if clang_cl is None:
+            fail("saguaro-qfn's C++ is compiled by clang-cl (LLVM) on Windows, and clang-cl is not installed",
+                 LLVM_GET)
+        conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
     # (CMake's compiler checks see only the chosen cards, numbered as nvidia-smi numbers them)
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
     # nvcc takes 2-4 GB per job on the big kernels: half the threads, and no more jobs than RAM / 4 GB
@@ -3778,17 +3891,19 @@ def vision_stamp_current(vmeta: dict, src: str, meta: dict, pc: dict, qfn: bool 
         and (not qfn or vmeta.get("backend") == pc.get("backend"))
 
 
-def refresh_vision(cfg: dict) -> bool:
+def refresh_vision(cfg: dict, moved_aside: bool = False) -> bool:
     """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
     build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
     was never built here, is left alone - the setup builds those.  False when the reader's source changed and its
     build did not compile: do_update then fails the run, as it does for the engine's build (docs/SETUP.md promises a
-    failed build exits non-zero); True otherwise - nothing to do, already current, or compiled."""
+    failed build exits non-zero); True otherwise - nothing to do, already current, or compiled.  moved_aside: the
+    reader's file was moved aside by do_update because a process ran it (Windows' file-in-use rule) - it is missing
+    from its place, but it IS installed, so the check and the rebuild still run."""
     vis = cfg.get("vision")
     if not isinstance(vis, dict) or not vis.get("exe"):
         return True
     vexe = Path(str(vis["exe"]))
-    if not vexe.exists():
+    if not vexe.exists() and not moved_aside:
         return True
     meta = read_json(STAMP)
     if not meta:
@@ -3859,6 +3974,92 @@ def checkout_ref(ref: str | None) -> str:
     return ref
 
 
+def file_in_use(p: Path) -> bool:
+    """True when a process holds the file against replacing it.  Linux never says so: a running program's file
+    is replaced fine there (the running process keeps its own inode).  Windows does: a running .exe - or one
+    another process holds - cannot be replaced in place, though it CAN still be renamed, which is the update's
+    rule for it (aside_if_in_use).  The probe is a write-open: Windows refuses one on a file a process runs or
+    holds, every system accepts one on a free file."""
+    if not WIN or not p.is_file():
+        return False
+    try:
+        with open(p, "ab"):
+            return False
+    except OSError:
+        return True
+
+
+def aside_if_in_use(p: Path) -> tuple[Path, Path | None, str | None]:
+    """The file a build must replace, and where the one from before lives: `p` itself on Linux (and on Windows
+    when nothing holds it), or `p` moved aside to `<p>.update-running` when a process runs it - a running .exe
+    can be renamed while it runs but not replaced, so the build writes the new file at p's place and the running
+    process keeps its file until the supervisor restarts it.  A leftover aside from an interrupted --update goes
+    first when nothing holds it.  Returns (the file from before, the aside it was moved to - None when it stays
+    at p - or why even the rename was refused: another process holds p, and the server running it has to stop)."""
+    leftover = p.with_name(p.name + ".update-running")
+    if WIN and leftover.exists() and not file_in_use(leftover):
+        try:
+            leftover.unlink()                  # (the previous --update's file from before: nothing holds it)
+        except OSError:
+            pass                               # (lost a race to whatever holds it: the rename says so if it matters)
+    if not WIN or not file_in_use(p):
+        return p, None, None
+    try:
+        os.replace(p, leftover)
+    except OSError as e:
+        return p, None, e.strerror or str(e)
+    return leftover, leftover, None
+
+
+def clear_aside(aside: Path | None, name: str) -> None:
+    """The file from before, moved aside because a process ran it (Windows' file-in-use rule): removed when
+    nothing holds it any more.  When a process still runs it, it is said and left - it goes when that process
+    exits, or with the next --update, which clears a leftover aside then (aside_if_in_use).  Linux never has
+    one (file_in_use is False for every file there), so this is a no-op."""
+    if aside is None:
+        return
+    if not file_in_use(aside):
+        try:
+            aside.unlink(missing_ok=True)      # (gone already - a concurrent --update's doing - is not an error)
+            return
+        except OSError:
+            pass                               # (lost a race to whatever holds it: rechecked below)
+    if aside.exists():                         # (the recheck: "still in use" is only said of a file that is there)
+        warn(f"{name}: the file from before ({aside.name}) is still in use - it goes when the process holding it "
+             "exits, or with the next --update")
+
+
+def graft_qwen4_models(paths: list) -> None:
+    """--update's model step (Qwen4-35B-A3B's updated MTP block, tools/qwen4_graft.py - a port of Unsloth's
+    MTP/graft_mtp.py from unsloth/Qwen4-35B-A3B-GGUF, Apache-2.0, credited in NOTICE.md): every Qwen4 config's
+    model files - the --native shard set and the --mtp file - are checked against the two published releases.  A
+    file that is the previous release's (revision 85a51187) gets the updated blk.40 grafted into it (only those
+    bytes are downloaded, sha256-checked, patched in place, read back); the standalone MTP drafter file (ggml-org's
+    Q8_0, the one quant whose model file carries no block) is re-downloaded whole; a file already current is left
+    alone; one that matches neither release (hand-made, another quant source) is left with the re-download command;
+    offline keeps the file from before and says so.  Nothing here touches the engine or the server, and a failure
+    is said, not fatal: the code update itself happened."""
+    import qwen4_graft as QG
+    found = []
+    for p in paths:
+        cfg = read_json(p)
+        if not cfg or not Q.qwen4_key(cfg):
+            continue
+        args = cfg.get("args") or []
+        native = flag_value(args, "--native")
+        if native:
+            found += shard_set(Path(native))
+        mtp = flag_value(args, "--mtp")
+        if mtp and mtp.endswith(".gguf"):
+            found.append(Path(mtp))
+    todo = list(dict.fromkeys(str(f) for f in found))
+    if not todo:
+        return
+    say("Qwen4-35B-A3B's model files (the updated MTP block):")
+    for s in todo:
+        QG.graft_model_file(Path(s), say=say)
+
+
 def do_update(a) -> int:
     """./saguaro.sh --update [--ref TAG|BRANCH|COMMIT] [--config ...] [--configs-dir DIR] - the stock update path
     for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
@@ -3866,7 +4067,9 @@ def do_update(a) -> int:
     - in this install's own build dirs, and never starting a server (the supervisor restarts it).  A build that
     fails leaves the engine from before in place - its copy is kept beside it and restored, and the build stamp goes
     back with it, so an install is never left with a stamp that says the new source is built over an engine that is
-    not - and the exit code says so."""
+    not - and the exit code says so.  On Windows a running engine .exe cannot be replaced (though it can be
+    renamed): the one from before is moved aside and the new engine is built at the config's path, so an update
+    never has to stop the server it updates under (H)."""
     running = _git(ROOT, "rev-parse", "HEAD").stdout.strip()
     ref = checkout_ref(a.ref)
     now = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
@@ -3912,7 +4115,8 @@ def do_update(a) -> int:
         # never compiles)
         reader, one = migrate_qwen4_mac_vision(cfg), migrate_qwen4_engine(cfg)
         bare = migrate_engine_env_names(cfg)
-        if reader or one or bare:
+        floor = migrate_qwen4_spec_min_p(cfg, p)       # (Qwen4's draft floor 0.7 -> 0.5: the old setup default's config)
+        if reader or one or bare or floor:
             p.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
             if bare:
                 ok(f"{p.name}: its engine settings are named SAGUARO_DS4_* / SAGUARO_HY4_* now")
@@ -3920,6 +4124,9 @@ def do_update(a) -> int:
                 ok(f"{p.name}: Qwen4 runs on saguaro-qfn now, the engine Qwen3.8-Flash-Next runs on")
             if reader:
                 ok(f"{p.name}: the picture reader is QFN's vision-qfn in {QFN_VBUILD.name} now")
+            if floor:
+                ok(f"{p.name}: Qwen4's draft floor (--spec-min-p) moved 0.7 -> 0.5, measured +3.7% with a third fewer "
+                   "wasted drafts (the config's old copy is kept beside it)")
         select_build_backend(cfg.get("backend", "cuda"))              # (H1: on a HIP / Metal / Intel install the
                                                                         #  stamp and the engines live in that
                                                                         #  backend's build folder: every snapshot,
@@ -3929,27 +4136,49 @@ def do_update(a) -> int:
                                                                         #  found no stamp there and silently
                                                                         #  did nothing on every non-CUDA host)
         exe = Path(str(cfg.get("exe") or "")).resolve()               # (the file refresh_engine rebuilds, whatever
+        # (H: the file-in-use rule - on Windows a running engine .exe cannot be replaced, though it can be
+        #  renamed: the one from before moves aside, the build writes the new engine at the config's path, and
+        #  the running one keeps its file until the supervisor restarts it.  Linux replaces a running file's
+        #  bytes fine: aside_if_in_use returns the file itself there and nothing ever moves)
+        old, aside, why = aside_if_in_use(exe)
+        if why:
+            warn(f"{p.name}: its engine ({exe}) is in use and could not be moved aside ({why}): stop the server "
+                 f"that runs it, then run {ME} --update again")
+            failed.append(p)
+            continue
         stamp_before = STAMP.read_bytes() if STAMP.exists() else None      #  the config's exe says: a relative or
-        exe_before = exe.read_bytes() if exe.is_file() else None             #  symlinked path must back the same
+        exe_before = old.read_bytes() if old.is_file() else None             #  symlinked path must back the same
         backup = None                                                      #  file the build swaps)
         if exe_before is not None:                            # the engine from before, kept beside it: a failed
-            backup = exe.with_name(exe.name + ".update-prev")    # build must leave it in place (#805's rule); a
+            backup = old.with_name(old.name + ".update-prev")    # build must leave it in place (#805's rule); a
             backup.unlink(missing_ok=True)                        # leftover of an interrupted --update goes first
-            shutil.copy2(exe, backup)
+            shutil.copy2(old, backup)
         vis = cfg.get("vision")
         vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
+        vold, vaside = vexe, None
         vbackup = None
         if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
-            vbackup = vexe.with_name(vexe.name + ".update-prev")   #  failed build must leave it in place too; a
+            vold, vaside, why = aside_if_in_use(vexe)          #  failed build must leave it in place too; the
+            if why:                                            #  resident encoder is a running .exe on Windows as
+                warn(f"{p.name}: its picture reader ({vexe}) is in use and could not be moved aside ({why}): stop "
+                     f"the server that runs it, then run {ME} --update again")
+                if backup is not None:                         #  well: this config is not updated, and the engine's
+                    backup.unlink(missing_ok=True)             #  move - if one happened - is undone, so the config
+                if aside is not None:                          #  is left exactly as the update found it
+                    os.replace(aside, exe)
+                failed.append(p)
+                continue
+            vbackup = vold.with_name(vold.name + ".update-prev")   # (the reader from before, kept beside it)
             vbackup.unlink(missing_ok=True)                    #  leftover of an interrupted --update goes first
-            shutil.copy2(vexe, vbackup)                        #  (L2: as the engine's copy above does)
+            shutil.copy2(vold, vbackup)                        #  (L2: as the engine's copy above does)
         say(f"{p.name}: checking the engine ...")
         phase, broken, unchecked = "engine", False, None
         try:
             unchecked = refresh_engine(cfg)
             phase = "vision"                                  # (the engine is current now - built or was already,
-            if not refresh_vision(cfg):                       #  and the stamp says so: a reader whose build fails
-                broken = True                                 #  leaves both as the one consistent state they are)
+            if not refresh_vision(cfg, moved_aside=vaside is not None):   #  and the stamp says so: a reader whose
+                broken = True                                 #  build fails leaves both as the one consistent state
+                                                              #  they are)
         except SystemExit:                                    # (a fail() in the build: its reason is above)
             broken = True
         except Exception as e:                                # (a bug is not a build failure: name it, else the
@@ -3959,30 +4188,58 @@ def do_update(a) -> int:
             if phase == "engine":
                 if backup is not None:
                     if exe_before is not None:
-                        os.replace(backup, exe)
+                        if aside is not None and not exe.exists():
+                            os.replace(aside, exe)            # (the engine from before IS the file moved aside
+                            aside = None                       #  because a process ran it: the rename a running
+                            backup.unlink(missing_ok=True)    #  .exe allows puts it back, and the copy it was
+                            backup = None                      #  kept as then goes)
+                        else:
+                            os.replace(backup, exe)
+                            backup = None
                         warn(f"{p.name}: the engine from before is back in place ({exe})")
                     else:
                         backup.unlink(missing_ok=True)
-                    backup = None
+                        backup = None
                 if stamp_before is not None:                  # (H2: the stamp goes back with the engine - a new
                     STAMP.write_bytes(stamp_before)           #  stamp over the old engine, or the old over a new,
                 elif STAMP.exists():                          #  would call this install up to date forever, and
                     STAMP.unlink()                            #  both staleness checks compare only the stamp)
-                if vbackup is not None:                       # (the reader was never reached: its copy goes)
+                if vaside is not None and not vexe.exists():  # (the reader from before, moved aside because a
+                    os.replace(vaside, vexe)                  #  process ran it: the update never reached it, so
+                    vaside = None                             #  its file goes back and its copy goes)
+                if vbackup is not None:
                     vbackup.unlink(missing_ok=True)
             else:
                 if backup is not None:                        # (the engine was built and stays; only the reader
                     backup.unlink(missing_ok=True)            #  goes back to the one from before)
                 if vbackup is not None:
-                    os.replace(vbackup, vexe)
+                    if vaside is not None and not vexe.exists():
+                        os.replace(vaside, vexe)              # (the reader from before, moved aside because a
+                        vaside = None                         #  process ran it: back by the rename a running
+                        vbackup.unlink(missing_ok=True)       #  .exe allows; the copy it was kept as goes)
+                    else:
+                        os.replace(vbackup, vexe)
                     warn(f"{p.name}: the picture reader from before is back in place ({vexe})")
                     vbackup = None
+            clear_aside(aside, p.name)                        # (the files from before, moved aside because a
+            clear_aside(vaside, p.name)                       #  process ran them: gone when nothing holds them)
             failed.append(p)
             continue
+        # (nothing was built at a moved-aside file's place - the engine or the reader was already up to date:
+        #  the one from before, which a process ran, goes back to its own place by the rename a running
+        #  .exe allows; the failed build's rollback above restores them the same way, never over a running one)
+        if aside is not None and not exe.exists():
+            os.replace(aside, exe)
+            aside = None
+        if vaside is not None and not vexe.exists():
+            os.replace(vaside, vexe)
+            vaside = None
         if backup is not None:
             backup.unlink(missing_ok=True)
         if vbackup is not None:
             vbackup.unlink(missing_ok=True)
+        clear_aside(aside, p.name)
+        clear_aside(vaside, p.name)
         rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \
             (exe.is_file() and exe.read_bytes() != exe_before)
         if unchecked and not rebuilt:
@@ -3990,6 +4247,7 @@ def do_update(a) -> int:
             skipped.append(p)
             continue
         ok(f"{p.name}: engine " + ("rebuilt" if rebuilt else "already up to date"))
+    graft_qwen4_models(paths)
     say()
     ok(f"Saguaro {now} ({ref}): {len(paths) - len(failed) - len(skipped)}/{len(paths)} configs current (engine, and "
        f"the picture reader where one is installed)" +
@@ -4125,32 +4383,36 @@ def quant_of(first: Path) -> str:
     return m.group(1) if m else first.parent.name
 
 
-def sha256_ok(path: Path, want) -> bool:
-    """`want`: the published sha256, or a list of them - a file published again with only its header changed (v1.0.28:
-    the architecture spelled as llama.cpp spells it) keeps the earlier download valid."""
+def sha256_ok(path: Path, want):
+    """The published sha256 the file's matches, or None - `want`: the published sha256, or a list of them - a file
+    published again with only its header changed (v1.0.28: the architecture spelled as llama.cpp spells it) keeps the
+    earlier download valid.  (The matched one, not just True: the VERIFIED record below keeps it, and the Qwen4 MTP
+    graft's fast path reads it back.)"""
     import hashlib
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for b in iter(lambda: f.read(64 << 20), b""):
             h.update(b)
-    return h.hexdigest() in [w.lower() for w in ([want] if isinstance(want, str) else want)]
+    got = h.hexdigest()
+    return got if got in [w.lower() for w in ([want] if isinstance(want, str) else want)] else None
 
 
-VERIFIED = ".maya-verified.json"                   # in a model folder: the files whose sha256 matched, by size and time
+VERIFIED = ".maya-verified.json"                   # in a model folder: the files whose sha256 matched, by size, time and the sha
 
 
 def sha256_checked(path: Path, want) -> bool:
-    """sha256_ok, read once: a file that matched is remembered (VERIFIED) with its size and modification time, and not
-    read again until either changes."""
+    """sha256_ok, read once: a file that matched is remembered (VERIFIED) with its size, modification time and the
+    sha256 it matched, and not read again until either changes."""
     book = read_json(path.parent / VERIFIED)
     st = path.stat()
     seen = book.get(path.name) or {}
     if seen.get("size") == st.st_size and seen.get("mtime_ns") == st.st_mtime_ns:
         return True
     say(f"  checking {path.name}'s sha256 ...")
-    if not sha256_ok(path, want):
+    matched = sha256_ok(path, want)
+    if matched is None:
         return False
-    book[path.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    book[path.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": matched}
     try:
         (path.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
     except OSError:
@@ -6406,7 +6668,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     moved = follow_moved_state(cfg)                    # (a sibling quant's setup took <model>/var over)
     reader = migrate_qwen4_mac_vision(cfg)             # (the Mac's vision-qfn moved to build-vision-qfn)
     one = migrate_qwen4_engine(cfg)                    # (Qwen4: saguaro-qfn-qwen4 became saguaro-qfn)
-    if renamed or old_env or cyber or moved or reader or one:
+    floor = migrate_qwen4_spec_min_p(cfg, cfg_path)    # (Qwen4's draft floor 0.7 -> 0.5: the old setup default's config)
+    if renamed or old_env or cyber or moved or reader or one or floor:
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     if moved:
         ok(f"{cfg_path.name}: its saved state is this install's own now ({moved})")
@@ -6414,6 +6677,9 @@ def server_command(cfg_path: Path, a) -> tuple:
         ok(f"{cfg_path.name}: the picture reader is QFN's vision-qfn in {QFN_VBUILD.name} now")
     if one:
         ok(f"{cfg_path.name}: Qwen4 runs on saguaro-qfn now, the engine Qwen3.8-Flash-Next runs on")
+    if floor:
+        ok(f"{cfg_path.name}: Qwen4's draft floor (--spec-min-p) moved 0.7 -> 0.5, measured +3.7% with a third fewer "
+           "wasted drafts (the config's old copy is kept beside it)")
     if qwen4_mac_retired(cfg):                          # (1.3.0: Qwen4 on a Mac runs on saguaro-qfn only)
         say(f"  {cfg_path.name}: {RETIRED_QWEN4_MAC} is gone in this version - setting the model up again on "
             f"saguaro-qfn, its context, port and model files kept (once, several minutes) ...")
@@ -6828,12 +7094,15 @@ def rocm_report(rocm: Path) -> str:
     return f"path {rocm}\nversion {version or 'unknown (ROCm version file / hipcc unavailable)'}"
 
 
-def engine_version(exe: Path) -> str | None:
+def engine_version(exe: Path, lib_dirs: list | None = None) -> str | None:
     """An engine binary's own first --version line: strata answers it (0.1.49.2 for QFN) before any GPU is
     touched, so a report can name a hand-built engine without starting one (issue #1 item 3).  None when the
-    binary is not an engine that answers, cannot be run, or says nothing."""
+    binary is not an engine that answers, cannot be run, or says nothing.  lib_dirs: the config's library
+    folders, first on the engine's search path (engine_env) - on Windows its DLLs are found without the
+    console's PATH having the toolkit's bin, as at the probe."""
     try:
-        r = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=20)
+        r = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=20,
+                           env=engine_env(lib_dirs))
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     said = (r.stdout or r.stderr or "").strip().splitlines()
@@ -6848,14 +7117,15 @@ def engine_build_said(here: list) -> str:
     names an exe at all."""
     lines = []
     for c in here:
-        exe = Path(str(read_json(c).get("exe") or ""))
+        cfg = read_json(c)
+        exe = Path(str(cfg.get("exe") or ""))
         if not str(exe):
             continue
         if not exe.exists():
             lines.append(f"  {c.name}: {exe} - not there")
             continue
         st = exe.stat()
-        ver = engine_version(exe)
+        ver = engine_version(exe, cfg.get("lib_dirs"))
         lines.append(f"  {c.name}: {exe} ({st.st_size / 1e9:.2f} GB, built or touched "
                      f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))})"
                      + (f" - {ver}" if ver else ""))
@@ -10138,6 +10408,10 @@ def compile_vision_qfn(pc, meta, llama: Path, src: str) -> bool:
                  f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
                  *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
                  *host_compiler_defs(meta.get("host_compiler"))]   # (the engine's host g++ too: CUDA 12.0 on a P40
+        if WIN and (clang_cl := find_clang_cl()) is not None:
+            # (the engine's compiler on Windows: the reader's C++ goes to clang-cl too, as saguaro-qfn's does -
+            #  nvcc's host code stays cl; without clang-cl the line is as before and cl takes it)
+            conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
         if S.ARM and S.arm_cpu_arch():
             conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
@@ -10642,6 +10916,9 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     # T4 configs run it; --parallel N says, and a config written before keeps its value on a several-cards layout
     par = (getattr(a, "parallel", None) or (old.get("parallel") if len(pc["gpus"]) > 1 else None)
            or (2 if len(pc["gpus"]) > 1 else 1))
+    if not hip:   # (AMD forces lean slots: no VRAM budget for a slot's K/V to fail against)
+        qfn_parallel_slot_check(Q.shown("qfn", quant), int(par), ctx, QF.KV_BYTES, len(pc["gpus"]),
+                                {**lay["env"], **(old.get("env") or {}), **parse_env(a.env)})
     # pictures on every layout: the elastic encoder only starts once the engine lends it the card's room, and
     # there are exactly two lend paths - the give path (the batch slots' room: answers-at-once 2 or more makes
     # --batch N, and with the GENERIC ELASTIC_* keys the engine then says "INFO vision_lend=1" and takes VLEND -
@@ -10674,6 +10951,15 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
         args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
     session_saves_said(saves)
+    # (PLAN-ple-disk-stalls item 1: the setup writes no --ple-io - the engine's own default is auto, which
+    #  chooses at start whether the table fits the RAM the install may use (ram) or not (direct with a row
+    #  cache sized from the spare RAM).  A config before that carries one - set by hand, or by an older
+    #  setup - keeps it: the user's override survives the setup again.)
+    ple_kept = keep_args(old.get("args") or [], args, ("--ple-io",))
+    if ple_kept:
+        ok("kept from the config before: " + ", ".join(ple_kept) +
+           " (the PLE table's read mode; the engine's default is auto - it locks the table in RAM when it fits "
+           "the RAM the install may use, else reads it from the SSD with a row cache sized from the spare RAM)")
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_YARN_ELASTIC": "1", "SAGUARO_MMQ_KQ": "1"},
                     lay["env"],                        # (by class: GENERIC everywhere, T4 tuning only on all-sm_75
                                                        #  cards, the split's only on a split, NUMA's only on more
@@ -10753,6 +11039,39 @@ def qfn_context_cost(par: int, ctx: int, lay: dict) -> None:
         soft = memlock_soft_gib()
         if soft is None or soft >= tier:    # (the tier's own warning was given before the questions; this
             memlock_tier_warn(tier + kv_gib)   #  one covers the K/V on top of it - never the same line twice)
+
+
+QFN_SLOT_BUDGET_MIB = 1024   # (the engine's SAGUARO_ELASTIC_SLOTS_MIB default a card - generate.cpp)
+
+
+def qfn_parallel_slot_check(shown: str, par: int, ctx: int, kv_bytes: int, n_cards: int, env: dict) -> None:
+    """batch-admit-fallback, the setup half (1.3.4, Paul's P40): on ONE card a batch slot holds its
+    conversation's whole K/V in the card's slot budget - SAGUARO_ELASTIC_SLOTS_MIB a card, the engine's default
+    1024 MiB (the expert cache's give path may add room at runtime, but the setup does not promise what the
+    budget alone cannot back).  A context whose K/V outgrows the budget is a context a slot cannot hold: a
+    conversation that grows into it fails its admission - the engine then goes on solo (the fallback above),
+    the answer completes, but "answers at once" was not what the card backs.  Refused with the numbers, where
+    the check applies: one card, and the elastic slots on (a lean or off slot holds no VRAM arrays backed from
+    a budget - its K/V is the host's).  AMD forces lean slots whatever the env says, so the callers skip it."""
+    par = int(par or 1)
+    if par <= 1 or n_cards != 1:
+        return
+    if str(env.get("SAGUARO_ELASTIC_SLOTS") or "1") in ("", "0", "lean"):
+        return
+    try:
+        budget_mib = int(str(env.get("SAGUARO_ELASTIC_SLOTS_MIB") or QFN_SLOT_BUDGET_MIB))
+    except ValueError:
+        budget_mib = QFN_SLOT_BUDGET_MIB
+    need = max(0, ctx) * max(0, kv_bytes)
+    budget = max(0, budget_mib) << 20
+    if need <= budget:
+        return
+    fail(f"--parallel {par} on one {shown} card does not fit at {context_label(ctx)}: a batch slot holds its "
+         f"conversation's whole K/V in the card's slot budget, and {context_label(ctx)} of K/V is about "
+         f"{need / 1e9:.0f} GB against the budget's {budget / 1e9:.0f} GB (SAGUARO_ELASTIC_SLOTS_MIB, "
+         f"{max(0, budget_mib)} MiB a card)",
+         f"--parallel 1 (the solo path streams a conversation's K/V from the host and holds any context), a "
+         f"shorter --context, or SAGUARO_ELASTIC_SLOTS_MIB raised past {need >> 20} MiB")
 
 
 def qfn_check_line(quant: str, lay: dict) -> str:
@@ -11172,15 +11491,19 @@ def pci_numa(g: dict) -> int | None:
     return n if n >= 0 else None
 
 
-def qwen4_engine_path(m: str, files: list, exe: Path | None = None) -> dict:
+def qwen4_engine_path(m: str, files: list, exe: Path | None = None, lib_dirs: list | None = None) -> dict:
     """exe --print-path of the GGUF (default saguaro-qfn): the engine's own word on its path, which must be
-    "compiled"; else the setup stops with its reason."""
+    "compiled"; else the setup stops with its reason.  lib_dirs: the build's library folders (the toolkit that
+    compiled the engine), first on the engine's search path - Windows' PATH: its DLLs are found without the
+    console's PATH having CUDA's bin (tester report 12-09: the probe died 0xC0000135 and the stop blamed the
+    file's dims); a Windows exit code the engine died with is decoded into what to do (win_exit_note)."""
     exe = exe or qfn_exe()
-    info = Q4F.print_path(exe, files[0])
+    info = Q4F.print_path(exe, files[0], env=engine_env(lib_dirs))
     if info.get("path") != "compiled":
+        note = win_exit_note(info.get("exit"), lib_dirs)
         fail(f"{exe.name} does not run {files[0].name} on its compiled path: "
              f"{info.get('reason') or info.get('path') or 'no reason given'}",
-             "tell us the file's dims (--print-path prints them)")
+             note or "tell us the file's dims (--print-path prints them)")
     ok("engine path: compiled" + (f" ({info['row']})" if info.get("row") else ""))
     return info
 
@@ -11286,7 +11609,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         #  falls back to the MTP's own window (--spec 3) where a stage cannot reach the drafter's card.)
         ok("drafting: the DMTP block drafter on this layer split gathers its taps to the last card "
            "(the engine falls back to the MTP where the cards lack peer access)")
-    args += ["--spec", "8" if dmtp is not None and drafter is not None else "3", "--spec-min-p", "0.7"]
+    args += ["--spec", "8" if dmtp is not None and drafter is not None else "3", "--spec-min-p", "0.5"]
     if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
         args += ["--mtp", str(drafter)]
         if dmtp is not None:                       # (DMTP: the block after the MTP's first draft; exact, the window decides)
@@ -11320,6 +11643,15 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
         args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
     session_saves_said(saves)
+    # (PLAN-ple-disk-stalls item 1: the setup writes no --ple-io - the engine's own default is auto, which
+    #  chooses at start whether the table fits the RAM the install may use (ram) or not (direct with a row
+    #  cache sized from the spare RAM).  A config before that carries one - set by hand, or by an older
+    #  setup - keeps it: the user's override survives the setup again.)
+    ple_kept = keep_args(old.get("args") or [], args, ("--ple-io",))
+    if ple_kept:
+        ok("kept from the config before: " + ", ".join(ple_kept) +
+           " (the PLE table's read mode; the engine's default is auto - it locks the table in RAM when it fits "
+           "the RAM the install may use, else reads it from the SSD with a row cache sized from the spare RAM)")
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1"},
                     QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
                     old.get("env"), session_saves_env(saves),
@@ -11327,6 +11659,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     par = getattr(a, "parallel", None) or old.get("parallel")
     if not par:   # (every expert in VRAM batches well: Q4F.default_parallel)
         par = Q4F.default_parallel(fitted.get("where"), mem_gb()[0], dense) if len(cards) > 1 else 1
+    if not hip:   # (AMD forces lean slots: no VRAM budget for a slot's K/V to fail against)
+        qfn_parallel_slot_check(Q.shown("qwen4", f"{m}-{q}"), int(par), ctx,
+                                Q4F.kv_layers(m) * Q4F.KV_BYTES_LAYER, len(cards), env)
     # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
     # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
     if vexe is not None and mmproj is not None:
@@ -11472,7 +11807,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     if Q4F.published(m) and e.get("mmproj") and e.get("pictures") and not getattr(a, "no_vision", False):
         got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
         mmproj = got[0] if got else None               # 8: the picture tower, only once pictures are on
-    qwen4_engine_path(m, files)                        # (the engine's own word: "compiled", or the setup stops)
+    qwen4_engine_path(m, files, lib_dirs=meta.get("lib_dirs"))   # (the engine's own word: "compiled", or the setup stops)
     pack = qwen4_pack_step(a, d, files, llama, e["kind"] != "moe", q)   # 6
     vexe = qwen4_vision_step(a, pc, meta, llama, mmproj) if e.get("pictures") else None   # 8
     drafter = None
@@ -11721,7 +12056,7 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     files = qwen4_files_step(a, d, m, q)
     if files is None:
         return None
-    qwen4_engine_path(m, files, exe=exe)               # (the engine's own word: "compiled", or the setup stops)
+    qwen4_engine_path(m, files, exe=exe, lib_dirs=meta.get("lib_dirs"))   # (the engine's own word: "compiled", or the setup stops)
     pack = qwen4_pack_step(a, d, files, llama, False, q)  # 6
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
@@ -12098,8 +12433,8 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
 
 def windows_being_tested(shown: str, engine: str) -> None:
     """Windows: an engine written for Windows (CUDA, the AMD HIP SDK) but not yet built or run on a Windows PC -
-    saguaro-qfn (Qwen3.8-Flash-Next, Qwen4) and saguaro-hy4 since 1.3.5 - one warning at its setup until a Windows
-    PC has built and run it (docs/WINDOWS.md)."""
+    saguaro-qfn (Qwen3.8-Flash-Next, Qwen4) and saguaro-hy4 since 1.3.5, saguaro-ik2 since 1.3.6 - one warning at its
+    setup until a Windows PC has built and run it (docs/WINDOWS.md)."""
     if WIN:
         warn(f"{shown} on Windows: its engine, {engine}, is written for Windows, not yet built or run on a Windows "
              "PC - the sources are syntax-checked for Windows from Linux, but no Windows build or Windows run has "
@@ -12112,8 +12447,6 @@ def family_unavailable(family: str, backend: str | None) -> str | None:
     setup stops on it before anything is built or downloaded."""
     if family in NO_ENGINE.get(backend or "cuda", {}):
         return NO_ENGINE[backend or "cuda"][family]    # (missing backend = CUDA: T7's None fix, as the line above)
-    if WIN and family == "ik2":   # (saguaro-ik2 is not built on Windows: CMakeLists.txt's ik2 block - 1.3.6)
-        return f"{IK2_SHOWN} runs on Linux only for now (not on Windows yet)"
     return None
 
 
@@ -12135,7 +12468,8 @@ def ik2_about() -> str:
     gb = f"{sum(v[0] for v in files.values()) / 1e9:.0f} GB" if files else "about 18 GB"
     # (TODO: the T4 speeds are the previous engine's - our v1.1.72 port - until the v1.1.74-based one is measured)
     return (f"thinkingmachines' Inkling-2-Mini (26B, a looped MoE: 8 of 128 experts a token) on its own engine, in "
-            f"unsloth's UD-Q4_K_XL GGUF ({gb}); Linux, NVIDIA V100 / Tesla T4 / RTX 20 and newer with 8 GB or more "
+            f"unsloth's UD-Q4_K_XL GGUF ({gb}); Linux (Windows: written for it, not yet built or run on a Windows PC), "
+            "NVIDIA V100 / Tesla T4 / RTX 20 and newer with 8 GB or more "
             "(Pascal - a Tesla P40, GTX 10 - second-class; the experts a card does not hold stay in RAM), or an AMD RDNA 3 / 4 GPU with 12 GB or more. The "
             "model for one or two 16 GB cards where Qwen3.8-Flash-Next does not run: one Tesla T4 writes about "
             "40 tok/s (a 32K context, part of the experts "
@@ -13041,7 +13375,7 @@ def ik2_amd_room(g: dict) -> float:
 
 
 def set_up_ik2(a, prev: dict) -> Path | None:
-    """Inkling 2 Mini's steps 1-8: the PC (Linux; NVIDIA from V100 / Tesla T4 on with 8 GB or more, one card or two;
+    """Inkling 2 Mini's steps 1-8: the PC (Linux, Windows written for but not yet built or run there; NVIDIA from V100 / Tesla T4 on with 8 GB or more, one card or two;
     or one AMD RDNA 3 / 3.5 / 4 GPU of 12 GB or more - the offload path where the file does not fit), the layout for them and the context, the
     engine (build/saguaro-ik2), the file (pinned, resumable, sha256-checked - or a GGUF of your own in --model-dir),
     the drafter where drafting runs, the tokenizer with the model's own template, the pictures, the config."""
@@ -13050,6 +13384,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     pc = check_pc(a, "ik2")                            # 1
+    windows_being_tested(IK2_SHOWN, IK2_TARGET)
     if pc.get("backend") == "metal":
         return set_up_ik2_metal(a, prev, pc)
     intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
@@ -13062,7 +13397,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     if amd:   # (every expert in the GPU's memory where the file fits, else the offload path)
         g = pc["gpus"][0]
         room = ik2_amd_room(g)
-        why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [dict(g, vram_gb=room)], mem_gb()[0], experts_gib=ex)
+        why = IK2F.unsupported("hip", len(pc["gpus"]), [dict(g, vram_gb=room)], mem_gb()[0], experts_gib=ex)
         if why:
             fail(why, "a smaller quant of your own: --model-dir FOLDER with its GGUF" if local is None else
                  "a GPU with more memory")
@@ -13071,7 +13406,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
         gpus = [dict(g, arch=75) for g in pc["gpus"]] if intel else pc["gpus"]   # (Arc card: the fit plans by its
         lay = IK2F.layout(gpus, len(gpus), experts_gib=ex)                       #  VRAM, as on a Turing-class card)
         if lay is None or len(lay["gpus"]) != len(pc["gpus"]):
-            fail(IK2F.unsupported("cuda", WIN, len(pc["gpus"]), pc["gpus"], mem_gb()[0], ex) or
+            fail(IK2F.unsupported("cuda", len(pc["gpus"]), pc["gpus"], mem_gb()[0], ex) or
                  f"{IK2_SHOWN}: the first card chosen holds every expert alone - the second is not used (one card is "
                  "faster there)", "pick the cards with --gpu N or --gpus A,B")
     step(2, "your choices")                            # 2
@@ -13623,9 +13958,10 @@ def reset_ling_calibration(cfg: dict) -> bool:
 
 
 def set_up_ling(a, prev: dict) -> Path | None:
-    """Ling-3.2-air's steps 1-8: the PC (refused in one line where saguaro-ling does not run: a Mac, AMD on Windows
-    or an AMD GPU it has no kernels for, a card older than the Tesla P40 / GTX 10 (below Pascal 6.1) or under
-    8 GB; a CPU without AVX2 takes the lane's AVX1 rows, the check line says so), the size
+    """Ling-3.2-air's steps 1-8: the PC (NVIDIA or AMD, Windows written for but not yet built or run there; refused
+    in one line where saguaro-ling does not run: a Mac, an AMD GPU it has no kernels for, a card older than the Tesla
+    P40 / GTX 10 (below Pascal 6.1) or under 8 GB; a CPU without AVX2 takes the lane's AVX1 rows, the check line says
+    so), the size
     (--model's, the one before, else the largest that fits this PC), the context (up to 1M: past the trained
     262,144 the conversation rides the engine's elastic YaRN - extrapolation, said plainly, like ERNIE's menu)
     and the fit (tools/ling_fit.py, the planner the Models page reads too), the engine
@@ -13644,6 +13980,7 @@ def set_up_ling(a, prev: dict) -> Path | None:
     a.gpus_before = prev.get("gpu")
 
     pc = check_pc(a, "ling")                           # 1
+    windows_being_tested(LING_SHOWN, LING_TARGET)
     ram_gb = mem_gb()[0]
     amd = pc.get("backend") == "hip"
     cards = [dict(g, unified_memory=hip_unified_memory(g)) for g in pc.get("gpus") or []] if amd else \
@@ -13948,6 +14285,25 @@ def migrate_qwen4_engine(cfg: dict) -> bool:
         return False
     cfg["exe"] = str(exe.parent.parent / "qfn" / ("saguaro-qfn" + exe.suffix))
     (cfg.get("installer") or {}).pop("qwen4_engine", None)
+    return True
+
+
+def migrate_qwen4_spec_min_p(cfg: dict, cfg_path: Path | None = None) -> bool:
+    """Qwen4's draft floor moved 0.7 -> 0.5 (measured on a 9070 XT, Dec 7 MTP layer, sampled coding prompts, thinking
+    on, 10x700 tok per arm, interleaved twice: 0.7 mean 112.9 tok/s with 78% of the drafts kept, 0.5 117.1 (+3.7%,
+    66-68%), 0.3 117.6 (+4.2%, 56-59%, 50% more drafts offered) - 0.5 takes nearly all the gain with a third fewer
+    wasted drafts).  A Qwen4 config whose --spec-min-p is exactly the old setup default (0.7) moves to 0.5, its old
+    copy kept as <config>.bak-<date>-pre-spec-min-p when cfg_path names it; any other value (hand-set) is kept.
+    Idempotent: 0.5 and every other value are never touched again."""
+    if not Q.qwen4_key(cfg):
+        return False
+    args = cfg.get("args") or []
+    if flag_value(args, "--spec-min-p") != "0.7":
+        return False
+    set_arg(args, "--spec-min-p", "0.5")
+    if cfg_path is not None:
+        bak = cfg_path.with_name(cfg_path.name + f".bak-{time.strftime('%Y-%m-%d')}-pre-spec-min-p")
+        shutil.copy2(cfg_path, bak)
     return True
 
 
@@ -14457,13 +14813,13 @@ def main() -> int:
         if fam == "ik2":                               # (what the setup would write for these cards)
             if pc.get("backend") == "hip":
                 g = dict(pc["gpus"][0], vram_gb=ik2_amd_room(pc["gpus"][0]))
-                why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [g], mem_gb()[0])
+                why = IK2F.unsupported("hip", len(pc["gpus"]), [g], mem_gb()[0])
                 lay = None if why else IK2F.amd_layout(g)
             elif pc.get("backend") == "intel":
                 lay = IK2F.layout([dict(g, arch=75) for g in pc["gpus"]], len(pc["gpus"]))   # (Arc card: the fit
                 why = None                            #  plans by its VRAM, as on a Turing-class card)
             else:
-                why = IK2F.unsupported("cuda", WIN, len(pc["gpus"]), pc["gpus"], mem_gb()[0])
+                why = IK2F.unsupported("cuda", len(pc["gpus"]), pc["gpus"], mem_gb()[0])
                 lay = IK2F.layout(pc["gpus"], len(pc["gpus"]))
             if why or lay is None or len(lay["gpus"]) != len(pc["gpus"]):
                 fail(why or f"{IK2_SHOWN}: the first card chosen holds every expert alone - the second is not used",

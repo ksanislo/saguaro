@@ -6,14 +6,19 @@ The same installer sets Saguaro up natively on Windows 10/11 (64-bit), and the e
 encoder compile there with Visual Studio 2022 and CUDA 12.8 (CUDA 13 works for RTX 20 and newer). Saguaro is developed
 and measured on Linux; on Windows 11 a user runs Maya-L on an RTX 4090, built with CUDA 13.4 (the speed table above,
 [#63](https://github.com/mw00/project-maya/issues/63)). Tell us how it runs on yours. GitHub Actions compiles the QFN
-engine and saguaro-hy4 here on every push to `main` and `saguaro/dev` when Actions is on
+engine, its picture reader vision-qfn, saguaro-glm, saguaro-ds4 and saguaro-mm3 here on every push to `main` and
+`saguaro/dev` when Actions is on
 ([windows.yml](../.github/workflows/windows.yml): VS 2022, CUDA 12.8, sm_75 - compile only, no GPU on the runner).
-Qwen4, Qwen3.8-Flash-Next and Hy4-Flash: [below](#qwen4-qwen38-flash-next-and-hy4-flash-on-windows).
+Qwen4, Qwen3.8-Flash-Next and Hy4-Flash are offered since 1.3.5 as source builds - written for Windows, not yet
+built or run on a Windows PC ([below](#qwen4-qwen38-flash-next-and-hy4-flash-on-windows)).
 
 1. Install once:
    - The NVIDIA driver and [CUDA Toolkit 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive).
      CUDA 13 also works for RTX 20 and newer; V100 needs CUDA 12.x. The CUDA version shown by `nvidia-smi` is the
      driver's capability, not proof that the toolkit (`nvcc`) is installed.
+   - On an AMD GPU instead: [AMD's HIP SDK for Windows](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html),
+     or nothing - with none found the setup offers AMD's ROCm SDK wheels in its `.venv`
+     ([AMD_SAGUARO.md](AMD_SAGUARO.md#windows)).
    - [Visual Studio **2022** Build Tools](https://aka.ms/vs/17/release/vs_BuildTools.exe), with
      **Desktop development with C++**, **MSVC v143 - VS 2022 C++ x64/x86 build tools** and a **Windows 10 or 11 SDK**.
      The full Visual Studio IDE is optional. **VS 2026 Build Tools work too with CUDA 13.2 or newer** - which
@@ -21,11 +26,15 @@ Qwen4, Qwen3.8-Flash-Next and Hy4-Flash: [below](#qwen4-qwen38-flash-next-and-hy
      https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/index.html), 13.1 and every 12.x stop
      at VS 2022); with a CUDA 12.x toolkit, 2026 alone does not satisfy the installer's check;
      2022 can be installed alongside it.
+   - [LLVM](https://llvm.org/builds/) - `winget install -e --id LLVM.LLVM`: saguaro-qfn's C++ sources are compiled
+     by LLVM's **clang-cl** on Windows (MSVC's cl alone does not compile `engines/qfn`'s generate.cpp), while the
+     CUDA host code stays Visual Studio's cl. The setup finds clang-cl under `C:\Program Files\LLVM` or on PATH.
    - **64-bit Python 3.10+**, for example `winget install -e --id Python.Python.3.12 --scope user`.
    - [Git for Windows](https://git-scm.com/download/win) to clone and update the repository, or download and extract
      its source zip instead.
-2. Open a **new PowerShell or Command Prompt** after installing the prerequisites. Clone the repository (or open
-   the extracted folder), then check the PC:
+2. Open a **new PowerShell or Command Prompt** after installing the prerequisites - a console opened before an
+   install does not see the new PATH, and a "missing DLL" message (exit 0xC0000135) when Saguaro starts means this.
+   Clone the repository (or open the extracted folder), then check the PC:
 
    ```powershell
    git clone https://github.com/ksanislo/saguaro.git
@@ -34,7 +43,8 @@ Qwen4, Qwen3.8-Flash-Next and Hy4-Flash: [below](#qwen4-qwen38-flash-next-and-hy
    ```
 
    `--check` reports the GPUs, toolkit, compiler, RAM and page file without downloading the model or building the
-   engine. Saguaro finds Visual Studio's compiler environment itself; a Developer Command Prompt is not needed.
+   engine. Saguaro finds Visual Studio's compiler environment and LLVM's clang-cl itself; a Developer Command
+   Prompt is not needed.
 3. Start the setup, putting the model on an NVMe SSD with enough [free space](SETUP.md#what-you-need) for the chosen model.
    Change the drive and folder to suit your PC:
 
@@ -62,6 +72,11 @@ Qwen4, Qwen3.8-Flash-Next and Hy4-Flash: [below](#qwen4-qwen38-flash-next-and-hy
   (`LOW` below 256 MiB). A drafter (DFlash2) takes a few hundred MB more on its first request. If it warns, or
   answers slow down after the first one, add `"--vram-reserve-mib", "1500"` (say) to the config's `"args"`, or set up
   again with `--vram-reserve-mib 1500` ([the expert pool's size](SETTINGS.md#the-expert-pools-size)).
+- **A small desktop card (8-12 GB):** `--vram-reserve-mib` is the VRAM left free beside the expert pool, for the
+  desktop and the engine's later allocations; the setup writes 1536 MiB on a card this size. The engine's start line
+  suggests a number when the reserve needs changing - raise it when that number is larger (or when answers slow down
+  after the first one, Windows paging), and lower it when the number is smaller (the reserve left the expert pool no
+  room).
 - With several CUDA toolkits installed, setup chooses the newest compatible one. To select one explicitly, add
   `--nvcc "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe"` to the setup command.
 - After setup, stop any running Saguaro server and run `.\START-SAGUARO.bat --calibrate --no-start` to tune the CPU/PCIe
@@ -102,3 +117,40 @@ What differs from Linux:
 - **CPU threads**: the expert pool is pinned to cores as on Linux; the helper threads and the NUMA placement are not
   (one socket assumed).
 - The engine's test programs are not built on Windows.
+
+## Updating
+
+The dashboard's **About** says when a new version is out, and its **Update** button does it: Saguaro downloads the
+new code, stops and starts again by itself, compiles only the engine files that changed and loads the same model
+again - the model is not downloaded again, and your settings stay
+([SETUP.md](SETUP.md#next-time-and-updating)).
+
+By hand, stop Saguaro first (Ctrl+C in its window, or close the window - [below](#known-limits)), then either
+
+```powershell
+git pull
+.\START-SAGUARO.bat
+```
+
+```powershell
+.\START-SAGUARO.bat --update
+.\START-SAGUARO.bat
+```
+
+`git pull` moves the checkout, and `START-SAGUARO.bat` recompiles only what changed and starts. (A folder from the
+source zip has no git: download the new release into a new folder and set it up there.) `--update` moves the
+checkout itself (default: the latest release tag; `--ref <tag|branch|commit>` for another) and rebuilds the engines
+of every installed config whose source changed; it never starts a server, so start Saguaro afterwards as usual - it
+is the update path for an install a supervisor starts
+([SETUP.md](SETUP.md#running-under-llama-swap--systemd)). A build that fails leaves the engine from before in place
+and exits non-zero.
+
+## Known limits
+
+- **Stop Saguaro before updating by hand.** Windows keeps the files a running program holds locked, so an update
+  that rebuilds while the server is up cannot replace the engine that is running - the files are in use. The
+  dashboard's Update button stops and restarts Saguaro itself, so it needs nothing by hand.
+- **Not a service.** Saguaro is not installed as a Windows service and does not start at boot: run
+  `START-SAGUARO.bat` (in a terminal, or by double-click), and the server and the engine end with it - Ctrl+C, or
+  closing the window, stops them (the engine keeps its conversations where there is time for that). A Linux box can
+  run Saguaro under systemd instead ([SETUP.md](SETUP.md#running-saguaro-as-a-systemd-service)).

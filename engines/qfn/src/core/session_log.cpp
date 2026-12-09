@@ -56,6 +56,19 @@ bool session_log_peek(const std::string&, const SessionFileIdentity&, SessionPee
     error = "session log: not built on this platform";
     return false;
 }
+bool session_log_capture(SessionLogTurn&, SavedConversation&&, const std::vector<SessionKvSource>&,
+                         const std::vector<std::vector<SessionKvSource>>&,
+                         const std::vector<std::vector<std::array<uint64_t, 5>>>*, bool, std::string& error) {
+    error = "session log: not built on this platform";
+    return false;
+}
+bool session_log_save_turn(const std::string&, const SessionLogTurn&, uint64_t, const SessionFileIdentity&,
+                           SessionLogStats&, std::string& error, const SessionWriteOptions&, SessionStatus* st,
+                           const SessionLogOptions&) {
+    if (st) st->error = SessionError::invalid;
+    error = "session log: not built on this platform";
+    return false;
+}
 #else
 
 namespace {
@@ -605,6 +618,35 @@ bool save_core(const std::string& path, const SavedConversation& image, const st
     bool base_short = false;
     // a whole rewrite of a delta: the chunks it did not capture are copied from the old file (their offsets there)
     std::vector<std::vector<uint64_t>> copy_from(arrays.size());
+    // SAGUARO_CKPT_LIVE_REUSE: the newest message-start checkpoint IS the running state at the end of the previous
+    // turn - the tokens before it are that turn's whole conversation - so its state arrays are byte-identical to the
+    // chunks the file's previous commit holds as its live state, under a different key whose chunk hashes therefore
+    // never match (chunk_hash is seeded by the key).  Compare the bytes against those chunks and reuse them when
+    // equal; the first differing chunk means no reuse and the save writes what it writes today.  Only the append
+    // pass (reuse): a compaction copies from the old file either way.
+    std::vector<uint8_t> cmp(chunk);
+    auto live_reuse = [&](Array& a, const Ref& ref, uint64_t& reused) {
+        const auto it = old_by_key.find(key_of(a.key >> 48, kLiveState, 0, a.key & 0xFF));
+        if (it == old_by_key.end()) return false;
+        const Array& lv = *it->second;
+        if (lv.chunks.size() < a.chunks.size()) return false;
+        for (size_t i = 0; i < a.chunks.size(); ++i) {
+            const uint64_t len = chunk_len(a.size, chunk, i);
+            if (chunk_len(lv.size, chunk, i) != len) return false;
+            if (!pread_all(old.f.fd, cmp.data(), len, lv.chunks[i].off)) return false;
+            bool eq = true;
+            ref.visit((uint64_t) i * chunk, len, [&](const uint8_t* p, size_t n) {
+                if (n != len || std::memcmp(p, cmp.data(), len) != 0) eq = false;
+                return true;
+            });
+            if (!eq) return false;
+        }
+        for (size_t i = 0; i < a.chunks.size(); ++i) {
+            a.chunks[i].off = lv.chunks[i].off;
+            reused += chunk_len(a.size, chunk, i);
+        }
+        return true;
+    };
     auto place = [&](bool reuse, uint64_t start, uint64_t& reused) {
         uint64_t cursor = start;
         reused = 0;
@@ -614,6 +656,8 @@ bool save_core(const std::string& path, const SavedConversation& image, const st
             const Array* o = nullptr;
             if (const auto it = old_by_key.find(a.key); it != old_by_key.end()) o = it->second;
             copy_from[ai].assign(a.chunks.size(), UINT64_MAX);
+            if (reuse && log.checkpoint_live_reuse && ((a.key >> 40) & 0xFF) == kCkState && live_reuse(a, ref, reused))
+                continue;
             for (size_t i = 0; i < a.chunks.size(); ++i) {
                 const uint64_t len = chunk_len(a.size, chunk, i);
                 const bool in_old = o != nullptr && i < o->chunks.size() && chunk_len(o->size, chunk, i) == len;

@@ -93,6 +93,9 @@
 .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--st-line); margin: 0 -22px -20px; }
 .kpi { padding: 12px 22px 14px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .kpi + .kpi { border-left: 1px solid var(--st-line); }
+/* (ui-drafts-kept2: a KPI label is text alone - as a block its .lbl overflow ellipsises instead of clipping the
+   last letter when a long drafter name widens the tile's label; the icon labels elsewhere keep their flex) */
+.kpi .lbl { display: block; }
 .kval { font-size: var(--st-fs-xl); font-weight: 600; letter-spacing: -.01em; white-space: nowrap; }
 .kval .slot { min-width: 3.6ch; }
 .stat__label { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
@@ -323,6 +326,28 @@ table.t { width: 100%; table-layout: fixed; border-collapse: collapse; font-size
 .flag .st-icon { width: 13px; height: 13px; }
 .flag.is-warn { color: var(--st-warn-text); }
 .flag b { font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-soft); }
+/* PLAN-conv-titles step 4: the Conversations rows grouped by the client's session id.  A session's row shows its
+   CURRENT engine conversation, the session's label, the turn count continuing across compactions and a "compacted
+   N x" mark (its tooltip: when the last one was and the context it compacted at - over-compaction stands out); the
+   toggle opens the session's earlier conversations, each with its context and where its cache still sits.  Every
+   colour is a token, so both themes carry it. */
+.conv-extra { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; vertical-align: middle; }
+.conv-mark { display: inline-block; padding: 1px 7px; border-radius: var(--st-r-pill); background: var(--st-surface-2);
+             color: var(--st-ink-soft); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.conv-mark--compaction { background: var(--st-warn-tint); color: var(--st-warn-text); }
+.conv-toggle { all: unset; display: inline-grid; place-items: center; cursor: pointer; color: var(--st-ink-muted);
+               padding: 2px; border-radius: var(--st-r-pill); }
+.conv-toggle:hover { color: var(--st-ink); background: var(--st-surface-2); }
+.conv-toggle:focus-visible { outline: 2px solid var(--st-accent); outline-offset: 1px; }
+.conv-toggle .st-icon { width: 14px; height: 14px; }
+.conv-detail td { background: var(--st-surface-2); padding: 8px 10px 10px; }
+.conv-detail__head { font-size: var(--st-fs-xs); font-weight: 600; color: var(--st-ink-muted);
+                     text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px; }
+.conv-detail__list { display: flex; flex-direction: column; gap: 4px; }
+.conv-detail__row { display: flex; align-items: center; gap: 16px; font-size: var(--st-fs-sm); color: var(--st-ink-soft); }
+.conv-detail__row .ell { flex: 1; min-width: 0; }
+.conv-detail__row .cid { margin-right: 6px; }
+.conv-cache { display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; }
 /* a finished request's status: a dot plus a word, no pill (the pill stays for the states that are not "Done") */
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 8px; vertical-align: 1px; }
 .d-ok { background: var(--st-ok); } .d-warn { background: var(--st-warn); }

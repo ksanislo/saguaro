@@ -6,6 +6,7 @@
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/image_arch.hpp"
 
 #include <cuda_runtime.h>
 #if !defined(__HIPCC__)
@@ -18,6 +19,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+// portable count-trailing-zeros (MSVC has no __builtin_ctzll); host-side logging only
+static inline int qsa_ctz64(unsigned long long v) { int n = 0; while (v && !(v & 1ull)) { v >>= 1; ++n; } return n; }
 
 namespace strata::kernels {
 namespace {
@@ -2124,7 +2128,7 @@ static bool block_scores_sm75(const float* pooled, const float* dead, const floa
                                  queries[d].load(), c, d);
         });
     const long long nc = calls[dev].fetch_add(1) + 1, nqs = queries[dev].fetch_add(nq) + nq;
-    if ((nc & (nc - 1)) == 0 && (__builtin_ctzll((unsigned long long) nc) % 4) == 0)
+    if ((nc & (nc - 1)) == 0 && (qsa_ctz64((unsigned long long) nc) % 4) == 0)
         std::fprintf(stderr, "qsa select: sm75 scorer used for %lld queries (%lld calls) on CUDA%d (SAGUARO_SELECT_SM75=1, "
                              "FP16 hi/lo tensor cores; this call nq=%lld reach=%lld blocks, %lld key tiles per CTA)\n",
                      nqs, nc, dev, (long long) nq, (long long) reach, (long long) tpc);
@@ -2225,6 +2229,22 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             return block_scores_simt(pooled, dead, q_idx, steps, nq, max_blocks, reach, scores, (cudaStream_t) stream,
                                      false);
         }
+        // The loaded image must be built for sm_80+ (strata/core/image_arch.hpp): a build whose newest code is
+        // older JIT-compiles its PTX on this card, whose copy of this kernel is a trap (the __CUDA_ARCH__ < 800
+        // body) - "unspecified launch failure" before the first token (RTX 3070 / sm_86, Windows).  The function's
+        // PTX / binary versions say which image the device runs; without sm_80 code the caller's warp kernel scores.
+        static int code[64] = {};   // per device: 0 not queried, 1 sm_80+ code, 2 older code (the trap)
+        static std::atomic<bool> said[64] = {};   // the line is said once per device (two threads can query together)
+        if (code[dev] == 0) {
+            cudaFuncAttributes fa{};
+            const bool got = cudaFuncGetAttributes(&fa, block_scores_tc_kernel) == cudaSuccess;
+            code[dev] = strata::sm80_kernel_selected(cc_major[dev], fa.ptxVersion, fa.binaryVersion) ? 1 : 2;
+            cudaGetLastError();
+            if (code[dev] != 1 && !said[dev].exchange(true))
+                std::fprintf(stderr, "qsa select: keeping the warp kernel - the loaded tensor-core scorer code is%s\n",
+                             got ? " built below sm_80" : " missing for this card");
+        }
+        if (code[dev] != 1) return false;
     }
     static bool attr[64] = {};   // the shared-memory opt-in is per device (a layer split runs it on several)
     int adev = 0;

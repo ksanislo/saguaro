@@ -1523,7 +1523,7 @@ bool Window::stream_arena(std::string& err) {
     }
     am.available = avail_now();
     if (s_->ss && s_->ss->ple.table && s_->ss->ple.table->mode() == strata::kernels::PleIo::Mmap)
-        am.ple_mapped = (double) s_->ss->ple.table->rows() * 192.0;   // a row is at most 192 bytes (Q8_0 + its scale)
+        am.ple_mapped = (double) s_->ss->ple.table->rows() * (double) s_->ss->ple.table->row_bytes();   // the table's real bytes (192/row counted UD-Q4's 10.7 GB as 30.7)
     if (const char* e = std::getenv("SAGUARO_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
     if (const char* e = std::getenv("SAGUARO_METAL_ARENA_GB")) am.arena_gb = std::atof(e);
     if (const char* e = std::getenv("SAGUARO_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);   // for measuring; the default is kLeaveShare
@@ -3389,6 +3389,32 @@ std::string g_shard1;
 void window_register(void* w);
 bool mtp_load_pending(Window* w, std::string& err);
 void set_model_shard(const char* shard1) { g_shard1 = shard1 ? shard1 : ""; }
+// --ple-io auto (generate.cpp): the RAM the decode window takes after that choice - a streamed pack's arena (arena_budget,
+// the stream plan's own rule) or a resident pack's mapped weights - so the PLE table is never locked over it. 0: unknown.
+uint64_t ple_auto_window_bytes() {
+    gguf::File f;
+    std::string err;
+    if (g_shard1.empty() || !f.open(g_shard1, err) || !add_merged_views(f, err)) return 0;
+    mtl::Context cx;
+    if (!ExpertStream::wanted(f, cx)) {
+        uint64_t all = 0;
+        for (const auto& kv : f.tensors)
+            if (kv.first != "per_layer_token_embd.weight") all += kv.second.bytes;
+        return all;
+    }
+    uint64_t phys = 0;
+    size_t len = sizeof phys;
+    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    ArenaMem am;
+    am.phys = (double) phys;
+    am.working_set = (double) cx.recommended_working_set();
+    am.proc_footprint = proc_mem().footprint;
+    am.available = mac_avail_now();
+    if (const char* e = std::getenv("SAGUARO_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
+    if (const char* e = std::getenv("SAGUARO_METAL_ARENA_GB")) am.arena_gb = std::atof(e);
+    if (const char* e = std::getenv("SAGUARO_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);
+    return am.available > 0 ? (uint64_t) arena_budget(am) : 0;
+}
 // the serve loop's QUIT ends with _Exit (no atexit): a streamed arena's report and learned profile first
 void stream_exit() {
     if (g_stream_window) g_stream_window->stream_report(stderr);

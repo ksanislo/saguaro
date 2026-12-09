@@ -36,6 +36,11 @@ namespace strata::core {
 struct SessionTurnTrack {
     std::atomic<uint64_t> commit{0}, written_seq{0};
     std::atomic<bool> broken{false};        // a turn save did not land (or its file wants a rewrite): capture whole next
+    // save-tuning (SAGUARO_TURN_SAVE_DELAY_S and friends): a queued save of this place was dropped - the
+    // write-behind delay (the conversation went on or away before it was due), the day's write budget, or
+    // the minimum length - so the file holds only what landed.  The next capture re-bases its keep mask on
+    // the landed save (the cells since are recaptured) instead of continuing a chain that never landed.
+    std::atomic<bool> gapped{false};
     std::atomic<int64_t> saved_tokens{-1};
     std::string path;                       // (the writer's)
 };
@@ -45,6 +50,13 @@ struct SessionTurnJob {
     uint64_t seq = 0, base_seq = 0;         // this capture, and the one a delta continues
     double capture_ms = 0.0;                // what the capture cost the serve thread (for the log line)
     std::string label;                      // "main", "slot 3"
+    // save-tuning: written no earlier than this (write-behind, SAGUARO_TURN_SAVE_DELAY_S; write_turn sets
+    // it to now + the delay, so 0 - today - is due at once).  `rebased`: the capture re-based its keep
+    // mask on the file's last landed save (the track was gapped), so the written_seq check does not apply:
+    // the delta is valid onto the file's current commit either way (save_core verifies the chunks it leaves
+    // out are there, and chunk hashes are content-addressed per position).
+    std::chrono::steady_clock::time_point due;
+    bool rebased = false;
 };
 
 // The folder's size cap as it stands now: the cap set (--session-dir-gib; 0: none) held under what the disk can give -
@@ -134,6 +146,17 @@ public:
         size_t preload_files = 0;
         std::chrono::milliseconds write_delay{30000};   // a parked image is written this long after it was parked
         uint64_t min_free_bytes = 4ull << 30;  // a write is refused when the disk would keep less than this free
+        // save-tuning (PLAN-save-tuning), all off - today's behaviour - unless set:
+        // SAGUARO_TURN_SAVE_DELAY_S: a turn's save is written this long after it was queued (write-behind);
+        // a save still queued when the conversation goes on in place (a delta only - a whole capture lands,
+        // it births the file) or away (the place is taken) is dropped, and the next save re-bases on the file.
+        std::chrono::seconds turn_save_delay{0};
+        // SAGUARO_TURN_SAVE_MIN_TOKENS: a conversation shorter than this is not saved at its turns (its file
+        // stays what the last longer turn - or a park or the exit - left).
+        uint64_t turn_save_min_tokens = 0;
+        // SAGUARO_WRITE_BUDGET_GIB: the run's writes (every kind, per local day) stop past this many bytes:
+        // the oldest queued turn save goes first, then new turn saves are refused.  0: no budget.
+        uint64_t write_budget_bytes = 0;
         // background writes go to appending files (session_log.hpp): a conversation's next save extends its own file
         // by what changed instead of writing it whole again.  Off (or unsupported): v1/v2 files, as before.
         bool append = true;
@@ -177,7 +200,15 @@ public:
     void claim(const SavedConversation* image);
     // A turn of a conversation that stays where it is, captured by the caller: written at once, in order, to that
     // conversation's appending file.  A delta lands only on the file its track names at the commit it continues.
+    // (save-tuning: with turn_save_delay a job waits out the delay first - see cancel_turn.)
     void write_turn(SessionTurnJob job);
+    // save-tuning (SAGUARO_TURN_SAVE_DELAY_S): drop the track's write-behind saves that are not due yet - the
+    // conversation went on (begin: `only_deltas`, a whole capture still lands - it births the file, and dropping
+    // it would force a whole recapture on the serve thread next turn) or away (reset: every queued save goes -
+    // a parked conversation's file is written by its park, a one-shot's is skipped whole, the delay's target).
+    // A due or running save is never touched (what is queued lands).  Each dropped save marks the track gapped:
+    // the conversation's next capture re-bases its keep mask on the file's last landed save.
+    void cancel_turn(SessionTurnTrack* track, const char* why, bool only_deltas = false);
     // Whether `image` is safe on disk: written (its file, or a newer file of the same conversation, is in the folder),
     // or still on its way there.
     enum class Saved { no, queued, writing, yes };
@@ -203,6 +234,14 @@ public:
     // anything (the index and the images' tokens only): for a caller deciding where a request goes (a batch slot's
     // admission takes the path that fetches only when this beats what the slots hold).
     int64_t best_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) const;
+    // Whether the conversation `ids` is already saved at exactly this state: the folder's file that `track` names
+    // (or, when the track has no path yet, any file of the folder) holds these ids, this steering mode, and no more.
+    // A park of a conversation this returns true for writes nothing - its file is already there, turn save or not.
+    bool already_saved(const std::shared_ptr<SessionTurnTrack>& track, const std::vector<int32_t>& ids,
+                       const std::vector<ConversationImageKey>& imgs, bool cvec) const;
+    // Whether a turn save for `track` is still queued for the writer (queued only: a save already mid-write is not
+    // reported, and such a persist_slot falls through to a redundant-but-harmless write).
+    bool turn_in_flight(const std::shared_ptr<SessionTurnTrack>& track) const;
     // F10: queue the file a request's prompt continues for the reader pool (the stdin reader calls this when a
     // text GEN/BGEN line arrives, so several returning conversations' files read together while the serve loop is
     // still on another request).  nullptr when the folder has no reader pool (fetch_threads 0) or the ids are
@@ -334,9 +373,13 @@ private:
     uint64_t turn_writing_bytes_ = 0;           // the running turn save's capture (pending_bytes)
     uint64_t rate_bytes_ = 0;                   // write_rate: bytes written and seconds spent by this run's writes
     double rate_s_ = 0.0;
+    // save-tuning (SAGUARO_WRITE_BUDGET_GIB): the local day the budget counter stands on, and its written bytes
+    std::string budget_day_;
+    uint64_t budget_written_ = 0;
     std::atomic<int64_t> exit_deadline_{0};     // set_exit_deadline (steady ticks; 0: none)
     bool past_exit_deadline() const;
     void note_rate_locked(uint64_t bytes, double s);
+    bool over_budget_locked() const;   // save-tuning: the day's write budget (SAGUARO_WRITE_BUDGET_GIB) is spent
     void turn_write(std::unique_lock<std::mutex>& lk);
     std::vector<Ready> ready_;
     const SavedConversation* writing_ = nullptr;

@@ -1,10 +1,12 @@
-# Every push to main and saguaro/dev, and on demand: the QFN engine (engines/qfn) and saguaro-hy4 compiled on Windows
-# the way the Windows setup builds them (saguaro.py's compile_engine: the top project, -DSAGUARO_QFN=ON, sm_75 - the
-# measured T4 floor) - plus the Python tools suite. MSVC and CMake/Ninja
-# come from the runner image, CUDA 12.8 from Jimver's action (the version docs/WINDOWS.md names for Windows; it caches
-# the toolkit install itself). The runner has NO GPU and nothing may touch one: --help exits in the argument parser
-# before any device call (macos.yml's qfn-metal job relies on the same). The GPU parity tests stay on the maintainers' cards
-# (CONTRIBUTING.md), as they are for every workflow here.
+# Every push to main and saguaro/dev, and on demand: the engines the Windows setup builds, compiled on Windows the
+# way its own setup builds them (saguaro.py's compile_engine / compile_vision_qfn: the top project with
+# -DSAGUARO_QFN=ON, sm_75 - the measured T4 floor) - saguaro-qfn and its picture reader vision-qfn, saguaro-glm,
+# saguaro-ds4 and saguaro-mm3 - plus the Python tools suite. saguaro-hy4, saguaro-ik2 and saguaro-ling are stubs
+# below, commented until their PART2-ALL items land. MSVC and CMake/Ninja come from the runner image, CUDA 12.8 from
+# Jimver's action (the version docs/WINDOWS.md names for Windows; it caches the toolkit install itself). The runner
+# has NO GPU and nothing may touch one: --help exits in the argument parser before any device call (macos.yml's
+# qfn-metal job relies on the same). The GPU parity tests stay on the maintainers' cards (CONTRIBUTING.md), as they
+# are for every workflow here.
 name: windows
 
 on:
@@ -18,7 +20,9 @@ permissions:
 jobs:
   qfn-windows:
     runs-on: windows-latest
-    timeout-minutes: 45
+    # 120, not the 45 the two-engine job had: the engine's ggml-cuda and vision-qfn's are separate compilations of
+    # the same library, and three more engines join them - five CUDA targets on the 4-core runner at -j 3
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       # CUDA 12.8, the minimal component set: nvcc, cudart and cublas - the two libraries engines/qfn links
@@ -30,10 +34,11 @@ jobs:
           method: network
           sub-packages: '["nvcc", "cudart", "cublas"]'
       # llama.cpp at the commit the installer pins (setup.py's LLAMA_CPP_COMMIT; engines/qfn's own FetchContent
-      # fallback, engines/qfn/CMakeLists.txt:1909, pins the same): its ggml for the engine build, gguf-py and
-      # tools/mtmd for the tools tests below (tools/_paths.py and test_inkling2v_patch.py look for them there, as
-      # tests.yml's python job checks them out). The tarball is cached - the fetch, not the toolkit, is the other
-      # slow part of a cold run.
+      # fallback, engines/qfn/CMakeLists.txt:1909, pins the same): its ggml for the engine build, its tools/mtmd
+      # for vision-qfn's build (engines/qfn/tools/vision, LLAMA_DIR) and for the picture reader's patch test, and
+      # its gguf-py and tools/mtmd for the tools tests below (tools/_paths.py and test_inkling2v_patch.py look for
+      # them there, as tests.yml's python job checks them out). The tarball is cached - the fetch, not the toolkit,
+      # is the other slow part of a cold run.
       - name: llama.cpp (cached tarball)
         id: ggml
         uses: actions/cache@v4
@@ -68,8 +73,8 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
       # the setup's own configure (saguaro.py compile_engine): the top project with -DSAGUARO_QFN=ON, which builds
       # engines/qfn as its external project (<build>/qfn/saguaro-qfn.exe + strata_kq*.dll; on Windows with the AVX2
-      # floor and no test programs - CMakeLists.txt's saguaro-qfn block), and saguaro-hy4 beside it (the CMake target
-      # maya-hy4) - the two engines the Windows setup offers since 1.3.5 besides GLM / DeepSeek / MiniMax
+      # floor and no test programs - CMakeLists.txt's saguaro-qfn block) and the three engines the Windows setup
+      # offers beside QFN: saguaro-glm (the target maya), saguaro-ds4 (maya-ds4) and saguaro-mm3 (maya-mm3)
       - name: Configure (the setup's line)
         shell: bash
         run: >-
@@ -79,16 +84,59 @@ jobs:
           -DSAGUARO_QFN=ON -DSAGUARO_QFN_GGML_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
       # -j 3, not ninja's default of cpu+2 (= 6 on the 4-core runner): nvcc and ptxas take 2-4 GB each on the big
       # kernels (saguaro.py's compile_engine caps its jobs the same way, at RAM / 4 GB), and 6 would OOM the 16 GB.
-      - name: Build saguaro-qfn and saguaro-hy4
+      - name: Build saguaro-qfn, saguaro-glm, saguaro-ds4 and saguaro-mm3
         shell: bash
-        run: cmake --build build --target saguaro-qfn maya-hy4 -j 3
+        run: cmake --build build --target saguaro-qfn maya maya-ds4 maya-mm3 -j 3
+      # vision-qfn (engines/qfn/tools/vision, the CMake target strata-vision): the picture reader the setup compiles
+      # for QFN's vision path (saguaro.py's compile_vision_qfn) - its own CMake project and build folder
+      # (<build-vision-qfn>/bin/vision-qfn.exe), the same llama.cpp and the same sm_75 CUDA as the engine
+      - name: Configure vision-qfn (the setup's line)
+        shell: bash
+        run: >-
+          cmake -S engines/qfn/tools/vision -B build-vision-qfn -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DLLAMA_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
+          -DSAGUARO_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_PORTABLE=OFF
+      - name: Build vision-qfn
+        shell: bash
+        run: cmake --build build-vision-qfn --target strata-vision -j 3
       # linked and loadable: each engine's --help exits in its option parser before any device call, and loading the
-      # CUDA DLLs needs no driver. A missing DLL or a link error is exactly what this catches.
+      # CUDA DLLs needs no driver. A missing DLL or a link error is exactly what this catches. (saguaro-mm3 knows no
+      # --help: the unknown option prints its usage and exits 2 - the same parse-before-device guarantee, so the
+      # exit code is what the step checks; vision-qfn answers --version the same way, it has no --help either.)
       - name: The engines load and answer (no GPU touched)
         shell: bash
         run: |
           ./build/qfn/saguaro-qfn.exe --help > /dev/null
-          ./build/saguaro-hy4.exe --help > /dev/null
+          ./build/saguaro-glm.exe --help > /dev/null
+          ./build/saguaro-ds4.exe --help > /dev/null
+          ./build/saguaro-mm3.exe --help > /dev/null || [ $? -eq 2 ]
+          ./build-vision-qfn/bin/vision-qfn.exe --version > /dev/null
+      # stub steps: the engines whose PART2-ALL item has not landed yet. Each becomes a target of the build step
+      # above and a line of the smoke step when its task turns it on. (The item letters are in PART2-ALL.md, which
+      # is outside the repo and unreadable from a worktree - the stubs name the engine and its task branch instead;
+      # the report carries the open question.)
+      #
+      # hy4 (PART2-ALL's hy4 item; the saguaro/q1-win2-hy4 task): saguaro-hy4 - the setup offers Hy4-Flash on
+      # Windows since 1.3.5, written for Windows, not yet built or run on a Windows PC; the CMake target is
+      # maya-hy4, and this job compiled it until the hy4 item took it over (ea1e81fc0 had added it)
+      # - name: Build saguaro-hy4
+      #   shell: bash
+      #   run: cmake --build build --target maya-hy4 -j 3
+      #   (+ ./build/saguaro-hy4.exe --help > /dev/null in the smoke step)
+      #
+      # ik2 (PART2-ALL's ik2 item; the saguaro/q1-win2-ik2 task): saguaro-ik2 - the NVIDIA path does not build it
+      # on Windows at all yet (CMakeLists.txt's NOT WIN32 at the saguaro-ik2 block); the CMake target is saguaro-ik2
+      # - name: Build saguaro-ik2
+      #   shell: bash
+      #   run: cmake --build build --target saguaro-ik2 -j 3
+      #   (+ ./build/saguaro-ik2.exe --help > /dev/null in the smoke step)
+      #
+      # ling (PART2-ALL's ling item; the saguaro/q1-win2-ling task): saguaro-ling - SAGUARO_LING_WINDOWS=ON (the
+      # default) defines the target on Windows, not yet proven by a runner; the CMake target is saguaro-ling
+      # - name: Build saguaro-ling
+      #   shell: bash
+      #   run: cmake --build build --target saguaro-ling -j 3
+      #   (+ ./build/saguaro-ling.exe --help > /dev/null in the smoke step)
       # the installer and tools suite, as tests.yml runs it - with no GPU visible. It has never run on Windows: it
       # gates once a green run here proves it does. Until then its failure is a warning, not a red workflow (the
       # compile check above is the point of this file).

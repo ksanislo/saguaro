@@ -144,13 +144,18 @@ def tool(name: str):
 
 def check_tools(a) -> None:
     """cmake and ninja before anything runs: a tool in neither the .venv nor PATH stops the build with the way
-    to get it (the setup's step 3, or a package), instead of a cmake / ninja failure minutes in."""
+    to get it (the setup's step 3, or a package), instead of a cmake / ninja failure minutes in.  On Windows a
+    CUDA build also needs clang-cl (the engine's C++; cl alone fails on generate.cpp) - said here with the way
+    to get LLVM, before anything downloads; saguaro.py's compile_engine says the same at its own point."""
     missing = [t for t in ("cmake", "ninja") if tool(t) is None]
     if missing:
         fail("no " + " and no ".join(missing) + f" in {ROOT / '.venv' / ('Scripts' if os.name == 'nt' else 'bin')}"
              " or on PATH: the build needs them",
              "run ./saguaro.sh --setup once: it pip-installs cmake and ninja into .venv - or install them and "
              "run again")
+    if SG.WIN and a.backend == "cuda" and SG.find_clang_cl() is None:
+        fail("no clang-cl (LLVM) in Program Files or on PATH: a Windows CUDA build compiles the engine's C++ "
+             "with clang-cl (MSVC's cl alone does not compile engines/qfn's generate.cpp)", SG.LLVM_GET)
 
 
 def gpu_ids(a) -> list:

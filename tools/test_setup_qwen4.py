@@ -395,7 +395,7 @@ class Ladder(unittest.TestCase):
         self.assertAlmostEqual(ent["download_gb"], (10948032 + 42619392576 + 6373625248) / 1e9, places=6)
         self.assertIn("ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/"
                       "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf", maya.file_url(ent, "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf"))
-        self.assertIn("unsloth/Qwen4-35B-A3B-GGUF/resolve/742bc191ff171a5678cc369d5d82436612426e23/UD-Q4_K_XL/",
+        self.assertIn("unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/",
                       maya.file_url(maya.qwen4_entry("35b-a3b", "quant", "ud-q4_k_xl"),
                                     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"))
 
@@ -643,6 +643,25 @@ class Setup(unittest.TestCase):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, gpus=self.RTX[:1], gpu=0)
         self.assertEqual(cfg["gpu"], [0])
 
+    def test_the_reserve_follows_the_card_size(self):
+        """reserve-small-card (12-09, an RTX 3070 8 GB with the desktop on it): the Qwen4 config's
+        --vram-reserve-mib scales down on cards of 12 GB or less - the engine's own small-card floor (300); 3072
+        left an 8 GB card's expert pool nothing and serve's verify, which needs the profile-filled VRAM expert
+        tier, ended the start.  The measured hosts keep today's values (the default T4 card -> 3072, a T4 + P40
+        mix -> 3072), and --vram-reserve-mib still wins above the rule."""
+        def reserve(gpus, **kw):
+            _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, gpus=gpus, **kw)
+            a = cfg["args"]
+            return a[a.index("--vram-reserve-mib") + 1]
+        r3070 = [{"index": 0, "vram_gb": 8.0, "arch": "86", "display": True,
+                  "name": "NVIDIA GeForce RTX 3070"}]
+        self.assertEqual(reserve(r3070), "1536")
+        self.assertEqual(reserve(r3070, vram_reserve_mib=1234), "1234")       # (asked for: above the rule)
+        self.assertEqual(reserve([{"index": i, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"}
+                                  for i in range(1)]), "3072")                # (the measured T4 host, unchanged)
+        self.assertEqual(reserve(self.T4_P40), "3072")                        # (mixed: the 3072)
+        self.assertEqual(reserve(self.RTX), "1536")                            # (11 + 12 GB: every card small)
+
     def test_card_rank_ties(self):
         a = {"index": 0, "vram_gb": 12.0, "arch": "86", "bandwidth_gbs": 900}
         b = {"index": 1, "vram_gb": 12.0, "arch": "86", "bandwidth_gbs": 912}
@@ -790,6 +809,7 @@ class Setup(unittest.TestCase):
             self.assertIn(flag, a)
         self.assertEqual(a[a.index("--kv") + 1], "int8")
         self.assertEqual(a[a.index("--spec") + 1], "3")                 # (a native pack needs --spec T >= 2)
+        self.assertEqual(a[a.index("--spec-min-p") + 1], "0.5")         # (the measured draft floor: +3.7% over 0.7)
         self.assertNotIn("--prefill-pipe", a)                            # (one card: no split)
         _, cfg4, _ = self.write("35b-a3b", "ud-q4_k_xl", 4)
         if cfg4.get("layer_split"):
@@ -821,13 +841,43 @@ class Setup(unittest.TestCase):
 
     def test_write_config_compiled_drafter(self):
         """Path B drafts as Qwen3.8-Flash-Next: QFN's MTP drafter, built at load from Qwen4's blk.40 (--mtp <GGUF>), with
-        --spec 3 --spec-min-p 0.7, on one card, on the layer split and on AMD; no drafter: no --mtp."""
+        --spec 3 --spec-min-p 0.5, on one card, on the layer split and on AMD; no drafter: no --mtp."""
         for n, be in ((1, "cuda"), (4, "cuda"), (1, "hip")):
             _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", n, backend=be, drafter=True)
             a = cfg["args"]
             self.assertEqual(a[a.index("--mtp") + 1], str(gguf))
-            self.assertEqual(a[a.index("--spec") + 1: a.index("--spec") + 4], ["3", "--spec-min-p", "0.7"])
+            self.assertEqual(a[a.index("--spec") + 1: a.index("--spec") + 4], ["3", "--spec-min-p", "0.5"])
             self.assertEqual(cfg["installer"]["drafter"], str(gguf))
+
+    def test_spec_min_p_config_is_moved(self):
+        """The draft floor 0.7 -> 0.5 at the start's migration: a Qwen4 config whose --spec-min-p is exactly the old
+        setup default (0.7) moves to 0.5, its old copy kept beside it as .bak; a hand-set value (0.6), no flag at all,
+        Qwen3.8-Flash-Next's and CYBER-FROST's configs (0.7, not measured) are left alone; once moved, nothing more
+        to do."""
+        inst = {"family": "qfn", "qwen4_model": "35b-a3b", "qwen4_quant": "ud-q4_k_xl"}
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "saguaro-qwen4-35b-a3b-ud-q4_k_xl.json"
+            cfg = {"args": ["--spec", "3", "--spec-min-p", "0.7"], "installer": inst}
+            p.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            self.assertTrue(maya.migrate_qwen4_spec_min_p(cfg, p))
+            self.assertEqual(cfg["args"][cfg["args"].index("--spec-min-p") + 1], "0.5")
+            baks = [f for f in Path(t).iterdir() if f.name != p.name]
+            self.assertEqual(len(baks), 1)                                # (the old copy, kept beside it)
+            self.assertIn("-pre-spec-min-p", baks[0].name)
+            self.assertIn("0.7", baks[0].read_text(encoding="utf-8"))
+            self.assertFalse(maya.migrate_qwen4_spec_min_p(cfg, p))       # (idempotent)
+            hand = {"args": ["--spec-min-p", "0.6"], "installer": inst}
+            self.assertFalse(maya.migrate_qwen4_spec_min_p(hand))
+            self.assertEqual(hand["args"][1], "0.6")
+            bare = {"args": ["--spec", "3"], "installer": inst}
+            self.assertFalse(maya.migrate_qwen4_spec_min_p(bare))
+            flash = {"args": ["--spec", "3", "--spec-min-p", "0.7"],
+                     "installer": {"family": "qfn", "qwen_quant": "ud-q4_k_xl"}}
+            self.assertFalse(maya.migrate_qwen4_spec_min_p(flash))
+            self.assertEqual(flash["args"][3], "0.7")
+            cyber = {"args": ["--spec-min-p", "0.7"], "installer": {"family": "qfn", "qwen_quant": "q5_k_m"}}
+            self.assertFalse(maya.migrate_qwen4_spec_min_p(cyber))
+            self.assertEqual(cyber["args"][1], "0.7")
 
     def test_session_saves(self):
         """--session-saves on|evict|off (issue #6) in the compiled config: evict as SAGUARO_TURN_SAVE=0 in the env,
@@ -1574,7 +1624,8 @@ class DayOne(unittest.TestCase):
         cmd, kw = run.call_args[0][0], run.call_args[1]
         self.assertEqual(run.call_count, 1)                            # (README.md is not wanted)
         self.assertNotIn("hf_secret_value", " ".join(cmd) + out.getvalue())
-        self.assertIn("hf_secret_value", kw["input"])
+        self.assertIsInstance(kw["input"], bytes)                      # (Plan.run's stdin goes as bytes: no OS translates it)
+        self.assertIn(b"hf_secret_value", kw["input"])
 
     def test_llama_check(self):
         with tempfile.TemporaryDirectory() as t:
