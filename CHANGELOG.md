@@ -19,6 +19,8 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.6 (unreleased)
+
 ### Saguaro 1.3.5 (release candidate rc1, 2026-12-09)
 
 - **Qwen4: the elastic-idle park no longer stops the batch (1.3.4 regression).** `SAGUARO_ELASTIC_IDLE_FAST_S` defaults to 0 again (1.3.4's 2 s evicted idle agent slots in their tool-call gaps - mangonel 12-07: 417 parks, 355 of them 3 s or more, and every park wrote the conversation straight from the GPU to disk on the batch loop, up to 37.5 s with every slot stopped), and the elastic-idle save itself no longer blocks: the slot's conversation is captured to host memory and handed to the session folder's background writer, the VRAM goes back once the copy is done, and a slot the host has no room for is KEPT rather than evicted with a direct-to-disk write.
