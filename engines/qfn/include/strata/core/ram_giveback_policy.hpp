@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::core::giveback {
 
@@ -75,6 +76,43 @@ inline uint64_t tier_take_back_bytes(uint64_t tier_live_bytes, uint64_t tier_tar
     const uint64_t step = std::min(gl.regrow_bytes, tier_target_bytes - tier_live_bytes);
     if (*mem.available <= lim.free_bytes + step) return 0;
     return step;
+}
+
+// PLAN-repin-off-batch (1.3.5's last stall-gate failure, Paul 12-08): the take-back used to run whole on the
+// serve loop's thread - 587 experts / 1.15 GiB re-read in ONE call, 2676 ms with a slot answering ("stall
+// 2676 ms: park tick").  It runs on the expert source's own background thread now, in steps: every step
+// re-reads at most `step_bytes` (the source's restore_resident capped at it), so no single step's file reads -
+// and with them its complement_mu_ holds - run long, and the round stops between steps when the give-way needs
+// the bytes back (the growth never blocks a growing K/V: the experts become resident as they land, and the
+// decode reads a not-yet-restored one from the files meanwhile).
+
+/// One step of the background take-back: at most this many bytes re-read per step.  SAGUARO_REPIN_STEP_MIB
+/// (unset, 0 or below: the default).
+constexpr uint64_t kRepinStepBytesDefault = 64ull << 20;
+
+inline uint64_t repin_step_bytes(const char* v) {
+    if (v == nullptr) return kRepinStepBytesDefault;
+    const long long mib = std::atoll(v);
+    return mib > 0 ? ((uint64_t) mib << 20) : kRepinStepBytesDefault;
+}
+
+/// One take-back round, in steps: `apply` is asked for at most `step_bytes` a step and lands what it gets (the
+/// source's restore_resident, capped at the step); a step answering less than it was asked ends the round
+/// (nothing more to take: the trims ran out, a place was re-homed, a guard refused), and `stop` - checked
+/// between steps, and inside the source per expert - ends it early.  Returns the bytes landed.  Pure: the
+/// stepping is the policy here, the bytes are the source's (take_back_test pins both).
+template <class Apply, class Stop>
+inline uint64_t take_back_round(uint64_t want, uint64_t step_bytes, Apply&& apply, Stop&& stop) {
+    if (want == 0 || step_bytes == 0) return 0;
+    uint64_t got = 0, left = want;
+    while (left > 0 && !stop()) {
+        const uint64_t ask = left < step_bytes ? left : step_bytes;
+        const uint64_t g = apply(ask);
+        got += g;
+        if (g < ask) break;   // (the step could not answer all it was asked: nothing more this round)
+        left -= g;
+    }
+    return got;
 }
 
 }  // namespace strata::core::giveback
