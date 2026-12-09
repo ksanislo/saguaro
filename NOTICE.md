@@ -22,6 +22,13 @@ the experts served from the file (madvise DONTNEED on their page-rounded ranges 
 floor that checks MemAvailable less the cache's own pages, and the option to give the pages back to the file
 cache on evictions and releases (POSIX_FADV_DONTNEED after the madvise); all three default off.
 
+PolyStrata (BasinKV sparse KV offload, engines/qfn/src/basinkv/): basinkv.hpp / basinkv.cpp / basinkv.cu and their
+tests port PolyStrata's src/poly/basinkv.hpp / .cpp / .cu, basinkv_host_test.cpp and basinkv_test.cu (the opt-in
+SAGUARO_BASINKV* mode; MIT License, Copyright (c) the PolyStrata contributors -
+https://github.com/simplexai-labs/PolyStrata). The port is itself a clean-room implementation informed by BasinKV
+(Zellige AI, https://github.com/zellige-ai/basinkv, Apache-2.0) and the OasisKV lookahead-prefetch architecture
+(Xiao, Cho, et al., arXiv:2608.08097, 2026). The same files name their source at the top of each.
+
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
 

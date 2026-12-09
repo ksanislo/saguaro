@@ -408,6 +408,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(splitk_test src/kernels/splitk_test.cpp)
   target_include_directories(splitk_test PRIVATE include)
   add_test(NAME splitk_test COMMAND splitk_test)
+  # BasinKV (ported from PolyStrata, src/basinkv/): the host-side config, window partitioning, footprint
+  # estimate and WHT sign generation (CPU; the pool's GPU tests - basinkv_test below - are the card's)
+  add_executable(basinkv_host_test src/basinkv/basinkv_host_test.cpp src/basinkv/basinkv.cpp)
+  target_compile_definitions(basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
+  add_test(NAME basinkv_host_test COMMAND basinkv_host_test)
   # the model families (qwen4exp, qwen35moe): the guards, the geometry from metadata, the layout tables (synthetic)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
@@ -654,6 +659,19 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  # BasinKV (ported from PolyStrata, src/basinkv/): the pool's GPU tests - Quest/Sphere index parity, the
+  # Radix Top-K + successor co-fetch + LRS eviction bijection, short-context bit-identicality, INT8/WHT-INT4
+  # UVA & non-UVA gather, CUDA graph replay across block boundaries, truncate & export/import, and the QSA
+  # score-plane selection (upstream PR #557's coverage).  Synthetic, no model; exits 77 (skip) without a GPU.
+  # The engine's QSA-layer wiring is the follow-up (the port's REPORT maps it); until then this is the
+  # subsystem's own build-and-run gate on every card class.
+  if(SAGUARO_BUILD_TESTS)
+    add_executable(basinkv_test src/basinkv/basinkv_test.cu src/basinkv/basinkv.cpp src/basinkv/basinkv.cu)
+    target_include_directories(basinkv_test PRIVATE include)
+    target_link_libraries(basinkv_test PRIVATE ${_strata_gpu_runtime_target})
+    add_test(NAME basinkv_test COMMAND basinkv_test)
+    set_tests_properties(basinkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   # bl38: hc_q8_load_bench - the SAGUARO_HC_Q8 read's two kernels (copies of fused_gr.cu's gr_down_q8_kernel /
   # gr_up_q8_kernel) with the old per-lane 2-byte Q8_0 loads against the SAGUARO_HC_Q8_COALESCED loader, timed at
   # both shapes; --check compares the two loaders' outputs bitwise.  Not built by default: the manager builds it on
