@@ -219,7 +219,9 @@ def _stop_block(host: str) -> str:
             "# a log still being written may mean a request in flight: wait it out, then AWAY, never cut one\n"
             "quiet=''\n"
             "for _ in $(seq 1 40); do\n"
-            '  if [ ! -f "$P40_LOG" ] || [ -z "$(find "$P40_LOG" -mmin -5 2>/dev/null)" ]; then quiet=1; break; fi\n'
+            "  # the last REQUEST line's age (its housekeeping lines - RAM pressure etc. - are not use)\n"
+            '  last=$(tail -c 4000000 "$P40_LOG" 2>/dev/null | grep -aE "^[0-9-]+ [0-9:.]+ (\\[saguaro\\] done:|saguaro serve: prompt )" | tail -1 | cut -c1-19)\n'
+            '  if [ ! -f "$P40_LOG" ] || [ -z "$last" ] || [ $(( $(date +%s) - $(date -d "$last" +%s) )) -ge 300 ]; then quiet=1; break; fi\n'
             "  sleep 15\n"
             "done\n"
             'if [ -z "$quiet" ]; then\n'

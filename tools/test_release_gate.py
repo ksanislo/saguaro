@@ -332,7 +332,7 @@ class ProdClear(unittest.TestCase):
     def test_paul_waits_for_a_quiet_log(self):
         s = steps(host="paul")["served-smoke"]
         self.assertIn(f"P40_LOG={RG.P40_LOG}", s)
-        self.assertIn('find "$P40_LOG" -mmin -5', s)                    # (no request in its log for 5 min)
+        self.assertIn('-ge 300 ]; then quiet=1', s)                     # (no REQUEST line in its log for 5 min)
         self.assertIn(f"exit {RG.AWAY_RC}", s)                          # (still busy: AWAY, never cut a request off)
 
     def test_paul_rechecks_gpu1_right_before_the_step(self):
