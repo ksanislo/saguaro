@@ -7211,21 +7211,24 @@ int main(int argc, char** argv) {
         const bool reopen_cache = !ch.ram &&
             (ple_table.mode() != strata::kernels::PleIo::Direct ||
              want_cache != (uint64_t) std::max<int64_t>(o.ple_row_cache, 0));
-        if (reopen_ram || reopen_cache) {
-            // the provisional open's own options, rebuilt: the mode and the cache are the choice's now
+        // the provisional open's own options, rebuilt for a mode and a cache: the choice's now (the downgrade
+        // below rebuilds them with the mode flipped - one builder, so the keepalive rule is said once)
+        const auto rebuild = [&](bool ram, uint64_t cache_rows) {
             strata::kernels::PleIoOptions pio;
-            pio.mode = ch.ram ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
-            pio.lock = ch.ram;
+            pio.mode = ram ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
+            pio.lock = ram;
             pio.max_inflight = (uint32_t) o.ple_inflight;
-            pio.cache_rows = want_cache;
+            pio.cache_rows = cache_rows;
             pio.io_thread = !o.ple_sync_submit;
-            {
-                const char* ka = std::getenv("SAGUARO_SSD_KEEPALIVE");
-                const char* kw = std::getenv("SAGUARO_SSD_KEEPALIVE_WINDOW");
-                pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
-                pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
-                if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
-            }
+            const char* ka = std::getenv("SAGUARO_SSD_KEEPALIVE");
+            const char* kw = std::getenv("SAGUARO_SSD_KEEPALIVE_WINDOW");
+            pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
+            pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
+            if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
+            return pio;
+        };
+        if (reopen_ram || reopen_cache) {
+            const auto pio = rebuild(ch.ram, want_cache);
             const auto tr0 = Clock::now();
             ple_table.close();
             if (!ple_table.open(o.ple_gguf, err, pio)) {
@@ -7236,6 +7239,37 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "saguaro generate: PLE table %s (--ple-io ram) in %.1f s\n",
                              ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
                              std::chrono::duration<double>(Clock::now() - tr0).count());
+        }
+        // PLAN-ple-auto-oom: the mlock failure also downgrades.  A table that could not be locked and leaves
+        // the process under the plan's margin is pushing it over the machine's RAM - the pages are faulted in
+        // and the lock failed (mlock's ENOMEM on a full machine; the 1.3.5-rc1 gate's Paul box: the table
+        // loaded unlocked, 9 s later the kernel OOM-killed the engine).  A PLE table in RAM is a cache
+        // (memory: context-wins-over-caches), so downgrade it to direct: reopen it with the rule's own row
+        // cache for the RAM left, and say the line.  An unlocked table over the margin is left as it is: its
+        // pages are reclaimable and the OS gives them back under pressure.  An explicit --ple-io never comes
+        // here - the user's choice stands.
+        if (ch.ram && !ple_table.locked()) {
+            strata::core::detail::HostMemory hm2;
+            if (strata::core::detail::host_available_memory(hm2)) {
+                const uint64_t left = std::min(hm2.available, hm2.commit);
+                if (left < strata::core::hostram::kReserveBytes) {
+                    pf.available = left;
+                    const auto ch2 = strata::core::pleauto::decide(pf);   // no room under the margin: direct
+                    const uint64_t down_cache =
+                        o.ple_row_cache_explicit ? (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) : ch2.row_cache;
+                    const auto pio2 = rebuild(false, down_cache);
+                    ple_table.close();
+                    if (!ple_table.open(o.ple_gguf, err, pio2)) {
+                        std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                    std::fprintf(stderr, "saguaro generate: --ple-io auto: PLE table downgraded to direct: the table "
+                                         "could not be locked and %.2f GiB are left, under the plan's %.2f GiB margin "
+                                         "(%s)\n",
+                                 (double) left / 1073741824.0,
+                                 (double) strata::core::hostram::kReserveBytes / 1073741824.0, ch2.why.c_str());
+                }
+            }
         }
     }
     if (o.mmap_experts) {
