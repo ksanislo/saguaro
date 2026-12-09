@@ -643,6 +643,25 @@ class Setup(unittest.TestCase):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, gpus=self.RTX[:1], gpu=0)
         self.assertEqual(cfg["gpu"], [0])
 
+    def test_the_reserve_follows_the_card_size(self):
+        """reserve-small-card (12-09, an RTX 3070 8 GB with the desktop on it): the Qwen4 config's
+        --vram-reserve-mib scales down on cards of 12 GB or less - the engine's own small-card floor (300); 3072
+        left an 8 GB card's expert pool nothing and serve's verify, which needs the profile-filled VRAM expert
+        tier, ended the start.  The measured hosts keep today's values (the default T4 card -> 3072, a T4 + P40
+        mix -> 3072), and --vram-reserve-mib still wins above the rule."""
+        def reserve(gpus, **kw):
+            _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, gpus=gpus, **kw)
+            a = cfg["args"]
+            return a[a.index("--vram-reserve-mib") + 1]
+        r3070 = [{"index": 0, "vram_gb": 8.0, "arch": "86", "display": True,
+                  "name": "NVIDIA GeForce RTX 3070"}]
+        self.assertEqual(reserve(r3070), "300")
+        self.assertEqual(reserve(r3070, vram_reserve_mib=1234), "1234")       # (asked for: above the rule)
+        self.assertEqual(reserve([{"index": i, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"}
+                                  for i in range(1)]), "3072")                # (the measured T4 host, unchanged)
+        self.assertEqual(reserve(self.T4_P40), "3072")                        # (mixed: the 3072)
+        self.assertEqual(reserve(self.RTX), "300")                            # (11 + 12 GB: every card small)
+
     def test_card_rank_ties(self):
         a = {"index": 0, "vram_gb": 12.0, "arch": "86", "bandwidth_gbs": 900}
         b = {"index": 1, "vram_gb": 12.0, "arch": "86", "bandwidth_gbs": 912}

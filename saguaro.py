@@ -1446,6 +1446,22 @@ def gpu_sm6x(gpus) -> bool:
     return bool(gpus) and all(60 <= cc(g) < 70 for g in gpus)
 
 
+SMALL_CARD_VRAM_GB = 12.0     # (a card of this size or less - an RTX 3070's 8: the desktop's room scales down)
+SMALL_CARD_RESERVE_MIB = 300  # (the engine's own small-card floor: kSmallReserveMib in engines/qfn's generate.cpp,
+                              #  "300 is enough on a small card"; 3072 left an 8 GB card's expert pool nothing)
+
+
+def gpu_small_card(g) -> bool:
+    """True when a card reports its whole VRAM and holds SMALL_CARD_VRAM_GB or less (an RTX 3070's 8): the
+    desktop's room on it scales to the engine's own small-card floor (gpu_reserve_mib).  A card that reports no
+    VRAM is not small - the rule's unknown case keeps the desktop's room."""
+    try:
+        vram = float(g.get("vram_gb") or 0)
+    except (TypeError, ValueError):
+        return False
+    return 0 < vram <= SMALL_CARD_VRAM_GB
+
+
 def gpu_reserve_mib(gpus) -> int:
     """The VRAM (MiB) an engine on these GPUs leaves free on each, AMD and NVIDIA alike: 3072 where the desktop may
     run on one (it allocates after the engine has filled its expert pool); 1024 on a Linux AMD APU (its pool is
@@ -1453,11 +1469,15 @@ def gpu_reserve_mib(gpus) -> int:
     display (compute only: only the engine's own late allocations come after the pool, and the engine keeps the
     margin it measured for them), 1024 on those when every card is Pascal sm_6x - the 2026-11-23 P40 batch: with
     512 the P40's warm-up graph captures fell to 264-302 MiB free, below the engine's own 512 warning, while runs
-    at 1024 held above 760 MiB."""
+    at 1024 held above 760 MiB.  Where every card is small (12 GB or less) the desktop's room scales to the
+    engine's own small-card floor (SMALL_CARD_RESERVE_MIB): 3072 on an 8 GB card left its expert pool nothing
+    and serve's verify - which needs the profile-filled VRAM expert tier - ended the start (reserve-small-card)."""
     if any(hip_unified_memory(g) for g in gpus) and not WIN:
         return 1024
     if gpus and all(gpu_headless(g) for g in gpus):
         return 1024 if gpu_sm6x(gpus) else 512
+    if gpus and all(gpu_small_card(g) for g in gpus):
+        return SMALL_CARD_RESERVE_MIB
     return 3072
 
 
@@ -1469,6 +1489,10 @@ def gpu_reserve_why(gpus) -> str:
             return ("no display is connected to the GPU, and these are Pascal (sm_6x) cards: their warm-up "
                     "graph captures fell to 264 MiB free with a 512 MiB reserve and held above 760 with 1024")
         return "no display is connected to the GPU"
+    if gpus and all(gpu_small_card(g) for g in gpus):
+        return (f"the desktop may run on the GPU and these are small cards ({SMALL_CARD_VRAM_GB:.0f} GB or less): "
+                f"the reserve is the engine's own small-card floor, {SMALL_CARD_RESERVE_MIB} MiB - 3072 would "
+                "leave its expert pool nothing")
     return "the desktop may run on the GPU and allocate beside the engine"
 
 
