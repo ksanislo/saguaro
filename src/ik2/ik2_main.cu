@@ -3531,6 +3531,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 RdnaMoe& R = rdna_moe(S, c.E, C, F);
                 int* th = R.tiles_h[ps];
                 const int half = std::max(1, ring_n / 2);
+                int n32 = 0, n64 = 0;
+                for (int e = 0; e < c.E; ++e) n32 += (W.cnt[e] + 31) / 32, n64 += (W.cnt[e] + 63) / 64;
+                const int tr = k::experts_rdna_tile_rows(n32, n64);
                 std::vector<int> b_end;   // (batch b: the used experts [b_end[b-1], b_end[b]) of `used`)
                 std::vector<int> used;
                 for (int e = 0, m = 0; e < c.E; ++e) {
@@ -3560,8 +3563,8 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                         if (r >= 0 && cst != g_s) CU(cudaStreamWaitEvent(g_s, rc[r], 0));
                         R.eptr_h[ps][e] = X.slot_ptrs[e];
                         e_lo = std::min(e_lo, e), e_hi = std::max(e_hi, e);
-                        for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                            th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
+                        for (int m0 = 0; m0 < W.cnt[e]; m0 += tr, ++nt)
+                            th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(tr, W.cnt[e] - m0),
                             th[4 * nt + 3] = 0;
                     }
                     if (nt == nt0) continue;
@@ -3622,10 +3625,13 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             RdnaMoe& R = rdna_moe(S, c.E, C, F);
             int* th = R.tiles_h[ps];
             int nt = 0;
+            int n32 = 0, n64 = 0;
+            for (int e = 0; e < c.E; ++e) n32 += (W.cnt[e] + 31) / 32, n64 += (W.cnt[e] + 63) / 64;
+            const int tr = k::experts_rdna_tile_rows(n32, n64);
             for (int e = 0; e < c.E; ++e) {
                 R.eptr_h[ps][e] = W.cnt[e] ? X.slot_ptrs[e] : nullptr;
-                for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                    th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
+                for (int m0 = 0; m0 < W.cnt[e]; m0 += tr, ++nt)
+                    th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(tr, W.cnt[e] - m0),
                     th[4 * nt + 3] = 0;
             }
             CU(cudaMemcpyAsync(R.tiles, th, (size_t) nt * 16, cudaMemcpyHostToDevice, g_s));
@@ -7688,8 +7694,20 @@ void two_take_win_mail(const Model& M, Work& W, int T, int l, int p) {
 }
 #endif
 
+// (SAGUARO_IK2_WIN_PROF=1, a measurement: a window's parts timed apart by its width, each waited for)
+static const bool g_wprof = getenv("SAGUARO_IK2_WIN_PROF") && std::atoi(getenv("SAGUARO_IK2_WIN_PROF"));
+static double g_wp[9][6], g_wp_t0;
+static long g_wp_n[9], g_wp_all;
+static inline void wp_lap(int T, int i) {
+    if (!g_wprof || T > 8) return;
+    CU(cudaStreamSynchronize(g_s));
+    const double t = now();
+    if (i >= 0) g_wp[T][i] += t - g_wp_t0;
+    g_wp_t0 = t;
+}
 void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
     const Config& c = M.c;
+    wp_lap(T, -1);
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel, S = T * c.K;
     const size_t TC = (size_t) T * C, TCb = TC * 4;
     const float qk_scale = 1.0f / std::sqrt((float) c.D);
@@ -7851,6 +7869,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                               Ly.rec_x[1], g_s);
             }
         }
+        wp_lap(T, 0);
         // the clips, the window's K and V into the cache at its positions, the attention of its queries
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
@@ -7989,6 +8008,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::attn_block_f16(q16, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
                               Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
         }
+        wp_lap(T, 1);
         // the output projection and its short conv (the stream added, but where a block starts)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
@@ -7997,6 +8017,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         k::conv_block(W.tmp, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, 0, T, C, first ? nullptr : W.h, C, W.r, C,
                       Ly.rec_old[2], Ly.rec_x[2], g_s);
         if (first) ++nb;
+        wp_lap(T, 2);
         // the MoE: its input, the router, the picks grouped by expert on the device, the experts
         {
             k::ResStates st{};
@@ -8047,6 +8068,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_blk.blob1,
                            g_blk.n1, g_blk.tok1, g_blk.row1, g_blk.sg, g_blk.su, g_blk.wt, g_blk.inv, g_s, pp,
                            g_blk.cls, 1);
+        wp_lap(T, 3);
         // (exact: the token path's choice - NVFP4 on the tensor cores unless SAGUARO_IK2_EXPERT_MMA=0, else the row dots)
 #ifdef MAYA_USE_HIP   // (AMD: the token path's default is the row dots - so is the window's)
         static const int exp_mma = getenv("SAGUARO_IK2_EXPERT_MMA") ? atoi(getenv("SAGUARO_IK2_EXPERT_MMA")) : 0;
@@ -8123,6 +8145,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         // (the experts' combine and the conv after it stay two launches: as one - a thread a channel, walking the
         //  tokens' picks - it took 9.4 us where the two take 7)
         k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
+        wp_lap(T, 4);
         k::conv_block(W.tmp, C, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, 0, T, C, W.r, C, W.h, C, Ly.rec_old[3], Ly.rec_x[3],
                       g_s);
     }
@@ -8179,7 +8202,8 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         }
         g_blk.ev = &ev;
     };
-    if (!g_graph || g_kv_streaming) {   // (the swing visit's rows move between RAM and VRAM: no recorded pointers)
+    if (!g_graph || g_kv_streaming || g_wprof) {   // (the swing visit's rows move between RAM and VRAM: no recorded
+                                                   //  pointers; SAGUARO_IK2_WIN_PROF waits inside the launches)
         if (g_block_split) mk_ev(g_blk.ev_plain);
         fast_block_launches(M, W, T, out_mode);
     } else {
@@ -8195,6 +8219,17 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         else fast_block_launches(M, W, T, out_mode);
     }
     CU(cudaStreamSynchronize(g_s));
+    if (g_wprof && T <= 8) {
+        wp_lap(T, 5);
+        ++g_wp_n[T];
+        if (++g_wp_all % 25 == 0)
+            for (int b = 1; b <= 8; ++b)
+                if (g_wp_n[b])
+                    std::fprintf(stderr, "window profile, width %d (%ld), ms: q/k/v products+convs %.1f, attention %.1f, "
+                                 "o product %.1f, router %.1f, experts %.1f, head+rest %.1f\n", b, g_wp_n[b],
+                                 g_wp[b][0] / g_wp_n[b] * 1e3, g_wp[b][1] / g_wp_n[b] * 1e3, g_wp[b][2] / g_wp_n[b] * 1e3,
+                                 g_wp[b][3] / g_wp_n[b] * 1e3, g_wp[b][4] / g_wp_n[b] * 1e3, g_wp[b][5] / g_wp_n[b] * 1e3);
+    }
     if (out_mode == OutMode::kArgmax) {
         argmax_out->assign(W.argmax_h, W.argmax_h + T);
     } else if (out_mode == OutMode::kLogits) {

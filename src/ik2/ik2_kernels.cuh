@@ -143,8 +143,22 @@ bool attn_flash_available();
 /// AMD, RDNA 3 / 3.5 / 4 (ik2_rdna.inc): the prompt's routed experts of a layer in three launches from their blocks.
 /// Rows: a token's pick each, grouped by expert in expert order; tiles: int4 {expert, first row, rows <= 32, 0} over
 /// them; eptr [E]: an expert's blocks (gate, then up at off_up / down at off_down, as a cache slot holds them).
-/// Can the current GPU take it for these expert types (all NVFP4 or all Q8_0) and widths (SAGUARO_IK2_RDNA_MOE=0: no)?
+/// Can the current GPU take it for these expert types (all NVFP4 or all Q8_0; or gate and up of one type and down of
+/// its own among those and IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M with one of the IQ types there - SAGUARO_IK2_RDNA_IQ=0: not
+/// these) and widths (SAGUARO_IK2_RDNA_MOE=0: no)?
+/// (kRdnaF16Rows as experts_rdna_gu / _down's type: rows that are FP16 already)
+constexpr int kRdnaF16Rows = -16;
 bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
+/// The rows a tile holds in the launches that follow, for a layer whose rows make n32 tiles of up to 32 rows or n64
+/// of up to 64: 64 on ik2_rdna_pf.inc's kernels when n64 is at most three quarters of n32 (a wave two groups of 16
+/// rows, empty groups skipped; the old kernel's sums to the bit), else 32; always 32 on the old kernel
+/// (SAGUARO_IK2_RDNA_PF=0) and with SAGUARO_IK2_RDNA_PF=1.  experts_rdna_pf_set: 0 / 1 / 2 as the setting, -1 the default.
+int experts_rdna_tile_rows(int n32, int n64);
+void experts_rdna_pf_set(int mode);
+/// AMD: the prompt's fused attention with a block several heads of a K / V head (ik2_rdna_at.inc; the one-head
+/// kernel's partials, bit for bit).  0: the one-head kernel (SAGUARO_IK2_RDNA_AT=0), 1: the default, 10 + n: n heads a
+/// block (a measurement), -1: the setting again.
+void attn_flash_rdna_set(int mode);
 /// AMD: a token's and a verify window's IQ1_S / IQ2_XXS experts on ik2_rdna_iq.inc's kernels (a wave's rows, a
 /// step's inputs read once for them, a group's decoded values shared by its members).  On by default under HIP,
 /// SAGUARO_IK2_RDNA_IQ=0: the generic kernels.  on 0 / 1: set, -1: the default again.
