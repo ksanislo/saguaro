@@ -1158,6 +1158,16 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_link_libraries(dequant_s2_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME dequant_s2_parity COMMAND dequant_s2_parity --selftest)
 
+  # the Pascal dp4a tiles' arithmetic (include/strata/kernels/dp4a_mmq.hpp): header-only CPU check - the value/byte
+  # layouts against dequant.hpp and the block walk against a scalar walk.  -ffp-contract=off so the FP32 fmaf chain
+  # is exactly what the kernel's __fmaf_rn computes (GNU/Clang default fast would contract stray mul+add).
+  add_executable(dp4a_tile_parity src/kernels/dp4a_tile_parity.cpp)
+  target_include_directories(dp4a_tile_parity PRIVATE include)
+  target_compile_options(dp4a_tile_parity PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
+  add_test(NAME dp4a_tile_parity COMMAND dp4a_tile_parity)
+  add_executable(dp4a_tile_bench EXCLUDE_FROM_ALL src/kernels/dp4a_tile_bench.cpp)
+  target_include_directories(dp4a_tile_bench PRIVATE include)
+
   add_executable(s2_gemv_parity src/kernels/s2_gemv_parity.cpp)
   target_include_directories(s2_gemv_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(s2_gemv_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -2158,7 +2168,8 @@ if(SAGUARO_NATIVE_EXPERTS)
     endif()
     # #136: the Q2_0 pack's prompt experts on Strata's own int8 kernels (moe_fused.cu, opt-in SAGUARO_PF_FUSED=1; CUDA
     # only: the HIP branch below keeps MMQ, and an sm_75 device or an sm_75-only build reports them unavailable)
-    add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
+    # SAGUARO_MMQ_DP4A=1: src/kernels/cuda/dp4a_mmq.cu, the sm_6x dp4a expert tiles (the P40 read path)
+    add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/kernels/cuda/dp4a_mmq.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
                 src/prefill/moe_fused_iq_qwen4.cu
                 src/prefill/mmq_nvfp4_w4a8.cu
                 src/prefill/ggml_cuda_host.cu ${_strata_quantize_cu})
@@ -2408,8 +2419,10 @@ if(SAGUARO_NATIVE_EXPERTS)
       message(FATAL_ERROR "The selected GGML source is missing the ggml-cuda MMQ sources: ${_strata_mmq}")
     endif()
     # Aurora: moe_fused.cu's gfx11 and moe_fused_iq.cu's gfx11 / gfx12 WMMA kernels for the prompt experts (opt-in SAGUARO_PF_FUSED=1)
+    # the dp4a tiles are CUDA-only; the HIP build compiles their stubs (active() is false), which is what moe_mmq.cu links against
     set(_strata_mmq_sources
       src/prefill/moe_mmq.cu
+      src/kernels/cuda/dp4a_mmq.cu
       src/prefill/moe_fused.cu
       src/prefill/moe_fused_iq.cu
       src/prefill/moe_fused_iq_qwen4.cu

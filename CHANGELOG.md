@@ -57,6 +57,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   on the CPU, `mmvq_il_parity`'s Q8_0 cases the whole call on a card; every rows-a-warp cell is speed alone and
   the sm_61 tables' Q8_0 cells are design defaults until the P40 measures them). `=0` opts out, byte-identical;
   no other card has Q8_0 rows. The engine says `saguaro q8 rows sm61:` on the first take and every 8192 takes.
+- **The P40 can take the experts' prompt products on int8 dp4a tiles:** `SAGUARO_MMQ_DP4A=1` on a compute-6.x
+  card replaces the FP16-dequant expert read (`engines/qfn/src/kernels/cuda/dp4a_mmq.cu`) - the activations
+  quantized to q8_1 per token tile, the weights kept in their GGUF blocks, the products accumulated in int32 with
+  `__dp4a` and FP32 per-group scales - because the P40's prompt read is compute-bound on the FP16 dequant path
+  (ref/SURVEY-single-card-20261203.md) and int8 `__dp4a` is the fast instruction Pascal has. Other rounding, it
+  changes the answers: off by default, other cards ignore it, `tools/qfn/kl.py` judges it on the card; the
+  arithmetic is pinned CPU-side by the engine's `dp4a_tile_parity` test.
 
 ### Saguaro 1.3.5 (release candidate rc1, 2026-12-09)
 
