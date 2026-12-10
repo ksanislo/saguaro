@@ -1,0 +1,111 @@
+# REPORT-solo-mode-flag - ONE mode: every conversation lives in a slot; "solo" = speed-ups for a lone slot
+
+Plan: PLAN-solo-mode-flag.md (Ken 12-10). Base: saguaro/q1-int-136b (015264caea). No GPU runs on this branch:
+builds (CUDA sm_75) and CPU tests only; the card list for the manager is at the end.
+
+## P1 - inventory: what is bound to the main/solo session today, and whether slots have it
+
+The two homes of a conversation today (serve/qfn_engine.py drives, engines/qfn/src/program/generate.cpp runs):
+
+- **main context** (`ss` + `stages[k]->ss`): the GEN/GENI request path - the prompt read and the solo decode loop
+  (`generate.cpp` ~25000-29300), the shared MTP drafter `mtp`, its graphs.
+- **batch slots** (`bslot_ss[k][b]`, `BSlot bs[b]`): BGEN admission (the prompt read as `GEN 1` through the main
+  session's prompt path, then `copy_to_slot` / the takeover handoff, or `SAGUARO_SLOT_ADMIT`'s direct read into the
+  slot), then the batch windows (`batch_step` serial, `pump` pipelined) with the per-slot drafters `slot_mtp[b]`.
+
+Item by item (the plan's list):
+
+1. **Graphs (verify windows + MTP rounds/steps).**
+   - Main: the solo loop's windows run on `ver` (+ the stages' verifiers); the shared drafter's round/step graphs are
+     captured at `mtp_t = --pipeline-windows 2 ? kVerifyMaxT : --spec`, with the forcing kernel and `prepare_chain`
+     (:6756-6757, :11804-11805) for the asynchronous chain (`chain_launch`).
+   - Slots: their own verify rows run through `ver.run_slot_rows` (serial) / `stage_verifier(k).batch_launch_rows`
+     (pipelined, explicit row layouts); each slot drafter is loaded at `--spec` (:6831), its round graphs prepared
+     during the admission's read (`prepare_rounds`, :11704) and its prefill records reserved per chunk
+     (`reserve_prefill`, :20041, :21751). `SAGUARO_SOLO_IN_PLACE` widens a lone slot's window to the solo chain
+     (`solo_s_mtp + 1` rows, :17153) on those same slot graphs.
+   - Slots HAVE their own graphs. What only the main context has: the `--pipeline-windows 2` force-captured
+     asynchronous chain (`chain_launch`/`chain_poll`) of the shared drafter - the solo loop's own trick, not the
+     slots'. `SAGUARO_SOLO_IN_PLACE`'s chain does not use it (its drafts come from `draft()`/`draft_launch()`).
+2. **Session save/restore + restore points (conversation checkpoints).**
+   - Main: `checks` (the `ConvCheckpoint` chain), turn captures, `spill_from`/`park_body` to the session dir,
+     `checkpoint_restore` (:2437, :12880) on resume.
+   - Slots: `sl.checks` (per-slot checkpoints), `turn_slot[b]` (turn captures), `persist_slot` (:18508) - slot
+     conversations to the session dir / the RAM conversation cache; a returning conversation resumes from the
+     session dir at BGEN ("the session dir holds N of its tokens", :19386); `copy_to_slot` moves the admission's
+     state in. Checkpoint spread (`SAGUARO_CKPT_SPREAD`) applies to both (`disk_checks_of`).
+   - Slots HAVE save/restore + checkpoints. Nothing here is main-only; the park/restore MOVES between the two homes
+     are what P3 retires (they exist only because a conversation can be in either).
+3. **KV host elastic (SAGUARO_KV_HOST_ELASTIC).**
+   - Main: `ss.host_follow = &mtp.kv_state()` (:6760-6761); `solo_host_fit`/`solo_backed_cells`/`solo_host_trim`
+     (:6868-6950) manage the solo session's pinned copies.
+   - Slots: each slot drafter's host copy follows its slot session (`owner.host_follow = &d->kv_state()`,
+     :6842-6843); the elastic slots' first growth step is pinned at load (:6882-6889); `ram_reclaim` parks an idle
+     conversation to make room (:6928).
+   - Slots HAVE it (and the drafter copies with it).
+4. **Per-conversation YaRN.**
+   - Main: `yarn_move(sx, &mtp.kv_state(), ...)` on the solo read/restore paths (:25647, :25666).
+   - Slots: `slot_yarn` (:17085) called from `batch_step` (:17156) and the pipelined launch (:18287); `yarn_move`
+     for slots on admission/restore (:20251, :21052).
+   - Slots HAVE it.
+5. **PLE session (the n-gram table's run state).**
+   - Main: `mtp.set_ple_session(&ss)` (:6759); `ss.ple_prev` maintained by the prompt path; the DFlash2/DMTP draft
+     paths read the next window's PLE rows ahead with `ngram_rows` (:27331, :29241, :29263) - those two drafters are
+     CLI/single-conversation only anyway.
+   - Slots: each slot drafter `set_ple_session(bslot_ss[0][b])` (:6839); the slot sessions carry `PleRun` +
+     `ple_prev` (set on admission/restore at :20264, :20675, :21060; reset on release at :19773, :21242, :25807;
+     `ple.prev = ple_prev` before the window at :20147, :21013, :25792). `MtpDrafter::draft()` itself reads the PLE
+     rows ahead (`prefetch_ple`, mtp.cpp :1937-1947) - so a slot drafter's chain gets the same read-ahead the solo
+     MTP path gets through `draft()`.
+   - Slots HAVE it. The plain-MTP solo loop has no extra n-gram read-ahead of its own (the `ngram_rows` sites are
+     DFlash2/DMTP); nothing to move.
+6. **N-gram table.** The table itself (`ss.ple.table`, `ple.consts`) is stage-level state shared by every session;
+   the per-conversation part is the `PleRun`/`ple_prev` above. Slots HAVE it.
+7. **Expert prefetch (SAGUARO_QFN_PREFETCH, `QfnPrefetch`).** Shared: its `decoding` counter is moved by the batch
+   loop around every group window (`fetch_add/sub G.active`, :18114, :18175, :18390-18396 - X2b's solo gate: above
+   1 decoding conversation the guesses stop) and left 0 by the solo paths (= open). Works for both homes today;
+   nothing to move.
+8. **The server's GEN vs BGEN protocol** (serve/qfn_engine.py).
+   - `generate()` dispatches to `generate_batched()` when the engine reports `batch_slots`; else the plain GEN path
+     (an engine without slots - unchanged by this plan).
+   - Inside `generate_batched`: alone (no slot busy, nobody waiting) -> the **solo phase**: `GEN`/`GENI` on the
+     control lines, decoded in the main context with the shared drafter's full chain; `BYIELD`/`give_way` steps
+     aside for shorter waits; a waiting request promotes it mid-reply (`BSTOP`-less: the loop re-admits it with
+     `prompt + what it generated`, the engine reuses the prefix). Not alone -> **BGEN** into a free slot
+     (`pick_slot`: the one holding the prompt's start, else empty, else least recent), the slot's own `BT`/`BDONE`
+     lines after.
+   - The solo-vs-slot routing knobs: `SAGUARO_SLOT_KEEP` (`_slot_holding`: a conversation with a slot runs its solo
+     turn IN that slot), `SAGUARO_SLOT_SOLO` (`_solo_to_slot` + `main_held`: a lone request goes to an empty slot
+     while the main context holds another conversation), `SAGUARO_PARALLEL_SOLO` + `_may_go_solo` (a slot that
+     finds itself alone `BSTOP`s back to the solo path mid-reply), `SLOT_KEEP_MIN_TOKENS`/`SOLO_AGAIN_*`, and the
+     batch-admit fallback (`BADM <slot> 0 ram|solo`: the admission failed but the main session read it, so the
+     request continues in the solo session - 1.3.4's Paul's-P40 fix).
+   - This is what P3 reworks: every request goes to a slot (BGEN) from the start; the solo phase, the SLOT_KEEP
+     solo-turn rule, SLOT_SOLO and the mid-reply promotions retire.
+9. **Park/unpark.** `park_body`/`ParkFrom` (:12175, :12502) parks BOTH homes (`f.slot >= 0` -> the slot's sessions,
+   else the main ones); `park_tick`/`eidle_tick` run the elastic-idle parks; a parked conversation comes back
+   through the session dir / RAM cache into whichever home the next request reads it into (main: the GEN path's
+   restore; slot: BGEN's resume). The mechanisms are shared; the MOVES (main <-> slot, caused by the solo-vs-slot
+   routing) are what retires.
+10. **Vision.** `GENI` (main) and `BGENI` (slot) both exist; BGENI is read as `GENI 1` then copied into the slot
+    (:22744-22762), `sl.img` marks it (never matched by tokens alone, not cached); `picture_serial` gates a
+    picture request against the decoding slots; the per-cell rotary table (`mrope_host`, `slot_rope_set`,
+    :27773-27780) is per slot. Slots HAVE it.
+11. **Per-slot extras the inventory turned up** (already slot-side): `slot_turbo`, the checkpoint pool
+    (`ckpt_pool`), `slot_rope`, the slot's own sampling (`set_slot_sampling`), `bdone_stats`, the session-dir
+    turn tracking (`turn_slot`), `SAGUARO_SLOT_CKPT_MOVE` (checkpoints moving between slots).
+
+**Conclusion.** Every item the plan lists is either already slot-side (2-7, 9-11) or is the server-side
+solo-vs-slot routing itself (8) plus the main context's decode loop, which survives as (a) the `--batch 0` engine's
+only path and (b) the BGEN admission's prompt read (`GEN 1` -> `copy_to_slot`), which is a read, not a decode home.
+What only the main context keeps after P3: the GEN path for slotless engines, the prompt read, and the shared
+drafter (a slot without its own - no `--batch-mtp` - parks/restores the main drafter's K/V in its place,
+`park_draft`, :12186). The solo speed-ups a lone slot loses today are the MTP chain width and the in-place window
+shape - `SAGUARO_SOLO_IN_PLACE`, opt-in and forced off under `SAGUARO_PIPED_MTP` (:6667-6670) - which P2 makes the
+default and lets run beside the pipelined groups.
+
+## P2 - engine: the solo speed-ups on any lone slot (to come)
+
+## P3 - engine+server: every request to a slot (to come)
+
+## P4 - docs, changelog, the manager's card list (to come)
