@@ -346,8 +346,12 @@ In priority order:
    `mla_split_mma_kernel`, exl3 `tc::`, mm3 `tc::`, `sparse_attn_mma_kernel`, `mla_dec_wmma(+hg)`, `dsa_score_tc`,
    `index_score_wmma`, `gemm_iq_f16_grouped`, `set_tc`/`mx_set_tc` (silent/no-op/empty); and the trap sites
    `index_score_tc_kernel`, `attn_flash_f16`, draft `q8_tile`, expert tiers, pdsa, `q4k_mv`, DSA indexer (trap —
-   note pdsa/q4k_mv are already auto-disabled on sm_86/89/120 by their 149/144-160 KB opt-in caps). The C-class
-   pattern to copy: `qsa_block_topk_cluster` (qsa_select.cu:2307) and `expert_kernel` (moe_fused.cu:655).
+    note pdsa/q4k_mv are already auto-disabled on sm_86/89/120 by their 149/144-160 KB opt-in caps). The C-class
+    pattern to copy: `qsa_block_topk_cluster` (qsa_select.cu:2307) and `expert_kernel` (moe_fused.cu:655).
+    Note (review INFO-3): land §6.1's warning triage with or before this pass — the sites' files carry the
+    inventoried diagnostics (mm3_exl3.cu's #177-D; mm3_kernels.cu's #128-D ×8; qfn's iq_kernels.cu — home of
+    `gemm_iq_f16_grouped` in both trees — carries the #128-D/#177-D/#20199-D/#20058-D clusters, and native_mmvq.cu's
+    #128-D ×147 if the belt extends to qfn's native paths).
 6. **[docs]** CHANGELOG note: engines build for the card's own arch (qfn included, post-fix); moving a build image
    across arch generations is unsupported until item 5 lands.
 
