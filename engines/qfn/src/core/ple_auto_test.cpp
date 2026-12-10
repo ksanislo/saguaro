@@ -7,7 +7,10 @@
 // clamp FileExpertSource's what-fits path sizes the tier with (expert_source.hpp's clamp_resident_budget,
 // inline so this module links the one definition the engine's decision calls).  PLAN-ple-auto-oom2 adds the
 // stock config's real shape - no resident flag at all, the expert RAM being the ARENA's whole load - which
-// expert_source.hpp's expert_tier_want sizes for every shape, the decision counting it.  Run: ./ple_auto_test
+// expert_source.hpp's expert_tier_want sizes for every shape, the decision counting it.  PLAN-ple-locked-double-count
+// adds the plan's side, the LOCKED table: the review's LOW-1 - a mlocked table's pages are already out of the
+// pin-time reading, so the plan must not count them again (the double count printed an over-committed line on a
+// machine with room); the locked shape's want is the row cache's, and the plan fits.  Run: ./ple_auto_test
 #include "strata/core/ple_auto.hpp"
 #include "strata/core/expert_source.hpp"   // PLAN-ple-auto-oom: the tier's own clamp, the decision counts it with
 
@@ -339,6 +342,41 @@ int main() {
                   "the PLE cache gives way first, the tier (context) keeps its ask");
             check(p.said.find("host RAM plan") != std::string::npos,
                   "the plan says its line (the engine prints it beside the tier's)");
+        }
+        // The plan's side, the LOCKED shape (PLAN-ple-locked-double-count, the review's LOW-1): auto chose ram and
+        // mlock succeeded, so the table's pages are mlocked (unevictable) and the pin-time reading - what
+        // pin_cache_complement re-reads (expert_source.cpp's available_memory_bytes -> MemAvailable) - ALREADY
+        // excludes them.  The plan must NOT ask for the table's bytes again: generate.cpp counts them only when the
+        // table is UNLOCKED Mmap (the pin above, the rc2 shape, whose file-backed pages the reading still counts),
+        // so a locked table's want is the row cache's - the formula Direct keeps.  Pinned on the review's window:
+        // the decision saw ~26.7 GiB (the 16 below plus the 10.73 table, in [tier+table+margin, tier+2*table+margin)
+        // = [22.73, 33.46), the "~23-30 GiB-available box"), ram chosen, mlock OK; the pin-time reading is 16 GiB
+        // (the table already paid for) beside the 8 GiB named tier.  The plan fits - the machine with room stays
+        // "all as asked" - and the double count, pinned as the contrast, is the misleading line the fix removes.
+        {
+            const uint64_t table = 160003584ull * 72;        // 10.73 GiB, mlocked in RAM (the ram mode's table)
+            const uint64_t rowcache = (1ull << 20) * 90;     // the default row cache's want: 1,048,576 rows x 90 B
+            const uint64_t avail = 16 * G;                   // the pin-time reading, the locked table already out
+            hr::Wants w;
+            w.tier = 8 * G;          // the production shape's named tier
+            w.ple = rowcache;        // the locked table keeps the row cache's want, NOT the table's bytes
+            const hr::Plan fixed = hr::plan_host_ram(32 * G, avail, w);
+            check(!fixed.over, "the locked table's box: the plan fits once the table is not counted again (LOW-1)");
+            check(!fixed.ple.cut && !fixed.tier.cut,
+                  "no consumer is cut: the machine with room stays whole (the locked shape)");
+            check(fixed.ple.bytes == rowcache,
+                  "the PLE want is the row cache's, not the table's (the locked table is already paid for)");
+            check(fixed.said.find("all as asked") != std::string::npos,
+                  "the line says all as asked (the healthy locked shape)");
+            std::printf("ple_auto_test: locked table (plan side): %s\n", fixed.said.c_str());
+            // The double count, the bug's line: the SAME reading with the locked table's bytes counted again is
+            // over-committed, and the ple want absorbs the overage - the tier (context) cut cannot fire on an
+            // unchanged machine (the decision's own guarantee keeps the tier beside the table under available).
+            w.ple = table;
+            const hr::Plan dbl = hr::plan_host_ram(32 * G, avail, w);
+            check(dbl.over, "the double count: counting the locked table's bytes again over-commits the same reading");
+            check(dbl.ple.cut && !dbl.tier.cut && dbl.ple.bytes < table,
+                  "the ple want absorbs it (the misleading 'cut the PLE row cache'); the tier cut cannot fire");
         }
     }
 
