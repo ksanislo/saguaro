@@ -1335,6 +1335,15 @@ def qfn_ram_question(a, ram: float, experts_gib: float, tier, what: str, old: di
     return (int(budget - held) if below else None), menu, (budget if below else None)
 
 
+def qwen4_expert_gib(m: str, q: str, gguf=None) -> float:
+    """The routed experts the engine's RAM tier can hold - the stock config's one RAM arena of them all.  The Qwen4
+    RAM question's (qfn_ram_question) claim, NOT the fit's spill: the spill is what is left after the cards' VRAM,
+    and on a big card it is small.  The 1.3.6-rc1 gate's Paul box (a P40, 31 GB) spilled 1.43 GiB - under the 8 GiB
+    floor qfn_ram_question skips at - so the question was skipped and --ram-budget-gib never written, while the
+    engine loaded the 19.92 GiB arena and the kernel OOM-killed it (plan qfn-ram-tier-overcommit)."""
+    return Q4F.weights_gib(m, q, gguf=gguf) * (1.0 - Q4F.dense_fraction(m))
+
+
 def ram_budget_fixed(a, ram_gib: float, need_gib: float, what: str, why: str) -> None:
     """An engine that cannot run in less than it holds: where the RAM question would be asked (or --ram-budget-gib
     is given), say so instead - what it holds and why."""
@@ -11986,14 +11995,16 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     rec = Q4F.default_context(m, ctx_cards, quant=q, ram_gb=ram)
     ctx = choose_context(a, prev_ctx, cat["contexts"], rec)
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
-    # (the experts outside VRAM: one arena of them all; a smaller RAM answer caps them in a --resident-budget-gib tier)
-    spill = Q4F.fit(m, q, ctx_cards, ram, pc.get("backend") or "cuda", ctx=ctx).get("spill_gib") or 0.0
+    # (the engine's RAM tier: every routed expert, the stock shape's one arena of them all; a smaller RAM answer
+    # caps them in a --resident-budget-gib tier.  The question's claim is the expert set, not the fit's spill -
+    # qwen4_expert_gib, plan qfn-ram-tier-overcommit.)
+    experts = qwen4_expert_gib(m, q, gguf=own)
     stem = f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}"
     if ram < Q4F.min_ram_gib(q, ctx):    # (measured floors, LOWMEM-SIM.md ROUND 3: the engine's least at this context + the OS)
         warn(f"a {context_label(ctx)} context fills about {Q4F.min_ram_gib(q, ctx) - Q4F.OS_ALLOWANCE_GIB:.0f} GB of this PC's "
              f"{ram:.0f} GB with the model's least RAM tier (and {Q4F.OS_ALLOWANCE_GIB:.0f} GB left to the system): "
              "expect swapping or the engine stopped for lack of memory - a shorter context or more RAM")
-    a.qwen4_rb = qfn_ram_question(a, ram, spill, None, Q.shown("qwen4", f"{m}-{q}"),
+    a.qwen4_rb = qfn_ram_question(a, ram, experts, None, Q.shown("qwen4", f"{m}-{q}"),
                                   read_json(CN.locate(ROOT, stem)) or (prev if Q.qwen4_key(prev or {}) else {}),
                                   bare=Q4F.engine_floor_gib(q))
     if a.qwen4_rb[0] == "0.01" and ctx > 65536:   # (the bare-minimum RAM holds a 64K context, measured)

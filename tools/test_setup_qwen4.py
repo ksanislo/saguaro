@@ -641,6 +641,37 @@ class Setup(unittest.TestCase):
         self.assertEqual(tier, 8)
         self.assertIsNone(menu["recipe"]["top"])                       # (all of it: the page cache, no flag)
 
+    def test_the_ram_answer_is_written_on_pauls_box(self):
+        """plan qfn-ram-tier-overcommit part 2: the 1.3.6-rc1 gate's Paul box - 31 GB of RAM, a P40, Qwen4-35B-A3B
+        UD-Q4_K_XL.  set_up_qwen4 asked the RAM question with the fit's SPILL (1.43 GiB on that big card), under
+        qfn_ram_question's 8 GiB floor, so the question was skipped: `--setup --yes --ram-budget-gib 12` wrote no
+        --resident-budget-gib and no installer.ram_budget_gib, and the engine loaded the 19.92 GiB expert arena
+        until the kernel OOM-killed it.  The question's claim is the expert set (qwen4_expert_gib - what the stock
+        shape's one arena loads), so the question is asked, the answer written, and a later update keeps it."""
+        m, q = "35b-a3b", "ud-q4_k_xl"
+        experts = maya.qwen4_expert_gib(m, q)
+        spill = F.fit(m, q, [24.0], 31.0, "cuda", ctx=65536).get("spill_gib") or 0.0
+        self.assertLess(spill, maya.QFN_RAM_TIER_FLOOR_GIB)          # (the bug: the fit's spill is under the floor...)
+        self.assertGreater(experts, maya.QFN_RAM_TIER_FLOOR_GIB)     # (...the expert set is over it: the question is asked)
+        with contextlib.redirect_stdout(io.StringIO()):
+            # the bug, for contrast: the spill the old code passed skips the question even with the flag
+            self.assertEqual(maya.qfn_ram_question(args(yes=True, ram_budget_gib=12), 31.0, spill, None,
+                                                   "Qwen4", {}, bare=F.engine_floor_gib(q)), (None, None, None))
+            tier, menu, budget = maya.qfn_ram_question(args(yes=True, ram_budget_gib=12), 31.0, experts, None,
+                                                       "Qwen4", {}, bare=F.engine_floor_gib(q))
+        self.assertEqual((tier, budget), (8, 12.0))                  # (4 GiB held + the 8 GiB tier: --ram-budget-gib 12)
+        self.assertIsNotNone(menu)
+        # a later update keeps the answer the config already carries (--yes / Enter takes it)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tier2, _, budget2 = maya.qfn_ram_question(args(yes=True), 31.0, experts, None, "Qwen4",
+                                                      {"installer": {"ram_budget_gib": 12}},
+                                                      bare=F.engine_floor_gib(q))
+        self.assertEqual((tier2, budget2), (8, 12.0))
+        # and the config carries the tier and the answer
+        _, cfg, _ = self.write(m, q, 1, qwen4_rb=(tier, menu, budget))
+        self.assertEqual(cfg["args"][cfg["args"].index("--resident-budget-gib") + 1], "8")
+        self.assertEqual(cfg["installer"]["ram_budget_gib"], 12.0)
+
     def test_parallel_default_from_ram(self):
         """issue #2: a 2x T4 split with 252 GB of RAM and no --parallel got one answer at a time; now 8."""
         with mock.patch.object(maya, "mem_gb", return_value=(252.0, 240.0)):
