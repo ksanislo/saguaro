@@ -90,7 +90,7 @@ branch by FIX-REPORT `128974084`; this audit's base predates the fixes, so the r
 
 ### 3.2 maya / saguaro-glm (src/kernels/cuda + src/core + src/program)
 
-The plan says "src/glm"; no such directory exists — treated as the top-level engine (see §8 open questions).
+The plan says "src/glm"; no such directory exists — treated as the top-level engine (see §9 open question 1).
 
 | Path (file:line) | Device passes | Host selection | (a) | (b)/(c) | Verdict |
 |---|---|---|---|---|---|
@@ -365,7 +365,12 @@ In priority order:
 ## 9. Open questions
 
 1. The plan says "src/glm"; no such directory exists. Treated as the top-level maya/saguaro-glm engine
-   (`src/kernels/cuda` + `src/core` + `src/program`). Please confirm.
+   (`src/kernels/cuda` + `src/core` + `src/program`) — **confirmed** (review): src/ = artifact core ds4 hy4 ik2
+   kernels ling metal mm3 platform prefill program spec strata_fmt; the treatment matches the plan's intent; and
+   beyond the swept directories there is no sm_80+ path-selection code the table missed — no cp.async / mma.sync /
+   ldmatrix / wgmma anywhere in src/platform, src/spec, src/artifact, src/metal, engines/qfn/metal, bench or tests,
+   and the only `__CUDA_ARCH__` hits outside the sweep are the device-compile checks at
+   src/strata_fmt/sf_codecs.h:80/87 (no arch tier).
 2. Status of `saguaro/q1-qsa-tc-sm86`'s H-1/M-1/M-2 — **closed**: that branch's FIX-REPORT (`128974084`) closed all
    three (H-1: the i8v3 image guard HIP-guarded with `#if !defined(__HIPCC__)`; M-1: all/all-major expand to the
    compiler's list before the qfn arch filter; M-2: the `tools/test_qfn_cmake.py` `QfnArchList` regression test), and
