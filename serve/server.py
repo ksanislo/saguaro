@@ -9282,6 +9282,7 @@ def make_handler(svc: Service):
                 self._json(200, {"pull": svc.pull_slot().snapshot()})
 
         def _mapi_post(self, path: str):
+            from serve import qfn_engine as QE          # (lazy, as everywhere else in this file)
             try:
                 req = self._mapi_json()
                 if path == "/api/show":
@@ -9312,6 +9313,10 @@ def make_handler(svc: Service):
                 if self.answer_started:
                     raise
                 self._json(400, {"error": str(e)})
+            except QE.EngineStuck as e:                 # the engine is still releasing GPU/RAM - on Windows a
+                if self.answer_started:                 #  child stuck in ExitProcess holds the card: a 503 that
+                    raise                              #  says so, never a dropped connection (as /models/unload's
+                self._json(503, {"error": str(e)})      #  own handler answers the unload behind keep_alive 0)
 
         def _mapi_delete(self, req: dict):
             name = req.get("model") or req.get("name")

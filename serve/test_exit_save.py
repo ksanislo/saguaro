@@ -13,6 +13,7 @@ from contextlib import redirect_stdout
 from unittest import mock
 
 from serve import qfn_engine as QE
+from serve import test_models as TM        # (the Served harness: the real server on the mock engine, no GPU)
 
 
 class Budget(unittest.TestCase):
@@ -370,6 +371,29 @@ class StartGuard(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             e.restart(tries=3)
         self.assertEqual(init.call_count, 2)
+
+
+class UnloadStuck(TM.Served):
+    """An unload that finds the engine still releasing GPU/RAM (Windows: a child stuck in ExitProcess holds the
+    card) answers 503 with the one line at BOTH unload call sites - /models/unload's, and the Ollama /api's
+    keep_alive 0 behind it - never a dropped connection (REVIEW-RESULT finding 1's twin sites, nit 5)."""
+
+    def setUp(self):
+        super().setUp()
+        self.svc.model_management = True
+        self.stuck = QE.EngineStuck("Strata is still releasing GPU/RAM; retry unloading after it exits")
+
+    def test_models_unload_answers_503(self):
+        with mock.patch.object(self.svc, "unload", side_effect=self.stuck):
+            s, b = self.req("POST", "/models/unload", {})
+        self.assertEqual(s, 503)
+        self.assertIn("still releasing GPU/RAM", b["error"]["message"])
+
+    def test_ollama_keep_alive_zero_answers_503(self):
+        with mock.patch.object(self.svc, "unload", side_effect=self.stuck):
+            s, b = self.req("POST", "/api/chat", {"messages": [], "keep_alive": 0})
+        self.assertEqual(s, 503)
+        self.assertIn("still releasing GPU/RAM", b["error"])
 
 
 if __name__ == "__main__":
