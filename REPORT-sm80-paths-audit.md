@@ -19,9 +19,12 @@ as a recommended fix, not committed, because (i) it is not the shipped flow, (ii
 deferred the "src/ engine guard" decision to the manager, and (iii) host-gate changes cannot be GPU-verified on this
 machine (T4 sm_75 / P40 sm_61 / AMD / Metal only).
 
-All 107 top-level engine `.cu` files compile clean for sm_86 and sm_89 (0 errors; 1 pre-existing host-side warning),
-and all 95 qfn engine `.cu` files compile clean for both arches (§6). Criterion (b): every dynamic-smem site that can
-exceed 48 KB sets `cudaFuncSetAttribute` or is explicitly capped/gated (§5). Criterion (d): every `cp.async`/
+All 107 top-level engine `.cu` files compile for sm_86 and sm_89 with 0 errors, and all 95 qfn engine `.cu` files
+likewise: 0 errors everywhere; 76 (sm_86) / 77 (sm_89) top-level and 240 qfn pre-existing nvcc/host diagnostic lines,
+every one a benign class and none on an sm_80+ path-selection decision — inventoried with triage in §6.1 (the
+original "compile clean / 1 warning" wording was a harness counting bug, amended per the review). Criterion (b):
+every dynamic-smem site that can exceed 48 KB sets `cudaFuncSetAttribute` or is explicitly capped/gated (§5).
+Criterion (d): every `cp.async`/
 `ldmatrix` site is 16-B aligned; no misalignment found (§5).
 
 ## 1. Method
@@ -208,34 +211,90 @@ via `make -f CMakeFiles/<t>.dir/build.make --output-sync=line -j 20` (`scratch/c
 
 | Target | .cu files | sm_86 | sm_89 |
 |---|---|---|---|
-| maya_kernels | 37 | rc=0, 0 warn, 0 err | rc=0, 0/0 |
-| maya_engine | 9 | rc=0, 0/0 | rc=0, 0/0 |
+| maya_kernels | 37 | rc=0, 24 warn, 0 err | rc=0, 24/0 |
+| maya_engine | 9 | rc=0, 3/0 | rc=0, 3/0 |
 | maya_core | 2 | rc=0, 0/0 | rc=0, 0/0 |
 | maya_prefill | 2 | rc=0, 0/0 | rc=0, 0/0 |
 | maya_mmq | 20 | rc=0, 0/0 | rc=0, 0/0 |
-| ik2_kernels | 3 | rc=0, 0/0 | rc=0, 0/0 |
-| saguaro-ik2 | 2 | rc=0, 0/0 | rc=0, 0/0 |
-| maya-ds4 | 7 | rc=0, 0/0 | rc=0, 0/0 |
-| maya-hy4 | 5 | rc=0, **1 warn**, 0 err | rc=0, **1 warn**, 0 err |
-| saguaro-ling | 10 | rc=0, 0/0 | rc=0, 0/0 |
-| maya-mm3 | 10 | rc=0, 0/0 | rc=0, 0/0 |
-| **total** | **107** | **0 errors, 1 warn** | **0 errors, 1 warn** |
+| ik2_kernels | 3 | rc=0, 3/0 | rc=0, 4/0 |
+| saguaro-ik2 | 2 | rc=0, 6/0 | rc=0, 6/0 |
+| maya-ds4 | 7 | rc=0, 2/0 | rc=0, 2/0 |
+| maya-hy4 | 5 | rc=0, **14 warn**, 0 err | rc=0, **14 warn**, 0 err |
+| saguaro-ling | 10 | rc=0, 5/0 | rc=0, 5/0 |
+| maya-mm3 | 10 | rc=0, 19/0 | rc=0, 19/0 |
+| **total** | **107** | **0 errors, 76 warn** | **0 errors, 77 warn** |
 
-The single warning is pre-existing and arch-independent (host C++ in a lambda):
-`src/hy4/hy4_model.cu:8773: warning: control reaches end of non-void function [-Wreturn-type]`.
+0 errors everywhere (rc=0 on every target/arch, re-verified with `\berror\b` over every log). The one gcc-format
+line (`src/hy4/hy4_model.cu:8773: warning: control reaches end of non-void function [-Wreturn-type]`) is one of
+maya-hy4's 14 diagnostics — its device-side twin (#940-D, same site, ×2) sits in the same logs. Full inventory,
+cause and triage: §6.1.
 
 ### engines/qfn (scratch/qfn-sm86, scratch/qfn-sm89; `-DSAGUARO_GGML_DIR=scratch/llamacpp` @ pin 3cf03257)
 
 | Target | .cu files | sm_86 | sm_89 |
 |---|---|---|---|
-| strata_kernels | 59 | rc=0, 0 warn, 0 err | rc=0, 0/0 |
+| strata_kernels | 59 | rc=0, 232 warn, 0 err | rc=0, 232/0 |
 | strata_core | 2 | rc=0, 0/0 | rc=0, 0/0 |
-| strata_engine | 1 | rc=0, 0/0 | rc=0, 0/0 |
+| strata_engine | 1 | rc=0, 4/0 | rc=0, 4/0 |
 | strata_kq | 6 | rc=0, 0/0 | rc=0, 0/0 |
-| strata_mmq | 21 | rc=0, 0/0 | rc=0, 0/0 |
+| strata_mmq | 21 | rc=0, 4/0 | rc=0, 4/0 |
 | strata_mmq_w4a4 | 1 | rc=0, 0/0 | rc=0, 0/0 |
 | strata_prefill | 5 | rc=0, 0/0 | rc=0, 0/0 |
-| **total** | **95** | **0 errors, 0 warn** | **0 errors, 0 warn** |
+| **total** | **95** | **0 errors, 240 warn** | **0 errors, 240 warn** |
+
+### 6.1 Warning inventory (amended per REVIEW-RESULT HIGH-1)
+
+The original §6 read "0 warn" nearly everywhere (only maya-hy4 showed "1 warn"), yet 11 of the 18 targets carry
+diagnostics in both arches. Cause: a harness bug — `scratch/compile_engines.py:41` counted only `warning:` (the gcc
+format) and was blind to nvcc's `warning #NNN-D:` diagnostics, so every per-target summary line read
+`warning_lines=0` and the table above inherited that. The counts
+here are recounted directly from the logs (Remark lines excluded); the harness regex is fixed in `scratch/`
+(gitignored, so the fix itself is not a commit) and verified against these logs: 76/77 top-level + 240/240 qfn.
+The error side was always right: rc=0 and 0 errors on every target/arch.
+
+Per-arch totals: **316 (sm_86) / 317 (sm_89)** diagnostic lines across the 202 files. Classes (identical per arch
+unless noted):
+
+| Class | Count | Sites |
+|---|---|---|
+| #128-D loop is not reachable | 215 | qfn strata_kernels 207: native_mmvq.cu:1259 ×147, native_bf16.cu:206 ×32, iq_kernels.cu:5583 ×10 / :4140 ×4 / :4059 ×4 / :3922 ×2 / :3811 ×2, qsa_decode_attn.cu:561 ×2 / :127 ×2, dflash2.cu:313 ×2; maya-mm3 8: mm3_kernels.cu:1061 ×4 / :1210 ×4 |
+| #177-D declared but never referenced | 65 (sm_86) / 66 (sm_89) | maya_kernels 22 (exl3.cu:2175 ×11 + 10 singles); maya_engine 1 (glm_fast_path.cu:10737); ik2_kernels 3/4 — the sm_89 extra is ik2_kernels.cu:79 `float_to_bits`, arch-dependent: the fp8 software fallback is unused on the ≥890 pass where the intrinsic is used, consistent with §3.4's fp8 row; saguaro-ik2 6 (ik2_main.cu); maya-ds4 2 (ds4_kernels.cu:4559/:4793); maya-hy4 5 (hy4_kernels.cu:1326 ×2 / :2942 ×2, hy4_model.cu:8845); saguaro-ling 4 (hy4_kernels.cu — ling compiles that shared source); maya-mm3 1 (mm3_exl3.cu:2448); strata_kernels 17; strata_mmq 4 (moe_fused_iq.cu:109/1328/1336/1339) |
+| #549-D used before its value is set | 4 | glm_fast_path.cu:5845 ×2 (maya_engine), glm_fast.cu:6809 ×2 (maya_kernels) — triage below |
+| #3012-D deprecated volatile destination | 12 | mm3_os.hpp:168 (maya-mm3 ×8, maya-hy4 ×4) |
+| #550-D set but never used | 5 | hy4_vision.cu:454, hy4_kernels.cu:754 (maya-hy4 ×2; the latter also in saguaro-ling ×1); qsa_select.cu:2370, dflash2.cu:522 (qfn ×2) |
+| #940-D missing return statement | 2 | hy4_model.cu:8773 — the device-side twin of the one gcc line |
+| #611-D partial virtual override | 4 | expert_source.hpp:759/:1393 ×2 each (`prefetch` only partially overridden in FileExpertSource / ArenaExpertSource) |
+| #225-D format string ends before argument | 2 | mm3_tp.cu:1312 — triage below |
+| #63-D shift count is too large | 1 | qsa_select.cu:2413 — triage below |
+| #20199-D unrecognized #pragma in device code | 3 | iq_kernels.cu:3939 ×2, verify_kernels.cu:330 |
+| #20058-D #pragma unroll must precede a loop | 2 | iq_kernels.cu:5198 |
+| gcc -Wreturn-type | 1 | hy4_model.cu:8773 |
+
+Every class is benign: unused code, dead loops / dead branches at some template instantiations, a deprecated
+volatile, pragma placement, partial virtual overrides, conservative lambda dataflow, and a debug format string.
+None is on an sm_80+ path-selection decision; none changes an A/B/C verdict or the fix list. (The review's
+approximate totals ~317/~318 differ by one from the exact recount: its maya-hy4 breakdown counted 6×#177-D where
+the logs carry 5.)
+
+Triage (per the review's HIGH-1 item 4):
+
+- **qsa_select.cu:2413 (#63-D)** — confirmed in-bounds on every live path. `topk_split_hist_kernel` is instantiated
+  only for P ∈ {0,1,2,3} (:2597-2600); the shift `24 - 8*(P-1)` is 16/8/0 for P ≥ 1, and the `if (P > 0)` guard
+  excludes P=0 at runtime. The diagnostic fires only on the dead P=0 instantiation, where the constant folds to 32.
+  No code change owed.
+- **#128-D clusters** — confirmed dead-instantiation shapes, not path issues: native_mmvq.cu:1259 is the
+  `for (l = 0; l < NW - 1; ...)` partials loop, dead at NW=1 (×147 across instantiations); native_bf16.cu:206
+  likewise; qsa_decode_attn.cu:127 is the `reduce12_gfx906` body after `if constexpr (G == 8) return` (dead at
+  G==8); mm3_kernels.cu:1061/1210 are `for (h = wp; h < kG; h += 4)` unreachable where wp ≥ kG is provable.
+- **glm_fast_path.cu:5845 (#549-D, `w_rq`)** — confirmed conservative: `w_rq` is a stack array read inside the
+  `win_flush` lambda under `w_n > 0`; the only write (:6227) precedes every call at runtime (`w_n` is incremented
+  only after the write), so the compiler cannot prove the element is set across the lambda capture. Host-side
+  request plumbing, no device-path impact. Same class: glm_fast.cu:6809 (`prof_h`, a static whose initializing
+  lambda registers the atexit callback that reads it — the callback runs after initialization).
+- **mm3_tp.cu:1312 (#225-D)** — confirmed: the VRAM debug dump's `snprintf` has 20 format specifiers and 21
+  arguments; the trailing `(size_t) 0` is extra and ignored (defined behavior for a variadic function). Cosmetic:
+  the fields from `tp=` on print shifted (a dropped `prompt=` specifier left its argument behind). Debug line
+  only; no safety or path impact.
 
 ## 7. Fix list (recommended; nothing committed, and why)
 
