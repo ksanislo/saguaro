@@ -25431,9 +25431,13 @@ struct Model::Impl {
         static const char* unknown = "?";
         if (kname == nullptr) return unknown;
         const char* nm = unknown;
+#if CUDART_VERSION >= 12030   // cudaKernel_t / cudaGetKernel arrived in CUDA 12.3 (the kernel-handle family, cudaFuncGetName's own); below it the findings stay anonymous, as before the graphs port
         cudaKernel_t kf = nullptr;
         if (cudaGetKernel(&kf, stub) != cudaSuccess || kf == nullptr) return unknown;
         kname(&nm, kf);
+#else
+        (void) stub;
+#endif
         return nm;
     }
     bool graphs_refill(GraphMem& m, const graphs::Journal& src) {
@@ -25625,6 +25629,7 @@ struct Model::Impl {
                     if (j < m.cap.size()) continue;   // (a kernel the journal knows: not an orphan)
                     ++shown;
                     const char* nm = "?";
+#if CUDART_VERSION >= 12030   // cudaKernel_t / cudaGetKernel arrived in CUDA 12.3 (the kernel-handle family, cudaFuncGetName's own); below it the orphans stay anonymous, as before the graphs port
                     // (the kernel's own name, asked of the runtime's kernel handle through the driver's
                     //  cuKernelByName - dlopened, the engine's own pattern for driver functions)
                     using NameFn = int (*)(const char**, const void*);
@@ -25639,6 +25644,7 @@ struct Model::Impl {
                     cudaKernel_t kf = nullptr;
                     if (kname != nullptr && cudaGetKernel(&kf, kns[u].p.func) == cudaSuccess && kf != nullptr)
                         kname(&nm, kf);
+#endif
                     std::fprintf(stderr, "saguaro ds4: graphs match: an orphan node: kernel %llx (%s), grid %ux%u, block %u, "
                                  "smem %zu\n", (unsigned long long) fb, nm, kns[u].p.gridDim.x, kns[u].p.gridDim.y,
                                  kns[u].p.blockDim.x, kns[u].p.sharedMemBytes);
