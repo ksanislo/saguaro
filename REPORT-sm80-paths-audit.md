@@ -78,7 +78,7 @@ branch by FIX-REPORT `128974084`; this audit's base predates the fixes, so the r
 | `expert_kernel` (MoE) prefill/moe_fused.cu:229 (800/750 tiers) | 800/750 | host checks `fa.ptxVersion ≥ (cc≥80 ? 80 : 75)` (:655) + 56.25 KB GU opt-in + occupancy | **C** ✓ | attr ✓ | C |
 | `native_kernel` (MoE IQ) prefill/moe_fused_iq.cu:159 (800/750 tiers, `ASTAGES_DEV`) | 800/750 | host checks `fa.ptxVersion ≥ 75` (:1220) + device major ≥8 (or Turing opt-in) | **C-ish** ✓ (stale 75 image runs the real 750 tier; host passes 4-stage smem but the 750 path uses 2 — wasteful, correct) | attr ✓ | C |
 | `gdn_rec_kh_kernel` prefill/kernels.cu:759 (`STRATA_GDN_CP_ASYNC` ≥800, plain copy below — real fallback) | 800/750 | `gdn_keyhead_ok` :861 device ≥8 or sm75 opt-in + occupancy | **A** ✓ | attr ✓ | A |
-| `gr_down_multi`/`gr_down_staged` fused_gr.cu:978/373 (`cp_async16` :931 ≥800, float4 copy below) | 800/750 | per-device | **A** ✓ | multi 80 KB dyn, opt-in-capped + attr ✓; staged 10 KB | A |
+| `gr_down_multi`/`gr_down_staged` fused_gr.cu:313/979 (`cp_async16` :931 ≥800, float4 copy below) | 800/750 | per-device | **A** ✓ | multi 80 KB dyn, opt-in-capped + attr :1086-1118 ✓; staged ~10 KB/token + attr past 48 KB :1120-1134 | A |
 | `qsa_attend_kernel` qsa.cu:676 | opt-in per device, runtime limit checked | ✓ | attr ✓ | C |
 | `sampler_greedy_cluster_kernel` sampler.cu:220 (traps <900) | ≥900 | device ≥9 + `ptxVersion ≥ 90` + `binaryVersion ≥ 90` (:1221) + occupancy | **C** ✓ | — | C |
 | verify PDL `gpu_stamp_kernel` verify_kernels.cu:1731 | ≥900 | device ≥9 + ptx/binary ≥90 (:1733, :1761) + env | **C** ✓ | — | C |
