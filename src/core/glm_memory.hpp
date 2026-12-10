@@ -442,4 +442,14 @@ inline int64_t glm_kv_ring_backed(int64_t pos, int kpool, int64_t ring_slots, in
     return std::min(ring_slots, std::max(kGlmKvRingStartSlots, stepped));               // the floor, then the ring
 }
 
+// #8 (ksanislo/saguaro): the elastic contexts' budget rule, the one both grow paths ask by (glm_multi.cu's
+// el_grow_room, called by seq_reserve_all and by seq_grow): a context that grows `more` bytes over the `backed`
+// its part already holds is short by exactly backed + more - budget when that passes the budget, and owes the
+// expert pool nothing under it (0 - the pool is not asked, and a size_t subtraction can never underflow here).
+// The pool gives exactly this (pool_give), so a grow the budget stopped borrows the same amount an up-front
+// reservation would have asked for.  Pure arithmetic, checked without a card in tests/glm_memory_test.cpp.
+inline size_t el_pool_short(size_t backed, size_t more, size_t budget) {
+    return backed + more > budget ? backed + more - budget : 0;
+}
+
 }  // namespace maya::core::glmfast
