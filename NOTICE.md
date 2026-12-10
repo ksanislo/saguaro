@@ -23,4 +23,11 @@ https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): the byte-range patch's logic
 blk.40 range, the ranged download, the two sha256 checks, the in-place patch and its read-back), adapted to this
 project's catalog, tables and records.
 
+DeepSeek's `--mmap-experts auto` part copy carries Project Maya's PR 1649 (router0mail;
+https://github.com/mw00/project-maya; MIT License, Copyright (c) the Project Maya contributors): the decision rule
+(`copy_part_auto`, `kAutoPartMin` in src/ds4/ds4_prompt_mem.hpp) and its test block (tests/ds4_prompt_mem_test.cpp)
+are the PR's, and src/ds4/ds4_model.cu's `copy_experts` wiring (the budget, the start line and the flow's DMA of the
+copies) adapts the PR's hunks to this tree - opt-in behind `SAGUARO_DS4_COPY_PART=1`, default off, where upstream's
+is on with `--mmap-experts auto`.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

@@ -1876,6 +1876,8 @@ until it is measured.
 | Setting | Default | |
 | --- | --- | --- |
 | `SAGUARO_DS4_COPY_ALL` | none beside an integrated GPU | `1`: `--mmap-experts auto` copies them when they fit, as on a discrete GPU; `0`: auto never copies (on any GPU) |
+| `SAGUARO_DS4_COPY_PART` | off | `1`: `--mmap-experts auto` when not every CPU-lane expert fits copies the most-routed part (sized as `--mmap-experts off` sizes it) when the RAM the process can get holds at least `SAGUARO_DS4_COPY_PART_MIN` of their bytes - the rest read in place - and the prompt path DMAs the copies from where they lie unless `SAGUARO_DS4_FLOW_DIRECT=0`. The same expert bytes either way, so the answers do not move. Not beside an integrated GPU, nor with `SAGUARO_DS4_COPY_ALL=0`. (Project Maya's PR 1649, ported; opt-in until measured on ours - a small part cost decode on 32 / 64 GB of RAM there) |
+| `SAGUARO_DS4_COPY_PART_MIN` | `0.80` | with `SAGUARO_DS4_COPY_PART=1`: the share of the CPU lane's expert bytes the RAM must hold for the part copy; above `1`: never a part, all or none as before. On 128 GB beside one R9700 (111 of 117 GB copied) every turn's first token came 7-20 % sooner with the same decode (Project Maya #1075) |
 | `SAGUARO_DS4_UMA_FREE` | off | `1`: an integrated NVIDIA GPU on Linux places by MemAvailable less `SAGUARO_DS4_UMA_HEADROOM_GIB` when that is larger than the driver's free memory |
 | `SAGUARO_DS4_UMA_HEADROOM_GIB` | 6 | with `SAGUARO_DS4_UMA_FREE=1`: the RAM left to the rest of the system (GiB) |
 
