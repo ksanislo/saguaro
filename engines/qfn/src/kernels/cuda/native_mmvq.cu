@@ -3442,8 +3442,8 @@ constexpr IlRows kIlRows_61[] = {
     // Q8_0 (SAGUARO_SM61_Q8IL, the batched decode rows): 2 rows a warp wherever n_out >= 2048 (the measured 61
     // cells' home), small matrices keep native_mmvq's kernels.  Not card-measured yet - every cell is bitwise
     // native_mmvq (q8il_rows_test here, mmvq_il_parity's Q8_0 cases on the card), so this row is speed alone:
-    // retune it with mmvq_il_parity --bench --emit-table on the P40, or turn the whole type off with
-    // SAGUARO_SM61_Q8IL=0.  No other card has Q8_0 rows, so only 6.1 takes this kernel by default.
+    // retune it with mmvq_il_parity --bench --emit-table on the P40.  1.3.6 ships Q8_0 IL off on sm_61 (the
+    // p40-nonfinite-136 blocker), so these rows apply only under SAGUARO_SM61_Q8IL=1; no other card has Q8_0 rows.
     {8,  {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q8_0
 };
 // RTX 30-series (sm_86), 143-dense: read off mmvq_il_parity --bench --emit-table on an RTX A4000 with the engine's real
@@ -3501,8 +3501,9 @@ constexpr IlRows58 kIlRows58_120[] = {   // 4 = 2 rows a warp here (launch_il_ro
 };
 // Pascal (sm_61) for 5..8 columns (the verify window past four rows), Q8_0 only, SAGUARO_SM61_Q8IL: the same
 // 2-rows-a-warp default as its 2..4-column cells, small matrices 0.  A design default off-card, speed only
-// (bitwise native_mmvq, mmvq_il_parity's Q8_0 cases T 5-8); SAGUARO_SM61_Q8IL=0 keeps native_mmvq's kernels and
-// SAGUARO_MMVQ_IL_WIDE=0 turns the whole 5..8-column path off.  No other card has 5..8-column Q8_0 rows.
+// (bitwise native_mmvq, mmvq_il_parity's Q8_0 cases T 5-8); 1.3.6 ships Q8_0 IL off on sm_61, so these rows apply
+// only under SAGUARO_SM61_Q8IL=1, and SAGUARO_MMVQ_IL_WIDE=0 turns the whole 5..8-column path off.  No other card has
+// 5..8-column Q8_0 rows.
 constexpr IlRows58 kIlRows58_61[] = {
     {8, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q8_0 (4 = 2 rows a warp)
 };
@@ -3542,10 +3543,23 @@ bool il_t1_on() { static const bool on = il_env_on("SAGUARO_MMVQ_IL_T1"); return
 bool il_q3k_on() { static const bool on = il_env_on("SAGUARO_MMVQ_IL_Q3K"); return on; }
 // Pascal (sm_61, the P40): Q8_0 joins the interleaved multi-row family for the verify window's batched rows (the
 // decoding chats + MTP draft rows): one weight-block load, one dp4a chain per column, bitwise the per-row kernel
-// (q8il_rows_test off-card, mmvq_il_parity's Q8_0 cases on the card).  Default ON on 6.1 (the arch-kernels rule:
-// on for its arch, =0 opts out); only 6.1 has a Q8_0 table, so whatever this says no other card takes the kernel
+// (q8il_rows_test off-card, mmvq_il_parity's Q8_0 cases on the card).
+//
+// 1.3.6 rc1 blocker (p40-nonfinite-136): ON by default on sm_61 this kernel made the P40's logits non-finite at every
+// position - a prompt window at 0, a decode window at 29, every request - while 1.3.5, with no Q8_0 IL path, is fine.
+// The manager's bisect isolated it: SAGUARO_SM61_Q8IL=0 makes the greedy output bitwise 1.3.5's.  The arithmetic is
+// the per-row kernel's own (q8il.hpp's q8il_dot is small_q8_dot's expression, and q8il_rows_test pins the batched
+// walk and a byte-wise scalar reference bit for bit), and a bounded int32 dot plus two fp16 block scales cannot yield
+// a non-finite, so the cause is this card's execution of the batched kernel, not the math.  Paul's box is the only
+// sm_61 build path and it builds with CUDA 12.0 (CUDA 13 dropped sm_61), so a codegen fix can be neither reproduced
+// nor verified on this cardless box.  Q8_0 IL therefore ships default OFF on sm_61 for 1.3.6: unset or =0 keeps Q8_0
+// on native_mmvq's per-row kernels (bitwise 1.3.5), =1 opts the kernel back in (the SAGUARO_SM61_Q8ROWS1 idiom) for
+// the manager's on-card investigation and retune.  Only 6.1 has a Q8_0 table, so no other card takes the kernel
 // unless a test names rows for type 8 with SAGUARO_MMVQ_IL_ROWS / native_mmvq_il_tune.
-bool sm61_q8il_on() { static const bool on = il_env_on("SAGUARO_SM61_Q8IL"); return on; }
+bool sm61_q8il_on() {
+    static const bool on = [] { const char* v = std::getenv("SAGUARO_SM61_Q8IL"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 struct IlArch { int cc; const IlRows* t; size_t n; };
 constexpr IlArch kIlArch[] = {
     {60, kIlRows_60, sizeof(kIlRows_60) / sizeof(IlRows)},   // Pascal GP100: measured on a Tesla P100
@@ -3694,7 +3708,7 @@ void q8il_note() {
     const int cc = il_cc();
     char card[12] = "sm61";
     if (cc != 61) std::snprintf(card, sizeof card, "cc%d", cc);
-    const char* why = cc == 61 ? " (SAGUARO_SM61_Q8IL=0 turns it off)"
+    const char* why = cc == 61 ? " (SAGUARO_SM61_Q8IL=1 opts it in; 1.3.6 ships it off on sm_61)"
                                : " (a test's SAGUARO_MMVQ_IL_ROWS / native_mmvq_il_tune, not this card's table)";
     if (n == 0)
         std::fprintf(stderr, "saguaro q8 rows %s: on - batched Q8_0 decode rows run the interleaved dp4a kernel%s\n",

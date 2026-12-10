@@ -318,6 +318,12 @@ int check_tables() {
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     const bool emit = bench && argc > 2 && std::string(argv[2]) == "--emit-table";
+    // 1.3.6 ships Q8_0 IL off by default on sm_61 (the p40-nonfinite-136 blocker); this parity tool verifies the =1
+    // opt-in path - the sm_61 Q8_0 table (check_tables) and the kernel's on-card bitwise/finiteness (run_case, whose
+    // rows 1/2/4 cases drive the kernel through native_mmvq_il_tune and whose r=0 case takes the table) - so it names
+    // the switch for the whole run.  sm61_q8il_on() reads the env once (a function-local static), so this must precede
+    // the first type-8 native_mmvq_il_rows_for call, which check_tables makes.
+    setenv("SAGUARO_SM61_Q8IL", "1", 1);
     cudaStream_t s;
     cudaStreamCreate(&s);
     int bad = 0;
