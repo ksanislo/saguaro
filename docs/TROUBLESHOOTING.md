@@ -96,7 +96,7 @@ speed lines; nothing is sent anywhere by itself. The engine's own log is `saguar
   outside the engine's exact WMMA list, and before 1.3.6 a hand-built mixed-architecture build (a
   `CMAKE_HIP_ARCHITECTURES` list carrying a WMMA arch beside them) picked the tensor-core kernel by name prefix -
   whose device code is a trap outside the list. Fixed in 1.3.6: the pick is the exact list, such a card runs the
-  portable F32 kernel and the log says so once. Setup never builds for those parts; the Qwen3.8 / Flash-Next and
+  portable F32 kernel; the pick is silent. Setup never builds for those parts; the Qwen3.8 / Flash-Next and
   Inkling 2 engines refuse such a start outright (`this build has no kernels for ...`)
   ([AMD_SAGUARO.md](AMD_SAGUARO.md)).
 - **A switch the card cannot run is ignored, and the log says so once:** `SAGUARO_GDN_CHUNK is not available on

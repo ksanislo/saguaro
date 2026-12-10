@@ -369,7 +369,7 @@ of 0.009-0.020), and the top-1 accuracy and log-likelihood on the prompts' own n
 
 The tensor-core kernels are picked by an exact architecture list - gfx1100, gfx1101, gfx1102, gfx1150, gfx1151,
 gfx1200, gfx1201 - not the `gfx11` / `gfx12` name prefix: a card outside the list (a `gfx1103` or `gfx1152` part,
-which only a hand-set `CMAKE_HIP_ARCHITECTURES` build reaches) runs the portable F32 kernel and the log says so once.
+which only a hand-set `CMAKE_HIP_ARCHITECTURES` build reaches) runs the portable F32 kernel; the pick is silent.
 Before 1.3.6 the prefix picked the tensor-core kernel there and such a card died on the first prompt - the kernel's
 device code is a trap outside the list. The Hy4 engine shares the pick; the Qwen3.8 / Flash-Next and Inkling 2
 engines refuse such a start outright (`this build has no kernels for ...`).
