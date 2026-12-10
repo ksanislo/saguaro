@@ -2174,6 +2174,13 @@ class StrataEngine:
             self.proc.wait(timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        if self.proc.poll() is None:
+            # still running after the kill and the wait - on Windows a child stuck in ExitProcess whose
+            # TerminateProcess was refused, still holding the card: starting a second engine here would put
+            # two on one card.  Say so (an EngineDied, so every handler answers it with a clean 503), and let
+            # a later request try once this one has exited (upstream basalt c9b7991e5; the QFN driver guards
+            # the same shape in serve/qfn_engine.py)
+            raise EngineDied("the engine is still releasing GPU/RAM; retry starting after it exits")
         wait_gpu_release(self.proc.pid)
         with self._routes_lock:                         # requests still waiting on the dead one: it is gone
             for q in self._routes.values():
@@ -9216,7 +9223,12 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "model not found"}})
                 return
             if op == "unload":
-                state = svc.unload()
+                from serve import qfn_engine as QE          # (lazy, as everywhere else in this file)
+                try:
+                    state = svc.unload()
+                except QE.EngineStuck as e:                 # the engine is still releasing GPU/RAM - on Windows a
+                    self._json(503, {"error": {"message": str(e)}})   #  child stuck in ExitProcess holds the card:
+                    return                                  #  a 503 that says so, never a dropped connection
                 if state == "busy":
                     self._json(409, {"error": {"message": "a request is running or waiting; unload when idle"}})
                 elif state == "unsupported":
@@ -9296,6 +9308,7 @@ def make_handler(svc: Service):
                 self._json(200, {"pull": svc.pull_slot().snapshot()})
 
         def _mapi_post(self, path: str):
+            from serve import qfn_engine as QE          # (lazy, as everywhere else in this file)
             try:
                 req = self._mapi_json()
                 if path == "/api/show":
@@ -9326,6 +9339,10 @@ def make_handler(svc: Service):
                 if self.answer_started:
                     raise
                 self._json(400, {"error": str(e)})
+            except QE.EngineStuck as e:                 # the engine is still releasing GPU/RAM - on Windows a
+                if self.answer_started:                 #  child stuck in ExitProcess holds the card: a 503 that
+                    raise                              #  says so, never a dropped connection (as /models/unload's
+                self._json(503, {"error": str(e)})      #  own handler answers the unload behind keep_alive 0)
 
         def _mapi_delete(self, req: dict):
             name = req.get("model") or req.get("name")

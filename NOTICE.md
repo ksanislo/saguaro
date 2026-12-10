@@ -158,4 +158,10 @@ Copyright (c) the PolyStrata contributors - https://github.com/simplexai-labs/Po
 hold is an event-level filter over their parser's events, ours the parser's own hold at its malformed-call path;
 the file names its source in the comments.
 
+The Windows serve-shutdown fixes in serve/qfn_engine.py and serve/server.py (never closing a pipe a reader thread
+still blocks on, waiting out a kill TerminateProcess refused on a child stuck in ExitProcess, and never starting a
+second engine beside one that has not ended) port the idea of Project Basalt's fixes (jesdga95/basalt, commits
+720f7f35c and c9b7991e5; MIT License, Copyright (c) 2026 Jesús Gulfo -
+https://github.com/jesdga95/basalt): the shapes were re-implemented for this tree's drivers, no code copied.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
