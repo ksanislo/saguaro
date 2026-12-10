@@ -63,7 +63,9 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/qfn_prefetch.hpp"
 #include "strata/core/pinned.hpp"
+#include "strata/platform/gpu_numa.hpp"
 #include "strata/platform/numa.hpp"
+#include "strata/platform/numa_cpus.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
@@ -6223,6 +6225,65 @@ int main(int argc, char** argv) {
             numa_layer_nodes = strata::platform::numa_layer_nodes(g.n_layers, split_at, nodes);
         }
     }
+    // SAGUARO_NUMA_CARD=1 (opt-in; port of PolyStrata PR 607's GPU-node bind): THIS thread - the one that drives and
+    // launches the cards - bound to the NUMA node the cards hang off, before the expert arena, the CPU pool and every
+    // later thread exists: they inherit this mask, so the arena's loaders first-touch their pages on the card's node
+    // and the driver's callback thread warms up beside it (0.1.43.1's warm-up above runs under it once the pool is
+    // up).  The decision is gpu_numa.hpp's - every participating card on ONE node (a layer split, the helper caches,
+    // the P2P peer included: cards across nodes stay unbound), the node allowed by Mems_allowed_list, holding at
+    // least one of the process's CPUs - and every refusal is a no-op.  The pool's workers still pin themselves to
+    // their own cores (SAGUARO_NUMA_POOL/SPLIT place them; the split's own decision is the pool's), so `threads` is
+    // the one thread being bound.  Thread placement only: the same bytes, the same tokens.  Off unless the switch
+    // says 1; a single-node box, Windows and the Metal build never get here.
+#if defined(__linux__)
+    if (strata::platform::is_gpu_numa_card_on(std::getenv("SAGUARO_NUMA_CARD"))) {
+        std::vector<int> bind_devs = {primary_device};
+        if (multi_gpu && !split_same)
+            for (const auto& st : stages) bind_devs.push_back(st->dev);
+        for (int r = 0; r < 3; ++r)
+            if (o.expert_cache_remote[(size_t) r] > 0 && remote_dev[r] >= 0) bind_devs.push_back(remote_dev[r]);
+        if (o.peer_device >= 1) bind_devs.push_back(o.peer_device);
+        strata::platform::GpuNumaBindInput in{};
+        in.enabled = true;
+        in.threads = 1;
+        in.gpu_nodes.reserve(bind_devs.size());
+        for (const int d : bind_devs) in.gpu_nodes.push_back(strata::core::device_numa_node(d));
+        in.node_allowed_cpus = strata::platform::numa_allowed_cpus_by_node();
+        {
+            std::string status;
+            if (FILE* f = std::fopen("/proc/self/status", "r")) {
+                char buf[4096];
+                while (std::fgets(buf, sizeof buf, f)) status.append(buf);
+                std::fclose(f);
+            }
+            in.mems_known = strata::platform::parse_proc_status_mems_allowed(status.c_str(), in.mems_allowed);
+        }
+        const strata::platform::GpuNumaBindDecision dec = strata::platform::decide_gpu_numa_bind(in);
+        std::string card_nodes;
+        for (size_t i = 0; i < bind_devs.size(); ++i) {
+            if (i > 0) card_nodes += ", ";
+            card_nodes += "CUDA" + std::to_string(bind_devs[i]) + " node " + std::to_string(in.gpu_nodes[i]);
+        }
+        if (dec.node >= 0 && strata::platform::pin_this_thread(in.node_allowed_cpus[(size_t) dec.node])) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_NUMA_CARD: the engine's thread is bound to NUMA node %d "
+                                 "(%s); the threads it starts inherit the node, the CPU pool's workers keep their own "
+                                 "pins\n", dec.node, card_nodes.c_str());
+        } else if (dec.node >= 0) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_NUMA_CARD: the bind to NUMA node %d was refused "
+                                 "(%s); the threads run as before\n", dec.node, card_nodes.c_str());
+        } else {
+            size_t active_nodes = 0;
+            for (const auto& cpus : in.node_allowed_cpus)
+                if (!cpus.empty()) ++active_nodes;
+            std::fprintf(stderr, "saguaro generate: SAGUARO_NUMA_CARD: no bind (%s; %zu NUMA node(s), %zu with the "
+                                 "process's CPUs; Mems_allowed_list %s)\n", card_nodes.c_str(),
+                         in.node_allowed_cpus.size(), active_nodes, in.mems_known ? "read" : "unreadable");
+        }
+    }
+#else
+    if (strata::platform::is_gpu_numa_card_on(std::getenv("SAGUARO_NUMA_CARD")))
+        std::fprintf(stderr, "saguaro generate: SAGUARO_NUMA_CARD: off - the GPU-node bind is Linux only\n");
+#endif
     // X3 (SAGUARO_PARK_NUMA=1, any card count): the parked conversations' 16 MiB segments land on the parking
     // thread's NUMA node (placement set before their first touch, and the block pool aims takes at the taker's
     // node) - the parked bytes' other half, next to SAGUARO_NUMA_PLACE's pinned pools

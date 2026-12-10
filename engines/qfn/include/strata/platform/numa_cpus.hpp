@@ -14,5 +14,9 @@ std::vector<int> parse_cpulist(const std::string& s);
 std::vector<int> numa_node_cpus(int node);
 /// Pins the calling thread to `cpus`; false when empty or refused.
 bool pin_this_thread(const std::vector<int>& cpus);
+/// Per NUMA node, the CPUs the process may run on there (the node's cpulist intersected with the process's own
+/// affinity mask - an external taskset/cpuset shows up as the other nodes' lists coming up short).  Indexed by node
+/// id; EMPTY on a single-node host (fewer than two node<N> folders) and off Linux - SAGUARO_NUMA_CARD's no-op shape.
+std::vector<std::vector<int>> numa_allowed_cpus_by_node();
 
 }  // namespace strata::platform

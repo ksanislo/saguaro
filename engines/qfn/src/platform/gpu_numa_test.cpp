@@ -1,12 +1,19 @@
-// src/platform/gpu_numa_test.cpp - SAGUARO_NUMA_CARD's pure helpers and the bind decision (CPU only, no sysfs).
-// The matrix is PR 607's (cpu_topology_test.cpp's test_linux_numa_helpers / test_decide_linux_numa_node) minus the
-// page-cache branch this tree does not port: every shape that must refuse the bind, and the one that must make it.
+// src/platform/gpu_numa_test.cpp - SAGUARO_NUMA_CARD's pure helpers and the bind decision (CPU only, no sysfs),
+// and (Linux, 2+ nodes) the live read-back: the node CPUs the process may use, the decision on them, and a thread
+// pinned to the chosen node and read back.  The matrix is PR 607's (cpu_topology_test.cpp's test_linux_numa_helpers /
+// test_decide_linux_numa_node) minus the page-cache branch this tree does not port: every shape that must refuse the
+// bind, and the one that must make it.
 #include "strata/platform/gpu_numa.hpp"
+#include "strata/platform/numa_cpus.hpp"
 
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace {
 int fails = 0;
@@ -274,9 +281,75 @@ static void test_decision() {
     }
 }
 
+#if defined(__linux__)
+static void test_live() {
+    using namespace strata::platform;
+    const std::vector<std::vector<int>> nodes = numa_allowed_cpus_by_node();
+    size_t active = 0;
+    for (const auto& cpus : nodes)
+        if (!cpus.empty()) ++active;
+    std::printf("gpu_numa_test: %zu node(s), %zu with the process's CPUs\n", nodes.size(), active);
+    if (nodes.size() < 2 || active < 2) {
+        std::printf("gpu_numa_test: single-node (or hidden): the decision's no-op shape\n");
+        GpuNumaBindInput in{};
+        in.enabled = true;
+        in.gpu_nodes = {0};
+        in.node_allowed_cpus = nodes;
+        const GpuNumaBindDecision d = decide_gpu_numa_bind(in);
+        CHECK(d.node == -1 && d.reason == GpuNumaBindReason::kNone);
+        return;
+    }
+    // the decision on this machine's own nodes, and a bind read back (the mask put back after: the test owns nothing)
+    cpu_set_t may;
+    if (sched_getaffinity(0, sizeof may, &may) != 0) {
+        std::printf("gpu_numa_test: sched_getaffinity refused: skipping the live checks\n");
+        return;
+    }
+    const int node = active >= 2 && !nodes[1].empty() ? 1 : 0;
+    GpuNumaBindInput in{};
+    in.enabled = true;
+    in.threads = 1;
+    in.gpu_nodes = {node};
+    in.node_allowed_cpus = nodes;
+    {
+        std::string status;
+        std::FILE* f = std::fopen("/proc/self/status", "r");
+        if (f != nullptr) {
+            char buf[4096];
+            while (std::fgets(buf, sizeof buf, f)) status.append(buf);
+            std::fclose(f);
+        }
+        in.mems_known = parse_proc_status_mems_allowed(status.c_str(), in.mems_allowed);
+    }
+    const GpuNumaBindDecision d = decide_gpu_numa_bind(in);
+    if (d.node == -1) {
+        std::printf("gpu_numa_test: the decision refused node %d on this machine (Mems_allowed_list?): the no-op shape\n", node);
+        CHECK(d.reason == GpuNumaBindReason::kNone);
+        return;
+    }
+    CHECK(d.node == node && d.reason == GpuNumaBindReason::kGpuNode);
+    CHECK(pin_this_thread(nodes[(size_t) node]));
+    cpu_set_t now;
+    CHECK(sched_getaffinity(0, sizeof now, &now) == 0);
+    bool all_on_node = CPU_COUNT(&now) >= 1;
+    for (int cpu = 0; cpu < CPU_SETSIZE && all_on_node; ++cpu)
+        if (CPU_ISSET(cpu, &now)) {
+            bool on = false;
+            for (int c : nodes[(size_t) node]) on = on || c == cpu;
+            all_on_node = on;
+        }
+    CHECK(all_on_node);
+    CHECK(sched_setaffinity(0, sizeof may, &may) == 0);   // put the mask back
+    std::printf("gpu_numa_test: pinned to node %d's %d CPU(s), read back, mask restored\n", node, CPU_COUNT(&now));
+}
+#endif
+
 int main() {
     test_helpers();
     test_decision();
+#if defined(__linux__)
+    test_live();
+#endif
     std::printf("gpu_numa_test: %s\n", fails == 0 ? "ok" : "FAILED");
     return fails == 0 ? 0 : 1;
 }
