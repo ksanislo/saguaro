@@ -254,6 +254,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_REQUEST_TIMEOUT_S` | 300 | the server: the seconds one socket read or write may wait - a client that sends half a request and nothing more must not hold its thread for ever. Per operation: an answer that writes nothing while it thinks is not cut |
 | `SAGUARO_REQUEST_QUIET_S` | 900 | the server: a running request whose engine has printed nothing of its own (no `T` / `PP` / `DONE` line) for this long is ended with an error and gives its queue place back - a prompt read reports `PP` as it goes, so quiet means lost, not busy; `0` = wait for ever |
 | `SAGUARO_DRAIN_S` | 60 | the server, `--parallel`: after a cancel, how long the stopped request's own engine lines are waited for before its queue place goes free - an engine that does not honour its STOP (or has let the request id go) would otherwise hold it for ever; a stuck engine there is ended by the stall watchdog |
+| `SAGUARO_CANCEL_STOP` | unset | the server: a cancelled or disconnected request on an engine that can pause (`READY ... pause`) is stopped with `PAUSE keep`, so the engine keeps the conversation - the prompt's state set aside for the next turn - instead of `STOP` dropping it and the next prompt re-reading all of it; `1` = the old `STOP` (upstream #941) |
 | `SAGUARO_WATCHDOG_S` | 180 | the engine: a request that finishes no prompt layer and no token for this long has hung, even with a thread spinning (#40). The engine writes where it stopped to its log (on Windows also `maya-stall-<pid>.dmp`, every thread's stack: attach both to an issue) and ends; the request gets an error and the next request starts it again. `0` = off |
 | `SAGUARO_DS4_WATCHDOG_S` | 600 | DeepSeek's engine (`saguaro-ds4 --serve`): a request whose prompt, tokens and steps between stop moving for this long has hung (#539, #494: a tensor-parallel group with one GPU spinning and the other idle). The engine writes where the main thread and each GPU's thread of a prompt were (`saguaro ds4 serve: where it stopped: ...`) and ends; the request gets an error and the next one starts it again. `0` = off. Not this setting's, and always on: a request that leaves a GPU holding layers in a fault (an illegal address, a failed launch - every later call on that GPU fails) or the prompt path's room not handed back ends the engine the same way once that request's error is out (`saguaro ds4 serve: a GPU's state is unknown after this request`, exit 3), and the next request - even one already waiting - starts a fresh one; before, it stayed up and refused every later request until a restart by hand |
 | `SAGUARO_HTTP_BACKLOG`, `SAGUARO_MAX_BODY_MIB` | 256, 256 | the server: connections that may wait to be accepted, and the largest request body in MiB (a larger one gets a 413 before it is read) |
@@ -2745,3 +2746,12 @@ line still says "built-in prices" - nothing waits for the network - and from the
 against it), and `SAGUARO_SIM_VRAM_GB=<n>` caps every detected GPU at n GB. They change only what the setup believes;
 to make the engine live by it too, run it in a memory cgroup (`systemd-run --user --scope -p MemoryMax=<n>G`) and
 hold the rest of the VRAM from another process (`tools/card_tests/lowmem_sim.sh`). A line on stderr says when one is on.
+
+## Metal conversation slots
+
+The Metal backend can optionally keep conversation snapshots on disk. Set
+`SAGUARO_METAL_SLOTS` to a positive maximum slot count and `SAGUARO_METAL_SLOT_DIR`
+to a private writable directory to enable it (disabled by default). Snapshot
+files can contain conversation data. `SAGUARO_METAL_SLOT_MIN` sets the minimum
+prompt length (default 1024 tokens); `SAGUARO_METAL_SLOT_GB` sets the total disk
+budget (default 16 GB). DFlash does not support these snapshots.
