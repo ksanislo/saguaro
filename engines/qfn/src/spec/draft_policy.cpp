@@ -53,10 +53,13 @@ double cal_acc(double p) {
 }
 // SAGUARO_SPEC_DRAFT_RULE: basalt's DraftRule controller (a NInfer port, Apache-2.0): a draft's chance of acceptance
 // given its prefix blends the measured survival at that depth with the draft's own probability in log-odds (0.35/0.65)
+// (std::log / std::exp where the C names in std would sit: a float argument takes the float overload, the same
+// values, and the overloads are the C++ standard's own in <cmath> - the C names are not on every toolchain's:
+// Paul's Debian GCC says "'logf' is not a member of 'std'")
 float rule_chance(float hist, float p) {
     const float pc = p < 0.01f ? 0.01f : p > 0.99f ? 0.99f : p;
-    const float x = 0.35f * std::logf(hist / (1.0f - hist)) + 0.65f * std::logf(pc / (1.0f - pc));
-    return 1.0f / (1.0f + std::expf(-x));
+    const float x = 0.35f * std::log(hist / (1.0f - hist)) + 0.65f * std::log(pc / (1.0f - pc));
+    return 1.0f / (1.0f + std::exp(-x));
 }
 constexpr float kRulePriorAlpha = 2.4f, kRulePriorMass = 3.4f;   // NInfer's SequenceSpeculativeState's Beta(2.4, 1) prior
 
