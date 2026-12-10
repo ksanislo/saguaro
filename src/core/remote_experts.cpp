@@ -1,5 +1,6 @@
 #include "maya/core/remote_experts.hpp"
 
+#include "maya/core/device.hpp"   // apply_stack_limit (SAGUARO_CUDA_STACK_BYTES)
 #include "maya/kernels/cpu/expert_layout.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/quantize_act.hpp"
@@ -77,6 +78,7 @@ bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
     close();
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
+    apply_stack_limit(device);   // SAGUARO_CUDA_STACK_BYTES: the helper card's stack limit before its kernels launch
     int integrated = 0;
     if (!check(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device), "integrated memory", err, device))
         return false;
@@ -363,6 +365,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
     // HIP has no cudaInitDevice equivalent; retain its default scheduling policy.
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
+    apply_stack_limit(device);   // SAGUARO_CUDA_STACK_BYTES: the helper card's stack limit before its kernels launch
     size_t free_bytes = 0, total_bytes = 0;
     if (!check(cudaMemGetInfo(&free_bytes, &total_bytes), "preflight free memory", err, device)) return false;
     free_gib = (double) free_bytes / 1073741824.0;
@@ -413,6 +416,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     }
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
+    apply_stack_limit(device);   // SAGUARO_CUDA_STACK_BYTES: the helper card's stack limit before its kernels launch
     device_ = device;
     n_expert_ = experts;
     const auto& lay = maya::kernels::cpu::expert_layout();

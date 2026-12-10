@@ -29,6 +29,7 @@
 #include "maya/kernels/iq_kernels.hpp"
 
 #include "maya/core/glm_split_devices.hpp"
+#include "maya/core/device.hpp"   // apply_stack_limit (SAGUARO_CUDA_STACK_BYTES)
 #include "maya/core/kv_relief.hpp"
 #include "maya/platform/env_switch.hpp"
 
@@ -3300,6 +3301,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     dev_ = dev;
     pack_dir_ = pack_dir;
     cudaSetDevice(dev_);
+    apply_stack_limit(dev_);   // SAGUARO_CUDA_STACK_BYTES: this part's card's stack limit before anything launches on it
     // 1. the shard names come from native_experts.txt's header; the shards sit NEXT TO the pack
     std::vector<std::string> shard_names;
     if (!pack_shard_names(pack_dir, shard_names, err)) return false;

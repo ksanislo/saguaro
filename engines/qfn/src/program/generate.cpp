@@ -4579,6 +4579,10 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "saguaro generate: primary device from SAGUARO_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
+    // SAGUARO_CUDA_STACK_BYTES (Strata PR 9092's port): the primary card's kernel stack limit, before any of the
+    // context work below launches a kernel on it.  The helper caches and the peer tier apply it to their own
+    // devices where they bind them (remote_experts.cpp's preflight, peer_experts.cpp's open).
+    strata::core::apply_stack_limit(primary_device);
     // SAGUARO_EARLY_REMOTE_CONTEXTS=1: create EVERY secondary context here, like CUDA1's.  Under WSL2 the driver's
     // pinned/mapped host budget (dxg gpadl, ~1 GiB) is spent by CUDA0's weights and MTP before the later loop runs,
     // and a new context then fails with cudaErrorMemoryAllocation (CUDA2: "cudaSetDevice(2) failed: out of memory").
