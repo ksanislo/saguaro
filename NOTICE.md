@@ -35,6 +35,12 @@ MTP draft head, SAGUARO_MTP_HEAD2 - their STRATA_QWEN4_DRAFT_HEAD2=1, commit ef3
 data/draft_vocab_qwen4.bin is their terminal/data/draft_vocab.bin (the curated 106K draft vocabulary of commit
 9fb8d0ce0); MIT License, Copyright (c) the PolyStrata contributors -
 https://github.com/simplexai-labs/PolyStrata. The kernel files name their source at the top.
+The QFN engine's PcieAuto fast-link rule - SAGUARO_PCIE_FAST_LINK (engines/qfn/include/strata/core/pcie_fast_link.hpp,
+engines/qfn/src/core/pcie_fast_link_test.cpp, and its generate.cpp wiring) - ports Strata PR #8859's
+STRATA_PCIE_FAST_LINK (MIT License, Copyright (c) 2026 Strata contributors - https://github.com/Niko1221/Strata):
+the opt-in shape, the measured-link gate (>= 20 GB/s, and >= 0.75 of the CPU pool's rate when PcieAuto refines)
+and the jump to pcie_frac 1.0 are upstream's; the 0.60 ceiling, the 1.85 pool factor and the discrete gate's
+reading are this tree's.
 
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
