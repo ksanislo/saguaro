@@ -61,7 +61,7 @@ constexpr int TILE_TOK = 32;   // token columns it owns (one per lane)
 /// Q5_1 {d,dmin,h,qs[16]} = 24, Q8_0 {d,qs[32]} = 34.  The kernel's strides, the bench and the CPU test derive
 /// every block stride from THIS one constant, and src/kernels/cuda/dp4a_mmq.cu static_asserts each entry against
 /// `sizeof(block_q*_K)` - the assert that the 208-for-Q5_K mix-up should have tripped.
-constexpr int block_bytes(int kind) {
+STRATA_HD constexpr int block_bytes(int kind) {
     return kind == KIND_Q4_K ? 144 : kind == KIND_Q5_K ? 176 : kind == KIND_Q6_K ? 210 :
            kind == KIND_Q5_1 ? 24 : 34;
 }
