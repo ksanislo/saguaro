@@ -8638,8 +8638,11 @@ struct Model::Impl {
         // (the seeding is synced on the host before the next window when the graphs are on - below, at forward()'s
         //  tail - so no window, captured or eager, needs the wait; and a captured window cannot wait an uncaptured
         //  record at all: this stack's driver takes no cudaEventRecordExternal - measured, it refuses the flag.  A
-        //  device's own seeding ran on this very stream anyway, its order the stream's own)
+        //  device's own seeding ran on this very stream anyway, its order the stream's own.  The HIP build has no
+        //  graphs - the early return below is CUDA-only - so its seeding always waits here, as before the port)
+#if !defined(MAYA_USE_HIP)
         if (graphs_armed && graphs_on) return true;
+#endif
         for (Dev& e : devs)
             if (e.ev_seed != nullptr && e.st != s) CK(cudaStreamWaitEvent(s, e.ev_seed, 0));
         return true;
@@ -25177,6 +25180,7 @@ struct Model::Impl {
         st.tokens += T;
         cache_tick(T);
         if (seed_rows != 0 && !seed_drafter(p0, seed_rows < 0 ? T : seed_rows, 0, err)) return false;
+#if !defined(MAYA_USE_HIP)
         if (graphs_armed && graphs_on) {
             // (the graphs' windows cannot wait the seeding's events - a captured window waits no uncaptured record,
             //  and this stack's driver refuses the external record flag - so the host waits the seeding's streams
@@ -25188,6 +25192,7 @@ struct Model::Impl {
                 CK(cudaStreamSynchronize(devs[di].st));
             }
         }
+#endif
         return true;
     }
 
@@ -26181,6 +26186,8 @@ struct Model::Impl {
     }
 #else
     bool graphs_want(int64_t, int) { return false; }   // (HIP: no graphs this cut, the hooks stay inert)
+    bool graphs_run(int64_t, int, std::string&) { return false; }   // (never reached - graphs_want stays false)
+    void graphs_arm(bool) {}   // (the arm stays inert: --graphs-check's two stretches both run eager)
 #endif  // !MAYA_USE_HIP
 
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
