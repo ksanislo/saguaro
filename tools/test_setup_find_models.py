@@ -35,7 +35,10 @@ class FindModelsBase(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def write_config(self, name, installer):
-        (self.root / name).write_text(json.dumps({"installer": installer}), encoding="utf-8")
+        # ("exe": the 1.3.6 list rule - a json carrying neither the engine ("exe") nor its arguments ("args") is no
+        # config (config_names.list_configs); a real setup always writes the exe, so the fixtures carry one too)
+        (self.root / name).write_text(json.dumps({"exe": str(self.root / "saguaro-engine"), "installer": installer}),
+                                      encoding="utf-8")
 
     def make_model_files(self, folder, names, sizes=None):
         """`sizes` (name -> published bytes) writes each file at its published size (sparse), i.e. whole; without it
