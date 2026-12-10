@@ -561,6 +561,18 @@ bool Glm5Model::pool_give(size_t bytes, std::string& err) {
     return true;
 }
 
+// #8 (ksanislo/saguaro): the budget covers `more` more bytes - when it does not, the expert pool gives the
+// shortfall (glmfast::el_pool_short; pool_give's line above names the hand-over, the one seq_reserve_all's
+// callers already got).  Both grow paths ask through here - seq_reserve_all before it grows a sequence, and
+// seq_grow at the granule that does not fit - so a read or a decode that grows into a short budget borrows
+// from the pool the way an up-front reservation does, instead of ending the request.  False: the pool could
+// not give (err says why) and the budget stays as it was.
+bool Glm5Model::el_grow_room(size_t more, std::string& err) {
+    const size_t short_bytes = glmfast::el_pool_short(el_backed_, more, el_budget_);
+    if (short_bytes == 0) return true;
+    return pool_give(short_bytes, err);
+}
+
 // this part: the budget beyond the base one goes back to the experts (the layers that gave most, first)
 void Glm5Model::pool_take_back() {
     FastState* F = fast_;
@@ -636,7 +648,7 @@ bool Glm5Model::seq_reserve_all(int s, int64_t tokens, std::string& err) {
             const size_t need_g = el_need_bytes(r, tokens, e.gran);   // (G21: the ring floors at its resolve start)
             if (need_g > r.backed) more += need_g - r.backed;
         }
-        if (m->el_backed_ + more > m->el_budget_ && !m->pool_give(m->el_backed_ + more - m->el_budget_, err)) {
+        if (!m->el_grow_room(more, err)) {   // (#8: the pool gives the shortfall the same way seq_grow now does)
             cudaSetDevice(dev_);
             return false;
         }
@@ -880,11 +892,10 @@ bool Glm5Model::seq_grow(int s, int64_t tokens, std::string& err) {
     for (auto& r : e.grow) {
         const size_t need_g = el_need_bytes(r, want, e.gran);
         while (r.backed < need_g) {
-            if (el_backed_ + e.gran > el_budget_) {
-                err = "glm elastic: CUDA" + std::to_string(dev_) + " context budget (" +
-                      std::to_string(el_budget_ >> 20) + " MB) is used up";
-                return false;
-            }
+            // #8 (ksanislo/saguaro): where the budget has no room for the granule, the expert pool gives it
+            // (el_grow_room - the one hand-over seq_reserve_all's callers already had); the refusal stands only
+            // where the pool could not give (err names why)
+            if (!el_grow_room(e.gran, err)) return false;
             if (!e.back(r.off + r.backed, e.gran, r.h, r.prefix && e.fixed_on, why_grow)) {
                 err = "glm elastic: CUDA" + std::to_string(dev_) + " could not back context memory" +
                       (why_grow.empty() ? "" : " (" + why_grow + ")");

@@ -170,6 +170,35 @@ static void check_kv_ring_backed() {
     }
 }
 
+// #8 (ksanislo/saguaro): the elastic budget rule both grow paths ask by (glmfast::el_pool_short, the core of
+// glm_multi.cu's el_grow_room that seq_reserve_all and seq_grow call): a grow of `more` bytes over the `backed`
+// a part holds is short by exactly backed + more - budget when that passes the budget, and owes the expert pool
+// nothing under it (0 - the pool is not asked, and the difference can never underflow: the guard is the 0).  The
+// pool gives exactly this, so a grow the budget stopped borrows the amount an up-front reservation would have.
+static void check_el_pool_short() {
+    using maya::core::glmfast::el_pool_short;
+    const size_t G = size_t{1} << 30, M = size_t{1} << 20;
+    assert(el_pool_short(100 * M, 50 * M, 200 * M) == 0);        // it fits: the pool is not asked
+    assert(el_pool_short(100 * M, 100 * M, 200 * M) == 0);       // exactly the budget: still nothing owed
+    assert(el_pool_short(100 * M, 101 * M, 200 * M) == 1 * M);   // one granule over: the exact shortfall
+    assert(el_pool_short(190 * M, 20 * M, 200 * M) == 10 * M);   // a big ask over a full budget
+    assert(el_pool_short(0, 0, 0) == 0 && el_pool_short(0, G, 0) == G);
+    // the reporter's shape (issue #8): a 109 MiB budget a read grows into - the last granule fits, the next is
+    // the pool's, never a wrapped difference
+    assert(el_pool_short(109 * M - 2 * M, 2 * M, 109 * M) == 0);
+    assert(el_pool_short(109 * M - 2 * M, 2 * M + 1, 109 * M) == 1);
+    // large but real values: the difference stays the shortfall (backed + more past the budget)
+    assert(el_pool_short(3 * G, 5 * G, 4 * G) == 4 * G);
+    for (size_t backed = 0; backed <= 4 * G; backed += 512 * M)
+        for (size_t more = 0; more <= 4 * G; more += 384 * M) {
+            const size_t budget = 2 * G;
+            const size_t short_bytes = el_pool_short(backed, more, budget);
+            assert(short_bytes == (backed + more > budget ? backed + more - budget : 0));
+            assert(short_bytes == 0 || backed + more > budget);
+            assert(short_bytes <= more || backed > budget);   // (the pool is asked for no more than the grow owes)
+        }
+}
+
 // SAGUARO_GLM_ELASTIC's words (src/core/glm_model.cu's two gates): an explicit off turns it off, every other
 // value - "on" included - keeps it on, and only the off-reading is what an explicit request on HIP looks like.
 // (atoi's reading made "=on" mean off - the review's Low 2: the user enabling the feature got the static state.)
@@ -353,6 +382,7 @@ int main() {
     check_score_rows();
     check_pool_rows();
     check_kv_ring_backed();
+    check_el_pool_short();
     check_elastic_words();
     check_hip_alloc_step();
     check_vmm_grant_plan();
