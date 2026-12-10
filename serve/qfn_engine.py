@@ -1052,6 +1052,9 @@ class StrataEngine:
                 # TerminateProcess was refused, holding the GPU: starting again here would put two engines on
                 # one card. Say so, and let a later request try once this one has exited (upstream basalt c9b7991e5)
                 raise EngineStuck("the engine is still releasing GPU/RAM; retry starting after it exits")
+            err = getattr(self, "err_pump", None)
+            if err is not None and err.ident is not None:
+                err.join(timeout=2)                     # the log's writer: its last lines land before the log goes
             try:                                        # its pipes and our handle on its log (the log stays)
                 self.proc.stdin.close()
                 # the engine is gone, but a Windows pipe can outlive it (a helper child that inherited the
@@ -1059,7 +1062,11 @@ class StrataEngine:
                 # that thread - the close would hang (upstream basalt 720f7f35c)
                 if not ready_pump.is_alive():
                     self.proc.stdout.close()
-                if log and not ready_pump.is_alive():
+                # the log's only writer on this path is err_pump (ready_pump only queues lines, and its
+                # session notes never touch the log): the log goes when that thread has ended - so the failed
+                # engine's last stderr lines reach the log the crash diagnostics read - and stays for it
+                # while it lives (as close() does)
+                if log and not (err is not None and err.is_alive()):
                     self.log.close()
             except (OSError, subprocess.TimeoutExpired):
                 pass

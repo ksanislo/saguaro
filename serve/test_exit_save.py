@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import io
+import os
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -409,6 +411,53 @@ class LineRestartGuard(unittest.TestCase):
             e.restart()
         self.assertEqual(init.call_count, 1)          # (the normal path: kill, wait, start again)
         gpu.assert_called_once_with(e.proc.pid)
+
+
+class FailedStartLog(unittest.TestCase):
+    """REVIEW-RESULT nit 3: __init__'s failed-start path gated its log close on ready_pump - but the log's only
+    writer there is err_pump (the stderr copy; ready_pump only queues lines, and its session notes never touch
+    the log).  The log now goes when err_pump has ended - so the failed engine's last stderr lines reach the log
+    the crash diagnostics read (start_log_tail / start_failure_hint) - and stays for it while it lives, as
+    close() does; a ready_pump still blocked no longer keeps the log open across the retry recursion's new start."""
+
+    class Proc:
+        """The engine exited before READY: poll says so, its stdout an instant EOF, its stderr as given."""
+
+        def __init__(self, stderr):
+            self.stderr, self.stdin = stderr, io.StringIO()
+            self.stdout, self.pid, self.returncode = TrackedStdout(""), 424242, 1
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    def run_failed_start(self, stderr):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "engine.log")
+            with mock.patch.object(QE.logctx, "ENABLED", True), \
+                    mock.patch.object(QE, "popen", return_value=self.Proc(stderr)), \
+                    mock.patch.object(QE, "end_leftover_engines"), \
+                    mock.patch.object(QE, "transient_start_failure", return_value=False), \
+                    mock.patch.object(QE.logctx.StampedLog, "close") as log_close, \
+                    redirect_stdout(io.StringIO()):
+                with self.assertRaises(QE.EngineDied):
+                    QE.StrataEngine("fake/saguaro-qfn", [], log=log)
+            return log_close
+
+    def test_a_live_err_pump_keeps_the_log(self):
+        # the stderr copier still blocks (Windows: a helper child holds the write end): the log stays for it,
+        # its lines still landing - the old code closed it under the thread, dropping exactly those lines
+        stream = BlockedStdout()
+        self.addCleanup(stream.gate.set)
+        self.run_failed_start(stream).assert_not_called()
+
+    def test_a_finished_err_pump_lets_the_log_go(self):
+        self.run_failed_start(io.StringIO("")).assert_called_once()
 
 
 class UnloadStuck(TM.Served):
