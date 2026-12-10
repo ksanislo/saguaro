@@ -1561,6 +1561,10 @@ int main() {
     # (the drafting window by the drafter's probability: the pure decision - the drafts' probabilities and the record
     #  of the judged give the width, no GPU)
     add_executable(ik2_conf_window_test tests/ik2_conf_window_test.cpp)
+    # (the Hopper prefill path's keep-or-off decision: the switch, the card, and the loaded image's own code as the
+    #  probe kernel reports it - fa_wgmma's rule, no GPU)
+    add_executable(ik2_wgmma_test tests/ik2_wgmma_test.cpp)
+    add_test(NAME ik2_wgmma_test COMMAND ik2_wgmma_test)
     if(NOT _ik2_hip)
     # (the offload path's exact lane: the GPU's rows against the CPU's forms bit for bit; the staging plan, the fetch)
     add_executable(ik2_off_test tests/ik2_off_test.cu ${_ik2_lane_sources})
