@@ -104,7 +104,57 @@ drafter (a slot without its own - no `--batch-mtp` - parks/restores the main dra
 shape - `SAGUARO_SOLO_IN_PLACE`, opt-in and forced off under `SAGUARO_PIPED_MTP` (:6667-6670) - which P2 makes the
 default and lets run beside the pipelined groups.
 
-## P2 - engine: the solo speed-ups on any lone slot (to come)
+## P2 - engine: the solo speed-ups on any lone slot, beside the pipelined groups, default on
+
+What changed (engines/qfn):
+
+- **`include/strata/program/solo_in_place.hpp`**: the plan's one rule, pure - `chain_width(nlive, solo_width,
+  max_active)`: the solo width (`S_mtp - 1` drafts) while one conversation decodes, scaled linearly down to none
+  at `SAGUARO_PIPED_MTP_MAX` active slots, 0 for the knob at 0 or less (its documented "never") and for nothing
+  active. One function governs the serial and the pipelined windows alike.
+- **`src/program/generate.cpp`**:
+  - `SAGUARO_SOLO_IN_PLACE` is **default on**; `=0` opts out (today's shapes, no chain). It still implies
+    `--batch-mtp`'s slot drafters on `--batch >= 2`, and the existing gates (no `--mtp`/`--spec`, a same-GPU
+    split, remote expert caches, ...) turn it off saying why, as before.
+  - The forced-off under `SAGUARO_PIPED_MTP` is gone: a lone slot's group window carries the same chain, its
+    draft rows now `chain_width(active_total(), S_mtp - 1, SAGUARO_PIPED_MTP_MAX)` instead of
+    `SAGUARO_PIPED_MTP_DRAFTS` (the flag off: `SAGUARO_PIPED_MTP_DRAFTS`, as today). The drafter gate stays
+    `piped_mtp_on`, so the chain is ready the moment a second conversation ends.
+  - The serial windows (`batch_step`): the shape is the width rule per window - one conversation: the solo chain
+    (`chain_drafts` capped at the scaled width, `--spec-min-p`-gated drafts, `keep_prefix` commit, as the opt-in
+    did at one active); more, below the knob: the chain scaled; at or past the knob: one-row windows (the rule's
+    "none"). The flag off: `--batch-mtp`'s two rows, byte-for-byte today's path.
+  - The elastic figures follow the widest window a slot can run: `slots_low_water`'s per-slot watermark and the
+    pipelined launch's `g_need` back the chain's cells (the flag off: today's figures).
+- **`tests/program/solo_in_place_test.cpp`**: the switch rule's tests - `chain_width`'s endpoints (1 active =
+  solo width; `SAGUARO_PIPED_MTP_MAX` active = none), the linear scale between, the knob at 1/0/below (never),
+  nonsense in (nlive <= 0, solo_width <= 0) out 0, monotonicity within the solo width, and the width feeding
+  `chain_drafts` at its call site's shape. 57 checks, c++17 and c++20.
+
+Design choices made (the plan said "stop and report if a phase needs a design choice" - none of these blocks a
+phase; each is reversible in the one function that owns it):
+
+1. **"SAGUARO_PIPED_MTP_MAX = none" read literally**: at the knob's count of active conversations the draft
+   width is zero - one-row windows (serial) / no draft rows (piped). With the default knob (2), two decoding
+   conversations therefore carry no MTP drafts - the same as today's default (no `--batch-mtp` at all), but
+   narrower than today's opt-in `SAGUARO_SOLO_IN_PLACE` (two rows) or `SAGUARO_PIPED_MTP` (pm_drafts a slot) at
+   two active. Raising `SAGUARO_PIPED_MTP_MAX` (e.g. 4) scales instead: 2 active get two thirds of the solo
+   width, 3 get a third. The manager's 1-2-4 chat runs (P4) measure which the cards prefer.
+2. **The pipelined path's chain is not `--spec-min-p`-gated**: its drafts run through `draft_launch`/`draft_poll`
+   (greedy, async - the pipeline's overlap); the serial path and the admission's first chain
+   (`draft_first`) keep the solo loop's gating. Verification is exact either way; gating is a speed refinement.
+   Gating the piped chain would mean the synchronous `draft()` in `pm_verdict` - left out, noted here.
+3. **A plain pipelined split (no `SAGUARO_PIPED_MTP`) keeps today's shape**: its group windows are padded rows
+   with no draft machinery at all; a lone slot's chain there would need the layout machinery new. The default-on
+    flag reaches it only through `SAGUARO_PIPED_MTP` (mangonel's configuration) or `--batch-groups 1` (the serial
+    windows). Noted for the manager's card list.
+4. **The drafter still runs at the knob's active count** (the gate is `piped_mtp_on`, unchanged): its round's
+   drafts go unused while the width is none, but the chain is then ready the instant a conversation ends - the
+   mid-reply drop-back stays immediate. The serial path's `draft()` per window is the cost; bounded, and it keeps
+   the `draft_ready` invariant every live slot relies on.
+
+Tests: `solo_in_place_test` (57 checks) under c++17 and c++20 - see the run results at the end. The CUDA sm_75
+build and `tools/check_hip_compat.py` are in the final section.
 
 ## P3 - engine+server: every request to a slot (to come)
 

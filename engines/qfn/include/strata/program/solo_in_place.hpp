@@ -14,6 +14,20 @@
 
 namespace strata::program::solo_in_place {
 
+/// The draft width a slot's chain window carries while `nlive` conversations decode (PLAN-solo-mode-flag, one
+/// rule for the serial and the pipelined windows alike): the solo width (`solo_width`, the solo loop's chain:
+/// S_mtp - 1 drafts) while one conversation decodes, scaled down linearly to none at `max_active`
+/// (SAGUARO_PIPED_MTP_MAX - the number of active slots drafts stop at, 0 or less: never), 0 outside.  A second
+/// conversation arriving therefore drops the lone slot's chain back towards the ordinary batch windows in place -
+/// the shape is decided per window from who is active, and nothing of the conversation moves either way.
+inline int chain_width(int nlive, int solo_width, int max_active) {
+    if (nlive <= 0 || max_active <= 0) return 0;
+    if (nlive == 1) return solo_width > 0 ? solo_width : 0;
+    if (nlive >= max_active) return 0;
+    const int64_t w = (int64_t) solo_width * (max_active - nlive) / (max_active - 1);
+    return w > 0 ? (int) w : 0;
+}
+
 /// The proposals a slot left alone puts in its next window: its own (`n_draft`, what its drafter's last round kept
 /// under --spec-min-p), at most `max_drafts` (the drafter's chain cap, --spec - 1 as the solo windows), no more than
 /// it could keep (`left` tokens to its max_new - keeping k rows emits k tokens) or verify in the context
