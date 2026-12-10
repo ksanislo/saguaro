@@ -87,5 +87,11 @@ formats' gate/up on the int8 tensor cores at 2 warps a row. PolyStrata is MIT (C
 Strata contributors / VecSzn and the PolyStrata contributors - https://github.com/simplexai-labs/PolyStrata); the
 kernels are this project's own - the source commit is not reachable from this tree, so no code was copied.
 Qwen4-35B-A3B's DFlash2 drafter (`--draft dflash2`) runs Strata's Dflash2Drafter and its CUDA kernels (MIT, credited above) on the RadixArk/Qwen4-35B-A3B-Dflash2 block-drafter checkpoint (Apache License 2.0 - https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2, revision e2d573467f835d61d460885e34eb2b0fdd52f187), packed from its config.json and model.safetensors into the DF2P v1 format the Flash-Next drafter reads.
+DeepSeek's `--mmap-experts auto` part copy carries Project Maya's PR 1649 (router0mail;
+https://github.com/mw00/project-maya; MIT License, Copyright (c) the Project Maya contributors): the decision rule
+(`copy_part_auto`, `kAutoPartMin` in src/ds4/ds4_prompt_mem.hpp) and its test block (tests/ds4_prompt_mem_test.cpp)
+are the PR's, and src/ds4/ds4_model.cu's `copy_experts` wiring (the budget, the start line and the flow's DMA of the
+copies) adapts the PR's hunks to this tree - opt-in behind `SAGUARO_DS4_COPY_PART=1`, default off, where upstream's
+is on with `--mmap-experts auto`.
 
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
