@@ -265,6 +265,13 @@ The setup's files question here offers unsloth's UD-Q4_K_XL (the one measured ab
 model: SQ-20 (the original weights, a 24 GB card), SQ-15 (a 16 GB card) and SQ-10 (a 12 GB card) -
 `--ik2-quant strata-sq-15`, or `--model inkling-2-mini-sq-15`.
 
+A 64K context runs on a 16 GB card too (since 1.3.3): a conversation's K/V grow keeps room for the BLAS library's
+first-use workspace and the AMD expert rows the prompt pass allocates - 192 MiB plus the bytes of the prompt chunk's
+grouped expert rows, where the grow used to keep a flat 64 MiB - so the first long prompt after a grow no longer runs
+the card out of memory. Measured on an RX 9070 XT (16 GB): a 65,024-token prompt read at 634 tok/s, and a needle
+hidden at 64K answered right. Where the RAM tier cannot free that room, the request fails with a message instead of
+crashing.
+
 Chat, thinking, tools, stops, pictures, the Monitor and kept conversations pass on both. Not checked on AMD yet:
 drafting, two AMD GPUs, a Strix / Gorgon Halo APU. [INKLING2.md](INKLING2.md) has the engine's AMD paths.
 
