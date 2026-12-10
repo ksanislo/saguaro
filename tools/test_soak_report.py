@@ -44,6 +44,18 @@ LOG = """2026-12-10 08:00:00.000 saguaro generate: session is up (engine 0.1.66)
 2026-12-10 12:12:00.000 [req i conv j slot 2] [saguaro] done: 10 tokens in 1 s (10.0 tok/s) (cancel, cancel=True)
 """
 
+# The serial (single-GPU) batch path's two lines - the shape a Mac's log carries, where n_pipe is 1 and the batch
+# never takes the pipelined path (generate.cpp's batch_step): the timing line with its windows, average rows and
+# wall time, and the MTP line beside it with no "(pipelined)" tag.  Two look-alikes beside them: the stall
+# detector's start-up line and a slot admission - neither may read as a batch summary.
+SERIAL_LOG = """2026-12-10 08:00:00.000 saguaro generate: session is up (engine 0.1.66)
+2026-12-10 08:01:00.000 saguaro batch: stall detector on: a batch window that has not run for 1500 ms while slots decode is said as 'saguaro batch: stall N ms: <the step>' (SAGUARO_STALL_WARN_MS)
+2026-12-10 08:02:00.000 saguaro batch: slot 0 admitted beside the decoding slots: 500 prompt tokens (100 reused) read in 1000 ms after 5 ms queued; the other slots decoded 2 rows during the read
+2026-12-10 08:10:00.000 saguaro batch: 123 windows, avg 2.00 rows, 15.50 ms/window = run 10.00 (CUDA0 GPU-reach wait 5.00 + CPU experts 3.00) + commit 1.00 + emit 1.00 + adapt wait 0.00; per stage (ms/window): CUDA0 wait 1.00 + pool 2.00; per layer-window: CPU experts 0.10, VRAM hits 0.20, PCIe 0.00; routed entries per window: VRAM 1.0 (50.0%), PCIe 0.0 (0.0%), CPU 1.0 (50.0%); 45.6 rows/s over 2700 ms of wall time (admissions included)
+2026-12-10 08:10:00.100 saguaro batch: MTP proposals accepted 91 of 114 (79.8%)
+"""
+SERIAL_ENTRIES = SR.parse(SERIAL_LOG)
+
 SINCE = SR.since_to_epoch("2026-12-10 12:03")
 ENTRIES = SR.parse(LOG)
 STAMPED = [e.ts for e in ENTRIES if e.ts is not None]
@@ -117,6 +129,46 @@ class ParseTest(unittest.TestCase):
         log = "2026-12-10 12:00:00.000 saguaro batch: stall detector on: a batch window that has not run for 1500 ms\n"
         es = SR.parse(log)
         self.assertNotIn("bstall", [k for k, _ in es[0].events])
+
+
+class SerialBatchTest(unittest.TestCase):
+    """The serial path's shapes (a Mac's log: one GPU, so n_pipe is 1 and the batch never runs pipelined groups)."""
+
+    def test_the_serial_batch_and_mtp_lines(self):
+        batch = [d for e in SERIAL_ENTRIES for k, d in e.events if k == "batch"]
+        mtp = [d for e in SERIAL_ENTRIES for k, d in e.events if k == "mtp"]
+        # the windows are the steps, the rows the windows x the average (123 x 2.00), the ms the wall time
+        self.assertEqual(batch, [{"steps": 123, "rows": 246, "ms": 2700.0}])
+        self.assertEqual(mtp, [{"acc": 91, "prop": 114}])
+
+    def test_the_look_alikes_are_not_batch_summaries(self):
+        # the stall detector's start-up line and the slot admission carry no batch-summary event
+        for e in SERIAL_ENTRIES[:3]:
+            kinds = [k for k, _ in e.events]
+            self.assertNotIn("batch", kinds)
+            self.assertNotIn("mtp", kinds)
+
+    def test_the_serial_regexes_refuse_the_pipelined_lines(self):
+        piped_summary = ("saguaro batch (pipelined, 4 groups of 2): 10 group-steps, 20 rows in 2000 ms = "
+                         "10.0 rows/s (admissions included)")
+        piped_mtp = ("saguaro batch (pipelined): MTP proposals accepted 15 of 20 (75.0%); 10 windows of 2.0 rows avg, "
+                     "3.0 ms launch to picks, drafts 2.0 ms after; 1.75 tokens per window")
+        self.assertIsNone(SR.BATCH_SERIAL_RE.search(piped_summary))
+        self.assertIsNone(SR.MTP_SERIAL_RE.search(piped_mtp))
+
+    def test_the_pipelined_regexes_refuse_the_serial_lines(self):
+        serial_summary = ("saguaro batch: 123 windows, avg 2.00 rows, 15.50 ms/window = run 10.00; "
+                          "45.6 rows/s over 2700 ms of wall time (admissions included)")
+        serial_mtp = "saguaro batch: MTP proposals accepted 91 of 114 (79.8%)"
+        self.assertIsNone(SR.BATCH_RE.search(serial_summary))
+        self.assertIsNone(SR.MTP_RE.search(serial_mtp))
+
+    def test_the_serial_figures_reach_the_report(self):
+        stamped = [e.ts for e in SERIAL_ENTRIES if e.ts is not None]
+        out = SR.report(SERIAL_ENTRIES, SR.since_to_epoch("2026-12-10 00:00"), 24.0, [],
+                        min(stamped), max(stamped), examples=0)
+        self.assertIn("1 reports, 123 group-steps, 246 rows, 91.1 rows/s avg", out)   # (1000 x 246 / 2700)
+        self.assertIn("79.8%  (91 of 114)", out)
 
 
 class AggregateTest(unittest.TestCase):

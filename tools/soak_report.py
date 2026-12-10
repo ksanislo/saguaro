@@ -35,9 +35,14 @@ What is counted, per window (the log's own lines are the only source - nothing i
   saved conversations  the engine's "conversation cache: retained K/V reused for X of its Y tokens" lines
   expert cache         the engine's "decode expert cache hit rate: H% (h hits / l lookups)" lines, summed over the
                        window (the window's own hit rate, not the mean of the per-request ones)
-  batch summaries      the engine's "saguaro batch (pipelined, G groups of S): N group-steps, R rows in T ms = X
-                       rows/s" lines (group-steps, rows and ms summed, rows/s over the window) and the MTP line that
-                       follows it ("MTP proposals accepted A of P (X%)")
+  batch summaries      the engine's batch timing lines and the MTP line beside them, in both shapes the engine
+                       writes: the pipelined groups' ("saguaro batch (pipelined, G groups of S): N group-steps, R
+                       rows in T ms = X rows/s", the layer-split installs) and the serial windows' ("saguaro batch:
+                       N windows, avg R rows, ... X rows/s over T ms of wall time (admissions included)", a single
+                       GPU's --batch - a Mac and every one-card install, whose batch never takes the pipelined path:
+                       n_pipe is 1 there); steps, rows and ms summed (the serial line's rows are its windows x its
+                       average), rows/s over the window, and the MTP acceptance ("MTP proposals accepted A of P
+                       (X%)", pipelined or serial - the serial one carries no "(pipelined)" tag)
 
 Rates are given per hour next to the raw counts, so windows of different lengths read against each other.  The deploy
 window's recent exits, stalls and faults are listed (the baseline's are counted, not listed, to keep the report
@@ -101,6 +106,14 @@ BATCH_RE = re.compile(r"saguaro batch \(pipelined,\s*(\d+) groups of (\d+)\):\s*
                       r"([\d.]+) ms")
 # ... and the MTP line beside it ("saguaro batch (pipelined): MTP proposals accepted 91 of 114 (79.8%); ...").
 MTP_RE = re.compile(r"saguaro batch \(pipelined\): MTP proposals accepted (\d+) of (\d+) \(")
+
+# The serial path's own two - the shape a single GPU's --batch writes (generate.cpp's batch_step: n_pipe is 1 on a
+# Mac or any one-card install, so the pipelined groups never run there).  The timing line ("saguaro batch: 123
+# windows, avg 2.00 rows, 15.50 ms/window = run ...; 45.6 rows/s over 2700 ms of wall time (admissions included)"):
+# the windows are the steps, the rows the windows x the average, the ms the wall time.  The MTP line beside it
+# carries no "(pipelined)" tag ("saguaro batch: MTP proposals accepted 91 of 114 (79.8%)").
+BATCH_SERIAL_RE = re.compile(r"saguaro batch:\s*(\d+) windows,\s*avg\s*([\d.]+) rows,.*?([\d.]+) rows/s over\s*([\d.]+) ms")
+MTP_SERIAL_RE = re.compile(r"saguaro batch: MTP proposals accepted (\d+) of (\d+) \(")
 
 # ---- reading the log -----------------------------------------------------------------------------------------------
 
@@ -198,7 +211,12 @@ def parse(text: str) -> list[Entry]:
             e.add("expert", {"hits": int(x.group(2)), "lookups": int(x.group(3))})
         if (bs := BATCH_RE.search(body)):
             e.add("batch", {"steps": int(bs.group(3)), "rows": int(bs.group(4)), "ms": _f(bs.group(5))})
+        elif (bs := BATCH_SERIAL_RE.search(body)):
+            windows, avg = int(bs.group(1)), _f(bs.group(2))
+            e.add("batch", {"steps": windows, "rows": int(round(windows * avg)), "ms": _f(bs.group(4))})
         if (mt := MTP_RE.search(body)):
+            e.add("mtp", {"acc": int(mt.group(1)), "prop": int(mt.group(2))})
+        elif (mt := MTP_SERIAL_RE.search(body)):
             e.add("mtp", {"acc": int(mt.group(1)), "prop": int(mt.group(2))})
         entries.append(e)
     return entries
