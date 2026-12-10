@@ -923,7 +923,7 @@ class StrataEngine:
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
-        self.proc, self.pump, self.log = None, None, None
+        self.proc, self.pump, self.err_pump, self.log = None, None, None, None
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
@@ -994,7 +994,11 @@ class StrataEngine:
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE if piped else self.log, text=True,
                               encoding="utf-8", errors="replace" if piped else "strict", bufsize=1, env=env, **pin)
             if piped:
-                threading.Thread(target=logctx.copy_lines, args=(self.proc.stderr, self.log), daemon=True).start()
+                # kept by name: close() joins it before the log goes (a stream a reader thread still blocks on
+                # must not be closed under it - upstream basalt 720f7f35c's shape)
+                self.err_pump = threading.Thread(target=logctx.copy_lines, args=(self.proc.stderr, self.log),
+                                                 daemon=True)
+                self.err_pump.start()
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
             loading.set()
             if log:
@@ -1003,7 +1007,9 @@ class StrataEngine:
         # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
         # stays for _pump (one reader at a time)
         ready_q: queue.Queue = queue.Queue()
-        threading.Thread(target=self._ready_pump, args=(self.proc, ready_q, self._session_note), daemon=True).start()
+        ready_pump = threading.Thread(target=self._ready_pump, args=(self.proc, ready_q, self._session_note),
+                                      daemon=True)
+        ready_pump.start()
         ready_deadline = None if ENGINE_READY_S is None else time.monotonic() + ENGINE_READY_S
         timed_out = False
         while True:
@@ -1033,12 +1039,27 @@ class StrataEngine:
                 try:
                     self.proc.kill()
                 except OSError:
+                    # Windows: TerminateProcess raises PermissionError (WinError 5) when the child is already
+                    # stuck in ExitProcess - wait for it either way (upstream basalt c9b7991e5)
                     pass
-            try:                                        # its pipes and our handle on its log (the log stays)
+            try:
                 self.proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            ready_pump.join(timeout=2)
+            if self.proc.poll() is None:
+                # still running after the kill and the wait - on Windows a child stuck in ExitProcess whose
+                # TerminateProcess was refused, holding the GPU: starting again here would put two engines on
+                # one card. Say so, and let a later request try once this one has exited (upstream basalt c9b7991e5)
+                raise EngineStuck("the engine is still releasing GPU/RAM; retry starting after it exits")
+            try:                                        # its pipes and our handle on its log (the log stays)
                 self.proc.stdin.close()
-                self.proc.stdout.close()
-                if log:
+                # the engine is gone, but a Windows pipe can outlive it (a helper child that inherited the
+                # write end holds it): a stream its reader thread still blocks on must not be closed under
+                # that thread - the close would hang (upstream basalt 720f7f35c)
+                if not ready_pump.is_alive():
+                    self.proc.stdout.close()
+                if log and not ready_pump.is_alive():
                     self.log.close()
             except (OSError, subprocess.TimeoutExpired):
                 pass
@@ -1476,6 +1497,12 @@ class StrataEngine:
                         self.proc.wait(timeout=60)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
+                    if self.proc is not None and self.proc.poll() is None:
+                        # the failed start's engine is STILL running (on Windows: a child stuck in ExitProcess
+                        # whose TerminateProcess was refused, still holding the GPU): starting it again here
+                        # would put two engines on one card - say so, and let a later request try once this
+                        # one has exited (upstream basalt c9b7991e5)
+                        raise EngineStuck("the engine is still releasing GPU/RAM; retry starting after it exits") from None
                     if i == tries - 1:
                         if ctx > 0:
                             self.max_context = ctx   # (F2: the last known context stands - a request sizes itself
@@ -3190,7 +3217,13 @@ class StrataEngine:
                     kill_wait = max(float(ENGINE_KILL_WAIT_S), release_budget_s(rss))
                     print(f"[saguaro] QUIT did not end the engine after {time.monotonic() - t0:.1f} s: killing it, "
                           f"then up to {kill_wait:.0f} s while the system frees its {rss / 2**30:.1f} GiB", flush=True)
-                    self.proc.kill()
+                    try:
+                        self.proc.kill()
+                    except OSError:
+                        # Windows: TerminateProcess raises PermissionError (WinError 5) when a child is already
+                        # stuck in ExitProcess (STATUS_PROCESS_IS_TERMINATING) or exited concurrently - wait for
+                        # it either way (upstream basalt c9b7991e5)
+                        pass
                     t_kill = time.monotonic()
                     while True:
                         try:
@@ -3198,7 +3231,7 @@ class StrataEngine:
                             print(f"[saguaro] the engine was killed and reaped after {time.monotonic() - t0:.1f} s",
                                   flush=True)
                             break
-                        except subprocess.TimeoutExpired:
+                        except (subprocess.TimeoutExpired, OSError):
                             if time.monotonic() >= t_kill + kill_wait:
                                 print(f"[saguaro] the engine still runs {time.monotonic() - t_kill:.0f} s after SIGKILL: "
                                       f"the system is still freeing its memory ({process_rss_bytes(pid) / 2**30:.1f} "
@@ -3213,12 +3246,21 @@ class StrataEngine:
             if self.proc.poll() is not None:
                 if self.pump is not None and self.pump.ident is not None:   # a restart can stop before starting it
                     self.pump.join(timeout=2)
+                err = getattr(self, "err_pump", None)
+                if err is not None and err.ident is not None:
+                    err.join(timeout=2)                 # its last lines reach the log before the log goes
+                # the engine is gone, but on Windows a pipe can outlive it (a helper child that inherited the
+                # write end holds it) and a reader thread can still block on one: closing such a stream under
+                # the thread hangs the close, so a live reader's streams are left to it (upstream basalt 720f7f35c)
+                pump_alive = self.pump is not None and self.pump.is_alive()
+                err_alive = err is not None and err.is_alive()
                 try:
                     self.proc.stdin.close()             # buffered data may flush again after the engine has exited
                 except OSError:
                     pass
-                self.proc.stdout.close()
-                if self.log not in (None, subprocess.DEVNULL):
+                if not pump_alive:
+                    self.proc.stdout.close()
+                if self.log not in (None, subprocess.DEVNULL) and not pump_alive and not err_alive:
                     self.log.close()
                 self.proc = None
                 self.ended = True

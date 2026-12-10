@@ -9197,7 +9197,12 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "model not found"}})
                 return
             if op == "unload":
-                state = svc.unload()
+                from serve import qfn_engine as QE          # (lazy, as everywhere else in this file)
+                try:
+                    state = svc.unload()
+                except QE.EngineStuck as e:                 # the engine is still releasing GPU/RAM - on Windows a
+                    self._json(503, {"error": {"message": str(e)}})   #  child stuck in ExitProcess holds the card:
+                    return                                  #  a 503 that says so, never a dropped connection
                 if state == "busy":
                     self._json(409, {"error": {"message": "a request is running or waiting; unload when idle"}})
                 elif state == "unsupported":
