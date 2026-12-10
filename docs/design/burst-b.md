@@ -3,7 +3,7 @@
 Burst editing, step B. Step A (branch `saguaro/q1-burst-a`, merged into this branch's base) put the
 *trigger* in: the suffix drafter's forward cursor re-locks onto unchanged text past an edit, and
 `DraftPolicy` counts a streak of back-to-back full lookup windows (`burst_active()`,
-`strata/spec/draft_policy.hpp:81-91`). Step B is the *width*: let a copy burst verify a window far
+`engines/qfn/include/strata/spec/draft_policy.hpp:81-91`). Step B is the *width*: let a copy burst verify a window far
 wider than today's `kVerifyMaxT = 8` rows — up to 64 — without paying for it on ordinary text.
 
 This document is the investigation the plan asks for plus the design. It is design only: no code is
@@ -75,7 +75,7 @@ Two clarifications so the answer is not over-read:
   tiled GEMM over (query-row × block) that stages the pooled keys in shared memory and reuses them
   across the queries in a tile (`block_scores_simt_kernel`, `engines/qfn/src/kernels/cuda/qsa_select.cu:734-779`;
   the warp/tensor-core scorers beside it). It reads the *pooled indexer keys*
-  (`idx_pooled`, `(max_cells/idx_block + 2, idx_dim)` fp32, `strata/core/layer.hpp:269`), **not** the
+  (`idx_pooled`, `(max_cells/idx_block + 2, idx_dim)` fp32, `engines/qfn/include/strata/core/layer.hpp:269`), **not** the
   K/V cache, and it already shares those reads across the queries it tiles. The per-row problem is
   specific to the attention kernel's K/V reads.
 - The CUDA pre-sm_75 kernel (`attn_chunk_kernel_pre75`), the Turing INT8 `attn_chunk_q8_v3_kernel`
@@ -247,7 +247,7 @@ the `kShape[]` prior needs entries past 8 or must scale from measured widths (`d
 `kShape` or falling back to the scaling is the work), the three engine caps above lift to 64, and
 `Verifier::init`'s check follows `kVerifyMaxT`. The suffix drafter already proposes up to
 `max_match = 64` (`SuffixDrafter sfx(..., 64, ...)`, `generate.cpp:14578`;
-`strata/spec/suffix_drafter.hpp:23`), so the *proposal* side needs no change — only the policy's and
+`engines/qfn/include/strata/spec/suffix_drafter.hpp:23`), so the *proposal* side needs no change — only the policy's and
 the verifier's acceptance of it. The policy still only chooses which drafts to verify; the output is
 unchanged for any window size (`draft_policy.hpp:13-15`).
 

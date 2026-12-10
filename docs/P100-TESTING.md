@@ -16,7 +16,7 @@ On a card of compute capability 6.0 the engine turns on, by default:
 | `SAGUARO_SELECT_SM60` | the sparse-attention block scores (the indexer's selection on long prompts) on a tiled `half2` kernel, rows scaled by powers of two, FP32 between 16-product FP16 sums. The engine logs `qsa select: HFMA2 scorer` | `=0` |
 | (with `SAGUARO_HGEMM_SM60` on, every card a P100) | the routed experts' prompt products take the FP16 route instead of MMQ. The engine logs `prefill: the routed experts' prompt products take the FP16 route` | `SAGUARO_PREFILL_MMQ=1` |
 
-`dp4a` everywhere else goes through the bit-exact VMAD form (`include/strata/kernels/dp4a.hpp`), as on every
+`dp4a` everywhere else goes through the bit-exact VMAD form (`engines/qfn/include/strata/kernels/dp4a.hpp`), as on every
 pre-sm_61 build. Neither FP16 path gives the FP32 path's exact bits, so the KL check below is the one that counts.
 
 Put any of the `=0` switches in your config's `env` block to fall back if something looks wrong, and tell us which one.

@@ -26,9 +26,9 @@ recipe miss the Flash-Next core in every direction a kernel pins:
 That is a real blocker for A, for three reasons:
 
 1. The compiled shape is a build contract. `compiled_geometry_mismatch()`
-   (`include/strata/core/family_layout.hpp:104-142`) refuses a file of another shape at
+   (`engines/qfn/include/strata/core/family_layout.hpp:104-142`) refuses a file of another shape at
    load, one checked field at a time, by design ("a model file of another shape is
-   refused at load ... instead of mis-running", `include/strata/core/geometry.hpp:5-9`)
+   refused at load ... instead of mis-running", `engines/qfn/include/strata/core/geometry.hpp:5-9`)
    - that is the *bolded geometry fields* of the table above; expert count and top-k are
    deliberately run-time sizes (`family_layout.hpp:103`, and q36's own caps accept 256
    experts / top-8 anyway, `src/qwen35/q36_engine.cu:972`), and PLE presence is not one
@@ -36,7 +36,7 @@ That is a real blocker for A, for three reasons:
    with a `static_assert` against `kCompiledGeometry`
    (`geometry.hpp`; e.g. `fused_gr.cu:39`, `native_qsa_indexer.cu:37`,
    `qsa_decode_attn.cu:25`; likewise the CPU expert header
-   `include/strata/kernels/cpu/expert.hpp:39`, while `src/core/native_dense.cpp:159`
+   `engines/qfn/include/strata/kernels/cpu/expert.hpp:39`, while `src/core/native_dense.cpp:159`
    compares against it at run time). The Metal kernels never include that header (0 of
    23 reference it; the tree's one `static_assert`, `moe_mm.metal:135`, is about quant
    format units), and HIP compiles the same CUDA sources rather than carrying its own
@@ -163,7 +163,7 @@ re-extracted with `tools/saguaro/extract_qfn_engine.py` - never edit
 - **P4 - elastic context to 1M (YaRN past the trained length).** Add
   `--rope-scaling/--rope-scale/--yarn-*` reading the shared YaRN math (the one
   `rope_scaling()` contract Flash-Next and the Metal engine already share:
-  `include/strata/kernels/rope_scaling.hpp`, included by the Metal engine at
+  `engines/qfn/include/strata/kernels/rope_scaling.hpp`, included by the Metal engine at
   `engines/qfn/metal/src/engine/setup_host.cpp:17`), the elastic grow of the KV + a GDN-state grow policy, and
   the trained-length read from the file. q36 today is plain sincos with the GGUF base.
   Card test: `elastic_start.py`.

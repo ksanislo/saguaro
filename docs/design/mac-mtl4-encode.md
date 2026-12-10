@@ -38,7 +38,7 @@ buffer: `window.cpp:1211`, `:1225`), and the kernel tree has a bake-once replay 
 
 ### How many dispatches a step has (structural count)
 
-Qwen4-35B-A3B on the Mac defaults (UD-IQ3_XXS, experts resident, `--mtp`): NL = 40 (`include/strata/core/compiled_geo.hpp:25`,
+Qwen4-35B-A3B on the Mac defaults (UD-IQ3_XXS, experts resident, `--mtp`): NL = 40 (`engines/qfn/include/strata/core/compiled_geo.hpp:25`,
 `:55` — blk.40 is the in-file MTP block), 10 QSA layers (`l % 4 == 3`) + 30 GDN layers, one conversation group,
 PLE on (the n-gram table; load-time `window.cpp:824`). Counting `encode()`/`layer_g()` line by line:
 
