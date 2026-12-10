@@ -34,7 +34,7 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
 
 The win host (the Windows 11 VM on mortar) has no GPU passthrough yet, so its steps are the ones that hold
 without a card - the steps the 1.3.5 Windows source builds never had a gate over (a tester's RTX 3070 found the
-probe PATH, the reserve and the sm_86 arch bugs; docs/TROUBLESHOOTING.md carries all three).  In order:
+probe PATH, the reserve and the sm_86 arch bugs).  In order:
   update        the stock install/update: clone when missing, fetch, checkout <ref>; an existing install also takes
                 the stock update (saguaro.py --update --ref <ref>: every installed config's changed engines rebuilt)
   check         the stock PC check (saguaro.py --check - what START-SAGUARO.bat --check runs; the .bat itself is
