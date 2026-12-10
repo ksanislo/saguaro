@@ -1,7 +1,9 @@
 """tools/win_syntax_check.py: the clang command lines it builds for the Windows cross check (CUDA host, .cu host side,
-HIP host side for engines/qfn and the top project), the files the AMD build skips, which files a bare run, --all,
---targets or the FILE arguments (a directory: everything under it) pick from any project's compile database, and -
-with SAGUARO_WIN_SYNTAX set to "<xwin splat dir>:<clang>" - a live check of a small source against the MSVC headers
+HIP host side for engines/qfn and the top project), the GNU-extension -Werror flags it adds and the clangs that
+keep them, the __builtin_ scan over a file's preprocessor conditionals, the files the AMD build skips, which files
+a bare run, --all, --targets or the FILE arguments (a directory: everything under it) pick from any project's
+compile database, and - with SAGUARO_WIN_SYNTAX set to "<xwin splat dir>:<clang>" - a live check of a small source
+against the MSVC headers
 (skipped without).
 
     python -m unittest tools.test_win_syntax_check -v
@@ -115,6 +117,106 @@ class Selection(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 self.assertEqual(W.target_sources(root, ["nosuch"]), set())
             self.assertIn("nosuch", err.getvalue())
+
+
+class GnuExtFlags(unittest.TestCase):
+    def test_vla_error_is_always_on(self):
+        f = str(REPO / "engines/qfn/src/core/layer.cpp")
+        c = W.command(f, entry(f, "c++ -I/i -c x"), "clang", Commands.sysinc)
+        self.assertIn("-Werror=vla", c)
+
+    def test_probed_extras_join_the_line_in_every_mode(self):
+        f = str(REPO / "engines/qfn/src/core/layer.cpp")
+        extras = ["-Werror=vla-cxx-extension", "-Werror=gnu-case-range"]
+        c = W.command(f, entry(f, "c++ -I/i -c x"), "clang", Commands.sysinc, extras=extras)
+        for x in extras:
+            self.assertIn(x, c)
+        c = W.command(f, entry(f, "nvcc -I/i -x cu -c x"), "clang", Commands.sysinc, hip=Path("/rocm"), extras=extras)
+        for x in extras:
+            self.assertIn(x, c)
+
+    @unittest.skipIf(sys.platform == "win32", "the fake clangs are shell scripts")
+    def test_probe_keeps_what_clang_knows_and_drops_what_it_does_not(self):
+        with tempfile.TemporaryDirectory() as t:
+            def fake(name, body):
+                p = Path(t, name)
+                p.write_text("#!/bin/sh\n" + body + "\n")
+                p.chmod(0o755)
+                return str(p)
+            ok = fake("clang-ok", "exit 0")
+            unknown = fake("clang-unknown", 'echo "clang: warning: unknown warning option" 1>&2\nexit 0')
+            broken = fake("clang-broken", "exit 1")
+            self.assertEqual(W.probe_flags(ok, ["-Werror=x", "-Werror=y"]), ["-Werror=x", "-Werror=y"])
+            self.assertEqual(W.probe_flags(unknown, ["-Werror=x"]), [])
+            self.assertEqual(W.probe_flags(broken, ["-Werror=x"]), [])
+
+
+class BuiltinScan(unittest.TestCase):
+    """The scan's guard model: a conditional over a macro the MSVC host pass (cl.exe, and nvcc's host pass) does
+    not define is code the Windows build never compiles; a project macro's guard it cannot decide and reports."""
+
+    def scan(self, src):
+        return W.builtin_scan(src)
+
+    def test_unguarded_use_is_a_finding(self):
+        hits = self.scan("int f() { return __builtin_ctzll(1); }\n")
+        self.assertEqual([(h[0], h[2]) for h in hits], [(1, "")])
+
+    def test_gnu_cc_cuda_arch_hipcc_and_x86_guards_hide_it(self):
+        self.assertEqual(self.scan("#ifdef __GNUC__\n__builtin_ctzll(1);\n#endif\n"), [])
+        self.assertEqual(self.scan("#if defined(__CUDA_ARCH__)\n__builtin_trap();\n#endif\n"), [])
+        self.assertEqual(self.scan("#if defined(__HIPCC__)\n__builtin_amdgcn_perm(1);\n#endif\n"), [])
+        self.assertEqual(self.scan("#if defined(__x86_64__) && !defined(_WIN32)\n"
+                                   "__builtin_cpu_supports(\"avx2\");\n#endif\n"), [])
+        self.assertEqual(self.scan("#if defined(__gfx906__)\n__builtin_amdgcn_fence(1);\n#endif\n"), [])
+
+    def test_the_branches_msvc_takes_are_findings(self):
+        self.assertEqual(len(self.scan("#ifndef __GNUC__\n__builtin_ctzll(1);\n#endif\n")), 1)
+        hits = self.scan("#if defined(__HIPCC__)\n__builtin_amdgcn_wave_barrier();\n#else\n__builtin_trap();\n#endif\n")
+        self.assertEqual([(h[0], h[2]) for h in hits], [(4, "#else")])
+        # nvcc defines __CUDACC__ for the host pass too: cl.exe compiles what sits under it
+        self.assertEqual(len(self.scan("#if defined(__CUDACC__)\n__builtin_trap();\n#endif\n")), 1)
+
+    def test_an_earlier_taken_branch_hides_the_elif_and_else(self):
+        src = ("#if defined(_MSC_VER)\nint a;\n"
+               "#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))\n__builtin_cpu_init();\n"
+               "#else\n__builtin_trap();\n#endif\n")
+        self.assertEqual(self.scan(src), [])
+
+    def test_mixed_and_or(self):
+        # U && F is F and U || F is U (a project macro could be defined); F && anything is F
+        self.assertEqual(self.scan("#if defined(__GNUC__) && defined(SOMETHING)\n__builtin_ctz(1);\n#endif\n"), [])
+        self.assertEqual(self.scan("#if defined(MAYA_USE_HIP) && (defined(__GFX10__) || defined(__GFX11__) || "
+                                   "defined(__GFX12__))\n__builtin_amdgcn_x();\n#endif\n"), [])
+        self.assertEqual(len(self.scan("#if defined(MAYA_USE_HIP) || defined(__gfx906__)\n"
+                                       "__builtin_amdgcn_s_sleep(1);\n#endif\n")), 1)
+
+    def test_a_project_macro_guard_is_reported_with_its_condition(self):
+        hits = self.scan("#if defined(SAGUARO_WMMA_GFX11)\n__builtin_amdgcn_wmma();\n#endif\n")
+        self.assertEqual([(h[0], h[2]) for h in hits], [(2, "defined(SAGUARO_WMMA_GFX11)")])
+
+    def test_zero_block_and_undecidable_comparisons(self):
+        self.assertEqual(self.scan("#if 0\n__builtin_trap();\n#endif\n"), [])
+        self.assertEqual(len(self.scan("#if HIP_VERSION_MAJOR < 7\n__builtin_trap();\n#endif\n")), 1)
+        self.assertEqual(self.scan("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750\n"
+                                   "__builtin_trap();\n#endif\n"), [])
+
+    def test_comments_are_not_uses(self):
+        self.assertEqual(self.scan("// MSVC has no __builtin_ctzll\n/* __builtin_trap() */\n"
+                                   "int f() { return 1; }\n"), [])
+        hits = self.scan("/* a\n__builtin_trap()\nb */\nint g() { return __builtin_ctzll(1); }\n")
+        self.assertEqual([h[0] for h in hits], [4])
+
+    def test_condition_may_span_lines(self):
+        src = "#if defined(__HIPCC__) && \\\n    defined(__GFX11__)\n__builtin_amdgcn_perm(1);\n#endif\n"
+        self.assertEqual(self.scan(src), [])
+
+    def test_a_macro_definition_is_a_finding(self):
+        self.assertEqual([h[0] for h in self.scan("#define CUDART_INF_F __builtin_huge_valf()\n")], [1])
+
+    def test_line_numbers_are_the_files_own(self):
+        src = "a\nb\n#ifdef __GNUC__\nc\n#endif\n__builtin_ctz(1)\n"
+        self.assertEqual([h[0] for h in self.scan(src)], [6])
 
 
 @unittest.skipUnless(os.environ.get("SAGUARO_WIN_SYNTAX"), "SAGUARO_WIN_SYNTAX=<xwin dir>:<clang> not set")
