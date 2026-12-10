@@ -4094,6 +4094,38 @@ def clear_aside(aside: Path | None, name: str) -> None:
              "exits, or with the next --update")
 
 
+# Where --update keeps the files from before, and why not beside the engine: a copy next to the engine (the
+# `.update-prev` of before 1.3.5-rc4) sat INSIDE the build folder the build itself can remove - a linker deletes
+# its target before writing it (so a failed link leaves no engine behind), and fresh_qfn_build drops a whole
+# folder whose cache still names the old STRATA_* options.  The 1.3.5-rc3 Mac gate's failed qfn link is that
+# class: build-metal/qfn/saguaro-qfn was gone afterwards ([Errno 2] - the rollback's own os.replace found the
+# copy kept beside it already taken with the folder, so there was nothing to put back).  The copies now go to
+# the build folder's OWN root - a subfolder no build step removes - together with the libraries the engine loads
+# from beside itself, so a failed compile leaves the engine from before AND its set in place at the config's path.
+UPDATE_PREV_DIR = "update-prev-backup"
+# The engine's runtime-loaded libraries that are build outputs beside it: QFN's K-quant MMQ (engines/qfn's
+# mmq_kq_loader.cpp dlopens them from the engine's own folder; CUDA and Windows - Metal and HIP build no kq
+# library) and the Intel oneMKL shim (CMakeLists.txt's maya-onemkl, which the engine loads from beside itself).
+# The engine from before is only working with its own set, so a failed build has to leave them with the engine.
+ENGINE_RUNTIMES = ("libstrata_kq.so", "libstrata_kq_tab.so", "strata_kq.dll", "strata_kq_tab.dll",
+                   "libmaya-onemkl.so", "maya-onemkl.dll")
+
+
+def engine_runtimes(engine: Path) -> list:
+    """The engine's own runtime-loaded libraries that ARE beside it (the K-quant MMQ's, the oneMKL shim), if any:
+    empty for an engine that has none (everything but a QFN/Intel build)."""
+    return [engine.parent / n for n in ENGINE_RUNTIMES if (engine.parent / n).is_file()]
+
+
+def stage_update_prev(src: Path, stage: Path) -> Path:
+    """A copy of `src` in `stage` (--update's backup folder, made if need be): the file from before, kept where
+    the build cannot take it with the folder it rebuilds.  Returns the copy's path."""
+    stage.mkdir(parents=True, exist_ok=True)
+    dst = stage / src.name
+    shutil.copy2(src, dst)
+    return dst
+
+
 def graft_qwen4_models(paths: list) -> None:
     """--update's model step (Qwen4-35B-A3B's updated MTP block, tools/qwen4_graft.py - a port of Unsloth's
     MTP/graft_mtp.py from unsloth/Qwen4-35B-A3B-GGUF, Apache-2.0, credited in NOTICE.md): every Qwen4 config's
@@ -4130,11 +4162,12 @@ def do_update(a) -> int:
     for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
     release tag), then rebuild the engines (and the picture readers) of EVERY installed config whose source changed
     - in this install's own build dirs, and never starting a server (the supervisor restarts it).  A build that
-    fails leaves the engine from before in place - its copy is kept beside it and restored, and the build stamp goes
-    back with it, so an install is never left with a stamp that says the new source is built over an engine that is
-    not - and the exit code says so.  On Windows a running engine .exe cannot be replaced (though it can be
-    renamed): the one from before is moved aside and the new engine is built at the config's path, so an update
-    never has to stop the server it updates under (H)."""
+    fails leaves the engine from before in place - its copy, and the runtime libraries beside it, are kept at the
+    build folder's own root (UPDATE_PREV_DIR, out of the build's reach) and restored, and the build stamp goes back
+    with it, so an install is never left with a stamp that says the new source is built over an engine that is not -
+    and the exit code says so.  On Windows a running engine .exe cannot be replaced (though it can be renamed): the
+    one from before is moved aside and the new engine is built at the config's path, so an update never has to stop
+    the server it updates under (H)."""
     running = _git(ROOT, "rev-parse", "HEAD").stdout.strip()
     ref = checkout_ref(a.ref)
     now = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
@@ -4213,11 +4246,19 @@ def do_update(a) -> int:
             continue
         stamp_before = STAMP.read_bytes() if STAMP.exists() else None      #  the config's exe says: a relative or
         exe_before = old.read_bytes() if old.is_file() else None             #  symlinked path must back the same
-        backup = None                                                      #  file the build swaps)
-        if exe_before is not None:                            # the engine from before, kept beside it: a failed
-            backup = old.with_name(old.name + ".update-prev")    # build must leave it in place (#805's rule); a
-            backup.unlink(missing_ok=True)                        # leftover of an interrupted --update goes first
-            shutil.copy2(old, backup)
+        #  file the build swaps)
+        # The engine from before, kept where the build cannot take it with the folder it rebuilds (#805's rule: a
+        # failed build must leave it in place): the copy goes to the build folder's own root (UPDATE_PREV_DIR - a
+        # linker deleting its target, or fresh_qfn_build dropping a folder of old STRATA_* cache, cannot reach it)
+        # together with the runtime libraries beside the engine (engine_runtimes), so the engine from before comes
+        # back with its own set.  A leftover of an interrupted --update goes first.
+        stage = BUILD / UPDATE_PREV_DIR
+        shutil.rmtree(stage, ignore_errors=True)
+        backup, lib_stage = None, []
+        if exe_before is not None:
+            backup = stage_update_prev(old, stage)
+            for lib in engine_runtimes(old):
+                lib_stage.append((lib, stage_update_prev(lib, stage)))
         vis = cfg.get("vision")
         vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
         vold, vaside = vexe, None
@@ -4227,15 +4268,12 @@ def do_update(a) -> int:
             if why:                                            #  resident encoder is a running .exe on Windows as
                 warn(f"{p.name}: its picture reader ({vexe}) is in use and could not be moved aside ({why}): stop "
                      f"the server that runs it, then run {ME} --update again")
-                if backup is not None:                         #  well: this config is not updated, and the engine's
-                    backup.unlink(missing_ok=True)             #  move - if one happened - is undone, so the config
-                if aside is not None:                          #  is left exactly as the update found it
-                    os.replace(aside, exe)
-                failed.append(p)
+                shutil.rmtree(stage, ignore_errors=True)       #  well: this config is not updated, and the engine's
+                if aside is not None:                          #  copies - if any were taken - go with the undone
+                    os.replace(aside, exe)                     #  move, so the config is left exactly as the
+                failed.append(p)                               #  update found it
                 continue
-            vbackup = vold.with_name(vold.name + ".update-prev")   # (the reader from before, kept beside it)
-            vbackup.unlink(missing_ok=True)                    #  leftover of an interrupted --update goes first
-            shutil.copy2(vold, vbackup)                        #  (L2: as the engine's copy above does)
+            vbackup = stage_update_prev(vold, stage)           # (the reader from before, kept out of the build's way)
         say(f"{p.name}: checking the engine ...")
         phase, broken, unchecked = "engine", False, None
         try:
@@ -4252,40 +4290,53 @@ def do_update(a) -> int:
         if broken:
             if phase == "engine":
                 if backup is not None:
-                    if exe_before is not None:
+                    back = False
+                    try:
                         if aside is not None and not exe.exists():
                             os.replace(aside, exe)            # (the engine from before IS the file moved aside
                             aside = None                       #  because a process ran it: the rename a running
-                            backup.unlink(missing_ok=True)    #  .exe allows puts it back, and the copy it was
-                            backup = None                      #  kept as then goes)
+                            back = True                        #  .exe allows puts it back)
                         else:
-                            os.replace(backup, exe)
-                            backup = None
+                            # (the build can take the folder itself with it - a failed compile before the output
+                            #  dir is made: the engine from before goes back AT the config's path, over whatever
+                            #  the build left)
+                            exe.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(backup, exe)
+                            back = True
+                    except OSError as e:
+                        warn(f"{p.name}: the engine from before could not be put back ({exe}: {e.strerror or e}); "
+                             f"run {ME} --setup --rebuild to compile it again")
+                    if back:
+                        for lib, kept in lib_stage:            # (its runtime libraries go back beside it: the
+                            if file_in_use(lib):               #  engine from before is only working with its own
+                                continue                       #  set, and one a process holds IS its own already)
+                            try:
+                                shutil.copy2(kept, lib)
+                            except OSError as e:
+                                warn(f"{p.name}: {lib.name} could not be put back beside the engine "
+                                     f"({e.strerror or e})")
                         warn(f"{p.name}: the engine from before is back in place ({exe})")
-                    else:
-                        backup.unlink(missing_ok=True)
-                        backup = None
                 if stamp_before is not None:                  # (H2: the stamp goes back with the engine - a new
                     STAMP.write_bytes(stamp_before)           #  stamp over the old engine, or the old over a new,
                 elif STAMP.exists():                          #  would call this install up to date forever, and
                     STAMP.unlink()                            #  both staleness checks compare only the stamp)
                 if vaside is not None and not vexe.exists():  # (the reader from before, moved aside because a
                     os.replace(vaside, vexe)                  #  process ran it: the update never reached it, so
-                    vaside = None                             #  its file goes back and its copy goes)
-                if vbackup is not None:
-                    vbackup.unlink(missing_ok=True)
+                    vaside = None                             #  its file goes back)
             else:
-                if backup is not None:                        # (the engine was built and stays; only the reader
-                    backup.unlink(missing_ok=True)            #  goes back to the one from before)
+                # (the engine was built and stays - its copy from before goes with the staging folder; only the
+                #  reader goes back to the one from before)
                 if vbackup is not None:
                     if vaside is not None and not vexe.exists():
                         os.replace(vaside, vexe)              # (the reader from before, moved aside because a
                         vaside = None                         #  process ran it: back by the rename a running
-                        vbackup.unlink(missing_ok=True)       #  .exe allows; the copy it was kept as goes)
-                    else:
-                        os.replace(vbackup, vexe)
+                    else:                                     #  .exe allows)
+                        # (its build folder, if the build took it with it, is made back: the reader from before
+                        #  goes back at the config's path)
+                        vexe.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(vbackup, vexe)
                     warn(f"{p.name}: the picture reader from before is back in place ({vexe})")
-                    vbackup = None
+            shutil.rmtree(stage, ignore_errors=True)          # (the copies from before have done their work)
             clear_aside(aside, p.name)                        # (the files from before, moved aside because a
             clear_aside(vaside, p.name)                       #  process ran them: gone when nothing holds them)
             failed.append(p)
@@ -4299,10 +4350,7 @@ def do_update(a) -> int:
         if vaside is not None and not vexe.exists():
             os.replace(vaside, vexe)
             vaside = None
-        if backup is not None:
-            backup.unlink(missing_ok=True)
-        if vbackup is not None:
-            vbackup.unlink(missing_ok=True)
+        shutil.rmtree(stage, ignore_errors=True)          # (the copies from before: done with them)
         clear_aside(aside, p.name)
         clear_aside(vaside, p.name)
         rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \
