@@ -29,6 +29,7 @@
 #include "maya/kernels/iq_kernels.hpp"
 
 #include "maya/core/glm_split_devices.hpp"
+#include "maya/core/kv_relief.hpp"
 #include "maya/platform/env_switch.hpp"
 
 #include "ggml.h"
@@ -1123,17 +1124,56 @@ bool Glm5Model::kv_pin(const KvStream* K, int64_t end_pos, std::string& err) {
                      K->dev, (unsigned long long) (was >> 20), (unsigned long long) (now >> 20),
                      (double) K->host_bytes / 1e9);
     };
-    for (const uint64_t slab : K->pin_slabs)
-        if (!ar.ensure(slab, span, kv_pinner(), err)) {
-            step();
-            char b[320];
-            std::snprintf(b, sizeof b, "KV streaming: cannot grow the pinned latent cache (%s) - lower the context, "
-                          "or turn it off (--kv-streaming off in the config's args; under WSL the driver pins only "
-                          "about 1 GB in all)", err.c_str());
-            err = b;
-            return false;
-        }
+    // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): a granule pin the driver refuses does NOT
+    // end the request while an evictable cache could still give way.  The serve loop's walk (kv_relief.hpp,
+    // registered in src/program/generate.cpp - QFN's set_host_relief, engines/qfn/src/core/layer.cpp:1673)
+    // takes from the caches in order of cheapest to refetch first, down to their floors - the expert RAM
+    // tier's pieces, the parked conversations, the checkpoints - and the grow is tried once more with what
+    // they handed back (QFN's reactive relief, engines/qfn/src/core/layer.cpp:1309: round 0 asks, the step
+    // retries; a refusal after that, or nothing given, is the refusal below - with the numbers).  No
+    // registration (a tool, a test, the eager arena): kv_relief answers 0 and nothing changes.
+    const auto want_more = [&]() {   // the bytes this grow still wants pinned (what a give-way must free at least)
+        uint64_t n = 0;
+        const uint64_t g = ar.granule_bytes();
+        const uint64_t tot = ar.reserved_bytes();
+        for (const uint64_t slab : K->pin_slabs)
+            for (uint64_t i = slab / g, e = (slab + span - 1) / g; i <= e; ++i) {
+                const uint64_t at = i * g;
+                if (!ar.pinned_at(at)) n += std::min(g, tot - at);
+            }
+        return n;
+    };
+    bool ok = true;
+    uint64_t wanted = 0, given = 0;
+    for (int round = 0;; ++round) {
+        ok = true;
+        for (const uint64_t slab : K->pin_slabs)
+            if (!ar.ensure(slab, span, kv_pinner(), err)) {
+                ok = false;
+                break;
+            }
+        if (ok || round > 0) break;
+        wanted = want_more();
+        given = maya::core::kv_relief(wanted);
+        if (given == 0) break;
+        std::fprintf(stderr, "glm kv: CUDA%d the caches gave %.2f MiB back to a growing conversation's K/V "
+                     "(%.2f MiB still wanted; the pin retried)\n",
+                     K->dev, (double) given / 1048576.0, (double) wanted / 1048576.0);
+    }
     step();
+    if (!ok) {
+        if (wanted > 0)   // (the caches were asked and gave what they could - the refusal says so, with the numbers)
+            std::fprintf(stderr, "glm kv: CUDA%d the latent cache's grow refused with the caches at their floors: "
+                         "%.2f MiB wanted, %.2f MiB given back, %.2f MiB pinned now (ceiling %.2f GB)\n",
+                         K->dev, (double) wanted / 1048576.0, (double) given / 1048576.0,
+                         (double) ar.pinned_bytes() / 1048576.0, (double) K->host_bytes / 1e9);
+        char b[320];
+        std::snprintf(b, sizeof b, "KV streaming: cannot grow the pinned latent cache (%s) - lower the context, "
+                      "or turn it off (--kv-streaming off in the config's args; under WSL the driver pins only "
+                      "about 1 GB in all)", err.c_str());
+        err = b;
+        return false;
+    }
     return true;
 }
 

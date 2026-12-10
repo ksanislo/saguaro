@@ -296,6 +296,13 @@ public:
     /// for the copy (as every checkpoint call does).  A turn that starts within 512 tokens of the snapshot gets no
     /// ckpt_save at its own start; this one costs the prompt nothing.  False (+ err) when it cannot start.
     bool ckpt_save_snapshot(int slot, std::string& err);
+    /// kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the checkpoint's host buffers back to the
+    /// OS - every part's ckpt_buf_[slot] cleared and shrunk, ckpt_pos_[slot] = -1 (ckpt_restore then says the
+    /// slot holds none, as the driver's own drop does).  The relief's checkpoint give (the serve loop's walk,
+    /// src/program/generate.cpp): a prompt that needed the checkpoint reads from its position on again.  The
+    /// caller owns the driver's list entry (the serve loop's ckpts): this only takes the bytes back - and says
+    /// how many it took (the relief's accounting).
+    size_t ckpt_release(int slot);
     /// Conversation slots: the snapshot (its KDA states) and every DSA cache's rows up to its position, every half,
     /// written to a file; slot_load puts them back as the live state and the snapshot, so a conversation set aside
     /// while others ran continues where it was.  The bytes written, or 0 + err.
@@ -830,6 +837,15 @@ public:
     /// only a cache and nothing writes rows back into it), and a released arena re-pins ZERO-FILLED, so the whole
     /// written past would read as zeros for every later host read.
     void kv_pinned_release();
+    /// kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the expert RAM tier's on-demand give for a
+    /// growing conversation's K/V - every part's tier, the classes pinned in pieces only (SAGUARO_GLM_GIVE_BACK's,
+    /// or Windows'), their last idle piece freed (its held experts' device table entries zeroed, the pieces
+    /// unpinned) until `bytes` are handed back or none is left above the floor (16 slots a class: a miss always
+    /// has somewhere to land).  The bytes given, 0 when no class can (the default Linux tier is one mapping -
+    /// it gives nothing; the walk goes on to the parks and the checkpoints).  The boundary give's own steps,
+    /// under F->mu (glm_fast_path.cu's SAGUARO_GLM_GIVE_BACK block): safe from the thread that asks - the
+    /// Reader thread's pin refusals included.
+    uint64_t kv_relieve_ram(uint64_t bytes, std::string& err);
     /// ... and its block reads since the start, every part summed: those the selections named, those read from RAM
     struct KvStreamStats {
         uint64_t lookups = 0, misses = 0;
@@ -1016,6 +1032,7 @@ public:
     void el_pool_free();
     bool pool_give(size_t bytes, std::string& err);               // this part: free `bytes` of expert slots for contexts
     void pool_take_back();                                        // this part: slack beyond the base budget -> experts
+    uint64_t kv_relieve_ram_part(uint64_t bytes, std::string& err);  // this part: the RAM tier's pieces for a growing K/V
     bool seq_reserve_all(int s, int64_t tokens, std::string& err);   // every part: s backs `tokens`, experts give way
     void pool_take_back_all();
 

@@ -28,6 +28,7 @@
 #include "maya/kernels/logprobs.hpp"
 #include "maya/core/glm_lookup.hpp"
 #include "maya/core/glm_model.hpp"
+#include "maya/core/kv_relief.hpp"
 #include "maya/core/mtp_rows.hpp"
 #include "maya/core/split_groups.hpp"
 #include "maya/core/prefix_cut.hpp"
@@ -2094,6 +2095,76 @@ static int glm_pack_generate(const Options& o) {
         ckpts[c].img = img_hash(p);   // (#1334: the state is good only for these pictures at these places)
         ckpts[c].used = ++ckpt_clock;
     };
+    // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the relief a growing conversation's K/V takes
+    // from before its granule pin refuses (glm_model.cu's kv_pin asks; maya/core/kv_relief.hpp, QFN's
+    // set_host_relief ported - engines/qfn/src/program/generate.cpp:7512's callback is the twin).  The walk takes
+    // from the EVICTABLE consumers in order of cheapest to refetch first, down to their floors - never by refusing
+    // while a cache could still give way:
+    //   1. the expert RAM tier's pieces (Glm5Model::kv_relieve_ram - the boundary give's own steps on demand,
+    //      floored at 16 slots a class; the default Linux tier is one mapping and gives nothing: 0, and on);
+    //   2. the parked conversations - the RAM slots' buffers, least recently used first (disk parks hold no RAM:
+    //      their eviction is the folder cap's, slot_room above; a dropped RAM park's conversation reads from
+    //      token 0 when it comes back - the snapshot's own slot is never the victim);
+    //   3. the conversation checkpoints' host buffers, least recently used first (ckpt_release: a prompt that
+    //      needed one reads from its position on again).
+    // The page cache and the drafter caches are not walked (the inventory, scratch/kvp-glm/inventory.md): the
+    // page cache is OS-managed - a refused pin is exhausted PINNED RAM, which dropping clean file pages does not
+    // create - and the drafters' buffers are loaded state, not a cache.  The expert VRAM cache frees VRAM, not
+    // RAM: the VRAM growth's relief is the elastic path's own chain (ctx_reserve -> release_idle, which parks the
+    // idle conversations FIRST - they are on disk - -> seq_reserve_all -> pool_give, floored at a route's experts
+    // and the spares).  Steps 2 and 3 run on the serve thread only (the slots and the checkpoints are the serve
+    // thread's; the Reader thread - prefill_run's background read - may meet a refusal beside the decode and gets
+    // the tier's give alone).  No registration (a tool, a test): kv_relief answers 0 and the pin refuses as before.
+    const std::thread::id serve_thread = std::this_thread::get_id();
+    maya::core::set_kv_relief([&](uint64_t bytes) -> uint64_t {
+        if (bytes == 0) return 0;
+        uint64_t got = 0;
+        {   // 1. the expert RAM tier (every part's; the pieces only, down to 16 slots a class)
+            std::string re;
+            got += model.kv_relieve_ram(bytes, re);
+            if (!re.empty()) std::fprintf(stderr, "glm kv: the RAM tier's give ended on: %s\n", re.c_str());
+        }
+        if (got >= bytes || std::this_thread::get_id() != serve_thread) return got;
+        {   // 2. the parked conversations: the LRU RAM slot (never the snapshot's own slot, never an exit save's)
+            for (; got < bytes;) {
+                size_t lru = SIZE_MAX;
+                for (size_t i = 0; i < slots.size(); ++i) {
+                    if (!slots[i].data) continue;   // (a disk park: its bytes are on disk, none of RAM's)
+                    if (slots[i].used > slot_exit_clock) continue;   // (A2: an exit save, never an LRU victim)
+                    if (snap_in_slot && slots[i].tokens.size() == snap_tokens.size() &&
+                        std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), snap_tokens.begin()))
+                        continue;   // (the snapshot's own slot: the conversation's state, not a spare copy)
+                    if (lru == SIZE_MAX || slots[i].used < slots[lru].used) lru = i;
+                }
+                if (lru == SIZE_MAX) break;
+                const uint64_t freed = slots[lru].bytes;
+                note("a parked conversation's RAM went to a growing conversation's K/V - it reads from token 0 "
+                     "when it comes back");
+                slot_drop(lru);
+                got += freed;
+            }
+        }
+        if (got >= bytes) return got;
+        {   // 3. the conversation checkpoints: the LRU one's buffers back to the OS
+            for (; got < bytes;) {
+                size_t lru = SIZE_MAX;
+                for (size_t i = 0; i < ckpts.size(); ++i)
+                    if (!ckpts[i].tokens.empty() && (lru == SIZE_MAX || ckpts[i].used < ckpts[lru].used)) lru = i;
+                if (lru == SIZE_MAX) break;
+                const size_t freed = model.ckpt_release(ckpt_base + (int) lru);
+                if (freed == 0) break;   // (the model holds no buffer for it: nothing more to give here)
+                std::fprintf(stderr, "glm checkpoints: %.1f MB of a checkpoint's host buffers went to a growing "
+                             "conversation's K/V (it reads from the checkpoint's position on again)\n",
+                             (double) freed / 1048576.0);
+                ckpts[lru].tokens.clear();
+                got += freed;
+            }
+        }
+        return got;
+    });
+    struct KvReliefScope {
+        ~KvReliefScope() { maya::core::set_kv_relief(nullptr); }
+    } kv_relief_scope;
     // A route that found a non-finite score (or an expert id out of range) means a NaN or an infinity in the state the
     // request ran on: its conversation must not be served again.  The kept snapshot and every slot this prompt
     // extends (one may have been the poisoned state's source) are dropped and the model is reset, so the server's
@@ -3971,7 +4042,12 @@ static int glm_pack_generate(const Options& o) {
         if (!model.elastic() || model.seq_can_grow(g.ctx, model.seq_pos(g.ctx) + ahead) ||
             ctx_reserve(g.ctx, model.seq_pos(g.ctx) + ahead + 4096))
             return true;
-        std::fprintf(stderr, "glm elastic: request %d ends - no context memory left\n", g.rid);
+        // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the last refusal carries the numbers -
+        // the idle contexts gave theirs back (to slots first) and the expert pool gave its slots down to its floor
+        // (pool_give's line says what it kept); what is left unsaid is what the contexts hold now
+        std::fprintf(stderr, "glm elastic: request %d ends - no context memory left (position %lld to back; the "
+                     "contexts hold %.2f GB)\n",
+                     g.rid, (long long) (model.seq_pos(g.ctx) + ahead), (double) model.el_held() / 1073741824.0);
         gen_finish(g);
         return false;
     };

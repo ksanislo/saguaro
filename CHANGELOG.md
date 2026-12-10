@@ -95,6 +95,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   `--tp 2` card runs - the 262144-vs-1048576 load, a 2-chat run, a 60K read, decode tok/s against `--tp` without
   the pool - are with the manager; it ships only if decode and read are within noise.
 - **`--bench` no longer refuses a run because another process idles on the card (issue #4).** On a shared box an image server holding 148 MiB on GPU 0 stopped the speed test; a holder under 1 GiB on a card under 5% busy is now noted in `saguaro-bench.txt` and gone past. `--bench-anyway` (or `SAGUARO_BENCH_ANYWAY=1`) runs on whatever the machine holds - the check's findings are said and reported instead of refusing, with no waiting.
+- **GLM: a growing conversation's K/V takes from the evictable caches before a request is refused** (Ken's 12-07 context-wins-over-caches rule; QFN's kv-priority design ported to the GLM engine). The latent cache's granule pin, when RAM refuses it, asks the expert RAM tier's pinned pieces (`SAGUARO_GLM_GIVE_BACK=1`'s, or Windows' own 1 GB pieces), the parked conversations' RAM (`SAGUARO_GLM_SLOT_RAM_GB`'s) and the conversation checkpoints, down to their floors, and retries the pin once; the refusals that remain carry the numbers. No new switch - the relief does nothing until a pin is refused, so every other path is exactly as it was.
 
 ### Saguaro 1.3.5 (release candidate rc1, 2026-12-09)
 
