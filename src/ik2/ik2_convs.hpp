@@ -407,10 +407,35 @@ public:
         return {wrote, dropped};
     }
 
+    // evict-skip-saved (QFN's SessionDir::already_saved at this engine's seam): the folder already holds
+    // exactly this conversation - its file, this identity and format, these tokens and these picture hashes
+    // and no more.  The write is skipped and the entry stands as saved.  `head` (when given): the file's
+    // head, its snapshots' places included - what a read-back matches against, for a caller that must put
+    // the file back into the table.  True also when a write of exactly it is queued or running in the
+    // writer (QFN's turn_in_flight: this write is skipped and the in-flight one lands).  False: no file,
+    // a foreign or damaged one, or a file of another conversation that carries the same name (its head's
+    // tokens or picture hashes say so - the name is the tokens' hash only).
+    bool already_saved(const std::vector<int>& hist, const std::vector<uint64_t>& sig, Conv* head = nullptr) {
+        if (!on_ || folder_.off()) return false;
+        const uint64_t key = conv_hash(hist);
+        if (bgw_) {
+            const maya::program::BgWriter::State st = bgw_->state(key);
+            if (st == maya::program::BgWriter::State::queued || st == maya::program::BgWriter::State::writing)
+                return true;   // (a write of exactly this conversation is in flight: it lands)
+        }
+        Conv back;
+        if (!read_conv(o_, conv_path(o_.dir, hist), back, true)) return false;
+        if (back.hist != hist || back.sig != sig) return false;
+        if (head != nullptr) *head = std::move(back);
+        return true;
+    }
+
     // The kept conversations within their count and memory: the least recent leave (bl12 step 2).  Where
     // the writer is on, a conversation worth saving is submitted to it - the entry becomes 'writing', is
     // no longer counted, and the trim moves on; its result is applied by drain().  Where the writer is off
     // - SAGUARO_IK2_SLOT_BG=0, or the submit would pass the held cap - the write is synchronous, as today.
+    // A conversation the folder already holds as it is (already_saved) is not written: it goes to the
+    // folder's heads without one.
     void trim_parked() {
         drain();
         for (;;) {
@@ -428,6 +453,14 @@ public:
             if (writes() && cv.hist.size() >= o_.slot_min) {
                 if (!cv.dirty) {
                     went_to_folder(cv);   // (its file is already it: no write, the head stays)
+                    kept = true;
+                } else if (already_saved(cv.hist, cv.sig)) {
+                    // (evict-skip-saved: the folder holds exactly this conversation - no write, the head stays)
+                    say_("a conversation of " + std::to_string(cv.hist.size()) +
+                         " tokens is already saved at its length: no write");
+                    cv.file = conv_path(o_.dir, cv.hist);
+                    cv.dirty = false;
+                    went_to_folder(cv, false);
                     kept = true;
                 } else if (!room_for(cv)) {
                     // (no room even after the folder's oldest went: dropped below)
@@ -521,6 +554,11 @@ public:
         int queued = 0;
         for (auto& cv : parked) {
             if (!cv.loaded || !cv.dirty || cv.hist.size() < o_.slot_min || cv.writing) continue;
+            if (already_saved(cv.hist, cv.sig)) {   // (evict-skip-saved: the folder holds it as it is)
+                cv.file = conv_path(o_.dir, cv.hist);
+                cv.dirty = false;   // (saved: the deadline's left-behind tally below passes it by)
+                continue;
+            }
             if (!writes() || std::chrono::steady_clock::now() >= deadline) continue;   // (counted below as left)
             if (!room_for(cv)) {
                 ++dropped;
@@ -558,9 +596,13 @@ public:
     // same run) - in the place of a head of the same file, else at the end: no row is erased, so a caller's
     // index into `parked` stays valid.
     bool save_now(Conv& cv) {
-        if (!writes() || !room_for(cv) || !write_conv(cv)) return false;
+        if (!writes()) return false;
+        // (evict-skip-saved: the folder already holds exactly this conversation - no room made, no write;
+        //  the head below joins the table as any saved one's)
+        if (!already_saved(cv.hist, cv.sig) && (!room_for(cv) || !write_conv(cv))) return false;
         Conv head;
-        head.hist = cv.hist, head.sig = cv.sig, head.used = cv.used, head.file = cv.file;
+        head.hist = cv.hist, head.sig = cv.sig, head.used = cv.used,
+        head.file = conv_path(o_.dir, cv.hist);   // (the write's name, or the file that is already there)
         head.dirty = false, head.loaded = false;
         if (cv.payload)
             for (const auto& sn : cv.payload->snaps) head.points.push_back({sn.pos, !sn.last.empty()});

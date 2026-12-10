@@ -15389,6 +15389,21 @@ int main(int argc, char** argv) {
         // stay as they are
         auto park_active = [&]() {
             if (keep_n <= 0 || hist.size() < 16) return;
+            // evict-skip-saved: the folder already holds exactly this conversation (the same tokens and
+            // picture hashes): no capture, no write.  Its head goes back into the table - the read-back
+            // that brought it here took the entry out - so a request continuing it reads it back as any
+            // saved one's, and the cache's rows go to the next conversation.
+            Conv head;
+            if (tbl.already_saved(hist, hist_sig, &head) && !head.hist.empty()) {
+                head.used = tbl.tick();
+                parked.push_back(std::move(head));
+                say("a conversation of " + std::to_string(hist.size()) +
+                    " tokens is already saved at its length: no write");
+                snaps.assign(n_snaps, Snap{});
+                snap_next = 0;
+                act_file.clear();
+                return;
+            }
             const double tp = now();
             bool have_end = false;
             for (const auto& sn : snaps) have_end = have_end || sn.pos == (int) hist.size();
@@ -15958,6 +15973,14 @@ int main(int argc, char** argv) {
                 SlotH& S = sh[s];
                 const int n = upto < 0 ? (int) S.hist.size() : upto;
                 if (n <= 0) return false;
+                std::vector<int> hist_n(S.hist.begin(), S.hist.begin() + n);
+                std::vector<uint64_t> sig_n(S.sig.begin(), S.sig.begin() + std::min<size_t>((size_t) n, S.sig.size()));
+                // evict-skip-saved: the folder already holds exactly this conversation (up to the snapshot
+                // at `upto` when the caller cuts there): no capture, no write - the slot is overwritten next
+                if (tbl.already_saved(hist_n, sig_n)) {
+                    say("a conversation of " + std::to_string(n) + " tokens is already saved at its length: no write");
+                    return true;
+                }
                 Conv cv;
                 cv.payload = std::make_shared<ik2::convs::ConvPayload>();
                 bool have_end = false;
@@ -15974,8 +15997,8 @@ int main(int argc, char** argv) {
                     cv.payload->snaps.push_back(std::move(end));
                 }
                 if (full_rows(cv, n, true)) return false;
-                cv.hist.assign(S.hist.begin(), S.hist.begin() + n);
-                cv.sig.assign(S.sig.begin(), S.sig.begin() + std::min<size_t>((size_t) n, S.sig.size()));
+                cv.hist = std::move(hist_n);
+                cv.sig = std::move(sig_n);
                 cv.used = tbl.tick();
                 return tbl.save_now(cv);   // (room made first, written on this thread: the slot is overwritten next)
             };

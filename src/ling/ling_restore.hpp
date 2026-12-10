@@ -174,6 +174,17 @@ inline uint64_t restore_snapshot_hash(const RestoreSnapshotData& snap, const Res
     return h;
 }
 
+/// The file a restore point's key names in `dir`.  The key IS the point's identity - the model's id, quant,
+/// fingerprint, context, KV format and engine version mixed with the tokens and the pictures' hashes -
+/// so two points share a name exactly when they are the same conversation's same state at the same
+/// length: a point already on disk under its name (or a write of it in flight) needs no second write -
+/// evict-skip-saved's decision at this folder (QFN's SessionDir::already_saved's shape).
+inline std::string restore_point_path(const std::string& dir, uint64_t key) {
+    char fname[64];
+    std::snprintf(fname, sizeof fname, "%016llx.lingrp", (unsigned long long) key);
+    return (std::filesystem::path(dir) / fname).string();
+}
+
 // Fixed binary header size before variable-length key strings:
 //   magic(4) + ver(4) + gguf_fp(8) + ctx(4) + kv_q8(4) + rope_delta(4) +
 //   nt(4) + np(4) + nk(4) + nm(4) + len_model(4) + len_quant(4) + len_eng(4) = 56 bytes.
@@ -353,9 +364,7 @@ inline bool save_restore_file(const RestoreSnapshotData& snap, const RestoreExpe
     size_t evicted = 0;
     if (!enforce_restore_dir_cap(dir, max_dir_bytes, out_bytes, &evicted, &err, seams)) return false;
 
-    char fname[64];
-    std::snprintf(fname, sizeof fname, "%016llx.lingrp", (unsigned long long) restore_snapshot_hash(snap, ex.key));
-    const std::string final_p = (std::filesystem::path(dir) / fname).string();
+    const std::string final_p = restore_point_path(dir, restore_snapshot_hash(snap, ex.key));
     const std::string tmp_p = final_p + ".tmp";
 
     std::ofstream f(tmp_p, std::ios::binary);
