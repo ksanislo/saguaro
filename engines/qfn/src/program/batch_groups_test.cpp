@@ -230,6 +230,17 @@ int main() {
         check(L.S == 1 && L.rows[0] == 1 && mem[4] == 1 && mem[1] == 4, "regroup: group 2's window carries slot 1");
     }
 
+    // ---- Strata PR 8765's range guards (the port's crash fixes): the slot drafter's rows and a request's own
+    // windows, neither above the verifier's
+    check(bg::slot_drafter_rows(4, 8) == 4 && bg::slot_drafter_rows(8, 8) == 8 && bg::slot_drafter_rows(16, 8) == 8 &&
+          bg::slot_drafter_rows(0, 8) == 0 && bg::slot_drafter_rows(-2, 8) == -2,
+          "slot drafter rows: never above the window");
+    {
+        const bg::SoloWindows cut = bg::fit_solo_windows({16, 12}, 8), same = bg::fit_solo_windows({6, 0}, 8);
+        check(cut.spec == 8 && cut.mtp_max_t == 8 && same.spec == 6 && same.mtp_max_t == 0,
+              "a request's own windows: cut to the verifier's rows, else unchanged");
+    }
+
     std::printf("%s\n", g_fail == 0 ? "batch_groups_test: all passed" : "batch_groups_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }

@@ -16,6 +16,7 @@
 // Pure (no GPU, no environment read): generate.cpp passes in what it knows.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace strata::program::batch_groups {
@@ -75,6 +76,27 @@ inline Result resolve(const Input& in) {
 inline const char* serial_what(Serial s) {
     return s == Serial::BatchMtp ? "--batch-mtp" : s == Serial::AdaptAsync ? "--adapt-async 1"
          : s == Serial::TwoCardsSerialFaster ? "serial windows (measured faster than pipelined groups on two NVIDIA cards; SAGUARO_BATCH_GROUPS_NV_SERIAL=0 keeps the pipeline)" : "";
+}
+
+// ---- Strata PR 8765's two range guards, in this tree's shape (the port's crash fixes, no switch: each fires only
+// where the unguarded shape ends the start or the server).
+
+/// The rows a slot's MTP drafter is loaded for: never above the window it verifies in.  MtpDrafter::load takes at
+/// most kVerifyMaxT rows, and generate.cpp passes --spec (which --lookup-chain raises, capped at kVerifyMaxT there);
+/// a wider ask ends the start at "batch MTP slot N: mtp: max_t out of range".  (Strata's slot_drafter_rows also has
+/// a wide_read arm - STRATA_SLOT_READ_WIDE, the drafter catches up a whole narrow window; this tree's slot drafters
+/// have no such switch - they chain to what set_max_drafts allows, never past the window's rows.)
+inline int slot_drafter_rows(int spec, int narrow) { return std::min(spec, narrow); }
+
+/// A request's own windows on a verifier of `rows` rows: --spec and --mtp-max-t (0 = --spec), none above it.  A
+/// window wider than the verifier's ends the server on its first one ("verify: window size out of range"), so serve
+/// cuts them to the verifier's rows at start and says so.  (Strata's SoloWindows also carries --lookup-max-t; this
+/// tree has no such flag - --lookup-chain is clamped at parse time.)
+struct SoloWindows {
+    int spec = 0, mtp_max_t = 0;
+};
+inline SoloWindows fit_solo_windows(SoloWindows w, int rows) {
+    return {std::min(w.spec, rows), std::min(w.mtp_max_t, rows)};
 }
 
 // ---- SAGUARO_PIPED_MTP: a group's window carries each live slot's token and, while at most `max_active`
