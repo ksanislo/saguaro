@@ -42,6 +42,7 @@
 #endif
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/program/restore.hpp"   // (a saved conversation's disk read off the serve thread)
+#include "maya/program/stall_watch.hpp"   // (PLAN-nhs-other-engines: the batch stall detector's policy and state)
 #if defined(_WIN32)
 #include <functional>
 #include <windows.h>
@@ -1395,6 +1396,15 @@ static int glm_pack_generate(const Options& o) {
         }
         return h;
     };
+    // PLAN-nhs-other-engines: the batch stall detector (the no-hard-stalls rule - nothing in normal serving may
+    // freeze every conversation for seconds - ported from QFN's stall_watch.hpp).  This engine has no
+    // batch-window loop: the gap is measured from the last token emitted for a running request (window_done at
+    // on_token and gen_token, the two per-token emits), and `decoding` is the watchdog's own busy flag - a
+    // request being served (solo's BusyScope, multi's StepScope) - so a held loop is said only while there is
+    // something to stall.  The phase markers wrap the operations the audit names as able to hold this loop: a
+    // conversation's save capture, a slot taken back, an elastic context's growth, a prompt read's finish.
+    maya::program::BatchStallWatch stall_watch;
+    stall_watch.decoding = [] { return maya::core::progress().busy.load(); };
     // CONVERSATION SLOTS (the fast path): a request that does not continue the conversation in the model first sets
     // that conversation aside in a file (Glm5Model::slot_save: its snapshot and DSA caches), then takes back the slot
     // it does continue (slot_load) - chats, and an agent's side requests, that interleave no longer re-read each
@@ -1664,6 +1674,16 @@ static int glm_pack_generate(const Options& o) {
             restores.forget(slots[i].path);
         }
         slots.erase(slots.begin() + (long) i);
+        // PLAN-nhs-other-engines (evict-skip-saved, QFN's way): the dropped slot may be the one holding the
+        // model's snapshot - a failed background write's slot goes through slot_reap, and the flag would go stale,
+        // every later set-aside and the exit's save skipping a conversation no slot keeps any more.  Recomputed
+        // exactly, the way QFN's already_saved compares contents: the snapshot is in a slot when a slot holds its
+        // tokens and its pictures' hash exactly.  Rare path (drops are), so the comparison is cheap beside a save.
+        if (snap_in_slot)
+            snap_in_slot = std::any_of(slots.begin(), slots.end(), [&](const Slot& s) {
+                return s.img == snap_img_hash && s.tokens.size() == snap_tokens.size() &&
+                       std::equal(s.tokens.begin(), s.tokens.end(), snap_tokens.begin());
+            });
     };
     // SAGUARO_GLM_SLOT_FAST: slots whose background write or commit failed leave the list (their files are gone)
     const auto slot_reap = [&] {
@@ -1780,6 +1800,9 @@ static int glm_pack_generate(const Options& o) {
                 note(m);
                 return;
             }
+        // PLAN-nhs-other-engines: the capture is the part that can hold the loop (the file's write goes to the
+        // background writer, SAGUARO_GLM_SLOT_FAST)
+        maya::program::BatchStallPhase _stp(stall_watch, "a conversation set aside (the state copied out of the cards)");
         // an earlier state of this conversation is superseded (the same pictures: the same tokens with other
         // pictures are another conversation)
         for (size_t i = slots.size(); i-- > 0;)
@@ -1910,6 +1933,9 @@ static int glm_pack_generate(const Options& o) {
     const auto slot_take = [&](const std::vector<int32_t>& prompt) -> size_t {
         if (slot_max <= 0) return 0;
         slot_reap();
+        // PLAN-nhs-other-engines: the take-back's copy into the model (and the wait for a still-running background
+        // write, SAGUARO_GLM_SLOT_KEEP) are what can hold the loop here
+        maya::program::BatchStallPhase _stp(stall_watch, "a conversation taken back from a slot");
       for (;;) {   // the longest slot this prompt continues; one that will not load (saved by another model layout, a
                    // damaged file) is dropped and the next-longest tried - before, the first failure read the whole
                    // prompt from token 0 although a shorter slot or a checkpoint held most of it
@@ -2776,6 +2802,7 @@ static int glm_pack_generate(const Options& o) {
         };
         const auto on_token = [&](int tok) -> bool {
             std::printf("T %d\n", tok);
+            stall_watch.window_done(Clock::now());   // (PLAN-nhs-other-engines: a token went out - the stall detector's gap resets)
             if (sp.lp != nullptr) {
                 const std::string l = maya::kernels::logprob_line(sp.lp, -1, (int64_t) pen_hist.size(), tok);
                 if (!l.empty()) std::printf("%s\n", l.c_str());
@@ -3333,6 +3360,7 @@ static int glm_pack_generate(const Options& o) {
         conv_tick();
         if (maya::core::Glm5Model::route_counting()) route_timeline();
         std::printf("T %d %d\n", g.rid, tok);
+        stall_watch.window_done(Clock::now());   // (PLAN-nhs-other-engines: a token went out - the stall detector's gap resets)
         if (g.sp.lp != nullptr) {
             const std::string l = maya::kernels::logprob_line(g.sp.lp, g.rid, (int64_t) g.pen.size(), tok);
             if (!l.empty()) std::printf("%s\n", l.c_str());
@@ -3904,6 +3932,8 @@ static int glm_pack_generate(const Options& o) {
     // the Reader is done: the decode drains (the token path and the snapshot use the shared streams and buffers), the
     // tail goes back; at a mark its shared slot and the next segment, else the prompt's last token and the request's first
     const auto reader_finish = [&] {
+        // PLAN-nhs-other-engines: the read's thread joined and the prompt path finished here, on the loop
+        maya::program::BatchStallPhase _stp(stall_watch, "a prompt read's finish (its thread joined)");
         Reader* R = reader.get();
         R->th.join();
         model.prefill_progress = nullptr;
@@ -4016,6 +4046,9 @@ static int glm_pack_generate(const Options& o) {
     static const double hold_s = env_num("SAGUARO_GLM_ELASTIC_HOLD_S", 120);
     const auto ctx_reserve = [&](int c, int64_t tokens) -> bool {
         if (!model.elastic()) return true;
+        // PLAN-nhs-other-engines: the elastic growth (the cards' caches given and taken, the pinned host copies
+        // grown) is the per-card serial step the audit names here
+        maya::program::BatchStallPhase _stp(stall_watch, "an elastic context's room reserved");
         tokens = std::min<int64_t>(tokens, model.seq_max_ctx(c));
         const auto enough = [&] { return model.seq_can_grow(c, tokens); };
         bool ok = release_idle(c, enough, hold_s);
@@ -4039,6 +4072,9 @@ static int glm_pack_generate(const Options& o) {
     // whole pool again (bl1: a context being read is busy, so never among them - and seq_release refuses the
     // sequence a read holds too)
     const auto idle_trim = [&] {
+        // PLAN-nhs-other-engines: the audit's idle-path set-aside (its capture is the part that can hold the loop;
+        // it runs with the engine idle here, so the detector stays quiet unless a request is being served)
+        maya::program::BatchStallPhase _stp(stall_watch, "an idle context's memory given back");
         static const int keep_n = (int) env_num("SAGUARO_GLM_ELASTIC_KEEP", 1);
         std::vector<int> order;
         for (int c = 0; c < (int) ctxs.size(); ++c)
@@ -5429,6 +5465,7 @@ static int glm_pack_generate(const Options& o) {
             });
         });
     }
+    maya::program::stall_watch_startup(stall_watch);   // (PLAN-nhs-other-engines: the detector says it is on, once)
     std::fprintf(stderr, "saguaro generate: glm5-next serve (M3.1): GEN <max_new> [keys] <ids>, GENI <max_new> [keys] "
                          "<embeddings> <ids>; QUIT to end\n");
     // GENI: the embeddings file is one or more maya-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd
@@ -5441,6 +5478,7 @@ static int glm_pack_generate(const Options& o) {
     Clock::time_point profile_saved_at = Clock::now();
     const auto save_profile = [&](const char* why) {
         if (o.expert_profile_save.empty() || !model.fast()) return;
+        maya::program::BatchStallPhase _stp(stall_watch, "the expert profile's save");   // (PLAN-nhs-other-engines)
         std::string e;
         if (model.save_expert_profile(o.expert_profile_save, e))
             std::fprintf(stderr, "saguaro serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(), why);
@@ -5511,6 +5549,7 @@ static int glm_pack_generate(const Options& o) {
         // expert pool's tail is emptied and freed for it ("VLENT <bytes>") - and has ended ("VRECLAIMED"; an ERR while
         // its memory is not free yet: try again)
         if (cmd == "VLEND") {
+            maya::program::BatchStallPhase _stp(stall_watch, "the vision encoder's lend");   // (PLAN-nhs-other-engines)
             size_t lent = 0;
             if (model.vision_lend(lent, err)) std::printf("VLENT %zu\n", lent);
             else std::printf("ERR %s\n", err.c_str());
@@ -5518,6 +5557,7 @@ static int glm_pack_generate(const Options& o) {
             continue;
         }
         if (cmd == "VRECLAIM") {
+            maya::program::BatchStallPhase _stp(stall_watch, "the vision encoder's reclaim");   // (PLAN-nhs-other-engines)
             if (model.vision_reclaim(err)) std::printf("VRECLAIMED\n");
             else std::printf("ERR %s\n", err.c_str());
             std::fflush(stdout);
