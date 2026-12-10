@@ -116,6 +116,8 @@ import ling_fit as LINGF  # noqa: E402  Ling-3.2-air: the fit planner (the Model
 import qfn_fit as QF  # noqa: E402  Qwen3.8-Flash-Next on NVIDIA: the fit, the context and the layer split
 import qwen4_fit as Q4F  # noqa: E402  the Qwen4 family on saguaro-qfn: its catalog and memory fit
 import ram_budget as RB  # noqa: E402  "How much RAM can Saguaro use?": the shared question's rule and words
+import host_mem as HM  # noqa: E402  "How much RAM may this process use?": MemAvailable under the cgroup limits of a
+#  container or a systemd slice (port-cgroup-free-mem; the C++ twin the engines go through is maya/platform/host_ram.hpp)
 
 WIN = S.WIN
 ME = "START-SAGUARO.bat" if WIN else "./saguaro.sh"      # how this is started, for the messages
@@ -1126,7 +1128,8 @@ _wrap_gpus()
 
 def _mem_gb_real() -> tuple:
     """(total, available) RAM in GiB - the engine sizes its RAM tier from MemAvailable and ZFS's reclaimable ARC (on
-    Windows ullAvailPhys)."""
+    Windows ullAvailPhys), under the cgroup limits of a container or a systemd slice (port-cgroup-free-mem: the
+    available figure is the room this process may actually use; the total stays the machine's)."""
     if WIN:
         m = S._memory_status()
         return m.ullTotalPhys / 2**30, m.ullAvailPhys / 2**30
@@ -1144,7 +1147,12 @@ def _mem_gb_real() -> tuple:
     except (OSError, ValueError):
         pass
     avail = info.get("MemAvailable", 0.0)
-    return info.get("MemTotal", 0.0), avail + zfs_arc_gb() if avail > 0 else avail
+    if avail > 0:
+        avail += zfs_arc_gb()
+        room = HM.cgroup_headroom_bytes()      # bytes, None on a host or where no limit is visible
+        if room is not None:
+            avail = min(avail, room / 2**30)
+    return info.get("MemTotal", 0.0), avail
 
 
 def apple_silicon() -> bool:
