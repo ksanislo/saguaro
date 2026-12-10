@@ -390,16 +390,24 @@ def _config_pick(a) -> str:
 
 def _server_up(a) -> str:
     """The PORT/start block shared by those steps: the config's port (8080 when the config does not say), and -
-    when the server is not already answering on it - the stock start (nohup ./saguaro.sh --config), waited for
-    until /health answers or $started dies, the wait a.start_timeout seconds long.  After it, $started names the
-    process the step started ('' when the server was already up) and $PORT the port - _server_down stops it."""
+    when the server is not already answering on it - the stock start in its own process group (setsid where it
+    exists; macOS has no setsid(1), so there the install's own python does os.setsid() and execs the stock start -
+    1.3.5-rc4's Mac gate: a start that was no group of its own survived `kill -- -pid` and kept :8091), waited
+    for until /health answers or $started dies, the wait a.start_timeout seconds long.  After it, $started names
+    the process the step started ('' when the server was already up) and $PORT the port - _server_down stops it."""
     waits = max(1, a.start_timeout // 2)
     return f"""PORT=$("$BETA/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("port", 8080))' "$CFG" 2>/dev/null)
 [ -n "$PORT" ] || PORT=8080
 started=''
 if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/null; then
   echo "the install's server is not answering on its port $PORT: starting it (the stock start)"
-  setsid nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &   # own process group: the stop takes the server too
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &   # own process group: the stop takes the server too
+  else
+    # macOS has no setsid(1): the install's own python makes the child its own session and group leader (os.setsid)
+    # and execs the stock start - $! is then the group's leader, as on the setsid path
+    "$BETA/.venv/bin/python" -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &
+  fi
   started=$!
   up=''
   for _ in $(seq 1 {waits}); do
@@ -415,20 +423,41 @@ if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/
     echo "the server did not come up in {a.start_timeout} s; saguaro-gate-server.log:"
     tail -5 saguaro-gate-server.log
     kill -- -"$started" 2>/dev/null; sleep 5; kill -9 -- -"$started" 2>/dev/null   # (an error page outlives a plain TERM of the wrapper)
-    exit 1
+{_port_free()}    exit 1
+  fi
+fi
+"""
+
+
+def _port_free() -> str:
+    """The port check after the group stop (1.3.6: the Mac rc4 gate's stop left its server on :8091 - macOS has no
+    setsid(1), so the start was no group of its own and `kill -- -pid` missed it): whatever still holds the port
+    is named (ps) and killed, TERM then -9.  A host without lsof skips the check."""
+    return """holders=$(command -v lsof >/dev/null 2>&1 && lsof -ti ":$PORT" 2>/dev/null)
+if [ -n "$holders" ]; then
+  echo "the port $PORT is still held after the stop - what holds it:"
+  for pid in $holders; do ps -p "$pid" -o pid=,command= 2>/dev/null || echo "  pid $pid (already gone)"; done
+  kill $holders 2>/dev/null
+  sleep 3
+  holders=$(lsof -ti ":$PORT" 2>/dev/null)
+  if [ -n "$holders" ]; then
+    echo "still held after the TERM - KILL:"
+    for pid in $holders; do ps -p "$pid" -o pid=,command= 2>/dev/null || echo "  pid $pid (already gone)"; done
+    kill -9 $holders 2>/dev/null
   fi
 fi
 """
 
 
 def _server_down() -> str:
-    """The stop block for what _server_up started: SIGTERM, a moment, then -9 - only when the step started it
-    (a server that was already up, a service of the install, is never touched)."""
+    """The stop block for what _server_up started: SIGTERM, a moment, then -9, then the port verified free
+    (_port_free names and kills whatever still holds it) - only when the step started it (a server that was
+    already up, a service of the install, is never touched)."""
     return """if [ -n "$started" ]; then
   kill -- -"$started" 2>/dev/null
   sleep 5
   kill -9 -- -"$started" 2>/dev/null
-fi
+""" + _port_free() + """fi
 """
 
 
