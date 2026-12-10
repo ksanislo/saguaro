@@ -1,6 +1,7 @@
 // src/ik2/ik2_kernels.cu - saguaro-ik2's kernels (the interface and the conventions: ik2_kernels.cuh).
 #include "ik2_kernels.cuh"
 #include "ik2_iq_tables.h"
+#include "ik2_wgmma.hpp"   // (the wgmma path's keep-or-off rule: fa_wgmma below)
 #include "sf_codecs.h"   // (Strata packs: src/strata_fmt)
 #ifdef SAGUARO_IK2_PASCAL
 #include "ik2_pascal.cuh"   // (Pascal's token-path kernels: k::arch_class 60)
@@ -7914,14 +7915,42 @@ void attn_probs_bias_f16(const float* lg, uint16_t* out16, int H, int Tq, int nk
                                                                                    qk_scale, bias, extent, window, sink);
     check("attn_probs_bias_f16");
 }
-// the Hopper kernel (wgmma) on a 9.x GPU of a build with sm_90a; SAGUARO_IK2_WGMMA=0: the mma.sync one everywhere
+// The Hopper kernel (wgmma) on a 9.x GPU whose loaded image was built for sm_90a; SAGUARO_IK2_WGMMA=0: the
+// mma.sync one everywhere.  wgmma.mma_async is the sm_90a feature - an image without it carries the trap body
+// (the __CUDA_ARCH_FEAT_SM90_ALL guards above) - and no host API tells an sm_90 image from sm_90a (the version
+// fields report the same number for both; sm80-paths-audit's REPORT §3.4 / §7 item 4), so the unit's own code
+// is probed once, the way qfn's W4A4 asks its card (mmq_nvfp4_w4a4.cu's w4a4_available); the rule composes the
+// probe's answer with the card's and the switch's (ik2_wgmma.hpp, tests/ik2_wgmma_test.cpp).
+namespace {
+__global__ void fa_wgmma_probe_kernel(int* out) {
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+    *out = 1;
+#else
+    *out = 0;
+#endif
+}
+}  // namespace
 bool fa_wgmma() {
     static const int on = [] {
-        if (getenv("SAGUARO_IK2_WGMMA") && !std::atoi(getenv("SAGUARO_IK2_WGMMA"))) return 0;
+        const bool env_off = getenv("SAGUARO_IK2_WGMMA") && !std::atoi(getenv("SAGUARO_IK2_WGMMA"));
         int dev = 0, major = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        return major == 9 ? 1 : 0;
+        bool ran = false, probe = 0;
+        if (!env_off && major == 9) {   // (the probe only where the wgmma path could run)
+            int* d = nullptr;
+            int h = 0;
+            if (cudaMalloc(&d, sizeof(int)) == cudaSuccess) {
+                fa_wgmma_probe_kernel<<<1, 1>>>(d);
+                ran = cudaGetLastError() == cudaSuccess &&
+                      cudaMemcpy(&h, d, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess;
+                probe = h;
+            } else {
+                (void) cudaGetLastError();
+            }
+            if (d) cudaFree(d);
+        }
+        return ik2wgmma::selected(env_off, major, ran, probe) ? 1 : 0;
     }();
     return on != 0;
 }
