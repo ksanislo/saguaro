@@ -27,6 +27,7 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/kernels/mtp_head2.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
@@ -116,6 +117,7 @@ bool mtp_q8_sm60() {
 }
 constexpr int GGML_Q8_0 = 8;
 constexpr int GGML_Q4_0 = 2;
+constexpr int GGML_Q6_K = 14;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -205,6 +207,11 @@ MtpDrafter::~MtpDrafter() {
         cudaFree(dhead_);
     }
     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
+#if !defined(SAGUARO_GPU_METAL)
+    if (owns_head2_ && head2_) cudaFree(head2_);   // the copy: this drafter's own, or the shared one's (not freed here)
+    if (head2_scratch_) cudaFree(head2_scratch_);
+    if (head2_guess_) cudaFree(head2_guess_);
+#endif
     if (ev_chain_) cudaEventDestroy(ev_chain_);
     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_};
@@ -293,7 +300,39 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 }
 
 bool MtpDrafter::draft_vocab_raw(std::vector<uint8_t>& raw, int64_t n_vocab) const {
-    if (!gguf_src_ || !dvocab_path_.empty()) return read_file(vocab_file(), raw);
+    if (!gguf_src_ || !dvocab_path_.empty()) {
+        if (!read_file(vocab_file(), raw)) return false;
+        // PolyStrata's loader's validation (9fb8d0ce0's load_draft_vocab_file: strict alignment, bounds and
+        // duplicates), on the file's own ids: a whole number of int32s, every id inside the vocabulary, none
+        // twice.  A file that fails any of it is skipped, as an unreadable one is - the draft head is the whole
+        // head.  The synthesized prefix below is ours (ids 0..nv-1) and needs no check.
+        if (raw.size() < 4 || raw.size() % 4 != 0) {
+            std::fprintf(stderr, "saguaro mtp: %s is not a whole number of int32 token ids; the subset is skipped\n",
+                         vocab_file().c_str());
+            raw.clear();
+            return false;
+        }
+        const int64_t n = (int64_t) (raw.size() / 4);
+        std::vector<bool> seen((size_t) n_vocab, false);
+        for (int64_t i = 0; i < n; ++i) {
+            int32_t id;
+            std::memcpy(&id, raw.data() + (size_t) i * 4, 4);
+            if (id < 0 || id >= n_vocab) {
+                std::fprintf(stderr, "saguaro mtp: %s has token id %d outside 0..%lld; the subset is skipped\n",
+                             vocab_file().c_str(), id, (long long) n_vocab);
+                raw.clear();
+                return false;
+            }
+            if (seen[(size_t) id]) {
+                std::fprintf(stderr, "saguaro mtp: %s repeats token id %d; the subset is skipped\n",
+                             vocab_file().c_str(), id);
+                raw.clear();
+                return false;
+            }
+            seen[(size_t) id] = true;
+        }
+        return true;
+    }
     const int64_t nv = std::min<int64_t>(kGgufDraftVocab, n_vocab);
     raw.resize((size_t) nv * 4);
     for (int32_t i = 0; i < (int32_t) nv; ++i) std::memcpy(raw.data() + (size_t) i * 4, &i, 4);
@@ -665,6 +704,16 @@ bool full_head_env() {
     static const bool on = [] { const char* v = std::getenv("SAGUARO_MTP_FULL_HEAD"); return v && v[0] == '1'; }();
     return on;
 }
+#if !defined(SAGUARO_GPU_METAL)
+// SAGUARO_MTP_HEAD2=1 (opt-in; PolyStrata's STRATA_QWEN4_DRAFT_HEAD2): the draft's guesses from a 2-bit copy of
+// the whole output matrix (kernels/mtp_head2.hpp) instead of the head product over the subset's rows - every token
+// of the vocabulary guessable, for the copy's 152 MiB.  Off: the head is as it was.  The Metal engine keeps its
+// own drafter, so the switch and the kernels are CUDA and HIP only.
+bool head2_env() {
+    static const bool on = [] { const char* v = std::getenv("SAGUARO_MTP_HEAD2"); return v && v[0] == '1'; }();
+    return on;
+}
+#endif
 }  // namespace
 
 bool MtpDrafter::top2_env() {
@@ -705,6 +754,15 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
         }
     }
+#if !defined(SAGUARO_GPU_METAL)
+    if (head2_env()) {
+        // SAGUARO_MTP_HEAD2: the 2-bit copy, its scratch and the guess array reserve on top of the subset's -
+        // bind() has not run, so whether its guards refuse is not known here, and over-reserving is the safe
+        // direction (the expert cache is sized before bind)
+        bytes += strata::kernels::mtp_head2_bytes(n_vocab) + strata::kernels::mtp_head2_scratch_bytes(n_vocab) +
+                 (uint64_t) max_t_ * sizeof(strata::kernels::MtpHead2Guess);
+    }
+#endif
     // coupled draft sampling (SAGUARO_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
     // the split scratch (64 lists of 64 entries at most) and the parameters
     if (coupled_draft_env() && cparams_ == nullptr)
@@ -845,9 +903,90 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         dvocab_ = shared->dvocab_;
         n_dvocab_ = shared->n_dvocab_;
         owns_draft_head_ = false;
+        head2_ = shared->head2_;   // the 2-bit copy is the shared drafter's (read-only); the scratch and the guess array are this slot's
+        head2_rows_ = shared->head2_rows_;
+        owns_head2_ = false;
     }
+#if !defined(SAGUARO_GPU_METAL)
+    // SAGUARO_MTP_HEAD2=1 (opt-in; PolyStrata's STRATA_QWEN4_DRAFT_HEAD2): the guesses from a 2-bit copy of the
+    // whole output matrix (record_rest's head2 branch scores them).  Upstream's mutual exclusions, in our
+    // spellings: not with a one-token window (the block does not guess then - upstream's window != 1), not with
+    // a draft vocabulary subset (the subset is the user's choice of what the head covers), not with --mtp-q4
+    // head (it re-quantizes the subset head this replaces), not with the coupled / spec-prob samplers (they read
+    // the head's logits, which the copy leaves unwritten), and not with the head on another card (the pack reads
+    // the head's rows where they are).  Each refusal prints and leaves the head as it was.
+    if (head2_env() && head2_ == nullptr && shared == nullptr) {
+        const bool subset_file = !dvocab_path_.empty() || (!gguf_src_ && std::filesystem::exists(vocab_file()));
+        if (max_t_ <= 1) {
+            std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: the draft window is one token (--mtp-max-t 1, --no-draft); the block does not guess (the head is left as it is)\n");
+        } else if (head->type() != GGML_Q6_K) {
+            std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: output.weight is not Q6_K (type %d); the 2-bit copy packs Q6_K rows (the head is left as it is)\n",
+                         head->type());
+        } else if (g_->n_embd != 2048) {
+            std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: the head's rows are not 2,048 wide (the head is left as it is)\n");
+        } else if (head->device() >= 0 && head->device() != device_) {
+            std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: the head is on another card (a layer split's stage); the 2-bit copy packs the head's rows where they are (the head is left as it is)\n");
+        } else if (q4_head_) {
+            std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: --mtp-q4 head re-quantizes the subset head this replaces (drop one)\n");
+        } else if (subset_file) {
+            std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: the draft vocabulary subset (%s) names what the head covers; the copy would scan the whole vocabulary (drop the subset)\n",
+                         vocab_file().c_str());
+        } else if (coupled_draft_env()) {
+            std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: the coupled draft sampler (SAGUARO_SPEC_COUPLED / SAGUARO_SPEC_PROB) reads the head's logits, which the 2-bit copy leaves unwritten (drop one)\n");
+        } else {
+            head2_rows_ = n_vocab_;
+            const size_t copy_b = strata::kernels::mtp_head2_bytes(head2_rows_);
+            const size_t scr_b = strata::kernels::mtp_head2_scratch_bytes(head2_rows_);
+            const size_t guess_b = (size_t) max_t_ * sizeof(strata::kernels::MtpHead2Guess);
+            if (cudaMalloc((void**) &head2_, copy_b) != cudaSuccess ||
+                cudaMalloc((void**) &head2_scratch_, scr_b) != cudaSuccess ||
+                cudaMalloc((void**) &head2_guess_, guess_b) != cudaSuccess) {
+                std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: the 2-bit copy (%.0f MiB) does not fit (the head is left as it is)\n",
+                             (double) copy_b / 1048576.0);
+                if (head2_) cudaFree(head2_);
+                if (head2_scratch_) cudaFree(head2_scratch_);
+                if (head2_guess_) cudaFree(head2_guess_);
+                head2_ = head2_scratch_ = head2_guess_ = nullptr;
+                head2_rows_ = 0;
+            } else {
+                std::string why;
+                try {
+                    strata::kernels::mtp_head2_pack(head_->weights(), (int) g_->n_embd, head2_rows_, head2_, cs_);
+                    const cudaError_t se = strata::core::device_sync();
+                    if (se != cudaSuccess) why = cudaGetErrorString(se);
+                } catch (const std::exception& ex) {
+                    why = ex.what();
+                }
+                if (why.empty()) {
+                    owns_head2_ = true;
+                    vram_ += (uint64_t) copy_b + scr_b + guess_b;
+                    std::fprintf(stderr, "saguaro mtp: the draft's guesses from a 2-bit copy of the output matrix (%lld rows, %.0f MiB)\n",
+                                 (long long) head2_rows_, (double) copy_b / 1048576.0);
+                } else {
+                    std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: %s (the head is left as it is)\n", why.c_str());
+                    if (head2_) cudaFree(head2_);
+                    if (head2_scratch_) cudaFree(head2_scratch_);
+                    if (head2_guess_) cudaFree(head2_guess_);
+                    head2_ = head2_scratch_ = head2_guess_ = nullptr;
+                    head2_rows_ = 0;
+                }
+            }
+        }
+    }
+    if (head2_ != nullptr && shared != nullptr && head2_scratch_ == nullptr) {
+        // a --batch-mtp slot: the copy is the shared drafter's (read-only); the scratch and the guess array are its own
+        const size_t scr_b = strata::kernels::mtp_head2_scratch_bytes(head2_rows_);
+        const size_t guess_b = (size_t) max_t_ * sizeof(strata::kernels::MtpHead2Guess);
+        if (cudaMalloc((void**) &head2_scratch_, scr_b) != cudaSuccess ||
+            cudaMalloc((void**) &head2_guess_, guess_b) != cudaSuccess) {
+            err = "mtp: the shared 2-bit draft head's scratch does not fit";
+            return false;
+        }
+        vram_ += (uint64_t) scr_b + guess_b;
+    }
+#endif
     // the draft head's token subset, when tools/draft_vocab.py wrote one
-    if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
+    if (dhead_ == nullptr && shared == nullptr && !full_head_env() && head2_ == nullptr) {
         std::vector<uint8_t> raw;
         if (draft_vocab_raw(raw, n_vocab_) && raw.size() >= 4 && raw.size() % 4 == 0) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
@@ -1354,6 +1493,21 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                         sample_ + t * N, dummy_inj_, cs);
         }
         g_mp.stamp(13, cs);
+#if !defined(SAGUARO_GPU_METAL)
+        if (head2_ != nullptr) {
+            // SAGUARO_MTP_HEAD2: the guess and its probability from the 2-bit copy of the whole output matrix -
+            // the head's product over the subset's rows and the logits' samplers are replaced (bind() refused the
+            // coupled sampler, which reads the logits), and the ids need no subset remap (the copy's rows are the
+            // whole vocabulary's).  mtp_head2_write lands the picks where mtp_select reads them.
+            for (int t = 0; t < T; ++t)
+                strata::kernels::mtp_head2_pick(head2_, head_->weights(), sample_ + (size_t) t * N, head2_rows_,
+                                                head2_scratch_,
+                                                (strata::kernels::MtpHead2Guess*) head2_guess_ + t, cs);
+            g_mp.stamp(14, cs);
+            strata::kernels::mtp_head2_write((const strata::kernels::MtpHead2Guess*) head2_guess_, out_ids_, probs_, T, cs);
+            g_mp.stamp(15, cs);
+        } else {
+#endif
         native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
@@ -1384,6 +1538,9 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         else row_top_prob(head_logits_, T, (int) nv, out_ids_, probs_, cs);
         if (sub) map_ids(out_ids_, dvocab_, T, cs);
         g_mp.stamp(15, cs);
+#if !defined(SAGUARO_GPU_METAL)
+        }
+#endif
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
         return false;

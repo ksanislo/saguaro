@@ -29,6 +29,13 @@ https://github.com/simplexai-labs/PolyStrata). The port is itself a clean-room i
 (Zellige AI, https://github.com/zellige-ai/basinkv, Apache-2.0) and the OasisKV lookahead-prefetch architecture
 (Xiao, Cho, et al., arXiv:2608.08097, 2026). The same files name their source at the top of each.
 
+PolyStrata (draft-head port, engines/qfn): src/kernels/cuda/mtp_head2.cu and
+include/strata/kernels/mtp_head2.hpp carry PolyStrata's engine/src/poly/qwen4.cu q4_head2_* kernels (the 2-bit
+MTP draft head, SAGUARO_MTP_HEAD2 - their STRATA_QWEN4_DRAFT_HEAD2=1, commit ef3f90eab), and
+data/draft_vocab_qwen4.bin is their terminal/data/draft_vocab.bin (the curated 106K draft vocabulary of commit
+9fb8d0ce0); MIT License, Copyright (c) the PolyStrata contributors -
+https://github.com/simplexai-labs/PolyStrata. The kernel files name their source at the top.
+
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
 

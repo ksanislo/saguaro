@@ -676,6 +676,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/dmtp.cu
+                          src/kernels/cuda/mtp_head2.cu
                           src/kernels/cuda/iq_kernels.cu src/kernels/cuda/iq_kernels_qwen4.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
@@ -2149,6 +2150,17 @@ if(SAGUARO_NATIVE_EXPERTS)
     target_link_libraries(df2_head_q4_test PRIVATE ggml-base)
     set_source_files_properties(tests/core/df2_head_q4_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     add_test(NAME df2_head_q4_test COMMAND df2_head_q4_test)
+    if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
+      # SAGUARO_MTP_HEAD2's pick (src/kernels/cuda/mtp_head2.cu, ported from PolyStrata's ef3f90eab q4_head2_*)
+      # against a host reference - ggml's Q6_K decode times the input, in double - on random Q6_K rows: the planted
+      # row exactly when x leans towards it, the exact best in all but 2 of 20 when x is random.  Exit 77 without a
+      # device; the manager runs it on the card (the plan names no test module to run here).
+      add_executable(mtp_head2_test tests/cuda/mtp_head2_test.cpp)
+      target_include_directories(mtp_head2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+      target_link_libraries(mtp_head2_test PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
+      add_test(NAME mtp_head2_test COMMAND mtp_head2_test)
+      set_tests_properties(mtp_head2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
   endif()
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
   add_executable(router_dot_parity src/kernels/cpu/router_dot_parity.cpp)
