@@ -86,5 +86,6 @@ is an idea port of PolyStrata's commit 097a4628a (PR #340, "Turing int8 prompt p
 formats' gate/up on the int8 tensor cores at 2 warps a row. PolyStrata is MIT (Copyright (c) 2026 Niko1221 and the
 Strata contributors / VecSzn and the PolyStrata contributors - https://github.com/simplexai-labs/PolyStrata); the
 kernels are this project's own - the source commit is not reachable from this tree, so no code was copied.
+Qwen4-35B-A3B's DFlash2 drafter (`--draft dflash2`) runs Strata's Dflash2Drafter and its CUDA kernels (MIT, credited above) on the RadixArk/Qwen4-35B-A3B-Dflash2 block-drafter checkpoint (Apache License 2.0 - https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2, revision e2d573467f835d61d460885e34eb2b0fdd52f187), packed from its config.json and model.safetensors into the DF2P v1 format the Flash-Next drafter reads.
 
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

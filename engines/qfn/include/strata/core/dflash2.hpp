@@ -1,11 +1,14 @@
-// include/strata/core/dflash2.hpp - the DFlash2 drafter for Qwen3.8-Flash-Next on the GPU (CUDA and HIP).
+// include/strata/core/dflash2.hpp - the DFlash2 drafter on the GPU (CUDA and HIP), for the Flash-Next and the Qwen4-35B-A3B packs.
 //
 // incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0) is a block drafter: 5 transformer layers of hidden 2560 that read the target's hidden
 // states (the mean of the 4 hyper-connection streams after layers 5, 15, 25, 35, 45) as context and, from the last accepted token plus
 // 7 mask tokens, produce 7 draft tokens in one forward pass.  A candidate selector (the head's top-16 per row, a rank-256 bilinear
 // score between the previous pick and each candidate) picks the path left to right.  tools/dflash2_pack.py packs it as Q8_0.
+// RadixArk/Qwen4-35B-A3B-Dflash2 (Apache-2.0) is the same block at the Qwen4 widths (hidden 2048, 16:2 heads, inter 6144, taps
+// 19,23,27,31,35 read as the NEXT layer's block input, causal block attention), packed as Q4_0 (the selector's codebooks bf16 or Q4_0).
+// The geometry the block runs is the pack's: load() reads it from the index and the kernels take it as arguments.
 //
-//   context    taps (5 x 2560 per accepted row) -> fc (12800 -> 2560) -> hidden_norm -> per layer K (norm + rope) and V -> ring slot pos % R
+//   context    taps (n_taps x n_embd per accepted row) -> fc -> hidden_norm -> per layer K (norm + rope) and V -> ring slot pos % R
 //   block      8 rows: embed(anchor), embed(mask) x 7; per layer
 //                rms -> dynamic 2-tap conv (prepare) -> q, k, v -> q/k norm + rope -> attention over the ring + the block's own keys
 //                -> o -> conv (finish) + residual -> rms -> conv (prepare) -> gate/up -> silu*up -> down -> conv (finish) + residual
@@ -16,6 +19,7 @@
 // block; the host stages the positions and the anchor and waits for the 7 drafts.
 #pragma once
 
+#include "strata/core/df2_pack_gate.hpp"
 #include "strata/core/session.hpp"
 
 #include <cuda_runtime.h>
@@ -77,7 +81,7 @@ private:
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
-    /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
+    /// planar Q8_0 or Q4_0 matrices (1..3 of them, same input width, one format per launch) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err);
     bool record_block(cudaStream_t cs, std::string& err);
@@ -96,9 +100,12 @@ private:
     uint8_t* blob_ = nullptr;
     uint64_t vram_ = 0;
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int block_ = kRows, conv_kernel_ = 2, top_k_ = 16;   ///< the pack's cfg block / conv_kernel / top_k (load() checks them: kRows / 2 / the kernels' 16)
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
+    bool q4_ = false;                  ///< the pack's matrices are Q4_0 (the Qwen4 pack); the gemm takes the format per matrix
+    int conv_stride() const { return df2_conv_stride(N_, group_); }   ///< the two convolutions' dynamic projections (df2_pack_gate.hpp): 2 taps x 2 convolutions x (N / group) groups
 
     // target pieces
     EmbedFn embed_;

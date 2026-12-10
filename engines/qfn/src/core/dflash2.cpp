@@ -1,5 +1,7 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/core/df2_pack_gate.hpp"
+#include "strata/core/compiled_geo.hpp"
 #include "strata/core/devnotes.hpp"
 
 #include "strata/core/native_head.hpp"
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +23,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <stdexcept>
+#include <string>
 
 namespace strata::core {
 namespace {
@@ -155,20 +159,95 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             else if (key == "conv_group") group_ = std::atoi(c);
             else if (key == "rank") rank_ = std::atoi(c);
             else if (key == "mask_token") mask_token_ = std::atoi(c);
+            else if (key == "block") block_ = std::atoi(c);
+            else if (key == "conv_kernel") conv_kernel_ = std::atoi(c);
+            else if (key == "top_k") top_k_ = std::atoi(c);
             else if (key == "vocab") vocab_ = std::atoll(c);
             else if (key == "taps") {
                 taps_.clear();
                 for (const char* q = c; *q;) { taps_.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q == ',') ++q; }
             }
         } else if (std::sscanf(line.c_str(), "t %255s %63s %lld %lld %lld %lld", a, b, &v1, &v2, &v3, &v4) == 6) {
+            if (v1 < 1 || v1 > INT_MAX || v2 < 1 || v2 > INT_MAX || v3 < 0 || v3 % 16 || v4 <= 0) {
+                err = std::string("dflash2: invalid tensor dimensions or offset for ") + a;
+                return false;
+            }
             Tensor t;
             t.name = a; t.dtype = b; t.rows = v1; t.cols = v2; t.off = (uint64_t) v3; t.bytes = (uint64_t) v4;
             tensors_.push_back(t);
             total = std::max(total, t.off + t.bytes);
         }
     }
-    if (tensors_.empty() || NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560 || L_ > 8 || window_ + 16 > kRing) {
-        err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
+    if (tensors_.empty()) {
+        err = "dflash2: the pack has no tensors";
+        return false;
+    }
+    // The kernels' constraints - the shapes the tiled GEMM (512-wide reduction, 16-row outputs), the attention's groups of four query
+    // heads and the grouped convolution read - plus the pack's own block / conv / selector constants and the tap list
+    // (df2_pack_gate.hpp; df2_pack_gate_test pins it without a card).  The Flash-Next shape (32:8 heads, 2560, 7680) passes
+    // exactly the pin this replaces was; the Qwen4 pack (16:2, 2048, 6144) passes beside it.
+    {
+        Df2PackGeometry geom;
+        geom.n = N_; geom.layers = L_; geom.q_heads = NH_; geom.kv_heads = NKV_; geom.head_dim = HD_; geom.inter = I_;
+        geom.group = group_; geom.window = window_; geom.rank = rank_; geom.conv_kernel = conv_kernel_;
+        geom.block = block_; geom.top_k = top_k_; geom.vocab = vocab_; geom.mask_token = mask_token_; geom.taps = taps_;
+        std::string why;
+        if (!df2_pack_gate_ok(geom, kRing, why)) {
+            err = "dflash2: " + why;
+            return false;
+        }
+    }
+    // The index's tensor shapes, checked before any tiling or capture: the GEMMs take their dimensions from the weight tensors while
+    // the destination buffers are sized from the pack geometry, so a mismatched pack must fail here with a name, not in a kernel.
+    try {
+        auto matrix = [&](const std::string& name, int rows, int cols) {
+            const Tensor& t = find(name);
+            if ((t.dtype != "q8_0" && t.dtype != "q4_0") || t.rows != rows || t.cols != cols)
+                throw std::runtime_error("dflash2: unexpected matrix shape or type for " + name);
+        };
+        auto vector = [&](const std::string& name, int64_t elements) {
+            const Tensor& t = find(name);
+            if (t.dtype != "f32" || t.rows * t.cols != elements)
+                throw std::runtime_error("dflash2: unexpected float tensor shape or type for " + name);
+        };
+        for (const Tensor& t : tensors_) {
+            const bool quant = t.dtype == "q4_0" || t.dtype == "q8_0";
+            const uint64_t ne = (uint64_t) t.rows * t.cols;
+            const bool book = t.name.find("_codebook") != std::string::npos;
+            if ((quant && !book && (t.cols % 512 || t.rows % 16)) ||
+                (quant && t.cols % 32) ||
+                t.bytes != (quant ? ne / 32 * (t.dtype == "q4_0" ? 18 : 34) : ne * (t.dtype == "bf16" ? 2 : 4)))
+                throw std::runtime_error("dflash2: invalid storage size or tile shape for " + t.name);
+        }
+        matrix("fc.weight", N_, (int) taps_.size() * N_);
+        vector("hidden_norm.weight", N_);
+        vector("norm.weight", N_);
+        for (int l = 0; l < L_; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            for (const char* conv : {"attention_conv.", "mlp_conv."}) {
+                matrix(p + conv + "kernel_projection.weight", conv_stride(), N_);
+                vector(p + conv + "base_kernel", 4 * (int64_t) N_);
+            }
+            vector(p + "input_layernorm.weight", N_);
+            vector(p + "post_attention_layernorm.weight", N_);
+            vector(p + "self_attn.q_norm.weight", HD_);
+            vector(p + "self_attn.k_norm.weight", HD_);
+            matrix(p + "self_attn.q_proj.weight", NH_ * HD_, N_);
+            matrix(p + "self_attn.k_proj.weight", NKV_ * HD_, N_);
+            matrix(p + "self_attn.v_proj.weight", NKV_ * HD_, N_);
+            matrix(p + "self_attn.o_proj.weight", N_, NH_ * HD_);
+            matrix(p + "mlp.gate_proj.weight", I_, N_);
+            matrix(p + "mlp.up_proj.weight", I_, N_);
+            matrix(p + "mlp.down_proj.weight", N_, I_);
+        }
+        matrix("candidate_selector.hidden_projection.weight", rank_, N_);
+        const Tensor& pred = find("candidate_selector.predecessor_codebook");
+        const Tensor& succ = find("candidate_selector.successor_codebook");
+        if ((pred.dtype != "bf16" && pred.dtype != "q4_0") || pred.dtype != succ.dtype ||
+            pred.rows != vocab_ || succ.rows != vocab_ || pred.cols != rank_ || succ.cols != rank_)
+            throw std::runtime_error("dflash2: selector codebooks disagree with the pack geometry");
+    } catch (const std::exception& e) {
+        err = e.what();
         return false;
     }
     cudaError_t blob_alloc;
@@ -195,6 +274,13 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
+        } else if (t.dtype == "q4_0" && t.name.find("_codebook") != std::string::npos) {   // the selector's Q4_0 rows stay in block order (the select kernel reads them row by row)
+            if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
+        } else if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> the tiled nibble plane at the tensor's offset, then the d plane (same total bytes)
+            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "dflash2: weight upload failed"; return false; }
+            kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: weight conversion failed"; return false; }
+            q4_ = true;
         } else if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dflash2: weight upload failed";
             return false;
@@ -240,11 +326,13 @@ bool Dflash2Drafter::alloc(std::string& err) {
         return true;
     };
     const size_t B = kRows;
-    bool ok = dev(&d_meta_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xqp_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdp_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&xqc_, (size_t) 5 * N_ * 8 + 4096) && dev(&xdc_, (size_t) 5 * N_ / 32 * 8 + 64) && dev(&rt_ctx_, B * 128) && dev(&rt_blk_, B * 128) &&
+    const size_t context_width = taps_.size() * (size_t) N_;   // the context update's planar activations: kRows columns of taps * N
+    const size_t block_width = std::max({(size_t) N_, (size_t) NH_ * HD_, (size_t) I_});   // the widest planar the block's GEMMs quantize
+    bool ok = dev(&d_meta_, 32) && dev(&xq_, kernels::native_q8_1_bytes(N_, kRows) + 4096) && dev(&xqp_, B * block_width + 4096) && dev(&xdp_, B * block_width / 32 + 64) && dev(&xqc_, B * context_width + 4096) && dev(&xdc_, B * context_width / 32 + 64) && dev(&rt_ctx_, B * 128) && dev(&rt_blk_, B * 128) &&
               dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B * N_) && dev(&xn_, B * N_) &&
-              dev(&xc_, B * N_) && dev(&dyn_, B * 640) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
+              dev(&xc_, B * N_) && dev(&dyn_, B * (size_t) conv_stride()) && dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
               dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) && dev(&mlp_, B * N_) &&
-              dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
+              dev(&part_, (size_t) kernels::kDf2MaxChunks * (NH_ / 4) * 32 * 130) && dev(&fn_, B * N_) && dev(&topval_, kDrafts * 16) && dev(&toptok_, kDrafts * 16) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], (size_t) kRing * NKV_ * HD_) && dev(&vring_[l], (size_t) kRing * NKV_ * HD_);
     if (!ok) { err = "dflash2: the drafter's buffers do not fit in VRAM"; return false; }
@@ -258,10 +346,10 @@ bool Dflash2Drafter::alloc(std::string& err) {
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
     cudaMemset(rt_ctx_, 0, B * 128 * 4);
-    cudaMemset(xqp_, 0, (size_t) 5 * N_ * 8 + 4096);
-    cudaMemset(xdp_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
-    cudaMemset(xqc_, 0, (size_t) 5 * N_ * 8 + 4096);
-    cudaMemset(xdc_, 0, ((size_t) 5 * N_ / 32 * 8 + 64) * 4);
+    cudaMemset(xqp_, 0, B * block_width + 4096);
+    cudaMemset(xdp_, 0, (B * block_width / 32 + 64) * 4);
+    cudaMemset(xqc_, 0, B * context_width + 4096);
+    cudaMemset(xdc_, 0, (B * context_width / 32 + 64) * 4);
     for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); cudaMemset(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); }
     return cudaDeviceSynchronize() == cudaSuccess;
 }
@@ -381,8 +469,8 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
                      (long long) n_dvocab_, (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) head_q4_bytes / 1048576.0,
                      (double) vram_ / 1048576.0);
     } else {
-        std::fprintf(stderr, "saguaro dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n", (long long) n_dvocab_,
-                     (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0);
+        std::fprintf(stderr, "saguaro dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM (pack %s, %d:%d heads, hidden %d)\n",
+                     (long long) n_dvocab_, (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0", NH_, NKV_, N_);
     }
     return true;
 }
@@ -393,7 +481,7 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
     auto o = outs.begin();
     for (const char* name : names) {
         const Tensor& t = find(name);
-        mats[n] = kernels::Df2Mat{blob_ + t.off, *o++, (int) t.rows};
+        mats[n] = kernels::Df2Mat{blob_ + t.off, *o++, (int) t.rows, t.dtype == "q4_0"};
         if (n == 0) n_in = (int) t.cols;
         ++n;
     }
@@ -432,6 +520,15 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
 bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
     using namespace kernels;
     try {
+        // The block's own keys: causal (key row <= query row) is the Qwen4 pack's trained mask (Strata's default for the q4_lite
+        // geometry, 086fbb763c), Flash-Next's every block key visible.  SAGUARO_DF2_ATTN_MODE=causal|noncausal overrides for the A/B.
+        static const bool causal = [] {
+            const char* mode = std::getenv("SAGUARO_DF2_ATTN_MODE");
+            const std::string m = mode != nullptr ? mode : "";
+            if (m == "causal") return true;
+            if (m == "noncausal") return false;
+            return strata::geo::kQwen4;
+        }();
         const int B = kRows;
         df2_rope_table(d_meta_ + 8, B, theta_, rt_blk_, cs);
         stamp("df2_rope_table");
@@ -448,22 +545,22 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             const std::string gp = p + "mlp.gate_proj.weight", up = p + "mlp.up_proj.weight";
             if (!skip_part("tiny")) gemm({akp.c_str()}, {dyn_}, B, cs, xqp_, xdp_);
             stamp("gemm:akp");
-            if (!skip_part("small")) df2_conv_quant(xn_, dyn_, 640, base_a, B, N_, group_, xqp_, xdp_, cs);
+            if (!skip_part("small")) df2_conv_quant(xn_, dyn_, conv_stride(), base_a, B, N_, group_, xqp_, xdp_, cs);
             stamp("df2_conv_quant");
             if (!skip_part("qkvo")) gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, cs, xqp_, xdp_);
             stamp("gemm:qp");
             if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
             stamp("df2_norm_rope_qk");
             if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
-            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, xqp_, xdp_, cs);
+            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, NH_, NKV_, causal, part_, xqp_, xdp_, cs);
             stamp("df2_attention");
             if (!skip_part("qkvo")) gemm({(p + "self_attn.o_proj.weight").c_str()}, {o_}, B, cs, xqp_, xdp_);
             stamp("gemm:o_proj");
-            if (!skip_part("small")) df2_conv_rms_quant(o_, dyn_ + 320, 640, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, cs);
+            if (!skip_part("small")) df2_conv_rms_quant(o_, dyn_ + conv_stride() / 2, conv_stride(), base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
             if (!skip_part("tiny")) gemm({mkp.c_str()}, {dyn_}, B, cs, xqp_, xdp_);
             stamp("gemm:mkp");
-            if (!skip_part("small")) df2_conv_quant(xn_, dyn_, 640, base_m, B, N_, group_, xqp_, xdp_, cs);
+            if (!skip_part("small")) df2_conv_quant(xn_, dyn_, conv_stride(), base_m, B, N_, group_, xqp_, xdp_, cs);
             stamp("df2_conv_quant");
             if (!skip_part("mlp")) gemm({gp.c_str(), up.c_str()}, {gate_, up_}, B, cs, xqp_, xdp_);
             stamp("gemm:gp");
@@ -473,7 +570,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
             stamp("gemm:mlp.down_proj");
             // the next layer's input norm, or after the last layer the final norm (-> fn_, the rows the head and the selector read)
             const std::string next_gamma = l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
-            if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + 320, 640, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
+            if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
         }
         native_quantize_q8_1(fn_ + N_, xq_, N_, kDrafts, cs);   // rows 1..7, the head's format
@@ -484,9 +581,11 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
         stamp("df2_topk");
         gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kDrafts, cs, xqp_, xdp_);
         stamp("gemm:candidate_selector.hidden_projection");
-        df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
-                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, kDrafts, d_meta_ + 16, out_tok_,
-                   out_prob_, cs);
+        const Tensor& pred_t = find("candidate_selector.predecessor_codebook");
+        const Tensor& succ_t = find("candidate_selector.successor_codebook");
+        df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                   reinterpret_cast<const uint16_t*>(blob_ + succ_t.off), rank_, kDrafts, d_meta_ + 16, out_tok_,
+                   out_prob_, cs, pred_t.dtype == "q4_0");
     } catch (const std::exception& e) {
         err = e.what();
         return false;
