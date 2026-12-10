@@ -8,9 +8,13 @@ Plan: `./PLAN-sm80-paths-audit.md`. Toolchain: nvcc 13.1 (`/usr/local/cuda-13.1/
 In the shipped build flow — `saguaro.py` builds every engine for the compute capability of the card it runs on
 (`arch_setting()`, saguaro.py:3099; CMake `--generate-code=arch=compute_XX,code=[compute_XX,sm_XX]`, so every image
 carries build-arch PTX + SASS) — **no CUDA path selected on an sm_80+ card can execute a trap stub or silently return
-garbage because of a stale image**, with one exception that is already fixed on another branch: `engines/qfn`'s
-`CMakeLists.txt:2586` hardcodes `set(_qfn_archs 75)` on this base, so a qfn built on a pre-Ampere machine and run on an
-sm_80+ card would take device-CC-gated TC paths whose kernel bodies are compiled as traps. That fix lives on
+garbage because of a stale image**, with one exception that is already fixed on another branch: the top-level
+`CMakeLists.txt:2586` hardcodes `set(_qfn_archs 75)` for the qfn sub-build on this base (the qfn_engine
+ExternalProject block seeds 75 and overrides it only when every entry of `_maya_archs` is pre-Turing —
+`if(_qfn_old AND NOT _qfn_new)` at :2622 — passing `-DCMAKE_CUDA_ARCHITECTURES=${_qfn_archs}` at :2647;
+engines/qfn's own CMakeLists.txt contains no `_qfn_archs` — its undefined-arch default is 120 at :293-294), so a
+qfn built on a pre-Ampere machine and run on an sm_80+ card would take device-CC-gated TC paths whose kernel bodies
+are compiled as traps. That fix lives on
 `saguaro/q1-qsa-tc-sm86` (commit `8f266928b` + `a297c7200` image guard + `7c1dffb73`), whose review
 (`973a40937`) was FIX-FIRST on **H-1** (the new guard is not HIP-guarded; `include/maya/hip_compat/cuda_runtime.h`
 lacks `cudaFuncAttributes`/`cudaFuncGetAttributes`, breaking the engines/qfn wave32 HIP build) — status since
@@ -319,9 +323,11 @@ In priority order:
    `cudaFuncGetAttributes` to `include/maya/hip_compat/cuda_runtime.h`. (Blocker for that branch's merge — **closed
    on the branch** by FIX-REPORT `128974084`: the guard is HIP-guarded with `#if !defined(__HIPCC__)`, the house
    shape. Listed for the record; no manager action.)
-2. **[qfn, M-1]** Clamp or reject `CUDA_ARCHITECTURES=all`/`all-major` for qfn — they reach `set(_qfn_archs ...)`
-   verbatim today. (**Closed on the branch** by `128974084`: all/all-major expand to the compiler's list before the
-   qfn arch filter, as the ik2/ling filters do.)
+2. **[qfn, M-1]** Clamp or reject `CUDA_ARCHITECTURES=all`/`all-major` for qfn — on the post-fix
+   `saguaro/q1-qsa-tc-sm86` branch they reach `set(_qfn_archs ...)` verbatim (on this base they are non-numeric →
+   `_qfn_new` ON → no override → qfn builds for 75 — the same bug class, a different trigger). (**Closed on the
+   branch** by `128974084`: all/all-major expand to the compiler's list before the qfn arch filter, as the ik2/ling
+   filters do.)
 3. **[qfn, M-2]** Add a committed regression test for the `_qfn_archs` fix (the review notes none exists).
    (**Closed on the branch** by `128974084`: `tools/test_qfn_cmake.py`'s `QfnArchList` runs the real block under
    `cmake -P` over the review's matrix.)
