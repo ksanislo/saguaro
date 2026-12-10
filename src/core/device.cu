@@ -3,7 +3,9 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace maya::core {
@@ -77,6 +79,72 @@ const char* compiled_gpu_archs() {
 #endif
 }
 
+// SAGUARO_CUDA_STACK_BYTES: see the declaration in device.hpp.  Strata PR 9092 + #8973's opt-in, ported: the
+// driver's default per-thread stack limit stands unless the variable names a positive byte count, and the
+// limit is then raised on each device the engine binds (each a context of its own, and cudaDeviceSetLimit is
+// per context).  The stack limit decides only whether a kernel whose compiled stack frame is larger than the
+// limit launches at all; no kernel's arithmetic reads it, so the switch is 0-ULP by construction.  A value
+// BELOW a kernel's frame breaks that kernel's launches - the frames the engines compile to, and the safe
+// values, are in docs/SETTINGS.md.
+void apply_stack_limit(int ordinal) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    static const long long bytes = [] {
+        const char* v = std::getenv("SAGUARO_CUDA_STACK_BYTES");
+        if (v == nullptr || v[0] == '\0') return 0LL;   // unset: the driver's default, no call below
+        char* end = nullptr;
+        const long long n = std::strtoll(v, &end, 10);
+        if (end == v || *end != '\0' || n <= 0) {
+            std::fprintf(stderr,
+                         "saguaro: SAGUARO_CUDA_STACK_BYTES='%s' is not a positive byte count; the driver's stack "
+                         "limit stands\n",
+                         v);
+            return 0LL;
+        }
+        return n;
+    }();
+    if (bytes <= 0) return;
+    // the one-shot idiom the engines use (qsa_select.cu's said + exchange), one flag a device: applied, or
+    // refused, once - the engine binds a card again and again, and the line would repeat with it
+    static std::atomic<bool> said[64]{};
+    std::atomic<bool>* const flag = (ordinal >= 0 && ordinal < 64) ? &said[ordinal] : nullptr;
+    if (flag != nullptr && flag->exchange(true)) return;
+    int previous = -1;
+    if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(ordinal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (flag != nullptr) flag->store(false);   // not applied: a later call may still bind the card
+        std::fprintf(stderr, "saguaro: SAGUARO_CUDA_STACK_BYTES=%lld: cannot bind CUDA%d; the driver's stack limit "
+                             "stands\n",
+                     bytes, ordinal);
+        return;
+    }
+    const cudaError_t e = cudaDeviceSetLimit(cudaLimitStackSize, (size_t) bytes);
+    if (previous >= 0) (void) cudaSetDevice(previous);
+    if (e != cudaSuccess) {
+        if (flag != nullptr) flag->store(false);
+        std::fprintf(stderr, "saguaro: SAGUARO_CUDA_STACK_BYTES=%lld: cudaDeviceSetLimit(cudaLimitStackSize) on CUDA%d "
+                             "failed: %s; the driver's stack limit stands\n",
+                     bytes, ordinal, cudaGetErrorString(e));
+        return;
+    }
+    std::fprintf(stderr, "saguaro: SAGUARO_CUDA_STACK_BYTES=%lld: CUDA%d's kernel stack limit set to %lld bytes a "
+                         "thread\n",
+                 bytes, ordinal, bytes);
+#else
+    static const bool warned = [] {
+        const char* v = std::getenv("SAGUARO_CUDA_STACK_BYTES");
+        if (v != nullptr && v[0] != '\0') {
+            std::fprintf(stderr,
+                         "saguaro: SAGUARO_CUDA_STACK_BYTES='%s' has no effect on this build - the GPU's stack / "
+                         "scratch size is fixed at compile time; ignored\n",
+                         v);
+            return true;
+        }
+        return false;
+    }();
+    (void) warned;
+#endif
+}
+
 DeviceInfo device_info(int ordinal) {
     int count = 0;
     check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
@@ -95,6 +163,7 @@ DeviceInfo device_info(int ordinal) {
     DeviceInfo d;
     d.ordinal = ordinal;
     check(cudaSetDevice(ordinal), "cudaSetDevice");
+    apply_stack_limit(ordinal);   // SAGUARO_CUDA_STACK_BYTES: the device's stack limit before anything launches on it
 
     cudaDeviceProp p{};
     check(cudaGetDeviceProperties(&p, ordinal), "cudaGetDeviceProperties");
