@@ -83,7 +83,8 @@ amount.
 
 On AMD's Linux the RAM tier pins through the registered path - mapped, faulted
 in and registered (`cudaHostRegister`) - on single-node machines too; hosts of
-two or more NUMA nodes registered as always, and NVIDIA builds are unchanged.
+two or more NUMA nodes register too - on HIP that path is new as well - and
+NVIDIA builds are unchanged.
 `SAGUARO_GLM_NUMA=0` still refuses, and a registration the driver refuses falls
 back to the allocator as before. The registered path matters on AMD because the
 allocator's pages count against the kernel's pinned-memory limit - TTM's, half
