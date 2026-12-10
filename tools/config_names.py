@@ -13,17 +13,24 @@ The rules (C122):
     resolve() is the fallback, so the old path keeps working without symlinks (os.symlink is not dependable on
     Windows, where the configs and their run scripts live too).
 
-The sidecars that live beside a config (<config>.shared-settings.json, <config>.turbo.json) are listed with it
-but are not configs; run-<stem>.sh / .bat, <config>.prev, <stem>.log and <config>.bak-* move with it (they are
-the rename's, serve/models.py's and tools/saguaro/migrate_configs.py's own files)."""
+The sidecars that live beside a config (<config>.shared-settings.json, <config>.turbo.json and, 1.3.5 on, the
+server's conversation labels <config>.conv-sessions.json) are listed with it but are not configs; run-<stem>.sh /
+.bat, <config>.prev, <stem>.log and <config>.json.bak-* move with it at the rename (they are the rename's,
+serve/models.py's and tools/saguaro/migrate_configs.py's own files), and the rename sets a doubly named model's
+old copy aside beside it as <old name>.json.shadowed.  A name alone is not the whole rule: list_configs reads
+each candidate's content, and a json that carries neither the engine ("exe") nor its arguments ("args") is no
+config whatever its name says - the sidecars and old copies are kept out that way too, and a sidecar of a name
+not known here cannot reach an --update (12-09: the update took <config>.conv-sessions.json for a config and
+died on its missing "exe")."""
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 NEW = "saguaro-"                       # 1.2.2 on: the family a setup writes
 OLD = "maya-"                          # what setups wrote before: still found, never written
-SIDECAR_SUFFIXES = (".shared-settings.json", ".turbo.json")
+SIDECAR_SUFFIXES = (".shared-settings.json", ".turbo.json", ".conv-sessions.json")
 # a config file's own name, either family (serve/server.py checks a page's name with it)
 CONFIG_NAME = re.compile(r"^(?:" + re.escape(NEW) + "|" + re.escape(OLD) + r")[^/\\]+\.json$")
 GLOBS = (NEW + "*.json", OLD + "*.json")   # the new family first, everywhere a folder is searched
@@ -53,12 +60,25 @@ def matches(stem, want) -> bool:
     return w in (s, bare(s)) or bool(bare(w)) and bare(w) == bare(s)
 
 
+def _is_config_content(p: Path) -> bool:
+    """The file's own content says config: a JSON object carrying the engine ("exe") or its arguments ("args").
+    Every file kept beside a config that is not one - the server's conversation labels, a settings copy, a stray
+    json - carries neither.  Unreadable, not JSON or not an object: no config."""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and ("exe" in data or "args" in data)
+
+
 def list_configs(root) -> list:
     """The config files in a folder: both families, the new name winning over the old one of the same model, the
-    sidecars beside them left out.  Unsorted; an unreadable folder is []."""
+    sidecars beside them left out (by name - SIDECAR_SUFFIXES / NOT_CONFIGS - and by content: a json without the
+    engine or its arguments is no config).  Unsorted; an unreadable folder is []."""
     try:
         found = [p for pat in GLOBS for p in Path(root).glob(pat)
-                 if not p.name.endswith(SIDECAR_SUFFIXES) and p.name not in NOT_CONFIGS]
+                 if not p.name.endswith(SIDECAR_SUFFIXES) and p.name not in NOT_CONFIGS
+                 and _is_config_content(p)]
     except OSError:
         return []
     seen_new = {bare(p.name.removesuffix(".json")) for p in found if p.name.startswith(NEW)}
