@@ -178,7 +178,8 @@ int main() {
 
     // ---- PLAN-ple-auto-oom: the stock config's knobs - the expert RAM tier left on auto --------------------
     // When the config names no --resident-budget-gib, the tier is sized AFTER the decision (FileExpertSource's
-    // what-fits path: the RAM available there less the resident headroom and the clamp's 256 MiB) and it takes
+    // what-fits path: the RAM available there less the resident headroom, the committed K/V - PLAN-
+    // qfn-ram-tier-overcommit, the PLE room rule turned around - and the clamp's 256 MiB) and it takes
     // the RAM the PLE table already holds - the table's pages, unlocked when its lock failed, are reclaimable,
     // so MemAvailable still counts them.  The decision counts the tier's auto size instead of 0: the SAME clamp
     // the tier's path calls, which is what generate.cpp now hands over (the 1.3.5-rc1 gate's Paul box: the tier
@@ -186,27 +187,30 @@ int main() {
     // OOM-killed the engine).  The fake hosts drive the rule with that figure, the way the engine does.
     {
         constexpr uint64_t HEADROOM = 4 * G;   // --resident-experts / --resident-budget-gib's resident headroom
-        // The auto tier's size on `available`: the clamp FileExpertSource's what-fits path sizes it with.
-        const auto auto_tier = [](uint64_t available) {
+        // The auto tier's size on `available`: the clamp FileExpertSource's what-fits path sizes it with -
+        // the committed K/V (`kv`) comes out of the room too (PLAN-qfn-ram-tier-overcommit).
+        const auto auto_tier = [](uint64_t available, uint64_t kv) {
             return strata::core::detail::clamp_resident_budget(
-                strata::core::FileExpertSource::kResidentWhatFits, available, ~uint64_t{0}, HEADROOM);
+                strata::core::FileExpertSource::kResidentWhatFits, available, ~uint64_t{0}, kv, HEADROOM);
         };
         // Paul's P40 box, the evidence's shape rounded to whole GiB: 31 GiB of RAM, 20 GiB available at start
         // (19.96 read), 1 GiB of committed K/V (0.74 read), Qwen4's 10.73 GiB IQ4_NL table, the tier on auto.
-        // The auto tier takes 20 - 4 - 0.25 = 15.75; the room is 20 - 15.75 - 1 - 4 < 0, so 0: direct, the
-        // line carrying the tier's size.  (Counted as 0 - the bug - the room was 15 and the box chose ram.)
+        // The auto tier takes 20 - 1 - 4 - 0.25 = 14.75 (the K/V out too, PLAN-qfn-ram-tier-overcommit); the
+        // room is 20 - 14.75 - 1 - 4 = 0.25, under the table: direct, the line carrying the tier's size.
+        // (Counted as 0 - the bug - the room was 15 and the box chose ram.)
         pa::Facts f;
         f.table_bytes = 160003584ull * 72;
         f.row_bytes = 72;
         f.available = 20 * G;
-        f.tier = auto_tier(f.available);
         f.kv = 1 * G;
-        check(f.tier == 15 * G + (3 * G / 4), "the auto tier's size is the clamp's: 20 - 4 - 0.25 = 15.75 GiB");
+        f.tier = auto_tier(f.available, f.kv);
+        check(f.tier == 14 * G + (3 * G / 4), "the auto tier's size is the clamp's: 20 - 1 - 4 - 0.25 = 14.75 GiB");
         auto c = pa::decide(f);
-        check(!c.ram, "a 31 GiB host with the stock knobs (the tier on auto): no room under the margin - direct");
-        check(c.why.find("15.75 GiB expert tier") != std::string::npos,
-              "the decision is printed with the tier's size in it (15.75 GiB, the auto size)");
-        check(c.row_cache == pa::kRowCacheFloorRows, "the direct arm's cache is the rule's floor (no room)");
+        check(!c.ram, "a 31 GiB host with the stock knobs (the tier on auto): the room is under the table - direct");
+        check(c.why.find("14.75 GiB expert tier") != std::string::npos,
+              "the decision is printed with the tier's size in it (14.75 GiB, the auto size)");
+        check(c.row_cache == (G / 4) / pa::kCacheRoomDivisor / 72,
+              "the direct arm's cache is the room's eighth (0.25 GiB of room: the K/V came out of the auto tier)");
         std::printf("ple_auto_test: 31 GiB host, stock knobs (tier auto): %s\n", c.why.c_str());
         // ... or ram with a tier small enough that the sum stays under available - margin: the same box with a
         // 2 GiB tier named (the production shape - Paul's at 8 GiB): 10.73 + 2 + 1 = 13.73 stays under 16,
@@ -235,7 +239,7 @@ int main() {
         // the most it can take, the complement's own bytes being unknown at the decision - so the table goes
         // direct even on a big host.  Conservative by design (the table is a cache: it never pushes the
         // process over the machine's RAM); --ple-io ram or a named tier are the ways to ask for it in RAM.
-        g.tier = auto_tier(g.available);
+        g.tier = auto_tier(g.available, g.kv);
         g.kv = 1 * G;
         d = pa::decide(g);
         check(!d.ram, "the tier on auto counts its what-fits size even on a 251 GiB host: direct (conservative)");
@@ -256,22 +260,28 @@ int main() {
         // The Qwen4-35B-A3B UD-Q4_K_XL shape, rounded: the arena's experts ~18 GiB plus a 0.25 GiB slack blob,
         // the 10.73 GiB IQ4_NL table (160,003,584 rows x 72 B), a 31.25 GiB host with 20 GiB available at start.
         constexpr uint64_t ARENA = 18 * G + (G / 4);
-        // The stock shape's tier: no resident mode, no mmap -> the arena's whole load.
+        // The stock shape's tier: no resident mode, no mmap -> the arena's whole load (the K/V figure is the
+        // auto arm's, which this shape does not take - passed as the engine passes it).
         const auto stock_tier = [](uint64_t available, uint64_t expert_bytes, uint64_t max_blob) {
             return strata::core::detail::expert_tier_want(
-                false, 0, false, expert_bytes, max_blob, available, ~uint64_t{0}, 4 * G);
+                false, 0, false, expert_bytes, max_blob, available, ~uint64_t{0}, 0, 4 * G);
         };
         check(stock_tier(20 * G, 18 * G, G / 4) == ARENA,
               "the stock shape counts the arena: the experts plus one blob of slack");
-        check(strata::core::detail::expert_tier_want(false, 0, true, 18 * G, G / 4, 20 * G, ~uint64_t{0}, 4 * G) == 0,
+        check(strata::core::detail::expert_tier_want(false, 0, true, 18 * G, G / 4, 20 * G, ~uint64_t{0}, 0, 4 * G) == 0,
               "--mmap-experts with no budget claims nothing up front (the file cache is the tier)");
-        check(strata::core::detail::expert_tier_want(true, 0, true, 18 * G, G / 4, 20 * G, ~uint64_t{0}, 4 * G) ==
+        check(strata::core::detail::expert_tier_want(true, 0, true, 18 * G, G / 4, 20 * G, ~uint64_t{0}, 0, 4 * G) ==
                   15 * G + (3 * G / 4),
               "the resident mode on auto counts the what-fits clamp, as ple-auto-oom's step 1 did");
-        check(strata::core::detail::expert_tier_want(true, 8 * G, true, 18 * G, G / 4, 20 * G, ~uint64_t{0}, 4 * G) ==
+        // PLAN-qfn-ram-tier-overcommit: the auto tier's clamp counts the committed K/V - the tier yields its
+        // room to the K/V (the PLE room rule, turned around), so the figure counted is the size it really takes
+        check(strata::core::detail::expert_tier_want(true, 0, true, 18 * G, G / 4, 20 * G, ~uint64_t{0}, 1 * G, 4 * G) ==
+                  14 * G + (3 * G / 4),
+              "the resident mode on auto counts the what-fits clamp less the committed K/V (the plan's rule)");
+        check(strata::core::detail::expert_tier_want(true, 8 * G, true, 18 * G, G / 4, 20 * G, ~uint64_t{0}, 1 * G, 4 * G) ==
                   8 * G,
               "the named budget is the tier, whatever the layout says");
-        check(strata::core::detail::expert_tier_want(false, 0, false, 0, G / 4, 20 * G, ~uint64_t{0}, 4 * G) == 0,
+        check(strata::core::detail::expert_tier_want(false, 0, false, 0, G / 4, 20 * G, ~uint64_t{0}, 0, 4 * G) == 0,
               "an unloaded layout (or a model with no experts) counts no arena claim, as before");
         // Paul's rc2 box, the decision's figures: 20 GiB available, the arena's 18.25 GiB counted, no K/V yet.
         // Room = 20 - 18.25 - 0 - 4 < 0, so 0: the 10.73 GiB table goes direct.  (Counted as 0 - the bug - the
@@ -401,7 +411,7 @@ int main() {
         constexpr uint64_t ARENA = 18 * G + (G / 4);
         const auto stock_tier = [](uint64_t available) {
             return strata::core::detail::expert_tier_want(
-                false, 0, false, 18 * G, G / 4, available, ~uint64_t{0}, 4 * G);
+                false, 0, false, 18 * G, G / 4, available, ~uint64_t{0}, 0, 4 * G);
         };
         check(stock_tier(20 * G) == ARENA,
               "the 32 GB AMD box's stock shape counts the arena: the experts plus one blob of slack");

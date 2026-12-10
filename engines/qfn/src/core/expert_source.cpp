@@ -3975,7 +3975,7 @@ bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
     uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
-    const hostram::Wants* others) {
+    const hostram::Wants* others, uint64_t kv_bytes) {
     err.clear();
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
@@ -4032,6 +4032,9 @@ bool FileExpertSource::pin_cache_complement(
     }
 #endif
     const bool what_fits = budget_bytes == kResidentWhatFits;   // #467: the soft mode's second try
+    // PLAN-qfn-ram-tier-overcommit: the budget as ASKED (before the plan's cut and the #403 clamp below refine
+    // it): 0 - no --resident-budget-gib - is the shape the tier's default sizing (the rule below) governs.
+    const uint64_t asked_budget = budget_bytes;
     int64_t budget_lent = 0, budget_lendable = 0;   // the lend region's slots kept by a budget (below), and its size
     uint64_t budget_physical = 0;   // #403: reuse the memory snapshot a budget was sized from
     uint64_t budget_commit = std::numeric_limits<uint64_t>::max();
@@ -4067,12 +4070,22 @@ bool FileExpertSource::pin_cache_complement(
         }
         const uint64_t available = std::min(physical, budget_commit);
         const char* limit = budget_commit < physical ? "commit" : "RAM";
-        const uint64_t clamped = detail::clamp_resident_budget(budget_bytes, physical, budget_commit, headroom_bytes);
+        // PLAN-qfn-ram-tier-overcommit: the what-fits sizing (no --resident-budget-gib: kResidentWhatFits) counts
+        // the committed K/V - the PLE room rule (ple_auto.hpp) turned around: the tier's room is the free RAM
+        // less the K/V and the headroom.  A named budget's clamp stays the headroom-only room it was (its cap is
+        // the caller's, generate.cpp's P124x, which counts the K/V beside it).
+        const uint64_t clamped = detail::clamp_resident_budget(budget_bytes, physical, budget_commit,
+                                                               what_fits ? kv_bytes : 0, headroom_bytes);
         if (budget_bytes > clamped) {
             // #403: 256 MiB under the room, so the engine's own allocations after this reading still leave the
             // headroom (a budget clamped to exactly the room failed the safety check below on a reading a few MB
             // lower).  An unclamped budget is unchanged.
-            if (what_fits)
+            if (what_fits && kv_bytes > 0)
+                std::fprintf(stderr, "FileExpertSource: room for the complement: %.2f GiB (%.2f GiB available %s "
+                                     "minus %.0f GiB headroom, the %.2f GiB of committed K/V and a 0.25 GiB margin)\n",
+                             (double) clamped / 1073741824.0, (double) available / 1073741824.0, limit,
+                             (double) headroom_bytes / 1073741824.0, (double) kv_bytes / 1073741824.0);
+            else if (what_fits)
                 std::fprintf(stderr, "FileExpertSource: room for the complement: %.2f GiB (%.2f GiB available %s "
                                      "minus %.0f GiB headroom and a 0.25 GiB margin)\n",
                              (double) clamped / 1073741824.0, (double) available / 1073741824.0, limit,
@@ -4157,14 +4170,27 @@ bool FileExpertSource::pin_cache_complement(
             return false;
         }
         const uint64_t available = std::min(physical, commit);
-        budget = available > headroom_bytes ? available - headroom_bytes : 0;
+        // PLAN-qfn-ram-tier-overcommit: with no --resident-budget-gib the room the whole complement must fit is
+        // the rule's - the free RAM less the committed K/V and the headroom (the PLE room rule, ple_auto.hpp,
+        // turned around) - so the resident tier never exceeds MemAvailable beside what the K/V already took; a
+        // named budget's check stays the headroom-only room it was (its cap is the caller's).
+        budget = asked_budget == 0 ? detail::tier_room(physical, commit, kv_bytes, headroom_bytes)
+                                   : (available > headroom_bytes ? available - headroom_bytes : 0);
         if (bytes > budget) {
             char message[320];
-            std::snprintf(message, sizeof message,
-                          "FileExpertSource: resident complement %.2f GiB exceeds available %s (%.2f GiB) minus the "
-                          "%.0f GiB safety headroom",
-                          (double) bytes / 1073741824.0, commit < physical ? "commit" : "RAM",
-                          (double) available / 1073741824.0, (double) headroom_bytes / 1073741824.0);
+            if (asked_budget == 0)
+                std::snprintf(message, sizeof message,
+                              "FileExpertSource: resident complement %.2f GiB exceeds the %.2f GiB room (the %.2f "
+                              "GiB available %s less the %.2f GiB committed K/V and the %.0f GiB safety headroom)",
+                              (double) bytes / 1073741824.0, (double) budget / 1073741824.0,
+                              (double) available / 1073741824.0, commit < physical ? "commit" : "RAM",
+                              (double) kv_bytes / 1073741824.0, (double) headroom_bytes / 1073741824.0);
+            else
+                std::snprintf(message, sizeof message,
+                              "FileExpertSource: resident complement %.2f GiB exceeds available %s (%.2f GiB) minus the "
+                              "%.0f GiB safety headroom",
+                              (double) bytes / 1073741824.0, commit < physical ? "commit" : "RAM",
+                              (double) available / 1073741824.0, (double) headroom_bytes / 1073741824.0);
             err = message;
 #if defined(__linux__)
             if (std::ifstream mi("/proc/meminfo"); mi) {
