@@ -1,168 +1,160 @@
 VERDICT: MERGE-WITH-NITS
 
-# REVIEW-RESULT - the 1.3.6 integration (git diff 39e2655..HEAD, HEAD = cc523d5811)
+# REVIEW-RESULT - p40-nonfinite-136: SAGUARO_SM61_Q8IL default-OFF on sm_61 (git diff 39e2655..HEAD, HEAD = 485fc8be10)
 
-Reviewed 2026-12-10, read-only per REVIEW-BRIEF.md; this file is the only artifact written. The integration is
-sound. Every structural claim in REPORT-int-136b.md was re-verified against the tree and matches; every
-merge-conflict resolution and the one semantic fix (the LoopGraphs resize) were checked hunk by hunk; the
-feature-OFF paths fall back to the old expressions byte-for-byte; the sm_75 build artifact, the 81-test CPU
-ctest suite and the tools suite reproduce; and the four C++ tests that cover the merged loop-adapter /
-conversation-persistence / PLE-auto changes were built and run by this reviewer and are green. One MEDIUM
-finding: the report commit itself tracks REPORT-int-136b.md, which trips the repo_tidy gate this merge imported -
-the tools suite is red at HEAD for that reason alone. The fix is one index command at the merge, which is exactly
-what the gate's own assertion message prescribes. No code defect found.
+Reviewed 2026-12-10, read-only per REVIEW-BRIEF.md; this file is the only artifact written. Scope note first: the
+brief's `39e2655b4f..HEAD` range carries 708 already-reviewed commits (the q1-int-136b integration reviewed at
+c1e1319a40, int-136-buildfix at ba533a4964, int-136-buildfix2 at 302bb64971); the task's work is `07edddee24..HEAD`
+- three commits (1204c62d5f, 44ea0246d6, 485fc8be10), five files: engines/qfn/src/kernels/cuda/native_mmvq.cu,
+engines/qfn/include/strata/kernels/native_mmvq.hpp, engines/qfn/src/kernels/mmvq_il_parity.cpp, CHANGELOG.md,
+docs/SETTINGS.md. The report's fast-forward disclosure is accurate: 39e2655b4f is an ancestor of 07edddee24
+(`git merge-base --is-ancestor` ok) and the Q8_0 IL feature does not exist at 39e2655b4f (`git show` of
+native_mmvq.cu there: 0 occurrences of `sm61_q8il_on`), so the three commits sit directly on the plan's base.
+
+The change is the plan's second branch and it is the right one: the manager's bisect isolated the batched Q8_0
+interleaved dp4a kernel (`SAGUARO_SM61_Q8IL=0` -> greedy bitwise 1.3.5's, non-finite gone), the arithmetic is
+pinned correct on the CPU and cannot produce a non-finite from finite inputs (verified below), and the cause -
+sm_61 execution under CUDA 12.0 - is neither reproducible nor fixable on this cardless box. Defaulting the kernel
+OFF ships the bisect's PASS configuration while the `=1` switch stays for the on-card investigation. The single
+functional edit is one gate; everything else is comments, one INFO string, one `setenv` in the parity tool, and
+docs. No code defect found. Two INFO nits and one pre-existing red-gate observation, none owing a code change.
+
+## What the diff does (verified)
+
+- **The gate** - `sm61_q8il_on()` (engines/qfn/src/kernels/cuda/native_mmvq.cu:3559-3562) was
+  `il_env_on("SAGUARO_SM61_Q8IL")` (default ON, `=0` opts out; base 07edddee24:3548) and is now the opt-in idiom
+  `v != nullptr && v[0] == '1'` (default OFF, `=1` opts in) - the same form as `sm61_q8rows1_env()`
+  (native_mmvq.cu:1285-1292) and dp4a_mmq's `active()` (engines/qfn/src/kernels/cuda/dp4a_mmq.cu:256-259,
+  confirmed opt-in there, as the report claims). The gate is the only type-8 decision: `native_mmvq_il_rows_for`'s
+  5..8-column branch (:3615) and 2..4-column branch (:3633) both `return 0` for type 8 when it is false, and the
+  engine-view accessor `native_mmvq_sm61_q8il_enabled()` (:3756) reports false. `<cstdlib>` is already included
+  (:46).
+- **Feature-OFF is byte-identical to 1.3.5** - with the gate false, `native_mmvq_il_rows_for` returns 0 for type 8,
+  `native_mmvq_il_supported` is false (native_mmvq.cu:3722-3727, `g_tune_rows` aside), and `native_mmvq_il` falls
+  back to `native_mmvq` (:3731-3734) - the per-row kernels 1.3.5 ran and the bisect's PASS configuration. The
+  kernel never launches, `q8il_note()` never fires, `g_q8il` stays 0.
+- **Other cards cannot change** - type-8 rows exist only in `kIlRows_61` (:3447) and `kIlRows58_61` (:3508);
+  `kIlRowsShared` (:3402), `kIlRows_70` (:3417), `kIlRows_60` (:3426), `kIlRows_75`/`_qwen4`, `kIlRows_86` (:3452),
+  `kIlRows_120`, `kIlRows58_120` hold no type-8 entry (read all), so under the old default-ON those cards already
+  answered 0 for type 8 - the earlier gate changes nothing for them. The `SAGUARO_MMVQ_IL_ROWS` env-row override
+  (:3622-3623) still precedes the 2..4 gate, so a test forcing type-8 rows still works - pre-existing order,
+  unchanged, and documented ("unless a test names rows for type 8"). The type-8 table rows are kept as speed data
+  for the `=1` opt-in and the retune, as the report says.
+- **The INFO string** - `q8il_note()`'s "why" (:3711) now reads "(SAGUARO_SM61_Q8IL=1 opts it in; 1.3.6 ships it
+  off on sm_61)"; the first-take line (:3713-3715) and the every-8192 counter (:3716-3717) are untouched, so the
+  line's presence still proves the kernel ran and (under the new default) its absence on the P40 is the manager's
+  list-item-1 proof. A tree-wide grep finds no consumer of the old "(SAGUARO_SM61_Q8IL=0 turns it off)" string.
+- **The parity tool** - mmvq_il_parity.cpp:326 `setenv("SAGUARO_SM61_Q8IL", "1", 1)` at the top of `main`, before
+  `cudaStreamCreate` (:328) and `check_tables()` (:330). Ordering is sound: `sm61_q8il_on()` is a function-local
+  static initialized on first call, and the first type-8 `native_mmvq_il_rows_for` call is check_tables's :308 -
+  the earlier :277-304 calls are types 23/12/13/14/11, where `type == 8` short-circuits before the gate. With
+  `=1` forced, all six type-8 assertions in check_tables (:308-310) hold by hand: (61,8,2,2560)=2,
+  (61,8,5,10240)=2 (kIlRows58_61 r[0][3]), (86,8,2,10240)=0 (kIlRows_86 has no type 8), (120,8,5,10240)=0
+  (kIlRows58_120 has no type 8), (61,8,2,512)=0 (cls 0), (61,8,8,512)=0 (r[3][0]=0). The rows 1/2/4 `run_case`
+  cases drive the kernel through `native_mmvq_il_tune` (independent of the switch) and assert
+  `diff == 0 && nonfinite == 0` (:156); the r=0 case takes the table. No assertion was changed.
+- **Docs** - docs/SETTINGS.md:2484 (default column "off on sm_61 (1.3.6)" + the blocker/bisect/opt-in prose) and
+  CHANGELOG.md:54-67 (inside "### Saguaro 1.3.6 (unreleased)", :22) match the code. The native_mmvq.hpp doc
+  comments (:186, :198) are comment-only. The report's line citations all check out: :3559, :3615, :3633, :3756,
+  :3711, :3447, :3507-3508, hpp :186/:198, parity :326, `sm61_q8rows1_env` :1285; `int-engine-excerpt.log` is
+  indeed absent from the worktree (the report says so).
+- **No setup/default writes the switch** - engines/qfn/src/core/nv_defaults.cpp's sm_61 table (mj==6 && mn==1,
+  :69-80) holds only `SAGUARO_PATTN_SM60`, and `apply_nv_defaults` never lists `SAGUARO_SM61_Q8IL`; a tree-wide
+  grep finds no config/setup/tooling writer, so the shipped default is purely the C++ decision. No tools/ or
+  tests/ script references mmvq_il_parity, so nothing depends on its old default-sensitive behaviour.
+
+## The math claim (spot-checked, holds)
+
+`q8il_dot` (engines/qfn/include/strata/kernels/q8il.hpp:64-68) is two chained `STRATA_Q8IL_DP4A`s into an int32
+plus `d0 * d1 * (float)sumi` - the same expression and order as the per-row `small_q8_dot(const Q80Block*)`
+(native_mmvq.cu:757-769). A bounded int32 accumulator (the report's ~+-131072 for 32-value blocks) with two finite
+fp16 block scales cannot yield a non-finite from finite inputs, and the diff touches no kernel body, no launch, no
+geometry - only the gate, comments, one string and the tool's `setenv`. The "math is not the bug, execution is"
+conclusion is sound, and defaulting OFF is the safe branch of the plan.
+
+## Tests run (this box, CPU-only, one at a time) and results
+
+- **`q8il_rows_test`** (the plan's CPU reference test; CMake target engines/qfn/CMakeLists.txt:1899-1902):
+  rebuilt with the report's exact command (`g++ -std=c++17 -O2 -ffp-contract=off -Wall -Wextra
+  -Iengines/qfn/include engines/qfn/src/kernels/q8il_rows_test.cpp`) -> rc 0, no warnings; ran -> **OK** (rc 0):
+  all 70 IL-walk cases (columns 2..8 x 10 block counts) "bitwise" against the exact per-row walk, and
+  `q8il_dot == byte-wise scalar reference (1e6 pairs)` "bitwise". The test includes only q8il.hpp (:13), so the
+  diff cannot affect it - it stands as the math gate, as the report says.
+- **`tools/test_repeatable_switches.py`** (unittest): **5/5 OK** - the switch is still read (the classifier's READ
+  regex matches `std::getenv("SAGUARO_SM61_Q8IL")` - "getenv" contains "env"), still classified (NEUTRAL, :639),
+  not stale in either list.
+- **The env-flip idiom, re-checked independently** (my own scratch/gate_check.cpp, host g++ -std=c++17
+  -Wall -Wextra -O2, rc 0): the new gate body copied verbatim -> unset OFF, `=1` ON, `=0` OFF, `=10` ON, `=true`
+  OFF, `=2` OFF, empty OFF - matching the documented "=1 opts in" semantics and the Q8ROWS1 idiom. (Note the
+  deliberate semantic tightening: under the old `il_env_on`, any non-"0" value read ON; no shipped config writes
+  the switch, so nothing in the field is affected.)
+- **Hygiene**: the three commits each name only their own files (1204c62d5f: the three code files; 44ea0246d6: the
+  two docs; 485fc8be10: native_mmvq.cu, comment-only - verified the comment-only claim by reading the diff), no
+  attribution trailer lines in any message; `serve/qfn_engine.py` untouched by the task (the only change in the
+  brief's wider range is eb4fd4e2e9 via aa58c228a1, reviewed and merged earlier); this tree has no
+  `tools/saguaro/extract_qfn_engine.py` / `engines/qfn/serve/server.py` generator pair (verified absent), so the
+  generated-file check is moot, consistent with the two prior reviews; no locks, no threads, no stdout added (the
+  stderr `q8il_note` write and its atomic counter pre-exist); no paths outside the repo, no secrets in any added
+  line.
 
 ## Findings
 
-### MEDIUM-1 - the report commit leaves the tools suite red: REPORT-int-136b.md is tracked
+### LOW-1 (pre-existing, not this task's) - tools/test_repo_tidy is red at HEAD, and stays red with this review's commit
 
-- tools/test_repo_tidy.py:12 flags any tracked path matching `(REPORT-|REVIEW-|PLAN-|FIX-REPORT|CARD-)*.md` or
-  `scratch/`. cc523d5811 tracks REPORT-int-136b.md, so at HEAD the module fails:
-  `AssertionError: Lists differ: ['REPORT-int-136b.md'] != []` ("agent task files in the tree - drop them at the
-  merge", tools/test_repo_tidy.py:22). It is the only tracked path the gate's regex matches.
-- The report's suite claim (§7c: 2652 tests, 2627 ok, 22 skipped, 3 environmental) was measured at 76b318d6b3,
-  before the report file was committed - accurate for that commit, stale at HEAD. The reviewer's full-suite run
-  at HEAD: 2652 tests, 2629 ok, 22 skipped, 1 failed (this one); the report's 3 environmental failures
-  (test_setup_tui x2, test_p40_sweep_disk x1) passed in this run, consistent with their signal/pty-timing nature.
-- This is the old house convention colliding with the gate the merge itself imported: the report was committed
-  with `git add -f` per the long-standing convention (§9), while the gate arrived with int-136 in the base merge,
-  and int-136's own tip 8f1aa89c1c dropped its force-added task files from the index precisely to keep this gate
-  green. The HEAD commit message applies the house rule to every merged branch's report files ("dropped per the
-  house rule") but keeps this task's own report tracked - the one file the gate then flags. Note this
-  REVIEW-RESULT.md matches the same regex and is committed per the same convention.
-- Fix (no code touched): `git rm --cached REPORT-int-136b.md` - keep the file on disk and in history - at HEAD or
-  as part of the merge, per the gate's message; same for REVIEW-RESULT.md if the manager wants the gate green on
-  this branch before merging. Until then the suite is red for a documentation-file reason only.
+- tools/test_repo_tidy.py:12,22 flags any tracked path matching `(REPORT-|REVIEW-|PLAN-|FIX-REPORT|CARD-)*.md` or
+  `scratch/`. At HEAD two tracked paths match: `REPORT-int-136b.md` and `REVIEW-RESULT.md` (this file, committed
+  per the house convention - c1e1319a40 and 302bb64971 each committed it the same way). Both are tracked at the
+  task's base 07edddee24 too, so the task's three commits add no red; the plan's own
+  PLAN-/REPORT-p40-nonfinite-136.md are untracked worktree files. The prior review (c1e1319a40 MEDIUM-1) already
+  prescribed the fix - `git rm --cached` both at the merge - and this review cannot apply it (REVIEW-BRIEF.md:
+  this file is the only artifact). Noted so the manager is not surprised; the fix is two index commands at the
+  merge, no code touched.
 
-### INFO-1 - build-engine.log carries ~231 nvcc #NNN-D diagnostics beyond the report's 9 warnings
+### INFO-1 - the shipped default-OFF policy is not pinned by any in-tree CPU test (disclosed; acceptable)
 
-- REPORT §7a counts 9 `-W` warning lines; build-engine.log has exactly those 9 (verified: src/strata layer.cpp
-  :611/:3854/:4296/:3783/:4146, conversation_file.cpp :1405/:1550, verify.cpp :4084, generate.cpp :18744) plus
-  ~231 `#NNN-D` notes (211x #128-D at native_mmvq.cu(1260) and similar). Verified in code no merge in this range
-  touched: the base-merge hunks sit far from the warning sites and the `NW - 1` pattern pre-exists at 39e2655;
-  verify.cpp:4084's blame is 4f780fe7140 (2026-11-18), exactly as the report claims. No action; noted so the
-  manager is not surprised by the log's size.
+- The report's Limitations section says this and I confirm it: mmvq_il_parity now forces `=1` (:326), so it
+  verifies the opt-in path but cannot verify the shipped OFF state, and `native_mmvq.cu` cannot compile without
+  nvcc/hipcc, so no pure-CPU table test of the gate exists on this box. The OFF state is nevertheless verified
+  three ways: the manager's on-card bisect (`=0` -> bitwise 1.3.5 PASS), my standalone env-idiom re-check above,
+  and the code path (gate false -> rows 0 -> `native_mmvq` fallback at native_mmvq.cu:3731-3734, the 1.3.5 path).
+  Optional marginal follow-up: a one-off on-card run of the parity tool's check_tables without the forced
+  `setenv` would pin the table answer 0 under the default; not worth a change on its own.
 
-### INFO-2 - the conversation tests covering the merged changes are option-gated and were not run by the task
+### INFO-2 - the docs' "unset or `=0` keeps ..." phrasing is one word short of exact
 
-- loop_adapter_test, conversation_cache_test, conversation_file_test and ple_auto_test register only under
-  SAGUARO_BUILD_CONVERSATION_TESTS (engines/qfn/CMakeLists.txt:159, default OFF; the block runs :165-251, the
-  loop-adapter registration at :195-197). The plan's CPU ctest (scratch/build-cputest-int136b, 81 tests) does
-  not include them; the engine build configured them ON (scratch/build-int136b/qfn/CMakeCache.txt) but built
-  only the 91 engine targets, so none of the four binaries existed at review time.
-- This reviewer built all four (standalone CPU compiles, no engine libs) and ran each with CUDA_VISIBLE_DEVICES=:
-  loop_adapter_test 344 checks 0 failed; conversation_cache_test 4855 checks passed; conversation_file_test 250
-  checks passed; ple_auto_test 60 checks passed. The merged loop-adapter / persistence / PLE-auto changes are
-  therefore test-covered and green. The report's silence on these four is a coverage observation, not a defect;
-  optional follow-up: name them in CI's test build or enable the option in the cpu-ctest job.
+- CHANGELOG.md:65-66 and docs/SETTINGS.md:2484 say "`=1` opts it back in ..., unset or `=0` keeps Q8_0 on
+  native_mmvq's per-row kernels". Under the new `v[0] == '1'` idiom, ANY value other than a leading "1" (e.g.
+  `=true`, `=2`) keeps it off - the phrasing matches the established Q8ROWS1/DP4A idiom wording and the primary
+  "=1 opts in" statement is correct, so this is cosmetic only. No change owed.
 
-### INFO-3 - the "}     else" spacing at engines/qfn/src/core/verify.cpp:3820 is pre-existing branch cosmetics
+One design note, not a finding: `native_mmvq_il_tune` / `SAGUARO_MMVQ_IL_ROWS` bypass the gate by design (a test
+must be able to force type-8 rows on any card - native_mmvq.cu:3622-3623, :3724-3726), pre-existing and unchanged
+by this diff; the report's parity comment acknowledges it.
 
-- Present at the lp1 branch tip (7d1dd9a6a8^2, line 3709), not introduced by the merge resolution. No action.
+## GPU tests owed to the manager (none run here; the report's on-card list, endorsed as written)
 
-### INFO-4 - the engine build dir's ninja dry-run shows 201 dirty steps: a missing .ninja_log, not stale sources
+1. **Engine run, 1.3.6 defaults (no env)** on the P40 - confirm the fix: greedy output bitwise 1.3.5's, no
+   non-finite, and no `saguaro q8 rows sm61:` line (the kernel never ran; `native_mmvq_sm61_q8il_taken() == 0`).
+2. **`mmvq_il_parity` on the P40** (forces `=1`) - the decisive kernel-isolation test: FAIL (non-finite / bit
+   diff) -> the batched kernel is wrong in isolation -> sm_61/CUDA 12.0 codegen; PASS -> look at the engine's
+   invocation or an interaction.
+3. **Engine run with `SAGUARO_SM61_Q8IL=1`** - reproduce the non-finite, confirming the switch still gates the bug.
+4. **Column-range split** with `=1`: `SAGUARO_MMVQ_IL_WIDE=0` vs `SAGUARO_SM61_TABLE=0` - 2..4- vs 5..8-column
+   (CP=8, Q8_0-only on sm_61) Q8_0 path.
+5. **Forced-rows sweep**: `SAGUARO_MMVQ_IL_ROWS=8:<ncols>:<r>` at rows 1/2/4 on the head/projection shapes.
+6. **Codegen diff**: `cuobjdump`/`nvdisasm` the sm_61 `IlQ8_0` kernel built with CUDA 12.0 (Paul's path) vs a
+   newer ptxas; a CUDA 12.0-vs-newer whole-engine build comparison.
+7. **Retune + re-enable** for 1.3.7 if (2) passes: `mmvq_il_parity --bench --emit-table` on the P40, re-measure
+   the kernel's win (the bisect's solo 67.3->65.0, n2 41.5->42.4, 32K read 939->930 are the manager's), then flip
+   the default back ON.
+8. **Paul's sm_61 CUDA 12.0 build of engines/qfn** - the real compile gate for the one functional `.cu` change
+   (the gate lambda; the rest is comments and one string literal, but the whole file must still build).
 
-- `ninja -n -C scratch/build-int136b/qfn saguaro-qfn` lists recompiles and a relink; `ninja -d explain` answers
-  "command line not found in log" for every target because scratch/build-int136b/qfn/.ninja_log does not exist -
-  a side effect of the first launch dying on a tool timeout and the build being relaunched (§7a). The artifact
-  itself is sound: scratch/build-int136b/qfn/saguaro-qfn = 110,931,720 bytes (the exact report claim),
-  build-engine.log:1932 "[91/91] Linking CXX executable saguaro-qfn", no source file newer than the binary, and
-  the last commit touching engines/qfn, src or CMakeLists.txt (42a97eef1d, 2026-12-10 00:58:44) precedes the
-  build's completion (01:13:29). Not a staleness finding.
+## Conclusion
 
-## The brief's checklist, item by item
-
-- Correctness bugs: none found. The one semantic merge fix is right and was the merge's most important catch:
-  engines/qfn/include/strata/core/verify.hpp's LoopGraphs banks resized from [2][9] to
-  [2][strata::kernels::kVerifyGraphSlots] (= 65, kVerifyWideMaxT 64 + 1) because burst-b1 widened the launch
-  banks to 65 while the lp1 bank stayed [2][9], and select_loop_bypass (engines/qfn/src/core/verify.cpp:1336-1350)
-  swaps banks with sizeof-based memcpys - pre-fix the merged tree carried a latent out-of-bounds write the build
-  would not flag. All four verify.cpp conflict hunks keep both sides (fuse_ab terms; shared_expert_multi's new
-  loop args passed as -1 when the pass is off, with the params defaulted; drop_host_graphs bounded by
-  kVerifyGraphSlots clearing both banks; the destructor's bank swap-back before destroy). generate.cpp: all six
-  ParkFrom{ sites (12793, 13197, 18891, 18893, 28416, 28742) carry 6 initializers, the eidle argument is
-  preserved, and the fingerprint-switch blocks are merged; the ple-locked double-count fix (!ple_table.locked())
-  is present - its "DIFFERS" flag in the merge was a line-shift artifact. conversation_cache.hpp's
-  SavedConversation keeps both saved_at and loop_key with the new params defaulted. engines/qfn/CMakeLists.txt
-  keeps both sides (_strata_gpu_blas_target link at :689 with its set at :311/:366/:370; basinkv_test at :697).
-  tools/release_gate.py's content-aware _config_pick (:374-389, via config_names.list_configs) and the
-  gate-mac-setsid fix (setsid / os.setsid at :404-409, pinned by tools/test_release_gate.py:201-203,246-247)
-  coexist, and every generated script cds into $BETA first. The ds4_iq tc_ok exact arch list is present in both
-  copies (src/ds4/ds4_iq.cu:1684, src/hy4/ds4/ds4_iq.cu:1714). The step-3 fixture fix 76b318d6b3 (the two setup
-  modules' fixtures gain "exe") is sound and both modules pass.
-- Feature-OFF behaviour unchanged (byte-identical paths): verified for the loop adapter - build_loop_schedule
-  returns the identity schedule when the adapter is unloaded or bypassed (engines/qfn/src/kernels/loop_adapter.cu
-  :1089-1118), loop_tap_pass returns true when unloaded (loop_adapter.hpp:230-234), the extra gdn/qsa slot
-  counts return 0 when unloaded (loop_adapter.hpp), and the pending/fuse_ab/ring-index/balance-stamp/
-  commit_batch_eff expressions all fall back to their old forms; loop_cache_key_for returns 0 when !loaded
-  (loop_adapter.hpp:165-187). The flag_sets_ widening (2*64*2 -> 2*160*2) is lp1 content (10e6812cdd) and its
-  indexing is sizeof-safe.
-- Locks, threads, stdout interleaving: the merge resolutions preserve each branch's locking structure (the
-  branch-level audits are in the 16 branches' own REVIEW-RESULTs, all present at their tips - the passed-review
-  filter verified). The GLM slowload heartbeat writes single-fprintf lines from a joined thread with capped
-  intervals; no new lock- or thread-related diagnostics in build-engine.log; the conversation tests - including
-  the threaded host-copy worker's suite registrations - build and pass (INFO-2).
-- Generated file rule (serve/qfn_engine.py): N/A in this tree - the file's own header declares it the source
-  ("this file is the source: edit it directly"); no engines/qfn/serve/server.py and no
-  tools/saguaro/extract_qfn_engine.py exist. Its only change in the range is the int-136-lineage re.ASCII
-  one-liner in repeatable_env_on (eb4fd4e2e9), with its test pin.
-- Tests that really exercise the change: the plan-named modules all pass (below) and pin the new behaviour
-  (test_release_gate's setsid assertions, test_config_names' content rule, the step-3 fixtures exercising the
-  inheritance path); the four C++ tests covering the merged C++ changes were built and run by this reviewer and
-  are green (INFO-2). The gap found: none of them run in the task's own verification - now closed by this
-  review.
-- No paths outside the repo, no secrets: the only outside-path hits are documentation references, the house
-  install-venv convention (/opt/llm/saguaro/.venv/bin/python, /opt/llm/saguaro-beta) and test mktemp templates;
-  the only secret-shaped string is a docs placeholder (--api-key some-long-secret). Clean.
-
-## Report claims re-verified (all match)
-
-- Range anatomy: 39e2655 = dev pre-merge HEAD (v1.3.5 tag 4e48ba2871 an ancestor); 24a0fb457c = the base merge
-  (365 files, 107,318 insertions); 16 branch merges + the dm1 no-op; 76b318d6b3 = the fixture fix; cc523d5811 =
-  HEAD. 697 commits total, 595 non-merge; 81 non-merge at 76b318d6b3; the branch portion is 54 files, 3,855
-  insertions, 312 deletions.
-- Ledger: every merge's second parent equals its branch tip; all 16 branch tips carry a REVIEW-RESULT (the
-  passed-review filter); zero report files added by any merge; the four content-empty merges (685c8ebb8d,
-  fb050c6fa6, 768f7a0abb, 7ac76b0c17) are truly empty against their first parents; the dm1 tip 8689ed3f32 equals
-  nits-136-a2's tip (no-op); the 3 skipped branches (shutdown-inflight, cfg-legacy-env-warn, kq-lib-rename) have
-  no review artifacts; win-check-gnu-ext and ik2-hip-moe-combine tips are ancestors; the int-136/dev merge-base
-  is b6d39b4868.
-- CHANGELOG: 18 bullets under 1.3.6, 36 under 1.3.5.
-- §7a build: 91/91, saguaro-qfn 110,931,720 bytes, the 9 warnings as listed, blame evidence spot-checked
-  (verify.cpp:4084 -> 4f780fe7140).
-- §7b ctest: the CI recipe reproduced; the glm_live_pf_test gap is real and pre-existing to this integration's
-  branch work - the test registration (CMakeLists.txt:679-687, EXCLUDE_FROM_ALL, from be41c8ea8b 2026-12-03) is
-  present in the base merge tree while tests.yml never names it (0 mentions at 24a0fb457c and at HEAD); the
-  named-build list at tests.yml:140-143 (from 0789010472) omits it. The report's recommendation (add it to the
-  list; workflow untouched) is right and it is on the manager's list.
-- §7c tools: reproduced below; the "10 red fixed" are the two setup modules' fixture failures 76b318d6b3 cured -
-  both modules now pass (19 + 11 = the report's 30/30).
-
-## Tests run by this reviewer (one module at a time, GPUs hidden, output under scratch/)
-
-- CUDA_VISIBLE_DEVICES= ctest --test-dir scratch/build-cputest-int136b: 81/81 passed, 64.64s (the report: 81/81,
-  64.25s).
-- /opt/llm/saguaro/.venv/bin/python -m unittest: tools.test_setup_find_models 19 OK; tools.test_setup_server_
-  settings 11 OK; tools.test_config_names 23 OK; tools.test_update_cli 51 OK; tools.test_release_gate 68 OK;
-  tools.test_setup_clangcl 29 OK.
-- /opt/llm/saguaro/.venv/bin/python tools/run_tests.py (scratch/int136b/review-tools-suite.log): 2652 tests in
-  485.1s - 2629 ok, 22 skipped, 1 failed (MEDIUM-1); exit 1.
-- The four option-gated C++ tests, built then run (INFO-2): loop_adapter_test 344/0, conversation_cache_test
-  4855, conversation_file_test 250, ple_auto_test 60 - all green.
-
-## What the no-GPU rule leaves the manager
-
-REPORT §8 is accurate and complete against the diff's GPU-side content; confirmed as the manager's list: every
-card run the merged branches owe (lp1-loop-adapter's loop graphs / ParkFrom / looped kernels, glm-mortar-
-slowload's RAM-tier path + heartbeat, ik3 on card, the HIP low-RAM shape on an AMD card, hip-arch-select-audit's
-tc_ok on ROCm, the qsa-tc-sm86 image guard), hip-build-warnings' unexecuted collection on a ROCm host (the
-manual qfn-hip-compile CI job is the natural place), the GPU ctest registrations, the macOS (gate-mac-setsid)
-and Windows (win-check-llvm) host paths, the glm_live_pf_test addition to tests.yml:140, and the 5 skipped
-branches. One addition from this review: drop REPORT-int-136b.md and this REVIEW-RESULT.md from the index at the
-merge (MEDIUM-1) so the product tree lands with the repo_tidy gate green.
-
----
-
-This file is committed with `git add -f` per the house convention (REVIEW-RESULT.md is named by the shared
-exclude); it matches tools/test_repo_tidy.py's regex like every task report - see MEDIUM-1 for the drop-at-merge
-handling. No code was edited and nothing else was committed.
+The fix is correct, minimal, conservative and well-evidenced: one gate flip that makes the shipped engine run the
+bisect's PASS configuration, the switch and the tables kept for the on-card investigation, docs and CHANGELOG
+matching, commits clean, and every CPU-checkable claim reproduced by this reviewer (q8il_rows_test OK,
+test_repeatable_switches 5/5, the env idiom re-checked, the math spot-checked against `small_q8_dot`, the
+check_tables assertions hand-verified under the forced `=1`). MERGE; drop the two tracked task files from the
+index at the merge per tools/test_repo_tidy's own message (LOW-1, pre-existing).
