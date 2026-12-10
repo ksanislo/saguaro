@@ -30,7 +30,7 @@ HEADER = '''"""serve/env_switches.py - every SAGUARO_* setting the engines read,
 
 GENERATED - do not edit by hand:  python3 tools/gen_env_switch_table.py   (writes this file; --check verifies it).
 The scan (tools/gen_env_switch_table.py) takes both read shapes - saguaro_env("X") in src/ and engines/ and
-getenv("SAGUARO_X") there, the vendored third_party/ trees out - and serve/test_legacy_env_warn.py fails while
+getenv("SAGUARO_<X>") there, the vendored third_party/ trees out - and serve/test_legacy_env_warn.py fails while
 this file is not what the scan gives.  serve/server.py's start warning (a config's env under an old name the
 engine ignores) and tools/migrate_env_names.py (renaming those keys) work from this set.
 """
