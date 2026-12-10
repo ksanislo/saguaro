@@ -7397,7 +7397,7 @@ def bench_prompt_text(ref: str | None = None) -> str:
 
 def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int = 2, wait_min: float = 10.0,
           lock_ok: bool = False, tokens_file: Path | None = None, text_ref: str | None = None,
-          smoke: bool = False, parallel: bool = True) -> int:
+          smoke: bool = False, parallel: bool = True, anyway: bool = False) -> int:
     """--bench: the speed-test standard (tools/maya_bench.py) on the installed model - a quiet-machine check, one engine
     session with a warm-up answer, 3 answers of 256 tokens and the 2K / 8K prompts 3 times each and (parallel, the
     default: --bench-parallel off skips it) rounds of 1, 2 and 4 different 2K prompts sent together within the
@@ -7405,7 +7405,10 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     and one result line (saguaro-bench-results.txt).  --compare: the same on this build and another, alternated,
     exactness first (several-at-once rounds are not part of an A/B).  Writes saguaro-bench.txt (--report includes it).
     smoke (--bench-smoke): two short answers and no 2K / 8K prompts - does the model load and answer (the saved
-    answers and the nightly check use it for a model too large for its box); no result line, never a speed number."""
+    answers and the nightly check use it for a model too large for its box); no result line, never a speed number.
+    anyway (--bench-anyway): the run goes on whatever the machine holds - the quiet check's findings are said and
+    written to the report instead of refusing it, and no waiting (issue #4: a shared box's small holders - under
+    1 GiB on a card under 5% busy - are noted in the report and gone past even without it)."""
     import socket
     if smoke and compare:
         fail("--bench-smoke runs this build alone", "leave --compare out")
@@ -7440,13 +7443,26 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     step(1, f"benchmark: {cfg_path.name}" + (f" against {compare}" if compare else ""))
     note = f"saguaro --bench pid {os.getpid()} on {socket.gethostname()} {time.strftime('%Y-%m-%d %H:%M')}"
     lock_ok = MB.lock_ok_asked(lock_ok)          # (--bench-lock-ok / SAGUARO_BENCH_LOCK_OK=1: a lock taken by hand)
+    anyway = MB.anyway_asked(anyway)             # (--bench-anyway / SAGUARO_BENCH_ANYWAY=1: go on whatever it holds)
     if lock_ok:
         for p, who in MB.held_locks(MB.lock_names(backend, gpus)):
             say(f"  using the GPU lock already held ({p}: {who or 'no note'}); it stays as it is")
-    why = MB.wait_quiet(backend, gpus, wait_min, say, lock_ok=lock_ok)
-    if why:
-        fail("this machine is not quiet enough for a speed number: " + "; ".join(why),
-             f"wait for it (or give it longer: {ME} --bench --bench-wait <minutes>), then run --bench again")
+    quiet_notes = []                             # (issue #4: the small holders the check notes instead of refusing)
+    if anyway:                                   # (no waiting for a quiet machine: the findings are said and reported)
+        say("  --bench-anyway: the run goes on whatever the machine holds - no waiting for a quiet one")
+        why = MB.machine_quiet(backend, gpus, lock_ok=lock_ok, notes=quiet_notes)
+        for x in why:
+            warn(f"not quiet, going on anyway: {x}")
+    else:
+        why = MB.wait_quiet(backend, gpus, wait_min, say, lock_ok=lock_ok, notes=quiet_notes)
+        if why:
+            fail("this machine is not quiet enough for a speed number: " + "; ".join(why),
+                 f"wait for it (or give it longer: {ME} --bench --bench-wait <minutes>), then run --bench again")
+    for x in quiet_notes:
+        say(f"  noted, not refused: {x}")
+    quiet_report = list(quiet_notes)             # (the report says what was there: the noted holders - and, with
+    if anyway:                                   #  --bench-anyway, what the check found that would have refused)
+        quiet_report += [f"not quiet, run anyway (--bench-anyway): {x}" for x in why]
     t_quiet = time.time() - t_all
     try:
         locks = MB.take_locks(backend, gpus, note, held_ok=lock_ok)
@@ -7530,6 +7546,9 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     finally:
         MB.release_locks(locks, note)
     out = ROOT / "saguaro-bench.txt"
+    # (issue #4: the report says what the machine held - the small holders noted instead of refused, and, with
+    #  --bench-anyway, what the check found that would have refused)
+    lines = lines + quiet_report
     # the engine's own lines: the log (stderr) and, this side alone, what its session read off its stdout too
     # (QFN prints its STAT speed lines there - the only place its own decode figures appear)
     engine_out = run["engine_lines"] if not compare else \
@@ -14582,6 +14601,10 @@ def main() -> int:
     ap.add_argument("--bench-lock-ok", action="store_true", help="--bench: accept a GPU lock that is already held "
                     "(one you took by hand for this run; also SAGUARO_BENCH_LOCK_OK=1) - by default a held lock stops "
                     "the benchmark")
+    ap.add_argument("--bench-anyway", action="store_true", help="--bench: run on whatever the machine holds - the "
+                    "quiet check's findings are said and written to saguaro-bench.txt instead of refusing the run, "
+                    "and it does not wait (a small holder - under 1 GiB on a card under 5%% busy - is noted and gone "
+                    "past without this; also SAGUARO_BENCH_ANYWAY=1)")
     ap.add_argument("--bench-tokens", type=Path, metavar="FILE", help="--bench: also write every request's greedy "
                     "tokens to this JSON file (tools/maya_golden.py: saved answers)")
     ap.add_argument("--bench-text-ref", metavar="REF", help="--bench: cut the 2K / 8K prompts from the docs of this "
@@ -14683,8 +14706,9 @@ def main() -> int:
             have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
         if not have:
             fail("Saguaro is not set up here yet", f"run {ME} first")
-        more = {k: v for k, v in (("lock_ok", a.bench_lock_ok), ("tokens_file", a.bench_tokens),
-                                  ("text_ref", a.bench_text_ref), ("smoke", a.bench_smoke)) if v}
+        more = {k: v for k, v in (("lock_ok", a.bench_lock_ok), ("anyway", a.bench_anyway),
+                                  ("tokens_file", a.bench_tokens), ("text_ref", a.bench_text_ref),
+                                  ("smoke", a.bench_smoke)) if v}
         return bench(have[0], version, a.compare, max(1, a.bench_rounds), max(0.0, a.bench_wait),
                      parallel=a.bench_parallel == "on", **more)
 

@@ -182,8 +182,9 @@ class BenchStandard(unittest.TestCase):
 
     def test_busy_gpus_only_ours(self):
         apps, util = "0,1234,/usr/bin/python3\n2,99,maya", "0,0\n1,85\n2,3\n3,0"
-        self.assertEqual(MB.gpus_busy_nvidia(apps, util, [1, 2]), [(2, "pid 99 maya"), (1, "85% busy")])
-        self.assertEqual(MB.gpus_busy_nvidia("", util, None), [(1, "85% busy")])
+        self.assertEqual(MB.gpus_busy_nvidia(apps, util, [1, 2]),
+                         ([(2, "pid 99 maya"), (1, "85% busy")], []))
+        self.assertEqual(MB.gpus_busy_nvidia("", util, None), ([(1, "85% busy")], []))
         self.assertEqual(MB.lock_names("cuda", [0, 2]), ["gpu0", "gpu2"])
         self.assertEqual(MB.lock_names("hip", [0]), ["radeon"])
 
@@ -196,14 +197,15 @@ class BenchStandard(unittest.TestCase):
         not-in-a-container ones: issue #3's container wording has its own test below.)"""
         with patch.object(MB, "in_container", return_value=False):
             self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148", "", [1]),
-                             [(1, "a process outside this container, pid 255188, 148 MiB in use")])
+                             ([(1, "a process outside this container, pid 255188, 148 MiB in use")], []))
             self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found]", "", [1]),
-                             [(1, "a process outside this container, pid 255188")])
-            self.assertEqual(MB.quiet_reasons(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148MiB", "", None), [], 0.1, []),
+                             ([(1, "a process outside this container, pid 255188")], []))
+            self.assertEqual(MB.quiet_reasons(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148MiB", "", None)[0],
+                                              [], 0.1, []),
                              ["GPU 1 is in use (a process outside this container, pid 255188, 148 MiB in use)"])
         self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148", "", [1], windows=True),
-                         [(1, "pid 255188, 148 MiB in use")])       # (Windows: there is no container there - the
-                                                                    #  words stay out of the reason)
+                         ([(1, "pid 255188, 148 MiB in use")], []))       # (Windows: there is no container there -
+                                                                          #  the words stay out of the reason)
 
     @unittest.skipUnless(MB.os.name == "posix" and not Path("/proc/255188").exists(), "an unseen pid for the fallback")
     def test_busy_gpus_a_container_says_host_pid_and_may_be_ours(self):
@@ -215,20 +217,21 @@ class BenchStandard(unittest.TestCase):
         with patch.object(MB, "in_container", return_value=True), \
                 patch.object(MB, "saguaro_here", return_value=False):
             self.assertEqual(MB.gpus_busy_nvidia("0, 3785149, [Not Found], 21564", "0, 0, 21800", [0]),
-                             [(0, generic)])
+                             ([(0, generic)], []))
         with patch.object(MB, "in_container", return_value=True), \
                 patch.object(MB, "saguaro_here", return_value=True):
             # (recognised: a Saguaro server runs here and the card holds (near) only that process's memory)
             self.assertEqual(MB.gpus_busy_nvidia("0, 3785149, [Not Found], 21564", "0, 0, 21800", [0]),
-                             [(0, "pid 3785149 (a host pid: our own Saguaro server, 21564 MiB in use)")])
+                             ([(0, "pid 3785149 (a host pid: our own Saguaro server, 21564 MiB in use)")], []))
             # (not recognised: the card holds far more than the app's figure - a stranger is on it too)
             self.assertEqual(MB.gpus_busy_nvidia("0, 3785149, [Not Found], 21564", "0, 0, 5000", [0]),
-                             [(0, generic)])
+                             ([(0, generic)], []))
             # (no memory figures to match: the host-pid words stand, without a claim)
             self.assertEqual(MB.gpus_busy_nvidia("0, 3785149, [Not Found]", "", [0]),
-                             [(0, "pid 3785149 (a host pid: inside a container this may be Saguaro itself)")])
+                             ([(0, "pid 3785149 (a host pid: inside a container this may be Saguaro itself)")], []))
             # (the whole reason line, as the check prints it)
-            self.assertEqual(MB.quiet_reasons(MB.gpus_busy_nvidia("0, 3785149, [Not Found], 21564", "0, 0, 21800", [0]),
+            self.assertEqual(MB.quiet_reasons(MB.gpus_busy_nvidia("0, 3785149, [Not Found], 21564", "0, 0, 21800",
+                                                                  [0])[0],
                                               [], 0.1, []),
                              ["GPU 0 is in use (pid 3785149 (a host pid: our own Saguaro server, 21564 MiB in use))"])
 
@@ -295,25 +298,30 @@ class BenchStandard(unittest.TestCase):
         """the same '[Not Found]' when the pid IS visible here (not a container): /proc/<pid>/comm names it."""
         pid = MB.os.getpid()
         comm = Path(f"/proc/{pid}/comm").read_text().strip()
-        self.assertEqual(MB.gpus_busy_nvidia(f"1, {pid}, [Not Found], 148", "", [1]), [(1, f"pid {pid} {comm}")])
+        self.assertEqual(MB.gpus_busy_nvidia(f"1, {pid}, [Not Found], 148", "", [1]),
+                         ([(1, f"pid {pid} {comm}")], []))   # (no util figure: no claim of small, strict)
 
     def test_busy_gpus_windows_desktop(self):
         # (a card that also draws the desktop: nvidia-smi lists the desktop's programs as compute apps, no memory)
         apps = "\n".join([r"0,1780,C:\Windows\System32\dwm.exe,[N/A]", r"0,8028,C:\Windows\explorer.exe,[N/A]",
                           r"0,7424,C:\Program Files\Google\Chrome\Application\chrome.exe,[N/A]",
                           r"0,10680,C:\Program Files\WindowsApps\Notes_1.0\app\notes.exe,[N/A]"])
-        self.assertEqual(MB.gpus_busy_nvidia(apps, "0,3,353", [0], windows=True), [])
-        self.assertEqual(MB.gpus_busy_nvidia(apps, "0,3,353", None, windows=True), [])
+        self.assertEqual(MB.gpus_busy_nvidia(apps, "0,3,353", [0], windows=True), ([], []))
+        self.assertEqual(MB.gpus_busy_nvidia(apps, "0,3,353", None, windows=True), ([], []))
         # (the GPU's own readings decide: busy, or more memory in use than a desktop's)
-        self.assertEqual(MB.gpus_busy_nvidia(apps, "0,45,353", [0], windows=True), [(0, "45% busy: notes.exe")])
+        self.assertEqual(MB.gpus_busy_nvidia(apps, "0,45,353", [0], windows=True), ([(0, "45% busy: notes.exe")], []))
         self.assertEqual(MB.gpus_busy_nvidia(apps, "0,2,6100", [0], windows=True),
-                         [(0, "6100 MiB in use by other programs: notes.exe")])
+                         ([(0, "6100 MiB in use by other programs: notes.exe")], []))
         self.assertEqual(MB.gpus_busy_nvidia("", "0,0,2048\n1,0,2049", None, windows=True),
-                         [(1, "2049 MiB in use by other programs")])
+                         ([(1, "2049 MiB in use by other programs")], []))
         # (a program with a memory figure that is not the desktop's is another job; the desktop's never is)
         other = "\n".join([apps, r"0,4242,C:\maya\build\maya-ik2.exe,5120 MiB", r"0,1,C:\Windows\System32\dwm.exe,90 MiB"])
-        self.assertEqual(MB.gpus_busy_nvidia(other, "0,0,5500", [0], windows=True), [(0, "pid 4242 maya-ik2.exe")])
-        self.assertEqual(MB.gpus_busy_nvidia(other, "0,0,5500", [1], windows=True), [])
+        self.assertEqual(MB.gpus_busy_nvidia(other, "0,0,5500", [0], windows=True), ([(0, "pid 4242 maya-ik2.exe")], []))
+        self.assertEqual(MB.gpus_busy_nvidia(other, "0,0,5500", [1], windows=True), ([], []))
+        # (issue #4's tolerance reaches the named apps there too: a small holder on an idle card is noted)
+        small = "\n".join([apps, r"0,4242,C:\tools\image-server.exe,500 MiB"])
+        self.assertEqual(MB.gpus_busy_nvidia(small, "0,0,353", [0], windows=True),
+                         ([], [(0, "pid 4242 image-server.exe")]))
         self.assertTrue(MB.desktop_app("C:/Windows/SystemApps/X_cw5n1h2txyewy/SearchHost.exe"))
         self.assertFalse(MB.desktop_app(r"C:\Users\me\python.exe"))
 
@@ -333,11 +341,63 @@ class BenchStandard(unittest.TestCase):
                 self.assertEqual(MB.machine_quiet("cuda", [0]), ["GPU 0 is in use (pid 1780 dwm.exe)",
                                                                  "GPU 0 is in use (pid 10680 notes.exe)"])
 
-    def test_busy_gpus_linux_stays_strict(self):
-        # (Linux: any compute app on our GPU counts, whatever its name or memory; memory in use alone does not)
+    def test_busy_gpus_linux_notes_small_holders(self):
+        # (issue #4: Linux - a compute app whose memory figure is under SMALL_MIB on a card under SMALL_UTIL_PCT %
+        #  busy is noted instead of refusing (a shared box's idle image server); a name with no figure, or a card
+        #  whose busy % is unknown, stays strict)
         apps = "0,1780,/usr/bin/dwm.exe,[N/A]\n1,7,/usr/lib/firefox/firefox,12 MiB"
         self.assertEqual(MB.gpus_busy_nvidia(apps, "0,0,300\n1,0,300\n2,0,9000", None),
-                         [(0, "pid 1780 dwm.exe"), (1, "pid 7 firefox")])
+                         ([(0, "pid 1780 dwm.exe")], [(1, "pid 7 firefox")]))
+        self.assertEqual(MB.quiet_reasons(MB.gpus_busy_nvidia(apps, "0,0,300\n1,0,300\n2,0,9000", None)[0],
+                                          [], 0.1, []),
+                         ["GPU 0 is in use (pid 1780 dwm.exe)"])   # (the small holder is no reason any more)
+        # (the card busy decides on its own: a holder on a card at 45% refuses - its app row is the reason)
+        self.assertEqual(MB.gpus_busy_nvidia("1,7,/usr/lib/firefox/firefox,12 MiB", "1,45,300", None),
+                         ([(1, "pid 7 firefox")], []))
+        self.assertEqual(MB.gpus_busy_nvidia("", "1,45,300", None), ([(1, "45% busy")], []))
+        # (a card at 5% or a holder at SMALL_MIB is past the tolerance: strict)
+        self.assertEqual(MB.gpus_busy_nvidia("1,7,firefox,12", "1,5,300", None), ([(1, "pid 7 firefox")], []))
+        self.assertEqual(MB.gpus_busy_nvidia("1,7,firefox,1024", "1,0,300", None), ([(1, "pid 7 firefox")], []))
+        # (no util row at all: no claim of small)
+        self.assertEqual(MB.gpus_busy_nvidia("1,7,firefox,12", "", None), ([(1, "pid 7 firefox")], []))
+
+    def test_the_shared_boxes_image_server_is_noted_not_refused(self):
+        """issue #4: on a 2x P40 box an image server idling on 148 MiB of GPU 0 made --bench refuse the run.
+        The holder under SMALL_MIB on a card under SMALL_UTIL_PCT % busy is a note for the report now: the
+        check stays quiet, and the note says what was there."""
+        apps, util = "0,4242,/opt/image-server/bin/python3,148", "0,0,353\n1,0,300"
+        busy, noted = MB.gpus_busy_nvidia(apps, util, [0, 1])
+        self.assertEqual(busy, [])
+        self.assertEqual(noted, [(0, "pid 4242 python3")])
+        self.assertEqual(MB.quiet_notes(noted),
+                         ["GPU 0 also held by pid 4242 python3 - under 1024 MiB and the card under 5% busy: "
+                          "noted, not refused"])
+        self.assertEqual(MB.quiet_notes([]), [])
+        # (the whole check, nvidia-smi's two answers: quiet, with the holder noted - and the wait agrees)
+        def smi(cmd, timeout=15):
+            if any("--query-gpu" in x for x in cmd):
+                return "0, 00000000:01:00.0, 0, 353\n1, 00000000:02:00.0, 0, 300\n"
+            return "00000000:01:00.0, 4242, /opt/image-server/bin/python3, 148\n"
+        with patch.object(MB, "_out", side_effect=smi), patch.object(MB, "cpu_load_now", return_value=0.1), \
+                patch.object(MB, "held_locks", return_value=[]), patch.object(MB, "HOT_FLAGS", ()), \
+                patch.dict(MB.os.environ, {"SAGUARO_HOT_FLAG": "", "SAGUARO_BENCH_ANYWAY": ""}):
+            notes = []
+            self.assertEqual(MB.machine_quiet("cuda", [0, 1], notes=notes), [])
+            self.assertEqual(notes, ["GPU 0 also held by pid 4242 python3 - under 1024 MiB and the card under 5% "
+                                     "busy: noted, not refused"])
+            self.assertEqual(MB.wait_quiet("cuda", [0, 1], 0, lambda *a: None, notes=notes), [])
+            self.assertEqual(notes, ["GPU 0 also held by pid 4242 python3 - under 1024 MiB and the card under 5% "
+                                     "busy: noted, not refused"])   # (the last check's notes, however the wait ends)
+
+    def test_bench_anyway(self):
+        """--bench-anyway / SAGUARO_BENCH_ANYWAY=1 (issue #4): the run goes on whatever the machine holds."""
+        with patch.dict(MB.os.environ, {"SAGUARO_BENCH_ANYWAY": ""}):
+            self.assertFalse(MB.anyway_asked())
+            self.assertTrue(MB.anyway_asked(True))
+            with patch.dict(MB.os.environ, {"SAGUARO_BENCH_ANYWAY": "1"}):
+                self.assertTrue(MB.anyway_asked())
+            with patch.dict(MB.os.environ, {"SAGUARO_BENCH_ANYWAY": "0"}):
+                self.assertFalse(MB.anyway_asked())
 
     def test_drafting_choice(self):
         a = [MB.parse_done("DONE 256 9 1 2 length 150 200 0".split())]

@@ -94,6 +94,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   file - its bytes are split across its members' tails, and the RAM tier would hold one member's part alone. The
   `--tp 2` card runs - the 262144-vs-1048576 load, a 2-chat run, a 60K read, decode tok/s against `--tp` without
   the pool - are with the manager; it ships only if decode and read are within noise.
+- **`--bench` no longer refuses a run because another process idles on the card (issue #4).** On a shared box an image server holding 148 MiB on GPU 0 stopped the speed test; a holder under 1 GiB on a card under 5% busy is now noted in `saguaro-bench.txt` and gone past. `--bench-anyway` (or `SAGUARO_BENCH_ANYWAY=1`) runs on whatever the machine holds - the check's findings are said and reported instead of refusing, with no waiting.
 
 ### Saguaro 1.3.5 (release candidate rc1, 2026-12-09)
 
