@@ -367,6 +367,13 @@ Without the RAM store (the experts read through the page cache) the same PC deco
 T4 build the logits differ as little as the T4 build differs from itself run to run (KL 0.013-0.025 against a T4 floor
 of 0.009-0.020), and the top-1 accuracy and log-likelihood on the prompts' own next tokens are the same.
 
+The tensor-core kernels are picked by an exact architecture list - gfx1100, gfx1101, gfx1102, gfx1150, gfx1151,
+gfx1200, gfx1201 - not the `gfx11` / `gfx12` name prefix: a card outside the list (a `gfx1103` or `gfx1152` part,
+which only a hand-set `CMAKE_HIP_ARCHITECTURES` build reaches) runs the portable F32 kernel and the log says so once.
+Before 1.3.6 the prefix picked the tensor-core kernel there and such a card died on the first prompt - the kernel's
+device code is a trap outside the list. The Hy4 engine shares the pick; the Qwen3.8 / Flash-Next and Inkling 2
+engines refuse such a start outright (`this build has no kernels for ...`).
+
 Elastic conversation KV now runs on AMD as well (PLAN-bl22-ds4-elastic-hip): `saguaro-ds4` backs each conversation's
 compressed KV and index keys from a pool made at load (`DS4_ELASTIC_BUDGET_MB`, 256 MiB a card) on ROCm's own virtual
 memory API - `hipMemAddressReserve` / `hipMemCreate` / `hipMemMap` / `hipMemSetAccess`, in the shapes hy4's, ling's,
