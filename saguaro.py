@@ -2750,6 +2750,63 @@ def models_folder(a, inst: dict) -> Path:
     return default_models_dir()
 
 
+def config_model_dirs(models: Path) -> list:
+    """Where to look for model files that are already on disk, beside `models` (the folder this setup resolved) -
+    a setup again finding the models outside the default folder (issue #4: 1.3.2's new saguaro-data/models missed
+    the models a 1.3.1 setup had in /opt/models/saguaro, and offered a download until --models-dir was given).  The
+    folders the existing configs' model paths point at - every saguaro-<model>.json's (and the older maya-<model>.json's)
+    installer.models_dir, its data_dir's models/, and the folders its files_dir / model_dir / gguf_dir / gguf name -
+    then every data folder's models/ beside the project (data_folders: the earlier defaults Saguaro-data / Maya-data,
+    whose models/ saguaro-data shadows only while it is absent).  Existing directories only, deduplicated, in that
+    order; `models` itself is left out (the caller has already looked there)."""
+    try:
+        mine = str(Path(models).resolve())
+    except OSError:
+        mine = str(models)
+    out: list = []
+    seen: set = set()
+
+    def add(p) -> None:
+        if not p:
+            return
+        p = Path(p).expanduser()
+        if not p.is_dir():
+            return
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = str(p)
+        if key != mine and key not in seen:
+            seen.add(key)
+            out.append(p)
+
+    for c in configs():
+        inst = read_json(c).get("installer") or {}
+        add(inst.get("models_dir"))
+        add(Path(inst["data_dir"]) / "models" if inst.get("data_dir") else None)
+        for key in ("files_dir", "model_dir", "gguf_dir"):
+            add(inst.get(key))
+        add(Path(inst["gguf"]).parent if inst.get("gguf") else None)
+    for d in DF.existing(ROOT):
+        add(d / "models")
+    return out
+
+
+def find_model_on_disk(roots: list, rel: Path, names: list, whole=None) -> Path | None:
+    """The folder among `roots` that already holds this model's files (`names`) whole, so the setup uses them instead
+    of offering a download (issue #4).  `rel` is the model's sub-folder under a models folder (Qwen4's
+    <model name>/<quant folder>); each root is tried both as a models folder (`root / rel`) and as the folder that
+    holds the files directly (`root`).  `whole`, when given, is asked of each file and must hold for the folder to be
+    taken - a folder holding a truncated copy is skipped, so a partial download is neither used nor allowed to shadow
+    a whole one.  None when no root has all of `names` whole."""
+    for r in roots:
+        for c in (r / rel, r):
+            if c.is_dir() and all((c / n).is_file() for n in names) and \
+                    (whole is None or all(whole(c / n) for n in names)):
+                return c
+    return None
+
+
 def download_dir(models: Path, quant: str) -> Path:
     """A download's folder: <models folder>/<quant> (--models-dir).  Files already there are used where they are:
     in that folder, in <models folder>/glm-5.3-flash-<quant> (an earlier version's downloads), or straight in the
@@ -11357,6 +11414,24 @@ def qwen4_download(a, d: Path, ent: dict, what: str, need: bool = True) -> list 
     return fs
 
 
+def qwen4_part_files(a, d: Path, ent: dict, what: str) -> list | None:
+    """A Qwen4 download's part - the picture tower, the MTP drafter, the DMTP drafter - in d / <its folder>: the files
+    already on disk where the existing configs' model paths point are used in place and said (issue #4: before offering
+    any download, look where the configs point and the earlier default folders), else qwen4_download offers the
+    download.  `d` is the model folder; a part is optional like its download (None when declined), and a found copy is
+    used only while whole - a truncated one is left for the download."""
+    sub = ent.get("folder") or ""
+    dl = (d / sub) if sub else d
+    if any(file_incomplete(ent, dl / n) for n in ent["files"]):
+        rel = Path(d.name) / sub if sub else Path(d.name)
+        found = find_model_on_disk(config_model_dirs(d.parent), rel, list(ent["files"]),
+                                   whole=lambda p: file_incomplete(ent, p) is None)
+        if found is not None:
+            ok(f"{what}: already on disk - used from {found} (no download)")
+            return [found / n for n in ent["files"]]
+    return qwen4_download(a, dl, ent, what, need=False)
+
+
 def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
     """The quant's files - a published one's two (the model, then its n-gram table), downloaded into
     <model folder>/<quant folder> or used in place from --gguf-dir; else one GGUF in --gguf-dir or the model folder,
@@ -11377,6 +11452,17 @@ def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
                      "--gguf-dir takes the folder with both of the quant's .gguf files, or leave it out to download")
             ok(f"{Q.shown('qwen4', f'{m}-{q}')}: your files, used in place ({src})")
             return [src / n for n in ent["files"]]
+        # (a setup again of a model outside this setup's models folder - issue #4: before offering the download,
+        #  look where the existing configs' model paths point and the earlier default folders' models/.  Only when
+        #  this setup's own copy is not already whole - so a whole copy here is never shadowed by one elsewhere -
+        #  and a found copy is used only while it is whole: a truncated one is left for the download, as before.)
+        if any(file_incomplete(ent, src / n) for n in ent["files"]):
+            sub = Path(d.name) / ent["folder"] if ent.get("folder") else Path(d.name)
+            found = find_model_on_disk(config_model_dirs(d.parent), sub, list(ent["files"]),
+                                       whole=lambda p: file_incomplete(ent, p) is None)
+            if found is not None:
+                ok(f"{Q.shown('qwen4', f'{m}-{q}')}: already on disk - used from {found} (no download)")
+                return [found / n for n in ent["files"]]
         got = qwen4_download(a, src, ent, Q.shown("qwen4", f"{m}-{q}", ent["download_gb"]))
         if got is not None:
             ok(f"{Q.shown('qwen4', f'{m}-{q}')}: {sum(f.stat().st_size for f in got) / 1e9:.1f} GB in {src} (the "
@@ -11796,7 +11882,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         return None
     mmproj = None
     if Q4F.published(m) and e.get("mmproj") and e.get("pictures") and not getattr(a, "no_vision", False):
-        got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
+        got = qwen4_part_files(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower")
         mmproj = got[0] if got else None               # 8: the picture tower, only once pictures are on
     qwen4_engine_path(m, files)                        # (the engine's own word: "compiled", or the setup stops)
     pack = qwen4_pack_step(a, d, files, llama, e["kind"] != "moe", q)   # 6
@@ -11807,13 +11893,12 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         #  MTP GGUF of a quant without the block; every backend drafts)
         drafter = files[0]
         if qwen4_mtp_separate(m, q):
-            got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
-                                 need=False)
+            got = qwen4_part_files(a, d, qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter")
             drafter = got[0] if got else None
     dmtp = None
     if drafter is not None and getattr(a, "draft", None) == "dmtp" and e.get("dmtp"):
         # (opt-in: Piggy12/Qwen4-35B-A3B-dmtp continues the MTP's first draft; pinned, sha256-checked, 0.7 GB)
-        got = qwen4_download(a, d / e["dmtp"]["folder"], qwen4_entry(m, "dmtp"), f"{e['name']}'s DMTP drafter", need=False)
+        got = qwen4_part_files(a, d, qwen4_entry(m, "dmtp"), f"{e['name']}'s DMTP drafter")
         dmtp = got[0].parent if got else None
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, mmproj=mmproj, vexe=vexe,
                               exe=exe, drafter=drafter, dmtp=dmtp)   # 9
