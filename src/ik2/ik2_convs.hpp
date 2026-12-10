@@ -445,6 +445,56 @@ public:
         }
     }
 
+    // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the host RAM a growing conversation's
+    // K/V asks of the parked conversations - ik2_main.cu's kv_relief, the relief walk's step 3.  The least
+    // recent payload leaves first, and a parked conversation is the first RAM to give under pressure
+    // because it is on disk: a conversation whose file is whole keeps its head and loses only its payload
+    // (a later request re-reads the file), one worth saving but not yet written is written to the folder
+    // first (trim_parked's own policy - written synchronously here: the RAM must be free when this returns,
+    // and a submitted write's payload stays in RAM until its result is drained), and one that cannot be
+    // kept goes as trim_parked drops it.  The floor: no payload stays in RAM.  The pool is never grown -
+    // keep_n / keep_gb are trim_parked's to hold; this only empties what they hold, so a pinned park is
+    // never above its pool.  The live conversation is never touched (it is not in `parked`), and neither is
+    // the one being restored: ik2_main.cu's unpark lifts its entry out of the table for the read-back's own
+    // grow (the review's H1), so a grow's ask never reaches the very conversation it is making room for.
+    // The bytes a drain() above already freed are the RAM's to keep - the returned figure is this call's
+    // own.  The review's N3, documented not changed: the drain runs once at the entry, so a background
+    // write finishing DURING this call stays 'writing' - its payload in RAM, the scan skips it - until
+    // the next drain (the next request's top, trim_parked): the floor can be reached short of `need` on
+    // this call alone, self-healing on the next grow.  Draining per iteration would free that RAM
+    // uncounted (the figure above is this call's evictions') and could over-evict - not worth it for a
+    // bounded, self-healing gap.
+    uint64_t evict_for(uint64_t need) {
+        if (need == 0 || !on_) return 0;
+        drain();
+        uint64_t freed = 0;
+        for (;;) {
+            reap_gone();
+            if (freed >= need) break;
+            int lru = -1;
+            for (int j = 0; j < (int) parked.size(); ++j) {
+                if (!parked[j].loaded || !parked[j].payload || parked[j].writing) continue;
+                if (lru < 0 || parked[j].used < parked[lru].used) lru = j;
+            }
+            if (lru < 0) break;   // (the floor: no payload left in RAM)
+            Conv& cv = parked[lru];
+            const uint64_t b = cv.bytes();
+            if (!cv.dirty && !cv.file.empty()) {
+                went_to_folder(cv);   // (the file is the conversation: the payload leaves RAM, the head stays)
+            } else if (writes() && cv.hist.size() >= o_.slot_min && room_for(cv) && write_conv(cv)) {
+                went_to_folder(cv);   // (written to the folder, then out of RAM)
+            } else {
+                // (cannot be kept on disk - no folder, too small to be worth saving, no room, or the write
+                //  failed: the entry goes as trim_parked drops it.  A stale file, if one stands, stays on
+                //  disk for the folder's own trim)
+                say_("a conversation of " + std::to_string(cv.hist.size()) + " tokens was dropped");
+                parked.erase(parked.begin() + lru);
+            }
+            freed += b;
+        }
+        return freed;
+    }
+
     // A 'writing' entry the caller takes back - its conversation comes back (unpark), a park supersedes
     // it, or folder_trim removes its file (bl12 step 3): its write is dropped or cancelled and waited
     // for, the entry stops being 'writing', and its payload stays in RAM either way.  True: the file is

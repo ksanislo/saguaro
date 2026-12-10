@@ -646,12 +646,129 @@ int g_kv_taken_experts = 0;    // experts demoted to host RAM since the load (b4
 int g_work_rows = 0;           // (ik3: a prompt chunk's expert rows, chunk x K - the lazy work kv_grow keeps free)
 size_t kv_lazy_work_have(const Model& M);   // (ik3: the AMD grouped rows already grown - beside rdna_moe below)
 cudaError_t mem_info(size_t* fr, size_t* tot);             // (the device section below: the free figures, APU cap included)
-bool kv_take(Model& M, size_t bytes, std::string& err, bool note = false,   // (b4: the experts give way - defined
-             size_t* gave_b = nullptr);                                     //  beside kv_give_back; the merge
-                                                                            //  review 11-29's NIT: its NOTE rides
-                                                                            //  the same caller flag give_back's
-                                                                            //  does; batch 6 step 6: gave_b is
-                                                                            //  the bytes it handed over)
+// (b4: the experts give way - defined beside kv_give_back; the merge review 11-29's NIT: its NOTE rides
+//  the same caller flag give_back's does; batch 6 step 6: gave_b is the bytes it handed over.  kv-priority:
+//  stop says WHY it returned false - the relief walk's RAM steps (kv_relief's step 3) answer a tier that
+//  stopped on RAM, its demotion copies unable to pin)
+enum class TakeStop { kNone, kFloor, kRam, kRefused, kUnreclaimable };
+bool kv_take(Model& M, size_t bytes, std::string& err, bool note = false,
+             size_t* gave_b = nullptr, TakeStop* stop = nullptr);
+
+// kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the relief walk's customers beyond the
+// expert tier - the load and the serve loop register them, a K/V grow's shortfall asks them in order, down
+// to their floors, before the request is refused (QFN's kv-priority ported: its relief walks the PLE row
+// cache before the expert tier, engines/qfn's set_host_relief; the inventory with every consumer's file:line,
+// floor and give-back rule rides REPORT-kvp-ik2).  Null / empty where there is nothing to ask (the CLI
+// paths have no parked table): the grow then fails as it did before the rule.
+ik2::convs::Table* g_kvp_parks = nullptr;         // the parked conversations: their payloads' host RAM
+ik2::draft::Drafter** g_kvp_drafter = nullptr;    // the run's drafter: its whole room (weights + context caches)
+std::vector<std::string> g_kvp_model_files;       // the model's files: the page cache's hint
+
+// kv-priority: the relief a K/V grow's shortfall asks - the EVICTABLE consumers in order, down to their
+// floors, before the request is refused.  The order (the inventory's):
+//   1. the expert VRAM cache (kv_take): the coldest pool slots move to pinned host RAM, the pools' tails go
+//      back to the driver - floor: the load-time quarter of every pool (ik2plan::take_plan);
+//   2. the expert RAM tier: not evictable here - ik2's experts in RAM are where the model stands (the
+//      offload path's misses read them over the bus, a demoted expert's table entry points at its RAM copy),
+//      not a cache that can fall back to a slower read; giving them up would lose experts - the walk passes
+//      through this step (QFN has a resident tier with a floor that trims; ik2 has none);
+//   3. the parked conversations (g_kvp_parks): the RAM their payloads hold - they are on disk (the folder's
+//      files stay; a later request re-reads them), so they are the first RAM to give: Table::evict_for,
+//      least recent first, down to no payload in RAM; the keep pool (SAGUARO_IK2_KEEP / _GB) is never above
+//      itself - the step only empties it;
+//   4. the page cache: posix_fadvise(POSIX_FADV_DONTNEED) over the model's files - a hint the OS takes at
+//      its own pace (not forceable to 0; the load already hints the experts' ranges out, read_into_strided);
+//   5. the drafter caches (g_kvp_drafter): the drafter's whole room - its weights and context caches' VRAM
+//      and the host buffers with them (ik2::draft::destroy) - drafting ends for this run (the answers are
+//      the same, the tokens the plain ones; the run's `drafter` reads null from here on).  Floor: nothing.
+// The RAM steps (3-4) run where the tier stopped on RAM - its demotion copies would not pin - and the tier
+// is asked once more after they give; the drafter's room (VRAM) is the last before the refusal.  True where
+// anything was freed (kv_grow's contract: it retries its commit); *gave_b the bytes freed, VRAM and RAM
+// alike.  Between requests the card is quiet (kv_give_back's premise): destroy needs no extra quiesce.
+bool kv_relief(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b) {
+    if (gave_b) *gave_b = 0;
+    if (bytes == 0) return false;
+    // 1. the expert VRAM cache - the grow's own need is VRAM and the tier is its source, as before the rule
+    size_t tier_gave = 0;
+    std::string terr;
+    TakeStop stop = TakeStop::kNone;
+    const bool tier_ok = kv_take(M, bytes, terr, note, &tier_gave, &stop);
+    if (gave_b) *gave_b = tier_gave;
+    if (tier_ok) {
+        err.clear();
+        return true;
+    }
+    err = terr;
+    if (stop == TakeStop::kRam) {
+        // 3. the parked conversations - the first RAM to give (they are on disk); the live conversation is
+        //    never touched (it is not in the table), and neither is the one being restored: unpark lifts its
+        //    entry out of the table for the read-back's own grow (the review's H1), so the walk cannot reach
+        //    the very conversation it is making room for - and the pool is never above itself (the step empties it)
+        if (g_kvp_parks) {
+            const uint64_t ram = g_kvp_parks->evict_for(bytes - tier_gave);
+            // (the review's N1: the figure is the walk's own - VRAM and RAM alike, as this function's contract
+            //  above says - so the grow's "the caches gave" line counts the RAM the parked conversations gave
+            //  too, and not only the tier's VRAM.  The local tier_gave above is untouched: the ask below is
+            //  what the tier still owes after its own first give)
+            if (gave_b) *gave_b += (size_t) ram;
+            if (ram) {
+                std::fprintf(stderr, "saguaro ik2 kv: the parked conversations gave %.2f MiB of host RAM back to a"
+                                     " growing conversation's K/V (their files stay in the folder; a later request"
+                                     " re-reads them)\n",
+                             (double) ram / 1048576.0);
+                if (note) {
+                    std::printf("NOTE kv: the parked conversations gave %.2f MiB of host RAM back to a growing"
+                                " conversation's K/V (their files stay in the folder)\n",
+                                (double) ram / 1048576.0);
+                    std::fflush(stdout);
+                }
+            }
+        }
+        // 4. the page cache - a hint over the model's files (a re-read is a disk read: speed only)
+        for (const std::string& p : g_kvp_model_files) {
+            const int fd = ::open(p.c_str(), O_RDONLY);
+            if (fd < 0) continue;
+            posix_fadvise(fd, (off_t) 0, (off_t) 0, POSIX_FADV_DONTNEED);
+            ::close(fd);
+        }
+        // the tier once more: its demotion copies can pin now
+        size_t more = 0;
+        std::string terr2;
+        TakeStop stop2 = TakeStop::kNone;
+        if (kv_take(M, bytes, terr2, note, &more, &stop2)) {
+            if (gave_b) *gave_b += more;
+            err.clear();
+            return true;
+        }
+        // (the review's N4: the SECOND ask's why - the stop that finally ended the tier - not the first ask's:
+        //  where the RAM gave and the tier then stopped elsewhere (kFloor at its quarter, the driver refusing
+        //  the unmaps), the first ask's "the host RAM would not pin" is stale.  kv_take sets err on every
+        //  false path this walk can reach, so terr2 is never empty here)
+        err = terr2;
+        stop = stop2;
+    }
+    // 5. the drafter caches - the last room: its whole VRAM, drafting ends for this run
+    if (g_kvp_drafter && *g_kvp_drafter) {
+        ik2::draft::Drafter* d = *g_kvp_drafter;
+        const size_t dr = ik2::draft::bytes(d);
+        ik2::draft::destroy(d);
+        *g_kvp_drafter = nullptr;
+        if (gave_b) *gave_b += dr;
+        std::fprintf(stderr, "saguaro ik2 kv: the drafter gave its %.2f GiB of VRAM back to a growing conversation's"
+                             " K/V (drafting ends for this run - the answers are the same, the tokens the plain"
+                             " ones)\n",
+                     (double) dr / 1073741824.0);
+        if (note) {
+            std::printf("NOTE kv: the drafter gave its %.2f GiB of VRAM back to a growing conversation's K/V"
+                        " (drafting ends for this run)\n",
+                        (double) dr / 1073741824.0);
+            std::fflush(stdout);
+        }
+        err.clear();
+        return true;
+    }
+    return false;
+}
 
 // (a3: put VRAM behind the chunks covering positions [0, n) of the elastic global K / V, in the position order,
 //  before anything writes one - host-side, at a request's start or where a kept conversation's rows land, never
@@ -708,22 +825,24 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
         if (mem_info(&fr, &tot) != cudaSuccess) return (size_t) 0;
         return need_b + floor_b > fr ? need_b + floor_b - fr : (size_t) 0;
     };
-    bool asked = false, gave = false;   // (what the tier did, for the caller's sentence - the merge review
-                                        //  11-29 round 2's INFOs: see the note on the failure below)
-    size_t tier_gave = 0;               // (the batch 6: what the tier actually handed over, for the grow's line)
+    bool asked = false, gave = false;   // (what the relief walk did, for the caller's sentence - the merge
+                                        //  review 11-29 round 2's INFOs: see the note on the failure below)
+    size_t tier_gave = 0;               // (the batch 6: what the walk actually handed over, for the grow's line)
     std::string terr;
+    // (kv-priority, Ken 12-07 RULE memory: context-wins-over-caches: the ask is kv_relief - the evictable
+    //  consumers in order (the expert VRAM cache, then - where the tier stopped on RAM - the parked
+    //  conversations and the page cache, then the drafter's room), down to their floors, before the request
+    //  is refused; its NOTEs ride the caller's flag like give_back's)
     if (const size_t short_b = short_of()) {
         asked = true;
-        if (kv_take(M, short_b, terr, note, &tier_gave)) gave = true;   // (its NOTE when the tier gives way -
-                                                                        //  gated on the caller's flag like
-                                                                        //  give_back's)
-        // (the batch 6's step 6 / root cause A: kv_take's WHY used to die in a local string - the row saw only
+        if (kv_relief(M, short_b, terr, note, &tier_gave)) gave = true;
+        // (the batch 6's step 6 / root cause A: the walk's WHY used to die in a local string - the row saw only
         //  the generic sentence at the request top; print it the moment it happens)
-        else std::fprintf(stderr, "saguaro ik2 kv: the expert tier did not give way: %s\n", terr.c_str());
+        else std::fprintf(stderr, "saguaro ik2 kv: the caches did not give way for the K/V grow: %s\n", terr.c_str());
     }
     bool ok = commit_all();
     if (!ok) {
-        // (the driver refused the commit - and the batch 6's (ii): it asks the tier NOW whatever the measured
+        // (the driver refused the commit - and the batch 6's (ii): it asks the walk NOW whatever the measured
         //  free says, for max(short_of(), need_b + floor_b).  The old shape asked only when short_of() > 0, and
         //  the card's 39108 read was refused although the free figure looked enough and the tier sat on 11 GiB
         //  untouched; a refused commit IS the card saying it is short, so the ask is the whole need beside the
@@ -731,21 +850,21 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
         roll_back();
         const size_t ask = std::max(short_of(), need_b + floor_b);
         asked = true;
-        if (kv_take(M, ask, terr, note, &tier_gave)) {
+        if (kv_relief(M, ask, terr, note, &tier_gave)) {
             gave = true;
             ok = commit_all();
             if (!ok) roll_back();
-        } else std::fprintf(stderr, "saguaro ik2 kv: the expert tier did not give way: %s\n", terr.c_str());
+        } else std::fprintf(stderr, "saguaro ik2 kv: the caches did not give way for the K/V grow: %s\n", terr.c_str());
     }
     if (!ok) {
         // (the merge review 11-29 round 2's INFOs 2/3, wording only: the request-top NOTE said the tier
-        //  "was asked ... and had none left to give" even where it had given some room (a kv_take returning
-        //  true frees what it can - the walk ends at the floor - and the retry then commits short), and
-        //  even where the tier was never asked at all (short_of() saw enough free; the driver refused the
+        //  "was asked ... and had none left to give" even where it had given some room (a relief returning
+        //  true frees what it can - the walk ends at the floors - and the retry then commits short), and
+        //  even where the walk was never asked at all (short_of() saw enough free; the driver refused the
         //  commit anyway).  The facts live here, so the sentence rides the err out to every caller - the
-        //  NOTE and the ERR line carry it, and kv_take's own stderr line already prints the figures)
-        if (gave) err += " - the expert tier gave way once and the room it freed still did not fit";
-        else if (asked) err += " - the expert tier was asked and had no room left to give";
+        //  NOTE and the ERR line carry it, and the walk's own stderr lines already print the figures)
+        if (gave) err += " - the caches gave way once and the room they freed still did not fit";
+        else if (asked) err += " - the caches were asked and had no room left to give";
         //  (the batch 6's step 6 made a refused commit ask unconditionally, so every grow failure has now
         //  asked - the two clauses above are the whole story, and the never-asked shape (kept for the belt)
         //  just rides the driver's own why in err)
@@ -771,13 +890,15 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
     cudaSetDevice(prev_dev);
     g_kvc.commit(need);   // (the chunks taken were the free list's; ik2_plan.hpp's arithmetic)
     if (gave) {
-        // (the batch 6's growth-row witness: the tier moved, the chunks landed - and the free figure that
-        //  proves the freed VRAM reached the card, not only the counters)
+        // (the batch 6's growth-row witness: the caches moved, the chunks landed - and the free figure that
+        //  proves the freed VRAM reached the card, not only the counters.  kv-priority: the figure is the
+        //  walk's own - the tier's, the parked conversations' RAM where the walk reached them, and the
+        //  drafter's room alike (the review's N1: *gave_b now counts the RAM too, as the contract says))
         size_t fr3 = 0, tot3 = 0;
         mem_info(&fr3, &tot3);
-        std::fprintf(stderr, "saguaro ik2 kv: grew to %d chunks (%d positions) after the tier gave %.2f GiB;"
+        std::fprintf(stderr, "saguaro ik2 kv: grew to %d chunks (%d positions) after the caches gave %.2f GiB;"
                              " free %.2f GiB\n",
-                      need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
+                     need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
     }
     // (the merge review round 7's INFO 3: commit_all wrote the refused attempt's driver sentence into err on
     //  the way to this success (kv_grow's retry path); every caller reads err only on the false return, so no
@@ -2384,8 +2505,9 @@ void kv_give_back(int live_pos, bool note = false) {
 //  place; no re-record.  A pool keeps a quarter of its slots so every layer keeps a resident share, a slot with
 //  a lazy copy in flight never gives way, and a plain-cudaMalloc tier (a start that could not open the ranges)
 //  gives way not at all - the grow then fails as it did before b4)
-bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b) {
+bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b, TakeStop* stop) {
     if (gave_b) *gave_b = 0;
+    if (stop) *stop = TakeStop::kNone;
     if (!g_kv_vmm || bytes == 0) return false;
     ExpertCache& EC = g_dev[0].EC;
     // (the batch 6's step 5: pools_vmm says this start PUT its pools on ranges, not that every pool landed -
@@ -2396,6 +2518,7 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
         if (P.resv.base != 0) { any_range = true; break; }
     if (!EC.pools_vmm || EC.pools.empty() || !any_range) {
         err = "the expert pools are not reclaimable on this start";
+        if (stop) *stop = TakeStop::kUnreclaimable;
         return false;
     }
     // (every stream waited for, the give-back's shape - cs included, the merge review 11-29 round 2's INFO)
@@ -2570,10 +2693,13 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
     cudaSetDevice(prev_dev);
     if (freed == 0) {
         // (the merge review 11-29's MEDIUM: the floor sentence must only be said when the floor is what stopped
-        //  the walk - where the driver refused the unmaps, say that, which is what happened)
+        //  the walk - where the driver refused the unmaps, say that, which is what happened.  kv-priority: the
+        //  stop says it to the relief walk - a tier that stopped on RAM (its demotion copies would not pin) is
+        //  the one case the walk's RAM steps answer, and the tier is asked again once they gave)
         err = !hterr.empty() ? hterr
               : refused ? "the driver refused the pools' give-back: the expert tier returned no VRAM"
                         : "the expert tier has nothing left to give: every pool is at its floor";
+        if (stop) *stop = !hterr.empty() ? TakeStop::kRam : refused ? TakeStop::kRefused : TakeStop::kFloor;
         return false;
     }
     size_t fr2 = 0, tot2 = 0;
@@ -11152,6 +11278,10 @@ void decode_greedy(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, in
     // (the run stops at ctx, so nothing past it is ever written: commit up to the ceiling only - an oversized
     //  SAGUARO_IK2_DRAFT_TOKENS must not count chunks the ceiling's range never holds)
     if (!kv_grow(M, std::min(P + gen, ctx), gerr, kv_note)) return;
+    // (kv-priority: this grow's relief may have given the drafter's room away - the run's drafter reads null from
+    //  there on.  This call's `drafter` is the main variable's copy (its one caller passes it), so where the main
+    //  one has been nulled, this copy is freed memory: drop it, or the loop below drafts from it)
+    if (drafter && g_kvp_drafter && !*g_kvp_drafter) drafter = nullptr;
     if (g_kv_vmm && drafter && P + gen > ik2::draft::context_rows(g_kv_commit)) drafter = nullptr;
     out.push_back(anchor);
     while ((int) out.size() < gen && P < ctx) {
@@ -12221,6 +12351,8 @@ int main(int argc, char** argv) {
     CU(cudaSetDevice(0));
     const double t_start = now();
     Shards S(model);
+    g_kvp_model_files = S.paths;   // (kv-priority: the page cache's hint - the relief's step 4 drops these files'
+                                   //  clean pages; the load already dropped the experts' ranges, this is the belt)
     Model M;
     Config& c = M.c;
     // (unsloth's files since 2026-11-23 are written as llama.cpp master writes them: general.architecture inkling2_loop,
@@ -13681,6 +13813,8 @@ int main(int argc, char** argv) {
     }
     // the drafter: loaded on GPU 0 below, after the work buffers and before the expert cache (draft_path: planned)
     ik2::draft::Drafter* drafter = nullptr;
+    g_kvp_drafter = &drafter;   // (kv-priority: the relief walk's step 5 - where the K / V grow's shortfall reaches
+                                //  the drafter, it gives its whole room and this reads null from there on)
     uint16_t* draft_head = M.out_w.f16;
     if (!draft_path.empty()) {
         if (n_gpu != 1) die("--draft: one GPU only so far");
@@ -15063,7 +15197,9 @@ int main(int argc, char** argv) {
                 }
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
-            if (snap_rings) {
+            // (kv-priority: snap_rings was fixed at the load - where the relief walk has given the drafter's room
+            //  away mid-run, `drafter` reads null and its rings are nobody's to save or restore)
+            if (snap_rings && drafter) {
                 if (save) sn.dr.resize(ik2::draft::ring_bytes(drafter));
                 if (sn.dr.size() == ik2::draft::ring_bytes(drafter)) ik2::draft::rings_copy(drafter, sn.dr.data(), save);
             }
@@ -15128,6 +15264,8 @@ int main(int argc, char** argv) {
         //  SAGUARO_IK2_SLOT_BG on, the BgWriter that takes a conversation out of host memory on its own
         //  thread.  The scan that used to stand here is Table::load_folder)
         ik2::convs::Table tbl(copts, say);
+        g_kvp_parks = &tbl;   // (kv-priority: the relief walk's step 3 - where the K / V grow's shortfall reaches
+                              //  the parked conversations, their payloads' RAM is the first to give: they are on disk)
         auto& parked = tbl.parked;
         std::string act_file;   // (the folder's file the conversation in the cache came from)
         // saved conversations' disk reads off the serve thread (maya/program/restore.hpp, QFN's SessionDir read
@@ -15322,7 +15460,16 @@ int main(int argc, char** argv) {
                 cv.used = parked[j].used;
                 parked[j] = std::move(cv);
             }
-            Conv& cv = parked[j];
+            // (kv-priority's H1 (REVIEW-RESULT-kvp-ik2): the entry leaves the table for the read-back.
+            //  Its own restore grow asks the caches - and the parked conversations, kv_relief's step 3 -
+            //  for the room, and an entry standing in `parked` during that grow is taken for an ordinary
+            //  one: emptied by evict_for (its payload gone - full_rows' die), erased (this reference
+            //  dangles), or shifted under the reference by an earlier entry's erase (the wrong
+            //  conversation restored, the wrong entry dropped).  Lifted out, the walk cannot reach it;
+            //  every failure path puts it back - it stays the kept conversation it was - and the whole
+            //  unpark's success leaves it out for good)
+            Conv cv = std::move(parked[j]);
+            parked.erase(parked.begin() + j);
             const bool whole = upto < 0;
             const int ur = restore_into_bound(
                 [&](Conv& c2, int n, bool whole2, int at) -> Snap& {
@@ -15341,14 +15488,19 @@ int main(int argc, char** argv) {
                     return snaps[0];
                 },
                 cv, upto, hist, hist_sig, nullptr);
-            if (ur) return ur;
+            if (ur) {
+                parked.push_back(std::move(cv));   // (the request fails (1) or goes another way (-1): the conversation stays kept, as it stood)
+                return ur;
+            }
             last.clear();
             act_file = whole ? cv.file : std::string();
             say(std::string("a conversation of ") + std::to_string(cv.hist.size()) + " tokens " +
                 (whole ? "back in the cache" : "taken up to token " + std::to_string(upto)) + " (" +
                 std::to_string((int) ((now() - tp) * 1e3)) + " ms)");
-            if (whole) parked.erase(parked.begin() + j);
-            else cv.used = tbl.tick();
+            if (!whole) {
+                cv.used = tbl.tick();
+                parked.push_back(std::move(cv));   // (it stays kept: the request goes another way from its snapshot)
+            }
             return 0;
         };
         auto parse_ints = [](const std::string& t) {
@@ -16948,8 +17100,10 @@ int main(int argc, char** argv) {
                     if (src != 2 && B > room) B = room;
                     if (src == 1 && !drafter) src = 0, B = 1;
                     // (the drafter's drafts first, the width from how sure it is of each: the rule by the
-                    //  drafter's probability, SAGUARO_IK2_DRAFT_POLICY=prob)
-                    if (src != 2 && room >= 2 && !sctl.held() && !sctl.calib && sctl.conf_live(temp > 0 ? 1 : 0)) {
+                    //  drafter's probability, SAGUARO_IK2_DRAFT_POLICY=prob.  kv-priority: `drafter` is read
+                    //  live - where the relief walk has given the drafter's room away mid-run, conf_on is stale
+                    //  and there is no drafter to draft, so the plain token stands)
+                    if (drafter && src != 2 && room >= 2 && !sctl.held() && !sctl.calib && sctl.conf_live(temp > 0 ? 1 : 0)) {
                         if (sctl.conf_skip() || sctl.trust_skip()) {   // (the drafter rests: a plain token)
                             B = 1, src = 0;
                         } else {
