@@ -1696,8 +1696,12 @@ bool tc_ok() {
     if (k == 0) {
 #if defined(MAYA_USE_HIP)
         cudaDeviceProp p{};
-        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                        (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0);
+        bool ok = false;
+        // (an exact list, not the "gfx11" / "gfx12" prefix: a gfx11 / gfx12 part outside DS4_ROCWMMA's - gfx1103, gfx1152 -
+        //  compiles set_tc_kernel's trap, which the prefix selected; the list leaves it to the F32 kernel below)
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess)
+            for (const char* g : {"gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1200", "gfx1201"})
+                ok = ok || std::strncmp(p.gcnArchName, g, 7) == 0;
 #else
         int major = 0;
         const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 7;
