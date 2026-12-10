@@ -67,9 +67,10 @@ exactly the gap Strata's `KQD256` fills, and what this port adds.
 
 ## 2. What changed
 
-**One code file: `engines/qfn/src/prefill/moe_fused_iq.cu`** (+44 −3). Plus `CHANGELOG.md` (one line under 1.3.6) and
-`NOTICE.md` (the Strata credit). `serve/qfn_engine.py` untouched; no generated file; no CMake change (the file is
-already built for both shapes and for HIP).
+**One code file: `engines/qfn/src/prefill/moe_fused_iq.cu`** (+44 −3). Plus `CHANGELOG.md` (one line under 1.3.6),
+`NOTICE.md` (the Strata credit) and `tools/test_repeatable_switches.py` (the new switch's CI classification, below).
+`serve/qfn_engine.py` untouched; no generated file; no CMake change (the file is already built for both shapes and for
+HIP).
 
 1. **`iq_down_format(int t)`** (`:119`) — the five signed i-quant formats (IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S);
    IQ4_XS is the sixth down, named beside it at each use (as in #8791). `__host__ __device__ constexpr`, guarded
@@ -88,6 +89,13 @@ already built for both shapes and for HIP).
    IQ2_XS, IQ2_XXS, IQ4_XS, Q4_K, before the IQ4_NL fallback), and `occ_d` (`:1499`) is extended for the i-quant /
    IQ4_XS downs. A Q4_K down is **not** added to `occ_d`: the file's measured note (`:1490`) has Q4_K / Q5_K spilling
    100+ VGPRs under the cap, so it keeps the plain launch (as #8791 leaves it).
+
+**Switch classification (CI):** the port reads a new env switch, `SAGUARO_PF_FUSED_IQD` (`iqd_on()`, item 3), so
+`tools/test_repeatable_switches.py` — which fails `test_every_switch_read_is_classified` on any `SAGUARO_*` switch
+`engines/qfn/src` reads via getenv that is in neither its `REVIEW` nor its `NEUTRAL` list — requires it be classified.
+It joins `NEUTRAL` (commit `9661cbe872`): a prompt-path kernel choice `--repeatable` (level 1, whose pins and forces are
+all decode-side) does not touch, the same family as its siblings `SAGUARO_PF_FUSED` / `_KQ` / `_NATIVE` already in the
+baseline. `NEUTRAL` there is `--repeatable`'s non-coverage, not an exactness claim — the switch's own exactness is §3.
 
 **Geometry gate**: the KQD256 walk needs `D_ROWS_K % 256 == 0` — the expert n_ff a multiple of 256. Qwen4's n_ff is 512
 (so it takes the path); Flash-Next's is 640 (so it does not, and `d_covered_on` refuses it there). This matches Strata's
@@ -128,6 +136,11 @@ new downs under `SAGUARO_PF_FUSED_IQD=1` alone; a Q4_K / Q5_K gate/up needs `SAG
   is the `#if defined(__HIPCC__)` guard around `iq_down_format`). Every `iq_down_format` use is inside a HIP guard
   (`KQD256` under `#if STRATA_NAT_WMMA`; `d_covered_on` / `occ_d` under `#if defined(__HIPCC__)`), so the CUDA build
   neither sees the helper nor references it.
+- **Switch-classification scan** — `scratch/classify_check.py` reproduces `tools/test_repeatable_switches`' own scan
+  (SRC/EXTS/READ/REVIEW/NEUTRAL and `switch_reads()` imported from the module; no test method runs), confirming the new
+  `SAGUARO_PF_FUSED_IQD` is read and now `NEUTRAL`: 691 switches read, unclassified empty, neither list stale, no
+  overlap, `ALL OK`. The unittest itself is **not** run (the plan names no test modules) — left for the manager / the
+  full tools suite.
 - **Repo test modules: none run.** The plan names none, and the fused-path tests
   (`engines/qfn/tests/cuda/prefill_fused_iq_test.cpp`) are GPU parity/timing tests that need a device (they exit 77
   without one) — left to the manager (§5). No GPU, no engine, no nvidia-smi, no build of any test binary.
@@ -194,5 +207,7 @@ in a constexpr context). Register counts / occupancy on gfx1201 with the current
   `engines/qfn/src/prefill/moe_fused_iq.cu` (the port; the body carries the Strata #8795 / #8791 credit).
 - `2018c60bcd` — qfn gfx12 fused Q4_K / i-quant down: CHANGELOG line under 1.3.6 + the Strata PR #8795 / #8791 credit in
   NOTICE.md. `CHANGELOG.md`, `NOTICE.md`.
+- `9661cbe872` — classify `SAGUARO_PF_FUSED_IQD` in the repeatable-switch CI list as NEUTRAL (the port's new getenv
+  read; `test_every_switch_read_is_classified` requires every read switch be classified). `tools/test_repeatable_switches.py`.
 - (this REPORT) — `REPORT-port-hip-q4k-down.md` (force-added past the shared `info/exclude` that names `REPORT-*.md`,
   the house way; named-path commit of this file only).
