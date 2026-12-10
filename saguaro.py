@@ -15017,7 +15017,8 @@ def main() -> int:
         ds4 = a.model in (DS4, ERNIE) or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None
         ernie = a.model == ERNIE or Q.ernie_key(prev)
         quant = (choose_ernie_quant(a, prev) if ernie else choose_ds4_quant(a, prev)) if ds4 else None
-        fam = "ernie" if ernie else "deepseek" if ds4 else {HY4: "hy4", IK2: "ik2", QFN: "qfn"}.get(a.model, "glm")
+        fam = "ernie" if ernie else "deepseek" if ds4 else {HY4: "hy4", IK2: "ik2", QFN: "qfn", QWEN4: "qwen4",
+                LING: "ling", MM3: "minimax"}.get(a.model, "glm")
         if a.backend == "intel" and not a.model:       # (the Intel backend's one model for now: its refusals, or
             fam = "ik2"                                #  this PC's card - the v1.1.90 preview)
         pc = check_pc(a, "deepseek" if fam == "ernie" else fam, gguf=ds4 and quant not in DS4_EXL3)
