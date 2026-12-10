@@ -3,7 +3,8 @@ only, inside the beta install, on the gate's own ports - production and its port
 newest run per host wins), the table's verdicts (a host with no recorded run is NOT RUN; a reachable host that was
 not run is a FAIL, not an AWAY) and the release plan (the release commands and the notes' check line ONLY for an rc
 whose table passed; the refusal for every other case).  No ssh (ssh_run is never called), no GPU, nothing written
-outside the temp dirs; the generated scripts are syntax-checked with `bash -n` where bash is there.
+outside the temp dirs; the generated scripts are syntax-checked with `bash -n` where bash is there - the win host's
+steps are PowerShell (the VM's shell over ssh), not bash, and are pinned as text instead.
 
     python -m unittest tools.test_release_gate -v
 """
@@ -27,7 +28,12 @@ import release_gate as RG  # noqa: E402
 
 BETA = "/opt/llm/saguaro-beta"
 GGUF = "/opt/llm/models/qwen4/shard1.gguf"
+WIN_BETA = r"C:\llm\saguaro-beta"
 STEP_NAMES = ("update", "build-log", "report", "served-smoke", "monitor", "page", "restart-saves")
+# the win host's steps, in order: the cardless-VM steps the plan names (update, check, setup, build-log, probe,
+# update-running), then the model steps, which SKIP while nvidia-smi does not answer
+WIN_STEP_NAMES = ("update", "check", "setup", "build-log", "probe", "update-running",
+                  "served-smoke", "monitor", "page", "restart-saves")
 # the production install as a path component (the beta install's name contains it as a substring, so the
 # lookahead keeps /opt/llm/saguaro-beta out of the match)
 PROD_RE = re.compile(re.escape(RG.PRODUCTION) + r"(?![\w-])")
@@ -35,7 +41,8 @@ PROD_RE = re.compile(re.escape(RG.PRODUCTION) + r"(?![\w-])")
 
 def knobs(**kw) -> argparse.Namespace:
     d = dict(beta=BETA, gguf=GGUF, exe=None, port=8091, gpu="0", mtp="3", split_gpus=0, engine_args="",
-             ctx=16384, config=None, load=False, steady_s=120, saves_items="disk", start_timeout=600)
+             ctx=16384, config=None, load=False, steady_s=120, saves_items="disk", start_timeout=600,
+             cuda_arch="86")
     d.update(kw)
     return argparse.Namespace(**d)
 
@@ -43,6 +50,13 @@ def knobs(**kw) -> argparse.Namespace:
 def steps(**kw) -> dict:
     a = knobs(**kw)
     return dict(RG.steps_for("mangonel", "v1.3.0-rc8", a))
+
+
+def win_steps(**kw) -> dict:
+    d = dict(kw)
+    d.setdefault("beta", WIN_BETA)
+    a = knobs(**d)
+    return dict(RG.steps_for("win", "v1.3.0-rc8", a))
 
 
 def row(ref, host, verdict, reason="", steps=None, ts="2026-12-05T01:00:00+00:00"):
@@ -59,8 +73,8 @@ def run_main(*argv) -> tuple:
 
 
 class Hosts(unittest.TestCase):
-    def test_the_four_test_hosts(self):
-        self.assertEqual(list(RG.HOSTS), ["mangonel", "mortar", "paul", "mac"])
+    def test_the_five_test_hosts(self):
+        self.assertEqual(list(RG.HOSTS), ["mangonel", "mortar", "paul", "mac", "win"])
         for host, info in RG.HOSTS.items():
             self.assertTrue(info["desc"], host)
             self.assertTrue(info["note"], host)
@@ -69,7 +83,7 @@ class Hosts(unittest.TestCase):
     def test_the_notes_line_names_each_host_as_the_changelog_does(self):
         self.assertEqual(" ".join(info["note"] for info in RG.HOSTS.values()),
                          "mangonel 4x T4 (CUDA 13) mortar RX 9070 XT (HIP) Paul's Tesla P40 (CUDA 12) "
-                         "Mac M2 Max (Metal)")
+                         "Mac M2 Max (Metal) mortar win11 VM (Windows source build)")
 
 
 class StepOrder(unittest.TestCase):
@@ -80,6 +94,11 @@ class StepOrder(unittest.TestCase):
         self.assertNotIn("load", steps())
         self.assertEqual([name for name, _ in RG.steps_for("mangonel", "v1.3.0-rc8", knobs(load=True))],
                          list(STEP_NAMES) + ["load"])
+
+    def test_the_win_steps_in_order(self):
+        self.assertEqual([name for name, _ in RG.steps_for("win", "v1.3.0-rc8", knobs())], list(WIN_STEP_NAMES))
+        self.assertEqual([name for name, _ in RG.steps_for("win", "v1.3.0-rc8", knobs(load=True))],
+                         list(WIN_STEP_NAMES) + ["load"])
 
 
 class UpdateStep(unittest.TestCase):
@@ -265,11 +284,255 @@ class LoadStep(unittest.TestCase):
         self.assertIn("--steady-s 300", steps(load=True, steady_s=300)["load"])
 
 
+class WinQuoting(unittest.TestCase):
+    """The win host's steps are PowerShell: _psq is its one quoting rule (a single-quoted string, the escape a
+    doubled single quote), and every interpolated ref/beta/arch goes through it."""
+
+    def test_psq_quotes_and_doubles(self):
+        self.assertEqual(RG._psq("plain"), "'plain'")
+        self.assertEqual(RG._psq("it's"), "'it''s'")
+        self.assertEqual(RG._psq("a\\b"), "'a\\b'")                   # (backslashes are literal in PowerShell)
+
+    def test_the_ref_is_quoted(self):
+        s = dict(RG.steps_for("win", "v1.0; rm -rf /", knobs()))["update"]
+        self.assertIn("'v1.0; rm -rf /'", s)
+        self.assertNotIn(" rm -rf /", s.replace("'v1.0; rm -rf /'", ""))
+
+    def test_the_beta_dir_is_quoted_too(self):
+        s = dict(RG.steps_for("win", "v1.3.0-rc8", knobs(beta=r"C:\my beta")))["update"]
+        self.assertIn(r"BETA='C:\my beta'", s)
+
+    def test_the_cuda_arch_is_quoted(self):
+        s = dict(RG.steps_for("win", "v1.3.0-rc8", knobs(cuda_arch="75,86")))["setup"]
+        self.assertIn("--cuda-arch '75,86'", s)
+        self.assertIn("$env:GATE_CUDA_ARCH = '75,86'", s)
+
+
+class WinUpdateStep(unittest.TestCase):
+    def test_the_stock_install_and_update_commands(self):
+        s = win_steps()["update"]
+        self.assertIn(f"git clone {RG.REPO_URL} $BETA", s)             # (the README's stock clone line)
+        self.assertIn("git fetch origin --tags", s)
+        self.assertIn("git checkout $env:GATE_REF", s)
+        self.assertIn("BETA='" + WIN_BETA + "'", s)                    # (the beta install as a PS single-quoted string)
+        self.assertIn("& \".venv\\Scripts\\python.exe\" saguaro.py --update --ref $env:GATE_REF", s)
+        self.assertIn("exit 0", s)                                     # (a fresh clone: the setup step sets it up)
+        self.assertNotIn("saguaro.sh", s)                              # (the Linux installer is not the Windows one)
+
+    def test_the_fresh_clone_takes_no_update(self):
+        s = win_steps()["update"]
+        self.assertIn('if (Test-Path ".venv\\Scripts\\python.exe") {', s)   # (only an existing install updates)
+        self.assertLess(s.index('git clone'), s.index("--update --ref"))
+
+
+class WinVenvBootstrap(unittest.TestCase):
+    """START-SAGUARO.bat's own bootstrap, in PowerShell: the repair of a half-way .venv, the :findpy picks with
+    the version probe, the per-user folders, and the :venv create - no pip install (saguaro.py does that)."""
+
+    def test_the_bootstrap_is_the_bats(self):
+        for name in ("check", "setup"):
+            s = win_steps()[name]
+            self.assertIn('Remove-Item -Recurse -Force ".venv"', s)    # (a .venv with a python but no pip: again)
+            self.assertIn("import sys, venv, ensurepip", s)            # (the bat's probe: 3.10+, 64-bit, venv)
+            self.assertIn("sys.version_info >= (3, 10)", s)
+            self.assertIn("sys.maxsize > 2**32", s)
+            self.assertIn('Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python$v\\python.exe"', s)
+            self.assertIn('& $pyExe @($pyPre + @("-m", "venv", ".venv"))', s)
+            self.assertIn("the .venv was not created", s)
+            self.assertNotIn("pip install", s)                         # (nothing is pip-installed before a run)
+
+
+class WinFakeCard(unittest.TestCase):
+    """The card rules faked: a stand-in nvidia-smi.exe - the tester's RTX 3070 - compiled with the .NET
+    Framework's own csc.exe (in-box on Windows 11) and put at the front of PATH.  A .bat shim cannot work: a
+    bare-name spawn on Windows only ever finds .exe on PATH."""
+
+    def test_the_stand_in_is_compiled_and_on_path(self):
+        for name in ("check", "setup"):
+            s = win_steps()[name]
+            self.assertIn('Join-Path $env:WINDIR "Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe"', s)
+            self.assertIn("Microsoft.NET\\Framework\\v4.0.30319\\csc.exe", s)   # (the 32-bit fallback)
+            self.assertIn("nvidia-smi.exe", s)                         # (an .exe, never a script)
+            self.assertIn("$env:PATH = $fake + \";\" + $env:PATH", s)  # (the stand-in wins over a real one)
+            self.assertLess(s.index("nvidia-smi.exe"), s.index("saguaro.py"))
+
+    def test_the_stand_in_says_the_testers_card(self):
+        s = win_steps()["check"]
+        self.assertIn("NVIDIA GeForce RTX 3070", s)
+        self.assertIn("8192", s)                                       # (8 GB: what drives the small-card rules)
+        self.assertIn("8.6", s)                                        # (the compute capability: the sm_86 arch)
+        self.assertIn("581.80", s)                                     # (a CUDA 13-era driver: over the 580 CUDA 13 asks)
+        self.assertIn("memory.used", s)                                # (the used-VRAM query answers 0, 0)
+        self.assertIn("query-gpu", s)
+
+
+class WinCheckStep(unittest.TestCase):
+    def test_the_stock_pc_check_runs(self):
+        s = win_steps()["check"]
+        self.assertIn('& ".venv\\Scripts\\python.exe" saguaro.py --check', s)
+        self.assertIn("exit $LASTEXITCODE", s)
+        self.assertNotIn("START-SAGUARO.bat", s)                       # (its pause hangs an unattended run and
+        self.assertNotIn("pause", s)                                   #  masks the exit code behind it)
+
+
+class WinSetupStep(unittest.TestCase):
+    def test_the_stock_setup_up_to_the_engine_build(self):
+        s = win_steps()["setup"]
+        self.assertIn("--setup --model qwen4 --yes --no-start --cuda-arch '86'", s)
+        self.assertIn("exit $rc", s)                                   # (a failed setup fails the step)
+        self.assertNotIn("--download-model", s)                        # (the download is left: --yes takes its no)
+
+    def test_the_step_holds_the_setup_to_the_build(self):
+        s = win_steps()["setup"]
+        self.assertIn('$exe = "build\\qfn\\saguaro-qfn.exe"', s)
+        self.assertIn("build\\MAYA-BUILD.json", s)                     # (the build's own word on what it built)
+        self.assertIn("$stamp.archs", s)
+        self.assertIn("$env:GATE_CUDA_ARCH", s)                        # (every architecture asked for is in the stamp)
+        self.assertIn("the engine is built", s)
+        self.assertTrue(s.rstrip().endswith("exit 0"))
+
+    def test_a_multi_arch_cuda_arch_names_every_one(self):
+        s = win_steps(cuda_arch="75,86")["setup"]
+        self.assertIn("-replace ';', ','", s)                          # (the knob accepts either separator)
+        self.assertIn("-split ','", s)
+
+
+class WinBuildLogStep(unittest.TestCase):
+    def test_the_stop_error_and_warning_patterns(self):
+        s = win_steps()["build-log"]
+        self.assertIn("maya-setup.log", s)                             # (when the TUI wrote it)
+        self.assertIn(r"\[X\]", s)                                     # (the setup's stop marker)
+        self.assertIn("build-engine.log", s)
+        self.assertIn("build-vision.log", s)
+        self.assertIn(r"(^| )error:|error C[0-9]|FAILED:|ninja: build stopped", s)
+        self.assertIn(r"'warning C[0-9]+|warning: ' -CaseSensitive", s)   # (MSVC's and clang's / nvcc's warnings;
+        self.assertIn("the gate fails a build that warns", s)          #  the plan names the build log's warnings)
+        self.assertIn("exit $rc", s)
+        self.assertNotIn("CMake Warning", s)                           # (CMake's own warning is not a compiler one)
+
+
+class WinProbeStep(unittest.TestCase):
+    def test_the_engine_answers_its_version_with_the_lib_dirs_first(self):
+        s = win_steps()["probe"]
+        self.assertIn('& "build\\qfn\\saguaro-qfn.exe" --version', s)  # (the engine's own word, before any GPU)
+        self.assertIn("$stamp.lib_dirs", s)
+        self.assertIn('$env:PATH = $d + ";" + $env:PATH', s)           # (the stamp's lib_dirs first on the search path)
+        self.assertIn("exit $rc", s)
+
+    def test_the_ntstatus_exits_are_decoded(self):
+        s = win_steps()["probe"]
+        self.assertIn("$rc = $rc + 4294967296", s)                     # (NTSTATUS exits come back signed)
+        self.assertIn("3221225781", s)                                 # (0xC0000135: the tester's DLL-not-found)
+        self.assertIn("0xC0000135", s)
+        self.assertIn("3221225785", s)                                 # (0xC0000139: an entry point not found)
+        self.assertIn("3221225477", s)                                 # (0xC0000005: an access violation)
+        self.assertIn("3221226505", s)                                 # (0xC0000409: a fast-fail)
+
+
+class WinUpdateRunningStep(unittest.TestCase):
+    """The stock update replacing a running engine: the file's lock reproduced with a handle that carries exactly
+    what a running .exe's does for the rule (a write-open refused, a rename allowed - win2-update's model), the
+    rebuild forced (the stamp staled, an engine source touched) so the link reaches the held file."""
+
+    def test_the_engine_file_is_held_with_the_running_exes_lock(self):
+        s = win_steps()["update-running"]
+        self.assertIn('[System.IO.File]::Open((Resolve-Path $exe).Path, "Open", "Read", "ReadDelete")', s)
+        self.assertIn("$hold.Dispose()", s)                            # (the hold ends whatever the update did)
+
+    def test_the_rebuild_is_forced(self):
+        s = win_steps()["update-running"]
+        self.assertIn('$stamp.src = "0000000000000000000000000000000000000000"', s)   # (staled: a rebuild is due)
+        self.assertIn("engines\\qfn\\src", s)                          # (an engine source touched, so ninja has
+        self.assertIn("LastWriteTime", s)                              #  something to do and the link runs)
+        self.assertIn("--config $cfg", s)                              # (the gate's own config, not the install's)
+        self.assertIn("[System.IO.File]::WriteAllText", s)             # (no BOM: read_json would choke on one)
+
+    def test_the_update_must_replace_the_held_engine_and_exit_zero(self):
+        s = win_steps()["update-running"]
+        self.assertIn("saguaro.py --update --ref $env:GATE_REF --config $cfg", s)
+        self.assertIn("$aside = \"$exe.update-running\"", s)           # (the rule's aside: win2-update's name)
+        self.assertIn(".update-running", s)
+        self.assertIn("the update replaced the held engine", s)
+        self.assertTrue(s.rstrip().endswith("exit 0"))
+
+
+class WinModelSteps(unittest.TestCase):
+    """The model steps: the same steps the Linux hosts run, with the install's own commands - each SKIPs (and
+    passes) while nvidia-smi does not answer, so a cardless VM never pays for a model load."""
+
+    def test_the_card_gate_skips_before_anything_else(self):
+        for name in ("served-smoke", "monitor", "page", "restart-saves"):
+            s = win_steps()[name]
+            self.assertIn("Get-Command nvidia-smi", s)
+            self.assertIn(f"SKIP {name}:", s)
+            self.assertIn("the model steps apply once the VM has a GPU", s)
+            self.assertLess(s.index(f"SKIP {name}:"), s.index("saguaro-*.json"))   # (the SKIP precedes the work)
+
+    def test_the_load_step_skips_without_the_card_and_without_the_tool(self):
+        s = win_steps(load=True)["load"]
+        self.assertIn("SKIP load:", s)
+        self.assertIn("tools\\parity_load.py", s)
+        self.assertIn("--steady-s 120", s)
+        self.assertIn("--steady-s 300", win_steps(load=True, steady_s=300)["load"])
+
+    def test_the_served_smoke_runs_against_the_install_own_config(self):
+        s = win_steps()["served-smoke"]
+        self.assertIn('tools\\qwen4\\served_smoke.py --config "$CFG" --root "$BETA" --port 8091', s)
+        self.assertIn("saguaro-*.json", s)                             # (the most recently used run config)
+        self.assertIn("saguaro-bench.json", s)                         # (never the bench's)
+        self.assertNotIn("--gguf", s)
+
+    def test_an_explicit_config_must_exist(self):
+        s = win_steps(config=r"C:\llm\saguaro-beta\saguaro-qwen4.json")["served-smoke"]
+        self.assertIn(r"$CFG = 'C:\llm\saguaro-beta\saguaro-qwen4.json'", s)
+        self.assertIn("is not on the host", s)
+        self.assertNotIn("Get-ChildItem", s)                            # (named as given, never picked)
+
+    def test_the_config_pick_says_how_to_set_the_install_up(self):
+        s = win_steps()["served-smoke"]
+        self.assertIn("the beta install is not set up", s)
+        self.assertIn("--download-model", s)                           # (the setup step stops before it on purpose)
+
+    def test_the_monitor_runs_the_cli_against_the_install_own_server(self):
+        s = win_steps()["monitor"]
+        self.assertIn('saguaro.py monitor --once --config "$CFG"', s)
+        self.assertIn("/health", s)
+        self.assertIn("curl.exe", s)                                   # (the health wait)
+        self.assertIn("Start-Process", s)                              # (the stock start, when not already up)
+        self.assertIn("Stop-Process", s)
+        self.assertIn("taskkill /F /T", s)                             # (the started server's tree goes with it)
+
+    def test_the_start_wait_comes_from_the_timeout_knob(self):
+        self.assertIn("for ($i = 0; $i -lt 300; $i++)", win_steps()["monitor"])   # (600 s / 2 s by default)
+        s = win_steps(start_timeout=120)["monitor"]
+        self.assertIn("for ($i = 0; $i -lt 60; $i++)", s)
+        self.assertIn("did not come up in 120 s", s)
+
+    def test_the_page_step_checks_the_browser_before_the_start(self):
+        s = win_steps()["page"]
+        self.assertIn("page_check.find_browser()", s)                  # (the tool's own browser pick: one source)
+        self.assertIn("SKIP page:", s)
+        self.assertIn("by hand", s)
+        self.assertLess(s.index("SKIP page:"), s.index("Start-Process"))   # (no start where no browser exists)
+        self.assertIn('tools\\page_check.py "http://127.0.0.1:$PORT"', s)
+
+    def test_the_restart_saves_runs_the_vision_smoke_with_saves(self):
+        s = win_steps()["restart-saves"]
+        self.assertIn('tools\\qwen4\\vision_smoke.py --config "$CFG" --root "$BETA" --port 8091 --saves', s)
+
+    def test_the_port_knob_reaches_the_smoke_steps(self):
+        self.assertIn("--port 8123", win_steps(port=8123)["served-smoke"])
+        self.assertIn("--port 8123", win_steps(port=8123)["restart-saves"])
+
+
 class ProductionIsNeverTouched(unittest.TestCase):
     def test_no_generated_script_names_the_production_install(self):
         for kw in ({}, {"load": True}, {"config": "/x/c.json"}, {"beta": BETA}):
             for name, script in RG.steps_for("mortar", "v1.3.0-rc8", knobs(**kw)):
                 self.assertIsNone(PROD_RE.search(script), f"{name} names the production install")
+        for kw in ({}, {"load": True}, {"beta": WIN_BETA}):
+            for name, script in RG.steps_for("win", "v1.3.0-rc8", knobs(**kw)):
+                self.assertIsNone(PROD_RE.search(script), f"win/{name} names the production install")
 
     def test_the_production_dir_is_refused_as_beta(self):
         rc, out = run_main("mangonel", "v1.3.0-rc8", "--dry-run", "--gguf", GGUF, "--beta", RG.PRODUCTION)
@@ -287,6 +550,9 @@ class SyntaxOfTheGeneratedScripts(unittest.TestCase):
                                              "config": "/b/c.json", "mtp": "none", "gpu": "0,1", "port": 8123,
                                              "saves_items": "disk,pause", "gguf": "/m/it's.gguf"}):
             for host in RG.HOSTS:
+                if host == "win":
+                    continue        # (the win host's steps are PowerShell - the VM's shell over ssh; no pwsh is
+                    # assumed here, and the generated scripts are pinned as text in the Win*Step classes above)
                 for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs(**kw)):
                     p = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
                     self.assertEqual(p.returncode, 0, f"{host}/{name}: {p.stderr}")
@@ -338,8 +604,9 @@ class Table(unittest.TestCase):
         self.assertIn("mortar    AWAY    hardware down", text)
         self.assertIn("paul      FAIL    build-log: the compile stopped", text)
         self.assertIn("mac       NOT RUN", text)
+        self.assertIn("win       NOT RUN", text)
         self.assertIn("no gate run recorded", text)
-        self.assertIn("gate: FAIL (PASS: 1 FAIL: 1 AWAY: 1 NOT RUN: 1)", text)
+        self.assertIn("gate: FAIL (PASS: 1 FAIL: 1 AWAY: 1 NOT RUN: 2)", text)
 
     def test_the_empty_table(self):
         self.assertEqual(RG.table_text(None, []), "no gate runs recorded yet")
@@ -364,6 +631,7 @@ class ReleasePlan(unittest.TestCase):
         self.assertFalse(ok)
         text = "\n".join(lines)
         self.assertIn("mac: no gate run recorded", text)
+        self.assertIn("win: no gate run recorded", text)
         self.assertIn("a reachable host that was not run is a FAIL, not an AWAY", text)
 
     def test_a_failed_host_is_refused_with_its_reason(self):
@@ -399,17 +667,18 @@ class ReleasePlan(unittest.TestCase):
         self.assertNotIn("--prerelease", text)                         # (the release itself is not a prerelease)
         self.assertIn("Checked as prerelease v1.3.0-rc8, a stock install on every test host: "
                       "mangonel 4x T4 (CUDA 13), mortar RX 9070 XT (HIP), Paul's Tesla P40 (CUDA 12), "
-                      "Mac M2 Max (Metal) - all PASS.", text)
+                      "Mac M2 Max (Metal), mortar win11 VM (Windows source build) - all PASS.", text)
         self.assertIn("update production with the same stock commands", text)
 
     def test_an_away_host_is_listed_with_its_reason(self):
-        rows = [row("v1.3.0-rc8", h, "PASS") for h in ("mangonel", "paul", "mac")]
+        rows = [row("v1.3.0-rc8", h, "PASS") for h in ("mangonel", "paul", "mac", "win")]
         rows.append(row("v1.3.0-rc8", "mortar", "AWAY", "hardware down"))
         ok, lines = RG.release_plan("v1.3.0-rc8", self.latest(rows))
         self.assertTrue(ok)
         text = "\n".join(lines)
         self.assertIn("the test hosts that were available: mangonel 4x T4 (CUDA 13), Paul's Tesla P40 (CUDA 12), "
-                      "Mac M2 Max (Metal) - all PASS; mortar AWAY (hardware down).", text)
+                      "Mac M2 Max (Metal), mortar win11 VM (Windows source build) - all PASS; "
+                      "mortar AWAY (hardware down).", text)
         self.assertIn("mortar AWAY", text)
 
     def test_the_version_comes_from_the_rc_tag(self):
@@ -443,6 +712,16 @@ class MainModes(unittest.TestCase):
         self.assertIn("production and its ports are never touched", out)
         self.assertIn("./saguaro.sh --yes --no-start", out)
 
+    def test_win_dry_run_prints_every_step_and_runs_nothing(self):
+        rc, out = run_main("win", "v1.3.0-rc8", "--dry-run", "--beta", WIN_BETA)
+        self.assertEqual(rc, 0)
+        for name in WIN_STEP_NAMES:
+            self.assertIn(f"--- {name} ---", out)
+        self.assertIn(f"the gate on win ({RG.HOSTS['win']['desc']}): v1.3.0-rc8", out)
+        self.assertIn("production and its ports are never touched", out)
+        self.assertIn("powershell -NoProfile -ExecutionPolicy Bypass -Command -", out)   # (the VM's shell over ssh)
+        self.assertNotIn("saguaro.sh", out)
+
     def test_away_records_and_the_table_shows_it(self):
         with tempfile.TemporaryDirectory() as t:
             j = str(Path(t) / "gate.jsonl")
@@ -455,7 +734,7 @@ class MainModes(unittest.TestCase):
             rc, out = run_main("--table", "v1.3.0-rc8", "--jsonl", j)
             self.assertEqual(rc, 0)
             self.assertIn("mortar    AWAY    hardware down", out)
-            self.assertIn("gate: FAIL", out)                           # (the other three hosts have no recorded run)
+            self.assertIn("gate: FAIL", out)                           # (the other four hosts have no recorded run)
 
     def test_release_without_a_table_is_refused(self):
         with tempfile.TemporaryDirectory() as t:
@@ -489,6 +768,12 @@ class RunAs(unittest.TestCase):
     def test_the_others_run_as_the_login(self):
         for h in ("mangonel", "mortar", "mac"):
             self.assertEqual(RG.remote_shell(h), ["bash", "-s"])
+
+    def test_win_runs_powershell_over_ssh(self):
+        # (the VM's OpenSSH server with PowerShell as the remote shell: the steps arrive on stdin, and
+        # -Command - reads them there; the win2 tasks left no other remote mechanism in the tree)
+        self.assertEqual(RG.remote_shell("win"),
+                         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "-"])
 
 if __name__ == "__main__":
     unittest.main()
