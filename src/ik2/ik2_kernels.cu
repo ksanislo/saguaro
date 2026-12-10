@@ -7950,7 +7950,12 @@ bool fa_wgmma() {
             }
             if (d) cudaFree(d);
         }
-        return ik2wgmma::selected(env_off, major, ran, probe) ? 1 : 0;
+        const bool keep = ik2wgmma::selected(env_off, major, ran, probe);
+        if (!keep && !env_off && major == 9)   // (a Hopper card whose image has no sm_90a: say why, once - the mma.sync kernel runs)
+            std::fprintf(stderr, "ik2::k::fa_wgmma: keeping the mma.sync kernel - %s\n",
+                         ran ? "the loaded image was built without sm_90a (an sm_90 image on this Hopper card)"
+                             : "the image's code could not be probed (no memory, or a failed launch)");
+        return keep ? 1 : 0;
     }();
     return on != 0;
 }
