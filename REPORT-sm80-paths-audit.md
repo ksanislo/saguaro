@@ -12,12 +12,17 @@ garbage because of a stale image**, with one exception that is already fixed on 
 `CMakeLists.txt:2586` hardcodes `set(_qfn_archs 75)` on this base, so a qfn built on a pre-Ampere machine and run on an
 sm_80+ card would take device-CC-gated TC paths whose kernel bodies are compiled as traps. That fix lives on
 `saguaro/q1-qsa-tc-sm86` (commit `8f266928b` + `a297c7200` image guard + `7c1dffb73`), whose review
-(`973a40937`) is FIX-FIRST on **H-1** (the new guard is not HIP-guarded; `include/maya/hip_compat/cuda_runtime.h`
-lacks `cudaFuncAttributes`/`cudaFuncGetAttributes`, breaking the engines/qfn wave32 HIP build). Every other finding
-below is **cross-build-only** exposure (build on machine A, run the image on a different-arch machine B) and is listed
-as a recommended fix, not committed, because (i) it is not the shipped flow, (ii) the qsa-tc-sm86 review explicitly
-deferred the "src/ engine guard" decision to the manager, and (iii) host-gate changes cannot be GPU-verified on this
-machine (T4 sm_75 / P40 sm_61 / AMD / Metal only).
+(`973a40937`) was FIX-FIRST on **H-1** (the new guard is not HIP-guarded; `include/maya/hip_compat/cuda_runtime.h`
+lacks `cudaFuncAttributes`/`cudaFuncGetAttributes`, breaking the engines/qfn wave32 HIP build) — status since
+amended: that branch's FIX-REPORT (`128974084`, 2026-12-09 14:12 -0800, 66 minutes before this report) closed H-1
+(the i8v3 image guard HIP-guarded with `#if !defined(__HIPCC__)`, the house shape), M-1 (all/all-major expand to the
+compiler's list before the qfn arch filter) and M-2 (the `tools/test_qfn_cmake.py` `QfnArchList` regression test),
+and `release/1.3.5` contains them. This audit's base (`d4762a34c`) predates those fixes, so the H-1 premise above —
+this tree's `cuda_runtime.h` lacking `cudaFuncAttributes`/`cudaFuncGetAttributes` — remains true here. Every other
+finding below is **cross-build-only** exposure (build on machine A, run the image on a different-arch machine B) and
+is listed as a recommended fix, not committed, because (i) it is not the shipped flow, (ii) the qsa-tc-sm86 review
+explicitly deferred the "src/ engine guard" decision to the manager, and (iii) host-gate changes cannot be
+GPU-verified on this machine (T4 sm_75 / P40 sm_61 / AMD / Metal only).
 
 All 107 top-level engine `.cu` files compile for sm_86 and sm_89 with 0 errors, and all 95 qfn engine `.cu` files
 likewise: 0 errors everywhere; 76 (sm_86) / 77 (sm_89) top-level and 240 qfn pre-existing nvcc/host diagnostic lines,
@@ -53,7 +58,8 @@ Criterion (d): every `cp.async`/
 ## 3. Per-engine path table
 
 Verdict column: **B** = class-B exposure (cross-build only unless noted), **A/C/OK** = safe. "fixed-on-branch" =
-already addressed on `saguaro/q1-qsa-tc-sm86` (review pending, H-1).
+already addressed on `saguaro/q1-qsa-tc-sm86` (that branch's review was FIX-FIRST on H-1 — since closed on the
+branch by FIX-REPORT `128974084`; this audit's base predates the fixes, so the rows below describe the base state).
 
 ### 3.1 engines/qfn (strata) — the engine with the hardcoded-arch bug on this base
 
@@ -63,7 +69,7 @@ already addressed on `saguaro/q1-qsa-tc-sm86` (review pending, H-1).
 | `block_scores_sm75_kernel` qsa_select.cu:387 (s75_mma :366 traps <750) | 750 m8n8k4; <750 trap | opt-in `SAGUARO_SELECT_SM75=1`, device (major>7 ∥ (7,≥5)) | A for ≥75 images (real 750 body); stale <75 image → trap (cross-build only) | small | A/B |
 | `qsa_block_topk_cluster` qsa_select.cu:2286 (cluster kernel, traps <900 :1763) | ≥900 | device ≥9 **and** `fa.ptxVersion ≥ 90` **and** `fa.binaryVersion ≥ 90` (:2307) + occupancy | **C** ✓ | opt-in + attr ✓ | C |
 | `prompt_attn` `launch_i8` qsa_prompt_attn.cu (kernel :584; `cp_async16` :564 traps <800 but the <800 device pass uses `Smem2T` register staging, never calls it; `mma16816` :64 traps <750) | 800 cp.async pipeline; 750 register staging; <750 trap | device CC gate, cc < 70 rejected (:2485) | **A for ≥75 images** (750 image on sm_80+ = register staging, correct); stale <75 image → trap (cross-build only; arch fix prevents <75 images on 75+ cards) | attr ✓ | A |
-| `prompt_attn_i8v3_kernel` qsa_prompt_attn.cu:1222 (imma16832 :1164 traps <800) | ≥800 INT8 v3; <800 trap | opt-in `SAGUARO_PROMPT_ATTN_IMMA=1`, device cc ≥8 && !turing (:2542) | **B on base**; **fixed-on-branch** (guard at :2553-2555 — **H-1 blocker**: not HIP-guarded) | attr ✓ | B (base) / fixed |
+| `prompt_attn_i8v3_kernel` qsa_prompt_attn.cu:1222 (imma16832 :1164 traps <800) | ≥800 INT8 v3; <800 trap | opt-in `SAGUARO_PROMPT_ATTN_IMMA=1`, device cc ≥8 && !turing (:2542) | **B on base**; **fixed-on-branch** (guard at :2553-2555 — **H-1** at that branch's review: not HIP-guarded; since HIP-guarded there by `128974084`) | attr ✓ | B (base) / fixed |
 | `gr_upmix` prefill/kernels.cu:2544 (body ≥800, **empty below** → silent garbage) | ≥800; <800 empty | `gr_upmix` :2564 device major ≥8 | **B on base**; **fixed-on-branch** | static ~40 KB | B (base) / fixed |
 | `expert_kernel` (MoE) prefill/moe_fused.cu:229 (800/750 tiers) | 800/750 | host checks `fa.ptxVersion ≥ (cc≥80 ? 80 : 75)` (:655) + 56.25 KB GU opt-in + occupancy | **C** ✓ | attr ✓ | C |
 | `native_kernel` (MoE IQ) prefill/moe_fused_iq.cu:159 (800/750 tiers, `ASTAGES_DEV`) | 800/750 | host checks `fa.ptxVersion ≥ 75` (:1220) + device major ≥8 (or Turing opt-in) | **C-ish** ✓ (stale 75 image runs the real 750 tier; host passes 4-stage smem but the 750 path uses 2 — wasteful, correct) | attr ✓ | C |
@@ -300,19 +306,25 @@ Triage (per the review's HIGH-1 item 4):
 
 **Why nothing is committed:** (1) the shipped flow builds every engine for the card's own arch, so the whole B class
 is cross-build-only exposure, not a live defect; (2) qfn's one live crash site (`_qfn_archs 75` + the three
-device-CC-gated kernels) is already fixed on `saguaro/q1-qsa-tc-sm86`, whose review is FIX-FIRST on H-1 — fixing that
-branch is the manager's call, not a drive-by from this worktree; (3) the same review explicitly deferred the
-"src/ engine guard" decision ("their >= 800-gated kernels are listed for the cross-build scenario, but not guarded");
-(4) host-gate changes cannot be GPU-verified here (no sm_80+ card on this machine).
+device-CC-gated kernels) is already fixed on `saguaro/q1-qsa-tc-sm86`, whose review was FIX-FIRST on H-1 — since
+closed on that branch by FIX-REPORT `128974084` — merging it is the manager's call, not a drive-by from this
+worktree; (3) the same review explicitly deferred the "src/ engine guard" decision ("their >= 800-gated kernels are
+listed for the cross-build scenario, but not guarded"); (4) host-gate changes cannot be GPU-verified here (no sm_80+
+card on this machine).
 
 In priority order:
 
 1. **[qfn, on branch `saguaro/q1-qsa-tc-sm86`] Resolve H-1**: guard `engines/qfn/include/strata/core/image_arch.hpp`
    and the `qsa_prompt_attn.cu:2553-2555` guard with `#ifndef __HIP__`, or add `cudaFuncAttributes`/
-   `cudaFuncGetAttributes` to `include/maya/hip_compat/cuda_runtime.h`. (Blocker for that branch's merge.)
+   `cudaFuncGetAttributes` to `include/maya/hip_compat/cuda_runtime.h`. (Blocker for that branch's merge — **closed
+   on the branch** by FIX-REPORT `128974084`: the guard is HIP-guarded with `#if !defined(__HIPCC__)`, the house
+   shape. Listed for the record; no manager action.)
 2. **[qfn, M-1]** Clamp or reject `CUDA_ARCHITECTURES=all`/`all-major` for qfn — they reach `set(_qfn_archs ...)`
-   verbatim today.
+   verbatim today. (**Closed on the branch** by `128974084`: all/all-major expand to the compiler's list before the
+   qfn arch filter, as the ik2/ling filters do.)
 3. **[qfn, M-2]** Add a committed regression test for the `_qfn_archs` fix (the review notes none exists).
+   (**Closed on the branch** by `128974084`: `tools/test_qfn_cmake.py`'s `QfnArchList` runs the real block under
+   `cmake -P` over the review's matrix.)
 4. **[ik2]** `fa_wgmma()` (ik2_kernels.cu:7918): a host version check cannot distinguish sm_90 from sm_90a. Either
    add a probe kernel (pattern: `w4a4_probe_kernel`, mmq_nvfp4_w4a4.cu:39) or restrict the wgmma build to a 90a-only
    arch list so the image itself proves the feature.
@@ -336,14 +348,18 @@ In priority order:
 2. Same on an sm_89 card (4090/L40/4090D).
 3. Optional cross-build exposure test (unsupported flow, documents the B class): build on an sm_75 machine, run the
    image on an sm_86 card → pre-fix, B-class sites trap or return garbage; post-item-5, they fall back cleanly.
-4. engines/qfn wave32 HIP build after the H-1 fix (the review's blocker).
+4. engines/qfn wave32 HIP build — H-1 is closed on `saguaro/q1-qsa-tc-sm86` (`128974084`); carry this from that
+   branch's own post-fix list, not from this report.
 
 ## 9. Open questions
 
 1. The plan says "src/glm"; no such directory exists. Treated as the top-level maya/saguaro-glm engine
    (`src/kernels/cuda` + `src/core` + `src/program`). Please confirm.
-2. Status of `saguaro/q1-qsa-tc-sm86`'s H-1/M-1/M-2 (that branch's review is pending; this audit neither merges nor
-   modifies it).
+2. Status of `saguaro/q1-qsa-tc-sm86`'s H-1/M-1/M-2 — **closed**: that branch's FIX-REPORT (`128974084`) closed all
+   three (H-1: the i8v3 image guard HIP-guarded with `#if !defined(__HIPCC__)`; M-1: all/all-major expand to the
+   compiler's list before the qfn arch filter; M-2: the `tools/test_qfn_cmake.py` `QfnArchList` regression test), and
+   `release/1.3.5` contains them. This audit neither merges nor modifies that branch; its base predates the fixes
+   (the H-1 premise in §0 is true on this tree).
 3. `fa.ptxVersion`/`binaryVersion` encodings were not observed on a real sm_80+ card here (this machine has T4 sm_75 /
    P40 sm_61 / AMD / Metal only). The C-class gates assume the CUDA-documented encoding (image arch = version number);
    worth one print on real hardware.
