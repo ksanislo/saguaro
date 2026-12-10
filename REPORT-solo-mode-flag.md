@@ -212,4 +212,122 @@ Tests (serve, CPU, against fake engines speaking the compiled engine's lines):
   continued line's first item.
 - `test_qfn_read_beats.py`, `test_qwen4_yield.py` - the no-op `SAGUARO_SLOT_SOLO`/`SLOT_KEEP` env patches removed.
 
-## P4 - docs, changelog, the manager's card list (to come)
+## P4 - docs, changelog
+
+- **CHANGELOG.md** - two bullets under `### Saguaro 1.3.6 (unreleased)`: the P2 engine change (SAGUARO_SOLO_IN_PLACE
+  default on, the width rule, beside the pipelined groups) and the P3 server change (every request to a slot, the
+  split retired, the fallback kept, PARALLEL_SOLO named).
+- **docs/SETTINGS.md**:
+  - `SAGUARO_SOLO_IN_PLACE`: `off (opt-in)` -> `on`; the row now carries the width rule (`chain_width`: solo width
+    at one active, none at `SAGUARO_PIPED_MTP_MAX`), that it runs beside the pipelined groups, and that `0` opts
+    out to 1.3.5's shapes.
+  - `SAGUARO_SLOT_KEEP`: reworded to the engine-side effect (a conversation that already has a slot keeps it - its
+    next request reads beside the slots or resumes in place, not the old way's main-context move); the retired
+    "when it goes solo / solo means the main context again" phrasing is gone; `SAGUARO_SLOT_KEEP_MIN` named.
+  - `SAGUARO_SLOT_SOLO`: reworded to the engine-side effect (the outgoing conversation is not parked when a batch
+    slot already holds it); the retired "a lone request runs in the main context" routing is gone.
+  - `SAGUARO_PARALLEL_SOLO`: the row is REMOVED - nothing reads it any more (its only read was `_may_go_solo`, P3),
+    and a lone slot now decodes at solo speed in place (SAGUARO_SOLO_IN_PLACE) instead of going back to the solo
+    path. It was never engine-read, so it also leaves `ENGINE_CHECKED`.
+- **tools/test_settings_doc.py**: `SAGUARO_PARALLEL_SOLO` removed from `ENGINE_CHECKED` (the row it guarded is
+  gone; the list is for settings the engine reads, and the engine never read this one). `test_settings_doc` green.
+- **Not touched (out of P4's named scope, flagged below)**: `docs/FEATURES.md`'s "Slot keep / solo routing" bullet
+  still describes the retired server-side routing for all three knobs.
+
+## Final - what changed, files, tests
+
+Files changed (three commits on `saguaro/q1-solo-mode-flag`, base `015264caea`):
+
+- **P2 `bfac500a3e`** (engine): `engines/qfn/include/strata/program/solo_in_place.hpp` (`chain_width`),
+  `engines/qfn/src/program/generate.cpp` (default on, the forced-off under `SAGUARO_PIPED_MTP` gone, the serial and
+  pipelined windows and the elastic watermarks on the width rule), `engines/qfn/tests/program/solo_in_place_test.cpp`
+  (57 checks), `REPORT-solo-mode-flag.md` (P1+P2).
+- **P3 `f6e06677cf`** (server): `serve/qfn_engine.py` (the split retired), `serve/test_slot_solo.py`,
+  `serve/test_batch_admit_fallback.py`, `serve/test_turn_metrics.py`, `serve/test_priority.py`,
+  `serve/test_qfn_read_beats.py`, `serve/test_qwen4_yield.py`, `REPORT-solo-mode-flag.md` (P3).
+- **P4** (docs): `CHANGELOG.md`, `docs/SETTINGS.md`, `tools/test_settings_doc.py`, `REPORT-solo-mode-flag.md`
+  (P4+final). (This commit.)
+
+Build (no GPU runs on this branch, per the plan):
+
+- CUDA sm_75 engine: `python3 tools/build.py scratch/build-sm75` -> `[ok] engine compiled`
+  (`scratch/build-sm75/qfn/saguaro-qfn`); the final tree is `ninja: no work to do` against it.
+- `solo_in_place_test`: 57 checks OK, built and run under c++17 and c++20.
+- `tools/check_hip_compat.py`: rc 0 ("every CUDA name and header the HIP build compiles has a mapping, no inline
+  PTX, and no void* arithmetic").
+
+CPU tests run (one module at a time; all OK):
+
+| module | tests | | module | tests |
+|---|---|---|---|---|
+| `serve.test_slot_solo` | 3 | | `serve.test_conversations` | 36 |
+| `serve.test_batch_admit_fallback` | 10 | | `serve.test_qfn_control_cancel` | 2 |
+| `serve.test_turn_metrics` | 14 | | `serve.test_park_budget` | 18 |
+| `serve.test_qfn_admit_order` | 4 | | `serve.test_qfn_batch_stats` | 9 |
+| `serve.test_qfn_slot_alloc` | 9 | | `serve.test_qfn_perreq_stats` | 8 |
+| `serve.test_qfn_read_beats` | 2 | | `serve.test_read_heartbeat` | 19 |
+| `serve.test_qwen4_yield` | 2 | | `serve.test_read_rate_replay` | 4 |
+| `serve.test_priority` | 101 | | `serve.test_read_rate_true` | 18 |
+| `tools.test_repeatable_switches` | 5 | | `tools.test_settings_doc` | 5 |
+
+The Python runs use `/opt/llm/saguaro/.venv/bin/python` (the system `python3` lacks `jinja2`, which
+`serve/frontend.py` imports - a pre-existing environment gap, not this branch's).
+
+## Open questions (for Ken / the manager)
+
+1. **The batch-admit fallback's main-context leg is kept** (P3's design choice). A conversation too big for any
+   slot still goes on in the solo session when nothing else decodes (1.3.4's Paul's-P40 fix). It is the main-context
+   path's one remaining use for a request. Retire it too, or keep it as the emergency home? Keeping it needs no card
+   run; retiring it does.
+2. **`docs/FEATURES.md` is stale** on the retired routing: its "Slot keep / solo routing" bullet (around line 227)
+   still describes `SAGUARO_SLOT_KEEP` "when it goes solo", `SAGUARO_SLOT_SOLO` "a lone request runs in the main
+   context" and `SAGUARO_PARALLEL_SOLO` "goes back to the solo path". P4 named CHANGELOG + SETTINGS.md, so
+   FEATURES.md was left alone - it needs the same rewording (and the PARALLEL_SOLO removal).
+3. **"SAGUARO_PIPED_MTP_MAX = none" read literally** (P2's design choice 1): with the default knob (2), two
+   decoding conversations carry no MTP drafts at all - narrower than today's opt-in `SAGUARO_SOLO_IN_PLACE` (two
+   rows) at two active. The 1-2-4 chat runs below measure whether the cards prefer that or a raised knob (e.g. 4:
+   two active get two thirds of the solo width).
+4. **A plain pipelined split without `SAGUARO_PIPED_MTP` keeps today's shape** (P2's design choice 3): its group
+   windows are padded rows with no draft machinery, so a lone slot's chain reaches them only through
+   `SAGUARO_PIPED_MTP` (mangonel's configuration) or `--batch-groups 1`. Whether a plain split should get the chain
+   too is a card question.
+5. **CHANGELOG.md carries a pre-existing duplicate `### Saguaro 1.3.6 (unreleased)` header** (in the base commit,
+   one of them empty). Left alone - out of scope - but worth a one-line cleanup.
+
+## The manager's card list (GPU runs - none on this branch)
+
+The plan's runs, on mangonel + mortar + P40. Greedy identity throughout: with `SAGUARO_SOLO_IN_PLACE=0` every
+number below must return to 1.3.5's (the opt-in's shapes); the on runs are the feature.
+
+1. **Lone slot vs 1.3.5 solo** (the headline): one conversation, alone. Decode tok/s in its slot
+   (`SAGUARO_SOLO_IN_PLACE=1`, default) against the same conversation on 1.3.5's solo path (`=0`, or the
+   `--batch 0`/main-context build), and the greedy identity (the two answers' tokens bitwise equal). The plan's
+   figure: a lone conversation in a slot used to decode ~40 % slower than the solo path (mortar 12-06: 60.7 vs
+   97-116 tok/s) - the chain in place should close that gap. Run on all three cards; mangonel is a 4-stage split
+   with `SAGUARO_PIPED_MTP`, the configuration the lone-slot chain reaches beside the pipelined groups (P2's design
+   choice 3 - a plain split without that flag keeps today's shape, open question 4).
+2. **A second request mid-reply** (the drop-back and the climb back): conversation A decoding alone in its slot;
+   conversation B arrives mid-reply. A's window must drop back to the ordinary batch window in place (no copy, no
+   restart - A's reply continues), and when B ends, A must climb back to the solo chain in place (the mid-reply
+   drop-back stays immediate - P2's design choice 4). Both cards, both directions.
+3. **1-2-4 chats** (the width rule on the cards): 1, 2 and 4 conversations decoding at once. 1 = the solo width
+   (`solo_s_mtp-1` drafts); 2 and 4 = the scaled width (default knob 2: 2 active = none - open question 3). tok/s
+   and drafts-kept per count; whether a raised `SAGUARO_PIPED_MTP_MAX` (4) wins at 2 active is the A/B.
+4. **A 100K+ conversation's next turn** (no copy): a long conversation that stays in its slot (mangonel 12-10: 189
+   lone turns ran in slots past 16K); its next turn must resume in the slot (`pick_slot` + `slot_held`, the
+   read-stall fix) with no main-context copy - the `RESUME`/reused figure should show the slot's held prefix, and
+   the turn's read time should be the slot's, not a re-read.
+5. **Saved conversations across a restart**: conversations in slots, the engine restarted (exit save -> start), and
+   each conversation's next turn resuming from its session file / the slot's restored state - the one-mode world
+   must not lose or duplicate a saved conversation (P1 item 2: slots have save/restore + checkpoints).
+6. **`--repeatable` parity**: with `--repeatable`, the answers must be bitwise the mode's pinned shapes (the mode
+   pins `--batch 0`, so `SAGUARO_SOLO_IN_PLACE` is inert - `test_repeatable_switches` green). A card run confirms
+   the repeatable answers did not move.
+
+## Verification summary
+
+- P1 inventory: committed (`5e31d47b09`), this report's first section.
+- P2 engine: committed (`bfac500a3e`); build + 57-check test + HIP-compat green.
+- P3 server: committed (`f6e06677cf`); the 16 serve modules + 2 tools modules green (above).
+- P4 docs: this commit; CHANGELOG + SETTINGS.md + the checked-list correction, `test_settings_doc` green.
+- No GPU runs on this branch (the plan); the card list above is the manager's.
