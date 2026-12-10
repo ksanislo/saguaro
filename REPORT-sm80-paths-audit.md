@@ -235,6 +235,10 @@ via `make -f CMakeFiles/<t>.dir/build.make --output-sync=line -j 20` (`scratch/c
 | maya-mm3 | 10 | rc=0, 19/0 | rc=0, 19/0 |
 | **total** | **107** | **0 errors, 76 warn** | **0 errors, 77 warn** |
 
+(maya_core's sm_86 log records 1 of its 2 builds — `device.cu.o` was up-to-date from an earlier run and the harness
+truncates each `.out` per run; both objects exist under `scratch/b-sm86`/`scratch/b-sm89` with the recorded flags,
+so the "2 files" count is artifact-backed. INFO-1 of the review, noted for completeness only.)
+
 0 errors everywhere (rc=0 on every target/arch, re-verified with `\berror\b` over every log). The one gcc-format
 line (`src/hy4/hy4_model.cu:8773: warning: control reaches end of non-void function [-Wreturn-type]`) is one of
 maya-hy4's 14 diagnostics — its device-side twin (#940-D, same site, ×2) sits in the same logs. Full inventory,
