@@ -3386,7 +3386,7 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
 // (ahead[0][off ..)): disjoint writes, read the same way; publish_kernel follows in a launch of its own, as
 // route_publish launches it.  (=2, a window's T rows: the pair a row, t = blockIdx.y, both logits rows 1024 apart as
 // the old kernels read them.)  The old kernels stay as they are: route_fuse_check (ds4_model.cu) compares the two
-// (DS4_PUB_FOLD) a route_pair block's end: every thread's stores ordered system-wide, then the block counts itself; the
+// (SAGUARO_DS4_PUB_FOLD) a route_pair block's end: every thread's stores ordered system-wide, then the block counts itself; the
 // launch's last block (2 T of them) publishes as publish_kernel does - na, T, a system fence, then seq - and zeroes the
 // count for the next launch
 __device__ __forceinline__ void route_pair_arrive(const RoutePair& a) {
@@ -3424,7 +3424,7 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
         __syncthreads();
         const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
         unsigned nf = 0u;   // (thread 0's: the picks that found no finite score)
-        if (a.warp_topk) {   // (DS4_ROUTE_WARP: warp 0 alone, the same rule - the largest score, then the lowest index)
+        if (a.warp_topk) {   // (SAGUARO_DS4_ROUTE_WARP: warp 0 alone, the same rule - the largest score, then the lowest index)
             if (wp == 0)
                 for (int r = 0; r < k; ++r) {
                     float best = -FLT_MAX;
@@ -3517,7 +3517,7 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
-    if (a.warp_topk) {   // (DS4_ROUTE_WARP: as block 0's)
+    if (a.warp_topk) {   // (SAGUARO_DS4_ROUTE_WARP: as block 0's)
         if (wp == 0)
             for (int r = 0; r < m; ++r) {
                 float best = -FLT_MAX;
@@ -4332,19 +4332,19 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
     RoutePair b = a;
     const ResidentSkip rs = resident_skip();
     b.rs_w = rs.w, b.rs_k = rs.k;   // (the env's base; a row's own drop, b.tr, rules over it for its tokens)
-    static const int warp_env = [] {   // DS4_ROUTE_WARP=1 (opt-in): each block's top k by one warp, the same picks
-        const char* e = std::getenv("DS4_ROUTE_WARP");
+    static const int warp_env = [] {   // SAGUARO_DS4_ROUTE_WARP=1 (opt-in): each block's top k by one warp, the same picks
+        const char* e = std::getenv("SAGUARO_DS4_ROUTE_WARP");
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
     b.warp_topk = warp_env;
-    static const int pub_env = [] {   // DS4_PUB_FOLD=1 (opt-in): route_pair's last block publishes, no publish launch
-        const char* e = std::getenv("DS4_PUB_FOLD");
+    static const int pub_env = [] {   // SAGUARO_DS4_PUB_FOLD=1 (opt-in): route_pair's last block publishes, no publish launch
+        const char* e = std::getenv("SAGUARO_DS4_PUB_FOLD");
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
     if (!pub_env) b.pub_cnt = nullptr;
     raw_launch(route_pair_kernel, dim3(2, (unsigned) b.T), 512, 0, s, b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
-    if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
+    if (b.pub_cnt != nullptr) return true;   // (SAGUARO_DS4_PUB_FOLD: published by the launch's last block)
     raw_launch(publish_kernel, 1, 1, 0, s, a.req, a.T, a.seq, a.na0, a.na1, (Resp*) nullptr, (int*) nullptr,
                (const unsigned*) nullptr);
     return cudaGetLastError() == cudaSuccess;

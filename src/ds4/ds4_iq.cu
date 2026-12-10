@@ -1513,7 +1513,6 @@ bool q6k_mmv_on() {
     if (s >= 0) return s != 0;
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_DS4_Q6K_MMV");
-        if (v == nullptr) v = std::getenv("DS4_Q6K_MMV");   // (the short alias, as the other IQ knobs)
         return v != nullptr && v[0] == '1';
     }();
     return on;

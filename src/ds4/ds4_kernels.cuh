@@ -471,8 +471,8 @@ struct RoutePair {
     RouteTurbo tr{};     // ... and a row's own drop wins over the env's for its tokens (PLAN-turbo-live)
     int pf = 0;   // (DS4_PREFETCH) req->gpu written too
     int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by the router GEMV's launch - the kernel leaves it)
-    int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
-    unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
+    int warp_topk = 0;   // (SAGUARO_DS4_ROUTE_WARP: route_pair sets it)
+    unsigned* pub_cnt = nullptr;   // (SAGUARO_DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
 };
 bool route_pair(const RoutePair& a, cudaStream_t s);
 /// DS4_PREFETCH's staging ring on a device: slot i holds `e` of layer `layer` mapped into `tab` at `addr` (mapped 1)
