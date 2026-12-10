@@ -14,6 +14,15 @@ parser, S_K / SF4 / Q8_ROW decode arithmetic and Inkling name map (engine/src/ar
 engine/src/inkling2/ink_json.h, ink_gguf_loader.h, engine/src/quant/sk_codecs.cpp; MIT License, Copyright (c) 2026
 Strata contributors - https://github.com/Niko1221/Strata). Strata's packs on Hugging Face are Apache 2.0.
 
+The QFN engine's --batch slot VRAM reclaim and range guards - SAGUARO_BATCH_SLOT_RECLAIM, slot_drafter_rows and
+fit_solo_windows (engines/qfn/include/strata/program/batch_groups.hpp, engines/qfn/src/program/batch_groups_test.cpp,
+and their generate.cpp wiring) - port Strata PR 8765's --batch fixes (MIT License, Copyright (c) 2026 Strata
+contributors - https://github.com/Niko1221/Strata): the reclaim's shape (the not-kept slot sessions' carves freed
+so the expert cache holds them), the two range guards (the slot drafter's rows capped at the window; the requests'
+own windows cut to the verifier's rows at serve start) and the error strings they guard are upstream's; this tree's
+slot machinery is this tree's - the share_rope borrow that makes Strata's rope-table rebuild unnecessary, the absent
+wide_read arm and --lookup-max-t flag the helpers' comments name, and the switch itself.
+
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
 
