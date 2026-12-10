@@ -35,12 +35,14 @@ MTP draft head, SAGUARO_MTP_HEAD2 - their STRATA_QWEN4_DRAFT_HEAD2=1, commit ef3
 data/draft_vocab_qwen4.bin is their terminal/data/draft_vocab.bin (the curated 106K draft vocabulary of commit
 9fb8d0ce0); MIT License, Copyright (c) the PolyStrata contributors -
 https://github.com/simplexai-labs/PolyStrata. The kernel files name their source at the top.
+
 The QFN engine's PcieAuto fast-link rule - SAGUARO_PCIE_FAST_LINK (engines/qfn/include/strata/core/pcie_fast_link.hpp,
 engines/qfn/src/core/pcie_fast_link_test.cpp, and its generate.cpp wiring) - ports Strata PR #8859's
 STRATA_PCIE_FAST_LINK (MIT License, Copyright (c) 2026 Strata contributors - https://github.com/Niko1221/Strata):
 the opt-in shape, the measured-link gate (>= 20 GB/s, and >= 0.75 of the CPU pool's rate when PcieAuto refines)
 and the jump to pcie_frac 1.0 are upstream's; the 0.60 ceiling, the 1.85 pool factor and the discrete gate's
 reading are this tree's.
+
 The fused MoE prompt experts' Q4_K / i-quant down projections on AMD gfx12 (engines/qfn, SAGUARO_PF_FUSED_IQD,
 engines/qfn/src/prefill/moe_fused_iq.cu) re-implement the idea of Strata PRs #8795 and #8791 (Niko1221/Strata; MIT
 License, Copyright (c) 2026 Strata contributors - https://github.com/Niko1221/Strata). Strata's Qwen4 engine is a
@@ -85,18 +87,22 @@ numa_allowed_cpus_by_node, src/program/generate.cpp's bind block); MIT License, 
 contributors - https://github.com/simplexai-labs/PolyStrata. Their page-cache branch is not ported (this tree has no
 stay_near's expert spans to sample). The files name their source at the top. Contributing branch:
 saguaro/q1-port-numa-gpu-affinity.
+
 The Turing int8 prompt path for Qwen4's IQ packs (engines/qfn/src/prefill/moe_fused_iq.cu, SAGUARO_PF_FUSED_SM75)
 is an idea port of PolyStrata's commit 097a4628a (PR #340, "Turing int8 prompt products for Qwen4"): the codebook
 formats' gate/up on the int8 tensor cores at 2 warps a row. PolyStrata is MIT (Copyright (c) 2026 Niko1221 and the
 Strata contributors / VecSzn and the PolyStrata contributors - https://github.com/simplexai-labs/PolyStrata); the
 kernels are this project's own - the source commit is not reachable from this tree, so no code was copied.
+
 Qwen4-35B-A3B's DFlash2 drafter (`--draft dflash2`) runs Strata's Dflash2Drafter and its CUDA kernels (MIT, credited above) on the RadixArk/Qwen4-35B-A3B-Dflash2 block-drafter checkpoint (Apache License 2.0 - https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2, revision e2d573467f835d61d460885e34eb2b0fdd52f187), packed from its config.json and model.safetensors into the DF2P v1 format the Flash-Next drafter reads.
+
 DeepSeek's `--mmap-experts auto` part copy carries Project Maya's PR 1649 (router0mail;
 https://github.com/mw00/project-maya; MIT License, Copyright (c) the Project Maya contributors): the decision rule
 (`copy_part_auto`, `kAutoPartMin` in src/ds4/ds4_prompt_mem.hpp) and its test block (tests/ds4_prompt_mem_test.cpp)
 are the PR's, and src/ds4/ds4_model.cu's `copy_experts` wiring (the budget, the start line and the flow's DMA of the
 copies) adapts the PR's hunks to this tree - opt-in behind `SAGUARO_DS4_COPY_PART=1`, default off, where upstream's
 is on with `--mmap-experts auto`.
+
 GLM-5.3-Flash's prompts on Pascal: src/kernels/cuda/glm_batch.cu's register-tiled FP32 prompt attention
 (mla_attn_f32t_kernel, SAGUARO_GLM_PREFILL_ATTN_TILED) and src/core/glm_prefill.cu's dense projections through MMQ
 (SAGUARO_GLM_PASCAL_MMQ) port mw00/project-maya PRs #1653 and #1650 (autemetry-james; MIT - the Project Maya credit
