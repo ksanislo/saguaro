@@ -244,6 +244,22 @@ std::string vram_free_note() {
     return buf;
 }
 
+// The DFlash2 drafter's "could not be set up, the MTP drafts instead" line, given the load/bind/prepare error: the
+// Flash-Next pack's VRAM figures, or the Qwen4 pack's (smaller - RadixArk's 405 MiB as Q4_0, 222 MiB with the Q4_0
+// selector, the K/V ring 21 MiB, the block buffers scaling with the smaller widths).  geo::kQwen4 is set at load
+// (select_geometry_for_file), before any drafter loads.  Printed with "%s", so the percent signs are literal.
+std::string df2_vram_note(const std::string& e) {
+    return "saguaro generate: --draft dflash2: " + e + ". " +
+        (strata::geo::kQwen4
+            ? "The Qwen4 DFlash2 drafter is smaller than Flash-Next's (the pack 0.4 GiB as Q4_0 or 0.22 GiB with the Q4_0 "
+              "selector, its K/V ring 0.02 GiB, and the block buffers scale with the smaller widths); the Flash-Next "
+              "--vram-reserve-mib 1900 advice is conservative here - a smaller reserve, or a smaller --max-context, usually keeps it. "
+              "The MTP drafts instead.\n"
+            : "It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring 0.25 GiB, a draft head 0.2 GiB); "
+              "--vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5% of its experts to the CPU), or a smaller "
+              "--max-context. The MTP drafts instead.\n");
+}
+
 // SAGUARO_ELASTIC_SLOTS (read once; off by default): the --batch slot sessions keep only their sequence state and borrow
 // the stage's RoPE table ("lean"), and with "1" their K/V and indexer arrays are also reserved, not backed, and grow with
 // the conversation from a per-card budget of SAGUARO_ELASTIC_SLOTS_MIB (default 1024), in steps of
@@ -1029,8 +1045,9 @@ struct Options {
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
     std::string mtp_draft_vocab;
-    /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
+    /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which stays loaded as the fallback.  Needs --mtp, --spec and a native pack; a missing pack falls back to the MTP.
+    /// Qwen3.8-Flash-Next's pack; Qwen4-35B-A3B (RadixArk's pack) needs SAGUARO_DF2_QWEN4=1 (DESIGN-qwen4-dflash2.md).
     std::string draft, draft_model;
     double draft_conf = 0.0;   ///< --draft-conf P: with --draft dflash2 the window ends where the product of the selector's probabilities falls below P (replaces --spec-min-p)
     int draft_cap = 0;   ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = by card class, see where the drafter loads)
@@ -3631,12 +3648,23 @@ int main(int argc, char** argv) {
         }
         }
     }
-    // Qwen4-35B-A3B: the MTP drafter is its own block (--mtp <GGUF>, or tools/mtp_from_gguf.py's folder);
-    // DFlash2 is Flash-Next's
+    // Qwen4-35B-A3B: the MTP drafter is its own block (--mtp <GGUF>, or tools/mtp_from_gguf.py's folder).  DFlash2 is
+    // Flash-Next's by default; SAGUARO_DF2_QWEN4=1 opts the Qwen4 block drafter in (RadixArk's pack, the block-input taps,
+    // the causal block mask - DESIGN-qwen4-dflash2.md), under the same gates the Flash-Next path uses.  A build without
+    // the drafter (SAGUARO_HAVE_DFLASH2 undefined: Metal, SYCL) keeps refusing whatever the switch says.
     if (strata::geo::kQwen4 && o.draft == "dflash2") {
+#if defined(SAGUARO_HAVE_DFLASH2)
+        static const bool df2_qwen4 = [] { const char* e = std::getenv("SAGUARO_DF2_QWEN4"); return e != nullptr && e[0] == '1'; }();
+        if (!df2_qwen4) {
+            std::fprintf(stderr, "saguaro generate: --draft dflash2 is not available for Qwen4-35B-A3B: "
+                                 "the MTP drafts (SAGUARO_DF2_QWEN4=1 opts the block drafter in)\n");
+            o.draft.clear();
+        }
+#else
         std::fprintf(stderr, "saguaro generate: --draft dflash2 is not available for Qwen4-35B-A3B: "
                              "the MTP drafts\n");
         o.draft.clear();
+#endif
     }
     if (!strata::geo::kQwen4 && o.draft == "dmtp") {
         std::fprintf(stderr, "saguaro generate: --draft dmtp is Qwen4-35B-A3B's drafter (the saguaro-qfn-qwen4 build): the MTP drafts\n");
@@ -6796,9 +6824,7 @@ int main(int argc, char** argv) {
 #endif
                     }
                 } else {
-                    std::fprintf(stderr, "saguaro generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM (the pack 0.76 GiB, its buffers and K/V ring "
-                                         "0.25 GiB, a draft head 0.2 GiB); start with --vram-reserve-mib 1900 to keep it (the expert cache then gives up about 2.5%% "
-                                         "of its experts to the CPU), or a smaller --max-context. The MTP drafts instead.\n", err.c_str());
+                    std::fprintf(stderr, "%s", df2_vram_note(err).c_str());
                 }
             } else {
                 std::fprintf(stderr, "saguaro generate: --draft dflash2 is off: %s; the MTP drafts instead\n", why);
@@ -28469,7 +28495,10 @@ vs.d_skip_usage = gs.d_skip_usage;
 #if defined(SAGUARO_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            // Qwen4's DFlash2 pack reads the block-input taps (the next layer's attention mix - set_taps_mix, Strata's /
+            // SGLang's DFLASH style); Flash-Next's reads the layer outputs (set_taps).  The pack family follows the target's shape.
+            if (strata::geo::kQwen4) prefill.set_taps_mix(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            else prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
         }
         if (use_dm) {   // the drafter's context: the prompt's tail its windows read (post_next_hc_mix taps)
@@ -28834,7 +28863,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         vh.n_slots = xcache.slots();
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(SAGUARO_HAVE_DFLASH2)
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        // Qwen4's DFlash2 pack reads the block-input taps (set_taps_mix); Flash-Next's the layer outputs (set_taps).
+        if (use_df2) { if (strata::geo::kQwen4) ver.set_taps_mix(df2.tap_layers()); else ver.set_taps(df2.tap_layers()); }
         if (use_dm) ver.set_taps_mix(dm.tap_layers());
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
@@ -28852,15 +28882,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             use_df2 = false;
         }
         if (use_df2 && !df2.bind(wt, &native_head, o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab, err)) {
-            std::fprintf(stderr, "saguaro generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
-                                 "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
-                                 "to the CPU). The MTP drafts instead.\n", err.c_str());
+            std::fprintf(stderr, "%s", df2_vram_note(err).c_str());
             use_df2 = false;
         }
         if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
-            std::fprintf(stderr, "saguaro generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
-                                 "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
-                                 "to the CPU). The MTP drafts instead.\n", err.c_str());
+            std::fprintf(stderr, "%s", df2_vram_note(err).c_str());
             use_df2 = false;
         }
         if (use_df2) std::fprintf(stderr, "saguaro generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), the MTP layer stays as the fallback\n", o.draft_model.c_str(), df2.ms_capture);
