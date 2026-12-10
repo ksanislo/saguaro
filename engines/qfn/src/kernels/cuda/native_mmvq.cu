@@ -3612,7 +3612,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
         static const bool wide = il_env_on("SAGUARO_MMVQ_IL_WIDE");
         if (!wide) return 0;
         if (type == 11 && !il_q3k_on()) return 0;
-        if (type == 8 && !sm61_q8il_on()) return 0;   // SAGUARO_SM61_Q8IL=0: Q8_0 keeps native_mmvq's kernels
+        if (type == 8 && !sm61_q8il_on()) return 0;   // SAGUARO_SM61_Q8IL off (1.3.6 default; =1 opts in): Q8_0 keeps native_mmvq's kernels
         for (const Il58Arch& a : kIl58Arch)
             if (a.cc == cc)
                 for (size_t i = 0; i < a.n; ++i)
@@ -3630,7 +3630,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
         return 0;
     }
     if (type == 11 && !il_q3k_on()) return 0;   // SAGUARO_MMVQ_IL_Q3K=0: Q3_K keeps native_mmvq's kernels
-    if (type == 8 && !sm61_q8il_on()) return 0;   // SAGUARO_SM61_Q8IL=0: Q8_0 keeps native_mmvq's kernels
+    if (type == 8 && !sm61_q8il_on()) return 0;   // SAGUARO_SM61_Q8IL off (1.3.6 default; =1 opts in): Q8_0 keeps native_mmvq's kernels
     const IlRows* t = kIlRowsShared;
     size_t n = sizeof(kIlRowsShared) / sizeof(IlRows);
     static const bool own120 = il_env_on("SAGUARO_MMVQ_IL_120");   // 147-verify: =0 gives a big 12.0 card the shared table again
