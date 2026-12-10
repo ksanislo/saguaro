@@ -191,6 +191,10 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+  # lp1-loop-adapter: the Looped adapter's host-side units (think gating, cache keys, mode isolation) - CPU only
+  add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
+  target_include_directories(loop_adapter_test PRIVATE include)
+  add_test(NAME loop_adapter_test COMMAND loop_adapter_test)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
@@ -667,6 +671,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu src/kernels/cuda/fused_gr_qwen4.cu
                           src/kernels/cuda/cvec.cu
+                          src/kernels/cuda/loop_adapter.cu
                           src/kernels/cuda/qsa_decode_attn.cu src/kernels/cuda/qsa_decode_attn_qwen4.cu
                           src/kernels/cuda/qsa_prompt_attn.cu src/kernels/cuda/qsa_prompt_attn_qwen4.cu
                           src/kernels/cuda/fused_gdn.cu
@@ -681,7 +686,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
-  target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact ${_strata_gpu_blas_target})
   # BasinKV (ported from PolyStrata, src/basinkv/): the pool's GPU tests - Quest/Sphere index parity, the
   # Radix Top-K + successor co-fetch + LRS eviction bijection, short-context bit-identicality, INT8/WHT-INT4
   # UVA & non-UVA gather, CUDA graph replay across block boundaries, truncate & export/import, and the QSA
