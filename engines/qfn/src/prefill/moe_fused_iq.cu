@@ -1196,6 +1196,8 @@ struct DevInfo {
     bool done = false, ok = false;
     bool w12 = false;   // gfx12 (RDNA4): the native kernels only - the Q2_0 pack's (moe_fused.cu) are not ported there
     bool t75 = false;   // Turing (SAGUARO_PF_FUSED_SM75): the Q2_0 / Q2_0 layers only (what was set up and checked there)
+    bool t75_iq = false;  // Turing: the codebook formats' gate/up set up at 2 warps a row (the 4-warp ones do not fit
+                          // 64 KB) - the IQ packs' prompt experts on the int8 tensor cores (097a4628a's idea, #340)
     bool s120 = false;  // compute capability 12.0 (sm120_series.hpp): the default for the formats measured there
     int sms = 0, occ = 1;
 };
@@ -1310,6 +1312,16 @@ const DevInfo& dev_info() {
     if (major < 8) {   // Turing: the canonical Q2_0 pack's kernels (the codebook formats' do not fit 64 KB at 4 warps a row)
         d.t75 = true;
         d.ok = setup_one<T_Q2_0, true>(occ) && setup_one<T_Q2_0, false>(occ);
+        // 097a4628a's idea (PolyStrata #340): the codebook formats' gate/up on the int8 tensor cores at 2 warps a row,
+        // which fits the 64 KB budget (IQ2_S, the largest, 53,760 B; the 4-warp ones do not) - the IQ packs' prompt
+        // experts, opt-in with the same SAGUARO_PF_FUSED_SM75.  The down stays IQ4_NL / Q2_0 (IQ4_NL fits at both
+        // widths).  Only when the Q2_0 path itself is up, so a device that cannot run the fused path runs none of it.
+        if (d.ok) {
+            d.t75_iq = setup_ww<T_IQ2_XXS, true, 2>(occ) && setup_ww<T_IQ2_XS, true, 2>(occ) &&
+                       setup_ww<T_IQ2_S, true, 2>(occ) && setup_ww<T_IQ3_XXS, true, 2>(occ) &&
+                       setup_ww<T_IQ3_S, true, 2>(occ) && setup_ww<T_IQ4_XS, true, 2>(occ) &&
+                       setup_one<T_IQ4_NL, false>(occ);
+        }
         d.occ = d.ok ? occ : 1;
         cudaGetLastError();
         return d;
@@ -1430,7 +1442,13 @@ bool native_supported(int gu_type, int d_type) {
     if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS && !(gu_type == T_Q2_0 && strata::core::kGfx12PromptDefaultsOn)) return false;
     const DevInfo& d = dev_info();
     if (!d.ok || !d_covered_on(d_type, d)) return false;
-    if (d.t75 && (gu_type != T_Q2_0 || d_type != T_Q2_0)) return false;
+    // Turing: the Q2_0 pack's Q2_0 / Q2_0, and (SAGUARO_PF_FUSED_SM75, set up at 2 warps a row) the IQ packs'
+    // codebook gate/up with IQ4_NL / Q2_0 down - 097a4628a's idea (PolyStrata #340)
+    if (d.t75) {
+        const bool gu_ok = gu_type == T_Q2_0 || (d.t75_iq && gu_covered(gu_type));
+        const bool d_ok = d_type == T_Q2_0 || (d.t75_iq && d_covered(d_type));
+        if (!gu_ok || !d_ok) return false;
+    }
     if (env < 0) return d.w12;
     return requested() || d.w12;
 }
@@ -1529,7 +1547,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         return;
     }
 #endif
-    const int ww = pick_ww(n, n_expert);
+    int ww = pick_ww(n, n_expert);
+    // Turing: the codebook formats are set up at 2 warps a row only (the 4-warp ones do not fit 64 KB of shared
+    // memory), so they always run at 2 - 097a4628a's idea (PolyStrata #340).  Q2_0 keeps pick_ww (both widths up).
+    if (d.t75 && d.t75_iq && g.gu_type != T_Q2_0 && gu_covered(g.gu_type)) ww = 2;
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
     // ones inside a larger item end at once
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);

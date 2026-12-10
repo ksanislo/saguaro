@@ -22,8 +22,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 ### Saguaro 1.3.6 (unreleased)
 
 - **Fixed: on a small desktop card (12 GB or less) the setup's `--vram-reserve-mib` left the expert pool nothing and serve exited.** The display rule wrote 3072 MiB whatever the card's size: on an RTX 3070 8 GB with the desktop on it (5 GiB already in use) the engine saw ~3 GiB free, the reserve took it all, `--expert-cache auto` gave 0 slots and serve's verify - which needs the profile-filled VRAM expert tier - exited 1. The setup now writes 1536 MiB where every card is 12 GB or less (the 3070 ran with 1350 and ~650 MB free; 300 left it 3-50 MB) - the hosts it was measured on (16 GB and up: T4, RX 9070 XT, P40) keep their written values - and the engine's auto sizing, when a reserve leaves the tier no slot at all (a given one included), shrinks the reserve to what leaves the working cache, said in one line naming `--vram-reserve-mib` and the number that fits; the cache's size changes no output bit, so no answer moves.
-
-### Saguaro 1.3.6 (unreleased)
+- **Qwen4 on a T4 (sm_75): the IQ packs' prompt experts can run on the int8 tensor cores (`SAGUARO_PF_FUSED_SM75=1`, default off).** The fused int8 prompt path (moe_fused_iq.cu) covered only the Q2_0 pack on Turing - "the codebook formats' do not fit 64 KB at 4 warps a row" - so Qwen4's UD-IQ2 / UD-IQ3 packs' prompt experts stayed off the fused path on the T4. They now run at 2 warps a row, which fits the 64 KB budget (IQ2_S, the largest, 53,760 B), on the m8n8k16 int8 MMAs - a port of PolyStrata 097a4628a's (#340) `--prompt-int8` Turing unlock, credited in NOTICE.md. Numerics-changing (the int8 tensor-core products round differently): opt-in, and the manager's card A/B (top-1 agreement vs the FP16 path on our packs, the KL gate, prompt tok/s) decides the default. The Q2_0 pack's path and every other card are unchanged.
 
 ### Saguaro 1.3.5 (2026-12-09)
 
