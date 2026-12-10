@@ -156,6 +156,60 @@ phase; each is reversible in the one function that owns it):
 Tests: `solo_in_place_test` (57 checks) under c++17 and c++20 - see the run results at the end. The CUDA sm_75
 build and `tools/check_hip_compat.py` are in the final section.
 
-## P3 - engine+server: every request to a slot (to come)
+## P3 - engine+server: every request to a slot from the start; the solo-vs-slot split retired
+
+Where the driver lives (the plan's contradiction, resolved): the brief named `engines/qfn/serve/server.py` and
+`tools/saguaro/extract_qfn_engine.py`, but neither is on this branch - commit `3b064de7d9` deleted them, and
+`serve/qfn_engine.py`'s own docstring and the plan's P3 ("serve/qfn_engine.py is hand-maintained: edit it directly")
+name `serve/qfn_engine.py` as the source of truth. That is the file edited here.
+
+What changed (serve/qfn_engine.py):
+
+- **`generate_batched`**: every request is a `BGEN` into a free slot from its first token (`pick_slot`: the slot
+  holding the prompt's start, else an empty one, else the least recent). The solo phase - a lone request read as
+  `GEN`/`GENI` on the control lines in the main context - is gone for requests; a slot that is the only active one
+  decodes at solo speed in place (the engine's `SAGUARO_SOLO_IN_PLACE`, P2), and a second conversation arriving
+  drops it back to the batch windows in place. The mid-reply promotion (a waiting request `BSTOP`ing a slot back to
+  the solo path) is gone with it.
+- **Retired** (the solo-vs-slot routing and its bookkeeping): `main_held` and every write to it; `_may_go_solo` and
+  the go-solo-again counter `SOLO_AGAIN_MAX`/`SOLO_AGAIN_MIN_LEFT` - and with them the only read of
+  `SAGUARO_PARALLEL_SOLO`; `_solo_to_slot` / `_slot_holding` (the solo<->slot moves); `SLOT_KEEP_MIN_TOKENS`
+  (`SAGUARO_SLOT_KEEP`'s solo-turn rule); and the server's reads of `SAGUARO_SLOT_SOLO` / `SAGUARO_SLOT_KEEP`.
+- **Kept**: the slot-holding routing (`pick_slot` + `slot_held` - a conversation's next request resumes in the slot
+  that holds it, the read-stall fix); the batch-admit fallback's main-context leg (below); and the engine's own
+  `SAGUARO_SLOT_KEEP` (an admission resumes a conversation in the slot that holds it rather than the old way's
+  main-context read) and `SAGUARO_SLOT_SOLO` (the outgoing conversation is not parked when a slot holds it) - both
+  admission/park optimisations that support the one-mode world, both still engine-read and `ENGINE_CHECKED`.
+- **The engine needed no P3 change**: the P1 inventory found every item the plan lists already slot-side (or the
+  server-side routing itself). The main context's decode loop survives only as the `--batch 0` engine's path and
+  the BGEN admission's prompt read (`GEN 1` -> `copy_to_slot`), neither a decode home a request moves between. The
+  `GEN` path and the shared drafter (`park_draft`) stay for slotless engines and the fallback.
+
+**Design choice (the plan: "stop and report if a phase needs a design choice")** - the batch-admit fallback is
+KEPT, not retired, and this is reported rather than asked (the session is unattended). A memory-refused admission
+(`BADM <slot> 0 ram|solo` - no RAM to pin the slot's context, or no VRAM / no slot budget) still continues the
+request in the solo session when nothing else decodes (1.3.4's Paul's-P40 fix: every conversation over ~130K on one
+24 GB card used to end there with its one token and finish length). It is the main-context path's one remaining use
+for a request - an emergency home for a conversation too big for any slot, not a routing choice. Retiring it would
+fail exactly those conversations. If the one-mode world should retire it too, that is a separate change with a card
+run behind it.
+
+Tests (serve, CPU, against fake engines speaking the compiled engine's lines):
+
+- `test_slot_solo.py` - rewritten to pin the new rule: every request goes to a slot (`BGEN`), two alternating chats
+  settle in their own slots (each later turn resuming where its slot left off), no request ever takes the main
+  context (no `GEN` line), and a request that ends early leaves the engine in step (the slot freed at its `BDONE`,
+  the control lock released).
+- `test_batch_admit_fallback.py` - the fallback's refusal -> solo-session continuation still passes; the
+  `other_held`/`main_held` parameters and the `SAGUARO_SLOT_SOLO`/`SLOT_KEEP` env patches are gone with the routing
+  they pinned.
+- `test_turn_metrics.py` - `test_solo_turn` now pins a lone conversation in slot 0 with the slot leg's figures (the
+  BRA's staging as `restore_ms`, the slot's own drafts, the BRA's read time less its staging); the no-op env patch
+  is gone.
+- `test_priority.py` - the batch driver's RESUME figure (`test_the_batch_driver_keeps_its_resume_figure`, renamed
+  from `..._batch_solo_driver_...`): the fake now speaks the old-way `BGEN` read (RESUME/PP/T/DONE on the control
+  lines, then the slot's BT/BDONE), so the figure `_control` parses still reaches `StrataEngine.reused` before the
+  continued line's first item.
+- `test_qfn_read_beats.py`, `test_qwen4_yield.py` - the no-op `SAGUARO_SLOT_SOLO`/`SLOT_KEEP` env patches removed.
 
 ## P4 - docs, changelog, the manager's card list (to come)

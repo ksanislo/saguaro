@@ -7,7 +7,6 @@ The real QFN driver + the real Service, against a fake engine speaking the compi
 import contextlib
 import io
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -80,9 +79,6 @@ class Qwen4LiveReadRate(unittest.TestCase):
         script = Path(self.tmp.name) / "fake_q36.py"
         script.write_text(FAKE, encoding="utf-8")
         real = QE.subprocess.Popen
-        env = mock.patch.dict(os.environ, {"SAGUARO_SLOT_SOLO": "0", "SAGUARO_SLOT_KEEP": "0"})
-        env.start()
-        self.addCleanup(env.stop)
         with mock.patch.object(QE.subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.eng = _qfn_engine_class()("saguaro-qfn", ["--batch", "4"])
