@@ -69,21 +69,21 @@ branch by FIX-REPORT `128974084`; this audit's base predates the fixes, so the r
 
 | Path (file:line) | Device passes | Host selection | (a) image guard | (b) smem | Verdict |
 |---|---|---|---|---|---|
-| `block_scores_tc_kernel` qsa_select.cu:247 (mma_tf32 helper :235 traps <800) | ≥800 TC; <800 trap | `qsa_block_scores_tc` :2143, device CC ≥8 (:2195 falls back to sm75 kernel) | **B on base**: device gate only; stale compute_75 image → trap. **fixed-on-branch** (`image_arch.hpp` `sm80_kernel` guard) | 48.75 KB dyn + `cudaFuncSetAttribute` :2237 ✓ | B (base) / fixed |
-| `block_scores_sm75_kernel` qsa_select.cu:387 (s75_mma :366 traps <750) | 750 m8n8k4; <750 trap | opt-in `SAGUARO_SELECT_SM75=1`, device (major>7 ∥ (7,≥5)) | A for ≥75 images (real 750 body); stale <75 image → trap (cross-build only) | small | A/B |
+| `block_scores_tc_kernel` qsa_select.cu:247 (mma_tf32 helper :236, trap :238, <800) | ≥800 TC; <800 trap | `qsa_block_scores_tc` :2143, device CC ≥8 (:2195 falls back to sm75 kernel) | **B on base**: device gate only; stale compute_75 image → trap. **fixed-on-branch** (`image_arch.hpp` `sm80_kernel` guard) | 48.75 KB dyn + `cudaFuncSetAttribute` :2237 ✓ | B (base) / fixed |
+| `block_scores_sm75_kernel` qsa_select.cu:386 (s75_mma :365, trap :371, <750) | 750 m8n8k4; <750 trap | opt-in `SAGUARO_SELECT_SM75=1`, device (major>7 ∥ (7,≥5)) | A for ≥75 images (real 750 body); stale <75 image → trap (cross-build only) | small | A/B |
 | `qsa_block_topk_cluster` qsa_select.cu:2286 (cluster kernel, traps <900 :1763) | ≥900 | device ≥9 **and** `fa.ptxVersion ≥ 90` **and** `fa.binaryVersion ≥ 90` (:2307) + occupancy | **C** ✓ | opt-in + attr ✓ | C |
-| `prompt_attn` `launch_i8` qsa_prompt_attn.cu (kernel :584; `cp_async16` :564 traps <800 but the <800 device pass uses `Smem2T` register staging, never calls it; `mma16816` :64 traps <750) | 800 cp.async pipeline; 750 register staging; <750 trap | device CC gate, cc < 70 rejected (:2485) | **A for ≥75 images** (750 image on sm_80+ = register staging, correct); stale <75 image → trap (cross-build only; arch fix prevents <75 images on 75+ cards) | attr ✓ | A |
+| `prompt_attn` `launch_i8` qsa_prompt_attn.cu (kernel :584; `cp_async16` :564 traps <800 but the <800 device pass uses `Smem2T` register staging, never calls it; `mma16816` :64 traps <750) | 800 cp.async pipeline; 750 register staging; <750 trap | device CC gate, cc < 70 rejected (:2483) | **A for ≥75 images** (750 image on sm_80+ = register staging, correct); stale <75 image → trap (cross-build only; arch fix prevents <75 images on 75+ cards) | attr ✓ | A |
 | `prompt_attn_i8v3_kernel` qsa_prompt_attn.cu:1222 (imma16832 :1164 traps <800) | ≥800 INT8 v3; <800 trap | opt-in `SAGUARO_PROMPT_ATTN_IMMA=1`, device cc ≥8 && !turing (:2542) | **B on base**; **fixed-on-branch** (guard at :2553-2555 — **H-1** at that branch's review: not HIP-guarded; since HIP-guarded there by `128974084`) | attr ✓ | B (base) / fixed |
-| `gr_upmix` prefill/kernels.cu:2544 (body ≥800, **empty below** → silent garbage) | ≥800; <800 empty | `gr_upmix` :2564 device major ≥8 | **B on base**; **fixed-on-branch** | static ~40 KB | B (base) / fixed |
+| `gr_upmix` prefill/kernels.cu:2544 (body ≥800, **empty below** → silent garbage) | ≥800; <800 empty | `gr_upmix` :2565 device major ≥8 | **B on base**; **fixed-on-branch** | static ~40 KB | B (base) / fixed |
 | `expert_kernel` (MoE) prefill/moe_fused.cu:229 (800/750 tiers) | 800/750 | host checks `fa.ptxVersion ≥ (cc≥80 ? 80 : 75)` (:655) + 56.25 KB GU opt-in + occupancy | **C** ✓ | attr ✓ | C |
 | `native_kernel` (MoE IQ) prefill/moe_fused_iq.cu:159 (800/750 tiers, `ASTAGES_DEV`) | 800/750 | host checks `fa.ptxVersion ≥ 75` (:1220) + device major ≥8 (or Turing opt-in) | **C-ish** ✓ (stale 75 image runs the real 750 tier; host passes 4-stage smem but the 750 path uses 2 — wasteful, correct) | attr ✓ | C |
-| `gdn_rec_kh_kernel` prefill/kernels.cu:759 (`STRATA_GDN_CP_ASYNC` ≥800, plain copy below — real fallback) | 800/750 | `gdn_keyhead_ok` :861 device ≥8 or sm75 opt-in + occupancy | **A** ✓ | attr ✓ | A |
+| `gdn_rec_kh_kernel` prefill/kernels.cu:758 (`STRATA_GDN_CP_ASYNC` ≥800, plain copy below — real fallback) | 800/750 | `gdn_keyhead_ok` :861 device ≥8 or sm75 opt-in + occupancy | **A** ✓ | attr ✓ | A |
 | `gr_down_multi`/`gr_down_staged` fused_gr.cu:313/979 (`cp_async16` :931 ≥800, float4 copy below) | 800/750 | per-device | **A** ✓ | multi 80 KB dyn, opt-in-capped + attr :1086-1118 ✓; staged ~10 KB/token + attr past 48 KB :1120-1134 | A |
 | `qsa_attend_kernel` qsa.cu:676 | opt-in per device, runtime limit checked | ✓ | attr ✓ | C |
-| `sampler_greedy_cluster_kernel` sampler.cu:220 (traps <900) | ≥900 | device ≥9 + `ptxVersion ≥ 90` + `binaryVersion ≥ 90` (:1221) + occupancy | **C** ✓ | — | C |
-| verify PDL `gpu_stamp_kernel` verify_kernels.cu:1731 | ≥900 | device ≥9 + ptx/binary ≥90 (:1733, :1761) + env | **C** ✓ | — | C |
+| `sampler_greedy_cluster_kernel` sampler.cu:219 (traps <900) | ≥900 | device ≥9 + `ptxVersion ≥ 90` + `binaryVersion ≥ 90` (:1221) + occupancy | **C** ✓ | — | C |
+| verify PDL `gpu_stamp_kernel` verify_kernels.cu:1661 (host gate :1731) | ≥900 | device ≥9 + ptx/binary ≥90 (:1733, :1761) + env | **C** ✓ | — | C |
 | `score_kernel` (native_qsa_score) :57 (800 ldmatrix/mma, <800 F32) | both real | test-only path | **A** ✓ | — | A |
-| `gemm_iq_f16_grouped`/`w2` iq_kernels.cu:6175/6393 (wmma ≥700, empty on Pascal pass) | ≥700; <700 empty | device major ≥7 + opt-in 83 KB/device | B for <70 images (cross-build only); sm_86: 83 < 99 ✓ | attr ✓ | B (edge) |
+| `gemm_iq_f16_grouped`/`w2` iq_kernels.cu:6176/6392 (wmma ≥700, empty on Pascal pass) | ≥700; <700 empty | device major ≥7 + opt-in 83 KB/device | B for <70 images (cross-build only); sm_86: 83 < 99 ✓ | attr ✓ | B (edge) |
 | W4A4 probe prefill/mmq_nvfp4_w4a4.cu:39 | probe kernel at runtime | probe + fallback to W4A8 | **C** ✓ | — | C |
 | MMQ int8 (fetched `ggml-cuda/mmq.cuh` @ pin) | upstream | gated by qfn `dev_info`/ptxVersion where applicable | compiled as `strata_mmq` (§6); upstream sources, not re-audited line-by-line | — | note |
 | `block_scores_wmma_kernel` (HIP gfx12) | AMD only | not an NVIDIA path | — | — | n/a |
@@ -94,7 +94,7 @@ The plan says "src/glm"; no such directory exists — treated as the top-level e
 
 | Path (file:line) | Device passes | Host selection | (a) | (b)/(c) | Verdict |
 |---|---|---|---|---|---|
-| `mla_attn_mma_kernel` glm_batch.cu:1499 (mma m16n8k8 ≥800, **no-op below**) | ≥800; <800 no-op | `tc_ok==3`, device major ≥8 + `fits()` opt-in | B (silent) | 71.5 KB dyn + attr ✓; sm_86: 71.5 < 99 ✓ | B |
+| `mla_attn_mma_kernel` glm_batch.cu:1499 (mma.sync m16n8k16 ≥800 :1489, **no-op below**) | ≥800; <800 no-op | `tc_ok==3`, device major ≥8 + `fits()` opt-in | B (silent) | 71.5 KB dyn + attr ✓; sm_86: 71.5 < 99 ✓ | B |
 | `mla_attn_tc`/`tc2`/`tc_reg`/`v70` glm_batch.cu (wmma ≥700 / m8n8k4 ≥700, no-op on Pascal pass) | 700-799 / ≥800 | `tc_ok` 1/2, `v70_ok` major==7 | A within tier | tc 91 KB fits sm_86 (99) ✓; tc_reg 58 KB < 64 (T4) ✓ | OK |
 | `dsa_score_tc_kernel` glm_batch.cu:2461 (wmma ≥700, empty on Pascal pass) | ≥700 | device major ≥7 + opt-in | B for <70 images | 51 KB + attr ✓ | B (edge) |
 | `index_score_wmma_kernel` glmd_batch.cu:341 (wmma ≥700, trap on Pascal pass :347) | ≥700; <700 trap | `sw_attr_ok` :1658: opt-in ≥ 80.5 KB + attr + `cudaFuncGetAttributes` + static+dyn ≤ optin | B for <70 images (trap); sm_86: 80.5 < 99 ✓ | attr ✓ | B (edge) |
@@ -102,7 +102,7 @@ The plan says "src/glm"; no such directory exists — treated as the top-level e
 | `mla_split_mma_kernel` glm_fast.cu:3534 (body ≥800, **empty below**) | ≥800; <800 empty | `mla_mma_on` :6563, device major ≥8 + opt-in `MLA_MMA_SMEM` 43 KB | B (silent) | attr ✓ | B |
 | DSA indexer single-call (glm_dsa_indexer.cuh, `mma16816` :620 traps <800 :622) | ≥800; <800 trap | cap device major ≥8; opt-in `SAGUARO_GLM_DSA_INDEXER` | B (trap) | — | B |
 | pdsa score/select (glm_prompt_dsa.cuh: `cp_async16` :91, mma/ldmatrix trap <800 :118-127) | ≥800; <800 trap | `device_ok()` glm_prompt_dsa_engine.cuh:21: device major ≥8 + opt-in ≥ 149 KB → **auto-disabled with message on sm_86/89/120** (149 > 99); enabled on sm_80/90 | B (trap) on sm_80/90 with stale image; guarded off on sm_86/89 | 149 KB | B (guarded off) |
-| `q4k_mv_kernel` glm_dense_mv.cuh:151 (cp.async, trap <800) | ≥800; <800 trap | cap device major ≥8 (:391) + opt-in 144-160 KB → **auto-disabled on sm_86/89/120**; enabled sm_80/90 | B (trap) on sm_80/90 with stale image; guarded off on sm_86/89 | 144-160 KB | B (guarded off) |
+| `q4k_mv_kernel` glm_dense_mv.cuh:142 (cp.async, trap :144 <800) | ≥800; <800 trap | cap device major ≥8 (:391) + opt-in gate + message `launch_t` :333-352 (144-160 KB) → **auto-disabled on sm_86/89/120**; enabled sm_80/90 | B (trap) on sm_80/90 with stale image; guarded off on sm_86/89 | 144-160 KB | B (guarded off) |
 | exl3 `tc::mma16816` exl3.cu:1663 (**no-op below 800**) | ≥800; <800 no-op | `mma_supported()` :3587, device major ≥8 | B (silent) | — | B |
 | exl3 decode `mv_kernel`/`moe_gate_up`/`moe_down`/`win_gu`/`win_down` exl3.cu:803/995/1032/1116/1160 (`EXL3_TC` ≥800 vs `dot4_acc` F32 **same body**) | ≥800 TC; <800 CUDA cores | `use_legacy()` :2989 major < 8 → v1.1.8 legacy kernels | **A** ✓ | — | A |
 | exl3 `EXL3_WM70` wmma tier (700-799) | 70/75 | `wmma_now` major == 7 | ✓ | — | OK |
@@ -117,15 +117,15 @@ The plan says "src/glm"; no such directory exists — treated as the top-level e
 | `sparse_attn_mma_kernel` :2416 (BF16 mma+ldmatrix ≥800, **no-op below**) | ≥800; <800 no-op | `attn_mma_now` :5090, device major ≥8 | B (silent) | ~25.5 KB static ✓ | B |
 | `sparse_attn_v7_kernel` :4549 (wmma ≥700, trap <700) | 700-749 | `attn_v7_now` :5020, major==7 + opt-in | ✓ (Volta-only) | 93 KB opt-in; sm_70 has 96 KB ✓ | OK |
 | `sparse_attn_v7t4_kernel` :4783 (wmma ≥700, trap) | 750 | `:5044` major==7 + opt-in | ✓ (T4-only) | 58 KB; `static_assert ≤ 64 KB` ✓ | OK |
-| `set_tc_kernel` ds4_iq.cu:1234 / `mx_set_tc_kernel` ds4_gguf.cu:1008 (wmma ≥700, trap <700 :1013/:1240) | ≥700; <700 trap | `tc_ok()` ds4_iq.cu:1573, ds4_gguf.cu:1384 (device major ≥7 :1402) | B for <70 images (trap) | static tiles ~15 KB ✓ | B (edge) |
-| PDL ds4_pdl.cuh (`pdl_wait`/`pdl_trigger` ≥900, no-op below) | ≥900 | `pdl_on()` :3937 device major ≥9 | cross-image safe: no trigger → dependent launch waits for completion ✓ | — | OK |
+| `set_tc_kernel` ds4_iq.cu:1234 / `mx_set_tc_kernel` ds4_gguf.cu:1009 (wmma ≥700, trap <700 :1013/:1240) | ≥700; <700 trap | `tc_ok()` ds4_iq.cu:1573, ds4_gguf.cu:1384 (device major ≥7 :1401) | B for <70 images (trap) | static tiles ~15 KB ✓ | B (edge) |
+| PDL `pdl_on()` ds4_kernels.cu:3937 (device-side `pdl_wait`/`pdl_trigger` ds4_pdl.cuh:19/:24, ≥900, no-op below) | ≥900 | device major ≥9 | cross-image safe: no trigger → dependent launch waits for completion ✓ | — | OK |
 | markov/wait_seq/helper_take/pcie nanosleep guards | ≥700 | ✓ | — | — | OK |
 
 ### 3.4 src/ik2
 
 | Path (file:line) | Device passes | Host selection | (a) | (b)/(c) | Verdict |
 |---|---|---|---|---|---|
-| `attn_flash_f16_kernel` ik2_kernels.cu:1366 (mma16816 800/750 tiers, traps <750 :1107/:1110/:1114; cp_async traps <750 :1116/:1117) | ≥800 / 750 / trap | `need_class(75)` :7957 + per-device attr | B (trap) for <750 images | kFaSmem 86 KB (sm_80+ opt-in attr :7966) / kFaSmem75 52 KB / Tv,Tu 64 KB; sm_86: 86 < 99 ✓, 1 CTA/SM (kFaNW comment aware) | B (edge) |
+| `attn_flash_f16_kernel` ik2_kernels.cu:1366 (mma16816 800/750 tiers, traps <750 :1107/:1110/:1114; cp_async traps <750 :1116/:1117) | ≥800 / 750 / trap | `need_class(75)` :7947 + per-device attr | B (trap) for <750 images | kFaSmem 86 KB (sm_80+ opt-in attr :7957) / kFaSmem75 52 KB / Tv,Tu 64 KB; sm_86: 86 < 99 ✓, 1 CTA/SM (kFaNW comment aware) | B (edge) |
 | WG variant (`wgmma` :1274-1320, traps without `__CUDA_ARCH_FEAT_SM90_ALL`) | 90a | `fa_wgmma()` :7918, device `major == 9` **only** | **B, not fixable by a version check** — host API cannot distinguish sm_90 from sm_90a; a Hopper build without 90a run on Hopper traps. Needs a probe kernel (pattern: `w4a4_probe_kernel`) | — | B |
 | expert tiers `arch_class()` :7748 (scalar 60 / mma884 70 / TC 75+; mma884 traps <700 :1135) | 60/70/75/80 | device CC → class gate :7798 | B for <700 images (trap) | — | B (edge) |
 | fp8 KV (`f32_to_e4m3fn` ≥890 intrinsic, bit-manipulation fallback below) | 890 / software | opt-in `SAGUARO_IK2_KV=fp8` | **A** ✓ (works sm_80-88 via software conversion) | — | A |
@@ -180,10 +180,10 @@ Every >48 KB dynamic-smem site was checked against the running arch's limit:
 | maya `mla_attn_mma_kernel` | 71.5 KB | ✓ | `fits()` + attr |
 | maya `index_score_wmma_kernel` | 80.5 KB | ✓ | `sw_attr_ok` + attr |
 | maya pdsa score/select | 149 KB | ✗ → **auto-disabled** on sm_86/89/120 with a message | opt-in ≥ 149 KB gate |
-| maya `q4k_mv_kernel` | 144-160 KB | ✗ → **auto-disabled** on sm_86/89/120 with a message | opt-in gate (glm_dense_mv.cuh:391) |
+| maya `q4k_mv_kernel` | 144-160 KB | ✗ → **auto-disabled** on sm_86/89/120 with a message | opt-in gate + message `launch_t` (glm_dense_mv.cuh:333-352; :391 is the major≥8 gate) |
 | ds4 `index_score_tc_kernel` | 25-50 KB | ✓ | per-QT attr + occupancy |
 | ds4 `sparse_attn_v7` / `v7t4` | 93 / 58 KB | Volta/T4-only (sm_70: 96 KB, T4: 64 KB + `static_assert`) | opt-in + attr |
-| ik2 `attn_flash_f16` | 86 KB (kFaSmem) / 52 KB (kFaSmem75) / 64 KB (Tv,Tu) | ✓ | per-device attr (ik2_kernels.cu:7966) |
+| ik2 `attn_flash_f16` | 86 KB (kFaSmem) / 52 KB (kFaSmem75) / 64 KB (Tv,Tu) | ✓ | per-device attr (ik2_kernels.cu:7957) |
 | ling `mla_dec_wmma` / `_hg` | 82.5 / 60 KB | ✓ | opt-in + attr |
 | hy4 `attn_tc` / `attn_flash` | 57 / 85 KB | ✓ | opt-in + attr |
 | qfn `q8g_kernel` (native_mmvq.cu) | capped 48 KB (`Q8G_MAX_SMEM` :2968, checked :3041) | ✓ | no attr needed |
@@ -203,7 +203,8 @@ All `cp.async` (4/8/16 B) and `ldmatrix` sites checked:
 
 - Shared-memory destinations are 16-B aligned by construction: `__align__(16/32/1024)` declarations, or row pads that
   are multiples of 16 B — ik2 `kFaLd` 136 halves = 272 B; maya `MT_LD` 520 halves = 1040 B; glm_dsa_indexer `kKRow`
-  272 B; `kMlaKs` 584 halves = 1168 B; qfn `AP` 136 halves; maya `MLA_ROW` 520 halves.
+  272 B; `kMlaKs` 584 halves = 1168 B; maya/mm3 `AP` 136 halves (exl3.cu:1661 / mm3_exl3.cu:1258 — no AP constant
+  in qfn's qsa_prompt_attn.cu); maya `MLA_ROW` 520 halves.
 - Global sources are 16-B-multiple strides off 256-B-aligned bases (cudaMalloc / GGUF-aligned).
 - `cp_async16` wrappers trap on <800 device passes where the instruction is unavailable, and every such wrapper's
   caller is either itself ≥800-gated or uses a non-cp.async pipeline on older passes (qfn `launch_i8`'s `Smem2T`).
