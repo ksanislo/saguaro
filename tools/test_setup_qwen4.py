@@ -1070,6 +1070,33 @@ class Qwen4Gpus(unittest.TestCase):
         with self.assertRaises(SystemExit):                                # (past the split's reach)
             self.pick(self.T4_6, gpus="0,1,2,3,4")
 
+    def test_the_rerun_keeps_the_install_gpu_set(self):
+        """plan qfn-ram-tier-overcommit part 3: a --yes re-run keeps the install's own GPU set - any size - unless
+        --gpu/--gpus names cards.  The 1.3.6-rc1 gate's Paul box: a 2x Tesla P40 install on GPU 1 alone was
+        re-picked to both cards ("gpu": [1] -> [1, 0], + layer_split + parallel) because the keep only fired for
+        a multi-card config."""
+        a = args(yes=True)                                   # (the single-card install: the bug's own shape)
+        maya.keep_config_gpus(a, {"gpu": [1]})
+        self.assertEqual(a.gpus, "1")
+        with mock.patch.object(maya, "mem_gb", return_value=(200.0, 190.0)):
+            got = [g["index"] for g in maya.choose_gpus(a, self.P40, maya.QF.MIN_CC, "qwen4")]
+        self.assertEqual(got, [1])                           # (the install's card, not the picker's [0, 1])
+        # the multi-card install: kept (as before)
+        a = args(yes=True)
+        maya.keep_config_gpus(a, {"gpu": [0, 1]})
+        self.assertEqual(a.gpus, "0,1")
+        # --gpu / --gpus named: the user's choice wins, the config's set is not kept over it
+        a = args(yes=True, gpu=2)
+        maya.keep_config_gpus(a, {"gpu": [1]})
+        self.assertIsNone(a.gpus)
+        a = args(yes=True, gpus="0,1")
+        maya.keep_config_gpus(a, {"gpu": [1]})
+        self.assertEqual(a.gpus, "0,1")
+        # no prior GPU set: nothing to keep
+        a = args(yes=True)
+        maya.keep_config_gpus(a, {})
+        self.assertIsNone(a.gpus)
+
 
 class PackPerQuant(unittest.TestCase):
     """Two quants of Qwen4-35B-A3B in one model folder (UD-IQ3_XXS and UD-Q4_K_XL): each its own pack-<quant>, the

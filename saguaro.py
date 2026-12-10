@@ -2267,6 +2267,15 @@ def win_exit_note(rc, lib_dirs: list | None = None) -> str | None:
 
 
 # ------------------------------------------------------------------------------------------------ 1. the PC
+def keep_config_gpus(a, prev) -> None:
+    """A setup again (--yes, no --gpu/--gpus named): the cards this install's config ran on, kept unless told
+    otherwise - any size, the single-card install included.  The 1.3.6-rc1 gate's Paul box (plan
+    qfn-ram-tier-overcommit part 3): a 2x Tesla P40 install on GPU 1 alone was re-picked to both cards by --yes
+    ("gpu": [1] -> [1, 0], + layer_split + parallel) because the keep only fired for a multi-card config."""
+    if not getattr(a, "gpu", None) and not getattr(a, "gpus", None) and (prev.get("gpu") or []):
+        a.gpus = ",".join(str(i) for i in prev["gpu"])
+
+
 def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
     """The GPUs the model runs on: --gpu / --gpus, else asked when several can share it (all of them recommended)."""
     byid = {g["index"]: g for g in found}
@@ -11286,8 +11295,7 @@ def set_up_qfn(a, prev: dict) -> Path | None:
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    if not getattr(a, "gpu", None) and not getattr(a, "gpus", None) and len(prev.get("gpu") or []) > 1:
-        a.gpus = ",".join(str(i) for i in prev["gpu"])   # (a setup again: the cards the config ran on, unless told)
+    keep_config_gpus(a, prev)                          # (a setup again: the cards the config ran on, unless told)
     a.qfn_prev_files_dir = inst.get("files_dir")      # (qfn_files_step: a setup again finds the files there)
     pc = check_pc(a, "qfn")                            # 1
     windows_being_tested(QFN_SHOWN, Q.QFN_ENGINE)
@@ -11957,8 +11965,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     """A Qwen4 model on saguaro-qfn, steps 1-9: the PC (NVIDIA up to four cards, or one AMD GPU; no Mac), the model,
     quant and context, the engine, the files (made by tools/qwen4_dayone.py when missing), the pack, the config."""
     inst = prev.get("installer") or {}
-    if not getattr(a, "gpu", None) and not getattr(a, "gpus", None) and len(prev.get("gpu") or []) > 1:
-        a.gpus = ",".join(str(i) for i in prev["gpu"])
+    keep_config_gpus(a, prev)                          # (a setup again: the cards the config ran on, unless told)
     pc = check_pc(a, "qwen4")                          # 1
     if pc.get("backend") == "metal":
         return set_up_qwen4_mac(a, prev, pc)
