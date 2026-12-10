@@ -60,7 +60,8 @@ __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, lon
 __device__ __forceinline__ void load8_q8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const int8_t* codes = (value ? p.v_q : p.k_q) + row * HD + d0;
     const uint16_t sbits = (value ? p.v_scale : p.k_scale)[row * (HD / KV_Q8_GROUP) + d0 / KV_Q8_GROUP];
-    const float sc = __half2float(__ushort_as_half(sbits));
+    const float sc0 = __half2float(__ushort_as_half(sbits));
+    const float sc = isfinite(sc0) ? sc0 : 0.0f;   // a group saved before the write clamp holds inf: inf * 0 is a NaN
     const uint2 raw = *reinterpret_cast<const uint2*>(codes);
     const int8_t* c = reinterpret_cast<const int8_t*>(&raw);
 #pragma unroll
@@ -298,8 +299,9 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         if constexpr (KV_MODE == 0) {
             v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
         } else if constexpr (KV_MODE == 1) {
-            const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-            v = (float) p.v_q[srow[c] * HD + t] * sc;
+            const float sc0 =
+                __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
+            v = (float) p.v_q[srow[c] * HD + t] * (isfinite(sc0) ? sc0 : 0.0f);   // a pre-clamp inf scale: 0, not NaN
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
@@ -455,8 +457,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     for (int c = 0; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
-        const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-        const float v = (float) p.v_q[srow[c] * HD + t] * sc;
+        const float sc0 = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
+        const float v = (float) p.v_q[srow[c] * HD + t] * (isfinite(sc0) ? sc0 : 0.0f);   // a pre-clamp inf scale: 0, not NaN
 #if !SAGUARO_KGEO_QWEN4   // (Flash-Next: G 12)
         const float4 p0 = *reinterpret_cast<const float4*>(&spt[c][0]);
         const float4 p1 = *reinterpret_cast<const float4*>(&spt[c][4]);
@@ -589,8 +591,8 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     if constexpr (KV_MODE == 0) {
         return __half2float(__ushort_as_half(p.v_pool[row * HD + d]));
     } else if constexpr (KV_MODE == 1) {
-        const float sc = __half2float(__ushort_as_half(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
-        return (float) p.v_q[row * HD + d] * sc;
+        const float sc0 = __half2float(__ushort_as_half(p.v_scale[row * (HD / KV_Q8_GROUP) + d / KV_Q8_GROUP]));
+        return (float) p.v_q[row * HD + d] * (isfinite(sc0) ? sc0 : 0.0f);   // a pre-clamp inf scale: 0, not NaN
     } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;

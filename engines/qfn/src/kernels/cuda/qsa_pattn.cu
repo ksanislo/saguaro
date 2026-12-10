@@ -109,7 +109,9 @@ __device__ __forceinline__ void stage_rows(const int8_t* __restrict__ codes, con
         const int c = t >> 2, g = t & 3;
         const long long row = srow[c];
         const long long rr = (c < n_here && row >= 0) ? row : 0;
-        sc = __half2float(__ushort_as_half(__ldg(scales + rr * NSC + g)));
+        // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
+        const float sc0 = __half2float(__ushort_as_half(__ldg(scales + rr * NSC + g)));
+        sc = isfinite(sc0) ? sc0 : 0.0f;
     }
 #pragma unroll
     for (int j = 0; j < 4; ++j) reinterpret_cast<uint4*>(&sk[0][0])[t + THREADS * j] = kv[j];
@@ -366,7 +368,9 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
             const long long r = srow[cl];
             const long long rr = r >= 0 ? r : 0;
             codes = __ldg(reinterpret_cast<const uint32_t*>(p.v_q + rr * HD + d0));
-            sc = __half2float(__ushort_as_half(__ldg(p.v_scale + rr * NSC + g)));
+            // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
+            const float sc0 = __half2float(__ushort_as_half(__ldg(p.v_scale + rr * NSC + g)));
+            sc = isfinite(sc0) ? sc0 : 0.0f;
         };
         if (!s_masked) {
             int cl = 0;
