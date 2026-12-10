@@ -40,7 +40,12 @@ bool upload_here(std::string& err) {
 }
 
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
+// - true under either exp form, the family moves together (SAGUARO_GR_EXPF_GATES, see fused_gr.cu)
+#ifdef SAGUARO_GR_EXPF_GATES
+__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
+#else
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+#endif
 
 // one block per (stream, token): the pending write, then h . v over the stream, then the update
 __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,

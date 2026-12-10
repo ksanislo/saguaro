@@ -55,7 +55,16 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
+// The gate's exp, one family with cvec.cu's pending write (basalt 2bf7cb03 / PR #1580): __expf is the fast SFU
+// form this read and the write have always folded; expf is the precise form gr.cu, ref/gr.py and the tree's other
+// gate paths use.  SAGUARO_GR_EXPF_GATES (build option, default off) moves the family to the precise form -
+// numerics-changing (the folded gate's last bits differ); the variants fused_gr_check compares are bitwise equal
+// under either, because the family moves together.
+#ifdef SAGUARO_GR_EXPF_GATES
+__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
+#else
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
+#endif
 
 // 8 bf16 packed in a uint4, unpacked to two float4 once when reused across tokens.
 struct Bf16x8 { float4 a, b; };

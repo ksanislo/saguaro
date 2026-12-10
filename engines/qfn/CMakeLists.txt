@@ -106,6 +106,23 @@ option(SAGUARO_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6
 if(SAGUARO_Q6K_EXPERTS)
   add_compile_definitions(SAGUARO_Q6K_EXPERTS=1)
 endif()
+# The GR/HC gate family's exp form (basalt 2bf7cb03 / PR #1580, the decode write gates).  OFF (default): the fused
+# read (fused_gr.cu) and the pending control-vector write (cvec.cu) fold their gate with __expf - bit-identical to
+# every build before this option.  ON: the sigmoidf_ gate - the inject/hyper-connection fold, in both files - takes
+# the precise expf, the form gr.cu, ref/gr.py and the tree's other gate paths use.  fused_gr.cu ALSO folds its
+# lo-SILU gate inline with __expf at nine sites (188/372/752/1057/1621/1830/1947/2187 in the read kernels, plus the
+# persistent-read kernel's at 2916); upstream's commit moves only the sigmoidf_ lines, so this option leaves those
+# lo sites __expf on both arms - with ON the two production paths still differ on the lo gate, as today.  Moving
+# them would go beyond upstream's commit; the REPORT's open questions carry that decision.  Numerics-changing: the
+# ON build's folded gate bits differ, so its tokens owe the KL gate (tools/qfn/kl.py) before shipping; the parity
+# gates (cvec_parity, gr_parity, fused_gr_check) hold on both arms - the moved sigmoidf_ family moves together, and
+# the lo-SILU gate stays __expf on both arms (internally consistent).  The strata_kernels target builds without
+# --use_fast_math (the only fast-math is the native_* adapter list, "match the pinned llama.cpp CUDA arithmetic
+# contract for this adapter only"), so the two spellings are two machine codes here, as upstream's PR measured.
+option(SAGUARO_GR_EXPF_GATES "Build the fused GR read's and the pending write's gate with the precise expf (numerics-changing; default off)" OFF)
+if(SAGUARO_GR_EXPF_GATES)
+  add_compile_definitions(SAGUARO_GR_EXPF_GATES=1)
+endif()
 option(SAGUARO_ORCA_Q4KS_MMQ "Build the GGML Q5_0 MMQ instance for OrcaRouter Q4_K_S" OFF)
 # CUDA: the pointer-table MMQ behind SAGUARO_MMQ_DIRECT=1 (the prompt path's MMQ reads resident experts in their cache
 # slots through a Strata-side copy of llama.cpp's MMQ scheduler, src/prefill/moe_mmq_tab.cuh).  Off by default, like
