@@ -30,6 +30,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/program/turbo_skip.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/nv_defaults.hpp"
+#include "strata/core/pcie_fast_link.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/batch_telemetry.hpp"
@@ -2650,6 +2651,35 @@ static bool pcie_auto_split_ok() {
     return on;
 }
 
+/// Strata PR #8859's port (opt-in SAGUARO_PCIE_FAST_LINK=1, default off until the card A/B): the fast-link rule
+/// (strata/core/pcie_fast_link.hpp) - on a discrete card whose measured link is fast (>= 20 GB/s, and >= 0.75 of
+/// the CPU pool's rate when PcieAuto refines), the start-up rule and PcieAuto jump pcie_frac to 1.0: the GPU
+/// reads every missed expert over the link and the pool is never woken for the 1-2 experts the ceiling leaves
+/// over (Strata measured +18..57% on UD-Q4_K_XL, +36..47% on IQ3_S, a 16 GB PCIe x16 card at 28.9 GB/s).  The
+/// discrete gate is the primary device's own - Strata keeps integrated cards (APUs) unchanged - read the way
+/// the tree reads it (cudaDeviceGetAttribute's ABI-stable cudaDevAttrIntegrated on CUDA, #542; the device
+/// property on HIP, the igpu sites'); a failed query or an unset switch keeps the rule off.
+static bool pcie_fast_link_enabled() {
+#ifdef SAGUARO_GPU_METAL
+    return false;   // Metal is untouched: the switch stays unread there, as if the feature did not exist
+#else
+    static const bool on = [] {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+#if defined(SAGUARO_USE_HIP)
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        return strata::core::pcie_fast_link_on(p.integrated == 0, std::getenv("SAGUARO_PCIE_FAST_LINK"));
+#else
+        int integrated = 0;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        return strata::core::pcie_fast_link_on(integrated == 0, std::getenv("SAGUARO_PCIE_FAST_LINK"));
+#endif
+    }();
+    return on;
+#endif
+}
+
 // 0.1.43: the HIP defaults of the decode speed push (route tail skip, measured PCIe share) were measured on gfx1201 (Radeon AI PRO
 // R9700) and apply on gfx1200 / gfx1201 only; every other AMD part (gfx11, gfx906, ...) keeps its earlier behaviour.  CUDA: always true.
 [[maybe_unused]] static bool decode_defaults_arch_ok() {
@@ -2875,8 +2905,11 @@ struct WarmJoin { ~WarmJoin() { if (g_warm_thr.joinable()) g_warm_thr.join(); } 
 // A4000 flat from 0.15 to 0.40; the 0.1.41 rule gave 0.55, 0.29, 0.30) lie within one 0.05 step of link / (link + 1.85 x pool rate).
 // Three updates at most (after 48, then 96 and 96 more windows), each rounded to 0.05, so a noisy window cannot move
 // the share by less than a step and it stops moving after the third.  SAGUARO_PCIE_FRAC_DEFAULT=old keeps the 0.1.41 rule.
+// Strata PR #8859's port (opt-in SAGUARO_PCIE_FAST_LINK=1): with the switch on, a fast measured link (>= 20 GB/s,
+// and >= 0.75 of the pool's rate) jumps the refined share to 1.0 - past the 0.60 ceiling, zero CPU-pool wakeups
+// (strata/core/pcie_fast_link.hpp; the start-up rule jumps the same way, single-GPU only).
 struct PcieAuto {
-    static constexpr double kPoolFactor = 1.85;
+    static constexpr double kPoolFactor = strata::core::kPciePoolFactor;   // the one source (pcie_fast_link.hpp)
     bool on = false;
     double link_gbps = 0.0, blob_bytes = 0.0;
     double mark_ms = 0.0;
@@ -2904,7 +2937,7 @@ struct PcieAuto {
         if (++updates >= 3) on = false;
         if (!(tc > 1.0) || !(blob_bytes > 0.0) || !(link_gbps > 0.0)) return -1.0;
         const double r = blob_bytes / (tc * 1e-6) / 1e9;
-        const double f = std::min(0.60, std::max(0.10, std::round(link_gbps / (link_gbps + kPoolFactor * r) * 20.0) / 20.0));
+        const double f = strata::core::pcie_share_for_fast(link_gbps, r, 0.60, pcie_fast_link_enabled());
         *tc_us = tc;
         *rate = r;
         return std::fabs(f - cur) < 0.025 ? -1.0 : f;
@@ -4476,14 +4509,26 @@ int main(int argc, char** argv) {
             o.pcie_probe_gbps = bw;
 #endif
         } else if (bw > 0.0) {
-            o.pcie_frac = pcie_frac_for_gbps(bw, base);
-            std::fprintf(stderr, "saguaro generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
-                                 "(default %.2f)\n", bw, bursts.c_str(), o.pcie_frac, base);
-            // 0.1.43: split opt-in + gfx12 default-on (decode_defaults_arch_ok).  Other HIP parts: SAGUARO_PCIE_FRAC_DEFAULT=auto
-            // turns the refinement on (pcie_auto_fork_arch_ok); the pool timings and miss counts it reads are engine-generic.
-            // SAGUARO_PCIE_FRAC_DEFAULT=old keeps the start-up rule everywhere.
-            o.pcie_frac_auto = (o.layer_split.empty() || pcie_auto_split_ok()) && !pf_old &&
-                               (decode_defaults_arch_ok() || pcie_auto_fork_arch_ok());
+            // Strata PR #8859's port (opt-in SAGUARO_PCIE_FAST_LINK=1): a fast measured link on ONE card starts at
+            // pcie_frac 1.0 - the GPU reads every miss over the link, the CPU pool is never woken (pcie_fast_link.hpp).
+            // Single-GPU only (Strata's gate): an asymmetric split must never apply GPU 0's fast-link 1.0 to a slow
+            // secondary card.  --pcie-frac given: this block never runs (o.pcie_frac >= 0), the ask stands.
+            const bool fast_link = o.layer_split.empty() && pcie_fast_link_enabled() && bw >= strata::core::kPcieFastLinkMinGbps;
+            o.pcie_frac = strata::core::pcie_start_frac_fast(bw, base, fast_link);
+            if (fast_link) {
+                std::fprintf(stderr, "saguaro generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac 1.00 "
+                                     "(SAGUARO_PCIE_FAST_LINK=1, link >= %.0f GB/s; pass --pcie-frac to override)\n",
+                             bw, bursts.c_str(), strata::core::kPcieFastLinkMinGbps);
+                o.pcie_frac_auto = false;
+            } else {
+                std::fprintf(stderr, "saguaro generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
+                                     "(default %.2f)\n", bw, bursts.c_str(), o.pcie_frac, base);
+                // 0.1.43: split opt-in + gfx12 default-on (decode_defaults_arch_ok).  Other HIP parts: SAGUARO_PCIE_FRAC_DEFAULT=auto
+                // turns the refinement on (pcie_auto_fork_arch_ok); the pool timings and miss counts it reads are engine-generic.
+                // SAGUARO_PCIE_FRAC_DEFAULT=old keeps the start-up rule everywhere.
+                o.pcie_frac_auto = (o.layer_split.empty() || pcie_auto_split_ok()) && !pf_old &&
+                                   (decode_defaults_arch_ok() || pcie_auto_fork_arch_ok());
+            }
             o.pcie_probe_gbps = bw;
         } else {
             o.pcie_frac = base;
