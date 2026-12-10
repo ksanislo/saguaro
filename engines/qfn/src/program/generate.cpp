@@ -6541,6 +6541,36 @@ int main(int argc, char** argv) {
     uint64_t slot_bytes0 = 0, slot_budget0 = 0;   // CUDA0's: each slot session's carve, and the elastic slots' budget
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
+        // SAGUARO_BATCH_SLOT_RECLAIM (read once; off by default until the manager card A/B - Strata PR 8765): the
+        // slot sessions that are NOT kept - the ones a later stage could not carve, the ones a batch window holds
+        // fewer of, the ones a --batch that never got two slots - hand their carve back now, so the expert cache,
+        // which opens after this, holds it instead (Strata: a 12 GB card at 256K got the 3 GiB back, 2251 experts
+        // in VRAM instead of 502, 65 -> 122 tok/s).  The SessionState does not own its carve (session_init carves
+        // a caller's base), so dropping a session without its carve strands the VRAM.  Off, every drop keeps
+        // today's behaviour byte for byte.  (Strata's rope-table rebuild after the free has no shape here: a slot
+        // session borrows the stage session's RoPE table - session_init's share_rope, owns_rope stays false.)
+        const bool batch_slot_reclaim = [] {
+            const char* v = std::getenv("SAGUARO_BATCH_SLOT_RECLAIM");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        std::vector<std::vector<void*>> slot_buf(bslot_ss.size());   // each session's VRAM, which the session does not own
+        std::vector<uint64_t> slot_buf_bytes(bslot_ss.size(), 0);   // every slot of a stage carves the same bytes
+        uint64_t reclaim_bytes = 0;
+        size_t reclaim_n = 0;
+        auto slot_drop = [&](size_t k, size_t keep) {   // stage k keeps its first `keep` sessions; the rest's carves go
+            if (!batch_slot_reclaim) return;
+            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+            for (size_t b = keep; b < slot_buf[k].size(); ++b) {
+                reclaim_bytes += slot_buf_bytes[k];
+                ++reclaim_n;
+#if defined(SAGUARO_GPU_METAL)
+                if (slot_buf[k][b] != nullptr) munmap(slot_buf[k][b], slot_buf_bytes[k]);
+#else
+                (void) cudaFree(slot_buf[k][b]);
+#endif
+            }
+            slot_buf[k].resize(keep);
+        };
         int fit = o.batch;   // the slots every stage could carve
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
@@ -6554,6 +6584,7 @@ int main(int argc, char** argv) {
             const int slot_kind = elastic_slots_mode() == 0 ? 0
                                 : elastic_slots_mode() == 2 && strata::core::vmm_available(dev) ? 2 : 1;
             const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, slot_kind);
+            slot_buf_bytes[k] = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
@@ -6587,6 +6618,7 @@ int main(int argc, char** argv) {
                 }
                 if (slot_kind == 0) strata::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
+                slot_buf[k].push_back(buf);
             }
             uint64_t budget = 0, reserved = 0;
             const bool elastic = !bslot_ss[k].empty() && bslot_ss[k][0]->slot_cells >= 0;
@@ -6612,6 +6644,7 @@ int main(int argc, char** argv) {
                                              "on CUDA%d; %zu slot%s\n", o.batch, b, dev, b, b == 1 ? "" : "s");
                         fit = std::min(fit, (int) b);
                         bslot_ss[k].resize(b);
+                        slot_drop(k, b);
                         break;
                     }
             }
@@ -6638,9 +6671,11 @@ int main(int argc, char** argv) {
             }
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
+        for (size_t k = 0; k < bslot_ss.size(); ++k) if ((int) slot_buf[k].size() > fit) slot_drop(k, (size_t) fit);
         if (fit < 2) {
             std::fprintf(stderr, "saguaro generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
+            for (size_t k = 0; k < bslot_ss.size(); ++k) slot_drop(k, 0);
             bslot_ss.clear();
             o.batch = 0;
         } else {
@@ -6649,6 +6684,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "saguaro generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
                                      "at most %d rows, so %d slots\n", fit, (int) strata::kernels::kVerifyMaxT, n);
                 for (auto& v : bslot_ss) v.resize((size_t) n);
+                for (size_t k = 0; k < bslot_ss.size(); ++k) if ((int) slot_buf[k].size() > n) slot_drop(k, (size_t) n);
                 fit = n;
             }
             o.batch = fit;
@@ -6661,6 +6697,10 @@ int main(int argc, char** argv) {
                                  "expert cache would otherwise hold\n", o.batch,
                          (double) (slot_bytes0 * o.batch + slot_budget0) / 1073741824.0);
         }
+        if (reclaim_n > 0)   // (SAGUARO_BATCH_SLOT_RECLAIM: the switch is on and sessions were dropped)
+            std::fprintf(stderr, "saguaro generate: SAGUARO_BATCH_SLOT_RECLAIM: %zu slot session%s not kept, %.2f GiB "
+                                 "of VRAM free for the expert cache\n", reclaim_n, reclaim_n == 1 ? "" : "s",
+                         (double) reclaim_bytes / 1073741824.0);
     }
 
     const bool piped_mtp = piped_mtp_env && batch_mtp && o.batch > 0 && o.batch_groups > 1 && !stages.empty();
