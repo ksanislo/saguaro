@@ -81,6 +81,25 @@ Available RAM, rather than installed RAM, determines how much can be cached.
 The engine reduces its RAM-tier allocation if ROCm cannot pin the requested
 amount.
 
+On AMD's Linux the RAM tier pins through the registered path - mapped, faulted
+in and registered (`cudaHostRegister`) - on single-node machines too; hosts of
+two or more NUMA nodes register too - on HIP that path is new as well - and
+NVIDIA builds are unchanged.
+`SAGUARO_GLM_NUMA=0` still refuses, and a registration the driver refuses falls
+back to the allocator as before. The registered path matters on AMD because the
+allocator's pages count against the kernel's pinned-memory limit - TTM's, half
+the RAM by default - past which they are swapped out: measured on an RX 9070 XT
+box with 91 GB of RAM, a 69 GB tier pinned through the allocator swapped at
+100-400 MB/s and the start never became ready. The pin's log line says
+`arena pin ... cudaHostRegister` when the registered path ran.
+
+The start's two quietest stretches - backing the expert pool and pinning the
+RAM tier - narrate themselves while they run: every
+`SAGUARO_GLM_START_HEARTBEAT_S` seconds (default 20, `0` off) one line says
+what is running, its size and how long (`glm fast: CUDA0 backing the expert
+pool (69.00 GB) - still running (20 s)`). On a normal start the stretches
+finish first and the lines stay silent.
+
 ## CPU image encoder on Linux
 
 HIP setup builds a GPU image encoder (above); instead, the server can use a CPU-only
@@ -247,6 +266,13 @@ The setup's files question here offers unsloth's UD-Q4_K_XL (the one measured ab
 model: SQ-20 (the original weights, a 24 GB card), SQ-15 (a 16 GB card) and SQ-10 (a 12 GB card) -
 `--ik2-quant strata-sq-15`, or `--model inkling-2-mini-sq-15`.
 
+A 64K context runs on a 16 GB card too (since 1.3.3): a conversation's K/V grow keeps room for the BLAS library's
+first-use workspace and the AMD expert rows the prompt pass allocates - 192 MiB plus the bytes of the prompt chunk's
+grouped expert rows, where the grow used to keep a flat 64 MiB - so the first long prompt after a grow no longer runs
+the card out of memory. Measured on an RX 9070 XT (16 GB): a 65,024-token prompt read at 634 tok/s, and a needle
+hidden at 64K answered right. Where the RAM tier cannot free that room, the request fails with a message instead of
+crashing.
+
 Chat, thinking, tools, stops, pictures, the Monitor and kept conversations pass on both. Not checked on AMD yet:
 drafting, two AMD GPUs, a Strix / Gorgon Halo APU. [INKLING2.md](INKLING2.md) has the engine's AMD paths.
 
@@ -341,6 +367,14 @@ PCIe 5 SSD, ISTA-DASLab's GSQ-RCO IQ2_XS (252 GB of files, 110 GB of them the En
 Without the RAM store (the experts read through the page cache) the same PC decodes at 4.4 tok/s. Against the Tesla
 T4 build the logits differ as little as the T4 build differs from itself run to run (KL 0.013-0.025 against a T4 floor
 of 0.009-0.020), and the top-1 accuracy and log-likelihood on the prompts' own next tokens are the same.
+
+The tensor-core kernels are picked by an exact architecture list - gfx1100, gfx1101, gfx1102, gfx1150, gfx1151,
+gfx1200, gfx1201 - not the `gfx11` / `gfx12` name prefix: a card outside the list (a `gfx1103` or `gfx1152` part,
+which only a hand-set `CMAKE_HIP_ARCHITECTURES` build reaches) runs the portable F32 kernel; the pick is silent.
+Before 1.3.6 the prefix picked the tensor-core kernel there and such a card died on the first prompt - the kernel's
+device code is a trap outside the list. The Hy4 engine shares the pick; the Qwen3.8 / Flash-Next and Inkling 2
+engines refuse such a start when the build's arch list lacks the card's gfx - Inkling 2 with `this build has no
+kernels for ...`, Qwen3.8 with `GPU N (name, arch) is not an architecture this Strata engine was compiled for ...`.
 
 Elastic conversation KV now runs on AMD as well (PLAN-bl22-ds4-elastic-hip): `saguaro-ds4` backs each conversation's
 compressed KV and index keys from a pool made at load (`DS4_ELASTIC_BUDGET_MB`, 256 MiB a card) on ROCm's own virtual

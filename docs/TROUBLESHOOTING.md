@@ -85,6 +85,21 @@ speed lines; nothing is sent anywhere by itself. The engine's own log is `saguar
   hides cards and renumbers the ones it leaves, so the number the config names may no longer exist. `./saguaro.sh
   --check` prints the GPU numbers the engine itself sees: name one of those, and prefer UUIDs so the order holds
   under an allow-list ([ROCM-DEVICE-ALLOWLIST.md](ROCM-DEVICE-ALLOWLIST.md)).
+- **GLM's start on AMD goes quiet for minutes after the expert profile's line:** the start's two quietest stretches -
+  backing the expert pool and pinning the RAM tier - now narrate themselves every 20 s
+  (`SAGUARO_GLM_START_HEARTBEAT_S`, default 20, `0` off), saying what runs, its size and how long, so a slow stretch
+  is visible instead of silent. On AMD's Linux the RAM tier also pins through the registered path on single-node
+  machines now: the allocator's pages count against the kernel's pinned-memory limit (half the RAM by default) and
+  swap past it - a 69 GB tier on a 91 GB RX 9070 XT box swapped at 100-400 MB/s and the start never became ready
+  ([AMD_SAGUARO.md](AMD_SAGUARO.md)).
+- **DeepSeek or Hy4 dies at the first prompt on a `gfx1103` / `gfx1152` card:** those parts are gfx11 / gfx12 but
+  outside the engine's exact WMMA list, and before 1.3.6 a hand-built mixed-architecture build (a
+  `CMAKE_HIP_ARCHITECTURES` list carrying a WMMA arch beside them) picked the tensor-core kernel by name prefix -
+  whose device code is a trap outside the list. Fixed in 1.3.6: the pick is the exact list, such a card runs the
+  portable F32 kernel; the pick is silent. Setup never builds for those parts; the Qwen3.8 / Flash-Next and
+  Inkling 2 engines refuse such a start when the build's arch list lacks the card's gfx - Inkling 2 with `this
+  build has no kernels for ...`, Qwen3.8 with `GPU N (name, arch) is not an architecture this Strata engine was
+  compiled for ...` ([AMD_SAGUARO.md](AMD_SAGUARO.md)).
 - **A switch the card cannot run is ignored, and the log says so once:** `SAGUARO_GDN_CHUNK is not available on
   sm_61: ignored` - the chunked prompt read that switch forces cannot launch on this card, so the engine runs its
   default recurrence and answers instead of dying on the request. These lines name the switch and say what runs
