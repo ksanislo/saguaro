@@ -124,4 +124,12 @@ GLM-5.3-Flash's prompts on Pascal: src/kernels/cuda/glm_batch.cu's register-tile
 above covers their code): the two kernels as proposed, the settings renamed SAGUARO_* and defaulted off until the
 P40 A/B, and the PRs' glm-dsa-only clamp / FP16-guard calls dropped with the tree that has no glm-dsa prompt path.
 
+Free RAM under cgroup limits - include/maya/platform/host_ram.hpp, tools/host_mem.py and the RAM readers rewired
+onto them - re-implemented from the idea of Basalt PR 1670 (https://github.com/jesdga95/basalt, MIT License,
+Copyright (c) 2026 Jesus Gulfo), commits 8a16349bb + f61c39009: every RAM reading a decision is sized from takes
+min(MemAvailable, the room under this process's cgroup limits - v2 memory.max - memory.current, v1's equivalent),
+so a container or a systemd slice with a limit sizes from the room it may use, not the host's figure (the class of
+1.3.5's start OOM).  No Basalt code is copied; engines/qfn's strata::core::host_available_memory, already in this
+tree, was the reference.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
