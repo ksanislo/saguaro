@@ -168,16 +168,104 @@ Named skips from the passed/unpassed set:
 - `q1-rc135-cardplan` - **empty merge**: its whole diff is FIX-REPORT/REPORT/REVIEW-RESULT (the
   drivers are untracked under `scratch/` by design); none of it may enter the tree, so the merge
   would carry nothing. Its card drivers stay where rc135-cardplan left them (that branch's report).
-- `q1-x7-glm-batched-decode` - **subsumed**: an ancestor of `q1-x7b-glm-rows-fix` (merged, #34),
-  which is X7's own fix round and carries it whole.
+- `q1-x7-glm-batched-decode` - **subsumed / already shipped**: an ancestor of `q1-x7b-glm-rows-fix`
+  (X7's own fix round); x7b is runtime-skipped below (#34, the X7/X7B batched-rows feature already
+  shipped in 1.3.2), so x7's content is in the tree already.
 - `q1-n3-gemma4` - **superseded by `q1-n3b-gemma4-refs`** (merged, #26): n3b keeps n3's roadmap
   byte-identical at `ref/ROADMAP-gemma4.md` ("kept in git for the diff"), revises the root copy
   against the seeded ref trees, and carries every file n3 adds (ref/gemma4/*, the ref REPORT copies).
-- `q1-u92-merge` - **subsumed**: an ancestor of `q1-u92b-ik2-port` (merged, #28); u92b's review
-  covers the delta on top of it and u92-merge's own review rode with it.
-- `q1-mp4-metal-parallel-p1p2` - **subsumed**: an ancestor of `q1-mp5-metal-yarn` (merged, #15).
-- `q1-q36-p01-text` - **subsumed**: an ancestor of `q1-q36-p2-saves`, `q1-q36-p3-pause` and
-  `q1-q36-p5-pictures` (all merged); its content rides with them.
+- `q1-u92-merge` - **subsumed / deferred with u92b**: an ancestor of `q1-u92b-ik2-port`; u92b is
+  runtime-skipped below (#28, needs a re-port onto HEAD's ConfRecord refactor), so u92-merge's content
+  rides with that deferral on the branch ref.
+- `q1-mp4-metal-parallel-p1p2` - **subsumed / deferred with mp5**: an ancestor of `q1-mp5-metal-yarn`,
+  which is runtime-skipped below (#15, needs a re-port onto the rewritten Metal window and the new
+  serve layout); mp4's content rides with that deferral.
+- `q1-q36-p01-text` - **obsolete**: the Qwen3.6 text work; the tree removed the Qwen3.6 engine at 1.3.0
+  (d9fb15b53), and the `q1-q36-p2-saves` / `q1-q36-p3-pause` / `q1-q36-p5-pictures` branches that would
+  carry it are all runtime-skipped below (#30 / #27 / #22) for the same reason.
+
+### Runtime skips (discovered while merging the 109 above, 29)
+
+Of the list, **80 merged and these 29 did not.** Unlike the named skips above, these ARE among the 109
+- admitted by the reconstruction (CARD-BATCHES.md being missing) and only revealing themselves at merge
+time. Two groups; the full per-branch merge-attempt analysis was recorded during the merge and is
+condensed here (REPORT-int-136.md and `scratch/skips-runtime.txt` carry the detail). The branch refs
+carry all 29 for a scheduled re-port.
+
+**Cannot merge without redesign / rework (10) - the plan's skip category:**
+
+- `q1-s8-ds4-park-offthread` (#9) - wires its park-offthread design into ds4_main.cpp's OLD inline
+  `struct Slot`; HEAD's bl11 refactor moved the slot table into ds4_slots.hpp (`SlotRec`/`SlotTable`,
+  new states), 10 conflict hunks, and ds4_model.cu's 342 cleanly-merged lines expect the branch's slot
+  API, so taking HEAD alone breaks the DS4 build. A re-port onto SlotRec/SlotTable, not resolution.
+- `q1-mp5-metal-yarn` (#15) - 38 commits of Metal parallel decode against the 12-01 tree, which has
+  since rewritten the same subsystems (window.cpp +1605 tree vs +622 branch, 34 hunks; generate.cpp
+  +3846 vs +103); it also modifies serve/server.py, which the tree DELETED (3b064de7d made
+  serve/qfn_engine.py the source) - a modify/delete conflict whose resolution is a re-port.
+- `q1-q36-p5-pictures` (#22) - Qwen3.6 picture/vision support; the tree removed the q36 strata engine
+  at 1.3.0 (d9fb15b53) and no longer offers Qwen3.6, so its engine changes target deleted files and
+  its serve/setup changes re-introduce a dropped subsystem. A re-add, not a merge.
+- `q1-x13-qfn-poly-gains` (#24) - the headline gain (staged-expert size-class split) is wired into
+  q36_engine.cu, deleted at 1.3.0; the separable second gain (stream-stage) is welded to it across
+  NOTICE/CMake/DIVERGENCE, so splitting is rework the MERGE-WITH-NITS review never approved (and the
+  gain is unmeasured).
+- `q1-q36-p3-pause` (#27) - the Qwen3.6 pause serve wire; the tree removed engines/qfn/src/qwen35/ at
+  1.3.0, so its engine wire is orphaned and its test reads deleted files by path; its transferable
+  serve value (the control-line rule) already landed via 4e9c01d33.
+- `q1-u92b-ik2-port` (#28) - ports AMD RDNA into ik2 on the 12-02 base where ik2's conf-window is
+  inline; HEAD refactored it into a `ConfRecord` class, so the ~35 hunks are deep semantic
+  divergences - a re-port onto ConfRecord. Opt-in (default off), so deferring is low-risk; bl46/bl47
+  are the newer authoritative ik2 AMD kernel work and do not depend on it.
+- `q1-p4-priority-reads` (#29) - priority-aware prompt reads with three reviewer-flagged standing
+  blockers (F2 the scheduling `decide()` has no shipped call site, F3 the OFF path is not
+  byte-identical - an ungated model-id suffix rewrite, G the CHANGELOG misdescribes the code) and its
+  serve call site is written against `_load_by_name`, which the tree's F11 refactor removed. Not
+  suitable for an unattended merge; the blockers are owner decisions.
+- `q1-q36-p2-saves` (#30) - stale, cut before the Qwen3.6 removal; its base predates d9fb15b53 and its
+  core is +676 lines in the deleted q36_engine.cu - a delete/modify conflict where taking the branch
+  would RE-ADD the removed driver. Stacked, so no independently-mergeable subset.
+- `q1-i8-kld-qwen4-arm` (#37) - adds a KLD accuracy arm measuring the `saguaro-qfn-qwen4` build that
+  HEAD removed (Qwen4 consolidated onto `saguaro-qfn`), so the arm would reject every HEAD config;
+  pointing it at saguaro-qfn is a redesign of the tool.
+- `q1-kvp-ds4` (#101) - the DS4 KV-relief port reads the `slot_bytes_` member HEAD deleted (ExpertStore
+  restructured to per-class `cls_[]` sizes, variable-size chunks, `shrink(bytes)` returning a chunk
+  count), so the merge cannot compile and the branch's accounting presumes a uniform chunk size HEAD no
+  longer has. Correct integration is a re-port onto HEAD's store, verifiable only with a GPU build.
+
+**Redundant / already shipped / empty merge (19) - reconstruction artifacts:** their content is
+already in HEAD (shipped in 1.3.2/1.3.5 or landed via other merges), so the merge would be empty or
+would revert HEAD. The list was reconstructed without CARD-BATCHES.md, so these already-shipped
+branches entered the 1.3.6 list by reconstruction error. No action needed; the refs carry the wiring.
+
+- `q1-x7b-glm-rows-fix` (#34) - the X7/X7B batched-rows feature (SAGUARO_GLM_ROWS_ELASTIC/_GROW)
+  already shipped in 1.3.2 (CHANGELOG bullet + glm_multi.cu kv_ctl_ring); HEAD is newer in all 3
+  differing files (it retries a failed copy the branch does not).
+- `q1-f11-wrong-model-answers` (#36) - the F11 wrong-model fix already shipped in 1.3.2 (CHANGELOG +
+  server.py `_model_gate`); HEAD is newer/refined in all 6 conflicting files; resolving to HEAD is
+  empty and the branch side reverts HEAD.
+- `q1-i6-vision-qwen4-pretokenizer` (#38) - the Qwen4 pre-tokenizer rewrite (qwen4 to the qwen35 pin)
+  is already in HEAD (9abd4ab85 + df19d185e); the merge was empty.
+- `q1-f10-parallel-restores` (#39) - F10 parallel-restores already shipped in 1.3.2 (CHANGELOG +
+  session_dir.hpp/cpp, with refinements the branch lacks - a fetch_inflight_ queue addressing the
+  branch's M1 finding); resolving 24 hunks to HEAD is empty.
+- `q1-bl25-glm-sm61-audit` (#43) - empty merge; the real changes are already in HEAD.
+- `q1-int134b-repeatable-env` (#55) - empty merge; the real changes are already in HEAD.
+- `q1-up-strata-1207` (#64) - empty merge; report-only (upstream intake survey), already in HEAD.
+- `q1-up-basalt-1207` (#65) - empty merge; report-only, already in HEAD.
+- `q1-up-maya-1207` (#67) - empty merge; report-only, already in HEAD.
+- `q1-up-poly-1207` (#69) - empty merge; report-only, already in HEAD.
+- `q1-ple-disk-stalls` (#71) - the only commit not in HEAD is the re-review (REVIEW-RESULT.md, never
+  merged); all 13 code commits are already ancestors; feature verified in HEAD (ple_auto.hpp,
+  io_prio.hpp, the --ple-io auto default).
+- `q1-port-basalt-glm-kv-int8` (#73) - empty merge; ALREADY-HAVE (basalt PR 1556's --kv int8 for GLM
+  is in the tree).
+- `q1-port-basalt-sizing` (#77) - empty merge; report-only, already in HEAD.
+- `q1-port-basalt-drafter-graphs` (#79) - empty merge; report-only, already in HEAD.
+- `q1-port-poly-stage-next` (#87) - empty merge; report-only, already in HEAD.
+- `q1-port-poly-qwen4-fusion` (#88) - empty merge; report-only, already in HEAD.
+- `q1-port-strata-mixed-pack-t4` (#90) - empty merge; report-only (the cited item does not apply as a port).
+- `q1-port-strata-dflash2-hip` (#94) - empty merge; report-only, already in HEAD.
+- `q1-p40-port-audit` (#95) - empty merge; read-only audit report, already in HEAD.
 
 Unreviewed candidates (the plan's "review PASSED" filter fails them - no `REVIEW-RESULT.md` on the
 branch or anywhere in its own history; their content stays on the branch refs): the 85 below. Notes
