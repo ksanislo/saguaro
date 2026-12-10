@@ -522,7 +522,7 @@ since 1.3.x - Strata's own server and the generator that extracted the driver fr
    prompt path); live on Q4 (all) and Q8 (with
    `--vram-reserve-mib 689 / -later 687`). Gain: Q4 all reads +2.63 %, solo 99.98 %, n2 100.00 %
    (ref/PERF-LEDGER.md:583-587); Q8 +1.40 % (ref/PERF-LEDGER.md:756). Exact (KL 0, 0 flips; the tab library is ABI 2,
-   binary + `libstrata_kq.so` + `libstrata_kq_tab.so` are one set).
+   binary + `libsaguaro_kq.so` + `libsaguaro_kq_tab.so` are one set).
 4. **The QSA select scorer on Turing tensor cores (FP16 hi/lo).** Why: the FP32 warp scorer is 10 % of a read and the
    3xTF32 path refuses sm_75. Where: `scores_halve_on()` in `engines/qfn/src/kernels/cuda/qsa_select.cu`.
    Switch and default: `SAGUARO_SELECT_SM75=1`, default off, **on in the live configs** (shipped 11-11).
@@ -825,15 +825,18 @@ so a new upstream setting is caught automatically; a missed name is a tool bug, 
   defines derived from them in Strata's own project became `SAGUARO_X` (`-DSAGUARO_ENABLE_CUDA`, `-DSAGUARO_GGML_DIR`,
   ...), and - unlike the top project's v1.1.75 step - with no alias: a configure passed an old `-DSTRATA_X`, or an
   old build folder whose cache still holds one, fails with one line per name naming its `SAGUARO_X` replacement
-  (`engines/qfn/cmake/saguaro_old_names.cmake`). Target and output names (`strata` -> `saguaro-qfn`, the
-  `libstrata_kq*` ABI), the `strata_*` target names, the engine's version string and its `STRATA_VERSION` define,
-  and the C++'s internal macros are unchanged. The same release dropped upstream's
+  (`engines/qfn/cmake/saguaro_old_names.cmake`). Target and output names (`strata` -> `saguaro-qfn`, the kq
+  libraries' ABI - renamed with 1.3.5, the item below), the `strata_*` target names, the engine's version string and
+  its `STRATA_VERSION` define, and the C++'s internal macros are unchanged. The same release dropped upstream's
   `-DSTRATA_EXPERIMENTAL_SM60` opt-in gate for GPUs below compute capability 7.5: for Saguaro the P40 (sm_61) is a
   supported, tested tier and the V100 (sm_70) is kept, so naming sm_60/61/70 in `CMAKE_CUDA_ARCHITECTURES` builds
   them with no flag and what the gate switched on (the pre-Turing code paths, the MSVC shared-CUDA-runtime line)
   follows the arch list instead (`SAGUARO_PRE75_BUILD`, from `_strata_pre75`).
 - **Left with the old names on purpose**: `engines/qfn`, `tools/qfn` and the generated `serve/qfn_engine.py` (QFN is
-  Strata's own CMake project: its targets keep upstream's names; its build options moved to `SAGUARO_*` with 1.2.5,
+  Strata's own CMake project: its targets keep upstream's names - the two K-quant kernel libraries are the one
+  exception since 1.3.5 (kq-lib-rename: our own build artifacts, `saguaro_kq` / `saguaro_kq_tab`, loaded as
+  `libsaguaro_kq*` / `saguaro_kq*.dll`; a rebuild removes an older install's copies from beside the engine); its
+  build options moved to `SAGUARO_*` with 1.2.5,
   see the item above); the Strata pack format
   (`src/strata_fmt`), `tools/strata/` and the Python module names; the quant names; the browser's `maya.*` keys; and
   `tools/maya_bench.py`, whose filename is kept to ease merges. ref/reports/REPORT-upstream-v1.1.75.md:50-57, 86.

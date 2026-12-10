@@ -1,4 +1,4 @@
-// src/prefill/mmq_kq_loader.cpp - opens strata_kq (src/prefill/mmq_kq_lib.cu), the library with the K-quant MMQ prompt
+// src/prefill/mmq_kq_loader.cpp - opens saguaro_kq (src/prefill/mmq_kq_lib.cu), the library with the K-quant MMQ prompt
 // kernels, from the engine's own folder - once, for the first model format that asks for it (moe_mmq.cu's supported()),
 // which the engine does before it sizes the expert cache (src/program/generate.cpp).  Without the library, or with an
 // interface of another version, the K-quants keep the FP16 prompt path and the engine says so once.
@@ -29,10 +29,10 @@ namespace {
 
 struct Lib {
     bool ok = false;
-    strata_kq_run_fn run = nullptr;
-    // SAGUARO_MMQ_DIRECT=1: strata_kq_tab, opened with this library (null: no pointer table for these types)
-    strata_kq_tab_has_fn tab_has = nullptr;
-    strata_kq_tab_run_fn tab_run = nullptr;
+    saguaro_kq_run_fn run = nullptr;
+    // SAGUARO_MMQ_DIRECT=1: saguaro_kq_tab, opened with this library (null: no pointer table for these types)
+    saguaro_kq_tab_has_fn tab_has = nullptr;
+    saguaro_kq_tab_run_fn tab_run = nullptr;
 };
 
 std::string own_folder() {
@@ -68,7 +68,7 @@ void* open_path(const std::string& path) {
 }
 
 // SAGUARO_MMQ_DIRECT=1: the pointer-table instances for these types, started on every GPU now (before the expert
-// cache is sized, like strata_kq's); without them the resident K-quant experts keep the gather.  =2 (the gathering
+// cache is sized, like saguaro_kq's); without them the resident K-quant experts keep the gather.  =2 (the gathering
 // reference) opens it too, so both arms size the same cache and only the arithmetic path differs.
 void open_tab(Lib& L, int n_dev) {
     const std::string path = own_folder() + STRATA_KQ_TAB_LIB_NAME;
@@ -78,10 +78,10 @@ void open_tab(Lib& L, int n_dev) {
                              "gathered as before\n", STRATA_KQ_TAB_LIB_NAME);
         return;
     }
-    const auto abi = (strata_kq_abi_fn) sym(h, "strata_kq_tab_abi");
-    const auto init = (strata_kq_init_fn) sym(h, "strata_kq_tab_init");
-    const auto has = (strata_kq_tab_has_fn) sym(h, "strata_kq_tab_has");
-    const auto run = (strata_kq_tab_run_fn) sym(h, "strata_kq_tab_run");
+    const auto abi = (saguaro_kq_abi_fn) sym(h, "saguaro_kq_tab_abi");
+    const auto init = (saguaro_kq_init_fn) sym(h, "saguaro_kq_tab_init");
+    const auto has = (saguaro_kq_tab_has_fn) sym(h, "saguaro_kq_tab_has");
+    const auto run = (saguaro_kq_tab_run_fn) sym(h, "saguaro_kq_tab_run");
     if (abi == nullptr || init == nullptr || has == nullptr || run == nullptr || abi() / 100000 != STRATA_KQ_ABI_VERSION ||
         abi() % 100000 != abi_args_size()) {
         std::fprintf(stderr, "saguaro: SAGUARO_MMQ_DIRECT=1: %s is from another engine version - the K-quant experts are "
@@ -115,9 +115,9 @@ Lib open_lib() {
                              "these experts take the FP16 prompt path\n", STRATA_KQ_LIB_NAME);
         return L;
     }
-    const auto abi = (strata_kq_abi_fn) sym(h, "strata_kq_abi");
-    const auto init = (strata_kq_init_fn) sym(h, "strata_kq_init");
-    L.run = (strata_kq_run_fn) sym(h, "strata_kq_run");
+    const auto abi = (saguaro_kq_abi_fn) sym(h, "saguaro_kq_abi");
+    const auto init = (saguaro_kq_init_fn) sym(h, "saguaro_kq_init");
+    L.run = (saguaro_kq_run_fn) sym(h, "saguaro_kq_run");
     if (abi == nullptr || init == nullptr || L.run == nullptr || abi() / 100000 != STRATA_KQ_ABI_VERSION ||
         abi() % 100000 != abi_args_size()) {
         std::fprintf(stderr, "saguaro: K-quant prompt kernels: %s is from another engine version - these experts take "

@@ -4528,7 +4528,7 @@ int main(int argc, char** argv) {
             }
 #if defined(SAGUARO_PREFILL_MMQ)
             // MODEL-UPDATE Phase 1: the K-quants' prompt kernels (SAGUARO_MMQ_KQ, on by default since PA9) are a library of their own on CUDA
-            // (strata_kq): asking for the formats opens it now, before the expert cache takes the free VRAM
+            // (saguaro_kq): asking for the formats opens it now, before the expert cache takes the free VRAM
             (void) strata::prefill::mmq::supported(f.gu_type);
             (void) strata::prefill::mmq::supported(f.d_type);
 #endif
