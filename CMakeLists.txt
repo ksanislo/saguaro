@@ -885,7 +885,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     src/core/glm_model.cu src/core/glm_fast_path.cu src/core/glm_prefill.cu src/core/glm_multi.cu src/core/glm_rows.cu
     src/core/glm_window.cu src/core/glm_dflash.cu src/core/glm_mtp.cu src/core/glm_mtp_rows.cu)
   target_include_directories(maya_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(maya_engine PUBLIC maya_core maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
+  # maya_spec since int-136: glm_dflash.cu's lookup block (port-maya-1166, PR #1166) calls SuffixDrafter's
+  # append/propose, which live in maya_spec - without it on this interface every target that pulls glm_dflash.o
+  # out of the archive (the five glm_*_test binaries, maya_prefill's consumers) fails to link. The maya
+  # executable already named maya_spec next to maya_engine; the library interface was missing it.
+  target_link_libraries(maya_engine PUBLIC maya_core maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target})
   if(WIN32 AND MAYA_ENABLE_CUDA)
     target_link_libraries(maya_engine PRIVATE dxgi)
   endif()
