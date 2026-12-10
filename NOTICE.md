@@ -23,4 +23,13 @@ https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): the byte-range patch's logic
 blk.40 range, the ranged download, the two sha256 checks, the in-place patch and its read-back), adapted to this
 project's catalog, tables and records.
 
+DeepSeek's exact-FP32 prompt-chunk all-reduce (src/ds4/ds4_kernels.cu: allreduce_dma_f32 and the
+ar_sum_zc_kernel / ar_from_zc_kernel kernels, the ar_zc_blocks grid cap) ports Project Maya's PR
+#1609 + #1610 (TheOfficialAmos; mw00/project-maya, MIT License - LICENSE): a tensor-parallel group's
+prompt-chunk all-reduce summing the members' partials exactly, in FP32 and in member order, when
+SAGUARO_DS4_AR_F16=0 (before, the setting reached the decode only and a prompt chunk's all-reduce
+stayed FP16), and the opt-in SAGUARO_DS4_AR_ZC_BLOCKS cap on the zero-copy all-reduce kernels' grid
+(the same bits at any value) - reimplemented for this tree's SAGUARO_ env-var names and the chunk's
+F32-sized rows and sums.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
