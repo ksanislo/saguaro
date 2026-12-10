@@ -30,6 +30,7 @@
 #include "maya/kernels/cpu/exl3_ref.hpp"
 #include "maya/platform/env_switch.hpp"
 #include "maya/platform/give_back.hpp"
+#include "maya/platform/host_ram.hpp"
 #include "maya/platform/idle_gate.hpp"
 
 #include "ggml.h"
@@ -845,7 +846,8 @@ int64_t glmfast::zfs_arc_reclaimable() {
 }
 
 // the RAM free now: MemAvailable and ZFS's reclaimable ARC (Windows: the smaller of the free RAM and the free commit,
-// which pinning is charged to); 0 when unknown
+// which pinning is charged to), under the cgroup limits of a container or a systemd slice (port-cgroup-free-mem:
+// maya::platform::host_ram.hpp, the one helper); 0 when unknown
 static int64_t avail_ram_now() {
 #ifdef _WIN32
     MEMORYSTATUSEX ms{};
@@ -859,7 +861,9 @@ static int64_t avail_ram_now() {
             if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
         std::fclose(f);
     }
-    return kb > 0 ? (int64_t) kb * 1024 + glmfast::zfs_arc_reclaimable() : 0;
+    if (kb <= 0) return 0;
+    const int64_t host = (int64_t) kb * 1024 + glmfast::zfs_arc_reclaimable();
+    return host > 0 ? (int64_t) maya::platform::ram_under_cgroup_limits((uint64_t) host) : 0;
 #endif
 }
 
@@ -1677,15 +1681,9 @@ bool Glm5Model::fast_setup(std::string& err) {
             // the model's file-backed page cache as used (on a GB10 it reads ~2 GB free with the 90 GB pack cached),
             // but MemAvailable leaves the reclaimable cache out - the pool may take it, and the kernel evicts the
             // cache as the experts are read back in.  Prompt device buffers borrow the pool, so their budget is not
-            // subtracted again.
-            long long avail_kb = 0;
-            if (FILE* mf = std::fopen("/proc/meminfo", "r")) {
-                char line[256];
-                while (std::fgets(line, sizeof line, mf))
-                    if (std::sscanf(line, "MemAvailable: %lld kB", &avail_kb) == 1) break;
-                std::fclose(mf);
-            }
-            if (avail_kb > 0) avail_kb += (long long) (glmfast::zfs_arc_reclaimable() >> 10);
+            // subtracted again.  (port-cgroup-free-mem: avail_ram_now() is that figure under the cgroup limits, so a
+            // container with a limit sizes its pool from the room it may use, not the host's MemAvailable.)
+            const int64_t avail_now = avail_ram_now();
             double head_gb = 16.0;
             if (const char* h = getenv("SAGUARO_GLM_RAM_HEADROOM_GB")) head_gb = std::max(0.0, std::atof(h));
             size_t expert_bytes = 0;
@@ -1693,15 +1691,15 @@ bool Glm5Model::fast_setup(std::string& err) {
                 const auto& Ly = F->L[(size_t) il];
                 if (Ly.moe) expert_bytes += (size_t) g.n_expert * glmfast::expert_stride(Ly.blob, Ly.gu_type, Ly.d_type);
             }
-            if (avail_kb > 0 && expert_bytes > 0) {
-                room_u = glmfast::expert_pool_budget(true, free_b, (size_t) avail_kb * 1024, reserve,
+            if (avail_now > 0 && expert_bytes > 0) {
+                room_u = glmfast::expert_pool_budget(true, free_b, (size_t) avail_now, reserve,
                                                      (size_t) (head_gb * 1073741824.0), ~size_t{0});
                 if (pf_ != nullptr) room_u -= std::min(room_u, mmq_scratch_reserve());
-                avail = glmfast::expert_pool_budget(true, free_b, (size_t) avail_kb * 1024, reserve,
+                avail = glmfast::expert_pool_budget(true, free_b, (size_t) avail_now, reserve,
                                                     (size_t) (head_gb * 1073741824.0), expert_bytes);
                 std::fprintf(stderr, "glm fast: CUDA%d unified memory: MemAvailable %.2f GB, headroom %.2f GB + "
                                      "%zu MB reserve, experts need %.2f GB, pool budget %.2f GB\n", dev_,
-                             (double) avail_kb / 1048576.0, head_gb, reserve >> 20,
+                             (double) avail_now / 1073741824.0, head_gb, reserve >> 20,
                              (double) expert_bytes / 1073741824.0, (double) avail / 1073741824.0);
             }
         }
@@ -2198,6 +2196,10 @@ bool Glm5Model::fast_setup(std::string& err) {
                         std::fprintf(stderr, "glm fast: ZFS's ARC holds %.1f GB above its floor: counted as free RAM "
                                              "(it gives it back under pressure)\n", (double) arc / 1073741824.0);
                     }
+                    // (port-cgroup-free-mem: in a container or a systemd slice with a limit the RAM this process may
+                    // use is the cgroup's room, not the host's MemAvailable - maya::platform::host_ram.hpp)
+                    if (avail_kb > 0)
+                        avail_kb = (int64_t) maya::platform::ram_under_cgroup_limits((uint64_t) avail_kb * 1024) / 1024;
 #endif
                     total = std::max<int64_t>(0, avail_kb * 1024 - head_b - unseen_pf);
                 }

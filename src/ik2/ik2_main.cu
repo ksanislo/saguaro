@@ -50,6 +50,7 @@
 #endif
 #include "maya/kernels/cpu/pool.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/platform/host_ram.hpp"
 #include "maya/program/exit_save.hpp"
 #include "maya/program/session_cap.hpp"
 #include "maya/program/read_beat.hpp"
@@ -802,7 +803,8 @@ cudaStream_t g_kv_cs = nullptr;
 cudaEvent_t g_ring_ready[kKvRing] = {}, g_ring_done[kKvRing] = {};
 bool g_kv_streaming = false;               // any visit streamed (the token and block paths without their graphs)
 int g_depth = 0;            // SAGUARO_IK2_DEPTH=N (CLI tests): the prompt placed at position N, the cache before it zeros
-// the RAM the system has free now (bytes; 0 unknown)
+// the RAM the system has free now (bytes; 0 unknown) - under the cgroup limits of a container or a systemd slice
+// (port-cgroup-free-mem: maya::platform::host_ram.hpp, the one helper)
 size_t host_ram_avail() {
 #ifdef _WIN32
     MEMORYSTATUSEX ms{};
@@ -815,7 +817,8 @@ size_t host_ram_avail() {
     unsigned long long av_kb = 0;
     while (std::fgets(line, sizeof line, mi)) std::sscanf(line, "MemAvailable: %llu kB", &av_kb);
     std::fclose(mi);
-    return (size_t) av_kb * 1024;
+    if (av_kb == 0) return 0;
+    return (size_t) maya::platform::ram_under_cgroup_limits(av_kb * 1024);
 #endif
 }
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
@@ -11210,6 +11213,9 @@ long long hot_mem_avail(long long* total) {
         }
         std::fclose(f);
     }
+    // (port-cgroup-free-mem: in a container or a systemd slice with a limit the RAM this process may use is the
+    // cgroup's room, not the host's MemAvailable - maya::platform::host_ram.hpp)
+    if (av > 0) av = (long long) maya::platform::ram_under_cgroup_limits((uint64_t) av);
 #endif
     if (total) *total = tot;
     return av;
@@ -12279,6 +12285,9 @@ int main(int argc, char** argv) {
                     std::sscanf(line, "MemAvailable: %llu kB", &av_kb);
                 }
                 std::fclose(mi);
+                // (port-cgroup-free-mem: in a container or a systemd slice with a limit the RAM this process may use
+                // is the cgroup's room, not the host's MemAvailable - maya::platform::host_ram.hpp)
+                if (av_kb > 0) av_kb = (unsigned long long) maya::platform::ram_under_cgroup_limits(av_kb * 1024) / 1024;
                 const size_t margin = std::max<size_t>((size_t) 8 << 30, (size_t) (tot_kb * 1024 / 10));
                 const size_t room = av_kb * 1024 > margin ? (size_t) (av_kb * 1024 - margin) : 0;
                 if (av_kb && room < fr0) fr0 = room;

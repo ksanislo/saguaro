@@ -29,6 +29,7 @@
 #include "maya/kernels/glm_batch.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/platform/env_switch.hpp"
+#include "maya/platform/host_ram.hpp"
 #if defined(MAYA_USE_HIP)
 #include "maya/prefill/gemm.hpp"
 #include "maya/prefill/moe_fused_rdna4.hpp"
@@ -69,8 +70,8 @@ namespace mmq = maya::prefill::mmq;
 
 namespace {
 
-// the RAM free now (MemAvailable and ZFS's reclaimable ARC; Windows: the smaller of free RAM and free commit), 0 when
-// unknown
+// the RAM free now (MemAvailable and ZFS's reclaimable ARC, under the cgroup limits of a container or a systemd
+// slice - port-cgroup-free-mem; Windows: the smaller of free RAM and free commit), 0 when unknown
 int64_t avail_ram_bytes() {
 #ifdef _WIN32
     MEMORYSTATUSEX ms{};
@@ -84,7 +85,9 @@ int64_t avail_ram_bytes() {
             if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
         std::fclose(f);
     }
-    return kb > 0 ? (int64_t) kb * 1024 + glmfast::zfs_arc_reclaimable() : 0;
+    if (kb <= 0) return 0;
+    const int64_t host = (int64_t) kb * 1024 + glmfast::zfs_arc_reclaimable();
+    return host > 0 ? (int64_t) maya::platform::ram_under_cgroup_limits((uint64_t) host) : 0;
 #endif
 }
 

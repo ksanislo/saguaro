@@ -10,6 +10,8 @@
 #include <optional>
 #include <string>
 
+#include "maya/platform/host_ram.hpp"
+
 namespace maya::platform::give_back {
 
 struct Reading {
@@ -84,10 +86,9 @@ inline Reading read_now() {
 #if defined(__linux__)
     if (std::ifstream f("/proc/meminfo"); f) r.avail = mem_available(f);
     if (std::ifstream f("/proc/pressure/memory"); f) r.psi10 = psi_some10(f);
-    std::ifstream mx("/sys/fs/cgroup/memory.max"), cur("/sys/fs/cgroup/memory.current");
-    std::string a, b;
-    if (mx && cur && std::getline(mx, a) && std::getline(cur, b))
-        if (const auto room = cgroup_room(a, b); room && (!r.avail || *room < *r.avail)) r.avail = room;
+    // (port-cgroup-free-mem: the room under this group's limits and those of each ancestor - v2 and v1, not only
+    // the mount's top group - caps what this process may use; host_ram.hpp is the one helper every reader goes through)
+    if (const auto room = cgroup_headroom_bytes(); room && (!r.avail || *room < *r.avail)) r.avail = room;
 #endif
     return r;
 }

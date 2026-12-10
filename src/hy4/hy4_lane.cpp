@@ -2,6 +2,7 @@
 #include "hy4_lane.hpp"
 
 #include "maya/kernels/cpu/pool.hpp"
+#include "maya/platform/host_ram.hpp"
 #include "maya/platform/saguaro_env.hpp"
 
 #include <algorithm>
@@ -582,7 +583,10 @@ uint64_t ram_available() {
 #else
     const std::string m = read_file("/proc/meminfo");
     const size_t at = m.find("MemAvailable:");
-    return at == std::string::npos ? 0 : (uint64_t) std::strtoull(m.c_str() + at + 13, nullptr, 10) * 1024;
+    if (at == std::string::npos) return 0;
+    // (port-cgroup-free-mem: in a container or a systemd slice with a limit the RAM this process may use is the
+    // cgroup's room, not the host's MemAvailable - sizing from the host's figure is the 1.3.5 start OOM's class)
+    return maya::platform::ram_under_cgroup_limits((uint64_t) std::strtoull(m.c_str() + at + 13, nullptr, 10) * 1024);
 #endif
 }
 
