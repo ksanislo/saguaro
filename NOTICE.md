@@ -23,4 +23,10 @@ https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): the byte-range patch's logic
 blk.40 range, the ranged download, the two sha256 checks, the in-place patch and its read-back), adapted to this
 project's catalog, tables and records.
 
+GLM-5.3-Flash's prompts on Pascal: src/kernels/cuda/glm_batch.cu's register-tiled FP32 prompt attention
+(mla_attn_f32t_kernel, SAGUARO_GLM_PREFILL_ATTN_TILED) and src/core/glm_prefill.cu's dense projections through MMQ
+(SAGUARO_GLM_PASCAL_MMQ) port mw00/project-maya PRs #1653 and #1650 (autemetry-james; MIT - the Project Maya credit
+above covers their code): the two kernels as proposed, the settings renamed SAGUARO_* and defaulted off until the
+P40 A/B, and the PRs' glm-dsa-only clamp / FP16-guard calls dropped with the tree that has no glm-dsa prompt path.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
