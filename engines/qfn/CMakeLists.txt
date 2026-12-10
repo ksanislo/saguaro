@@ -2679,6 +2679,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(tap_split_test src/prefill/tap_split_test.cpp)
   target_include_directories(tap_split_test PRIVATE include)
   add_test(NAME tap_split_test COMMAND tap_split_test)
+  # the DFlash2 pack gate and the block's geometry arithmetic: the loader's constraint predicate, conv_stride and the
+  # attention's group mapping (pure functions, no GPU - include/strata/core/df2_pack_gate.hpp, DESIGN-qwen4-dflash2.md)
+  add_executable(df2_pack_gate_test tests/core/df2_pack_gate_test.cpp)
+  target_include_directories(df2_pack_gate_test PRIVATE include)
+  add_test(NAME df2_pack_gate_test COMMAND df2_pack_gate_test)
   # --prefill-pipe auto: the b/a estimator on synthetic stage-chunk timings (P40 pair, 4 x T4 shapes), the chunk rule
   add_executable(pipe_auto_test src/prefill/pipe_auto_test.cpp)
   target_include_directories(pipe_auto_test PRIVATE include)

@@ -1,6 +1,7 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
 
+#include "strata/core/df2_pack_gate.hpp"
 #include "strata/kernels/df2_head_q4.hpp"
 #include "strata/kernels/dp4a.hpp"
 
@@ -812,10 +813,10 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, int q_heads, int kv_heads, bool causal, float* part, void* xq, float* xd, void* stream) {
-    const int groups = q_heads / 4;
-    if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads)
+    if (!strata::core::df2_gqa_ok(q_heads, kv_heads))
         throw std::invalid_argument("df2_attention: each KV head must serve whole groups of four query heads");
-    const int groups_per_kv = groups / kv_heads;
+    const int groups = strata::core::df2_groups(q_heads);
+    const int groups_per_kv = strata::core::df2_groups_per_kv(q_heads, kv_heads);
     attn_part_kernel<<<dim3(groups, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window,
                                                                                      kv_heads, groups_per_kv, part, g_attn_variant, causal);
     check("attn_part");

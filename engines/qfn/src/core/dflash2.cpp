@@ -1,5 +1,6 @@
 // src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
 #include "strata/core/dflash2.hpp"
+#include "strata/core/df2_pack_gate.hpp"
 #include "strata/core/compiled_geo.hpp"
 #include "strata/core/devnotes.hpp"
 
@@ -177,27 +178,24 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             total = std::max(total, t.off + t.bytes);
         }
     }
+    if (tensors_.empty()) {
+        err = "dflash2: the pack has no tensors";
+        return false;
+    }
     // The kernels' constraints - the shapes the tiled GEMM (512-wide reduction, 16-row outputs), the attention's groups of four query
-    // heads and the grouped convolution read - plus the pack's own block / conv / selector constants and the tap list.  The Flash-Next
-    // shape (32:8 heads, 2560, 7680) passes exactly the pin this replaces was; the Qwen4 pack (16:2, 2048, 6144) passes beside it.
+    // heads and the grouped convolution read - plus the pack's own block / conv / selector constants and the tap list
+    // (df2_pack_gate.hpp; df2_pack_gate_test pins it without a card).  The Flash-Next shape (32:8 heads, 2560, 7680) passes
+    // exactly the pin this replaces was; the Qwen4 pack (16:2, 2048, 6144) passes beside it.
     {
-        std::vector<int> sorted_taps = taps_;
-        std::sort(sorted_taps.begin(), sorted_taps.end());
-        if ((!sorted_taps.empty() && sorted_taps.front() < 0) ||
-            std::adjacent_find(sorted_taps.begin(), sorted_taps.end()) != sorted_taps.end()) {
-            err = "dflash2: target tap layers must be distinct and nonnegative";
+        Df2PackGeometry geom;
+        geom.n = N_; geom.layers = L_; geom.q_heads = NH_; geom.kv_heads = NKV_; geom.head_dim = HD_; geom.inter = I_;
+        geom.group = group_; geom.window = window_; geom.rank = rank_; geom.conv_kernel = conv_kernel_;
+        geom.block = block_; geom.top_k = top_k_; geom.vocab = vocab_; geom.mask_token = mask_token_; geom.taps = taps_;
+        std::string why;
+        if (!df2_pack_gate_ok(geom, kRing, why)) {
+            err = "dflash2: " + why;
             return false;
         }
-    }
-    if (tensors_.empty() || taps_.empty() || L_ < 1 || L_ > 8 ||
-        HD_ != kernels::kDf2Hd || NH_ < 4 || NH_ % 4 ||
-        NKV_ < 1 || (NH_ / 4) % NKV_ || (int64_t) NH_ + NKV_ > 65535 || N_ < 512 || N_ > 3072 || N_ % 512 ||
-        I_ <= 0 || I_ > INT_MAX / 2 || I_ % 512 || group_ <= 0 || N_ % group_ || conv_stride() % 16 ||
-        window_ < 1 || window_ > kRing - 16 || conv_kernel_ != 2 || block_ != kRows ||
-        top_k_ != kernels::kDf2TopK || rank_ != 256 || vocab_ <= 0 || vocab_ > INT_MAX ||
-        mask_token_ < 0 || mask_token_ >= vocab_) {
-        err = "dflash2: unsupported DF2P geometry (check attention heads, 512-wide GEMM tiles, convolution, block, window and selector)";
-        return false;
     }
     // The index's tensor shapes, checked before any tiling or capture: the GEMMs take their dimensions from the weight tensors while
     // the destination buffers are sized from the pack geometry, so a mismatched pack must fail here with a name, not in a kernel.

@@ -19,6 +19,7 @@
 // block; the host stages the positions and the anchor and waits for the 7 drafts.
 #pragma once
 
+#include "strata/core/df2_pack_gate.hpp"
 #include "strata/core/session.hpp"
 
 #include <cuda_runtime.h>
@@ -104,7 +105,7 @@ private:
     std::vector<int> taps_;
     int64_t vocab_ = 0;
     bool q4_ = false;                  ///< the pack's matrices are Q4_0 (the Qwen4 pack); the gemm takes the format per matrix
-    int conv_stride() const { return 4 * (N_ / group_); }   ///< the two convolutions' dynamic projections: 2 taps x 2 convolutions x (N / group) groups
+    int conv_stride() const { return df2_conv_stride(N_, group_); }   ///< the two convolutions' dynamic projections (df2_pack_gate.hpp): 2 taps x 2 convolutions x (N / group) groups
 
     // target pieces
     EmbedFn embed_;
