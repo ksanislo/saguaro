@@ -833,6 +833,11 @@ struct Glm5Model::FastState {
     uint64_t diag_disk[8] = {}, diag_lend_evict = 0, diag_drop = 0, diag_ram_evict = 0, diag_lend = 0, diag_lend_park = 0, diag_b = 0;
     uint64_t diag_resident_skip = 0;   // RAM-resident mode: spare refills skipped (no free RAM slot, no drop)
     uint64_t diag_dup = 0, diag_adopt = 0;   // the boundary's clean-up: duplicate RAM copies freed, lost ones adopted
+    // SAGUARO_GLM_ADMIT=all: a decode's disk read with no free RAM slot takes the least recently used RAM expert's
+    // slot of a layer this token has passed (the route service thread's), and the boundary forgets the evicted
+    // experts' table entries; admit_evict counts them
+    std::vector<int> admit_cleared;
+    uint64_t admit_evict = 0;
     // SAGUARO_GLM_TIER_VERIFY=1 (debug, off by default; fast_boundary): after every boundary the device's own tables are
     // read back and checked against the host's - a RAM entry that points at a slot which no longer holds the expert
     // ("stale": the next expert written there would be computed under this one's name), an expert resident in two
