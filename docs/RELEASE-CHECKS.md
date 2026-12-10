@@ -13,6 +13,7 @@ A fourth (section 4) keeps a load from holding memory that no context is using.
 | `tools/mem_vs_ctx.py <config>` | does the model hold the same memory at load whatever `--max-context` says | yes (two loads) |
 | `tools/refresh_prices.py` | before cutting the release: refill the shipped Saved-line price fallback `data/api-prices.json` from OpenRouter's public model list (the file's `match`, `api`, `peak` and ids stay as written; docs/SETTINGS.md) | no |
 | `tools/check_pre75.py` | do the CUDA sources the Pascal builds compile (saguaro-ik2, engines/qfn) keep every sm_70+ device intrinsic (`__nanosleep`, wmma, mma.sync / cp.async PTX, ...) inside a guard that excludes `__CUDA_ARCH__ < 700` - run it in CI (every push, `tests.yml`), and build QFN and ik2 for sm_61 on the P40 box before cutting a release: GitHub's runners cannot build CUDA for sm_61, and 1.2.5 shipped an unguarded `__nanosleep` in saguaro-ik2 that way | no |
+| `tools/check_non_linux.py` | do the Mac build's host sources keep their non-Linux stubs in step with the Linux definitions - the `platform/` and `core/` sources of `engines/qfn/metal`'s host list compiled twice (the Linux world, and `-U__linux__`, the world a Mac compiles) with the Metal build's own flags, the strong `strata::` symbols compared: a Linux-only signature change whose stub drifted (12-05's `numa_bind` broke the macOS link and was found only on the Mac) fails here before the merge; `tools/release_gate.py` runs it as a pre-check on the checkout it deploys from | no |
 | `tools/release_gate.py <host> <ref>` | the deployment gate (below) on one test host: the candidate installed/updated with the STOCK commands into `/opt/llm/saguaro-beta` over ssh, the per-host steps run, a PASS / FAIL / AWAY table; `--release <ref>` prints the release commands only for a commit whose rc passed the gate on every host | no (it drives the hosts; the steps run there) |
 | `tools/card_tests/stall_gate.sh [config]` | the no-hard-stalls gate (PLAN-no-hard-stalls step 3): an agent-like run on the cards - 8-16 slots with 3-120 s pauses, a ~90K-token read, one mid-run restart - FAILS if any all-slot gap exceeds 2 s; the engine's stall detector (SAGUARO_STALL_WARN_MS) names every gap in the run's report | yes (the manager runs it) |
 
@@ -40,6 +41,11 @@ but the gate never writes into it, nor uses its ports) - on every test host:
 | mortar | RX 9070 XT (HIP) |
 | Paul's box | Tesla P40 (sm_61, CUDA 12 - the toolkit that broke 1.2.14's build) |
 | the Mac | Apple Silicon (Metal) |
+
+Before any host is touched, the gate runs `tools/check_non_linux.py` on the checkout it deploys from: the Mac
+build's `platform/` and `core/` sources compiled in both worlds (the Linux definitions and the non-Linux stubs a
+Mac compiles) and their symbols compared - the 12-05 `numa_bind` break, found only on the Mac, fails here, on the
+box with the compiler, instead of in a deploy. A refusal stops the run; `--dry-run` runs nothing.
 
 Each host, in order:
 
@@ -74,8 +80,10 @@ the reason). The Mac runs its own gate locally: unchanged. `--dry-run` prints al
 Only when every available host passes (Away hosts, below): tag, release, then update production with the same commands.
 
 Which incidents it would have caught: **1.2.15** (the CUDA 12 build that broke every Pascal box - the gate builds
-on the P40 before the release), **1.2.14's missing CLI on mangonel** (the `monitor --once` line), and **mortar's
-stale config** (the beta install is redeployed from the candidate, never left running what it was).
+on the P40 before the release), **1.2.14's missing CLI on mangonel** (the `monitor --once` line), **mortar's
+stale config** (the beta install is redeployed from the candidate, never left running what it was), and **12-05's
+`numa_bind`** (a Linux-only signature change broke the macOS link and was found only on the Mac - the stubs
+pre-check fails the drift on the checkout, before any deploy).
 
 **Away hosts.** Hosts are not always all available. The gate passes when the rc passed on EVERY host that is
 available to run it; the gate's table records each host as **PASS / FAIL / AWAY**, an AWAY with its reason

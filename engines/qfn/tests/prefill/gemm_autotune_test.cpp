@@ -2,7 +2,8 @@
 // fingerprint gate (a table measured on another card / driver / build is refused, and the caller re-measures),
 // the atomic save, QEngine's write-once merge rule (add_if_absent: the saved winner stands), the lookup rule
 // (exact shape, nearest token bucket - the shipped hipBLASLt table's rule), the variant token parser, the
-// table's home beside the expert profile, and the sweep's shape list.
+// table's home (beside the expert profile, and in the config's var dir under --session-dir), and the sweep's
+// shape list.
 #include "strata/prefill/gemm_autotune.hpp"
 
 #include <chrono>
@@ -190,6 +191,26 @@ int main() {
               "a Windows path");
         check(beside_profile("profile.bin", "gemm-autotune.txt").empty(), "a bare file name has no folder");
         check(beside_profile("", "gemm-autotune.txt").empty(), "no profile, no home");
+    }
+
+    // ---- the table's home in the config's var dir (bl38fix step 2: --session-dir's parent, not the profile's folder)
+    {
+        using strata::prefill::gemm_autotune::table_home;
+        // the fix: a test config that reuses a production expert profile still homes the table in its own var
+        // dir - the one --session-dir (<var>/sessions) sits under - not in the production one
+        check(table_home("/opt/llm/var/Qwen4-35B-A3B/sessions",
+                         "/opt/llm/saguaro/var/models/Qwen4-35B-A3B/expert-profile.bin", "gemm-autotune.txt") ==
+                  "/opt/llm/var/Qwen4-35B-A3B/gemm-autotune.txt",
+              "the table follows --session-dir's var dir, not the expert profile's production folder");
+        // no --session-dir: the expert profile's folder, exactly as beside_profile homed it
+        check(table_home("", "/models/qwen4/expert-profile.bin", "gemm-autotune.txt") ==
+                  "/models/qwen4/gemm-autotune.txt",
+              "no --session-dir: the profile's folder stands");
+        check(table_home("sessions", "/models/qwen4/expert-profile.bin", "gemm-autotune.txt") ==
+                  "/models/qwen4/gemm-autotune.txt",
+              "a --session-dir naming no folder falls back to the profile's");
+        check(table_home("", "", "gemm-autotune.txt").empty(), "no session dir and no profile: no home");
+        check(table_home("sessions", "", "gemm-autotune.txt").empty(), "a folderless session dir and no profile: no home");
     }
 
     // ---- the sweep's shape list: both geometries, both dtypes, both phases, the buckets documented

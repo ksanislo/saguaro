@@ -1907,15 +1907,23 @@ bool Glm5Model::lend_slots(const std::function<bool(int, int)>& sel, uint64_t& m
                            std::string& err) {
     FastState* F = fast_;
     // background moves in flight land first and no new ones start (fast_boundary step 5): a slot with a copy on its
-    // way would otherwise be lent under it
-    F->bg_hold = true;
-    conv_preload_sync();   // (SAGUARO_GLM_CONV_PREFETCH: its moves are in F->bg too)
+    // way would otherwise be lent under it.  The hold goes ON under F->mu: the service thread's idle pass holds that
+    // lock from its check of the hold through its push, so this store waits for a pass already scanning - the move it
+    // then pushed rides the stream conv_preload_sync lands, and step 5 below retires it before the safety check
+    {
+        std::lock_guard<std::mutex> lk(F->mu);
+        F->bg_hold = true;
+    }
+    conv_preload_sync();   // (CONV_PREFETCH's and the IDLE pass' moves are in F->bg, on its stream too)
     // Retire metadata as well as DMA. With the hold set, the boundary cannot start replacement moves.
     if (!glmfast::cuda_ok(cudaStreamSynchronize(F->copy), "glm lending copies", err) || !fast_boundary(err))
         return false;
     if (!F->bg.empty() || !F->draining.empty()) {
         err = "glm lending: tier moves were not retired";
-        F->bg_hold = false;   // (the lending did not happen: the moves go on)
+        {
+            std::lock_guard<std::mutex> lk(F->mu);
+            F->bg_hold = false;   // (the lending did not happen: the moves go on)
+        }
         return false;
     }
     const int NE = g_.n_expert;
@@ -2077,7 +2085,10 @@ bool Glm5Model::lend_slots(const std::function<bool(int, int)>& sel, uint64_t& m
         if (!ok) return false;
         F->check_resident(l0_, lt_, NE);   // (a lent slot's expert left VRAM: the decode's routes wait and fetch again)
     }
-    F->bg_hold = false;
+    {
+        std::lock_guard<std::mutex> lk(F->mu);
+        F->bg_hold = false;
+    }
     return true;
 }
 

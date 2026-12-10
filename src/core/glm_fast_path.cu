@@ -20,8 +20,13 @@
 #include "vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/glm_cal.hpp"
+#include "maya/core/glm_live_pf.hpp"   // (X8: the idle-link prefetch's credit and hand rules, host-only)
 #include "maya/core/glm_model.hpp"
 #include "maya/core/glm_numa_diag.hpp"   // (#1169's sibling: the numa-balancing note; the glm-dsa includes are ours to keep out)
+#include "maya/core/glm_residency_report.hpp"   // S3 (a): residency priced in experts, beside the pool line
+#include "maya/core/glm_lane_report.hpp"        // S3 (b): the realized CPU/PCIe split, SAGUARO_GLM_LANE_INFO
+#include "maya/core/glm_cold_quant_plan.hpp"    // S3 (c): the cold-quant residency plan, SAGUARO_GLM_COLD_QUANT
+#include "maya/core/glm_win_merge.hpp"          // S3 (d): the merged window rows, SAGUARO_GLM_MTP_LANE
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
@@ -182,6 +187,13 @@ static std::atomic<int> g_conv_others{0};   // OPEN conversations besides the ru
 static std::atomic<int> g_conv_reading{0};  // prompts being read now (the serve loop: in-thread reads too)
 static std::atomic<uint64_t> g_conv_pf[4];   // prefetch: issued up, issued down, landed up, landed bytes
 static std::atomic<uint64_t> g_conv_pf_dev[64];   // (moves issued, by card)
+// SAGUARO_GLM_IDLE_PREFETCH (X8): the service thread's idle pass - the target's RAM-resident experts into FREE slots
+// while the link is idle; its own counters (the moves are the boundary preload's g_conv_pf ones too) and its card's
+// ONE link bucket, shared with conv_preload_locked (both run under F->mu; the file scope so both see it).
+static std::atomic<uint64_t> g_idle_pf[4];   // passes run, copies, bytes, passes a dry bucket turned away
+static double pf_credit[64];                 // (experts: the credit both preload arms fill from the same dt)
+static int64_t pf_last[64];                  // (ns, the last fill by either arm)
+static cudaStream_t pf_stream_dev[64];       // ... and the copy stream both arms ride
 // CONV_SHADOW_WARM (logging): experts the warm preload moved in this window, by card, and those evicted again in it
 static std::vector<uint8_t> g_warm_in[64];
 static std::atomic<uint64_t> g_warm_reprom[64];
@@ -232,6 +244,14 @@ static bool conv_pair_on() {
     static const bool on = conv_pf_on() && env_on("SAGUARO_GLM_CONV_PAIR");
     return on;
 }
+// SAGUARO_GLM_IDLE_PREFETCH=1 (X8): the card's service thread streams the published target's RAM-resident experts
+// into FREE VRAM slots while its route ring is quiet (the card computes, or nothing runs) and the link serves nobody
+// - the part of the boundary preload that is safe mid-token, on the card's one link bucket (see glm_live_pf.hpp);
+// it needs a target: CONV_EXPERTS' allocation or CONV_SHADOW's computed one, and no prompt read in flight
+static bool idle_pf_on() {
+    static const bool on = env_on("SAGUARO_GLM_IDLE_PREFETCH");
+    return on;
+}
 // CONV_OPEN_S without the sets: =live's "alone" also means no other OPEN conversation (with them, theirs are held)
 static bool conv_open_only() {
     static const bool on = !conv_sets_on() && getenv("SAGUARO_GLM_CONV_OPEN_S") != nullptr;
@@ -272,7 +292,10 @@ void Glm5Model::conv_publish(const std::vector<uint8_t>& flags) {
 bool Glm5Model::conv_preload_on() { return conv_pf_on(); }
 uint32_t Glm5Model::conv_level_of(int il, int e) { return conv_evict_level(il, e); }
 void Glm5Model::conv_preload_sync() {
-    if (conv_pf_on() && dev_ >= 0 && dev_ < 64 && g_conv_pf_stream[dev_] != nullptr)
+    // (the lending calls this before it retires F->bg: the IDLE pass rides the SAME stream, and its stream is set by
+    //  the idle arm alone when CONV_PREFETCH is off - without this test its move in flight at a read's start would
+    //  outlive the sync, stay in F->bg and abort the read.  Both switches off: the stream stays null, nothing syncs)
+    if ((conv_pf_on() || idle_pf_on()) && dev_ >= 0 && dev_ < 64 && g_conv_pf_stream[dev_] != nullptr)
         cudaStreamSynchronize(g_conv_pf_stream[dev_]);
 }
 void Glm5Model::conv_others_set(int n) { g_conv_others.store(n, std::memory_order_relaxed); }
@@ -934,6 +957,68 @@ static GlmGiveBack& glm_gb() {
     return g;
 }
 
+namespace {
+// The boundary give's table-update batch, standalone (fast_boundary's upd/flush lambdas below, the same F->upd_*
+// buffers under the same generation guard) for the kv-priority relief (kv_relieve_ram): the relief runs it under
+// F->mu - the boundary holds that mutex for its whole body, so the two never batch together - and its flush is
+// what makes the give safe: the device's table must stop naming a piece's experts before the piece is unpinned
+// underneath them.
+struct ReliefUpd {
+    Glm5Model::FastState* F;
+    std::string* err;
+    int nu = 0;
+    bool ok = true;
+    explicit ReliefUpd(Glm5Model::FastState* f, std::string* e) : F(f), err(e) { ++F->upd_g; }
+    void upd(size_t k, unsigned long long v) {
+        if (!ok) return;
+        if (F->upd_gen[k] == F->upd_g) {   // edited earlier in this batch: the last value is the one that counts
+            F->upd_val_h[F->upd_at[k]] = v;
+            return;
+        }
+        if (nu == Glm5Model::FastState::kMaxUpd) {   // a full batch goes out first (the host buffers are reused after it ran)
+            flush();
+            if (!ok) return;
+        }
+        F->upd_gen[k] = F->upd_g;
+        F->upd_at[k] = nu;
+        F->upd_key_h[nu] = (int) k;
+        F->upd_val_h[nu] = v;
+        ++nu;
+    }
+    void flush() {
+        // SAGUARO_GLM_TAB_ZC=1: the update kernel reads the pinned buffers in place (no copy queued behind the expert moves)
+        static const bool tab_zc = env_dbl("SAGUARO_GLM_TAB_ZC", 0.0) != 0.0;
+        if (nu > 0 && ok) {
+            int* kd = nullptr;
+            unsigned long long* vd = nullptr;
+            if (tab_zc && (cudaHostGetDevicePointer((void**) &kd, F->upd_key_h, 0) != cudaSuccess ||
+                           cudaHostGetDevicePointer((void**) &vd, F->upd_val_h, 0) != cudaSuccess)) {
+                cudaGetLastError();
+                kd = nullptr;
+            }
+            if (kd == nullptr || vd == nullptr) {
+                kd = F->upd_key_d;
+                vd = F->upd_val_d;
+                ok = glmfast::cuda_ok(cudaMemcpyAsync(F->upd_key_d, F->upd_key_h, (size_t) nu * sizeof(int),
+                                                      cudaMemcpyHostToDevice, F->cs), "glm table keys", *err) &&
+                     glmfast::cuda_ok(cudaMemcpyAsync(F->upd_val_d, F->upd_val_h,
+                                                      (size_t) nu * sizeof(unsigned long long), cudaMemcpyHostToDevice,
+                                                      F->cs), "glm table values", *err);
+            }
+            if (ok) {
+                gf::tab_update(F->tab, kd, vd, nu, F->cs);
+                ok = glmfast::cuda_ok(cudaGetLastError(), "glm table update", *err);
+            }
+            // Pinned sources belong to the DMA until THIS stream completes, including the final batch.
+            const cudaError_t e = cudaStreamSynchronize(F->cs);
+            if (ok) ok = glmfast::cuda_ok(e, "glm table update sync", *err);
+        }
+        nu = 0;
+        ++F->upd_g;
+    }
+};
+}  // namespace
+
 // How much more pins now, up to `limit` bytes: probes of 1 GB, then of 256 MB, until one is refused (freed again).
 // Measured at a pinning cap's first refusal, it sizes the tier's classes from there on: the steps down (3%, then 12%)
 // landed up to a step under the cap, and the slots left under it held experts the disk then served (a Windows PC with
@@ -956,6 +1041,110 @@ static int64_t pin_room(int64_t limit, int device) {
             got += (int64_t) probe;
         }
     for (const auto& [q, bytes] : probes) pin_free(q, bytes);
+    return got;
+}
+
+// kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the expert RAM tier's on-demand give for a
+// growing conversation's K/V.  The hook (maya/core/kv_relief.hpp, QFN's set_host_relief ported -
+// engines/qfn/src/core/layer.cpp:1673) is registered by the serve loop (src/program/generate.cpp) and asked at
+// the latent cache's granule pin (glm_model.cu's kv_pin - the seam QFN's host_make_room sits at,
+// engines/qfn/src/core/layer.cpp:1135): a pin the driver refuses takes from the evictable consumers before the
+// request is refused.  This is the tier's step: the boundary give's own steps (the SAGUARO_GLM_GIVE_BACK block
+// in fast_boundary), on demand instead of at a boundary - a class pinned in pieces frees its last IDLE piece
+// (the held experts' device table entries zeroed first, ReliefUpd; the streams synced; the piece unpinned),
+// never below 16 slots a class (the boundary give's floor, and the class sizing's own: a miss always has
+// somewhere to land), the widest-stride class first (the most bytes a piece holds).  A tier pinned as one
+// mapping (the default Linux shape without SAGUARO_GLM_GIVE_BACK) gives nothing - 0, and the walk goes on to
+// the parked conversations and the checkpoints.  Safe from the thread that asks (the Reader thread's pin
+// refusals included): F->mu serialises it against the boundary and the routes, the table update lands before
+// the piece is unpinned, and the device sync waits for every copy still reading the piece.
+uint64_t Glm5Model::kv_relieve_ram(uint64_t bytes, std::string& err) {
+    if (bytes == 0) return 0;
+    uint64_t got = 0;
+    for (Glm5Model* m = this; m != nullptr && got < bytes; m = m->split_next_.get())
+        got += m->kv_relieve_ram_part(bytes - got, err);
+    return got;
+}
+
+uint64_t Glm5Model::kv_relieve_ram_part(uint64_t bytes, std::string& err) {
+    FastState* F = fast_;
+    if (F == nullptr || bytes == 0) return 0;
+    cudaSetDevice(dev_);
+    uint64_t got = 0;
+    std::lock_guard<std::mutex> lk(F->mu);
+    while (got < bytes) {
+        int bc = -1;
+        for (size_t c = 0; c < F->rc.size(); ++c) {
+            const auto& R = F->rc[c];
+            if (R.per_part <= 0 || R.parts.size() < 2) continue;
+            const size_t s0 = (R.parts.size() - 1) * (size_t) R.per_part;
+            bool idle = s0 >= 16;   // (the boundary give's floor: never below 16 slots a class)
+            for (size_t s = s0; s < (size_t) R.n && idle; ++s)
+                idle = R.st[s] == FastState::kRFree || R.st[s] == FastState::kRHold;
+            if (idle && (bc < 0 || R.stride > F->rc[(size_t) bc].stride)) bc = (int) c;
+        }
+        if (bc < 0) break;   // every class at its floor, or none pinned in pieces: the tier gave what it could
+        auto& R = F->rc[(size_t) bc];
+        const size_t s0 = (R.parts.size() - 1) * (size_t) R.per_part;
+        const size_t freed = ((size_t) R.n - s0) * R.stride;
+        // the host-side marking first (the boundary give's order): the held experts leave the table, the slots free.
+        // The piece's slots as they were - and which of their keys' ram_of this marking cleared - to put every one
+        // back if the table update fails before it reaches the device (a kRHold slot whose key ram_of does not name
+        // - a duplicate copy - goes back without one).
+        struct Was { int key; char st; bool cleared; };
+        std::vector<Was> was;
+        was.reserve(R.n - s0);
+        ReliefUpd up(F, &err);
+        int out = 0;
+        for (size_t s = s0; s < (size_t) R.n; ++s) {
+            Was w{R.key[s], R.st[s], false};
+            const int key = R.key[s];
+            if (R.st[s] == FastState::kRHold && key >= 0) {
+                up.upd(F->rtab_key(key), 0ull);
+                if (F->ram_of[(size_t) key] == (int) s) {
+                    F->ram_of[(size_t) key] = -1;
+                    w.cleared = true;
+                }
+                ++out;
+            }
+            R.key[s] = -1;
+            R.st[s] = FastState::kRFree;
+            was.push_back(w);
+        }
+        up.flush();
+        if (!up.ok) {
+            // nothing reached the device: the tier is as it was (the piece stays pinned, the slots hold again)
+            for (size_t s = s0; s < (size_t) R.n; ++s) {
+                const Was& w = was[s - s0];
+                R.key[s] = w.key;
+                R.st[s] = w.st;
+                if (w.cleared) F->ram_of[(size_t) w.key] = (int) s;
+            }
+            break;
+        }
+        if (!glmfast::cuda_ok(cudaDeviceSynchronize(), "glm kv relief sync", err)) break;
+        // (a failed sync keeps the piece pinned - the device may still be reading it - and the table as updated:
+        //  the slots are free for the next landing, the experts the disk serves again; the engine's own trouble,
+        //  not the K/V grow's)
+        pin_free(R.parts.back(), freed);
+        R.parts.pop_back();
+        R.n = (int) s0;
+        R.key.resize(s0);
+        R.st.resize(s0);
+        R.tick.resize(s0);
+        F->ram_bytes -= freed;
+        if (glm_gb_on()) {   // the watcher's accounting (SAGUARO_GLM_GIVE_BACK): what it holds, what it still owes
+            auto& GB = glm_gb();
+            GB.held -= (int64_t) freed;
+            GB.give.store(std::max<int64_t>(0, GB.give.load() - (int64_t) freed));
+        }
+        got += freed;
+        std::fprintf(stderr, "glm fast: CUDA%d RAM tier gives %.2f GB back to a growing conversation's K/V "
+                     "(class %d, %d experts to the SSD) - %.2f GB pinned now\n",
+                     dev_, (double) freed / 1073741824.0, bc, out, (double) F->ram_bytes / 1073741824.0);
+        // (the loop re-picks: another class, or this class's next-to-last piece, until the bytes are given or
+        //  every class is at its floor)
+    }
     return got;
 }
 
@@ -1147,6 +1336,11 @@ bool Glm5Model::fast_setup(std::string& err) {
                          rk != nullptr ? (std::string("prediction ranks 1-") + rk).c_str() : "any prediction rank");
         }
     }
+    // SAGUARO_GLM_IDLE_PREFETCH (X8): said at start too - the service thread's idle pass needs no buffers of its own
+    if (idle_pf_on())
+        std::fprintf(stderr, "glm fast: CUDA%d idle-link expert prefetch on: the published target's RAM-resident "
+                             "experts into free slots while the link is idle (SAGUARO_GLM_IDLE_PREFETCH), the "
+                             "boundary preload's rate and burst, the card's one link bucket\n", dev_);
     // RAM-resident mode (--glm-ram-resident / SAGUARO_GLM_RAM_RESIDENT=1): the RAM tier's per-class cap grows by
     // ram_slack slots per MoE layer so it holds EVERY expert VRAM does not; nothing is ever dropped to disk and the
     // start fails when the tier cannot hold them all - the disk is the pack's home, never a read source at runtime
@@ -2067,6 +2261,20 @@ bool Glm5Model::fast_setup(std::string& err) {
                      F->complete ? (" - complete: every expert, " + std::to_string(gf::kSpares) + " spares and " +
                                     std::to_string(k_extra) + " lendable slots a layer").c_str()
                                  : "");
+        // S3 (a): the same figure in EXPERTS - what the sized pool holds of the model, what the lane is left with,
+        // and the slope of freeing VRAM (docs/S3-9070-CPU-LANE.md (a)).  A complete pool already says so above.
+        if (!F->complete) {
+            maya::core::GlmResidencyReport rr;
+            rr.n_expert = g.n_expert;
+            for (int il = l0_; il < lt_; ++il)
+                if (F->L[(size_t) il].moe) {
+                    rr.slot_bytes.push_back((long long) slot_stride(il));
+                    rr.slots.push_back(nsl[(size_t) il]);
+                }
+            rr.pool_bytes = (long long) tot;
+            const std::string rl = rr.line();
+            if (!rl.empty()) std::fprintf(stderr, "glm fast: CUDA%d %s\n", dev_, rl.c_str());
+        }
         if (getenv("SAGUARO_GLM_TIMING") != nullptr) {
             std::string sl;
             for (int il = l0_; il < lt_; ++il)
@@ -3107,8 +3315,13 @@ void x3_jobs_tail(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_pre
     constexpr int kRuns = 16;
     const int GQ = E / kX3GuIn, DQ = FF / kX3DnIn, DB = E / 128, GB = FF / 128;
     const int T = std::max(1, pool.active());
-    const int CG = std::max(1, std::min({kRuns, GB, T / std::max(1, 2 * GQ * n)}));
-    const int CD = std::max(1, std::min({kRuns, DB, T / std::max(1, DQ * n)}));
+    static const int x3_oversub = [] {
+        const char* v = getenv("SAGUARO_GLM_X3_OVERSUB");
+        return v != nullptr ? std::clamp(std::atoi(v), 0, 4) : 0;
+    }();
+    const int cg_den = std::max(1, 2 * GQ * n), cd_den = std::max(1, DQ * n);
+    const int CG = std::max(1, std::min({kRuns, GB, x3_oversub > 0 ? (x3_oversub * T + cg_den - 1) / cg_den : T / cg_den}));
+    const int CD = std::max(1, std::min({kRuns, DB, x3_oversub > 0 ? (x3_oversub * T + cd_den - 1) / cd_den : T / cd_den}));
     // run c of C over B bands holds the bands [B c / C, B (c + 1) / C); band k is in run ((k + 1) C - 1) / B
     const auto run_of = [](int k, int C, int B) { return (int) (((int64_t) (k + 1) * C - 1) / B); };
     // the counters (a run's finished pieces, plus per-expert c_out) and flags (a piece's input prepared): the caller's,
@@ -3137,7 +3350,10 @@ void x3_jobs_tail(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_pre
     const int a = n * 2 * GQ * CG, b = a + n * DQ * CD, ob = b + n * DB;
     pool.run(ob + tail_n, [&](int job) {
         if (job < a) {
-            const int c = job % CG, q = job / CG % GQ, r = job / CG / GQ % 2, i = job / CG / GQ / 2;
+            const int c = x3_oversub > 0 ? (job / (2 * GQ) % CG) : (job % CG);
+            const int q = x3_oversub > 0 ? (job % GQ) : (job / CG % GQ);
+            const int r = x3_oversub > 0 ? ((job / GQ) % 2) : (job / CG / GQ % 2);
+            const int i = x3_oversub > 0 ? (job / (CG * 2 * GQ)) : (job / CG / GQ / 2);
             if (c == 0) {
                 gu_prep(i, r, q);
                 f_gu(i, r, q).store(1, std::memory_order_release);
@@ -3147,7 +3363,10 @@ void x3_jobs_tail(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_pre
             gu_rows(i, r, q, 128 * (GB * c / CG), 128 * (GB * (c + 1) / CG));
             c_gu(i, c).fetch_add(1, std::memory_order_release);
         } else if (job < b) {
-            const int c = (job - a) % CD, q = (job - a) / CD % DQ, i = (job - a) / CD / DQ;
+            const int j2 = job - a;
+            const int c = x3_oversub > 0 ? (j2 / DQ % CD) : (j2 % CD);
+            const int q = x3_oversub > 0 ? (j2 % DQ) : (j2 / CD % DQ);
+            const int i = j2 / CD / DQ;
             if (c == 0) {
                 // gate/up band q: the gate/up run holding its columns, gate and up, every piece
                 spin(c_gu(i, run_of(q, CG, GB)), 2 * GQ);
@@ -3466,6 +3685,16 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
                 if (u == nu) ublob[nu++] = b;
                 u_ent[u][u_n[u]++] = e;
             }
+    // S3 (d): how often this window's step merged a read - the 2+-token experts and their rows (the blob
+    // reads saved is rows - groups), and the draft layer's lane entries under SAGUARO_GLM_MTP_LANE
+    const auto wmc = maya::core::count_win_merge(u_n, nu);
+    F->wm_groups.fetch_add((uint64_t) wmc.groups, std::memory_order_relaxed);
+    F->wm_rows.fetch_add((uint64_t) wmc.rows, std::memory_order_relaxed);
+    if (il == mtp_il_) {
+        uint64_t ent = 0;
+        for (int u = 0; u < nu; ++u) ent += (uint64_t) u_n[u];
+        F->mtp_lane.fetch_add(ent, std::memory_order_relaxed);
+    }
     const size_t act_b = kc::kNativeActBytes, h_b = kc::kNativeHBytes;
     if (!Ly.exl3)
         for (int j = 0; j < nb; ++j) kc::native_quant_act(nf, rq[j]->x, C.act.data() + (size_t) j * act_b);
@@ -3688,6 +3917,7 @@ void Glm5Model::win_lanes_make(std::shared_ptr<glmfast::Workers> p0, std::shared
                 std::atomic_thread_fence(std::memory_order_release);
                 j.ans->seq = j.seq;
                 F->cpu_experts.fetch_add((uint64_t) j.ne, std::memory_order_relaxed);
+                if (j.il == mtp_il_) F->mtp_lane.fetch_add((uint64_t) j.ne, std::memory_order_relaxed);   // S3 (d)
                 F->cpu_routes.fetch_add(1, std::memory_order_relaxed);
                 F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - c0).count(),
@@ -4103,10 +4333,15 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     if (threads <= 0 || g.n_embd > 4096 || g.n_exp_used > 8) return true;
     namespace kc = maya::kernels::cpu;
     F->cpu_fmt.assign(F->L.size(), kc::NativeFmt{});
+    // S3 (d) SAGUARO_GLM_MTP_LANE=1 (off by default): the draft (NextN) layer may take the CPU lane too.  It
+    // was kept off so a draft's latency never waits on a CPU call; on a compute-bound card whose lane the
+    // survey found PCIe-cheap (docs/S3-9070-CPU-LANE.md (b)), its RAM-tier misses streaming while the lane
+    // idles may be the loss - the lane's entries count into FastStats::mtp_lane either way.
+    static const bool mtp_lane = [] { const char* v = getenv("SAGUARO_GLM_MTP_LANE"); return v != nullptr && std::atoi(v) != 0; }();
     int il_cal = -1;
     for (int il = l0_; il < lt_; ++il) {
         const auto& Ly = F->L[(size_t) il];
-        if (!Ly.moe || Ly.mtp) continue;
+        if (!Ly.moe || (Ly.mtp && !mtp_lane)) continue;
         if (Ly.exl3) {
             // EXL3: the CPU kernel takes the mul1 codebook (the others stay on the PCIe lane); n_ff marks the layer
             if (Ly.xl.cb == 2) {
@@ -4229,6 +4464,37 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         if (n_parts_ == 1 && pin_cpus.empty() && pool_n == threads && !dflash_on_ && pin_env != nullptr &&
             pin_env[0] != '\0' && std::atoi(pin_env) != 0)
             lpin = lane_pin_cpus(threads, gpu_numa_node(dev_));
+#ifdef __linux__
+        static const bool pin_1s_env = [] {
+            const char* v = getenv("SAGUARO_GLM_CPU_PIN_1S");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (pin_1s_env && n_parts_ == 1 && pin_cpus.empty() && pool_n == threads && lpin.spread.empty()) {
+            const auto groups = cpu_groups();
+            if (groups.size() == 1 && (int) groups[0].second.size() >= threads) {
+                std::vector<int> first, rest;
+                std::vector<std::pair<int, int>> seen;
+                for (int c : groups[0].second) {
+                    const auto k = cpu_core(c);
+                    if (std::find(seen.begin(), seen.end(), k) == seen.end()) {
+                        seen.push_back(k);
+                        first.push_back(c);
+                    } else {
+                        rest.push_back(c);
+                    }
+                }
+                std::vector<int> ordered = first;
+                ordered.insert(ordered.end(), rest.begin(), rest.end());
+                if ((int) ordered.size() >= threads) {
+                    F->cpu_pool->pin(ordered, true);
+                    F->cpu_pin = {ordered[(size_t) (threads - 1)]};
+                    std::fprintf(stderr, "glm fast: CUDA%d CPU lane 1-socket 1-to-1 pinned (%d threads: %zu physical + %d SMT)\n",
+                                 dev_, threads, std::min<size_t>((size_t) threads, first.size()),
+                                 std::max(0, threads - (int) first.size()));
+                }
+            }
+        }
+#endif
     }
     // the one-pool lane's fixed placement (lane_pin_cpus): spread, or what the shared pool already took
     // (decided: by this PC's saved line or its timing - the shared pool's other parts follow)
@@ -4615,6 +4881,9 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                     (pin_node >= 0 ? " (NUMA node " + std::to_string(pin_node) + ")" : std::string())).c_str(),
                  c_ms, p_ms, tab.c_str());
     if (cached && !redo) std::fprintf(stderr, "glm fast: CUDA%d CPU lane: those times from %s (not timed)\n", dev_, calf);
+    if (mtp_lane)
+        std::fprintf(stderr, "glm fast: CUDA%d MTP lane: the draft layer takes the CPU lane too (SAGUARO_GLM_MTP_LANE=1) - "
+                             "its lane entries count into the run's 'glm win' line\n", dev_);
     // SAGUARO_GLM_CPU_LANE_CHECK=1: the calibration expert on one normalised input three ways - the device's decode
     // kernels, the CPU lane, and a double-precision reference from ggml's dequantised rows - and their distances
     if (getenv("SAGUARO_GLM_CPU_LANE_CHECK") != nullptr && F->L[(size_t) il_cal].exl3) {
@@ -5233,6 +5502,44 @@ bool Glm5Model::fast_warm(std::string& err) {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "glm fast: CUDA%d tiers warm: %zu experts (%.1f GB) in %.0f s (%.2f GB/s)\n", dev_, jobs.size(),
                  (double) total_bytes / 1e9, s, (double) total_bytes / 1e9 / std::max(1e-9, s));
+    // S3 (c) SAGUARO_GLM_COLD_QUANT=<fraction> (off by default): the coldest residents at a smaller quant, the
+    // freed bytes buying more residents, KL-bounded (glm_cold_quant_plan.hpp).  Ranked by the seeded route counts
+    // - a loaded profile's heat, else index order - and REPORTED, not applied: the uniform-stride pool needs a
+    // sized-slot side and kernels for the second quant, both card work (docs/S3-9070-CPU-LANE.md (c)).
+    if (!F->complete) {
+        if (const char* qv = getenv("SAGUARO_GLM_COLD_QUANT"); qv != nullptr && std::atof(qv) > 0.0) {
+            const double frac = std::min(0.999, std::atof(qv));
+            static const double kl1 = [] {
+                const char* v = getenv("SAGUARO_GLM_COLD_KL");
+                return v != nullptr ? std::atof(v) : 0.0007;
+            }();
+            static const double klb = [] {
+                const char* v = getenv("SAGUARO_GLM_COLD_KL_BUDGET");
+                return v != nullptr ? std::atof(v) : 0.01;
+            }();
+            std::vector<long long> blob((size_t) lt_, 0);
+            std::vector<std::pair<int32_t, int32_t>> ranked;
+            bool any_heat = false;
+            for (int il = l0_; il < lt_; ++il)
+                if (F->L[(size_t) il].moe) {
+                    blob[(size_t) il] = (long long) F->lp[(size_t) il].stride;
+                    for (int e = 0; e < g.n_expert; ++e) {
+                        ranked.push_back({(int32_t) il, (int32_t) e});
+                        if (F->cnt[(size_t) il * g.n_expert + e] > 0) any_heat = true;
+                    }
+                }
+            std::stable_sort(ranked.begin(), ranked.end(), [&](const std::pair<int32_t, int32_t>& a,
+                                                               const std::pair<int32_t, int32_t>& b) {
+                return F->cnt[(size_t) a.first * g.n_expert + a.second] >
+                       F->cnt[(size_t) b.first * g.n_expert + b.second];
+            });
+            const auto cqp = maya::core::plan_cold_quant((long long) (F->pool_bytes - F->xpool_bytes), ranked, blob,
+                                                         frac, kl1, klb);
+            std::fprintf(stderr, "glm fast: CUDA%d cold quant: %s\n", dev_, cqp.summary().c_str());
+            std::fprintf(stderr, "glm fast: CUDA%d cold quant: no kernels for the second quant exist - the plan is "
+                                 "reported, not applied%s\n", dev_, any_heat ? "" : " (no route counts: the ranking is index order)");
+        }
+    }
     return true;
 }
 
@@ -5415,9 +5722,34 @@ static double plan_share(unsigned long long plan) {
 }
 
 void Glm5Model::lane_drift_check() {
+    // S3 (b) SAGUARO_GLM_LANE_INFO=1 (off by default): every 2,000 lane experts, the split as it RAN - CPU and
+    // PCIe experts a token, the lane's real ms an expert against what the plan was made with (glm_lane_report.hpp).
+    // The load line and lane_retime say what the split is; this says whether it holds on this card at work.
+    static const bool linfo = [] { const char* v = getenv("SAGUARO_GLM_LANE_INFO"); return v != nullptr && std::atoi(v) != 0; }();
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         FastState* F = m->fast_;
-        if (F == nullptr || F->cpu_pool == nullptr || F->cal_key.empty()) continue;
+        if (F == nullptr || F->cpu_pool == nullptr) continue;
+        if (linfo) {
+            const uint64_t e = F->cpu_experts.load();
+            if (e - F->li_e0 >= 2000) {
+                maya::core::GlmLaneReport lr;
+                lr.c_ms = F->rt_c_ms > 0.0 ? F->rt_c_ms : F->cpu_c_ms;   // the cost the split in use was planned with
+                lr.p_ms = F->cpu_p_ms;
+                lr.plan = F->cpu_plan;
+                lr.tokens = (long long) (F->tokens - F->li_t0);
+                lr.cpu_experts = (long long) (e - F->li_e0);
+                // the RAM-tier misses the lane did NOT compute: streamed over PCIe (the disk's reads are its own)
+                const long long dm = (long long) (F->misses.load() - F->li_m0), dd = (long long) (F->disk_reads.load() - F->li_d0);
+                lr.pcie_experts = dm - dd - lr.cpu_experts;
+                if (lr.pcie_experts < 0) lr.pcie_experts = 0;
+                lr.cpu_ms = (double) (F->cpu_us.load() - F->li_us0) / 1000.0;
+                F->li_e0 = e; F->li_us0 = F->cpu_us.load(); F->li_m0 = F->misses.load();
+                F->li_d0 = F->disk_reads.load(); F->li_t0 = F->tokens;
+                const std::string ll = lr.line();
+                if (!ll.empty()) std::fprintf(stderr, "glm fast: CUDA%d %s\n", m->dev_, ll.c_str());
+            }
+        }
+        if (F->cal_key.empty()) continue;
         const uint64_t e = F->cpu_experts.load(), us = F->cpu_us.load();
         if (e - F->drift_e0 < 2000) continue;
         const double ms = (double) (us - F->drift_us0) / 1000.0 / (double) (e - F->drift_e0);
@@ -5577,6 +5909,9 @@ Glm5Model::FastStats Glm5Model::fast_stats() const {
         s.disk_skips += F->disk_skips.load();
         s.promotions += F->promotions.load();
         s.cpu_experts += F->cpu_experts.load();
+        s.win_groups += F->wm_groups.load();   // S3 (d)
+        s.win_rows += F->wm_rows.load();
+        s.mtp_lane += F->mtp_lane.load();
         s.cpu_ms += (double) F->cpu_us.load() / 1000.0;
         s.miss_ms += (double) F->miss_us.load() / 1000.0;
         s.disk_ms += (double) F->disk_us.load() / 1000.0;
@@ -5905,6 +6240,14 @@ void Glm5Model::fast_service() {
                         std::chrono::steady_clock::now() - last_route > std::chrono::milliseconds(kIdleMs))
                         idle = 1;
                 }
+                // (X8: no route waited 200 ms - the card computes or nothing runs between turns: the link is idle,
+                //  so the target's copies ride it now.  Not idle 3: the deep-idle gate's whole point is ~10
+                //  wakeups/s with NO work (issue #685) - a table scan every _MS there re-adds the CPU its sleeps
+                //  removed, and a server quiet for DEEP_S is not the between-turns window this pass is for)
+                if (idle_pf_on() && idle >= 1 && idle < 3) {
+                    std::lock_guard<std::mutex> lk(F->mu);
+                    idle_preload_locked();
+                }
                 continue;
             }
         }
@@ -6113,6 +6456,35 @@ void Glm5Model::fast_service() {
                             rs = s2;
                             break;
                         }
+                    // SAGUARO_GLM_ADMIT=all (libosmos's membrane: every miss admitted): no free slot - the least recently
+                    // used held expert of a layer this token has passed gives up its slot.  Nothing reads those layers
+                    // again before the boundary (a device walks its layers in order, a verify window's tokens
+                    // together), so its bytes can be overwritten now; the boundary clears its table entry.  Without
+                    // it the read lands in staging and is gone after this route: on Maya-XS over 2x RTX 5090 with a
+                    // 60 GB RAM tier the replayed routes read ~30% more from the disk that way.  (A provisional route
+                    // keeps the staging read: its bookkeeping waits for the window's keep, and an expert it evicted
+                    // would be gone for a token that may never commit - this tree's pt == 0, upstream had none.)
+                    static const bool admit_all = [] {
+                        const char* v = getenv("SAGUARO_GLM_ADMIT");
+                        return v != nullptr && std::strcmp(v, "all") == 0;
+                    }();
+                    if (rs < 0 && pt == 0 && admit_all) {
+                        uint64_t bt = UINT64_MAX;
+                        for (int s2 = 0; s2 < R.n; ++s2) {
+                            if (R.st[(size_t) s2] != FastState::kRHold) continue;
+                            const int ok2 = R.key[(size_t) s2];
+                            if (ok2 < 0 || ok2 / g.n_expert >= il || R.tick[(size_t) s2] >= bt) continue;
+                            bt = R.tick[(size_t) s2];
+                            rs = s2;
+                        }
+                        if (rs >= 0) {
+                            const int old = R.key[(size_t) rs];
+                            if (F->ram_of[(size_t) old] == rs) F->ram_of[(size_t) old] = -1;
+                            F->left[(size_t) old] = 2;
+                            F->admit_cleared.push_back(old);
+                            ++F->admit_evict;
+                        }
+                    }
                     if (rs >= 0) {
                         R.key[(size_t) rs] = key;
                         R.tick[(size_t) rs] = F->clock;
@@ -6273,6 +6645,7 @@ void Glm5Model::fast_service() {
                     fast_cpu_experts(rq->layer, ne, blob, w, rq->x, cpu_part);
                     for (int j = 0; j < g.n_embd; ++j) ans->part[j] += cpu_part[j];
                     F->cpu_experts.fetch_add((uint64_t) ne, std::memory_order_relaxed);
+                    if (rq->layer == mtp_il_) F->mtp_lane.fetch_add((uint64_t) ne, std::memory_order_relaxed);   // S3 (d)
                     F->cpu_routes.fetch_add(1, std::memory_order_relaxed);
                     F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                            std::chrono::steady_clock::now() - cpu_t0).count(), std::memory_order_relaxed);
@@ -6299,6 +6672,7 @@ void Glm5Model::fast_service() {
                 std::atomic_thread_fence(std::memory_order_release);
                 ans->seq = next;
                 F->cpu_experts.fetch_add((uint64_t) ne, std::memory_order_relaxed);
+                if (rq->layer == mtp_il_) F->mtp_lane.fetch_add((uint64_t) ne, std::memory_order_relaxed);   // S3 (d)
                 F->cpu_routes.fetch_add(1, std::memory_order_relaxed);
                 F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - t0).count(),
@@ -6665,9 +7039,11 @@ void Glm5Model::conv_preload_locked(int mode) {
     static const uint32_t churn = (uint32_t) env_dbl("SAGUARO_GLM_CONV_CHURN", 4.0);
     if ((mode == 1 && pf_rrate <= 0.0) || (mode == 2 && pf_kick <= 0.0)) return;   // (none while a prompt is read)
     if (glmfast::conv_target_set() && pf_rrate <= 0.0 && g_conv_reading.load(std::memory_order_relaxed) > 0) return;   // (in-thread reads)
-    static double credit[64];
-    static int64_t last[64];
-    static cudaStream_t pf_s[64];
+    // (X8: the bucket and the stream are file-scope now - the service thread's idle pass fills the SAME one; the
+    // references keep this body's names and behavior exactly as they were)
+    double (&credit)[64] = pf_credit;
+    int64_t (&last)[64] = pf_last;
+    cudaStream_t (&pf_s)[64] = pf_stream_dev;
     const int64_t now = live_now();
     static const double dt_max = env_dbl("SAGUARO_GLM_CONV_PREFETCH_DT_MAX", 1.0);   // (the boundaries' spacing it credits)
     static const int inflight = (int) env_dbl("SAGUARO_GLM_CONV_PREFETCH_INFLIGHT", 128.0);
@@ -6765,6 +7141,113 @@ void Glm5Model::conv_preload_locked(int mode) {
                 credit[dev_] -= 1.0;
             }
         }
+    }
+}
+
+// SAGUARO_GLM_IDLE_PREFETCH=1 (X8, F->mu held - the service thread calls it when its route ring has been quiet): the
+// published target's experts that sit in the RAM tier and are not in VRAM move into the card's FREE slots on the
+// preload stream while the link is idle, instead of waiting for the next boundary's burst: between turns no boundary
+// fires (no tokens) and a resumed conversation pays its misses on the read's critical path; a pipelined window's
+// boundary comes once per its tokens. The conservative half of the boundary arm, the part that is safe while the
+// card is NOT parked: a free slot only, never a victim (any resident may be read mid-token), and no table edit - the
+// copy goes live at the next boundary's landing step, unchanged, so a route that fetches the expert first finds its
+// RAM entry and the landing's duplicate rule frees the later copy: a hand moves bytes earlier, never changes who
+// computes a token. No pass while a prompt is read (its fetches own the link) or the lending holds the moves; the
+// card's ONE link bucket (pf_credit, shared with conv_preload_locked) fills at IDLE_PREFETCH_RATE (default the
+// boundary's CONV_PREFETCH_RATE) up to the burst. The hands: maya::core::live_pf_plan (level down, first free slot,
+// capped per pass and per layer); the moves are the boundary preload's bg moves (its g_conv_pf counters count them).
+void Glm5Model::idle_preload_locked() {
+    FastState* F = fast_;
+    if (F == nullptr || F->bg_hold || dev_ < 0 || dev_ >= 64) return;
+    if (!g_conv_tgt_any.load(std::memory_order_acquire) || F->pf_bg.load(std::memory_order_acquire) ||
+        g_conv_reading.load(std::memory_order_relaxed) > 0) return;
+    static const double pf_rate =
+        env_dbl("SAGUARO_GLM_IDLE_PREFETCH_RATE", env_dbl("SAGUARO_GLM_CONV_PREFETCH_RATE", 275.0));
+    static const double pf_burst =
+        env_dbl("SAGUARO_GLM_IDLE_PREFETCH_BURST", env_dbl("SAGUARO_GLM_CONV_PREFETCH_BURST", 32.0));
+    static const double dt_max = env_dbl("SAGUARO_GLM_CONV_PREFETCH_DT_MAX", 1.0);
+    static const int inflight = (int) env_dbl("SAGUARO_GLM_CONV_PREFETCH_INFLIGHT", 128.0);
+    static const int max_hands = (int) env_dbl("SAGUARO_GLM_IDLE_PREFETCH_MAX", 8.0);
+    static const int max_layer = (int) env_dbl("SAGUARO_GLM_IDLE_PREFETCH_LAYER", 2.0);
+    static const int64_t pass_ns =
+        std::max<int64_t>(1, (int64_t) (env_dbl("SAGUARO_GLM_IDLE_PREFETCH_MS", 10.0) * 1e6));
+    static const uint64_t log_every = (uint64_t) std::max(1.0, env_dbl("SAGUARO_GLM_IDLE_PREFETCH_LOG", 512.0));
+    if (max_hands <= 0 || (int) F->bg.size() >= inflight) return;
+    static int64_t pass_last[64];
+    const int64_t now = live_now();
+    if (pass_last[dev_] != 0 && now - pass_last[dev_] < pass_ns) return;   // (quiet ring: one look every few ms)
+    pass_last[dev_] = now;
+    int cur_dev = -1;   // (its stream and copies are this part's card's, whatever the caller left current)
+    cudaGetDevice(&cur_dev);
+    struct DevBack {
+        int d;
+        ~DevBack() { if (d >= 0) cudaSetDevice(d); }
+    } dev_back{cur_dev != dev_ ? cur_dev : -1};
+    if (cur_dev != dev_) cudaSetDevice(dev_);
+    const double dt = pf_last[dev_] == 0 ? 0.0 : std::min(dt_max, (double) (now - pf_last[dev_]) / 1e9);
+    pf_last[dev_] = now;
+    pf_credit[dev_] = maya::core::live_pf_credit(pf_credit[dev_], dt, pf_rate, pf_burst);
+    ++g_idle_pf[0];
+    if (pf_credit[dev_] < 1.0) {
+        ++g_idle_pf[3];
+        return;   // (the bucket is the boundary arm's too: a full link earns no idle copies either)
+    }
+    if (pf_stream_dev[dev_] == nullptr) cudaStreamCreateWithPriority(&pf_stream_dev[dev_], cudaStreamNonBlocking, 0);
+    g_conv_pf_stream[dev_] = pf_stream_dev[dev_];
+    if (pf_stream_dev[dev_] == nullptr) return;   // (no stream: the boundary arm tries the create again)
+    const int NE = g_.n_expert;
+    std::vector<maya::core::LivePfCand> cs;
+    std::vector<std::vector<int>> free_slots((size_t) glmfast::kRcLayers);
+    for (int il = l0_; il < lt_ && il < glmfast::kRcLayers; ++il) {
+        if (!F->L[(size_t) il].moe || F->layer_rc[(size_t) il] < 0) continue;
+        auto& P = F->lp[(size_t) il];
+        const int top = std::min(P.n_main, el_live(il));   // (elastic: a slot past the mapped ones is no slot)
+        for (int s = 0; s < top; ++s)
+            if (P.st[(size_t) s] == FastState::kFree) free_slots[(size_t) il].push_back(s);
+        if (free_slots[(size_t) il].empty()) continue;
+        const auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
+        for (int e = 0; e < NE; ++e) {
+            const uint32_t lv = conv_level(il, e);
+            const size_t key = (size_t) il * NE + e;
+            if (lv == 0 || F->slot_of[key] >= 0 || F->helper.owns((int) key)) continue;
+            const int rs = F->ram_of[key];
+            if (rs >= 0 && R.st[(size_t) rs] == FastState::kRHold) cs.push_back(maya::core::LivePfCand{lv, il, e, rs});
+        }
+    }
+    std::vector<maya::core::LivePfHand> hands;
+    maya::core::live_pf_plan(std::move(cs), free_slots, max_hands, max_layer, hands);
+    for (const auto& hnd : hands) {
+        if (pf_credit[dev_] < 1.0 || (int) F->bg.size() >= inflight)
+            break;   // (as in the boundary arm: the cap holds per move, not per pass - the lending waits for these)
+        auto& P = F->lp[(size_t) hnd.il];
+        const int rc = F->layer_rc[(size_t) hnd.il];
+        auto& R = F->rc[(size_t) rc];
+        const int key = hnd.il * NE + hnd.e, rs = hnd.rs;
+        if (P.st[(size_t) hnd.slot] != FastState::kFree || R.st[(size_t) rs] != FastState::kRHold)
+            continue;   // (a state that moved since the scan: at worst a pass misses a hand, never a wrong copy)
+        if (conv_warm_on()) {   // (the warm window counts what moved in, as the boundary arm does)
+            auto& w = g_warm_in[dev_ & 63];
+            if (w.size() != F->cnt.size()) w.assign(F->cnt.size(), 0);
+            w[(size_t) key] = 1;
+        }
+        P.st[(size_t) hnd.slot] = FastState::kLanding;
+        R.st[(size_t) rs] = FastState::kRPin;
+        cudaMemcpyAsync(P.slot_ptr(hnd.slot), R.slot((size_t) rs), F->L[(size_t) hnd.il].blob, cudaMemcpyHostToDevice,
+                        pf_stream_dev[dev_]);
+        cudaEvent_t ev = F->get_event();
+        cudaEventRecord(ev, pf_stream_dev[dev_]);
+        F->bg.push_back(FastState::BgMove{hnd.il, hnd.slot, key, rc, rs, true, ev, true});
+        g_conv_pf[0].fetch_add(1, std::memory_order_relaxed);
+        g_conv_pf_dev[dev_ & 63].fetch_add(1, std::memory_order_relaxed);
+        g_idle_pf[1].fetch_add(1, std::memory_order_relaxed);
+        g_idle_pf[2].fetch_add(F->L[(size_t) hnd.il].blob, std::memory_order_relaxed);
+        pf_credit[dev_] -= 1.0;
+        const uint64_t nc = g_idle_pf[1].load(std::memory_order_relaxed);
+        if (nc % log_every == 0)
+            std::fprintf(stderr, "glm idle prefetch: CUDA%d: %llu passes, %llu copies, %.1f MiB over the idle link, "
+                         "bucket %.1f t=%.3f\n", dev_, (unsigned long long) g_idle_pf[0].load(),
+                         (unsigned long long) nc, (double) g_idle_pf[2].load() / 1048576.0, pf_credit[dev_],
+                         std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
     }
 }
 
@@ -6973,6 +7456,10 @@ bool Glm5Model::fast_boundary(std::string& err) {
         F->upd_val_h[nu] = v;
         ++nu;
     };
+    // (0) the experts SAGUARO_GLM_ADMIT=all evicted during the token: out of the RAM table (unless read back since)
+    for (const int k : F->admit_cleared)
+        if (F->ram_of[(size_t) k] < 0) upd(F->rtab_key(k), 0ull);
+    F->admit_cleared.clear();
     // the RAM tier's victim among its held experts: the least-used by the aged counts among those no route used in the
     // last `protect` routes (~64 tokens) - a newly hot expert keeps its place while its count catches up, instead of
     // going back to disk as the lowest count and being read again a moment later (real chats measured 7-11 disk reads
@@ -7007,6 +7494,16 @@ bool Glm5Model::fast_boundary(std::string& err) {
         }
         return best >= 0 ? best : oldest;
     };
+    // SAGUARO_GLM_DEMOTE=all: every VRAM victim drops into the RAM tier (its victim by the RAM policy), not only one
+    // whose count beats the RAM tier's least-used.  The routes are recency-heavy - an expert just evicted from VRAM is
+    // often the next one back - and a dropped one is read from disk again.  It matters where experts spill to disk and
+    // the RAM tier outweighs the VRAM pool: GLM-5.3-Flash UD-IQ3_XXS, 2x RTX 5090, 8 GB pools + 50 GB RAM tier,
+    // decode 16.1 -> 18.7 tok/s (disk 0.305 -> 0.236 GB a token), 19.2 with RAM_EVICT=lru; with a 20 GB RAM tier
+    // (VRAM-heavy) unchanged
+    static const bool demote_all = [] {
+        const char* v = getenv("SAGUARO_GLM_DEMOTE");
+        return v != nullptr && std::strcmp(v, "all") == 0;
+    }();
     static const bool tier_gc = [] {
         const char* v = getenv("SAGUARO_GLM_TIER_GC");
         return v == nullptr || std::atoi(v) != 0;
@@ -7185,7 +7682,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 rs = ram_victim(R);
                 if (rs >= 0) rc_min = F->cnt[(size_t) R.key[(size_t) rs]];
             }
-            if (rs >= 0 && (R.st[(size_t) rs] == FastState::kRFree || rc_min < bc)) {
+            if (rs >= 0 && (R.st[(size_t) rs] == FastState::kRFree || demote_all || rc_min < bc)) {
                 if (R.st[(size_t) rs] == FastState::kRHold) {
                     const int old = R.key[(size_t) rs];
                     F->left[(size_t) old] = 2;
@@ -9903,6 +10400,27 @@ bool Glm5Model::ckpt_restore(int slot, std::string& err) {
     if (cap_d_ != nullptr) cap_d_->reset(pos_);
     cudaSetDevice(dev_);
     return true;
+}
+
+// kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the checkpoint's host buffers back to the OS -
+// the relief's checkpoint give (the serve loop's walk, src/program/generate.cpp; a growing conversation's K/V takes
+// from the evictable consumers before a request is refused).  Every part's buffer cleared and shrunk, the position
+// -1: ckpt_restore then says the slot holds none, and a prompt that needed the checkpoint reads from its position
+// on again (prefill speed - the bytes, not the conversation, are what the K/V grow needed).  The caller owns the
+// driver's list entry (the serve loop's ckpts): this takes the bytes back, and says how many (the relief's
+// accounting - the buffers' own bytes, every part).
+size_t Glm5Model::ckpt_release(int slot) {
+    if (slot < 0) return 0;
+    ckpt_join();
+    size_t freed = 0;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+        if ((int) m->ckpt_buf_.size() <= slot) continue;
+        freed += m->ckpt_buf_[(size_t) slot].size() * sizeof(float);
+        m->ckpt_buf_[(size_t) slot].clear();
+        m->ckpt_buf_[(size_t) slot].shrink_to_fit();
+        if ((int) m->ckpt_pos_.size() > slot) m->ckpt_pos_[(size_t) slot] = -1;
+    }
+    return freed;
 }
 
 // ---------------------------------------------------------------- conversation slots

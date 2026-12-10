@@ -2922,6 +2922,31 @@ __host__ __device__ __forceinline__ uint32_t iq_signs8(uint32_t s7) {
     return s7 | (p & 1) << 7;
 #endif
 }
+// IQ2_XXS / IQ2_XS grids: ggml's tables too (8 values a uint64)
+__host__ __device__ __forceinline__ uint64_t iq2xxs_grid_at(int i) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __ldg(ik2_iq::dev::iq2xxs_grid + i);
+#else
+    return ik2_iq::host::iq2xxs_grid[i];
+#endif
+}
+__host__ __device__ __forceinline__ uint64_t iq2xs_grid_at(int i) {
+#ifdef __CUDA_ARCH__
+    return __ldg(ik2_iq::dev::iq2xs_grid + i);
+#else
+    return ik2_iq::host::iq2xs_grid[i];
+#endif
+}
+// IQ1_S / IQ1_M's grid (ggml's, 2048 entries of 8 values g in {-1, 0, 1}): value j of entry i.  The device reads
+// iq1s_grid_gpu (a uint32: the nibbles g + 1, values 0..3 in the low nibbles of its 4 bytes, 4..7 in the high ones),
+// the host iq1s_grid (a uint64: 8 int8) - ggml-common.h gives each side its own, and the tests hold them together.
+__host__ __device__ __forceinline__ int iq1_g(int i, int j) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return (int) ((__ldg(ik2_iq::dev::iq1s_grid_gpu + i) >> (8 * (j & 3) + 4 * (j >> 2))) & 0xFu) - 1;
+#else
+    return (int) (int8_t) (ik2_iq::host::iq1s_grid[i] >> (8 * j));
+#endif
+}
 
 // MXFP4: a block's scale, half of 2^(e - 127) (the codes below are twice their values; e < 2: the two denormals)
 __host__ __device__ __forceinline__ float e8m0_half(uint8_t e) {
@@ -3069,6 +3094,29 @@ __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, s
         const int val = (half ? (lo >> 4) : (lo & 0xF)) + (hb ? 16 : 0);
         return d * (float) sc * (float) val - mn * (float) m;
     }
+    if (type == kIQ2_XXS) {   // d, qs [64]: 4 x (4 grid bytes, then 3 sign bytes and a 4-bit scale in the top nibble)
+        const uint8_t* b = blocks + (v / 256) * 66;
+        const int i = (int) (v % 256), ib = i / 32, l = (i % 32) / 8, j = i % 8;
+        const uint8_t* q = b + 2 + 8 * ib;
+        const uint32_t aux = (uint32_t) q[4] | ((uint32_t) q[5] << 8) | ((uint32_t) q[6] << 16) |
+                             ((uint32_t) q[7] << 24);
+        const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
+        const float db = d * (0.5f + (float) (aux >> 28)) * 0.25f;
+        const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+        const uint64_t g = iq2xxs_grid_at(q[l]);
+        return db * (float) ((g >> (8 * j)) & 0xFFu) * ((sg >> j) & 1u ? -1.0f : 1.0f);
+    }
+    if (type == kIQ1_S) {   // d, qs [32] (a grid byte a group of 8), qh [8] (16 bits a sub-block: 4 x 3 top index
+                            // bits, a 3-bit scale, the sign of the delta)
+        const uint8_t* b = blocks + (v / 256) * 50;
+        const int i = (int) (v % 256), ib = i / 32, l = (i % 32) / 8, j = i % 8;
+        const uint32_t h = (uint32_t) b[34 + 2 * ib] | ((uint32_t) b[35 + 2 * ib] << 8);
+        const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
+        const float dl = d * (float) (2 * (int) ((h >> 12) & 7u) + 1);
+        const float delta = (h & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+        const int g = iq1_g((int) b[2 + 4 * ib + l] | (int) (((h >> (3 * l)) & 7u) << 8), j);
+        return dl * ((float) g + delta);
+    }
     return 0.0f;
 }
 // a Strata pack's types (kMIX: a role part, its header's type) - decode_value's, out of line
@@ -3147,6 +3195,27 @@ __device__ __forceinline__ float q8_blk1_dot(const uint32_t* p, float d1, float4
                  dot_u32_f4(__ldg(p + 15), g6) + dot_u32_f4(__ldg(p + 16), g7));
 }
 
+
+// four bytes as a uint32 from any address (the odd block sizes, 18 / 66 / 74 / 82 / 110, put rows at any alignment)
+__device__ __forceinline__ uint32_t ld4u(const uint8_t* p) {
+#ifdef MAYA_USE_HIP   // (AMD: one load at any address - gfx10 on read a word wherever it lies; the same bytes)
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+#endif
+    if (((uintptr_t) p & 3) == 0) return __ldg((const uint32_t*) p);
+    return (uint32_t) __ldg(p) | ((uint32_t) __ldg(p + 1) << 8) | ((uint32_t) __ldg(p + 2) << 16) |
+           ((uint32_t) __ldg(p + 3) << 24);
+}
+// two bytes as a uint32 (a block's FP16 scale, a 16-bit field)
+__device__ __forceinline__ uint32_t ld2u(const uint8_t* p) {
+#ifdef MAYA_USE_HIP
+    uint16_t v;
+    __builtin_memcpy(&v, p, 2);
+    return v;
+#endif
+    return (uint32_t) p[0] | ((uint32_t) p[1] << 8);
+}
 
 // ---- IQ3_XXS / IQ4_XS: one 32-value sub-block against 32 inputs (xv: 8 float4, the padded xs of that sub-block)
 
@@ -3326,6 +3395,67 @@ __device__ __forceinline__ float sf_chunk_dot(int type, const uint8_t* w, int it
     }
 }
 
+// the types whose rows sub32_dot reads in 32-value sub-blocks (the generic kernels' IQ1_S / IQ2_XXS path)
+__device__ __host__ __forceinline__ bool sub32_type(int type) {
+    return type == kIQ2_XXS || type == kIQ1_S;
+}
+// IQ1_S: 4 grid values (the nibbles g + 1 in the bytes of n, the delta d8 = +-1/8 added) against 4 inputs
+__device__ __forceinline__ float iq1_dot4(uint32_t n, float d8, float4 x) {
+    return ((float) ((int) (n & 15u) - 1) + d8) * x.x + ((float) ((int) ((n >> 8) & 15u) - 1) + d8) * x.y +
+           ((float) ((int) ((n >> 16) & 15u) - 1) + d8) * x.z + ((float) ((int) ((n >> 24) & 15u) - 1) + d8) * x.w;
+}
+// an IQ1_S sub-block ib of block b: its 4 qs bytes, its 16 qh bits, the two 16-value halves' scales
+struct Iq1Sub {
+    uint32_t q;   // (the 4 qs bytes)
+    uint32_t h;
+    float dl0, dl1;
+};
+__device__ __forceinline__ Iq1Sub iq1_sub(const uint8_t* b, int ib) {
+    Iq1Sub r;
+    r.q = ld4u(b + 2 + 4 * ib);
+    r.h = ld2u(b + 34 + 2 * ib);
+    r.dl0 = r.dl1 = half_bits_to_float((uint16_t) ld2u(b)) * (float) (2 * (int) ((r.h >> 12) & 7u) + 1);
+    return r;
+}
+// ... its group l (0..3): the grid entry's nibbles and the delta
+__device__ __forceinline__ uint32_t iq1_group(const Iq1Sub& r, int l, float& d8) {
+    const uint32_t top = (r.h >> (3 * l)) & 7u;
+    d8 = (r.h & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+    return __ldg(ik2_iq::dev::iq1s_grid_gpu + (((r.q >> (8 * l)) & 0xFFu) | (top << 8)));
+}
+// sub-block sb of a row of `type` from w against those 32 inputs: the sum of the products.  Block layouts (ggml's):
+// IQ2_XXS, 66 bytes: d, 8 x (4 grid bytes, 3 sign bytes, a 4-bit scale in the top nibble); IQ1_S, 50: d, qs [32],
+// qh [8] (16 bits).
+__device__ __forceinline__ float sub32_dot(int type, const uint8_t* w, int sb, const float4 (&xv)[8]) {
+    if (type == kIQ1_S) {   // a value: dl (g + delta), g in {-1, 0, 1}, delta +-1/8
+        const Iq1Sub r = iq1_sub(w + (size_t) (sb >> 3) * 50, sb & 7);
+        float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            float d8;
+            const uint32_t n = iq1_group(r, l, d8);
+            const float v = iq1_dot4(n, d8, xv[2 * l]) + iq1_dot4(n >> 4, d8, xv[2 * l + 1]);
+            (l < 2 ? a0 : a1) += v;
+        }
+        return r.dl0 * a0 + r.dl1 * a1;
+    }
+    if (type == kIQ2_XXS) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 66;
+        const uint8_t* q = b + 2 + 8 * (sb & 7);
+        const uint32_t qw = ld4u(q), aux = ld4u(q + 4);
+        const float d = half_bits_to_float((uint16_t) ld2u(b));
+        float a = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq2xxs_grid_at((int) ((qw >> (8 * l)) & 0xFFu));
+            const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+            a += sdot4_u8((uint32_t) g, sg, xv[2 * l]) + sdot4_u8((uint32_t) (g >> 32), sg >> 4, xv[2 * l + 1]);
+        }
+        return d * (0.5f + (float) (aux >> 28)) * 0.25f * a;
+    }
+    return 0.0f;
+}
+
 template <bool PK = false>
 __device__ float row_dot(int type, const uint8_t* w, const float* xs, int K) {
     const int lane = threadIdx.x & 31;
@@ -3494,6 +3624,12 @@ __device__ float row_dot(int type, const uint8_t* w, const float* xs, int K) {
             load_xv8(xs + sb * 36, xv);
             acc += iq3 ? iq3xxs_sub_dot(w + (size_t) (sb >> 3) * 98, sb & 7, xv)
                        : iq4xs_sub_dot(w + (size_t) (sb >> 3) * 136, sb & 7, xv);
+        }
+    } else if (sub32_type(type)) {
+        for (int sb = lane; sb < K / 32; sb += 32) {
+            float4 xv[8];
+            load_xv8(xs + sb * 36, xv);
+            acc += sub32_dot(type, w, sb, xv);
         }
     } else if (PK && sf_chunk_type(type) && (K & 31) == 0 && ((uintptr_t) w & 3) == 0) {
         for (int it = lane; it < K / 32; it += 32) acc += sf_chunk_dot(type, w, it, xs + it * 36);
@@ -3733,6 +3869,13 @@ __device__ void row_dot_2(int type, const uint8_t* wg, const uint8_t* wu, const 
             const size_t off = (size_t) (sb >> 3) * bb;
             ag += iq3 ? iq3xxs_sub_dot(wg + off, sb & 7, xv) : iq4xs_sub_dot(wg + off, sb & 7, xv);
             au += iq3 ? iq3xxs_sub_dot(wu + off, sb & 7, xv) : iq4xs_sub_dot(wu + off, sb & 7, xv);
+        }
+    } else if (sub32_type(type)) {
+        for (int sb = lane; sb < K / 32; sb += 32) {
+            float4 xv[8];
+            load_xv8(xs + sb * 36, xv);
+            ag += sub32_dot(type, wg, sb, xv);
+            au += sub32_dot(type, wu, sb, xv);
         }
     } else if (PK && sf_chunk_type(type) && (K & 31) == 0 && (((uintptr_t) wg | (uintptr_t) wu) & 3) == 0) {
         for (int it = lane; it < K / 32; it += 32) {
@@ -7801,6 +7944,7 @@ static void need_class(int cls, const char* what) {
 }
 #ifdef MAYA_USE_HIP
 #include "ik2_rdna.inc"   // (AMD: the matrix-core kernels)
+#include "ik2_rdna_iq.inc"   // (AMD: a token's and a window's IQ1_S / IQ2_XXS experts)
 #endif
 
 void rms(const float* x, const float* w, int rows, int D, float eps, float* y, cudaStream_t s) {
@@ -8647,13 +8791,19 @@ int block_values(int type) {
     if (strata_fmt::block_values(type)) return strata_fmt::block_values(type);
     return type == kNVFP4 || type == kQ2_0 ? 64
          : type == kQ5_0 || type == kQ8_0 || type == kIQ4_NL || type == kMXFP4 ? 32
-         : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ3_XXS || type == kIQ4_XS ? 256 : 0;
+         : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS ||
+                  type == kIQ3_XXS || type == kIQ3_S || type == kIQ2_S || type == kIQ4_XS || type == kIQ1_S ||
+                  type == kIQ1_M
+             ? 256
+         : 0;
 }
 size_t block_bytes(int type) {
     if (strata_fmt::block_values(type)) return strata_fmt::block_bytes(type);
     return type == kNVFP4 ? 36 : type == kQ5_0 ? 22 : type == kQ8_0 ? 34 : type == kIQ4_NL ? 18
          : type == kQ4_K ? 144 : type == kQ5_K ? 176 : type == kQ6_K ? 210
-         : type == kIQ3_XXS ? 98 : type == kIQ4_XS ? 136
+         : type == kIQ2_XXS ? 66 : type == kIQ2_XS ? 74
+         : type == kIQ3_XXS ? 98 : type == kIQ3_S ? 110 : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136
+         : type == kIQ1_S ? 50 : type == kIQ1_M ? 56
          : type == kQ2_0 ? 18 : type == kMXFP4 ? 17 : 0;
 }
 
@@ -8718,6 +8868,12 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
                          int F, float* y, const int* cls, int want, cudaStream_t s) {
 #if !defined(MAYA_USE_HIP)
     if (launch_iq_down(blob, S, ty_down, off_down, h, C, F, y, s)) return;
+#else
+    // (the plan's split - a row of one launch, another's - is the mma path's; these kernels take no cls)
+    if (!cls && rq_down(blob, nullptr, nullptr, S, ty_down, off_down, h, C, F, y, s)) return;
+#endif
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_iq.inc's kernels for IQ1_S / IQ2_XXS rows, the generic rows to the bit)
+    if (rq_down(blob, nullptr, nullptr, S, ty_down, off_down, h, C, F, y, s)) return;
 #endif
     const dim3 g((unsigned) ((C + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) S);
     if (sf_any(ty_down)) experts_down_kernel<WARPS, ROWS, true><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
@@ -8802,6 +8958,9 @@ void experts_gate_up_g(const uint8_t* const* blob, const int* n, const int* tok,
 void experts_down_g(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                     const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_rg.inc's kernels for IQ1_S / IQ2_XXS groups, these sums to the bit)
+    if (rg_down(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
+#endif
     const dim3 g((unsigned) ((C + kGroupWarps * kGroupRows - 1) / (kGroupWarps * kGroupRows)), (unsigned) G);
     if (sf_any(ty_down)) experts_down_g_kernel<true><<<g, kGroupWarps * 32, 0, s>>>(blob, n, row, ty_down, off_down, h, C, F,
                                                          mv_row_bytes(ty_down, F), y); else experts_down_g_kernel<<<g, kGroupWarps * 32, 0, s>>>(blob, n, row, ty_down, off_down, h, C, F,
@@ -8855,6 +9014,16 @@ void launch_experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, i
 #if !defined(MAYA_USE_HIP)
     if (launch_iq_gu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F, s))
         return;
+#else
+    // (the plan's split is the mma path's; these kernels take no cls)
+    if (!cls && rq_gu(blob, nullptr, tok, nullptr, orow, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h,
+                      h_ld > 0 ? h_ld : F, s))
+        return;
+#endif
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_iq.inc's kernels for IQ1_S / IQ2_XXS rows, the generic rows to the bit)
+    if (rq_gu(blob, nullptr, tok, nullptr, orow, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h,
+              h_ld > 0 ? h_ld : F, s))
+        return;
 #endif
     const dim3 g((unsigned) ((F + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) S);
     if (sf_any(ty_gate)) experts_gate_up_swiglu_kernel<WARPS, ROWS, true><<<g, WARPS * 32, xp_floats(C) * 4, s>>>(
@@ -8895,6 +9064,9 @@ void experts_gate_up_swiglu_g(const uint8_t* const* blob, const int* n, const in
                               int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
                               const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_rg.inc's kernels for IQ1_S / IQ2_XXS groups, these sums to the bit)
+    if (rg_gu(blob, n, tok, row, G, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s)) return;
+#endif
     const dim3 g((unsigned) ((F + kGroupWarps * kGroupSwigluRows - 1) / (kGroupWarps * kGroupSwigluRows)), (unsigned) G);
     if (sf_any(ty_gate)) experts_gate_up_swiglu_g_kernel<true><<<g, kGroupWarps * 32, 0, s>>>(blob, n, tok, row, ty_gate, ty_up, eb0, x, C, F,
                                                                    mv_row_bytes(ty_gate, C), mv_row_bytes(ty_up, C),
@@ -9858,6 +10030,9 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
                                 int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
                                 const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_iq.inc's kernels for a window's IQ1_S / IQ2_XXS groups, the generic rows to the bit)
+    if (rq_gu(blob, n, tok, row, nullptr, G, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, F, s)) return;
+#endif
     constexpr int WARPS = 4, ROWS = 2;
     const dim3 g((unsigned) ((F + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) G);
     if (sf_any(ty_gate)) experts_gate_up_swiglu_mem_kernel<WARPS, ROWS, true><<<g, WARPS * 32, xp_floats(C) * 4, s>>>(
@@ -9870,6 +10045,9 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
 void experts_down_mem(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                       const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_iq.inc's kernels for a window's IQ1_S / IQ2_XXS groups, the generic rows to the bit)
+    if (rq_down(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
+#endif
     constexpr int WARPS = 4, ROWS = 2;
     const dim3 g((unsigned) ((C + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) G);
     if (sf_any(ty_down)) experts_down_mem_kernel<WARPS, ROWS, true><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(blob, n, row, ty_down, off_down, h, C,

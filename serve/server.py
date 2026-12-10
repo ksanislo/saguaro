@@ -1752,6 +1752,7 @@ class StrataEngine:
 
     gpu_busy = None   # () -> bool: the engine's GPUs are working (the service's telemetry); kept across restarts
     multi = 0         # READY ... multi=<n> (set per start; the class default for engines built without __init__)
+    can_pause = False # default for lightweight test engines constructed without __init__
     keeps_stopped_read = False   # a stopped PROMPT read keeps what it read (Service._sliced's read preemption)
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
@@ -2642,7 +2643,11 @@ class StrataEngine:
                     self._ik2_log([line])
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
-                if self.can_stop:
+                if self.can_pause and os.environ.get("SAGUARO_CANCEL_STOP") != "1":
+                    # a cancelled / disconnected request: PAUSE keep, so the engine keeps the conversation (the prompt's
+                    # state set aside for the next turn) instead of STOP dropping it and the next prompt re-reading all
+                    self.pause(keep=True)
+                elif self.can_stop:
                     try:
                         self.proc.stdin.write("STOP\n")
                         self.proc.stdin.flush()
@@ -2892,11 +2897,14 @@ class StrataEngine:
                     raise ValueError(line.split(None, 2)[2].strip() if len(f) > 2 else "engine error")
         finally:
             if not done:                                  # the consumer stopped early: stop this request, drain it
-                try:
-                    self.proc.stdin.write(f"STOP {rid}\n")
-                    self.proc.stdin.flush()
-                except OSError:
-                    pass
+                if self.can_pause and os.environ.get("SAGUARO_CANCEL_STOP") != "1":
+                    self.pause(keep=True)
+                else:
+                    try:
+                        self.proc.stdin.write(f"STOP {rid}\n")
+                        self.proc.stdin.flush()
+                    except OSError:
+                        pass
                 # The drain is bounded: an engine that does not honour the STOP (or whose DONE for this rid was
                 # already dropped) left this loop waiting for a line that never came, holding the request's place in
                 # the FIFO for ever.  Past DRAIN_S: say so, drop the route, and let the next request run.
@@ -8155,6 +8163,17 @@ class Service:
                                       f"{' (blocked)' if blocked else ''}: the turn ends with the note", flush=True)
                             # never end empty: an agent client retries an empty turn (the loop guard says its own line)
                             yield "event", Event("content", THINK_STOP_NOTE)
+                    # The engine's own word on how this answer ended (its DONE, or the batch slot's BDONE): when the
+                    # token-level checks above never set finish - it is still the opening "length" - the engine's
+                    # finish wins, so an answer the engine ended on its stop/EOS is recorded "stop" and not "length"
+                    # (the Monitor's "Max tokens" while the engine logged "(stop, cancel=False)").  A batch slot's
+                    # answer can end this way: the slot's last token is one none of those checks reads as the turn's
+                    # end.  Only this request's own DONE counts - engine.last is still engine_last0 when none of its
+                    # calls reported one, as after a death, an error or a disconnect.
+                    eng_last = getattr(self.engine, "last", None)
+                    if finish == "length" and eng_last is not engine_last0 \
+                            and isinstance(eng_last, dict) and eng_last.get("finish") == "stop":
+                        finish = "stop"
                     if cancel.is_set():
                         finish = "cancel"
                 except EngineDied as e:

@@ -14,6 +14,28 @@ parser, S_K / SF4 / Q8_ROW decode arithmetic and Inkling name map (engine/src/ar
 engine/src/inkling2/ink_json.h, ink_gguf_loader.h, engine/src/quant/sk_codecs.cpp; MIT License, Copyright (c) 2026
 Strata contributors - https://github.com/Niko1221/Strata). Strata's packs on Hugging Face are Apache 2.0.
 
+SSD expert page cache (engines/qfn's FileExpertSource - engines/qfn/src/core/expert_source.cpp - the generate
+engine's --ssd-expert-cache-mib / --ssd-expert-cache-headroom-mib / --drop-expert-pages, and the
+file_expert_source_test's cache test): ported from Basalt (https://github.com/jesdga95/basalt, MIT License,
+Copyright (c) 2026 Jesús Gulfo), PR 1781's bound on the file pages mapped experts keep - an LRU page budget for
+the experts served from the file (madvise DONTNEED on their page-rounded ranges past the budget), a headroom
+floor that checks MemAvailable less the cache's own pages, and the option to give the pages back to the file
+cache on evictions and releases (POSIX_FADV_DONTNEED after the madvise); all three default off.
+
+PolyStrata (BasinKV sparse KV offload, engines/qfn/src/basinkv/): basinkv.hpp / basinkv.cpp / basinkv.cu and their
+tests port PolyStrata's src/poly/basinkv.hpp / .cpp / .cu, basinkv_host_test.cpp and basinkv_test.cu (the opt-in
+SAGUARO_BASINKV* mode; MIT License, Copyright (c) the PolyStrata contributors -
+https://github.com/simplexai-labs/PolyStrata). The port is itself a clean-room implementation informed by BasinKV
+(Zellige AI, https://github.com/zellige-ai/basinkv, Apache-2.0) and the OasisKV lookahead-prefetch architecture
+(Xiao, Cho, et al., arXiv:2608.08097, 2026). The same files name their source at the top of each.
+
+PolyStrata (draft-head port, engines/qfn): src/kernels/cuda/mtp_head2.cu and
+include/strata/kernels/mtp_head2.hpp carry PolyStrata's engine/src/poly/qwen4.cu q4_head2_* kernels (the 2-bit
+MTP draft head, SAGUARO_MTP_HEAD2 - their STRATA_QWEN4_DRAFT_HEAD2=1, commit ef3f90eab), and
+data/draft_vocab_qwen4.bin is their terminal/data/draft_vocab.bin (the curated 106K draft vocabulary of commit
+9fb8d0ce0); MIT License, Copyright (c) the PolyStrata contributors -
+https://github.com/simplexai-labs/PolyStrata. The kernel files name their source at the top.
+
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
 
@@ -22,5 +44,28 @@ MTP/graft_mtp.py from unsloth/Qwen4-35B-A3B-GGUF (Unsloth; the repository's lice
 https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): the byte-range patch's logic (the GGUF header walk to the
 blk.40 range, the ranged download, the two sha256 checks, the in-place patch and its read-back), adapted to this
 project's catalog, tables and records.
+
+Basalt: the suffix drafter's 8-gram index, dirty reset and incremental sync in src/spec/suffix_drafter.cpp and
+include/maya/spec/suffix_drafter.hpp (with src/spec/suffix_drafter_test.cpp's unit tests) are ported from Basalt
+(MIT License, Copyright (c) 2026 Jesús Gulfo - https://github.com/jesdga95/basalt, commits 97bf1f16, d7558e4e and
+f790236b).
+
+PLE reader robustness (engines/qfn/src/ngram/ple_reader.cpp and its selftest): ported from Basalt
+(https://github.com/jesdga95/basalt, MIT License, Copyright (c) 2026 Jesús Gulfo), commit ce7c648a's PLE reader
+fixes - the row cache inserts with a single lookup, a row straddling two pages is planned as one slice per page so
+its second page coalesces with the rows starting there and is read once, `open`'s table-size check is in difference
+form and cannot wrap 64 bits, and the I/O worker naps until a fault-injected completion is due (no busy spin) and
+unwinds in-flight tickets if the read wait ever ends early.
+
+engines/qfn's draft policy carries two ports from jesdga95/basalt (MIT License, Copyright (c) 2026 Jesús Gulfo -
+https://github.com/jesdga95/basalt): the calibrated draft-acceptance bins (draft_cum.hpp's a6052564, as the optional
+SAGUARO_SPEC_CAL prior) and the cost-aware draft rule's survival estimate and log-odds blend (the DraftRule controller,
+behind SAGUARO_SPEC_DRAFT_RULE), itself a port of NInfer's speculative controller (https://github.com/Neroued/ninfer,
+Neroued and contributors, Apache-2.0).
+
+Qwen4's fused hyper-connection read and its pending control-vector write follow basalt's decode write-gate exp
+consistency fix (jesdga95/basalt 2bf7cb03, PR #1580 - the gate family built on the precise expf, matching the other
+gate paths; MIT License, Copyright (c) 2026 Jesús Gulfo), behind the SAGUARO_GR_EXPF_GATES build option (default
+off): engines/qfn's src/kernels/cuda/fused_gr.cu and src/kernels/cuda/cvec.cu.
 
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

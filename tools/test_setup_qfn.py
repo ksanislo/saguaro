@@ -2400,7 +2400,7 @@ class QfnGpus(unittest.TestCase):
         self.assertIn("at least about 16 GB", out)
 
     def test_a_display_card_beside_a_good_one_is_not_a_refusal(self):
-        """Review finding 1: a 4090 plus a 1 GB GT 710 (cc 3.5 - below MIN_CC 61, a card choose_gpus can never
+        """Review finding 1: a 4090 plus a 1 GB GT 710 (cc 3.5 - below MIN_CC 60, a card choose_gpus can never
         take) is a PC the code before this branch set up fine: the pre-guard prices the layout the PICKER would
         use (best_gpus: the 4090 alone), not one split over every card nvidia-smi lists."""
         cards = [{"index": 0, "name": "RTX 4090", "vram_gb": 24.0, "arch": "89", "driver": "550"},
@@ -2515,7 +2515,7 @@ class PascalForQfn(unittest.TestCase):
         return out.getvalue(), (got[0] if got else None)
 
     def test_the_p40_is_usable_and_lays_out_slow(self):
-        self.assertEqual(maya.QF.MIN_CC, 61)
+        self.assertEqual(maya.QF.MIN_CC, 60)
         lay = maya.QF.plan([dict(self.P40, index=0)], 32.0)
         self.assertTrue(lay["fits"], lay["reason"])
         self.assertTrue(lay["slow"])                                   # (32 GB: the warn box, not a refusal)
@@ -2577,6 +2577,20 @@ class PascalForQfn(unittest.TestCase):
         self.assertIn("Pascal (compute capability 6.x) runs on builds and kernels made for it", out)
         self.assertIn("the issue #1 box of two Tesla P40s answers Qwen3.8-Flash-Next at 30.8", out)
         self.assertIn("not measured on a Pascal card yet", out)
+
+    def test_a_p100_is_set_up_with_a_loud_untested_warning(self):
+        """p100-sm60: MIN_CC 60 - a Tesla P100 (cc 6.0, 16 GB) is chosen for QFN and Qwen4, with the UNTESTED
+        warning naming the tester guide and the opt-outs; a P40 gets no such line."""
+        p100 = {"index": 0, "name": "Tesla P100-PCIE-16GB", "vram_gb": 16.0, "arch": "60", "driver": "550"}
+        with patch.object(maya, "mem_gb", return_value=(128.0, 110.0)):
+            out, pc = self.run_check_pc(("/usr/local/cuda-12.8/bin/nvcc", (12, 8)), cards=[p100])
+        self.assertIsNotNone(pc)
+        self.assertEqual(pc["archs"], [60])
+        self.assertIn("UNTESTED CARD: compute capability 6.0 (Tesla P100)", out)
+        self.assertIn("docs/P100-TESTING.md", out)
+        self.assertNotIn("too old", out)
+        out, pc = self.run_check_pc(("/usr/local/cuda-12.8/bin/nvcc", (12, 8)))
+        self.assertNotIn("UNTESTED CARD", out)
 
     def test_cuda_arch_overrides_what_the_cards_report(self):
         """--cuda-arch (issue #1 item 9): name the build architectures - and the toolkit rules follow the named

@@ -30,6 +30,7 @@
 #include "ik2_draft_key.hpp"
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
+#include "ik2_lane_tune.hpp"   // (the lane's size trial's decisions: the CPU unit test reads them too)
 #include "ik2_off.cuh"
 #ifdef SAGUARO_IK2_PASCAL
 #include "ik2_pascal.cuh"  // (Pascal's paths: token-path and verify-window kernels, k::arch_class 60; k::pascal::prompt_on() gates the prompt's dense GEMM route)
@@ -645,12 +646,129 @@ int g_kv_taken_experts = 0;    // experts demoted to host RAM since the load (b4
 int g_work_rows = 0;           // (ik3: a prompt chunk's expert rows, chunk x K - the lazy work kv_grow keeps free)
 size_t kv_lazy_work_have(const Model& M);   // (ik3: the AMD grouped rows already grown - beside rdna_moe below)
 cudaError_t mem_info(size_t* fr, size_t* tot);             // (the device section below: the free figures, APU cap included)
-bool kv_take(Model& M, size_t bytes, std::string& err, bool note = false,   // (b4: the experts give way - defined
-             size_t* gave_b = nullptr);                                     //  beside kv_give_back; the merge
-                                                                            //  review 11-29's NIT: its NOTE rides
-                                                                            //  the same caller flag give_back's
-                                                                            //  does; batch 6 step 6: gave_b is
-                                                                            //  the bytes it handed over)
+// (b4: the experts give way - defined beside kv_give_back; the merge review 11-29's NIT: its NOTE rides
+//  the same caller flag give_back's does; batch 6 step 6: gave_b is the bytes it handed over.  kv-priority:
+//  stop says WHY it returned false - the relief walk's RAM steps (kv_relief's step 3) answer a tier that
+//  stopped on RAM, its demotion copies unable to pin)
+enum class TakeStop { kNone, kFloor, kRam, kRefused, kUnreclaimable };
+bool kv_take(Model& M, size_t bytes, std::string& err, bool note = false,
+             size_t* gave_b = nullptr, TakeStop* stop = nullptr);
+
+// kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the relief walk's customers beyond the
+// expert tier - the load and the serve loop register them, a K/V grow's shortfall asks them in order, down
+// to their floors, before the request is refused (QFN's kv-priority ported: its relief walks the PLE row
+// cache before the expert tier, engines/qfn's set_host_relief; the inventory with every consumer's file:line,
+// floor and give-back rule rides REPORT-kvp-ik2).  Null / empty where there is nothing to ask (the CLI
+// paths have no parked table): the grow then fails as it did before the rule.
+ik2::convs::Table* g_kvp_parks = nullptr;         // the parked conversations: their payloads' host RAM
+ik2::draft::Drafter** g_kvp_drafter = nullptr;    // the run's drafter: its whole room (weights + context caches)
+std::vector<std::string> g_kvp_model_files;       // the model's files: the page cache's hint
+
+// kv-priority: the relief a K/V grow's shortfall asks - the EVICTABLE consumers in order, down to their
+// floors, before the request is refused.  The order (the inventory's):
+//   1. the expert VRAM cache (kv_take): the coldest pool slots move to pinned host RAM, the pools' tails go
+//      back to the driver - floor: the load-time quarter of every pool (ik2plan::take_plan);
+//   2. the expert RAM tier: not evictable here - ik2's experts in RAM are where the model stands (the
+//      offload path's misses read them over the bus, a demoted expert's table entry points at its RAM copy),
+//      not a cache that can fall back to a slower read; giving them up would lose experts - the walk passes
+//      through this step (QFN has a resident tier with a floor that trims; ik2 has none);
+//   3. the parked conversations (g_kvp_parks): the RAM their payloads hold - they are on disk (the folder's
+//      files stay; a later request re-reads them), so they are the first RAM to give: Table::evict_for,
+//      least recent first, down to no payload in RAM; the keep pool (SAGUARO_IK2_KEEP / _GB) is never above
+//      itself - the step only empties it;
+//   4. the page cache: posix_fadvise(POSIX_FADV_DONTNEED) over the model's files - a hint the OS takes at
+//      its own pace (not forceable to 0; the load already hints the experts' ranges out, read_into_strided);
+//   5. the drafter caches (g_kvp_drafter): the drafter's whole room - its weights and context caches' VRAM
+//      and the host buffers with them (ik2::draft::destroy) - drafting ends for this run (the answers are
+//      the same, the tokens the plain ones; the run's `drafter` reads null from here on).  Floor: nothing.
+// The RAM steps (3-4) run where the tier stopped on RAM - its demotion copies would not pin - and the tier
+// is asked once more after they give; the drafter's room (VRAM) is the last before the refusal.  True where
+// anything was freed (kv_grow's contract: it retries its commit); *gave_b the bytes freed, VRAM and RAM
+// alike.  Between requests the card is quiet (kv_give_back's premise): destroy needs no extra quiesce.
+bool kv_relief(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b) {
+    if (gave_b) *gave_b = 0;
+    if (bytes == 0) return false;
+    // 1. the expert VRAM cache - the grow's own need is VRAM and the tier is its source, as before the rule
+    size_t tier_gave = 0;
+    std::string terr;
+    TakeStop stop = TakeStop::kNone;
+    const bool tier_ok = kv_take(M, bytes, terr, note, &tier_gave, &stop);
+    if (gave_b) *gave_b = tier_gave;
+    if (tier_ok) {
+        err.clear();
+        return true;
+    }
+    err = terr;
+    if (stop == TakeStop::kRam) {
+        // 3. the parked conversations - the first RAM to give (they are on disk); the live conversation is
+        //    never touched (it is not in the table), and neither is the one being restored: unpark lifts its
+        //    entry out of the table for the read-back's own grow (the review's H1), so the walk cannot reach
+        //    the very conversation it is making room for - and the pool is never above itself (the step empties it)
+        if (g_kvp_parks) {
+            const uint64_t ram = g_kvp_parks->evict_for(bytes - tier_gave);
+            // (the review's N1: the figure is the walk's own - VRAM and RAM alike, as this function's contract
+            //  above says - so the grow's "the caches gave" line counts the RAM the parked conversations gave
+            //  too, and not only the tier's VRAM.  The local tier_gave above is untouched: the ask below is
+            //  what the tier still owes after its own first give)
+            if (gave_b) *gave_b += (size_t) ram;
+            if (ram) {
+                std::fprintf(stderr, "saguaro ik2 kv: the parked conversations gave %.2f MiB of host RAM back to a"
+                                     " growing conversation's K/V (their files stay in the folder; a later request"
+                                     " re-reads them)\n",
+                             (double) ram / 1048576.0);
+                if (note) {
+                    std::printf("NOTE kv: the parked conversations gave %.2f MiB of host RAM back to a growing"
+                                " conversation's K/V (their files stay in the folder)\n",
+                                (double) ram / 1048576.0);
+                    std::fflush(stdout);
+                }
+            }
+        }
+        // 4. the page cache - a hint over the model's files (a re-read is a disk read: speed only)
+        for (const std::string& p : g_kvp_model_files) {
+            const int fd = ::open(p.c_str(), O_RDONLY);
+            if (fd < 0) continue;
+            posix_fadvise(fd, (off_t) 0, (off_t) 0, POSIX_FADV_DONTNEED);
+            ::close(fd);
+        }
+        // the tier once more: its demotion copies can pin now
+        size_t more = 0;
+        std::string terr2;
+        TakeStop stop2 = TakeStop::kNone;
+        if (kv_take(M, bytes, terr2, note, &more, &stop2)) {
+            if (gave_b) *gave_b += more;
+            err.clear();
+            return true;
+        }
+        // (the review's N4: the SECOND ask's why - the stop that finally ended the tier - not the first ask's:
+        //  where the RAM gave and the tier then stopped elsewhere (kFloor at its quarter, the driver refusing
+        //  the unmaps), the first ask's "the host RAM would not pin" is stale.  kv_take sets err on every
+        //  false path this walk can reach, so terr2 is never empty here)
+        err = terr2;
+        stop = stop2;
+    }
+    // 5. the drafter caches - the last room: its whole VRAM, drafting ends for this run
+    if (g_kvp_drafter && *g_kvp_drafter) {
+        ik2::draft::Drafter* d = *g_kvp_drafter;
+        const size_t dr = ik2::draft::bytes(d);
+        ik2::draft::destroy(d);
+        *g_kvp_drafter = nullptr;
+        if (gave_b) *gave_b += dr;
+        std::fprintf(stderr, "saguaro ik2 kv: the drafter gave its %.2f GiB of VRAM back to a growing conversation's"
+                             " K/V (drafting ends for this run - the answers are the same, the tokens the plain"
+                             " ones)\n",
+                     (double) dr / 1073741824.0);
+        if (note) {
+            std::printf("NOTE kv: the drafter gave its %.2f GiB of VRAM back to a growing conversation's K/V"
+                        " (drafting ends for this run)\n",
+                        (double) dr / 1073741824.0);
+            std::fflush(stdout);
+        }
+        err.clear();
+        return true;
+    }
+    return false;
+}
 
 // (a3: put VRAM behind the chunks covering positions [0, n) of the elastic global K / V, in the position order,
 //  before anything writes one - host-side, at a request's start or where a kept conversation's rows land, never
@@ -707,22 +825,24 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
         if (mem_info(&fr, &tot) != cudaSuccess) return (size_t) 0;
         return need_b + floor_b > fr ? need_b + floor_b - fr : (size_t) 0;
     };
-    bool asked = false, gave = false;   // (what the tier did, for the caller's sentence - the merge review
-                                        //  11-29 round 2's INFOs: see the note on the failure below)
-    size_t tier_gave = 0;               // (the batch 6: what the tier actually handed over, for the grow's line)
+    bool asked = false, gave = false;   // (what the relief walk did, for the caller's sentence - the merge
+                                        //  review 11-29 round 2's INFOs: see the note on the failure below)
+    size_t tier_gave = 0;               // (the batch 6: what the walk actually handed over, for the grow's line)
     std::string terr;
+    // (kv-priority, Ken 12-07 RULE memory: context-wins-over-caches: the ask is kv_relief - the evictable
+    //  consumers in order (the expert VRAM cache, then - where the tier stopped on RAM - the parked
+    //  conversations and the page cache, then the drafter's room), down to their floors, before the request
+    //  is refused; its NOTEs ride the caller's flag like give_back's)
     if (const size_t short_b = short_of()) {
         asked = true;
-        if (kv_take(M, short_b, terr, note, &tier_gave)) gave = true;   // (its NOTE when the tier gives way -
-                                                                        //  gated on the caller's flag like
-                                                                        //  give_back's)
-        // (the batch 6's step 6 / root cause A: kv_take's WHY used to die in a local string - the row saw only
+        if (kv_relief(M, short_b, terr, note, &tier_gave)) gave = true;
+        // (the batch 6's step 6 / root cause A: the walk's WHY used to die in a local string - the row saw only
         //  the generic sentence at the request top; print it the moment it happens)
-        else std::fprintf(stderr, "saguaro ik2 kv: the expert tier did not give way: %s\n", terr.c_str());
+        else std::fprintf(stderr, "saguaro ik2 kv: the caches did not give way for the K/V grow: %s\n", terr.c_str());
     }
     bool ok = commit_all();
     if (!ok) {
-        // (the driver refused the commit - and the batch 6's (ii): it asks the tier NOW whatever the measured
+        // (the driver refused the commit - and the batch 6's (ii): it asks the walk NOW whatever the measured
         //  free says, for max(short_of(), need_b + floor_b).  The old shape asked only when short_of() > 0, and
         //  the card's 39108 read was refused although the free figure looked enough and the tier sat on 11 GiB
         //  untouched; a refused commit IS the card saying it is short, so the ask is the whole need beside the
@@ -730,21 +850,21 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
         roll_back();
         const size_t ask = std::max(short_of(), need_b + floor_b);
         asked = true;
-        if (kv_take(M, ask, terr, note, &tier_gave)) {
+        if (kv_relief(M, ask, terr, note, &tier_gave)) {
             gave = true;
             ok = commit_all();
             if (!ok) roll_back();
-        } else std::fprintf(stderr, "saguaro ik2 kv: the expert tier did not give way: %s\n", terr.c_str());
+        } else std::fprintf(stderr, "saguaro ik2 kv: the caches did not give way for the K/V grow: %s\n", terr.c_str());
     }
     if (!ok) {
         // (the merge review 11-29 round 2's INFOs 2/3, wording only: the request-top NOTE said the tier
-        //  "was asked ... and had none left to give" even where it had given some room (a kv_take returning
-        //  true frees what it can - the walk ends at the floor - and the retry then commits short), and
-        //  even where the tier was never asked at all (short_of() saw enough free; the driver refused the
+        //  "was asked ... and had none left to give" even where it had given some room (a relief returning
+        //  true frees what it can - the walk ends at the floors - and the retry then commits short), and
+        //  even where the walk was never asked at all (short_of() saw enough free; the driver refused the
         //  commit anyway).  The facts live here, so the sentence rides the err out to every caller - the
-        //  NOTE and the ERR line carry it, and kv_take's own stderr line already prints the figures)
-        if (gave) err += " - the expert tier gave way once and the room it freed still did not fit";
-        else if (asked) err += " - the expert tier was asked and had no room left to give";
+        //  NOTE and the ERR line carry it, and the walk's own stderr lines already print the figures)
+        if (gave) err += " - the caches gave way once and the room they freed still did not fit";
+        else if (asked) err += " - the caches were asked and had no room left to give";
         //  (the batch 6's step 6 made a refused commit ask unconditionally, so every grow failure has now
         //  asked - the two clauses above are the whole story, and the never-asked shape (kept for the belt)
         //  just rides the driver's own why in err)
@@ -770,13 +890,15 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
     cudaSetDevice(prev_dev);
     g_kvc.commit(need);   // (the chunks taken were the free list's; ik2_plan.hpp's arithmetic)
     if (gave) {
-        // (the batch 6's growth-row witness: the tier moved, the chunks landed - and the free figure that
-        //  proves the freed VRAM reached the card, not only the counters)
+        // (the batch 6's growth-row witness: the caches moved, the chunks landed - and the free figure that
+        //  proves the freed VRAM reached the card, not only the counters.  kv-priority: the figure is the
+        //  walk's own - the tier's, the parked conversations' RAM where the walk reached them, and the
+        //  drafter's room alike (the review's N1: *gave_b now counts the RAM too, as the contract says))
         size_t fr3 = 0, tot3 = 0;
         mem_info(&fr3, &tot3);
-        std::fprintf(stderr, "saguaro ik2 kv: grew to %d chunks (%d positions) after the tier gave %.2f GiB;"
+        std::fprintf(stderr, "saguaro ik2 kv: grew to %d chunks (%d positions) after the caches gave %.2f GiB;"
                              " free %.2f GiB\n",
-                      need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
+                     need, n, tier_gave / 1073741824.0, fr3 / 1073741824.0);
     }
     // (the merge review round 7's INFO 3: commit_all wrote the refused attempt's driver sentence into err on
     //  the way to this success (kv_grow's retry path); every caller reads err only on the false return, so no
@@ -2383,8 +2505,9 @@ void kv_give_back(int live_pos, bool note = false) {
 //  place; no re-record.  A pool keeps a quarter of its slots so every layer keeps a resident share, a slot with
 //  a lazy copy in flight never gives way, and a plain-cudaMalloc tier (a start that could not open the ranges)
 //  gives way not at all - the grow then fails as it did before b4)
-bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b) {
+bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b, TakeStop* stop) {
     if (gave_b) *gave_b = 0;
+    if (stop) *stop = TakeStop::kNone;
     if (!g_kv_vmm || bytes == 0) return false;
     ExpertCache& EC = g_dev[0].EC;
     // (the batch 6's step 5: pools_vmm says this start PUT its pools on ranges, not that every pool landed -
@@ -2395,6 +2518,7 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
         if (P.resv.base != 0) { any_range = true; break; }
     if (!EC.pools_vmm || EC.pools.empty() || !any_range) {
         err = "the expert pools are not reclaimable on this start";
+        if (stop) *stop = TakeStop::kUnreclaimable;
         return false;
     }
     // (every stream waited for, the give-back's shape - cs included, the merge review 11-29 round 2's INFO)
@@ -2569,10 +2693,13 @@ bool kv_take(Model& M, size_t bytes, std::string& err, bool note, size_t* gave_b
     cudaSetDevice(prev_dev);
     if (freed == 0) {
         // (the merge review 11-29's MEDIUM: the floor sentence must only be said when the floor is what stopped
-        //  the walk - where the driver refused the unmaps, say that, which is what happened)
+        //  the walk - where the driver refused the unmaps, say that, which is what happened.  kv-priority: the
+        //  stop says it to the relief walk - a tier that stopped on RAM (its demotion copies would not pin) is
+        //  the one case the walk's RAM steps answer, and the tier is asked again once they gave)
         err = !hterr.empty() ? hterr
               : refused ? "the driver refused the pools' give-back: the expert tier returned no VRAM"
                         : "the expert tier has nothing left to give: every pool is at its floor";
+        if (stop) *stop = !hterr.empty() ? TakeStop::kRam : refused ? TakeStop::kRefused : TakeStop::kFloor;
         return false;
     }
     size_t fr2 = 0, tot2 = 0;
@@ -3531,6 +3658,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 RdnaMoe& R = rdna_moe(S, c.E, C, F);
                 int* th = R.tiles_h[ps];
                 const int half = std::max(1, ring_n / 2);
+                int n32 = 0, n64 = 0;
+                for (int e = 0; e < c.E; ++e) n32 += (W.cnt[e] + 31) / 32, n64 += (W.cnt[e] + 63) / 64;
+                const int tr = k::experts_rdna_tile_rows(n32, n64);
                 std::vector<int> b_end;   // (batch b: the used experts [b_end[b-1], b_end[b]) of `used`)
                 std::vector<int> used;
                 for (int e = 0, m = 0; e < c.E; ++e) {
@@ -3560,8 +3690,8 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                         if (r >= 0 && cst != g_s) CU(cudaStreamWaitEvent(g_s, rc[r], 0));
                         R.eptr_h[ps][e] = X.slot_ptrs[e];
                         e_lo = std::min(e_lo, e), e_hi = std::max(e_hi, e);
-                        for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                            th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
+                        for (int m0 = 0; m0 < W.cnt[e]; m0 += tr, ++nt)
+                            th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(tr, W.cnt[e] - m0),
                             th[4 * nt + 3] = 0;
                     }
                     if (nt == nt0) continue;
@@ -3622,10 +3752,13 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             RdnaMoe& R = rdna_moe(S, c.E, C, F);
             int* th = R.tiles_h[ps];
             int nt = 0;
+            int n32 = 0, n64 = 0;
+            for (int e = 0; e < c.E; ++e) n32 += (W.cnt[e] + 31) / 32, n64 += (W.cnt[e] + 63) / 64;
+            const int tr = k::experts_rdna_tile_rows(n32, n64);
             for (int e = 0; e < c.E; ++e) {
                 R.eptr_h[ps][e] = W.cnt[e] ? X.slot_ptrs[e] : nullptr;
-                for (int m0 = 0; m0 < W.cnt[e]; m0 += 32, ++nt)
-                    th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(32, W.cnt[e] - m0),
+                for (int m0 = 0; m0 < W.cnt[e]; m0 += tr, ++nt)
+                    th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(tr, W.cnt[e] - m0),
                     th[4 * nt + 3] = 0;
             }
             CU(cudaMemcpyAsync(R.tiles, th, (size_t) nt * 16, cudaMemcpyHostToDevice, g_s));
@@ -7092,6 +7225,256 @@ double lane_time_experts(int l, const int* ex, int n, const float* x, int reps) 
     th.join();
     return t;
 }
+// ---- the lane's size chosen in real decode (SAGUARO_IK2_LANE_TUNE=0: the load's timing alone, as before).
+// The load's timing (single calls on an idle lane) cannot rank the sizes: what a size is worth shows only while the
+// GPU, its driver's threads and the thread that waits for it share the CPUs with the lane.  So a lane of the engine's
+// own size is made at its largest - every logical CPU of the process but one, left to the waiting thread - with the
+// workers past the size in use asleep, and a trial measures the candidate sizes on the answers' own tokens.  The
+// tokens are computed as always: a lane's size changes who computes a row, never the row.  (The trial's decisions -
+// a block's value, the first round's climb cut, the sizes that leave, when it is over, which is kept - are
+// ik2_lane_tune.hpp's; the CPU unit test reads them too.)
+//
+// The trial.  A token's time is the time between two decoded tokens' starts with nothing between them: a prompt
+// read, a new request or a window of drafted tokens ends the run of measured tokens, and the first tokens after one
+// (and the first after a change of size) are not measured.  A size is tried kLtTok tokens at a time (a block: the
+// mean of its tokens, a token counted at 3x the block's median at most); a round tries every size once, in turns up
+// and down, so a drift meets every size alike; the sizes are compared by their differences round by round.  A size
+// kLtFar behind in the first rounds (best block against best block, from the second round), or behind the best by
+// more than kLtCap with 2.5 standard errors and more to spare, leaves the trial (its tokens are slow ones); the
+// first round also stops climbing at a size kLtCut times slower than a smaller one in two blocks running, in a
+// round no other program worked in (a many-core PC's sizes past its cores).  The first trial starts kLtWarm decoded tokens into the process: its first are slow.  The trial ends when every size left is either as good as
+// the best within kLtTol for sure or measured to kLtRes, or after kLtMaxR rounds; it runs over as many answers as
+// that takes - the sizes still in it are within a few percent of each other, so it costs next to nothing by then.
+// Kept: the SMALLEST size not behind the best by more than twice its own measured noise (kLtTol at least, kLtCap
+// at most) - sizes that cannot be told apart leave the most CPUs to other programs; and every logical CPU but one,
+// the size that falls first when anything else runs, only when it beats every other size by kLtTop and the noise.  Written beside the calibration under the key +
+// "|size|h<the share of the experts in host memory>" with the rounds and the noise it rests on; later starts read
+// it back and skip the trial.
+//
+// A look again: every kLtCheck decoded tokens (twice as far apart each time it agrees) the size kept is tried
+// against its two neighbours the same way; it changes, and the kept line with it, only when another size beats it
+// by more than the noise and kLtCap.
+//
+// Other programs.  Their CPU use is read every quarter second (the system's CPU time less this process's) and
+// averaged over a window: a trial waits - one line says so - while they use kLtBusy CPUs or more over 2 s, goes on
+// (a line again) once they are under kLtQuiet over 3 s, and a round they took a CPU of is measured again; the
+// rounds before stay.  Outside a trial the lane gives back the CPUs they need beyond the free ones (by the last
+// half second: at once), half of its size at most and never under a thread a core but one, and takes them again
+// when 1.5 s were quiet.  A process kept to
+// part of the CPUs (taskset, a container, an affinity mask) counts its share of the others' work: where they run
+// is not known.  A PC that is never quiet for kLtWaitMax decoded tokens is measured as it is.
+ik2::tune::LaneTune g_lt;
+void lane_tune_size(int n) {
+    n = std::max(1, std::min(n, g_lt.maxn));
+    if (n != g_lt.active) g_offs.lane->set_active(n), g_lt.active = n;
+}
+// (a run of measured tokens ends here: a prompt read, a new request, a drafted window)
+void lane_tune_break() { g_lt.t_last = 0; }
+// (the CPU time used on this process's CPUs: all programs' and its own - exact under an affinity mask where the
+//  system tells each CPU's, else the whole PC's with the others' part scaled by the process's share of the CPUs)
+bool lane_tune_cpu(double& all_us, double& self_us) {
+    bool exact = false;
+    return ik2::lane::cpu_times_own(all_us, self_us, exact);
+}
+void lane_tune_setup(const std::string& cal_path, const std::string& key, int host_pct) {
+    g_lt = ik2::tune::LaneTune{};
+    if (const char* e = getenv("SAGUARO_IK2_LANE_TUNE"); e && !std::atoi(e)) return;
+    const int logi = ik2::lane::logical_cpus(), phys = (int) maya::kernels::cpu::physical_cores(false).size();
+    const int cur = g_offs.lane->threads();
+    const int maxn = std::max(cur, logi - 1);
+    if (maxn < 2) return;
+    ik2::tune::LaneTune& T = g_lt;
+    T.path = cal_path, T.key = key + "|size|h" + std::to_string(host_pct);
+    k::LaneCost d{};
+    int kept = 0;
+    const bool have = lane_calib_read(cal_path, T.key, d, kept);
+    if (maxn != cur) g_offs.lane->set_threads(maxn - 1);
+    T.on = true, T.maxn = maxn, T.active = maxn, T.load_pick = cur, T.pick = have ? std::min(kept, maxn) : cur;
+    if (const char* e = getenv("SAGUARO_IK2_LANE_TUNE"); e && std::atoll(e) > 1) T.check0 = T.gap = std::atoll(e);
+    lane_tune_size(T.pick);
+    for (int n : {cur, phys - 1, phys, (phys + logi) / 2, logi - 2, logi - 1})
+        if (n >= 1 && n <= maxn && std::find(T.ladder.begin(), T.ladder.end(), n) == T.ladder.end()) T.ladder.push_back(n);
+    std::sort(T.ladder.begin(), T.ladder.end());
+    bool exact = false;
+    T.known = ik2::lane::cpu_times_own(T.s_all, T.s_self, exact);
+    T.s_at = now();
+    T.logi = logi, T.phys = phys;
+    T.share = exact ? 1.0 : std::min(1.0, (double) logi / std::max(1u, std::thread::hardware_concurrency()));
+    if (!have) ik2::tune::begin(T, false);
+    else T.next_check = d.fetch[0] >= ik2::tune::kLtMinR ? T.check0 : std::min(T.check0, ik2::tune::kLtCheckWeak);   // (a line without its rounds: looked at soon)
+    if (const char* e = getenv("SAGUARO_IK2_LANE_TUNE_LOG"); e && *e) T.log = std::fopen(e, "a");
+}
+void lane_tune_done() {
+    ik2::tune::LaneTune& T = g_lt;
+    const int n = (int) T.cand.size(), R = (int) T.val[0].size();
+    const ik2::tune::Take tk = ik2::tune::take(T);
+    std::vector<std::pair<int, std::string>> all;
+    char b[64];
+    for (int j = 0; j < n; ++j) std::snprintf(b, sizeof b, "%d: %.2f", T.cand[(size_t) j], 1e3 * tk.m[j]), all.push_back({T.cand[(size_t) j], b});
+    for (const auto& o : T.out) {
+        if (o.second < 0) std::snprintf(b, sizeof b, "%d: not tried", o.first);
+        else std::snprintf(b, sizeof b, "%d: %.1f (left)", o.first, 1e3 * o.second);
+        all.push_back({o.first, b});
+    }
+    std::sort(all.begin(), all.end());
+    std::string txt;
+    for (const auto& a : all) txt += (txt.empty() ? "" : ", ") + a.second;
+    const int was = T.pick, now_pick = T.cand[(size_t) tk.take];
+    if (!T.check)
+        std::fprintf(stderr, "lane size: %d threads kept (the load's timing said %d) after %d rounds on %d of the answers' "
+                             "own tokens, noise %.1f%% - ms a token by size: %s\n", now_pick, T.load_pick, R, T.tokens,
+                     100 * tk.noise, txt.c_str());
+    else
+        std::fprintf(stderr, "lane size: looked again after %lld tokens - %d threads %s (%d rounds, noise %.1f%%; ms a "
+                             "token by size: %s)\n", T.n_dec, now_pick, now_pick == was ? "stay" : "kept from now on", R,
+                     100 * tk.noise, txt.c_str());
+    if ((!T.check || now_pick != was) && !T.path.empty() && T.path != "0")
+        if (std::ofstream out(T.path, std::ios::app); out)
+            out << T.key << ' ' << now_pick << ' ' << 1e3 * tk.m[tk.take] << ' ' << 1e3 * tk.m[tk.best] << ' ' << R << ' '
+                << 100 * tk.noise << " 0 0 0\n";
+    T.gap = T.check && now_pick == was ? std::min(T.gap * 2, 16 * T.check0) : T.check0;
+    T.next_check = T.n_dec + T.gap;
+    T.pick = now_pick;
+    T.cand.clear(), T.pos = -1;
+    lane_tune_size(T.pick);
+}
+// a round kept: the sizes that leave, and whether the trial is over
+void lane_tune_round() {
+    if (ik2::tune::round(g_lt)) lane_tune_done();
+}
+void lane_tune_round_begin(double t) {
+    ik2::tune::LaneTune& T = g_lt;
+    const int R = (int) T.val[0].size(), n = (int) T.cand.size(), first = T.cand[(size_t) (R % 2 ? n - 1 : 0)];
+    T.pos = 0, T.settle = first != T.active, T.twice = false, T.smp.clear(), T.rv.assign(T.cand.size(), 0.0);
+    T.r_at = t;
+    if (T.known) lane_tune_cpu(T.r_all, T.r_self);
+    lane_tune_size(first);
+}
+// (other programs used kLtRound CPUs or more since the round's start)
+bool lane_tune_round_dirty(double t) {
+    const ik2::tune::LaneTune& T = g_lt;
+    double a = 0, s = 0;
+    return !T.beside && T.known && lane_tune_cpu(a, s) && t > T.r_at &&
+           T.share * std::max(0.0, (a - T.r_all) - (s - T.r_self)) / ((t - T.r_at) * 1e6) >= ik2::tune::kLtRound;
+}
+// at each token's start (decode: a token of an answer - the others end a run of measured tokens)
+void lane_tune_token(bool decode) {
+    ik2::tune::LaneTune& T = g_lt;
+    const double t = now(), dt = decode && T.t_last > 0 ? t - T.t_last : -1.0;
+    T.t_last = decode ? t : 0.0;
+    bool sampled = false;
+    if (T.known && t - T.s_at >= 0.25) {   // the other programs' CPUs since the last look
+        double a = 0, s = 0;
+        if (lane_tune_cpu(a, s)) {
+            const double w = t - T.s_at;
+            if (w > 5.0) T.ring_n = 0;   // (not looked at for long: says nothing of now)
+            else {
+                T.ring_w[T.ring_i] = w;
+                T.ring_o[T.ring_i] = T.share * std::max(0.0, (a - T.s_all) - (s - T.s_self)) / (w * 1e6);
+                T.ring_i = (T.ring_i + 1) % 16, T.ring_n = std::min(16, T.ring_n + 1);
+            }
+            T.s_all = a, T.s_self = s, T.s_at = t, sampled = true;
+        }
+    }
+    if (decode) ++T.n_dec;
+    if (T.log) {
+        const unsigned long long e = g_offs.lane->experts();
+        if (dt > 0)
+            std::fprintf(T.log, "%d %.3f %llu %d %d\n", T.active, 1e3 * dt, e - T.e_last, T.cand.empty() ? 0 : T.pos < 0 ? 1 : 2,
+                         T.settle);
+        T.e_last = e;
+    }
+    if (T.cand.empty() || T.pos < 0) {   // no size on trial: the size kept, less the CPUs other programs take
+        if (sampled || T.active != T.pick) {
+            // (free: the logical CPUs past the lane and the waiting thread - the others' first)
+            const double o = std::max(ik2::tune::others(T, 0.5), ik2::tune::others(T, 1.5));
+            const int need = o >= 1.0 ? (int) (o - (T.logi - T.pick - 1) + 0.5) : 0;
+            // (never under a thread a core but one: a lane that gave whole cores away to low-priority work lost more
+            //  than it left - measured; the second threads of the cores are what it gives back)
+            lane_tune_size(std::max(std::max((T.pick + 1) / 2, std::min(T.pick, T.phys - 1)), T.pick - std::max(0, need)));
+            if ((T.active < T.pick) != T.reduced) {
+                T.reduced = T.active < T.pick;
+                if (T.reduced)
+                    std::fprintf(stderr, "lane size: %d of %d threads while other programs use %.1f CPUs\n", T.active, T.pick, o);
+                else
+                    std::fprintf(stderr, "lane size: %d threads again\n", T.pick);
+            }
+        }
+    }
+    if (!decode) return;
+    if (T.cand.empty()) {
+        if (T.next_check > 0 && T.n_dec >= T.next_check) ik2::tune::begin(T, true), T.next_check = T.n_dec + T.gap;
+        if (T.cand.empty()) return;
+    }
+    const double o2 = ik2::tune::others(T, 2.0), o3 = ik2::tune::others(T, 3.0);
+    if (!T.beside && !T.waiting && (o2 >= ik2::tune::kLtBusy || T.dirty >= 3)) {   // a busy PC: the trial waits (its rounds so far stay)
+        T.waiting = true, T.pos = -1, T.dirty = 0;
+        lane_tune_size(T.pick);
+        std::fprintf(stderr, "lane size: the trial of the lane's size waits - other programs use %.1f CPUs; it goes on "
+                             "when they stop\n", std::max(0.0, o2));
+    }
+    if (T.waiting) {
+        if (o3 >= 0 && o3 < ik2::tune::kLtQuiet) {
+            std::fprintf(stderr, "lane size: the PC is quiet again - the trial goes on\n");
+        } else if (++T.waited >= ik2::tune::kLtWaitMax && !T.check) {   // (never quiet: this PC's usual state - measured in it)
+            T.beside = true;
+            std::fprintf(stderr, "lane size: other programs keep using %.1f CPUs - the trial runs beside them\n",
+                         std::max(0.0, o2));
+        } else {
+            return;
+        }
+        T.waiting = false;
+    }
+    if (T.pos < 0) {   // a round's start (the first: once the other programs' CPUs are known)
+        if (dt < 0 || (T.known && o2 < 0) || T.n_dec < ik2::tune::kLtWarm) return;   // (a start's first tokens are slow ones)
+        if (!T.said && !T.check) {
+            std::string s;
+            for (int n : T.cand) s += (s.empty() ? "" : ", ") + std::to_string(n);
+            std::fprintf(stderr, "lane size: trying %s threads on the answers' own tokens (the same answers; once for "
+                                 "this PC and layout)\n", s.c_str());
+        }
+        T.said = true;
+        lane_tune_round_begin(t);
+        return;
+    }
+    if (dt < 0) {   // (the run of tokens was cut: the next ones settle)
+        T.settle = std::max(T.settle, ik2::tune::kLtAfterBreak);
+        return;
+    }
+    if (T.settle > 0) {
+        --T.settle;
+        return;
+    }
+    T.smp.push_back(dt), ++T.tokens;
+    if ((int) T.smp.size() < ik2::tune::kLtTok) return;
+    // a block's end: its value, the next size's turn
+    const int R = (int) T.val[0].size();
+    int n = (int) T.cand.size();
+    const int j = R % 2 ? n - 1 - T.pos : T.pos;
+    T.rv[(size_t) j] = ik2::tune::block(T.smp), T.smp.clear();
+    if (R == 0 && !T.check && j > 0) {   // (the first round climbs: no further than a size far slower than a smaller one)
+        switch (ik2::tune::climb(T, j, lane_tune_round_dirty(t))) {
+        case ik2::tune::Climb::Retry: return;   // (one slow block proves nothing: this size once more)
+        case ik2::tune::Climb::Redo:   // (other programs worked in this round: no proof - the round again)
+            if (T.dirty < 3) lane_tune_round_begin(t);
+            else lane_tune_size(T.pick);
+            return;
+        case ik2::tune::Climb::Cut: n = (int) T.cand.size(); break;
+        case ik2::tune::Climb::Go: break;
+        }
+    }
+    if (++T.pos < n) {
+        T.settle = 1;
+        lane_tune_size(T.cand[(size_t) (R % 2 ? n - 1 - T.pos : T.pos)]);
+        return;
+    }
+    T.pos = -1;
+    if (lane_tune_round_dirty(t)) ++T.dirty;   // (other programs took a CPU of this round: measured again)
+    else T.dirty = 0, lane_tune_round();
+    if (!T.cand.empty() && T.dirty < 3) lane_tune_round_begin(t);
+    else lane_tune_size(T.pick);
+}
+
 bool lane_init(Model& M, const std::string& want, int threads) {
     const Config& c = M.c;
     const int C = c.C, F = c.F, K = c.K;
@@ -7152,7 +7535,9 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         std::vector<int> cand;
         // (and the logical CPUs but two where there are more: on a small desktop CPU the second thread a core still
         //  adds - Uranus' 6 cores: 29 GB/s on 6 threads, 44 on 12)
-        const int logi = (int) std::thread::hardware_concurrency();
+        //  - the CPUs this process may run on: under an affinity mask the whole PC's count made a lane far wider than
+        //  its CPUs a candidate, and now and then the idle timing kept it)
+        const int logi = ik2::lane::logical_cpus();
         for (int n : {phys / 4, phys / 2, (3 * phys) / 4, phys - 2, logi > phys + 2 ? logi - 2 : 0})
             if (n >= 1 && (cand.empty() || n > cand.back())) cand.push_back(n);
         std::vector<int> l4;   // (the timing's layers: one format - the most common one, NVFP4 in Mini's file)
@@ -7250,9 +7635,16 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     CU(cudaStreamSynchronize(g_s));
     cudaFree(tb), cudaFree(sgd), cudaFree(xd), cudaFree(yd);
     cudaEventDestroy(e0), cudaEventDestroy(e1);
+    if (threads < 0) {   // (the engine's own size: tried in decode unless a start before this one kept one)
+        long long nh = 0;
+        for (int l = 0; l < c.n_layer; ++l) nh += n_host(l);
+        lane_tune_setup(cal_path, key, (int) (100 * nh / std::max(1LL, (long long) c.n_layer * c.E)));
+    } else {
+        g_lt = ik2::tune::LaneTune{};
+    }
     std::printf("lane parity: the CPU lane on %d threads (%s rows); an expert %.0f / %.0f us on the CPU, %.0f / %.0f us "
                 "over the bus, %.0f / %.0f us on the GPU (%s)%s\n",
-                g_offs.lane->threads(), ik2::lane::rows_form(), cs.cpu[0], cs.cpu[1], cs.fetch[0], cs.fetch[1],
+                g_offs.lane->active(), ik2::lane::rows_form(), cs.cpu[0], cs.cpu[1], cs.fetch[0], cs.fetch[1],
                 cs.gpu[0], cs.gpu[1],
                 M.L[0].ty[0] == k::kNVFP4 || M.L[0].ty[0] == k::kQ8_0 ? "NVFP4 / Q8_0" : "the main down type / others",
                 cs.force == 1 ? "; every miss fetched (SAGUARO_IK2_LANE=fetch)"
@@ -7269,6 +7661,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     wl_token(M);
     if (g_off) off_tables(M);
     if (g_lane) {   // (the lane re-timed as it runs: its figure sent when it moved by more than a tenth - a busy PC)
+        if (g_lt.on) lane_tune_token(out_mode != OutMode::kNone);
         bool moved = false;
         for (int f = 0; f < 2; ++f) {
             const double us = g_offs.lane->us_expert(f);
@@ -7688,8 +8081,20 @@ void two_take_win_mail(const Model& M, Work& W, int T, int l, int p) {
 }
 #endif
 
+// (SAGUARO_IK2_WIN_PROF=1, a measurement: a window's parts timed apart by its width, each waited for)
+static const bool g_wprof = getenv("SAGUARO_IK2_WIN_PROF") && std::atoi(getenv("SAGUARO_IK2_WIN_PROF"));
+static double g_wp[9][6], g_wp_t0;
+static long g_wp_n[9], g_wp_all;
+static inline void wp_lap(int T, int i) {
+    if (!g_wprof || T > 8) return;
+    CU(cudaStreamSynchronize(g_s));
+    const double t = now();
+    if (i >= 0) g_wp[T][i] += t - g_wp_t0;
+    g_wp_t0 = t;
+}
 void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
     const Config& c = M.c;
+    wp_lap(T, -1);
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel, S = T * c.K;
     const size_t TC = (size_t) T * C, TCb = TC * 4;
     const float qk_scale = 1.0f / std::sqrt((float) c.D);
@@ -7851,6 +8256,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                               Ly.rec_x[1], g_s);
             }
         }
+        wp_lap(T, 0);
         // the clips, the window's K and V into the cache at its positions, the attention of its queries
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
@@ -7989,6 +8395,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::attn_block_f16(q16, r_p, r_ld, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, ns, qk_scale,
                               Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, gate_ld, W.x16, g_s);
         }
+        wp_lap(T, 1);
         // the output projection and its short conv (the stream added, but where a block starts)
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
@@ -7997,6 +8404,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         k::conv_block(W.tmp, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, 0, T, C, first ? nullptr : W.h, C, W.r, C,
                       Ly.rec_old[2], Ly.rec_x[2], g_s);
         if (first) ++nb;
+        wp_lap(T, 2);
         // the MoE: its input, the router, the picks grouped by expert on the device, the experts
         {
             k::ResStates st{};
@@ -8047,6 +8455,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             k::group_route(rtop, rw, S, c.K, Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], g_blk.blob1,
                            g_blk.n1, g_blk.tok1, g_blk.row1, g_blk.sg, g_blk.su, g_blk.wt, g_blk.inv, g_s, pp,
                            g_blk.cls, 1);
+        wp_lap(T, 3);
         // (exact: the token path's choice - NVFP4 on the tensor cores unless SAGUARO_IK2_EXPERT_MMA=0, else the row dots)
 #ifdef MAYA_USE_HIP   // (AMD: the token path's default is the row dots - so is the window's)
         static const int exp_mma = getenv("SAGUARO_IK2_EXPERT_MMA") ? atoi(getenv("SAGUARO_IK2_EXPERT_MMA")) : 0;
@@ -8123,6 +8532,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         // (the experts' combine and the conv after it stay two launches: as one - a thread a channel, walking the
         //  tokens' picks - it took 9.4 us where the two take 7)
         k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
+        wp_lap(T, 4);
         k::conv_block(W.tmp, C, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, 0, T, C, W.r, C, W.h, C, Ly.rec_old[3], Ly.rec_x[3],
                       g_s);
     }
@@ -8163,6 +8573,7 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
                 std::vector<int>* argmax_out) {
     const Config& c = M.c;
     if (T < 1 || T > kBlockMax) die("fast_block: a window of 1 .. 8 tokens");
+    lane_tune_break();
     lend_check(M, pos0 + T, true);
     wl_token(M);
     if (!g_blk.ready) block_init(M);
@@ -8179,7 +8590,8 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         }
         g_blk.ev = &ev;
     };
-    if (!g_graph || g_kv_streaming) {   // (the swing visit's rows move between RAM and VRAM: no recorded pointers)
+    if (!g_graph || g_kv_streaming || g_wprof) {   // (the swing visit's rows move between RAM and VRAM: no recorded
+                                                   //  pointers; SAGUARO_IK2_WIN_PROF waits inside the launches)
         if (g_block_split) mk_ev(g_blk.ev_plain);
         fast_block_launches(M, W, T, out_mode);
     } else {
@@ -8195,6 +8607,17 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
         else fast_block_launches(M, W, T, out_mode);
     }
     CU(cudaStreamSynchronize(g_s));
+    if (g_wprof && T <= 8) {
+        wp_lap(T, 5);
+        ++g_wp_n[T];
+        if (++g_wp_all % 25 == 0)
+            for (int b = 1; b <= 8; ++b)
+                if (g_wp_n[b])
+                    std::fprintf(stderr, "window profile, width %d (%ld), ms: q/k/v products+convs %.1f, attention %.1f, "
+                                 "o product %.1f, router %.1f, experts %.1f, head+rest %.1f\n", b, g_wp_n[b],
+                                 g_wp[b][0] / g_wp_n[b] * 1e3, g_wp[b][1] / g_wp_n[b] * 1e3, g_wp[b][2] / g_wp_n[b] * 1e3,
+                                 g_wp[b][3] / g_wp_n[b] * 1e3, g_wp[b][4] / g_wp_n[b] * 1e3, g_wp[b][5] / g_wp_n[b] * 1e3);
+    }
     if (out_mode == OutMode::kArgmax) {
         argmax_out->assign(W.argmax_h, W.argmax_h + T);
     } else if (out_mode == OutMode::kLogits) {
@@ -9848,6 +10271,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out);
         return;
     }
+    lane_tune_break();   // (a prompt's chunk: no token's time runs over it)
     // (SAGUARO_IK2_PFX_WIN=1, off by default: a prompt of 2 .. 96 tokens through the verify windows, 8 tokens a
     //  window - a window's rows are the one-token path's to the bit, its dense weights read once for its tokens.
     //  On a PC bound by its memory bus the chunk path below reads such a prompt no faster than it decodes: 48
@@ -10854,6 +11278,10 @@ void decode_greedy(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, in
     // (the run stops at ctx, so nothing past it is ever written: commit up to the ceiling only - an oversized
     //  SAGUARO_IK2_DRAFT_TOKENS must not count chunks the ceiling's range never holds)
     if (!kv_grow(M, std::min(P + gen, ctx), gerr, kv_note)) return;
+    // (kv-priority: this grow's relief may have given the drafter's room away - the run's drafter reads null from
+    //  there on.  This call's `drafter` is the main variable's copy (its one caller passes it), so where the main
+    //  one has been nulled, this copy is freed memory: drop it, or the loop below drafts from it)
+    if (drafter && g_kvp_drafter && !*g_kvp_drafter) drafter = nullptr;
     if (g_kv_vmm && drafter && P + gen > ik2::draft::context_rows(g_kv_commit)) drafter = nullptr;
     out.push_back(anchor);
     while ((int) out.size() < gen && P < ctx) {
@@ -11923,6 +12351,8 @@ int main(int argc, char** argv) {
     CU(cudaSetDevice(0));
     const double t_start = now();
     Shards S(model);
+    g_kvp_model_files = S.paths;   // (kv-priority: the page cache's hint - the relief's step 4 drops these files'
+                                   //  clean pages; the load already dropped the experts' ranges, this is the belt)
     Model M;
     Config& c = M.c;
     // (unsloth's files since 2026-11-23 are written as llama.cpp master writes them: general.architecture inkling2_loop,
@@ -13383,6 +13813,8 @@ int main(int argc, char** argv) {
     }
     // the drafter: loaded on GPU 0 below, after the work buffers and before the expert cache (draft_path: planned)
     ik2::draft::Drafter* drafter = nullptr;
+    g_kvp_drafter = &drafter;   // (kv-priority: the relief walk's step 5 - where the K / V grow's shortfall reaches
+                                //  the drafter, it gives its whole room and this reads null from there on)
     uint16_t* draft_head = M.out_w.f16;
     if (!draft_path.empty()) {
         if (n_gpu != 1) die("--draft: one GPU only so far");
@@ -14765,7 +15197,9 @@ int main(int argc, char** argv) {
                 }
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
-            if (snap_rings) {
+            // (kv-priority: snap_rings was fixed at the load - where the relief walk has given the drafter's room
+            //  away mid-run, `drafter` reads null and its rings are nobody's to save or restore)
+            if (snap_rings && drafter) {
                 if (save) sn.dr.resize(ik2::draft::ring_bytes(drafter));
                 if (sn.dr.size() == ik2::draft::ring_bytes(drafter)) ik2::draft::rings_copy(drafter, sn.dr.data(), save);
             }
@@ -14830,6 +15264,8 @@ int main(int argc, char** argv) {
         //  SAGUARO_IK2_SLOT_BG on, the BgWriter that takes a conversation out of host memory on its own
         //  thread.  The scan that used to stand here is Table::load_folder)
         ik2::convs::Table tbl(copts, say);
+        g_kvp_parks = &tbl;   // (kv-priority: the relief walk's step 3 - where the K / V grow's shortfall reaches
+                              //  the parked conversations, their payloads' RAM is the first to give: they are on disk)
         auto& parked = tbl.parked;
         std::string act_file;   // (the folder's file the conversation in the cache came from)
         // saved conversations' disk reads off the serve thread (maya/program/restore.hpp, QFN's SessionDir read
@@ -15024,7 +15460,16 @@ int main(int argc, char** argv) {
                 cv.used = parked[j].used;
                 parked[j] = std::move(cv);
             }
-            Conv& cv = parked[j];
+            // (kv-priority's H1 (REVIEW-RESULT-kvp-ik2): the entry leaves the table for the read-back.
+            //  Its own restore grow asks the caches - and the parked conversations, kv_relief's step 3 -
+            //  for the room, and an entry standing in `parked` during that grow is taken for an ordinary
+            //  one: emptied by evict_for (its payload gone - full_rows' die), erased (this reference
+            //  dangles), or shifted under the reference by an earlier entry's erase (the wrong
+            //  conversation restored, the wrong entry dropped).  Lifted out, the walk cannot reach it;
+            //  every failure path puts it back - it stays the kept conversation it was - and the whole
+            //  unpark's success leaves it out for good)
+            Conv cv = std::move(parked[j]);
+            parked.erase(parked.begin() + j);
             const bool whole = upto < 0;
             const int ur = restore_into_bound(
                 [&](Conv& c2, int n, bool whole2, int at) -> Snap& {
@@ -15043,14 +15488,19 @@ int main(int argc, char** argv) {
                     return snaps[0];
                 },
                 cv, upto, hist, hist_sig, nullptr);
-            if (ur) return ur;
+            if (ur) {
+                parked.push_back(std::move(cv));   // (the request fails (1) or goes another way (-1): the conversation stays kept, as it stood)
+                return ur;
+            }
             last.clear();
             act_file = whole ? cv.file : std::string();
             say(std::string("a conversation of ") + std::to_string(cv.hist.size()) + " tokens " +
                 (whole ? "back in the cache" : "taken up to token " + std::to_string(upto)) + " (" +
                 std::to_string((int) ((now() - tp) * 1e3)) + " ms)");
-            if (whole) parked.erase(parked.begin() + j);
-            else cv.used = tbl.tick();
+            if (!whole) {
+                cv.used = tbl.tick();
+                parked.push_back(std::move(cv));   // (it stays kept: the request goes another way from its snapshot)
+            }
             return 0;
         };
         auto parse_ints = [](const std::string& t) {
@@ -15786,6 +16236,7 @@ int main(int argc, char** argv) {
                 }
                 const bool geni = cmd == "GENI";
                 if (cmd != "GEN" && !geni) return;
+                lane_tune_break();   // (a request's start)
                 Req r;
                 std::string w, ids_s, emb_path;
                 long long seed = -1;
@@ -16087,6 +16538,7 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            lane_tune_break();   // (a request's start)
             std::vector<int> stops;
             if (serve_maya) {
                 in >> max_new;
@@ -16648,8 +17100,10 @@ int main(int argc, char** argv) {
                     if (src != 2 && B > room) B = room;
                     if (src == 1 && !drafter) src = 0, B = 1;
                     // (the drafter's drafts first, the width from how sure it is of each: the rule by the
-                    //  drafter's probability, SAGUARO_IK2_DRAFT_POLICY=prob)
-                    if (src != 2 && room >= 2 && !sctl.held() && !sctl.calib && sctl.conf_live(temp > 0 ? 1 : 0)) {
+                    //  drafter's probability, SAGUARO_IK2_DRAFT_POLICY=prob.  kv-priority: `drafter` is read
+                    //  live - where the relief walk has given the drafter's room away mid-run, conf_on is stale
+                    //  and there is no drafter to draft, so the plain token stands)
+                    if (drafter && src != 2 && room >= 2 && !sctl.held() && !sctl.calib && sctl.conf_live(temp > 0 ? 1 : 0)) {
                         if (sctl.conf_skip() || sctl.trust_skip()) {   // (the drafter rests: a plain token)
                             B = 1, src = 0;
                         } else {

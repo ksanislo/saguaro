@@ -1414,7 +1414,15 @@ const MmqPlan& mmq_plan() {
         MmqPlan p;
         const auto& lay = strata::kernels::cpu::expert_layout();
         const char* env = std::getenv("SAGUARO_PREFILL_MMQ");
-        const bool on = mmq::built() && (env == nullptr || std::atoi(env) != 0);
+        // Tesla P100 (every card cc 6.0, SAGUARO_HGEMM_SM60 on): no dp4a for MMQ's int8 dots there, so the experts take
+        // the FP16 route on HFMA2 unless SAGUARO_PREFILL_MMQ=1 asks for MMQ.  Gated on mmq::built(): without MMQ the
+        // experts were already on the FP16 route and there is nothing to announce (SAGUARO_HGEMM_SM60=force on another
+        // card reaches the line too, so it must not claim compute capability 6.0)
+        const bool sm60_f16 = env == nullptr && mmq::built() && gemm_hgemm_sm60_all_devices();
+        const bool on = mmq::built() && (env == nullptr ? !sm60_f16 : std::atoi(env) != 0);
+        if (sm60_f16)
+            std::fprintf(stderr, "prefill: the routed experts' prompt products take the FP16 route on HFMA2 (SAGUARO_HGEMM_SM60 "
+                                 "is on for every card here; SAGUARO_PREFILL_MMQ=1 keeps MMQ)\n");
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
         p.fo.assign(p.layer.size(), 0);
@@ -4565,9 +4573,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         // SAGUARO_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming
                         // design's last question). Every query is selected again from the pooled keys and `dead` rounded
-                        // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
-                        // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
-                        if (static const bool f16chk = std::getenv("SAGUARO_IDX_FP16_CHECK") != nullptr; f16chk) {
+                        // to fp16 (the SAGUARO_IDX_FP16 store keeps `dead` f32, so this approximates it); the agreement
+                        // with the fp32 selection is printed cumulatively after each chunk's last QSA layer. Debug:
+                        // syncs per layer.
+                        if (static const bool f16chk = std::getenv("SAGUARO_IDX_FP16_CHECK") != nullptr; f16chk && st.idx_fp16) {
+                            // its f32 copy and rounding read keys that are fp16 bits already; the stages run this on their
+                            // own threads, and a function-local static is initialized once among them
+                            static const bool logged =
+                                std::fprintf(stderr, "saguaro prefill: SAGUARO_IDX_FP16_CHECK is ignored: the indexer keys are "
+                                                     "stored as FP16 (SAGUARO_IDX_FP16=1)\n") >= 0;
+                            (void) logged;
+                        } else if (f16chk) {
                             static float *pooled16 = nullptr, *dead16 = nullptr;
                             static int32_t* ids16 = nullptr;
                             static double shared = 0, cells = 0;

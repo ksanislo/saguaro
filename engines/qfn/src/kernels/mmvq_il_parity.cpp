@@ -1,4 +1,5 @@
-// src/kernels/mmvq_il_parity.cpp - native_mmvq_il (2-4 columns from the interleaved q8_1 copy, fork F4) against
+// src/kernels/mmvq_il_parity.cpp - native_mmvq_il (the interleaved q8_1 copy's multi-column kernels: fork F4's
+// 2-4 columns, 147-verify's 5-8 and SAGUARO_SM61_Q8IL's Q8_0 rows for the P40's batched decode rows) against
 // native_mmvq's multi-column kernels, bitwise, for every rows-a-warp choice; --bench times both per call.
 //
 //     build/mmvq_il_parity [--bench [--emit-table]]
@@ -68,6 +69,16 @@ const Case CASES[] = {
     {"Q3_K 2560x640", 11, 2560, 640, 256, 110, {108, -1}},
     {"Q3_K 2560x512", 11, 2560, 512, 256, 110, {108, -1}},
     {"Q3_K 2560x2051 odd", 11, 2560, 2051, 256, 110, {108, -1}},
+    // Q8_0, the P40's dense projections and head (SAGUARO_SM61_Q8IL): every rows choice bitwise native_mmvq's,
+    // T 1-8 (the verify window's rows: the decoding chats + MTP draft rows)
+    {"Q8_0 2560x10240", 8, 2560, 10240, 32, 34, {0, -1}},
+    {"Q8_0 2560x12288", 8, 2560, 12288, 32, 34, {0, -1}},
+    {"Q8_0 6144x2560", 8, 6144, 2560, 32, 34, {0, -1}},
+    {"Q8_0 2560x6144", 8, 2560, 6144, 32, 34, {0, -1}},
+    {"Q8_0 2560x2560", 8, 2560, 2560, 32, 34, {0, -1}},
+    {"Q8_0 2560x512", 8, 2560, 512, 32, 34, {0, -1}},
+    {"Q8_0 head 2560x151936", 8, 2560, 151936, 32, 34, {0, -1}},
+    {"Q8_0 odd rows 2560x2051", 8, 2560, 2051, 32, 34, {0, -1}},
 };
 
 uint16_t sane_half(std::mt19937& rng) {
@@ -195,8 +206,9 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
 // A cell with several measured shapes takes the worst (smallest) gain of the best choice, as the shipped table does for
 // two cards; a class with no measured shape prints the value of its neighbour below it (or 0).
 void emit_table() {
-    const int types[] = {23, 12, 13, 14, 11};
-    const char* names[] = {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q3_K"};
+    const int types[] = {23, 12, 13, 14, 11, 8};
+    const char* names[] = {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q3_K", "Q8_0"};
+    constexpr int ntypes = (int) (sizeof(types) / sizeof(types[0]));
     std::printf("// measured on this card by mmvq_il_parity --bench --emit-table\n");
     // per cell: the rows count whose WORST ratio to native_mmvq over the cell's measured shapes is the best, taken only
     // when that worst ratio is under 0.97 (else 0); a class with no measured shape takes its lower neighbour's value
@@ -220,7 +232,7 @@ void emit_table() {
         if (!any) return prev;
         return best_worst < 0.97 ? best : 0;
     };
-    for (int ti = 0; ti < 5; ++ti) {
+    for (int ti = 0; ti < ntypes; ++ti) {
         std::printf("    {%d, {", types[ti]);
         for (int nc = 2; nc <= 4; ++nc) {
             int prev = 0;
@@ -234,7 +246,7 @@ void emit_table() {
         std::printf("}},   // %s\n", names[ti]);
     }
     std::printf("// 5-8 columns (kIlRows58_<cc>; rows 4 runs as 2 there):\n");
-    for (int ti = 0; ti < 5; ++ti) {
+    for (int ti = 0; ti < ntypes; ++ti) {
         std::printf("    {%d, {", types[ti]);
         for (int nc = 5; nc <= 8; ++nc) {
             int prev = 0;
@@ -248,7 +260,7 @@ void emit_table() {
         std::printf("}},   // %s\n", names[ti]);
     }
     std::printf("// one column (kIl1RowsShared):\n");
-    for (int ti = 0; ti < 5; ++ti) {
+    for (int ti = 0; ti < ntypes; ++ti) {
         std::printf("    {%d, {", types[ti]);
         int prev = 0;
         for (int cls = 0; cls < 5; ++cls) {
@@ -290,6 +302,14 @@ int check_tables() {
         native_mmvq_il_rows_for(86, 12, 5, 2560) != 0 || native_mmvq_il_rows_for(120, 12, 9, 2560) != 0) {
         ++bad;
         std::printf("FAIL table: an unknown type or ncols must be 0\n");
+    }
+    // SAGUARO_SM61_Q8IL: Q8_0 rows live in the sm_61 tables only (2..4 and 5..8 columns), and small matrices keep
+    // native_mmvq's kernels there too
+    if (native_mmvq_il_rows_for(61, 8, 2, 2560) == 0 || native_mmvq_il_rows_for(61, 8, 5, 10240) == 0 ||
+        native_mmvq_il_rows_for(86, 8, 2, 10240) != 0 || native_mmvq_il_rows_for(120, 8, 5, 10240) != 0 ||
+        native_mmvq_il_rows_for(61, 8, 2, 512) != 0 || native_mmvq_il_rows_for(61, 8, 8, 512) != 0) {
+        ++bad;
+        std::printf("FAIL table: the Q8_0 rows are not the P40's own\n");
     }
     return bad;
 }

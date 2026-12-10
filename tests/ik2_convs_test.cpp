@@ -334,6 +334,69 @@ int main() {
         assert(wd.first >= 1);
     }
 
+    // 10. kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): evict_for - the RAM a growing
+    //    conversation's K/V asks of the parked conversations.  The least recent payload leaves first; one
+    //    whose file is whole keeps its head (the payload's bytes back, the file stands); one worth saving
+    //    is written first even with the writer on (the RAM must be free when the call returns); one that
+    //    cannot be kept goes as trim_parked drops it; the floor is no payload in RAM and the pool
+    //    (keep_n / keep_gb) is never above itself - the call only empties it
+    {
+        const fs::path d10 = dir / "evict";
+        fs::create_directories(d10);
+        Lines lines;
+        ConvOpts o = opts_for(d10.string());
+        assert(o.keep_n == 0);
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        assert(tbl.evict_for(0) == 0);          // (nothing asked: nothing moves)
+        assert(tbl.evict_for(1000) == 0);       // (nothing parked: nothing to give)
+
+        // (a file-whole conversation: the payload leaves RAM, the head and the file stay)
+        Conv whole = make_conv({100, 101, 102, 103, 104, 105, 106, 107}, 1);
+        std::atomic<bool> none{false};
+        assert(ik2::convs::write_conv_file(tbl.opts(), whole.hist, whole.sig, *whole.payload, "", none));
+        whole.file = ik2::convs::conv_path(o.dir, whole.hist);
+        whole.dirty = false;
+        const uint64_t whole_b = whole.bytes();
+        tbl.parked.push_back(whole);
+        // (a dirty one, more recent: worth saving, written when the pressure reaches it)
+        tbl.parked.push_back(make_conv({110, 111, 112, 113, 114, 115, 116, 117}, 2));
+
+        const uint64_t freed_all = tbl.evict_for(1ull << 40);
+        assert(freed_all >= 2 * whole_b);       // (both payloads' bytes are back - the file-whole one and the written one)
+        assert(!tbl.parked[0].loaded && !tbl.parked[0].payload);
+        assert(!tbl.parked[0].dirty && !tbl.parked[0].file.empty() && fs::exists(tbl.parked[0].file));
+        assert(tbl.parked[0].points.size() == 2);   // (the head stands: a later request re-reads the file)
+        assert(!tbl.parked[1].loaded && !tbl.parked[1].payload);
+        assert(fs::exists(tbl.parked[1].file));   // (written to the folder on the way out - the writer on or off)
+        assert(!tbl.parked[1].writing);           // (the write was this call's own, not the writer's queue)
+        assert(lines.has("went to the folder"));
+        assert(tbl.opts().keep_n == 0 && tbl.opts().keep_gb == 8.0);   // (the pool is never above itself)
+        assert(tbl.evict_for(1000) == 0);       // (the floor: no payload left in RAM, nothing more to give)
+
+        // (the least recent leaves first: one conversation's worth of bytes takes one, not two)
+        Lines lines2;
+        Table tbl2(o, [&lines2](const std::string& s) { lines2(s); });
+        tbl2.parked.push_back(make_conv({120, 121, 122, 123, 124, 125, 126, 127}, 1));
+        tbl2.parked.push_back(make_conv({130, 131, 132, 133, 134, 135, 136, 137}, 2));
+        const uint64_t one = tbl2.parked[0].bytes();
+        assert(tbl2.evict_for(one) == one);
+        assert(!tbl2.parked[0].loaded && fs::exists(tbl2.parked[0].file));   // (the LRU one went)
+        assert(tbl2.parked[1].loaded && tbl2.parked[1].payload);             // (the recent one stays kept)
+        (void) lines2;
+
+        // (one that cannot be kept goes as trim_parked drops it: below the save worth, no folder to write to)
+        Lines lines3;
+        ConvOpts o3 = opts_for(d10.string());
+        o3.slot_min = 100;                       // (an 8-token conversation is not worth saving)
+        Table tbl3(o3, [&lines3](const std::string& s) { lines3(s); });
+        tbl3.parked.push_back(make_conv({140, 141, 142, 143, 144, 145, 146, 147}, 1));
+        const uint64_t lost_b = tbl3.parked[0].bytes();
+        assert(tbl3.evict_for(1000) == lost_b);  // (the payload's bytes are the give, counted as they leave)
+        assert(tbl3.parked.empty());             // (the entry went: no payload, no file, nothing left to lose)
+        assert(lines3.has("was dropped"));
+        (void) lines3;
+    }
+
     fs::remove_all(dir);
     std::printf("ik2_convs_test: ok\n");
     return 0;

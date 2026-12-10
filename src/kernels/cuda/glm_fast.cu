@@ -8,9 +8,9 @@
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
 #include "maya/kernels/exl3.hpp"
+#include <cstring>   // (the graphs' launch hook below: std::memcpy of a kernel pointer, CUDA and HIP alike)
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_expert_bench.hpp"
-#include <cstring>
 #endif
 
 #if !defined(MAYA_USE_HIP)
@@ -6087,6 +6087,24 @@ static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
     return mode;
 }
 
+// freeze-1447: a grid-wide spin barrier is only sound when the whole grid is coresident - a normal launch
+// guarantees nothing about block scheduling order or SM availability (the residency check above runs once at
+// boot and cannot see kernels co-resident at launch time; measured: 29 of 32 hc3 blocks resident, 11 SMs,
+// the barrier spun forever). cudaLaunchCooperativeKernel brings up the grid only when every block is
+// coresident, so the spin barrier can never wait on a block that was never scheduled; if the grid cannot be
+// coresident the launch is refused and we fall back to hc_kernel below, the barrier-free reference path.
+static bool coop_barrier_launch(void const* fn, dim3 grid, void** args, cudaStream_t s, char const* who) {
+    cudaError_t const err = cudaLaunchCooperativeKernel(fn, grid, dim3(HC_THREADS), args, 0, s);
+    if (err == cudaSuccess) return true;
+    cudaGetLastError();
+    static std::atomic<int> said{0};
+    if (!said.exchange(1))
+        std::fprintf(stderr, "glm hc: %s cooperative launch refused (%s) - the spin barrier cannot run on a"
+                             " partly resident grid; taking the barrier-free path (said once)\n",
+                     who, cudaGetErrorString(err));
+    return false;
+}
+
 void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
     if (n <= 0) return;
     int cap = 0;
@@ -6099,9 +6117,9 @@ void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
     if (one) {
         HcBatch b;
         for (int i = 0; i < n; ++i) b.a[i] = a[i];
-        hc3_rows_kernel<<<dim3(a[0].n_embd / HC2_EB, n), HC_THREADS, 0, s>>>(b);
-        launch_check("hc3_rows");
-        return;
+        void* args[] = { &b };
+        if (coop_barrier_launch((void const*) hc3_rows_kernel, dim3(a[0].n_embd / HC2_EB, n), args, s, "hc3_rows"))
+            return;   // freeze-1447: refused => fall through to one barrier-free launch a row
     }
     for (int i = 0; i < n; ++i) hc(a[i], s);
 }
@@ -6109,14 +6127,14 @@ void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
 void hc(const HcArgs& a, cudaStream_t s) {
     const int mode = hc_mode(a);
     if (mode == 3) {
-        hc3_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
-        launch_check("hc3");
-        return;
+        HcArgs aa = a;
+        void* args[] = { &aa };
+        if (coop_barrier_launch((void const*) hc3_kernel, dim3(a.n_embd / HC2_EB), args, s, "hc3")) return;
     }
-    if (mode == 2 && a.n_embd % HC2_EB == 0) {
-        hc2_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
-        launch_check("hc2");
-        return;
+    if (mode == 2 && a.n_embd % HC2_EB == 0) {   // freeze-1447: hc2's barriers need the same guarantee
+        HcArgs aa = a;
+        void* args[] = { &aa };
+        if (coop_barrier_launch((void const*) hc2_kernel, dim3(a.n_embd / HC2_EB), args, s, "hc2")) return;
     }
     const int blocks = 4 * a.n_embd / HC_CHUNK;
     hc_kernel<<<blocks, HC_THREADS, 0, s>>>(a);
@@ -7420,8 +7438,24 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
     return true;
 }
 
+// (a launch hook a capturing engine (ds4's graphs) installs; undefined - a null - without it: a plain launch.  The
+//  kernel's argument travels by value; the hook takes its address and its size.  Weak: the GLM engines that never
+//  install it link as before, the plain launch theirs)
+extern "C" __attribute__((weak)) void (*glmf_launch_hook)(const void* kernel, dim3 grid, dim3 block, size_t smem,
+                                                          cudaStream_t s, const void* arg, int bytes);
+
 void moe_win_group(const MoeWin& w, cudaStream_t s, bool par) {
-    if (par) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
+    if (glmf_launch_hook != nullptr) {
+        const void* kp = nullptr;
+        if (par) {
+            auto k = &moe_win_group_par_kernel;
+            std::memcpy(&kp, &k, sizeof kp);
+        } else {
+            auto k = &moe_win_group_kernel;
+            std::memcpy(&kp, &k, sizeof kp);
+        }
+        glmf_launch_hook(kp, 1, par ? kWinEnt : 32, 0, s, &w, (int) sizeof(MoeWin));
+    } else if (par) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
     else moe_win_group_kernel<<<1, 32, 0, s>>>(w);
     launch_check("moe_win_group");
 }

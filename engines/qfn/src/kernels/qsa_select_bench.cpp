@@ -9,7 +9,7 @@
 // QSA_BENCH_VALUES=wide: every key and query row scaled by 2^U(-12, 12), one value in 16 exactly 0 (the fast scorers'
 // per-row scaling under stress).  The warp scorer is the thread kernel when it is on (SAGUARO_SCORES_THREAD=1 or a
 // Turing card by default since K1, SAGUARO_SM75_PERF=0 off), the same bits.  The fast scorer: sm_80+ 3xTF32, sm_75
-// SAGUARO_SELECT_SM75=1, else SAGUARO_SELECT_SIMT=1.
+// SAGUARO_SELECT_SM75=1, sm_60 SAGUARO_SELECT_SM60 (=force on another card), else SAGUARO_SELECT_SIMT=1.
 // capacity_cells (the engine's --max-context): the score buffers and the top-k dispatch follow the CAPACITY
 // (max_blocks = capacity / 4 + 2), the work follows the context. Default: capacity = context (max_blocks = ctx / 4 + 1).
 #include "strata/kernels/qsa.hpp"
@@ -246,7 +246,10 @@ int run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity) {
         if (!refs.empty()) { bias_old /= (double) refs.size(); bias_new /= (double) refs.size(); }
         if (n_rb) { rbias_old /= (double) n_rb; rbias_new /= (double) n_rb; }
     }
-    const bool acc_ok = !have_tc || err_new <= std::max(4.0 * err_old, 1e-5 * scale);
+    // QSA_BENCH_FAST_BAR=f: the floor as a fraction of the scale instead of 1e-5 (an FP16 scorer, SAGUARO_SELECT_SM60:
+    // its inputs alone round at ~5e-4 of a value)
+    static const double bar = [] { const char* v = std::getenv("QSA_BENCH_FAST_BAR"); return v ? std::atof(v) : 1e-5; }();
+    const bool acc_ok = !have_tc || err_new <= std::max(4.0 * err_old, bar * scale);
     // time
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0); cudaEventCreate(&e1);

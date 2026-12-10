@@ -5,8 +5,9 @@
 // Turbo-dropped top-1 at weight 0) - the replay drops it the same way (an entry whose expert id already appeared
 // earlier in its own token), so counts[1] / start[groups] / start2 hold the entries left, not n.
 //
-// n = 1..80 entries (a window of up to kVerifyMaxT tokens x 10 experts), ids drawn from pools of 3..512 experts so
-// duplicates run from "every entry the same expert" to "all distinct", with and without a slot table (`slot_off`).
+// n = 1..kResidentPlanEntries entries (burst-b2: up to the wide window's 64 x 8 = 512; the 80 before was the
+// 8 x 10 ordinary window's), ids drawn from pools of 3..512 experts so duplicates run from "every entry the
+// same expert" to "all distinct", with and without a slot table (`slot_off`).
 // Both modes are run: with a `skip` word (ring when the plan was built, 0 when an expert was not resident - and
 // then the plan is untouched) and without one (the all-resident graph: a non-resident expert gives an empty plan and
 // sets *plan_err).
@@ -35,7 +36,7 @@ void ck(cudaError_t e, const char* w) {
 
 int main() {
     const int K = 10, NE = 512;
-    const long long capx = (long long) k::kVerifyMaxT * K;
+    const long long capx = (long long) k::kVerifyWideMaxT * K;   // burst-b2: the wide window's plan capacity
     const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
     const size_t plan_words = (size_t) (ptr_off + 4 * capx + capx + 16);
     std::mt19937 rng(783);
@@ -45,7 +46,7 @@ int main() {
     int32_t *d_ids, *d_res, *d_plan;
     unsigned long long* d_off;
     uint32_t* d_skip;
-    ck(cudaMalloc(&d_ids, 128 * 4), "ids");
+    ck(cudaMalloc(&d_ids, (size_t) k::kResidentPlanEntries * 4), "ids");
     ck(cudaMalloc(&d_res, NE * 4), "res");
     ck(cudaMalloc(&d_off, 1024 * 8), "off");
     ck(cudaMalloc(&d_plan, plan_words * 4), "plan");
@@ -61,7 +62,7 @@ int main() {
     ck(cudaMemcpy(d_off, off.data(), 1024 * 8, cudaMemcpyHostToDevice), "off");
 
     int cases = 0, bad = 0;
-    for (int n = 1; n <= 80; ++n) {
+    for (int n = 1; n <= k::kResidentPlanEntries; ++n) {   // burst-b2: the wide window's entry counts too
         for (int variant = 0; variant < 4; ++variant) {
             const int pool = variant == 0 ? 3 : (variant == 1 ? 12 : (variant == 2 ? 40 : 512));
             std::vector<int32_t> ids(n);

@@ -430,11 +430,16 @@ class RealTree(unittest.TestCase):
 
     def test_env_check_does_not_see_the_test_module_fixture(self):
         """finding 1 (and nit 4): the fixture settings live in a skipped module, so they are not collisions
-        of themselves; rename_env --check is green by design, not by coincidence"""
+        of themselves; rename_env --check is green by design, not by coincidence.  int-136: the assertion
+        reads the report's working part - the uses summary, the collisions, the allowlist - because an
+        inventory doc that lists the fixture names on purpose (docs/design/arch14/legacy-names.md §4, the
+        1.3-era survey of exactly this layer) puts them in the informational "kept as words" list, which
+        is the report saying the names stay, not the report treating them as settings"""
         out = self.run_tool("rename_env.py")
         self.assertIn("CHECK OK", out)
+        working = out.split("kept as words")[0]
         for fixture in ("MAYA_SOMETHING_NEW", "MAYA_DS4_SLOT_KEEP", "STRATA_OLD_THING", "MAYA_BENCH_LOCK_OK"):
-            self.assertNotIn(fixture, out)
+            self.assertNotIn(fixture, working)
 
 
 if __name__ == "__main__":

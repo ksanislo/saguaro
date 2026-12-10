@@ -497,7 +497,8 @@ class Facts(unittest.TestCase):
         self.assertFalse(F.sm75_only([]))
 
     def test_pascal_is_for_qfn_now(self):
-        self.assertEqual(F.MIN_CC, 61)                             # (v1.2.1-B: a Tesla P40 ran QFN by hand)
+        self.assertEqual(F.MIN_CC, 60)                             # (v1.2.1-B: a Tesla P40 ran QFN by hand; P100
+        self.assertEqual(F.UNTESTED_CC, (60,))                     #  6.0 since p100-sm60, warned as untested)
         p = F.plan([gpu(0, 24.0, "61", "Tesla P40")], 220.0)       # (no T4 tuning on it: the U6 class rule)
         self.assertTrue(p["fits"] and not p["slow"])
         self.assertFalse(p["t4"])

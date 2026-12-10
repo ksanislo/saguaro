@@ -11,6 +11,7 @@
 #endif
 
 #include "strata/prefill/mmq_kq_abi.hpp"
+#include "strata/kernels/dp4a_mmq.hpp"   // the Pascal dp4a tiles (SAGUARO_MMQ_DP4A=1)
 
 #include <algorithm>
 #include <cstdio>
@@ -404,6 +405,8 @@ Nvfp4Mode nvfp4_mode() {
 }
 
 bool supported(int t) {
+    // the dp4a tiles answer for themselves: they are opt-in and Pascal-only, independent of llama.cpp's cases
+    if (strata::kernels::dp4a::active() && strata::kernels::dp4a::supported(t)) return true;
     switch ((ggml_type) t) {
         case GGML_TYPE_Q2_0:
 #ifdef SAGUARO_ORCA_Q4KS_MMQ
@@ -437,6 +440,9 @@ bool supported(int t) {
 }
 
 bool fits(int t, int64_t w_rows) {
+    // the dp4a tiles carry every shape themselves (any row count, the block alignment checked in run): there is no
+    // llama.cpp tile table to consult
+    if (strata::kernels::dp4a::active() && strata::kernels::dp4a::supported(t)) return true;
     if (!supported(t)) return false;
     // mul_mat_q_case's choice: the "fallback" configs when the rows are not a multiple of 128; then
     // mul_mat_q_switch_J's loop - a tile size whose config exists for this card and fits its shared memory
@@ -534,6 +540,10 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     }
 #endif
     (void) yscale;
+    if (strata::kernels::dp4a::active() && strata::kernels::dp4a::supported(t)) {
+        strata::kernels::dp4a::quantize(x, ids, xq, t, cols, ld, rows, pad512(cols), stream);
+        return;
+    }
     quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
                            (cudaStream_t) stream);
     ck(cudaGetLastError(), "quantize");
@@ -542,6 +552,10 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
 void quantize_scatter(const float* x, const int32_t* slot, const int32_t* src, void* xq, int t, int64_t cols, int64_t ld,
                       int64_t tokens, int k_used, void* stream) {
     if (tokens <= 0 || k_used <= 0) return;
+    if (strata::kernels::dp4a::active() && strata::kernels::dp4a::supported(t)) {
+        strata::kernels::dp4a::quantize_scatter(x, slot, src, xq, t, cols, ld, tokens, k_used, pad512(cols), stream);
+        return;
+    }
     static const bool gather = [] { const char* e = std::getenv("SAGUARO_QUANT_GATHER"); return e != nullptr && std::atoi(e) != 0; }();
     if (gather) {
         quantize(x, src, xq, t, cols, ld, tokens * k_used, stream);
@@ -561,6 +575,30 @@ Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
 
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
+    if (strata::kernels::dp4a::active() && strata::kernels::dp4a::supported(p.type)) {
+        // the Pascal tiles: the same tables and addressing as the launch below, the mma replaced by dp4a
+        if (!strata::kernels::dp4a::shape_ok(p.type, p.w_cols)) {
+            std::fprintf(stderr, "prefill mmq: the dp4a tiles have no %s block for %lld values per row\n",
+                         type_label(p.type), (long long) p.w_cols);
+            std::exit(1);
+        }
+        strata::kernels::dp4a::Launch l;
+        l.w = p.w;
+        l.tab = p.tab ? (const void* const*) p.tab->p : nullptr;
+        l.expert_bytes = p.expert_bytes;
+        l.type = p.type;
+        l.w_rows = p.w_rows;
+        l.w_cols = p.w_cols;
+        l.n = p.n;
+        l.bounds = p.bounds;
+        l.ids = p.ids;
+        l.xq = p.xq;
+        l.dst = p.dst;
+        l.ld_dst = p.ld_dst;
+        l.max_rows = p.max_rows;
+        strata::kernels::dp4a::run(l, stream);
+        return;
+    }
     const ggml_type t = (ggml_type) p.type;
     const int64_t qk = type_blck((int) t), bpr = p.w_cols / qk;
     const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst, p.y_scale,

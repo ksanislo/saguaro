@@ -384,6 +384,11 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_read_group_test COMMAND ds4_read_group_test)
   add_executable(ds4_tp_kind_test tests/ds4_tp_kind_test.cpp)
   add_test(NAME ds4_tp_kind_test COMMAND ds4_tp_kind_test)
+  # (bl20) the elastic take's tensor-parallel group arithmetic: the even-split check (the members' tails lay out
+  # identically, one granule index covering the same slots on each) and the group granule count - the header
+  # ds4_elastic_group.hpp uses, no GPU, no CUDA
+  add_executable(ds4_elastic_group_test tests/ds4_elastic_group_test.cpp)
+  add_test(NAME ds4_elastic_group_test COMMAND ds4_elastic_group_test)
   add_executable(ds4_draft_placement_test tests/ds4_draft_placement_test.cpp)
   add_test(NAME ds4_draft_placement_test COMMAND ds4_draft_placement_test)
   # SAGUARO_DS4_READER_PIN's rule: which CPUs a GPU's prompt-path readers pin to - its NUMA node's physical cores
@@ -527,6 +532,10 @@ if(MAYA_BUILD_TESTS)
    # saguaro-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
    add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
    add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
+   # saguaro-hy4's HY4_LEND: a lent slot's address, why lending is off, the prompt carve's staging slots, which lent
+   # records a prompt carve keeps (src/hy4/hy4_lend.hpp; no GPU)
+   add_executable(hy4_lend_test tests/hy4_lend_test.cpp)
+   add_test(NAME hy4_lend_test COMMAND hy4_lend_test)
    # saguaro-mm3's saved conversations: which loaded engine may save (neither layout is asked - streamed and
    # resident both), what a refusal says, and the .bin's / a park image's one byte rule (mm3_state_gate.hpp; no GPU)
    add_executable(mm3_state_gate_test tests/mm3_state_gate_test.cpp)
@@ -546,6 +555,10 @@ if(MAYA_BUILD_TESTS)
   add_executable(ik2_slot_persist_test tests/ik2_slot_persist_test.cpp)
   target_include_directories(ik2_slot_persist_test PRIVATE include)
   add_test(NAME ik2_slot_persist_test COMMAND ik2_slot_persist_test)
+  # saguaro-ik2's CPU lane's size trial: a block's value, the first round's climb cut, the sizes that leave, the
+  # trial's end and the size kept, on synthetic block timings (src/ik2/ik2_lane_tune.hpp; no GPU, no clock)
+  add_executable(ik2_lane_tune_test tests/ik2_lane_tune_test.cpp)
+  add_test(NAME ik2_lane_tune_test COMMAND ik2_lane_tune_test)
   # the Metal engine's CPU reference: every op and block type against a hand-worked value, and (on an x86 that builds
   # it) the NVFP4 row dots and the whole routed expert against the CPU lane (src/ik2/metal/ik2_metal_ref.hpp; no GPU)
   add_executable(ik2_metal_ref_test tests/ik2_metal_ref_test.cpp)
@@ -661,6 +674,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/idle_gate_test.cpp")
     target_link_libraries(idle_gate_test PRIVATE Threads::Threads)
   endif()
   add_test(NAME idle_gate_test COMMAND idle_gate_test)
+endif()
+
+# ---- glm_live_pf_test ------------------------------------------------------
+# The SAGUARO_GLM_IDLE_PREFETCH pass's rules (include/maya/core/glm_live_pf.hpp): the link's credit bucket and the
+# idle pass's free-slot hands (host code only, like idle_gate_test above; PLAN-x8-glm-prefetch).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/glm_live_pf_test.cpp")
+  add_executable(glm_live_pf_test EXCLUDE_FROM_ALL tests/glm_live_pf_test.cpp)
+  target_include_directories(glm_live_pf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(glm_live_pf_test PRIVATE maya_warnings)
+  add_test(NAME glm_live_pf_test COMMAND glm_live_pf_test)
 endif()
 
 # ---- granule_arena_test --------------------------------------------------
@@ -862,7 +885,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     src/core/glm_model.cu src/core/glm_fast_path.cu src/core/glm_prefill.cu src/core/glm_multi.cu src/core/glm_rows.cu
     src/core/glm_window.cu src/core/glm_dflash.cu src/core/glm_mtp.cu src/core/glm_mtp_rows.cu)
   target_include_directories(maya_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(maya_engine PUBLIC maya_core maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target})
+  # maya_spec since int-136: glm_dflash.cu's lookup block (port-maya-1166, PR #1166) calls SuffixDrafter's
+  # append/propose, which live in maya_spec - without it on this interface every target that pulls glm_dflash.o
+  # out of the archive (the five glm_*_test binaries, maya_prefill's consumers) fails to link. The maya
+  # executable already named maya_spec next to maya_engine; the library interface was missing it.
+  target_link_libraries(maya_engine PUBLIC maya_core maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target})
   if(WIN32 AND MAYA_ENABLE_CUDA)
     target_link_libraries(maya_engine PRIVATE dxgi)
   endif()
@@ -953,7 +980,7 @@ int main() {
   # (a version other than 1 is refused by its number); the split decode's groups (split_groups): CPU only
   # (a version other than 1 is refused by its number); the split decode's groups (split_groups); the pieces a prompt is
   # read in between decode steps (prefill_pieces): CPU only
-  foreach(_t expert_profile_save_test expert_profile_version_test split_groups_test exl3_mma_rows_test prefix_cut_test mtp_rows_test prefill_pieces_test)
+  foreach(_t expert_profile_save_test expert_profile_version_test split_groups_test exl3_mma_rows_test prefix_cut_test mtp_rows_test prefill_pieces_test glm_residency_report_test glm_lane_report_test glm_cold_quant_plan_test glm_win_merge_test)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/${_t}.cpp")
       enable_testing()
       add_executable(${_t} tests/core/${_t}.cpp)
@@ -1136,6 +1163,21 @@ int main() {
     target_include_directories(ds4_iq_host_test PRIVATE third_party/ggml)
     target_link_libraries(ds4_iq_host_test PRIVATE maya_kernels_cpu)
     add_test(NAME ds4_iq_host_test COMMAND ds4_iq_host_test)
+    # X11: the tuned dense Q6_K mat-vec's bits (ds4_q6k_mmv.hpp, SAGUARO_DS4_Q6K_MMV): the two bodies' codes, their
+    # per-value ggml-order decode, whole rows through the lane walk and the warp butterfly, and the lane invariants,
+    # bit for bit - host code only, no GPU, no model, no ggml.  -ffp-contract=off pins the roundings (the device pins
+    # the same steps with __fmul_rn / fmaf)
+    add_executable(ds4_q6k_mmv_test tests/ds4_q6k_mmv_test.cpp)
+    # (ds4_q6k_mmv.hpp reaches maya/kernels/f16_bits.hpp by an angle-include: the test links no target whose PUBLIC
+    #  include would supply it, so add include/ itself)
+    target_include_directories(ds4_q6k_mmv_test PRIVATE include)
+    if(NOT MSVC)
+      target_compile_options(ds4_q6k_mmv_test PRIVATE -ffp-contract=off)
+    else()
+      target_compile_options(ds4_q6k_mmv_test PRIVATE /fp:strict)
+    endif()
+    add_test(NAME ds4_q6k_mmv_test COMMAND ds4_q6k_mmv_test)
+    set_tests_properties(ds4_q6k_mmv_test PROPERTIES TIMEOUT 120)
     # the GGUF kernels (BF16 matrices, MXFP4 experts) against a double-precision reference, and the packed KV caches
     # against the BF16 rows bit for bit (needs a GPU, no model)
     add_executable(ds4_gguf_test tests/ds4_gguf_test.cu src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu
@@ -1145,6 +1187,18 @@ int main() {
     target_link_libraries(ds4_gguf_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     if(MAYA_ENABLE_HIP)
       target_link_libraries(ds4_gguf_test PRIVATE maya_mmq)
+    endif()
+    # X11: the tuned dense Q6_K GEMV (q6k_mmv_kernel, SAGUARO_DS4_Q6K_MMV) against the generic low-bit GEMV on the
+    # card: the outputs bit for bit and each arm's time at the DS4 dense shapes (needs a GPU, no model; built by
+    # name - the manager's T4 / P40 check for the plan)
+    add_executable(ds4_q6k_mmv_bench EXCLUDE_FROM_ALL tests/ds4_q6k_mmv_bench.cu tests/ds4_q6k_mmv_bench_pdl.cpp src/ds4/ds4_iq.cu)
+    # include/ for ds4_iq.cu's and ds4_q6k_mmv.hpp's maya/ headers (lane_xor, f16_bits, the HIP arm's moe_mmq -
+    # nothing linked supplies them: maya_mmq's include dirs are PRIVATE), src/ds4 for the ds4 headers by name
+    target_include_directories(ds4_q6k_mmv_bench PRIVATE ${_maya_gpu_include_directories} third_party/ggml
+                               include src/ds4)
+    target_link_libraries(ds4_q6k_mmv_bench PRIVATE ${_maya_gpu_runtime_target})
+    if(MAYA_ENABLE_HIP)
+      target_link_libraries(ds4_q6k_mmv_bench PRIVATE maya_mmq)
     endif()
     # DS4_MULTI_ATTN: a multi step's attention for all its rows in one launch a step against each conversation's run
     # alone (attn_core's launches), bit for bit on random rings and caches - decode rows, verify windows, drafter
@@ -1305,6 +1359,11 @@ int main() {
         target_include_directories(hy4_kernels_test PRIVATE ${_maya_gpu_include_directories} include src/hy4)
         target_link_libraries(hy4_kernels_test PRIVATE ${_maya_gpu_runtime_target})
         add_test(NAME hy4_kernels_test COMMAND hy4_kernels_test)
+        # ... HY4_LEND's lent slots through group_experts' other two kernels (its choice is read from the environment)
+        add_test(NAME hy4_kernels_test_lend_par COMMAND hy4_kernels_test lend)
+        set_tests_properties(hy4_kernels_test_lend_par PROPERTIES ENVIRONMENT "SAGUARO_HY4_GROUP_PAR2=0")
+        add_test(NAME hy4_kernels_test_lend_serial COMMAND hy4_kernels_test lend)
+        set_tests_properties(hy4_kernels_test_lend_serial PROPERTIES ENVIRONMENT "SAGUARO_HY4_GROUP_SERIAL=1")
         add_executable(hy4_vision_test tests/hy4_vision_test.cu)
         target_include_directories(hy4_vision_test PRIVATE ${_maya_gpu_include_directories} include src/hy4)
         target_link_libraries(hy4_vision_test PRIVATE ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target})
@@ -1550,10 +1609,43 @@ int main() {
     # (the kernels against a double reference, no model: the card check tools/ik2/t4_check.sh runs it)
     add_executable(ik2_kernels_test tests/ik2_kernels_test.cu)
     target_link_libraries(ik2_kernels_test PRIVATE ik2_kernels)
+    # (in ctest's list too, as the Intel build's is above: built but unregistered here, its failures could hide -
+    #  moe_rows_combine's NVFP4 case ran only by hand and stayed red on mortar's gfx1201.  The card check's own
+    #  1800 s for the whole run, as its timeout)
+    add_test(NAME ik2_kernels_test COMMAND ik2_kernels_test)
+    set_tests_properties(ik2_kernels_test PROPERTIES TIMEOUT 1800)
     # (a Strata pack's weights through the kernels against Strata's own decode: tests/strata_fmt_gpu_test.cu)
     add_executable(strata_fmt_gpu_test tests/strata_fmt_gpu_test.cu)
     target_link_libraries(strata_fmt_gpu_test PRIVATE ik2_kernels strata_fmt)
     set(_ik2_targets ik2_kernels saguaro-ik2 ik2_kernels_test strata_fmt_gpu_test)
+    # (the probe's exact dot comparison is a special build: RQ_PROBE=1 compiles experts_rdna_iq_probe into
+    #  ik2_kernels and the test's probe block in, and the test runs it under IK2_RQ_PROBE=1.  OFF by default -
+    #  the standard ik2_rdna_iq_test is the generic bit-compare and carries no probe, so this changes nothing
+    #  unless a build asks for it)
+    option(IK2_RDNA_IQ_PROBE "Build ik2_kernels and ik2_rdna_iq_test with -DRQ_PROBE=1 (the probe's exact dot comparison; run the test with IK2_RQ_PROBE=1)" OFF)
+    if(_ik2_hip)   # (AMD: ik2_rdna_iq.inc's IQ1_S / IQ2_XXS expert kernels against the generic ones)
+      add_executable(ik2_rdna_iq_test tests/ik2_rdna_iq_test.cu)
+      target_link_libraries(ik2_rdna_iq_test PRIVATE ik2_kernels)
+      if(IK2_RDNA_IQ_PROBE)
+        target_compile_definitions(ik2_kernels PRIVATE RQ_PROBE=1)
+        target_compile_definitions(ik2_rdna_iq_test PRIVATE RQ_PROBE=1)
+      endif()
+      add_test(NAME ik2_rdna_iq_test COMMAND ik2_rdna_iq_test)
+      set_tests_properties(ik2_rdna_iq_test PROPERTIES TIMEOUT 900)
+      list(APPEND _ik2_targets ik2_rdna_iq_test)
+      # (AMD: ik2_rdna_pf.inc's prompt expert kernels against the kernel they stand in for, bit for bit)
+      add_executable(ik2_rdna_pf_test tests/ik2_rdna_pf_test.cu)
+      target_link_libraries(ik2_rdna_pf_test PRIVATE ik2_kernels)
+      add_test(NAME ik2_rdna_pf_test COMMAND ik2_rdna_pf_test)
+      set_tests_properties(ik2_rdna_pf_test PROPERTIES TIMEOUT 900)
+      list(APPEND _ik2_targets ik2_rdna_pf_test)
+      # (AMD: ik2_rdna_at.inc's prompt attention against the one-head kernel it stands in for, bit for bit)
+      add_executable(ik2_rdna_at_test tests/ik2_rdna_at_test.cu)
+      target_link_libraries(ik2_rdna_at_test PRIVATE ik2_kernels)
+      add_test(NAME ik2_rdna_at_test COMMAND ik2_rdna_at_test)
+      set_tests_properties(ik2_rdna_at_test PROPERTIES TIMEOUT 900)
+      list(APPEND _ik2_targets ik2_rdna_at_test)
+    endif()
     # (the load-time sizing decision: the committed start step of the global layers' K / V against the ceiling, no GPU)
     add_executable(ik2_plan_test tests/ik2_plan_test.cpp)
     # (the Pascal block path's keep-or-off decision: every GPU a real Pascal, the exact window, the switch, no GPU)
@@ -2111,6 +2203,9 @@ if(MAYA_BUILD_TESTS)
   add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)
   target_link_libraries(suffix_drafter_test PRIVATE maya_spec)
   add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
+  add_executable(glm_lookup_test tests/glm_lookup_test.cpp)   # SAGUARO_GLM_LOOKUP (host only)
+  target_link_libraries(glm_lookup_test PRIVATE maya_spec)
+  add_test(NAME glm_lookup_test COMMAND glm_lookup_test)
   add_executable(controller_test src/spec/controller_test.cpp)
   target_link_libraries(controller_test PRIVATE maya_spec)
   add_test(NAME controller_test COMMAND controller_test)
@@ -2534,8 +2629,8 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
   # maya-ds4's RAM expert store (--ssd-cache, src/ds4/ds4_store.hpp) over files of fake experts written in the build
-  # directory (~1 MB, removed): reads, where they land, eviction, the read queue, giving RAM back, preload, the miss
-  # split's order, put - host code only, no GPU
+  # directory (~2 MB, removed): reads, where they land, eviction, the read queue, giving RAM back, preload, the miss
+  # split's order, put, slots of each layer's own size - host code only, no GPU
   add_executable(ds4_store_test tests/ds4_store_test.cpp)
   target_include_directories(ds4_store_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
   target_link_libraries(ds4_store_test PRIVATE maya_warnings Threads::Threads)

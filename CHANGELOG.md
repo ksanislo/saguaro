@@ -21,9 +21,83 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.6 (unreleased)
 
-- **Fixed: on a small desktop card (12 GB or less) the setup's `--vram-reserve-mib` left the expert pool nothing and serve exited.** The display rule wrote 3072 MiB whatever the card's size: on an RTX 3070 8 GB with the desktop on it (5 GiB already in use) the engine saw ~3 GiB free, the reserve took it all, `--expert-cache auto` gave 0 slots and serve's verify - which needs the profile-filled VRAM expert tier - exited 1. The setup now writes 1536 MiB where every card is 12 GB or less (the 3070 ran with 1350 and ~650 MB free; 300 left it 3-50 MB) - the hosts it was measured on (16 GB and up: T4, RX 9070 XT, P40) keep their written values - and the engine's auto sizing, when a reserve leaves the tier no slot at all (a given one included), shrinks the reserve to what leaves the working cache, said in one line naming `--vram-reserve-mib` and the number that fits; the cache's size changes no output bit, so no answer moves.
+- **The HIP build takes gfx90a** (upstream #1449): AMD Instinct MI200 / MI210 (CDNA2) is a registered wave64 target -
+  it runs through the same logical-32-lane half-wavefront mapping as the MI100. Upstream validated it on one MI210;
+  no such card is in this fleet (ours is the gfx1201 RX 9070 XT), and the card check is owed.
+- **Setup and the Monitor survive a GPU whose `product_name` is not UTF-8** (upstream #1449): the read falls back to
+  the arch's "AMD Radeon" name instead of failing on the decode error.
+- **One line for the opt-ins, all off by default:** the GLM CPU lane's 1-socket 1-to-1 core pinning
+  `SAGUARO_GLM_CPU_PIN_1S` and the `SAGUARO_GLM_X3_OVERSUB` column-split oversubscription (upstream #1446), and the
+  DeepSeek decode-window one-launch fusions `SAGUARO_DS4_HC_MSN` (upstream #1461), `DS4_ROUTE_WARP`,
+  `SAGUARO_DS4_X_EARLY`, `DS4_PUB_FOLD` and `SAGUARO_DS4_KV_ONE`, `SAGUARO_DS4_FIN_FOLD` (upstream #1462, #1463) -
+  upstream claims the same bits, picks and bytes with them on; the RX 9070 XT A/B of every one is owed, and with
+  them off nothing changes.
+- **DeepSeek: a tuned dense Q6_K mat-vec, off until the card test:** a GGUF that keeps its attention and shared
+  experts in Q6_K sent those GEMVs through the generic low-bit GEMV, whose per-sub-block window loads and address
+  setups bind a T4 on this type. `SAGUARO_DS4_Q6K_MMV=1` (`DS4_Q6K_MMV`) takes a dedicated kernel that keeps the
+  generic one's lane walk, dots and sums to the bit (`ds4_q6k_mmv_test`, no GPU) but sets each lane's window
+  addresses, shift and scales once a row - they never change for a lane of this type. `ds4_q6k_mmv_bench` times it,
+  `tools/ds4/requant_q6k.py` writes the Q6_K dense itself (from a pack's Q8_0 / BF16 weights, optionally with an
+  imatrix); T4, P40 and the AMD builds are the manager's.
+- **GLM: the idle link carries the conversation's experts (`SAGUARO_GLM_IDLE_PREFETCH`, off):** the per-conversation
+  shadow/alloc preload (`CONV_PREFETCH`) moves experts at token boundaries, beside a prompt read and at its start - but
+  between turns no boundary fires at all, the link sits idle for seconds, and a resumed conversation pays its misses
+  again on the read's critical path. With the switch on, a card whose route ring has been quiet (its compute saturates
+  it, or nothing runs) streams the target's RAM-resident experts into FREE VRAM slots itself - never a victim, no table
+  edit (the copy goes live at the next boundary's landing step, unchanged), never beside a prompt read, from the card's
+  one link bucket shared with the boundary preload. Answers change nothing by construction - a hand moves bytes
+  earlier, never chooses which expert computes a token; the rules are CPU-tested (`tests/glm_live_pf_test.cpp`); the
+  engine says the switch at start and counts passes, copies and MiB in `glm idle prefetch:` lines and the existing
+  `glm conv: ... preload` report.
+- **Batched int8 mat-vec rows for the Tesla P40 (`SAGUARO_SM61_Q8IL`, on by default on sm_61):** the P40's QFN
+  decodes are compute-bound (no tensor cores), so a second chat doubled the Q8_0 mat-vec arithmetic - each row of
+  a verify window (the decoding chats + MTP draft rows) ran its own pass over the same weights. Q8_0 now joins
+  the interleaved multi-row (IL) family: `IlQ8_0` loads each weight block once and `__dp4a`s it against every
+  interleaved column, 2..8 rows, bitwise the per-row kernel's outputs (`q8il_rows_test` pins the walk and the dot
+  on the CPU, `mmvq_il_parity`'s Q8_0 cases the whole call on a card; every rows-a-warp cell is speed alone and
+  the sm_61 tables' Q8_0 cells are design defaults until the P40 measures them). `=0` opts out, byte-identical;
+  no other card has Q8_0 rows. The engine says `saguaro q8 rows sm61:` on the first take and every 8192 takes.
+- **The P40 can take the experts' prompt products on int8 dp4a tiles:** `SAGUARO_MMQ_DP4A=1` on a compute-6.x
+  card replaces the FP16-dequant expert read (`engines/qfn/src/kernels/cuda/dp4a_mmq.cu`) - the activations
+  quantized to q8_1 per token tile, the weights kept in their GGUF blocks, the products accumulated in int32 with
+  `__dp4a` and FP32 per-group scales - because the P40's prompt read is compute-bound on the FP16 dequant path
+  (ref/SURVEY-single-card-20261203.md) and int8 `__dp4a` is the fast instruction Pascal has. Other rounding, it
+  changes the answers: off by default, other cards ignore it, `tools/qfn/kl.py` judges it on the card; the
+  arithmetic is pinned CPU-side by the engine's `dp4a_tile_parity` test.
+- **The CPU lane's levers, measured before they are moved (S3):** `ref/SURVEY-single-card-20261203.md` found the RX
+   9070 XT's decode CPU-lane-bound for QFN and GLM (all eight cores busy computing the experts VRAM has no room
+   for: GLM 78 a token, 19.5 of 49 ms). `docs/S3-9070-CPU-LANE.md` prices the four levers on those numbers, and
+   every lever now ships as an INFO counter and an opt-in switch so a card test can A/B it (all default off, all
+   with CPU tests). QFN: `SAGUARO_QFN_RESIDENCY=1` says at the load what every region kept out of the expert
+   cache costs in expert slots and what a freed GiB buys; the `PcieModel` behind `SAGUARO_PCIE_BALANCE` prints
+   its fitted pool/GPU costs every 128th balanced window (`saguaro verify: pcie balance:` - it says whether the
+   split follows the fits yet on this box); `SAGUARO_QFN_COLD_QUANT=<fraction>` plans (not applies: the kernels
+   for a second quant are card work) the profile's coldest residents at a smaller quant, KL-bounded; and the
+   bench's stats gain a `multi-token rows:` line counting the verify windows' 2+-token CPU jobs and the blob
+   reads they saved. GLM: the pool's residency is now priced in experts beside the pool line (`residency: N of M
+   experts resident ... each 1 GiB freed buys S slots a layer`); `SAGUARO_GLM_LANE_INFO=1` reports every 2,000
+   lane experts what the CPU/PCIe split DOES - realized cost against the plan, with an over/under note;
+   `SAGUARO_GLM_COLD_QUANT=<fraction>` is the pool's cold-quant plan, ranked by the profile's heat, reported for
+   the same reason; and `SAGUARO_GLM_MTP_LANE=1` lets the draft layer take the lane while the new `glm win:` run
+   line counts the merged window rows and the draft layer's share. New CPU tests: `residency_report_test`,
+   `pcie_model_test`, `cold_quant_plan_test`, `multi_rows_test` (qfn), `glm_residency_report_test`,
+    `glm_lane_report_test`, `glm_cold_quant_plan_test`, `glm_win_merge_test`.
+- **DeepSeek: elastic K/V reaches a tensor-parallel group (`--tp`), so an eligible two-card config no longer
+  carves every conversation's whole context at load:** the setup writes `--tp 2` on every multi-GPU box, and until
+  now that turned elastic K/V off - a 1M config paid for 1M per conversation whether it was used or not. The expert
+  tail's take (`DS4_ELASTIC_CONV`, on by default) now extends to a group giving its tail as one: every member gives
+  the same granule count of its tail to the pool at once, the group's head drives the take and the give-back, and
+  the loan guard sees the whole group, so a conversation's caches grow with it and a context not in use costs
+  nothing. A group qualifies when its members split evenly and its layers are GGUF MXFP4 with one class
+  (`src/ds4/ds4_elastic_group.hpp`, checked on the CPU by `tests/ds4_elastic_group_test.cpp`); an uneven or EXL3
+  group's caches stand whole as before, and one GPU is untouched. A taken tensor-parallel expert computes from the
+  file - its bytes are split across its members' tails, and the RAM tier would hold one member's part alone. The
+  `--tp 2` card runs - the 262144-vs-1048576 load, a 2-chat run, a 60K read, decode tok/s against `--tp` without
+  the pool - are with the manager; it ships only if decode and read are within noise.
+- **`--bench` no longer refuses a run because another process idles on the card (issue #4).** On a shared box an image server holding 148 MiB on GPU 0 stopped the speed test; a holder under 1 GiB on a card under 5% busy is now noted in `saguaro-bench.txt` and gone past. `--bench-anyway` (or `SAGUARO_BENCH_ANYWAY=1`) runs on whatever the machine holds - the check's findings are said and reported instead of refusing, with no waiting.
+- **GLM: a growing conversation's K/V takes from the evictable caches before a request is refused** (Ken's 12-07 context-wins-over-caches rule; QFN's kv-priority design ported to the GLM engine). The latent cache's granule pin, when RAM refuses it, asks the expert RAM tier's pinned pieces (`SAGUARO_GLM_GIVE_BACK=1`'s, or Windows' own 1 GB pieces), the parked conversations' RAM (`SAGUARO_GLM_SLOT_RAM_GB`'s) and the conversation checkpoints, down to their floors, and retries the pin once; the refusals that remain carry the numbers. No new switch - the relief does nothing until a pin is refused, so every other path is exactly as it was.
 
-### Saguaro 1.3.6 (unreleased)
+- **Fixed: on a small desktop card (12 GB or less) the setup's `--vram-reserve-mib` left the expert pool nothing and serve exited.** The display rule wrote 3072 MiB whatever the card's size: on an RTX 3070 8 GB with the desktop on it (5 GiB already in use) the engine saw ~3 GiB free, the reserve took it all, `--expert-cache auto` gave 0 slots and serve's verify - which needs the profile-filled VRAM expert tier - exited 1. The setup now writes 1536 MiB where every card is 12 GB or less (the 3070 ran with 1350 and ~650 MB free; 300 left it 3-50 MB) - the hosts it was measured on (16 GB and up: T4, RX 9070 XT, P40) keep their written values - and the engine's auto sizing, when a reserve leaves the tier no slot at all (a given one included), shrinks the reserve to what leaves the working cache, said in one line naming `--vram-reserve-mib` and the number that fits; the cache's size changes no output bit, so no answer moves.
 
 ### Saguaro 1.3.5 (2026-12-09)
 
