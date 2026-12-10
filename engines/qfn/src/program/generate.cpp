@@ -6828,7 +6828,12 @@ int main(int argc, char** argv) {
             // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).
             for (int b = 0; b < o.batch; ++b) {
                 auto d = std::make_unique<strata::core::MtpDrafter>();
-                if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], o.spec, err, o.mtp_window, &mtp)) {
+                // Strata PR 8765's first range guard: the slot's drafter is loaded for at most the window it
+                // verifies in (MtpDrafter::load takes at most kVerifyMaxT rows); a wider --spec would end the
+                // start here, at "batch MTP slot N: mtp: max_t out of range" below.
+                if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b],
+                             strata::program::batch_groups::slot_drafter_rows(o.spec, strata::kernels::kVerifyMaxT),
+                             err, o.mtp_window, &mtp)) {
                     std::fprintf(stderr, "saguaro generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
@@ -11623,6 +11628,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "saguaro serve: %s\n", err.c_str());
             return 1;
+        }
+        // Strata PR 8765's second range guard: the batch slots' windows keep the verifier at its own rows
+        // (--batch-mtp: kVerifyMaxT), and a request's own windows - --spec, --mtp-max-t - are cut to them at
+        // start: a wider one would end the server on its first ("verify: window size out of range").  Today
+        // nothing that reaches here asks wider (--spec past kVerifyMaxT is refused at the solo drafter's load
+        // and at the verifier's init above); the guard stands where the PR puts it, for any window source a
+        // later change adds.
+        if (ver.max_t() < o.spec) {
+            std::fprintf(stderr, "saguaro serve: the batch slots' drafts keep the windows at %d tokens "
+                                 "(%d asked for: --spec or --mtp-max-t)\n", ver.max_t(), o.spec);
+            const auto w = strata::program::batch_groups::fit_solo_windows({o.spec, o.mtp_max_t}, ver.max_t());
+            o.spec = w.spec;
+            o.mtp_max_t = w.mtp_max_t;
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
