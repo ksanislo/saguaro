@@ -1,5 +1,7 @@
 // tests/glm_lat8_test.cu - the INT8 latent records' FP16 reads (src/kernels/cuda/glm_lat8.cuh) against the conversion
-// they replaced, (half) ((float) q * (float) d): every code with every finite FP16 scale, bit for bit (needs a GPU).
+// they replaced, (half) ((float) q * (float) d): every code with every finite FP16 scale, bit for bit; and a group
+// saved before the write clamp (an Inf scale) reads as a finite zero, never a NaN (basalt PR 1999's read-side guard)
+// (needs a GPU).
 #include "../src/kernels/cuda/glm_lat8.cuh"
 
 #include <cuda_fp16.h>
@@ -56,6 +58,27 @@ __global__ void check_kernel(const uint8_t* recs, int n_rec, unsigned long long*
     atomicAdd(seen, 1ull);
 }
 
+// a group saved before the write clamp holds an Inf scale: every read of it must be a finite zero (the read-side
+// guard maps the Inf scale to 0, so code * 0 = 0), never the 0 * Inf = NaN or code * Inf = Inf it used to form.
+// Counts non-finite output halves over lat8_h8 and both lat8_h4 halves of each 8-value group.
+__global__ void poison_kernel(const uint8_t* recs, int n_rec, unsigned long long* bad, unsigned long long* seen) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) n_rec * (KV / 8)) return;
+    const int cell = (int) (i / (KV / 8)), c8 = (int) (i % (KV / 8));
+    const uint8_t* rec = recs + (size_t) REC * cell;
+    const uint4 v = lat8_h8(rec, KV, c8);
+    const uint2 v0 = lat8_h4(rec, KV, 2 * c8), v1 = lat8_h4(rec, KV, 2 * c8 + 1);
+    const unsigned words[8] = {v.x, v.y, v.z, v.w, v0.x, v0.y, v1.x, v1.y};
+    unsigned long long nbad = 0;
+    for (int k = 0; k < 8; ++k)
+        for (int h = 0; h < 2; ++h) {
+            const unsigned bits = (words[k] >> (16 * h)) & 0xFFFFu;
+            nbad += (bits & 0x7C00u) == 0x7C00u ? 1 : 0;   // Inf or NaN
+        }
+    if (nbad) atomicAdd(bad, nbad);
+    atomicAdd(seen, 1ull);
+}
+
 bool ok(cudaError_t e, const char* what) {
     if (e == cudaSuccess) return true;
     std::fprintf(stderr, "glm_lat8_test: %s: %s\n", what, cudaGetErrorString(e));
@@ -108,7 +131,42 @@ int main() {
     cudaFree(d_ex);
     // 8 passes x 4096 records x 64 reads, less the 2048 scales that are Inf or NaN (x 32 values x 8 passes / 8 a read)
     const unsigned long long want = 8ull * n_rec * (KV / 8) - 2048ull * 32;
+    const bool pass1 = bad == 0 && seen == want;
+    // the read-side guard: records whose scales are all Inf (a group saved before the write clamp) must read as finite
+    // zeros, never the 0 * Inf = NaN / code * Inf = Inf they formed before.  Codes alternate 0 and -128 so an unguarded
+    // read would form both a NaN (0 * Inf) and an Inf (-128 * Inf); every output half must be finite.
+    const int n_rec2 = 256;
+    std::vector<uint8_t> h2((size_t) REC * n_rec2);
+    for (int r = 0; r < n_rec2; ++r) {
+        uint8_t* rec = h2.data() + (size_t) REC * r;
+        for (int c = 0; c < KV; ++c) rec[c] = (uint8_t) ((c & 1) ? 0x80 : 0x00);
+        for (int gi = 0; gi < KV / 32; ++gi) {
+            const uint16_t inf = 0x7C00;
+            std::memcpy(rec + KV + 2 * gi, &inf, 2);
+        }
+    }
+    uint8_t* d_rec2 = nullptr;
+    unsigned long long* d_cnt2 = nullptr;
+    unsigned long long bad2 = 0, seen2 = 0;
+    // an allocation or copy failure leaves seen2 at 0, which the want2 check below fails - as it should
+    if (ok(cudaMalloc((void**) &d_rec2, h2.size()), "cudaMalloc") &&
+        ok(cudaMalloc((void**) &d_cnt2, 2 * sizeof(unsigned long long)), "cudaMalloc") &&
+        ok(cudaMemcpy(d_rec2, h2.data(), h2.size(), cudaMemcpyHostToDevice), "upload") &&
+        ok(cudaMemset(d_cnt2, 0, 2 * sizeof(unsigned long long)), "cudaMemset")) {
+        const int64_t n2 = (int64_t) n_rec2 * (KV / 8);
+        poison_kernel<<<(unsigned) ((n2 + 255) / 256), 256>>>(d_rec2, n_rec2, d_cnt2, d_cnt2 + 1);
+        unsigned long long c2[2] = {0, 0};
+        if (ok(cudaGetLastError(), "launch") && ok(cudaMemcpy(c2, d_cnt2, sizeof c2, cudaMemcpyDeviceToHost), "readback")) {
+            bad2 = c2[0];
+            seen2 = c2[1];
+        }
+    }
+    if (d_rec2) cudaFree(d_rec2);
+    if (d_cnt2) cudaFree(d_cnt2);
+    const unsigned long long want2 = (unsigned long long) n_rec2 * (KV / 8);
     std::printf("glm_lat8_test: %llu reads of 8 values (every code x every finite FP16 scale), %llu words differ%s\n",
-                seen, bad, bad == 0 && seen == want ? " - OK" : " - FAIL");
-    return bad == 0 && seen == want ? 0 : 1;
+                seen, bad, pass1 ? " - OK" : " - FAIL");
+    std::printf("glm_lat8_test: %llu reads of an all-Inf-scale group, %llu non-finite%s\n", seen2, bad2,
+                bad2 == 0 && seen2 == want2 ? " - OK" : " - FAIL");
+    return pass1 && bad2 == 0 && seen2 == want2 ? 0 : 1;
 }

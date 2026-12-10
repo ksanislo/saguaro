@@ -36,6 +36,7 @@
 #endif
 #endif
 #include "maya/kernels/glm_batch.hpp"
+#include "maya/kernels/q8_1_finite.hpp"
 #include "dsa_topk.cuh"
 #include "glm_lat8.cuh"
 
@@ -474,18 +475,21 @@ __global__ void __launch_bounds__(128) kda_out_kernel(const float* __restrict__ 
 }
 
 // ---------------------------------------------------------------- DSA
-// value c of a latent row y into row `row` of a cache (FP16 rows, or INT8 records written by whole warps)
+// value c of a latent row y into row `row` of a cache (FP16 rows, or INT8 records written by whole warps).
+// The value is held to the finite half range and the INT8 record's scale/cap run the shared finite quantization
+// (basalt PR 1999, as glm_fast.cu's lat8_store_warp): a huge latent cannot store an inf scale or dequantize past
+// fp16's range here either; the FP16 row past fp16's max would store inf.
 __device__ __forceinline__ void lat_put(uint16_t* lat, int row, float y, bool q8, int kv_lora, int c) {
     if (q8) {
         uint8_t* rec = (uint8_t*) lat8_rec(lat, kv_lora, row);
-        float amax = fabsf(y);
+        const float yq = q8_1_finite(y);
+        float amax = fabsf(yq);
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const __half d16 = __float2half(amax / 127.0f);
-        const float d = __half2float(d16);
-        ((int8_t*) rec)[c] = (int8_t) (d > 0.0f ? max(-127, min(127, __float2int_rn(y / d))) : 0);
-        if ((c & 31) == 0) ((__half*) (rec + kv_lora))[c >> 5] = d16;
+        const q8_group gs = q8_group_quant(amax);
+        ((int8_t*) rec)[c] = (int8_t) (gs.sf > 0.0f ? max(-gs.qcap, min(gs.qcap, __float2int_rn(yq / gs.sf))) : 0);
+        if ((c & 31) == 0) ((__half*) (rec + kv_lora))[c >> 5] = __ushort_as_half(gs.sbits);
     } else {
-        lat[(size_t) kv_lora * row + c] = lat_h(y);
+        lat[(size_t) kv_lora * row + c] = lat_h(q8_1_finite(y));
     }
 }
 __global__ void __launch_bounds__(512) dsa_prep_kernel(const DsaPrepArgs a) {

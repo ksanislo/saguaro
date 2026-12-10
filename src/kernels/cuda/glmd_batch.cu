@@ -21,6 +21,7 @@
 // kernel on gfx11 / gfx12 (mla_prompt_rdna, S7) and the F32 kernel (mla_prompt_f32) on every other AMD device.
 #include "maya/kernels/glmd_batch.hpp"
 #include "maya/kernels/glmd_f16_guard.hpp"
+#include "maya/kernels/q8_1_finite.hpp"
 
 #include "maya/kernels/glmd_route.hpp"
 
@@ -98,17 +99,22 @@ __device__ __forceinline__ int lat8_rec(int kv_lora) { return kv_lora + kv_lora 
 __device__ __forceinline__ float h2f(uint16_t v) { return __half2float(__ushort_as_half(v)); }
 __device__ __forceinline__ uint16_t f2h(float v) { return __half_as_ushort(__float2half(v)); }
 __device__ __forceinline__ float lat8_f(const uint8_t* rec, int kv_lora, int c) {
-    return (float) ((const int8_t*) rec)[c] * __half2float(((const __half*) (rec + kv_lora))[c >> 5]);
+    const float d = __half2float(((const __half*) (rec + kv_lora))[c >> 5]);
+    // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+    return (float) ((const int8_t*) rec)[c] * (isfinite(d) ? d : 0.0f);
 }
+// one latent row into its INT8 record: the value is held to the finite half range and the scale/cap run the shared
+// finite quantization (basalt PR 1999, as glm_fast.cu's lat8_store_warp): a huge latent cannot store an inf scale
+// or dequantize past fp16's range here either.
 __device__ __forceinline__ void lat8_store_warp(float y, uint8_t* rec, int kv_lora, int c, int lane) {
-    float amax = fabsf(y);
+    const float yq = maya::kernels::q8_1_finite(y);
+    float amax = fabsf(yq);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const __half d16 = __float2half(amax / 127.0f);
-    const float d = __half2float(d16);
-    const int q = d > 0.0f ? max(-127, min(127, __float2int_rn(y / d))) : 0;
+    const maya::kernels::q8_group gs = maya::kernels::q8_group_quant(amax);
+    const int q = gs.sf > 0.0f ? max(-gs.qcap, min(gs.qcap, __float2int_rn(yq / gs.sf))) : 0;
     ((int8_t*) rec)[c] = (int8_t) q;
-    if (lane == 0) ((__half*) (rec + kv_lora))[c >> 5] = d16;
+    if (lane == 0) ((__half*) (rec + kv_lora))[c >> 5] = __ushort_as_half(gs.sbits);
 }
 // one latent value of a cell as FP16 bits
 __device__ __forceinline__ uint16_t lat_h(const void* lat, int lat_q8, int kv_lora, int64_t cell, int c) {
@@ -157,8 +163,8 @@ __global__ void __launch_bounds__(512) dsa_prep_rows_kernel(const MAYA_GRID_CONS
             const float y = v * inv * a.kv_norm[tid];
             if (a.lat_q8)
                 lat8_store_warp(y, (uint8_t*) a.lat + (size_t) lat8_rec(a.kv_lora) * p, a.kv_lora, tid, lane);
-            else
-                ((uint16_t*) a.lat)[(size_t) a.kv_lora * p + tid] = f2h(y);
+            else   // the FP16 row's value is held to the finite half range, as the INT8 record holds it (basalt PR 1999)
+                ((uint16_t*) a.lat)[(size_t) a.kv_lora * p + tid] = f2h(maya::kernels::q8_1_finite(y));
         }
         if (tid < a.qk_rope / 2) {
             float x0 = kv_raw[a.kv_lora + 2 * tid], x1 = kv_raw[a.kv_lora + 2 * tid + 1];
@@ -166,8 +172,8 @@ __global__ void __launch_bounds__(512) dsa_prep_rows_kernel(const MAYA_GRID_CONS
             rope_cs(p, a.inv_freq[tid], c, s);
             rope_pair(x0, x1, c, s);
             uint16_t* kp = a.k_pe + (size_t) a.qk_rope * p;
-            kp[2 * tid] = f2h(x0);
-            kp[2 * tid + 1] = f2h(x1);
+            kp[2 * tid] = f2h(maya::kernels::q8_1_finite(x0));
+            kp[2 * tid + 1] = f2h(maya::kernels::q8_1_finite(x1));
         }
         return;
     }
@@ -910,7 +916,9 @@ template <int R, bool LQ8>
 __device__ __forceinline__ void pre_store(const Pre& p, int tid, __half* sK, int* s_cell) {
     const int j = tid & 15, g = tid >> 4;
     if constexpr (LQ8) {
-        const float d0 = __half2float(__ushort_as_half(p.d0)), d1 = __half2float(__ushort_as_half(p.d1));
+        // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+        const float d0f = __half2float(__ushort_as_half(p.d0)), d1f = __half2float(__ushort_as_half(p.d1));
+        const float d0 = isfinite(d0f) ? d0f : 0.0f, d1 = isfinite(d1f) ? d1f : 0.0f;
         uint4* q0 = (uint4*) (sK + ((size_t) g * kNC + j) * 16);
         uint4* q1 = (uint4*) (sK + ((size_t) (g + 16) * kNC + j) * 16);
         q0[0] = lat8_decode8(p.v[0].x, p.v[0].y, d0);
@@ -1210,7 +1218,9 @@ __device__ __forceinline__ int row_of(int i, int hi) {
 __device__ __forceinline__ uint4 lat_h8(const void* lat, int lat_q8, int kv_lora, int64_t cell, int c8) {
     if (!lat_q8) return ((const uint4*) ((const uint16_t*) lat + (size_t) kv_lora * cell))[c8];
     const uint8_t* rec = (const uint8_t*) lat + (size_t) lat8_rec(kv_lora) * cell;
-    const float d = h2f(((const uint16_t*) (rec + kv_lora))[(c8 * 8) >> 5]);
+    const float d0 = h2f(((const uint16_t*) (rec + kv_lora))[(c8 * 8) >> 5]);
+    // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+    const float d = isfinite(d0) ? d0 : 0.0f;
     const int8_t* q = (const int8_t*) rec + c8 * 8;
     uint32_t w[4];
 #pragma unroll

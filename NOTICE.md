@@ -141,4 +141,13 @@ stayed FP16), and the opt-in SAGUARO_DS4_AR_ZC_BLOCKS cap on the zero-copy all-r
 (the same bits at any value) - reimplemented for this tree's SAGUARO_ env-var names and the chunk's
 F32-sized rows and sums.
 
+A finite half range for the K/V cache - the int8/fp16 K/V writers and their readers across engines/qfn, the src/ tree,
+hy4 and ling, and the shared q8_1_finite.hpp (q8_1_finite, q8_group_quant) they all run - re-implemented from the idea
+of Basalt PR 1999 (https://github.com/jesdga95/basalt, MIT License, Copyright (c) 2026 Jesús Gulfo), an open PR at
+head f305d2492e: every K/V writer holds its value and its int8 group's stored scale inside fp16's finite range and caps
+the code so code * scale cannot round back to inf, and every reader of an int8 KV scale reads a scale already stored as
+inf or NaN as 0, so a huge activation cannot poison attention (the class of a saved conversation that every later turn
+restored and failed the same way).  No Basalt code is copied; the arithmetic is re-implemented as this tree's own -
+engines/qfn's strata::kernels and include/maya/kernels q8_1_finite.hpp.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
