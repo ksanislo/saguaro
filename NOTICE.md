@@ -41,6 +41,10 @@ STRATA_PCIE_FAST_LINK (MIT License, Copyright (c) 2026 Strata contributors - htt
 the opt-in shape, the measured-link gate (>= 20 GB/s, and >= 0.75 of the CPU pool's rate when PcieAuto refines)
 and the jump to pcie_frac 1.0 are upstream's; the 0.60 ceiling, the 1.85 pool factor and the discrete gate's
 reading are this tree's.
+The fused MoE prompt experts' Q4_K / i-quant down projections on AMD gfx12 (engines/qfn, SAGUARO_PF_FUSED_IQD,
+engines/qfn/src/prefill/moe_fused_iq.cu) re-implement the idea of Strata PRs #8795 and #8791 (Niko1221/Strata; MIT
+License, Copyright (c) 2026 Strata contributors - https://github.com/Niko1221/Strata). Strata's Qwen4 engine is a
+different codebase, so this is a re-implementation of the fused Q4_K-down / gfx12 int8-down path, not a patch.
 
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
