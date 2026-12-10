@@ -225,6 +225,13 @@ public:
     int conv_count() const { return o_.parallel > 1 ? o_.parallel : 1; }
     int conv_bound() const { return bound_conv_; }
     void conv_bind(int s);   // (s in [0, conv_count()); s == bound: does nothing)
+    // kv-priority (Ken 12-07 RULE): the relief walk (kv_drop_conv) unmaps a parked conversation's trunk rows and
+    // records the eviction.  The serve loop's reuse path trusts the host-side token state as standing in the
+    // device rows, so it must be refused for any conversation whose backing was dropped - kv_conv_evicted says
+    // whether it was (on any GPU; a span can sit on several), and kv_conv_clear_evicted clears it once the
+    // restore / reset fallback has re-backed and re-written the rows.
+    bool kv_conv_evicted(int conv) const;
+    void kv_conv_clear_evicted(int conv);
 
     const float* step(int token, int pos);
 
@@ -384,6 +391,11 @@ private:
                                                   //  through it - only conversation 0's indices live in the layers)
         std::vector<int64_t> kv_backed;           // tokens backed across the conversation's kv_reg regions,
                                                   //  a conversation (solo: one entry, exactly today's single count)
+        std::vector<char> kv_evicted;             // kv-priority: 1 once kv_drop_conv has unmapped this conversation's
+                                                  //  rows on this GPU - the serve loop must not trust the host-side
+                                                  //  token state as standing in the (now gone) device rows until the
+                                                  //  span is re-backed and re-written (a conversation's span can sit
+                                                  //  on several GPUs, so the admission path asks the Model, not one Gpu)
         std::vector<ElasticRegion> kv_reg;        // 2 regions per MLA layer on this GPU (lat, k_pe), in layer order,
                                                   //  then the drafter's pair when this GPU hosts it - once per
                                                   //  conversation, conversation order (reserve_span_multi)
@@ -635,6 +647,8 @@ private:
                         bool with_drafter);  // VA for the whole ctx (+ the drafter's pair when this GPU hosts it), backed from 0
     bool kv_back_gpu(Gpu& gp, int64_t tok_end);  // back tokens [0, tok_end); the expert pool gives way if asked
     void kv_unback_gpu(Gpu& gp, int64_t tok_end);  // hand the backing above tok_end back (a refused grow's roll-back)
+    size_t kv_drop_conv(Gpu& gp, int conv);       // kv-priority: a parked conversation's trunk span gives way (the
+                                                  //  drafter pair is kept - it has no restore point); records the eviction
     void kv_conv_advance(int64_t tok_end);       // every entry that writes cache rows: back, raise rope, track hi
     size_t pool_give_gpu(Gpu& gp, size_t need_b);   // unback expert-slot granules (host/SSD copies exist); graphs off
     bool pool_back_gpu(Gpu& gp);                 // back what pool_reserve_gpu laid out; shrinks n_res if VRAM is short
