@@ -58,29 +58,42 @@ the real HIP compile to the manager.
   `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610` (the Pascal sm_60 path), so a HIP build — where
   `__CUDA_ARCH__` is undefined — never sees it. `dflash2.cu` itself contains no inline asm/PTX.
 
-**The one fix (step 1, `8d5d2dda6a`).** `engines/qfn/include/strata/kernels/df2_head_q4.hpp`'s
-`df2_mul_rn` / `df2_add_rn` took the `__fmul_rn` / `__fadd_rn` form only under `__CUDA_ARCH__` and
-fell back to a bare `a*b` / `a+b` otherwise. On a HIP build `__CUDA_ARCH__` is undefined, so the
-device took the plain-multiply branch — and clang contracts the inlined `x*id + 8.5` pair (the
-`SAGUARO_DF2_HEAD_Q4` device re-quant's scale-times-id + zero-point) into a single FMA, which can
-move a Q4 code at a tie. The fix widens the guard to `#if defined(__CUDA_ARCH__) || defined(__HIPCC__)`
-so the HIP device **and** host passes take the rounded intrinsics, exactly as the CUDA device already
-did. ROCm carries the CUDA-compat names in both passes of a HIP TU, and the engine's own
-HIP-compiled kernels already use them unguarded (`native_ple_postops.cu`, `verify_kernels.cu`,
-`s2_expert_grouped.cu`, `native_gdn_preprocess.cu`, `prefill/kernels.cu`), so this follows the tree's
-own precedent. The CUDA and host shapes are unchanged: the `__CUDA_ARCH__` device branch is
-untouched, and the host copy that `df2_head_q4_test` compiles (with `-ffp-contract=off`) keeps its
-plain multiply. Deliberately **not** done: adding `dflash2.cu` to the HIP build's
-`-ffp-contract=off` list (`CMakeLists.txt:788-791`, applied to `elementwise.cu` /
+**The one fix (step 1, `8d5d2dda6a`; corrected post-review, `4e97e304a1`).**
+`engines/qfn/include/strata/kernels/df2_head_q4.hpp`'s `df2_mul_rn` / `df2_add_rn` took the
+`__fmul_rn` / `__fadd_rn` form only under `__CUDA_ARCH__` and fell back to a bare `a*b` / `a+b`
+otherwise. On a HIP build `__CUDA_ARCH__` is undefined, so the device took the plain-multiply branch
+— and clang contracts the inlined `x*id + 8.5` pair (the `SAGUARO_DF2_HEAD_Q4` device re-quant's
+scale-times-id + zero-point) into a single FMA, which can move a Q4 code at a tie. The step-1 fix
+widened the guard to `#if defined(__CUDA_ARCH__) || defined(__HIPCC__)` so both HIP passes take the
+rounded intrinsics; the review (`REVIEW-RESULT.md`, HIGH) found that form unsound and this report is
+corrected with it. HIP's `__fmul_rn` is itself a plain product clang may fuse — the tree's own
+card-verified testimony says so (`iq_kernels.cu:2938-2956`: "HIP's `__fmul_rn` is a plain product, so
+there the product is written here under contract(off)"; the gfx906 shim's `strata_hip.h:280-297`
+wraps the names contract-off for exactly this; `docs/AMD_RDNA4.md:88`'s gfx1201 1-ULP fix was
+explicit contract-off helpers; `CMakeLists.txt:791-795` gives `elementwise.cu` / `quantize_act.cu`
+per-file `-ffp-contract=off` because contraction to an FMA changes tie results) — so the widening
+was a no-op against the very contraction it exists to stop, and it additionally made the HIP
+**host** pass call `__fmul_rn` on no in-tree support for the claim that ROCm carries the name in
+both passes (every unguarded precedent use is inside a `__device__` / `__global__` function). The
+corrected fix leaves the `__CUDA_ARCH__` branch as is and, under `__HIPCC__`, takes the
+`iq_kernels.cu:2945-2947` form: `#pragma clang fp contract(off)` + plain `a * b` / `a + b`. The
+pragma inside the `STRATA_HD` function governs both HIP passes (clang honours it in the host pass
+too), so the pair stays two roundings under every reading of clang's HIP `-ffp-contract` default and
+no pass depends on the intrinsic's name resolving. The CUDA and host shapes are unchanged: the
+`__CUDA_ARCH__` device branch is untouched, and the host copy that `df2_head_q4_test` compiles (with
+`-ffp-contract=off`) keeps its plain multiply. Deliberately **not** done: adding `dflash2.cu` to the
+HIP build's `-ffp-contract=off` list (`CMakeLists.txt:788-791`, applied to `elementwise.cu` /
 `quantize_act.cu`) — that would de-fuse the attention S-tile and `ss` reductions against CUDA and
-cost RDNA4 FMA throughput, and those reductions are not ggml-pinned, so the targeted intrinsic fix
-is the right scope.
+cost RDNA4 FMA throughput, and those reductions are not ggml-pinned, so the targeted fix is the
+right scope.
 
-**Verified byte-identical elsewhere.** With the guard widened, the three compilation shapes were
-checked with `g++ -E` / `-fsyntax-only` (`scratch/hipport/head_q4_shape.cpp`): the host shape still
-emits `a * b`; `-D__CUDA_ARCH__=755` still emits `__fmul_rn` (CUDA device unchanged); `-D__HIPCC__`
-now emits `__fmul_rn` / `__fadd_rn` (the fix). And `df2_head_q4_test` — which pins the re-quant
-against ggml's reference Q8_0 / Q6_K quantize stage — reports `13712 blocks … identical` (§4).
+**Verified byte-identical elsewhere.** The three compilation shapes were checked with `g++ -E` /
+`-fsyntax-only` (`scratch/hipport/head_q4_shape.cpp`), again after the correction: the host shape
+still emits `a * b`; `-D__CUDA_ARCH__=755` still emits `__fmul_rn` / `__fadd_rn` (CUDA device
+unchanged); `-D__HIPCC__` now emits the plain `a * b` / `a + b` under `#pragma clang fp contract(off)`
+in both `__host__ __device__` passes (the corrected fix). And `df2_head_q4_test` — which pins the
+re-quant against ggml's reference Q8_0 / Q6_K quantize stage — was rebuilt against the corrected
+header and reports `13712 blocks … identical` (§4).
 
 ## 2. HIP audit: what was verified HIP-complete
 
@@ -112,8 +125,8 @@ engine's HIP-compiled, card-verified kernels:
 
 Changed on this branch relative to the phase-1 base (`50dd397127`):
 
-- `engines/qfn/include/strata/kernels/df2_head_q4.hpp` — the step-1 fp-contract fix (§1),
-  `+7 / -3`.
+- `engines/qfn/include/strata/kernels/df2_head_q4.hpp` — the fp-contract fix (§1, corrected
+  post-review), `+15 / -3`.
 - `DESIGN-qwen4-dflash2-metal.md` — **new**, the Metal plan the task names (§5 below), `+228`.
 - `CHANGELOG.md` — the 1.3.6 line (§5), `+2`.
 
@@ -132,6 +145,10 @@ Commits on this branch (phase 1 merged in first as a fast-forward):
   (`dflash2.hpp`'s 22 `void df2_` declarations include the two bench-only variant setters
   `df2_gemm_variant` / `df2_attention_variant`).
 - `76e8f2707d` — step 4: the CHANGELOG line.
+- `4e97e304a1` — post-review fix (REVIEW-RESULT.md's HIGH finding): the HIP branch takes the
+  `iq_kernels.cu` contract-off-pragma + plain-ops form instead of `__fmul_rn` / `__fadd_rn` (§1).
+- post-review doc corrections (this file's §1 / §3 / §4 / §6.1, the CHANGELOG's mechanism clause
+  and `DESIGN-qwen4-dflash2-metal.md`'s precedent claim) commit with this file.
 - step 2 is verification only (no tracked file changed; artefacts in `scratch/`), so no commit.
 - step 5 is this report.
 
@@ -147,6 +164,8 @@ All CPU-only, no GPU, no ROCm. Commands run from the worktree root; temp files i
   `MAYA_USE_HIP`). Result: `scanned 2476 HIP-compiled lines of 9 DFlash2 files; 156 names mapped in
   the shim` — every CUDA runtime / cuBLAS name the HIP build compiles has a shim mapping. This is
   the check that actually covers `engines/qfn` (see §5 for why the tree's own gate does not).
+  Re-run after the post-review fix (`4e97e304a1`): `scanned 2482 HIP-compiled lines … 156 names
+  mapped`, rc 0 — the corrected HIP branch adds no CUDA name.
 - **`generate.cpp` wiring → 0 unmapped names.** The same name check run over the whole of
   `engines/qfn/src/program/generate.cpp` (phase 1's DFlash2 wiring lives here): zero unmapped
   `cuda*` / `cublas*` names anywhere in the file.
@@ -166,9 +185,11 @@ All CPU-only, no GPU, no ROCm. Commands run from the worktree root; temp files i
   compile.
 - **`df2_pack_gate.hpp` under `-D__HIPCC__` → rc 0** (`scratch/hipport/gate_shape.cpp`): the pure
   pack-gate header is shape-agnostic and HIP-clean with no CUDA include path.
-- **`df2_head_q4.hpp` three shapes → rc 0** (`scratch/hipport/head_q4_shape.cpp`): host emits
-  `a * b`, `-D__CUDA_ARCH__=755` emits `__fmul_rn`, `-D__HIPCC__` emits `__fmul_rn` / `__fadd_rn`
-  (§1).
+- **`df2_head_q4.hpp` three shapes → rc 0** (`scratch/hipport/head_q4_shape.cpp`, re-run after the
+  post-review fix): host emits `a * b`, `-D__CUDA_ARCH__=755` emits `__fmul_rn` / `__fadd_rn`,
+  `-D__HIPCC__` emits the plain `a * b` / `a + b` under `#pragma clang fp contract(off)` in both
+  `__host__ __device__` passes (§1). Host `-fsyntax-only -Wall -Wextra` of the shape TU: rc 0, no
+  warnings.
 - **`df2_pack_gate_test` → `df2_pack_gate_test OK`, rc 0** (standalone build in `scratch/hipport/`).
 - **`df2_head_q4_test` → `13712 blocks, quantize stage + Q8_0 + Q6_K end to end vs ggml: identical`,
   rc 0.** Built against a ggml reference extracted from git history: the tree has no vendored ggml
@@ -178,7 +199,8 @@ All CPU-only, no GPU, no ROCm. Commands run from the worktree root; temp files i
   `-DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF`. `GGML_NATIVE=OFF` matters: the host
   CPU has no `fma` and no `avx2`/`avx512`, so the reference cannot contract either — the test's
   "FMA-less build host" expectation holds and the comparison is against a non-contracting reference.
-  This is the test that pins the step-1 fix's exactness.
+  This is the test that pins the fix's exactness. Rebuilt against the corrected header after the
+  post-review fix (`4e97e304a1`) and re-run: the same `13712 blocks … identical`, rc 0.
 
 The plan named no test modules; the two DFlash2 CPU tests above were run because they cover files
 in this task's scope (`df2_head_q4.hpp` is the step-1 change; `df2_pack_gate.hpp` is the shared
@@ -233,8 +255,9 @@ Not runnable here (no ROCm, no GPU). For the manager, in order:
    target the plan names) or `gfx1100;gfx1201`, `SAGUARO_USE_HIP=1`. This is the first real compile
    of `dflash2.cu` / `dflash2.cpp` for a HIP target and turns the §2 precedent audit into a
    guarantee. Needs ROCm 7 and a `QFN_GGML_DIR` / `third_party/llama.cpp` checkout (neither is on
-   mangonel). Watch for: any device builtin the audit missed, the `__fmul_rn`/`__fadd_rn` names in
-   the head re-quant's HIP passes, and the `sudot4` `dp4a` path.
+   mangonel). Watch for: any device builtin the audit missed, the head re-quant's HIP passes (after
+   the post-review fix `4e97e304a1` the plain pair under `#pragma clang fp contract(off)` in both
+   passes - confirm the pragma survives the build), and the `sudot4` `dp4a` path.
 2. **HIP parity.** `ctest --test-dir <newdir> --output-on-failure` — the HIP build's parity tests,
    including `df2_head_q4_test` and `df2_pack_gate_test` on the build host.
 3. **The Qwen4 DFlash2 card run + A/B** (phase 1's manager list, now on AMD): the full build, a

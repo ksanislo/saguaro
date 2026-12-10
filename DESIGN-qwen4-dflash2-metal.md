@@ -161,8 +161,11 @@ PR #8854, still a draft upstream) are optional tuning, not correctness, as on HI
   arm is the phase's gate (phase 1's manager list, run on an M2).
 - **The Q4 requant's two roundings survive the MSL port**: `df2_head_q4.hpp`'s `x*id + 8.5` stays two
   roundings (ggml's reference; `df2_head_q4_test` pins the host copy byte for byte - 13712 blocks).
-  Metal's clang contracts an inlined multiply-add pair like HIP's clang did - phase 2's step-1 fix
-  (`__fmul_rn`/`__fadd_rn` under the HIP define) is the precedent; the MSL port carries the same
+  Metal's clang contracts an inlined multiply-add pair the way clang does on HIP - and MSL has no
+  `__fmul_rn` at all - so the MSL port needs the contract barrier either way; the precedent is the
+  corrected step-1 fix (phase 2's review HIGH finding): under `__HIPCC__` the pair is the plain
+  `a * b` / `a + b` under `#pragma clang fp contract(off)`, the tree's own pattern for HIP, where
+  the rounding intrinsics are plain products clang may fuse. The MSL port carries the same
   rule, and the opt-in `SAGUARO_DF2_HEAD_Q4` path is off until then anyway.
 - **The GEMM's reduction order is fixed per launch** (the CUDA file's own rule: every launch of a
   kernel is bitwise the same); the MSL port picks its reduction tree once and keeps it - cross-backend
