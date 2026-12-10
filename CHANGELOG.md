@@ -51,14 +51,20 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   earlier, never chooses which expert computes a token; the rules are CPU-tested (`tests/glm_live_pf_test.cpp`); the
   engine says the switch at start and counts passes, copies and MiB in `glm idle prefetch:` lines and the existing
   `glm conv: ... preload` report.
-- **Batched int8 mat-vec rows for the Tesla P40 (`SAGUARO_SM61_Q8IL`, on by default on sm_61):** the P40's QFN
-  decodes are compute-bound (no tensor cores), so a second chat doubled the Q8_0 mat-vec arithmetic - each row of
-  a verify window (the decoding chats + MTP draft rows) ran its own pass over the same weights. Q8_0 now joins
-  the interleaved multi-row (IL) family: `IlQ8_0` loads each weight block once and `__dp4a`s it against every
-  interleaved column, 2..8 rows, bitwise the per-row kernel's outputs (`q8il_rows_test` pins the walk and the dot
-  on the CPU, `mmvq_il_parity`'s Q8_0 cases the whole call on a card; every rows-a-warp cell is speed alone and
-  the sm_61 tables' Q8_0 cells are design defaults until the P40 measures them). `=0` opts out, byte-identical;
-  no other card has Q8_0 rows. The engine says `saguaro q8 rows sm61:` on the first take and every 8192 takes.
+- **Batched int8 mat-vec rows for the Tesla P40 (`SAGUARO_SM61_Q8IL`, off by default on sm_61 in 1.3.6):** the P40's
+  QFN decodes are compute-bound (no tensor cores), so a second chat doubled the Q8_0 mat-vec arithmetic - each row of
+  a verify window (the decoding chats + MTP draft rows) ran its own pass over the same weights. Q8_0 joins the
+  interleaved multi-row (IL) family: `IlQ8_0` loads each weight block once and `__dp4a`s it against every interleaved
+  column, 2..8 rows, bitwise the per-row kernel's outputs (`q8il_rows_test` pins the walk and the dot on the CPU,
+  `mmvq_il_parity`'s Q8_0 cases the whole call on a card; every rows-a-warp cell is speed alone and the sm_61 tables'
+  Q8_0 cells are design defaults until the P40 measures them). **It ships off on sm_61 for 1.3.6** (the
+  p40-nonfinite-136 blocker): on by default it made the P40's logits non-finite at every position - a prompt window at
+  0, a decode at 29 - while 1.3.5, with no Q8_0 IL path, is fine, and the manager's bisect isolated it (`=0` -> greedy
+  output bitwise 1.3.5's). The arithmetic is the per-row kernel's own and a bounded int32 dot plus two fp16 scales
+  cannot yield a non-finite, so the cause is this card's execution of the batched kernel (the only sm_61 build path is
+  CUDA 12.0, unreproducible on this cardless box); `=1` opts it back in for on-card investigation and retune, unset or
+  `=0` keeps Q8_0 on native_mmvq's per-row kernels, byte-identical to 1.3.5. No other card has Q8_0 rows. The engine
+  says `saguaro q8 rows sm61:` on the first take and every 8192 takes.
 - **The P40 can take the experts' prompt products on int8 dp4a tiles:** `SAGUARO_MMQ_DP4A=1` on a compute-6.x
   card replaces the FP16-dequant expert read (`engines/qfn/src/kernels/cuda/dp4a_mmq.cu`) - the activations
   quantized to q8_1 per token tile, the weights kept in their GGUF blocks, the products accumulated in int32 with
