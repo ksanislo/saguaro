@@ -23,4 +23,12 @@ https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): the byte-range patch's logic
 blk.40 range, the ranged download, the two sha256 checks, the in-place patch and its read-back), adapted to this
 project's catalog, tables and records.
 
+PolyStrata (serve): the held dead tool-markup block - the output parser's hold of a tool call written as markup it
+cannot read (Qwen4's function tag without its '=', serve/frontend.py's OutputParser), so a real call in the same
+reply drops it instead of the client rendering the dead XML beside a call it already made - re-implements the idea
+of PolyStrata's PR 598, fix/tool-markup-beside-call (their ToolMarkupHold in terminal/serve); MIT License,
+Copyright (c) the PolyStrata contributors - https://github.com/simplexai-labs/PolyStrata.  No code copied: their
+hold is an event-level filter over their parser's events, ours the parser's own hold at its malformed-call path;
+the file names its source in the comments.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
