@@ -6,8 +6,12 @@
 //     mask stops there, so the cells between the resume point and the last capture are recaptured - the same
 //     tokens read again, the same bytes the file already holds - and the new cells come after them),
 //   - a turn that changes nothing.
-// Each save is timed and its accounting (written / reused / hashed MiB, mirroring the engine's turn-save line)
-// printed, and the file is read back byte-identical after every save.  CPU only.
+// Each save is timed and its accounting (written / reused / hashed / compared-with-the-file MiB, mirroring the
+// engine's turn-save line) printed, and the file is read back byte-identical after every save.  The accounting
+// pins PLAN-session-hash-cost's fix: a chunk the file already holds at the same key and chunk length is
+// compared against the file's bytes instead of hashed - equal, it keeps the file's hash and stays where it is -
+// so a re-read turn hashes only what is new or moved (not the recaptured cells the file holds) and an unchanged
+// turn hashes nothing.  CPU only.
 #include "strata/core/session_log.hpp"
 
 #include <chrono>
@@ -146,9 +150,10 @@ int main() {
     uint64_t base = 0;
     auto line = [&](const char* what, size_t tokens, double ms) {
         std::printf("  %-10s %6zu tokens, %6llu MiB written, %6llu MiB already in its file, %6llu MiB hashed, "
-                    "%.0f ms\n",
+                    "%6llu MiB compared with its file, %.0f ms\n",
                     what, tokens, (unsigned long long) (st.written_bytes >> 20),
-                    (unsigned long long) (st.reused_bytes >> 20), (unsigned long long) (st.hashed_bytes >> 20), ms);
+                    (unsigned long long) (st.reused_bytes >> 20), (unsigned long long) (st.hashed_bytes >> 20),
+                    (unsigned long long) (st.compared_bytes >> 20), ms);
     };
     auto save_turn = [&](const SessionLogTurn& turn, const char* what, size_t tokens) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -246,6 +251,7 @@ int main() {
         save_turn(turn, "append", t2);
         check(st.appended && !st.compacted, "the append extends its file");
         check(st.reused_bytes >= kTok * (kPerK + kPerV), "the cells under the keep mask stay in the file");
+        check(st.compared_bytes >= kChunk, "the append compares the ids chunk the file already holds");
         reads_as(live_of(t2, 2), ck, t2, "the append reads back");
     }
 
@@ -262,6 +268,10 @@ int main() {
         check(turn.delta(), "the re-read is a delta");
         save_turn(turn, "reread", t3);
         check(st.appended && !st.compacted, "the re-read extends its file");
+        check(st.compared_bytes >= kReread * (kPerK + kPerV),
+              "the re-read region is compared against the file, not hashed again");
+        check(st.hashed_bytes <= st.written_bytes + (8u << 20),
+              "a re-read turn hashes only what is new or moved, not what the file already holds");
         reads_as(live_of(t3, 3), ck, t3, "the re-read reads back");
     }
 
@@ -272,6 +282,8 @@ int main() {
         const auto turn = capture(t3, t3, 3, ck);
         save_turn(turn, "same", t3);
         check(st.appended && !st.compacted, "the unchanged turn extends its file");
+        check(st.hashed_bytes == 0, "an unchanged turn hashes nothing: every chunk it captures the file already holds");
+        check(st.written_bytes < (1u << 20), "an unchanged turn writes only its commit record");
         reads_as(live_of(t3, 3), ck, t3, "the unchanged turn reads back");
     }
 

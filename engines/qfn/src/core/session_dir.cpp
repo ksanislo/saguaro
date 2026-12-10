@@ -693,11 +693,13 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
         j.track->saved_tokens = (int64_t) meta.live.ids.size();
         j.track->broken = false;
         j.track->gapped = false;   // save-tuning: the file holds this save now - the gap is closed
-        char b[360];
+        char b[400];
         std::snprintf(b, sizeof b, "turn save (%s): %zu tokens, %llu MiB written, %llu MiB already in its file, %llu MiB "
-                      "hashed, %.0f ms in the background; the capture took the serve thread %.0f ms%s", j.label.c_str(),
+                      "hashed, %llu MiB compared with its file, %.0f ms in the background; the capture took the "
+                      "serve thread %.0f ms%s", j.label.c_str(),
                       meta.live.ids.size(), (unsigned long long) (ls.written_bytes >> 20),
-                      (unsigned long long) (ls.reused_bytes >> 20), (unsigned long long) (ls.hashed_bytes >> 20), ms,
+                      (unsigned long long) (ls.reused_bytes >> 20), (unsigned long long) (ls.hashed_bytes >> 20),
+                      (unsigned long long) (ls.compared_bytes >> 20), ms,
                       j.capture_ms, delta ? "" : " (whole capture)");
         say(b);
         if (ls.verify_bad)
