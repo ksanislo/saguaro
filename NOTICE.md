@@ -23,4 +23,12 @@ https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): the byte-range patch's logic
 blk.40 range, the ranged download, the two sha256 checks, the in-place patch and its read-back), adapted to this
 project's catalog, tables and records.
 
+PolyStrata (engines/qfn): the GPU NUMA affinity bind (`SAGUARO_NUMA_CARD`, off by default) ports PolyStrata's PR 607 -
+their engine/src/poly/cpu_topology.hpp's GPU-node decision helpers and engine/src/poly/engine.cpp's stay_near GPU-node
+half - into engines/qfn (include/strata/platform/gpu_numa.hpp, src/platform/numa_cpus.cpp's
+numa_allowed_cpus_by_node, src/program/generate.cpp's bind block); MIT License, Copyright (c) the PolyStrata
+contributors - https://github.com/simplexai-labs/PolyStrata. Their page-cache branch is not ported (this tree has no
+stay_near's expert spans to sample). The files name their source at the top. Contributing branch:
+saguaro/q1-port-numa-gpu-affinity.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
