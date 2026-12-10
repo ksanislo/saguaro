@@ -38,9 +38,13 @@ struct df2_q4_block {
 static_assert(sizeof(df2_q4_block) == 18 && offsetof(df2_q4_block, qs) == 2, "the Q4_0 block is 18 bytes");
 
 /// A rounded multiply that no compiler contracts into an FMA (the device's __fmul_rn; the host's plain multiply,
-/// with the test translation unit compiled -ffp-contract=off).
+/// with the test translation unit compiled -ffp-contract=off).  A HIP build takes the __fmul_rn form on its device
+/// AND host passes: ROCm's headers carry the CUDA-compat name in both (the engine's HIP-compiled kernels use it
+/// unguarded - native_ple_postops.cu, verify_kernels.cu, s2_expert_grouped.cu), and clang otherwise contracts an
+/// inlined a*b + c pair into one FMA, which moves a code at a tie - the class the HIP build's -ffp-contract=off
+/// on elementwise.cu / quantize_act.cu keeps apart (CMakeLists.txt's strata_kernels block).
 STRATA_HD inline float df2_mul_rn(float a, float b) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIPCC__)
     return __fmul_rn(a, b);
 #else
     return a * b;
@@ -49,7 +53,7 @@ STRATA_HD inline float df2_mul_rn(float a, float b) {
 
 /// The rounded add above's partner.
 STRATA_HD inline float df2_add_rn(float a, float b) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIPCC__)
     return __fadd_rn(a, b);
 #else
     return a + b;
