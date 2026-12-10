@@ -56,9 +56,11 @@ probe PATH, the reserve and the sm_86 arch bugs; docs/TROUBLESHOOTING.md carries
                 not on the console's PATH) fails this step with the code decoded
   update-running the stock update replacing a running engine: the engine file is held with a handle that carries
                 exactly the lock a running .exe does (a write-open refused, a rename allowed - no process runs the
-                engine, which would need a GPU, a model and a server), the stamp's src staled so the update must
-                rebuild it, and saguaro.py --update --config <the gate's own config> must replace the held engine
-                through the file-in-use rule (the one from before aside as <exe>.update-running) and exit 0
+                engine, which would need a GPU, a model and a server), the stamp's src staled and an engine source
+                touched so the update must rebuild it and its link must reach the held file, and saguaro.py
+                --update --config <the gate's own config> must replace the held engine through the file-in-use rule
+                (the one from before aside as <exe>.update-running) and exit 0 - a ref without the rule fails here
+                (the link cannot write the held file; the update rolls back)
   served-smoke, monitor, page, restart-saves, load
                 the model steps - the same steps the Linux hosts run, with the install's own commands - SKIP
                 (and pass) while nvidia-smi does not answer: they apply once the VM gets a GPU.  Each prints its
@@ -329,15 +331,39 @@ def _psq(s) -> str:
 
 
 def _win_venv() -> str:
-    """The .venv bootstrap, START-SAGUARO.bat's own (:findpy + :venv): the py launcher, else python on PATH."""
-    return """if (-not (Test-Path ".venv\\Scripts\\python.exe")) {
-  if (Get-Command py -ErrorAction SilentlyContinue) { & py -3 -m venv .venv }
-  elseif (Get-Command python -ErrorAction SilentlyContinue) { & python -m venv .venv }
-  else {
-    Write-Output "no Python 3.10+ on this PC: install it (winget install -e --id Python.Python.3.12 --scope user), then run the gate again"
+    """The .venv bootstrap, START-SAGUARO.bat's own: its repair of a .venv from an earlier run that failed
+    half-way (a python but no pip), its :findpy pick of a working 64-bit Python 3.10+ - the py launcher, then
+    python on PATH (the probe rejects the Microsoft Store stub and a too-old one), then the per-user folders -
+    and its :venv create.  Nothing is pip-installed here: saguaro.py installs what the run needs into the .venv
+    itself (the bat pip-installs nothing before a run either)."""
+    return """if (Test-Path ".venv\\Scripts\\python.exe") {
+  # a .venv from an earlier run that failed half-way has a python but no pip: start it again (the bat's repair)
+  & ".venv\\Scripts\\python.exe" -m pip --version *> $null
+  if ($LASTEXITCODE -ne 0) { Remove-Item -Recurse -Force ".venv" }
+}
+if (-not (Test-Path ".venv\\Scripts\\python.exe")) {
+  $pyExe = $null
+  $pyPre = @()
+  if (Get-Command py -ErrorAction SilentlyContinue) {
+    & py -3 -c "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" *> $null
+    if ($LASTEXITCODE -eq 0) { $pyExe = "py"; $pyPre = @("-3") }
+  }
+  if (-not $pyExe -and (Get-Command python -ErrorAction SilentlyContinue)) {
+    & python -c "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) and sys.maxsize > 2**32 else 1)" *> $null
+    if ($LASTEXITCODE -eq 0) { $pyExe = "python" }
+  }
+  if (-not $pyExe) {
+    foreach ($v in "313", "312", "311", "310") {
+      $cand = Join-Path $env:LOCALAPPDATA "Programs\\Python\\Python$v\\python.exe"
+      if (Test-Path $cand) { $pyExe = $cand; break }
+    }
+  }
+  if (-not $pyExe) {
+    Write-Output "no 64-bit Python 3.10+ on this PC: install it (winget install -e --id Python.Python.3.12 --scope user), then run the gate again"
     exit 1
   }
-  if (-not (Test-Path ".venv\\Scripts\\python.exe")) { Write-Output "the .venv was not created"; exit 1 }
+  & $pyExe @($pyPre + @("-m", "venv", ".venv"))
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path ".venv\\Scripts\\python.exe")) { Write-Output "the .venv was not created"; exit 1 }
 }
 """
 
@@ -394,7 +420,7 @@ def _win_config_pick(a) -> str:
             '$CFG = (Get-ChildItem "$BETA\\saguaro-*.json" -ErrorAction SilentlyContinue |\n'
             '        Where-Object { $_.Name -ne "saguaro-bench.json" } |\n'
             '        Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName\n'
-            'if (-not $CFG) { Write-Output "no run config (saguaro-*.json) in $BETA: the beta install is not set up"; exit 1 }\n')
+            'if (-not $CFG) { Write-Output "no run config (saguaro-*.json) in $BETA: the beta install is not set up - the setup step stops before the model download on purpose; run saguaro.py --setup --model qwen4 --download-model once, then run the gate again"; exit 1 }\n')
 
 
 def _win_server_up(a) -> str:
@@ -539,6 +565,7 @@ if ($bad.Count -gt 0) {
   exit 1
 }
 Write-Output "the engine is built: $exe (the stamp's archs: $($stamp.archs -join ','))"
+exit 0
 """
 
 
@@ -611,9 +638,11 @@ def _step_update_running_win(ref: str, beta: str) -> str:
     the engine file with a handle that carries exactly the lock a running .exe does for the two things the rule
     does to it (a write-open refused, a rename allowed): no process runs the engine - that would need a GPU, a
     model and a server - but what the rule interacts with is the file's lock, not the process.  The stamp's src
-    is staled so the update must rebuild the engine: the aside rule's moment is the rebuild that follows, the
-    only way to tell the rule works from a build that never touched the locked file.  (A failed rebuild rolls
-    the update back: the engine from before comes back and the stamp with it.)"""
+    is staled and an engine source touched, so the update must rebuild the engine and its link must reach the
+    held file: the aside rule's moment is the rebuild that follows, the only way to tell the rule works from a
+    build that never touched the locked file (a ref without the rule fails here: the link cannot write the held
+    file, and the update rolls back).  (A failed rebuild rolls the update back: the engine from before comes
+    back and the stamp with it.)"""
     return (f"BETA={_psq(beta)}\n"
             f"$env:GATE_REF = {_psq(ref)}\n"
             + "Set-Location $BETA\n"
@@ -632,6 +661,12 @@ $stamp = Get-Content $stampPath -Raw | ConvertFrom-Json
 if (-not $stamp) { Write-Output "no build stamp ($stampPath): the setup step builds the engine"; exit 1 }
 $stamp.src = "0000000000000000000000000000000000000000"   # staled on purpose: the update must rebuild
 [System.IO.File]::WriteAllText((Resolve-Path $stampPath).Path, ($stamp | ConvertTo-Json -Depth 6))
+# an engine source touched, so the rebuild has something to do: the checkout is already at the ref the setup
+# built, and without a changed source ninja finds nothing to do and never relinks - the held file never reached
+$units = @(Get-ChildItem "engines\\qfn\\src" -Recurse -File -ErrorAction SilentlyContinue |
+  Where-Object { $_.Extension -in ".c", ".cc", ".cpp", ".cu" })
+if ($units.Count -eq 0) { Write-Output "no engine sources under engines\\qfn\\src: the update has nothing to rebuild"; exit 1 }
+foreach ($u in $units) { $u.LastWriteTime = Get-Date }
 $rc = 0
 try {
   Write-Output "the stock update with the engine file held (a write-open refused, a rename allowed - the lock a running .exe carries)"
@@ -644,6 +679,7 @@ if ($rc -ne 0) { exit $rc }
 $aside = "$exe.update-running"
 if (Test-Path $aside) { Write-Output "the engine from before is aside ($aside) - a leftover the next --update clears when nothing holds it" }
 Write-Output "the update replaced the held engine: the new one is at $exe"
+exit 0
 """)
 
 
