@@ -81,5 +81,10 @@ numa_allowed_cpus_by_node, src/program/generate.cpp's bind block); MIT License, 
 contributors - https://github.com/simplexai-labs/PolyStrata. Their page-cache branch is not ported (this tree has no
 stay_near's expert spans to sample). The files name their source at the top. Contributing branch:
 saguaro/q1-port-numa-gpu-affinity.
+The Turing int8 prompt path for Qwen4's IQ packs (engines/qfn/src/prefill/moe_fused_iq.cu, SAGUARO_PF_FUSED_SM75)
+is an idea port of PolyStrata's commit 097a4628a (PR #340, "Turing int8 prompt products for Qwen4"): the codebook
+formats' gate/up on the int8 tensor cores at 2 warps a row. PolyStrata is MIT (Copyright (c) 2026 Niko1221 and the
+Strata contributors / VecSzn and the PolyStrata contributors - https://github.com/simplexai-labs/PolyStrata); the
+kernels are this project's own - the source commit is not reachable from this tree, so no code was copied.
 
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
