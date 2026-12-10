@@ -67,6 +67,32 @@ namespace maya::core {
 namespace gb = maya::kernels::glmb;
 namespace mmq = maya::prefill::mmq;
 
+#if !defined(MAYA_USE_HIP)
+namespace {
+// X16 rows (ldx apart) -> FP32 rows (cols apart): mmq::quantize reads floats
+__global__ void pmmq_f16_to_f32(const __half* __restrict__ x, int ldx, float* __restrict__ y, int cols, int rows) {
+    const int64_t n = (int64_t) rows * cols;
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = __half2float(x[(i / cols) * ldx + i % cols]);
+}
+// the one "expert"'s activation rows: [0, n)
+__global__ void pmmq_bounds(int32_t* b, int n) {
+    b[0] = 0;
+    b[1] = n;
+}
+// SAGUARO_GLM_PASCAL_MMQ: unset or 0 = off (the dequant-to-FP16 + cuBLAS path reads the prompt), 1 = the quantized
+// weights through MMQ (dp4a) on any GPU (A/B).  Upstream defaults it on below compute capability 7.0 (Pascal: no
+// tensor cores, FP32 cuBLAS vs dp4a MMQ); here it is opt-in until the P40 A/B grades it
+bool pascal_mmq_on() {
+    static const int mode = [] {
+        const char* v = getenv("SAGUARO_GLM_PASCAL_MMQ");
+        return v ? std::atoi(v) : 0;
+    }();
+    return mode > 0 && mmq::built();
+}
+}  // namespace
+#endif
+
 namespace {
 
 // the RAM free now (MemAvailable and ZFS's reclaimable ARC; Windows: the smaller of free RAM and free commit), 0 when
@@ -2278,6 +2304,60 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
         if (S->lt) S->lt->rebind(S->w16, S->w16_elems, S->ws, S->ws_bytes);
 #endif
+
+#if !defined(MAYA_USE_HIP)
+        // Pascal: the quantized weight through MMQ (dp4a) as one "expert" every row goes to, instead of
+        // dequant-to-FP16 + cuBLAS in FP32.  X16 is widened back to FP32 for the quantizer (pmmq_f16_to_f32).
+        if (beta == 0.0f && Tn > 0 && S->mq && S->iota && w.type != gf::kTypeBF16 &&
+            w.type != maya::kernels::exl3::kTypeEXL3 && mmq::supported(w.type) && Kd % 256 == 0 &&
+            pascal_mmq_on()) {
+            uint8_t* base = (uint8_t*) S->w16;   // (free on this path: no FP16 weight slices)
+            const size_t cap = (size_t) S->w16_elems * sizeof(uint16_t);
+            const auto al = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+            const size_t head = 256;   // the bounds pair
+            // (q8 sized for 128 rows more than the tile: MMQ reads whole row tiles)
+            const auto need = [&](int t) {
+                return head + al((size_t) t * Kd * sizeof(float)) + al(mmq::q8_bytes((int64_t) t + 128, Kd));
+            };
+            int tb = Tn;
+            while (tb >= 64 && need(tb) > cap) tb /= 2;
+            if (tb >= 64) {
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "glm prefill: CUDA%d quantized dense projections through MMQ "
+                                         "(SAGUARO_GLM_PASCAL_MMQ=0: cuBLAS)\n", dev_);
+                int32_t* bounds = (int32_t*) base;
+                float* xf = (float*) (base + head);
+                void* xq = base + head + al((size_t) tb * Kd * sizeof(float));
+                for (int t0 = 0; t0 < Tn; t0 += tb) {
+                    const int tn = std::min(tb, Tn - t0);
+                    const int64_t n = (int64_t) tn * Kd;
+                    const int blocks = (int) std::min<int64_t>((n + 255) / 256, 4096);
+                    pmmq_f16_to_f32<<<blocks, 256, 0, (cudaStream_t) s>>>(
+                        (const __half*) X16 + (size_t) t0 * ldx, ldx, xf, Kd, tn);
+                    pmmq_bounds<<<1, 1, 0, (cudaStream_t) s>>>(bounds, tn);
+                    mmq::quantize(xf, nullptr, xq, w.type, Kd, Kd, tn, s);
+                    mmq::Product p;
+                    p.w = w.q;
+                    p.type = w.type;
+                    p.w_rows = N;
+                    p.w_cols = Kd;
+                    p.expert_bytes = mmq::matrix_bytes(w.type, N, Kd);
+                    p.n = 1;
+                    p.xq = xq;
+                    p.bounds = bounds;
+                    p.ids = S->iota;   // (identity: dst row = activation row)
+                    p.total_rows = tn;
+                    p.max_rows = tn;
+                    p.dst = Y + (size_t) t0 * ldy;
+                    p.ld_dst = ldy;
+                    S->mq->run(p, s);
+                }
+                return;
+            }
+        }
+#endif
+
         // an EXL3 weight: reconstructed in slices of whole 128-row output rotation blocks (at a sub-batch's 1-2K rows
         // the decode once + cuBLAS beat exl3::gemm_rows, which decodes again for every 32 rows: KDA projections 2.3 vs
         // 3.3 s over 9 GPUs for a 6.4K-token prompt)
