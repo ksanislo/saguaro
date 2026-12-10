@@ -56,6 +56,16 @@ bool device_summary(int ordinal, std::string& name, std::string& detail);
 void set_primary_device(int ordinal);
 int primary_device();
 
+// SAGUARO_CUDA_STACK_BYTES (CUDA builds): the per-thread kernel stack limit, in bytes, for device `ordinal` -
+// Strata PR 9092 + #8973's opt-in, ported.  The driver's default stands unless the variable names a positive
+// byte count; the limit is then raised on that device's context, once per device (later calls are cheap).  A
+// kernel whose compiled stack frame is larger than the limit fails at launch (an out-of-resources error), so
+// the value must be at or above the engine's largest frame - docs/SETTINGS.md names what the engines compile
+// to.  The limit changes no kernel's arithmetic: output bits are identical either way.  HIP and Metal builds
+// have nothing to set here (the wave's scratch size is fixed at compile time) and say so once if the variable
+// is set.
+void apply_stack_limit(int ordinal);
+
 // Throws when there is no CUDA device.  The engine targets sm_120 specifically and must say so rather than
 // run slowly on something else: `CMakeLists.txt` already refuses to COMPILE for another architecture, and
 // this is the matching check at run time (a binary can be carried to a different machine).

@@ -91,6 +91,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
     // HIP has no cudaInitDevice equivalent; retain its default scheduling policy.
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
+    apply_stack_limit(device);   // SAGUARO_CUDA_STACK_BYTES: the helper card's stack limit before its kernels launch
     size_t free_bytes = 0, total_bytes = 0;
     if (!check(cudaMemGetInfo(&free_bytes, &total_bytes), "preflight free memory", err, device)) return false;
     free_gib = (double) free_bytes / 1073741824.0;
