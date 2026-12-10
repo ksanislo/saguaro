@@ -285,6 +285,19 @@ inline int64_t pin_cap_share(int64_t left, int64_t keep, int64_t planned, int64_
     return (int64_t) (f * (double) n);
 }
 
+// Whether the RAM tier's pin goes through the registered path (mmap, fault-in, cudaHostRegister - glm_fast_path's
+// numa_pinned) rather than the driver's pinned allocator (cudaHostAlloc, hipHostMalloc under HIP).  Two or more NUMA
+// nodes register as they always have - the placement across them is the point.  One node: AMD's Linux registers too,
+// because the allocator's pages count against TTM's page limit (half the RAM by default), past which the kernel swaps
+// them out - a 69 GB pool on a 91 GB RX 9070 XT box swapped in and out at 100-400 MB/s (src/mm3/mm3_model.cu's note;
+// registered memory stays out of that accounting, which is why mm3 defaults to it on AMD Linux) - while NVIDIA's
+// allocator is sound on one node and stays, its builds byte-identical.  `hip`: the build's MAYA_USE_HIP.  `nodes`:
+// the machine's NUMA node count, 0 when sysfs does not say.  `numa_off`: the operator's refusal (SAGUARO_GLM_NUMA=0).
+inline bool tier_registers(bool hip, int nodes, bool numa_off) {
+    if (numa_off) return false;
+    return nodes >= 2 || (hip && nodes == 1);
+}
+
 // The shared GPU memory a Windows APU's RAM tier leaves free above it and what is pinned after it (glm_fast_path's
 // apu_shared_room): an eighth of Windows' shared GPU memory limit, 1 to 4 GB, in whole 256 MB.  With the prompt
 // path's buffers in place (a GLM-5.3 quant the batched prompt path now covers) a Radeon 8065S (15.84 GB limit) failed
