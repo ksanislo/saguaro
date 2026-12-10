@@ -54,6 +54,8 @@ REVIEW: dict[str, str] = {
     "SAGUARO_BATCH_READS_DECODE_SHARE": 'inert: there are no slots decoding beside the reads',
     "SAGUARO_BATCH_READS_DECODE_WINDOWS": 'inert: there are no slots decoding beside the reads',
     "SAGUARO_BATCH_READS_MAX": 'inert: br_max is forced 0',
+    "SAGUARO_BATCH_SLOT_RECLAIM": 'inert: --repeatable pins batch 0, so no batch slot sessions exist whose VRAM '
+                                  'could be reclaimed',
     "SAGUARO_ELASTIC_IDLE": 'forced off: an idle slot never parks its conversation or gives VRAM back (elastic_idle_env)',
     "SAGUARO_ELASTIC_IDLE_FAST_S": 'inert: SAGUARO_ELASTIC_IDLE is forced off',
     "SAGUARO_ELASTIC_IDLE_S": 'inert: SAGUARO_ELASTIC_IDLE is forced off',
