@@ -61,6 +61,7 @@
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/sampler.hpp"
 #include "maya/platform/dedicated.hpp"
+#include "maya/platform/host_ram.hpp"
 #include "maya/platform/saguaro_env.hpp"
 using maya::platform::saguaro_env;
 #include "maya/platform/idle_gate.hpp"
@@ -132,7 +133,10 @@ size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 // kernel can still give back - so the free is MemAvailable less DS4_UMA_HEADROOM_GIB (6) when that is larger, and
 // every budget read from it (the experts' placement, the vision tower's room) sees it.  A discrete GPU, HIP and
 // Windows: the driver's figures, as before
-uint64_t ram_avail();
+// the RAM under mem_info's figures: MemAvailable and the reclaimable ZFS ARC, capped by the cgroup limits of a
+// container or a systemd slice (port-cgroup-free-mem: maya::platform::host_ram.hpp, the one helper); `paths`
+// points the helper at a fixture
+uint64_t ram_avail(const maya::platform::RamProbePaths& paths = {});
 cudaError_t mem_info(size_t* free_b, size_t* total_b) {
     const cudaError_t e = cudaMemGetInfo(free_b, total_b);
 #if !defined(_WIN32) && !defined(MAYA_USE_HIP)
@@ -299,9 +303,10 @@ uint64_t zfs_arc_reclaimable() {
     }
     return have_size && have_floor && size > floor ? size - floor : 0;
 }
-// the RAM this process can still get: MemAvailable, and below it the tightest cgroup v2 limit on the way to the root
-// (its limit less what is charged, the page cache counted as free: the kernel takes it back); ~0: not known
-uint64_t ram_avail() {
+// the RAM this process can still get: MemAvailable (and the reclaimable ZFS ARC under it), and below that the room
+// under the cgroup limits of this group and its ancestors - v2 and v1 (its limit less what is charged, the page
+// cache counted as free: the kernel takes it back); ~0: not known
+uint64_t ram_avail(const maya::platform::RamProbePaths& paths) {
 #if defined(_WIN32)
     return os::ram_avail();
 #endif
@@ -320,30 +325,12 @@ uint64_t ram_avail() {
         const uint64_t ceiling = total != 0 ? total : ~uint64_t{0};
         avail += std::min(zfs_arc_reclaimable(), ceiling > avail ? ceiling - avail : 0);
     }
-    std::string cg = read_file("/proc/self/cgroup");   // "0::/user.slice/..."
-    const size_t at = cg.find("0::");
-    if (at == std::string::npos) return avail;
-    cg = cg.substr(at + 3);
-    cg = cg.substr(0, cg.find('\n'));
-    for (;;) {
-        const std::string dir = "/sys/fs/cgroup" + (cg == "/" ? std::string() : cg);
-        const std::string mx = read_file(dir + "/memory.max");
-        if (!mx.empty() && mx.compare(0, 3, "max") != 0) {
-            const uint64_t lim = std::strtoull(mx.c_str(), nullptr, 10);
-            const uint64_t cur = std::strtoull(read_file(dir + "/memory.current").c_str(), nullptr, 10);
-            uint64_t file = 0;
-            std::istringstream st(read_file(dir + "/memory.stat"));
-            std::string k;
-            uint64_t v = 0;
-            while (st >> k >> v)
-                if (k == "file") file = v;
-            const uint64_t used = cur > file ? cur - file : 0;
-            avail = std::min(avail, lim > used ? lim - used : 0);
-        }
-        if (cg.empty() || cg == "/") break;
-        const size_t sl = cg.rfind('/');
-        cg = sl == 0 || sl == std::string::npos ? "/" : cg.substr(0, sl);
-    }
+    // (port-cgroup-free-mem: the room under this group's limits and those of each ancestor - v2 and v1, the
+    // tightest winning - caps what this process may use; the helper credits the reclaimable file cache, as this
+    // reader's memory.stat walk always did)
+    if (const auto room = maya::platform::cgroup_headroom_bytes(paths, /*credit_file_cache=*/true);
+        room && (avail == ~uint64_t{0} || *room < avail))
+        avail = *room;
     return avail;
 }
 
