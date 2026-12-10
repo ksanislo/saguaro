@@ -6228,8 +6228,7 @@ int main(int argc, char** argv) {
     // SAGUARO_NUMA_CARD=1 (opt-in; port of PolyStrata PR 607's GPU-node bind): THIS thread - the one that drives and
     // launches the cards - bound to the NUMA node the cards hang off, before the expert arena, the CPU pool and every
     // later thread exists: they inherit this mask, so the arena's loaders first-touch their pages on the card's node
-    // and the driver's callback thread warms up beside it (0.1.43.1's warm-up above runs under it once the pool is
-    // up).  The decision is gpu_numa.hpp's - every participating card on ONE node (a layer split, the helper caches,
+    // and the driver's callback thread warms up beside it (0.1.43.1's warm-up below runs under it, before the pool).  The decision is gpu_numa.hpp's - every participating card on ONE node (a layer split, the helper caches,
     // the P2P peer included: cards across nodes stay unbound), the node allowed by Mems_allowed_list, holding at
     // least one of the process's CPUs - and every refusal is a no-op.  The pool's workers still pin themselves to
     // their own cores (SAGUARO_NUMA_POOL/SPLIT place them; the split's own decision is the pool's), so `threads` is
