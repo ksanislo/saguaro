@@ -37,8 +37,12 @@ What the setup writes as `saguaro-ernie55.json` (and `run-saguaro-ernie55.sh`), 
 `generation_config.json`): without it the server samples with top_p 1.0, and the long tail sends answers off course.
 The OpenAI and Anthropic endpoints, thinking on and off (`reasoning_effort` low / medium / high, or none; rendered by
 Baidu's own encoder, `serve/ernie55_encoding.py`) and tool calls work as for the other models. An answer ends at
-`<|ernie:im_end|>` or `<|ERNIE_MASK|>` (the card's two end tokens). One GPU, text only, one request at a time; the
-DSpark drafter, the n-gram lookup drafter, `--threads` and tensor parallel are off for this model.
+`<|ernie:im_end|>` or `<|ERNIE_MASK|>` (the card's two end tokens). One GPU a layer, not one card in all: `--tp`
+stays 1 (no tensor parallel; the engine turns a `--tp` above 1 down at the preflight), and the config's `"gpu"` list
+may name several cards, the layers splitting over them - that works and is intended (the 2x Tesla P40 split in §6:
+the reads unchanged, decode 12-17% over the x8 card alone from the ~9x experts in VRAM, 5,422 against ~600 on one
+card).  Text only, one request at a time; the DSpark drafter, the n-gram lookup drafter, `--threads` and tensor
+parallel are off for this model.
 
 - **Contexts up to 1M on elastic caches**: the caches cost what a conversation writes, not what `--max-context`
   says (§4, `SAGUARO_DS4_ELASTIC_CONV`): a pool a card (`SAGUARO_DS4_ELASTIC_BUDGET_MB`, 256 by default) backs a conversation's
