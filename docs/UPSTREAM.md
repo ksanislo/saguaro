@@ -79,6 +79,9 @@ and 5 apply to the parts a triage takes, not to whole releases.
 | Date | Newest PR checked | PR list fetched | PRs | Report |
 |---|---|---|---|---|
 | 2026-11-24 | #1236 | 2026-11-24 23:38 UTC (16:38 MST) | 143 open | `docs/triage/TRIAGE-upstream-prs-20261124.md` |
+| 2026-12-07 | #1608 | 2026-12-07 | 224 open (158 new/updated since 11-24) | `REPORT-up-maya-1207.md` (survey) + `REPORT-up1-upstream-intake-14.md` (up1's audit) |
 
-Next pass, from the last row: `gh pr list -R mw00/project-maya --state open --search "updated:>2026-11-24T23:38:25Z"`
+Next pass, from the last row: `gh pr list -R mw00/project-maya --state open --search "updated:>2026-12-07"`
 (new PRs and older ones changed since; a PR merged or closed since arrives with the next release intake).
+
+The 12-07 row is the up-maya-1207 intake survey (453 upstream commits v1.1.90..origin/main and the 224 open PRs, each graded ALREADY-HAVE / NOT-APPLICABLE / PORT / LATER / IDEA with a top-10 PORT-candidate ranking; the qwen4moe engine's 211 commits are under the Project Maya Attribution License 1.0, so IDEA-only and no code crosses). up1's follow-up audit of the 12-05 intake plan's 26 takes (12-09) found 23 already IN the tree, 2 not-applicable / already-have on a different architecture (#1497 session cache, #1466 prompt memo), and the rest (Inkling's AMD kernels bl46/bl47, the CPU-lane self-tuning bl49) already on saguaro/int-135, the pending 1.3.5 integration; re-porting those onto dev would duplicate reviewed code and fight that merge. Both reports are REPORT-* task files, not carried in the tree; per the house rule they drop from the tree at merge and stay recoverable from history, on saguaro/q1-up-maya-1207 and saguaro/q1-up1-upstream-intake-14.
