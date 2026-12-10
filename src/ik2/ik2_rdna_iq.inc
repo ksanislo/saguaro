@@ -67,19 +67,11 @@ __host__ __device__ constexpr int rq_rd(int t) { return t == kNVFP4 ? RQ_NV_ROWS
 struct RqRaw {   // a sub-block's words - IQ1_S a: qs, b: qh | IQ2_XXS a: the 4 grid bytes, b: signs and scale | c: d
     uint32_t a, b, c;   // NVFP4 a, b: the 16 codes, c: the block's four scales
 };
-// four bytes as a uint32 from any address, two as a uint32 (the odd block sizes - 50, 66 - put a row at any
-// alignment).  (This tree's ik2_kernels.cu has no ld4u / ld2u of its own: the row dots read their blocks through
-// __ldg on aligned words only.  Under HIP a memcpy load is one instruction wherever the bytes lie.)
-__device__ __forceinline__ uint32_t ld4u(const uint8_t* p) {
-    uint32_t v;
-    __builtin_memcpy(&v, p, 4);
-    return v;
-}
-__device__ __forceinline__ uint32_t ld2u(const uint8_t* p) {
-    uint16_t v;
-    __builtin_memcpy(&v, p, 2);
-    return v;
-}
+// (ld4u / ld2u - four bytes as a uint32, two as a uint32, from any address; the odd block sizes - 50, 66 - put a
+// row at any alignment - are ik2_kernels.cu's own, defined above this include in the same anonymous namespace:
+// under MAYA_USE_HIP both are the memcpy load these rows need, one instruction wherever the bytes lie.  ik2_kernels.cu
+// gained them with the restored generic IQ1_S / IQ2_XXS decoding; this file's own copies went with the int-136 merge
+// that brought those in - two definitions of one name in one namespace is a redefinition.)
 template <int TY>
 __device__ __forceinline__ RqRaw rq_load(const uint8_t* row, int sb) {
     if constexpr (TY == kNVFP4) {
