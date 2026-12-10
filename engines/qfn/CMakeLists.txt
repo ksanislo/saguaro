@@ -2519,10 +2519,12 @@ if(SAGUARO_NATIVE_EXPERTS)
       message(FATAL_ERROR "The selected GGML source is missing the ggml-cuda MMQ sources: ${_strata_mmq}")
     endif()
     # Aurora: moe_fused.cu's gfx11 and moe_fused_iq.cu's gfx11 / gfx12 WMMA kernels for the prompt experts (opt-in SAGUARO_PF_FUSED=1)
-    # the dp4a tiles are CUDA-only; the HIP build compiles their stubs (active() is false), which is what moe_mmq.cu links against
+    # the dp4a tiles are CUDA-only - the P40's (sm_61) int8 path.  The HIP build leaves them out: strata_mmq does not
+    # take the hip_compat shim the tiles' headers need (__dp4a / __nanosleep / __forceinline__), and the path is
+    # Pascal-only anyway, so moe_mmq.cu's dp4a calls sit behind the same #if !defined(GGML_USE_HIP) guard its
+    # NVFP4 paths already use.
     set(_strata_mmq_sources
       src/prefill/moe_mmq.cu
-      src/kernels/cuda/dp4a_mmq.cu
       src/prefill/moe_fused.cu
       src/prefill/moe_fused_iq.cu
       src/prefill/moe_fused_iq_qwen4.cu
