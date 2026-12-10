@@ -37,8 +37,12 @@ What the setup writes as `saguaro-ernie55.json` (and `run-saguaro-ernie55.sh`), 
 `generation_config.json`): without it the server samples with top_p 1.0, and the long tail sends answers off course.
 The OpenAI and Anthropic endpoints, thinking on and off (`reasoning_effort` low / medium / high, or none; rendered by
 Baidu's own encoder, `serve/ernie55_encoding.py`) and tool calls work as for the other models. An answer ends at
-`<|ernie:im_end|>` or `<|ERNIE_MASK|>` (the card's two end tokens). One GPU, text only, one request at a time; the
-DSpark drafter, the n-gram lookup drafter, `--threads` and tensor parallel are off for this model.
+`<|ernie:im_end|>` or `<|ERNIE_MASK|>` (the card's two end tokens). One GPU a layer, not one card in all: `--tp`
+stays 1 (no tensor parallel; the engine turns a `--tp` above 1 down at the preflight), and the config's `"gpu"` list
+may name several cards, the layers splitting over them - that works and is intended (the 2x Tesla P40 split in §6:
+the reads unchanged, decode 12-17% over the x8 card alone from the ~9x experts in VRAM, 5,422 against ~600 on one
+card).  Text only, one request at a time; the DSpark drafter, the n-gram lookup drafter, `--threads` and tensor
+parallel are off for this model.
 
 - **Contexts up to 1M on elastic caches**: the caches cost what a conversation writes, not what `--max-context`
   says (§4, `SAGUARO_DS4_ELASTIC_CONV`): a pool a card (`SAGUARO_DS4_ELASTIC_BUDGET_MB`, 256 by default) backs a conversation's
@@ -149,3 +153,49 @@ One RTX 5070 (12 GB), an RX 6700 (10 GB), an EPYC 7302 (16 cores) with 128 GB of
 | A 12.4k-token prompt | | 283 tok/s |
 | Decode, the RTX 5070 alone | 17.5-19.8 tok/s | 17.3-20.4 tok/s |
 | Decode with the RX 6700 (2977 experts, 9.7 GB: 44% of the profile's picks) | | 20.4-21.5 tok/s |
+
+Reported by users, not by us - their numbers, as they reported them (Saguaro 1.3.4, 372b3e413 + the one-line
+[#7](https://github.com/ksanislo/saguaro/issues/7) fix, ERNIE-5.5-Flash Maya-M at 131072): a 2x Tesla P40 24 GB box
+(driver 580.95.05; GPU0 on PCIe 3.0 x8, GPU1 on x16, no P2P between them), 2x Xeon E5-2697 v2 (AVX only, no AVX2 or
+FMA), 200 GB of RAM in an LXC container, models on a PCIe 4.0 NVMe running at 3.0.
+
+**One card** ([#12](https://github.com/ksanislo/saguaro/issues/12), Bg983HjPD992), `--bench` on GPU0 (the x8 card):
+decode **11.5** tok/s (11.2-11.8), prompts **76** (2K) / **63** (8K) tok/s; the bench line says 128K DSpark, 33% of
+drafts accepted (this page says ERNIE drafts nothing - the reporter flagged the same discrepancy in the issue).  The
+94K-token document read at 56.7 tok/s (chunk 8192, about 28 minutes, no error); two 35-37K-token code reviews wrote
+about 9.3 tok/s on GPU0.  Prompt reads by card and `--prefill-chunk` (one 35K-token prompt, then a 94K-token one, a
+fresh slot folder each):
+
+| Card | Chunk | 35K prompt | 94K prompt |
+| --- | ---: | ---: | ---: |
+| GPU0 (x8) | 2048 | 51 tok/s | - |
+| GPU1 (x16) | 2048 | 60 tok/s | - |
+| GPU1 (x16) | 4096 | 64.5 tok/s | 54.8 tok/s |
+| GPU1 (x16) | 8192 | 67.0 tok/s | 56.7 tok/s |
+| GPU1 (x16) | 16384 | 66.9 tok/s | 56.7 tok/s |
+
+VRAM free stayed at 0.9 GB at every chunk size; 8192 is where reading stops improving on this box (the setup writes
+2048).
+
+**The layer split over both cards** (`"gpu": [0, 1]`; layers 0-22 on GPU0, 23-42 on GPU1; 5,422 experts held in VRAM
+against about 600 on one card) ([#9](https://github.com/ksanislo/saguaro/issues/9), Bg983HjPD992):
+
+| Configuration | Prompt read, 35K tokens | `--bench` decode | Decode in two 7-13K-token reviews |
+| --- | ---: | ---: | ---: |
+| GPU0 (x8), chunk 2048 | 51 tok/s | 11.5 tok/s | about 9.3 tok/s |
+| GPU1 (x16), chunk 2048 | 60 tok/s | - | - |
+| GPU1 (x16), chunk 8192 | 67 tok/s | - | - |
+| GPUs 0+1 layer split, chunk 8192 | 67 tok/s | 12.9 tok/s | 10.9 tok/s |
+
+Reading is unchanged by the split.  Decode is 12-17% faster than GPU0 alone (the x8 card); against GPU1 alone (x16)
+the split measured no faster - the split's extra ~4,700 experts in VRAM barely moved the CPU lane's share of expert
+calls (71.6 / 51.7 / 53.3% against 71.3 / 49.5 / 52.7% on the three answers; decode 10.2 / 11.3 / 10.6 tok/s against
+11.4 / 11.6 / 11.8; the routed experts held in RAM 16,123 / 87.7 GB against 20,863 / 112.9 GB), which suggests the
+expert profile already puts the hot experts on the card.  `--bench`'s own prompt figures read low on the split
+(9 tok/s at 2K, 8 at 8K, flagged "prompt reuse seen") where the direct 35K test read 67 - the bench's prompt
+figures, not the read (they were 76 / 63 on one card).  Greedy output (temperature 0, thinking off, 200 tokens): one
+card alone was not repeatable on two of four short prompts, so those say nothing; of the two that repeated, the math
+answer was identical on the split and the capital answer diverged at character 97 into a near-synonym wording - the
+last-bits drift CONTRIBUTING describes when experts move between CPU and GPU, not a fault.  The bench lines report
+81% of drafts accepted on the split against 33% on one card.  (`SAGUARO_DS4_PROF=1` and `SAGUARO_DS4_CPU_STATS=1`
+print zeros for every stage on ERNIE's decode path - the reporter's logs are attached in the issue.)

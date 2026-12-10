@@ -11,6 +11,7 @@ reading a prompt. Context size is not listed because elastic memory keeps it fro
 | **RX 9070 XT** 16 GB<br><sub>96 GB RAM</sub> | **~40** / 524<br><sub>UD-Q4_K_XL</sub><br>**15.0** / 418<br><sub>Q8_0</sub> | **113.0**<br><sub>UD-Q4_K_XL, beta engine, one conversation, ~900-token answers: 105.0 with the built-in older MTP, 113.0 and 109.6 with Unsloth's Dec 7 MTP</sub><br>**108.6** / 4438<br><sub>UD-Q4_K_XL, drafting (built-in MTP), v1.3.2-rc1</sub> |  | **14.6** / 729<br><sub>GSQ-RCO IQ2_XS</sub> | **5.0** / 113<br><sub>Maya-S</sub> | **19.3** / 377<br><sub>Maya-S IQ2_S</sub> | **37.5** / 1806<br><sub>Maya-S, 32K ctx; the read is a 2K prompt</sub> | **~71** / ~1670<br><sub>UD-Q4_K_XL</sub> |
 | **Tesla P40** 24 GB<br><sub>32 GB RAM</sub> | **17.8** / 411<br><sub>GSQ-RCO IQ3_S</sub> | **70.0** / 990<br><sub>UD-Q4_K_XL, drafting, v1.3.2-rc1</sub> | | | | | | |
 | **2x Tesla P40** 24 GB<br><sub>256 GB RAM</sub> | **30.8** / 302<br><sub>Q4_K_M</sub><br>**18.1** / 339<br><sub>Q8_0</sub> | **55.0** / 704<br><sub>Q8_0, drafting, v1.3.1 ([#4](https://github.com/ksanislo/saguaro/issues/4)); 984 reading with `--prefill-pipe 500`</sub> | | | | | | |
+| **2x Tesla P40** 24 GB<br><sub>200 GB RAM (an LXC container)</sub> | | | **19.5** / 179<br><sub>Maya-S24, 128K, MTP (88 % accepted), v1.3.4, both cards ([#10](https://github.com/ksanislo/saguaro/issues/10), Bg983HjPD992); 123 at 2K</sub><br>**12.2** / 155<br><sub>Maya-L, 128K, MTP (88 % accepted), v1.3.4, both cards ([#11](https://github.com/ksanislo/saguaro/issues/11), Bg983HjPD992); 97 at 2K</sub> | | | | | |
 | **Apple M2 Max**<br><sub>32 GB unified memory</sub> | **10.5** / 169<br><sub>GSQ-RCO IQ3_S</sub> | **62.0** / 635<br><sub>UD-IQ3_XXS, 256K, v1.3.2</sub><br>**17.2** / 317<br><sub>UD-Q4_K_XL, experts streamed from the SSD (14.4 GB arena), drafting with the Dec 7 MTP (86 % accepted), v1.3.4-rc2</sub> | | | | | | **35.9** / 442<br><sub>UD-Q4_K_XL, 64K, drafting</sub> |
 
 <sub>Writing: the median of three greedy 256-token answers (`./saguaro.sh --bench`). Reading: an 8K-token prompt.
@@ -25,7 +26,10 @@ older entry are v1.3.2-rc1 `--bench` runs (one engine, `saguaro-qfn`, for both Q
 entry a beta-engine run of ~900-token answers (one conversation, no 8K read), and the Mac's streamed entry a
 v1.3.4-rc2 `--bench` run. The Dec 7 MTP is the updated MTP draft layer (blk.40) in unsloth's 2026-12-07 re-upload of
 the GGUF; the built-in older MTP is the draft layer of the previous release's files. The Mac's Inkling cell, its
-resident Qwen4 cell and the cells with ~ come from [METAL.md](METAL.md) and the model pages, not from a BENCHMARKS.md row.</sub>
+resident Qwen4 cell and the cells with ~ come from [METAL.md](METAL.md) and the model pages, not from a BENCHMARKS.md
+row. The cells with a GitHub issue link are community runs: the reporter's machine and version, as the row and the
+cell say (the 200 GB 2x P40 row: GPU0 on PCIe 3.0 x8, GPU1 on x16, no P2P between them, an AVX-only Xeon pair,
+200 GB of RAM in an LXC container).</sub>
 
 **Intel Arc B580 12 GB** (upstream Project Maya's own measurement, v1.1.90's Arc preview: Inkling 2 Mini Maya-L,
 32K context, FP8 KV, oneMKL installed): **34.2** writing / **1043** reading tokens/s (1119 at 2K). No Saguaro machine
