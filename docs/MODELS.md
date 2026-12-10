@@ -480,7 +480,7 @@ what it measured is on its own page, [ERNIE55.md](ERNIE55.md).
 | --- | --- | --- |
 | [ERNIE-5.5-Flash-Preview · Maya-XS](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF) (experts IQ1_S) | 65 GB | NVIDIA (CUDA), Linux; one GPU; the engine's HIP build too, as DeepSeek's, though no AMD run of ERNIE is measured yet; the experts that do not fit in VRAM are read from RAM and the SSD |
 | [ERNIE-5.5-Flash-Preview · Maya-S](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF) (experts IQ2_XXS, FP8 dense) | 81 GB | the same, and the one measured: an RTX 5070 12 GB with 128 GB of RAM at 128K writes decode ~18-20 tok/s (~20.4-21.5 with an RX 6700 beside it) and prompts ~280-350 tok/s |
-| [ERNIE-5.5-Flash-Preview · Maya-M](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF) (experts IQ3_S) | 127 GB | the same; for a PC with about 150 GB of VRAM + RAM |
+| [ERNIE-5.5-Flash-Preview · Maya-M](https://huggingface.co/peasantsmith/ERNIE-5.5-Flash-Preview-Maya-GGUF) (experts IQ3_S) | 127 GB | the same; for a PC with about 150 GB of VRAM + RAM; measured on a Tesla P40: 11.5 tokens/s writing, prompts 76 / 63 at 2K / 8K, a 35K prompt read at 51-67 tok/s by card and chunk - and the layer split over two P40s writes 12.9 with the reads unchanged ([#12](https://github.com/ksanislo/saguaro/issues/12), [#9](https://github.com/ksanislo/saguaro/issues/9), Bg983HjPD992) |
 
 Text only, one request at a time; thinking on and off, tool calls, conversations kept.  Its context menu: 32768 to
 1048576 tokens - up to a 1M context on the elastic caches ([ERNIE55.md §4](ERNIE55.md)); past the trained reach the
