@@ -81,6 +81,24 @@ Available RAM, rather than installed RAM, determines how much can be cached.
 The engine reduces its RAM-tier allocation if ROCm cannot pin the requested
 amount.
 
+On AMD's Linux the RAM tier pins through the registered path - mapped, faulted
+in and registered (`cudaHostRegister`) - on single-node machines too; hosts of
+two or more NUMA nodes registered as always, and NVIDIA builds are unchanged.
+`SAGUARO_GLM_NUMA=0` still refuses, and a registration the driver refuses falls
+back to the allocator as before. The registered path matters on AMD because the
+allocator's pages count against the kernel's pinned-memory limit - TTM's, half
+the RAM by default - past which they are swapped out: measured on an RX 9070 XT
+box with 91 GB of RAM, a 69 GB tier pinned through the allocator swapped at
+100-400 MB/s and the start never became ready. The pin's log line says
+`arena pin ... cudaHostRegister` when the registered path ran.
+
+The start's two quietest stretches - backing the expert pool and pinning the
+RAM tier - narrate themselves while they run: every
+`SAGUARO_GLM_START_HEARTBEAT_S` seconds (default 20, `0` off) one line says
+what is running, its size and how long (`glm fast: CUDA0 backing the expert
+pool (69.00 GB) - still running (20 s)`). On a normal start the stretches
+finish first and the lines stay silent.
+
 ## CPU image encoder on Linux
 
 HIP setup builds a GPU image encoder (above); instead, the server can use a CPU-only
