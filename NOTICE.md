@@ -93,5 +93,10 @@ https://github.com/mw00/project-maya; MIT License, Copyright (c) the Project May
 are the PR's, and src/ds4/ds4_model.cu's `copy_experts` wiring (the budget, the start line and the flow's DMA of the
 copies) adapts the PR's hunks to this tree - opt-in behind `SAGUARO_DS4_COPY_PART=1`, default off, where upstream's
 is on with `--mmap-experts auto`.
+GLM-5.3-Flash's prompts on Pascal: src/kernels/cuda/glm_batch.cu's register-tiled FP32 prompt attention
+(mla_attn_f32t_kernel, SAGUARO_GLM_PREFILL_ATTN_TILED) and src/core/glm_prefill.cu's dense projections through MMQ
+(SAGUARO_GLM_PASCAL_MMQ) port mw00/project-maya PRs #1653 and #1650 (autemetry-james; MIT - the Project Maya credit
+above covers their code): the two kernels as proposed, the settings renamed SAGUARO_* and defaulted off until the
+P40 A/B, and the PRs' glm-dsa-only clamp / FP16-guard calls dropped with the tree that has no glm-dsa prompt path.
 
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
