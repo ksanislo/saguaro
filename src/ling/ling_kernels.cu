@@ -1,5 +1,6 @@
 // src/ling/ling_kernels.cu - Ling-3.2-air (bailingmoe3) CUDA kernels.
 #include "ling_kernels.cuh"
+#include "maya/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
@@ -507,19 +508,24 @@ __global__ void __launch_bounds__(256)
 
     if (!lat_q8) {
         __half* dst = (__half*) lat + (size_t) p * kv_lora;
-        for (int i = tid; i < kv_lora; i += blockDim.x) dst[i] = __float2half_rn(x[i] * r * w[i]);
+        // the value is held to the finite half range (basalt PR 1999): past fp16's max it would store inf, and one
+        // inf poisons every attention row that reads it
+        for (int i = tid; i < kv_lora; i += blockDim.x)
+            dst[i] = __float2half_rn(maya::kernels::q8_1_finite(x[i] * r * w[i]));
     } else {
-        // glmd INT8 record: kv_lora int8 codes + (kv_lora / 32) FP16 scales
+        // glmd INT8 record: kv_lora int8 codes + (kv_lora / 32) FP16 scales. The value is held to the finite half
+        // range and the scale/cap run the shared finite quantization (basalt PR 1999, as the GLM latent records'):
+        // a huge latent cannot store an inf scale or dequantize past fp16's range here either.
         const size_t rec_bytes = (size_t) kv_lora + (size_t) (kv_lora / 32) * 2;
         uint8_t* rec = (uint8_t*) lat + (size_t) p * rec_bytes;
         __half* scales = (__half*) (rec + kv_lora);
         for (int i = tid; i < kv_lora; i += blockDim.x) {
-            const float y = x[i] * r * w[i];
+            const float y = maya::kernels::q8_1_finite(x[i] * r * w[i]);
             const float am = warp_max_f(fabsf(y));
-            const __half d16 = __float2half(am / 127.0f);
-            const float d = __half2float(d16);
-            ((int8_t*) rec)[i] = (int8_t) (d > 0.0f ? max(-127, min(127, __float2int_rn(y / d))) : 0);
-            if ((i & 31) == 0) scales[i >> 5] = d16;
+            const maya::kernels::q8_group gs = maya::kernels::q8_group_quant(am);
+            ((int8_t*) rec)[i] =
+                (int8_t) (gs.sf > 0.0f ? max(-gs.qcap, min(gs.qcap, __float2int_rn(y / gs.sf))) : 0);
+            if ((i & 31) == 0) scales[i >> 5] = __ushort_as_half(gs.sbits);
         }
     }
 
@@ -530,8 +536,8 @@ __global__ void __launch_bounds__(256)
         float b = x[kv_lora + 2 * i + 1];
         const int rp = mrope_pos_at(t, p, rd, i, mrope_pos, mrope_hw, mrope_stride);
         rope_pair_d(a, b, rp, i, n_rot, base, rope);
-        kp[2 * i] = __float2half_rn(a);
-        kp[2 * i + 1] = __float2half_rn(b);
+        kp[2 * i] = __float2half_rn(maya::kernels::q8_1_finite(a));
+        kp[2 * i + 1] = __float2half_rn(maya::kernels::q8_1_finite(b));
     }
 }
 
@@ -864,8 +870,10 @@ __global__ void kv_rerotate_yarn_kernel(uint16_t* __restrict__ k_pe, int n_rot, 
     uint16_t* row = k_pe + (size_t) p * (size_t) n_rot;
     const float x0 = __half2float(__ushort_as_half(row[2 * i]));
     const float x1 = __half2float(__ushort_as_half(row[2 * i + 1]));
-    row[2 * i] = __half_as_ushort(__float2half_rn(x0 * c - x1 * s));
-    row[2 * i + 1] = __half_as_ushort(__float2half_rn(x0 * s + x1 * c));
+    // the re-rotated value is held to the finite half range, as the KV writers hold it (basalt PR 1999): the rotation
+    // can push it past fp16's max (mscale x the row's own magnitude), where it would otherwise store inf
+    row[2 * i] = __half_as_ushort(__float2half_rn(maya::kernels::q8_1_finite(x0 * c - x1 * s)));
+    row[2 * i + 1] = __half_as_ushort(__float2half_rn(maya::kernels::q8_1_finite(x0 * s + x1 * c)));
 }
 
 __global__ void __launch_bounds__(256)
@@ -878,7 +886,9 @@ __global__ void __launch_bounds__(256)
     const __half* scales = (const __half*) (rec + kv_lora);
     __half* dst = (__half*) out16 + (size_t) r * kv_lora;
     for (int i = tid; i < kv_lora; i += blockDim.x) {
-        const float v = (float) q[i] * __half2float(scales[i >> 5]);
+        // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+        const float s = __half2float(scales[i >> 5]);
+        const float v = (float) q[i] * (isfinite(s) ? s : 0.0f);
         dst[i] = __float2half_rn(v);
     }
 }
@@ -1456,7 +1466,9 @@ __global__ void __launch_bounds__(256, 1)
                 } else {
                     const uint8_t* rec = (const uint8_t*) lat + (size_t) pos * rec_bytes;
                     const uint4 qv = ((const uint4*) rec)[lane];
-                    const float sc = __half2float(((const __half*) (rec + kMlaLora))[lane >> 1]);
+                    // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+                    const float sc0 = __half2float(((const __half*) (rec + kMlaLora))[lane >> 1]);
+                    const float sc = isfinite(sc0) ? sc0 : 0.0f;
                     uint4 out0, out1;
                     __half2* p0 = (__half2*) &out0;
                     __half2* p1 = (__half2*) &out1;
@@ -1740,7 +1752,9 @@ __global__ void __launch_bounds__(128)
                 } else {
                     const uint8_t* rec = (const uint8_t*) lat + (size_t) pos * rec_bytes;
                     r_lat[i][0] = ((const uint4*) rec)[lane];
-                    r_sc[i] = __half2float(((const __half*) (rec + kMlaLora))[lane >> 1]);
+                    // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+                    const float sc0 = __half2float(((const __half*) (rec + kMlaLora))[lane >> 1]);
+                    r_sc[i] = isfinite(sc0) ? sc0 : 0.0f;
                 }
                 if (lane < 8) r_pe[i] = ((const uint4*) (k_pe + (size_t) pos * 64))[lane];
             }
