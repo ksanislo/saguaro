@@ -378,6 +378,12 @@ if(MAYA_BUILD_TESTS)
   add_executable(give_back_policy_test tests/give_back_policy_test.cpp)
   target_include_directories(give_back_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME give_back_policy_test COMMAND give_back_policy_test)
+  # port-cgroup-free-mem: the one RAM helper for the src/ engines' decisions - MemAvailable under the cgroup
+  # limits, v2 and v1, on fixture directories standing in for /proc and /sys/fs/cgroup (no GPU, no CUDA)
+  add_executable(host_ram_test tests/host_ram_test.cpp)
+  target_include_directories(host_ram_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(host_ram_test PRIVATE maya_warnings)
+  add_test(NAME host_ram_test COMMAND host_ram_test)
   # the X14 layer-major chunk grouping behind SAGUARO_DS4_READ_GROUP: the group order (a permutation of the run's
   # (chunk, layer) units for every size) and the byte maths (src/ds4/ds4_read_group.hpp; no GPU, no CUDA)
   add_executable(ds4_read_group_test tests/ds4_read_group_test.cpp)
