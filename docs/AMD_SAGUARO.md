@@ -372,7 +372,8 @@ gfx1200, gfx1201 - not the `gfx11` / `gfx12` name prefix: a card outside the lis
 which only a hand-set `CMAKE_HIP_ARCHITECTURES` build reaches) runs the portable F32 kernel; the pick is silent.
 Before 1.3.6 the prefix picked the tensor-core kernel there and such a card died on the first prompt - the kernel's
 device code is a trap outside the list. The Hy4 engine shares the pick; the Qwen3.8 / Flash-Next and Inkling 2
-engines refuse such a start outright (`this build has no kernels for ...`).
+engines refuse such a start when the build's arch list lacks the card's gfx - Inkling 2 with `this build has no
+kernels for ...`, Qwen3.8 with `GPU N (name, arch) is not an architecture this Strata engine was compiled for ...`.
 
 Elastic conversation KV now runs on AMD as well (PLAN-bl22-ds4-elastic-hip): `saguaro-ds4` backs each conversation's
 compressed KV and index keys from a pool made at load (`DS4_ELASTIC_BUDGET_MB`, 256 MiB a card) on ROCm's own virtual

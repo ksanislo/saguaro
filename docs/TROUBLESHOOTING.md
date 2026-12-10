@@ -97,8 +97,9 @@ speed lines; nothing is sent anywhere by itself. The engine's own log is `saguar
   `CMAKE_HIP_ARCHITECTURES` list carrying a WMMA arch beside them) picked the tensor-core kernel by name prefix -
   whose device code is a trap outside the list. Fixed in 1.3.6: the pick is the exact list, such a card runs the
   portable F32 kernel; the pick is silent. Setup never builds for those parts; the Qwen3.8 / Flash-Next and
-  Inkling 2 engines refuse such a start outright (`this build has no kernels for ...`)
-  ([AMD_SAGUARO.md](AMD_SAGUARO.md)).
+  Inkling 2 engines refuse such a start when the build's arch list lacks the card's gfx - Inkling 2 with `this
+  build has no kernels for ...`, Qwen3.8 with `GPU N (name, arch) is not an architecture this Strata engine was
+  compiled for ...` ([AMD_SAGUARO.md](AMD_SAGUARO.md)).
 - **A switch the card cannot run is ignored, and the log says so once:** `SAGUARO_GDN_CHUNK is not available on
   sm_61: ignored` - the chunked prompt read that switch forces cannot launch on this card, so the engine runs its
   default recurrence and answers instead of dying on the request. These lines name the switch and say what runs
