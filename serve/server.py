@@ -2173,6 +2173,13 @@ class StrataEngine:
             self.proc.wait(timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        if self.proc.poll() is None:
+            # still running after the kill and the wait - on Windows a child stuck in ExitProcess whose
+            # TerminateProcess was refused, still holding the card: starting a second engine here would put
+            # two on one card.  Say so (an EngineDied, so every handler answers it with a clean 503), and let
+            # a later request try once this one has exited (upstream basalt c9b7991e5; the QFN driver guards
+            # the same shape in serve/qfn_engine.py)
+            raise EngineDied("the engine is still releasing GPU/RAM; retry starting after it exits")
         wait_gpu_release(self.proc.pid)
         with self._routes_lock:                         # requests still waiting on the dead one: it is gone
             for q in self._routes.values():

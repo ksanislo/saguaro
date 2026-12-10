@@ -14,6 +14,7 @@ from unittest import mock
 
 from serve import qfn_engine as QE
 from serve import test_models as TM        # (the Served harness: the real server on the mock engine, no GPU)
+import serve.server as SV                  # (the line driver: finding 2's guard)
 
 
 class Budget(unittest.TestCase):
@@ -371,6 +372,43 @@ class StartGuard(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             e.restart(tries=3)
         self.assertEqual(init.call_count, 2)
+
+
+class LineRestartGuard(unittest.TestCase):
+    """The line driver's restart (server.py's StrataEngine): an engine that is STILL running after the kill and
+    the wait - Windows' refused TerminateProcess (WinError 5) on a child stuck in ExitProcess - never gets a
+    second engine spawned beside it (REVIEW-RESULT finding 2; the shape c9b7991e5 guards, StartGuard's QFN
+    counterpart)."""
+
+    class Proc(StubProc):
+        def kill(self):        # the line driver's restart kills the old engine itself (QFN's kills in close())
+            pass
+
+    def engine(self):
+        e = SV.StrataEngine.__new__(SV.StrataEngine)
+        e.info, e.max_context, e.spawn = {}, 0, ("fake/saguaro-glm", [])
+        e._routes, e._routes_lock, e._sent, e._rids = {}, threading.Lock(), {}, None
+        e.ended = e.stalled = True
+        return e
+
+    def test_restart_raises_when_the_engine_will_not_end(self):
+        e = self.engine()
+        e.proc = self.Proc(alive=True)
+        with redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(SV.EngineDied) as ctx:
+                e.restart()
+        self.assertIn("still releasing GPU/RAM", str(ctx.exception))
+        self.assertNotIn("Traceback", out)
+
+    def test_restart_starts_again_when_the_engine_is_gone(self):
+        e = self.engine()
+        e.proc = self.Proc(alive=False)
+        with mock.patch.object(SV, "wait_gpu_release") as gpu, \
+                mock.patch.object(SV.StrataEngine, "__init__", return_value=None) as init, \
+                redirect_stdout(io.StringIO()):
+            e.restart()
+        self.assertEqual(init.call_count, 1)          # (the normal path: kill, wait, start again)
+        gpu.assert_called_once_with(e.proc.pid)
 
 
 class UnloadStuck(TM.Served):
