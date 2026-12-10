@@ -2,8 +2,9 @@
 
 Tree: `/data/llm/saguaro-q1-int-136c`, branch `saguaro/q1-int-136c`. Plan: `./PLAN-int-136c.md`. State at this
 report's commit: HEAD is the report commit following `7fb5506935` (the fixes commit), which follows `15fd362516`
-(merge 34); `28c1305200..HEAD` carries 34 merge commits and 190 non-merge commits (the branches' 189 plus the
-fixes commit); all 35 plan branches are merged or accounted for; step 2 ran: the CUDA sm_75 build is green, the
+(merge 34); the range `28c1305200..7fb5506935` carries 34 merge commits and 190 non-merge commits (the
+branches' 189 plus the fixes commit), and this report's commit follows it; all 35 plan branches are merged or
+accounted for; step 2 ran: the CUDA sm_75 build is green, the
 CPU ctests are 83/83, the tools suite is 2721/2746 with the 3 failures this headless box's known signal/pty
 timing (section 5), and `tools/check_hip_compat.py` is rc 0. No GPU
 work of any kind was done, per the plan: the engine was compiled but never run, no card test, no GPU ctest
