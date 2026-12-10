@@ -1280,7 +1280,10 @@ class Config(unittest.TestCase):
             cfg = json.loads(p.read_text())
             self.assertEqual(p.name, "saguaro-qwen3.8-flash-next-ud-q4_k_xl-hip.json")
             self.assertTrue(cfg["exe"].endswith("qfn/saguaro-qfn"))
-            import serve.server as SV
+            try:
+                import serve.server as SV
+            except ModuleNotFoundError as e:                            # (jinja2, via serve.frontend)
+                self.skipTest(f"{e.name} is not installed (./saguaro.sh --setup installs it into .venv)")
             self.assertEqual(SV.engine_kind(cfg), "batch")              # (the server drives it as QFN's engine)
             a = cfg["args"]
             self.assertEqual(a[a.index("--native") + 1], str(files[0]))
@@ -1607,7 +1610,10 @@ class NvidiaConfig(unittest.TestCase):
             self.assertEqual(cfg["env"]["SAGUARO_MMQ_KQ"], "1")
             self.assertEqual(cfg["env"]["SAGUARO_ELASTIC_SLOTS_GIVE"], "1")       # (what makes the engine lend the
                                                                                   #  picture encoder CUDA0's room)
-            import serve.server as SV
+            try:
+                import serve.server as SV
+            except ModuleNotFoundError as e:                            # (jinja2, via serve.frontend)
+                self.skipTest(f"{e.name} is not installed (./saguaro.sh --setup installs it into .venv)")
             self.assertEqual(SV.engine_kind(cfg), "batch")
             self.assertEqual(Q.family_of(cfg), "qfn")
 
@@ -2074,7 +2080,10 @@ class PicturesOnEveryLayout(unittest.TestCase):
             self.assertEqual(e.vision_room(), want, str(info))
 
     def test_the_server_refuses_a_picture_with_no_lend_path(self):
-        import serve.server as SV
+        try:
+            import serve.server as SV
+        except ModuleNotFoundError as e:                                # (jinja2, via serve.frontend)
+            self.skipTest(f"{e.name} is not installed (./saguaro.sh --setup installs it into .venv)")
         from serve import qfn_engine as QE
 
         class Eng:

@@ -3,6 +3,7 @@
  setup again of an existing config takes the model folder its installer records when the files are all there, and
  offers - exactly - the files that are missing.  No GPU, no network."""
 from pathlib import Path
+import os
 import shlex
 import sys
 import tempfile
@@ -221,7 +222,10 @@ class RunScript(unittest.TestCase):
             mine, other = Path(d) / "maya-maya-l.json", Path(d) / "maya-maya-s.json"
             for p in (mine, other):
                 p.write_text("{}")
+            # (SAGUARO_SH: under the system python main() re-starts itself through saguaro.sh - which makes a .venv
+            #  and runs the real setup on the checkout; the sibling maya tests set it the same way)
             with patch.object(maya, "configs", return_value=[other, mine]), patch.object(maya, "say"), \
+                    patch.dict(os.environ, {"SAGUARO_SH": "1"}), \
                     patch.object(maya.sys, "argv", ["saguaro.py", "--config", str(mine), "--port", "8091"]), \
                     patch.object(maya, "ask", side_effect=AssertionError("no question: --config names it")), \
                     patch.object(maya, "start", return_value=0) as start:
