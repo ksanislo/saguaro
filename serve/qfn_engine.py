@@ -374,6 +374,13 @@ def engine_refusal(message: str) -> ValueError:
         return EngineOutOfVram(f"{VRAM_SHORT} - {message}")
     return ValueError(message)
 
+class ContextTooLong(ValueError):
+    """PLAN-room-wait-bound: a request no slot has memory for whose conversation cannot fit the engine's context even
+    with it to itself - waiting for room can never answer it.  A ValueError with the server's context_length_exceeded
+    code (#432's, serve/server.py's ContextOverflow), so the client is told the sizes and not kept waiting."""
+    code = "context_length_exceeded"
+
+
 def raise_bad_finish(finish) -> None:
     """The request's end the engine reported as a failure of its own: #879's non-finite logits, no VRAM, or no RAM."""
     if finish == "nonfinite":
@@ -2460,7 +2467,7 @@ class StrataEngine:
                             room_tries += 1
                             room_since = room_since or time.monotonic()
                             to_solo = yield from self._leave_slot(gone, adm["why"], cancel, left,
-                                                                  room_tries, room_since)
+                                                                  room_tries, room_since, len(prompt))
                         elif adm.get("kept"):
                             # G10: the stopped read kept its part in this slot (`BRA 0 cancel kept=<n>`): book it as
                             # what the slot holds, so this prompt's next BGEN is routed back and continues the read.
@@ -2495,7 +2502,7 @@ class StrataEngine:
                         room_tries += 1
                         room_since = room_since or time.monotonic()
                         to_solo = yield from self._leave_slot(gone, adm_why, cancel, left,
-                                                              room_tries, room_since)
+                                                              room_tries, room_since, len(prompt))
                         break
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         continue                            # gave way: again once the shorter request is in
@@ -2708,14 +2715,16 @@ class StrataEngine:
                 self.solo_leg = None
                 self.slot_cv.notify_all()
 
-    def _leave_slot(self, slot: int, why: str, cancel, left: int, tries: int = 0, since: float = 0.0):
+    def _leave_slot(self, slot: int, why: str, cancel, left: int, tries: int = 0, since: float = 0.0, plen: int = 0):
         """A slot has no memory for its request: the slot is freed, and the request waits until another one ends - that
         gives its memory back - yielding None heartbeats.  Returns True when nothing else runs (it goes on in the main
         context, one request at a time, until _end_solo_leg), else False (a slot is tried again).  `tries`: how many
         times a slot has refused this request's memory, `since`: when it first waited for room - after
         ROOM_ELDER_TRIES refusals or ROOM_ELDER_WAIT_S seconds (whichever is first) the request becomes an elder: new
         requests that have not started wait behind it (_room_elder_set), so the running ones end and it gets the main
-        context.  Call it without the control lines; the slot is the caller's no more."""
+        context.  `plen`: the prompt's tokens - a conversation that cannot fit the context even alone (PLAN-room-wait-
+        bound) is refused at once with its sizes, not waited for.  Call it without the control lines; the slot is the
+        caller's no more."""
         self.slot_live[slot] = None
         with self.slot_cv:
             self.slot_busy[slot] = False
@@ -2724,6 +2733,12 @@ class StrataEngine:
             before = {b: self.slot_live[b] for b, v in enumerate(self.slot_busy) if v}
         if cancel.is_set() or left <= 0:
             raise_bad_finish("ram" if why == "ram" else "vram")
+        ctx = getattr(self, "max_context", 0)
+        if plen and 0 < ctx and plen + left > ctx:      # PLAN-room-wait-bound: it can never be answered, even in
+            raise ContextTooLong(                       #  the main context alone - waiting for room cannot help
+                f"maximum context length is {ctx:,} tokens; this conversation's prompt ({plen:,} tokens) and the "
+                f"{left:,} tokens still allowed do not fit it even alone, so waiting for a slot cannot answer it; "
+                "requests are never truncated")
         print(f"[saguaro] slot {slot} could not hold this conversation"
               f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it "
               + (f"waits for one of {len(before)} running requests to end" if before else
