@@ -4140,7 +4140,13 @@ UPDATE_PREV_DIR = "update-prev-backup"
 # mmq_kq_loader.cpp dlopens them from the engine's own folder; CUDA and Windows - Metal and HIP build no kq
 # library) and the Intel oneMKL shim (CMakeLists.txt's maya-onemkl, which the engine loads from beside itself).
 # The engine from before is only working with its own set, so a failed build has to leave them with the engine.
+# The K-quant libraries carry BOTH naming generations: the kq-lib-rename renamed them strata_kq -> saguaro_kq
+# (mmq_kq_abi.hpp's STRATA_KQ_LIB_NAME), and the engine from before - what a failed build rolls back to - may
+# predate or postdate that rename: a pre-rename engine dlopens libstrata_kq.so, a post-rename one
+# libsaguaro_kq.so.  Each generation's set has to come back with its own engine (drop_stale_kq_libs keeps the
+# old names out of every QFN build folder, so only a pre-rename engine's folder still carries them).
 ENGINE_RUNTIMES = ("libstrata_kq.so", "libstrata_kq_tab.so", "strata_kq.dll", "strata_kq_tab.dll",
+                   "libsaguaro_kq.so", "libsaguaro_kq_tab.so", "saguaro_kq.dll", "saguaro_kq_tab.dll",
                    "libmaya-onemkl.so", "maya-onemkl.dll")
 
 
