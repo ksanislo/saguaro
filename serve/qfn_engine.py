@@ -921,8 +921,8 @@ class TurnReuse:
     reply starts and the engine reads the whole conversation again - 48 s to the first token at 262K, against 0.27 s
     when the prefix holds (upstream Strata #9262, and the stacked #9363).
 
-    One record is one answered turn: the prompt's tokens as they were sent, how many of their last ones were the
-    generation prompt's, every token the engine made for the reply, and the request's own messages.  The splice:
+    One record is one answered turn: the prompt's tokens as they were sent, where the reply begins within them, every
+    token the engine made for the reply, and the request's own messages.  The splice:
     when the next request of the same conversation carries that reply back, the tokens between the history and the
     new turn are the engine's own - the client's spelling of our words never reaches the model, and the slot's cache
     serves the whole prompt but the reply's last token.  Anything else - the history moved before the reply, the
@@ -940,17 +940,26 @@ class TurnReuse:
         self.hits = 0                              # turns whose reply went back in as the engine's own tokens
         self.missed: collections.Counter = collections.Counter()   # why a splice did not happen (a /metrics figure)
 
-    def remember(self, ids, gen, gen_tail, messages) -> None:
+    def remember(self, ids, gen, gen_tail, messages, hist=None) -> None:
         """One answered turn: `ids` the prompt's tokens as they were sent, `gen_tail` how many of their last ones are
         the generation prompt's (Service.prepare's _gen_tail), `gen` every token the engine made for the reply,
-        `messages` the request's own messages.  Nothing is remembered without all four."""
+        `messages` the request's own messages, and - when the call went on after earlier segments of the answer
+        (`hist`) - the length of the prompt before those segments.  The record's boundary (where the reply begins) is
+        that length less the generation prompt's: a call that ran whole has the original prompt as `ids`, so its
+        boundary is `len(ids)` less the tail, but a resumed call's `ids` carry the earlier segments too, and the
+        generation prompt is no longer at their end - `len(ids)` less the tail would overestimate the boundary by
+        everything written before the last segment, and the next turn's history check would refuse the record.
+        Nothing is remembered without all four."""
         ids = [int(t) for t in ids or ()]
         gen = [int(t) for t in gen or ()]
         if not ids or not gen or not messages:
             return
-        tail = max(0, min(int(gen_tail or 0), len(ids) - 1))
+        base = len(ids)
+        if isinstance(hist, int) and not isinstance(hist, bool) and 0 < hist <= len(ids):
+            base = hist                            # (a resumed call: the prompt before the segments that went on)
         with self.lock:
-            self.ring.append({"ids": ids, "tail": tail, "gen": gen, "messages": list(messages)})
+            self.ring.append({"ids": ids, "hist": base - max(0, min(int(gen_tail or 0), base - 1)),
+                              "gen": gen, "messages": list(messages)})
 
     def forget(self) -> None:
         """Every record gone (the engine restarted: its slots hold nothing, so there is nothing to reuse)."""
@@ -984,8 +993,7 @@ class TurnReuse:
             return None
         hn, why = len(head), None
         for rec in records:
-            prev, ids, gen, tail = rec["messages"], rec["ids"], rec["gen"], rec["tail"]
-            hist = len(ids) - tail
+            prev, ids, gen, hist = rec["messages"], rec["ids"], rec["gen"], rec["hist"]
             if len(prev) != at:
                 why = why or "not the last turn"
                 continue
@@ -2665,8 +2673,16 @@ class StrataEngine:
                         if not to_main and not cancel.is_set():
                             turn = (sampling or {}).get("_turn")
                             if turn is not None:
+                                # (the boundary's base: a call that went on after earlier segments - or made a
+                                #  hand-back itself - has the original prompt plus what they wrote, and the
+                                #  generation prompt is no longer at its end; the server names the original
+                                #  length (_turn_hist), a hand-back this call made leaves it at `ids`.  A call
+                                #  that ran whole needs neither, and remember derives the boundary.)
+                                hist = (sampling or {}).get("_turn_hist")
+                                if not isinstance(hist, int) or isinstance(hist, bool) or not 0 < hist <= len(prompt):
+                                    hist = len(ids) if len(prompt) > len(ids) else None
                                 self.turns.remember(list(prompt), list(out[gen0:]) if gen0 is not None else [],
-                                                    (sampling or {}).get("_gen_tail"), turn)
+                                                    (sampling or {}).get("_gen_tail"), turn, hist)
                         left = int(max_new) - len(out)
                         if to_main and f[3:4] == ["cancel"] and not cancel.is_set() and left > 0 and out[-1] not in EOS_IDS:
                             # on in the main context (the engine copies the slot's state there), or in a slot again when

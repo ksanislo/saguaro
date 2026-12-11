@@ -7081,22 +7081,26 @@ class Service:
                 self.fifo.leave(place)
 
     @staticmethod
-    def _resumed_sampling(sampling, produced):
+    def _resumed_sampling(sampling, produced, hist=None):
         """The sampling for an engine call that goes on after `produced`: the thinking budget counts from where it got
-        to (and is gone once the thinking was closed)."""
+        to (and is gone once the thinking was closed), and - when given - `hist`, the length of the ORIGINAL prompt
+        (PLAN-port-conv-reuse): the engine remembers the turn by this call's prompt, which is the original plus what
+        the earlier segments wrote - its generation prompt is no longer at its end - so the record's boundary must be
+        measured from the original length (`_turn_hist`), not from the extended one."""
         tb = (sampling or {}).get("_think_budget")
-        if not (isinstance(tb, int) and tb > 0):
-            return sampling
-        smp = dict(sampling)
-        if (sampling or {}).get("_think_end") in produced:
-            smp.pop("_think_budget", None)
-            smp.pop("_think_end", None)
-            smp.pop("_think_soft", None)
-            smp.pop("_think_stops", None)
-        else:
-            smp["_think_budget"] = max(1, tb - len(produced))
-            if isinstance(smp.get("_think_soft"), int):
-                smp["_think_soft"] = max(1, smp["_think_soft"] - len(produced))
+        smp = dict(sampling or {})
+        if isinstance(tb, int) and tb > 0:
+            if (sampling or {}).get("_think_end") in produced:
+                smp.pop("_think_budget", None)
+                smp.pop("_think_end", None)
+                smp.pop("_think_soft", None)
+                smp.pop("_think_stops", None)
+            else:
+                smp["_think_budget"] = max(1, tb - len(produced))
+                if isinstance(smp.get("_think_soft"), int):
+                    smp["_think_soft"] = max(1, smp["_think_soft"] - len(produced))
+        if hist is not None:
+            smp["_turn_hist"] = hist
         return smp
 
     def _read_position(self):
@@ -7484,7 +7488,7 @@ class Service:
                 if cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
-                smp = self._resumed_sampling(sampling, produced)
+                smp = self._resumed_sampling(sampling, produced, len(ids))
                 continue
             if act is not None:                         # a loop: what is kept, then on from there - or the end
                 del produced[max(sent, len(produced) - act.drop):]   # (what was sent stays sent: only the held tail goes)
@@ -7495,14 +7499,14 @@ class Service:
                 if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
-                smp = self._resumed_sampling(sampling, produced)
+                smp = self._resumed_sampling(sampling, produced, len(ids))
                 continue
             if not cut:
                 if guard is not None and n_call < left and got >= n_call and produced[-1] not in self.stop_ids \
                         and not cancel.is_set() and not self.stopping:
                     # the guard's penalty ended that call: on with the request's own sampling, still holding the FIFO
                     cur, left = list(ids) + produced, max_new - len(produced)
-                    smp = self._resumed_sampling(sampling, produced)
+                    smp = self._resumed_sampling(sampling, produced, len(ids))
                     continue
                 break
             with self.status_lock:
@@ -7597,7 +7601,8 @@ class Service:
                 print("[saguaro] the engine had stopped; starting it again (a minute or two) ...", flush=True)
                 self.engine.restart()
             cur, left = list(ids) + produced, max_new - len(produced)
-            smp = self._resumed_sampling(sampling, produced)   # (the thinking budget counts from where it got to)
+            smp = self._resumed_sampling(sampling, produced, len(ids))   # (the thinking budget counts from where it got to;
+                                                                          #  the reply's boundary is the original prompt's end)
         if len(segments) > 1:                           # the request's figures, over all its slices
             first, last = segments[0], segments[-1]
             merged = dict(last, prompt_tokens=first.get("prompt_tokens"), reused=first.get("reused"))

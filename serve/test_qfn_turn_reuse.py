@@ -174,6 +174,29 @@ class TurnReuseRule(unittest.TestCase):
         self.assertIsNone(self.turns.splice(later, self.prompt, self.head, 4))
         self.assertEqual(self.turns.figures()["missed"].get("not the last turn"), 1)
 
+    def test_a_multi_segment_answer_splices_from_the_original_prompt_s_length(self):
+        # (REVIEW-RESULT M2: an answer cut into segments - a fair slice, a thinking budget's close - is remembered by
+        # the LAST segment's call, whose prompt is the original plus what the earlier segments wrote.  The boundary
+        # is the original prompt's length less the generation tail - remember is told it (hist) - not one the
+        # extended ids name: the generation prompt is no longer at their end.  A fresh ring: the cut segments
+        # remember nothing, so the resumed call's record is the turn's only one.)
+        turns = TurnReuse()
+        produced = list(range(500, 505))                      # what the earlier segment wrote
+        turns.remember(self.ids1 + produced, self.gen1, 2, self.messages1, hist=len(self.ids1))
+        out, written = turns.splice(self.messages2, self.prompt, self.head, 2)
+        self.assertEqual(out, self.ids1 + produced + self.gen1 + self.prompt[len(self.head):])
+        self.assertEqual(written, len(self.gen1))
+        self.assertEqual(turns.figures()["hits"], 1)
+
+    def test_a_resumed_call_remembered_without_its_boundary_falls_back(self):
+        # the stale boundary M2 describes: the generation tail measured at the END of the extended prompt puts the
+        # history check past where the client's spelling starts - the record is refused and the turn re-reads
+        turns = TurnReuse()
+        produced = list(range(500, 505))
+        turns.remember(self.ids1 + produced, self.gen1, 2, self.messages1)   # (no hist: the stale way)
+        self.assertIsNone(turns.splice(self.messages2, self.prompt, self.head, 2))
+        self.assertEqual(turns.figures()["missed"].get("the history moved"), 1)
+
     def test_nothing_remembered_falls_back(self):
         turns = TurnReuse()
         self.assertFalse(turns.ready())
@@ -329,6 +352,36 @@ class EngineRemembers(unittest.TestCase):
             self.assertEqual(engine.turns.figures()["hits"], 1)
             rec = list(engine.turns.ring[-1]["ids"])
             self.assertEqual(ids2[:len(rec)], rec)               # the remembered prompt, token for token
+        finally:
+            try:
+                engine.unload()
+            except Exception:
+                pass
+            tmp.cleanup()
+
+    def test_a_resumed_call_is_remembered_from_the_original_prompt_s_length(self):
+        # (REVIEW-RESULT M2: a call that goes on after an earlier segment - a fair slice, a thinking budget's close -
+        # is remembered by the prompt it ran on, the original plus what the segment before wrote.  The server names
+        # the original's length (_resumed_sampling's hist -> _turn_hist), and the record's boundary is that less the
+        # generation tail: measured at the extended prompt's end it would overestimate by the earlier segment.)
+        engine, tmp = self._engine()
+        tok = QfnTok()
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.engine_kind = "qfn"
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True          # not alone: the request goes to a batch slot, not the main context
+            body = {"messages": [{"role": "system", "content": SYS},
+                                 {"role": "user", "content": "list the files"}], "max_tokens": 32000}
+            msgs, schemas, kw = openai_to_messages(body)
+            ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 32000)
+            produced = [10, 11, 12]                 # what an earlier segment of the answer wrote
+            smp = {"_turn": msgs, "_gen_tail": kw.get("_gen_tail"), "_turn_hist": len(ids)}
+            list(engine.generate(ids + produced, 32000, smp, threading.Event()))
+            rec = engine.turns.ring[-1]
+            self.assertEqual(rec["ids"], ids + produced)               # the prompt the call ran on
+            self.assertEqual(rec["hist"], len(ids) - (kw.get("_gen_tail") or 0))   # the original's length less the tail
+            self.assertEqual(rec["gen"], [65, 66, 67, 68, 69])         # this call's own tokens
         finally:
             try:
                 engine.unload()
