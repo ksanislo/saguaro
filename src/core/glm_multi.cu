@@ -198,6 +198,17 @@ bool vmm_debug() {
     static const bool on = getenv("SAGUARO_GLM_VMM_DEBUG") != nullptr;
     return on;
 }
+// (glm-hip-elastic-700) SAGUARO_GLM_ELASTIC_ZERO: the zeroing fill's bisect switch, ON by default on the house
+// words (glmfast::glm_env_default_on - an unset environment, or anything but an explicit off "", "0", "false",
+// "off", "no", asks for it).  =0 skips the fill in vmm_back, so the fresh pages hold whatever the driver gave:
+// a start that loads with the fill off and not with it on pins the hip 700 on the fill itself rather than on the
+// grant, the map or a neighbouring writer.  It is a diagnostic, not a shipping configuration - the elastic
+// state's growing regions are read at positions a conversation has not written yet and must read them as zero -
+// so the default keeps the fill.  Read once.
+bool vmm_zero_fill() {
+    static const bool on = glmfast::glm_env_default_on(getenv("SAGUARO_GLM_ELASTIC_ZERO"));
+    return on;
+}
 // the primitives the shared bodies call - ROCm's.  A reservation at alignment 0 (ik2's card row: a
 // recommended-aligned reservation lands its offset-0 step and nothing past it; QFN has always asked 0); one
 // allocation per grow mapped whole at its own offset; the grant over this grow's OWN newly mapped span in chunks
@@ -298,29 +309,43 @@ bool vmm_back(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
     // what the fresh pages hold is nobody's promise: zero this grow's span before a kernel names it (hy4's HIP
     // rule).  The memset is a device call: take the reservation's own GPU, whatever the caller had current, and
     // wait: every engine stream here is non-blocking, so the wait is what guarantees the span is zero when a
-    // kernel first names it, and it costs one wait per grow (O(log) over a conversation).
+    // kernel first names it.
+    // (glm-hip-elastic-700) The fill is zeroed in the grant's OWN chunks - glm_vmm_grant_plan's spans, at most
+    // kGlmVmmGrantChunkGranules granules a hipMemset - each waited out, not one memset over the whole grow.  The
+    // elastic state's fixed part is backed in ONE vmm_back call (el_create / seq_activate, ~1500 granules,
+    // gigabytes at a long context), and its single fill was the largest one fill kernel any engine runs on this
+    // card (k4 follow-up 2, hy4's fills are MB-scale): a fill whose page fault the driver processes late poisons
+    // the context and surfaces as a hip 700 at a LATER call - the rc136 start's "glm elastic: HIP0 layer 4 grow
+    // refused: hipDeviceSynchronize after the zeroing fill refused: hip 700", the fault preceding the sync that
+    // reports it (700 is sticky).  Bounded spans keep every fill kernel small and catch a fault at the span that
+    // raised it, named at its own offset and rolled back, instead of letting one gigabyte-walking fill poison the
+    // context for the grow behind it.  Where the grow is one granule - the expert pool's, and seq_grow's - this
+    // is exactly the one fill and one wait it always was (k4's guard, unchanged in shape).  The fill is also the
+    // HIP-only addition the CUDA branch never made (its vmm_back zeroes nothing), so it is the unproven part this
+    // card has not run at GLM's scale.  SAGUARO_GLM_ELASTIC_ZERO=0 skips it (vmm_zero_fill, the bisect switch).
     if (hipSetDevice(dev) != hipSuccess) hipGetLastError();
-    const int ms = hipMemset((char*) base + off, 0, bytes);
-    if (ms != hipSuccess) {
-        hip_why(why, "hipMemset after the map", ms, bytes, off);
-        hipGetLastError();
-        roll_back();
-        return false;
-    }
-    // (k4) the fill is this granule's last device op and the next vmm_back call's first VMM call sits right
-    // behind it: a fill whose page fault the driver processes late poisons the context and surfaces as a
-    // hip 700 at a LATER call's hipMemMap - the 12-05 start's "hipMemMap refused: hip 700" in the expert
-    // pool, with the amdgpu fault in dmesg and nothing between the two naming a caller.  Wait the fill out
-    // HERE, so a failure - if it has one - is this granule's own refusal, named at its own offset and rolled
-    // back, and the grow stops where the fault is; where hipMemset already blocks this is a no-op wait on an
-    // idle device (one per granule, the same order as the grant and the memset around it).  The WIP 68e076fc6
-    // probe synced here to catch exactly this; it ships as the guard.
-    const int sy = hipDeviceSynchronize();
-    if (sy != hipSuccess) {
-        hip_why(why, "hipDeviceSynchronize after the zeroing fill", sy, bytes, off);
-        hipGetLastError();
-        roll_back();
-        return false;
+    if (vmm_zero_fill()) {
+        for (const glmfast::GlmVmmGrantRange& g : glmfast::glm_vmm_grant_plan(off, bytes, gran)) {
+            const int ms = hipMemset((char*) base + g.off, 0, g.bytes);
+            if (ms != hipSuccess) {
+                hip_why(why, "hipMemset after the map", ms, g.bytes, g.off);
+                hipGetLastError();
+                roll_back();
+                return false;
+            }
+            // (k4) the fill is this span's last device op and the next vmm_back call's first VMM call sits right
+            // behind it: wait the span out HERE, so a failure - if it has one - is this span's own refusal, named
+            // at its own offset and rolled back, and the grow stops where the fault is; where hipMemset already
+            // blocks this is a no-op wait on an idle device.  The WIP 68e076fc6 probe synced here to catch exactly
+            // this; it ships as the guard.
+            const int sy = hipDeviceSynchronize();
+            if (sy != hipSuccess) {
+                hip_why(why, "hipDeviceSynchronize after the zeroing fill", sy, g.bytes, g.off);
+                hipGetLastError();
+                roll_back();
+                return false;
+            }
+        }
     }
     return true;
 }
