@@ -102,12 +102,101 @@ so this is the same predicate, not a new one.
 
 ## 2. What step 2 changes
 
-(to be filled in: the fetch-site gate in generate.cpp and the watchdog's disk-wait signal, with the CPU tests
-that pin them.)
+Two changes, both in QFN, both pinned by CPU tests (section 3). Line numbers below are in the current tree (after
+both changes); section 1's line numbers are the base commit's, which the changes shift by ~24 lines at the fetch
+site.
+
+### 2a. A request that needs no saved conversation never waits for the folder's I/O
+
+The fetch site (generate.cpp:24319, `if (sdir && o.prompt_cache > 0)`) used to run the F10 pre-read take and the
+inline `fetch` for every request. For a new chat that matches no saved conversation, `fetch_run` returns false
+without reading a file (session_dir.cpp:1139), but the request still blocked on `job->wait()` behind the reader
+pool's queue and on `mu_` around the folder's slow filesystem work (section 1.3).
+
+The change hoists the beat and gates the whole F10 block on it (generate.cpp:24327-24328):
+
+```cpp
+const int64_t beat = std::max({resume, slot_tokens, held_best.tokens});
+if (sdir->best_tokens(ids32, req_imgs, want_cvec) > beat) {
+    ... take_fetch_job / job->wait() / sdir->fetch(...) ...
+}
+```
+
+`best_tokens` is the same in-memory match `fetch_run` selects from and reads nothing (section 1.4), so
+`best_tokens > beat` is true exactly when `fetch_run` would do work. A new chat (`best_tokens == 0 <= beat`)
+skips the queue wait and the read entirely; a returning conversation (`best_tokens > beat`) still fetches. The
+`fetch` call now passes the hoisted `beat` (generate.cpp:24349) instead of recomputing `std::max(...)`.
+
+Pinned by `session_dir_test`'s new "gate" block (5 checks): a new chat's `best_tokens == 0` and `fetch` returns
+nothing; a returning conversation matches and `fetch` below its beat returns it; `fetch` at `beat ==
+best_tokens` returns nothing.
+
+### 2b. The watchdog reads state-D threads, not just the tier counters
+
+The file-tier allowance (#1407) refreshed `active_ms` only when the tier's activity counter moved by 16 or more
+in a second (progress.hpp:148) - 16 major faults or MiB read. A drive reading a saved conversation back at the
+incident's ~4.3 MiB/s never moved the counter that far, so the allowance expired 10 s after the last "busy"
+second and the watchdog fired at the 60 s limit even though the disk was moving bytes (section 1.3).
+
+The change adds a `d_threads` field to `WatchdogSample` (progress.hpp:118) - the engine's threads in state D
+(uninterruptible sleep, almost always a disk wait), the same count `disk_wait_threads()` prints for the stall
+report - and `tick()` now treats a thread in D like tier activity (progress.hpp:148):
+
+```cpp
+if (s.activity >= activity + 16 || s.d_threads > 0) active_ms = s.now_ms;
+```
+
+So a slow drive holding threads in D keeps the IO allowance alive (NoteSlow once, then Keep), while the `io_ms`
+window still bounds it and `Fire` happens at `io_limit_ms`. A real hang (no D threads, tier quiet) still fires at
+the limit. `generate.cpp` adds `disk_wait_thread_count()` (generate.cpp:2070, the same count
+`disk_wait_threads()` prints, 0 where `/proc` is unavailable) and feeds it into the serve watchdog's sample
+(generate.cpp:15481).
+
+Pinned by `watchdog_test`'s new block: 8 threads in D at ~4 MiB/s (below the 16/s busy threshold) are NoteSlow
+once then Keep to the allowance's end, and Fire at the end; the existing no-D-threads tests still pass.
 
 ## 3. Tests run and their results
 
-(to be filled in.)
+All CPU-only, run one at a time with `CUDA_VISIBLE_DEVICES=` hidden, per the plan's "no GPU runs". No engine was
+run; the sm_75 engine was compiled but not launched.
+
+### 3.1 session_dir_test (pins 2a)
+
+Built standalone (no CMake configure needed), workdir `engines/qfn`:
+
+```
+g++ -std=c++20 -Iinclude -O1 src/core/session_dir_test.cpp src/core/session_dir.cpp src/core/session_log.cpp \
+    src/core/conversation_file.cpp -pthread -o <worktree>/scratch/session_dir_test
+```
+
+Run: `CUDA_VISIBLE_DEVICES= TMPDIR=<worktree>/scratch/tmp nice -n 19 <worktree>/scratch/session_dir_test`
+(`TMPDIR` under `scratch/` because the tests use `fs::temp_directory_path()`).
+Result: `session_dir_test: 191 checks passed` - 186 before the gate block, the 5 new gate checks are the delta.
+
+### 3.2 watchdog_test (pins 2b)
+
+Header-only (`progress.hpp`). Built standalone, workdir `engines/qfn`:
+
+```
+g++ -std=c++20 -Iinclude tests/core/watchdog_test.cpp -pthread -o <worktree>/scratch/watchdog_test
+```
+
+Run: `CUDA_VISIBLE_DEVICES= nice -n 19 <worktree>/scratch/watchdog_test`.
+Result: `watchdog_test: ok` - all checks, including the new D-threads block.
+
+### 3.3 generate.cpp compiles
+
+`g++ -fsyntax-only -std=c++20 -DSTRATA_VERSION='"0.1.49.2"' -Iinclude -I/usr/local/cuda-13.1/include \
+    src/program/generate.cpp` -> rc=0 (`STRATA_VERSION` is the only build-time define it needs beyond the include
+paths; CMakeLists.txt:33).
+
+### 3.4 Full sm_75 engine build
+
+`/opt/llm/saguaro/.venv/bin/python tools/build.py scratch/build-t4 --arch 75` ->
+`engine compiled: scratch/build-t4/qfn/saguaro-qfn` (7:43 min; llama.cpp fetched at the pin 3cf03257). The build
+log's only warnings in the changed files are pre-existing: an `unused variable 'w'` in generate.cpp's batch-timing
+code (present in the base commit at line 19008) and two `-Wmissing-field-initializers` in conversation_file.cpp.
+No new warnings or errors from the two changes.
 
 ## 4. Other engines with the same watchdog (plan: "list other engines with the same watchdog in the report")
 
@@ -126,4 +215,17 @@ are listed, not changed, per the plan's "QFN only".
 
 ## 5. GPU work left to the manager
 
-(to be filled in: the GPU tests this plan cannot run here.)
+This plan ran no GPU work of any kind (no card test, no engine run, no nvidia-smi, no CUDA/HIP test binary). The
+sm_75 engine binary was compiled (`scratch/build-t4/qfn/saguaro-qfn`) but never launched. Left to the manager:
+
+1. **First card launch of the sm_75 binary** - confirm the engine starts and serves on a real card (the build is
+   the only gate this plan could run).
+2. **The incident's scenario on slow storage** - run `--session-dir` on a slow pool (the incident's ZFS HDD,
+   ~4 MiB/s) with a large saved conversation, then send new 56-58 token chats. Before the fix these hung and the
+   watchdog fired; after 2a the new chats should not wait for the folder's I/O, and after 2b the watchdog should
+   not fire while the disk is moving bytes (threads in D).
+3. **Watchdog soak** - exercise `SAGUARO_WATCHDOG_S` / `SAGUARO_WATCHDOG_IO_S` (the 60 s limit and the IO
+   allowance) under a real slow-disk read, to confirm the `d_threads` signal holds the allowance without masking
+   a real hang.
+4. **The other engines** (section 4) - if the same fix is wanted there, the same two changes and the same CPU
+   tests would need porting, then a card test.
