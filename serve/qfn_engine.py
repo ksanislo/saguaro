@@ -2680,6 +2680,23 @@ class StrataEngine:
         k = len(h) - 1 - h[::-1].index(self.TURN_ID) if self.TURN_ID in h else 0
         return k if 0 < k < len(prompt) and prompt[:k] == h[:k] else 0
 
+    EDIT_KEEPS = 0.75       # an edited chat shares at least this much of what its slot holds; two chats that share only a
+    #                         long system prompt and tools stay below it and do not take each other's slots
+
+    def _edited_prefix(self, b: int, prompt: list[int]) -> int:
+        """How many tokens `prompt` shares with the slot's chat when it is that chat edited or asked again, else 0."""
+        h = self.slot_held[b]
+        lo, hi = int(self.EDIT_KEEPS * len(h)), min(len(h), len(prompt))
+        if lo < self.SLOT_PREFIX_MIN or lo > hi or h[:lo] != prompt[:lo]:
+            return 0
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if h[lo:mid] == prompt[lo:mid]:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
     def pick_slot(self, prompt: list[int]) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
         prompt (the engine then reads only the rest), else an empty one, else the one used longest ago - so the
@@ -2719,8 +2736,14 @@ class StrataEngine:
         for b in range(self.batch):
             if self.slot_busy[b]:
                 busy_in[self.slot_group[b]] = busy_in.get(self.slot_group[b], 0) + 1
-        return min(free, key=lambda b: (busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
-                                        bool(self.slot_held[b]), self.slot_used[b]))
+        busy = lambda b: busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0   # noqa: E731
+        # an edited chat goes on in its own slot, from that slot's own checkpoints (elsewhere they are copied first and
+        # the slot's memory is taken a second time) - unless its group is busier than another one
+        least = min(busy(b) for b in free)
+        edited = max((b for b in free if busy(b) == least), key=lambda b: self._edited_prefix(b, prompt))
+        if self._edited_prefix(edited, prompt) > 0:
+            return edited
+        return min(free, key=lambda b: (busy(b), bool(self.slot_held[b]), self.slot_used[b]))
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""

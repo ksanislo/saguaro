@@ -106,6 +106,50 @@ class OneSlotGroups(unittest.TestCase):
         self.assertEqual(e.pick_slot(hist + [T, 5, 6] + list(range(3000, 3050))), 0)
 
 
+class EditedChat(unittest.TestCase):
+    """A chat edited in the middle, or asked again, goes on in the slot that holds it."""
+
+    def held(self, batch, groups):
+        e = engine(batch, groups, pipelined=False)
+        e.slot_groups, e.slot_group = groups, [b // (batch // groups) for b in range(batch)]
+        chat = list(range(1000, 11000))
+        e.slot_held[1] = chat
+        e.slot_used = [0.0] * batch
+        e.slot_used[1] = 50.0
+        return e, chat
+
+    def test_goes_on_in_its_own_slot(self):
+        for batch, groups in ((2, 1), (4, 4), (4, 2)):
+            e, chat = self.held(batch, groups)
+            with self.subTest(batch=batch, groups=groups):
+                self.assertEqual(e.pick_slot(chat[:8000] + [7] * 900), 1)
+                self.assertEqual(e.pick_slot(chat[:9990]), 1)              # the same chat, cut short
+
+    def test_the_closest_of_two_versions(self):
+        e, chat = self.held(4, 4)
+        e.slot_held[2] = chat[:9000] + [5] * 1000
+        self.assertEqual(e.pick_slot(chat[:9000] + [5] * 500 + [6] * 10), 2)
+        self.assertEqual(e.pick_slot(chat[:9600] + [6] * 10), 1)
+
+    def test_a_shared_system_prompt_does_not_take_a_slot(self):
+        e, chat = self.held(4, 4)
+        self.assertEqual(e.pick_slot(chat[:5000] + [7] * 5000), 0)
+
+    def test_a_short_chat_is_not_worth_it(self):
+        e, _ = self.held(4, 4)
+        e.slot_held[1] = list(range(400))
+        self.assertEqual(e.pick_slot(list(range(390)) + [9] * 20), 0)
+
+    def test_a_busier_group_is_not_chosen_for_it(self):
+        e, chat = self.held(4, 2)                    # slots 0 and 1 are one group
+        e.slot_busy[0] = True
+        self.assertEqual(e.pick_slot(chat[:8000] + [7] * 900), 2)
+
+    def test_its_busy_slot_is_left_alone(self):
+        e, chat = self.held(2, 1)
+        e.slot_busy[1] = True
+        self.assertEqual(e.pick_slot(chat[:8000] + [7] * 900), 0)
+
 
 class NextPass(unittest.TestCase):
     """A request that goes on in a next pass (the thinking budget's wrap-up) keeps its slot for it: freed, it went to a
