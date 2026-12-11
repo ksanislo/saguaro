@@ -68,4 +68,15 @@ consistency fix (jesdga95/basalt 2bf7cb03, PR #1580 - the gate family built on t
 gate paths; MIT License, Copyright (c) 2026 Jesús Gulfo), behind the SAGUARO_GR_EXPF_GATES build option (default
 off): engines/qfn's src/kernels/cuda/fused_gr.cu and src/kernels/cuda/cvec.cu.
 
+engines/qfn's three bitwise kernel speed-ups port shapes from Basalt (jesdga95/basalt, MIT License, Copyright
+(c) 2026 Jesús Gulfo - https://github.com/jesdga95/basalt): the native router's pick loop
+(src/kernels/cuda/native_router.cu, with include/strata/kernels/native_router_pick.hpp) sorts each lane's experts
+once and pops the winner (c6dc00aa6's shape), its argmax running as two integer reductions instead of a float
+butterfly (e93ed1a79's); the prompt attention's shared-memory scores table is transposed
+(src/kernels/cuda/qsa_prompt_attn.cu, 63b10c087's layout); and the q4_0 prompt-attention gather loads aligned uint4
+windows through the register pipeline instead of 2-byte chains (the same file, with
+include/strata/kernels/q4_win.hpp; af804272d's shape).  The upstream commits are not reachable from this tree, so no
+upstream code was read or copied - the kernels are this project's own, re-implemented from the intake survey's
+descriptions (REPORT-up-basalt-1211.md's Top 10 #7-#9).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

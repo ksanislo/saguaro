@@ -30,6 +30,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Fixed: a long saved chat that came back while another one was answering could crash the engine** (rc2 to rc4).
 - **A request without memory for its slot waits for room** instead of failing when others run.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
+- **The same output, a faster prompt pass:** three kernel rewrites that are bitwise identical - the expert router picks
+  from a sorted-per-lane list instead of rescanning every expert per pick, the prompt attention's scores table avoids
+  shared-memory bank conflicts, and the 4-bit KV cache's prompt reads fetch wide aligned chunks instead of 2-byte ones.
 
 #### Since 1.3.5 (rc1, 2026-12-10)
 
