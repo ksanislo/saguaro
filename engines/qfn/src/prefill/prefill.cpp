@@ -5074,7 +5074,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
                             const size_t most = (size_t) (strata::kernels::cpu::MAXT * m.g->n_expert) * N;
-                            size_t cap = std::min((size_t) (T * K) * N, most);
+                            size_t cap = std::min<size_t>((size_t) (T * K) * N, most);   // MAXT * n_expert is 64-bit on Apple clang
                             if (m.cpu_rows_n < cap) {
                                 cap = host_room(cap, most);
                                 retire_host(m.cpu_rows);
