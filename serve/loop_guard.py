@@ -584,8 +584,9 @@ def collapse(messages: list[dict]) -> Collapse | None:
     bytes) goes with its results and its thinking.  What the
     model sees is then what it found, once - not dozens of copies of the same thoughts to go on from (GLM-5.3 had
     "Hmm - hold on: I realize something important." 543 times in an 88K prompt, 89% of its own text repeats).  Each
-    message depends only on the ones before it, so the next request's prompt starts the same.  None: no loop,
-    nothing to leave out, or a conversation above COLLAPSE_MAX_CHARS (whose prompt must not change, #702).
+    message depends only on the ones before it, so the next request's prompt starts the same.  None: no loop, a
+    loop seen but nothing cuttable (the answer-to-a-question-asked-again keep holds every echo, or each is below
+    its floor), or a conversation above COLLAPSE_MAX_CHARS (whose prompt must not change, #702).
 
     Two things are not a loop and stay: an answer to a question the user asked again - a paragraph the model wrote
     under an earlier user turn whose text is this turn's too is the user asking the same thing and the model
@@ -644,7 +645,8 @@ def collapse(messages: list[dict]) -> Collapse | None:
                     #  an earlier turn with this turn's text - is not a loop: the user asked, the model answered)
                     if talk(k) or k in this or (k in seen and not (q and any(q_at[j] == q for j in asked[k] if j < u))):
                         paras += 1
-                        cut_n += f == "content"
+                        cut_n += f == "content"   # only the text pieces come back with the restored answer: the
+                                                  # reasoning stays cut (paras -= n below counts what returns)
                         continue
                 seen.add(k)
                 this.add(k)
