@@ -17655,6 +17655,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             strata::program::batch_groups::Layout lay;
             int hbase = 0;
             bool drafting = false;           ///< its slots' drafts are running: its next window waits for them
+            int gate_t = -1;                 ///< PLAN-solo-mode-flag-3: the slot whose gated chain is in flight (-1: none);
+                                             ///< the group's next window waits for the chain's end (pm_collect polls it)
             Clock::time_point pm_t0, pm_t1;  ///< its window's stage-0 launch, its verdict
             Clock::time_point pm_t2{};       ///< (PLAN-solo-mode-flag-2) its lone window's gated drafts landed
             bool pm_t2_set = false, pm_lone = false;   ///< ... and whether its last window was a lone slot's
@@ -17670,7 +17672,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         for (size_t i = 0; i < gmem.size(); ++i) grp_of[(size_t) gmem[i]] = (int) (i / (size_t) GS);
         auto gm = [&](int gi, int t) { return gmem[(size_t) (gi * GS + t)]; };
         int64_t pipe_tick = 0, rr = 0;
-        auto pipe_inflight = [&] { for (const PGroup& x : pg) if (x.inflight || x.drafting) return true; return false; };
+        auto pipe_inflight = [&] { for (const PGroup& x : pg) if (x.inflight || x.drafting || x.gate_t >= 0) return true; return false; };
         // PLAN-no-hard-stalls step 2: the stall detector's "slots were decoding" - a slot active, or a pipelined group
         // in flight.  Wired here, once the slots and the groups exist; before this the watch treats the engine as idle.
         stall_watch.decoding = [&] {
@@ -17972,29 +17974,27 @@ vs.d_skip_usage = gs.d_skip_usage;
                     continue;
                 }
                 // PLAN-solo-mode-flag-2 (cause 1): a conversation alone in its slot drafts the way the solo loop
-                // does - the same gated MtpDrafter::draft its spec loop's draft_next calls: the round is launched,
-                // then each step only while its probability clears --spec-min-p (mtp.cpp's draft()), so a draft
-                // below the threshold costs no GPU work and ends the chain, and the proposals this round keeps are
-                // the ones that cleared it - the next window, laid out from this n_draft, is as narrow as they are.
+                // does - the same gated chain (the round alone, then each step only while its probability clears
+                // --spec-min-p, the PLE prefetch between) that mtp.cpp's draft() runs.  PLAN-solo-mode-flag-3:
+                // through draft_gate_launch/draft_gate_poll instead of draft(), so the chain's steps gate on the
+                // pump's ticks instead of blocking this verdict: the v2 card run measured the synchronous draft at
+                // 1.9 ms a window (mangonel), the pump's own work for a window is ~2 ms, and the solo loop's
+                // draft_next runs its gated chain on the decode thread with nothing else to do - the slot path's
+                // shape is the same chain, launched here and polled in pm_collect (where the band's draft_poll
+                // already runs), the group's next window waiting for the chain's end exactly as v2 waited for
+                // draft()'s return.  The gate rule, the PLE prefetch and the final stream sync are draft()'s own
+                // (mtp.cpp), so the proposals this round keeps and the ordering the next window sees are unchanged.
                 // rc1's pipelined path (draft_launch + draft_poll) launched every step every round and never read
                 // --spec-min-p: that is the 2.0 ms of "drafting after the picks" the 12-10 card runs measured.
-                // The solo loop is serial the same way, and with one conversation decoding there is no other
-                // group's window to stall (a prompt read in flight waits at most one draft a window, as the solo
-                // loop's own rounds wait for theirs).  The band (2..SAGUARO_PIPED_MTP_MAX) keeps rc1's
-                // draft_launch/draft_poll: that path never gated.
+                // The band (2..SAGUARO_PIPED_MTP_MAX) keeps rc1's draft_launch/draft_poll: that path never gated.
                 if (solo_in_place && active_total() == 1) {
                     if (cudaStreamWaitEvent(d.stream(), pm_rows_ev, 0) != cudaSuccess ||
-                        !d.draft(L.n[t], outb + L.first[t], L.pos[L.first[t]], keep[b] - 1,
-                                 bs[(size_t) b].draft.data(), err, nullptr, (float) o.spec_min_p,
-                                 &bs[(size_t) b].n_draft)) {
+                        !d.draft_gate_launch(L.n[t], outb + L.first[t], L.pos[L.first[t]], keep[b] - 1,
+                                             (float) o.spec_min_p, err)) {
                         std::printf("ERR batch MTP slot %d: %s\n", b, err.empty() ? "the draft failed" : err.c_str());
                         return false;
                     }
-                    bs[(size_t) b].draft_ready = true;
-                    G.pm_t2 = Clock::now();
-                    G.pm_t2_set = true;
-                    ++pm_lone_drafts_n;
-                    pm_lone_draft_ms += std::chrono::duration<double, std::milli>(G.pm_t2 - G.pm_t1).count();
+                    G.gate_t = t;
                     continue;
                 }
                 if (cudaStreamWaitEvent(d.stream(), pm_rows_ev, 0) != cudaSuccess ||
@@ -18011,6 +18011,25 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto pm_collect = [&]() -> bool {
             for (int gi = 0; gi < (int) pg.size(); ++gi) {
                 PGroup& G = pg[(size_t) gi];
+                // PLAN-solo-mode-flag-3: the lone slot's gated chain - polled here, where the pump already runs and
+                // before the launch loop below, so a chain that ends on this tick is picked up on this tick.  The
+                // group's next window waits for the chain's end exactly as v2 waited for the synchronous draft's
+                // return (the launch loop's !drafting check, extended to gate_t), and the chain's tail sync runs
+                // inside draft_gate_poll's 1 (mtp.cpp), so the window launched after it can never meet its K/V writes
+                if (G.gate_t >= 0) {
+                    const int t = G.gate_t, b = gm(gi, t);
+                    const int r = slot_mtp[(size_t) b]->draft_gate_poll(bs[(size_t) b].draft.data(),
+                                                                        &bs[(size_t) b].n_draft, err);
+                    if (r < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return false; }
+                    if (r == 0) continue;
+                    G.gate_t = -1;
+                    bs[(size_t) b].draft_ready = true;
+                    G.pm_t2 = Clock::now();
+                    G.pm_t2_set = true;
+                    ++pm_lone_drafts_n;
+                    pm_lone_draft_ms += std::chrono::duration<double, std::milli>(G.pm_t2 - G.pm_t1).count();
+                    continue;
+                }
                 if (!G.drafting) continue;
                 bool all = true;
                 for (int t = 0; t < GS; ++t) {
@@ -18058,7 +18077,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return true;
             };
             const PGroup& A = pg[(size_t) m.from];
-            if (A.inflight || A.drafting || !landed(m.from) || !landed(m.to)) {
+            if (A.inflight || A.drafting || A.gate_t >= 0 || !landed(m.from) || !landed(m.to)) {
                 regroup_hold = m.from;
                 return;
             }
@@ -18337,7 +18356,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (int j = 0; j < 2 * (int) pg.size() && pick < 0; ++j) {
                         const int gi = (int) ((rr + j) % (int64_t) pg.size());
                         if (j < (int) pg.size() && (fast_lane_max <= 0 || !lane_in(gi))) continue;
-                        if (!pg[(size_t) gi].inflight && !pg[(size_t) gi].drafting && group_active(gi) && !group_held(gi) &&
+                        // (PLAN-solo-mode-flag-3: a lone slot's gated chain in flight holds its group's next window
+                        // exactly as v2's synchronous draft held this loop - the chain's steps gate on the pump's
+                        // ticks between here and pm_collect's poll, the chain's tail sync runs inside the poll's 1)
+                        if (!pg[(size_t) gi].inflight && !pg[(size_t) gi].drafting && pg[(size_t) gi].gate_t < 0 &&
+                            group_active(gi) && !group_held(gi) &&
                             gi != regroup_hold &&
                             (!piped_mtp || stage_verifier(0).batch_launch_ready(
                                                strata::program::batch_groups::piped_mtp_hbase(gi, pm_group_rows))))

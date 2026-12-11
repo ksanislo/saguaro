@@ -116,6 +116,19 @@ public:
     bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err);
     int draft_poll(int32_t* drafts, std::string& err, int* n_drafts = nullptr);
     bool draft_live() const { return async_live_; }
+    /// PLAN-solo-mode-flag-3: draft()'s GATED chain split into a launch and a non-blocking poll - the solo loop's
+    /// gated chain (draft()'s min_p branch: the round alone, then each step only while its predecessor's probability
+    /// clears the threshold, the PLE prefetch between, the final sync) without the caller waiting between steps.
+    /// draft_gate_launch stages the round and launches it alone; draft_gate_poll, each call, consumes every step
+    /// output that has landed and launches the next step only while the gate holds, and at the chain's end runs
+    /// draft()'s final stream sync (so a window the caller launches after the 1 can never meet the chain's K/V
+    /// writes - the same ordering draft()'s return gave) and reports the kept count in *n_drafts.  0: in flight;
+    /// 1: done; -1: an error.  One gate per drafter at a time (the caller's cadence: a launch, then polls until
+    /// done - a slot's group window waits for the chain exactly as it waited for the synchronous draft's return).
+    /// The band's draft_launch/draft_poll and draft() itself stay as they were.
+    bool draft_gate_launch(int T, const int32_t* tokens, int64_t p, int a, float min_p, std::string& err);
+    int draft_gate_poll(int32_t* drafts, int* n_drafts, std::string& err);
+    bool draft_gate_live() const { return gate_live_; }
     /// Capture the round graphs for T = 1..max_T and the step graphs now, with nothing in flight.
     bool prepare_rounds(int max_T, std::string& err);
 
@@ -240,6 +253,18 @@ private:
     bool async_live_ = false;
     int async_steps_ = 0;
     std::chrono::steady_clock::time_point async_t0_{};
+    // PLAN-solo-mode-flag-3: the gated chain's state (draft_gate_launch / draft_gate_poll)
+    bool gate_live_ = false;      ///< a gate is in flight: draft_gate_poll must run to its end
+    int gate_done_n_ = -1;        ///< the launch ended without a chain (nothing to draft / refused): 0 drafts, pending
+    int gate_n_ = 0;              ///< step outputs consumed so far (the kept count so far)
+    int gate_max_ = 0;            ///< the most steps the round may launch (stage_round's max_steps)
+    float gate_min_p_ = 0.0f;     ///< the threshold the gate holds on (draft()'s min_p)
+    double gate_last_pj_ = 0.0;   ///< the last consumed step's probability (chain_rule_'s final call)
+    std::chrono::steady_clock::time_point gate_t0_{};
+    SessionState* gate_pss_ = nullptr;
+    int32_t gate_ple_prev_[2] = {0, 0};
+    bool gate_do_ple_ = false;
+    void gate_prefetch_ple(int32_t tok);
     bool capture_step(int j, bool coupled, std::string& err);
     cudaGraphExec_t step_exec_[9] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
