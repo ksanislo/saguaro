@@ -19,6 +19,7 @@
 #include "strata/program/layer_pause.hpp"
 #include "strata/program/br_gate.hpp"
 #include <atomic>
+#include <bit>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
 #endif
@@ -903,7 +904,7 @@ struct PeerPrefill {
 };
 
 // A read's host buffer that is replaced by a larger one while chat windows run: its free would wait for the card
-// (window_guard.hpp), so it is kept.  Each grows to its largest within a few reads, so what is kept stays bounded.
+// (window_guard.hpp), so it is kept.  Sized by host_room: all that one buffer leaves behind is less than twice its size.
 static void retire_host(void* p) {
     static std::mutex mu;
     static std::vector<void*> kept;
@@ -911,6 +912,8 @@ static void retire_host(void* p) {
     const std::lock_guard<std::mutex> lk(mu);
     kept.push_back(p);
 }
+// n elements rounded up to a power of two, at most `most` (never below n).
+static size_t host_room(size_t n, size_t most) { return std::max(n, std::min(std::bit_ceil(n), most)); }
 
 // #1712: a chunk's small int32 tables (the QSA step records, the token ids) go up from a pinned buffer.  A cudaMemcpyAsync
 // from pageable memory is staged by the runtime; on gfx1100 the first text prompt after a picture one was seen to read stale
@@ -2464,8 +2467,9 @@ bool Prefill::bind_stage_helper(int64_t T, double frac_override) {
     P.out_pending = false;
     P.ps_frac = frac;
     if (!P.p2p) {   // grown once to the largest chunk it helped
-        auto grow = [](auto*& p, size_t& cap, size_t n) {
+        auto grow = [](auto*& p, size_t& cap, size_t n, size_t most) {
             if (cap >= n) return true;
+            n = host_room(n, most);
             retire_host(p);
             p = nullptr;
             cap = 0;
@@ -2478,8 +2482,10 @@ bool Prefill::bind_stage_helper(int64_t T, double frac_override) {
             return true;
         };
         size_t bounds_cap = P.host_bounds ? PeerPrefill::kHostBounds : 0;
-        if (!grow(P.host_x, P.host_x_cap, (size_t) T * N) || !grow(P.host_rows, P.host_rows_cap, (size_t) T * K * N) ||
-            !grow(P.host_src, P.host_src_cap, (size_t) T * K) || !grow(P.host_bounds, bounds_cap, PeerPrefill::kHostBounds))
+        const size_t tm = (size_t) m.T_max;
+        if (!grow(P.host_x, P.host_x_cap, (size_t) T * N, tm * N) || !grow(P.host_rows, P.host_rows_cap, (size_t) T * K * N, tm * K * N) ||
+            !grow(P.host_src, P.host_src_cap, (size_t) T * K, tm * K) ||
+            !grow(P.host_bounds, bounds_cap, PeerPrefill::kHostBounds, PeerPrefill::kHostBounds))
             return false;
     }
     const core::OnDevice on(P.dev);
@@ -5048,12 +5054,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 retire_host(m.cpu_x);
                                 m.cpu_x = nullptr;
                                 m.cpu_x_n = 0;
-                                if (cudaHostAlloc((void**) &m.cpu_x, want * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+                                const size_t room = host_room(want, (size_t) m.T_max * N);
+                                if (cudaHostAlloc((void**) &m.cpu_x, room * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
                                     (void) cudaGetLastError();
                                     m.cpu_x = nullptr;
                                     cpu_share_off("the activation buffer");
                                 } else {
-                                    m.cpu_x_n = want;
+                                    m.cpu_x_n = room;
                                 }
                             }
                             if (cpu_maybe) cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cs);
@@ -5066,8 +5073,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
-                            const size_t cap = (size_t) std::min<int64_t>(T * K, (int64_t) strata::kernels::cpu::MAXT * m.g->n_expert) * N;
+                            const size_t most = (size_t) (strata::kernels::cpu::MAXT * m.g->n_expert) * N;
+                            size_t cap = std::min((size_t) (T * K) * N, most);
                             if (m.cpu_rows_n < cap) {
+                                cap = host_room(cap, most);
                                 retire_host(m.cpu_rows);
                                 m.cpu_rows = nullptr;
                                 m.cpu_rows_n = 0;
