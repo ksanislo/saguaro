@@ -963,8 +963,9 @@ class TurnReuse:
         with self.lock:
             return bool(self.ring)
 
-    def splice(self, messages, prompt, head, at) -> list[int] | None:
-        """The tokens to send for this request instead of `prompt`, or None for `prompt` as it is.  `messages` the
+    def splice(self, messages, prompt, head, at) -> tuple[list[int], int] | None:
+        """-> (the tokens to send for this request instead of `prompt`, how many of them are the reply's - every
+        token the engine made for it), or None for `prompt` as it is.  `messages` the
         request's own, `prompt` its prompt as rendered, `head` the tokens of the same prompt up to and including the
         reply it carries back - the template rendered over those messages with no generation prompt (Service.
         prepare renders it to find where the reply's spelling ends) - and `at` the index of that reply in `messages`
@@ -1002,7 +1003,7 @@ class TurnReuse:
                 why = why or "the history moved"
                 continue
             self.hits += 1
-            return list(ids) + list(gen) + list(prompt[hn:])
+            return list(ids) + list(gen) + list(prompt[hn:]), len(gen)
         self.missed[why or "nothing remembered"] += 1
         return None
 

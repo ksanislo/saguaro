@@ -16,6 +16,8 @@ reasoning_content, its tool-call arguments re-ordered) and Hermes' (the answer w
 whitespace folded).  CPU only: no GPU, no real engine - the batch protocol is spoken by a fake engine behind the
 real StrataEngine, as in test_qfn_finish_slot.py.
 """
+import contextlib
+import io
 import sys
 import tempfile
 import threading
@@ -132,12 +134,13 @@ class TurnReuseRule(unittest.TestCase):
         self.prompt = self.head + list(range(400, 410))               # ... and the new turn after it
 
     def test_the_engine_s_own_tokens_go_back_in(self):
-        out = self.turns.splice(self.messages2, self.prompt, self.head, 2)
+        out, written = self.turns.splice(self.messages2, self.prompt, self.head, 2)
         self.assertEqual(out, self.ids1 + self.gen1 + self.prompt[len(self.head):])
+        self.assertEqual(written, len(self.gen1))            # (the figure the splice line prints: the reply's own)
         self.assertEqual(self.turns.figures()["hits"], 1)
 
     def test_the_injected_tokens_are_exactly_what_the_engine_generated(self):
-        out = self.turns.splice(self.messages2, self.prompt, self.head, 2)
+        out = self.turns.splice(self.messages2, self.prompt, self.head, 2)[0]
         self.assertEqual(out[len(self.ids1):len(self.ids1) + len(self.gen1)], self.gen1)
 
     def test_a_history_that_moved_before_the_reply_falls_back(self):
@@ -158,7 +161,7 @@ class TurnReuseRule(unittest.TestCase):
 
     def test_a_side_request_s_turn_does_not_hide_the_chat_s(self):
         self.turns.remember([900, 901], [902], 1, [{"role": "user", "content": "a title, please"}])
-        out = self.turns.splice(self.messages2, self.prompt, self.head, 2)
+        out = self.turns.splice(self.messages2, self.prompt, self.head, 2)[0]
         self.assertEqual(out, self.ids1 + self.gen1 + self.prompt[len(self.head):])
 
     def test_a_record_from_earlier_in_the_chat_is_passed_over(self):
@@ -233,7 +236,11 @@ class PrepareSplices(unittest.TestCase):
         # opencode: no reasoning_content, the tool call's arguments in another order
         msgs1, ids1, gen1 = self._turn1("app.py\nREADME.md")
         back = {"role": "assistant", "content": "app.py\nREADME.md"}
-        msgs2, ids2 = self._turn2(msgs1, back)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            msgs2, ids2 = self._turn2(msgs1, back)
+        # the line the card test watches: its second figure is the reply's own token count, not the prompt's
+        self.assertIn(f"for the {len(gen1)} the engine wrote", said.getvalue())
         self.assertEqual(self.svc.engine.turns.figures()["hits"], 1)
         self.assertEqual(ids2[:len(ids1) + len(gen1)], ids1 + gen1)          # the engine's own tokens, in order
         self.assertNotEqual(ids2, self.svc.render_ids(msgs2, None, {}))      # ... and not the client's spelling
