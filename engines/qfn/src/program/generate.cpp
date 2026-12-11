@@ -16449,6 +16449,47 @@ vs.d_skip_usage = gs.d_skip_usage;
             apply_pending(true);   // a swap still copying could write a slot given up here
             return give_body(k, need, nullptr);
         };
+        // An idle conversation rests when someone needs memory: card k's K/V pages of the slot used longest ago go to the
+        // budget, before any expert does.  Its host copy stays, so nothing is copied; slot_fit wakes it.  false: none left.
+        std::function<bool(int)> slot_waits;   // a read is queued, held or prepared for the slot (set where the reads are)
+        auto rest_candidate = [&](size_t k, int skip, bool keep_newest) -> int {
+            std::vector<strata::program::RestSlot> v(bs.size());
+            for (int j = 0; j < (int) bs.size(); ++j) {
+                const BSlot& sj = bs[(size_t) j];
+                v[(size_t) j] = {j != skip && j != admit_slot && !sj.active && !sj.reading && !sj.partial &&
+                                     (!slot_waits || !slot_waits(j)),
+                                 bslot_ss[k][(size_t) j]->slot_cells > 1 && !bslot_ss[k][(size_t) j]->resting,
+                                 (long long) sj.t0.time_since_epoch().count()};
+            }
+            return strata::program::next_to_rest(v, keep_newest);
+        };
+        auto rest_one = [&](size_t k, int skip, bool keep_newest = false) -> bool {
+            const strata::core::OnDevice on_k(eslot_dev(k));
+            int j = rest_candidate(k, skip, keep_newest);
+            if (j < 0 || strata::core::device_sync() != cudaSuccess) return false;
+            int64_t n = strata::core::session_slot_rest(*bslot_ss[k][(size_t) j]);
+            while (n == 0 && (j = rest_candidate(k, skip, keep_newest)) >= 0)   // (a short one held no page to give)
+                n = strata::core::session_slot_rest(*bslot_ss[k][(size_t) j]);
+            if (n <= 0) return false;
+            std::fprintf(stderr, "saguaro batch: slot %d rests: %lld MiB of its K/V pages on CUDA%d go back, its %zu tokens "
+                                 "stay in its host copy\n", j,
+                         (long long) ((uint64_t) n * strata::core::vmm_granularity(eslot_dev(k)) >> 20), eslot_dev(k),
+                         bs[(size_t) j].ids.size());
+            return true;
+        };
+        auto slot_wake = [&](size_t k, int b) -> bool {
+            strata::core::SessionState& u = *bslot_ss[k][(size_t) b];
+            if (!u.resting) return true;
+            const strata::core::OnDevice on_k(eslot_dev(k));
+            std::string we;
+            for (int64_t j = 0; j < u.qsa_alloc; ++j)
+                if (!strata::core::conversation_kv_wake(u.qsa_states[u.qsa_ord0 + j], g, (int64_t) bs[(size_t) b].ids.size(), we)) {
+                    std::fprintf(stderr, "saguaro batch: slot %d: %s\n", b, we.c_str());
+                    return false;
+                }
+            u.resting = false;
+            return true;
+        };
         // PLAN-slot-takeover-stall (a): the cards' elastic gives in parallel (SAGUARO_SLOT_TAKEOVER), one thread
         // per card - the 12-07 11:40 log ran them card by card on the serve thread (0.3-0.6 s each, ~1.5-2 s for
         // four).  Called from the admission's fit for the slot it is fitting: each card that is short of budget
@@ -16468,7 +16509,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const int64_t hc = strata::core::session_host_backed_cells(u);
                 if (need_cells <= u.slot_cells && (hc < 0 || need_cells <= hc)) continue;   // already backed
                 int64_t fr = 0;
-                strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
+                do {
+                    strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
+                } while (strata::core::session_slot_need(u, target) > fr && rest_one(k, b));
                 const int64_t need = strata::core::session_slot_need(u, target) - fr;
                 if (need > 0 && gv[k].lo > give_floor) needs.push_back({k, need});
             }
@@ -16638,8 +16681,26 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (u.slot_cells < 0 && hc < 0) continue;   // nothing elastic about this slot: nothing to back
                 if (!trim && (u.slot_cells < 0 || need <= u.slot_cells) && (hc < 0 || need <= hc)) continue;
                 const strata::core::OnDevice on_k(eslot_dev(k));
-                if (strata::core::session_slot_fit(u, target, trim) || strata::core::session_slot_fit(u, need, false))
+                const auto fits = [&](bool tr) {
+                    return strata::core::session_slot_fit(u, target, tr) || strata::core::session_slot_fit(u, need, false);
+                };
+                bool ok = fits(trim);
+                const auto budget_short = [&] {
+                    int64_t fr = 0;
+                    strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
+                    return strata::core::session_slot_need(u, need) > fr;
+                };
+                if (!ok && u.slot_cells >= 0 && budget_short()) {
+                    if (!quiet(k)) {
+                        if (rest_candidate(k, b, false) >= 0) return 2;
+                    } else {
+                        while (!ok && budget_short() && rest_one(k, b)) ok = fits(false);
+                    }
+                }
+                if (ok) {
+                    if (!slot_wake(k, b)) return 1;
                     continue;
+                }
                 if (u.slot_cells < 0) return 1;   // host copies (+ P124e's follow pools) only: no VRAM budget to
                                                   // hand over - the RAM give-way ran inside the failed qsa_host_grow
                                                   // and the expert cache's relief inside the failed qsa_follow_grow
@@ -16648,9 +16709,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 int64_t fr = 0;
                 strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
                 give(k, std::max<int64_t>(strata::core::session_slot_need(u, target) - fr, 16));
-                if (strata::core::session_slot_fit(u, target, false) || strata::core::session_slot_fit(u, need, false))
-                    continue;
-                return 1;
+                if (!fits(false) || !slot_wake(k, b)) return 1;
             }
             return 0;
         };
@@ -19233,6 +19292,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         int adm_reading = -1;               // the slot whose prompt is being read
         std::vector<std::atomic<bool>*> adm_stop_of(bs.size(), nullptr);   // SAGUARO_SLOT_ADMIT_MULTI: a slot's queued read
         std::atomic<bool> adm_stop{false};  // BSTOP for it
+        slot_waits = [&](int j) {
+            return adm_queued[(size_t) j] || adm_paused[(size_t) j] || adm_reading == j || adm_stop_of[(size_t) j] != nullptr;
+        };
         bool adm_active = false;            // a run of admissions (reads and the loan between them) is under way
         // SAGUARO_READ_YIELD=1 (with SAGUARO_SLOT_ADMIT_MULTI): the reads beside the slots go in pieces of at most
         // SAGUARO_READ_YIELD_CHUNK tokens (2048), the read with the least left first (one not fed for
@@ -22665,7 +22727,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!cont) continue;   // (the first tick of a kept stretch: not idle yet - a 0 s bar would park at once)
                 const double idle_s = std::chrono::duration<double>(now - eidle_seen[b].since).count();
                 bool big = false;
-                for (const auto& v : bslot_ss) big = big || v[b]->slot_cells > 1;
+                for (const auto& v : bslot_ss) big = big || v[b]->slot_cells > 1 || v[b]->resting;
                 if (!big) continue;
                 const auto verdict = strata::program::idle_reclaim(idle_s, !kept, decoding_elsewhere, short_cache,
                                                                    eidle_fast_s, bar);   // (qe4: the bar drops under VRAM pressure)
@@ -22679,6 +22741,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     elastic_idle(k, true, -1);
             if (due.empty()) {   // nothing running: budget chunks a slot let go of go back to the expert caches
                 if (pipe_inflight() || batch_on()) return true;
+                // nobody is answering: every idle conversation but the most recent one rests, and the caches refill
+                bool settled = true;
+                for (const auto& s : eidle_seen) settled = settled && (!s.kept || now - s.since >= std::chrono::seconds(15));
+                for (size_t k = 0; settled && k < bslot_ss.size(); ++k) while (rest_one(k, -1, true)) {}
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
                     int64_t fr = 0, made = 0;
                     strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, &made);

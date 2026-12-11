@@ -1926,6 +1926,23 @@ int64_t qsa_slot_trim(const QsaState& st, int64_t cells) {
     }
     return n;
 }
+int64_t qsa_slot_rest(const QsaState& st) {
+    if (st.slot_elastic < 0 || st.kv_mode == 0) return 0;
+    std::lock_guard<std::mutex> lk(g_slot_mu);
+    SlotPool& p = *g_slot_pools[(size_t) st.slot_elastic];
+    if (p.follow) return 0;
+    SlotBudget& b = g_slot_budget[p.range.device()];
+    const uint64_t G = p.range.granularity();
+    int64_t n = 0;
+    for (size_t a = 0; a < p.arr.size(); ++a) {
+        if (!p.arr[a].kv || p.arr[a].fill != strata::core::SlotArray::kSlotFillZero) continue;
+        const int64_t c0 = (int64_t) (p.arr[a].off / G) + 1;   // (its first chunk stays: position 0 is always backed)
+        const int64_t end = a + 1 < p.arr.size() ? (int64_t) (p.arr[a + 1].off / G) : p.range.chunks();
+        for (int64_t c = c0; c < end; ++c)
+            if (const strata::core::VmmChunk h = p.range.unmap(c)) { b.free.push_back(h); ++n; }
+    }
+    return n;
+}
 uint64_t qsa_slot_backed_bytes(const QsaState& st) {
     if (st.slot_elastic < 0) return 0;
     std::lock_guard<std::mutex> lk(g_slot_mu);

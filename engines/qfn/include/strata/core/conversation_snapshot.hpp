@@ -47,6 +47,9 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& state,
 // and the caller synchronizes the device before it reads or writes either state.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error, bool queued = false);
+// A state whose VRAM pages were given back and are mapped again (session_slot_rest, session_slot_fit): its residency is made
+// again from its host copy, which holds `upto` tokens.  Complete on return.
+bool conversation_kv_wake(const QsaState& state, const ModelGeometry& g, int64_t upto, std::string& error);
 // The first `upto` tokens of an image captured at `captured` tokens: the leading bytes of each buffer (cells come
 // first in the identity layout, as conversation_kv_save takes them), the image untouched.  Cells and indexer rows
 // past `upto` in the restored pages hold the image's later tokens until a request writes them, as after a whole

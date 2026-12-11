@@ -545,6 +545,17 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     return refresh_residency(st, g, upto, error, restore_refresh_stream(), true);
 }
 
+bool conversation_kv_wake(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    if (!refresh_residency(st, g, upto, error, restore_refresh_stream(), true)) return false;
+#if !defined(SAGUARO_GPU_METAL)
+    if (conversation_detail::copy_stream_done() != cudaSuccess) {
+        error = "waking a resting slot: its copy stream failed";
+        return false;
+    }
+#endif
+    return true;
+}
+
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
                                 std::array<uint64_t, 5>& sizes, std::string& error) {
     Layout l{};
