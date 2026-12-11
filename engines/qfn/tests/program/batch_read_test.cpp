@@ -98,25 +98,21 @@ int main() {
     CHECK(!piped_read_lead_in(true, true, -1.0, 400.0));
     CHECK(!piped_read_lead_in(false, true, 0.0, 400.0));
     CHECK(!piped_read_lead_in(true, false, 0.0, 400.0));
-    // slot_admit_off (SAGUARO_SLOT_ADMIT): needs the switch and the pipelined groups; each blocker named
+    // slot_admit_off (SAGUARO_SLOT_ADMIT): on unless switched off; each blocker named
     {
         SlotAdmitSetup s;
-        CHECK(slot_admit_off(s) != nullptr);
-        s.asked = true;
-        CHECK(slot_admit_off(s) != nullptr);
-        s.piped = true;
         CHECK(slot_admit_off(s) == nullptr);
+        SlotAdmitSetup o = s; o.asked = false; CHECK(slot_admit_off(o) != nullptr);
         SlotAdmitSetup c = s; c.cvec = true; CHECK(slot_admit_off(c) != nullptr);
         SlotAdmitSetup h = s; h.head_alias = true; CHECK(slot_admit_off(h) != nullptr);
         SlotAdmitSetup r = s; r.conc_off = "x"; CHECK(std::strcmp(slot_admit_off(r), "x") == 0);
     }
-    // slot_admit_direct: beside decoding slots, text, unless another cache holds `gain` tokens more
-    CHECK(!slot_admit_direct(false, false, 0, 0, 16384));      // nothing decodes: the old way stops nobody
-    CHECK(!slot_admit_direct(true, true, 0, 0, 16384));        // pictures
-    CHECK(slot_admit_direct(true, false, 0, 0, 16384));
-    CHECK(slot_admit_direct(true, false, 1000, 17000, 16384));
-    CHECK(!slot_admit_direct(true, false, 0, 16384, 16384));   // a promoted solo request: its main session holds it
-    CHECK(slot_admit_direct(true, false, 0, 1 << 20, 0));      // gain 0: always beside
+    // slot_admit_direct: text goes into its slot, unless the main context holds `gain` tokens more
+    CHECK(!slot_admit_direct(true, 0, 0, 16384));        // pictures
+    CHECK(slot_admit_direct(false, 0, 0, 16384));
+    CHECK(slot_admit_direct(false, 1000, 17000, 16384));
+    CHECK(!slot_admit_direct(false, 0, 16384, 16384));   // a promoted solo request: its main session holds it
+    CHECK(slot_admit_direct(false, 0, 1 << 20, 0));      // gain 0: always into the slot
     // admit_turn_cut: the last turn token after resume; a short trailing turn of the tail role moves it back
     {
         const std::vector<int32_t> ids = {1, 9, 2, 3, 9, 4, 5, 9, 7, 6};

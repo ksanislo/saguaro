@@ -4792,8 +4792,8 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rp;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rp;
     }
-    if (ss_->ple.ready() && ple_stage()) {
-        uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
+    b_ple_ = ss_->ple.ready() && ple_stage();
+    if (b_ple_) {
         for (int t = 0; t < S; ++t) {
             const SessionState& sx = *slots_[(size_t) rows[t]];
             int32_t prev[2] = {sx.ple_prev[0], sx.ple_prev[1]};
@@ -4801,9 +4801,13 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
                 prev[0] = t > 1 && rows[t - 2] == rows[t] ? tokens[t - 2] : sx.ple_prev[1];
                 prev[1] = tokens[t - 1];
             }
-            ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
+            ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, b_ple_rows_ + t * PLE_N_HEADS);
         }
-        if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
+        // the rows are read beside layer 0 (batch_serve); with no doorbells to serve they are read here
+        if (ar_on()) {
+            if (!ss_->ple.table->gather_batch(b_ple_rows_, (size_t) S, h_ple_, err)) return false;
+            b_ple_ = false;
+        }
     }
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
     // decoding may change the prefix length after comparing the draft with these picks.
@@ -5085,7 +5089,8 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
         }
         if (attempt >= 2) { err = "verify: the deferred batch commit found the host copies re-registered since capture"; return false; }
     }
-    if (le == cudaSuccess) le = cudaEventRecord(ev, cs_);
+    if (le == cudaSuccess && (le = cudaEventRecord(ev, cs_)) != cudaSuccess)
+        (void) cudaStreamSynchronize(cs_);   // no event follows this commit: it ends before its input words are reused
     if (le != cudaSuccess) { err = std::string("verify: deferred batch commit: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     dcommit_live_[hbase] = true;
@@ -5145,6 +5150,15 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
         }
+        // layer 1 copies the PLE rows once this flag is up; a failed read ends the window at batch_poll
+        if (k == 0 && b_ple_) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss_->ple.table->gather_batch(b_ple_rows_, (size_t) S, h_ple_, b_ple_err_) && b_ple_err_.empty())
+                b_ple_err_ = "verify: the PLE rows could not be read";
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _mm_sfence();
+            ms_host += ms_since(tp);
+        }
         *(volatile uint32_t*) h_flag_ = want;
         ms_pool += ms_since(b);
         ring_now();
@@ -5153,7 +5167,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
     return 1;
 }
 
-int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
+int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err, bool wait) {
     if (!b_running_) return 1;
 #if defined(SAGUARO_GPU_METAL)
     ++windows;
@@ -5192,7 +5206,11 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     const int S = last_t_;
     // the layers that have rung so far (batch_serve); with one still to ring: did the graph finish without it, or
     // has it waited too long?
-    if (!batch_serve(pool, user)) {
+    for (uint32_t spins = 0; !batch_serve(pool, user);) {
+        if (wait && (++spins & 1023u) != 0) {
+            _mm_pause();
+            continue;
+        }
         const auto now = Clock::now();
         if (now - last_ring() > std::chrono::milliseconds(2)) {
             const cudaError_t q = cudaStreamQuery(cs_);
@@ -5209,13 +5227,15 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 return -1;
             }
         }
-        return 0;
+        if (!wait) return 0;
     }
-    const cudaError_t q = cudaStreamQuery(cs_);
+    // (a blocking sync where this thread may wait: polling the driver from here slows the window's end)
+    const cudaError_t q = wait ? cudaStreamSynchronize(cs_) : cudaStreamQuery(cs_);
     if (q == cudaErrorNotReady) return 0;
     if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
-    const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
+    const cudaError_t qc = wait ? cudaStreamSynchronize(copy_) : cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
+    if (!b_ple_err_.empty()) { err = std::move(b_ple_err_); b_ple_err_.clear(); b_running_ = false; return -1; }
     if (prof_on_) collect_profile();
     if (last_stage()) {
         if (!sample_rows(S, err)) { b_running_ = false; return -1; }

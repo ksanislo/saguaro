@@ -265,8 +265,9 @@ public:
     bool batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, bool defer,
                            std::string& err);
     /// 1 = this stage's window (and a commit queued with it) is done, the last stage's picks in batch_out; 0 = still
-    /// running; -1 = an error (err).  Serves every layer that has rung so far.
-    int batch_poll(PoolMultiFn pool, void* user, std::string& err);
+    /// running; -1 = an error (err).  Serves every layer that has rung so far.  `wait`: nothing else needs this thread,
+    /// so it stays until the window is done.
+    int batch_poll(PoolMultiFn pool, void* user, std::string& err, bool wait = false);
     /// Queues the deferred commit of the window launched at `hbase` (keep[slot] rows of each of its slots) on this
     /// stage's stream, without waiting.  No-op when none is pending there.
     bool commit_deferred(int hbase, const int* keep, std::string& err);
@@ -473,6 +474,9 @@ private:
     std::atomic<bool> b_running_{false};
     std::atomic<int64_t> b_k_{0};
     int64_t b_steps_ = 0;
+    bool b_ple_ = false;            ///< batch_serve reads the window's PLE rows beside layer 0 ...
+    uint32_t b_ple_rows_[strata::kernels::kVerifyMaxT * strata::kernels::PLE_N_HEADS] = {};
+    std::string b_ple_err_;         ///< ... and why it could not
     std::atomic<bool> ext_serve_{false};
     // when a layer was last served (steady clock ticks): the serving thread writes it, batch_poll's checks read it
     std::atomic<int64_t> b_last_{0};

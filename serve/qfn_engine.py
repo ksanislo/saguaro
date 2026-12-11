@@ -2407,6 +2407,11 @@ class StrataEngine:
                             self.reused = int(adm["figures"].get("reused") or 0)
                         elif adm.get("why") == "nonfinite":
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        elif adm.get("why") in ("ram", "solo"):
+                            # no slot memory for this prompt, nothing of it read: the main context reads and answers it
+                            # when nothing else runs
+                            self._leave_slot_or_fail(slot, adm["why"], cancel, left)
+                            slot, gen0, to_solo = None, None, True
                         elif adm.get("kept"):
                             # G10: the stopped read kept its part in this slot (`BRA 0 cancel kept=<n>`): book it as
                             # what the slot holds, so this prompt's next BGEN is routed back and continues the read.
@@ -2429,19 +2434,8 @@ class StrataEngine:
                     # and finish length (1.3.4 on Paul's P40: every conversation over ~130K ended there).
                     adm_why = self._ctl_result[2] if self._ctl_result and len(self._ctl_result) >= 3 else None
                     if not cont and adm_why in ("ram", "solo"):
-                        with self.slot_cv:
-                            alone = not any(v for b, v in enumerate(self.slot_busy) if b != slot) and self.waiting == 0
-                        if not alone or cancel.is_set() or int(max_new) - len(out) <= 1:
-                            raise_bad_finish("ram" if adm_why == "ram" else "vram")
-                        print(f"[saguaro] slot {slot} could not hold this conversation"
-                              f" ({'no RAM' if adm_why == 'ram' else 'no VRAM / no slot budget'}): it goes on "
-                              "in the solo session (batch-admit fallback)", flush=True)
+                        self._leave_slot_or_fail(slot, adm_why, cancel, int(max_new) - len(out))
                         carry_leg(carry, self.last)
-                        self.slot_live[slot] = None
-                        with self.slot_cv:
-                            self.slot_busy[slot] = False
-                            self.slot_claims.discard(slot)
-                            self.slot_cv.notify_all()
                         slot, gen0 = None, None
                         prompt, left = list(ids) + out, int(max_new) - len(out)
                         to_solo = True
@@ -2586,6 +2580,22 @@ class StrataEngine:
                         self.slot_busy[slot] = False
                         self.slot_claims.discard(slot)
                         self.slot_cv.notify_all()
+
+    def _leave_slot_or_fail(self, slot: int, why: str, cancel, left: int) -> None:
+        """A slot has no memory for its request: the slot is freed and the request goes on in the main context, or it
+        ends with the 503 that says why (another request runs or waits, it was cancelled, or one token was asked)."""
+        with self.slot_cv:
+            alone = not any(v for b, v in enumerate(self.slot_busy) if b != slot) and self.waiting == 0
+        if not alone or cancel.is_set() or left <= 1:
+            raise_bad_finish("ram" if why == "ram" else "vram")
+        print(f"[saguaro] slot {slot} could not hold this conversation"
+              f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it goes on "
+              "in the solo session (batch-admit fallback)", flush=True)
+        self.slot_live[slot] = None
+        with self.slot_cv:
+            self.slot_busy[slot] = False
+            self.slot_claims.discard(slot)
+            self.slot_cv.notify_all()
 
     def _admission_wait(self, slot: int, cancel, live: dict):
         """SAGUARO_SLOT_ADMIT: an admission the engine queued (`BQ <slot> 1`), up to its start, yielding None heartbeats.
