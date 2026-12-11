@@ -25,6 +25,7 @@ def engine_without_process(n=2):
     e.slot_claims, e.slot_releasing, e._orphan_seen = set(), set(), {}
     e.slot_cv = threading.Condition()
     e.waiting, e.admitting, e.wait_lens, e.ctl_epoch = 0, 0, [], 0
+    e.room_elders, e.room_blocked = set(), 0    # PLAN-room-wait-bound: the admission state a started engine has
     e.ctl = threading.Lock()
     e.gen = 1
     e.up = True
