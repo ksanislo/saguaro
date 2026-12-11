@@ -12236,7 +12236,12 @@ def main() -> int:
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     try:                                                    # the load (issue #20): if it fails, the port keeps
         if (tpath / "vocab.json").exists():                 #  answering with the failed page instead of dying
-            import strata_tokenizer as ST
+            try:                                            # upstream-bugs-1211 (Basalt 5c135698f): the
+                import strata_tokenizer as ST               #  tokenizer's own packages fail the model's check
+            except ImportError as e:                        #  here, by name - a Python without `regex` failed
+                raise RuntimeError(f"the model's tokenizer needs a Python package this start lacks ({e}); "
+                                   "install it - for a missing 'regex': pip install regex - and start again") \
+                    from None                               #  the load with a bare "No module named ..."
             tok = ST.Tokenizer.from_dir(tpath)              # with the pack's own pre-tokenizer (GLM: glm4, #27)
         hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
         if kind == "line":

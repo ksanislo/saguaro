@@ -80,4 +80,10 @@ process on a layer split's per-request stage threads, following Basalt's error-e
 a5b22d996 - the prompt path's exits become error returns so the server reports the failed request and keeps
 serving; MIT License, Copyright (c) 2026 Jesús Gulfo).
 
+The server's start names the Python package the model's tokenizer could not import (serve/server.py's load, the
+failed page and the /health error carry "the model's tokenizer needs a Python package this start lacks
+(No module named 'regex'); install it - for a missing 'regex': pip install regex"), following Basalt's
+tokenizer-package check (jesdga95/basalt 5c135698f - the tokenizer's packages fail the model's checks, not the
+first request; MIT License, Copyright (c) 2026 Jesús Gulfo).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
