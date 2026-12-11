@@ -481,6 +481,12 @@ private:
     std::atomic<bool> b_running_{false};
     WindowMark b_mark_, fl_mark_, run_mark_;   // this verifier's windows in the device's count (window_guard.hpp)
     std::atomic<int64_t> b_k_{0};
+    // #9342 (Strata PR 9342): the zero-doorbell verdict (ar_on()) the in-flight batch window was captured and
+    // launched with - batch_launch_rows stores it with the rows, and batch_serve / batch_poll serve the STORED
+    // verdict for the window's whole life.  A loan, a shrink or a swap landing between launch and service must
+    // not flip the window to the other variant's service: the launched graph then waits for doorbell rings the
+    // host now withholds (or finishes without ringing any) and the window times out at its first layer (#267).
+    std::atomic<bool> b_ar_{false};
     int64_t b_steps_ = 0;
     bool b_ple_ = false;            ///< batch_serve reads the window's PLE rows beside layer 0 ...
     uint32_t b_ple_rows_[strata::kernels::kVerifyMaxT * strata::kernels::PLE_N_HEADS] = {};
