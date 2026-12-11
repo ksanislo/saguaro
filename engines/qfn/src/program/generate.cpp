@@ -17204,7 +17204,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!solo_chain && S + (batch_mtp ? 2 : 1) > strata::kernels::kVerifyMaxT) break;
                 int w = 0;   // the slot's draft rows
                 if (batch_mtp) {
-                    if (!bs[(size_t) b].draft_ready) {
+                    if (solo_in_place && !bs[(size_t) b].draft_ready) {
+                        // PLAN-solo-mode-flag-3 (step 3): the slot's drafter rested while the width was 0 (its
+                        // drafts stale, cleared at the verdict above SAGUARO_PIPED_MTP_MAX) - a one-row window;
+                        // this round's verdict drafts afresh (the round's catch-up runs for its cells), as the
+                        // piped path's slot does on the band's return.  Verification is exact either way.
+                        w = 0;
+                    } else if (!bs[(size_t) b].draft_ready) {
                         err = "batch MTP: a live slot has no draft";
                         return false;
                     } else if (solo_in_place)
@@ -17402,27 +17408,39 @@ vs.d_skip_usage = gs.d_skip_usage;
                     sl.p += 1;
                 }
                 if (batch_mtp && sl.active) {
-                    // The slot's residual rows - this window's own count (SAGUARO_SOLO_IN_PLACE: the chain window's
-                    // rows; --batch-mtp: its two), the final residuals of the last stage (ver.final_R_all() follows
-                    // the chain, so with a layer split they are on the last stage's GPU, where the drafters are).
-                    // The copy is queued on the drafter's own stream after the window's host sync, so the draft
-                    // graph reads it.  Under the flag the round carries --spec-min-p and reports the proposals it
-                    // kept (n_draft): the next window is as wide as those drafts are, as the solo loop's is.
-                    const int nr = nrow[t];
-                    const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
-                    const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
-                    if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
-                                        ver.final_R_all() + (size_t) first[t] * stride,
-                                        (size_t) nr * stride * sizeof(float), cudaMemcpyDeviceToDevice,
-                                        slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                        !slot_mtp[(size_t) b]->draft(nr, outb + first[t], pos[first[t]], keep[b] - 1,
-                                                     sl.draft.data(), err, nullptr,
-                                                     solo_in_place ? (float) o.spec_min_p : 0.0f,
-                                                     solo_in_place ? &sl.n_draft : nullptr)) {
-                        std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
-                        return false;
+                    if (solo_in_place && chain_w == 0) {
+                        // PLAN-solo-mode-flag-3 (step 3): above SAGUARO_PIPED_MTP_MAX the width is 0 and the window
+                        // carried no draft row - the 12-10 runs measured drafting anyway at 0 of 2998 accepted and
+                        // 3.5 ms a window (mortar, two chats): the slot's drafter rests here (no round, no steps, no
+                        // residual copy) and the width's return drafts afresh (the first drafted window's round runs
+                        // for the cells up to its accepted row, as stage_round always does).  The drafter's K/V for
+                        // the cells between is not caught up - the same gap the piped path's above-the-band slots
+                        // have had; the drafts it reads from are verified exactly, so the tokens are the target's
+                        // greedy ones either way (REPORT-solo-mode-flag-3).
+                        sl.draft_ready = false;
+                    } else {
+                        // The slot's residual rows - this window's own count (SAGUARO_SOLO_IN_PLACE: the chain window's
+                        // rows; --batch-mtp: its two), the final residuals of the last stage (ver.final_R_all() follows
+                        // the chain, so with a layer split they are on the last stage's GPU, where the drafters are).
+                        // The copy is queued on the drafter's own stream after the window's host sync, so the draft
+                        // graph reads it.  Under the flag the round carries --spec-min-p and reports the proposals it
+                        // kept (n_draft): the next window is as wide as those drafts are, as the solo loop's is.
+                        const int nr = nrow[t];
+                        const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+                        const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+                        if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
+                                            ver.final_R_all() + (size_t) first[t] * stride,
+                                            (size_t) nr * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                            slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
+                            !slot_mtp[(size_t) b]->draft(nr, outb + first[t], pos[first[t]], keep[b] - 1,
+                                                         sl.draft.data(), err, nullptr,
+                                                         solo_in_place ? (float) o.spec_min_p : 0.0f,
+                                                         solo_in_place ? &sl.n_draft : nullptr)) {
+                            std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
+                            return false;
+                        }
+                        sl.draft_ready = true;
                     }
-                    sl.draft_ready = true;
                 }
             }
             std::fflush(stdout);
@@ -17927,7 +17945,15 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             // the drafts: the slots' final residual rows copied on the last stage's stream (its next window follows
             // them there), each drafter's stream waits for that copy
-            if (!strata::program::batch_groups::piped_mtp_on(active_total(), piped_mtp_max)) return true;
+            if (!strata::program::batch_groups::piped_mtp_on(active_total(), piped_mtp_max)) {
+                // PLAN-solo-mode-flag-3 (step 3): above the band the groups leave the draft path - the slots' drafts
+                // from before are stale from here on (their windows carry none).  Cleared so the band's return lays
+                // out a one-row window and this round's verdict drafts afresh, as the serial path's rested slot does
+                // (a stale draft would only be verified and rejected: the tokens are the same either way).
+                for (int t = 0; t < GS; ++t)
+                    if (L.first[t] >= 0) bs[(size_t) gm(gi, t)].draft_ready = false;
+                return true;
+            }
             const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
             bool any = false;
             {
