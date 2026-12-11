@@ -115,6 +115,9 @@ public:
     /// `drafts` (0: still running, -1: an error).  Greedy drafts only (no min_p); no PLE prefetch.
     bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err);
     int draft_poll(int32_t* drafts, std::string& err, int* n_drafts = nullptr);
+    /// How many of the last round's drafts clear `min_p`: a gated chain ends ON the draft that missed it, which the
+    /// solo loop does not verify.  An ungated round: all of them.
+    int sure_drafts() const { return sure_; }
     bool draft_live() const { return async_live_; }
     /// PLAN-solo-mode-flag-3: draft()'s GATED chain split into a launch and a non-blocking poll - the solo loop's
     /// gated chain (draft()'s min_p branch: the round alone, then each step only while its predecessor's probability
@@ -252,6 +255,7 @@ private:
     bool stage_round(int& T, const int32_t* tokens, int64_t p, int a, bool cp, int& max_steps, std::string& err);
     bool async_live_ = false;
     int async_steps_ = 0;
+    int sure_ = 0;                ///< sure_drafts()
     std::chrono::steady_clock::time_point async_t0_{};
     // PLAN-solo-mode-flag-3: the gated chain's state (draft_gate_launch / draft_gate_poll)
     bool gate_live_ = false;      ///< a gate is in flight: draft_gate_poll must run to its end

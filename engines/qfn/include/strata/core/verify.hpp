@@ -245,7 +245,9 @@ public:
     bool commit_slots(std::string& err);
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
-    bool commit_slot_prefixes(const int* keep, std::string& err);
+    /// `overlap`: with set_commit_async on, returns without waiting for the commit graph - the caller calls
+    /// wait_commit() before anything but the drafter runs (the serial batch window does, before it returns).
+    bool commit_slot_prefixes(const int* keep, std::string& err, bool overlap = false);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
     size_t batch_graph_limit() const { return batch_graph_limit_; }

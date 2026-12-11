@@ -4639,7 +4639,7 @@ bool Verifier::commit_slots(std::string& err) {
     return commit_slot_prefixes(keep.data(), err);
 }
 
-bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
+bool Verifier::commit_slot_prefixes(const int* keep, std::string& err, bool overlap) {
 #if defined(SAGUARO_GPU_METAL)
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     for (int t = 0; t < last_t_; ++t)   // (a slot's one row is in its state already: it is kept)
@@ -4694,8 +4694,15 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
             if (attempt >= 2) { err = "verify: the batch commit found the host copies re-registered since capture"; return false; }
         }
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+        if (overlap && g_commit_async && next_ == nullptr) {   // as commit(): the drafter runs beside it
+            const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+            if (re != cudaSuccess) { err = std::string("verify: batch commit event: ") + cudaGetErrorString(re); return false; }
+            (void) cudaStreamQuery(cs_);
+            commit_pending_ = true;
+        } else {
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+        }
     }
     if (ple_stage())
         for (int t = 0; t < S;) {

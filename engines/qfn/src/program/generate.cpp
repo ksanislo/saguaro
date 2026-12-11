@@ -17214,8 +17214,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                         err = "batch MTP: a live slot has no draft";
                         return false;
                     } else if (solo_in_place)
+                        // (alone: only the drafts that clear --spec-min-p, as the solo loop verifies)
                         w = strata::program::solo_in_place::chain_drafts(
-                                bs[(size_t) b].n_draft, chain_w,
+                                nlive == 1 ? std::min(bs[(size_t) b].n_draft, slot_mtp[(size_t) b]->sure_drafts())
+                                           : bs[(size_t) b].n_draft, chain_w,
                                 bs[(size_t) b].max_new - bs[(size_t) b].produced,
                                 bs[(size_t) b].p, o.max_context, strata::kernels::kVerifyMaxT - S - 1);
                     else
@@ -17344,7 +17346,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         : batch_mtp && outb[i] == tok[i + 1] && !eosr[i] && !sl.stop &&
                           sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
             }
-            if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
+            if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err, solo_in_place) : ver.commit_slots(err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
@@ -17444,6 +17446,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
             std::fflush(stdout);
+            if (!ver.wait_commit(err)) {   // the commit overlapped the drafts; every slot is whole from here on
+                std::printf("ERR %s\n", err.c_str());
+                return false;
+            }
             bt_emit += msd(w2, Clock::now());
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
@@ -18441,6 +18447,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                             const BSlot& sl = bs[(size_t) gm(pick, t)];
                             act[t] = sl.active;
                             nd[t] = sl.draft_ready ? sl.n_draft : 0;
+                            if (solo_in_place && nd[t] > 0 && active_total() == 1)   // alone: as the serial window's
+                                nd[t] = std::min(nd[t], slot_mtp[(size_t) gm(pick, t)]->sure_drafts());
                             xs[t] = sl.x;
                             for (int j = 0; j < 8 && j < MT; ++j) dr[t * 8 + j] = sl.draft[(size_t) j];
                             ps[t] = sl.p;

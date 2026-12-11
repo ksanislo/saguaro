@@ -1899,6 +1899,7 @@ int MtpDrafter::draft_poll(int32_t* drafts, std::string& err, int* n_drafts) {
     for (int j = 0; j < async_steps_; ++j) drafts[j] = ((volatile int32_t*) h_out_)[j];
     for (int j = async_steps_; j < max_t_ - 1; ++j) drafts[j] = 0;
     if (n_drafts) *n_drafts = async_steps_;
+    sure_ = async_steps_;
     ms_draft += ms_since(async_t0_);
     ++rounds;
     return 1;
@@ -1948,6 +1949,7 @@ int MtpDrafter::draft_gate_poll(int32_t* drafts, int* n_drafts, std::string& err
             gate_done_n_ = -1;
             for (int j = 0; j < max_t_ - 1; ++j) drafts[j] = 0;
             if (n_drafts) *n_drafts = 0;
+            sure_ = 0;
             ms_draft += ms_since(gate_t0_);
             ++rounds;
         }
@@ -1997,6 +1999,7 @@ int MtpDrafter::draft_gate_poll(int32_t* drafts, int* n_drafts, std::string& err
     }
     for (int j = gate_n_; j < max_t_ - 1; ++j) drafts[j] = 0;
     if (n_drafts) *n_drafts = gate_n_;
+    sure_ = gate_n_ > 0 && !chain_rule_ && gate_last_pj_ < gate_min_p_ ? gate_n_ - 1 : gate_n_;
     ms_draft += ms_since(gate_t0_);
     ++rounds;
     gate_live_ = false;
@@ -2033,7 +2036,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), (int64_t) 1 << 30);
         const Clock::time_point t0 = Clock::now();
         int n = 0;
-        if (!strata::metal_engine::mtp_draft(T, tokens, p, a, max_steps, drafts, probs, min_p, &n, err)) return false;
+        std::vector<float> own((size_t) max_t_, 0.0f);   // (sure_drafts() needs the last step's probability)
+        float* const pr = probs ? probs : own.data();
+        if (!strata::metal_engine::mtp_draft(T, tokens, p, a, max_steps, drafts, pr, min_p, &n, err)) return false;
+        sure_ = n > 0 && min_p > 0.0f && pr[n - 1] < min_p ? n - 1 : n;
         for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
         if (n_drafts) *n_drafts = n;
         ms_draft += ms_since(t0);
@@ -2066,11 +2072,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
 
     int n = 0;
+    float last_p = 1.0f;   // the last gated step's probability
     // FIX-FIRST 3 + review #12 F1 (host_launch). Refused (every try lost the race): no drafts this round - the
     // caller verifies a draftless window, exactly as when the drafter has nothing to offer.
     auto no_drafts = [&] {
         for (int j = 0; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
         if (n_drafts) *n_drafts = 0;
+        sure_ = 0;
         ms_draft += ms_since(t0);
         ++rounds;
         return true;
@@ -2162,6 +2170,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (probs) probs[j] = pj;
             ++n;
         }
+        if (!chain_rule_) last_p = pj;
         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
         prefetch_ple(drafts[n - 1]);
         const Clock::time_point t_pre_sync = Clock::now();
@@ -2190,6 +2199,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     }
     for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
     if (n_drafts) *n_drafts = n;
+    sure_ = n > 0 && min_p > 0.0f && last_p < min_p ? n - 1 : n;
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
