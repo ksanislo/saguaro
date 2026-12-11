@@ -1,9 +1,12 @@
-// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp) for Qwen3.8-Flash-Next.
+// include/strata/kernels/dflash2.hpp - the small kernels of the DFlash2 drafter (core/dflash2.hpp), for the Flash-Next and the
+// Qwen4-35B-A3B packs (the geometry the block runs is the pack's: q_heads / kv_heads / hidden / inter reach these as arguments).
 //
 // The drafter's matrices run through the engine's multi-column MMVQ (native_q8_0_mmvq); what is here is everything between
-// them: the grouped dynamic 2-tap convolution, the per-head RMS norm + rotary rotation, the windowed non-causal attention over a
-// K/V ring, the top-16 selection over the head's logits and the selector's left-to-right walk.  All launches are asynchronous on
-// the given stream, allocate nothing and are graph-capturable.  Layouts are row-major f32 unless noted.
+// them: the grouped dynamic 2-tap convolution, the per-head RMS norm + rotary rotation, the windowed attention over a K/V ring
+// (non-causal or causal over the block's own keys - df2_attention's flag), the top-16 selection over the head's logits and the
+// selector's left-to-right walk.  The weights run as Q8_0 (df2_gemm) or Q4_0 (the same launch with Df2Mat::q4, gemm4_kernel).
+// All launches are asynchronous on the given stream, allocate nothing and are graph-capturable.  Layouts are row-major f32
+// unless noted.
 #pragma once
 
 #include <cstdint>
@@ -11,8 +14,6 @@
 namespace strata::kernels {
 
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
-constexpr int kDf2Kv = 8;              ///< K/V heads
-constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
 constexpr int kDf2Hd = 128;            ///< head dim
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
@@ -37,22 +38,27 @@ void df2_norm_rope(const float* in, int in_stride, const float* gamma, const int
 /// out[slot(r)][c] = in[r][c], slot as above (the value half of the ring write).
 void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod, int rows, int cols, void* stream);
 
-/// Attention of the block's 8 query rows (q: [8][32][128], already normed and rotated) over the context ring (kring, vring:
-/// head-major [8][ring_slots][128]) and the block's own keys (kblk, vblk: [8][8][128]).  Row i at position s + i sees context position j when
-/// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
-/// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
+/// Attention of the block's 8 query rows (q: [8][q_heads][128], already normed and rotated) over the context ring (kring, vring:
+/// head-major [kv_heads][ring_slots][128]) and the block's own keys (kblk, vblk: [8][kv_heads][128]).  Row i at position s + i sees context position j when
+/// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots); over the block's own keys `causal` keeps key row j <= i
+/// (the Qwen4 pack's trained mask), else every block key is visible (Flash-Next's).  `s` is read from *anchor_pos on the device.
+/// One block per group of 4 query heads (grid [q_heads / 4][kDf2MaxChunks]): q_heads a multiple of 4, (q_heads / 4) a multiple of
+/// kv_heads.  Partials in `part` ([kDf2MaxChunks][q_heads / 4][32][130] floats) are combined and the 8 output rows (q_heads * 128
+/// wide) written planar-quantized to xq / xd.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream);
+                   int ring_slots, int window, int q_heads, int kv_heads, bool causal, float* part, void* xq, float* xd, void* stream);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
-/// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
+/// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  A Q4_0 matrix (Df2Mat::q4; df2_q4_tile makes it from GGUF Q4_0 blocks) is the
+/// same tiling at 4 bits - the nibble plane at `w` (n_out * n_in / 2 bytes) then the fp16 scale plane - and one launch is one format.
+/// Activations are planar (df2_quant_rows and the fused quantizers below):
 /// xq is int8 [col][n_in] (8 columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)
 /// is [ncols][n_out].  n_in a multiple of 512, n_out of 16, ncols 1..8 (the other columns of xq are read and dropped).
 /// Bench only: pick a GEMM kernel variant (0 = the default).
 void df2_gemm_variant(int v);
 /// Bench only: attention variants (bit 0 skips Q K^T, bit 1 skips P V).
 void df2_attention_variant(int v);
-struct Df2Mat { const void* w; float* y; int n_out; };
+struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
@@ -64,6 +70,9 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream);
 /// GGUF Q8_0 blocks (34 bytes) of a matrix with rows of n_in -> the tiled qs plane and the tiled d plane (count = rows * n_in / 32 blocks).
 void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
+/// GGUF Q4_0 blocks (18 bytes: fp16 d, then 16 bytes with value i in the low nibble of byte i and value i + 16 in the high one) of a matrix with
+/// rows of n_in -> the tiled nibble plane (rows * n_in / 2 bytes, gemm4_kernel's layout) and the tiled d plane (count = rows * n_in / 32 blocks).
+void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
 /// rows <= 8, H <= 3072 (H a multiple of 32).
@@ -81,10 +90,11 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
 
 /// The candidate selector's walk: for row i = 0..rows-1 the 16 candidates' scores are unary[i][j] + dot(succ[tok[i][j]],
-/// pred[prev] * hp[i]) over `rank` values (codebooks are bf16 rows of `rank`), the pick is the argmax, prev = the pick.  Writes
-/// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
+/// pred[prev] * hp[i]) over `rank` values (the codebooks are bf16 rows of `rank`, or - cb_q4 - Q4_0 rows in block order), the pick is the
+/// argmax, prev = the pick.  Writes out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from
+/// *anchor_tok on the device.
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream);
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows
