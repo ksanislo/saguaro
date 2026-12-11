@@ -482,7 +482,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         }
     }
     if (!bind_raw(embed, hw, head_type, head_rows, vocab, err)) return false;
-    if (vocab_band_.active()) {
+    if (vocab_band_.active() && head_row_bytes_ > 0) {   // the band runs only on a stridable head (bind_raw's guard)
         std::fprintf(stderr, "saguaro dflash2: SAGUARO_DF2_FASTDRAFT: the draft head scores a %d-row band of the %lld-row head ([0, %d) U [%d, %lld), the special tail; about %.0f%% less head traffic a round, a mid-vocab token falls back to the full head for a few rounds)\n",
                      (int) vocab_band_.scored_rows(), (long long) head_rows, (int) vocab_band_.prefix, (int) vocab_band_.tail_start,
                      (long long) head_rows, 100.0 * (1.0 - (double) vocab_band_.scored_rows() / (double) head_rows));
