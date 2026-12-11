@@ -287,6 +287,11 @@ IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
 CTX_SLACK = 8               # `saguaro-glm --serve` rejects prompt + max_new + 8 > context: keep the same margin here
+# PLAN-context-panel-idle: the conversation-row states that are not what the engine holds now - an idle row the
+# engine parked or saved on disk and gave its K/V back (the panel counts neither in Used).  "on_disk" is a state
+# no row carries today (RequestStat.view returns only writing/reading/waiting, _convs_list only adds "idle");
+# it stays as the forward-compat name, here once so the two lists cannot drift apart
+NOT_HELD_NOW = ("idle", "on_disk")
 TEXT_FILE_MIN, TEXT_FILE_MAX = 512 * 1024, 16 * 1024 * 1024
 # F2: after a start that failed (the card held by another program, a GPU that fell off the bus), no request tries to
 # start the engine again for this long - it gets the 503 with the reason instead - and after it a request does.
@@ -6230,7 +6235,7 @@ class Service:
             # a slot; an idle row's cache is the engine's to say (parked, or saved on disk and given back), so it
             # carries no VRAM/RAM figure: the Monitor's Cache column then reads "–", and the session summary keeps
             # its last confirmed figures.  Claiming the idle rows' cache was the Context panel's bug, row by row.
-            if kbt and e.get("state") not in ("idle", "on_disk"):
+            if kbt and e.get("state") not in NOT_HELD_NOW:
                 e["cache_vram_bytes"] = int(min(used, win) * kbt) if stream else int(used * kbt)
                 e["cache_ram_bytes"] = int(max(0, used - win) * kbt) if stream else 0
             # PLAN-conv-titles step 4: keep the session's summary of this conversation current while its row is
@@ -6345,7 +6350,7 @@ class Service:
         stream = 0 < win < max_ctx                         # (the "Now" rows' split, the same rule)
         used = vram_pos = ram_pos = 0
         for e in convs:
-            if e.get("state") in ("idle", "on_disk"):
+            if e.get("state") in NOT_HELD_NOW:
                 continue                                   # (PLAN-context-panel-idle: not what the engine holds now)
             n = int(e.get("context_used") or 0)
             used += n
@@ -6355,13 +6360,16 @@ class Service:
             else:
                 vram_pos += n
         # PLAN-context-panel-idle: used + parked may never exceed what the engine reports it holds - its lines'
-        # kv (the K/V on the cards) + kv_ram (the streamed host copies): a row the engine has let go is trimmed
-        # to them, so the panel never prints more than the engine says
-        held = sum(int(r.get("kv") or 0) for r in merged) \
-            + max((int(r.get("kv_ram") or 0) for r in rows), default=0)
+        # kv + kv_ram: a row the engine has let go is trimmed to them, so the panel never prints more than the
+        # engine says.  Both sum over the merged lines (kv_ram is a per-card BYTES field like kv - gpu_map.merge
+        # adds the split parts of one card; on this tree's QFN, whose kv_ram rides the primary card only, the
+        # two readings agree)
+        held = sum(int(r.get("kv") or 0) + int(r.get("kv_ram") or 0) for r in merged)
         if kbt and held and used * kbt > held:
             keep = held / (used * kbt)
-            used, vram_pos, ram_pos = int(used * keep), int(vram_pos * keep), int(ram_pos * keep)
+            used = int(used * keep)
+            vram_pos = int(vram_pos * keep)
+            ram_pos = used - vram_pos                       # (one floor: the split still sums to used)
         return {"capacity": {"tokens": cap, "kind": kind, "which": which, "slots": slots,
                              "max_context": max_ctx, "positional": pos_cap, "memory": mem_cap,
                              "kv_room": kv_room, "kv_ram_room": kv_ram_room},
