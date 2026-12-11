@@ -6721,6 +6721,8 @@ void Prefill::enqueue(std::vector<std::shared_ptr<PromptJob>> jobs, bool front) 
         jobs_ = std::make_unique<JobQueue>();
         jobs_->th = std::thread([this] {
             strata::aux_cpus::pin_current_thread();
+            // the host thread starts this one: on the host's single core it would share that core with the chats' windows
+            if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
             JobQueue& jq = *jobs_;
             double last_ms = -1.0;   // the stage-0 time of the last chunk (between_chunks sizes the decode share by it)
             for (;;) {

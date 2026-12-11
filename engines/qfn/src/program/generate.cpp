@@ -22147,14 +22147,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             adm_fence_ms = 0.0;
             adm_line_wait_ms = 0.0;
             adm_pump_wait_ms = 0.0;
-            static const bool released = [] {   // threads that inherited the host's core: off it (Linux; as the concurrent read)
-                if (!strata::aux_cpus::enabled())
-                    if (const int moved = strata::aux_cpus::release_host_inheritors(); moved > 0)
-                        std::fprintf(stderr, "saguaro batch: %d threads that ran on the host thread's core moved off it, for "
-                                             "reads beside the slots\n", moved);
-                return true;
-            }();
-            (void) released;
+            // threads that inherited the host's core: off it (Linux).  At every run: some start only with a later read
+            if (!strata::aux_cpus::enabled())
+                if (const int moved = strata::aux_cpus::release_host_inheritors(); moved > 0)
+                    std::fprintf(stderr, "saguaro batch: %d threads that ran on the host thread's core moved off it, for "
+                                         "reads beside the slots\n", moved);
             struct Bells {
                 std::atomic<bool> on{true};
                 std::thread th;
