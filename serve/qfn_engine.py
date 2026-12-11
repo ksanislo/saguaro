@@ -1154,6 +1154,7 @@ class StrataEngine:
         if "slot_cv" not in self.__dict__:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
+            self.no_room = 0                            # requests no slot had memory for, waiting for one to end
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
@@ -2179,6 +2180,7 @@ class StrataEngine:
         stop_sent = False
         yields, refused = 0, 0
         to_solo = False     # a memory-refused admission (BADM 0 ram / solo) goes on in the solo session
+        again = False       # ... or waited for room and tries a slot again
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # every request goes to a slot (BGEN) from its first token (PLAN-solo-mode-flag): the
@@ -2189,7 +2191,10 @@ class StrataEngine:
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
-                if to_solo and left > 1:
+                if to_solo:             # (slots are taken with the control lines held: none can start behind this check)
+                    with self.slot_cv:
+                        to_solo = not any(self.slot_busy)
+                if to_solo:
                     to_solo = False
                     # the fallback's leg: the main context holds this conversation (the admission read it and
                     # made its first token; the slot refused it - no RAM / no VRAM), so it goes on here with the
@@ -2211,7 +2216,7 @@ class StrataEngine:
                     self._ctl_erred = False
                     def others():
                         with self.slot_cv:
-                            return self.waiting > 0
+                            return self.waiting > self.no_room   # (one no slot could hold waits for this leg's end)
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
@@ -2408,10 +2413,9 @@ class StrataEngine:
                         elif adm.get("why") == "nonfinite":
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         elif adm.get("why") in ("ram", "solo"):
-                            # no slot memory for this prompt, nothing of it read: the main context reads and answers it
-                            # when nothing else runs
-                            self._leave_slot_or_fail(slot, adm["why"], cancel, left)
-                            slot, gen0, to_solo = None, None, True
+                            # no slot memory for this prompt, nothing of it read: it waits for room
+                            gone, slot, gen0, again = slot, None, None, True
+                            to_solo = yield from self._leave_slot(gone, adm["why"], cancel, left)
                         elif adm.get("kept"):
                             # G10: the stopped read kept its part in this slot (`BRA 0 cancel kept=<n>`): book it as
                             # what the slot holds, so this prompt's next BGEN is routed back and continues the read.
@@ -2430,21 +2434,26 @@ class StrataEngine:
                     # with the resident window.  The engine's marker says which refusal: 'ram' (no RAM to
                     # pin the slot's context) or 'solo' (no VRAM / no slot budget - the card's expert cache
                     # gave all it can).  On with the solo path when nothing else decodes (it reads nothing
-                    # again), else the request ends with the 503 that says why - never with its one token
-                    # and finish length (1.3.4 on Paul's P40: every conversation over ~130K ended there).
+                    # again), else in a slot once another request ended - never an error for a moment's
+                    # shortage, nor its one token and finish length (1.3.4 on Paul's P40: every
+                    # conversation over ~130K ended there).
                     adm_why = self._ctl_result[2] if self._ctl_result and len(self._ctl_result) >= 3 else None
                     if not cont and adm_why in ("ram", "solo"):
-                        self._leave_slot_or_fail(slot, adm_why, cancel, int(max_new) - len(out))
                         carry_leg(carry, self.last)
-                        slot, gen0 = None, None
+                        self.ctl.release()
+                        holding = False
                         prompt, left = list(ids) + out, int(max_new) - len(out)
-                        to_solo = True
+                        gone, slot, gen0, again = slot, None, None, True
+                        to_solo = yield from self._leave_slot(gone, adm_why, cancel, left)
                         break
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         continue                            # gave way: again once the shorter request is in
                     break
-                if to_solo:
-                    continue                                # the loop head runs the fallback's main-context leg
+                if again:
+                    again = False
+                    if cancel.is_set():
+                        return
+                    continue                                # the loop head: the main-context leg, or a slot
                 if holding:
                     self.ctl.release()
                     holding = False
@@ -2581,21 +2590,40 @@ class StrataEngine:
                         self.slot_claims.discard(slot)
                         self.slot_cv.notify_all()
 
-    def _leave_slot_or_fail(self, slot: int, why: str, cancel, left: int) -> None:
-        """A slot has no memory for its request: the slot is freed and the request goes on in the main context, or it
-        ends with the 503 that says why (another request runs or waits, it was cancelled, or one token was asked)."""
-        with self.slot_cv:
-            alone = not any(v for b, v in enumerate(self.slot_busy) if b != slot) and self.waiting == 0
-        if not alone or cancel.is_set() or left <= 1:
-            raise_bad_finish("ram" if why == "ram" else "vram")
-        print(f"[saguaro] slot {slot} could not hold this conversation"
-              f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it goes on "
-              "in the solo session (batch-admit fallback)", flush=True)
+    def _leave_slot(self, slot: int, why: str, cancel, left: int):
+        """A slot has no memory for its request: the slot is freed, and the request waits until another one ends - that
+        gives its memory back - yielding None heartbeats.  Returns True when nothing else runs (it goes on in the main
+        context), else False (a slot is tried again).  Call it without the control lines; the slot is the caller's no more."""
         self.slot_live[slot] = None
         with self.slot_cv:
             self.slot_busy[slot] = False
             self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
+            before = {b: self.slot_live[b] for b, v in enumerate(self.slot_busy) if v}
+        if cancel.is_set() or left <= 0:
+            raise_bad_finish("ram" if why == "ram" else "vram")
+        print(f"[saguaro] slot {slot} could not hold this conversation"
+              f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it "
+              + (f"waits for one of {len(before)} running requests to end" if before else
+                 "goes on in the solo session (batch-admit fallback)"), flush=True)
+        self.no_room += 1
+        try:
+            beat = time.monotonic()
+            while not cancel.is_set():
+                if self.exit_code() is not None:
+                    raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+                with self.slot_cv:
+                    if not any(self.slot_busy):
+                        return True
+                    if any(not self.slot_busy[b] or self.slot_live[b] is not live for b, live in before.items()):
+                        return False
+                    self.slot_cv.wait(timeout=0.5)
+                if time.monotonic() - beat >= 10.0:
+                    beat = time.monotonic()
+                    yield None
+            return False
+        finally:
+            self.no_room -= 1
 
     def _admission_wait(self, slot: int, cancel, live: dict):
         """SAGUARO_SLOT_ADMIT: an admission the engine queued (`BQ <slot> 1`), up to its start, yielding None heartbeats.
