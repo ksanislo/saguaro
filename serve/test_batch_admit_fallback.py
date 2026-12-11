@@ -19,7 +19,6 @@ qfn_parallel_slot_check) refuses --parallel N where a slot cannot hold the conte
 """
 import contextlib
 import io
-import os
 import sys
 import tempfile
 import threading
@@ -76,6 +75,11 @@ while True:
     if f[0] in ("BGEN", "BGENI"):
         slot = int(f[1])
         note(f"BGEN {slot} {len(ids)}")
+        if why.startswith("read0:"):                    # its read, through the slot's windows, ended for memory
+            held[:] = []
+            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {reuse} 0 0 0 0 0.0 {got}", flush=True)
+            print(f"BADM {slot} 0 {why[6:]}", flush=True)
+            continue
         print(f"T {REPLY[made]}", flush=True)          # the first token, made in the main session
         made += 1
         held[:] = ids + REPLY[:made]
@@ -93,7 +97,6 @@ while True:
 '''
 
 PROMPT = [1000 + i % 90 for i in range(100)]          # the request's own conversation
-OTHER = [5000 + i % 90 for i in range(100)]           # the main context's other conversation (routes to a slot)
 MAX_NEW = 8
 REPLY = [11, 12, 257]
 
@@ -110,12 +113,11 @@ class BatchAdmitFallback(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_request(self, why, ids=None, max_new=MAX_NEW, other_held=True, busy_other=False):
+    def run_request(self, why, ids=None, max_new=MAX_NEW, busy_other=False):
         """One request against the fake engine whose admission refuses as `why` ("" : no marker).
-        `other_held`: the main context holds another conversation, so SAGUARO_SLOT_SOLO routes this one to a
-        slot (BGEN) - the path the fallback is on.  `busy_other`: another slot decodes, so the fallback cannot
-        go solo (the request ends on the 503 that says why).  Returns (tokens, the engine's last figures
-        snapshotted before unload, printed, exception, the slot_busy map)."""
+        `busy_other`: another slot decodes, so the fallback cannot go solo (the request ends on the 503 that
+        says why).  Returns (tokens, the engine's last figures snapshotted before unload, printed, exception,
+        the slot_busy map)."""
         real = QE.subprocess.Popen
         said = io.StringIO()
 
@@ -123,14 +125,14 @@ class BatchAdmitFallback(unittest.TestCase):
             return real([sys.executable, str(self.script), "--fail-why", why, *cmd[1:]], **kw)
 
         with mock.patch.object(QE.subprocess, "Popen", popen), \
-                mock.patch.dict(os.environ, {"SAGUARO_SLOT_SOLO": "1", "SAGUARO_SLOT_KEEP": "1"}), \
                 contextlib.redirect_stdout(said):
             eng = QE.StrataEngine("saguaro-qfn", ["--batch", "2", "--log", str(self.log)])
             out, raised, last, busy = [], None, {}, []
             try:
-                eng.SLOT_KEEP_MIN_TOKENS = 64          # (the rule's own threshold is 16384 tokens)
-                if other_held:
-                    eng.main_held = list(OTHER)
+                # (PLAN-solo-mode-flag: every request goes to a slot from its first token, so the admission - and
+                # the fallback on it - is reached without any solo-vs-slot routing; `other_held`/`main_held` are
+                # gone with SAGUARO_SLOT_SOLO.  `busy_other` still makes another slot decode, so the fallback's
+                # solo leg cannot run and the request ends on the 503.)
                 if busy_other:
                     eng.slot_busy[1] = True
                 try:
@@ -182,6 +184,16 @@ class BatchAdmitFallback(unittest.TestCase):
         self.assertIsInstance(raised, EngineOutOfVram)
         self.assertEqual(out, [REPLY[0]])                       # the first token, then the 503
         self.assertFalse(busy[0])                               # (the slot the request held: freed)
+
+    def test_a_read_that_ran_out_of_memory_goes_on_in_the_main_context(self):
+        """A prompt read through the slot's windows that the engine ends for memory, before any token: the control
+        lines end too (DONE 0, BADM 0 and the reason), and the whole answer comes from the main context."""
+        for why in ("solo", "ram"):
+            out, last, said, raised, busy = self.run_request("read0:" + why)
+            self.assertIsNone(raised)
+            self.assertEqual(out, REPLY)
+            self.assertEqual(last["finish"], "stop")
+            self.assertFalse(busy[0])
 
     def test_an_unmarked_refusal_ends_the_request_as_before(self):
         """The scope pin: a BADM 0 without a marker is the engine's own word for a failure that is not a

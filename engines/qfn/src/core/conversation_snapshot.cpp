@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <cstdio>
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 #if defined(SAGUARO_GPU_METAL)
 namespace strata::metal_engine {
@@ -544,6 +545,17 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     return refresh_residency(st, g, upto, error, restore_refresh_stream(), true);
 }
 
+bool conversation_kv_wake(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    if (!refresh_residency(st, g, upto, error, restore_refresh_stream(), true)) return false;
+#if !defined(SAGUARO_GPU_METAL)
+    if (conversation_detail::copy_stream_done() != cudaSuccess) {
+        error = "waking a resting slot: its copy stream failed";
+        return false;
+    }
+#endif
+    return true;
+}
+
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
                                 std::array<uint64_t, 5>& sizes, std::string& error) {
     Layout l{};
@@ -570,6 +582,37 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     };
     s.error = [why] { return *why; };
     out = std::move(s);
+    return true;
+}
+
+bool conversation_kv_resident_check(const QsaState& st, const ModelGeometry& g, int64_t upto, int64_t& pages, int64_t& bad,
+                                    std::string& error) {
+    pages = bad = 0;
+    if (st.kv_mode != 1) return true;
+    Layout l{};
+    if (!layout(st, g, upto, false, l, error) || !valid(st, l, upto, error)) return false;
+    const int64_t whole = upto / l.page_size, all = l.cells / l.page_size;
+    if (whole <= 0) return true;
+    std::vector<int32_t> table((size_t) whole);
+    if (!transfer(table.data(), st.map.page_table, table.size() * sizeof(int32_t), error)) return false;
+    const auto host = pools(st), vram = pools(st, true);
+    const std::array<size_t, 4> sizes = {l.data, l.value_data, l.scales, l.value_scales};
+    const bool pool_cpu = host_end_is_cpu(st);
+    std::vector<uint8_t> a, b;
+    for (int64_t p = 0; p < whole; ++p) {
+        if (table[(size_t) p] < 0) continue;
+        ++pages;
+        bool same = true;
+        for (size_t i = 0; i < sizes.size() && same; ++i) {
+            if (sizes[i] == 0) continue;
+            const size_t n = sizes[i] / (size_t) all;
+            a.resize(n); b.resize(n);
+            if (!transfer(a.data(), static_cast<const uint8_t*>(host[i]) + (size_t) p * n, n, error, pool_cpu) ||
+                !transfer(b.data(), static_cast<const uint8_t*>(vram[i]) + (size_t) table[(size_t) p] * n, n, error)) return false;
+            same = std::memcmp(a.data(), b.data(), n) == 0;
+        }
+        bad += !same;
+    }
     return true;
 }
 

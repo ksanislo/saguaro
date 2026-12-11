@@ -77,7 +77,7 @@ this section is the feature list — every feature, switch and behaviour, how it
   (≤ `_MAX` segments per read, default 4, kept 2..16); `_FAST` (512) treats a short read as urgent;
   `_DECODE_WINDOWS` (2): while slots decode beside the reads, decoding takes turns for N windows between read
   boundaries (`_DECODE_SHARE` 0.3, bounded by `_DECODE_MAX_MS` / `_DRAIN_MS`) — SETTINGS.md.
-- **Fast lane** — `SAGUARO_FAST_LANE` (needs `SAGUARO_PIPED_MTP`): a read of at most `_FAST_LANE_MAX` (96) tokens
+- **Fast lane** — `SAGUARO_FAST_LANE` (default on with one group of slots): a read of at most `_FAST_LANE_MAX` (96) tokens
   runs through its group's windows as all-kept rows, so a short request decodes from the next window; the limit is
   context-aware past the max (rows × measured lane ms/row under the prompt's share) `339c7d360` — SETTINGS.md.
 - **Pipelined MTP across slots** — `SAGUARO_PIPED_MTP`: a group's window carries each live slot's token plus its MTP
@@ -224,12 +224,14 @@ this section is the feature list — every feature, switch and behaviour, how it
   `"exit_save_timeout_s"`), the exit writes straight to disk instead of parking first, and the server waits the
   announced budget plus the memory's release instead of a fixed 15 s; `SAGUARO_SHUTDOWN_S` (15 s) is the wait before
   the engine announces it `b3acbff1c`; every shutdown wait prints where it is `293980bf9`.
-- **Slot keep / solo routing** — `SAGUARO_SLOT_KEEP` (on): a conversation with a batch slot keeps it when it goes
-  solo — its next request is routed back to that slot instead of paying a re-read into the main context `aaf1b50fd`,
-  fixed in the generated source `f6592ec3e`; `SAGUARO_SLOT_SOLO` (on): a lone request runs in the main context and
-  lets the free slot keep its conversation `ef7cfddb1`; `SAGUARO_PARALLEL_SOLO`: a slot that finds itself alone goes
-  back to the solo path with its MTP drafts; the main context's outgoing conversation is not parked when the request
-  only rewinds its own reply `7f5ffc989`.
+- **Slot keep / solo routing** — there is no solo routing any more: every request goes to a batch slot from its
+  first token (`f6e06677cf`, PLAN-solo-mode-flag), and a slot that is the only active one decodes at solo speed in
+  place — its window the MTP drafts that clear `--spec-min-p` or a copy of earlier text, shared out when a second
+  conversation arrives (`window_plan.hpp`). Its prompt is read into that slot, and a conversation saved in RAM or on
+  disk is restored into it (`SAGUARO_SLOT_ADMIT`, on), so nothing is copied after the read. `SAGUARO_SLOT_SOLO` (on):
+  the main context's outgoing conversation is not parked when a batch slot holds it and the request only rewinds its
+  own reply `7f5ffc989`. (`SAGUARO_PARALLEL_SOLO` is retired with the split: a lone slot decodes at solo speed in
+  place, so there is no going back to a solo path to switch between.)
 - **Reply reuse / wrap spill** — `SAGUARO_REPLY_REUSE`: the next turn's prompt keeps the reply's own token ids up to
   where its text differs, and a thinking budget's stop keeps the tokens generated past it; `SAGUARO_BATCH_WRAP_SPILL`:
   the tokens run past a budget's stop join the wrap-up under `--batch` — SETTINGS.md.

@@ -113,11 +113,13 @@ public:
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
 
-    /// draft() split in two (SAGUARO_PIPED_MTP): the round is launched and draft_poll returns 1 once its drafts are in
-    /// `drafts` (0: still running, -1: an error).  Greedy drafts only (no min_p); no PLE prefetch.
-    bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err);
-    int draft_poll(int32_t* drafts, std::string& err, int* n_drafts = nullptr);
-    bool draft_live() const { return async_live_; }
+    /// draft() in two parts, for a caller with other work: the launch, then draft_poll until it returns 1 (0: still
+    /// running, -1: an error).  At most `n_drafts`; with min_p a draft is made only while the one before it clears it.
+    bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, int n_drafts, float min_p, std::string& err);
+    int draft_poll(int32_t* drafts, int* n_drafts, std::string& err);
+    /// How many of the last round's drafts clear `min_p`: a gated chain ends ON the draft that missed it, which the
+    /// solo loop does not verify.  An ungated round: all of them.
+    int sure_drafts() const { return sure_; }
     /// Capture the round graphs for T = 1..max_T and the step graphs now, with nothing in flight.
     bool prepare_rounds(int max_T, std::string& err);
 
@@ -239,9 +241,20 @@ private:
     bool capture_round(int T, bool coupled, std::string& err);
     /// draft()'s staging: the graphs captured, the window's tokens and cells, the source rows
     bool stage_round(int& T, const int32_t* tokens, int64_t p, int a, bool cp, int& max_steps, std::string& err);
-    bool async_live_ = false;
-    int async_steps_ = 0;
-    std::chrono::steady_clock::time_point async_t0_{};
+    int sure_ = 0;                ///< sure_drafts()
+    // the round draft_launch began
+    bool live_ = false;
+    bool live_ended_ = false;     ///< every draft it will make is in; its last writes may not be
+    int live_n_ = 0;              ///< drafts taken so far
+    uint32_t live_polls_ = 0;
+    int live_launched_ = 0;       ///< ... launched
+    int live_max_ = 0;            ///< ... at most
+    float live_min_p_ = 0.0f, live_p_ = 1.0f;   ///< the gate, the last draft's probability
+    std::chrono::steady_clock::time_point live_t0_{};
+    SessionState* live_pss_ = nullptr;
+    int32_t live_ple_prev_[2] = {0, 0};
+    bool live_ple_ = false;
+    void live_prefetch_ple(int32_t tok);
     bool capture_step(int j, bool coupled, std::string& err);
     cudaGraphExec_t step_exec_[9] = {};
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's

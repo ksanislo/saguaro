@@ -33,6 +33,7 @@
 #else
 #define STRATA_SPIN_PAUSE() ((void) 0)
 #endif
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 namespace strata::core {
 namespace {
@@ -412,6 +413,18 @@ uint64_t session_host_backed(const SessionState& s) {
     return n + (s.host_follow != nullptr ? qsa_host_backed_bytes(*s.host_follow) : 0);
 }
 
+int64_t session_slot_rest(SessionState& s) {
+    if (s.slot_cells < 0) return -1;
+    int64_t n = 0;
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        if (s.qsa_states[s.qsa_ord0 + j].kv_mode == 0) return -1;
+        n += qsa_slot_rest(s.qsa_states[s.qsa_ord0 + j]);
+    }
+    s.slot_cells = std::min<int64_t>(s.slot_cells, 1);
+    s.resting = true;
+    return n;
+}
+
 int64_t session_slot_need(const SessionState& s, int64_t cells) {
     if (s.slot_cells < 0) return 0;
     std::vector<const QsaState*> sts;
@@ -453,6 +466,7 @@ namespace strata::core {
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
     s.rope_level = 0;   // a fresh conversation starts plain (SAGUARO_YARN_ELASTIC)
+    s.resting = false;
 #if defined(SAGUARO_GPU_METAL)
     // the running state lives in the Metal decode window; the session's own device buffers are not read there
     (void) g; (void) R_init; (void) stream;

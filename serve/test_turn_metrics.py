@@ -240,17 +240,15 @@ for line in sys.stdin:
 
 
 class QfnBatchDriver(unittest.TestCase):
-    """The real QFN driver under the real Service: a turn that runs in a batch slot records the slot, the BRA's
-    staging time and the slot's own drafts; one on the solo path records the DONE's."""
+    """The real QFN driver under the real Service: every turn runs in a batch slot (PLAN-solo-mode-flag - a lone
+    conversation too, decoding at solo speed in place) and records the slot, the BRA's staging time and the slot's
+    own drafts."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         script = Path(self.tmp.name) / "fake_qfn.py"
         script.write_text(FAKE_QFN, encoding="utf-8")
-        env = mock.patch.dict(os.environ, {"SAGUARO_SLOT_SOLO": "0", "SAGUARO_SLOT_KEEP": "0"})
-        env.start()
-        self.addCleanup(env.stop)
         eos = mock.patch.object(QE, "EOS_IDS", QE.EOS_IDS | {257})   # (the byte tokenizer's end of turn is QFN's)
         eos.start()
         self.addCleanup(eos.stop)
@@ -269,11 +267,14 @@ class QfnBatchDriver(unittest.TestCase):
         return self.svc.turns.query()[-1]
 
     def test_solo_turn(self):
+        # PLAN-solo-mode-flag: a lone conversation runs in a slot of its own (the engine decodes it at solo speed
+        # in place), so the turn records the slot and the slot leg's figures - not the main context's DONE's
         r = self.run_turn([1, 2, 3, 4, 5])
-        self.assertIsNone(r["slot"])
+        self.assertEqual(r["slot"], 0)
         self.assertEqual((r["prompt_tokens"], r["generated_tokens"], r["finish"]), (5, 3, "stop"))
-        self.assertEqual((r["drafts_offered"], r["drafts_accepted"]), (4, 2))
-        self.assertEqual(r["read_ms"], 5.0)
+        self.assertEqual((r["drafts_offered"], r["drafts_accepted"]), (6, 5))   # the slot's own (BDONE), not the DONE's
+        self.assertEqual(r["restore_ms"], 2.5)                                   # the BRA's staging time
+        self.assertEqual(r["read_ms"], 4.5)                                      # the BRA's read time less its staging
 
     def test_slot_turn(self):
         stop = threading.Event()

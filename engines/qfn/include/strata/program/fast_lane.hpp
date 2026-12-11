@@ -2,13 +2,12 @@
 //
 // A slot whose prompt has at most SAGUARO_FAST_LANE_MAX tokens to read is not queued on the prompt path (where it waits
 // for the big chunk in progress on every stage): its prompt tokens go through its group's windows as rows that are all
-// kept, as drafts that are all accepted (the deferred commit keeps every row).  The window holding the prompt's last
+// kept (window_plan.hpp), as drafts that are all accepted (the deferred commit keeps every row).  The window holding the prompt's last
 // token gives the first token (that row's pick).  Pure (no GPU, no environment): generate.cpp passes in what it knows.
 #pragma once
 
-#include "strata/program/batch_groups.hpp"
-
 #include <cstdint>
+#include <cstring>
 
 namespace strata::program::fast_lane {
 
@@ -16,71 +15,6 @@ namespace strata::program::fast_lane {
 /// tokens are read before the last one (whose row gives the first token).
 inline bool eligible_len(int64_t n, int64_t resume, int64_t max) {
     return max > 0 && n >= 1 && resume >= 0 && resume <= n - 1 && n - 1 - resume <= max;
-}
-
-/// The window of the group whose slots are [base, base + gs), as batch_groups::piped_mtp_layout, where `lane_left[t]`
-/// > 0 marks a lane slot with that many prompt rows still to feed (its token at p[t] and the next ones, `lane_src[t]`
-/// pointing at the prompt's token p[t]).  Every live slot gets one row; then the lane slots, in order, as many of the
-/// rows left as they can use (at most the context's end); the other slots' drafts share what remains, one per slot in
-/// turn, as piped_mtp_layout does.
-inline batch_groups::Layout layout(int base, int gs, const bool* active, const int64_t* lane_left,
-                                   const int32_t* const* lane_src, const int* n_draft, const int32_t* x,
-                                   const int32_t* draft, const int64_t* p, const int64_t* left, bool on,
-                                   int max_drafts, int max_rows, int64_t max_context) {
-    batch_groups::Layout L;
-    if (max_rows > 8) max_rows = 8;
-    if (gs > 8) gs = 8;
-    int live = 0, want[8] = {}, give[8] = {};
-    for (int t = 0; t < gs; ++t) {
-        if (!active[t]) continue;
-        ++live;
-        int64_t w;
-        if (lane_left[t] > 0) {
-            w = lane_left[t] - 1;
-            if (w > max_context - p[t] - 1) w = max_context - p[t] - 1;   // row p + j needs p + j + 1 <= max_context
-        } else {
-            w = on ? (n_draft[t] < max_drafts ? n_draft[t] : max_drafts) : 0;
-            if (w > left[t] - 1) w = left[t] - 1;
-            if (w > max_context - p[t] - 2) w = max_context - p[t] - 2;
-        }
-        want[t] = w > 0 ? (int) w : 0;
-    }
-    int budget = max_rows - live;
-    for (int t = 0; t < gs && budget > 0; ++t)
-        if (active[t] && lane_left[t] > 0) {
-            give[t] = want[t] < budget ? want[t] : budget;
-            budget -= give[t];
-        }
-    for (int more = 1; budget > 0 && more;) {
-        more = 0;
-        for (int t = 0; t < gs && budget > 0; ++t)
-            if (active[t] && lane_left[t] <= 0 && give[t] < want[t]) {
-                ++give[t];
-                --budget;
-                more = 1;
-            }
-    }
-    for (int t = 0; t < gs; ++t) {
-        L.first[t] = -1;
-        L.n[t] = 0;
-        if (!active[t] || L.S >= max_rows) continue;
-        const bool lane = lane_left[t] > 0;
-        L.first[t] = L.S;
-        L.rows[L.S] = base + t;
-        L.tok[L.S] = lane ? lane_src[t][0] : x[t];
-        L.pos[L.S] = p[t];
-        ++L.S;
-        for (int j = 0; j < give[t] && L.S < max_rows; ++j) {
-            L.rows[L.S] = base + t;
-            L.tok[L.S] = lane ? lane_src[t][j + 1] : draft[t * 8 + j];
-            L.pos[L.S] = p[t] + 1 + j;
-            ++L.S;
-            L.drafts = true;   // (a slot with several rows: the commit waits for the verdict, which keeps them all)
-        }
-        L.n[t] = L.S - L.first[t];
-        ++L.active;
-    }
-    return L;
 }
 
 /// A lane slot's window of `rows` rows from position `p` of an `n`-token prompt: every row is kept and the slot moves
@@ -108,6 +42,20 @@ inline void catchup_next(const int32_t* ids, int64_t n, int64_t p, int rows, int
         const int64_t c = p + t + 1;
         out[t] = c < n ? ids[c] : pick;
     }
+}
+
+/// What the request of a prompt read that ended as `fin` is told.  A slot that ran out of memory has answered nothing:
+/// the request goes on in the main context (`elsewhere`; `why` is the reason the server knows, as for an admission
+/// with no room), and its control lines end as an admission's do (`length`), not as a failed request.
+struct ReadEnd {
+    const char* finish;
+    const char* why;
+    bool elsewhere;
+};
+inline ReadEnd read_end(const char* fin) {
+    if (std::strcmp(fin, "ram") == 0) return {"length", "ram", true};
+    if (std::strcmp(fin, "vram") == 0 || std::strcmp(fin, "length") == 0) return {"length", "solo", true};
+    return {fin, fin, false};
 }
 
 }  // namespace strata::program::fast_lane

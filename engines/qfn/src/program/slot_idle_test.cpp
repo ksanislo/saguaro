@@ -22,6 +22,15 @@ int main() {
     CHECK(!s.see(20, false, 2, 140));       // not kept (dropped, reading, queued): no stretch
     CHECK(!s.see(21, true, 2, 140));        // kept again: a new stretch from 21
     CHECK(s.since == 21 && s.see(30, true, 2, 140));
+    using strata::program::next_to_rest;
+    using V = std::vector<strata::program::RestSlot>;
+    CHECK(next_to_rest(V{}, false) == -1);
+    CHECK(next_to_rest(V{{true, true, 5}, {true, true, 3}, {true, true, 9}}, false) == 1);    // the one used longest ago
+    CHECK(next_to_rest(V{{true, true, 5}, {false, true, 3}, {true, false, 1}}, false) == 0);  // not a busy one, nor an empty one
+    CHECK(next_to_rest(V{{true, true, 9}, {true, false, 3}}, false) == 0);                    // the newest too when someone needs it
+    CHECK(next_to_rest(V{{true, true, 9}, {true, false, 3}}, true) == -1);                    // not just to tidy up
+    CHECK(next_to_rest(V{{true, true, 9}, {true, true, 3}}, true) == 1);
+    CHECK(next_to_rest(V{{true, true, 4}, {false, true, 9}}, true) == 0);                     // the newest one is at work
     if (fails == 0) std::printf("slot_idle_test: all passed\n");
     return fails == 0 ? 0 : 1;
 }

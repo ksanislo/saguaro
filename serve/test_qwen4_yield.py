@@ -3,7 +3,6 @@ so the short one is answered during the long read and the long read goes on from
 
 The real QFN driver (serve/qfn_engine.py) runs against a fake engine speaking the compiled engine's lines (PP per chunk with new_read=,
 RDONE, DONE cancel, BADM, BT, BDONE)."""
-import os
 import sys
 import tempfile
 import threading
@@ -97,10 +96,6 @@ class Qwen4GivesWay(unittest.TestCase):
     def tearDown(self):
         self.eng.unload()
         self.tmp.cleanup()
-
-    def run(self, result=None):
-        with mock.patch.dict(os.environ, {"SAGUARO_SLOT_SOLO": "0", "SAGUARO_SLOT_KEEP": "0"}):
-            return super().run(result)
 
     def test_a_short_request_goes_in_during_a_long_read(self):
         long_ids = [1000 + i % 90 for i in range(12800)]      # 100 chunks of 128 at 30 ms: about 3 s of reading

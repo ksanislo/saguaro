@@ -1,13 +1,14 @@
 // src/program/fast_lane_test.cpp - SAGUARO_FAST_LANE's row bookkeeping (header-only, CPU): the lane slot's rows in a
 // group window, the cursor, every row kept, the first token from the prompt's last row, the drafter's catch-up tokens.
 #include "strata/program/fast_lane.hpp"
+#include "strata/program/window_plan.hpp"
 #include "strata/core/batch_rows.hpp"
 
 #include <cstdio>
 #include <vector>
 
 namespace fl = strata::program::fast_lane;
-namespace bg = strata::program::batch_groups;
+namespace wp = strata::program::window_plan;
 
 namespace {
 int g_fail = 0;
@@ -15,8 +16,33 @@ void check(bool ok, const char* what) {
     std::printf("  %-84s %s\n", what, ok ? "ok" : "FAIL");
     if (!ok) ++g_fail;
 }
-bool valid(const bg::Layout& L, int hbase = 0, int hrows = 32) {
+bool valid(const wp::Plan& L, int hbase = 0, int hrows = 32) {
     return strata::core::batch_rows_error(L.rows, L.S, L.pos, 8, 8, hbase, true, hrows) == nullptr;
+}
+
+// Two members, slots 4 and 5: the first reads `n_prompt` tokens, the second decodes with two drafts ready.
+wp::Plan window(bool partner, const int32_t* prompt, int64_t n_prompt, int64_t p, int32_t px, int64_t pp, bool drafts_on, int max_rows) {
+    wp::Limits lim;
+    lim.rows = max_rows;
+    lim.max_context = 1 << 20;
+    lim.mtp_alone = lim.mtp_shared = 2;
+    lim.mtp_active_max = drafts_on ? 2 : 0;
+    const int32_t dr[2] = {px + 1, px + 2};
+    wp::Slot m[2];
+    m[0].slot = 4;
+    m[0].active = true;
+    m[0].p = p;
+    m[0].left = 1000;
+    m[0].prompt = prompt;
+    m[0].n_prompt = n_prompt;
+    m[1].slot = 5;
+    m[1].active = partner;
+    m[1].x = px;
+    m[1].p = pp;
+    m[1].left = 1000;
+    m[1].draft = dr;
+    m[1].n_draft = m[1].n_sure = 2;
+    return wp::plan(lim, partner ? 2 : 1, m, 2, strata::spec::DraftPolicy(8));
 }
 
 // One lane read simulated through group windows: slot 0 reads `n` tokens from `resume` while slot 1 decodes (its
@@ -38,16 +64,7 @@ Sim simulate(int64_t n, int64_t resume, bool partner, bool drafts_on, int max_ro
     int64_t pp = 500;   // the partner's position
     int32_t px = 7;
     for (int guard = 0; guard < 1000; ++guard) {
-        const bool act[2] = {true, partner};
-        const int64_t lane_left[2] = {n - p, 0};
-        const int32_t* src[2] = {ids.data() + p, nullptr};
-        const int nd[2] = {0, 2};
-        const int32_t x[2] = {ids[(size_t) p], px};
-        int32_t dr[16] = {};
-        dr[8] = px + 1;
-        dr[9] = px + 2;
-        const int64_t ps[2] = {p, pp}, left[2] = {1000, 1000};
-        const bg::Layout L = fl::layout(4, 2, act, lane_left, src, nd, x, dr, ps, left, drafts_on, 2, max_rows, 1 << 20);
+        const wp::Plan L = window(partner, ids.data() + p, n - p, p, px, pp, drafts_on, max_rows);
         s.rows_ok = s.rows_ok && valid(L, 8) && L.first[0] == 0 && L.S <= max_rows;
         const int rows = L.n[0];
         s.rows_max = rows > s.rows_max ? rows : s.rows_max;
@@ -82,46 +99,6 @@ int main() {
     check(fl::eligible_len(40, 39, 96), "eligible: only the last token left (one row)");
     check(!fl::eligible_len(40, 40, 96), "eligible: nothing left to read is not a lane read");
 
-    {   // the layout alone
-        std::vector<int32_t> ids(40);
-        for (int i = 0; i < 40; ++i) ids[(size_t) i] = 100 + i;
-        const bool one[2] = {true, false}, two[2] = {true, true};
-        const int64_t ll[2] = {40, 0};
-        const int32_t* src[2] = {ids.data(), nullptr};
-        const int nd[2] = {0, 2};
-        const int32_t x[2] = {100, 7};
-        int32_t dr[16] = {};
-        dr[8] = 8;
-        dr[9] = 9;
-        const int64_t p[2] = {0, 300}, left[2] = {100, 100};
-        bg::Layout L = fl::layout(0, 2, one, ll, src, nd, x, dr, p, left, true, 2, 8, 1 << 20);
-        check(L.S == 8 && L.n[0] == 8 && L.first[1] == -1 && L.drafts && valid(L), "layout: a lone lane slot takes 8 rows");
-        check(L.tok[0] == 100 && L.tok[7] == 107 && L.pos[7] == 7, "layout: the prompt's tokens at consecutive positions");
-        L = fl::layout(0, 2, two, ll, src, nd, x, dr, p, left, true, 2, 8, 1 << 20);
-        check(L.n[0] == 7 && L.n[1] == 1 && L.tok[7] == 7 && L.pos[7] == 300 && valid(L),
-              "layout: beside a decoding slot: 7 lane rows, the partner's token, no drafts for it");
-        L = fl::layout(0, 2, two, ll, src, nd, x, dr, p, left, false, 2, 6, 1 << 20);
-        check(L.n[0] == 5 && L.n[1] == 1 && valid(L, 0, 6), "layout: 6-row hand-off: 5 lane rows + the partner");
-        const int64_t ll3[2] = {3, 0};
-        L = fl::layout(0, 2, two, ll3, src, nd, x, dr, p, left, true, 2, 8, 1 << 20);
-        check(L.n[0] == 3 && L.n[1] == 3 && L.tok[4] == 8 && L.tok[5] == 9,
-              "layout: a lane slot with 3 rows left; the partner's drafts take the rest");
-        L = fl::layout(0, 2, one, ll, src, nd, x, dr, p, left, true, 2, 8, 5);
-        check(L.n[0] == 5, "layout: no lane row past the context (p + j + 1 <= max)");
-        const bool lane2[2] = {true, true};
-        const int64_t llb[2] = {10, 10};
-        const int32_t* src2[2] = {ids.data(), ids.data() + 20};
-        const int64_t p2[2] = {0, 20};
-        L = fl::layout(0, 2, lane2, llb, src2, nd, x, dr, p2, left, true, 2, 8, 1 << 20);
-        check(L.n[0] == 7 && L.n[1] == 1 && L.tok[7] == 120 && valid(L), "layout: two lane slots: the first one first");
-        const int64_t none[2] = {0, 0};
-        const bg::Layout A = fl::layout(0, 2, two, none, src, nd, x, dr, p, left, true, 2, 8, 1 << 20);
-        const bg::Layout B = bg::piped_mtp_layout(0, 2, two, nd, x, dr, p, left, true, 2, 8, 1 << 20);
-        bool same = A.S == B.S && A.drafts == B.drafts;
-        for (int r = 0; r < A.S && same; ++r) same = A.rows[r] == B.rows[r] && A.tok[r] == B.tok[r] && A.pos[r] == B.pos[r];
-        check(same, "layout: without lane slots it is piped_mtp_layout's");
-    }
-
     {   // the cursor and the first token, window after window
         Sim s = simulate(40, 0, false, true);
         check(s.windows == 5 && s.rows_max == 8 && s.rows_ok && s.keep_ok, "read 40 alone: 5 windows of 8 rows, every row kept");
@@ -152,6 +129,17 @@ int main() {
         const fl::Step a = fl::step(3, 0, 6), b = fl::step(3, 3, 6);
         check(a.keep == 3 && a.p == 3 && !a.done && a.pick_row == -1, "step: a middle window keeps all, emits nothing");
         check(b.keep == 3 && b.p == 6 && b.done && b.pick_row == 2, "step: the last window: its last row's pick is the first token");
+    }
+
+    {   // a read that ends early: only memory sends the request on elsewhere, and never as a failed or cut answer
+        const auto is = [](const fl::ReadEnd& e, const char* f, const char* w, bool m) {
+            return std::strcmp(e.finish, f) == 0 && std::strcmp(e.why, w) == 0 && e.elsewhere == m;
+        };
+        check(is(fl::read_end("ram"), "length", "ram", true), "read end: no RAM goes on elsewhere");
+        check(is(fl::read_end("vram"), "length", "solo", true), "read end: no VRAM goes on elsewhere");
+        check(is(fl::read_end("length"), "length", "solo", true), "read end: no slot budget goes on elsewhere");
+        check(is(fl::read_end("nonfinite"), "nonfinite", "nonfinite", false), "read end: non-finite logits end the request");
+        check(is(fl::read_end("cancel"), "cancel", "cancel", false), "read end: a cancel ends the request");
     }
 
     std::printf("%s\n", g_fail == 0 ? "fast_lane_test: all passed" : "fast_lane_test: FAILED");

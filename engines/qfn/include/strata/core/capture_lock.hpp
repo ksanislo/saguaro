@@ -3,6 +3,8 @@
 // windows while the main thread restores checkpoints): captures hold this lock shared, device syncs hold it exclusive.
 #include <cuda_runtime.h>
 
+#include <strata/core/window_guard.hpp>
+
 #include <mutex>
 #include <shared_mutex>
 
@@ -47,6 +49,11 @@ inline void*& device_sync_override_arg() {
 
 inline cudaError_t device_sync() {
     if (auto f = device_sync_override()) return f(device_sync_override_arg());
+    // off the serving thread: in the gap between two windows (else this would hold the capture lock for as long as a
+    // window spins, and the serving thread, in want of that lock for its next graph, would never answer the window)
+    int dev = 0;
+    if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) return e;
+    const QuietDevice quiet(dev);
     std::unique_lock<std::shared_mutex> lock(capture_mutex());
     return cudaDeviceSynchronize();
 }

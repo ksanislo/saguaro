@@ -143,6 +143,16 @@ double DraftPolicy::clamp_sample(int t, double ms) const {
     return std::min(ms, 2.0 * known);
 }
 
+// A size known from few rounds, or from long ago, costs the least of what was measured: a slow round (experts still on
+// their way to the GPU) only overstates it, and an overpriced size is not picked again, while an underpriced one is
+// picked and the mean then corrects it.
+double DraftPolicy::learned_cost(int t, double ms) const {
+    const double n = cost_n_[bk_][t], known = cost_[bk_][t];
+    if (n == 0) return ms;
+    if (n < kProbes || stale(t)) return std::min(known, ms);
+    return (1.0 - kCostAlpha) * known + kCostAlpha * ms;
+}
+
 void DraftPolicy::seed_costs(const double* ms, int n, double weight, int bucket) {
     bucket = std::clamp(bucket, 0, kCtxBuckets - 1);
     for (int t = 1; t <= std::min(n, kMaxT); ++t)
@@ -220,8 +230,9 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
-        // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
-        if (best_t < t_full && q >= 0.85 && stale(t_full)) p.t = t_full;
+        // a wider size measured only once or twice, or long ago, is measured again: one slow window (the experts of a
+        // text that has just begun are still on their way to the GPU) cannot price it out
+        if (best_t < t_full && q >= 0.85 && (cost_n_[bk_][t_full] < kProbes || stale(t_full))) p.t = t_full;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
@@ -238,8 +249,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     const double priced = cost_ms(t);   // burst-b2: the round's priced cost, before this round updates it (the bet's slack)
     if (round_ms > 0) {
         round_ms = clamp_sample(t, round_ms);
-        const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
-        cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
+        cost_[bk_][t] = learned_cost(t, round_ms);
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
     }
@@ -381,8 +391,7 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
     if (bet_on_) bet_reset();             // burst-b2: the streak ended with it - the bet resets to its floor
     if (round_ms > 0) {
         round_ms = clamp_sample(t, round_ms);
-        const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
-        cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
+        cost_[bk_][t] = learned_cost(t, round_ms);
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
     }

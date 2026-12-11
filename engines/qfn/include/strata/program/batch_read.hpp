@@ -104,30 +104,27 @@ inline bool piped_read_lead_in(bool enabled, bool beside_slots, double ms_since_
            ms_since_prev_end <= kPipedLeadInWindowMs + std::max(0.0, budget_ms);
 }
 
-/// SAGUARO_SLOT_ADMIT=1: a batch admission reads its prompt straight into its slot's sessions beside the decoding
-/// groups.  What keeps it off (the first reason, for the log line), or nullptr when it runs.
+/// SAGUARO_SLOT_ADMIT (on; =0 off): a batch admission reads its prompt straight into its slot's sessions, beside the
+/// slots that decode.  What keeps it off (the first reason, for the log line), or nullptr when it runs.
 struct SlotAdmitSetup {
-    bool asked = false;             ///< SAGUARO_SLOT_ADMIT=1
-    bool piped = false;             ///< the pipelined slot groups (--batch-groups > 1 on a layer split)
+    bool asked = true;              ///< not SAGUARO_SLOT_ADMIT=0
     bool cvec = false;              ///< a control vector is loaded (switched per request, for every slot at once)
     bool head_alias = false;        ///< --prefill-head-alias (the output head is unloaded around a read)
     const char* conc_off = nullptr; ///< concurrent_read_off's reason (the read runs on a thread of its own)
 };
 inline const char* slot_admit_off(const SlotAdmitSetup& s) {
-    if (!s.asked) return "not asked (SAGUARO_SLOT_ADMIT=1)";
-    if (!s.piped) return "not on the pipelined slot groups (--batch-groups > 1 on a layer split)";
+    if (!s.asked) return "SAGUARO_SLOT_ADMIT=0";
     if (s.cvec) return "a control vector";
     if (s.head_alias) return "--prefill-head-alias";
     return s.conc_off;
 }
 
-/// One BGEN with SAGUARO_SLOT_ADMIT on: read beside the decoding slots (true) or the old way (false).  The old way
-/// stops every slot for the read, so it is taken only when nothing decodes or reads, for pictures, or when another
-/// cache (the main session, a parked conversation, another slot) holds `gain` or more tokens more of the prompt than
-/// the slot itself (the old way copies those; the slot's own read would read them again).  gain <= 0: never for that.
-inline bool slot_admit_direct(bool busy, bool images, int64_t slot_prefix, int64_t other_prefix, int64_t gain) {
-    if (!busy || images) return false;
-    return gain <= 0 || other_prefix - slot_prefix < gain;
+/// One BGEN with SAGUARO_SLOT_ADMIT on: read into its slot (true), or in the main context and copied into the slot
+/// (false).  The main context stops every slot for the read, so it is for pictures, and for a prompt of which it
+/// already holds `gain` or more tokens more than the slot (gain <= 0: never for that).
+inline bool slot_admit_direct(bool images, int64_t slot_prefix, int64_t main_prefix, int64_t gain) {
+    if (images) return false;
+    return gain <= 0 || main_prefix - slot_prefix < gain;
 }
 
 /// Where an admission's read stops for the slot's turn checkpoint (as the main path's turn_at): the prompt's last

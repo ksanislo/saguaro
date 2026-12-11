@@ -583,6 +583,9 @@ int64_t qsa_slots_need(const std::vector<const QsaState*>& states, int64_t cells
 bool qsa_slots_grow(const std::vector<const QsaState*>& states, int64_t cells);
 /// Unmaps what `cells` cells do not need, back to the budget; returns the chunks.  No window may be reading the state.
 int64_t qsa_slot_trim(const QsaState& st, int64_t cells);
+/// Unmaps the K/V pages of a streamed state, whose host copy holds every cell, back to the budget; the page table and the
+/// indexer rows stay.  Returns the chunks (0: nothing to give, or no host copy).  No window may be reading the state.
+int64_t qsa_slot_rest(const QsaState& st);
 uint64_t qsa_slot_backed_bytes(const QsaState& st);
 uint64_t qsa_slot_reserved_bytes(const QsaState& st);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.

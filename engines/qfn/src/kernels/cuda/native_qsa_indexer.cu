@@ -146,7 +146,7 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
 }
 // engine-latency: the commit's appends of several QSA layers in one launch, one block per layer (blockIdx.x); each block
 // first restores its layer's tail from the window's snapshot (the commit's copy_from_mapped), then runs append's body
-template <int D, bool TAB, typename KT = float>
+template <int D, bool TAB, bool ROW = false, typename KT = float>
 __global__ void append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
                               int pos_stride, int n_steps, int pos_base, float epsilon, QsaIndexerLayers L, int max_cells,
                               float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
@@ -157,9 +157,9 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
         for (int j = threadIdx.x; j < (R - 1) * D; j += blockDim.x) tail[j] = L.tail_src[i][j];
         __syncthreads();
     }
-    append_body<D, TAB, false, KT>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
+    append_body<D, TAB, ROW, KT>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
                      L.dead[i], reinterpret_cast<KT*>(L.pooled[i]), L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low,
-                     corr_high, ext_factor, mscale, mtab, rt);
+                     corr_high, ext_factor, mscale, mtab, rt, L.thw);
 }
 // ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
 // the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
@@ -361,14 +361,16 @@ void append_steps_layers_impl(const float* raw0, int64_t raw_stride, const int32
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     auto launch = [&](auto* tag) {
         using KT = std::remove_pointer_t<decltype(tag)>;
-        if (rt.cos != nullptr)
-            append_layers<D, true, KT><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
-                pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
-                k.attn_factor, mrope_table(), rt);
-        else
-            append_layers<D, false, KT><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
-                pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
-                k.attn_factor, mrope_table(), rt);
+#define STRATA_APPEND_LAYERS(TAB_, ROW_, MTAB_)                                                                         \
+    append_layers<D, TAB_, ROW_, KT><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device,   \
+        pos_stride, n_steps, pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low,          \
+        k.corr_high, k.ext_factor, k.attn_factor, MTAB_, rt)
+        if (layers.thw != nullptr) {
+            if (rt.cos != nullptr) STRATA_APPEND_LAYERS(true, true, nullptr);
+            else STRATA_APPEND_LAYERS(false, true, nullptr);
+        } else if (rt.cos != nullptr) STRATA_APPEND_LAYERS(true, false, mrope_table());
+        else STRATA_APPEND_LAYERS(false, false, mrope_table());
+#undef STRATA_APPEND_LAYERS
     };
     if (f16) launch(static_cast<uint16_t*>(nullptr));
     else launch(static_cast<float*>(nullptr));

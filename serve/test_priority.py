@@ -1728,30 +1728,41 @@ class TheMultiCutNamesOneRequest(unittest.TestCase):
         self.assertEqual(err, [])
         self.assertEqual(got, [None])
         self.assertEqual(eng.proc.stdin.sent[-1], "STOP 1")     # its rid alone: never an engine-wide STOP
-# a saguaro-qfn-shaped fake BATCH engine (P125x): INFO batch_slots=1, so the shared server drives the batch
-# control reader (serve/qfn_engine.py generate_batched, the solo leg).  Its read says the engine's RESUME line
-# before its first PP (generate.cpp:21219) and carries the same figure in DONE's reused field; FAKE_RESUME is
-# what that read reuses.  The figure must reach StrataEngine.reused, which serve/server.py's "the <prio> prompt
-# read continued: N of M tokens reused" line reads off the engine at the continued call's first item.
+# a saguaro-qfn-shaped fake BATCH engine (P125x, PLAN-solo-mode-flag): INFO batch_slots=1, so the shared server
+# drives the batch control reader (serve/qfn_engine.py generate_batched).  Every request is a BGEN now, and this
+# fake speaks the old way (no slot_admit word): the main session reads - the engine's RESUME line before its
+# first PP (generate.cpp:24574), the first token and its DONE on the control lines, then `BADM <slot> 1` and the
+# slot's own BT/BDONE.  FAKE_RESUME is what that read reuses.  The figure must reach StrataEngine.reused, which
+# serve/server.py's "the <prio> prompt read continued: N of M tokens reused" line reads off the engine at the
+# continued call's first item.
 BATCH_RESUME_ENGINE = r'''#!/usr/bin/env python3
 import os, sys
 reuse = int(os.environ.get("FAKE_RESUME", "42240"))
+REPLY = [111, 107, 257]
 sys.stdout.write("INFO engine=fake-batch engine_kind=qfn batch_slots=1 model=FakeBatch ctx=8192\n")
 sys.stdout.write("READY 8192 stop\n")
 sys.stdout.flush()
+made = 0
 for line in sys.stdin:
     f = line.split()
     if not f:
         continue
     if f[0] == "QUIT":
         break
-    if f[0] in ("GEN", "GENI"):
+    if f[0] in ("BGEN", "BGENI"):
+        slot = int(f[1])
         ids = [int(x) for x in f[-1].split(",")]
         sys.stdout.write(f"RESUME {reuse}\n")
         sys.stdout.write(f"PP {reuse} {len(ids)} 12.0 900.0\n")
-        for tok in (111, 107, 257):
-            sys.stdout.write(f"T {tok}\n")
-        sys.stdout.write(f"DONE 3 {len(ids)} 12.0 5.0 stop 0 0 {reuse}\n")
+        sys.stdout.write(f"T {REPLY[made]}\n")
+        made += 1
+        sys.stdout.write(f"DONE 1 {len(ids)} 12.0 5.0 stop 0 0 {reuse}\n")
+        sys.stdout.write(f"BADM {slot} 1\n")
+        sys.stdout.flush()
+        for tok in REPLY[made:]:
+            sys.stdout.write(f"BT {slot} {tok}\n")
+            made += 1
+        sys.stdout.write(f"BDONE {slot} {made} stop 5.0\n")
         sys.stdout.flush()
 
 
@@ -1763,8 +1774,9 @@ class TheResumeLine(Env):
     prompt read) must reach the attribute the continue line reads - not only the QFN driver set engine.reused, so
     a DS4 read kept at 32,768 logged its numberless line beside the figure its own engine had printed.  The real
     StrataEngine driver, against the fake engines that speak those lines.  P125x: the same for the QFN BATCH
-    driver's solo leg - mortar's card run cut a low read twice and logged "0 of 80,198 tokens reused" three
-    times, because _control (the batch control-line reader) had no RESUME branch and the per-request 0 stood."""
+    driver - mortar's card run cut a low read twice and logged "0 of 80,198 tokens reused" three
+    times, because _control (the batch control-line reader) had no RESUME branch and the per-request 0 stood.
+    PLAN-solo-mode-flag: every request is a BGEN now, so that reader is the batch driver's old-way slot read."""
 
     def test_the_solo_driver_keeps_its_resume_figure(self):
         from serve.server import StrataEngine
@@ -1789,11 +1801,11 @@ class TheResumeLine(Env):
         finally:
             eng.close()
 
-    def test_the_batch_solo_driver_keeps_its_resume_figure(self):
-        from serve.server import _qfn_engine_class           # P125x: the QFN batch driver's solo leg (GEN on the
-        with tempfile.TemporaryDirectory() as d:             #  control lines) is a THIRD reader of those lines
-            path = Path(d) / "fake_batch_resume_engine.py"
-            path.write_text(BATCH_RESUME_ENGINE)
+    def test_the_batch_driver_keeps_its_resume_figure(self):
+        from serve.server import _qfn_engine_class           # PLAN-solo-mode-flag: every request is a BGEN now - the
+        with tempfile.TemporaryDirectory() as d:             #  batch driver's old-way read (the main session reads;
+            path = Path(d) / "fake_batch_resume_engine.py"  #  RESUME/PP/T/DONE on the control lines, then the slot's
+            path.write_text(BATCH_RESUME_ENGINE)            #  BT/BDONE) is the reader of those lines
             path.chmod(0o755)
             eng = _qfn_engine_class()(str(path), [], env=dict(os.environ, FAKE_RESUME="42240"))
             try:

@@ -15,6 +15,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/prefill/loan_room.hpp"
 
 #include <deque>
 #include <atomic>
@@ -205,6 +206,8 @@ public:
     static int64_t pipe_key(double value);
     /// The stages of the prompt path from this one on (1 without a layer split).
     int stage_count() const;
+    /// The streams this stage's reads write a session on (what a copy of that session must wait for).
+    void session_streams(std::vector<std::pair<int, cudaStream_t>>& out) const;
     /// --prefill-pipe on a layer split's first stage: the chunk an `n`-token segment is read in when it is read whole
     /// (pipeline_chunk over chunk(), the stage count and pipe_setting()), or 0 when the pipe is off here (one stage,
     /// value 0, or a later stage) and the buffers' chunk applies.  The engine plans a segment once, on its whole
@@ -373,6 +376,7 @@ public:
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
+    LoanRoom room;   ///< whether borrowed buffers are this path's now: serve says so at each lend and refill
 
     /// U5 read heartbeat (output only): called between the layer passes of every chunk (on every stage's thread,
     /// while it reads): `pass`/`passes` the pass's index and this stage's layer count, `staged` whether the pass

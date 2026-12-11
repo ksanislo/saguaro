@@ -1,17 +1,11 @@
 // include/strata/program/batch_groups.hpp - how many pipelined slot groups `--batch` runs with.
 //
 // `--batch-groups N` pipelines N groups of slots through the stages of a layer split; `--batch-groups auto` picks the
-// most groups (at most one per stage) that divide the slots.  Since 0.1.41 a layer split with `--batch` >= 2 and no
-// `--batch-groups` at all means `auto`.  The pipelined path does not run `--batch-mtp`'s drafts or the batch
-// adaptive tier (`--adapt-async 1` between batch windows).  `--adapt-async 1` with the number of groups NOT given still
-// makes `auto` resolve to one group (and says why).  `--batch-mtp` does not any more (0.1.43.1): on 2x A4000 and 2x RTX
-// 3090 four concurrent streams lost 25-30% with the serial MTP windows against the pipelined default, so the default
-// pipelines and `--batch-mtp` is left off there (said at start); SAGUARO_BATCH_MTP_SERIAL=1 or `--batch-groups 1` keeps
-// the serial windows with the slots' drafts (the 0.1.42/0.1.43 behaviour).  A number or `auto` given on the command line
-// is honoured as before.
+// most groups (at most one per stage) that divide the slots, and a layer split with `--batch` >= 2 and no
+// `--batch-groups` means `auto`.  One group is the same pump with one window in flight: what one GPU runs, and what a
+// split runs with `--adapt-async 1` or SAGUARO_BATCH_MTP_SERIAL=1.  A number or `auto` on the command line is honoured.
 //
-// SAGUARO_PIPED_MTP=1 (opt-in): the pipelined groups keep --batch-mtp's drafts (piped_mtp_* below); --batch-mtp then
-// stays on beside the pipeline instead of giving way to it.
+// Several groups run `--batch-mtp`'s drafts with SAGUARO_PIPED_MTP=1 (piped_mtp_* below); without it they draft nothing.
 //
 // Pure (no GPU, no environment read): generate.cpp passes in what it knows.
 #pragma once
@@ -99,12 +93,8 @@ inline SoloWindows fit_solo_windows(SoloWindows w, int rows) {
     return {std::min(w.spec, rows), std::min(w.mtp_max_t, rows)};
 }
 
-// ---- SAGUARO_PIPED_MTP: a group's window carries each live slot's token and, while at most `max_active`
-// conversations decode, up to `max_drafts` of its MTP drafts right after it; the host decides each slot's accepted
-// prefix once the last stage has picked, and the group's next window waits for that commit and the slots' new drafts.
-
-/// Whether windows carry drafts: at most `max_active` conversations decode (0 or less: never).
-inline bool piped_mtp_on(int active_total, int max_active) { return max_active > 0 && active_total <= max_active; }
+// ---- SAGUARO_PIPED_MTP: a group's window carries its live slots' rows (window_plan.hpp); the host decides each slot's
+// accepted prefix once the last stage has picked, and the group's next window waits for that commit and the new drafts.
 
 /// The most rows a group's window holds: each slot's token and `drafts` drafts, at most `max_t`.
 inline int piped_mtp_group_rows(int slots_per_group, int drafts, int max_t) {
@@ -118,72 +108,6 @@ inline int piped_mtp_hbase(int group, int group_rows) { return group * group_row
 /// The hand-off rows the pipelined groups need (at least `max_t`, the windows' own size).
 inline int piped_mtp_handoff_rows(int groups, int group_rows, int max_t) {
     return groups * group_rows > max_t ? groups * group_rows : max_t;
-}
-
-struct Layout {
-    int S = 0;                          ///< rows
-    int rows[8] = {};                   ///< row -> slot
-    int32_t tok[8] = {};
-    int64_t pos[8] = {};
-    int first[8] = {};                  ///< group slot t's first row (-1: not in the window)
-    int n[8] = {};                      ///< ... and its rows (1 + its drafts)
-    int active = 0;
-    bool drafts = false;                ///< some slot has a draft row (its commit waits for the verdict)
-};
-
-/// The window of the group whose slots are [base, base + gs): live slots only, each its token (x at p) and, when `on`,
-/// its first drafts at p + 1 ...: at most `max_drafts` and the slot's own `n_draft[t]` (draft t*8 + j), no more than
-/// it could keep (`left[t]` tokens to its max_new, the context's end), the rows past the tokens shared out one draft
-/// per slot in turn.
-inline Layout piped_mtp_layout(int base, int gs, const bool* active, const int* n_draft, const int32_t* x,
-                               const int32_t* draft, const int64_t* p, const int64_t* left, bool on, int max_drafts,
-                               int max_rows, int64_t max_context) {
-    Layout L;
-    if (max_rows > 8) max_rows = 8;
-    if (gs > 8) gs = 8;
-    int live = 0, want[8] = {}, give[8] = {};
-    for (int t = 0; t < gs; ++t) {
-        if (!active[t]) continue;
-        ++live;
-        int64_t w = on ? (n_draft[t] < max_drafts ? n_draft[t] : max_drafts) : 0;
-        if (w > left[t] - 1) w = left[t] - 1;                       // keeping k rows emits k tokens
-        if (w > max_context - p[t] - 2) w = max_context - p[t] - 2; // ... and needs p + k + 1 <= max_context
-        want[t] = w > 0 ? (int) w : 0;
-    }
-    for (int budget = max_rows - live, more = 1; budget > 0 && more;) {
-        more = 0;
-        for (int t = 0; t < gs && budget > 0; ++t)
-            if (give[t] < want[t]) {
-                ++give[t];
-                --budget;
-                more = 1;
-            }
-    }
-    for (int t = 0; t < gs; ++t) {
-        L.first[t] = -1;
-        L.n[t] = 0;
-        if (!active[t] || L.S >= max_rows) continue;
-        L.first[t] = L.S;
-        L.rows[L.S] = base + t;
-        L.tok[L.S] = x[t];
-        L.pos[L.S] = p[t];
-        ++L.S;
-        for (int j = 0; j < give[t] && L.S < max_rows; ++j) {
-            L.rows[L.S] = base + t;
-            L.tok[L.S] = draft[t * 8 + j];
-            L.pos[L.S] = p[t] + 1 + j;
-            ++L.S;
-            L.drafts = true;
-        }
-        L.n[t] = L.S - L.first[t];
-        ++L.active;
-    }
-    return L;
-}
-
-/// A layout made with base 0 over a group's members: each row's slot from `members` (member t is slot members[t]).
-inline void remap_rows(Layout& L, const int* members) {
-    for (int r = 0; r < L.S; ++r) L.rows[r] = members[L.rows[r]];
 }
 
 /// SAGUARO_REGROUP: a window holds its group's live slots only, so the slots a group holds are the host's choice.  The
@@ -213,18 +137,6 @@ inline Regroup regroup_pick(int groups, int gs, const bool* live, const bool* fr
     r.to = lo;
     r.to_t = lo_t;
     return r;
-}
-
-/// A slot's accepted rows (1..n_rows): its token, then each draft the target picked after the row before it, while the
-/// pick is not an end token and the tokens can be emitted (as --batch-mtp's serial windows decide for one draft).
-/// `pick[j]` is row j's pick, `tok[j]` row j's token, `eos[j]` whether pick j ends the conversation.
-inline int piped_mtp_keep(int n_rows, const int32_t* pick, const int32_t* tok, const bool* eos, bool stop,
-                          int64_t produced, int64_t max_new, int64_t p, int64_t max_context) {
-    if (stop) return 1;
-    int k = 1;
-    while (k < n_rows && pick[k - 1] == tok[k] && !eos[k - 1] && produced + k + 1 <= max_new && p + k + 2 <= max_context)
-        ++k;
-    return k;
 }
 
 }  // namespace strata::program::batch_groups

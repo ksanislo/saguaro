@@ -1,12 +1,16 @@
-"""SAGUARO_SLOT_SOLO: two long conversations that alternate without overlapping stop swapping through the engine's
-main context.  The first stays there; the second, arriving alone, gets an empty batch slot and keeps it
-(SAGUARO_SLOT_KEEP), so neither is parked and restored (copied whole) at every turn.
+"""PLAN-solo-mode-flag: the QFN engine is multi-conversation from the start - every request goes to a batch slot
+(BGEN) from its first token, and a slot left alone decodes at solo speed in place, so there is no solo-vs-slot split and no copy between the two homes either way.  The main
+context is the batch-admit fallback's emergency home only (serve/test_batch_admit_fallback.py).
+
+Two long conversations that alternate without overlapping settle in their own slots: each one's next turn is
+routed to the slot that holds its start (pick_slot's held-prefix rule), read beside the slots or resumed in
+place - never through the main context.
 
 The real QFN driver (serve/qfn_engine.py) runs against a fake engine that logs which path each request took."""
-import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -32,7 +36,7 @@ for line in sys.stdin:
     f = line.split()
     ids = [int(x) for x in f[-1].split(",")]
     if f[0] == "GEN":
-        note(f"GEN {len(ids)}")
+        note(f"GEN {len(ids)}")             # (never: every request goes to a slot - PLAN-solo-mode-flag)
         for t in REPLY:
             print(f"T {t}", flush=True)
         print(f"DONE {len(REPLY)} {len(ids)} 5.0 1.0 stop 0 0 0", flush=True)
@@ -42,7 +46,7 @@ for line in sys.stdin:
     own = 0
     while own < min(len(h), len(ids)) and h[own] == ids[own]:
         own += 1
-    direct = own * 2 >= len(ids)             # the engine's SAGUARO_SLOT_KEEP rule: the slot's own conversation
+    direct = own * 2 >= len(ids)             # the engine's admission rule: the slot's own conversation
     note(f"BGEN {slot} {len(ids)} direct={int(direct)}")
     print(f"BQ {slot} {int(direct)}", flush=True)
     if direct:
@@ -77,18 +81,12 @@ class SlotSolo(unittest.TestCase):
         script.write_text(FAKE, encoding="utf-8")
         self.log = Path(self.tmp.name) / "requests.log"
         real = QE.subprocess.Popen
-        self.env = mock.patch.dict(os.environ, {}, clear=False)
-        self.env.start()
-        for k in ("SAGUARO_SLOT_SOLO", "SAGUARO_SLOT_KEEP"):
-            os.environ.pop(k, None)
         with mock.patch.object(QE.subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.eng = QE.StrataEngine("saguaro-qfn", ["--batch", "3", "--log", str(self.log)])
-        self.eng.SLOT_KEEP_MIN_TOKENS = 256      # (the rule's own threshold is 16384 tokens)
 
     def tearDown(self):
         self.eng.unload()
-        self.env.stop()
         self.tmp.cleanup()
 
     def run_one(self, ids):
@@ -103,63 +101,40 @@ class SlotSolo(unittest.TestCase):
 
     def test_two_alternating_chats_settle_in_their_own_places(self):
         a1, b1 = chat(1, 3), chat(2, 3)
-        self.run_one(a1)                                   # A alone on an idle engine: the main context
-        self.assertEqual(self.eng.main_held, a1 + [11, 12, 13])
+        self.run_one(a1)                                   # A: the first free slot, read the old way (nothing held)
         a2 = a1 + [21, 22] + chat(1, 1)                    # its next turn, the reply rendered again
-        self.run_one(a2)
-        self.run_one(b1)                                   # B alone, the main context holds A: an empty slot
-        self.assertEqual(self.eng.main_held, b1)           # (the old way read it through the main context)
-        self.run_one(a2 + [21] + chat(1, 1))               # A again: the main copy of B is the slot's, so solo
-        self.run_one(b1 + [21] + chat(2, 1))               # B's next turn: in its slot, read beside (SLOT_KEEP)
-        self.run_one(a2 + [21] + chat(1, 2))               # and A stays in the main context
-        self.assertEqual(self.paths(), ["GEN", "GEN", "BGEN 0", "GEN", "BGEN 0", "GEN"])
+        self.run_one(a2)                                   # A again: routed to the slot that holds its start
+        self.run_one(b1)                                   # B: its own slot (A's slot keeps A for A's next turn)
+        self.run_one(a2 + [21] + chat(1, 1))               # A again
+        self.run_one(b1 + [21] + chat(2, 1))               # B's next turn: in its slot, read beside
+        self.run_one(a2 + [21] + chat(1, 2))               # and A stays in its slot
+        # every request went to a slot (BGEN) - none through the main context (GEN)
+        self.assertEqual(self.paths(), ["BGEN 0", "BGEN 0", "BGEN 1", "BGEN 0", "BGEN 1", "BGEN 0"])
         lines = [ln for ln in self.log.read_text().splitlines() if ln.startswith("BGEN")]
-        self.assertTrue(lines[0].endswith("direct=0") and lines[1].endswith("direct=1"), lines)
+        # the first read of each conversation is the old way (nothing held yet); every later turn resumes in
+        # place, read beside the slots (the slot holds its start)
+        self.assertTrue(lines[0].endswith("direct=0") and lines[2].endswith("direct=0"), lines)
+        self.assertTrue(lines[1].endswith("direct=1") and lines[3].endswith("direct=1")
+                        and lines[4].endswith("direct=1") and lines[5].endswith("direct=1"), lines)
 
-    def test_off_restores_the_solo_path(self):
-        os.environ["SAGUARO_SLOT_SOLO"] = "0"
+    def test_no_request_ever_takes_the_main_context(self):
         self.run_one(chat(1, 3))
         self.run_one(chat(2, 3))
-        self.assertEqual(self.paths(), ["GEN", "GEN"])
+        self.run_one(chat(1, 4))
+        self.assertEqual([p for p in self.paths() if p == "GEN"], [])
+        self.assertEqual(len(self.paths()), 3)
 
-    def test_the_rule(self):
-        e = self.eng
-        a, b = chat(1, 3), chat(2, 3)
-        e.main_held = a + [11, 12, 13]
-        self.assertEqual(e._solo_to_slot(b), 0)                              # another long conversation
-        self.assertIsNone(e._solo_to_slot(a + [21] + chat(1, 1)))            # the main context's own
-        self.assertIsNone(e._solo_to_slot(chat(2, 1)[:100]))                 # a short prompt
-        e.main_held = a[:100]
-        self.assertIsNone(e._solo_to_slot(b))                                # the main context holds little
-        e.main_held = a + [11, 12, 13]
-        e.slot_held[1] = e.main_held + [5, 6]
-        self.assertIsNone(e._solo_to_slot(b))                                # a slot has the main conversation too
-        e.slot_held[1] = [1, 2, 3]
-        e.slot_busy[0] = True
-        self.assertEqual(e._solo_to_slot(b), 2)                              # the next empty slot
-        e.slot_held[2] = [4]
-        self.assertIsNone(e._solo_to_slot(b))                                # none empty: the solo path, as before
-        e.slot_busy[0] = False
-        e.slot_held[2] = []
-        e.slot_kept[0] = (0, 1e18)                                           # kept for another request's next pass
-        self.assertEqual(e._solo_to_slot(b), 2)
-        e.slot_kept.clear()
-        e.slot_admit = False
-        self.assertIsNone(e._solo_to_slot(b))                                # needs the engine's slot admission
-        e.slot_admit = True
-        # a sibling that shares only the system prompt is not the main context's conversation
-        sib = a[:300] + chat(3, 2)
-        self.assertEqual(e._solo_to_slot(sib), 0)
-        with mock.patch.dict(os.environ, {"SAGUARO_SLOT_KEEP": "0"}):
-            self.assertIsNone(e._solo_to_slot(b))
-
-    def test_a_request_that_ends_early_forgets_the_main_context(self):
+    def test_a_request_that_ends_early_leaves_the_engine_in_step(self):
         a = chat(1, 3)
         gen = self.eng.generate_batched(list(a), 16, {}, threading.Event())
         self.assertEqual(next(gen), 11)
-        gen.close()                                                           # the consumer left: STOP, drained
-        self.assertEqual(self.eng.main_held, [])
-        self.assertFalse(self.eng.ctl.locked())
+        gen.close()                                                           # the consumer left: BSTOP, the slot
+        self.assertFalse(self.eng.ctl.locked())                               #  is freed at its BDONE (in the
+        for _ in range(100):                                                  #  background)
+            if not any(self.eng.slot_busy):
+                break
+            time.sleep(0.05)
+        self.assertFalse(any(self.eng.slot_busy))
 
 
 if __name__ == "__main__":

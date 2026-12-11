@@ -47,12 +47,19 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& state,
 // and the caller synchronizes the device before it reads or writes either state.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error, bool queued = false);
+// A state whose VRAM pages were given back and are mapped again (session_slot_rest, session_slot_fit): its residency is made
+// again from its host copy, which holds `upto` tokens.  Complete on return.
+bool conversation_kv_wake(const QsaState& state, const ModelGeometry& g, int64_t upto, std::string& error);
 // The first `upto` tokens of an image captured at `captured` tokens: the leading bytes of each buffer (cells come
 // first in the identity layout, as conversation_kv_save takes them), the image untouched.  Cells and indexer rows
 // past `upto` in the restored pages hold the image's later tokens until a request writes them, as after a whole
 // restore followed by a rewind to a checkpoint.
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool include_index, std::string& error);
+// Diagnostic: a streamed state's pages in VRAM against its host copy, whole pages under `upto` only.  `pages` were compared,
+// `bad` of them differ.  Only with no window touching the state in flight.
+bool conversation_kv_resident_check(const QsaState& state, const ModelGeometry& g, int64_t upto, int64_t& pages,
+                                    int64_t& bad, std::string& error);
 // Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
 // workspace, compares authoritative bytes and resident draft-ring pages, and
 // fingerprints the authoritative payload only. Never changes model state.

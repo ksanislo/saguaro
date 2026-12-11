@@ -50,6 +50,8 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
+#include <functional>
+#include <optional>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -68,6 +70,7 @@
 #include <atomic>
 #include <numeric>
 #include <vector>
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 namespace strata::core {
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
@@ -790,6 +793,10 @@ bool host_elastic_on() {
     return on;
 }
 bool host_prefix_mode() { (void) host_elastic_on(); return g_host_prefix; }
+int host_pool_dev(const QsaState& st) {
+    std::lock_guard<std::mutex> lk(g_host_mu);
+    return g_host_pools[(size_t) st.host_elastic]->dev;
+}
 // P124e (round 4): the VRAM half of the rule.  It needs everything the host half needs (the same growth driver, the
 // same give-way-on-RAM pressure) PLUS a card that does virtual memory: where VMM is missing (an old driver, Metal,
 // Windows) nothing follows and every state is carved whole as today - which is also what SAGUARO_KV_HOST_ELASTIC=0
@@ -1182,7 +1189,21 @@ bool qsa_host_write_covers(const QsaState& st, int64_t end_cell) {
 }
 bool qsa_host_grow(const QsaState& st, int64_t cells) {
     if (st.host_elastic < 0) return true;
-    std::lock_guard<std::mutex> lk(g_host_mu);
+    // prefix mode stops the card: the gap between two windows first, then the locks the serving thread wants too
+    std::optional<strata::core::QuietDevice> quiet;
+    const int pool_dev = host_pool_dev(st);
+    const bool moves = host_prefix_mode() && !strata::core::host_backed_covers(st.host_gate, cells);
+    if (moves) quiet.emplace(pool_dev);
+    std::unique_lock<std::mutex> lk(g_host_mu);
+    // (the RAM give-way waits for every card: with none of these held.  The caller owns this state, so its pool stands)
+    const auto unlocked = [&](const std::function<uint64_t()>& f) {
+        lk.unlock();
+        quiet.reset();
+        const uint64_t got = f();
+        if (moves) quiet.emplace(pool_dev);
+        lk.lock();
+        return got;
+    };
     HostPool& p = *g_host_pools[(size_t) st.host_elastic];
     const int64_t pages = kv_host_pages_for(cells, p.page_size);
     if (p.prefix) {   // P124e: one registration per array - grow the prefixes, remap, done (the device must be
@@ -1193,7 +1214,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
         const uint64_t want = host_prefix_bytes(p, target);
         const uint64_t have = host_prefix_bytes(p, p.backed);
         const bool capped = host_cap() > 0 && g_kv_host_bytes.load() + (want - have) > host_cap();
-        if (!capped) host_make_room(want - have);   // (P124e: room first, not after a refused pin)
+        if (!capped) unlocked([&] { host_make_room(want - have); return (uint64_t) 0; });   // (P124e: room first, not after a refused pin)
         // P125z2 Part 1: take the pool gate EXCLUSIVE before stopping the card - no enqueue that may touch these
         // bytes can start anywhere after this point, and the ones already in the gate leave at the end of their
         // launch (never across a sync), so the device sync below really is the last queued writer.
@@ -1208,7 +1229,12 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
         bool alias_moved = false;
         if (!capped) (void) host_prefix_reregister_locked(p, target, ok, true, &why, &alias_moved);
         if (!ok && !capped) {   // the expert RAM tier gives way, then one try more
-            if (host_relief(want - have) > 0) {
+            // (what still stands is published first: a launch in between writes nothing past it)
+            p.gate.backed.store(std::min(p.gate.backed.load(), p.backed * p.page_size), std::memory_order_release);
+            strata::core::host_gate_unlock(p.gate, /*bump=*/true);
+            const uint64_t gave = unlocked([&] { return host_relief(want - have); });
+            strata::core::host_gate_lock(p.gate);
+            if (gave > 0) {
                 const strata::core::OnDevice on(p.dev);
                 (void) cudaDeviceSynchronize();
                 (void) cudaGetLastError();
@@ -1242,7 +1268,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
         uint64_t grow = 0;
         for (size_t i = 0; i < p.per.size(); ++i)
             grow += (uint64_t) std::max<int64_t>(0, host_pieces(p, i, pages) - p.pinned[i]) * kHostPiece;
-        host_make_room(grow);
+        unlocked([&] { host_make_room(grow); return (uint64_t) 0; });
     }
     cudaError_t why = cudaSuccess;               // (P124e nit: the refusal's CUDA string belongs in the log line a
                                                  // manager has to read - not every failure is "RAM or the driver")
@@ -1316,7 +1342,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
                 g_kv_host_bytes -= kHostPiece;
             }
         (void) cudaGetLastError();
-        if (round == 0 && host_relief(need) > 0) continue;   // the expert tier gave way: try the whole step once more
+        if (round == 0 && unlocked([&] { return host_relief(need); }) > 0) continue;   // the expert tier gave way: try the whole step once more
         const bool capped = host_cap() > 0 && g_kv_host_bytes.load() + kHostPiece > host_cap();
         const std::string err = capped ? std::string("SAGUARO_KV_HOST_MIB reached")
                                        : std::string("RAM or the driver refused: ") + cudaGetErrorString(why);
@@ -1328,6 +1354,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
 }
 uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
     if (st.host_elastic < 0) return 0;
+    const strata::core::QuietDevice quiet(host_pool_dev(st));   // (before the locks: the serving thread wants them too)
     std::lock_guard<std::mutex> lk(g_host_mu);
     HostPool& p = *g_host_pools[(size_t) st.host_elastic];
     const int64_t pages = kv_host_pages_for(cells, p.page_size);
@@ -1896,6 +1923,23 @@ int64_t qsa_slot_trim(const QsaState& st, int64_t cells) {
                 else b.free.push_back(h);
                 ++n;
             }
+    }
+    return n;
+}
+int64_t qsa_slot_rest(const QsaState& st) {
+    if (st.slot_elastic < 0 || st.kv_mode == 0) return 0;
+    std::lock_guard<std::mutex> lk(g_slot_mu);
+    SlotPool& p = *g_slot_pools[(size_t) st.slot_elastic];
+    if (p.follow) return 0;
+    SlotBudget& b = g_slot_budget[p.range.device()];
+    const uint64_t G = p.range.granularity();
+    int64_t n = 0;
+    for (size_t a = 0; a < p.arr.size(); ++a) {
+        if (!p.arr[a].kv || p.arr[a].fill != strata::core::SlotArray::kSlotFillZero) continue;
+        const int64_t c0 = (int64_t) (p.arr[a].off / G) + 1;   // (its first chunk stays: position 0 is always backed)
+        const int64_t end = a + 1 < p.arr.size() ? (int64_t) (p.arr[a + 1].off / G) : p.range.chunks();
+        for (int64_t c = c0; c < end; ++c)
+            if (const strata::core::VmmChunk h = p.range.unmap(c)) { b.free.push_back(h); ++n; }
     }
     return n;
 }
@@ -2943,13 +2987,15 @@ int64_t qsa_rope_backed_cells(const QsaState& st, bool yarn) {
     return r == nullptr ? st.max_cells : r->cells;
 }
 
-int64_t qsa_rope_yarn_trim() {
+static int64_t yarn_trim_device(int only) {
+    const strata::core::QuietDevice quiet(only);
     std::lock_guard<std::mutex> lk(g_rope_mu);
     int64_t n = 0;
     for (const RopeOwner& o : g_rope_owners) {
         RopeGrow* r = o.yarn;
         if (r == nullptr || r->cells == 0) continue;
         const int dev = r->cos.device();
+        if (dev != only) continue;
         const strata::core::OnDevice on(dev);
         cudaDeviceSynchronize();   // (a step that read the rows has finished)
         const bool budget = qsa_slot_budget_chunks(dev, nullptr, nullptr) > 0;
@@ -2966,6 +3012,18 @@ int64_t qsa_rope_yarn_trim() {
         rope_registry_sync(*r);   // (B0: the rows just unmapped are no longer kernel-readable; the next
                                   //  YaRN conversation re-fits them and re-registers through rope_map)
     }
+    return n;
+}
+int64_t qsa_rope_yarn_trim() {
+    std::vector<int> devs;   // (each card between two of its windows, and before the rope lock)
+    {
+        std::lock_guard<std::mutex> lk(g_rope_mu);
+        for (const RopeOwner& o : g_rope_owners)
+            if (o.yarn != nullptr && o.yarn->cells > 0 && std::find(devs.begin(), devs.end(), o.yarn->cos.device()) == devs.end())
+                devs.push_back(o.yarn->cos.device());
+    }
+    int64_t n = 0;
+    for (const int d : devs) n += yarn_trim_device(d);
     return n;
 }
 

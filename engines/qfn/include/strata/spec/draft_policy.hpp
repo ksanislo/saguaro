@@ -141,6 +141,7 @@ private:
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
     double clamp_sample(int t, double ms) const;
+    double learned_cost(int t, double ms) const;   // a size's cost after one more round of `ms`
     static constexpr int kPBuckets = 8;
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{};       // MTP drafts reached / accepted by probability bucket (decayed)
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> last_{};   // the round at which each size was last measured

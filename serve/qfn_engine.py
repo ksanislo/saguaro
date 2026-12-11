@@ -1173,9 +1173,6 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
-        # SAGUARO_SLOT_SOLO: what the engine's main context holds after the last solo request or old-way admission (a
-        # guess that only steers routing; written and read by the request that has the control lines)
-        self.main_held: list[int] = []
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
@@ -2180,37 +2177,20 @@ class StrataEngine:
         return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
                                            e[1]))
 
-    SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
-    SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
-
-    def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
-        """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
-        path with its MTP drafts: the engine continues it from the slot's sessions (its slot cache; INFO
-        slot_cache=1).  SAGUARO_PARALLEL_SOLO=0 keeps it in the slot."""
-        if os.environ.get("SAGUARO_SLOT_KEEP", "1") != "0":
-            # SAGUARO_SLOT_KEEP (read-stall): a conversation that has a batch slot keeps it - going solo means
-            # BSTOP, a copy of the whole conversation back into the main context and another one when a next
-            # request promotes it again: seconds of idle GPUs at 300K tokens.  SAGUARO_SLOT_KEEP=0 restores it.
-            return False
-        if (embeddings or times >= self.SOLO_AGAIN_MAX or left < self.SOLO_AGAIN_MIN_LEFT or
-                not (self.info or {}).get("slot_cache") or os.environ.get("SAGUARO_PARALLEL_SOLO") == "0"):
-            return False
-        with self.slot_cv:
-            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
-
     def _shorter_waiting(self, plen: int) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
-        """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
-        - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
-        its prompt + what it generated: the engine reuses that prefix).  Otherwise: BGEN into a free slot, then the
-        slot's own BT lines until BDONE.  Several requests run at once; the control lines (prompt reading, admission)
-        are taken one request at a time - and a long prompt read gives way at a chunk boundary to a waiting request
-        with a much shorter prompt (#656: `BYIELD <slot>`; the part read waits in a slot and the read goes on after).
-        A consumer that stops early leaves the engine in step: the solo request is STOPped and read to its DONE, an
+        """--batch.  Every request goes to a slot from its first token (PLAN-solo-mode-flag): BGEN into a free slot
+        (the one holding the prompt's start, else empty, else least recent), then the slot's own BT lines until
+        BDONE.  A slot left alone decodes at solo speed in place, on its own sessions, so there is no solo-vs-slot split and no copy between the two homes
+        either way.  The main context is the batch-admit fallback's emergency home only: an admission a slot could
+        not hold (BADM 0 ram / solo) goes on there while nothing else decodes.  Several requests run at once; the
+        control lines (prompt reading, admission) are taken one request at a time - and a long prompt read gives way
+        at a chunk boundary to a waiting request with a much shorter prompt (#656: `BYIELD <slot>`; the part read
+        waits in a slot and the read goes on after).  A consumer that stops early leaves the engine in step: an
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
@@ -2231,37 +2211,28 @@ class StrataEngine:
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
-        phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
+        phase = "none"            # (admit -> slot); "solo" once the fallback's main-context leg runs
         stop_sent = False
-        yields, solo_again, refused = 0, 0, 0
+        yields, refused = 0, 0
         to_solo = False     # a memory-refused admission (BADM 0 ram / solo) goes on in the solo session
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
-            while True:   # a request in a slot that is left alone goes back to the solo path
+            while True:   # every request goes to a slot (BGEN) from its first token (PLAN-solo-mode-flag): the
+                          # main context is the batch-admit fallback's emergency home only - a slot could not
+                          # hold the conversation and the admission's read left it there
                 if not holding:
                     ok = yield from self._take_control(cancel, len(prompt))
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
-                with self.slot_cv:
-                    alone = not any(self.slot_busy) and self.waiting == 0
-                # SAGUARO_SLOT_KEEP (read-stall): alone but this conversation already has a batch slot (it holds its
-                # start): run this turn IN that slot (BGEN below) - the main-context solo path would move the whole
-                # conversation there (park + restore, seconds of RAM copying with the GPUs idle).
-                keep_slot = self._slot_holding(prompt) if alone and left > 1 else None
-                if keep_slot is not None:
-                    print(f"[saguaro] parallel: slot {keep_slot} holds this conversation: its solo turn reads beside "
-                          f"the slots (SAGUARO_SLOT_KEEP)", flush=True)
-                if alone and left > 1 and keep_slot is None and not embeddings:
-                    keep_slot = self._solo_to_slot(prompt)
-                    if keep_slot is not None:
-                        print(f"[saguaro] parallel: the main context holds another conversation "
-                              f"({len(self.main_held)} tokens): this one's solo turn goes to slot {keep_slot} "
-                              f"(SAGUARO_SLOT_SOLO)", flush=True)
-                if alone and left > 1 and keep_slot is None:
+                if to_solo and left > 1:
+                    to_solo = False
+                    # the fallback's leg: the main context holds this conversation (the admission read it and
+                    # made its first token; the slot refused it - no RAM / no VRAM), so it goes on here with the
+                    # solo path's full MTP chain.  Nothing else decodes (the fallback's own check), and a request
+                    # arriving meanwhile steps the leg aside (BYIELD) or takes it over in a slot below.
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
-                    self.main_held = []                     # (until its DONE: the main context is being rewritten)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
@@ -2303,8 +2274,6 @@ class StrataEngine:
                         out.append(t)
                         yield t
                     raise_bad_finish(self._done_finish())    # #879 / no VRAM (never promoted to a slot)
-                    if self._yielded is None and not cancel.is_set():
-                        self.main_held = (list(ids) + out)[:-1] if out else list(prompt)
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
                     elif reserved is not None:              # it did not give way: the slot is free again
@@ -2337,14 +2306,10 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             with self.slot_cv:
                                 slot = self.pick_slot(prompt)
-                                if (keep_slot is not None and not self.slot_busy[keep_slot] and
-                                        keep_slot not in {b for b, k in self.slot_kept.items() if k[1] > time.monotonic()}):
-                                    slot = keep_slot   # SAGUARO_SLOT_KEEP: the conversation's own slot, not a fresh one
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
                                     self.slot_kept.pop(slot, None)
-                                    keep_slot = None
                                     logctx.set_slot(slot)
                                     if admit_wait:
                                         admit_wait = False
@@ -2478,6 +2443,11 @@ class StrataEngine:
                             self.reused = int(adm["figures"].get("reused") or 0)
                         elif adm.get("why") == "nonfinite":
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
+                        elif adm.get("why") in ("ram", "solo"):
+                            # no slot memory for this prompt, nothing of it read: the main context reads and answers it
+                            # when nothing else runs
+                            self._leave_slot_or_fail(slot, adm["why"], cancel, left)
+                            slot, gen0, to_solo = None, None, True
                         elif adm.get("kept"):
                             # G10: the stopped read kept its part in this slot (`BRA 0 cancel kept=<n>`): book it as
                             # what the slot holds, so this prompt's next BGEN is routed back and continues the read.
@@ -2485,7 +2455,6 @@ class StrataEngine:
                         break
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     phase = "slot" if cont else "none"
-                    self.main_held = list(prompt) if cont else []   # the old way: read in the main context first
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2501,37 +2470,17 @@ class StrataEngine:
                     # and finish length (1.3.4 on Paul's P40: every conversation over ~130K ended there).
                     adm_why = self._ctl_result[2] if self._ctl_result and len(self._ctl_result) >= 3 else None
                     if not cont and adm_why in ("ram", "solo"):
-                        with self.slot_cv:
-                            alone = not any(v for b, v in enumerate(self.slot_busy) if b != slot) and self.waiting == 0
-                        if not alone or cancel.is_set() or int(max_new) - len(out) <= 1:
-                            raise_bad_finish("ram" if adm_why == "ram" else "vram")
-                        print(f"[saguaro] slot {slot} could not hold this conversation"
-                              f" ({'no RAM' if adm_why == 'ram' else 'no VRAM / no slot budget'}): it goes on "
-                              "in the solo session (batch-admit fallback)", flush=True)
+                        self._leave_slot_or_fail(slot, adm_why, cancel, int(max_new) - len(out))
                         carry_leg(carry, self.last)
-                        self.slot_live[slot] = None
-                        with self.slot_cv:
-                            self.slot_busy[slot] = False
-                            self.slot_claims.discard(slot)
-                            self.slot_cv.notify_all()
                         slot, gen0 = None, None
                         prompt, left = list(ids) + out, int(max_new) - len(out)
-                        # the main context holds this conversation now - the fallback's own premise - so book
-                        # it: the clear above leaves main_held empty, which tells the next request's
-                        # SAGUARO_SLOT_SOLO routing the main context is free when it is not, and would hand
-                        # this request back to the slot just freed should that routing ever read it before
-                        # the solo leg overwrites it.  (The [:-1] is the driver's own held-stream convention,
-                        # as a solo DONE leaves it: every token fed but the last.)
-                        self.main_held = prompt[:-1] if out else list(prompt)
-                        solo_again += 1
                         to_solo = True
                         break
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         continue                            # gave way: again once the shorter request is in
                     break
                 if to_solo:
-                    to_solo = False
-                    continue
+                    continue                                # the loop head runs the fallback's main-context leg
                 if holding:
                     self.ctl.release()
                     holding = False
@@ -2543,7 +2492,6 @@ class StrataEngine:
                 if direct and cancel.is_set() and not stop_sent:   # (a BSTOP while it was queued may have come too late)
                     self._send(f"BSTOP {slot}")
                     stop_sent = True
-                going_solo = False
                 while True:
                     try:
                         line = self.slot_q[slot].get(timeout=10.0)
@@ -2568,10 +2516,6 @@ class StrataEngine:
                                 stop_sent = True
                             continue
                         yield t
-                        if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
-                                                                                  embeddings):
-                            self._send(f"BSTOP {slot}")         # alone now: on with the drafts (below)
-                            going_solo = True
                     elif line.startswith("BDONE "):
                         phase = "none"
                         f = line.split()
@@ -2583,24 +2527,7 @@ class StrataEngine:
                             raise_bad_finish(f[3])
                         if f[3:4] == ["ram"]:                    # no RAM: the slot keeps what it holds
                             raise_bad_finish("ram")
-                        if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
-                                and not (out and out[-1] in EOS_IDS)):
-                            # the solo path continues it: the engine copies the slot's sessions back (all but the
-                            # last token are in them) and decodes with MTP drafts again
-                            carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
-                            self.slot_live[slot] = None
-                            self.slot_used[slot] = time.time()
-                            with self.slot_cv:
-                                self.slot_busy[slot] = False
-                                self.slot_claims.discard(slot)
-                                self.slot_cv.notify_all()
-                            slot, gen0 = None, None
-                            if reused0 is None:
-                                reused0 = (self.last or {}).get("reused")
-                            prompt, left = list(ids) + out, int(max_new) - len(out)
-                            solo_again += 1
-                            btrace("back to the solo path")
-                            break
+                        # (PLAN-solo-mode-flag: a slot left alone decodes at solo speed in place, so the request is never moved back to the solo path mid-reply)
                         return
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
@@ -2620,7 +2547,6 @@ class StrataEngine:
                     if spill is not None:
                         self._next_pass.spill = spill
                 elif phase == "admit":
-                    self.main_held = []                 # (an old-way admission left half-way)
                     line = self._drain_control("BADM", born=born)
                     if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
                         phase = "slot"
@@ -2691,6 +2617,22 @@ class StrataEngine:
                         self.slot_claims.discard(slot)
                         self.slot_cv.notify_all()
 
+    def _leave_slot_or_fail(self, slot: int, why: str, cancel, left: int) -> None:
+        """A slot has no memory for its request: the slot is freed and the request goes on in the main context, or it
+        ends with the 503 that says why (another request runs or waits, it was cancelled, or one token was asked)."""
+        with self.slot_cv:
+            alone = not any(v for b, v in enumerate(self.slot_busy) if b != slot) and self.waiting == 0
+        if not alone or cancel.is_set() or left <= 1:
+            raise_bad_finish("ram" if why == "ram" else "vram")
+        print(f"[saguaro] slot {slot} could not hold this conversation"
+              f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it goes on "
+              "in the solo session (batch-admit fallback)", flush=True)
+        self.slot_live[slot] = None
+        with self.slot_cv:
+            self.slot_busy[slot] = False
+            self.slot_claims.discard(slot)
+            self.slot_cv.notify_all()
+
     def _admission_wait(self, slot: int, cancel, live: dict):
         """SAGUARO_SLOT_ADMIT: an admission the engine queued (`BQ <slot> 1`), up to its start, yielding None heartbeats.
         Returns {"start": True, "figures": ...} at `BRA <slot> 1`, {"start": False, "why": ...} at `BRA <slot> 0 <why>`;
@@ -2754,8 +2696,6 @@ class StrataEngine:
 
     slot_groups = 1         # --batch-groups (set when the engine starts)
     SLOT_PREFIX_MIN = 512   # a held prefix shorter than this is not worth unbalancing the pipeline's groups
-    SLOT_KEEP_MIN_TOKENS = 16384   # SAGUARO_SLOT_KEEP: the conversation must reach this before its slot is kept for
-                                   # solo turns (below it a main-context move costs milliseconds, and solo is fastest)
     TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
 
     def _held_prefix(self, b: int, prompt: list[int]) -> int:
@@ -2776,51 +2716,22 @@ class StrataEngine:
         k = len(h) - 1 - h[::-1].index(self.TURN_ID) if self.TURN_ID in h else 0
         return k if 0 < k < len(prompt) and prompt[:k] == h[:k] else 0
 
-    def _solo_to_slot(self, prompt: list[int]) -> int | None:
-        """SAGUARO_SLOT_SOLO (on; needs SAGUARO_SLOT_KEEP and slot admission): a request that is alone, while the
-        main context holds ANOTHER long conversation that no slot has.  A solo turn there parks that conversation
-        (the whole of it copied out, and back in at its next turn), every time the two alternate.  It gets an empty
-        slot instead and keeps it (SAGUARO_SLOT_KEEP), so the other one stays in the main context.
-        None: the solo path (a short or new prompt, the main context's own conversation, no empty slot)."""
-        if (os.environ.get("SAGUARO_SLOT_SOLO", "1") == "0" or os.environ.get("SAGUARO_SLOT_KEEP", "1") == "0"
-                or not getattr(self, "slot_admit", False)
-                or (getattr(self, "slot_gs", 0) > 1 and not getattr(self, "slot_keep", False))):
-            return None
-        held = getattr(self, "main_held", None) or []
-        need = self.SLOT_KEEP_MIN_TOKENS
-        if len(prompt) < need or len(held) < need:
-            return None
-        if self._held_of(held, prompt) * 2 >= max(len(held), len(prompt)):
-            return None                                  # the main context's own conversation goes on there
-        now = time.monotonic()
-        with self.slot_cv:
-            for b in range(self.batch):
-                h = self.slot_held[b]
-                if len(h) >= len(held) and h[:len(held)] == held:
-                    return None                          # a slot has it too: the main context's copy is nobody's
-            kept = {b for b, k in self.slot_kept.items() if k[1] > now}
-            for b in self.slot_order:
-                if not self.slot_busy[b] and not self.slot_held[b] and b not in kept:
-                    return b
-        return None
+    EDIT_KEEPS = 0.75       # an edited chat shares at least this much of what its slot holds; two chats that share only a
+    #                         long system prompt and tools stay below it and do not take each other's slots
 
-    def _slot_holding(self, prompt: list[int]) -> int | None:
-        """SAGUARO_SLOT_KEEP (on): a free slot that holds the start of this prompt - the conversation already has a
-        batch slot, so a turn that is alone runs IN that slot (BGEN) instead of the main-context solo path: the solo
-        path moves the whole conversation there (park + copy, seconds at 300K tokens - the read-stall finding).
-        None: no slot holds it (a new conversation: the solo path is right for it), or SLOT_KEEP=0."""
-        if os.environ.get("SAGUARO_SLOT_KEEP", "1") == "0" or not prompt:
-            return None
-        with self.slot_cv:
-            best, best_n = None, 0
-            for b in self.slot_order:
-                if self.slot_busy[b]:
-                    continue
-                n = self._held_prefix(b, prompt)
-                if n > best_n:
-                    best, best_n = b, n
-            need = self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1
-            return best if best_n >= max(need, self.SLOT_KEEP_MIN_TOKENS) else None
+    def _edited_prefix(self, b: int, prompt: list[int]) -> int:
+        """How many tokens `prompt` shares with the slot's chat when it is that chat edited or asked again, else 0."""
+        h = self.slot_held[b]
+        lo, hi = int(self.EDIT_KEEPS * len(h)), min(len(h), len(prompt))
+        if lo < self.SLOT_PREFIX_MIN or lo > hi or h[:lo] != prompt[:lo]:
+            return 0
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if h[lo:mid] == prompt[lo:mid]:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
 
     def pick_slot(self, prompt: list[int]) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
@@ -2850,7 +2761,7 @@ class StrataEngine:
                 # a slot above the busy ones of its group first
                 return min(free, key=lambda b: (fills_hole(b), self.slot_order.index(b)))
             return min(free, key=lambda b: (not fills_hole(b), self.slot_order.index(b)))
-        held_prefix = lambda b: self._held_prefix(b, prompt)   # noqa: E731 (the same rule as _slot_holding)
+        held_prefix = lambda b: self._held_prefix(b, prompt)   # noqa: E731 (the longest start of the prompt)
         best = max(free, key=held_prefix)
         # without --batch-groups a held prefix of any length is taken, as before
         if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
@@ -2861,8 +2772,14 @@ class StrataEngine:
         for b in range(self.batch):
             if self.slot_busy[b]:
                 busy_in[self.slot_group[b]] = busy_in.get(self.slot_group[b], 0) + 1
-        return min(free, key=lambda b: (busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0,
-                                        bool(self.slot_held[b]), self.slot_used[b]))
+        busy = lambda b: busy_in.get(self.slot_group[b], 0) if self.slot_groups > 1 else 0   # noqa: E731
+        # an edited chat goes on in its own slot, from that slot's own checkpoints (elsewhere they are copied first and
+        # the slot's memory is taken a second time) - unless its group is busier than another one
+        least = min(busy(b) for b in free)
+        edited = max((b for b in free if busy(b) == least), key=lambda b: self._edited_prefix(b, prompt))
+        if self._edited_prefix(edited, prompt) > 0:
+            return edited
+        return min(free, key=lambda b: (busy(b), bool(self.slot_held[b]), self.slot_used[b]))
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""

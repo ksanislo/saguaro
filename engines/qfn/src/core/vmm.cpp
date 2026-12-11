@@ -1,4 +1,5 @@
 #include "strata/core/vmm.hpp"
+#include "strata/core/window_guard.hpp"
 #include "strata/core/vmm_exit.hpp"   // P124e round 9 (manager card): do not call a torn-down runtime at exit
 
 #if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906) && !defined(SAGUARO_GPU_METAL)
@@ -408,8 +409,19 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     return ok;
 }
 
+// ROCm maps these chunks through a call that does not flush the GPU's translations: a shader launched within about 1 ms
+// still held "not mapped" for the new pages and faulted (RX 9070 XT, ROCm 7.1; a device sync does not help).  Freeing a
+// host buffer unmaps it through the driver's other path, which flushes them and waits.
+bool VmmRange::flush_translations() {
+    void* p = nullptr;
+    hipError_t e = hipHostMalloc(&p, 4096, 0);
+    if (e == hipSuccess) e = hipHostFree(p);
+    if (e != hipSuccess) fail("the translation flush after a map", e);
+    return e == hipSuccess;
+}
+
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {
-    if (set_access(lo, hi)) return true;
+    if (set_access(lo, hi) && flush_translations()) return true;
     for (int64_t c = lo; c < hi; ++c) vmm_chunk_free(unmap(c));
     return false;
 }
@@ -418,6 +430,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
     if (!mapped(i)) return 0;
     const Api& a = api();
     const VmmChunk h = h_[(size_t) i];
+    SAGUARO_GUARD_WAIT("hipMemUnmap");   // (it waits for the card: window_guard.hpp)
     if (hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != hipSuccess) { (void) hipGetLastError(); return 0; }
     h_[(size_t) i] = 0;
     va_log("unmap", dev_, (uint64_t) base_ + (uint64_t) i * gran_, gran_, va_tag_);   // (SAGUARO_DEBUG_VA)

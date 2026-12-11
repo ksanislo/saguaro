@@ -86,6 +86,7 @@
 #include <cstring>
 #include <exception>
 #include <immintrin.h>
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 #if defined(SAGUARO_GPU_METAL)
 // The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
@@ -295,6 +296,13 @@ bool one_row_per_slot(const int* rows, int S) {
     return S >= 1;
 }
 bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && one_row_per_slot(rows, S); }
+// Every row of a batch window is one slot's (a conversation decoding alone): the window and its commit take the solo
+// window's launches - one selection, K/V resolve, attention and append for all its rows - on that slot's session.
+bool lone_rows(const int* rows, int S) {
+    for (int i = 1; i < S; ++i)
+        if (rows[i] != rows[0]) return false;
+    return S >= 1 && !batch_self_commits(rows, S);
+}
 
 // The shared expert runs on its own stream, forked off and joined back per layer (`sh_fork` in record_window).  The
 // overlap pays off on CUDA, where it was added (cfd3b72).  On HIP a cross-stream event dependency costs more than the
@@ -1450,6 +1458,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
     // SAGUARO_BATCH_SELF_COMMIT: the window keeps its rows (no commit graph, nothing to snapshot for one)
     const bool keep_rows = batch_rec_ && batch_self_commits(brow_, T);
+    const bool lone = batch_rec_ && lone_rows(brow_, T);
+    const bool rowwise = batch_rec_ && !lone;         // the rows may be several slots'
+    SessionState& ks = lone ? *slots_[(size_t) brow_[0]] : ss;   // the K/V and recurrent state of a one-session window
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
@@ -1791,7 +1802,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     !native_of(wout, v.name("ssm_out.weight"), err))
                     return false;
                 const int64_t gi = stp.gdn_slot;
-                float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+                float* state = ks.gdn_state + (size_t) (gi - ks.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 float* hb = h_L_ + (size_t) gi * MT * C;
@@ -1839,12 +1850,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // burst-b1: the fused kernel's a/b half carries the window's rows in MAX_T = kVerifyMaxT
                 // register accumulators - a wide window keeps the two kernels apart (the fusion's own contract:
                 // "each exactly as its own kernel", bitwise)
-                const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l && !ab_q8 &&
+                const bool fuse_ab = fuse_convab_on() && !gdn_br && !rowwise && !prof_on_ && !gdn_sidem && !has_ab_l && !ab_q8 &&
                                      n <= strata::kernels::kVerifyMaxT;   // the side mixer computes the gates on its branch
                 if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
                 stamp(l, 2, grp);
-                if (batch_rec_) {   // contiguous rows may be proposals for the same slot
+                if (rowwise) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -1900,7 +1911,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* v = std::getenv("SAGUARO_BATCH_GDN_GROUPS");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
-                if (batch_rec_ && gdn_groups_on && te - tb <= 8) {
+                if (rowwise && gdn_groups_on && te - tb <= 8) {
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -1914,7 +1925,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                                                           y_, (int) HK, (int) HV, false, cs);
                 } else
-                if (batch_rec_) {   // each slot's recurrence over its own proposed-token group
+                if (rowwise) {   // each slot's recurrence over its own proposed-token group
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -1931,14 +1942,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 6, grp);
                 // SAGUARO_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                if (!g_qfuse() || rowwise) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else { il_ready = false; xf_ = y_ + (size_t) tb * ZV; }
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = stp.qsa_slot;
-                const QsaState& st = ss.qsa_states[qi];
+                const QsaState& st = ks.qsa_states[qi];
                 const bool has_qsa_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaK) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
@@ -2030,11 +2041,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
                 };
                 auto idx_append = [&](cudaStream_t ns) {
-                    if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                    if (dec_batch && !g_no_batch_kv && !rowwise) {
                         const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                         native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
-                                                        n, ss.rope_level ? strata::kernels::kRopeYarnOff : 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                        rope_scaling(), ns);
+                                                        n, ks.rope_level ? strata::kernels::kRopeYarnOff : 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                        rope_scaling(), ns, row_rope ? pos_thw + tb * 3 : nullptr);
                     } else {
                         for (int t = tb; t < te; ++t) {
                             const QsaState& sx = slot_ss(t).qsa_states[qi];
@@ -2145,7 +2156,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sidem) idx_snap(cs);
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
                 // batch's rows each have their own K/V, so that case keeps the loop)
-                if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                if (dec_batch && !g_no_batch_kv && !rowwise) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
@@ -2200,7 +2211,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 10, grp);
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
-                if (batch_rec_ && g_qsa_slots)
+                if (rowwise && g_qsa_slots)
                     for (int t = tb; t < te; ++t) streamed = streamed || slot_ss(t).qsa_states[qi].kv_mode == 1;
                 // SAGUARO_BATCH_ATTN_ROWS=1: the window's rows in ONE launch per step - scores with each row's
                 // own indexer keys, the top-k over all rows (row-independent), attention with each row's own pools -
@@ -2210,7 +2221,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* v = std::getenv("SAGUARO_BATCH_ATTN_ROWS");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
-                bool rows_ok = batch_rec_ && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
+                bool rows_ok = rowwise && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 if (rows_ok) {
                     const int n_rows = te - tb;
@@ -2231,7 +2242,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                attn_ + tb * NH * HD, n_rows, cs);
                 } else
-                if (batch_rec_ && g_qsa_slots && !streamed) {
+                if (rowwise && g_qsa_slots && !streamed) {
                     // the rows' block scores, top-k and attention, up to 8 rows per launch.  The rows only read
                     // their slots' keys and K/V here and write their own scores/sel/scratch/attn rows, so running
                     // each step for all rows before the next is the per-row loop's result
@@ -2264,7 +2275,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                       attn_scratch_ + (size_t) t * attn_scratch_floats_,
                                                       attn_ + t * NH * HD, 1, cs);
                     }
-                } else if (batch_rec_) {   // each row selects and attends over its own slot's K/V
+                } else if (rowwise) {   // each row selects and attends over its own slot's K/V
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
                         qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + t * IQ * ID, step_ + t * kStepCount, 1,
@@ -3608,6 +3619,9 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     // P125z2: the enqueue is inside the pools' gates, the epoch checked INSIDE them (FIX-FIRST 3); a give-back
     // between the capture and the gates re-captures outside them and tries again (review #12 F1)
     cudaError_t le = cudaSuccess;
+    run_mark_.begin(device_);
+    struct Unmark { WindowMark& m; const int& ok; ~Unmark() { if (ok == 0) m.end(); } };
+    const Unmark unmark{run_mark_, prelaunched_};
     if (!solo_gated_launch(T, [&] { le = cudaGraphLaunch(ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T], cs_); return true; },
                            "prelaunch", err))
         return false;
@@ -3637,6 +3651,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
     prelaunched_ = 0;
+    struct RunEnd { WindowMark& m; ~RunEnd() { m.end(); } } run_end{run_mark_};   // (begun at the launch below, or by prelaunch)
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
     // P125z2: the window graph bakes the session's host bases: if a give-back re-registered a host copy since
@@ -3702,6 +3717,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+        run_mark_.begin(device_);
         // P125z2: the window's graph nodes write the session's host copies; enter their pools' gates for the
         // LAUNCH (the give-back thread waits on this gate before its device sync + unregister, so once a
         // give-back is under way no window can be enqueued against a base it is about to release). The
@@ -4394,6 +4410,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     std::string list;
     for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
     std::fprintf(stderr, "saguaro verify: captured the batch window over slots %s\n", list.c_str());
+    ++batch_captures_;
     return true;
 }
 
@@ -4424,9 +4441,58 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        // one slot's rows: every layer's commit in capture_commit's batched launches, on that slot's session
+        bool gdn_batched = false, qsa_batched = false;
+        static const bool commit_batch = [] { const char* e = std::getenv("SAGUARO_COMMIT_BATCH"); return !e || e[0] != '0'; }();
+        if (commit_batch && lone_rows(rows, S)) {
+            SessionState& sx = *slots_[(size_t) rows[0]];
+            const int32_t* keep = commitb_ + (size_t) rows[0] * CB;
+            QsaIndexerLayers il;
+            int nq = 0, n_gdn = 0;
+            int64_t mc = -1;
+            bool fits = !g_no_batch_kv;
+            for (int64_t l = lb_, qi = qsa_index; l < le_ && ok; ++l) {
+                if (!is_qsa_layer(g, l)) {
+                    ++n_gdn;
+                    ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
+                    continue;
+                }
+                const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                if (!wikn) { ok = false; break; }
+                const QsaState& st = sx.qsa_states[qi];
+                fits = fits && nq < QsaIndexerLayers::kMax && (mc < 0 || st.max_cells == mc);
+                if (fits) {
+                    mc = st.max_cells;
+                    il.gamma[nq] = (const float*) wikn->data;
+                    il.tail_src[nq] = tail_snap_b_ + ((size_t) rows[0] * nQ + qi) * TS;
+                    il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
+                    il.block_pos[nq] = st.idx_block_pos;
+                    ++nq;
+                }
+                ++qi;
+            }
+            if (ok && n_gdn > 0)
+                gdn_batched = gdn_commit_layers(
+                    sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
+                    MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
+                    beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, S, n_gdn,
+                    keep, cs_);
+            if (ok && fits && nq > 0) {
+                il.thw = CB > 2 + MT ? keep + 2 + MT : nullptr;
+                native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) qsa_index * MT * ID, MT * ID, keep + 2, 1, S,
+                                                       sx.rope_level ? strata::kernels::kRopeYarnOff : 0, EPS, il, nq, s, mc,
+                                                       rope_scaling(), cs_);
+                qsa_batched = true;
+            }
+        }
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
-            if (!is_qsa_layer(g, l)) {
+            if (is_qsa_layer(g, l) && qsa_batched) {
+                ++qsa_index;
+            } else if (!is_qsa_layer(g, l) && gdn_batched) {
+                ++gdn_index;
+            } else if (!is_qsa_layer(g, l)) {
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 // SAGUARO_BATCH_GDN_GROUPS=1: one-row groups (no --batch-mtp proposals) commit their recurrence
@@ -4732,8 +4798,8 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rp;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rp;
     }
-    if (ss_->ple.ready() && ple_stage()) {
-        uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
+    b_ple_ = ss_->ple.ready() && ple_stage();
+    if (b_ple_) {
         for (int t = 0; t < S; ++t) {
             const SessionState& sx = *slots_[(size_t) rows[t]];
             int32_t prev[2] = {sx.ple_prev[0], sx.ple_prev[1]};
@@ -4741,9 +4807,13 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
                 prev[0] = t > 1 && rows[t - 2] == rows[t] ? tokens[t - 2] : sx.ple_prev[1];
                 prev[1] = tokens[t - 1];
             }
-            ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
+            ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, b_ple_rows_ + t * PLE_N_HEADS);
         }
-        if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
+        // the rows are read beside layer 0 (batch_serve); with no doorbells to serve they are read here
+        if (ar_on()) {
+            if (!ss_->ple.table->gather_batch(b_ple_rows_, (size_t) S, h_ple_, err)) return false;
+            b_ple_ = false;
+        }
     }
     // Each slot owns a contiguous group. The default commit keeps all its rows; speculative
     // decoding may change the prefix length after comparing the draft with these picks.
@@ -4805,223 +4875,6 @@ void Verifier::note_never_rang(int64_t layer, cudaError_t q) const {
                  q == cudaSuccess ? "graph finished" : cudaGetErrorString(q));
 }
 
-bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
-                         std::string& err) {
-    int rows[8] = {};
-    for (int t = 0; t < S && t < 8; ++t) rows[t] = t;
-    return run_slot_rows(rows, S, tokens, pos, pool, user, out, err);
-}
-
-bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
-                             void* user, int32_t* out, std::string& err) {
-#if defined(SAGUARO_GPU_METAL)
-    // one window over the slots' rows, each row its slot's own K/V and state (greedy picks, as the solo window's)
-    (void) pool; (void) user;
-    if (S < 1 || S > 8) { err = "verify: batch window size out of range"; return false; }
-    last_batch_ = true;
-    last_t_ = S;
-    for (int t = 0; t < S; ++t) {
-        last_rows_[t] = rows[t];
-        last_pos_b_[t] = pos[t];
-        last_tokens_[t] = tokens[t];
-    }
-    if (!strata::metal_engine::window_run_rows(metal_, rows, S, tokens, pos, out, err)) return false;
-    ++windows;
-    return true;
-#endif
-    using namespace strata::kernels;
-    const OnDevice on_device(device_);
-    const ModelGeometry& g = *g_;
-    if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    {   // P125z2: the batch window's rows write the slots' host copies - enqueue inside their pools' gates
-        const HostGateSet gates = host_gates_rows(rows, S);
-        HostGateSet::Guard gate_guard(gates);   // FIX-FIRST 3: refuse a graph a give-back moved since stage_batch
-        if (host_epoch_stale()) { err = "verify: the batch window found the host copies re-registered since capture"; return false; }
-        const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
-        if (le != cudaSuccess) {
-            // P124w: name the failed launch's window too (a sticky context error surfaces here as well)
-            std::fprintf(stderr, "saguaro verify: %s failed to launch (%s)\n", bwindow_note(S, rows, pos).c_str(),
-                         cudaGetErrorString(le));
-            err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
-            return false;
-        }
-    }
-    (void) cudaStreamQuery(cs_);
-    volatile uint32_t* const seq = h_seq_;
-    volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = le_ - lb_;
-    // #646: a stage whose every expert is resident plans on the device and raises no host doorbells, so the
-    // per-layer spin below has nothing to wait for: without the PLE flag the graph finishes with the ring silent
-    // ("verify batch: layer K never rang (graph finished)" - K is that stage's first layer), and with it the graph
-    // sits on the PLE wait until the 20 s timeout.  As run() does: raise the PLE flag the graph's first wait reads,
-    // let the graph run to the end, and skip the host's per-layer service (there is nothing to serve).
-    // #646 + #871: the skip is per-window (ar_on), not per-process (all_resident_): a stage that was 100%
-    // resident at init takes the doorbell graph while a prompt loan/shrink/swap is in flight (ar_off_), and that
-    // graph waits on host doorbells the skipped service never raises (GPU at 100%, host in the sync below).
-    if (ar_on()) {
-        if (ss_->ple.ready() && ple_stage()) {
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            _mm_sfence();
-            *flag = 1;
-        }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-        cudaStreamSynchronize(copy_);
-        if (prof_on_) collect_profile();
-        ++windows;
-        if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
-        if (!sample_rows(S, err)) return false;
-        for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-        note_nonfinite(S, last_pos_b_);
-        progress_at("decode");
-        progress_beat();
-        return true;
-    }
-    for (int64_t k = 0; k < steps; ++k) {
-        const int64_t l = lb_ + k;
-        const uint32_t want = (uint32_t) (k + 1);
-        const Clock::time_point a = Clock::now();
-        auto last_flush = a;
-        uint32_t spins = 0;
-        progress_at("verify batch: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
-            _mm_pause();
-            if ((++spins & 1023u) != 0) continue;
-            const auto now = Clock::now();
-            if (now - last_flush > std::chrono::microseconds(2000)) {
-                last_flush = now;
-                const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
-                    note_never_rang(l, q);   // P124w: name the window that stopped ringing
-                    err = "verify batch: layer " + std::to_string(l) + " never rang (" +
-                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
-                    return false;
-                }
-            }
-            if (now - a > std::chrono::seconds(20)) {
-                err = "verify batch: timed out at layer " + std::to_string(l) + timed_out_note();
-                return false;
-            }
-        }
-        const Clock::time_point b = Clock::now();
-        cur_layer_ = want - 1;
-        set_plan_slot(0);
-        progress_at("verify batch: the CPU experts of layer", l);
-        // The recorded graph consumes the helper mask and weighted sum just as
-        // the solo graph does. Reset both and supply this layer's routing weights.
-        if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
-        if (remote_opt_) remote_opt_->end();
-        progress_tick();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        _mm_sfence();
-        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
-            sink_.counts[0] = 0;
-            sink_.counts[1] = 0;
-            sink_.counts[2] = 0;
-            sink_.start[0] = 0;
-            sink_.start2[0] = 0;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            *(volatile uint32_t*) h_flagA_ = want;
-            raise_flag(h_flagB_, want);
-        }
-        *flag = want;
-        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
-    }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
-    if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-    cudaStreamSynchronize(copy_);
-    if (prof_on_) collect_profile();
-    ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
-    if (!sample_rows(S, err)) return false;
-    for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-    note_nonfinite(S, last_pos_b_);
-    progress_at("decode");
-    progress_beat();
-    return true;
-}
-
-bool Verifier::commit_slots(std::string& err) {
-    std::vector<int> keep(slots_.size(), 0);
-    for (int t = 0; t < last_t_; ++t) ++keep[(size_t) last_rows_[t]];
-    return commit_slot_prefixes(keep.data(), err);
-}
-
-bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
-#if defined(SAGUARO_GPU_METAL)
-    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
-    for (int t = 0; t < last_t_; ++t)   // (a slot's one row is in its state already: it is kept)
-        if (keep[last_rows_[t]] != 1) { err = "verify: a Metal batch slot keeps its one row"; return false; }
-    return strata::metal_engine::window_commit_rows(metal_, err);
-#endif
-    const OnDevice on_device(device_);
-    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
-    const int S = last_t_;
-    const Clock::time_point t0 = Clock::now();
-    const int64_t CB = cb_;
-    // One prefix per slot: rejected draft rows must not enter recurrent state.
-    for (int t = 0; t < S;) {
-        const int first = t;
-        while (t < S && last_rows_[t] == last_rows_[first]) ++t;
-        const int n = keep[last_rows_[first]];
-        if (n < 1 || n > t - first) {
-            err = "verify: accepted prefix is outside its slot group";
-            return false;
-        }
-        int32_t* c = h_commitb_ + (size_t) last_rows_[first] * CB;
-        c[0] = n;
-        c[1] = n - 1;
-        for (int j = 0; j < max_t_; ++j)
-            c[2 + j] = j < n ? (int32_t) last_pos_b_[first + j] : -1;
-    }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
-        // P125z2 review #11 F2: as in commit()/run() - the re-capture (drop + capture, both of which
-        // synchronise) runs OUTSIDE the rows' slots' pool gates; the epoch check and the launch run INSIDE
-        // them (enter -> check -> launch, retried when a give-back lands between the recapture and the gate
-        // entry). This site's own cudaStreamSynchronize below - inside the hold even on the ordinary path -
-        // is outside it now too.
-        cudaError_t le = cudaSuccess;
-        const auto ckey = bkey(last_rows_, S, row_base_);
-        for (int attempt = 0;; ++attempt) {
-            if (host_epoch_stale()) drop_host_graphs();
-            const auto have = commit_bm_.find(ckey);   // (as commit_deferred: a drop by another window leaves it gone)
-            if ((have == commit_bm_.end() || have->second == nullptr) && !capture_commit_batch(last_rows_, S, row_base_, err))
-                return false;
-            const HostGateSet gates = host_gates_rows(last_rows_, S);
-            HostGateSet::Guard gate_guard(gates);
-            if (!host_epoch_stale()) {
-                const auto ce = commit_bm_.find(ckey);
-                if (ce != commit_bm_.end() && ce->second != nullptr) {
-                    le = cudaGraphLaunch(ce->second, cs_);
-                    break;
-                }
-                if (attempt >= 2) { err = "verify: the batch commit lost its commit graph"; return false; }
-                continue;
-            }
-            if (attempt >= 2) { err = "verify: the batch commit found the host copies re-registered since capture"; return false; }
-        }
-        if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
-    }
-    if (ple_stage())
-        for (int t = 0; t < S;) {
-            const int first = t;
-            while (t < S && last_rows_[t] == last_rows_[first]) ++t;
-            SessionState& sx = *slots_[(size_t) last_rows_[first]];
-            for (int u = first; u < first + keep[last_rows_[first]]; ++u) {
-                sx.ple_prev[0] = sx.ple_prev[1];
-                sx.ple_prev[1] = last_tokens_[u];
-            }
-        }
-    ms_commit += ms_since(t0);
-    return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
-}
-
 bool Verifier::sample_rows(int S, std::string& err) {
     bool any = false;
     for (int t = 0; t < S; ++t) {
@@ -5037,14 +4890,25 @@ bool Verifier::sample_rows(int S, std::string& err) {
     return true;
 }
 
-bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
-    int rows[8] = {};
-    for (int t = 0; t < S && t < 8; ++t) rows[t] = base + t;
-    return batch_launch_rows(rows, S, base, tokens, pos, false, err);
-}
-
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  bool defer, std::string& err) {
+#if defined(SAGUARO_GPU_METAL)
+    // one window over the slots' rows, each row its slot's own K/V and state; run and kept here (no drafts on the Mac)
+    if (S < 1 || S > 8 || defer) { err = "verify: a Metal batch window is 1 to 8 rows, all kept"; return false; }
+    last_batch_ = true;
+    last_t_ = S;
+    for (int t = 0; t < S; ++t) {
+        last_rows_[t] = rows[t];
+        last_pos_b_[t] = pos[t];
+        last_tokens_[t] = tokens[t];
+    }
+    (void) hbase;
+    if (!strata::metal_engine::window_run_rows(metal_, rows, S, tokens, pos, b_out_, err) ||
+        !strata::metal_engine::window_commit_rows(metal_, err))
+        return false;
+    b_running_ = true;
+    return true;
+#endif
     const OnDevice on_device(device_);
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     if (S < 1 || S > 8) { err = "verify: batch rows out of range (init_slots)"; return false; }
@@ -5059,6 +4923,10 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (defer && batch_self_commits(rows, S)) defer = false;
     // P125z2: window + commit graph enqueue, inside the rows' slots' pool gates (the graphs write host rows).
     cudaError_t le;
+    b_mark_.begin(device_);   // (before the gates: a thread that holds one has had its wait)
+    struct Unmark { WindowMark& m; const bool& ok; ~Unmark() { if (!ok) m.end(); } };
+    bool launched = false;
+    const Unmark unmark{b_mark_, launched};
     {
         const HostGateSet gates = host_gates_rows(rows, S);
         HostGateSet::Guard gate_guard(gates);   // FIX-FIRST 3: refuse a graph a give-back moved since stage_batch
@@ -5090,6 +4958,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     b_k_ = 0;
     b_steps_ = le_ - lb_;
     ring_now();
+    launched = true;
     b_running_.store(true, std::memory_order_release);   // last: an external server reads the rest after it
     return true;
 }
@@ -5187,7 +5056,7 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
     arena_holds_ = -1;
     const int S = w.S;
     const int64_t CB = cb_;
-    for (int t = 0; t < S;) {   // as commit_slot_prefixes
+    for (int t = 0; t < S;) {   // one prefix per slot: rejected draft rows must not enter the recurrent state
         const int first = t;
         while (t < S && w.rows[t] == w.rows[first]) ++t;
         const int n = keep[w.rows[first]];
@@ -5231,7 +5100,8 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
         }
         if (attempt >= 2) { err = "verify: the deferred batch commit found the host copies re-registered since capture"; return false; }
     }
-    if (le == cudaSuccess) le = cudaEventRecord(ev, cs_);
+    if (le == cudaSuccess && (le = cudaEventRecord(ev, cs_)) != cudaSuccess)
+        (void) cudaStreamSynchronize(cs_);   // no event follows this commit: it ends before its input words are reused
     if (le != cudaSuccess) { err = std::string("verify: deferred batch commit: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     dcommit_live_[hbase] = true;
@@ -5254,9 +5124,9 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
 int Verifier::batch_serve(PoolMultiFn pool, void* user) {
     if (!b_running_.load(std::memory_order_acquire)) return 1;
     volatile uint32_t* const seq = h_seq_;
-    // #646: an all-resident stage's graph raises no host doorbells (see run_slot_rows): nothing to serve per layer,
+    // #646: an all-resident stage's graph raises no host doorbells (see run): nothing to serve per layer,
     // except the PLE flag, which the graph's first wait reads and only the host can raise (the same raise
-    // run_slot_rows makes).  Per-window (ar_on): with a loan in flight the doorbell graph needs the per-layer service.
+    // run() makes).  Per-window (ar_on): with a loan in flight the doorbell graph needs the per-layer service.
     if (ar_on() && ss_->ple.ready() && ple_stage()) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
@@ -5272,6 +5142,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         if (*seq < want) return 0;
         const int S = last_t_;
         const Clock::time_point b = Clock::now();
+        ms_wait += std::chrono::duration<double, std::milli>(b - last_ring()).count();
         cur_layer_ = want - 1;
         set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
@@ -5290,6 +5161,15 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
         }
+        // layer 1 copies the PLE rows once this flag is up; a failed read ends the window at batch_poll
+        if (k == 0 && b_ple_) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss_->ple.table->gather_batch(b_ple_rows_, (size_t) S, h_ple_, b_ple_err_) && b_ple_err_.empty())
+                b_ple_err_ = "verify: the PLE rows could not be read";
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _mm_sfence();
+            ms_host += ms_since(tp);
+        }
         *(volatile uint32_t*) h_flag_ = want;
         ms_pool += ms_since(b);
         ring_now();
@@ -5298,8 +5178,13 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
     return 1;
 }
 
-int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
+int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err, bool wait) {
     if (!b_running_) return 1;
+#if defined(SAGUARO_GPU_METAL)
+    ++windows;
+    batch_ended();
+    return 1;
+#endif
     // set_external_serve: another thread serves the doorbells (batch_serve) and this one only checks for a window that
     // will not finish, as below: its graph ended (or failed) with a layer still to ring, or no layer rang for 20 s.
     // The stream query can wait for the driver's lock while a read's call holds it; the doorbells go on meanwhile.
@@ -5317,12 +5202,12 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 note_never_rang(lb_ + k, q);   // P124w: name the window that stopped ringing
                 err = "verify batch: layer " + std::to_string(lb_ + k) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
-                b_running_ = false;
+                batch_ended();
                 return -1;
             }
             if (now - last_ring() > std::chrono::seconds(20)) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + k) + timed_out_note();
-                b_running_ = false;
+                batch_ended();
                 return -1;
             }
             return 0;
@@ -5332,7 +5217,11 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     const int S = last_t_;
     // the layers that have rung so far (batch_serve); with one still to ring: did the graph finish without it, or
     // has it waited too long?
-    if (!batch_serve(pool, user)) {
+    for (uint32_t spins = 0; !batch_serve(pool, user);) {
+        if (wait && (++spins & 1023u) != 0) {
+            _mm_pause();
+            continue;
+        }
         const auto now = Clock::now();
         if (now - last_ring() > std::chrono::milliseconds(2)) {
             const cudaError_t q = cudaStreamQuery(cs_);
@@ -5340,30 +5229,32 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
                 note_never_rang(lb_ + b_k_.load(), q);   // P124w: name the window that stopped ringing
                 err = "verify batch: layer " + std::to_string(lb_ + b_k_) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
-                b_running_ = false;
+                batch_ended();
                 return -1;
             }
             if (now - last_ring() > std::chrono::seconds(20)) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) + timed_out_note();
-                b_running_ = false;
+                batch_ended();
                 return -1;
             }
         }
-        return 0;
+        if (!wait) return 0;
     }
-    const cudaError_t q = cudaStreamQuery(cs_);
+    // (a blocking sync where this thread may wait: polling the driver from here slows the window's end)
+    const cudaError_t q = wait ? cudaStreamSynchronize(cs_) : cudaStreamQuery(cs_);
     if (q == cudaErrorNotReady) return 0;
-    if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
-    const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
+    if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); batch_ended(); return -1; }
+    const cudaError_t qc = wait ? cudaStreamSynchronize(copy_) : cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
+    if (!b_ple_err_.empty()) { err = std::move(b_ple_err_); b_ple_err_.clear(); batch_ended(); return -1; }
     if (prof_on_) collect_profile();
     if (last_stage()) {
-        if (!sample_rows(S, err)) { b_running_ = false; return -1; }
+        if (!sample_rows(S, err)) { batch_ended(); return -1; }
         for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
     }
     ++windows;
-    b_running_ = false;
+    batch_ended();
     progress_beat();
     return 1;
 }
@@ -5659,6 +5550,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     cudaError_t le = cudaSuccess;   // P125z2: inside the pools' gates, checked there (review #12 F1: re-captured on a race)
+    fl_mark_.begin(device_);
+    struct Unmark { WindowMark& m; const bool& ok; ~Unmark() { if (!ok) m.end(); } };
+    const Unmark unmark{fl_mark_, fl_active_};
     if (!solo_gated_launch(T, [&] { le = cudaGraphLaunch(exec_[lv()][T], cs_); return true; }, "the pipelined window", err))
         return false;
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -5805,6 +5699,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     fl_active_ = false;
+    fl_mark_.end();
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));

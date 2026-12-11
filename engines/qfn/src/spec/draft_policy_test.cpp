@@ -110,6 +110,18 @@ int main() {
         for (int i = 0; i < 3; ++i) p.observe(true, 6, 5, 40, 3.0 * cost(6));   // it turns out very expensive
         check(!p.choose(4, 5, 40).lookup, "after the probes, the measured cost decides");
     }
+    {   // a rewrite of earlier text on one RX 9070 XT: the first 5-row window runs cold, the later ones do not
+        DraftPolicy p(8);
+        for (int i = 0; i < 200; ++i) p.observe(false, 3, 1, 0, 18.5);
+        int wide = 0;
+        for (int i = 0; i < 60; ++i) {
+            const auto k = p.choose(3, 4, 20 + i);
+            check(k.lookup, "a sure copy is taken");
+            wide += k.t == 5 ? 1 : 0;
+            p.observe(true, k.t, k.t - 1, 20 + i, k.t == 5 ? (wide == 1 ? 37.3 : 26.0) : 22.5);
+        }
+        check(wide >= 55, "one cold window does not price the full copy out");
+    }
     {
         // #1252: a wide size priced high in one slow stretch is measured again after a while
         DraftPolicy p(6);

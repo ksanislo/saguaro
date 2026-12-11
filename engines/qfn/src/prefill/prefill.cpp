@@ -82,6 +82,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 #ifndef SAGUARO_PREFILL_MMQ
 // A build without the llama.cpp sources (no SAGUARO_NATIVE_EXPERTS): no MMQ, the FP16 expert path everywhere.
@@ -900,6 +901,16 @@ struct PeerPrefill {
         if (host_adds) cudaFreeHost(host_adds);
     }
 };
+
+// A read's host buffer that is replaced by a larger one while chat windows run: its free would wait for the card
+// (window_guard.hpp), so it is kept.  Each grows to its largest within a few reads, so what is kept stays bounded.
+static void retire_host(void* p) {
+    static std::mutex mu;
+    static std::vector<void*> kept;
+    if (p == nullptr) return;
+    const std::lock_guard<std::mutex> lk(mu);
+    kept.push_back(p);
+}
 
 // #1712: a chunk's small int32 tables (the QSA step records, the token ids) go up from a pinned buffer.  A cudaMemcpyAsync
 // from pageable memory is staged by the runtime; on gfx1100 the first text prompt after a picture one was seen to read stale
@@ -2455,7 +2466,7 @@ bool Prefill::bind_stage_helper(int64_t T, double frac_override) {
     if (!P.p2p) {   // grown once to the largest chunk it helped
         auto grow = [](auto*& p, size_t& cap, size_t n) {
             if (cap >= n) return true;
-            if (p) cudaFreeHost(p);
+            retire_host(p);
             p = nullptr;
             cap = 0;
             if (cudaHostAlloc((void**) &p, n * sizeof(*p), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
@@ -2848,6 +2859,11 @@ int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio
     }
     return pipe_auto::chunk_for_ratio(n, cap, stages, r);   // (r > 0 here: the ratio was > 0)
 }
+void Prefill::session_streams(std::vector<std::pair<int, cudaStream_t>>& out) const {
+    if (!impl_) return;
+    for (const cudaStream_t c : {impl_->cs, impl_->copy, impl_->kv_copy}) if (c != nullptr) out.emplace_back(impl_->device, c);
+}
+
 int Prefill::stage_count() const {
     int stages = 1;
     for (const Prefill* p = next_; p != nullptr; p = p->next_) ++stages;
@@ -3102,6 +3118,9 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
         static uint16_t* scratch = nullptr;
         static int64_t cap = 0;
         if (w->elements > cap) {
+            int dev = 0;
+            (void) cudaGetDevice(&dev);
+            const core::QuietDevice quiet(dev);   // (a free waits for the card)
             if (scratch) cudaFree(scratch);
             if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
                 scratch = nullptr; cap = 0; err = "prefill: the SAGUARO_HC_REQ8 scratch"; return false;
@@ -3228,6 +3247,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     m.kv_bytes_run = 0;
     m.kv_passes_run = 0;
     m.kv_pairs_run = 0;
+    if (!room.may_run(m.borrowed, m.device, err)) return false;
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     // SAGUARO_PREFILL_MULTI: a queued prompt's own session and callbacks on this stage
@@ -5024,7 +5044,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const size_t want = (size_t) T * N;
                             if (m.cpu_x_n < want) {
                                 cpu_cold = true;
-                                if (m.cpu_x) cudaFreeHost(m.cpu_x);
+                                retire_host(m.cpu_x);
                                 m.cpu_x = nullptr;
                                 m.cpu_x_n = 0;
                                 if (cudaHostAlloc((void**) &m.cpu_x, want * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
@@ -5047,7 +5067,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
                             const size_t cap = (size_t) std::min<int64_t>(T * K, (int64_t) strata::kernels::cpu::MAXT * m.g->n_expert) * N;
                             if (m.cpu_rows_n < cap) {
-                                if (m.cpu_rows) cudaFreeHost(m.cpu_rows);
+                                retire_host(m.cpu_rows);
                                 m.cpu_rows = nullptr;
                                 m.cpu_rows_n = 0;
                                 if (cudaHostAlloc((void**) &m.cpu_rows, cap * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
@@ -5245,7 +5265,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const size_t want = (size_t) rows_cpu * N;
                             if (m.cpu_rows_n < want) {
                                 cpu_cold = true;
-                                if (m.cpu_rows) cudaFreeHost(m.cpu_rows);
+                                retire_host(m.cpu_rows);
                                 m.cpu_rows = nullptr;
                                 m.cpu_rows_n = 0;
                                 const size_t cap_rows = (size_t) rows_cpu * 2;   // headroom: few reallocations
@@ -5258,7 +5278,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // this fork (NVFP4): row_sd 1 for the CPU's rows, which carry s_down already - sized on its
                             // own, as the rows buffer is now taken once at its largest above (0.1.42)
                             if (m.cpu_ones_n < (size_t) rows_cpu) {
-                                if (m.cpu_ones) cudaFreeHost(m.cpu_ones);
+                                retire_host(m.cpu_ones);
                                 m.cpu_ones = nullptr;
                                 m.cpu_ones_n = 0;
                                 const size_t n1 = std::max<size_t>((size_t) rows_cpu * 2, m.cpu_rows_n / N);

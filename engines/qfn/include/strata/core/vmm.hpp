@@ -76,6 +76,7 @@ public:
 private:
     bool map_one(int64_t i, VmmChunk h);
     bool set_access(int64_t lo, int64_t hi);
+    bool flush_translations();   ///< (HIP) the GPU finds every page mapped so far
     /// Readable and writable [lo, hi) (all newly mapped); when that fails they are unmapped and freed again, so no
     /// chunk counts as mapped without access.
     bool commit_run(int64_t lo, int64_t hi);

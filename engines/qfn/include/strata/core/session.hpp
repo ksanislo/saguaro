@@ -63,6 +63,9 @@ struct SessionState {
     int qsa_primary() const { return (int) qsa_ord0; }
     /// An elastic --batch slot session (session_init's `slot` 2): the cells its states are backed for; -1: not one.
     int64_t slot_cells = -1;
+    /// Its K/V pages were given back while it kept its conversation (session_slot_rest): the host copy holds every cell,
+    /// and nothing reads the session before conversation_kv_wake.
+    bool resting = false;
     /// SAGUARO_YARN_ELASTIC per conversation: the RoPE level its K/V holds (0 plain, 1 YaRN: its rotary positions are
     /// passed offset by kRopeYarnOff).  Checkpoints carry it; a fresh conversation starts at 0.
     int rope_level = 0;
@@ -122,6 +125,10 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 /// Not an elastic-VRAM slot (`slot_cells` < 0) but with SAGUARO_KV_HOST_ELASTIC host copies (qsa_set_host_elastic_slots):
 /// the same for the host copies only (false: no RAM to pin).  Does nothing for any other session.
 bool session_slot_fit(SessionState& s, int64_t cells, bool trim);
+/// Gives an idle elastic slot session's K/V pages back to the budget without copying anything; returns the chunks
+/// (a short conversation may hold none to give), -1 when it has no host copy to live on.  To read it again:
+/// session_slot_fit, then conversation_kv_wake.  Only with no window touching the session in flight.
+int64_t session_slot_rest(SessionState& s);
 /// Chunks an elastic slot session still lacks to hold `cells` cells (0 for any other session).
 int64_t session_slot_need(const SessionState& s, int64_t cells);
 /// Physical bytes its elastic arrays hold now, and their reserved addresses (0 for any other session).
