@@ -197,6 +197,19 @@ class TurnReuseRule(unittest.TestCase):
         self.assertIsNone(turns.splice(self.messages2, self.prompt, self.head, 2))
         self.assertEqual(turns.figures()["missed"].get("the history moved"), 1)
 
+    def test_a_verbatim_client_is_not_counted_as_a_hit(self):
+        # (REVIEW-RESULT L3: a client that sends the engine's own tokens back unchanged - head is exactly the
+        # record's prompt plus its reply - gets the prompt it already had.  The splice changes nothing, prepare
+        # keeps the prompt as it is, and the turn is not a hit.)
+        turns = TurnReuse()
+        turns.remember(self.ids1, self.gen1, 2, self.messages1)
+        head = self.ids1 + self.gen1                       # the client kept the engine's own tokens
+        prompt = head + list(range(400, 410))              # ... and a new turn after them
+        out, written = turns.splice(self.messages2, prompt, head, 2)
+        self.assertEqual(out, prompt)                      # the prompt as it was - nothing spliced in
+        self.assertEqual(written, len(self.gen1))
+        self.assertEqual(turns.figures()["hits"], 0)
+
     def test_nothing_remembered_falls_back(self):
         turns = TurnReuse()
         self.assertFalse(turns.ready())

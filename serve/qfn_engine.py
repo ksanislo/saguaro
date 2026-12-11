@@ -1018,9 +1018,11 @@ class TurnReuse:
             if prompt[:hist] != ids[:hist]:
                 why = why or "the history moved"
                 continue
-            with self.lock:
-                self.hits += 1
-            return list(ids) + list(gen) + list(prompt[hn:]), len(gen)
+            out = list(ids) + list(gen) + list(prompt[hn:])
+            if len(out) != len(prompt):       # (REVIEW-RESULT L3: a verbatim client - it sent the engine's own
+                with self.lock:               #  tokens back, so the splice hands back the prompt unchanged and
+                    self.hits += 1            #  prepare keeps it as it is: counting that would overstate hits)
+            return out, len(gen)
         with self.lock:
             self.missed[why or "nothing remembered"] += 1
         return None
