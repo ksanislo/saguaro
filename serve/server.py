@@ -6177,7 +6177,9 @@ class Service:
     def _convs_list(self, now) -> list:
         """(status_lock held) /metrics' live.conversations: one entry per conversation - the ones with a turn queued
         or in the engine first (their `turn` holds the per-request fields a row showed today), the idle ones after,
-        most recently used first.  The cache split is the "Now" rows' (kv_bytes_token, VRAM window)."""
+        most recently used first.  The cache split is the "Now" rows' (kv_bytes_token, VRAM window), and only theirs
+        (PLAN-context-panel-idle: an idle row carries context_used but no cache_vram_bytes / cache_ram_bytes - what
+        the engine holds it now is the engine's to say)."""
         info = getattr(self.engine, "info", None) or {}
         kbt = info.get("kv_bytes_token")
         kbt = float(kbt) if isinstance(kbt, (int, float)) and not isinstance(kbt, bool) and kbt > 0 else None
@@ -6224,7 +6226,11 @@ class Service:
         rows = []
         for e, used, c in out:
             e["context_used"] = used
-            if kbt:
+            # PLAN-context-panel-idle: the cache claim is for what the engine holds now - a row with a turn is in
+            # a slot; an idle row's cache is the engine's to say (parked, or saved on disk and given back), so it
+            # carries no VRAM/RAM figure: the Monitor's Cache column then reads "–", and the session summary keeps
+            # its last confirmed figures.  Claiming the idle rows' cache was the Context panel's bug, row by row.
+            if kbt and e.get("state") not in ("idle", "on_disk"):
                 e["cache_vram_bytes"] = int(min(used, win) * kbt) if stream else int(used * kbt)
                 e["cache_ram_bytes"] = int(max(0, used - win) * kbt) if stream else 0
             # PLAN-conv-titles step 4: keep the session's summary of this conversation current while its row is
@@ -6290,11 +6296,18 @@ class Service:
         return out
 
     def _engine_context(self, convs: list) -> dict | None:
-        """The Monitor's Context panel as the ENGINE's context (PLAN-context-panel): every chat in a slot - active or
-        idle-in-slot, the "Now" and idle conversation rows - summed over the positions the engine can hold at
-        once.  Used splits into VRAM (each chat's positions inside its KV window), RAM (its positions streamed to
-        pinned RAM) and PARKED (conversations the engine parked in RAM outside its slots - its VRAM lines' `parked=`,
-        their positions only as its own bytes per position says); a conversation saved on disk is in neither.
+        """The Monitor's Context panel as the ENGINE's context (PLAN-context-panel): what the engine holds NOW.
+        Used counts the conversations the engine holds in its slots / the main context - the rows with a turn;
+        an idle row is what the engine does NOT hold: it parked it (its bytes and positions are the PARKED
+        figures below, never counted twice) or it saved it on disk and gave the K/V back (counted in neither -
+        PLAN-context-panel-idle: summing the idle rows claimed 3.73M positions of RAM on mortar 12-10 where the
+        engine held 690K live and one park).  Used splits into VRAM (each chat's positions inside its KV window)
+        and RAM (its positions streamed to pinned RAM), and never claims past what the engine reports it holds -
+        its lines' kv + kv_ram: a row the engine has let go is trimmed to them, so the panel never prints more
+        than the engine says.  PARKED is the engine's own figures: `parked=` bytes, `parked_tok=` positions
+        (PLAN-context-panel-idle: never derived from bytes / kv_bytes_token - a parked image carries checkpoints
+        and n-gram state beside its K/V, which over-stated mortar's park by a third), `parked_n=` the count; a
+        conversation saved on disk is in neither.
         Capacity is the BINDING limit: the engine's positions (max_context x its chat slots: QFN's --batch 8, MiniMax's
         --parallel 2, ...) or its live K/V budgets - (kv_room + kv_ram_room) / kv_bytes_token, its re-reported VRAM
         lines' fields; an engine without RAM streaming has no kv_ram_room and is VRAM only - whichever is smaller.
@@ -6310,6 +6323,10 @@ class Service:
         kv_room = sum(int(r.get("kv_room") or 0) for r in merged)
         kv_ram_room = max((int(r.get("kv_ram_room") or 0) for r in rows), default=0)
         parked = max((int(r.get("parked") or 0) for r in rows), default=0)
+        # PLAN-context-panel-idle: the parked conversations' positions - the engine's own figure (`parked_tok=`),
+        # never the bytes over kv_bytes_token; absent on an engine that does not report it, and then no claim
+        parked_tok = max((int(r.get("parked_tok") or 0) for r in rows), default=0) \
+            if any("parked_tok" in r for r in rows) else None
         # PLAN-qfn-park-budget (QFN): how many conversations are parked and what they may hold now; absent elsewhere
         parked_n = max((int(r.get("parked_n") or 0) for r in rows), default=0) \
             if any("parked_n" in r for r in rows) else None
@@ -6328,6 +6345,8 @@ class Service:
         stream = 0 < win < max_ctx                         # (the "Now" rows' split, the same rule)
         used = vram_pos = ram_pos = 0
         for e in convs:
+            if e.get("state") in ("idle", "on_disk"):
+                continue                                   # (PLAN-context-panel-idle: not what the engine holds now)
             n = int(e.get("context_used") or 0)
             used += n
             if stream:
@@ -6335,16 +6354,25 @@ class Service:
                 ram_pos += max(0, n - int(win))
             else:
                 vram_pos += n
-        parked_tok = int(parked / kbt) if kbt and parked else 0   # (its positions, as its own bytes say: the bar's PARKED)
+        # PLAN-context-panel-idle: used + parked may never exceed what the engine reports it holds - its lines'
+        # kv (the K/V on the cards) + kv_ram (the streamed host copies): a row the engine has let go is trimmed
+        # to them, so the panel never prints more than the engine says
+        held = sum(int(r.get("kv") or 0) for r in merged) \
+            + max((int(r.get("kv_ram") or 0) for r in rows), default=0)
+        if kbt and held and used * kbt > held:
+            keep = held / (used * kbt)
+            used, vram_pos, ram_pos = int(used * keep), int(vram_pos * keep), int(ram_pos * keep)
         return {"capacity": {"tokens": cap, "kind": kind, "which": which, "slots": slots,
                              "max_context": max_ctx, "positional": pos_cap, "memory": mem_cap,
                              "kv_room": kv_room, "kv_ram_room": kv_ram_room},
                 "used": {"tokens": used, "vram_tokens": vram_pos, "ram_tokens": ram_pos,
                          **({"vram_bytes": int(vram_pos * kbt), "ram_bytes": int(ram_pos * kbt)} if kbt else {})},
-                "parked": {"bytes": parked, **({"tokens": parked_tok} if kbt and parked else {}),
+                "parked": {"bytes": parked, **({"tokens": parked_tok} if parked and parked_tok is not None else {}),
                            **({"conversations": parked_n} if parked_n is not None else {}),
                            **({"budget_bytes": park_budget} if park_budget is not None else {})},
-                "free": max(0, cap - used - parked_tok),
+                # (the bar's FREE: the engine's parked positions count off the capacity when it reports them -
+                #  an engine that does not say has nothing counted off, never the bytes' derived estimate)
+                "free": max(0, cap - used - (parked_tok or 0)),
                 # (QFN turn saves: each place's last saved position and time - main, slotN)
                 **({"turn_saves": dict(getattr(eng, "turn_saves", None) or {})} if getattr(eng, "turn_saves", None) else {})}
 

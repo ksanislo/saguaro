@@ -17,8 +17,9 @@ from serve.server import _VlenLines
 from serve.test_context_panel import CTX, KBT, FakeEngine, service, vram_line
 
 
-def park_line(dev=0, parked=0, parked_n=0, park_budget=0):
-    return vram_line(dev=dev, kv_ram_room=100 * KBT, parked=parked) + f" parked_n={parked_n} park_budget={park_budget}"
+def park_line(dev=0, parked=0, parked_n=0, park_budget=0, parked_tok=None):
+    return vram_line(dev=dev, kv_ram_room=100 * KBT, parked=parked,
+                     parked_tok=parked_tok, parked_n=parked_n, park_budget=park_budget)
 
 
 class ParkFields(unittest.TestCase):
@@ -31,7 +32,8 @@ class ParkFields(unittest.TestCase):
         self.assertEqual((m["parked"], m["parked_n"], m["park_budget"]), (3 * KBT, 2, 90 * KBT))
 
     def test_metrics_context(self):
-        rows = [gpu_map.parse(park_line(dev=d, parked=3 * KBT, parked_n=2, park_budget=90 * KBT)) for d in range(4)]
+        rows = [gpu_map.parse(park_line(dev=d, parked=3 * KBT, parked_n=2, park_budget=90 * KBT, parked_tok=3))
+                for d in range(4)]
         svc = service(FakeEngine(batch=8, vram=rows))
         ctx = svc._engine_context([])
         self.assertEqual(ctx["parked"], {"bytes": 3 * KBT, "tokens": 3, "conversations": 2, "budget_bytes": 90 * KBT})
@@ -39,8 +41,10 @@ class ParkFields(unittest.TestCase):
         svc.metrics()                                    # (the whole page builds with the new fields)
 
     def test_an_engine_without_the_fields(self):
+        # (PLAN-context-panel-idle: no parked_tok= either - an engine that does not report the parked positions
+        #  claims none; the bytes over kv_bytes_token is never the claim)
         svc = service(FakeEngine(batch=8, vram=[gpu_map.parse(vram_line(parked=5 * KBT))]))
-        self.assertEqual(svc._engine_context([])["parked"], {"bytes": 5 * KBT, "tokens": 5})
+        self.assertEqual(svc._engine_context([])["parked"], {"bytes": 5 * KBT})
         svc.metrics()
 
     def test_nothing_parked(self):

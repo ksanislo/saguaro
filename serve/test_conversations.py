@@ -231,6 +231,32 @@ class Rows(unittest.TestCase):
         self.assertEqual(convs[1]["prompt_last"], 3)
         self.assertGreaterEqual(convs[1]["idle_s"], 0)
 
+    def test_an_idle_row_claims_no_cache(self):
+        """PLAN-context-panel-idle: the cache claim is for what the engine holds now - a running row carries its
+        VRAM / RAM split, an idle row carries context_used alone (its cache is the engine's to say: parked, or
+        saved on disk and given back - claiming it was the Context panel's bug, row by row)."""
+        svc = make_svc({"kv_bytes_token": KBT, "kv_resident": 50}, max_context=4096)
+        now = time.time()
+        st = RequestStat()
+        st.started, st.first_token = now - 2.0, now - 1.5
+        st.prompt_tokens, st.generated = 1000, 40
+        st.note(now - 1.5, 0)
+        st.note(now - 0.5, 40)
+        with svc.status_lock:
+            past = RequestStat()
+            old = svc._conv_open(list(range(400)), "web", "first", past)
+            svc._conv_idle(old, past, list(range(400)), 0, 400, 0, reused=0)   # (answered: ctx 400)
+            st.conv = svc._conv_open([9, 8, 7], "openai", "second", st)
+            svc.running.add(st)
+        convs = svc.metrics()["live"]["conversations"]
+        self.assertEqual([c["state"] for c in convs], ["writing", "idle"])
+        (running, idle) = convs
+        self.assertEqual(running["cache_vram_bytes"], 50 * KBT)     # (the split the "Now" rows give)
+        self.assertEqual(running["cache_ram_bytes"], 990 * KBT)
+        self.assertEqual(idle["context_used"], 400)
+        self.assertNotIn("cache_vram_bytes", idle)
+        self.assertNotIn("cache_ram_bytes", idle)
+
     def test_a_resumed_turn_continues_the_row_it_started(self):
         # turn 2's prompt starts with turn 1's prompt (the answer between them may re-render however it likes):
         svc = make_svc()
@@ -636,12 +662,33 @@ class ConvGroups(unittest.TestCase):
         self.assertEqual(by_id[plain.id]["title"], None)            # (... and no label of its own)
 
     def test_the_cache_split_rides_the_summaries_when_the_engine_reports_it(self):
+        """PLAN-conv-titles step 4 + PLAN-context-panel-idle: while the row runs, its cache is what the engine
+        holds and the summary rides on it; once the turn ends the row claims no cache (where an idle conversation's
+        cache sits is the engine's to say - parked, or saved on disk and given back), and the summary keeps its
+        last confirmed figures."""
         svc = make_svc({"kv_bytes_token": KBT, "kv_resident": 1000}, max_context=4096)
-        self.turn(svc, "fix the build", self.meta(sid="ses_A"), list(range(100, 1020)))   # 920 in, 2 out
-        g = self.groups(svc)["ses_A"]
-        s = g["convs"][0]
+        meta = self.meta(sid="ses_A")
+        ids = list(range(100, 1020))                      # 920 in, 2 out
+        now = time.time()
+        st = RequestStat()
+        st.started, st.first_token = now - 2.0, now - 1.5
+        st.prompt_tokens, st.generated = 920, 2
+        st.note(now - 1.5, 0)
+        st.note(now - 0.5, 2)
+        with svc.status_lock:
+            c = svc._conv_open(ids, "openai", "fix the build", st, 0, meta=meta)
+            st.conv = c
+            svc.running.add(st)
+        s = self.groups(svc)["ses_A"]["convs"][0]         # (the running row: the engine holds its cache)
         self.assertEqual(s["ctx"], 922)
-        self.assertEqual(s["vram"], 922 * KBT)                      # (920 + 2 all inside the 1000 window: VRAM)
+        self.assertEqual(s["vram"], 922 * KBT)            # (920 + 2 all inside the 1000 window: VRAM)
+        self.assertEqual(s["ram"], 0)
+        with svc.status_lock:                             # the turn ends: the row goes idle, claiming no cache
+            svc.running.discard(st)
+            svc._conv_idle(c, st, ids, 0, 920, 2, reused=0)
+        s = self.groups(svc)["ses_A"]["convs"][0]
+        self.assertEqual(s["ctx"], 922)
+        self.assertEqual(s["vram"], 922 * KBT)            # (... and the summary keeps what was confirmed)
         self.assertEqual(s["ram"], 0)
 
 
