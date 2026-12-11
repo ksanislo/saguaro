@@ -7523,6 +7523,67 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // PLAN-qfn-ram-tier-overcommit: the STOCK config's shape - no --resident-experts, no --resident-budget-gib,
+    // no --mmap-experts - puts every expert in one RAM arena, and the arena's whole load IS the expert tier
+    // (expert_tier_want's stock arm; the PLE decision below counts it).  The 1.3.6-rc1 gate's Paul box (31 GB
+    // RAM, a P40, Qwen4-35B-A3B UD-Q4_K_XL): the 19.92 GiB arena over 20.71 GiB available - the #633 check sees
+    // the arena alone fits and loads it, the K/V and the engine's own share push anon RSS to 22.4 GB and the
+    // kernel OOM-killed the engine.  The rule the PLE room uses (ple_auto.hpp) is the engine's RAM rule: the
+    // tier must fit MemAvailable less the committed K/V and the headroom.  So when the arena's whole load does
+    // not fit that room, the engine does not over-commit: the tier shrinks to the room and the experts past it
+    // read from the files - the #633 message's own advice, carried out, one line saying so.  With no room at
+    // all the tier shrinks to nothing and the run takes the file tier outright (the documented low-RAM mode).
+    // A reading that fails, or an arena that fits, keeps the shape as it is.
+    // (Not on Metal: the Mac's arena is the streamed one the Mac setup sizes - SAGUARO_METAL_ARENA_GB, the
+    // 1.3.5-rc4 Mac gate's fix counting the decode window beside the PLE table - and this fallback's resident
+    // file tier is not that shape.)
+#if !defined(SAGUARO_GPU_METAL)
+    if (!o.mmap_experts && !o.resident_cpu_experts && o.resident_budget == 0 && o.shared_expert_arena.empty()) {
+        // the headroom the resident mode the fallback runs as keeps (--resident-budget-gib's parse, above)
+        uint64_t headroom = 4ull << 30;
+        if (const char* v = std::getenv("SAGUARO_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
+            headroom = (uint64_t) (std::atof(v) * 1073741824.0);
+        strata::core::detail::HostMemory hm;
+        if (strata::core::detail::host_available_memory(hm)) {
+            const uint64_t kv = strata::core::resident::committed_kv_bytes(
+                strata::core::qsa_kv_host_bytes(), strata::core::qsa_kv_host_step_bytes());
+            const uint64_t want = strata::core::detail::expert_tier_want(
+                false, 0, false, strata::kernels::cpu::expert_layout().total,
+                strata::kernels::cpu::expert_layout().max_blob, hm.available, hm.commit, kv, headroom);
+            const uint64_t room = strata::core::detail::tier_room(hm.available, hm.commit, kv, headroom);
+            if (want > 0 && want > room) {
+                if (room > 0) {
+                    o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
+                    if (const char* v = std::getenv("SAGUARO_RESIDENT_PIN"); v != nullptr && std::string(v) == "0")
+                        o.resident_pin = false;
+                    o.resident_headroom = headroom;
+                    o.resident_budget = room;
+                    std::fprintf(stderr, "saguaro generate: the expert arena's whole load (%.2f GiB) does not fit the "
+                                         "RAM this install may use: %.2f GiB available, %.2f GiB of committed K/V and "
+                                         "the %.2f GiB headroom leave %.2f GiB of room (the rule the PLE room uses) - "
+                                         "the run takes the resident file tier, the hottest %.2f GiB of the experts the "
+                                         "GPU cache does not hold kept in RAM (--resident-budget-gib %.2f) and the "
+                                         "rest read from the files\n",
+                                 (double) want / 1073741824.0,
+                                 (double) std::min(hm.available, hm.commit) / 1073741824.0,
+                                 (double) kv / 1073741824.0, (double) headroom / 1073741824.0,
+                                 (double) room / 1073741824.0, (double) room / 1073741824.0,
+                                 (double) room / 1073741824.0);
+                } else {
+                    o.mmap_experts = true;
+                    std::fprintf(stderr, "saguaro generate: the expert arena's whole load (%.2f GiB) does not fit the "
+                                         "RAM this install may use and no room is left beside the %.2f GiB of "
+                                         "committed K/V and the %.2f GiB headroom (the rule the PLE room uses) - the "
+                                         "run takes the file tier, every expert read from the model files through the "
+                                         "OS file cache (--mmap-experts), which is slower when the RAM cannot keep "
+                                         "them\n",
+                                 (double) want / 1073741824.0, (double) kv / 1073741824.0,
+                                 (double) headroom / 1073741824.0);
+                }
+            }
+        }
+    }
+#endif
     // PLAN-ple-disk-stalls item 1: --ple-io auto resolves HERE - after the K/V is pinned (its committed bytes
     // are the reserve) and after the expert tier's budget is capped above (the tier's effective bytes), before
     // the tier pins itself: the table's bytes are known (the provisional Direct open at the PLE block parsed
@@ -7556,17 +7617,20 @@ int main(int argc, char** argv) {
         // K/V first, then the caches; the PLE table in RAM is a cache - it never pushes the process over the
         // machine's RAM.  The auto tier's own bytes are not known here (the GPU cache fills below), so the figure
         // counted is the most it can take; an unreadable RAM keeps the want at 0, as before.
+        // PLAN-qfn-ram-tier-overcommit: the K/V is counted first now - the what-fits arm of expert_tier_want
+        // yields the tier's room to it (the PLE room rule, turned around), so the figure counted is the size
+        // the auto tier really takes.
+        pf.kv = strata::core::resident::committed_kv_bytes(strata::core::qsa_kv_host_bytes(),
+                                                           strata::core::qsa_kv_host_step_bytes());
         pf.tier = strata::core::detail::expert_tier_want(
             o.resident_cpu_experts, o.resident_budget, o.mmap_experts,
             strata::kernels::cpu::expert_layout().total, strata::kernels::cpu::expert_layout().max_blob,
-            hm.available, hm.commit, o.resident_headroom);
+            hm.available, hm.commit, pf.kv, o.resident_headroom);
 #if defined(SAGUARO_GPU_METAL)
         // Metal: the decode window's arena / mapped pack lands after this choice (1.3.5-rc4 Mac gate: ram chosen on 16.9 GiB,
         // then the 14.4 GB arena -> killed); counted with the tier, so the line's "expert tier" shows it.
         pf.tier += strata::metal_engine::ple_auto_window_bytes();
 #endif
-        pf.kv = strata::core::resident::committed_kv_bytes(strata::core::qsa_kv_host_bytes(),
-                                                           strata::core::qsa_kv_host_step_bytes());
         const auto ch = strata::core::pleauto::decide(pf);
         std::fprintf(stderr, "saguaro generate: --ple-io auto: %s\n", ch.why.c_str());
         const uint64_t want_cache = o.ple_row_cache_explicit ? (uint64_t) std::max<int64_t>(o.ple_row_cache, 0)
@@ -10713,8 +10777,14 @@ int main(int argc, char** argv) {
             ram_others.pinned =
                 soft_mib == 0 ? 0 : (soft_mib + (soft_mib / 4 > 64 ? soft_mib / 4 : 64)) << 20;
         }
+        // PLAN-qfn-ram-tier-overcommit: the K/V the host copies commit - what the tier's DEFAULT sizing (no
+        // --resident-budget-gib: the what-fits clamp, the no-budget whole-complement check) yields its room to,
+        // the PLE room rule turned around.  The same figure the PLE decision above counts.
+        const uint64_t kv_committed = strata::core::resident::committed_kv_bytes(
+            strata::core::qsa_kv_host_bytes(), strata::core::qsa_kv_host_step_bytes());
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
-                                                    o.resident_headroom, o.resident_budget, &rank_all, &ram_others);
+                                                    o.resident_headroom, o.resident_budget, &rank_all, &ram_others,
+                                                    kv_committed);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             // #467: the whole complement does not fit - keep what does, the hottest by the profile, through the #403
@@ -10722,7 +10792,8 @@ int main(int argc, char** argv) {
             // the mmap fallback reads, so the answers are unchanged.  Nothing pinned: the old fallback below.
             whole_err = err;
             resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, -1, o.resident_headroom,
-                                                   strata::core::FileExpertSource::kResidentWhatFits, &rank_all);
+                                                   strata::core::FileExpertSource::kResidentWhatFits, &rank_all,
+                                                   nullptr, kv_committed);
             if (resident_ok)
                 std::fprintf(stderr, "saguaro generate: WARNING: the whole resident RAM mode does not fit (%s); %.2f "
                                      "GiB of the experts the GPU does not hold, the hottest by the expert profile, are "
