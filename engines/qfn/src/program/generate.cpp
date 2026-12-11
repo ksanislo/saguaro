@@ -143,6 +143,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/program/slot_grid.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_source.hpp"
+#include "strata/spec/suffix_copy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/batch_groups.hpp"
@@ -29888,12 +29889,39 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }).detach();
         }
+#if defined(SAGUARO_HAVE_DFLASH2)
+        // Strata #9326's copy-ahead skip, behind SAGUARO_DF2_FASTDRAFT (default off; greedy runs only): with the
+        // DFlash2 drafter on, a round whose suffix match already reaches the gate skips the neural drafter's
+        // forward pass - the next round's window is the copied continuation, the verify window decides the tokens,
+        // and the deferred rows reach the drafter's ring through context() (Strata 7afbfa4).  A sampled run is
+        // never skipped: its windows differ, and the skip is a greedy-run speedup.
+        const bool df2_fastdraft = [] { const char* e = std::getenv("SAGUARO_DF2_FASTDRAFT"); return e != nullptr && e[0] == '1'; }();
+        const bool df2_greedy_run = sp.greedy || sp.temperature <= 0.0f;
+        bool df2_deferred = false;   // a round's draft was skipped for a copy-ahead match: the round's start resolves it
+        int dfr_n = 0;               // ... the rows it committed (1..kRows)
+        int64_t dfr_pos = 0;         // ... their first position
+        int32_t dfr_anchor = 0;      // ... and its last token (the block's anchor)
+#endif
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(SAGUARO_HAVE_DFLASH2)
             if (use_df2) {
                 static const bool wait_commit_first = std::getenv("SAGUARO_DF2_WAITCOMMIT") != nullptr;   // measurement: no overlap with the async commit
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
+                // the copy-ahead skip (Strata 7afbfa4): the suffix drafter already proposes the next round's window
+                // (a match of at least the gate) - the DFlash2 pass this round would save is thrown away, so the
+                // round's draft is deferred to the round's start, where the copy takes the window
+                if (df2_fastdraft && df2_greedy_run && o.suffix_draft > 0 && !first_window) {
+                    sfx.set_burst_active(policy.burst_active());
+                    const int ks = sfx.propose(S - 1, sbuf.data());
+                    if (strata::spec::skip_draft_for_copy_ahead(strata::spec::kSuffixCopyGate, ks, sfx.last_match())) {
+                        df2_deferred = true;
+                        dfr_n = a_ + 1;
+                        dfr_pos = p;
+                        dfr_anchor = outv[(size_t) a_];
+                        return true;
+                    }
+                }
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 if (!df2.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
@@ -29991,6 +30019,37 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sfx.set_burst_active(policy.burst_active());   // burst-a: the re-lock while the streak is live
                 const int k = sfx.propose(S - 1, sbuf.data());
                 sfx_match = sfx.last_match();
+#if defined(SAGUARO_HAVE_DFLASH2)
+                if (df2_deferred && use_df2) {
+                    // the round the copy-ahead skip deferred (Strata 7afbfa4): the copy takes the window when the
+                    // policy or the gate does - the deferred rows go into the drafter's ring through context() -
+                    // and otherwise the draft is made now, from the same taps (the skip undone)
+                    df2_deferred = false;
+                    const strata::spec::DraftPolicy::Pick pk = k > 0 ? policy.choose(S_mtp, k, sfx_match) : strata::spec::DraftPolicy::Pick{};
+                    const strata::spec::SuffixCopyDecision scd = strata::spec::decide_deferred_suffix_window(
+                        df2_fastdraft, strata::spec::kSuffixCopyGate, S_mtp, S, k, sfx_match, pk.lookup, pk.t);
+                    if (scd.take_copy) {
+                        T = scd.window_t;
+                        from_sfx = true;
+                        if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) {
+                            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                            return 1;
+                        }
+                    } else {
+                        int32_t dd[strata::core::Dflash2Drafter::kDrafts];
+                        float pp[strata::core::Dflash2Drafter::kDrafts];
+                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) {
+                            std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                            return 1;
+                        }
+                        for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
+                        if (k > 0 && (!use_mtp || wide_skip || sbuf[0] == drafts[0])) {
+                            const strata::spec::DraftPolicy::Pick pk2 = policy.choose(T, k, sfx_match);
+                            if (pk2.lookup) { T = pk2.t; from_sfx = true; }
+                        }
+                    }
+                } else
+#endif
                 // burst-b1: the agreement check compares the lookup's first token with the MTP's - a wide-skip
                 // round has no MTP drafts (drafts[0] is a zeroed placeholder), so the check is skipped there
                 if (k > 0 && (!use_mtp || wide_skip || sbuf[0] == drafts[0])) {
