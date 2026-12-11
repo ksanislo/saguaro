@@ -337,8 +337,9 @@ alone decides); every setting: [SETTINGS.md](SETTINGS.md).
 How much the folder writes and how to change it (save-tuning). The baseline is `--session-saves on`: every
 finished turn appends to its conversation's session file - state (~118 MB at the Qwen4-35B geometry), the newest
 checkpoint (~118 MB) and the K/V delta of the turn - which on mangonel-shaped traffic adds up to ~1.3-1.6 TiB/day
-(the save-write-volume REPORT's figures). The switches below (all off by default - today's behaviour; each a row
-of [SETTINGS.md](SETTINGS.md)) trade writes against the re-read time a dropped save costs. The replay harness
+(the save-write-volume REPORT's figures). The switches below (the Qwen engines: all off by default - today's
+behaviour there; the write-behind delay is on by default - 120 s - on the Maya engines, the section's last
+paragraph; each a row of [SETTINGS.md](SETTINGS.md)) trade writes against the re-read time a dropped save costs. The replay harness
 (`scratch/save-tuning/replay.py`, the plan's step 1) measures the policies on calibrated synthetic traffic of the
 box's own shape; the real-log columns are filled by the manager's run of `scratch/save-tuning/run.sh` (step 4)
 and live in the REPORT:
@@ -369,5 +370,10 @@ What to pick, per workload (a recommendation, not a default - the setup's defaul
 
 These switches are the Qwen engines' (engines/qfn): the session-dir machinery lives in `engines/qfn/src/core`
 (`session_dir.cpp`, `session_log.cpp`). The other engines (GLM/DS4, Hy4, IK2, Ling, MM3) have their own save
-paths (`maya/program/restore.hpp`, `bg_writer.hpp`) and do not use SessionDir - giving them the same switches
-means porting the folder's policy layer onto those paths, which none of them shares today.
+paths (`maya/program/restore.hpp`, `bg_writer.hpp`) and do not use SessionDir - the write-behind delay is the one
+switch ported onto those paths (1.3.6: default 120 there, one parse in `maya/program/bg_writer.hpp`): their saves
+are whole files, so a queued save is dropped when the conversation goes on and the engine can serve it from RAM
+(DS4's slot hand-back, IK2's unpark, Ling's points the conversation goes past), and a chat that comes back has its
+queued write urged instead of dropped (GLM, Hy4, MM3 - the file is the only copy there); an engine that ends never
+waits out the delay. The other switches (minimum length, the write budget, the exit save off) stay Qwen-only -
+porting them means porting the folder's policy layer, which none of the other engines shares today.

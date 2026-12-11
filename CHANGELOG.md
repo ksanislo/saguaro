@@ -28,6 +28,11 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   a long prompt on the T4s (30 to 35-41 tok/s each beside a 29K read); that prompt's first token comes about 1 s later (11.9 to 12.9 s).
 - **Idle chats give their VRAM back to the experts** where experts are missing, and slots use free VRAM before they take any.
 - **Fixed: a long saved chat that came back while another one was answering could crash the engine** (rc2 to rc4).
+- **The Maya engines (GLM, DeepSeek, Hy4, Inkling 2, Ling, MiniMax-M3) wait 120 s before writing a chat's save**
+  (`SAGUARO_TURN_SAVE_DELAY_S`; `0` writes every save at once as before): a chat that goes on or comes back within the
+  window never pays for a write its next turn would have stolen - where the engine can serve the chat from RAM the
+  queued write is dropped, where the file is the only copy a chat that comes back has its write urged instead. The
+  same tokens; the Qwen engines keep their own default (0) and their delta/re-base policy.
 - **A request without memory for its slot waits for room** instead of failing when others run.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
 
