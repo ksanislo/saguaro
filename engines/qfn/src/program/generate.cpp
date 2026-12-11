@@ -17470,6 +17470,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                     sj.partial = false;
                     ok = slot_fit(b, upto + 1, true, all_quiet) == 0;
                 }
+            // PLAN-solo-loop-removal step 1: back the slot before a memory refusal ends the admission.  The drop loop
+            // above rests the idle slots; when RAM is what is short the parked conversations give theirs too (a parked
+            // one is written to --session-dir first), exactly as a decoding slot's grow does (slot_grow_or_end's
+            // ram_reclaim loop), and the expert cache's relief ran inside the fit.  Each pass gives something back, so
+            // the loop ends; ram_reclaim returns 2 while a read or a window is in flight and nothing is taken then.
+            while (!ok && strata::core::qsa_host_pin_failed() && ram_reclaim) {
+                const int q = ram_reclaim(b);
+                if (q != 0) break;
+                ok = slot_fit(b, upto + 1, true, all_quiet) == 0;
+            }
             // a trimmed slot's K/V map may name page slots given back: it starts over before anything reads it (the copy
             // after this, or a pad row when the admission fails)
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
