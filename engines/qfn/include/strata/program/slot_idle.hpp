@@ -26,6 +26,12 @@ struct SlotIdleSeen {
     }
 };
 
+/// Whether a window's end may cut slot b back to what its conversation holds: not while anything writes it - a decode, a
+/// read, or an admission backing it (`admit`: the main session's, `fill`: one prepared beside the slots).
+inline bool slot_settles(int b, bool active, bool reading, int skip, int admit, int fill) {
+    return !active && !reading && b != skip && b != admit && b != fill;
+}
+
 /// One slot's say in which idle conversation rests (gives its K/V pages up, its host copy stays).
 struct RestSlot {
     bool idle = false;        ///< nothing decodes, reads or waits in it

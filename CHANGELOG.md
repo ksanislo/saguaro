@@ -27,6 +27,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Two chats at once are faster:** RX 9070 XT 114 to 135-139 tok/s in all, 4 x T4 123 to 153 tok/s. Running chats are slowed less by
   a long prompt on the T4s (30 to 35-41 tok/s each beside a 29K read); that prompt's first token comes about 1 s later (11.9 to 12.9 s).
 - **Idle chats give their VRAM back to the experts** where experts are missing, and slots use free VRAM before they take any.
+- **Fixed: a long saved chat that came back while another one was answering could crash the engine** (rc2 to rc4).
 - **A request without memory for its slot waits for room** instead of failing when others run.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
 

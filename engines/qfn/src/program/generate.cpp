@@ -16083,6 +16083,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::fflush(stdout);
         };
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
+        int adm_fill = -1;                 ///< the slot adm_prepare is backing and filling: a window ending meanwhile must not trim it
         long long admit_max_new = 0;
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
         auto active_total = [&] { int n = 0; for (const BSlot& b : bs) n += b.active ? 1 : 0; return n; };
@@ -16612,7 +16613,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::vector<strata::program::RestSlot> v(bs.size());
             for (int j = 0; j < (int) bs.size(); ++j) {
                 const BSlot& sj = bs[(size_t) j];
-                v[(size_t) j] = {j != skip && j != admit_slot && !sj.active && !sj.reading && !sj.partial &&
+                v[(size_t) j] = {j != skip && j != admit_slot && j != adm_fill && !sj.active && !sj.reading && !sj.partial &&
                                      (!slot_waits || !slot_waits(j)),
                                  bslot_ss[k][(size_t) j]->slot_cells > 1 && !bslot_ss[k][(size_t) j]->resting,
                                  (long long) sj.t0.time_since_epoch().count()};
@@ -17357,8 +17358,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (size_t b = 0; eslots_on && b < bs.size(); ++b) {
                 const BSlot& sl = bs[b];
                 strata::core::SessionState& u = *bslot_ss[k][b];
-                if (sl.active || sl.reading || u.slot_cells < 0) continue;   // (SAGUARO_SLOT_ADMIT: a read writes it)
-                if ((int) b == skip || (int) b == admit_slot) continue;
+                if (u.slot_cells < 0 || !strata::program::slot_settles((int) b, sl.active, sl.reading, skip, admit_slot, adm_fill)) continue;
                 const bool keeps = sl.cached || sl.partial;
                 const int64_t keep = keeps ? (int64_t) sl.ids.size() + 4 : 1;
                 if (u.slot_cells <= keep) continue;
@@ -20318,6 +20318,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto adm_prepare = [&](AdmJob& j) -> AdmEnd {
             BatchStallPhase _stp(stall_watch, "admission prepare");   // PLAN-no-hard-stalls: phase marker
             const int b = j.r.slot;
+            // its drains end other slots' windows, whose settle gave the room just made here back under the restore
+            struct Fill { int& at; int was; ~Fill() { at = was; } } fill{adm_fill, std::exchange(adm_fill, b)};
             BSlot& sl = bs[(size_t) b];
             j.n = (int64_t) j.r.ids.size();
             const int64_t n = j.n;

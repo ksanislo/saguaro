@@ -36,6 +36,12 @@ int main() {
     CHECK(fresh_chunks(40, 1600, 1536, 2) == 32);      // what is above the part kept free, no more
     CHECK(fresh_chunks(40, 1536, 1536, 2) == 0 && fresh_chunks(40, 900, 1536, 2) == 0);   // a full card: none
     CHECK(fresh_chunks(0, 4747, 1536, 2) == 0 && fresh_chunks(-3, 4747, 1536, 2) == 0 && fresh_chunks(40, 4747, 0, 0) == 0);
+    using strata::program::slot_settles;
+    CHECK(slot_settles(2, false, false, -1, -1, -1));                                        // idle: cut to what it holds
+    CHECK(!slot_settles(2, true, false, -1, -1, -1) && !slot_settles(2, false, true, -1, -1, -1));
+    CHECK(!slot_settles(2, false, false, 2, -1, -1) && !slot_settles(2, false, false, -1, 2, -1));
+    CHECK(!slot_settles(2, false, false, -1, -1, 2));   // an admission is restoring into it (rc4's crash, 12-11)
+    CHECK(slot_settles(3, false, false, -1, -1, 2));    // the other idle ones still give
     if (fails == 0) std::printf("slot_idle_test: all passed\n");
     return fails == 0 ? 0 : 1;
 }
