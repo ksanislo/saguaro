@@ -987,7 +987,8 @@ class TurnReuse:
         with self.lock:
             records = list(reversed(self.ring))
         if not records:
-            self.missed["nothing remembered"] += 1
+            with self.lock:
+                self.missed["nothing remembered"] += 1
             return None
         if not isinstance(messages, list) or not isinstance(prompt, list) or not isinstance(head, list):
             return None
@@ -1017,9 +1018,11 @@ class TurnReuse:
             if prompt[:hist] != ids[:hist]:
                 why = why or "the history moved"
                 continue
-            self.hits += 1
+            with self.lock:
+                self.hits += 1
             return list(ids) + list(gen) + list(prompt[hn:]), len(gen)
-        self.missed[why or "nothing remembered"] += 1
+        with self.lock:
+            self.missed[why or "nothing remembered"] += 1
         return None
 
     def figures(self) -> dict:
