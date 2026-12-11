@@ -13571,31 +13571,37 @@ vs.d_skip_usage = gs.d_skip_usage;
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
         static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("SAGUARO_SPLIT_MTP_BATCH"));
-        sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
-            std::vector<int32_t> nxt((size_t) T);
-            for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
+        // a prompt chunk's rows into a drafter's K/V: the main context's or a slot's
+        auto prompt_draft_kv = [&](strata::core::MtpDrafter& d, const float* R_rows, const int32_t* next, int64_t T, int64_t p0,
+                                   std::string& e, bool& batched) -> bool {
             // E-9: batched through the prompt path when it can (a layer split: only with SAGUARO_SPLIT_MTP_BATCH=1)
-            bool batched = false;
+            batched = false;
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
                 use_mtp, multi_gpu, split_mtp_batch && !mtp_first, strata::core::native_embed() != nullptr);
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
-                if (dkv.try_batched) batched = dsp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e, &why);
+                if (dkv.try_batched) batched = dsp.draft_kv(d, R_rows, next, T, p0, e, &why);
                 if (multi_gpu) {   // once per process: what this env did
                     static bool said = false;
                     if (!said && (batched || (e.empty() && why != nullptr))) {
                         said = true;
                         if (batched)
                             std::fprintf(stderr, "saguaro serve: draft layer prompt K/V batched on CUDA%d (E-9 on the layer "
-                                                 "split, K/V mode %d)\n", stages.back()->dev, mtp.kv_state().kv_mode);
+                                                 "split, K/V mode %d)\n", stages.back()->dev, d.kv_state().kv_mode);
                         else
                             std::fprintf(stderr, "saguaro serve: SAGUARO_SPLIT_MTP_BATCH=1 declined, the drafter's own pass "
                                                  "runs: %s\n", why);
                     }
                 }
             }
-            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            return e.empty() && (batched || d.prefill(R_rows, next, T, p0, e));
+        };
+        sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+            std::vector<int32_t> nxt((size_t) T);
+            for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
+            bool batched = false;
+            if (use_mtp && !prompt_draft_kv(mtp, R_rows, nxt.data(), T, p0, e, batched)) return false;
             if (use_mtp && std::getenv("SAGUARO_SNAPSHOT_VERIFY") != nullptr)
                 std::fprintf(stderr, "saguaro serve: DRAFT_PREFILL path=%s mode=%d cells=%lld\n",
                              batched ? "batched" : "token", mtp.kv_state().kv_mode, (long long) T);
@@ -20373,8 +20379,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             auto grid_collect = [&] {
                 std::lock_guard<std::mutex> lk(grid_mu);
                 for (auto& [at, v] : grid_parts) {
-                    bool whole = true;
-                    for (const ConvCheckpoint& c : v) whole = whole && !c.ids.empty();
+                    bool whole = v.size() == n_st;
+                    for (const ConvCheckpoint& c : v) whole = whole && (int64_t) c.ids.size() == at;   // every card's part, of this position
                     if (!whole) continue;
                     ConvCheckpoint gc = std::move(v[0]);
                     for (size_t k = 1; k < n_st; ++k) gc.stage_parts.push_back(std::move(v[k]));
@@ -20420,7 +20426,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (dr != nullptr) {
                     std::vector<int32_t> nxt((size_t) T);
                     for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) ids[(size_t) (p0 + t + 1)];
-                    if (!dr->prefill(R_rows, nxt.data(), T, p0, err)) return false;
+                    bool batched = false;
+                    if (!prompt_draft_kv(*dr, R_rows, nxt.data(), T, p0, err, batched)) return false;
                 }
                 const int64_t done = p0 + T;
                 adm_at.store(done);
@@ -20564,13 +20571,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 return run(j.read_end);
             };
-            // With nothing decoding the read keeps the host thread's core (this thread only waits), as the CPU pools it shares
-            // the chunks with take every other one; it leaves that core when a slot starts to decode.
-            const bool lone = !batch_on() && !pipe_inflight() && !strata::aux_cpus::enabled();
-            std::atomic<int> reader_tid{0};
             std::thread reader([&] {
-                if (lone) reader_tid.store(strata::aux_cpus::current_tid(), std::memory_order_release);
-                else adm_thread_cpus();
+                adm_thread_cpus();
                 try {
                     read_ok = read(read_err);
                 } catch (const std::exception& x) {
@@ -20588,9 +20590,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             size_t seen = 0;
             while (!done.load(std::memory_order_acquire)) {
                 const bool decoding = pump_ok && (batch_on() || pipe_inflight());
-                if (decoding)
-                    if (const int tid = reader_tid.exchange(0, std::memory_order_acq_rel); tid != 0)
-                        (void) strata::aux_cpus::place_off_host(tid);
                 if (decoding) pump_ok = pump(true);
                 std::unique_lock<std::mutex> lk(in_mu);
                 if (!decoding)
