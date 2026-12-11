@@ -2,6 +2,7 @@
 // SAGUARO_ELASTIC_IDLE: how long a --batch slot has kept the same conversation idle.  Pure (slot_idle_test).
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace strata::program {
@@ -43,6 +44,13 @@ inline int next_to_rest(const std::vector<RestSlot>& v, bool keep_newest) {
     }
     if (keep_newest && oldest == newest) return -1;
     return oldest;
+}
+
+/// How many of `n` chunks of `chunk` bytes may come from VRAM nobody uses: `keep` bytes of the `free` ones stay free.
+inline int64_t fresh_chunks(int64_t n, int64_t free, int64_t keep, int64_t chunk) {
+    if (n <= 0 || chunk <= 0 || free <= keep) return 0;
+    const int64_t room = (free - keep) / chunk;
+    return n < room ? n : room;
 }
 
 }  // namespace strata::program

@@ -31,6 +31,11 @@ int main() {
     CHECK(next_to_rest(V{{true, true, 9}, {true, false, 3}}, true) == -1);                    // not just to tidy up
     CHECK(next_to_rest(V{{true, true, 9}, {true, true, 3}}, true) == 1);
     CHECK(next_to_rest(V{{true, true, 4}, {false, true, 9}}, true) == 0);                     // the newest one is at work
+    using strata::program::fresh_chunks;
+    CHECK(fresh_chunks(40, 4747, 1536, 2) == 40);      // a card with room: all of it
+    CHECK(fresh_chunks(40, 1600, 1536, 2) == 32);      // what is above the part kept free, no more
+    CHECK(fresh_chunks(40, 1536, 1536, 2) == 0 && fresh_chunks(40, 900, 1536, 2) == 0);   // a full card: none
+    CHECK(fresh_chunks(0, 4747, 1536, 2) == 0 && fresh_chunks(-3, 4747, 1536, 2) == 0 && fresh_chunks(40, 4747, 0, 0) == 0);
     if (fails == 0) std::printf("slot_idle_test: all passed\n");
     return fails == 0 ? 0 : 1;
 }
