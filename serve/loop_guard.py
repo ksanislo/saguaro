@@ -571,6 +571,12 @@ def conv_chars(messages: list[dict]) -> int:
     return n
 
 
+def _answerless(out: list[dict], seg: int) -> bool:
+    """Does the span of `out` after out[seg] (a user turn's answers, up to the next user turn) hold no answer text
+    at all?  What a cut leaves of a question it was answered under."""
+    return not any(x.get("role") == "assistant" and _text(x.get("content")).strip() for x in out[seg + 1:])
+
+
 def collapse(messages: list[dict]) -> Collapse | None:
     """The prompt of a conversation that carries a loop (echoes()) without what the model already wrote: a paragraph
     of its reasoning or text that it wrote before (an earlier message, or earlier in the same one) is left out, and
@@ -579,7 +585,15 @@ def collapse(messages: list[dict]) -> Collapse | None:
     model sees is then what it found, once - not dozens of copies of the same thoughts to go on from (GLM-5.3 had
     "Hmm - hold on: I realize something important." 543 times in an 88K prompt, 89% of its own text repeats).  Each
     message depends only on the ones before it, so the next request's prompt starts the same.  None: no loop,
-    nothing to leave out, or a conversation above COLLAPSE_MAX_CHARS (whose prompt must not change, #702)."""
+    nothing to leave out, or a conversation above COLLAPSE_MAX_CHARS (whose prompt must not change, #702).
+
+    Two things are not a loop and stay: an answer to a question the user asked again - a paragraph the model wrote
+    under an earlier user turn whose text is this turn's too is the user asking the same thing and the model
+    answering it again (wrong-1796997655's chat asked one question three times and the collapse left its questions
+    with no answers between them, and the model answered the wrong one) - and a cut never leaves a question without
+    its answer: the first answer of a turn that asked something (non-empty text) which the cuts would take away
+    whole stays, text and all.  An empty user turn asked nothing, so its repeats are cut like any other loop's.
+    """
     if not echoes(messages):
         return None
     try:
@@ -589,23 +603,51 @@ def collapse(messages: list[dict]) -> Collapse | None:
     if limit and conv_chars(messages) > limit:
         return None          # a long conversation keeps its prompt whole: the engine's cache stays valid (#702)
     out, seen, made, paras, rounds, i, last = [], set(), set(), 0, 0, 0, None
+    asked, q_at, u, q = {}, {-1: ""}, -1, ""   # a paragraph's key -> the user turns (by index) it was written under,
+    # kept or cut; the user turn's text's key by index; the turn now (-1 before any user) and its text's key
+    seg, pend = -1, []        # the turn's place in out; this turn's answers the cuts would leave without text
+    # ((the message in out, or None for one left out whole), its text, how many pieces were cut of it, its
+    #  place in the turn's span)
     while i < len(messages):
         m = messages[i]
         if m.get("role") != "assistant":
+            if m.get("role") == "user":
+                # (the turn ends: a question asked stays answered - but only a question; an empty turn's repeat is
+                #  a real loop and is cut, item 2)
+                if pend and q and _answerless(out, seg):
+                    holder, text, n, at = pend[0]
+                    if holder is None:
+                        out.insert(seg + 1 + at, {"role": "assistant", "content": text})
+                    else:
+                        holder["content"] = text
+                    paras -= n
+                u += 1
+                q = _key(_text(m.get("content")))
+                q_at[u] = q
+                seg, pend = len(out), []
             out.append(m)
             i += 1
             continue
         m = dict(m)
+        text0 = m.get("content") if isinstance(m.get("content"), str) else None
+        had = bool(_text(m.get("content")).strip())
+        this, cut_n = set(), 0
         for f in ("reasoning_content", "content"):
             if not isinstance(m.get(f), str):
                 continue
             kept = []
             for p, sep in _units(m[f], f):
                 k = _key(p)
-                if len(k) >= ECHO_MIN[f] and (k in seen or talk(k)):   # (and its talk about the loop: no work)
-                    paras += 1
-                    continue
+                if len(k) >= ECHO_MIN[f]:
+                    asked.setdefault(k, set()).add(u)
+                    # (its talk about the loop: no work; a paragraph written again under a question asked again -
+                    #  an earlier turn with this turn's text - is not a loop: the user asked, the model answered)
+                    if talk(k) or k in this or (k in seen and not (q and any(q_at[j] == q for j in asked[k] if j < u))):
+                        paras += 1
+                        cut_n += f == "content"
+                        continue
                 seen.add(k)
+                this.add(k)
                 kept.append(p + sep)
             m[f] = "".join(kept).strip()
         keys, j = _round_keys(messages, i)
@@ -617,6 +659,8 @@ def collapse(messages: list[dict]) -> Collapse | None:
             rounds += 1
             if _text(m.get("content")).strip():
                 out.append({"role": "assistant", "content": m["content"]})
+            elif had:
+                pend.append((None, text0, cut_n, len(out) - seg - 1))
             i = j
             continue
         made.update(keys)
@@ -624,7 +668,18 @@ def collapse(messages: list[dict]) -> Collapse | None:
             last = gists
         if _text(m.get("content")).strip() or (m.get("reasoning_content") or "").strip() or m.get("tool_calls"):
             out.append(m)
+            if had and not _text(m.get("content")).strip():
+                pend.append((m, text0, cut_n, 0))
+        elif had:
+            pend.append((None, text0, cut_n, len(out) - seg - 1))
         i += 1
+    if pend and q and _answerless(out, seg):     # (the last turn: its answer stays the same way)
+        holder, text, n, at = pend[0]
+        if holder is None:
+            out.insert(seg + 1 + at, {"role": "assistant", "content": text})
+        else:
+            holder["content"] = text
+        paras -= n
     return Collapse(out, paras, rounds) if paras or rounds else None
 
 
