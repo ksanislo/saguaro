@@ -56,6 +56,10 @@ bool conversation_kv_wake(const QsaState& state, const ModelGeometry& g, int64_t
 // restore followed by a rewind to a checkpoint.
 bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                     int64_t captured, int64_t upto, bool include_index, std::string& error);
+// Diagnostic: a streamed state's pages in VRAM against its host copy, whole pages under `upto` only.  `pages` were compared,
+// `bad` of them differ.  Only with no window touching the state in flight.
+bool conversation_kv_resident_check(const QsaState& state, const ModelGeometry& g, int64_t upto, int64_t& pages,
+                                    int64_t& bad, std::string& error);
 // Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
 // workspace, compares authoritative bytes and resident draft-ring pages, and
 // fingerprints the authoritative payload only. Never changes model state.

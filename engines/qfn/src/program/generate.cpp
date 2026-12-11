@@ -203,6 +203,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); void 
 #include <condition_variable>
 #include <deque>
 #include <map>
+#include <random>
 #include <mutex>
 #include <optional>
 #include <new>
@@ -2514,7 +2515,19 @@ bool checkpoint_failure_is_survivable() {
 /// Puts a checkpoint's running state back; the positional cells below it are the caller's to guarantee.
 bool checkpoint_restore(const ConvCheckpoint& c, strata::core::SessionState& ss, const strata::core::ModelGeometry& g) {
     std::string error;
-    if (strata::core::conversation_checkpoint_restore(c, ss, g, error)) return true;
+    if (strata::core::conversation_checkpoint_restore(c, ss, g, error)) {
+        static const bool verify = [] { const char* v = std::getenv("SAGUARO_KV_VERIFY"); return v != nullptr && std::atoi(v) != 0; }();
+        if (verify) {
+            ConvCheckpoint back;
+            back.ids = c.ids;
+            const bool ok = strata::core::conversation_checkpoint_save(back, ss, g, error);   // (no device sync: a window in flight may need this thread)
+            const bool same = ok && back.gdn == c.gdn && back.ple == c.ple && back.tails == c.tails && back.dead == c.dead &&
+                              back.block_pos == c.block_pos;
+            std::fprintf(stderr, "saguaro state check: a checkpoint of %zu tokens mounted: %s\n", c.ids.size(),
+                         same ? "equal" : "DIFFERS from the checkpoint");
+        }
+        return true;
+    }
     std::fprintf(stderr, "saguaro serve: checkpoint restore: %s\n", error.c_str());
     return false;
 }
@@ -12681,12 +12694,132 @@ vs.d_skip_usage = gs.d_skip_usage;
         // fast restart on a small box gives the shutdown's writes back).  The folder's destructor still writes
         // what is queued, a write-behind turn save included.
         static const bool exit_save_on = [] { const char* v = std::getenv("SAGUARO_EXIT_SAVE"); return v == nullptr || std::atoi(v) != 0; }();
+        // SAGUARO_KV_VERIFY=1 (debug): what a conversation's state was when it was saved or parked - the K/V of every layer,
+        // the index rows, the running state (GDN, index tails, PLE rows) of its end and of each checkpoint - against what
+        // a slot holds once it is restored.
+        static const bool state_verify_on = [] { const char* v = std::getenv("SAGUARO_KV_VERIFY"); return v != nullptr && std::atoi(v) != 0; }();
+        std::map<uint64_t, std::vector<uint64_t>> state_prints;   // by the conversation's tokens
+        // (SAGUARO_KV_VERIFY_FILE keeps them over a restart)
+        const char* const state_file = state_verify_on ? std::getenv("SAGUARO_KV_VERIFY_FILE") : nullptr;
+        if (state_file != nullptr) {
+            std::ifstream in(state_file);
+            for (std::string l; std::getline(in, l);) {
+                std::istringstream w(l);
+                uint64_t key = 0, v = 0;
+                std::vector<uint64_t> p;
+                if (w >> key) while (w >> v) p.push_back(v);
+                if (!p.empty()) state_prints[key] = std::move(p);
+            }
+        }
+        auto state_keep = [&](const std::vector<int32_t>& ids, std::vector<uint64_t> p) {
+            const uint64_t key = strata::core::session_hash64(ids.data(), ids.size() * sizeof(int32_t), 0);
+            if (state_file != nullptr) {
+                std::ofstream out(state_file, std::ios::app);
+                out << key;
+                for (const uint64_t v : p) out << ' ' << v;
+                out << '\n';
+            }
+            state_prints[key] = std::move(p);
+        };
+        auto state_key = [](const std::vector<int32_t>& ids) {
+            return strata::core::session_hash64(ids.data(), ids.size() * sizeof(int32_t), 0);
+        };
+        auto state_run_print = [](const ConvCheckpoint& c) {
+            uint64_t h = 0;
+            for (const auto* v : {&c.gdn, &c.ple, &c.tails, &c.dead, &c.block_pos})
+                h = strata::core::session_hash64(v->data(), v->size(), h + 1);
+            return h;
+        };
+        // [running state a stage..., then K/V layers: whole pages and the last page of 4 parts, index rows]
+        auto state_print = [&](const ParkFrom& f, const std::vector<int32_t>& ids, const ConvCheckpoint* ck) {
+            std::vector<uint64_t> out;
+            const size_t n_st = 1 + stages.size();
+            const int64_t n = (int64_t) ids.size(), idx_block = strata::kernels::qsa_real_shapes().idx_block;
+            std::string e;
+            for (size_t k = 0; k < n_st; ++k) {
+                const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+                (void) strata::core::device_sync();
+                if (ck != nullptr) { out.push_back(state_run_print(k == 0 ? *ck : ck->stage_parts[k - 1])); continue; }
+                ConvCheckpoint c;
+                c.ids = ids;
+                out.push_back(strata::core::conversation_checkpoint_save(c, park_ss(f, k), g, e) ? state_run_print(c) : 0);
+            }
+            std::vector<uint8_t> buf(8u << 20);
+            auto one = [&](const strata::core::QsaState& st) {
+                strata::core::SessionKvSource src;
+                const bool ok = strata::core::conversation_kv_source(src, st, g, n, true, e);
+                for (size_t part = 0; part < 5; ++part) {
+                    const size_t all = !ok ? 0 : src.sizes[part];
+                    const size_t whole = all == 0 ? 0
+                                       : part == 4 ? (size_t) (n / idx_block) * (all / (size_t) (n / idx_block + 1))
+                                                   : all / (size_t) (src.cells / src.page_size) * (size_t) (n / src.page_size);
+                    for (const auto& [from, to] : {std::pair<size_t, size_t>{0, whole}, {whole, part == 4 ? whole : all}}) {
+                        strata::core::SessionHasher h(part);
+                        for (size_t at = from; at < to;) {
+                            const size_t c = std::min(buf.size(), to - at);
+                            if (!src.read(part, at, buf.data(), c)) break;
+                            h.update(buf.data(), c);
+                            at += c;
+                        }
+                        out.push_back(h.digest());
+                    }
+                }
+            };
+            for (size_t k = 0; k < n_st; ++k) {
+                const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::SessionState& u = park_ss(f, k);
+                for (int64_t j = 0; j < u.qsa_alloc; ++j) one(u.qsa_states[u.qsa_ord0 + j]);
+            }
+            return out;
+        };
+        auto state_note = [&](const ParkFrom& f) {
+            if (!state_verify_on || f.slot < 0 || f.ids.empty()) return;
+            state_keep(f.ids, state_print(f, f.ids, nullptr));
+            for (const ConvCheckpoint& c : f.checks)
+                if (c.stage_parts.size() == stages.size()) state_keep(c.ids, state_print(f, c.ids, &c));
+            int64_t pages = 0, bad = 0;
+            std::string e;
+            for (size_t k = 0; k < 1 + stages.size(); ++k) {
+                const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::SessionState& u = park_ss(f, k);
+                if (u.resting) continue;   // (none of its pages is in VRAM)
+                for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+                    int64_t p = 0, b = 0;
+                    if (!strata::core::conversation_kv_resident_check(u.qsa_states[u.qsa_ord0 + j], g, (int64_t) f.ids.size(), p, b, e))
+                        std::fprintf(stderr, "saguaro state check: slot %d layer %lld: %s\n", f.slot, (long long) j, e.c_str());
+                    pages += p;
+                    bad += b;
+                }
+            }
+            std::fprintf(stderr, "saguaro state check: slot %d, %zu tokens noted; %lld of its %lld pages in VRAM %s\n", f.slot,
+                         f.ids.size(), (long long) (bad != 0 ? bad : pages), (long long) pages,
+                         bad != 0 ? "DIFFER from the host copy" : "equal the host copy");
+        };
+        // `ck`: the checkpoint still to be mounted (null: the running state came along)
+        auto state_check = [&](const ParkFrom& f, const std::vector<int32_t>& ids, const ConvCheckpoint* ck, const char* from) {
+            if (!state_verify_on) return;
+            const auto it = state_prints.find(state_key(ids));
+            if (it == state_prints.end()) {
+                std::fprintf(stderr, "saguaro state check: slot %d, %zu tokens from %s: never noted in this run\n", f.slot,
+                             ids.size(), from);
+                return;
+            }
+            const std::vector<uint64_t> now = state_print(f, ids, ck);
+            const size_t n_st = 1 + stages.size();
+            int run = 0, whole = 0, last = 0;
+            for (size_t i = 0; i < now.size() && i < it->second.size(); ++i)
+                if (now[i] != it->second[i]) ++(i < n_st ? run : (i - n_st) % 2 == 0 ? whole : last);
+            std::fprintf(stderr, "saguaro state check: slot %d, %zu tokens from %s, %s: %s (running state %d, whole pages %d, "
+                                 "last page %d of %zu)\n", f.slot, ids.size(), from, ck != nullptr ? "a checkpoint" : "its end",
+                         run + whole + last == 0 ? "equal to what was saved" : "DIFFERS from what was saved", run, whole, last, now.size());
+        };
         auto turn_capture = [&](const ParkFrom& f, TurnHold& h, const std::string& label) -> bool {
             BatchStallPhase _stp(stall_watch, "turn save capture");   // PLAN-no-hard-stalls: phase marker (CASE 12-07)
             if (!sdir || !turn_save_on || f.ids.empty()) return false;
             // P125j: a conversation whose read is paused between two layers has session cells only half
             // written past the pause; a file for it could not hold the saved rows, so it is never saved.
             if (f.slot < 0 && read_pause.pos >= 0) return false;
+            state_note(f);
             const auto t0 = Clock::now();
             std::string e;
             try {
@@ -12829,6 +12962,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto park_body = [&](const ParkFrom& f, size_t held, bool eidle = false) -> bool {
             BatchStallPhase _stp(stall_watch, "park a conversation");   // PLAN-no-hard-stalls: phase marker
             if (f.ids.empty()) return true;
+            state_note(f);
             auto spill = [&]() { if (f.slot < 0) spill_current(); else spill_from(f); };
             // " (batch slot N)" after a slot's lines; the main sessions' lines as they were
             const std::string who = f.slot < 0 ? std::string() : " (batch slot " + std::to_string(f.slot) + ")";
@@ -16535,6 +16669,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         // card k's cache takes up to `n` free budget chunks back and refills the slots they complete with its layers'
         // hottest experts the card does not hold; the card is quiet and nothing of its cache is lent
+        std::function<void(const char*)> xc_hook;   // SAGUARO_XCACHE_VERIFY (debug; set below)
+        std::function<bool()> xc_busy;              // a window is in flight (set where the windows are)
         auto take_back = [&](size_t k, int64_t n) -> bool {
             Give& v = gv[k];
             strata::core::ExpertCache& xc = *v.cache;
@@ -16603,14 +16739,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                                  "from the profile; %lld of %lld slots hold experts\n", v.dev,
                          (long long) ((int64_t) got.size() * (int64_t) G >> 20), (long long) filled.size(),
                          (long long) (v.lo + (xc.slots() - v.top)), (long long) xc.slots());
+            if (xc_hook) xc_hook("take-back");
             return true;
         };
         // SAGUARO_XCACHE_VERIFY=1 (debug): every expert the residency table places in a VRAM slot is compared with its
-        // source blob (first and last 4 KiB), and slots named by two experts are counted; one line when the result changes.
+        // source blob (first and last 4 KiB; 64 of them, others each time, from end to end), and slots named by two experts
+        // are counted; one line when the result changes.  Never with a window in flight: it may need this thread.
         static const bool xc_verify_on = [] { const char* v = std::getenv("SAGUARO_XCACHE_VERIFY"); return v != nullptr && std::atoi(v) != 0; }();
         std::string xc_verify_last;
         auto xcache_verify = [&](const char* at) {
-            if (!xc_verify_on || gv.empty()) return;
+            if (!xc_verify_on || gv.empty() || (xc_busy && xc_busy())) return;
             const auto& lay = strata::kernels::cpu::expert_layout();
             std::string all;
             for (const Give& v : gv) {
@@ -16618,7 +16756,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const strata::core::OnDevice on(v.dev);
                 if (strata::core::device_sync() != cudaSuccess) return;
                 std::vector<int32_t> owner((size_t) xc.slots(), -1);
-                std::vector<uint8_t> buf(4096);
+                std::vector<uint8_t> buf(4096), blob;
+                static std::mt19937 pick(20261211);
+                int64_t whole_left = 64;
                 int64_t n = 0, bad = 0, twice = 0, small = 0, first = -1, first_slot = -1;
                 for (size_t i = (size_t) v.lb * (size_t) g.n_expert; i < (size_t) v.le * (size_t) g.n_expert; ++i) {
                     const int32_t sl = host_res[i];
@@ -16635,6 +16775,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (const uint64_t off : {(uint64_t) 0, bytes - 4096}) {
                         if (cudaMemcpy(buf.data(), xc.device_slot(sl) + off, 4096, cudaMemcpyDeviceToHost) != cudaSuccess) { (void) cudaGetLastError(); same = false; break; }
                         same = same && std::memcmp(buf.data(), b + off, 4096) == 0;
+                    }
+                    if (same && whole_left > 0 && pick() % (uint32_t) xc.slots() < 96) {
+                        --whole_left;
+                        blob.resize(bytes);
+                        same = cudaMemcpy(blob.data(), xc.device_slot(sl), bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                               std::memcmp(blob.data(), b, bytes) == 0;
+                        if (!same) std::fprintf(stderr, "saguaro xcache verify (%s): slot %d differs in the middle only\n", at, sl);
                     }
                     if (!same) {
                         ++bad;
@@ -16667,6 +16814,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             xc_verify_last = all;
             std::fprintf(stderr, "saguaro xcache verify (%s):%s\n", at, all.c_str());
         };
+        if (xc_verify_on) xc_hook = xcache_verify;
         // slot b's sessions on every stage backed for `need` cells - whole steps past it, else just `need`.  `trim` gives
         // back first what that does not need: only with no window in flight.  `quiet(k)`: card k may give now.
         // 0: backed; 1: no memory; 2: card k's cache could give but is busy (try again when it is quiet)
@@ -17835,6 +17983,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (const PGroup& x : pg) if (x.inflight || x.drafting > 0) return true;
             return adapt_run.th.joinable();
         };
+        xc_busy = pipe_inflight;
         // PLAN-no-hard-stalls step 2: the stall detector's "slots were decoding" - a slot active, or a pipelined group
         // in flight.  Wired here, once the slots and the groups exist; before this the watch treats the engine as idle.
         stall_watch.decoding = [&] {
@@ -19008,6 +19157,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (!p.lent.empty() && !refill_one(p, e)) return false;
             }
             if (n_parts > 0) res_upload();
+            if (n_parts > 0) xcache_verify("refill");
             req_times.refill_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_rf).count();
             if (trace && n_parts > 0) {
                 std::fprintf(stderr, "saguaro trace: refilled %lld slots on %lld stage(s) in %.1f ms\n",
@@ -20094,6 +20244,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             const size_t bytes = from.bytes();
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            static const std::vector<ImgKey> no_pics;
+            if (state_verify_on)
+                state_check(ParkFrom{sl.ids, no_pics, sl.checks, sl.cvec, 0, b},
+                            std::vector<int32_t>(ids.begin(), ids.begin() + sv.tokens), ck, sv.disk ? "its session file" : "RAM");
             ckpt_use(borrowed ? CK_BORROW : sv.disk ? CK_DISK : CK_RAM,
                      live_state ? "live" : sv.tokens <= shallow ? "first" : "deep", sv.tokens, end, sv.age_s,
                      sv.disk ? "disk" : "ram", sv.serial, false);
