@@ -15260,6 +15260,10 @@ int main(int argc, char** argv) {
         copts.keep_free = maya::session_cap::keep_free_setting();
         copts.days = getenv("SAGUARO_IK2_SLOT_DAYS") ? std::atof(getenv("SAGUARO_IK2_SLOT_DAYS")) : 7.0;
         copts.bg = slot_bg;
+        copts.delay_s = maya::program::turn_save_delay_s();   // (SAGUARO_TURN_SAVE_DELAY_S, 120 s by default: a
+                                                              //  conversation taken back inside the delay is
+                                                              //  claimed - its queued write dropped, the payload
+                                                              //  serves; the tests' ConvOpts keep 0)
         // (bl12 step 2: the table - the parked conversations, the folder's scan and trim, and, with
         //  SAGUARO_IK2_SLOT_BG on, the BgWriter that takes a conversation out of host memory on its own
         //  thread.  The scan that used to stand here is Table::load_folder)
