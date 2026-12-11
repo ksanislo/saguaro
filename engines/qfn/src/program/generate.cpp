@@ -15697,7 +15697,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                 // while swap is written): busy within the last 10 s still counts as slow, not stuck
                                 // (P2003, 46 GB)
                                 std::fprintf(stderr, "saguaro serve: no step finished for %d s, but the file tier is still being read "
-                                                     "(slow storage or low RAM): waiting up to %d s in all (SAGUARO_WATCHDOG_IO_S) (#1407)\n",
+                                                     "or its wait shows in state-D threads (slow storage or low RAM): waiting up to %d s in all (SAGUARO_WATCHDOG_IO_S) (#1407)\n",
                                              limit, io_limit);
                                 break;
                             case strata::core::WatchdogVerdict::Fire: {

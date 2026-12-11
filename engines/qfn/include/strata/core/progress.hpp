@@ -131,9 +131,11 @@ struct WatchdogState {
 
     /// One second: a request that is not busy, or whose beats moved, resets the whole state.  A quiet request past
     /// `limit_ms` (SAGUARO_WATCHDOG_S) is allowed up to `io_limit_ms` (SAGUARO_WATCHDOG_IO_S; no larger than
-    /// `limit_ms`: no allowance) all the while the tier was being read - or a thread was in state D, the disk wait
-    /// the tier's counters under-count on a drive slower than the busy threshold - within the last 10 s: NoteSlow
-    /// once, then Keep - and past every allowance (the io window, or a blocking step's `allow_until_ms`), Fire.
+    /// `limit_ms`: no allowance) all the while the tier was being read - or a thread was in state D with the drive
+    /// still moving bytes, the disk wait the tier's counters under-count on a drive slower than the busy threshold
+    /// (threads in D with no bytes moving at all is a hang: it does not hold the allowance) - within the last 10 s:
+    /// NoteSlow once, then Keep - and past every allowance (the io window, or a blocking step's `allow_until_ms`),
+    /// Fire.
     WatchdogVerdict tick(const WatchdogSample& s, int64_t limit_ms, int64_t io_limit_ms) {
         if (!s.busy || s.beats != last_beats) {
             last_beats = s.beats;
@@ -145,7 +147,7 @@ struct WatchdogState {
             noted = false;
             return WatchdogVerdict::Keep;
         }
-        if (s.activity >= activity + 16 || s.d_threads > 0) active_ms = s.now_ms;   // 16 = faults + MiB read in a second: busy; a thread in D is the disk wait the counters miss on a slow drive (stall-disk-wait)
+        if (s.activity >= activity + 16 || (s.d_threads > 0 && s.activity > activity)) active_ms = s.now_ms;   // 16 = faults + MiB read in a second: busy; a thread in D with bytes moving is the disk wait the counters miss on a slow drive (stall-disk-wait); with no bytes moving at all it is a hang, and the IO allowance does not hold it (the review's fix: a real hang still aborts at the limit)
         activity = s.activity;
         if (s.now_ms - beat_ms < limit_ms) return WatchdogVerdict::Keep;
         if (io_limit_ms > limit_ms && s.now_ms - io_ms < io_limit_ms && s.now_ms - active_ms < 10000) {

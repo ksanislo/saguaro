@@ -99,6 +99,17 @@ int main() {
         check(st.tick(samp(kIoLimit, 5, true, act, 0, 0, 8), kLimit, kIoLimit) == WatchdogVerdict::Fire,
               "the allowance's end fires even with threads in D");
     }
+    // stall-disk-wait review fix: threads in D with no bytes moving at all is a hang, not a slow drive - the IO
+    // allowance does not hold it and the engine ends at the limit (the block above is the slow drive: bytes moving)
+    {
+        WatchdogState st;
+        st.tick(samp(0, 5, true, 0, 0, 0, 8), kLimit, kIoLimit);   // 8 threads in D from the start, nothing read
+        for (int64_t t = kSec; t < kLimit; t += kSec)
+            check(st.tick(samp(t, 5, true, 0, 0, 0, 8), kLimit, kIoLimit) == WatchdogVerdict::Keep,
+                  "under the limit the D threads change nothing");
+        check(st.tick(samp(kLimit, 5, true, 0, 0, 0, 8), kLimit, kIoLimit) == WatchdogVerdict::Fire,
+              "past the limit with threads in D and no bytes moving: Fire, not the IO allowance");
+    }
     // a beat inside the allowance starts a new window (and the note may come again)
     {
         WatchdogState st;
