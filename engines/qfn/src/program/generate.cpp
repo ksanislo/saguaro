@@ -7013,7 +7013,10 @@ int main(int argc, char** argv) {
                               : multi_gpu || o.batch > 0 || o.serve ? "it is for one card and the CLI run (not --serve, --batch or a layer split) in this build"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
-                if (df2.load(o.draft_model, 0, err)) {
+                // SAGUARO_PRIMARY_DEVICE: the drafter loads where the verifier's taps are (the primary device), not on
+                // device 0 - a primary != 0 run would otherwise read the taps across devices (the 9240 crash class).
+                // Unset primary = 0, so the default is unchanged; a layer split is refused above, so this is the one-card path.
+                if (df2.load(o.draft_model, primary_device, err)) {
                     use_df2 = true;
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
                     // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
