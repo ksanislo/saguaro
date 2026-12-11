@@ -69,10 +69,12 @@
 // draft hand over to it; bind has nothing to bind there.
 namespace strata::metal_engine {
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
-void mtp_kv_register(const strata::core::QsaState* st);   // the drafter's K/V state: the window's own buffers
-bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
-bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
-               int* n_drafts, std::string& err);
+void mtp_kv_register(const strata::core::QsaState* st);   // the drafter's K/V state: the window's own buffers, one set
+                                                          // per slot (the window resolves `st` to the slot that owns it)
+bool mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                 std::string& err);
+bool mtp_draft(const strata::core::QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
+               int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err);
 }  // namespace strata::metal_engine
 #endif
 
@@ -1760,7 +1762,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                          bool sync) {
 #if defined(SAGUARO_GPU_METAL)
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
+    return strata::metal_engine::mtp_prefill(&st_, next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
@@ -2127,7 +2129,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         int n = 0;
         std::vector<float> own((size_t) max_t_, 0.0f);   // (sure_drafts() needs the last step's probability)
         float* const pr = probs ? probs : own.data();
-        if (!strata::metal_engine::mtp_draft(T, tokens, p, a, max_steps, drafts, pr, min_p, &n, err)) return false;
+        if (!strata::metal_engine::mtp_draft(&st_, T, tokens, p, a, max_steps, drafts, pr, min_p, &n, err)) return false;
         sure_ = n > 0 && min_p > 0.0f && pr[n - 1] < min_p ? n - 1 : n;
         for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
         if (n_drafts) *n_drafts = n;
