@@ -571,6 +571,16 @@ if(SAGUARO_BUILD_TESTS)
   target_link_libraries(qfn_prefetch_test PRIVATE Threads::Threads)
   add_test(NAME qfn_prefetch_test COMMAND qfn_prefetch_test)
   set_tests_properties(qfn_prefetch_test PROPERTIES TIMEOUT 30)
+  # port-basalt-speed-1211 (Basalt c6dc00aa6 / e93ed1a79 / af804272d's shapes, our own code): the ported kernel
+  # shapes proven on the CPU - the router's pick (sort-once + pop against the rescan loop it replaces,
+  # router_pick_parity) and the q4_0 prompt-attention gather's window reader (q4_win_parity).  Header-only, no
+  # GPU and no CUDA toolkit: both run anywhere.
+  add_executable(router_pick_parity src/kernels/router_pick_parity.cpp)
+  target_include_directories(router_pick_parity PRIVATE include)
+  add_test(NAME router_pick_parity COMMAND router_pick_parity)
+  add_executable(q4_win_parity src/kernels/q4_win_parity.cpp)
+  target_include_directories(q4_win_parity PRIVATE include)
+  add_test(NAME q4_win_parity COMMAND q4_win_parity)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------

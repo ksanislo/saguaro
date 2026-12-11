@@ -12,6 +12,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/q4_win.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -209,13 +210,19 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
 
-    // int8 K/V: the next chunk's rows are loaded into registers while this chunk computes (Turing has no cp.async, and
+    // int8 / q4_0 K/V: the next chunk's rows are loaded into registers while this chunk computes (Turing has no cp.async, and
     // at 1 block per SM the gather's latency was the kernel's largest stall), then stored to shared memory exactly as
-    // the gather below stores them: the same bytes in the same places, the same arithmetic after.
-    constexpr bool PREFETCH = KV_MODE == 1 && PF;
+    // the gather below stores them: the same bytes in the same places, the same arithmetic after.  Mode 4's gather
+    // loads the same q4_0 blocks as aligned uint4 window pairs (q4_win.hpp's q4_extract) and decodes them at the
+    // chunk's head, so its registers hold the windows instead of the codes.
+    constexpr bool PREFETCH = (KV_MODE == 1 || KV_MODE == 4) && PF;
     constexpr int KP = HD / 16;                               // 16-byte pieces per int8 row
-    constexpr int PPT = PREFETCH ? CH * KP / THREADS : 1;     // pieces per thread
-    static_assert(!PREFETCH || (CH * KP) % THREADS == 0 && CH * 4 == THREADS, "prefetch layout");
+    // Pieces per thread: mode 1's CH * KP / THREADS = 4; mode 4's four blocks per thread (b = t % BLKS fixed over
+    // its items: i = t + 128 * j and 128 % 8 == 0) x two window uint4s = 4 as well.
+    constexpr int PPT = PREFETCH ? CH * KP / THREADS : 1;
+    static_assert(!PREFETCH || (KV_MODE == 1 ? (CH * KP) % THREADS == 0 && CH * 4 == THREADS
+                                             : (2 * CH * (HD / QK4_0)) % THREADS == 0 && THREADS % (HD / QK4_0) == 0),
+                  "prefetch layout");
     uint4 pk[PPT], pv[PPT];
     float pa = 0.0f, pb = 0.0f;
     auto row_of = [&](int c0, int c) -> long long {          // as S.row below; -1 past the chunk's cells
@@ -225,7 +232,28 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
     };
     auto fetch = [&](int c0) {
-        if constexpr (PREFETCH) {
+        if constexpr (KV_MODE == 4) {
+            // This thread's four blocks: K and V, cells t / 8 and t / 8 + 16, all block b = t % BLKS (fixed over
+            // the items, as above).  A block's 18 bytes fit the row's pieces b and b + 1 (the row is 144 B = nine
+            // aligned pieces, b <= 7 -> b + 1 <= 8): two aligned uint4 loads stand in for the block's nine 2-byte
+            // ones, and its scale rides along in the same window.  r < 0 -> zero windows; the decode's r >= 0 test
+            // stores the zeros, as the gather does today.
+            constexpr int BLKS = HD / QK4_0;
+            constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
+            const int b = t % BLKS;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const long long r = row_of(c0, (t >> 3) + (i & 1) * 16);
+                const uint4* src = reinterpret_cast<const uint4*>((i < 2 ? p.k_q4 : p.v_q4) + r * BYTES) + b;
+                uint4 a = make_uint4(0, 0, 0, 0), e = a;
+                if (r >= 0) {
+                    a = __ldg(src);
+                    e = __ldg(src + 1);
+                }
+                (i < 2 ? pk : pv)[2 * (i & 1)] = a;
+                (i < 2 ? pk : pv)[2 * (i & 1) + 1] = e;
+            }
+        } else if constexpr (PREFETCH) {
 #pragma unroll
             for (int j = 0; j < PPT; ++j) {
                 const int i = t + j * THREADS, c = i / KP, pc = i % KP;
@@ -243,7 +271,56 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 
     for (int c0 = 0; c0 < n; c0 += CH) {
         const int nh = min(CH, n - c0);
-        if constexpr (PREFETCH) {
+        if constexpr (PREFETCH && KV_MODE == 4) {
+            __syncthreads();   // the previous chunk's p.v is done with k, v, s
+            // Decode and store: this thread's four blocks out of the prefetched windows (b = t % BLKS fixed, so
+            // one switch serves all four), then the gather's own nibble decode and stores, byte for byte.  The
+            // next chunk's windows go out right after - in flight while this chunk's scores and p.v run.
+            constexpr int BLKS = HD / QK4_0;
+            const int b = t % BLKS;
+            q4_win x[4];
+            switch (b) {
+            case 0: x[0] = q4_extract<0>(pk[0], pk[1]); x[1] = q4_extract<0>(pk[2], pk[3]);
+                    x[2] = q4_extract<0>(pv[0], pv[1]); x[3] = q4_extract<0>(pv[2], pv[3]); break;
+            case 1: x[0] = q4_extract<1>(pk[0], pk[1]); x[1] = q4_extract<1>(pk[2], pk[3]);
+                    x[2] = q4_extract<1>(pv[0], pv[1]); x[3] = q4_extract<1>(pv[2], pv[3]); break;
+            case 2: x[0] = q4_extract<2>(pk[0], pk[1]); x[1] = q4_extract<2>(pk[2], pk[3]);
+                    x[2] = q4_extract<2>(pv[0], pv[1]); x[3] = q4_extract<2>(pv[2], pv[3]); break;
+            case 3: x[0] = q4_extract<3>(pk[0], pk[1]); x[1] = q4_extract<3>(pk[2], pk[3]);
+                    x[2] = q4_extract<3>(pv[0], pv[1]); x[3] = q4_extract<3>(pv[2], pv[3]); break;
+            case 4: x[0] = q4_extract<4>(pk[0], pk[1]); x[1] = q4_extract<4>(pk[2], pk[3]);
+                    x[2] = q4_extract<4>(pv[0], pv[1]); x[3] = q4_extract<4>(pv[2], pv[3]); break;
+            case 5: x[0] = q4_extract<5>(pk[0], pk[1]); x[1] = q4_extract<5>(pk[2], pk[3]);
+                    x[2] = q4_extract<5>(pv[0], pv[1]); x[3] = q4_extract<5>(pv[2], pv[3]); break;
+            case 6: x[0] = q4_extract<6>(pk[0], pk[1]); x[1] = q4_extract<6>(pk[2], pk[3]);
+                    x[2] = q4_extract<6>(pv[0], pv[1]); x[3] = q4_extract<6>(pv[2], pv[3]); break;
+            default: x[0] = q4_extract<7>(pk[0], pk[1]); x[1] = q4_extract<7>(pk[2], pk[3]);
+                     x[2] = q4_extract<7>(pv[0], pv[1]); x[3] = q4_extract<7>(pv[2], pv[3]); break;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int kv = i >> 1, c = (t >> 3) + (i & 1) * 16;
+                const long long r = row_of(c0, c);
+                uint4 lo = make_uint4(0, 0, 0, 0), hi = make_uint4(0, 0, 0, 0);
+                float d = 0.0f;
+                if (r >= 0) {
+                    // per byte: the low nibble minus 8 is element j, the high one element j + 16 - the gather's
+                    lo = make_uint4(__vsub4(x[i].o[0] & 0x0F0F0F0Fu, 0x08080808u), __vsub4(x[i].o[1] & 0x0F0F0F0Fu, 0x08080808u),
+                                    __vsub4(x[i].o[2] & 0x0F0F0F0Fu, 0x08080808u), __vsub4(x[i].o[3] & 0x0F0F0F0Fu, 0x08080808u));
+                    hi = make_uint4(__vsub4((x[i].o[0] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
+                                    __vsub4((x[i].o[1] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
+                                    __vsub4((x[i].o[2] >> 4) & 0x0F0F0F0Fu, 0x08080808u),
+                                    __vsub4((x[i].o[3] >> 4) & 0x0F0F0F0Fu, 0x08080808u));
+                    d = __half2float(__ushort_as_half((uint16_t) x[i].d16));
+                }
+                int8_t* dst = kv == 0 ? &S.kv.k[c][b * QK4_0] : &S.kv.v[c][b * QK4_0];
+                reinterpret_cast<uint4*>(dst)[0] = lo;
+                reinterpret_cast<uint4*>(dst)[1] = hi;
+                (kv == 0 ? S.ks : S.vs)[c][b] = d;
+            }
+            if (c0 + CH < n) fetch(c0 + CH);   // the next chunk's windows, in flight while this chunk finishes
+            __syncthreads();
+        } else if constexpr (PREFETCH) {
             __syncthreads();   // the previous chunk's p.v is done with k, v, s
 #pragma unroll
             for (int j = 0; j < PPT; ++j) {
@@ -423,7 +500,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             }
         }
         __syncthreads();
-        if constexpr (PREFETCH) {   // the scores are done with K: V goes over it (read after the softmax's barrier)
+        if constexpr (KV_MODE == 1 && PREFETCH) {   // the scores are done with K: V goes over it (read after the softmax's barrier)
 #pragma unroll
             for (int j = 0; j < PPT; ++j) {
                 const int i = t + j * THREADS, c = i / KP, pc = i % KP;
@@ -2539,6 +2616,12 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             return v != nullptr && v[0] == '1';
         }();
         if (q4_off || volta || (turing && !q4_tc) || pools.v_q4 == nullptr) return false;
+        // The register prefetch extended to q4_0's gather (port-basalt-speed-1211 3/3, basalt af804272d's shape):
+        // SAGUARO_PA_Q4_PREFETCH=0 / 1 forces it off / on; unset: a Turing card by default since K1, as mode 1's
+        // SAGUARO_PA_V1_PREFETCH does.  The bits are the non-prefetch gather's either way.
+        static const int pf4_env = [] { const char* e = std::getenv("SAGUARO_PA_Q4_PREFETCH"); return e ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
+        if (pf4_env == 1 || (pf4_env < 0 && t75 && strata::sm75_series()))
+            return launch<4, true>(q, pools, ids, steps, cap, s, attn, n_q, st);
         return launch<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
