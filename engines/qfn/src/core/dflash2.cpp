@@ -51,6 +51,8 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (cs_) cudaStreamSynchronize(cs_);
     for (cudaGraphExec_t& e : exec_)
         if (e) cudaGraphExecDestroy(e);
+    for (cudaGraphExec_t& e : exec_full_)
+        if (e) cudaGraphExecDestroy(e);
     auto fr = [](void* p) { if (p) cudaFree(p); };
     fr(blob_); fr(d_meta_); fr(xq_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rt_blk_);
     for (int l = 0; l < 8; ++l) { fr(kring_[l]); fr(vring_[l]); }
@@ -360,6 +362,22 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     head_w_ = head_w;
     head_type_ = head_type;
     n_dvocab_ = head_rows;
+    // SAGUARO_DF2_FASTDRAFT (Strata's 2824b77, PR #9326): the dynamic restricted vocab band - the head scores
+    // [0, 131072) U [248044, 248320) (the special tail) instead of all 248,320 rows, and a mid-vocab anchor
+    // token falls back to the full head for a few rounds.  Only on Qwen4's vocabulary and without a static
+    // draft vocabulary file; with the switch off (the default) the band is inactive and every round scores
+    // the head as before.
+    static const bool fastdraft = [] { const char* e = std::getenv("SAGUARO_DF2_FASTDRAFT"); return e != nullptr && e[0] == '1'; }();
+    head_row_bytes_ = 0;
+    if (fastdraft) {
+        try {
+            head_row_bytes_ = (int64_t) kernels::native_mmvq_weight_bytes(head_type_, N_, 1);
+        } catch (const std::exception&) {
+            head_row_bytes_ = 0;   // a head type the band cannot stride: the full head, as always
+        }
+        vocab_band_ = strata::spec::Df2VocabBand::from_env_str((int32_t) head_rows, !vocab.empty(), nullptr);
+    }
+    midvocab_.reset();
     if (!vocab.empty()) {
         n_dvocab_ = (int64_t) vocab.size();
         if (cudaMalloc((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
@@ -464,6 +482,11 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         }
     }
     if (!bind_raw(embed, hw, head_type, head_rows, vocab, err)) return false;
+    if (vocab_band_.active()) {
+        std::fprintf(stderr, "saguaro dflash2: SAGUARO_DF2_FASTDRAFT: the draft head scores a %d-row band of the %lld-row head ([0, %d) U [%d, %lld), the special tail; about %.0f%% less head traffic a round, a mid-vocab token falls back to the full head for a few rounds)\n",
+                     (int) vocab_band_.scored_rows(), (long long) head_rows, (int) vocab_band_.prefix, (int) vocab_band_.tail_start,
+                     (long long) head_rows, 100.0 * (1.0 - (double) vocab_band_.scored_rows() / (double) head_rows));
+    }
     if (head_q4_bytes) {
         std::fprintf(stderr, "saguaro dflash2: %lld-token draft head re-quantized to Q4_0: %.1f -> %.1f MiB, drafter %.0f MiB of VRAM\n",
                      (long long) n_dvocab_, (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) head_q4_bytes / 1048576.0,
@@ -517,7 +540,7 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
     return true;
 }
 
-bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
+bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool full_vocab) {
     using namespace kernels;
     try {
         // The block's own keys: causal (key row <= query row) is the Qwen4 pack's trained mask (Strata's default for the q4_lite
@@ -575,9 +598,27 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
         }
         native_quantize_q8_1(fn_ + N_, xq_, N_, kDrafts, cs);   // rows 1..7, the head's format
         df2_quant_rows(fn_ + N_, N_, kDrafts, xqp_, xdp_, cs);   // and the selector projection's
-        if (!skip_part("head")) native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, kDrafts, cs);
+        // the dynamic vocab band (SAGUARO_DF2_FASTDRAFT): the head's two slices - the prefix and the special tail -
+        // score into one logits buffer (the tail's rows right behind the prefix's), and the band's top-16 reads
+        // the two slices as one compact band; full_vocab (or no band): the whole head, as always
+        const bool use_band = vocab_band_.active() && !full_vocab && dvocab_ == nullptr && head_row_bytes_ > 0;
+        const int band_pref = use_band ? vocab_band_.prefix : 0;
+        const int band_tail_start = use_band ? vocab_band_.tail_start : 0;
+        const int band_tail_len = use_band ? vocab_band_.tail_len() : 0;
+        float* logits_tail = use_band ? (logits_ + (size_t) kDrafts * (size_t) band_pref) : nullptr;
+        if (!skip_part("head")) {
+            if (use_band) {
+                const uint8_t* tail_w = reinterpret_cast<const uint8_t*>(head_w_) + (size_t) band_tail_start * (size_t) head_row_bytes_;
+                native_mmvq(head_type_, head_w_, xq_, logits_, N_, band_pref, kDrafts, cs);
+                native_mmvq(head_type_, tail_w, xq_, logits_tail, N_, band_tail_len, kDrafts, cs);
+            } else
+                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, kDrafts, cs);
+        }
         stamp("native_mmvq");
-        df2_topk(logits_, (int) n_dvocab_, dvocab_, kDrafts, topscratch_, topval_, toptok_, cs);
+        if (use_band)
+            df2_topk_band(logits_, band_pref, logits_tail, band_tail_start, band_tail_len, kDrafts, topscratch_, topval_, toptok_, cs);
+        else
+            df2_topk(logits_, (int) n_dvocab_, dvocab_, kDrafts, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
         gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kDrafts, cs, xqp_, xdp_);
         stamp("gemm:candidate_selector.hidden_projection");
@@ -593,8 +634,13 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
     return true;
 }
 
-bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
-    if (exec_[n]) return true;
+bool Dflash2Drafter::capture(int n, const float* taps, std::string& err, bool full_vocab) {
+    // the band's rounds and the full-vocabulary rounds capture into separate tables: a round's graph is either
+    // the band's head or the whole head's, and the mid-vocab fallback switches between the two without ever
+    // recapturing a graph it may still launch (Strata's 2824b77)
+    const bool use_band = vocab_band_.active() && !full_vocab && dvocab_ == nullptr && head_row_bytes_ > 0;
+    cudaGraphExec_t& slot = use_band ? exec_[n] : exec_full_[n];
+    if (slot) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
     // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
@@ -612,13 +658,13 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     }
     bool ok = record_context(taps, n, fork_ ? cs2_ : cs_, err);
     if (fork_) cudaEventRecord(ev_join_, cs2_);
-    if (ok) ok = record_block(cs_, err);
+    if (ok) ok = record_block(cs_, err, !use_band);
     if (fork_) cudaStreamWaitEvent(cs_, ev_join_, 0);
     fork_ = false;
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_[n], graph, 0) != cudaSuccess) {
+    if (ce != cudaSuccess || cudaGraphInstantiate(&slot, graph, 0) != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("dflash2: capture: ") + cudaGetErrorString(ce);
         return false;
@@ -635,8 +681,11 @@ bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     for (int i = 0; i < 8; ++i) h_meta_[i] = i;
+    // with the band on, the rounds captured now are the band's (the common case); a mid-vocab fallback
+    // round captures the full-vocabulary graph the first time it runs (Strata's 2824b77)
+    const bool prep_full = !vocab_band_.active() || dvocab_ != nullptr;
     for (int n = 1; n <= kRows; ++n)
-        if (!capture(n, taps, err)) return false;
+        if (!capture(n, taps, err, prep_full)) return false;
     graph_taps_ = taps;
     ms_capture = ms_since(t0);
     return true;
@@ -663,10 +712,16 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
-    if (!prof_ && !exec_[n_new]) {
+    // the anchor (the last committed token) decides this round's head: a mid-vocab one keeps the full-vocabulary
+    // graph for a few rounds (the fallback counter decays by one on clean rounds), the band's rounds run the
+    // band's graph (Strata's 2824b77)
+    const bool full_vocab = (dvocab_ != nullptr) || midvocab_.observe_token(anchor, vocab_band_);
+    const bool use_band = vocab_band_.active() && !full_vocab && dvocab_ == nullptr && head_row_bytes_ > 0;
+    cudaGraphExec_t& ex = use_band ? exec_[n_new] : exec_full_[n_new];
+    if (!prof_ && !ex) {
         // the staging must hold valid positions while the capture runs the (empty) kernels' parameter checks
         for (int i = 0; i < 8; ++i) h_meta_[i] = (int32_t) (pos0 + i);
-        if (!capture(n_new, taps, err)) return false;
+        if (!capture(n_new, taps, err, !use_band)) return false;
         graph_taps_ = taps;
     }
     const int64_t s = pos0 + n_new;
@@ -685,10 +740,10 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         prof_->name.clear();
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
         stamp("start");
-        if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err)) return false;
+        if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err, !use_band)) return false;
         prof_collect();
     } else
-    if (cudaGraphLaunch(exec_[n_new], cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (cudaGraphLaunch(ex, cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     if (timing_) cudaEventRecord(ev_b_, cs_);
     (void) cudaStreamQuery(cs_);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }

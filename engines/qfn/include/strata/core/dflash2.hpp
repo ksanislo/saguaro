@@ -21,6 +21,7 @@
 
 #include "strata/core/df2_pack_gate.hpp"
 #include "strata/core/session.hpp"
+#include "strata/spec/dflash2_vocab_band.hpp"
 
 #include <cuda_runtime.h>
 
@@ -54,7 +55,7 @@ public:
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
 
     /// A new request: the ring is empty again.
-    void reset() { have_ctx_ = 0; }
+    void reset() { have_ctx_ = 0; midvocab_.reset(); }
     /// Context rows without a draft: `n` rows of taps (device, [n][5 * n_embd]) for positions pos0 ... pos0 + n - 1.
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// One round: the new context rows (n_new in 1..8: the committed window rows, taps device [n_new][5 * n_embd], positions pos0 ...),
@@ -84,8 +85,8 @@ private:
     /// planar Q8_0 or Q4_0 matrices (1..3 of them, same input width, one format per launch) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err);
-    bool record_block(cudaStream_t cs, std::string& err);
-    bool capture(int n, const float* taps, std::string& err);
+    bool record_block(cudaStream_t cs, std::string& err, bool full_vocab = true);
+    bool capture(int n, const float* taps, std::string& err, bool full_vocab = true);
     bool alloc(std::string& err);
     struct Prof;
     Prof* prof_ = nullptr;
@@ -139,6 +140,10 @@ private:
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
+    cudaGraphExec_t exec_full_[kRows + 1] = {};   ///< the full-vocabulary round graphs (the band off, or a mid-vocab fallback round)
+    int64_t head_row_bytes_ = 0;                  ///< the draft head's row stride (0: the vocab band cannot run)
+    strata::spec::Df2VocabBand vocab_band_{};     ///< the dynamic restricted band (SAGUARO_DF2_FASTDRAFT; inactive without it)
+    strata::spec::Df2MidVocabState midvocab_{};   ///< the per-stream mid-vocab fallback counter
     const float* graph_taps_ = nullptr;
     int64_t have_ctx_ = 0;
     cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
