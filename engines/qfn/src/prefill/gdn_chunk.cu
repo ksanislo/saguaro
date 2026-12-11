@@ -42,12 +42,16 @@ constexpr int SEG = 32;                              // chunks per pipeline segm
 // dlt f32 and its f16 image - 84 KB, past the 48 KB default (opt-in), under the 96 KB Volta ceiling
 constexpr int WMMA_SMEM = kGdnChunkWmmaSmem;
 
-void check(const char* what) {
+// upstream-bugs-1211 (Basalt's error-exit class, a5b22d996): false instead of std::exit - this runs on a layer
+// split's per-request stage threads, where one card's refusal used to end the whole engine.  The reason is
+// printed as before (the stage and the driver's code); gdn_recurrence falls back to the plain recurrence.
+bool check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "gdn_chunk %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        return false;
     }
+    return true;
 }
 
 // g_cumsum[lt * HV + h] = inclusive cumsum of gate over the segment's tokens (lt = segment-local token).
@@ -468,11 +472,14 @@ struct Ws {
     float* P = nullptr;      // [SEG][HV][CH][CH]
     float* gcum = nullptr;   // [SEG*CH][HV]
     size_t cap = 0;          // in chunks
-    void ensure(size_t chunks) {
-        if (chunks <= cap) return;
+    // false when the workspace could not be allocated (the reason is printed, naming the card and the free
+    // VRAM): nothing has been launched, so the caller's fallback recurrence runs from the untouched state.
+    bool ensure(size_t chunks) {
+        if (chunks <= cap) return true;
         if (A) cudaFree(A);
         if (P) cudaFree(P);
         if (gcum) cudaFree(gcum);
+        A = P = gcum = nullptr;   // (a failed malloc below must not leave a freed pointer behind)
         cudaGetLastError();   // a free of another device's pointer must not surface in the mallocs below
         cap = chunks;
         const size_t mat = chunks * HV * CH * CH;
@@ -486,8 +493,16 @@ struct Ws {
             std::fprintf(stderr, "gdn_chunk: workspace alloc failed (%zu chunks, device %d, %.1f of %.1f MiB free): %s\n",
                          chunks, dev, (double) fb / 1048576.0, (double) tb / 1048576.0,
                          cudaGetErrorString(cudaGetLastError()));
-            std::exit(1);
+            // the partial allocation (if any) goes back: the next call's ensure starts clean, and a card that
+            // cannot size the workspace does not leak it per failed request
+            if (A) cudaFree(A);
+            if (P) cudaFree(P);
+            if (gcum) cudaFree(gcum);
+            A = P = gcum = nullptr;
+            cap = 0;
+            return false;
         }
+        return true;
     }
     ~Ws() {
         // A prompt's stage threads are created per request (std::async in the layer split): without this, each
@@ -583,16 +598,16 @@ int gdn_chunk_path() {
 #endif
 }
 
-void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
+bool gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
                           int64_t T, void* stream) {
 #if defined(__HIPCC__)
     (void) state; (void) h; (void) gate; (void) beta; (void) oc; (void) T; (void) stream;
     std::fprintf(stderr, "gdn_chunk_recurrence: not built for HIP\n");
-    std::exit(1);
+    return false;
 #else
-    if (T <= 0) return;
+    if (T <= 0) return true;
     const int64_t T64 = T - T % CH;
-    if (T64 <= 0) return;
+    if (T64 <= 0) return true;
     cudaStream_t cs = (cudaStream_t) stream;
     // the wmma path is the default; SAGUARO_GDN_CHUNK=2 selects the FP32-only FMA scan (the parity test's
     // oracle - same math, no FP16 staging) and anything below sm_70 has no wmma to use.  Read per call (the
@@ -607,8 +622,9 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     if (dev < 0 || dev >= 64) dev = 0;   // the per-device tables below are indexed by dev
     // G14: a device whose OWN cudaDevAttrMaxSharedMemoryPerBlockOptin does not admit these launches (every
     // Pascal card: 48 KB, no opt-in above it) must never reach one - the refused "invalid argument" ended in
-    // check()'s exit, a dead request.  The dispatch gate already refuses it; this is the second lock.
-    if (gdn_chunk_path_of(gdn_chunk_cc_of(dev), gdn_chunk_optin_of(dev)) == 0) return;
+    // check()'s exit, a dead request.  The dispatch gate already refuses it; this is the second lock.  False
+    // (nothing launched, the state untouched): the caller's fallback recurrence runs the whole T.
+    if (gdn_chunk_path_of(gdn_chunk_cc_of(dev), gdn_chunk_optin_of(dev)) == 0) return false;
 #if !defined(__HIPCC__)
     const bool wmma_ok = gdn_chunk_cc_of(dev) == 70;
 #else
@@ -641,7 +657,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     const bool use_wmma = wmma_ok && forced != 2 && dev >= 0 && dev < 64 && wmma_attr[dev];
     Ws& w = ws();
     const size_t chunks_total = (size_t) (T64 / CH);
-    w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG);
+    if (!w.ensure(chunks_total < SEG ? (chunks_total ? chunks_total : 1) : SEG)) return false;
     // SAGUARO_GDN_CHUNK_PROF=1: per-stage milliseconds over the whole call (a dev tool, not a hot path)
     static const bool prof = std::getenv("SAGUARO_GDN_CHUNK_PROF") != nullptr;
     cudaEvent_t pe0{}, pe1{};
@@ -653,7 +669,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         const int ntok = nch * CH;
         if (prof) cudaEventRecord(pe0, cs);
         gdn_chunk_cumsum_kernel<<<dim3((unsigned) nch, HV), CH, 0, cs>>>(w.gcum, gate + t0 * HV, ntok);
-        check("cumsum");
+        if (!check("cumsum")) return false;
         if (prof) {
             cudaEventRecord(pe1, cs);
             cudaEventSynchronize(pe1);
@@ -663,11 +679,11 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         if (use_wmma) {
             gdn_chunk_wmma_kernel<<<dim3(NSE, HV), 128, WMMA_SMEM, cs>>>(
                 state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV, w.gcum, nch);
-            check("wmma");
+            if (!check("wmma")) return false;
         } else {
             gdn_chunk_kkt_kernel<<<dim3((unsigned) nch, HV), 128, kGdnChunkKktSmem, cs>>>(
                 w.A, w.P, h + t0 * C, beta + t0 * HV, w.gcum, nch);
-            check("kkt");
+            if (!check("kkt")) return false;
         }
         if (prof) {
             cudaEventRecord(pe1, cs);
@@ -678,7 +694,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         if (!use_wmma) {
             gdn_chunk_fwd_kernel<<<dim3(NSE, HV), 128, 0, cs>>>(state, oc + t0 * HV * S, h + t0 * C, beta + t0 * HV,
                                                                 w.gcum, w.A, w.P, nch);
-            check("fwd");
+            if (!check("fwd")) return false;
         }
         if (prof) {
             cudaEventRecord(pe1, cs);
@@ -692,6 +708,7 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
         cudaEventDestroy(pe0);
         cudaEventDestroy(pe1);
     }
+    return true;
 #endif
 }
 
@@ -701,6 +718,6 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
     KGX(bool, gdn_chunk_available, (), ()) \
     KGX(int, gdn_chunk_path, (), ()) \
     KGX(int, gdn_chunk_cc, (), ()) \
-    KGX(void, gdn_chunk_recurrence, (float* state, const float* h, const float* gate, const float* beta, float* oc, int64_t T, void* stream), (state, h, gate, beta, oc, T, stream))
+    KGX(bool, gdn_chunk_recurrence, (float* state, const float* h, const float* gate, const float* beta, float* oc, int64_t T, void* stream), (state, h, gate, beta, oc, T, stream))
 SAGUARO_KGEO_ENTRY_POINTS(STRATA_GDN_CHUNK_API)
 }  // namespace strata::prefill

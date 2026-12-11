@@ -74,4 +74,10 @@ Basalt's StagePostCache split-budget work (jesdga95/basalt dd152e485 / d1ce85075
 allocations priced from exact sizing instead of filling the card to the reserve and failing after model load;
 MIT License, Copyright (c) 2026 Jesús Gulfo).
 
+The chunked GDN prompt recurrence (engines/qfn's src/prefill/gdn_chunk.cu) returns its failure - a workspace
+allocation or a refused launch - to the caller, which falls back to the plain recurrence, instead of exiting the
+process on a layer split's per-request stage threads, following Basalt's error-exit class (jesdga95/basalt
+a5b22d996 - the prompt path's exits become error returns so the server reports the failed request and keeps
+serving; MIT License, Copyright (c) 2026 Jesús Gulfo).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
