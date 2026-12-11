@@ -14,6 +14,13 @@ parser, S_K / SF4 / Q8_ROW decode arithmetic and Inkling name map (engine/src/ar
 engine/src/inkling2/ink_json.h, ink_gguf_loader.h, engine/src/quant/sk_codecs.cpp; MIT License, Copyright (c) 2026
 Strata contributors - https://github.com/Niko1221/Strata). Strata's packs on Hugging Face are Apache 2.0.
 
+Verify-window graph variant (engines/qfn): the pipelined window's and the batch window's zero-doorbell verdict is
+taken once at launch (refresh_ar's read of the host residency table) and served by the stored decision -
+include/strata/core/window_graph.hpp, Verifier::pl_launch / service / batch_launch_rows / batch_serve /
+batch_poll in src/core/verify.cpp, and window_graph_test - ported from Strata PR 9342 (the fix for the window
+launching the wrong graph while a prompt borrows expert slots; MIT License, Copyright (c) the Strata contributors,
+as above).
+
 SSD expert page cache (engines/qfn's FileExpertSource - engines/qfn/src/core/expert_source.cpp - the generate
 engine's --ssd-expert-cache-mib / --ssd-expert-cache-headroom-mib / --drop-expert-pages, and the
 file_expert_source_test's cache test): ported from Basalt (https://github.com/jesdga95/basalt, MIT License,

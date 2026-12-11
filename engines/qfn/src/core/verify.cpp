@@ -4906,6 +4906,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (!strata::metal_engine::window_run_rows(metal_, rows, S, tokens, pos, b_out_, err) ||
         !strata::metal_engine::window_commit_rows(metal_, err))
         return false;
+    b_ar_.store(ar_on(), std::memory_order_relaxed);   // #9342: the verdict this window ran with (batch_serve's reads keep the shape)
     b_running_ = true;
     return true;
 #endif
@@ -4955,6 +4956,11 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
             sx.ple_prev[0] = sx.ple_prev[1];
             sx.ple_prev[1] = tokens[t];
         }
+    // #9342: the zero-doorbell verdict this window's graphs were captured and launched with (stage_batch's
+    // refresh_ar above, the bkey's top bit), stored with the rows BEFORE b_k_ resets: batch_serve / batch_poll
+    // read b_k_ first and then b_ar_, so a server that sees the new window's count also sees its verdict - a
+    // loan landing between launch and service never flips the in-flight window to the other variant's service
+    b_ar_.store(ar_on(), std::memory_order_release);
     b_k_ = 0;
     b_steps_ = le_ - lb_;
     ring_now();
@@ -5127,7 +5133,10 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
     // #646: an all-resident stage's graph raises no host doorbells (see run): nothing to serve per layer,
     // except the PLE flag, which the graph's first wait reads and only the host can raise (the same raise
     // run() makes).  Per-window (ar_on): with a loan in flight the doorbell graph needs the per-layer service.
-    if (ar_on() && ss_->ple.ready() && ple_stage()) {
+    // #9342: the verdict is the launched window's own (b_ar_, stored by batch_launch_rows with the rows) -
+    // a live ar_on() here would serve the window as the other variant the moment a loan lands between the
+    // launch and this call, and the launched graph would wait for rings the host now withholds (#267).
+    if (b_ar_.load(std::memory_order_acquire) && ss_->ple.ready() && ple_stage()) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
         *h_flag_ = 1;
@@ -5137,7 +5146,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         // began on can have finished and the next one been launched meanwhile, and batch_launch writes its rows
         // (stage_batch) before it resets b_k_, so a count that is the new window's comes with the new rows
         const int64_t k = b_k_.load(std::memory_order_acquire);
-        if (ar_on() || k >= b_steps_) break;
+        if (b_ar_.load(std::memory_order_acquire) || k >= b_steps_) break;
         const uint32_t want = (uint32_t) (k + 1);
         if (*seq < want) return 0;
         const int S = last_t_;
@@ -5189,7 +5198,9 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err, bool wa
     // will not finish, as below: its graph ended (or failed) with a layer still to ring, or no layer rang for 20 s.
     // The stream query can wait for the driver's lock while a read's call holds it; the doorbells go on meanwhile.
     // The served count is read before the query and the ring count after it: a layer served in between rang first.
-    if (ext_serve_.load(std::memory_order_acquire) && !ar_on()) {
+    // #9342: the verdict is the window's stored one (b_ar_): the zero-doorbell graph rings no layer, so the check
+    // is skipped only for the window that was launched with it.
+    if (ext_serve_.load(std::memory_order_acquire) && !b_ar_.load(std::memory_order_acquire)) {
         const int64_t k = b_k_.load(std::memory_order_acquire);
         if (k < b_steps_) {
             const auto now = Clock::now();
@@ -5524,10 +5535,20 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     // in pl_commit_async, frees them all), then check and launch inside the pools' gates below. No grow here:
     // a prefix grow syncs the device, and this thread serves the doorbells of the windows still in flight (the
     // slot's rows are grown with the slot, session.cpp).
+    // #9342: the variant is decided ONCE here - refresh_ar's read of the host table (capture_all took every size
+    // under the verdict it found then; a loan, a shrink or a swap landing after it left ar_off_ stale, and the
+    // window launched the zero-doorbell graph while experts are out of VRAM), stored in fl_ar_ - and both the
+    // launch below and service() serve the STORED verdict.  The re-capture a stale epoch asks for takes the
+    // needed variant (capture() reads the same ar_off_); no window is in flight on this verifier here (the
+    // fl_active_ check above), so the capture is allowed.
+    refresh_ar();
+    const bool fl_ar = ar_on();
+    fl_ar_ = fl_ar;
+    cudaGraphExec_t& exec_t = fl_ar ? exec_[lv()][T] : exec_nr_[lv()][T];
     if (host_epoch_stale()) drop_host_graphs();
-    if ((exec_[lv()][T] == nullptr && !capture(T, err)) || (commit_exec_[lv()] == nullptr && !capture_commit(err)))
+    if ((exec_t == nullptr && !capture(T, err)) || (commit_exec_[lv()] == nullptr && !capture_commit(err)))
         return false;
-    if (exec_[lv()][T] == nullptr || commit_exec_[lv()] == nullptr) {
+    if (exec_t == nullptr || commit_exec_[lv()] == nullptr) {
         err = "verify: pipelined window not prepared (capture_all)";
         return false;
     }
@@ -5553,16 +5574,18 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_mark_.begin(device_);
     struct Unmark { WindowMark& m; const bool& ok; ~Unmark() { if (!ok) m.end(); } };
     const Unmark unmark{fl_mark_, fl_active_};
-    if (!solo_gated_launch(T, [&] { le = cudaGraphLaunch(exec_[lv()][T], cs_); return true; }, "the pipelined window", err))
+    if (!solo_gated_launch(T, [&] { le = cudaGraphLaunch(exec_t, cs_); return true; }, "the pipelined window", err))
         return false;
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    // #9342: this graph has launched once - the cold-first-launch bookkeeping early_ple_flag_mode reads (run()'s)
+    (fl_ar ? launched_ : launched_nr_)[lv()][T] = true;
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
     if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
-    fl_ext_ = !ar_on() && external_window();   // SAGUARO_STAGE_SERVE: the stage's thread serves it, service() checks
+    fl_ext_ = !fl_ar && external_window();   // SAGUARO_STAGE_SERVE: the stage's thread serves it, service() checks (#9342: the stored verdict)
     if (fl_ext_) start_external(T, G, fl_total_, fl_ple_, pl_ple_rows_.data());
     return true;
 }
@@ -5589,7 +5612,9 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     // and the device switch (OnDevice: cudaGetDevice and two cudaSetDevice) made that a few driver calls each time:
     // 919 million passes before the host stalled inside one of those cudaSetDevice calls with both stages waiting
     // on it (0.1.41, Windows, an RTX 3060 + RTX 5070 Ti split).  The same answer as the loop below gives.
-    if (!ar_on() && *(volatile uint32_t*) h_seq_ < (uint32_t) (fl_k_ + 1)) {
+    // #9342: the verdict is the window's stored one (fl_ar_, taken at its launch) - a live ar_on() here would
+    // serve the window as the other variant the moment a loan lands between the launch and this call.
+    if (!fl_ar_ && *(volatile uint32_t*) h_seq_ < (uint32_t) (fl_k_ + 1)) {
         const double now = now_ms();
         if (now - fl_flush_ms_ <= 2.0 && now - fl_since_ms_ <= 20000.0) return 0;
     }
@@ -5607,7 +5632,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         ms_host += ms_since(tp);
         return true;
     };
-    if (ar_on()) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows).
+    if (fl_ar_) {   // the zero-doorbell graph never rings: it waits only for flag 1 (stage 0's PLE rows).  #9342: the stored verdict
         // Per-window: with a loan in flight (ar_off_) the doorbell graph needs the per-layer service below.
         if (!gather_ple()) return -1;
         *(volatile uint32_t*) h_flag_ = 1;
