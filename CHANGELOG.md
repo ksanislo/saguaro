@@ -28,6 +28,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   a long prompt on the T4s (30 to 35-41 tok/s each beside a 29K read); that prompt's first token comes about 1 s later (11.9 to 12.9 s).
 - **Idle chats give their VRAM back to the experts** where experts are missing, and slots use free VRAM before they take any.
 - **A request without memory for its slot waits for room** instead of failing when others run.
+- **The wait for room is bounded, not for ever:** after 3 refused tries or 60 s, new requests wait behind the one that waits, so the running ones end and it gets the main context; a prompt too large for the context even alone is refused at once with its sizes.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
 
 #### Since 1.3.5 (rc1, 2026-12-10)
