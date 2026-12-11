@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.6 (release candidate rc3, 2026-12-11)
+### Saguaro 1.3.6 (release candidate rc4, 2026-12-11)
 
 - **Qwen4: a chat left alone decodes at full speed whatever came before it.** After a neighbour ended, a chat stayed on the slower
   several-chats path (RX 9070 XT: 62-65 % of its lone speed, 4 x T4: 90-94 %); now 97.5-100.5 % and 99.7-101.6 %. One card and several
