@@ -15691,6 +15691,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             Clock::time_point lane_t0{};
             int64_t lane_rows0 = 0, lane_resume = 0;
             int lane_windows = 0;
+            bool lane_tail = false;   ///< the prompt path read the rest: `lane_resume` / `lane_t0` are the whole read's
             double lane_wait_ms = 0.0;
             // what this slot's request saw, told on its BDONE (like the solo DONE's hits / lookups / drafts fields):
             // the engine's expert-cache counters when the request started (its hits / lookups are the delta to BDONE;
@@ -17760,7 +17761,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const strata::program::fast_lane::Step st = strata::program::fast_lane::step(rows, sl.p, n);
             for (int j = 0; j < st.keep; ++j) sl.ids.push_back(tok[i + j]);
             ++sl.lane_windows;
-            if (sl.stop) {
+            if (sl.stop && !sl.lane_tail) {   // (a long read's tail ends first: the answer's end keeps what was read)
                 std::fprintf(stderr, "saguaro batch: slot %d: its fast-lane read was cancelled at %lld of %lld tokens\n", b,
                              (long long) st.p, (long long) n);
                 end_read("cancel");
@@ -17785,16 +17786,19 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.lane_ids.clear();
             sl.lane_ids.shrink_to_fit();
             sl.adm_read_ms = ms;
-            {   // (context-aware fast-lane rule: what a lane row cost here, EWMA - output-side scheduling state only)
+            if (!sl.lane_tail) {   // (context-aware fast-lane rule: what a lane row cost here, EWMA - output-side scheduling state only)
                 const double fl_rows = (double) (n - sl.lane_resume);
                 if (fl_rows > 0.0 && ms > 0.0)
                     fl_lane_row_ms = fl_lane_row_ms > 0.0 ? 0.7 * fl_lane_row_ms + 0.3 * (ms / fl_rows) : ms / fl_rows;
             }
-            sl.adm_rows = pipe_rows - sl.lane_rows0;
-            char nb[200];
-            std::snprintf(nb, sizeof nb, "fast lane: %d windows, %lld rows, set up in %.0f ms",
-                          sl.lane_windows, (long long) (n - sl.lane_resume), sl.lane_wait_ms);
-            sl.adm_notes = nb;
+            if (!sl.lane_tail) {
+                sl.adm_rows = pipe_rows - sl.lane_rows0;
+                char nb[200];
+                std::snprintf(nb, sizeof nb, "fast lane: %d windows, %lld rows, set up in %.0f ms",
+                              sl.lane_windows, (long long) (n - sl.lane_resume), sl.lane_wait_ms);
+                sl.adm_notes = nb;
+            }
+            sl.lane_tail = false;
             sl.t0 = Clock::now();   // (its decode from here, as a read through the prompt path's)
             if (sl.lane_ctl) {
                 std::printf("T %d\n", (int) y);
@@ -19440,11 +19444,14 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto adm_loan = [&](int64_t tokens) {
             return adm_chunk_cap > 0 ? std::min(tokens, adm_chunk_cap) : tokens;
         };
+        // whether a slot can read prompt rows through its windows (SAGUARO_FAST_LANE)
+        const bool lane_reads = fast_lane_max > 0 && (!grouped || stage_serving) && !stage_split_only;
         // one admission's read, which a shorter admission can pause at a chunk boundary (it lives in its own slot, so
         // it goes on from there later): its request, where it stands, its turn checkpoint once taken
         struct AdmJob {
             AdmReq r;
             int64_t n = 0, resume = 0, at = 0, turn_at = -1;
+            int64_t read_end = 0;                 // the prompt path reads up to here, the slot's windows the rest
             const ConvCheckpoint* ck = nullptr;   // the slot's checkpoint to restore before the first read
             // P125v: the start of its prompt came from ANOTHER idle slot, copied into this one at the set-up
             // (admit_reuse.hpp): where it came from (what the admitted line says) and that this slot's file starts
@@ -19467,6 +19474,23 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::vector<ConvCheckpoint> grid_ck;
             std::map<int64_t, std::vector<ConvCheckpoint>> gparts;
             std::map<int64_t, std::vector<char>> gpart_ok;
+            // Each grid checkpoint moves back to the end of a whole `chunk` of the read: a cut inside a chunk would cost
+            // a pass over every layer.  One that falls on a cut the read makes anyway is dropped.
+            void align_grid(int64_t chunk) {
+                if (chunk <= 0) return;
+                std::vector<int64_t> out;
+                int64_t base = at;
+                for (const int64_t gp : grid_at) {
+                    if (gp <= at) continue;
+                    for (const int64_t cut : {msg_at, turn_at})
+                        if (cut > base && cut <= gp) base = cut;
+                    const int64_t z = base + (gp - base) / chunk * chunk;
+                    if (z == base) continue;
+                    out.push_back(z);
+                    base = z;
+                }
+                grid_at = std::move(out);
+            }
             Clock::time_point t_bgen{};
             double wait_ms = 0.0, read_ms = 0.0;
             int64_t rows = 0;
@@ -19962,6 +19986,25 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::fflush(stdout);
             return 1;
         };
+        // a slot whose prompt the prompt path read up to `j.read_end`: its windows read the rest (one token or a lane's)
+        auto adm_seat = [&](BSlot& sl, const AdmJob& j) {
+            const std::vector<int64_t>& ids = j.r.ids;
+            sl.lane = j.read_end < j.n - 1;
+            sl.p = j.read_end;
+            sl.x = (int32_t) ids[(size_t) j.read_end];
+            sl.ids.assign(ids.begin(), ids.begin() + j.read_end);
+            sl.max_new = j.r.max_new;
+            sl.turbo = j.r.turbo;
+            sl.t0 = Clock::now();
+            sl.cvec = cvec_cached;
+            if (sl.lane) {
+                sl.lane_tail = true;
+                sl.lane_ids.assign(ids.begin(), ids.end());
+                sl.lane_resume = j.resume;
+                sl.lane_t0 = sl.t0 - std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::milli>(j.read_ms));
+            }
+            slot_turbo(j.r.slot, sl.lane ? 0 : turbo_drop_of(sl.turbo), sl.lane ? 0 : turbo_skip_of(sl.turbo));   // (a prompt reads exact)
+        };
         // a job's first step (main thread): refused (BRE, done), or the slot set up to be read into
         auto adm_prepare = [&](AdmJob& j) -> AdmEnd {
             BatchStallPhase _stp(stall_watch, "admission prepare");   // PLAN-no-hard-stalls: phase marker
@@ -20163,6 +20206,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 j.msg_at = msg_on && j.turn_at > 0
                     ? strata::program::message_checkpoint_boundary(j.r.ids, j.resume, j.turn_at, o.turn_token) : -1;
             }
+            // The last tokens of a prompt go through the slot's windows with its last token, not through a prompt pass of
+            // their own: what follows the turn checkpoint when one window holds it, or a whole read the lane would take.
+            j.read_end = n - 1;
+            if (lane_reads && !j.r.img) {
+                if (n - 1 - j.at <= fast_lane_max) j.read_end = j.at;
+                else if (j.turn_at > j.at && n - j.turn_at <= (int64_t) strata::kernels::kVerifyMaxT) j.read_end = j.turn_at;
+            }
             j.grid_at.clear();   // SAGUARO_SLOT_GRID / SAGUARO_CKPT_SPREAD: where this read saves grid checkpoints
             if ((ckpt_spread > 0 || slot_grid_buckets >= 2) && o.prompt_cache > 0 && o.prompt_cache_every > 0 &&
                 j.r.ckpt && !j.r.img) {
@@ -20173,7 +20223,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     ? strata::program::spread_grid_new(j.at, n, o.prompt_cache_every, ckpt_spread, held)
                     : strata::program::slot_grid_new(j.at, n, o.prompt_cache_every, slot_grid_buckets, held);
                 for (const int64_t gp : gnew)
-                    if (gp != j.msg_at && gp != j.turn_at && gp < n - 1) j.grid_at.push_back(gp);
+                    if (gp != j.msg_at && gp != j.turn_at && gp < j.read_end) j.grid_at.push_back(gp);
             }
             sl.cached = false;
             sl.partial = false;
@@ -20236,7 +20286,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::fflush(stdout);
                 return AdmEnd::done;
             }
-            const int64_t read_n = batch_on() ? adm_loan(n - 1 - j.at) : n - 1 - j.at;
+            const int64_t read_n = batch_on() ? adm_loan(j.read_end - j.at) : j.read_end - j.at;
             std::string e;
             // P124q (mangonel, 11-28): this read runs on the slot's own sessions, and its loan is sized from what
             // THIS conversation is backed for - the admission's fit backed it for the whole prompt (its backing grew
@@ -20294,6 +20344,44 @@ vs.d_skip_usage = gs.d_skip_usage;
                 s0.ple.scratch = adm_ple_scratch;
                 s0.ple.emb_dev = adm_ple_emb;
             }
+            // SAGUARO_SLOT_GRID: every stage saves its part of a grid checkpoint at the first chunk end at or past its position,
+            // so the read stays one pass (a layer split's stages are on different chunks at any moment)
+            std::mutex grid_mu;
+            std::map<int64_t, std::vector<ConvCheckpoint>> grid_parts;
+            std::vector<size_t> grid_next(n_st, (size_t) (std::upper_bound(j.grid_at.begin(), j.grid_at.end(), j.at) - j.grid_at.begin()));
+            for (size_t k = 0; k < n_st && !j.grid_at.empty(); ++k)
+                stage_prefill(k).on_stage_chunk = [&, k](int64_t done, std::string& err) -> bool {
+                    size_t& q = grid_next[k];
+                    if (q >= j.grid_at.size() || done < j.grid_at[q]) return true;
+                    while (q < j.grid_at.size() && j.grid_at[q] <= done) ++q;
+                    if (done == j.msg_at || done == j.turn_at || done >= j.read_end) return true;   // (saved anyway)
+                    ConvCheckpoint part;
+                    part.ids.assign(j.r.ids.begin(), j.r.ids.begin() + done);
+                    if (!checkpoint_save(part, *bslot_ss[k][(size_t) b], g)) {
+                        if (!checkpoint_failure_is_survivable()) { err = "saving the slot's grid checkpoint failed"; return false; }
+                        std::fprintf(stderr, "saguaro serve: slot %d: grid checkpoint at %lld skipped: its state could not be "
+                                             "copied out (see above)\n", b, (long long) done);
+                        return true;
+                    }
+                    std::lock_guard<std::mutex> lk(grid_mu);
+                    auto& v = grid_parts[done];
+                    v.resize(n_st);
+                    v[k] = std::move(part);
+                    return true;
+                };
+            // a run ended: the checkpoints every stage saved its part of
+            auto grid_collect = [&] {
+                std::lock_guard<std::mutex> lk(grid_mu);
+                for (auto& [at, v] : grid_parts) {
+                    bool whole = true;
+                    for (const ConvCheckpoint& c : v) whole = whole && !c.ids.empty();
+                    if (!whole) continue;
+                    ConvCheckpoint gc = std::move(v[0]);
+                    for (size_t k = 1; k < n_st; ++k) gc.stage_parts.push_back(std::move(v[k]));
+                    j.grid_ck.push_back(std::move(gc));
+                }
+                grid_parts.clear();
+            };
             swap.undo = [&] {
                 for (size_t k = 0; k < n_st; ++k) {
                     stage_prefill(k).set_session(stage_ss(k));
@@ -20418,42 +20506,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (chunked) strata::prefill::Prefill::log_plan(z - a, c, sp.stage_count());
                         sp.force_chunk(c, z - a <= c, chunked);
                     }
-                    if (!sp.run(ids.data() + a, z - a, a, err)) return false;
+                    const bool ok = sp.run(ids.data() + a, z - a, a, err);
+                    grid_collect();
+                    if (!ok) return false;
                     const int64_t stopped = sp.stopped_at();
                     j.at = stopped >= 0 ? a + stopped : z;
                     paused = stopped >= 0;
                     return true;
                 };
-                // SAGUARO_SLOT_GRID: the grid checkpoints at or below `lim` this read has not passed, in order (each one a
-                // stop like the message and turn checkpoints'); the caller checks `paused` after it
-                auto grid_upto = [&](int64_t lim) -> bool {
-                    for (const int64_t gp : j.grid_at) {
-                        if (gp <= j.at || gp > lim) continue;
-                        if (!run(gp)) return false;
-                        if (paused) return true;
-                        if (!sync_stages()) { err = "a device sync before the slot's grid checkpoint failed"; return false; }
-                        ConvCheckpoint gc;
-                        gc.ids.assign(ids.begin(), ids.begin() + gp);
-                        bool gk_ok = true;
-                        for (size_t k = 0; k < n_st && gk_ok; ++k) {
-                            const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
-                            ConvCheckpoint part;
-                            part.ids = gc.ids;
-                            if (!checkpoint_save(k == 0 ? gc : part, *bslot_ss[k][(size_t) b], g)) {
-                                if (!checkpoint_failure_is_survivable()) { err = "saving the slot's grid checkpoint failed"; return false; }
-                                std::fprintf(stderr, "saguaro serve: slot %d: grid checkpoint at %lld skipped: its state could "
-                                                     "not be copied out (see above)\n", b, (long long) gp);
-                                gk_ok = false;
-                                break;
-                            }
-                            if (k > 0) gc.stage_parts.push_back(std::move(part));
-                        }
-                        if (gk_ok) j.grid_ck.push_back(std::move(gc));
-                    }
-                    return true;
-                };
-                if (!grid_upto(j.msg_at > j.at ? j.msg_at : j.turn_at > j.at ? j.turn_at : n - 1)) return false;
-                if (paused) return true;
                 if (j.msg_at > j.at) {
                     if (!run(j.msg_at)) return false;
                     if (paused) return true;
@@ -20478,8 +20538,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (mk_ok) j.have_msg = true;
                     else j.msg_ck = ConvCheckpoint{};
                 }
-                if (!grid_upto(j.turn_at > j.at ? j.turn_at : n - 1)) return false;
-                if (paused) return true;
                 if (j.turn_at > j.at) {
                     if (!run(j.turn_at)) return false;
                     if (paused) return true;
@@ -20504,12 +20562,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (ck_ok) j.have_ck = true;
                     else j.turn_ck = ConvCheckpoint{};
                 }
-                if (!grid_upto(n - 1)) return false;
-                if (paused) return true;
-                return run(n - 1);
+                return run(j.read_end);
             };
+            // With nothing decoding the read keeps the host thread's core (this thread only waits), as the CPU pools it shares
+            // the chunks with take every other one; it leaves that core when a slot starts to decode.
+            const bool lone = !batch_on() && !pipe_inflight() && !strata::aux_cpus::enabled();
+            std::atomic<int> reader_tid{0};
             std::thread reader([&] {
-                adm_thread_cpus();
+                if (lone) reader_tid.store(strata::aux_cpus::current_tid(), std::memory_order_release);
+                else adm_thread_cpus();
                 try {
                     read_ok = read(read_err);
                 } catch (const std::exception& x) {
@@ -20527,6 +20588,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             size_t seen = 0;
             while (!done.load(std::memory_order_acquire)) {
                 const bool decoding = pump_ok && (batch_on() || pipe_inflight());
+                if (decoding)
+                    if (const int tid = reader_tid.exchange(0, std::memory_order_acq_rel); tid != 0)
+                        (void) strata::aux_cpus::place_off_host(tid);
                 if (decoding) pump_ok = pump(true);
                 std::unique_lock<std::mutex> lk(in_mu);
                 if (!decoding)
@@ -20660,14 +20724,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.active = true;
             sl.cache0 = drive.d.cache_hits;   // the request's own expert-cache figures (the tail of its BDONE)
             sl.look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
-            sl.x = (int32_t) ids[(size_t) n - 1];
-            sl.p = n - 1;
-            sl.max_new = j.r.max_new;
-            sl.turbo = j.r.turbo;
-            slot_turbo(b, turbo_drop_of(sl.turbo), turbo_skip_of(sl.turbo));
-            sl.t0 = Clock::now();
-            sl.ids.assign(ids.begin(), ids.end() - 1);
-            sl.cvec = cvec_cached;
+            adm_seat(sl, j);
             for (ConvCheckpoint& c : grid) sl.checks.push_back(std::move(c));
             if (j.have_msg) sl.checks.push_back(std::move(j.msg_ck));
             if (j.have_ck) sl.checks.push_back(std::move(j.turn_ck));
@@ -20681,7 +20738,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.adm_src = j.src_note;   // P125v: idle slot N, when its start was copied from there
             // (no first draft: that needs the last prompt token's row, which the slot's first window computes)
             ver.set_slot_sampling(b, j.r.sp);
-            std::printf("BRA %d 1 prompt=%lld reused=%lld read_ms=%.1f wait_ms=%.1f stage_ms=%.1f\n", b,
+            if (!sl.lane) std::printf("BRA %d 1 prompt=%lld reused=%lld read_ms=%.1f wait_ms=%.1f stage_ms=%.1f\n", b,
                         (long long) n,
                         (long long) j.resume, j.read_ms, j.wait_ms, adm_stage_ms(j));
             std::fflush(stdout);
@@ -20974,7 +21031,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 bool wait = false;
                 for (const auto& j : live)
-                    wait = wait || (br_fast > 0 && !j->fed_any && !j->stop.load() && !j->failed.load() && j->n - 1 - j->resume > 0 &&
+                    wait = wait || (br_fast > 0 && !j->fed_any && !j->stop.load() && !j->failed.load() && j->read_end > j->at &&
                                     j->n - 1 - j->resume <= br_fast);
                 sp.set_urgent_wait(wait);
                 if (br_dec_windows <= 0) return;
@@ -21344,6 +21401,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 j.mpart_ok.assign(n_st, 0);
                 j.gparts.clear();
                 j.gpart_ok.clear();
+                j.align_grid(P);
                 for (const int64_t gp : j.grid_at)
                     if (gp > j.at) {
                         j.gparts[gp].assign(n_st, ConvCheckpoint{});
@@ -21352,8 +21410,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const bool ck = j.turn_at > j.at;
                 const bool mk = j.msg_at > j.at;
                 std::vector<std::pair<int64_t, int64_t>> cuts;
-                for (int64_t a = j.at; a < j.n - 1;) {
-                    int64_t z = std::min(j.n - 1, a + P);
+                for (int64_t a = j.at; a < j.read_end;) {
+                    int64_t z = std::min(j.read_end, a + P);
                     if (mk && a < j.msg_at && z > j.msg_at) z = j.msg_at;
                     if (ck && a < j.turn_at && z > j.turn_at) z = j.turn_at;
                     for (const auto& gpe : j.gparts)   // SAGUARO_SLOT_GRID: a piece ends at each grid position (ascending)
@@ -21490,14 +21548,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sl.active = true;
                 sl.cache0 = drive.d.cache_hits;   // the request's own expert-cache figures (the tail of its BDONE)
                 sl.look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
-                sl.x = (int32_t) ids[(size_t) n - 1];
-                sl.p = n - 1;
-                sl.max_new = j.r.max_new;
-                sl.turbo = j.r.turbo;
-                slot_turbo(b, turbo_drop_of(sl.turbo), turbo_skip_of(sl.turbo));
-                sl.t0 = Clock::now();
-                sl.ids.assign(ids.begin(), ids.end() - 1);
-                sl.cvec = cvec_cached;
+                adm_seat(sl, j);
                 for (ConvCheckpoint& c : grid) sl.checks.push_back(std::move(c));
                 if (have_msg) sl.checks.push_back(std::move(msg_ck));
                 if (have_ck) sl.checks.push_back(std::move(turn_ck));
@@ -21536,7 +21587,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     sl.adm_notes = nb;
                 }
                 ver.set_slot_sampling(b, j.r.sp);
-                std::printf("BRA %d 1 prompt=%lld reused=%lld read_ms=%.1f wait_ms=%.1f stage_ms=%.1f\n", b,
+                if (!sl.lane) std::printf("BRA %d 1 prompt=%lld reused=%lld read_ms=%.1f wait_ms=%.1f stage_ms=%.1f\n", b,
                             (long long) n,
                             (long long) j.resume, j.read_ms, j.wait_ms, adm_stage_ms(j));
                 std::fflush(stdout);
@@ -21560,7 +21611,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             int64_t cy_fed = 0;   // pieces given to the prompt path in this run
             // a read with nothing more to give the prompt path (all fed, cancelled, failed, or nothing to read)
             auto cy_done = [](const AdmJob& j) {
-                return !j.setup_ok || j.at >= j.n - 1 || j.stop.load() || j.failed.load();
+                return !j.setup_ok || j.at >= j.read_end || j.stop.load() || j.failed.load();
             };
             // SAGUARO_BATCH_READS: a piece for every read with none waiting at stage 0 (up to the batch's size), the one
             // starved longest first, then the least left; the prompt path reads them in shared chunks
@@ -21588,7 +21639,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     AdmJob* j = starved != nullptr ? starved : best;
                     if (j == nullptr || waiting >= br_max) break;
                     const int64_t a = j->at;
-                    int64_t z = std::min(j->n - 1, a + P);
+                    int64_t z = std::min(j->read_end, a + P);
                     if (j->msg_at > a && z > j->msg_at) z = j->msg_at;   // (a piece ends at the message checkpoint too)
                     const bool ck = j->turn_at > a;
                     if (ck && z > j->turn_at) z = j->turn_at;
@@ -21623,7 +21674,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     AdmJob* j = starved != nullptr ? starved : best;
                     if (j == nullptr) return;
                     const int64_t a = j->at;
-                    int64_t z = std::min(j->n - 1, a + P);
+                    int64_t z = std::min(j->read_end, a + P);
                     if (j->msg_at > a && z > j->msg_at) z = j->msg_at;   // (a piece ends at the message checkpoint too)
                     const bool ck = j->turn_at > a;
                     if (ck && z > j->turn_at) z = j->turn_at;
@@ -21716,6 +21767,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                 j->part_ok.assign(n_st, 0);
                                 j->mparts.assign(n_st, ConvCheckpoint{});   // (SAGUARO_CACHE_MESSAGE_BOUNDARY)
                                 j->mpart_ok.assign(n_st, 0);
+                                j->align_grid(P);
                                 for (const int64_t gp : j->grid_at)   // SAGUARO_SLOT_GRID (the feeders end a piece at each)
                                     if (gp > j->at) {
                                         j->gparts[gp].assign(n_st, ConvCheckpoint{});
@@ -21723,7 +21775,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                     }
                             }
                             j->t_fed = Clock::now();
-                        } else if (j->setup_ok && j->at < j->n - 1) {
+                        } else if (j->setup_ok && j->at < j->read_end) {
                             queue_pieces(*j);
                         } else {
                             j->queued = true;   // (nothing to read, or its set-up failed: finished below)

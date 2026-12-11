@@ -183,6 +183,14 @@ void state_across_chats() {
     const std::vector<int32_t> shorter = {500, 501};
     kept.follow(shorter, 900, 4);
     check(kept.drafter().size() == 3 && kept.drafter().history().back() == 900, "a turn taken back: a new text");
+    // a message edited in mid-conversation: as long as before or longer, different inside
+    std::vector<int32_t> talk = repeating();
+    kept.follow(talk, 6, 5);
+    talk[talk.size() / 2] = 777;
+    for (int32_t t = 300; t < 306; ++t) talk.push_back(t);
+    kept.follow(talk, 306, 6);
+    talk.push_back(306);
+    check(kept.drafter().history() == talk, "a message edited inside: a new text, the old one gone");
     // long enough for the index to grow many times
     std::vector<int32_t> big;
     for (int i = 0; i < 60000; ++i) big.push_back(i % 50021);

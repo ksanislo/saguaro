@@ -315,13 +315,14 @@ inline bool off_host_target_locked(const State& s, cpu_set_t& out) {
 /// Puts the calling thread off the host's core and off the pool workers' CPUs (see off_host_target_locked).  A thread
 /// the host creates inherits the host's single CPU; one that must not share that core (the concurrent prompt read's
 /// thread and its doorbell thread, SAGUARO_PIPED_CONCURRENT) calls this first.  False when nothing changed.
-inline bool place_off_host() {
+inline bool place_off_host(int tid = 0) {   // (`tid`: another thread of this process)
     detail::State& s = detail::state();
     std::lock_guard<std::mutex> lk(s.mu);
     cpu_set_t to;
     if (!detail::off_host_target_locked(s, to)) return false;
-    return sched_setaffinity(0, sizeof to, &to) == 0;
+    return sched_setaffinity(tid, sizeof to, &to) == 0;
 }
+inline int current_tid() { return detail::self_tid(); }
 
 /// Called on the host thread: every other thread that runs on exactly the host's CPUs (it inherited them: the prefill
 /// copy threads started by the first prompt, a helper the host started) goes where place_off_host puts a thread.  The
@@ -423,8 +424,9 @@ inline void pin_current_thread() {}
 inline int restore() { return 0; }
 inline void set_enabled(bool) {}
 inline bool enabled() { return false; }
-inline bool place_off_host() { return false; }   // (a new thread does not inherit the host's CPU set here)
+inline bool place_off_host(int = 0) { return false; }   // (a new thread does not inherit the host's CPU set here)
 inline int release_host_inheritors() { return 0; }
+inline int current_tid() { return 0; }
 inline std::vector<int> allowed_cpus() { return {}; }
 inline std::vector<int> plan() { return {}; }
 inline std::string set_topology(int, const std::vector<int>&) { return "strata aux cpus: not available on this system"; }

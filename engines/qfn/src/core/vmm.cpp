@@ -408,8 +408,19 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     return ok;
 }
 
+// ROCm maps these chunks through a call that does not flush the GPU's translations: a shader launched within about 1 ms
+// still held "not mapped" for the new pages and faulted (RX 9070 XT, ROCm 7.1; a device sync does not help).  Freeing a
+// host buffer unmaps it through the driver's other path, which flushes them and waits.
+bool VmmRange::flush_translations() {
+    void* p = nullptr;
+    hipError_t e = hipHostMalloc(&p, 4096, 0);
+    if (e == hipSuccess) e = hipHostFree(p);
+    if (e != hipSuccess) fail("the translation flush after a map", e);
+    return e == hipSuccess;
+}
+
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {
-    if (set_access(lo, hi)) return true;
+    if (set_access(lo, hi) && flush_translations()) return true;
     for (int64_t c = lo; c < hi; ++c) vmm_chunk_free(unmap(c));
     return false;
 }
