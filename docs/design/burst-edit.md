@@ -263,7 +263,7 @@ for any window width, so greedy tokens are identical on vs off — pinned by the
 path is NOT bit-identical to the token path in general: the prompt-side rounding switches are a KL-gated class
 (`docs/DIVERGENCE.md` QFN items 4, 10, 11; `draft_kv`'s contract, `prefill.hpp:121-122`), and the prompt-MMQ
 stack is exact only because it was proven so ("Exact (KL 0, 0 flips)", QFN item 3). (c) The house bar for a
-rounding-changing switch is `tools/qfn/kl.py`'s rule (`kl.py:24`: mean KL 0.01, top-1 0.98, top-1-conf 0.995,
+rounding-changing switch is `tools/qfn/kl.py`'s rule (`kl.py:24-26`: mean KL 0.01, top-1 0.98, top-1-conf 0.995,
 conf gap 0.5, PPL 0.005, first-logits KL 0.01 — "a rounding change may only flip near-ties, never a confident
 top token"), and the plan's own memory: Q4 carries the KL bar, Q8_0 is exact-first.
 
