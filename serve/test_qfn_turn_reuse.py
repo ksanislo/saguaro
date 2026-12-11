@@ -1,0 +1,338 @@
+"""serve/test_qfn_turn_reuse.py - PLAN-port-conv-reuse: an agent's re-rendered reply must not re-read the whole prompt.
+
+An agent client (opencode, Hermes) sends the conversation back with our last reply in it, spelled its own way: the
+reasoning_content left out, a tool call's arguments in another order, the whole thing inside a wrapper of its own.
+Those tokens are not the ones this server's prompt carried, so the prompt's token prefix breaks where the reply
+starts and the engine reads the whole conversation again - 48 s to the first token at 262K against 0.27 s when the
+prefix holds (upstream Strata #9262 and the stacked #9363).
+
+serve/qfn_engine.py's TurnReuse remembers one answered turn by its tokens - the prompt as sent, how many of its
+last tokens were the generation prompt's, every token the engine made for the reply, and the request's messages -
+and serve/server.py's prepare() puts the engine's own tokens back where the client's spelling was, when the request
+carries that reply back and nothing before it moved.
+
+The turns below are recorded shapes, not hand-made tokens: opencode's (an assistant message with no
+reasoning_content, its tool-call arguments re-ordered) and Hermes' (the answer wrapped in its own tags, the
+whitespace folded).  CPU only: no GPU, no real engine - the batch protocol is spoken by a fake engine behind the
+real StrataEngine, as in test_qfn_finish_slot.py.
+"""
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import serve.qfn_engine as qe  # noqa: E402
+from serve.frontend import ChatTemplate, openai_to_messages  # noqa: E402
+from serve.qfn_engine import TurnReuse, reply_words  # noqa: E402
+from serve.server import ByteTokenizer, Service, openai_chunks, openai_collect  # noqa: E402
+
+# A batch slot that answers, then stops: the admission's own token (T) and the window's (BT), then the BDONE that
+# ends the turn.  --fin sets the slot's BDONE finish.  As in test_qfn_finish_slot.py: CPU only.
+FAKE = r'''import queue, sys, threading, time
+args = sys.argv[1:]
+slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
+lines, quit_ = queue.Queue(), threading.Event()
+def reader():
+    for l in sys.stdin:
+        l = l.strip()
+        if l == "QUIT":
+            quit_.set()
+        elif l:
+            lines.put(l)
+    lines.put(None)
+threading.Thread(target=reader, daemon=True).start()
+print(f"INFO engine=0.1.50 batch_slots={slots}", flush=True)
+print("READY 262144 stop", flush=True)
+active = {}
+def window():
+    for b in sorted(active):
+        left, produced = active[b]
+        if not left:
+            continue
+        t = left.pop(0)
+        produced += 1
+        print(f"BT {b} {t}", flush=True)
+        if not left:
+            print(f"BDONE {b} {produced} stop 1.0", flush=True)
+            del active[b]
+        else:
+            active[b] = [left, produced]
+        time.sleep(0.01)
+while not quit_.is_set():
+    try:
+        line = lines.get(timeout=0.02)
+    except queue.Empty:
+        line = ""
+    if line and line.startswith("BGEN "):
+        f = line.split()
+        print("T 65", flush=True)                                # the admission's own token: 'A'
+        print("DONE 1 8 5.0 10.0 length 0 0 0", flush=True)
+        active[int(f[1])] = [[66, 67, 68, 69], 1]                # the slot writes 'B'..'E', never a stop
+        print(f"BADM {f[1]} 1", flush=True)
+        continue
+    if not line:
+        window()
+print("bye", flush=True)
+'''
+
+SYS = "You are a coding agent. Answer with the tools you have."
+
+
+class ReplyWords(unittest.TestCase):
+    """The comparison a re-rendered reply is measured by: two spellings of one answer agree."""
+
+    def test_the_reasoning_is_out_and_the_whitespace_folded(self):
+        shown = {"role": "assistant", "reasoning_content": "Let me think ...\n",
+                 "content": "  Here  are\n the   files:  app.py \n "}
+        sent = {"role": "assistant", "content": "Here are the files: app.py"}
+        self.assertEqual(reply_words(shown), reply_words(sent))
+        self.assertEqual(reply_words(sent), "Here are the files: app.py")
+
+    def test_a_tool_call_s_answer_is_the_same_whatever_order_its_arguments_came_in(self):
+        opencode = {"role": "assistant", "content": "",
+                    "tool_calls": [{"type": "function", "id": "c1",
+                                    "function": {"name": "bash", "arguments": '{"command": "ls", "workdir": "."}'}}]}
+        hermes = {"role": "assistant",
+                  "tool_calls": [{"function": {"name": "bash", "input": {"workdir": ".", "command": "ls"}}}]}
+        self.assertEqual(reply_words(opencode), reply_words(hermes))
+        self.assertEqual(reply_words(opencode), 'bash({"command": "ls", "workdir": "."})')
+
+    def test_another_answer_does_not_agree(self):
+        self.assertNotEqual(reply_words({"role": "assistant", "content": "ls"}),
+                            reply_words({"role": "assistant", "content": "ls -la"}))
+
+    def test_the_content_parts_form_reads_as_its_text(self):
+        parts = {"role": "assistant", "content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]}
+        self.assertEqual(reply_words(parts), reply_words({"role": "assistant", "content": "one two"}))
+
+    def test_a_think_block_quoted_inside_the_answer_is_the_reasoning(self):
+        self.assertEqual(reply_words({"role": "assistant", "content": "<think>work</think>done"}),
+                         reply_words({"role": "assistant", "content": "done"}))
+
+
+class TurnReuseRule(unittest.TestCase):
+    """The splice rule on its own: what goes back in, and what falls back to the client's own prompt."""
+
+    def setUp(self):
+        self.turns = TurnReuse()
+        # one answered turn: a prompt of 12 tokens whose last 2 are the generation prompt's, and 4 the engine wrote
+        self.messages1 = [{"role": "system", "content": SYS}, {"role": "user", "content": "list the files"}]
+        self.ids1 = list(range(100, 112))
+        self.gen1 = list(range(200, 204))
+        self.turns.remember(self.ids1, self.gen1, 2, self.messages1)
+        # the next request: the same history, the reply carried back (spelled its own way), and a new turn
+        self.messages2 = self.messages1 + [{"role": "assistant", "content": "app.py\nREADME.md"},
+                                           {"role": "user", "content": "thanks"}]
+        self.head = list(range(100, 112)) + list(range(300, 320))     # the history and the reply's own spelling
+        self.prompt = self.head + list(range(400, 410))               # ... and the new turn after it
+
+    def test_the_engine_s_own_tokens_go_back_in(self):
+        out = self.turns.splice(self.messages2, self.prompt, self.head)
+        self.assertEqual(out, self.ids1 + self.gen1 + self.prompt[len(self.head):])
+        self.assertEqual(self.turns.figures()["hits"], 1)
+
+    def test_the_injected_tokens_are_exactly_what_the_engine_generated(self):
+        out = self.turns.splice(self.messages2, self.prompt, self.head)
+        self.assertEqual(out[len(self.ids1):len(self.ids1) + len(self.gen1)], self.gen1)
+
+    def test_a_history_that_moved_before_the_reply_falls_back(self):
+        moved = [{"role": "system", "content": "You are a different agent."}] + self.messages1[1:]
+        moved = moved + self.messages2[2:]
+        self.assertIsNone(self.turns.splice(moved, self.prompt, self.head))
+        self.assertEqual(self.turns.figures()["missed"].get("the history moved"), 1)
+
+    def test_a_message_that_is_no_reply_falls_back(self):
+        other = self.messages1 + [{"role": "tool", "content": "app.py"}, {"role": "user", "content": "thanks"}]
+        self.assertIsNone(self.turns.splice(other, self.prompt, self.head))
+        self.assertEqual(self.turns.figures()["missed"].get("no reply carried back"), 1)
+
+    def test_a_prompt_that_does_not_split_where_the_messages_do_falls_back(self):
+        self.assertIsNone(self.turns.splice(self.messages2, self.prompt, self.head + [777]))   # not a start of it
+        self.assertIsNone(self.turns.splice(self.messages2, self.head, self.head))   # nothing left after the reply
+        self.assertEqual(self.turns.figures()["missed"].get("the prompt does not split"), 2)
+
+    def test_a_side_request_s_turn_does_not_hide_the_chat_s(self):
+        self.turns.remember([900, 901], [902], 1, [{"role": "user", "content": "a title, please"}])
+        out = self.turns.splice(self.messages2, self.prompt, self.head)
+        self.assertEqual(out, self.ids1 + self.gen1 + self.prompt[len(self.head):])
+
+    def test_nothing_remembered_falls_back(self):
+        turns = TurnReuse()
+        self.assertFalse(turns.ready())
+        self.assertIsNone(turns.splice(self.messages2, self.prompt, self.head))
+        self.assertEqual(turns.figures()["missed"].get("nothing remembered"), 1)
+
+    def test_a_turn_is_not_remembered_without_all_of_it(self):
+        turns = TurnReuse()
+        for args in (([], self.gen1, 2, self.messages1), (self.ids1, [], 2, self.messages1),
+                     (self.ids1, self.gen1, 2, [])):
+            turns.remember(*args)
+        self.assertFalse(turns.ready())
+
+    def test_forget_empties_it(self):
+        self.turns.forget()
+        self.assertFalse(self.turns.ready())
+        self.assertIsNone(self.turns.splice(self.messages2, self.prompt, self.head))
+
+    def test_the_ring_keeps_only_its_last(self):
+        turns = TurnReuse(keep=2)
+        for i in range(5):
+            turns.remember([i], [i + 10], 0, [{"role": "user", "content": str(i)}])
+        self.assertEqual(turns.figures()["kept"], 2)
+
+
+class StubEngine:
+    """An engine with a TurnReuse and nothing else prepare() needs."""
+
+    def __init__(self):
+        self.turns = TurnReuse()
+        self.max_context = 262144
+
+
+class PrepareSplices(unittest.TestCase):
+    """The real Service.prepare(), over the real Qwen template and the byte tokenizer: the turn an agent client
+    sends back is answered with the engine's own tokens, and the prompt's prefix holds to its last one."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.svc = Service(StubEngine(), self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.engine_kind = "qfn"
+
+    def _turn1(self, reply, tools=None):
+        """One answered turn, remembered as the engine would remember it. -> the request's messages."""
+        body = {"messages": [{"role": "system", "content": SYS},
+                             {"role": "user", "content": "list the files in this folder"}], "max_tokens": 32000}
+        msgs, schemas, kw = openai_to_messages(body)
+        ids, thinking, max_new = self.svc.prepare(msgs, schemas, kw, 32000)
+        tail = len(ids) - len(self.svc.render_ids(msgs, schemas, {**kw, "add_generation_prompt": False}, ""))
+        gen = self.tok.encode(reply)
+        self.svc.engine.turns.remember(ids, gen, tail, msgs)
+        return msgs, ids, gen
+
+    def _turn2(self, msgs1, back, question="thanks"):
+        msgs = msgs1 + [back, {"role": "user", "content": question}]
+        ids, thinking, max_new = self.svc.prepare(msgs, None, {}, 32000)
+        return msgs, ids
+
+    def test_opencode_s_turn_comes_back_with_the_engine_s_own_tokens(self):
+        # opencode: no reasoning_content, the tool call's arguments in another order
+        msgs1, ids1, gen1 = self._turn1("app.py\nREADME.md")
+        back = {"role": "assistant", "content": "app.py\nREADME.md"}
+        msgs2, ids2 = self._turn2(msgs1, back)
+        self.assertEqual(self.svc.engine.turns.figures()["hits"], 1)
+        self.assertEqual(ids2[:len(ids1) + len(gen1)], ids1 + gen1)          # the engine's own tokens, in order
+        self.assertNotEqual(ids2, self.svc.render_ids(msgs2, None, {}))      # ... and not the client's spelling
+
+    def test_hermes_wraps_the_answer_and_folds_its_whitespace(self):
+        msgs1, ids1, gen1 = self._turn1("Here are the files:  app.py  and  README.md")
+        back = {"role": "assistant", "content": "<hermes:answer>Here are the files: app.py and README.md"
+                                              "</hermes:answer>"}
+        msgs2, ids2 = self._turn2(msgs1, back)
+        self.assertEqual(self.svc.engine.turns.figures()["hits"], 1)
+        self.assertEqual(ids2[:len(ids1) + len(gen1)], ids1 + gen1)
+
+    def test_a_chat_that_ends_on_the_user_s_own_question_pays_nothing(self):
+        ids, _, _ = self.svc.prepare([{"role": "user", "content": "hi"}], None, {}, 64)
+        self.assertFalse(self.svc.engine.turns.ready())
+        self.svc.engine.turns.remember(ids, [7, 8], 1, [{"role": "user", "content": "hi"}])
+        msgs = [{"role": "user", "content": "hi"}, {"role": "user", "content": "again"}]
+        again, _, _ = self.svc.prepare(msgs, None, {}, 64)
+        self.assertEqual(self.svc.engine.turns.figures()["hits"], 0)
+        self.assertEqual(again, self.svc.render_ids(msgs, None, {}))
+
+    def test_a_history_the_client_edited_falls_back_to_its_own_prompt(self):
+        msgs1, ids1, gen1 = self._turn1("app.py")
+        msgs2, ids2 = self._turn2(msgs1, {"role": "assistant", "content": "app.py"})
+        self.assertEqual(self.svc.engine.turns.figures()["hits"], 1)
+        edited = [{"role": "system", "content": "You are a different agent."}] + msgs1[1:]
+        edited = edited + [{"role": "assistant", "content": "app.py"}, {"role": "user", "content": "thanks"}]
+        ids3, _, _ = self.svc.prepare(edited, None, {}, 32000)
+        self.assertEqual(self.svc.engine.turns.figures()["hits"], 1)         # ... no second hit
+        self.assertEqual(ids3, self.svc.render_ids(edited, None, {}))
+
+    def test_the_messages_ride_on_to_the_engine(self):
+        msgs1, _, _ = self._turn1("app.py")
+        msgs2, _ = self._turn2(msgs1, {"role": "assistant", "content": "app.py"})
+        self.assertEqual(self.svc.engine.turns.ring[-1]["messages"], msgs1)   # what prepare() rendered, and when
+
+
+class QfnTok(ByteTokenizer):
+    SPECIALS = ByteTokenizer.SPECIALS + ["<think>", "</think>"]
+    special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
+    special_ids = {}
+
+
+class EngineRemembers(unittest.TestCase):
+    """The real StrataEngine, behind a fake engine that speaks the batch protocol: a turn answered by a slot is
+    remembered by its tokens, and the next request of that conversation splices."""
+
+    def _engine(self):
+        tmp = tempfile.TemporaryDirectory()
+        script = Path(tmp.name) / "fake_strata.py"
+        script.write_text(FAKE, encoding="utf-8")
+        real = qe.subprocess.Popen
+        with mock.patch.object(qe.subprocess, "Popen",
+                               lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+            engine = qe.StrataEngine("strata", ["--batch", "2"])
+        return engine, tmp
+
+    def test_a_turn_a_slot_answered_is_remembered_and_the_next_one_splices(self):
+        engine, tmp = self._engine()
+        tok = QfnTok()
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.engine_kind = "qfn"
+        svc.fifo.set_capacity(2)
+        try:
+            with engine.slot_cv:
+                engine.slot_busy[0] = True          # not alone: the request goes to a batch slot, not the main context
+            body = {"messages": [{"role": "system", "content": SYS},
+                                 {"role": "user", "content": "list the files"}], "max_tokens": 32000}
+            msgs, schemas, kw = openai_to_messages(body)
+            ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 32000)
+            self.assertFalse(engine.turns.ready())               # nothing remembered before the first turn
+            self.assertEqual(kw.get("_turn"), msgs)               # (the handler rides it on to the engine as it does)
+            body = {**body, "_turn": kw.get("_turn"), "_gen_tail": kw.get("_gen_tail")}
+            out = openai_collect(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
+            said = out["choices"][0]["message"]
+            self.assertEqual(said.get("content") or said.get("reasoning_content"), "ABCDE")   # T 65 then BT 66..69
+            self.assertTrue(engine.turns.ready())                # ... and the turn is remembered
+            self.assertEqual(engine.turns.figures()["kept"], 1)
+            rec = engine.turns.ring[-1]
+            self.assertEqual(rec["ids"], ids)                    # the prompt as it was sent
+            self.assertEqual(rec["gen"], [65, 66, 67, 68, 69])   # every token the slot wrote
+            # the client sends it back re-rendered: no reasoning, the whitespace folded
+            back = {"role": "assistant", "content": "ABCDE"}
+            msgs2 = msgs + [back, {"role": "user", "content": "thanks"}]
+            ids2, thinking2, max_new2 = svc.prepare(msgs2, schemas, {}, 32000)
+            self.assertEqual(engine.turns.figures()["hits"], 1)
+            rec = list(engine.turns.ring[-1]["ids"])
+            self.assertEqual(ids2[:len(rec)], rec)               # the remembered prompt, token for token
+        finally:
+            try:
+                engine.unload()
+            except Exception:
+                pass
+            tmp.cleanup()
+
+    def test_a_restart_empties_the_records(self):
+        engine, tmp = self._engine()
+        try:
+            engine.turns.remember([1, 2], [3], 0, [{"role": "user", "content": "hi"}])
+            self.assertTrue(engine.turns.ready())
+            engine.turns.forget()
+            self.assertFalse(engine.turns.ready())
+        finally:
+            try:
+                engine.unload()
+            except Exception:
+                pass
+            tmp.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()
