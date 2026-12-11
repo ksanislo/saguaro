@@ -610,7 +610,7 @@ function Tiers({t, eng, now = Date.now() / 1000}) {
     <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Experts"}</span>
       <span class="card__sub">${fmt(total)} routed · ${age == null ? "no answer yet" : stale ? "last answer" : "live"}</span></div>
     <div class="big"><span class="big__n">${fmt(pc(vu), 1)}%<span class="u">in VRAM</span></span>
-      ${cpuLane ? html`<span class="big__p dim">CPU computes the rest</span>` : null}</div>
+      ${cpuLane ? html`<span class="big__p dim">${vu >= total ? "All on the GPU" : "CPU computes the rest"}</span>` : null}</div>
     <div class="sbar" role="img" aria-label=${hy4 ? `Where the experts live: ${fmt(pc(vu), 0)}% in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
       : `Where the experts live: ${fmt(pc(vu), 0)}% in VRAM, ${fmt(pc(ru), 0)}% in ${ds4 ? "RAM" : "pinned RAM"}, ${fmt(pc(disk), 0)}% on the SSD only`}>
       <i class="e-vram" style=${`width:${pc(vu)}%`}></i><i class="e-ram" style=${`width:${pc(ru)}%`}></i>

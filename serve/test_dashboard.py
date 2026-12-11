@@ -579,7 +579,7 @@ class QfnStatsToMonitor(unittest.TestCase):
         self.assertIn("mtp_max=%d mtp=%d lookup=%d vram_free_mib=%lld", QFN_CPP)
         # P125s: disk= and disk_gb= are read fields now (a --resident-budget-gib rig's file tier), never the old
         # constants - the printf prints them from its computed tiers
-        self.assertIn('"STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=%.3f "', QFN_CPP)
+        self.assertIn('"STAT tok_s=%.2f ms_tok=%.2f %sram_fetch=%.3f disk=%.3f promo=%.3f "', QFN_CPP)
         self.assertIn("vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f disk_gb=%.1f ", QFN_CPP)
         self.assertNotIn("disk=0.000 promo=%.3f", QFN_CPP)
         self.assertNotIn("disk_gb=0.0 \"", QFN_CPP)
@@ -2448,8 +2448,10 @@ const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
   return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
 const stat = {time: Date.now() / 1000, tok_s: 20.0, ram_fetch: 5.0, vram_hit: 0.4};   // (the drafts' figures alone)
 const pages = {};
-for (const [k, now] of [["drafts", stat], ["tiers", {...stat, vram_used: 1000, ram_used: 2000}]]) {
-  st.S.metrics = {engine: {engine_kind: "ik2"}, tiers: {now, history: {}},
+for (const [k, now, kind] of [["drafts", stat, "ik2"], ["tiers", {...stat, vram_used: 1000, ram_used: 2000}, "ik2"],
+                              ["allgpu", {...stat, vram_hit: 1, vram_used: 3000, ram_used: 0}, "qfn"],
+                              ["somecpu", {...stat, vram_used: 1000, ram_used: 2000}, "qfn"]]) {
+  st.S.metrics = {engine: {engine_kind: kind}, tiers: {now, history: {}},
                   live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
                   totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
                            prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
@@ -2470,10 +2472,12 @@ console.log(JSON.stringify({
   drafts: [pages.drafts.includes("Most misses come from RAM over PCIe"), pages.drafts.includes('aria-label="Experts"')],
   tiers: [pages.tiers.includes("Most misses come from RAM over PCIe"), pages.tiers.includes('aria-label="Experts"')],
   hy4: [pages.hy4.includes('aria-label="Experts"'), pages.hy4.includes("Most experts run on the CPU")],
+  qfn: ["allgpu", "somecpu"].map((k) => [pages[k].includes("CPU computes the rest"), pages[k].includes("Most experts run on the CPU")]),
 }));""")
         self.assertIn("Most misses come from RAM", got["advice"])       # (the readings do advise something)
         self.assertEqual(got["drafts"], [False, False])                 # (no expert tiers: no card, no advice)
         self.assertEqual(got["tiers"], [True, True])                    # (tiers reported: the card and its advice return)
+        self.assertEqual(got["qfn"], [[False, False], [True, True]])    # (every expert in VRAM: no word of the CPU)
         self.assertEqual(got["hy4"], [True, False])                     # (Hy4 before its first STAT: its card from
                                                                         #  the INFO placement, and no advice without
                                                                         #  a STAT to advise from - pre-fix this

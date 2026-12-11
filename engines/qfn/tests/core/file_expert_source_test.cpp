@@ -422,6 +422,13 @@ void test_resident_tier_fields() {
         stat_tiers(24576, 24.0 * GiB, 20480, 30.0 * GiB, 11264, 11.0 * GiB, true);
     require(over.ram_used == 11264 && over.ram_gb == 11.0, "a clamped reading moved the RAM tier");
     require(over.disk_used == 0 && over.disk_gb == 0.0, "a clamped reading drew a negative SSD tier");
+
+    // the hit share: every expert in VRAM looks nothing up and reads 1, a second without lookups is not measured
+    using strata::program::stat_vram_hit;
+    require(stat_vram_hit(3, 4, 10, 100) == 0.75, "the hit share is not hits / lookups");
+    require(stat_vram_hit(0, 0, 100, 100) == 1.0, "an all-resident model did not read 1");
+    require(stat_vram_hit(0, 0, 10, 100) < 0.0, "a second without lookups read as a share");
+    require(stat_vram_hit(0, 4, 10, 100) == 0.0, "real misses were hidden");
     std::cout << "resident tiers: count/bytes vs the file tier: PASS\n";
 }
 
