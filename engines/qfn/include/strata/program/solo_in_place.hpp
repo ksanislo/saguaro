@@ -4,8 +4,10 @@
 // A conversation alone in its batch slot decodes at solo speed IN PLACE: its next window is the solo loop's chain -
 // its token and the proposals its own MTP drafter kept (--spec-min-p gated at draft time) - verified in one window
 // on the slot's own sessions, committed by accepted prefix, the next round's drafts chained from the last accepted
-// row.  A second conversation arriving drops it back to the ordinary batch windows in place: the shape is decided
-// per window from who is active, and nothing of the conversation moves either way (no BSTOP, no copy).
+// row.  A second conversation arriving drops it back to rc1's shape in place - SAGUARO_PIPED_MTP_DRAFTS a window on
+// the pipelined groups, one a slot on the serial windows - while at most SAGUARO_PIPED_MTP_MAX conversations decode,
+// and to plain windows above that: the shape is decided per window from who is active, and nothing of the
+// conversation moves either way (no BSTOP, no copy).
 //
 // Pure (no GPU, no environment read): generate.cpp passes in what it knows.
 #pragma once
@@ -14,18 +16,20 @@
 
 namespace strata::program::solo_in_place {
 
-/// The draft width a slot's chain window carries while `nlive` conversations decode (PLAN-solo-mode-flag, one
+/// The draft width a slot's chain window carries while `nlive` conversations decode (PLAN-solo-mode-flag-2, one
 /// rule for the serial and the pipelined windows alike): the solo width (`solo_width`, the solo loop's chain:
-/// S_mtp - 1 drafts) while one conversation decodes, scaled down linearly to none at `max_active`
-/// (SAGUARO_PIPED_MTP_MAX - the number of active slots drafts stop at, 0 or less: never), 0 outside.  A second
-/// conversation arriving therefore drops the lone slot's chain back towards the ordinary batch windows in place -
-/// the shape is decided per window from who is active, and nothing of the conversation moves either way.
-inline int chain_width(int nlive, int solo_width, int max_active) {
+/// S_mtp - 1 drafts) while one conversation decodes; `piped_drafts` (SAGUARO_PIPED_MTP_DRAFTS on the pipelined
+/// groups, rc1's shape; one - --batch-mtp's two rows - on the serial windows) while 2..`max_active`
+/// (SAGUARO_PIPED_MTP_MAX) decode; none above it, where the pipelined groups leave the draft path altogether
+/// (batch_groups::piped_mtp_on).  The card runs of 12-10 measured the earlier rule wrong - scaling the width DOWN
+/// as conversations arrive lost (4 chats fewer drafts, 8 none) - so the width no longer scales: it is the solo
+/// chain, rc1's band, or none.  A second conversation arriving therefore drops the lone slot's chain to the band
+/// in place; the shape is decided per window from who is active, and nothing of the conversation moves either way.
+inline int chain_width(int nlive, int solo_width, int piped_drafts, int max_active) {
     if (nlive <= 0 || max_active <= 0) return 0;
     if (nlive == 1) return solo_width > 0 ? solo_width : 0;
-    if (nlive >= max_active) return 0;
-    const int64_t w = (int64_t) solo_width * (max_active - nlive) / (max_active - 1);
-    return w > 0 ? (int) w : 0;
+    if (nlive <= max_active) return piped_drafts > 0 ? piped_drafts : 0;
+    return 0;
 }
 
 /// The proposals a slot left alone puts in its next window: its own (`n_draft`, what its drafter's last round kept

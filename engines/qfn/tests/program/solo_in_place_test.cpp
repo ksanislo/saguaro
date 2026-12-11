@@ -1,6 +1,6 @@
 // SAGUARO_SOLO_IN_PLACE: the rules a slot's window shape runs on (include/strata/program/solo_in_place.hpp):
-// how wide the draft chain scales with the active slots (chain_width, PLAN-solo-mode-flag's one rule), how many
-// proposals it puts in the window (chain_drafts) and which prefix the window commits (keep_prefix, the
+// how wide the draft chain follows the active conversations (chain_width, PLAN-solo-mode-flag-2's one rule), how
+// many proposals it puts in the window (chain_drafts) and which prefix the window commits (keep_prefix, the
 // --batch-mtp two-row rule generalised).  Header-only rules, no GPU.
 #include "strata/program/solo_in_place.hpp"
 
@@ -18,40 +18,43 @@ void check(bool ok, const char* label) {
 }  // namespace
 
 int main() {
-    // chain_width (PLAN-solo-mode-flag): the draft width scales with the active slots - one rule for the serial
-    // and the pipelined windows: the solo width while one conversation decodes, down to none at
-    // SAGUARO_PIPED_MTP_MAX, linearly between; 0 or less for the knob: never
-    check(chain_width(1, 6, 2) == 6, "one active: the solo width");
-    check(chain_width(2, 6, 2) == 0, "SAGUARO_PIPED_MTP_MAX active: none");
-    check(chain_width(3, 6, 2) == 0, "past SAGUARO_PIPED_MTP_MAX: none");
-    check(chain_width(1, 6, 4) == 6, "one active: the solo width (max 4)");
-    check(chain_width(2, 6, 4) == 4, "two of four: two thirds of the solo width");
-    check(chain_width(3, 6, 4) == 2, "three of four: a third of the solo width");
-    check(chain_width(4, 6, 4) == 0, "four of four: none");
-    check(chain_width(5, 6, 4) == 0, "past the knob: none");
-    check(chain_width(2, 6, 1) == 0, "the knob at 1: none past one active");
-    check(chain_width(1, 6, 1) == 6, "the knob at 1: the solo width at one active");
-    check(chain_width(1, 6, 0) == 0, "the knob at 0: never");
-    check(chain_width(2, 6, 0) == 0, "the knob at 0: never (two active)");
-    check(chain_width(1, 6, -1) == 0, "the knob below 0: never");
-    check(chain_width(0, 6, 2) == 0, "nothing active: none");
-    check(chain_width(-1, 6, 2) == 0, "nonsense: none");
-    check(chain_width(1, 0, 2) == 0, "no solo width: none");
-    check(chain_width(1, -1, 2) == 0, "no solo width: none (negative)");
-    {   // the rule is one line from the solo width to none, and never climbs back
-        int prev = 1 << 30;
+    // chain_width (PLAN-solo-mode-flag-2): the draft width follows the active conversations - one rule for the
+    // serial and the pipelined windows: the solo width while one conversation decodes, the band's width
+    // (`piped_drafts`: SAGUARO_PIPED_MTP_DRAFTS on the pipelined groups, one on the serial windows) while
+    // 2..SAGUARO_PIPED_MTP_MAX decode, none above it; 0 or less for the knob: never
+    check(chain_width(1, 6, 2, 2) == 6, "one active: the solo width");
+    check(chain_width(2, 6, 2, 2) == 2, "SAGUARO_PIPED_MTP_MAX active: the band's drafts");
+    check(chain_width(3, 6, 2, 2) == 0, "past SAGUARO_PIPED_MTP_MAX: none");
+    check(chain_width(1, 6, 2, 4) == 6, "one active: the solo width (max 4)");
+    check(chain_width(2, 6, 2, 4) == 2, "two of four: the band's drafts");
+    check(chain_width(3, 6, 2, 4) == 2, "three of four: the band's drafts");
+    check(chain_width(4, 6, 2, 4) == 2, "four of four: the band's drafts");
+    check(chain_width(5, 6, 2, 4) == 0, "past the knob: none");
+    check(chain_width(2, 6, 1, 1) == 0, "the knob at 1: none past one active");
+    check(chain_width(1, 6, 1, 1) == 6, "the knob at 1: the solo width at one active");
+    check(chain_width(1, 6, 2, 0) == 0, "the knob at 0: never");
+    check(chain_width(2, 6, 2, 0) == 0, "the knob at 0: never (two active)");
+    check(chain_width(1, 6, 2, -1) == 0, "the knob below 0: never");
+    check(chain_width(0, 6, 2, 2) == 0, "nothing active: none");
+    check(chain_width(-1, 6, 2, 2) == 0, "nonsense: none");
+    check(chain_width(1, 0, 2, 2) == 0, "no solo width: none");
+    check(chain_width(1, -1, 2, 2) == 0, "no solo width: none (negative)");
+    check(chain_width(2, 6, 0, 4) == 0, "no band drafts: none");
+    check(chain_width(2, 6, -1, 4) == 0, "no band drafts: none (negative)");
+    check(chain_width(1, 6, 0, 4) == 6, "no band drafts: the solo width at one active");
+    {   // the rule: the solo chain at one, the band's drafts to the knob, none past it (the card runs of 12-10:
+        // scaling the width down as conversations arrive lost - 4 chats fewer drafts, 8 none)
         for (int n = 1; n <= 6; ++n) {
-            const int w = chain_width(n, 6, 4);
-            check(w <= prev, "the width never climbs as slots arrive");
-            check(w >= 0 && w <= 6, "the width stays within the solo width");
-            prev = w;
+            const int w = chain_width(n, 6, 2, 4);
+            check(w == (n == 1 ? 6 : (n <= 4 ? 2 : 0)), "the width: the solo chain, the band, then none");
         }
-        check(chain_width(4, 6, 4) == 0 && chain_width(1, 6, 4) == 6, "the endpoints: solo width, then none");
+        check(chain_width(4, 6, 3, 4) == 3 && chain_width(5, 6, 3, 4) == 0, "the band is the knob's width, not the solo width's");
     }
     {   // the width feeds chain_drafts as the drafter's chain cap (the serial windows' call site)
-        check(chain_drafts(6, chain_width(1, 6, 2), 100, 100, 1000, 7) == 6, "a lone slot's chain is the solo width");
-        check(chain_drafts(6, chain_width(2, 6, 2), 100, 100, 1000, 7) == 0, "two slots: a one-row window");
-        check(chain_drafts(6, chain_width(2, 6, 4), 100, 100, 1000, 7) == 4, "two of four: the scaled chain");
+        check(chain_drafts(6, chain_width(1, 6, 1, 2), 100, 100, 1000, 7) == 6, "a lone slot's chain is the solo width");
+        check(chain_drafts(6, chain_width(2, 6, 1, 2), 100, 100, 1000, 7) == 1, "two slots, serial: rc1's two rows");
+        check(chain_drafts(6, chain_width(2, 6, 2, 4), 100, 100, 1000, 7) == 2, "two of four, pipelined: the band's drafts");
+        check(chain_drafts(6, chain_width(5, 6, 2, 4), 100, 100, 1000, 7) == 0, "above the knob: a one-row window");
     }
 
     // chain_drafts: the drafter's last round's kept proposals, capped by the drafter's chain, the request's remaining

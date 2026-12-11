@@ -6428,13 +6428,13 @@ int main(int argc, char** argv) {
     // SAGUARO_SOLO_IN_PLACE (default on; PLAN-solo-mode-flag - the engine is multi-conversation from the start and
     // "solo" is the speed-ups for a slot running alone): a slot left alone in the batch decodes at solo speed IN
     // PLACE - its window becomes the solo loop's chain (its token + its own drafter's min_p-gated proposals,
-    // committed by accepted prefix) on the slot's own sessions, and drops back to the ordinary batch windows in
-    // place when another conversation arrives (no copy either way).  The draft width scales with the active slots
-    // - one rule (solo_in_place::chain_width): the solo width while one conversation decodes, down to none at
-    // SAGUARO_PIPED_MTP_MAX - and it runs beside the pipelined groups (SAGUARO_PIPED_MTP) too: a lone slot's group
-    // window then carries the same chain.  SAGUARO_SOLO_IN_PLACE=0 opts out: today's shapes, no chain.  It implies
-    // --batch-mtp's slot drafters, chained as wide as the solo windows: the gate below decides for both, said and
-    // turned off together.
+    // committed by accepted prefix) on the slot's own sessions, and drops back to rc1's shape in place when another
+    // conversation arrives (no copy either way).  The draft width follows the active conversations by one rule
+    // (solo_in_place::chain_width, PLAN-solo-mode-flag-2): the solo chain while one conversation decodes,
+    // SAGUARO_PIPED_MTP_DRAFTS a window while 2..SAGUARO_PIPED_MTP_MAX decode (rc1's shape), none above it - and
+    // it runs beside the pipelined groups (SAGUARO_PIPED_MTP) too: a lone slot's group window then carries the same
+    // chain.  SAGUARO_SOLO_IN_PLACE=0 opts out: today's shapes, no chain.  It implies --batch-mtp's slot drafters,
+    // chained as wide as the solo windows: the gate below decides for both, said and turned off together.
     const char* solo_ip_env = std::getenv("SAGUARO_SOLO_IN_PLACE");
     bool solo_in_place = solo_ip_env == nullptr || (solo_ip_env[0] != '\0' && solo_ip_env[0] != '0');
     if (solo_in_place && o.batch >= 2) batch_mtp = true;
@@ -17172,17 +17172,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                                                               in_prompt_read ? none : all_quiet) == 2;
             }
             int A = 0;
-            // SAGUARO_SOLO_IN_PLACE (default on; PLAN-solo-mode-flag): the draft width scales with the active slots -
+            // SAGUARO_SOLO_IN_PLACE (default on; PLAN-solo-mode-flag-2): the draft width follows the active slots -
             // one rule (solo_in_place::chain_width): the solo chain while one conversation decodes (its token and
             // the proposals its own drafter kept, --spec-min-p gated at draft time, n_draft, capped by what it could
-            // keep or verify in the context and the window's free rows), scaled down to none as the active count
-            // reaches SAGUARO_PIPED_MTP_MAX - a second conversation arriving drops the chain back to the ordinary
-            // batch windows in place.  The flag off (=0): today's shapes - one row, --batch-mtp's two.
+            // keep or verify in the context and the window's free rows), rc1's shape - one draft a slot, --batch-mtp's
+            // two rows - while 2..SAGUARO_PIPED_MTP_MAX decode, none above it - a second conversation arriving drops
+            // the chain to the band in place.  (The serial windows run only where SAGUARO_PIPED_MTP's pipelined
+            // groups do not - piped_mtp implies more pipes than one - so the band's width here is one.)  The flag
+            // off (=0): today's shapes - one row, --batch-mtp's two.
             int nlive = 0;
             for (int b = 0; b < (int) bs.size(); ++b)
                 if (bs[(size_t) b].active && !e_hold[(size_t) b]) ++nlive;
             const int chain_w = solo_in_place && batch_mtp
-                    ? strata::program::solo_in_place::chain_width(nlive, solo_s_mtp - 1, piped_mtp_max) : 0;
+                    ? strata::program::solo_in_place::chain_width(nlive, solo_s_mtp - 1, 1, piped_mtp_max) : 0;
             const bool solo_chain = chain_w > 0;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
@@ -18292,14 +18294,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // its rows' slots backed on every stage before the window starts (pad rows: cell 0)
                     // (SAGUARO_PIPED_MTP: a slot's window may also write its drafts' cells; SAGUARO_FAST_LANE: a lane
                     // slot's whole window; SAGUARO_SOLO_IN_PLACE: the group window's draft rows are the width rule's
-                    // - a lone slot's group window is the solo chain, as wide as it scales)
+                    // - a lone slot's group window is the solo chain, the band's SAGUARO_PIPED_MTP_DRAFTS while
+                    // 2..SAGUARO_PIPED_MTP_MAX decode, none above)
                     auto g_need = [&](int t) {
                         const BSlot& sl = bs[(size_t) gm(pick, t)];
                         return sl.p + 2 + (sl.lane ? (int) strata::kernels::kVerifyMaxT
                                                    : piped_mtp
                                                          ? (solo_in_place
                                                                     ? strata::program::solo_in_place::chain_width(
-                                                                              active_total(), solo_s_mtp - 1,
+                                                                              active_total(), solo_s_mtp - 1, pm_drafts,
                                                                               piped_mtp_max)
                                                                     : pm_drafts)
                                                          : 0);
@@ -18346,11 +18349,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                             }
                         }
                         const bool pm_on = strata::program::batch_groups::piped_mtp_on(active_total(), piped_mtp_max);
-                        // SAGUARO_SOLO_IN_PLACE (default on; PLAN-solo-mode-flag): the same one rule as the serial
-                        // windows - a lone slot's group window carries the solo chain, the width scaled with the
-                        // active slots down to none at SAGUARO_PIPED_MTP_MAX; the flag off: SAGUARO_PIPED_MTP_DRAFTS
+                        // SAGUARO_SOLO_IN_PLACE (default on; PLAN-solo-mode-flag-2): the same one rule as the serial
+                        // windows - a lone slot's group window carries the solo chain, SAGUARO_PIPED_MTP_DRAFTS a
+                        // window while 2..SAGUARO_PIPED_MTP_MAX decode (rc1's shape), none above it, where the
+                        // groups leave the draft path (pm_on); the flag off: SAGUARO_PIPED_MTP_DRAFTS throughout
                         const int lay_drafts = solo_in_place
-                                ? strata::program::solo_in_place::chain_width(active_total(), solo_s_mtp - 1,
+                                ? strata::program::solo_in_place::chain_width(active_total(), solo_s_mtp - 1, pm_drafts,
                                                                               piped_mtp_max)
                                 : pm_drafts;
                         G.lay = any_lane ? strata::program::fast_lane::layout(0, GS, act, lane_left, lane_src, nd, xs,
