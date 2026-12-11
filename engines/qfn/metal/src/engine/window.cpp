@@ -2041,7 +2041,9 @@ bool Window::commit_rows(const int* keep, std::string& err) {
         // own count with one.  The rejected draft rows enter neither the PLE history nor the GDN fold
         int n = g.n;
         if (keep != nullptr) {
-            if (g.bix < 0 || g.bix >= MAXT) { err = "metal window: commit_rows: no such batch slot"; return false; }
+            // keep is the host's accepted prefix per batch slot, one entry a slot: g.bix is the slot's index in
+            // bslot_, so that is the bound (MAXT is the window's row count, not the slot count)
+            if (g.bix < 0 || g.bix >= (int) bslot_.size()) { err = "metal window: commit_rows: no such batch slot"; return false; }
             n = keep[g.bix];
             if (n < 1 || n > g.n) {
                 err = "metal window: commit_rows: the accepted prefix is outside its slot's rows";
