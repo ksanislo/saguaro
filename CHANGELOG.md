@@ -30,6 +30,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Fixed: a long saved chat that came back while another one was answering could crash the engine** (rc2 to rc4).
 - **A request without memory for its slot waits for room** instead of failing when others run.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
+- **An agent's next question no longer makes the whole conversation be read again.** Agents (opencode, Hermes) send the chat back with
+  the answer re-written - the reasoning left out, a tool call's arguments in another order - and the tokens stopped matching, so a long
+  conversation was read from the start every turn: 48 s to the first token at 262K tokens, against 0.27 s when they matched. The answer
+  the model actually wrote is put back where the client's spelling was, and the first token comes as fast as an unchanged chat's.
 
 #### Since 1.3.5 (rc1, 2026-12-10)
 
