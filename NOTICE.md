@@ -36,6 +36,16 @@ data/draft_vocab_qwen4.bin is their terminal/data/draft_vocab.bin (the curated 1
 9fb8d0ce0); MIT License, Copyright (c) the PolyStrata contributors -
 https://github.com/simplexai-labs/PolyStrata. The kernel files name their source at the top.
 
+Strata (DFlash2 speedups, engines/qfn): include/strata/spec/suffix_copy.hpp and the copy-ahead skip in
+src/program/generate.cpp port Strata's 7afbfa4 (PR #9326, the lossless suffix copy-ahead DFlash2 skip), and
+include/strata/spec/dflash2_vocab_band.hpp, df2_topk_band in src/kernels/cuda/dflash2.cu and the band path in
+src/core/dflash2.cpp port Strata's 2824b77 (the dynamic restricted Qwen4 vocabulary band with its mid-vocab
+fallback); the opt-in SAGUARO_DF2_FASTDRAFT mode. The two commits are the PR's FITQ-independent pair, ported
+onto this tree's DFlash2 drafter (Strata is MIT; the credit above covers their code). The copy-ahead gate and
+the band's algorithm are adapted from GPTware TensorFold (Copyright 2026 GPTware / TensorFold contributors,
+Apache License 2.0); the ported files and their unit tests (src/spec/suffix_copy_test.cpp,
+tests/core/dflash2_vocab_band_test.cpp) name their source at the top.
+
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
 
