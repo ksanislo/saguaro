@@ -86,4 +86,10 @@ failed page and the /health error carry "the model's tokenizer needs a Python pa
 tokenizer-package check (jesdga95/basalt 5c135698f - the tokenizer's packages fail the model's checks, not the
 first request; MIT License, Copyright (c) 2026 Jesús Gulfo).
 
+Qwen3.8-Flash-Next's DFlash2 and DMTP drafters load on SAGUARO_PRIMARY_DEVICE, not device 0
+(engines/qfn's src/program/generate.cpp), following Strata PR #9240 (Stickman803 - on a host whose primary is
+not device 0 the drafter would otherwise read the verifier's taps across devices, an access violation right
+after the first verify window; MIT License, Copyright (c) the Strata contributors -
+https://github.com/Niko1221/Strata).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

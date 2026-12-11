@@ -6995,13 +6995,20 @@ int main(int argc, char** argv) {
                               : multi_gpu || o.batch > 0 || o.serve ? "it is for one card and the CLI run (not --serve, --batch or a layer split) in this build"
                               : o.draft_model.empty() ? "it needs --draft-model PACK (tools/dflash2_pack.py)" : nullptr;
             if (why == nullptr) {
-                if (df2.load(o.draft_model, 0, err)) {
+                // Strata #9240 (upstream-bugs-1211): the drafter loads where the verifier's taps are - the primary
+                // device - not on device 0.  A SAGUARO_PRIMARY_DEVICE != 0 run put the pack and the drafter's
+                // buffers on CUDA0 while df2.prepare(ver.tap_dev()) hands it the primary's taps: the drafter read
+                // them across devices, an access violation right after the first verify window.  Unset primary = 0,
+                // so the default and the one-card path are unchanged; a layer split with a non-zero primary is
+                // refused above and DFlash2 is refused on a split, so this is the one-card path.
+                if (df2.load(o.draft_model, primary_device, err)) {
                     use_df2 = true;
                     // Per card class, from the measured A/Bs (notes-dflash2-p1.md): on Strix Halo a window of 5 is the agent-safe pick (cap 6 ties on
                     // agent prompts); a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
                     // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
+                    // (#9240 too: the card class is the one the drafter runs on - the primary.)
                     cudaDeviceProp dp{};
-                    if (cudaGetDeviceProperties(&dp, 0) == cudaSuccess) {
+                    if (cudaGetDeviceProperties(&dp, primary_device) == cudaSuccess) {
 #if defined(SAGUARO_USE_HIP)
                         const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
 #else
@@ -7041,8 +7048,10 @@ int main(int argc, char** argv) {
             if (why == nullptr) {
                 const char* fw = std::getenv("SAGUARO_DMTP_FULL_WINDOW");   // the full-attention layer's window (default the sliding layers')
                 // PLAN-bl36: on a layer split the drafter lives on the last stage's card (it holds the head, as
-                // the MTP does, and the tap gather staging is allocated there); one card keeps CUDA0
-                const int dm_dev = multi_gpu && last_st ? last_st->dev : 0;
+                // the MTP does, and the tap gather staging is allocated there); one card keeps the primary
+                // (SAGUARO_PRIMARY_DEVICE - Strata #9240's literal-0 class as in df2.load above: the taps
+                // dm.prepare(ver.tap_dev()) reads are the primary's; unset primary = 0, unchanged)
+                const int dm_dev = multi_gpu && last_st ? last_st->dev : primary_device;
                 if (dm.load(o.draft_model, dm_dev, fw != nullptr ? std::atoi(fw) : 2048, err)) use_dm = true;
                 else std::fprintf(stderr, "saguaro generate: --draft dmtp: %s. The MTP drafts instead.\n", err.c_str());
             } else {
