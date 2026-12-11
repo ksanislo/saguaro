@@ -68,4 +68,10 @@ consistency fix (jesdga95/basalt 2bf7cb03, PR #1580 - the gate family built on t
 gate paths; MIT License, Copyright (c) 2026 Jesús Gulfo), behind the SAGUARO_GR_EXPF_GATES build option (default
 off): engines/qfn's src/kernels/cuda/fused_gr.cu and src/kernels/cuda/cvec.cu.
 
+A layer split's later cards price their post-cache workspace as its own line and refuse at start when it leaves no
+room for a single expert slot (engines/qfn's src/program/generate.cpp, SAGUARO_SPLIT_POSTCACHE_MIB), following
+Basalt's StagePostCache split-budget work (jesdga95/basalt dd152e485 / d1ce85075 - the later stages' post-cache
+allocations priced from exact sizing instead of filling the card to the reserve and failing after model load;
+MIT License, Copyright (c) 2026 Jesús Gulfo).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

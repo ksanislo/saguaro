@@ -5743,6 +5743,16 @@ int main(int argc, char** argv) {
     // estimate).  Allocated after the caches, so kept out of them.
     const int64_t kPipeWindowMib = o.pipeline_windows > 0 ? 160 : 0;
     const int64_t kPipeSnapMib = o.pipeline_windows >= 2 ? 96 : 0;   // ~3 MiB per GDN layer, twice, ~15 layers
+    // upstream-bugs-1211 (Basalt's StagePostCache, split_budget.hpp - dd152e485/d1ce85075): a later card's
+    // POST-CACHE workspace as its own priced line, beside the window buffers above.  What a later card allocates
+    // after its cache is sized and the window line does not cover: the first-use window captures' own growth
+    // (#2192 measured a batch window's capture taking ~100 MiB from a card that started it at 153 MiB free and
+    // falling to 52 - the first window then never finished), the batch windows' graphs and the sampler scratch.
+    // SAGUARO_SPLIT_POSTCACHE_MIB changes it; 0 keeps the old shape (the windows' line alone).
+    const int64_t kPostCacheMib = [] {
+        const char* v = std::getenv("SAGUARO_SPLIT_POSTCACHE_MIB");
+        return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 96;
+    }();
     auto gdn_snapshot_bytes = [&](const strata::core::SessionState& s0) -> size_t {
         return (size_t) s0.gdn_alloc * ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                         (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) * sizeof(float);
@@ -5796,7 +5806,7 @@ int main(int argc, char** argv) {
         const int64_t pf = search && split_own_auto && !place_with_reserve ? 0 : split_pf_mib;
         const int64_t base_reserve =
             later && o.vram_reserve_later_mib >= 0 ? o.vram_reserve_later_mib : o.vram_reserve_mib;
-        const int64_t reserve = (base_reserve + pf + (later ? kWindowMib : kPipeSnapMib) +
+        const int64_t reserve = (base_reserve + pf + (later ? kWindowMib + kPostCacheMib : kPipeSnapMib) +
                                  kPipeWindowMib + (drafter ? kDrafterMib : 0)) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
@@ -8642,7 +8652,8 @@ int main(int argc, char** argv) {
         GpuStage& st = *stp;
         const auto& lay = strata::kernels::cpu::expert_layout();
         // the drafter and the head are already allocated by now (they load above, before this), so what is left
-        // to hold back is the windows - and `free_b` has already lost the drafter.
+        // to hold back is the windows, the post-cache workspace and the reserve - and `free_b` has already lost
+        // the drafter.
         int64_t room = stage_room(st.dev, true, false);
         // the last stage: the drafter's head and logits (and the slot drafters') bind there after this cache is sized
         if (&st == last_st && !o.mtp.empty() && !mtp_first && st.head.loaded()) {
@@ -8660,6 +8671,24 @@ int main(int argc, char** argv) {
             cudaMemGetInfo(&fb, &tb);
             std::fprintf(stderr, "saguaro generate: layer split, CUDA%d: %.2f GiB free of %.2f, room for experts %.2f GiB\n",
                          st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, (double) room / 1073741824.0);
+        }
+        // upstream-bugs-1211 (Basalt's fail-fast, split_budget.hpp): refuse HERE when the reserve, the windows
+        // and the priced post-cache workspace leave no room for a single expert slot - naming the card, the free
+        // VRAM, what the workspace is and what makes room - instead of sizing an empty cache and failing at the
+        // open (the old "no room" line, after the profile fill's bookkeeping).
+        if (room <= 0) {
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "saguaro generate: layer split, CUDA%d: refusing to start - the reserve, the "
+                                 "verify window and the post-cache workspace its first-use window captures run on "
+                                 "(%lld MiB; SAGUARO_SPLIT_POSTCACHE_MIB) leave no room for a single expert slot "
+                                 "(%.2f GiB free of %.2f). To make room: a smaller --max-context (the session, "
+                                 "mostly its KV cache, grows with it), images off the GPU (setup: --vision no), a "
+                                 "smaller --vram-reserve-later-mib, or close other programs that use the GPU\n",
+                         st.dev, (long long) (kWindowMib + kPostCacheMib), (double) fb / 1073741824.0,
+                         (double) tb / 1073741824.0);
+            return 1;
         }
         std::vector<int64_t> sized;
         int64_t used = 0;
