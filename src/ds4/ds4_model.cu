@@ -13594,6 +13594,26 @@ struct Model::Impl {
             run_nodes(J2, f);
             return;
         }
+        // (SAGUARO_DS4_LANE_LPT: the flow's ticket order is entry-major, and an entry of n tokens runs n
+        //  times a 1-token entry's job - a long job landing in the middle of the wave stretches the
+        //  batch's span while the workers around it run dry (the C8 shape line read 40/17/14/28
+        //  quartiles of the span against a 25-each ideal).  The longest jobs first - the entries by
+        //  their token count, the ties in their order - the same arithmetic, the same slots and sums
+        //  (the ord mechanism's own contract), the span the makespan of a better schedule.  On by
+        //  default, bit for bit; SAGUARO_DS4_LANE_LPT=0 the entry order as it was.  A lookahead's own
+        //  order keeps precedence: its early entries compute while their SSD reads land.)
+        int lpt[kSlots];
+        if (ord == nullptr && ne > 1 && ne <= kSlots) {
+            static const bool lpt_on = [] {
+                const char* v = saguaro_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
+        }
         alignas(64) FlowCnt fc[kSlots];
         for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed);
         std::function<void(int)> f[4];
@@ -13725,6 +13745,26 @@ struct Model::Impl {
         if (!flow || ne > kSlots) {
             run_steps();
             return;
+        }
+        // (SAGUARO_DS4_LANE_LPT: the flow's ticket order is entry-major, and an entry of n tokens runs n
+        //  times a 1-token entry's job - a long job landing in the middle of the wave stretches the
+        //  batch's span while the workers around it run dry (the C8 shape line read 40/17/14/28
+        //  quartiles of the span against a 25-each ideal).  The longest jobs first - the entries by
+        //  their token count, the ties in their order - the same arithmetic, the same slots and sums
+        //  (the ord mechanism's own contract), the span the makespan of a better schedule.  On by
+        //  default, bit for bit; SAGUARO_DS4_LANE_LPT=0 the entry order as it was.  A lookahead's own
+        //  order keeps precedence: its early entries compute while their SSD reads land.)
+        int lpt[kSlots];
+        if (ord == nullptr && ne > 1 && ne <= kSlots) {
+            static const bool lpt_on = [] {
+                const char* v = saguaro_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
         }
         alignas(64) FlowCnt fc[kSlots];
         for (int j = 0; j < ne; ++j)
@@ -13882,6 +13922,26 @@ struct Model::Impl {
         if (!flow || ne > kSlots) {
             run_steps();
             return;
+        }
+        // (SAGUARO_DS4_LANE_LPT: the flow's ticket order is entry-major, and an entry of n tokens runs n
+        //  times a 1-token entry's job - a long job landing in the middle of the wave stretches the
+        //  batch's span while the workers around it run dry (the C8 shape line read 40/17/14/28
+        //  quartiles of the span against a 25-each ideal).  The longest jobs first - the entries by
+        //  their token count, the ties in their order - the same arithmetic, the same slots and sums
+        //  (the ord mechanism's own contract), the span the makespan of a better schedule.  On by
+        //  default, bit for bit; SAGUARO_DS4_LANE_LPT=0 the entry order as it was.  A lookahead's own
+        //  order keeps precedence: its early entries compute while their SSD reads land.)
+        int lpt[kSlots];
+        if (ord == nullptr && ne > 1 && ne <= kSlots) {
+            static const bool lpt_on = [] {
+                const char* v = saguaro_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
         }
         alignas(64) FlowCnt fc[kSlots];
         for (int j = 0; j < ne; ++j)
@@ -18965,14 +19025,20 @@ struct Model::Impl {
                 if (ahead_order && !ahead_for.empty() && ahead_for[(size_t) li] == next && ents.size() > 1 &&
                     ents.size() <= (size_t) (kWin * kPicks)) {
                     const uint8_t* fa = ahead_fl.data() + (size_t) li * 1024;
-                    int n = 0;
-                    for (int pass = 0; pass < 2; ++pass)
+                    int n = 0, n_early = 0;
+                    for (int pass = 0; pass < 2; ++pass) {
                         for (size_t q = 0; q < ents.size(); ++q) {
                             const int e = ents[q].e;
                             const bool early = !file_read(l, e) || (fa[e] & 8) != 0;
                             if (early == (pass == 0)) ord[n++] = (int) q;
                         }
-                    po = ord;
+                        if (pass == 0) n_early = n;   // (the early pass done: n is its count)
+                    }
+                    // (a batch all early or all late orders nothing - its ord is the identity - and an
+                    //  order passed at all, even the identity, holds the lane's longest-jobs-first sort
+                    //  off the batch, so a fully RAM-resident host, every entry early every layer, never
+                    //  ran that sort: pass the order only where it says something, a mix)
+                    if (n_early > 0 && n_early < (int) ents.size()) po = ord;
                 }
                 if (!ents.empty()) {
                     const double tc = now_ms();
