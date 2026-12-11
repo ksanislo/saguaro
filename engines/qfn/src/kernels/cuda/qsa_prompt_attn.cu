@@ -109,6 +109,22 @@ __device__ __forceinline__ void pv_frags_hl(const float* P, int ld, int gid, int
     f = __half22float2(h[2]); ah[3] = pack_h2(p02 - f.x, p03 - f.y);
 }
 
+// G = 8 (kHL), the Turing p2 layout: the same A fragment from row gid's (even, odd) cell pairs - qA the pair of
+// cells cA, cA + 1, qB that of cB, cB + 1 (both even) - the fragments pv_frags_hl builds, read as p2 stores them
+#if !STRATA_PA_SM80
+__device__ __forceinline__ void pv_frags_hl2(float2 qA, float2 qB, float w0, float w1, float w2, float w3,
+                                             uint32_t* ah) {
+    const float p00 = qA.x * w0, p01 = qA.y * w1;
+    const float p02 = qB.x * w2, p03 = qB.y * w3;
+    ah[0] = pack_h2(p00, p01);
+    ah[2] = pack_h2(p02, p03);
+    const __half2* h = reinterpret_cast<const __half2*>(ah);
+    float2 f;
+    f = __half22float2(h[0]); ah[1] = pack_h2(p00 - f.x, p01 - f.y);
+    f = __half22float2(h[2]); ah[3] = pack_h2(p02 - f.x, p03 - f.y);
+}
+#endif
+
 // KV_MODE 1: int8 codes + fp16 scale per 64 values. KV_MODE 0: fp16 values (scales 1).
 // KV_MODE 3 (hybrid K8V4): K as mode 1, V as mode 0 - the row's q4_0 blocks are dequantized to fp16 at
 // gather, so everything downstream of the load is the mode-0 V path; the caller un-rotates the output.
@@ -547,12 +563,12 @@ struct Smem2 {
 };
 // Turing (register staging): one stage - the next chunk's pieces wait in registers until this chunk's p.v is done -
 // and the q.k partials of cell group nt (8 cells) in the 512 bytes of the warp's own K slice that held those cells
-// (read by then), so a block takes ~19.7 KB and three fit a Turing SM (one did, at 45.6 KB: four warps on four
+// (read by then), so a block takes ~20.2 KB and three fit a Turing SM (one did, at 45.6 KB: four warps on four
 // schedulers, every latency exposed)
 struct Smem2T {
     int8_t kv[1][4][2][CH2][64];
     float sc[1][4][2][CH2];
-    float p[QR][CH2 + 1];
+    float2 p2[QR][CH2 / 2 + 4];   // the chunk's probabilities as (even, odd) cell pairs: p.v's 64-bit loads, rows 4 pairs apart, are conflict-free
     float qmax[4];
     float alpha[16];
     float lsum[16];
@@ -594,7 +610,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
 #else
     Smem2T& S = *reinterpret_cast<Smem2T*>(smem_raw);
     // the partial of (row r, cell c) of warp w: cell group c / 8's 512 bytes of w's K slice, [row][cell % 8]
-#define PA2_PART(w, r, c) reinterpret_cast<const float*>(&S.kv[0][w][0][0][0])[((c) >> 3) * 128 + (r) * 8 + ((c) & 7)]
+    // (row r's 8 cells rotated by the group, so the softmax's reads of four groups at once hit 32 different banks)
+#define PA2_PART(w, r, c) reinterpret_cast<const float*>(&S.kv[0][w][0][0][0])[((c) >> 3) * 128 + (r) * 8 + ((((c) & 7) + ((c) >> 3)) & 7)]
 #endif
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
@@ -733,11 +750,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
 #else
             __syncwarp();   // every lane has read the group's cells: their 512 bytes take its partials
             float* pp = reinterpret_cast<float*>(&S.kv[0][warp][0][0][0]) + nt * 128;
-            pp[gid * 8 + 2 * tig] = tg[0] * s0;
-            pp[gid * 8 + 2 * tig + 1] = tg[1] * s1;
+            const int o0 = (2 * tig + nt) & 7, o1 = (2 * tig + 1 + nt) & 7;   // PA2_PART's rotation
+            pp[gid * 8 + o0] = tg[0] * s0;
+            pp[gid * 8 + o1] = tg[1] * s1;
             if constexpr (!kHL) {
-            pp[(gid + 8) * 8 + 2 * tig] = tg[2] * s0;
-            pp[(gid + 8) * 8 + 2 * tig + 1] = tg[3] * s1;
+            pp[(gid + 8) * 8 + o0] = tg[2] * s0;
+            pp[(gid + 8) * 8 + o1] = tg[3] * s1;
             }
 #endif
         }
@@ -758,12 +776,22 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
             const float m_old = S.mrow[r];
             const float m_new = fmaxf(m_old, mx);
             float sum = 0.0f;
+#if STRATA_PA_SM80
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
                 S.p[r][sub * 4 + j] = e;
                 sum += e;
             }
+#else
+            float e4[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                e4[j] = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
+                sum += e4[j];
+            }
+            *reinterpret_cast<float4*>(&S.p2[r][sub * 2]) = make_float4(e4[0], e4[1], e4[2], e4[3]);
+#endif
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
             __syncwarp();
@@ -790,6 +818,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                 const float w0 = S.sc[st][warp][1][cA] * vup, w1 = S.sc[st][warp][1][cA + 1] * vup,
                             w2 = S.sc[st][warp][1][cB] * vup, w3 = S.sc[st][warp][1][cB + 1] * vup;
                 uint32_t ah[4], al[4];
+#if STRATA_PA_SM80
                 if constexpr (kHL) {
                     pv_frags_hl(&S.p[0][0], CH2 + 1, gid, cA, cB, w0, w1, w2, w3, ah);
                     (void) al;
@@ -811,6 +840,31 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                     f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
                 }
                 }
+#else
+                if constexpr (kHL) {
+                    pv_frags_hl2(S.p2[gid][cA >> 1], S.p2[gid][cB >> 1], w0, w1, w2, w3, ah);
+                    (void) al;
+                } else {
+                    const float2 qA0 = S.p2[gid][cA >> 1], qA1 = S.p2[gid + 8][cA >> 1];
+                    const float2 qB0 = S.p2[gid][cB >> 1], qB1 = S.p2[gid + 8][cB >> 1];
+                    const float p00 = qA0.x * w0, p01 = qA0.y * w1;
+                    const float p10 = qA1.x * w0, p11 = qA1.y * w1;
+                    const float p02 = qB0.x * w2, p03 = qB0.y * w3;
+                    const float p12 = qB1.x * w2, p13 = qB1.y * w3;
+                    ah[0] = pack_h2(p00, p01);
+                    ah[1] = pack_h2(p10, p11);
+                    ah[2] = pack_h2(p02, p03);
+                    ah[3] = pack_h2(p12, p13);
+                    {
+                        const __half2* h = reinterpret_cast<const __half2*>(ah);
+                        float2 f;
+                        f = __half22float2(h[0]); al[0] = pack_h2(p00 - f.x, p01 - f.y);
+                        f = __half22float2(h[1]); al[1] = pack_h2(p10 - f.x, p11 - f.y);
+                        f = __half22float2(h[2]); al[2] = pack_h2(p02 - f.x, p03 - f.y);
+                        f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
+                    }
+                }
+#endif
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int d = j * 8 + gid;

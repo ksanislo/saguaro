@@ -28,6 +28,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   a long prompt on the T4s (30 to 35-41 tok/s each beside a 29K read); that prompt's first token comes about 1 s later (11.9 to 12.9 s).
 - **Idle chats give their VRAM back to the experts** where experts are missing, and slots use free VRAM before they take any.
 - **A request without memory for its slot waits for room** instead of failing when others run.
+- **The Turing prompt's block scorer spreads over the card on shorter prompts** (from Strata #9295): a CTA took a fixed
+  512 key blocks to score, so a short prompt's few CTAs left the card mostly idle (upstream: 4-36 CTAs on a 72-SM
+  card); the range is now picked per call - the smallest that gives about 4 CTAs per SM of work, 128..512
+  (`SAGUARO_SCORES_THREAD_BR` fixes it). Upstream's Quadro RTX 6000: the scorer 170.6 -> 70.3 ms on a cold 16.5K Qwen4
+  read; the T4 A/B is owed. The scores are the same bits for every range (the parity test covers the new small
+  contexts), and the prompt attention's Turing path takes upstream's conflict-free probability layout - the same bits
+  by construction.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
 
 #### Since 1.3.5 (rc1, 2026-12-10)
