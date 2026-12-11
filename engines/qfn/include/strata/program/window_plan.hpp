@@ -27,7 +27,6 @@ struct Limits {
     int mtp_active_max = 0;     ///< with more conversations than this no slot drafts
     int copy_drafts = 0;        ///< drafts of a window that copies earlier text (--suffix-draft); 0: never
     int copy_active_max = 0;    ///< with more conversations than this no slot copies
-    int chain = 0;              ///< drafts a slot's drafter makes after a window
 };
 
 /// Whether the slots draft while `active` conversations decode.
@@ -38,7 +37,7 @@ inline int64_t cells_ahead(const Limits& lim, int active) {
     if (!drafting(lim, active)) return 2;
     int drafts = active == 1 ? lim.mtp_alone : lim.mtp_shared;
     if (active <= lim.copy_active_max) drafts = std::max(drafts, lim.copy_drafts);
-    return std::max(2, 1 + std::min(drafts, lim.rows - 1) + lim.chain);
+    return std::max(2, 1 + std::min(drafts, lim.rows - 1) + std::max(lim.mtp_alone, lim.mtp_shared));
 }
 
 /// A slot's text, for its copy drafts: what its sessions hold, then the token its next window feeds.

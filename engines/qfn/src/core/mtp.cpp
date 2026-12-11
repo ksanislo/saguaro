@@ -2023,166 +2023,97 @@ bool MtpDrafter::prepare_rounds(int max_T, std::string& err) {
     return true;
 }
 
-bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err) {
-    const OnDevice on_device(device_);
-    if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
-    if (chain_live_ || async_live_ || gate_live_) { err = "mtp: a draft is still in flight"; return false; }
-    const bool cp = coupled_active_;
-    int max_steps = 0;
-    async_t0_ = Clock::now();
-    if (!stage_round(T, tokens, p, a, cp, max_steps, err)) return false;
-    // P125z2 FIX-FIRST 3 + review #12 F1: the epoch is re-read INSIDE the gate (a stale graph is never replayed);
-    // a give-back between stage_round's capture and the gate re-captures outside it and tries again
-    // (refused - every try lost that race: no drafts this round, served as a draftless window; verification is exact)
-    if (max_steps > 0) {
-        const strata::core::HostLaunch hl =
-            host_launch(T, cp, max_steps, [&] { return launch_round_steps(T, cp, max_steps, err); }, err);
-        if (hl == strata::core::HostLaunch::kFailed) return false;
-        if (hl == strata::core::HostLaunch::kRefused) max_steps = 0;
-    }
-    if (max_steps > 0) (void) cudaStreamQuery(cs_);
-    async_steps_ = max_steps;
-    async_live_ = true;
-    return true;
-}
-
-int MtpDrafter::draft_poll(int32_t* drafts, std::string& err, int* n_drafts) {
-    if (!async_live_) return 1;
-    const OnDevice on_device(device_);
-    const cudaError_t q = cudaStreamQuery(cs_);
-    if (q == cudaErrorNotReady) return 0;
-    async_live_ = false;
-    if (q != cudaSuccess) { err = std::string("mtp draft: ") + cudaGetErrorString(q); return -1; }
-    for (int j = 0; j < async_steps_; ++j) drafts[j] = ((volatile int32_t*) h_out_)[j];
-    for (int j = async_steps_; j < max_t_ - 1; ++j) drafts[j] = 0;
-    if (n_drafts) *n_drafts = async_steps_;
-    sure_ = async_steps_;
-    ms_draft += ms_since(async_t0_);
-    ++rounds;
-    return 1;
-}
-
-// PLAN-solo-mode-flag-3: draft()'s gated (min_p) branch, split so a slot's pump never blocks on it.  The launch is
-// the branch's staging + the round alone; the poll is its wait/gate loop one landing at a time and its final stream
-// sync at the chain's end.  The gate rule (a step launches only while its predecessor's probability clears min_p,
-// chain_rule_ honoured the same way), the PLE prefetch order and the tail sync are draft()'s own - a window the
-// caller launches after the 1 can never meet the chain's K/V writes, as after draft()'s return.  The two g_dt/g_mp
-// diagnostics stay with draft(): the gate's phases differ (no waits here), and the slot path never enables them.
+// draft() without the wait: the launch stages the round and launches it, with every step behind it when no draft is
+// gated; the poll takes each draft as it lands, launches the next step while the gate holds, and returns 1 with the last
+// draft in.  The chain's last K/V write may still be landing then: idle() comes before the next round.
 #if !defined(SAGUARO_GPU_METAL)
-bool MtpDrafter::draft_gate_launch(int T, const int32_t* tokens, int64_t p, int a, float min_p, std::string& err) {
+bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, int n_drafts, float min_p, std::string& err) {
     const OnDevice on_device(device_);
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
-    if (chain_live_ || async_live_ || gate_live_) { err = "mtp: a chain is still in flight"; return false; }
+    if (chain_live_ || live_) { err = "mtp: a draft is still in flight"; return false; }
     const bool cp = coupled_active_;
     int max_steps = 0;
-    int Tr = T;
-    gate_t0_ = Clock::now();
-    if (!stage_round(Tr, tokens, p, a, cp, max_steps, err)) return false;
-    SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
-    gate_do_ple_ = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
-    gate_pss_ = pss;
-    gate_ple_prev_[0] = gate_do_ple_ ? pss->ple_prev[0] : 0;
-    gate_ple_prev_[1] = gate_do_ple_ ? pss->ple_prev[1] : 0;
-    gate_min_p_ = min_p;
-    gate_max_ = max_steps;
-    gate_n_ = 0;
-    gate_last_pj_ = 0.0;
-    if (max_steps <= 0) { gate_live_ = false; gate_done_n_ = 0; return true; }
-    // FIX-FIRST 3 + review #12 F1 (host_launch), as draft()'s gated branch: the round alone here; the steps follow
-    // one by one in draft_gate_poll (refused: no drafts this round, the window is served draftless - verification exact)
+    live_t0_ = Clock::now();
+    if (!stage_round(T, tokens, p, a, cp, max_steps, err)) return false;
+    live_pss_ = ple_ss_ ? ple_ss_ : ss_;
+    live_ple_ = live_pss_ != nullptr && live_pss_->ple.ready() && live_pss_->ple.table != nullptr;
+    live_ple_prev_[0] = live_ple_ ? live_pss_->ple_prev[0] : 0;
+    live_ple_prev_[1] = live_ple_ ? live_pss_->ple_prev[1] : 0;
+    live_min_p_ = min_p;
+    live_max_ = std::min(max_steps, n_drafts);
+    live_launched_ = min_p > 0.0f || chain_rule_ ? 1 : live_max_;
+    live_n_ = 0;
+    live_p_ = 1.0f;
+    live_polls_ = 0;
+    live_ended_ = live_max_ <= 0;
+    live_ = true;
+    if (live_ended_) return true;
     const strata::core::HostLaunch hl =
-        host_launch(Tr, cp, max_steps, [&] { return launch_round_steps(Tr, cp, 1, err); }, err);
-    if (hl == strata::core::HostLaunch::kFailed) return false;
-    if (hl == strata::core::HostLaunch::kRefused) { gate_live_ = false; gate_done_n_ = 0; return true; }
-    gate_prefetch_ple(tokens[a]);   // draft()'s gated branch prefetches the accepted row's token right after the round
-    gate_done_n_ = -1;              // launch (the steps' prefetches follow in draft_gate_poll); the chain is identical
-    gate_live_ = true;
+        host_launch(T, cp, max_steps, [&] { return launch_round_steps(T, cp, live_launched_, err); }, err);
+    if (hl == strata::core::HostLaunch::kFailed) { live_ = false; return false; }
+    if (hl == strata::core::HostLaunch::kRefused) { live_ended_ = true; return true; }   // (no drafts this round)
+    (void) cudaStreamQuery(cs_);
+    live_prefetch_ple(tokens[a]);
     return true;
 }
 
-int MtpDrafter::draft_gate_poll(int32_t* drafts, int* n_drafts, std::string& err) {
-    if (!gate_live_) {
-        if (gate_done_n_ >= 0) {   // the launch ended without a chain (nothing to draft / refused): done, no drafts
-            gate_done_n_ = -1;
-            for (int j = 0; j < max_t_ - 1; ++j) drafts[j] = 0;
-            if (n_drafts) *n_drafts = 0;
-            sure_ = 0;
-            ms_draft += ms_since(gate_t0_);
-            ++rounds;
-        }
-        return 1;
-    }
+int MtpDrafter::draft_poll(int32_t* drafts, int* n_drafts, std::string& err) {
+    if (!live_) return 1;
     const OnDevice on_device(device_);
-    bool ended = false;
-    float pj = 0.0f;
-    while (gate_n_ < gate_max_) {
-        if (((volatile int32_t*) h_out_)[gate_n_] < 0) break;   // the next output has not landed: in flight
-        drafts[gate_n_] = ((volatile int32_t*) h_out_)[gate_n_];
-        pj = ((volatile float*) h_prob_)[gate_n_];
-        gate_last_pj_ = pj;
-        ++gate_n_;
-        if (gate_n_ >= gate_max_) { ended = true; break; }   // the steps ran out (draft()'s loop ends at j == max_steps)
-        if (!(chain_rule_ ? chain_rule_(gate_n_ - 1, pj) : pj >= gate_min_p_)) { ended = true; break; }
-        bool stale = false;   // draft()'s step launch: the staleness check INSIDE the gate (P125z2 FIX-FIRST 3)
-        {
+    while (!live_ended_ && ((volatile int32_t*) h_out_)[live_n_] >= 0) {
+        drafts[live_n_] = ((volatile int32_t*) h_out_)[live_n_];
+        live_p_ = ((volatile float*) h_prob_)[live_n_];
+        live_prefetch_ple(drafts[live_n_]);
+        ++live_n_;
+        if (live_n_ >= live_max_) {
+            if (chain_rule_) (void) chain_rule_(live_n_ - 1, live_p_);   // (the rule sees a full chain's last draft)
+            live_ended_ = true;
+        } else if (live_n_ >= live_launched_) {
+            if (!(chain_rule_ ? chain_rule_(live_n_ - 1, live_p_) : live_p_ >= live_min_p_)) { live_ended_ = true; break; }
             strata::core::HostGateGuard hg(st_.host_gate);
-            if (host_graphs_stale()) stale = true;
-            else if (cudaGraphLaunch(coupled_active_ ? step_exec_c_[gate_n_] : step_exec_[gate_n_], cs_) != cudaSuccess) {
+            if (host_graphs_stale()) { live_ended_ = true; break; }   // the host copies moved: the drafts so far
+            if (cudaGraphLaunch(coupled_active_ ? step_exec_c_[live_n_] : step_exec_[live_n_], cs_) != cudaSuccess) {
                 err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
-                gate_live_ = false;
+                live_ = false;
                 return -1;
             }
+            ++live_launched_;
+            (void) cudaStreamQuery(cs_);
         }
-        if (stale) { ended = true; break; }   // the host copies moved: stop with what we have (draft()'s break)
-        gate_prefetch_ple(drafts[gate_n_ - 1]);
     }
-    if (!ended) {   // in flight: a stream error here would leave the gate waiting forever (draft()'s spin breaks on one)
+    if (!live_ended_) {
+        if ((++live_polls_ & 1023u) != 0) return 0;   // (a stream query costs more than a look at the mapped word)
         const cudaError_t q = cudaStreamQuery(cs_);
-        if (q != cudaSuccess && q != cudaErrorNotReady) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(q);
-            gate_live_ = false;
-            return -1;
-        }
-        return 0;
-    }
-    if (chain_rule_ && gate_n_ >= gate_max_) (void) chain_rule_(gate_n_ - 1, gate_last_pj_);   // the last step of a full chain
-    gate_prefetch_ple(drafts[gate_n_ - 1]);
-    // draft()'s final sync: the chain's tail (the last launched graphs' write-backs) lands before the caller's next
-    // window - the ordering draft()'s return gave, now given by the 1
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-        err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-        gate_live_ = false;
+        if (q == cudaErrorNotReady || (q == cudaSuccess && ((volatile int32_t*) h_out_)[live_n_] >= 0)) return 0;
+        err = std::string("mtp draft: ") + (q == cudaSuccess ? "the round ended without its draft" : cudaGetErrorString(q));
+        live_ = false;
         return -1;
     }
-    for (int j = gate_n_; j < max_t_ - 1; ++j) drafts[j] = 0;
-    if (n_drafts) *n_drafts = gate_n_;
-    sure_ = gate_n_ > 0 && !chain_rule_ && gate_last_pj_ < gate_min_p_ ? gate_n_ - 1 : gate_n_;
-    ms_draft += ms_since(gate_t0_);
+    for (int j = live_n_; j < max_t_ - 1; ++j) drafts[j] = 0;
+    *n_drafts = live_n_;
+    sure_ = live_n_ > 0 && !chain_rule_ && live_p_ < live_min_p_ ? live_n_ - 1 : live_n_;
+    ms_draft += ms_since(live_t0_);
     ++rounds;
-    gate_live_ = false;
+    live_ = false;
     return 1;
 }
 
-void MtpDrafter::gate_prefetch_ple(int32_t tok) {
-    if (!gate_do_ple_ || tok < 0) return;
+void MtpDrafter::live_prefetch_ple(int32_t tok) {
+    if (!live_ple_ || tok < 0) return;
     uint32_t rows16[strata::kernels::PLE_N_HEADS];
-    strata::kernels::ngram_rows(&tok, gate_ple_prev_, 1, gate_pss_->ple.consts, rows16);
-    gate_ple_prev_[0] = gate_ple_prev_[1];
-    gate_ple_prev_[1] = tok;
-    gate_pss_->ple.table->prefetch_rows(rows16);
+    strata::kernels::ngram_rows(&tok, live_ple_prev_, 1, live_pss_->ple.consts, rows16);
+    live_ple_prev_[0] = live_ple_prev_[1];
+    live_ple_prev_[1] = tok;
+    live_pss_->ple.table->prefetch_rows(rows16);
 }
 #else
-// Metal: the gated chain's only caller is the pipelined groups, which need a layer split - a Mac is one device, so
-// the path never runs here (n_pipe == 1).  The stubs keep the link whole; reaching one would be a caller bug, named.
-bool MtpDrafter::draft_gate_launch(int, const int32_t*, int64_t, int, float, std::string& err) {
-    err = "mtp: the gated chain launch is not the Metal path's";
+// The Mac's batch slots draft nothing (the engine turns their drafters off at start).
+bool MtpDrafter::draft_launch(int, const int32_t*, int64_t, int, int, float, std::string& err) {
+    err = "mtp: the Mac's batch slots do not draft";
     return false;
 }
-int MtpDrafter::draft_gate_poll(int32_t*, int*, std::string& err) {
-    err = "mtp: the gated chain poll is not the Metal path's";
-    return -1;
-}
-void MtpDrafter::gate_prefetch_ple(int32_t) {}
+int MtpDrafter::draft_poll(int32_t*, int*, std::string&) { return 1; }
+void MtpDrafter::live_prefetch_ple(int32_t) {}
 #endif
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
@@ -2206,7 +2137,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 #endif
     const OnDevice on_device(device_);
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
-    if (chain_live_ || async_live_ || gate_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
+    if (chain_live_ || live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
     const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
     int max_steps = 0;
     const Clock::time_point t0 = Clock::now();

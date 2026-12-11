@@ -22,7 +22,6 @@ Limits limits() {
     l.mtp_active_max = 4;
     l.copy_drafts = 4;
     l.copy_active_max = 1;
-    l.chain = 2;
     return l;
 }
 const int32_t kDrafts[4][3] = {{20, 21, 22}, {30, 31, 32}, {40, 41, 42}, {50, 51, 52}};

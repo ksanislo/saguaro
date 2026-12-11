@@ -77,7 +77,7 @@ this section is the feature list — every feature, switch and behaviour, how it
   (≤ `_MAX` segments per read, default 4, kept 2..16); `_FAST` (512) treats a short read as urgent;
   `_DECODE_WINDOWS` (2): while slots decode beside the reads, decoding takes turns for N windows between read
   boundaries (`_DECODE_SHARE` 0.3, bounded by `_DECODE_MAX_MS` / `_DRAIN_MS`) — SETTINGS.md.
-- **Fast lane** — `SAGUARO_FAST_LANE` (needs `SAGUARO_PIPED_MTP`): a read of at most `_FAST_LANE_MAX` (96) tokens
+- **Fast lane** — `SAGUARO_FAST_LANE` (default on with one group of slots): a read of at most `_FAST_LANE_MAX` (96) tokens
   runs through its group's windows as all-kept rows, so a short request decodes from the next window; the limit is
   context-aware past the max (rows × measured lane ms/row under the prompt's share) `339c7d360` — SETTINGS.md.
 - **Pipelined MTP across slots** — `SAGUARO_PIPED_MTP`: a group's window carries each live slot's token plus its MTP

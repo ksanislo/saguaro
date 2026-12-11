@@ -4865,230 +4865,6 @@ void Verifier::note_never_rang(int64_t layer, cudaError_t q) const {
                  q == cudaSuccess ? "graph finished" : cudaGetErrorString(q));
 }
 
-bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
-                         std::string& err) {
-    int rows[8] = {};
-    for (int t = 0; t < S && t < 8; ++t) rows[t] = t;
-    return run_slot_rows(rows, S, tokens, pos, pool, user, out, err);
-}
-
-bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
-                             void* user, int32_t* out, std::string& err) {
-#if defined(SAGUARO_GPU_METAL)
-    // one window over the slots' rows, each row its slot's own K/V and state (greedy picks, as the solo window's)
-    (void) pool; (void) user;
-    if (S < 1 || S > 8) { err = "verify: batch window size out of range"; return false; }
-    last_batch_ = true;
-    last_t_ = S;
-    for (int t = 0; t < S; ++t) {
-        last_rows_[t] = rows[t];
-        last_pos_b_[t] = pos[t];
-        last_tokens_[t] = tokens[t];
-    }
-    if (!strata::metal_engine::window_run_rows(metal_, rows, S, tokens, pos, out, err)) return false;
-    ++windows;
-    return true;
-#endif
-    using namespace strata::kernels;
-    const OnDevice on_device(device_);
-    const ModelGeometry& g = *g_;
-    if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    {   // P125z2: the batch window's rows write the slots' host copies - enqueue inside their pools' gates
-        const HostGateSet gates = host_gates_rows(rows, S);
-        HostGateSet::Guard gate_guard(gates);   // FIX-FIRST 3: refuse a graph a give-back moved since stage_batch
-        if (host_epoch_stale()) { err = "verify: the batch window found the host copies re-registered since capture"; return false; }
-        const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
-        if (le != cudaSuccess) {
-            // P124w: name the failed launch's window too (a sticky context error surfaces here as well)
-            std::fprintf(stderr, "saguaro verify: %s failed to launch (%s)\n", bwindow_note(S, rows, pos).c_str(),
-                         cudaGetErrorString(le));
-            err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
-            return false;
-        }
-    }
-    (void) cudaStreamQuery(cs_);
-    volatile uint32_t* const seq = h_seq_;
-    volatile uint32_t* const flag = h_flag_;
-    const int64_t steps = le_ - lb_;
-    // #646: a stage whose every expert is resident plans on the device and raises no host doorbells, so the
-    // per-layer spin below has nothing to wait for: without the PLE flag the graph finishes with the ring silent
-    // ("verify batch: layer K never rang (graph finished)" - K is that stage's first layer), and with it the graph
-    // sits on the PLE wait until the 20 s timeout.  As run() does: raise the PLE flag the graph's first wait reads,
-    // let the graph run to the end, and skip the host's per-layer service (there is nothing to serve).
-    // #646 + #871: the skip is per-window (ar_on), not per-process (all_resident_): a stage that was 100%
-    // resident at init takes the doorbell graph while a prompt loan/shrink/swap is in flight (ar_off_), and that
-    // graph waits on host doorbells the skipped service never raises (GPU at 100%, host in the sync below).
-    if (ar_on()) {
-        if (ss_->ple.ready() && ple_stage()) {
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            _mm_sfence();
-            *flag = 1;
-        }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-        cudaStreamSynchronize(copy_);
-        if (prof_on_) collect_profile();
-        ++windows;
-        if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
-        if (!sample_rows(S, err)) return false;
-        for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-        note_nonfinite(S, last_pos_b_);
-        progress_at("decode");
-        progress_beat();
-        return true;
-    }
-    for (int64_t k = 0; k < steps; ++k) {
-        const int64_t l = lb_ + k;
-        const uint32_t want = (uint32_t) (k + 1);
-        const Clock::time_point a = Clock::now();
-        auto last_flush = a;
-        uint32_t spins = 0;
-        progress_at("verify batch: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
-            _mm_pause();
-            if ((++spins & 1023u) != 0) continue;
-            const auto now = Clock::now();
-            if (now - last_flush > std::chrono::microseconds(2000)) {
-                last_flush = now;
-                const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
-                    note_never_rang(l, q);   // P124w: name the window that stopped ringing
-                    err = "verify batch: layer " + std::to_string(l) + " never rang (" +
-                          (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
-                    return false;
-                }
-            }
-            if (now - a > std::chrono::seconds(20)) {
-                err = "verify batch: timed out at layer " + std::to_string(l) + timed_out_note();
-                return false;
-            }
-        }
-        const Clock::time_point b = Clock::now();
-        cur_layer_ = want - 1;
-        set_plan_slot(0);
-        progress_at("verify batch: the CPU experts of layer", l);
-        // The recorded graph consumes the helper mask and weighted sum just as
-        // the solo graph does. Reset both and supply this layer's routing weights.
-        if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
-        if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
-        if (remote_opt_) remote_opt_->end();
-        progress_tick();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        _mm_sfence();
-        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
-            sink_.counts[0] = 0;
-            sink_.counts[1] = 0;
-            sink_.counts[2] = 0;
-            sink_.start[0] = 0;
-            sink_.start2[0] = 0;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            *(volatile uint32_t*) h_flagA_ = want;
-            raise_flag(h_flagB_, want);
-        }
-        *flag = want;
-        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
-    }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
-    if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-    cudaStreamSynchronize(copy_);
-    if (prof_on_) collect_profile();
-    ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
-    if (!sample_rows(S, err)) return false;
-    for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-    note_nonfinite(S, last_pos_b_);
-    progress_at("decode");
-    progress_beat();
-    return true;
-}
-
-bool Verifier::commit_slots(std::string& err) {
-    std::vector<int> keep(slots_.size(), 0);
-    for (int t = 0; t < last_t_; ++t) ++keep[(size_t) last_rows_[t]];
-    return commit_slot_prefixes(keep.data(), err);
-}
-
-bool Verifier::commit_slot_prefixes(const int* keep, std::string& err, bool overlap) {
-#if defined(SAGUARO_GPU_METAL)
-    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
-    for (int t = 0; t < last_t_; ++t)   // (a slot's one row is in its state already: it is kept)
-        if (keep[last_rows_[t]] != 1) { err = "verify: a Metal batch slot keeps its one row"; return false; }
-    return strata::metal_engine::window_commit_rows(metal_, err);
-#endif
-    const OnDevice on_device(device_);
-    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
-    const int S = last_t_;
-    const Clock::time_point t0 = Clock::now();
-    const int64_t CB = cb_;
-    // One prefix per slot: rejected draft rows must not enter recurrent state.
-    for (int t = 0; t < S;) {
-        const int first = t;
-        while (t < S && last_rows_[t] == last_rows_[first]) ++t;
-        const int n = keep[last_rows_[first]];
-        if (n < 1 || n > t - first) {
-            err = "verify: accepted prefix is outside its slot group";
-            return false;
-        }
-        int32_t* c = h_commitb_ + (size_t) last_rows_[first] * CB;
-        c[0] = n;
-        c[1] = n - 1;
-        for (int j = 0; j < max_t_; ++j)
-            c[2 + j] = j < n ? (int32_t) last_pos_b_[first + j] : -1;
-    }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
-        // P125z2 review #11 F2: as in commit()/run() - the re-capture (drop + capture, both of which
-        // synchronise) runs OUTSIDE the rows' slots' pool gates; the epoch check and the launch run INSIDE
-        // them (enter -> check -> launch, retried when a give-back lands between the recapture and the gate
-        // entry). This site's own cudaStreamSynchronize below - inside the hold even on the ordinary path -
-        // is outside it now too.
-        cudaError_t le = cudaSuccess;
-        const auto ckey = bkey(last_rows_, S, row_base_);
-        for (int attempt = 0;; ++attempt) {
-            if (host_epoch_stale()) drop_host_graphs();
-            const auto have = commit_bm_.find(ckey);   // (as commit_deferred: a drop by another window leaves it gone)
-            if ((have == commit_bm_.end() || have->second == nullptr) && !capture_commit_batch(last_rows_, S, row_base_, err))
-                return false;
-            const HostGateSet gates = host_gates_rows(last_rows_, S);
-            HostGateSet::Guard gate_guard(gates);
-            if (!host_epoch_stale()) {
-                const auto ce = commit_bm_.find(ckey);
-                if (ce != commit_bm_.end() && ce->second != nullptr) {
-                    le = cudaGraphLaunch(ce->second, cs_);
-                    break;
-                }
-                if (attempt >= 2) { err = "verify: the batch commit lost its commit graph"; return false; }
-                continue;
-            }
-            if (attempt >= 2) { err = "verify: the batch commit found the host copies re-registered since capture"; return false; }
-        }
-        if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
-        if (overlap && g_commit_async && next_ == nullptr) {   // as commit(): the drafter runs beside it
-            const cudaError_t re = cudaEventRecord(commit_done_, cs_);
-            if (re != cudaSuccess) { err = std::string("verify: batch commit event: ") + cudaGetErrorString(re); return false; }
-            (void) cudaStreamQuery(cs_);
-            commit_pending_ = true;
-        } else {
-            const cudaError_t se = cudaStreamSynchronize(cs_);
-            if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
-        }
-    }
-    if (ple_stage())
-        for (int t = 0; t < S;) {
-            const int first = t;
-            while (t < S && last_rows_[t] == last_rows_[first]) ++t;
-            SessionState& sx = *slots_[(size_t) last_rows_[first]];
-            for (int u = first; u < first + keep[last_rows_[first]]; ++u) {
-                sx.ple_prev[0] = sx.ple_prev[1];
-                sx.ple_prev[1] = last_tokens_[u];
-            }
-        }
-    ms_commit += ms_since(t0);
-    return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
-}
-
 bool Verifier::sample_rows(int S, std::string& err) {
     bool any = false;
     for (int t = 0; t < S; ++t) {
@@ -5104,14 +4880,25 @@ bool Verifier::sample_rows(int S, std::string& err) {
     return true;
 }
 
-bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
-    int rows[8] = {};
-    for (int t = 0; t < S && t < 8; ++t) rows[t] = base + t;
-    return batch_launch_rows(rows, S, base, tokens, pos, false, err);
-}
-
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  bool defer, std::string& err) {
+#if defined(SAGUARO_GPU_METAL)
+    // one window over the slots' rows, each row its slot's own K/V and state; run and kept here (no drafts on the Mac)
+    if (S < 1 || S > 8 || defer) { err = "verify: a Metal batch window is 1 to 8 rows, all kept"; return false; }
+    last_batch_ = true;
+    last_t_ = S;
+    for (int t = 0; t < S; ++t) {
+        last_rows_[t] = rows[t];
+        last_pos_b_[t] = pos[t];
+        last_tokens_[t] = tokens[t];
+    }
+    (void) hbase;
+    if (!strata::metal_engine::window_run_rows(metal_, rows, S, tokens, pos, b_out_, err) ||
+        !strata::metal_engine::window_commit_rows(metal_, err))
+        return false;
+    b_running_ = true;
+    return true;
+#endif
     const OnDevice on_device(device_);
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
     if (S < 1 || S > 8) { err = "verify: batch rows out of range (init_slots)"; return false; }
@@ -5254,7 +5041,7 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
     arena_holds_ = -1;
     const int S = w.S;
     const int64_t CB = cb_;
-    for (int t = 0; t < S;) {   // as commit_slot_prefixes
+    for (int t = 0; t < S;) {   // one prefix per slot: rejected draft rows must not enter the recurrent state
         const int first = t;
         while (t < S && w.rows[t] == w.rows[first]) ++t;
         const int n = keep[w.rows[first]];
@@ -5321,9 +5108,9 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
 int Verifier::batch_serve(PoolMultiFn pool, void* user) {
     if (!b_running_.load(std::memory_order_acquire)) return 1;
     volatile uint32_t* const seq = h_seq_;
-    // #646: an all-resident stage's graph raises no host doorbells (see run_slot_rows): nothing to serve per layer,
+    // #646: an all-resident stage's graph raises no host doorbells (see run): nothing to serve per layer,
     // except the PLE flag, which the graph's first wait reads and only the host can raise (the same raise
-    // run_slot_rows makes).  Per-window (ar_on): with a loan in flight the doorbell graph needs the per-layer service.
+    // run() makes).  Per-window (ar_on): with a loan in flight the doorbell graph needs the per-layer service.
     if (ar_on() && ss_->ple.ready() && ple_stage()) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
@@ -5339,6 +5126,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
         if (*seq < want) return 0;
         const int S = last_t_;
         const Clock::time_point b = Clock::now();
+        ms_wait += std::chrono::duration<double, std::milli>(b - last_ring()).count();
         cur_layer_ = want - 1;
         set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
@@ -5367,6 +5155,11 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
 
 int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     if (!b_running_) return 1;
+#if defined(SAGUARO_GPU_METAL)
+    ++windows;
+    b_running_ = false;
+    return 1;
+#endif
     // set_external_serve: another thread serves the doorbells (batch_serve) and this one only checks for a window that
     // will not finish, as below: its graph ended (or failed) with a layer still to ring, or no layer rang for 20 s.
     // The stream query can wait for the driver's lock while a read's call holds it; the doorbells go on meanwhile.

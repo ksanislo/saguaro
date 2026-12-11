@@ -133,7 +133,7 @@ public:
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
-    /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
+    /// #879 GUARD: the first row of the last finished window (run, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
     /// checks its T rows on the device beside the greedy pick (logits_nonfinite_rows into mapped flags, read after
     /// the sync the window already does: no extra sync).  On the stage with the head (a layer split asks the last
@@ -242,24 +242,9 @@ public:
     // per window for all the sequences.  Row s's arithmetic is the single-token window's, so a slot's greedy
     // tokens are its solo greedy tokens (modulo the multi-token CPU kernel choice: SAGUARO_IQ_MT_MIN=1).
     //
-    // Greedy only, no drafts (MTP) in a batch window.  `init_slots` once after `init` (S <= max_t); a layer
-    // split's stages each get their own sessions, and run_slots/commit_slots continue into the next stage.
+    // `init_slots` once after `init` (S <= max_t); a layer split's stages each get their own sessions.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
-    /// One batch window over slots [0, S): tokens[s] at positions pos[s]; out[s] = the greedy pick after it.
-    bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
-                   std::string& err);
-    /// The same over the S slots `rows` (row t is slot rows[t], any distinct slots in any order): the slots not
-    /// listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).
-    bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
-                       int32_t* out, std::string& err);
-    /// Keep every row of the last batch window.
-    bool commit_slots(std::string& err);
-    /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
-    /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
-    /// `overlap`: with set_commit_async on, returns without waiting for the commit graph - the caller calls
-    /// wait_commit() before anything but the drafter runs (the serial batch window does, before it returns).
-    bool commit_slot_prefixes(const int* keep, std::string& err, bool overlap = false);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
     size_t batch_graph_limit() const { return batch_graph_limit_; }
@@ -269,20 +254,19 @@ public:
     size_t batch_layouts() const { return exec_bm_.size(); }
     uint64_t batch_captures() const { return batch_captures_; }   ///< batch window graphs captured so far
 
-    // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
-    // [base, base + S) is launched on ONE stage with its commit right behind it on the stage's stream (a batch window
-    // keeps every row, so the commit needs no host decision), and the host serves the rings of every stage that has
-    // a window in flight from one thread (batch_poll does not block).  Stage k can then run group g while stage k+1
-    // runs group g-1.  Rows of group `base` use hand-off rows [base, base + S), so groups never share a hand-off row.
-    bool batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
-    /// 1 = this stage's window and commit are done (the last stage's picks are in batch_out), 0 = still running,
-    /// -1 = an error (err).  Serves every layer that has rung so far.
-    int batch_poll(PoolMultiFn pool, void* user, std::string& err);
-    /// SAGUARO_PIPED_MTP: the same over explicit `rows` (a slot's rows contiguous: its token, then its draft) at hand-off
-    /// rows [hbase, hbase + S).  `defer`: no commit is queued; commit_deferred(hbase, ...) queues it once the host knows
-    /// each slot's accepted prefix.  Another window launched here first saves the pending window's commit inputs.
+    // ---- The batch windows, one stage at a time (one GPU is a pipeline of one stage).  A window of one slot group is
+    // launched on ONE stage and the host serves the rings of every stage that has a window in flight from one thread
+    // (batch_poll does not block), so stage k can run group g while stage k+1 runs group g-1.
+    /// Launches the window of `rows` (a slot's rows contiguous: its token, then its drafts; a slot not listed is not
+    /// touched, so an idle one keeps its conversation) at hand-off rows [hbase, hbase + S): groups never share one.
+    /// `defer` false: every row is kept, the commit queued right behind the window.  True: commit_deferred(hbase, ...)
+    /// queues it once the host knows each slot's accepted prefix; another window launched here first saves the pending
+    /// window's commit inputs.
     bool batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos, bool defer,
                            std::string& err);
+    /// 1 = this stage's window (and a commit queued with it) is done, the last stage's picks in batch_out; 0 = still
+    /// running; -1 = an error (err).  Serves every layer that has rung so far.
+    int batch_poll(PoolMultiFn pool, void* user, std::string& err);
     /// Queues the deferred commit of the window launched at `hbase` (keep[slot] rows of each of its slots) on this
     /// stage's stream, without waiting.  No-op when none is pending there.
     bool commit_deferred(int hbase, const int* keep, std::string& err);

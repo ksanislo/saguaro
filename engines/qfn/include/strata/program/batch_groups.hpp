@@ -1,17 +1,11 @@
 // include/strata/program/batch_groups.hpp - how many pipelined slot groups `--batch` runs with.
 //
 // `--batch-groups N` pipelines N groups of slots through the stages of a layer split; `--batch-groups auto` picks the
-// most groups (at most one per stage) that divide the slots.  Since 0.1.41 a layer split with `--batch` >= 2 and no
-// `--batch-groups` at all means `auto`.  The pipelined path does not run `--batch-mtp`'s drafts or the batch
-// adaptive tier (`--adapt-async 1` between batch windows).  `--adapt-async 1` with the number of groups NOT given still
-// makes `auto` resolve to one group (and says why).  `--batch-mtp` does not any more (0.1.43.1): on 2x A4000 and 2x RTX
-// 3090 four concurrent streams lost 25-30% with the serial MTP windows against the pipelined default, so the default
-// pipelines and `--batch-mtp` is left off there (said at start); SAGUARO_BATCH_MTP_SERIAL=1 or `--batch-groups 1` keeps
-// the serial windows with the slots' drafts (the 0.1.42/0.1.43 behaviour).  A number or `auto` given on the command line
-// is honoured as before.
+// most groups (at most one per stage) that divide the slots, and a layer split with `--batch` >= 2 and no
+// `--batch-groups` means `auto`.  One group is the same pump with one window in flight: what one GPU runs, and what a
+// split runs with `--adapt-async 1` or SAGUARO_BATCH_MTP_SERIAL=1.  A number or `auto` on the command line is honoured.
 //
-// SAGUARO_PIPED_MTP=1 (opt-in): the pipelined groups keep --batch-mtp's drafts (piped_mtp_* below); --batch-mtp then
-// stays on beside the pipeline instead of giving way to it.
+// Several groups run `--batch-mtp`'s drafts with SAGUARO_PIPED_MTP=1 (piped_mtp_* below); without it they draft nothing.
 //
 // Pure (no GPU, no environment read): generate.cpp passes in what it knows.
 #pragma once
