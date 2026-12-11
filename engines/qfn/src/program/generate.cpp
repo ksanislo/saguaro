@@ -6467,7 +6467,11 @@ int main(int argc, char** argv) {
         }
     }
     if (solo_in_place && !batch_mtp) {
-        std::fprintf(stderr, "saguaro generate: SAGUARO_SOLO_IN_PLACE is off: the slot drafters it needs did not load\n");
+        // (PLAN-solo-mode-flag-2's nit: with no batch slots there are no slot drafters and never were - the flag
+        // has nothing to act on and saying it is off would mislead; with slots, the --batch-mtp gate above has
+        // already said why the drafters are off)
+        if (o.batch >= 2)
+            std::fprintf(stderr, "saguaro generate: SAGUARO_SOLO_IN_PLACE is off: the slot drafters it needs did not load\n");
         solo_in_place = false;
     }
     // The most slots, up to n, whose windows hold at most kVerifyMaxT rows each: n itself up to that, more only as
@@ -16249,15 +16253,23 @@ vs.d_skip_usage = gs.d_skip_usage;
             int64_t n = 0;
             for (size_t b = 0; b < bs.size(); ++b)
                 if (bs[b].active)
-                    // SAGUARO_SOLO_IN_PLACE (default on): the next window may be the solo chain - the watermark
-                    // keeps room for the widest it can be (the flag off: today's figures)
+                    // SAGUARO_SOLO_IN_PLACE (default on): the next window may be the solo chain or the band's -
+                    // the watermark keeps room for the widest it can be: the solo width alone, or (PLAN-solo-mode-
+                    // flag-2's band, SAGUARO_PIPED_MTP_DRAFTS a window on the pipelined groups - wider than the
+                    // solo width when --mtp-max-t is under --spec) the wider of the two.  The flag off: today's
+                    // figures - the pipelined groups' SAGUARO_PIPED_MTP_DRAFTS, --batch-mtp's one draft a slot
+                    // (its two-row window), none: each equals the window it backs (the serial win_need, the
+                    // pipelined g_need), so the off path stands as it is.
                     n += strata::core::session_slot_need(*bslot_ss[k][b],
                                                          strata::core::slot_grow_target(bs[b].p + 2 +
-                                                                                             (solo_in_place && batch_mtp
-                                                                                                  ? solo_s_mtp - 1
-                                                                                                  : piped_mtp ? pm_drafts
-                                                                                                  : batch_mtp ? 1 : 0),
-                                                                                             eslot_step, o.max_context));
+                                                                                              (solo_in_place && batch_mtp
+                                                                                                   ? (piped_mtp
+                                                                                                          ? std::max(solo_s_mtp - 1,
+                                                                                                                    pm_drafts)
+                                                                                                          : solo_s_mtp - 1)
+                                                                                                   : piped_mtp ? pm_drafts
+                                                                                                   : batch_mtp ? 1 : 0),
+                                                                                              eslot_step, o.max_context));
             return n;
         };
         // card k is quiet (no window in flight there, no prompt chunk being read): idle slots keep only what their

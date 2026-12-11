@@ -224,12 +224,15 @@ this section is the feature list — every feature, switch and behaviour, how it
   `"exit_save_timeout_s"`), the exit writes straight to disk instead of parking first, and the server waits the
   announced budget plus the memory's release instead of a fixed 15 s; `SAGUARO_SHUTDOWN_S` (15 s) is the wait before
   the engine announces it `b3acbff1c`; every shutdown wait prints where it is `293980bf9`.
-- **Slot keep / solo routing** — `SAGUARO_SLOT_KEEP` (on): a conversation with a batch slot keeps it when it goes
-  solo — its next request is routed back to that slot instead of paying a re-read into the main context `aaf1b50fd`,
-  fixed in the generated source `f6592ec3e`; `SAGUARO_SLOT_SOLO` (on): a lone request runs in the main context and
-  lets the free slot keep its conversation `ef7cfddb1`; `SAGUARO_PARALLEL_SOLO`: a slot that finds itself alone goes
-  back to the solo path with its MTP drafts; the main context's outgoing conversation is not parked when the request
-  only rewinds its own reply `7f5ffc989`.
+- **Slot keep / solo routing** — there is no solo routing any more: every request goes to a batch slot from its
+  first token (`f6e06677cf`, PLAN-solo-mode-flag), and a slot that is the only active one decodes at solo speed in
+  place (`SAGUARO_SOLO_IN_PLACE`, default on) — its window the solo loop's chain, `--spec-min-p`-gated, dropped for
+  rc1's batch shape when a second conversation arrives. What stays are the engine's two slot optimisations:
+  `SAGUARO_SLOT_KEEP` (on): a conversation that already has a batch slot keeps it — its next turn reads into that
+  slot instead of the main context `aaf1b50fd`, fixed in the generated source `f6592ec3e`; `SAGUARO_SLOT_SOLO` (on):
+  the main context's outgoing conversation is not parked when a batch slot holds it and the request only rewinds its
+  own reply `7f5ffc989`. (`SAGUARO_PARALLEL_SOLO` is retired with the split: a lone slot decodes at solo speed in
+  place, so there is no going back to a solo path to switch between.)
 - **Reply reuse / wrap spill** — `SAGUARO_REPLY_REUSE`: the next turn's prompt keeps the reply's own token ids up to
   where its text differs, and a thinking budget's stop keeps the tokens generated past it; `SAGUARO_BATCH_WRAP_SPILL`:
   the tokens run past a budget's stop join the wrap-up under `--batch` — SETTINGS.md.
