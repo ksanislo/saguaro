@@ -1004,6 +1004,13 @@ class TurnReuse:
             if not isinstance(back, dict) or back.get("role") != "assistant":
                 why = why or "no reply carried back"
                 continue
+            # (the guard is the message LIST, not the reply's content - the reply's own spelling is never compared,
+            #  because a client re-renders every answer and only the history and the position can be checked.  The
+            #  assumption, stated so it is a choice and not a surprise (REVIEW-RESULT M3): the assistant message
+            #  carried back IS the reply the engine wrote, re-spelled - a client that EDITS or reverts its last
+            #  answer has the engine's original tokens put back in place of the edit.  Checking the content would
+            #  mean assembling the assistant message this server sent and matching it across templates;
+            #  reply_words() is that comparison's shape, and it stays a tool, not a guard here.)
             if hn <= hist or hn >= len(prompt) or prompt[:hn] != head:
                 why = why or "the prompt does not split"
                 continue
