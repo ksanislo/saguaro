@@ -68,8 +68,8 @@ Each host, in order:
 **Production comes off the cards before the model steps** (the plan gate-prod-stop: 1.3.4's mangonel rc1 and
 mortar rc2 failed served-smoke because production was loaded beside the beta engine). Around served-smoke,
 restart-saves and the load step, per host: the cards are claimed (a `CLAIM release-gate: <ref> <date>` line in the
-host's `/tmp/gpu-status`, removed after), production is stopped - mangonel: `sudo -n systemctl stop llama-swap`
-(with `/tmp/mangonel.hold` holding its agents), mortar: the `saguaro` service, stopped only if it was active,
+host's `/tmp/gpu-status`, removed after), production is stopped - mangonel: its model unloaded through llama-swap, which
+itself stays up (with `/tmp/mangonel.hold` holding its agents), mortar: the `saguaro` service, stopped only if it was active,
 Paul's box: ONLY its production Qwen4 server process (SIGTERM, once its own log shows no request for 5 min; never
 llama-swap's unload API; `/tmp/paul.hold` on mangonel holds the agents) - and it is ALWAYS restored (a trap
 EXIT, however the step ends; llama-swap reloads Paul's pinned model on demand afterwards). Before a model step, a

@@ -22,6 +22,8 @@ import io
 import sys
 import tempfile
 import threading
+import time
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -115,7 +117,7 @@ class BatchAdmitFallback(unittest.TestCase):
 
     def run_request(self, why, ids=None, max_new=MAX_NEW, busy_other=False):
         """One request against the fake engine whose admission refuses as `why` ("" : no marker).
-        `busy_other`: another slot decodes, so the fallback cannot go solo (the request ends on the 503 that
+        `busy_other`: another slot decodes for a moment, so the fallback cannot go solo yet (the request waits for
         says why).  Returns (tokens, the engine's last figures snapshotted before unload, printed, exception,
         the slot_busy map)."""
         real = QE.subprocess.Popen
@@ -131,10 +133,17 @@ class BatchAdmitFallback(unittest.TestCase):
             try:
                 # (PLAN-solo-mode-flag: every request goes to a slot from its first token, so the admission - and
                 # the fallback on it - is reached without any solo-vs-slot routing; `other_held`/`main_held` are
-                # gone with SAGUARO_SLOT_SOLO.  `busy_other` still makes another slot decode, so the fallback's
-                # solo leg cannot run and the request ends on the 503.)
+                # gone with SAGUARO_SLOT_SOLO.  `busy_other` makes another slot decode for 0.6 s: the fallback's
+                # solo leg waits for its end.)
+                self.freed_at = None
                 if busy_other:
                     eng.slot_busy[1] = True
+                    def end():
+                        with eng.slot_cv:
+                            eng.slot_busy[1] = False
+                            self.freed_at = time.monotonic()
+                            eng.slot_cv.notify_all()
+                    threading.Timer(0.6, end).start()
                 try:
                     for t in eng.generate_batched(list(ids if ids is not None else PROMPT), max_new,
                                                   {}, threading.Event()):
@@ -176,14 +185,27 @@ class BatchAdmitFallback(unittest.TestCase):
         self.assertIn("batch-admit fallback", said)
         self.assertIn("no RAM", said)
 
-    def test_a_refusal_with_another_slot_decoding_is_the_503_that_says_why(self):
-        """The solo path needs the engine to itself: with another slot decoding the request ends on the
-        engine's refusal (503, retryable) - never silently on its one token and finish length - and the slot
-        it held is given back (the finally's own branch: no slot left busy by a refusal)."""
-        out, _, _, raised, busy = self.run_request("solo", busy_other=True)
-        self.assertIsInstance(raised, EngineOutOfVram)
-        self.assertEqual(out, [REPLY[0]])                       # the first token, then the 503
-        self.assertFalse(busy[0])                               # (the slot the request held: freed)
+    def test_a_refusal_with_another_slot_decoding_waits_for_its_end(self):
+        """The main context needs the engine to itself: with another slot decoding the request waits until that one
+        ends, then goes on - no error for a moment's shortage - and the slot it held is given back."""
+        for why in ("solo", "ram", "read0:solo"):
+            out, last, said, raised, busy = self.run_request(why, busy_other=True)
+            self.assertIsNone(raised)
+            self.assertEqual(out, REPLY)
+            self.assertIn("waits for one of 1 running requests", said)
+            self.assertIsNotNone(self.freed_at)             # (not before the other one ended)
+            self.assertFalse(any(busy))
+
+    def test_a_cancel_while_it_waits_ends_it_and_leaves_the_other_slots_alone(self):
+        cancel = threading.Event()
+        eng = QE.StrataEngine.__new__(QE.StrataEngine)
+        eng.slot_cv, eng.no_room, eng.slot_live = threading.Condition(), 0, [None, {"slot": 1}]
+        eng.slot_busy, eng.slot_claims, eng.alive, eng.solo_leg = [True, True], {0, 1}, lambda: True, None
+        threading.Timer(0.3, cancel.set).start()
+        with contextlib.redirect_stdout(io.StringIO()):
+            for _ in eng._leave_slot(0, "solo", cancel, 5):
+                pass
+        self.assertEqual((eng.slot_busy, eng.slot_claims, eng.no_room), ([False, True], {1}, 0))
 
     def test_a_read_that_ran_out_of_memory_goes_on_in_the_main_context(self):
         """A prompt read through the slot's windows that the engine ends for memory, before any token: the control
@@ -204,6 +226,84 @@ class BatchAdmitFallback(unittest.TestCase):
         self.assertEqual(out, [REPLY[0]])                       # its one token, as 1.3.4 ended it
         self.assertEqual(last["finish"], "length")
         self.assertNotIn("batch-admit fallback", said)
+
+
+NO_ROOM = r'''import queue, sys, threading, time
+args = sys.argv[1:]
+log = open(args[args.index("--log") + 1], "a")
+print("INFO batch_slots=3 slot_cache=1 layer_pause=1 slot_admit=1", flush=True)
+print("INFO context=262144 kv=int8 kv_resident=0 kv_bytes_token=15360 mtp=0 turbo=0 engine=0.1.49.2", flush=True)
+print("READY 262144 stop pause keepread", flush=True)
+q, stop = queue.Queue(), threading.Event()
+def read():
+    for line in sys.stdin:
+        stop.set() if line.strip() == "STOP" else q.put(line.split())
+    q.put(["QUIT"])
+threading.Thread(target=read, daemon=True).start()
+while True:
+    f = q.get()
+    if not f or f[0] == "QUIT":
+        break
+    if f[0] not in ("GEN", "BGEN"):
+        continue
+    ids = f[-1].split(",")
+    log.write(f"{f[0]} {ids[0]}\\n"); log.flush()
+    if f[0] == "BGEN":                       # no slot ever has room: nothing read
+        print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 0 0 0 0 0 0.0 0", flush=True)
+        print(f"BADM {f[1]} 0 solo", flush=True)
+        continue
+    stop.clear()
+    n = 0
+    while n < int(f[1]) and not stop.is_set():
+        time.sleep(0.005)
+        print(f"T {int(ids[0]) + 1}", flush=True)
+        n += 1
+    print(f"DONE {n} {len(ids)} 5.0 1.0 {'length' if n == int(f[1]) else 'cancel'} 0 0 0 0 0 0 0 0.0 0 0", flush=True)
+'''
+
+
+class SeveralWithoutRoom(unittest.TestCase):
+    """Requests no slot has room for, all at once: the main context answers them one after the other."""
+
+    def run_all(self, n, new):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, log = Path(tmp) / "fake.py", Path(tmp) / "log"
+            script.write_text(NO_ROOM, encoding="utf-8")
+            real = QE.subprocess.Popen
+            with mock.patch.object(QE.subprocess, "Popen",
+                                   lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                eng = QE.StrataEngine("saguaro-qfn", ["--batch", "3", "--log", str(log)])
+                out, took = {}, {}
+
+                def one(k):
+                    t0 = time.monotonic()
+                    out[k] = [t for t in eng.generate_batched([1000 * k] + PROMPT, new, {}, threading.Event())
+                              if t is not None]
+                    took[k] = time.monotonic() - t0
+                try:
+                    th = [threading.Thread(target=one, args=(k,), daemon=True) for k in range(2, 2 + n)]
+                    for t in th:
+                        t.start()
+                    for t in th:
+                        t.join(30)
+                    state = (eng.no_room, eng.solo_leg, any(eng.slot_busy))
+                finally:
+                    eng.unload()
+            return out, took, state, log.read_text().split("\n")
+
+    def test_one_alone_goes_on_at_once(self):
+        out, took, state, _ = self.run_all(1, 10)
+        self.assertEqual(len(out[2]), 10)
+        self.assertLess(took[2], 2.0)
+        self.assertEqual(state, (0, None, False))
+
+    def test_several_do_not_stop_each_other(self):
+        out, took, state, log = self.run_all(4, 60)
+        self.assertEqual({k: v for k, v in out.items()}, {k: [1000 * k + 1] * 60 for k in range(2, 6)})
+        self.assertLess(max(took.values()), 10.0)
+        self.assertLessEqual(len([ln for ln in log if ln.startswith("GEN")]), 12)   # (a token a turn would be 240)
+        self.assertEqual(state, (0, None, False))
 
 
 class EngineSpeaksIt(unittest.TestCase):

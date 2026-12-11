@@ -54,6 +54,7 @@ inline cudaError_t device_sync() {
     int dev = 0;
     if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) return e;
     const QuietDevice quiet(dev);
+    if (!quiet.ok()) return cudaErrorNotReady;
     std::unique_lock<std::shared_mutex> lock(capture_mutex());
     return cudaDeviceSynchronize();
 }

@@ -45,7 +45,7 @@ live.queued == 0, up to 10 min, then AWAY (never stop with answers running) - ma
 /metrics (read-only);  --metrics-url names one when a default is not it and --key-file holds the production
 server's API key (the gate's key handling: sent as x-api-key, never printed, never written to the host).  The
 log quiet check stays only as the fallback when /metrics does not answer (not loaded = nothing in flight).
-mangonel: `sudo -n systemctl stop llama-swap` / start, /tmp/mangonel.hold;  mortar: the saguaro
+mangonel: the model unloaded (llama-swap stays up), /tmp/mangonel.hold;  mortar: the saguaro
 service, stopped only if it was active and started only if it was;  Paul's box: ONLY its production Qwen4 server
 process (`serve/server.py ... saguaro-qwen4-35b-a3b-ud-q4_k_xl.json`, SIGTERM, wait), never llama-swap's unload
 API, and the agents held with /tmp/paul.hold on mangonel (llama-swap reloads the pinned model on demand
@@ -168,6 +168,10 @@ P40_CFG = "saguaro-qwen4-35b-a3b-ud-q4_k_xl.json"
 INFLIGHT_MIN = 10          # the plan: up to 10 min after the hold, then AWAY
 INFLIGHT_EVERY = 5         # the poll's own sleep, seconds (the loop counts INFLIGHT_MIN * 60 / INFLIGHT_EVERY)
 MANGONEL_METRICS = "http://127.0.0.1:8080/upstream/qwen4-35b-a3b/metrics"   # (llama-swap's default port, the model's llama-swap id)
+# mangonel's model comes off the cards through llama-swap's own unload call: llama-swap itself is never stopped - it also
+# carries live sessions to the other hosts.  It loads the model again on the next request.
+MANGONEL_UNLOAD = "http://127.0.0.1:8080/api/models/unload/Qwen4-35B-A3B-UD-Q4_K_XL"
+MANGONEL_KEY_FILE = "$HOME/.config/llama-swap-claude-key"                   # (on the host; read there, never printed)
 MORTAR_METRICS = "http://127.0.0.1:8080/metrics"                            # (the service's port: the setup's default)
 # The hold that keeps the agents off during Paul's box's model steps: the agents that manage Paul's box run
 # on mangonel (the plan: /tmp/paul.hold on mangonel), so the gate touches and removes it over ssh to mangonel
@@ -239,11 +243,11 @@ def _claim_release() -> str:
 
 
 def _restore_block(host: str) -> str:
-    """The trap EXIT's restore, per host - production back (mangonel: always; mortar: only if it was active;
+    """The trap EXIT's restore, per host - production back (mangonel: nothing to do, llama-swap
+    loads the model on the next request; mortar: only if it was active;
     Paul: nothing to do, llama-swap reloads the pinned Qwen4 on demand), the hold out, the claim out."""
     if host == "mangonel":
         return ("gate_restore() {\n"
-                '  sudo -n systemctl start llama-swap 2>/dev/null || echo "NOTE: llama-swap was not started again"\n'
                 "  rm -f /tmp/mangonel.hold\n"
                 + _claim_release() + "}\n"
                 "trap gate_restore EXIT\n")
@@ -380,10 +384,13 @@ def _stop_block(host: str, a) -> str:
     says nothing is in flight (live.active == 0 and live.queued == 0), up to 10 min, then AWAY."""
     if host == "mangonel":
         # an answer in flight is never cut: the agents are held above, so wait (<= 10 min) on the server's
-        # own /metrics, then stop llama-swap (12-09 03:10 / 03:23, 12-10 08:31 / 09:10: stops mid-answer)
+        # own /metrics, then unload the model (12-09 03:10 / 03:23, 12-10 08:31 / 09:10: stops mid-answer)
         return (f'PLOG={MANGONEL_LOG}\n'
                 + _inflight_wait("mangonel", a)
-                + 'sudo -n systemctl stop llama-swap || { echo "could not stop llama-swap (sudo -n refused?)"; exit 1; }\n')
+                + f"printf 'header = \"Authorization: Bearer %s\"\\n' \"$(cat {MANGONEL_KEY_FILE})\" | "
+                  f"curl -fsS -m 180 -o /dev/null -K - -X POST {MANGONEL_UNLOAD} "
+                  '|| { echo "could not unload the production model"; exit 1; }\n'
+                + "sleep 5\n")
     if host == "mortar":
         wait = _inflight_wait("mortar", a)
         return ('GATE_WAS_ACTIVE=""\n'

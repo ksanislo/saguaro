@@ -1202,8 +1202,9 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
         const uint64_t got = f();
         if (moves) quiet.emplace(pool_dev);
         lk.lock();
-        return got;
+        return quiet && !quiet->ok() ? 0 : got;
     };
+    if (quiet && !quiet->ok()) { g_host_failed = true; return false; }
     HostPool& p = *g_host_pools[(size_t) st.host_elastic];
     const int64_t pages = kv_host_pages_for(cells, p.page_size);
     if (p.prefix) {   // P124e: one registration per array - grow the prefixes, remap, done (the device must be
@@ -1215,6 +1216,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
         const uint64_t have = host_prefix_bytes(p, p.backed);
         const bool capped = host_cap() > 0 && g_kv_host_bytes.load() + (want - have) > host_cap();
         if (!capped) unlocked([&] { host_make_room(want - have); return (uint64_t) 0; });   // (P124e: room first, not after a refused pin)
+        if (quiet && !quiet->ok()) { g_host_failed = true; return false; }
         // P125z2 Part 1: take the pool gate EXCLUSIVE before stopping the card - no enqueue that may touch these
         // bytes can start anywhere after this point, and the ones already in the gate leave at the end of their
         // launch (never across a sync), so the device sync below really is the last queued writer.
@@ -1355,6 +1357,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
 uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
     if (st.host_elastic < 0) return 0;
     const strata::core::QuietDevice quiet(host_pool_dev(st));   // (before the locks: the serving thread wants them too)
+    if (!quiet.ok()) return 0;
     std::lock_guard<std::mutex> lk(g_host_mu);
     HostPool& p = *g_host_pools[(size_t) st.host_elastic];
     const int64_t pages = kv_host_pages_for(cells, p.page_size);
@@ -2488,6 +2491,8 @@ int64_t kv_window_shrink_slots(const QsaState& st, int64_t target_slots) {
     if (target_slots >= live_slots) return 0;   // nothing to give
     const auto t0 = std::chrono::steady_clock::now();
     const strata::core::OnDevice on(dev);
+    const strata::core::QuietDevice quiet(dev);
+    if (!quiet.ok()) return 0;
     if (strata::core::device_sync() != cudaSuccess) (void) cudaGetLastError();   // step 1: quiesce + sync
     // step 3: evict before unmap - the evicted slots' blocks go back to "not resident" (one small kernel).
     strata::kernels::kv_stream_release(st.map, target_slots, live_slots, nullptr);
@@ -2989,6 +2994,7 @@ int64_t qsa_rope_backed_cells(const QsaState& st, bool yarn) {
 
 static int64_t yarn_trim_device(int only) {
     const strata::core::QuietDevice quiet(only);
+    if (!quiet.ok()) return 0;
     std::lock_guard<std::mutex> lk(g_rope_mu);
     int64_t n = 0;
     for (const RopeOwner& o : g_rope_owners) {
