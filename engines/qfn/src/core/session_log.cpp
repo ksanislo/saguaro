@@ -582,7 +582,17 @@ bool save_core(const std::string& path, const SavedConversation& image, const st
     if (delta && (!on_base || chunk != turn_chunk))
         return fail(SessionError::invalid, "the file is not at the commit this turn continues");
 
-    // every chunk's hash
+    // which chunks the file already holds (the hashing pass below compares against them, place() reuses them)
+    std::unordered_map<uint64_t, const Array*> old_by_key;
+    if (have)
+        for (const Array& a : old_sk.arrays) old_by_key.emplace(a.key, &a);
+
+    // every chunk's hash - except the chunks the file already holds: a chunk the file holds at the same key and
+    // chunk length is compared against the file's own bytes first (PLAN-session-hash-cost): equal, its hash is the
+    // file's and place() leaves the chunk where it is - neither hashed nor written; different, it is hashed as
+    // before.  The comparison is exact (the bytes decide, not a hash match), so what a save hashes is exactly what
+    // is new or different.  A pread that fails falls back to hashing: the comparison is an economy, never a
+    // necessity, and the file's own bytes are read back at restore either way.
     std::vector<Array> arrays(refs.size());
     struct Task { uint32_t a; uint32_t i; };
     std::vector<Task> tasks;
@@ -595,14 +605,38 @@ bool save_core(const std::string& path, const SavedConversation& image, const st
             if ((i + 1) * chunk > refs[a].from) {   // (the chunks before `from` keep the file's hash)
                 if (i * chunk < refs[a].from) return fail(SessionError::invalid, "a captured part does not start on a chunk");
                 tasks.push_back({(uint32_t) a, (uint32_t) i});
-                stats.hashed_bytes += chunk_len(refs[a].size, chunk, i);
             }
         total += refs[a].size;
     }
+    std::atomic<uint64_t> hashed{0}, compared{0};
     bool stopped = false;
     if (options.progress) options.progress(0, total);
     if (!parallel(tasks.size(), log.threads, [&](size_t t) {
             const Task k = tasks[t];
+            const uint64_t len = chunk_len(arrays[k.a].size, chunk, k.i);
+            if (const auto it = old_by_key.find(arrays[k.a].key); it != old_by_key.end()) {
+                const Array& o = *it->second;
+                if (k.i < o.chunks.size() && chunk_len(o.size, chunk, k.i) == len) {
+                    thread_local std::vector<uint8_t> cmp;
+                    if (cmp.size() < len) cmp.resize(len);
+                    if (pread_all(old.f.fd, cmp.data(), len, o.chunks[k.i].off)) {
+                        compared.fetch_add(len, std::memory_order_relaxed);
+                        // the buffer's visit hands out segment-sized steps: compare each at its place in `cmp`
+                        uint64_t at = 0;
+                        bool eq = true;
+                        refs[k.a].visit((uint64_t) k.i * chunk, len, [&](const uint8_t* p, size_t n) {
+                            if (at + n > len || std::memcmp(p, cmp.data() + at, n) != 0) eq = false;
+                            at += n;
+                            return true;
+                        });
+                        if (eq && at == len) {
+                            arrays[k.a].chunks[k.i].hash = o.chunks[k.i].hash;
+                            return true;
+                        }
+                    }
+                }
+            }
+            hashed.fetch_add(len, std::memory_order_relaxed);
             arrays[k.a].chunks[k.i].hash = chunk_hash(refs[k.a].key, k.i, refs[k.a], chunk);
             return true;
         }, [&] {
@@ -610,11 +644,9 @@ bool save_core(const std::string& path, const SavedConversation& image, const st
             return options.cancelled && options.cancelled();
         }, stopped))
         return fail(SessionError::io, stopped ? std::strerror(ECANCELED) : "hashing failed");
+    stats.hashed_bytes = hashed.load(std::memory_order_relaxed);
+    stats.compared_bytes = compared.load(std::memory_order_relaxed);
 
-    // which chunks the file already holds
-    std::unordered_map<uint64_t, const Array*> old_by_key;
-    if (have)
-        for (const Array& a : old_sk.arrays) old_by_key.emplace(a.key, &a);
     bool base_short = false;
     // a whole rewrite of a delta: the chunks it did not capture are copied from the old file (their offsets there)
     std::vector<std::vector<uint64_t>> copy_from(arrays.size());

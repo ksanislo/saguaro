@@ -212,6 +212,13 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   target_include_directories(session_log_test PRIVATE include)
   target_link_libraries(session_log_test PRIVATE Threads::Threads)
   add_test(NAME session_log_test COMMAND session_log_test)
+  # PLAN-session-hash-cost: the turn save's hash cost - a fixture conversation of production-like shape, timed
+  # and accounted per turn (whole, append, re-read, unchanged); CPU only
+  add_executable(session_log_hash_test src/core/session_log_hash_test.cpp src/core/session_log.cpp
+                 src/core/conversation_file.cpp)
+  target_include_directories(session_log_hash_test PRIVATE include)
+  target_link_libraries(session_log_hash_test PRIVATE Threads::Threads)
+  add_test(NAME session_log_hash_test COMMAND session_log_hash_test)
   # the parked conversations' release policy (header-only, CPU)
   add_executable(park_policy_test src/core/park_policy_test.cpp)
   target_include_directories(park_policy_test PRIVATE include)

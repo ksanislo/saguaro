@@ -45,7 +45,14 @@ struct SessionLogStats {
     bool appended = false;        // an existing file was extended (false: written whole, through a temporary file)
     bool compacted = false;       // an existing file was rewritten whole to drop its unnamed bytes
     uint64_t commit = 0;          // the new commit's identity (what a later turn save continues from)
-    uint64_t hashed_bytes = 0;    // bytes this save had to hash (a turn save: only what it captured)
+    uint64_t hashed_bytes = 0;    // bytes this save had to hash (a turn save: only what it captured AND the file
+                                  // does not already hold at the same key and chunk length - see compared_bytes)
+    // bytes this save read from the file's own chunks and compared before hashing (PLAN-session-hash-cost): a
+    // chunk the file already holds at the same key and chunk length is compared byte by byte instead of hashed -
+    // equal, its hash is the file's and the chunk stays where it is (never hashed, never written); different, it
+    // is hashed as before.  The comparison is exact (the bytes decide), so what a save hashes is exactly what is
+    // new or different; a pread that fails falls back to hashing (the comparison is an economy, never a necessity).
+    uint64_t compared_bytes = 0;
     uint64_t verify_bad = 0;      // SessionLogTurn claims: chunks claimed unchanged whose bytes differ from the file's
 };
 
