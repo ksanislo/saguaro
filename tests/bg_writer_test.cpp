@@ -10,6 +10,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -336,6 +337,25 @@ int main() {
         assert(runs.load() == 1);
         assert(s < 2.0);   // urged: the write started now, not at the 5 s due
         assert(w.state(14) == State::yes);
+    }
+
+    // 13. turn_save_delay_s (include/maya/program/bg_writer.hpp): SAGUARO_TURN_SAVE_DELAY_S - unset is 120 s (the
+    //     qfn default since d2cb779c4a); 0, negative or garbage is 0 (due at once, as before the switch); a
+    //     positive value is that many seconds (qfn's parse: atoll, the fraction cut)
+    {
+        unsetenv("SAGUARO_TURN_SAVE_DELAY_S");
+        assert(maya::program::turn_save_delay_s() == 120.0);
+        setenv("SAGUARO_TURN_SAVE_DELAY_S", "0", 1);
+        assert(maya::program::turn_save_delay_s() == 0.0);
+        setenv("SAGUARO_TURN_SAVE_DELAY_S", "-5", 1);
+        assert(maya::program::turn_save_delay_s() == 0.0);
+        setenv("SAGUARO_TURN_SAVE_DELAY_S", "junk", 1);
+        assert(maya::program::turn_save_delay_s() == 0.0);
+        setenv("SAGUARO_TURN_SAVE_DELAY_S", "30", 1);
+        assert(maya::program::turn_save_delay_s() == 30.0);
+        setenv("SAGUARO_TURN_SAVE_DELAY_S", "12.9", 1);
+        assert(maya::program::turn_save_delay_s() == 12.0);
+        unsetenv("SAGUARO_TURN_SAVE_DELAY_S");
     }
 
     std::printf("bg_writer_test: OK\n");

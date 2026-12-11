@@ -1657,13 +1657,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
     }
     // (bl11: one background writer per engine - the folder writes of the slots that leave RAM go to it instead of
-    //  the serve thread (slot_submit).  delay_s 0: DS4 writes only the LRU slot that leaves RAM, so the delay's
-    //  "a conversation taken back at once is never written" window does not apply here; no held cap: the
-    //  engine's own RAM budget decides.  `say` may fire on the writer thread: it only prints, never calls back
-    //  into the writer.  SAGUARO_DS4_SLOT_BG=0: no writer - the serve thread writes, as before bl11)
+    //  the serve thread (slot_submit).  The delay (SAGUARO_TURN_SAVE_DELAY_S, maya::program::turn_save_delay_s(),
+    //  120 s by default): a slot's write waits out the delay, so a conversation taken back inside it is claimed -
+    //  the queued write is dropped and the RAM copy serves (slot_take) - and =0 writes every slot at once again.
+    //  The RAM the queued writes hold lasts up to the delay longer (the budget counts them until drained, as
+    //  always); no held cap: the engine's own RAM budget decides.  `say` may fire on the writer thread: it only
+    //  prints, never calls back into the writer.  SAGUARO_DS4_SLOT_BG=0: no writer - the serve thread writes, as
+    //  before bl11)
     if (slot_max > 0 && slot_bg) {
         maya::program::BgWriter::Options bo;
-        bo.delay_s = 0;
+        bo.delay_s = maya::program::turn_save_delay_s();
         bo.say = [](const std::string& msg) { std::fprintf(stderr, "saguaro ds4 slots: %s\n", msg.c_str()); };
         slot_bgw = std::make_unique<maya::program::BgWriter>(std::move(bo));
     }

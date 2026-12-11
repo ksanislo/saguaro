@@ -283,6 +283,62 @@ int main() {
         CHECK(g_released.load() == 1);
     }
 
+    // 8. the write-behind delay (SAGUARO_TURN_SAVE_DELAY_S, set through the constructor): a job waits out its
+    //    delay before it runs - the file is not there while the job is queued; wait(path) urges it (the read of a
+    //    returning conversation wants the file now), so the write starts at once, well under the delay
+    {
+        g_released = 0;   // (each scenario counts its own hand-backs)
+        TestWriter w(2.0);   // (2 s: the scenario is measured in ms, the delay in s)
+        w.push(make_job("delayed", {1, 2}));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(w.is_pending((g_dir / "delayed").string()));
+        CHECK(!fs::exists(g_dir / "delayed"));
+        CHECK(!fs::exists(g_dir / "delayed.tmp"));
+        const auto t0 = std::chrono::steady_clock::now();
+        w.wait((g_dir / "delayed").string());
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(s < 1.0);   // (urged: written now, not at the 2 s due)
+        CHECK(read_file((g_dir / "delayed").string()) == std::vector<uint8_t>({1, 2}));
+        CHECK(g_released.load() == 1);
+        w.flush();
+    }
+
+    // 9. a delayed job cancelled inside the delay is never written (the conversation superseded or dropped inside
+    //    the delay: its buffer is given back at once, no file, no failure - the drop-on-go-on of the delay)
+    {
+        g_released = 0;   // (each scenario counts its own hand-backs)
+        TestWriter w(60.0);
+        auto j = make_job("dropped", {3});
+        bool after_ran = false;
+        j->after = [&](uint64_t) { after_ran = true; return true; };
+        w.push(j);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        w.cancel((g_dir / "dropped").string());
+        CHECK(!w.is_pending((g_dir / "dropped").string()));
+        CHECK(g_released.load() == 1);
+        w.flush();
+        CHECK(!fs::exists(g_dir / "dropped"));
+        CHECK(!after_ran);
+        CHECK(w.failures().empty());
+    }
+
+    // 10. the exit does not wait out a delay: flush() writes every queued job now, and the destructor with it (a
+    //     server's QUIT has a budget - SAGUARO_ENGINE_QUIT_S - the delay must not eat it)
+    {
+        g_released = 0;   // (each scenario counts its own hand-backs)
+        TestWriter w(60.0);
+        w.push(make_job("flushed", {4}));
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto [n, queued] = w.flush();
+        CHECK(n == 1 && queued == 1);
+        CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 5.0);
+        CHECK(fs::exists(g_dir / "flushed"));
+        w.push(make_job("destroyed", {5}));   // (queued under the 60 s delay: the destructor writes it now)
+        CHECK(g_released.load() == 1);
+    }
+    CHECK(fs::exists(g_dir / "destroyed"));
+    CHECK(g_released.load() == 2);
+
     fs::remove_all(g_dir);
     std::printf("glm_slot_writer_test: ok\n");
     return 0;
