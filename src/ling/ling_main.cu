@@ -1172,7 +1172,11 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     std::unique_ptr<maya::program::BgWriter> bgw;
     if (restore_bg && !rdir.empty()) {
         maya::program::BgWriter::Options bo;
-        bo.delay_s = 0.0;   // (Ling never claims a queued write back: no reason to hold one on the queue)
+        // (the write-behind delay, SAGUARO_TURN_SAVE_DELAY_S - 120 s by default: a point's write waits out the
+        //  delay, so the drop-on-go-on below claims the queued writes of the points a conversation has gone
+        //  past - the queue holds a conversation's newest point, not its whole history; =0 writes each point
+        //  as soon as the writer gets to it)
+        bo.delay_s = maya::program::turn_save_delay_s();
         bo.say = [](const std::string& m) { std::fprintf(stderr, "ling restore: %s\n", m.c_str()); };
         bgw = std::make_unique<maya::program::BgWriter>(std::move(bo));
         std::fprintf(stderr, "ling restore: disk writes run on the background writer (SAGUARO_LING_RESTORE_BG)\n");
@@ -1180,6 +1184,18 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     // A submitted write's error text, by the job's key (the snapshot's file hash): the drained Result carries
     // no text, so the writer's write fn fills the slot it failed on and the serve thread reads it here.
     std::unordered_map<uint64_t, std::shared_ptr<std::string>> bg_errs;
+    // The queued writes' points (the delay's drop-on-go-on): the snapshot's file hash -> the snapshot its
+    // queued write would land.  A point queued under SAGUARO_TURN_SAVE_DELAY_S waits out the delay; when a
+    // LONGER point of the same conversation is queued - its tokens a strict prefix of the new one and its
+    // pictures matching over that prefix, deepest_prefix_snap's own rule - the conversation has gone on and
+    // the older point is not needed (exit_save_snaps: "a longer point of the same conversation stands: that
+    // one is its end") - so its queued write is claimed (dropped: the write never runs) and its RAM and error
+    // slot come back.  Only a QUEUED write is claimed: claim on a running one waits for it to stop, and the
+    // serve thread must not wait - the state is read under the writer's lock, so the window in which a point's
+    // write starts between the check and the claim is the delay's own length wide, and its cost is one write
+    // stopping (as IK2's unpark claim).  A point whose write ended leaves the map at its drain (bg_drain);
+    // the map dies with the process.
+    std::unordered_map<uint64_t, std::shared_ptr<ling::Model::KdaSnapshot>> queued_snaps;
     // The drained outcomes (bl14), on the serve thread: a failed write says so with today's message -
     // "ling restore: skipping save" - and a finished one just gives its error slot back.  A write the exit
     // dropped or a claim cancelled reports nothing (bg_writer.hpp: cancelled writes are silent).
@@ -1189,6 +1205,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         bgw->drain_done(rs);
         for (const auto& r : rs) {
             bgw->forget(r.key);   // (drained: its "finished ok" mark is not kept for the engine's life)
+            queued_snaps.erase(r.key);   // (its write ended: the point is no longer queued)
             std::string err;
             auto it = bg_errs.find(r.key);
             if (it != bg_errs.end()) {
@@ -1307,7 +1324,28 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     return true;
                 };
                 queued = bgw->submit(std::move(job));
-                if (queued) bg_errs[key] = std::move(serr);
+                if (queued) {
+                    bg_errs[key] = std::move(serr);
+                    queued_snaps[key] = sp;
+                    // (the drop-on-go-on: the queued points of this conversation the new one goes past are
+                    //  claimed - dropped, their RAM and error slots back.  Tokens a strict prefix, pictures
+                    //  matching over it: the conversation went on, and the shorter point is not its end
+                    //  (deepest_prefix_snap's rule, exit_save_snaps' own).  A running or finished write is
+                    //  left alone: its point is the conversation's.)
+                    for (auto it = queued_snaps.begin(); it != queued_snaps.end();) {
+                        const auto& old = it->second;
+                        const bool past = old->tokens.size() < toks.size() &&
+                                          std::equal(old->tokens.begin(), old->tokens.end(), toks.begin()) &&
+                                          ling::sys::pics_match_prefix(old->pics, pics, old->tokens.size());
+                        if (past && bgw->state(it->first) == maya::program::BgWriter::State::queued) {
+                            bgw->claim(it->first);   // (queued: dropped - the write never runs)
+                            bg_errs.erase(it->first);
+                            it = queued_snaps.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
             }
             if (!queued) {
                 std::string serr;
