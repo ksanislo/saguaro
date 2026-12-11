@@ -1376,6 +1376,43 @@ struct Model::Impl {
                           c.at_k.load(std::memory_order_relaxed), c.at_il.load(std::memory_order_relaxed));
             s += b;
         }
+        {   // (#831 diag in #1318's fixed shape: the handshake flag banks - where a stuck window says which side
+            //  waits.  No xcnt here: it is device memory (dalloc), which the host does not read.  The ack banks
+            //  are read with the engine's stride of 32, as it writes them - [slot][member] and [slot][device].)
+            char f[2048];
+            std::snprintf(f, sizeof f, "; win_seq %u", win_seq);
+            s += f;
+            for (size_t di = 0; di < chunks.size() && di < devs.size(); ++di) {
+                if (chunks[di] == nullptr) continue;
+                const Chunk& c = *chunks[di];
+                std::snprintf(f, sizeof f, "; D%d hf %u/%u ha", (int) di,
+                              c.hand_flag[0] ? *c.hand_flag[0] : 0u,
+                              c.hand_flag[1] ? *c.hand_flag[1] : 0u);
+                s += f;
+                if (c.hand_ack != nullptr)
+                    for (int sl = 0; sl < 2; ++sl) {
+                        std::snprintf(f, sizeof f, " %u,%u,%u,%u,%u,%u,%u,%u",
+                            c.hand_ack[((size_t) sl*8+0)*32], c.hand_ack[((size_t) sl*8+1)*32],
+                            c.hand_ack[((size_t) sl*8+2)*32], c.hand_ack[((size_t) sl*8+3)*32],
+                            c.hand_ack[((size_t) sl*8+4)*32], c.hand_ack[((size_t) sl*8+5)*32],
+                            c.hand_ack[((size_t) sl*8+6)*32], c.hand_ack[((size_t) sl*8+7)*32]);
+                        s += f;
+                    }
+            }
+            for (size_t si = 0; si < srcs.size(); ++si) {
+                const Src& sr = srcs[si];
+                std::snprintf(f, sizeof f, "; S%zu L%d rem %d f %u/%u xa", si, sr.layer, (int) sr.remote,
+                              sr.x_flag ? *sr.x_flag : 0u, sr.x_flag1 ? *sr.x_flag1 : 0u);
+                s += f;
+                if (sr.x_ack != nullptr)
+                    for (size_t sl = 0; sl < 2; ++sl) {   // [slot][device], 32 apart, as the engine writes it
+                        for (size_t r = 0; r < devs.size(); ++r) {
+                            std::snprintf(f, sizeof f, " %u", sr.x_ack[(sl * devs.size() + r) * 32]);
+                            s += f;
+                        }
+                    }
+            }
+        }
         for (const auto& r : read_helps) {   // (DS4_READ_HELP: the pair's place)
             char b[192];
             std::snprintf(b, sizeof b, "; read help CUDA%d -> CUDA%d: %s", devs[(size_t) r->own].id,
