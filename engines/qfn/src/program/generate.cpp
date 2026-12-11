@@ -7033,7 +7033,24 @@ int main(int argc, char** argv) {
 #else
                         const int cc_major = dp.major;
 #endif
-                        const int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major);
+                        int cap = o.draft_cap > 0 ? o.draft_cap : strata::core::dflash2_auto_cap(uma, cc_major);
+#if defined(SAGUARO_USE_HIP)
+                        {   // 9169: gfx12 (RDNA4, the RX 9070 / 9060) - a full window is disproportionately costly there,
+                            // so cap 4 and prune at 0.10 are the measured bit-exact picks (REPORT-up-strata-1211.md batch 2);
+                            // dflash2_auto_cap gives gfx12 no cap today (cc_major is 0 on HIP).  A layer split is refused for
+                            // DFlash2 and this is the one-card path.  SAGUARO_GFX12_DEFAULTS=0, or an explicit --draft-cap /
+                            // --draft-conf, keeps the given policy.
+                            const char* g12off = std::getenv("SAGUARO_GFX12_DEFAULTS");
+                            if (strata::kernels::gfx_arch_is_gfx12(dp.gcnArchName) && (g12off == nullptr || g12off[0] != '0')) {
+                                if (o.draft_cap == 0 && cap == 0) cap = 4;
+                                if (o.draft_conf == 0.0) {
+                                    o.draft_conf = 0.10;
+                                    std::fprintf(stderr, "saguaro generate: --draft dflash2: gfx12 (RDNA4) prunes the window at a draft "
+                                                         "confidence of 0.10 (SAGUARO_GFX12_DEFAULTS=0 or --draft-conf keeps your own)\n");
+                                }
+                            }
+                        }
+#endif
                         if (cap > 0 && o.spec > cap) {
                             std::fprintf(stderr, "saguaro generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
                                          o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
