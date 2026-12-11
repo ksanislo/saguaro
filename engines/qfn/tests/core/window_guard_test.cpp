@@ -65,6 +65,33 @@ int main() {
         check(holds.load() > 10, "the holds had their turns");
         check(window_state(0).load() == 0, "nothing is left over");
     }
+    {   // windows back to back: a hold that waits still gets its turn
+        std::atomic<bool> stop{false};
+        std::atomic<int> holds{0}, refused{0};
+        std::thread t([&] {
+            for (int i = 0; i < 200; ++i) {
+                QuietDevice q(2);
+                ++(q.ok() ? holds : refused);
+            }
+            stop.store(true);
+        });
+        WindowMark a;
+        while (!stop.load()) { a.begin(2); std::this_thread::sleep_for(std::chrono::microseconds(50)); a.end(); }
+        t.join();
+        check(holds.load() == 200 && refused.load() == 0, "every hold got its turn between back-to-back windows");
+    }
+    {   // a window that cannot end: the hold is refused, and leaves nothing behind
+        WindowMark a;
+        a.begin(3);
+        bool ok = true;
+        std::thread([&] { QuietDevice q(3, std::chrono::milliseconds(50)); ok = q.ok(); }).join();
+        check(!ok, "a hold without a gap is refused");
+        check(window_state(3).load() == 1 && quiet_wanted(3).load() == 0, "and leaves nothing behind");
+        a.end();
+        a.begin(3);
+        a.end();
+        check(window_state(3).load() == 0, "the next window starts at once");
+    }
     std::printf("%s\n", fails == 0 ? "window_guard_test: all passed" : "window_guard_test: FAILED");
     return fails != 0;
 }

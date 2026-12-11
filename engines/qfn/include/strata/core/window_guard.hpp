@@ -27,6 +27,12 @@ inline int64_t windows_in_flight(int dev) {
     return window_state(dev).load(std::memory_order_seq_cst) & (kQuietOne - 1);
 }
 
+/// QuietDevices that wait for a gap on this card, or stand.
+inline std::atomic<int>& quiet_wanted(int dev) {
+    static std::atomic<int> n[kGuardDevices];
+    return n[(unsigned) dev % kGuardDevices];
+}
+
 /// The serving thread says so once, before its first window; until then nothing is held back.
 inline std::atomic<const void*>& window_server() {
     static std::atomic<const void*> t{nullptr};
@@ -47,12 +53,16 @@ inline int& quiet_depth(int dev) {
     return d[(unsigned) dev % kGuardDevices];
 }
 
-/// Before a window's launch.  Waits only while a QuietDevice stands, which is never with a window in flight here.
+/// Before a window's launch.  Waits while a QuietDevice stands, which is never with a window in flight here, and lets
+/// one that waits have its turn first: windows back to back would leave it no gap.
 inline void window_begin(int dev) {
     std::atomic<int64_t>& s = window_state(dev);
     int64_t v = s.load(std::memory_order_seq_cst);
+    bool turn = false;
     for (;;) {
-        if (v >= kQuietOne && quiet_depth(dev) == 0) {
+        const bool held = v >= kQuietOne;
+        turn = turn || held;
+        if (quiet_depth(dev) == 0 && (held || (v == 0 && !turn && quiet_wanted(dev).load(std::memory_order_seq_cst) > 0))) {
             std::this_thread::yield();
             v = s.load(std::memory_order_seq_cst);
             continue;
@@ -73,37 +83,43 @@ private:
     int dev_ = 0;
 };
 
-/// The whole device for another thread: waits for the gap between two windows and keeps the next one back.  Take it
-/// before any lock the serving thread can want.  Free on the serving thread and before serving starts.
+/// The whole device for another thread: the next window waits until this one had its turn.  Take it before any lock the
+/// serving thread can want, and go on only when ok(): while the serving thread waits for this one, say, there is no gap
+/// and a whole-device wait could never end.  Free on the serving thread and before serving starts.
 class QuietDevice {
 public:
-    explicit QuietDevice(int dev) : dev_(dev) {
+    explicit QuietDevice(int dev, std::chrono::milliseconds limit = std::chrono::seconds(5)) : dev_(dev) {
         if (!off_window_server()) return;
-        on_ = true;
-        if (quiet_depth(dev)++ > 0) return;
+        if (quiet_depth(dev) > 0) { on_ = true; ++quiet_depth(dev); return; }
+        quiet_wanted(dev).fetch_add(1, std::memory_order_seq_cst);
         std::atomic<int64_t>& s = window_state(dev);
         const auto t0 = std::chrono::steady_clock::now();
         int64_t v = s.load(std::memory_order_seq_cst);
         while ((v & (kQuietOne - 1)) != 0 || !s.compare_exchange_weak(v, v + kQuietOne, std::memory_order_seq_cst)) {
-            if ((v & (kQuietOne - 1)) != 0 && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) {
-                // windows that overlap leave no gap: go on as before this guard, and say so
-                std::fprintf(stderr, "saguaro: CUDA%d had no moment between two windows for 2 s: a whole-device wait "
-                                     "goes on beside them\n", dev);
-                s.fetch_add(kQuietOne, std::memory_order_seq_cst);
+            if ((v & (kQuietOne - 1)) != 0 && std::chrono::steady_clock::now() - t0 > limit) {
+                std::fprintf(stderr, "saguaro: CUDA%d had no moment between two windows for %.1f s: a whole-device wait "
+                                     "beside them is refused\n", dev, (double) limit.count() / 1000.0);
+                quiet_wanted(dev).fetch_sub(1, std::memory_order_seq_cst);
+                ok_ = false;
                 return;
             }
             std::this_thread::yield();
             v = s.load(std::memory_order_seq_cst);
         }
+        on_ = true;
+        ++quiet_depth(dev);
     }
     ~QuietDevice() {
-        if (on_ && --quiet_depth(dev_) == 0) window_state(dev_).fetch_sub(kQuietOne, std::memory_order_seq_cst);
+        if (!on_ || --quiet_depth(dev_) > 0) return;
+        window_state(dev_).fetch_sub(kQuietOne, std::memory_order_seq_cst);
+        quiet_wanted(dev_).fetch_sub(1, std::memory_order_seq_cst);
     }
+    bool ok() const { return ok_; }
     QuietDevice(const QuietDevice&) = delete;
     QuietDevice& operator=(const QuietDevice&) = delete;
 private:
     int dev_;
-    bool on_ = false;
+    bool on_ = false, ok_ = true;
 };
 
 /// SAGUARO_WAIT_GUARD: 1 ends the process at a wait that breaks the rule, 0 says nothing; unset: a debug build ends,

@@ -7844,7 +7844,7 @@ int main(int argc, char** argv) {
             if (cudaGetDeviceCount(&ndev) == cudaSuccess)
                 for (int d = 0; d < ndev; ++d) {
                     const strata::core::OnDevice on(d);
-                    (void) strata::core::device_sync();
+                    if (strata::core::device_sync() == cudaErrorNotReady) return got;   // (refused: the card may read it)
                     (void) cudaGetLastError();
                 }
             const std::lock_guard<std::mutex> lk(one);

@@ -3121,6 +3121,7 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
             int dev = 0;
             (void) cudaGetDevice(&dev);
             const core::QuietDevice quiet(dev);   // (a free waits for the card)
+            if (!quiet.ok()) { err = "prefill: the SAGUARO_HC_REQ8 scratch: the card was never free"; return false; }
             if (scratch) cudaFree(scratch);
             if (cudaMalloc((void**) &scratch, (size_t) w->elements * 2) != cudaSuccess) {
                 scratch = nullptr; cap = 0; err = "prefill: the SAGUARO_HC_REQ8 scratch"; return false;
