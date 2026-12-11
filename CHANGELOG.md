@@ -19,6 +19,14 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.6 (unreleased)
+
+- **The RX 9070 XT (RDNA4) drafts and serves slots faster out of the box, with the same answers:** the DFlash2
+  drafter's verify window is capped at 4 tokens and pruned at a draft confidence of 0.10 on Linux RDNA4, and the
+  bit-exact checkpoint-pool / slot-copy batch stack plus the packed Q8_0 decode layout join the architecture's
+  default switches - upstream measured +15..65 % decode, token-for-token bit-exact (Strata PRs 9169 / 9165);
+  `SAGUARO_GFX12_DEFAULTS=0` turns the defaults off.
+
 ### Saguaro 1.3.6 (release candidate rc5, 2026-12-11)
 
 - **Qwen4: a chat left alone decodes at full speed whatever came before it.** After a neighbour ended, a chat stayed on the slower
