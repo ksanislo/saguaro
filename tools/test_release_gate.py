@@ -326,13 +326,13 @@ class ProdClear(unittest.TestCase):
         self.assertIn("GATE_REF='v1.0; rm -rf /'", s)                   # (a plain assignment: never re-parsed)
         self.assertNotIn('GATE_CLAIM="CLAIM release-gate: v1.0', s)     # (the claim reads $GATE_REF, never the text)
 
-    def test_mangonel_stops_and_starts_llama_swap_and_holds_its_agent(self):
+    def test_mangonel_unloads_its_model_and_holds_its_agent(self):
         s = steps()["served-smoke"]
-        self.assertIn("sudo -n systemctl stop llama-swap", s)
-        self.assertIn("sudo -n systemctl start llama-swap", s)
+        self.assertIn(RG.MANGONEL_UNLOAD, s)
+        self.assertNotIn("systemctl stop llama-swap", s)                # (it carries live sessions to the other hosts)
         self.assertIn("touch /tmp/mangonel.hold", s)
         self.assertIn("rm -f /tmp/mangonel.hold", s)
-        self.assertLess(s.index("systemctl stop llama-swap"), s.index("served_smoke.py"))
+        self.assertLess(s.index(RG.MANGONEL_UNLOAD), s.index("served_smoke.py"))
         self.assertLess(s.index("trap gate_restore EXIT"), s.index("served_smoke.py"))
 
     def test_mortar_stops_saguaro_only_if_it_was_active(self):
@@ -387,7 +387,7 @@ class InflightWait(unittest.TestCase):
     (a fake /metrics, every outside line stubbed) - this module stays pure."""
 
     def test_every_wrapped_host_waits_on_metrics_before_its_stop(self):
-        for host, stop in (("mangonel", "sudo -n systemctl stop llama-swap"),
+        for host, stop in (("mangonel", RG.MANGONEL_UNLOAD),
                            ("mortar", "sudo -n systemctl stop saguaro"),
                            ("paul", "p40_stop ||")):
             s = steps(host=host)["served-smoke"]
@@ -405,7 +405,7 @@ class InflightWait(unittest.TestCase):
         self.assertIn(f"exit {RG.AWAY_RC}", s)
         self.assertIn("AWAY: production still had answers running", s)
         self.assertLess(s.index("AWAY: production still had answers running"),
-                        s.index("sudo -n systemctl stop llama-swap"))      # (the stop runs only past the wait)
+                        s.index(RG.MANGONEL_UNLOAD))      # (the stop runs only past the wait)
 
     def test_the_log_check_is_only_the_fallback(self):
         s = steps()["served-smoke"]
@@ -738,7 +738,7 @@ class MainModes(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("ALWAYS restored", out)
         self.assertIn(f"a CLAIM line in the host's {RG.STATUS_FILE}", out)
-        self.assertIn("sudo -n systemctl stop llama-swap", out)
+        self.assertIn(RG.MANGONEL_UNLOAD, out)
         self.assertIn("touch /tmp/mangonel.hold", out)
         self.assertIn("live.active / live.queued", out)                # (the plan gate-inflight-check's wait)
         self.assertIn(f"up to {RG.INFLIGHT_MIN} min after the hold, then AWAY", out)
