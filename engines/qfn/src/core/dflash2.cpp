@@ -670,7 +670,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err, bool fu
         return false;
     }
     cudaGraphDestroy(graph);
-    cudaGraphUpload(exec_[n], cs_);
+    cudaGraphUpload(slot, cs_);
     cudaStreamSynchronize(cs_);
     return true;
 }
