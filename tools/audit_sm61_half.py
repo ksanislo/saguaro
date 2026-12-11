@@ -5,7 +5,7 @@ conversion are cheap there - so an __hmul2 / __hfma2 in a kernel the P40 launche
 
     python tools/audit_sm61_half.py [repo]   # exit 1 and the file:line of every site not in KNOWN
 
-The scanned set is the one tools/check_pre75.py builds for the QFN targets (strata / strata_kq / strata_kq_tab
+The scanned set is the one tools/check_pre75.py builds for the QFN targets (strata / saguaro_kq / saguaro_kq_tab
 read as __CUDA_ARCH__ = 610 with SAGUARO_PRE75_BUILD), so the two tools agree on what the Pascal compile is.
 A site is a compiled line that
 
