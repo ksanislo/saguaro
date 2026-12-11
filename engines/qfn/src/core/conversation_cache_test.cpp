@@ -416,13 +416,15 @@ int main() {
             same.loop_key = 7;
             ConversationCache cache(1 << 20, 8);
             check(cache.put(std::move(same)), "park a looped conversation with a checkpoint chain");
+            check(cache.parked_tokens_live() == 6, "the parked positions count beside the bytes (PLAN-context-panel-idle)");
             check(cache.parked_prefix_tokens(live_ids, {}, chain, true) == 0,
                   "a stock outgoing state supersedes nothing looped");
             check(cache.parked_prefix_tokens(live_ids, {}, chain, true, 7) == 5,
                   "the looped outgoing state supersedes the looped entry");
             check(cache.drop_superseded(live_ids, {}, chain, true, 7) == 1,
                   "drop_superseded removes it for the same mode only");
-            check(cache.size() == 0, "the entry is gone");
+            check(cache.size() == 0 && cache.parked_tokens_live() == 0,
+                  "the entry is gone, with its positions");
         }
         {
             auto kv = [](size_t n) {
@@ -787,6 +789,25 @@ int main() {
         check(c.put(std::move(pinned), 0, 50.0) && c.list().back().keep && !c.drop(c.list().back().serial),
               "a pinned shared prefix is not released");
         check(c.clear() == 4 && c.list().empty() && c.size_live() == 0, "clear empties the marks too");
+    }
+    {   // PLAN-context-panel-idle: parked_tokens_live() - the parked conversations' positions beside their bytes
+        // (the VRAM lines' parked_tok= field): put accumulates, eviction / drop / take / clear give them back.
+        // The Monitor reads this engine figure and never derives tokens from bytes / kv_bytes_token (a parked
+        // image carries checkpoints and n-gram state beside its K/V: mortar 12-10's derivation over-stated the
+        // park by a third - 1,009,302 shown where the engine parked 758,306)
+        const SavedConversation a = image({1}), b = image({2, 3}), d = image({4, 5, 6, 7}), e = image({8, 9});
+        ConversationCache c(a.bytes() + b.bytes() + d.bytes() + e.bytes(), 3);   // the three slots: a fourth park evicts
+        check(c.put(image({1}), 0, 10.0) && c.parked_tokens_live() == 1, "a park of one counts one");
+        check(c.put(image({2, 3}), 0, 20.0) && c.put(image({4, 5, 6, 7}), 0, 30.0), "two more park");
+        check(c.parked_tokens_live() == 7 && c.parked_bytes_live() == a.bytes() + b.bytes() + d.bytes(),
+              "the positions accumulate beside the bytes");
+        const auto l = c.list();
+        check(c.put(image({8, 9}), 0, 40.0) && c.size() == 3 && c.evictions() == 1,
+              "a fourth park evicts the oldest: the slots are full");
+        check(c.parked_tokens_live() == 8, "the eviction gives one back, the park adds two: 7 - 1 + 2");
+        check(c.drop(l[2].serial) && c.parked_tokens_live() == 4, "a release gives its four back");
+        check(c.take(0).live.ids.size() == 2 && c.parked_tokens_live() == 2, "a take gives its two back");
+        check(c.clear() == 1 && c.parked_tokens_live() == 0, "clear empties the positions too");
     }
     {   // PLAN-p124y2: a read-only external K/V (a file-mapping view, or a park's adoption alias into its turn
         // capture) must never enter the reuse pool that a later park continues into. The restore-site whole-image

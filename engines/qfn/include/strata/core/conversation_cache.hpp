@@ -350,6 +350,11 @@ public:
     /// Context panel can show the conversations parked in RAM outside the slots.  The retained K/V waiting for the
     /// next park is not in it - what sits parked now is.
     size_t parked_bytes_live() const { return bytes_.load(); }
+    /// (PLAN-context-panel-idle) the parked conversations' positions, the same cross-thread shape and the same
+    /// exclusions as parked_bytes_live(): the VRAM lines' `parked_tok=` field.  The bytes over-state the positions
+    /// (a parked image carries checkpoints and n-gram state beside its K/V), so the Monitor must not derive the
+    /// tokens from bytes / kv_bytes_token - this is the engine's own figure.  Moved beside every bytes_ site.
+    size_t parked_tokens_live() const { return tokens_live_.load(); }
     size_t size() const { return entries_.size(); }
     size_t evictions() const { return evictions_; }
     // the longest parked conversation, in tokens (--kv-grow keeps the K/V that long while it could be restored)
@@ -447,6 +452,7 @@ public:
         const size_t i = index_of(serial);
         if (i == SIZE_MAX || entries_[i]->pinned() || (guarded_ != 0 && serials_[i] == guarded_)) return false;
         bytes_ -= entries_[i]->bytes();
+        tokens_live_ -= entries_[i]->live.ids.size();
         erase(i);
         ++released_;
         return true;
@@ -487,6 +493,7 @@ public:
     SavedConversation take(size_t index) {
         std::shared_ptr<SavedConversation> e = entries_.at(index);
         bytes_ -= e->bytes();
+        tokens_live_ -= e->live.ids.size();
         erase(index);
         return std::move(*e);
     }
@@ -583,6 +590,7 @@ public:
             if (entries_[i]->pinned() || entries_[i]->paused() ||
                 (guarded_ != 0 && serials_[i] == guarded_)) continue;
             bytes_ -= entries_[i]->bytes();
+            tokens_live_ -= entries_[i]->live.ids.size();
             erase(i);
             ++evictions_;
             return true;
@@ -600,6 +608,7 @@ public:
         disk_.clear();
         size_live_ = 0;
         bytes_ = 0;
+        tokens_live_ = 0;
         reuse_ = {};
         return n;
     }
@@ -624,6 +633,7 @@ public:
             if (superseded_at(e, ids, images, checkpoints, cvec, loop_key) > 0 &&
                 !(guarded_ != 0 && serials_[i] == guarded_)) {
                 bytes_ -= e.bytes();
+                tokens_live_ -= e.live.ids.size();
                 erase(i);
                 ++dropped;
                 continue;
@@ -661,6 +671,7 @@ public:
         disk_.push_back(on_disk ? 1 : 0);
         size_live_ = entries_.size();
         bytes_ += n;
+        tokens_live_ += entries_.back()->live.ids.size();
         return true;
     }
 
@@ -698,6 +709,9 @@ private:
     // (PLAN-context-panel) an atomic: the parked bytes leave this cache's thread only to be read by the beat
     // thread printing the engine's VRAM lines (parked_bytes_live); everything that changes it runs on its own thread
     std::atomic<size_t> bytes_{0};
+    // (PLAN-context-panel-idle) the same shape for the parked positions (parked_tokens_live): moved beside every
+    // bytes_ site above, read by the beat thread for the VRAM lines' `parked_tok=` field
+    std::atomic<size_t> tokens_live_{0};
     int64_t min_tokens_ = 0;   // --conversation-cache-min-tokens: 0 parks every conversation, whatever its size
     std::deque<std::shared_ptr<SavedConversation>> entries_; // least recently active first
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused

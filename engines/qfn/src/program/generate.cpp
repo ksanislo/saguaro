@@ -15376,16 +15376,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // kv_room: what this card holds for chat state (the sessions' carve), kv_ram_room: the pinned host
                 // RAM streamed K/V can take (the whole copies reserved, 0 without streaming; the engine's figure,
                 // so every line carries it and the server takes the largest), parked: the bytes of conversations
-                // the engine parked in RAM outside its slots.  The re-printed lines below carry the same fields.
+                // the engine parked in RAM outside its slots, parked_tok (PLAN-context-panel-idle): their positions
+                // - the bytes over-state them (checkpoints and n-gram state ride beside the K/V), so the Monitor
+                // takes this figure and never derives tokens from bytes.  The re-printed lines carry the same fields.
                 std::printf("VRAM dev=%d pci=%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=%llu act=%llu drafter=%llu "
                             "window=0 pool=%llu tail=0 borrow=0 vision=0 slots=%lld ctx=%lld layers=%lld-%lld "
-                            "kv_room=%llu kv_ram_room=%llu parked=%llu parked_n=%zu park_budget=%llu%s\n",
+                            "kv_room=%llu kv_ram_room=%llu parked=%llu parked_tok=%llu parked_n=%zu park_budget=%llu%s\n",
                             dev, bus, (unsigned long long) vt, (unsigned long long) vf, (unsigned long long) weights,
                             (unsigned long long) kv, (unsigned long long) kv_ram,
                             (unsigned long long) (used > known ? used - known : 0), (unsigned long long) drafter,
                             (unsigned long long) pool, (long long) slots, (long long) o.max_context,
                             (long long) l0, (long long) l1, (unsigned long long) kv, (unsigned long long) ram_room,
-                            (unsigned long long) conversations.parked_bytes_live(), conversations.size_live(),
+                            (unsigned long long) conversations.parked_bytes_live(),
+                            (unsigned long long) conversations.parked_tokens_live(), conversations.size_live(),
                             (unsigned long long) conversations.budget_live(), extra);
             };
             // the MTP draft layer's bytes (and a --batch slot's drafters) on the card the drafter lives on
@@ -15655,6 +15658,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             static strata::program::VramLive vram_live;   // (the beat thread below owns it for the process)
             strata::program::VramLive::beat([vl, vl_split, vl_ctx, vl_kv_host, &conversations] {
                 const uint64_t vl_parked = conversations.parked_bytes_live();   // (the engine's own figure: every line's)
+                // PLAN-context-panel-idle: the parked conversations' positions beside the bytes (the VRAM lines'
+                // parked_tok=) - the engine's figure, never derived from the bytes on the Monitor's side
+                const uint64_t vl_parked_tok = conversations.parked_tokens_live();
                 // PLAN-qfn-park-budget: how many conversations are parked, and what they may hold right now (the
                 // shared pool less the live K/V; a fixed budget otherwise)
                 const size_t vl_parked_n = conversations.size_live();
@@ -15669,9 +15675,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     metal_vram_parts(mw, kv, pool, mprompt);   //  at the first request, after the start's line)
                     pool += mprompt;
                     char b[192];
-                    std::snprintf(b, sizeof b, "%d:%llu:%llu:%llu:%llu:%llu:%zu:%llu", c.dev, (unsigned long long) kv,
+                    std::snprintf(b, sizeof b, "%d:%llu:%llu:%llu:%llu:%llu:%llu:%zu:%llu", c.dev, (unsigned long long) kv,
                                   (unsigned long long) pool, (unsigned long long) kvram,
-                                  (unsigned long long) (c.solo + c.slotf), (unsigned long long) vl_parked, vl_parked_n,
+                                  (unsigned long long) (c.solo + c.slotf), (unsigned long long) vl_parked,
+                                  (unsigned long long) vl_parked_tok, vl_parked_n,
                                   (unsigned long long) vl_budget);
                     fp.emplace_back(b);
                 }
@@ -15696,18 +15703,19 @@ vs.d_skip_usage = gs.d_skip_usage;
 #endif
                     // PLAN-context-panel: kv_room is what the card's sessions can hold for chat state (the whole
                     // carve, backed or still to be), kv_ram_room the pinned host RAM streamed K/V can take, and
-                    // parked the conversations parked in RAM outside the slots - all output only, the same fields
-                    // as the start-up lines.
+                    // parked the conversations parked in RAM outside the slots (parked_tok their positions,
+                    // PLAN-context-panel-idle) - all output only, the same fields as the start-up lines.
                     std::printf("VRAM dev=%d pci=%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=%llu act=%llu drafter=%llu "
                                 "window=0 pool=%llu tail=0 borrow=0 vision=0 slots=%lld ctx=%lld layers=%lld-%lld "
-                                "kv_room=%llu kv_ram_room=%llu parked=%llu parked_n=%zu park_budget=%llu%s\n",
+                                "kv_room=%llu kv_ram_room=%llu parked=%llu parked_tok=%llu parked_n=%zu park_budget=%llu%s\n",
                                 c.dev, c.pci, (unsigned long long) vt, (unsigned long long) vf,
                                 (unsigned long long) w, (unsigned long long) kv, (unsigned long long) kvram,
                                 (unsigned long long) (used > known ? used - known : 0), (unsigned long long) c.dft,
                                 (unsigned long long) pool, (long long) (c.xc != nullptr ? c.xc->slots() : c.sl),
                                 (long long) vl_ctx, (long long) c.l0, (long long) c.l1,
                                 (unsigned long long) (c.solo + c.slotf), (unsigned long long) vl_ram_room,
-                                (unsigned long long) vl_parked, vl_parked_n, (unsigned long long) vl_budget, extra);
+                                (unsigned long long) vl_parked, (unsigned long long) vl_parked_tok,
+                                vl_parked_n, (unsigned long long) vl_budget, extra);
                     std::fflush(stdout);
                 });
             });
