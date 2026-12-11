@@ -132,39 +132,49 @@ class TurnReuseRule(unittest.TestCase):
         self.prompt = self.head + list(range(400, 410))               # ... and the new turn after it
 
     def test_the_engine_s_own_tokens_go_back_in(self):
-        out = self.turns.splice(self.messages2, self.prompt, self.head)
+        out = self.turns.splice(self.messages2, self.prompt, self.head, 2)
         self.assertEqual(out, self.ids1 + self.gen1 + self.prompt[len(self.head):])
         self.assertEqual(self.turns.figures()["hits"], 1)
 
     def test_the_injected_tokens_are_exactly_what_the_engine_generated(self):
-        out = self.turns.splice(self.messages2, self.prompt, self.head)
+        out = self.turns.splice(self.messages2, self.prompt, self.head, 2)
         self.assertEqual(out[len(self.ids1):len(self.ids1) + len(self.gen1)], self.gen1)
 
     def test_a_history_that_moved_before_the_reply_falls_back(self):
         moved = [{"role": "system", "content": "You are a different agent."}] + self.messages1[1:]
         moved = moved + self.messages2[2:]
-        self.assertIsNone(self.turns.splice(moved, self.prompt, self.head))
+        self.assertIsNone(self.turns.splice(moved, self.prompt, self.head, 2))
         self.assertEqual(self.turns.figures()["missed"].get("the history moved"), 1)
 
     def test_a_message_that_is_no_reply_falls_back(self):
         other = self.messages1 + [{"role": "tool", "content": "app.py"}, {"role": "user", "content": "thanks"}]
-        self.assertIsNone(self.turns.splice(other, self.prompt, self.head))
+        self.assertIsNone(self.turns.splice(other, self.prompt, self.head, 2))
         self.assertEqual(self.turns.figures()["missed"].get("no reply carried back"), 1)
 
     def test_a_prompt_that_does_not_split_where_the_messages_do_falls_back(self):
-        self.assertIsNone(self.turns.splice(self.messages2, self.prompt, self.head + [777]))   # not a start of it
-        self.assertIsNone(self.turns.splice(self.messages2, self.head, self.head))   # nothing left after the reply
+        self.assertIsNone(self.turns.splice(self.messages2, self.prompt, self.head + [777], 2))   # not a start of it
+        self.assertIsNone(self.turns.splice(self.messages2, self.head, self.head, 2))   # nothing left after the reply
         self.assertEqual(self.turns.figures()["missed"].get("the prompt does not split"), 2)
 
     def test_a_side_request_s_turn_does_not_hide_the_chat_s(self):
         self.turns.remember([900, 901], [902], 1, [{"role": "user", "content": "a title, please"}])
-        out = self.turns.splice(self.messages2, self.prompt, self.head)
+        out = self.turns.splice(self.messages2, self.prompt, self.head, 2)
         self.assertEqual(out, self.ids1 + self.gen1 + self.prompt[len(self.head):])
+
+    def test_a_record_from_earlier_in_the_chat_is_passed_over(self):
+        # the chat moved on two turns since: the reply carried back is not the one right after the remembered
+        # history, so splicing at it would drop what came between
+        later = self.messages1 + [{"role": "assistant", "content": "app.py"},
+                                  {"role": "user", "content": "and the tests?"},
+                                  {"role": "assistant", "content": "all green"},
+                                  {"role": "user", "content": "thanks"}]
+        self.assertIsNone(self.turns.splice(later, self.prompt, self.head, 4))
+        self.assertEqual(self.turns.figures()["missed"].get("not the last turn"), 1)
 
     def test_nothing_remembered_falls_back(self):
         turns = TurnReuse()
         self.assertFalse(turns.ready())
-        self.assertIsNone(turns.splice(self.messages2, self.prompt, self.head))
+        self.assertIsNone(turns.splice(self.messages2, self.prompt, self.head, 2))
         self.assertEqual(turns.figures()["missed"].get("nothing remembered"), 1)
 
     def test_a_turn_is_not_remembered_without_all_of_it(self):
@@ -177,7 +187,7 @@ class TurnReuseRule(unittest.TestCase):
     def test_forget_empties_it(self):
         self.turns.forget()
         self.assertFalse(self.turns.ready())
-        self.assertIsNone(self.turns.splice(self.messages2, self.prompt, self.head))
+        self.assertIsNone(self.turns.splice(self.messages2, self.prompt, self.head, 2))
 
     def test_the_ring_keeps_only_its_last(self):
         turns = TurnReuse(keep=2)

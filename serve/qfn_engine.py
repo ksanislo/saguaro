@@ -963,14 +963,17 @@ class TurnReuse:
         with self.lock:
             return bool(self.ring)
 
-    def splice(self, messages, prompt, head) -> list[int] | None:
+    def splice(self, messages, prompt, head, at) -> list[int] | None:
         """The tokens to send for this request instead of `prompt`, or None for `prompt` as it is.  `messages` the
         request's own, `prompt` its prompt as rendered, `head` the tokens of the same prompt up to and including the
         reply it carries back - the template rendered over those messages with no generation prompt (Service.
-        prepare renders it to find where the reply's spelling ends).
+        prepare renders it to find where the reply's spelling ends) - and `at` the index of that reply in `messages`
+        (Service._reply_index's).
 
         Every remembered turn is tried, newest first: a side request of its own (a title, a summary) answered
-        between two turns of this chat must not hide the chat's record."""
+        between two turns of this chat must not hide the chat's record.  A record whose history ends anywhere but
+        just before `at` is not this request's last turn - the chat moved on several turns since - and is passed
+        over: splicing at `at` with an older record's tokens would drop what came between."""
         with self.lock:
             records = list(reversed(self.ring))
         if not records:
@@ -982,10 +985,13 @@ class TurnReuse:
         for rec in records:
             prev, ids, gen, tail = rec["messages"], rec["ids"], rec["gen"], rec["tail"]
             hist = len(ids) - tail
-            if len(messages) <= len(prev) or messages[:len(prev)] != prev:
+            if len(prev) != at:
+                why = why or "not the last turn"
+                continue
+            if len(messages) <= at or messages[:len(prev)] != prev:
                 why = why or "the history moved"
                 continue
-            back = messages[len(prev)]
+            back = messages[at]
             if not isinstance(back, dict) or back.get("role") != "assistant":
                 why = why or "no reply carried back"
                 continue
