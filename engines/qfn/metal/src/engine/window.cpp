@@ -141,7 +141,7 @@ public:
     // --batch: a window of rows from several slots (`slot[t]`: row t's batch slot, a slot's rows consecutive, one row
     // a slot: each keeps its row), and the commit of their rows (the PLE history, the n-gram's last tokens)
     bool run_rows(const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
-    bool commit_rows(std::string& err);
+    bool commit_rows(const int* keep, std::string& err);
     bool finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, double t0);
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return n_vocab_; }
@@ -307,8 +307,9 @@ private:
     void xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const Act& out, int n);
     void gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, bool apply, const Act& out, bool final_, int ntok);
     void layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0);
-    // a window's rows of one slot (a batch window has one per conversation, consecutive rows; alone: one at row 0)
-    struct Grp { Slot* s; int row0, n; int64_t pos0; };
+    // a window's rows of one slot (a batch window has one or more per conversation, consecutive rows; alone: one at
+    // row 0).  bix: the slot's index in bslot_ (the host's keep[] is indexed by it; -1 alone)
+    struct Grp { Slot* s; int row0, n; int64_t pos0; int bix = -1; };
     void layer_g(std::vector<mtl::Dispatch>& ds, int l, int ntok, const std::vector<Grp>& gs);
     void encode(std::vector<mtl::Dispatch>& ds, int Tn, bool head, const std::vector<Grp>& gs, int fold_n);
     std::vector<int>* recg_ = nullptr;   // (a batch window's QSA records: the group each belongs to)
@@ -346,6 +347,8 @@ private:
         mtl::Buffer pleHist;
         int hp = 0;              // which of the two history buffers holds the committed conv history (all layers)
         int pend_fold = 0;       // commit(n)'s GDN fold, run at the start of the slot's next window
+        int pend_fold_hp = -1;   // the history parity pend_fold reads (-1: commit()'s, 1 - hp; run_rows' own, hp)
+        int64_t fold_row0 = 0;   // where pend_fold's rows start in qkvL_ / alL_ / beL_ / zL_ (a batch group's row0)
         int64_t mtp_row0 = 0;    // where this slot's rows start in R_ (its last batch window's group; 0 alone)
         int64_t cap = 0, used = 0, shrink_to = -1;
     };
@@ -420,7 +423,7 @@ private:
     // SAGUARO_METAL_KPROF=T (test tooling): once, after the 20th cached window of T tokens with the head, the GPU time
     // of each kernel class alone (the window's own dispatches of that pipeline + weight role, run by themselves)
     void kprof(const std::vector<mtl::Dispatch>& ds, int Tn);
-    void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp);
+    void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t row0 = 0);
     // the encoded window per (slot, T, head, hp): built once, then only the positions are patched (the host's encode cost)
     struct Cached {
         std::vector<mtl::Dispatch> ds;
@@ -1342,7 +1345,7 @@ void Window::ple_cpu(int Tn) {
 // a window's dispatches: the last commit's fold, the PLE rows, the layers over the groups' rows, the head
 void Window::encode(std::vector<mtl::Dispatch>& ds, int Tn, bool head, const std::vector<Grp>& gs, int fold_n) {
     nb_ = false;
-    if (fold_n > 0) fold(ds, fold_n, 1 - s_->hp);   // the last window's commit (hp already turned)
+    if (fold_n > 0) fold(ds, fold_n, 1 - s_->hp, partial_ ? 1 : 0);   // the last window's commit (hp already turned)
     if (ple_on_) {
         xprep(ds, emb_, XE_, N);
         gemv(ds, T("blk.1.ple_key.weight"), XE_, pkey_, HCD, Tn);
@@ -1757,8 +1760,8 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
     return true;
 }
 
-void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp) {
-    const size_t off = partial_ ? 1 : 0;   // rows 1.. (row 0 was committed in the window's step)
+void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, int64_t row0) {
+    const size_t off = (size_t) row0;   // the first row to fold: a batch window's group starts at its own row0
     for (int l = 0; l < NL; ++l) {
         if (l % 4 == 3) continue;
         const int gi = l - l / 4;
@@ -1783,13 +1786,7 @@ void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp) {
 
 bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err) {
     (void) err;
-    if (s_->pend_fold > 0) {   // the last commit's fold first: the checkpoint is the state after it
-        std::vector<mtl::Dispatch> ds;
-        nb_ = false;
-        fold(ds, s_->pend_fold, 1 - s_->hp);
-        cx_->run_graph(ds);
-        s_->pend_fold = 0;
-    }
+    if (s_->pend_fold > 0) flush_fold(s_);   // the last fold first: the checkpoint is the state after it
     const size_t gs = 4 * 128 * HV * 128, hs = 4 * CCH * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
     c.gdn.resize(s_->gst.size() * (gs + hs));
     for (size_t i = 0; i < s_->gst.size(); ++i) {
@@ -1809,6 +1806,8 @@ bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::strin
 
 void Window::reset() {
     s_->pend_fold = 0;
+    s_->pend_fold_hp = -1;
+    s_->fold_row0 = 0;
     last_T_ = 0;
     auto zero = [](const mtl::Buffer& b, size_t n) { std::memset(b.ptr, 0, n); };
     for (size_t i = 0; i < s_->gst.size(); ++i) {
@@ -1849,6 +1848,8 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
     const size_t gs = 4 * 128 * HV * 128, hs = 4 * CCH * 3, ts = 4 * 4 * 128, dsz = 4 * 128;
     if (!checkpoint_check(c, err)) return false;
     s_->pend_fold = 0;   // the restored state replaces whatever was pending
+    s_->pend_fold_hp = -1;
+    s_->fold_row0 = 0;
     last_T_ = 0;
     for (size_t i = 0; i < s_->gst.size(); ++i) {
         std::memcpy(s_->gst[i].ptr, c.gdn.data() + i * (gs + hs), gs);
@@ -1887,9 +1888,16 @@ void Window::flush_fold(Slot* x) {
     s_ = x;
     std::vector<mtl::Dispatch> ds;
     nb_ = false;
-    fold(ds, x->pend_fold, 1 - x->hp);
+    // the slot's own rows of its last batch window (run_rows set fold_row0): the step committed nothing for them
+    // (gdn_step's commit = 0, a verify window), so ghist[hp] still holds the history before them and the fold reads
+    // it and writes ghist[1 - hp] - hp turns after, as commit()'s does.  commit()'s own fold (pend_fold_hp < 0)
+    // already turned hp, so it reads 1 - hp and turns nothing here
+    const int hp = x->pend_fold_hp >= 0 ? x->pend_fold_hp : 1 - x->hp;
+    fold(ds, x->pend_fold, hp, x->fold_row0);
     cx_->run_graph(ds);
+    if (x->pend_fold_hp >= 0) x->hp = 1 - x->hp;
     x->pend_fold = 0;
+    x->pend_fold_hp = -1;
     s_ = was;
 }
 
@@ -1902,11 +1910,17 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         if (b < 0 || (size_t) b >= bslot_.size()) { err = "metal window: no such batch slot"; return false; }
         int n = 1;
         while (t + n < S && slot[t + n] == b) ++n;
-        // (one row a slot: its window commits the row in the step - a slot's drafts would need the folds per slot)
-        if (n != 1) { err = "metal window: a batch slot takes one row a window here (no per-slot drafting on Metal)"; return false; }
+        // (a slot's rows: one a slot commits in the step (gdn_step's commit = 1); more leave the state and the conv
+        // history for the fold of the slot's next window - its own, beside the others'.  SAGUARO_METAL_PARTIAL
+        // commits the first row in the step and folds the rest, which a batch window's groups do not: refused there)
+        if (n != 1 && partial_) {
+            err = "metal window: a batch slot's rows are folded per slot, and SAGUARO_METAL_PARTIAL commits the first "
+                  "row in the step - not together";
+            return false;
+        }
         for (const Grp& g : gs)
             if (g.s == bslot_[(size_t) b]) { err = "metal window: a batch slot's rows must be consecutive"; return false; }
-        gs.push_back(Grp{bslot_[(size_t) b], t, n, pos[t]});
+        gs.push_back(Grp{bslot_[(size_t) b], t, n, pos[t], b});
         t += n;
     }
     for (const Grp& g : gs) {
@@ -1996,7 +2010,14 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
     ++win_n_[S];
     win_ms_[S] += now_ms() - t0;
     win_gpu_[S] += last_gpu_ms_;
-    for (const Grp& g : gs) g.s->hp = 1 - g.s->hp;   // (each group's one row committed in its step)
+    // each group's rows: one a slot commits in the step (gdn_step's commit = 1), so its history turns here; more
+    // leave the state and the conv history for the fold, whose length is the accepted prefix - commit_rows sets it
+    // once the verdict is in.  The step committed nothing for them, so ghist[hp] still holds the history before
+    for (const Grp& g : gs) {
+        if (g.n == 1) { g.s->hp = 1 - g.s->hp; continue; }
+        g.s->fold_row0 = g.row0;
+        g.s->pend_fold_hp = g.s->hp;
+    }
     for (int t = 0; t < S; ++t) {
         out[t] = tokout_.as<int32_t>()[t];
         last_tokens_[t] = tokens[t];
@@ -2006,12 +2027,23 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
     return true;
 }
 
-bool Window::commit_rows(std::string& err) {
+bool Window::commit_rows(const int* keep, std::string& err) {
     if (last_groups_.empty()) { err = "metal window: commit_rows without a batch window"; return false; }
     using namespace strata::kernels;
     for (const Grp& g : last_groups_) {
+        // the accepted prefix: every row with no verdict (keep == nullptr, a window that drafts nothing), the slot's
+        // own count with one.  The rejected draft rows enter neither the PLE history nor the GDN fold
+        int n = g.n;
+        if (keep != nullptr) {
+            if (g.bix < 0 || g.bix >= MAXT) { err = "metal window: commit_rows: no such batch slot"; return false; }
+            n = keep[g.bix];
+            if (n < 1 || n > g.n) {
+                err = "metal window: commit_rows: the accepted prefix is outside its slot's rows";
+                return false;
+            }
+        }
         strata::core::SessionState& ss = *g.s->ss;
-        for (int t = g.row0; t < g.row0 + g.n; ++t) {
+        for (int t = g.row0; t < g.row0 + n; ++t) {
             if (ple_on_) {
                 const float* norm = normW_.as<float>() + (size_t) t * NG_HC_DIM;
                 for (int c = 0; c < NG_HC_DIM; ++c) {
@@ -2022,6 +2054,14 @@ bool Window::commit_rows(std::string& err) {
             }
             ss.ple_prev[0] = ss.ple_prev[1];
             ss.ple_prev[1] = last_tokens_[t];
+        }
+        // the GDN fold of the accepted prefix, run at the start of the slot's next window (flush_fold): the step
+        // committed nothing for a group of more than one row (gdn_step's commit = 0, a verify window), so ghist[hp]
+        // still holds the history before them and the fold reads it and writes ghist[1 - hp]
+        if (g.n > 1) {
+            g.s->pend_fold = n;
+            g.s->fold_row0 = g.row0;
+            g.s->pend_fold_hp = g.s->hp;
         }
     }
     last_groups_.clear();
@@ -2048,10 +2088,12 @@ bool Window::commit(int n_keep, std::string& err) {
         if (nf > 0) {
             if (lazy) {
                 s_->pend_fold = nf;   // folded at the start of the next window (from the history parity before the turn)
+                s_->pend_fold_hp = -1;   // (commit()'s own: flush_fold reads 1 - hp, hp already turned here)
+                s_->fold_row0 = partial_ ? 1 : 0;   // (row 0 is in when the window committed it in the step)
             } else {
                 std::vector<mtl::Dispatch> ds;
                 nb_ = false;
-                fold(ds, nf, s_->hp);
+                fold(ds, nf, s_->hp, partial_ ? 1 : 0);
                 cx_->run_graph(ds);
             }
             s_->hp = 1 - s_->hp;
@@ -2891,7 +2933,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     if (s_->pend_fold > 0) {   // the last decode window's commit, still pending
         std::vector<mtl::Dispatch> fd;
         nb_ = false;
-        fold(fd, s_->pend_fold, 1 - s_->hp);
+        fold(fd, s_->pend_fold, 1 - s_->hp, partial_ ? 1 : 0);
         cx_->run_graph(fd);
         s_->pend_fold = 0;
     }
@@ -3608,7 +3650,9 @@ bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, con
                      std::string& err) {
     return ((Window*) w)->run_rows(slot, S, tokens, pos, out, err);
 }
-bool window_commit_rows(void* w, std::string& err) { return ((Window*) w)->commit_rows(err); }
+// `keep`: the accepted rows per batch slot (the host's verdict), nullptr when the window drafts nothing and every
+// row is kept
+bool window_commit_rows(void* w, const int* keep, std::string& err) { return ((Window*) w)->commit_rows(keep, err); }
 
 // the MTP hook (src/core/mtp.cpp under SAGUARO_GPU_METAL): the drafter lives beside the decode window it reads
 namespace {
