@@ -12,6 +12,8 @@
 // No model runs; this measures the drafter on text, not on the model's own outputs.
 #include "maya/spec/suffix_drafter.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -103,8 +105,37 @@ void unit_tests() {
         const int n = d.propose(6, out);
         check(n >= 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "periodic continuation");
     }
+    {   // an old source survives later repeats of a common trigram: the longer key still finds it (basalt 97bf1f16)
+        SuffixDrafter d;
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 20; ++i) doc.push_back(1000 + i);                       // the source
+        for (int r = 0; r < 8; ++r) {                                               // later repeats of the trigram the quote ends on
+            for (int i = 0; i < 4; ++i) doc.push_back(2000 + r * 10 + i);
+            for (int i = 9; i < 12; ++i) doc.push_back(1000 + i);
+            doc.push_back(3000 + r);
+        }
+        for (int i = 0; i < 12; ++i) doc.push_back(1000 + i);                       // quoting the source again
+        d.append(doc.data(), doc.size());
+        int32_t out[4];
+        const int n = d.propose(4, out);
+        check(n == 4 && out[0] == 1012 && out[3] == 1015, "an old source behind a common trigram is found");
+        check(d.last_match() >= 12, "its match is the whole quoted stretch");
+    }
+    {   // a reset forgets the whole history (basalt d7558e4e: the dirty reset clears only what was filled, so what
+        // it cleared is exactly the history - an earlier history is not proposed from afterwards)
+        SuffixDrafter d;
+        std::vector<int32_t> doc;
+        for (int i = 0; i < 40; ++i) doc.push_back(500 + i);
+        d.append(doc.data(), doc.size());
+        d.reset();
+        d.append(doc.data(), 12);
+        int32_t out[4];
+        check(d.propose(4, out) == 0 && d.size() == 12, "after a reset an earlier history is not proposed from");
+        d.append(&doc[0], 3);   // the first 3 of it again: only the new history is searched
+        check(d.propose(4, out) == 4 && out[0] == 503, "the history since the reset is");
+    }
     {   // the growing table (PLAN-ds4-elastic): a history past the first table still finds its earlier passages
-        // (the table doubled and the replayed history left every trigram's positions as they were)
+        // (both tables doubled and the replayed history left every key's positions as they were)
         SuffixDrafter d(3, 32, 100000);   // first table 65536 slots: a 150K-token history doubles it
         std::vector<int32_t> doc;
         for (int32_t i = 0; i < 150000; ++i) doc.push_back(i);
@@ -124,7 +155,133 @@ void unit_tests() {
         int32_t out[4];
         check(d.propose(4, out) > 0, "propose after overflow of nominal capacity");
     }
+    {   // sync() extends incrementally on matching prefix and resets cleanly on divergence or shrink (basalt f790236b)
+        SuffixDrafter inc(3, 64, 4096);
+        std::vector<int32_t> turn1;
+        for (int i = 0; i < 64; ++i) turn1.push_back(100 + i);
+        inc.sync(turn1.data(), turn1.size());
+        check(inc.size() == turn1.size(), "sync from empty indexes initial turn");
+
+        std::vector<int32_t> turn2 = turn1;
+        for (int i = 10; i < 18; ++i) turn2.push_back(100 + i);
+        inc.sync(turn2.data(), turn2.size());
+
+        SuffixDrafter fresh(3, 64, 4096);
+        fresh.append(turn2.data(), turn2.size());
+        int32_t oa[8] = {}, ob[8] = {};
+        const int na = inc.propose(8, oa);
+        const int nb = fresh.propose(8, ob);
+        check(na == nb && na == 8 && inc.last_match() == fresh.last_match() &&
+              std::memcmp(oa, ob, 8 * sizeof(int32_t)) == 0, "sync incremental extension matches fresh drafter");
+
+        // exact same sequence is a no-op that still proposes identically
+        inc.sync(turn2.data(), turn2.size());
+        check(inc.last_match() == 0, "sync clears last_match");
+        const int nc = inc.propose(8, oa);
+        check(nc == nb && std::memcmp(oa, ob, 8 * sizeof(int32_t)) == 0, "sync on identical history preserves proposals");
+
+        // divergent sequence resets and does not propose from earlier history
+        std::vector<int32_t> other = {100, 101, 102, 999, 100, 101, 102};
+        inc.sync(other.data(), other.size());
+        const int nd = inc.propose(4, oa);
+        check(inc.size() == other.size() && nd == 4 && oa[0] == 999, "sync on divergent history resets stale entries");
+
+        // shorter prefix resets cleanly
+        std::vector<int32_t> shorter = {100, 101, 102};
+        inc.sync(shorter.data(), shorter.size());
+        check(inc.size() == 3 && inc.propose(4, oa) == 0, "sync on shorter history resets");
+        inc.sync(nullptr, 0);
+        check(inc.size() == 0, "sync to empty clears history");
+    }
+    {   // min_match < 3 clamps both min_match_ and max_match_ to at least 3 (basalt f790236b's ctor fix)
+        SuffixDrafter d(1, 2, 1024);
+        const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 10, 11, 12};
+        d.append(doc.data(), doc.size());
+        int32_t out[4] = {};
+        check(d.propose(4, out) == 4 && out[0] == 13 && out[1] == 14 && d.last_match() == 3,
+              "ctor clamps max_match_ to clamped min_match_");
+    }
+    {   // restart (DS4_LOOKUP_KEEP): the kept index is the one a reset and an append of the whole history build -
+        // a history that extends the old one (kept), one that differs inside it, a shorter one, the same one, an
+        // empty one; past the nominal capacity too (a table that filled)
+        uint64_t x = 88172645463325252ull;
+        auto rnd = [&](int mod) {
+            x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+            return (int32_t) (x % (uint64_t) mod);
+        };
+        for (const size_t cap : {size_t(1) << 14, size_t(300)}) {
+            SuffixDrafter kept(3, 64, cap);
+            std::vector<int32_t> h;
+            for (int i = 0; i < 4000; ++i) h.push_back(rnd(50));   // (a small vocabulary: slots with several ways)
+            auto rebuilt_same = [&](const std::vector<int32_t>& t) {
+                SuffixDrafter fresh(3, 64, cap);
+                fresh.reset();
+                fresh.append(t.data(), t.size());
+                return kept.same(fresh);
+            };
+            check(kept.restart(h.data(), h.size()) == 0 && rebuilt_same(h), "restart: first history built");
+            for (int i = 0; i < 37; ++i) {   // (a decode's tokens, one at a time, with proposals between)
+                int32_t out[8];
+                kept.propose(8, out);
+                h.push_back(rnd(50));
+                kept.append(h.back());
+            }
+            std::vector<int32_t> t = h;   // append: the next turn
+            for (int i = 0; i < 500; ++i) t.push_back(rnd(50));
+            check(kept.restart(t.data(), t.size()) == h.size() && rebuilt_same(t), "restart: extended history kept, same index");
+            check(kept.restart(t.data(), t.size()) == t.size() && rebuilt_same(t), "restart: the same history kept, same index");
+            std::vector<int32_t> d = t;   // diverge: one token inside differs
+            d[d.size() - 300] += 1;
+            check(kept.restart(d.data(), d.size()) == 0 && rebuilt_same(d), "restart: a history that differs is rebuilt");
+            std::vector<int32_t> sh(d.begin(), d.begin() + 1000);   // shorter: a prefix of the old one
+            check(kept.restart(sh.data(), sh.size()) == 0 && rebuilt_same(sh), "restart: a shorter history is rebuilt");
+            std::vector<int32_t> dl = sh;   // diverge at the last token of the old history, and longer
+            dl.back() += 1;
+            for (int i = 0; i < 100; ++i) dl.push_back(rnd(50));
+            check(kept.restart(dl.data(), dl.size()) == 0 && rebuilt_same(dl), "restart: a different last token is rebuilt");
+            check(kept.restart(nullptr, 0) == 0 && rebuilt_same({}), "restart: an empty history");
+            check(kept.restart(sh.data(), sh.size()) == 0 && rebuilt_same(sh), "restart: after an empty history");
+            int32_t o1[8], o2[8];   // (and the proposals agree)
+            SuffixDrafter fresh(3, 64, cap);
+            fresh.append(sh.data(), sh.size());
+            const int n1 = kept.propose(8, o1), n2 = fresh.propose(8, o2);
+            check(n1 == n2 && std::memcmp(o1, o2, (size_t) n1 * 4) == 0 && kept.last_match() == fresh.last_match(),
+                  "restart: the same proposal");
+        }
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
+}
+
+// --bench: a request's Lookup::start as the DeepSeek serve loop runs it (min match 3, max 64, the table sized for a
+// 1M context + 4096): reset + append of the whole context against restart() of a context that grew by a turn
+void bench() {
+    uint64_t x = 88172645463325252ull;
+    auto rnd = [&]() {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        return (int32_t) (x % 150000u);
+    };
+    for (const size_t n : {size_t(30000), size_t(150000), size_t(350000)}) {
+        std::vector<int32_t> ctx;
+        for (size_t i = 0; i < n; ++i) ctx.push_back(rnd());
+        SuffixDrafter a(3, 64, 1052672), b(3, 64, 1052672);
+        a.append(ctx.data(), ctx.size());
+        b.restart(ctx.data(), ctx.size());
+        double t_full = 1e30, t_keep = 1e30;
+        for (int rep = 0; rep < 5; ++rep) {
+            for (int i = 0; i < 300; ++i) ctx.push_back(rnd());   // (a turn: 300 tokens more)
+            auto t0 = std::chrono::steady_clock::now();
+            a.reset();
+            a.append(ctx.data(), ctx.size());
+            auto t1 = std::chrono::steady_clock::now();
+            b.restart(ctx.data(), ctx.size());
+            auto t2 = std::chrono::steady_clock::now();
+            t_full = std::min(t_full, std::chrono::duration<double, std::milli>(t1 - t0).count());
+            t_keep = std::min(t_keep, std::chrono::duration<double, std::milli>(t2 - t1).count());
+            check(a.same(b), "bench: kept index equals the rebuilt one");
+        }
+        std::printf("context %7zu tokens + 300: reset + append %8.2f ms, restart %7.3f ms (same index: %s)\n", n, t_full,
+                    t_keep, g_fail ? "NO" : "yes");
+    }
 }
 }  // namespace
 
@@ -148,6 +305,10 @@ int main(int argc, char** argv) {
                         100.0 * p.proposals / p.steps, p.proposals ? (double) p.accepted / p.proposals : 0.0);
         }
         return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+        bench();
+        return g_fail ? 1 : 0;
     }
     unit_tests();
     return g_fail ? 1 : 0;

@@ -124,7 +124,9 @@ see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md
   ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF) by Anbeeld) is CC BY-NC-ND
   4.0, non-commercial use only, and is downloaded only when you choose it.
   [Qwen3.8-Flash-Next](https://huggingface.co/Qwen) by the Qwen team (CYBER-FROST's GGUF by peasantsmith): Qwen
-  Community License 1.0 ([LICENSE.qwen-community-1.0](LICENSE.qwen-community-1.0)); MiniMax M3.1 under its Community
+  Community License 1.0 ([LICENSE.qwen-community-1.0](LICENSE.qwen-community-1.0)); Qwen4-35B-A3B's optional DMTP
+  block drafter ([Piggy12/Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp)) is Apache-2.0 and
+  is downloaded only when you choose it (`--setup --draft dmtp`). MiniMax M3.1 under its Community
   License ([LICENSE.minimax-m31](LICENSE.minimax-m31)).
   [Hy4-Flash](https://huggingface.co/tencent/Hy4-flash) by Tencent (its GGUF quants by peasantsmith): Tencent Hy
   License ([LICENSE.hy4-flash](LICENSE.hy4-flash));

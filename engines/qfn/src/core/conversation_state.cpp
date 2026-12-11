@@ -1,7 +1,9 @@
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -159,8 +161,11 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
                                 std::string& error) {
     if (!conversation_state_sizes(g, z, error)) return false;
     const int64_t n_gdn = g.n_gdn_layers(), n_qsa = g.n_qsa_layers();
-    if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
-        ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
+    // a looped adapter's extra passes carve their own rows after the stage's base range
+    const int64_t x_gdn = strata::kernels::loop_extra_gdn_slots(0, g.n_layers, g.qsa_interval);
+    const int64_t x_qsa = strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval);
+    if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn + x_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
+        ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa + x_qsa - ss.qsa_ord0)
         return fail(error, "invalid session layer carve");
     // z.gdn is n_gdn whole rows; the session holds gdn_alloc of them (all of them for the default full range)
     z.gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn * (size_t) ss.gdn_alloc : 0;
@@ -266,13 +271,35 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            if (!st.idx_fp16) {
+                if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            } else {
+                const std::vector<uint8_t> spare = conversation_spare_row(st, g, c.dead.data() + j * z.dead);
+                if (!copy(reinterpret_cast<uint8_t*>(st.idx_pooled) + row * spare.size(), spare.data(), spare.size(), error))
+                    return false;
+            }
         }
     }
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
     return copy_done(error);   // (PLAN-p125k: only its own copies wait here - see `copy_done`)
+}
+
+std::vector<uint8_t> conversation_spare_row(const QsaState& state, const ModelGeometry& g, const void* dead) {
+    const size_t n = (size_t) g.idx_key_dim;
+    std::vector<uint8_t> row(n * strata::kernels::qsa_idx_key_bytes(state.idx_fp16));
+    if (!state.idx_fp16) {
+        std::memcpy(row.data(), dead, row.size());
+        return row;
+    }
+    for (size_t d = 0; d < n; ++d) {
+        float v;
+        std::memcpy(&v, static_cast<const uint8_t*>(dead) + d * sizeof(float), sizeof(float));
+        const uint16_t h = strata::kernels::f16_from_f32(v);
+        std::memcpy(row.data() + d * sizeof(uint16_t), &h, sizeof(uint16_t));
+    }
+    return row;
 }
 
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
@@ -298,7 +325,16 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            if (a.idx_fp16 != b.idx_fp16) return fail(error, "direct copy between different indexer key layouts");
+            if (!b.idx_fp16) {
+                if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            } else {   // the f32 key read back and rounded as the indexer rounds it (a plain copy would overrun the row)
+                std::vector<uint8_t> dead(zf.dead);
+                if (!copy(dead.data(), a.idx_dead, zf.dead, error)) return false;
+                const std::vector<uint8_t> spare = conversation_spare_row(b, g, dead.data());
+                if (!copy(reinterpret_cast<uint8_t*>(b.idx_pooled) + row * spare.size(), spare.data(), spare.size(), error))
+                    return false;
+            }
         }
     }
     const size_t tokens = ids.size();
@@ -371,7 +407,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
     captured.live.ids = view.ids; captured.live.imgs = view.images;
-    captured.cvec = view.cvec;
+    captured.cvec = view.cvec; captured.loop_key = view.loop_key;
     {   // (the park/restore split: the checkpoint tree's host copies, output only)
         const auto t_ck = std::chrono::steady_clock::now();
         captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
@@ -430,7 +466,8 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
     captured.live.ids = view.ids; captured.live.imgs = view.images;
-    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+    captured.cvec = view.cvec; captured.loop_key = view.loop_key;
+    captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     const int64_t upto = (int64_t) view.ids.size();
     const size_t layers = owned_qsa(ss);
@@ -476,7 +513,7 @@ bool conversation_snapshot_from_capture(SavedConversation& image, const Conversa
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
     captured.live.ids = view.ids; captured.live.imgs = view.images;
-    captured.cvec = view.cvec;
+    captured.cvec = view.cvec; captured.loop_key = view.loop_key;
     {   // (the park/restore split, as in conversation_snapshot_save: host copies of the tree and the running state,
         //  output only - and here the running state is not read off the device at all: the capture's host copy of
         //  it is byte-identical to what the session holds, because the caller established nothing ran since)
@@ -571,7 +608,7 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     // an image holds exactly one carve's running state and K/V: same layer range or nothing
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
-    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
+    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_key};
     if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
     const size_t layers = owned_qsa(ss);
     if (image.kv.size() != layers + (draft ? 1 : 0)) return fail(error, "invalid K/V layer count");

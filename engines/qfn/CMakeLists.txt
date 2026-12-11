@@ -106,6 +106,23 @@ option(SAGUARO_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6
 if(SAGUARO_Q6K_EXPERTS)
   add_compile_definitions(SAGUARO_Q6K_EXPERTS=1)
 endif()
+# The GR/HC gate family's exp form (basalt 2bf7cb03 / PR #1580, the decode write gates).  OFF (default): the fused
+# read (fused_gr.cu) and the pending control-vector write (cvec.cu) fold their gate with __expf - bit-identical to
+# every build before this option.  ON: the sigmoidf_ gate - the inject/hyper-connection fold, in both files - takes
+# the precise expf, the form gr.cu, ref/gr.py and the tree's other gate paths use.  fused_gr.cu ALSO folds its
+# lo-SILU gate inline with __expf at nine sites (188/372/752/1057/1621/1830/1947/2187 in the read kernels, plus the
+# persistent-read kernel's at 2916); upstream's commit moves only the sigmoidf_ lines, so this option leaves those
+# lo sites __expf on both arms - with ON the two production paths still differ on the lo gate, as today.  Moving
+# them would go beyond upstream's commit; the REPORT's open questions carry that decision.  Numerics-changing: the
+# ON build's folded gate bits differ, so its tokens owe the KL gate (tools/qfn/kl.py) before shipping; the parity
+# gates (cvec_parity, gr_parity, fused_gr_check) hold on both arms - the moved sigmoidf_ family moves together, and
+# the lo-SILU gate stays __expf on both arms (internally consistent).  The strata_kernels target builds without
+# --use_fast_math (the only fast-math is the native_* adapter list, "match the pinned llama.cpp CUDA arithmetic
+# contract for this adapter only"), so the two spellings are two machine codes here, as upstream's PR measured.
+option(SAGUARO_GR_EXPF_GATES "Build the fused GR read's and the pending write's gate with the precise expf (numerics-changing; default off)" OFF)
+if(SAGUARO_GR_EXPF_GATES)
+  add_compile_definitions(SAGUARO_GR_EXPF_GATES=1)
+endif()
 option(SAGUARO_ORCA_Q4KS_MMQ "Build the GGML Q5_0 MMQ instance for OrcaRouter Q4_K_S" OFF)
 # CUDA: the pointer-table MMQ behind SAGUARO_MMQ_DIRECT=1 (the prompt path's MMQ reads resident experts in their cache
 # slots through a Strata-side copy of llama.cpp's MMQ scheduler, src/prefill/moe_mmq_tab.cuh).  Off by default, like
@@ -174,6 +191,10 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
   target_include_directories(conversation_file_test PRIVATE include)
   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+  # lp1-loop-adapter: the Looped adapter's host-side units (think gating, cache keys, mode isolation) - CPU only
+  add_executable(loop_adapter_test src/kernels/loop_adapter_test.cpp src/core/conversation_file.cpp)
+  target_include_directories(loop_adapter_test PRIVATE include)
+  add_test(NAME loop_adapter_test COMMAND loop_adapter_test)
   add_executable(session_save_reclaim_test src/core/session_save_reclaim_test.cpp src/core/conversation_file.cpp)
   target_include_directories(session_save_reclaim_test PRIVATE include)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
@@ -408,6 +429,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(splitk_test src/kernels/splitk_test.cpp)
   target_include_directories(splitk_test PRIVATE include)
   add_test(NAME splitk_test COMMAND splitk_test)
+  # BasinKV (ported from PolyStrata, src/basinkv/): the host-side config, window partitioning, footprint
+  # estimate and WHT sign generation (CPU; the pool's GPU tests - basinkv_test below - are the card's)
+  add_executable(basinkv_host_test src/basinkv/basinkv_host_test.cpp src/basinkv/basinkv.cpp)
+  target_compile_definitions(basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
+  add_test(NAME basinkv_host_test COMMAND basinkv_host_test)
   # the model families (qwen4exp, qwen35moe): the guards, the geometry from metadata, the layout tables (synthetic)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
@@ -526,6 +552,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(vram_policy_test tests/program/vram_policy_test.cpp)
   target_include_directories(vram_policy_test PRIVATE include)
   add_test(NAME vram_policy_test COMMAND vram_policy_test)
+  # port-strata-mtp-vram (Strata a97fe55c7): the VRAM reserve of a start with the MTP drafter follows the chunk, the
+  # context and the slots, with the start ladder (mtp_reserve.hpp): header-only, no GPU
+  add_executable(mtp_reserve_test tests/core/mtp_reserve_test.cpp)
+  target_include_directories(mtp_reserve_test PRIVATE include)
+  add_test(NAME mtp_reserve_test COMMAND mtp_reserve_test)
 
   # X2 (SAGUARO_QFN_PREFETCH): the guess rule (recents, heat, caps, dedup, skip) and the ring's slot-reuse rule
   # (ring_pick_slot) - host bookkeeping only, no GPU and no CUDA.  std::mutex: the thread library on the strict
@@ -636,6 +667,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu src/kernels/cuda/fused_gr_qwen4.cu
                           src/kernels/cuda/cvec.cu
+                          src/kernels/cuda/loop_adapter.cu
                           src/kernels/cuda/qsa_decode_attn.cu src/kernels/cuda/qsa_decode_attn_qwen4.cu
                           src/kernels/cuda/qsa_prompt_attn.cu src/kernels/cuda/qsa_prompt_attn_qwen4.cu
                           src/kernels/cuda/fused_gdn.cu
@@ -645,11 +677,25 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/dmtp.cu
+                          src/kernels/cuda/mtp_head2.cu
                           src/kernels/cuda/iq_kernels.cu src/kernels/cuda/iq_kernels_qwen4.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
-  target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact ${_strata_gpu_blas_target})
+  # BasinKV (ported from PolyStrata, src/basinkv/): the pool's GPU tests - Quest/Sphere index parity, the
+  # Radix Top-K + successor co-fetch + LRS eviction bijection, short-context bit-identicality, INT8/WHT-INT4
+  # UVA & non-UVA gather, CUDA graph replay across block boundaries, truncate & export/import, and the QSA
+  # score-plane selection (upstream PR #557's coverage).  Synthetic, no model; exits 77 (skip) without a GPU.
+  # The engine's QSA-layer wiring is the follow-up (the port's REPORT maps it); until then this is the
+  # subsystem's own build-and-run gate on every card class.
+  if(SAGUARO_BUILD_TESTS)
+    add_executable(basinkv_test src/basinkv/basinkv_test.cu src/basinkv/basinkv.cpp src/basinkv/basinkv.cu)
+    target_include_directories(basinkv_test PRIVATE include)
+    target_link_libraries(basinkv_test PRIVATE ${_strata_gpu_runtime_target})
+    add_test(NAME basinkv_test COMMAND basinkv_test)
+    set_tests_properties(basinkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
   # bl38: hc_q8_load_bench - the SAGUARO_HC_Q8 read's two kernels (copies of fused_gr.cu's gr_down_q8_kernel /
   # gr_up_q8_kernel) with the old per-lane 2-byte Q8_0 loads against the SAGUARO_HC_Q8_COALESCED loader, timed at
   # both shapes; --check compares the two loaders' outputs bitwise.  Not built by default: the manager builds it on
@@ -895,6 +941,42 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     target_link_libraries(expert_profile_version_test PRIVATE strata_engine)
     add_test(NAME expert_profile_version_test COMMAND expert_profile_version_test)
     set_tests_properties(expert_profile_version_test PROPERTIES TIMEOUT 60)
+  endif()
+  # S3 (a): the residency breakdown (SAGUARO_QFN_RESIDENCY) prices every kept-out VRAM region in expert slots -
+  # pure arithmetic on a host-only header (the batch_rows.hpp pattern), no GPU, no device call
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/residency_report_test.cpp")
+    enable_testing()
+    add_executable(residency_report_test tests/core/residency_report_test.cpp)
+    target_include_directories(residency_report_test PRIVATE include)
+    add_test(NAME residency_report_test COMMAND residency_report_test)
+    set_tests_properties(residency_report_test PROPERTIES TIMEOUT 30)
+  endif()
+  # S3 (b): the CPU / PCIe split model (SAGUARO_PCIE_BALANCE) - the plan it makes from the two measured shapes
+  # (a compute-bound lane streams most misses; a busy GPU or a DRAM-bound pool streams few). Same pattern.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/pcie_model_test.cpp")
+    enable_testing()
+    add_executable(pcie_model_test tests/core/pcie_model_test.cpp)
+    target_include_directories(pcie_model_test PRIVATE include)
+    add_test(NAME pcie_model_test COMMAND pcie_model_test)
+    set_tests_properties(pcie_model_test PROPERTIES TIMEOUT 30)
+  endif()
+  # S3 (c): the cold-quant residency plan (SAGUARO_QFN_COLD_QUANT) - coldest residents at a smaller quant,
+  # the freed bytes buying more residents, KL-bounded. Same pattern; the kernels are card work.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/cold_quant_plan_test.cpp")
+    enable_testing()
+    add_executable(cold_quant_plan_test tests/core/cold_quant_plan_test.cpp)
+    target_include_directories(cold_quant_plan_test PRIVATE include)
+    add_test(NAME cold_quant_plan_test COMMAND cold_quant_plan_test)
+    set_tests_properties(cold_quant_plan_test PROPERTIES TIMEOUT 30)
+  endif()
+  # S3 (d): counting the multi-token CPU-lane jobs (the 2+-row steps' blob reads saved) - the counter the
+  # pool dispatch rides. Same pattern.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/multi_rows_test.cpp")
+    enable_testing()
+    add_executable(multi_rows_test tests/core/multi_rows_test.cpp)
+    target_include_directories(multi_rows_test PRIVATE include)
+    add_test(NAME multi_rows_test COMMAND multi_rows_test)
+    set_tests_properties(multi_rows_test PROPERTIES TIMEOUT 30)
   endif()
   if(SAGUARO_BUILD_TESTS AND SAGUARO_NATIVE_EXPERTS)
     # native_experts.txt v2-v4 (the real packs' copies and the per-role shard column) and the arena filled from
@@ -1154,6 +1236,16 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_link_libraries(dequant_s2_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME dequant_s2_parity COMMAND dequant_s2_parity --selftest)
 
+  # the Pascal dp4a tiles' arithmetic (include/strata/kernels/dp4a_mmq.hpp): header-only CPU check - the value/byte
+  # layouts against dequant.hpp and the block walk against a scalar walk.  -ffp-contract=off so the FP32 fmaf chain
+  # is exactly what the kernel's __fmaf_rn computes (GNU/Clang default fast would contract stray mul+add).
+  add_executable(dp4a_tile_parity src/kernels/dp4a_tile_parity.cpp)
+  target_include_directories(dp4a_tile_parity PRIVATE include)
+  target_compile_options(dp4a_tile_parity PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
+  add_test(NAME dp4a_tile_parity COMMAND dp4a_tile_parity)
+  add_executable(dp4a_tile_bench EXCLUDE_FROM_ALL src/kernels/dp4a_tile_bench.cpp)
+  target_include_directories(dp4a_tile_bench PRIVATE include)
+
   add_executable(s2_gemv_parity src/kernels/s2_gemv_parity.cpp)
   target_include_directories(s2_gemv_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(s2_gemv_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1306,6 +1398,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     # adds timings).  Not a ctest: whether the two agree is a property of the cuBLAS build, which this checks.
     add_executable(gemm_f32_parity src/prefill/gemm_f32_parity.cu)
     target_link_libraries(gemm_f32_parity PRIVATE strata_prefill )
+    # Tesla P100, SAGUARO_HGEMM_SM60: Gemm::f16 on HFMA2 (FP16 sums over K chunks, added in FP32) against the
+    # FP32-accumulate call and FP64 (GPU, synthetic, no model; --bench adds timings; forced on a card that is not a P100)
+    add_executable(gemm_h16_parity src/prefill/gemm_h16_parity.cu)
+    target_link_libraries(gemm_h16_parity PRIVATE strata_prefill )
     # the hyper-connection read's fused up projection + mix (gr_upmix, SAGUARO_HC_UPMIX) against cuBLAS + gr_mix_r,
     # bitwise where cuBLAS sums K in the same order, else within FP32 rounding and as close to FP64 (GPU, synthetic,
     # no model; --bench adds timings)
@@ -1799,6 +1895,10 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(gdn_conv_fuse_test src/kernels/gdn_conv_fuse_test.cpp)
   target_include_directories(gdn_conv_fuse_test PRIVATE include)
   add_test(NAME gdn_conv_fuse_test COMMAND gdn_conv_fuse_test)
+  # the Q8_0 batched-row IL arithmetic against the exact per-row walk, per column 2..8 (header-only, CPU) - SAGUARO_SM61_Q8IL
+  add_executable(q8il_rows_test src/kernels/q8il_rows_test.cpp)
+  target_include_directories(q8il_rows_test PRIVATE include)
+  add_test(NAME q8il_rows_test COMMAND q8il_rows_test)
   # the batch window's row layout (a slot's group of proposed rows, the layer split's hand-off capacity; header-only, CPU)
   add_executable(batch_rows_test tests/core/batch_rows_test.cpp)
   target_include_directories(batch_rows_test PRIVATE include)
@@ -2057,6 +2157,17 @@ if(SAGUARO_NATIVE_EXPERTS)
     target_link_libraries(df2_head_q4_test PRIVATE ggml-base)
     set_source_files_properties(tests/core/df2_head_q4_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     add_test(NAME df2_head_q4_test COMMAND df2_head_q4_test)
+    if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
+      # SAGUARO_MTP_HEAD2's pick (src/kernels/cuda/mtp_head2.cu, ported from PolyStrata's ef3f90eab q4_head2_*)
+      # against a host reference - ggml's Q6_K decode times the input, in double - on random Q6_K rows: the planted
+      # row exactly when x leans towards it, the exact best in all but 2 of 20 when x is random.  Exit 77 without a
+      # device; the manager runs it on the card (the plan names no test module to run here).
+      add_executable(mtp_head2_test tests/cuda/mtp_head2_test.cpp)
+      target_include_directories(mtp_head2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+      target_link_libraries(mtp_head2_test PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
+      add_test(NAME mtp_head2_test COMMAND mtp_head2_test)
+      set_tests_properties(mtp_head2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
   endif()
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
   add_executable(router_dot_parity src/kernels/cpu/router_dot_parity.cpp)
@@ -2156,7 +2267,8 @@ if(SAGUARO_NATIVE_EXPERTS)
     endif()
     # #136: the Q2_0 pack's prompt experts on Strata's own int8 kernels (moe_fused.cu, opt-in SAGUARO_PF_FUSED=1; CUDA
     # only: the HIP branch below keeps MMQ, and an sm_75 device or an sm_75-only build reports them unavailable)
-    add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
+    # SAGUARO_MMQ_DP4A=1: src/kernels/cuda/dp4a_mmq.cu, the sm_6x dp4a expert tiles (the P40 read path)
+    add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/kernels/cuda/dp4a_mmq.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
                 src/prefill/moe_fused_iq_qwen4.cu
                 src/prefill/mmq_nvfp4_w4a8.cu
                 src/prefill/ggml_cuda_host.cu ${_strata_quantize_cu})
@@ -2406,6 +2518,10 @@ if(SAGUARO_NATIVE_EXPERTS)
       message(FATAL_ERROR "The selected GGML source is missing the ggml-cuda MMQ sources: ${_strata_mmq}")
     endif()
     # Aurora: moe_fused.cu's gfx11 and moe_fused_iq.cu's gfx11 / gfx12 WMMA kernels for the prompt experts (opt-in SAGUARO_PF_FUSED=1)
+    # the dp4a tiles are CUDA-only - the P40's (sm_61) int8 path.  The HIP build leaves them out: strata_mmq does not
+    # take the hip_compat shim the tiles' headers need (__dp4a / __nanosleep / __forceinline__), and the path is
+    # Pascal-only anyway, so moe_mmq.cu's dp4a calls sit behind the same #if !defined(GGML_USE_HIP) guard its
+    # NVFP4 paths already use.
     set(_strata_mmq_sources
       src/prefill/moe_mmq.cu
       src/prefill/moe_fused.cu

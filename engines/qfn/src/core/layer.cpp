@@ -2640,6 +2640,19 @@ int64_t qsa_kv_resident_elastic_step() { return g_kv_win_step; }
 int64_t qsa_kv_resident_elastic_cap() { return g_kv_win_cap; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes.load(); }
 uint64_t qsa_kv_host_reserved_bytes() { return g_kv_host_reserved.load(); }
+
+namespace {
+bool g_rope_lazy = false;   // SAGUARO_ROPE_TABLE_LAZY (qsa_set_rope_table_lazy)
+}  // namespace
+void qsa_set_rope_table_lazy(bool enabled) { g_rope_lazy = enabled; }
+bool qsa_rope_table_skipped() {
+#if defined(SAGUARO_GPU_METAL)
+    return false;
+#else
+    return g_rope_lazy && !strata::kernels::rope_table_enabled() && strata::kernels::native_rope_enabled() &&
+           strata::kernels::native_qsa_indexer_enabled();
+#endif
+}
 // P124e (round 12, manager card A): one growth step across every elastic host copy, in bytes - the lead
 // a copy runs ahead of its conversation with (kv_host_growth.hpp: it backs about a step past the cells it
 // has reached), so this is the RAM the next step may pin before the conversation gets there.  The P124x
@@ -2963,6 +2976,16 @@ bool qsa_rope_move(const QsaShapes& s, const std::vector<std::pair<const QsaStat
     int64_t reach = 0;
     for (const auto& [st, cells] : states) reach = std::max(reach, cells);
     if (reach <= 0) return true;
+    // SAGUARO_IDX_FP16 (port of PR #8319): the pooled keys are fp16 bits, and the re-rotation below reads them as
+    // f32 (and the spare row after it is rewritten from the f32 `dead` at 4 bytes a key) - refuse rather than
+    // corrupt: run without SAGUARO_IDX_FP16 for a conversation that crosses the trained context.
+    for (const auto& p : states)
+        if (p.first->idx_fp16) {
+            std::fprintf(stderr, "saguaro: SAGUARO_YARN_ELASTIC: the conversation's K/V cannot move to YaRN: "
+                                 "SAGUARO_IDX_FP16=1 stores the indexer keys as FP16 and the re-rotation reads them as "
+                                 "FP32 - restart without SAGUARO_IDX_FP16\n");
+            return false;
+        }
     // a pass's positions [pb, pb + m): its cells' own, or the span of a picture conversation's (t, h, w)
     auto span = [&](int64_t p0, int64_t n, int64_t& pb) {
         if (thw == nullptr) { pb = p0; return n; }
@@ -3090,8 +3113,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     const uint64_t G = elastic_slot || (g_vram_main && ring_cells == 0) ? gran : 0;
     const uint64_t FG = foll ? gran : 0;
     const bool pt_pool = FG > 0 && strata::core::slot_array_elastic((uint64_t) p.pages * 4, FG);
-    const bool rows_pool = strata::core::slot_array_elastic((uint64_t) p.pooled_rows * s.idx_dim * 4,
-                                                            G > FG ? G : FG);
+    const bool rows_pool = strata::core::slot_array_elastic(
+        (uint64_t) p.pooled_rows * s.idx_dim * strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16()),
+        G > FG ? G : FG);
     uint64_t n = 0;
     if (G > 0) {   // an elastic slot: only the arrays that stay carved (qsa_state_init)
         const bool hybrid = g_kv_hybrid && ring_cells <= 0;
@@ -3106,9 +3130,12 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(win ? win_slots : p.slots) + 6 * 16;   // the residency map (over-carved to the window's ceiling when win)
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
-    if (!rows_pool) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;             // pooled
+    if (!rows_pool)
+        n += (uint64_t) p.pooled_rows * s.idx_dim *
+             strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16());   // pooled
     n += 16;                                                                   // block_pos
-    if (with_rope && !rope_grow_on(max_cells)) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
+    if (with_rope && !rope_grow_on(max_cells) && !qsa_rope_table_skipped())
+        n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;                     // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
     return align_up16(n) + 256;
@@ -3156,8 +3183,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const bool foll = p.mode != 0 && (follow || qsa_vram_follow_wanted());   // P124e round 4: streamed states only
     const uint64_t slot_G = elastic_slot || (g_vram_main && ring_cells == 0) ? gran : 0;
     const uint64_t fG = foll ? gran : 0;
-    const bool rows_b = slot_G > 0 && strata::core::slot_array_elastic((uint64_t) p.pooled_rows * s.idx_dim * 4, slot_G);
-    const bool rows_f = !rows_b && fG > 0 && strata::core::slot_array_elastic((uint64_t) p.pooled_rows * s.idx_dim * 4, fG);
+    const bool rows_b = slot_G > 0 && strata::core::slot_array_elastic(
+                            (uint64_t) p.pooled_rows * s.idx_dim * strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16()),
+                            slot_G);
+    const bool rows_f = !rows_b && fG > 0 && strata::core::slot_array_elastic(
+                            (uint64_t) p.pooled_rows * s.idx_dim * strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16()),
+                            fG);
     const bool pt_f = fG > 0 && strata::core::slot_array_elastic((uint64_t) pages * 4, fG);
     std::unique_ptr<SlotPool> spool;
     std::unique_ptr<SlotPool> fpool;   // P124e: the follow pool (page table, pooled keys)
@@ -3229,7 +3260,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         };
         if (!win)   // win: the K/V pool arrays are in the window's VmmRange, not the slot pool (the rows stay)
             for (const uint64_t b : kv_per_slot(s, st.kv_hybrid, st.kv_q4, st.kv_int8)) add(b, p.slots, true);
-        rows_idx = add((uint64_t) s.idx_dim * 4, p.pooled_rows, false);
+        rows_idx = add((uint64_t) s.idx_dim * strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16()),
+                       p.pooled_rows, false);
         spool->range.set_va_tag("slot pool (elastic kv/indexer arrays)");   // (SAGUARO_DEBUG_VA: the owner)
         if (!spool->arr.empty() && !spool->range.reserve(strata::core::slot_layout(spool->arr, slot_G))) {
             std::fprintf(stderr, "saguaro: elastic slots: reserving a slot state's addresses failed\n");
@@ -3293,8 +3325,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         fpool->follow = true;
         if (rows_f) {
             f_rows_idx = (int) fpool->arr.size();
-            fpool->arr.push_back({(uint64_t) s.idx_dim * 4, p.pooled_rows, false, 0,
-                                  strata::core::SlotArray::kSlotFillZero, 0});
+            fpool->arr.push_back({(uint64_t) s.idx_dim * strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16()),
+                                  p.pooled_rows, false, 0, strata::core::SlotArray::kSlotFillZero, 0});
         }
         if (pt_f) {
             f_pt_idx = (int) fpool->arr.size();
@@ -3346,14 +3378,21 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
+    st.idx_fp16 = strata::kernels::qsa_idx_fp16();
     if (rows_idx >= 0) st.idx_pooled = (float*) (spool->range.base() + spool->arr[(size_t) rows_idx].off);
     else if (f_rows_idx >= 0) st.idx_pooled = (float*) (fpool->range.base() + fpool->arr[(size_t) f_rows_idx].off);
-    else st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+    else st.idx_pooled = st.idx_fp16
+                            ? reinterpret_cast<float*>(c.take<uint16_t>((uint64_t) p.pooled_rows * s.idx_dim))
+                            : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
     st.idx_block_pos = c.take<int32_t>(1);
+    const bool rope_skip = share_rope == nullptr && qsa_rope_table_skipped();
     bool rope_grown = false;
     if (share_rope != nullptr) {
         st.cos_tab = share_rope->cos_tab;
         st.sin_tab = share_rope->sin_tab;
+    } else if (rope_skip) {
+        st.cos_tab = nullptr;
+        st.sin_tab = nullptr;
     } else if (rope_grow_on(max_cells)) {
         auto r = std::make_unique<RopeGrow>();
         r->n_rot = (int) s.n_rot;
@@ -3456,7 +3495,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // frequencies in float64 and reproducing that on device means double-precision `pow`/`cos` that need not
     // agree with the host's libm.  A table shorter than the sequence would have the rotation read past it.
     // The process's rope scaling (none by default) is INSIDE the table - the rotation kernels cannot tell.
-    if (share_rope == nullptr) {
+    if (share_rope == nullptr && !rope_skip) {
         if (!rope_grown) {   // (a grown table filled its first positions above)
             std::vector<float> hc((size_t) max_cells * (s.n_rot / 2)), hs((size_t) max_cells * (s.n_rot / 2));
             strata::kernels::build_rope_table((int) s.n_rot, strata::kernels::rope_scaling(), (int) max_cells,
@@ -3599,7 +3638,8 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream, table_pages);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
-    cudaMemsetAsync(st.idx_pooled, 0, (size_t) pooled_rows * s.idx_dim * 4, cs);
+    cudaMemsetAsync(st.idx_pooled, 0,
+                    (size_t) pooled_rows * s.idx_dim * strata::kernels::qsa_idx_key_bytes(st.idx_fp16), cs);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

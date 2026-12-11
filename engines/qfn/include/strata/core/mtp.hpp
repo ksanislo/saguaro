@@ -85,6 +85,8 @@ public:
     void kv_restore(int64_t upto);
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
     /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
+    /// With SAGUARO_MTP_HEAD2=1 the 2-bit copy, its scratch and the guess array reserve on top (whether bind()'s
+    /// guards refuse is not known here - over-reserving is the safe direction).
     uint64_t bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const;
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
@@ -361,6 +363,15 @@ private:
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;
     int64_t n_dvocab_ = 0;
+    // SAGUARO_MTP_HEAD2 (opt-in; PolyStrata's STRATA_QWEN4_DRAFT_HEAD2): the output matrix's 2-bit copy the
+    // guesses are picked from (kernels/mtp_head2.hpp).  record_rest's head2 branch replaces the head product and
+    // the logits' samplers; the copy's rows are the whole vocabulary's, so the ids need no subset remap.
+    // CUDA and HIP only (the Metal engine keeps its own drafter).
+    void* head2_ = nullptr;
+    void* head2_scratch_ = nullptr;
+    void* head2_guess_ = nullptr;   ///< max_t_ MtpHead2Guess rows: the step's picks, for mtp_head2_write
+    int64_t head2_rows_ = 0;
+    bool owns_head2_ = false;   ///< false for a --batch-mtp slot: the copy is the shared drafter's
     std::string rt_dir_;
     int64_t window_ = 0;        // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;

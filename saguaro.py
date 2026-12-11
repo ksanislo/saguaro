@@ -139,9 +139,10 @@ HIP_ARCHS_UNVALIDATED = ("gfx1030",)               # RDNA 2 (RX 6800 / 6900, Rad
                                                    # PRO V620 (ROCm 7) only, on no other RDNA 2 card yet; it builds
                                                    # with the portable kernels; no matrix cores; compiled only when
                                                    # such a GPU is chosen
-HIP_ARCHS_WAVE64 = ("gfx908", "gfx906", "gfx942", "gfx950")  # CDNA 1 (MI100), Vega 20 (gfx906), CDNA 3 (MI300X / MI325X),
-                                                   # CDNA 4 (MI350X / MI355X): wave64, run through the hip_compat
-                                                   # layer's logical-32-lane half-wavefront warp mapping
+HIP_ARCHS_WAVE64 = ("gfx908", "gfx90a", "gfx906", "gfx942", "gfx950")  # CDNA 1 (MI100), CDNA 2 (MI200 / MI210),
+                                                   # Vega 20 (gfx906), CDNA 3 (MI300X / MI325X), CDNA 4 (MI350X /
+                                                   # MI355X): wave64, run through the hip_compat layer's
+                                                   # logical-32-lane half-wavefront warp mapping
 PY_PACKAGES = list(S.PY_PACKAGES)                  # (pillow: pictures in formats other than JPEG/PNG/BMP/GIF)
 # GLM-5.3-Flash reaches 1M positions as its own model card says and its benchmark rows ran (README.md); since 1.2.5
 # the engine keeps a context's caches elastic by default (SAGUARO_GLM_ELASTIC=0 off), so positions the chat does not
@@ -962,8 +963,11 @@ def read_json(path: Path) -> dict:
 def configs() -> list:
     """The installed models' configs, the most recently used first - both name families (config_names: the new
     saguaro-<model>.json first, the older maya-<model>.json still found, a model under both names is the new one),
-    and not the files the server keeps beside each: its dashboard settings (<config>.shared-settings.json, which a
-    restart once took for a config of the CUDA backend) and the live Turbo sidecar (<config>.turbo.json)."""
+    and not the files kept beside each: the server's dashboard settings (<config>.shared-settings.json, which a
+    restart once took for a config of the CUDA backend), its live Turbo sidecar (<config>.turbo.json) and its
+    conversation labels (<config>.conv-sessions.json, 1.3.5 - which an --update once took for a config and died
+    on: no "exe" in it).  Nor is any json a config whose content carries neither the engine ("exe") nor its
+    arguments ("args") - the list's own rule (config_names.list_configs), every caller's."""
     return sorted(CN.list_configs(ROOT), key=lambda p: p.stat().st_mtime, reverse=True)
 
 
@@ -2539,6 +2543,13 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "about 384-458 tok/s and saguaro-qfn answers at ~4-20 tok/s by quant (the GSQ IQ3_S at ~15-16 tok/s "
              "with drafting); the engines not named here are not measured on a Pascal card yet - tell us how it "
              "goes in an issue")
+    if family in ("qfn", "qwen4") and any(int(g["arch"]) in QF.UNTESTED_CC for g in chosen):
+        warn("UNTESTED CARD: compute capability 6.0 (Tesla P100) builds and runs saguaro-qfn on its own sm_60 "
+             "kernels (the FP16 prompt GEMM and selection scorer at 2x FP32 rate, dp4a through the bit-exact "
+             "VMAD form), but no P100 has run Qwen3.8 or Qwen4 for us yet - only the same kernels on a Tesla "
+             "P40 for correctness.  Expect rough edges; docs/P100-TESTING.md says how to measure it (--bench, "
+             "the KL check) and what to send back in an issue.  SAGUARO_HGEMM_SM60=0 / "
+             "SAGUARO_SELECT_SM60=0 in the config fall back to the FP32 paths")
     # (v1.2.1-B review finding 4: CMakeLists.txt's qfn_engine rule takes engines/qfn's pre-Turing (Pascal / Volta)
     #  arch list only when EVERY arch of the list is < 75 - a mixed list builds the engine for the 75+ archs of
     #  that list alone (a hardcoded 75 before 1.3.5, wrong for both cards), so the build serves the newer cards
@@ -2812,6 +2823,63 @@ def models_folder(a, inst: dict) -> Path:
     if note:
         say(note)
     return default_models_dir()
+
+
+def config_model_dirs(models: Path) -> list:
+    """Where to look for model files that are already on disk, beside `models` (the folder this setup resolved) -
+    a setup again finding the models outside the default folder (issue #4: 1.3.2's new saguaro-data/models missed
+    the models a 1.3.1 setup had in /opt/models/saguaro, and offered a download until --models-dir was given).  The
+    folders the existing configs' model paths point at - every saguaro-<model>.json's (and the older maya-<model>.json's)
+    installer.models_dir, its data_dir's models/, and the folders its files_dir / model_dir / gguf_dir / gguf name -
+    then every data folder's models/ beside the project (data_folders: the earlier defaults Saguaro-data / Maya-data,
+    whose models/ saguaro-data shadows only while it is absent).  Existing directories only, deduplicated, in that
+    order; `models` itself is left out (the caller has already looked there)."""
+    try:
+        mine = str(Path(models).resolve())
+    except OSError:
+        mine = str(models)
+    out: list = []
+    seen: set = set()
+
+    def add(p) -> None:
+        if not p:
+            return
+        p = Path(p).expanduser()
+        if not p.is_dir():
+            return
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = str(p)
+        if key != mine and key not in seen:
+            seen.add(key)
+            out.append(p)
+
+    for c in configs():
+        inst = read_json(c).get("installer") or {}
+        add(inst.get("models_dir"))
+        add(Path(inst["data_dir"]) / "models" if inst.get("data_dir") else None)
+        for key in ("files_dir", "model_dir", "gguf_dir"):
+            add(inst.get(key))
+        add(Path(inst["gguf"]).parent if inst.get("gguf") else None)
+    for d in DF.existing(ROOT):
+        add(d / "models")
+    return out
+
+
+def find_model_on_disk(roots: list, rel: Path, names: list, whole=None) -> Path | None:
+    """The folder among `roots` that already holds this model's files (`names`) whole, so the setup uses them instead
+    of offering a download (issue #4).  `rel` is the model's sub-folder under a models folder (Qwen4's
+    <model name>/<quant folder>); each root is tried both as a models folder (`root / rel`) and as the folder that
+    holds the files directly (`root`).  `whole`, when given, is asked of each file and must hold for the folder to be
+    taken - a folder holding a truncated copy is skipped, so a partial download is neither used nor allowed to shadow
+    a whole one.  None when no root has all of `names` whole."""
+    for r in roots:
+        for c in (r / rel, r):
+            if c.is_dir() and all((c / n).is_file() for n in names) and \
+                    (whole is None or all(whole(c / n) for n in names)):
+                return c
+    return None
 
 
 def download_dir(models: Path, quant: str) -> Path:
@@ -4029,6 +4097,38 @@ def clear_aside(aside: Path | None, name: str) -> None:
              "exits, or with the next --update")
 
 
+# Where --update keeps the files from before, and why not beside the engine: a copy next to the engine (the
+# `.update-prev` of before 1.3.5-rc4) sat INSIDE the build folder the build itself can remove - a linker deletes
+# its target before writing it (so a failed link leaves no engine behind), and fresh_qfn_build drops a whole
+# folder whose cache still names the old STRATA_* options.  The 1.3.5-rc3 Mac gate's failed qfn link is that
+# class: build-metal/qfn/saguaro-qfn was gone afterwards ([Errno 2] - the rollback's own os.replace found the
+# copy kept beside it already taken with the folder, so there was nothing to put back).  The copies now go to
+# the build folder's OWN root - a subfolder no build step removes - together with the libraries the engine loads
+# from beside itself, so a failed compile leaves the engine from before AND its set in place at the config's path.
+UPDATE_PREV_DIR = "update-prev-backup"
+# The engine's runtime-loaded libraries that are build outputs beside it: QFN's K-quant MMQ (engines/qfn's
+# mmq_kq_loader.cpp dlopens them from the engine's own folder; CUDA and Windows - Metal and HIP build no kq
+# library) and the Intel oneMKL shim (CMakeLists.txt's maya-onemkl, which the engine loads from beside itself).
+# The engine from before is only working with its own set, so a failed build has to leave them with the engine.
+ENGINE_RUNTIMES = ("libstrata_kq.so", "libstrata_kq_tab.so", "strata_kq.dll", "strata_kq_tab.dll",
+                   "libmaya-onemkl.so", "maya-onemkl.dll")
+
+
+def engine_runtimes(engine: Path) -> list:
+    """The engine's own runtime-loaded libraries that ARE beside it (the K-quant MMQ's, the oneMKL shim), if any:
+    empty for an engine that has none (everything but a QFN/Intel build)."""
+    return [engine.parent / n for n in ENGINE_RUNTIMES if (engine.parent / n).is_file()]
+
+
+def stage_update_prev(src: Path, stage: Path) -> Path:
+    """A copy of `src` in `stage` (--update's backup folder, made if need be): the file from before, kept where
+    the build cannot take it with the folder it rebuilds.  Returns the copy's path."""
+    stage.mkdir(parents=True, exist_ok=True)
+    dst = stage / src.name
+    shutil.copy2(src, dst)
+    return dst
+
+
 def graft_qwen4_models(paths: list) -> None:
     """--update's model step (Qwen4-35B-A3B's updated MTP block, tools/qwen4_graft.py - a port of Unsloth's
     MTP/graft_mtp.py from unsloth/Qwen4-35B-A3B-GGUF, Apache-2.0, credited in NOTICE.md): every Qwen4 config's
@@ -4065,11 +4165,12 @@ def do_update(a) -> int:
     for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
     release tag), then rebuild the engines (and the picture readers) of EVERY installed config whose source changed
     - in this install's own build dirs, and never starting a server (the supervisor restarts it).  A build that
-    fails leaves the engine from before in place - its copy is kept beside it and restored, and the build stamp goes
-    back with it, so an install is never left with a stamp that says the new source is built over an engine that is
-    not - and the exit code says so.  On Windows a running engine .exe cannot be replaced (though it can be
-    renamed): the one from before is moved aside and the new engine is built at the config's path, so an update
-    never has to stop the server it updates under (H)."""
+    fails leaves the engine from before in place - its copy, and the runtime libraries beside it, are kept at the
+    build folder's own root (UPDATE_PREV_DIR, out of the build's reach) and restored, and the build stamp goes back
+    with it, so an install is never left with a stamp that says the new source is built over an engine that is not -
+    and the exit code says so.  On Windows a running engine .exe cannot be replaced (though it can be renamed): the
+    one from before is moved aside and the new engine is built at the config's path, so an update never has to stop
+    the server it updates under (H)."""
     running = _git(ROOT, "rev-parse", "HEAD").stdout.strip()
     ref = checkout_ref(a.ref)
     now = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
@@ -4148,11 +4249,19 @@ def do_update(a) -> int:
             continue
         stamp_before = STAMP.read_bytes() if STAMP.exists() else None      #  the config's exe says: a relative or
         exe_before = old.read_bytes() if old.is_file() else None             #  symlinked path must back the same
-        backup = None                                                      #  file the build swaps)
-        if exe_before is not None:                            # the engine from before, kept beside it: a failed
-            backup = old.with_name(old.name + ".update-prev")    # build must leave it in place (#805's rule); a
-            backup.unlink(missing_ok=True)                        # leftover of an interrupted --update goes first
-            shutil.copy2(old, backup)
+        #  file the build swaps)
+        # The engine from before, kept where the build cannot take it with the folder it rebuilds (#805's rule: a
+        # failed build must leave it in place): the copy goes to the build folder's own root (UPDATE_PREV_DIR - a
+        # linker deleting its target, or fresh_qfn_build dropping a folder of old STRATA_* cache, cannot reach it)
+        # together with the runtime libraries beside the engine (engine_runtimes), so the engine from before comes
+        # back with its own set.  A leftover of an interrupted --update goes first.
+        stage = BUILD / UPDATE_PREV_DIR
+        shutil.rmtree(stage, ignore_errors=True)
+        backup, lib_stage = None, []
+        if exe_before is not None:
+            backup = stage_update_prev(old, stage)
+            for lib in engine_runtimes(old):
+                lib_stage.append((lib, stage_update_prev(lib, stage)))
         vis = cfg.get("vision")
         vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
         vold, vaside = vexe, None
@@ -4162,15 +4271,12 @@ def do_update(a) -> int:
             if why:                                            #  resident encoder is a running .exe on Windows as
                 warn(f"{p.name}: its picture reader ({vexe}) is in use and could not be moved aside ({why}): stop "
                      f"the server that runs it, then run {ME} --update again")
-                if backup is not None:                         #  well: this config is not updated, and the engine's
-                    backup.unlink(missing_ok=True)             #  move - if one happened - is undone, so the config
-                if aside is not None:                          #  is left exactly as the update found it
-                    os.replace(aside, exe)
-                failed.append(p)
+                shutil.rmtree(stage, ignore_errors=True)       #  well: this config is not updated, and the engine's
+                if aside is not None:                          #  copies - if any were taken - go with the undone
+                    os.replace(aside, exe)                     #  move, so the config is left exactly as the
+                failed.append(p)                               #  update found it
                 continue
-            vbackup = vold.with_name(vold.name + ".update-prev")   # (the reader from before, kept beside it)
-            vbackup.unlink(missing_ok=True)                    #  leftover of an interrupted --update goes first
-            shutil.copy2(vold, vbackup)                        #  (L2: as the engine's copy above does)
+            vbackup = stage_update_prev(vold, stage)           # (the reader from before, kept out of the build's way)
         say(f"{p.name}: checking the engine ...")
         phase, broken, unchecked = "engine", False, None
         try:
@@ -4187,40 +4293,53 @@ def do_update(a) -> int:
         if broken:
             if phase == "engine":
                 if backup is not None:
-                    if exe_before is not None:
+                    back = False
+                    try:
                         if aside is not None and not exe.exists():
                             os.replace(aside, exe)            # (the engine from before IS the file moved aside
                             aside = None                       #  because a process ran it: the rename a running
-                            backup.unlink(missing_ok=True)    #  .exe allows puts it back, and the copy it was
-                            backup = None                      #  kept as then goes)
+                            back = True                        #  .exe allows puts it back)
                         else:
-                            os.replace(backup, exe)
-                            backup = None
+                            # (the build can take the folder itself with it - a failed compile before the output
+                            #  dir is made: the engine from before goes back AT the config's path, over whatever
+                            #  the build left)
+                            exe.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(backup, exe)
+                            back = True
+                    except OSError as e:
+                        warn(f"{p.name}: the engine from before could not be put back ({exe}: {e.strerror or e}); "
+                             f"run {ME} --setup --rebuild to compile it again")
+                    if back:
+                        for lib, kept in lib_stage:            # (its runtime libraries go back beside it: the
+                            if file_in_use(lib):               #  engine from before is only working with its own
+                                continue                       #  set, and one a process holds IS its own already)
+                            try:
+                                shutil.copy2(kept, lib)
+                            except OSError as e:
+                                warn(f"{p.name}: {lib.name} could not be put back beside the engine "
+                                     f"({e.strerror or e})")
                         warn(f"{p.name}: the engine from before is back in place ({exe})")
-                    else:
-                        backup.unlink(missing_ok=True)
-                        backup = None
                 if stamp_before is not None:                  # (H2: the stamp goes back with the engine - a new
                     STAMP.write_bytes(stamp_before)           #  stamp over the old engine, or the old over a new,
                 elif STAMP.exists():                          #  would call this install up to date forever, and
                     STAMP.unlink()                            #  both staleness checks compare only the stamp)
                 if vaside is not None and not vexe.exists():  # (the reader from before, moved aside because a
                     os.replace(vaside, vexe)                  #  process ran it: the update never reached it, so
-                    vaside = None                             #  its file goes back and its copy goes)
-                if vbackup is not None:
-                    vbackup.unlink(missing_ok=True)
+                    vaside = None                             #  its file goes back)
             else:
-                if backup is not None:                        # (the engine was built and stays; only the reader
-                    backup.unlink(missing_ok=True)            #  goes back to the one from before)
+                # (the engine was built and stays - its copy from before goes with the staging folder; only the
+                #  reader goes back to the one from before)
                 if vbackup is not None:
                     if vaside is not None and not vexe.exists():
                         os.replace(vaside, vexe)              # (the reader from before, moved aside because a
                         vaside = None                         #  process ran it: back by the rename a running
-                        vbackup.unlink(missing_ok=True)       #  .exe allows; the copy it was kept as goes)
-                    else:
-                        os.replace(vbackup, vexe)
+                    else:                                     #  .exe allows)
+                        # (its build folder, if the build took it with it, is made back: the reader from before
+                        #  goes back at the config's path)
+                        vexe.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(vbackup, vexe)
                     warn(f"{p.name}: the picture reader from before is back in place ({vexe})")
-                    vbackup = None
+            shutil.rmtree(stage, ignore_errors=True)          # (the copies from before have done their work)
             clear_aside(aside, p.name)                        # (the files from before, moved aside because a
             clear_aside(vaside, p.name)                       #  process ran them: gone when nothing holds them)
             failed.append(p)
@@ -4234,10 +4353,7 @@ def do_update(a) -> int:
         if vaside is not None and not vexe.exists():
             os.replace(vaside, vexe)
             vaside = None
-        if backup is not None:
-            backup.unlink(missing_ok=True)
-        if vbackup is not None:
-            vbackup.unlink(missing_ok=True)
+        shutil.rmtree(stage, ignore_errors=True)          # (the copies from before: done with them)
         clear_aside(aside, p.name)
         clear_aside(vaside, p.name)
         rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \
@@ -7465,7 +7581,7 @@ def bench_prompt_text(ref: str | None = None) -> str:
 
 def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int = 2, wait_min: float = 10.0,
           lock_ok: bool = False, tokens_file: Path | None = None, text_ref: str | None = None,
-          smoke: bool = False, parallel: bool = True) -> int:
+          smoke: bool = False, parallel: bool = True, anyway: bool = False) -> int:
     """--bench: the speed-test standard (tools/maya_bench.py) on the installed model - a quiet-machine check, one engine
     session with a warm-up answer, 3 answers of 256 tokens and the 2K / 8K prompts 3 times each and (parallel, the
     default: --bench-parallel off skips it) rounds of 1, 2 and 4 different 2K prompts sent together within the
@@ -7473,7 +7589,10 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     and one result line (saguaro-bench-results.txt).  --compare: the same on this build and another, alternated,
     exactness first (several-at-once rounds are not part of an A/B).  Writes saguaro-bench.txt (--report includes it).
     smoke (--bench-smoke): two short answers and no 2K / 8K prompts - does the model load and answer (the saved
-    answers and the nightly check use it for a model too large for its box); no result line, never a speed number."""
+    answers and the nightly check use it for a model too large for its box); no result line, never a speed number.
+    anyway (--bench-anyway): the run goes on whatever the machine holds - the quiet check's findings are said and
+    written to the report instead of refusing it, and no waiting (issue #4: a shared box's small holders - under
+    1 GiB on a card under 5% busy - are noted in the report and gone past even without it)."""
     import socket
     if smoke and compare:
         fail("--bench-smoke runs this build alone", "leave --compare out")
@@ -7508,13 +7627,26 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     step(1, f"benchmark: {cfg_path.name}" + (f" against {compare}" if compare else ""))
     note = f"saguaro --bench pid {os.getpid()} on {socket.gethostname()} {time.strftime('%Y-%m-%d %H:%M')}"
     lock_ok = MB.lock_ok_asked(lock_ok)          # (--bench-lock-ok / SAGUARO_BENCH_LOCK_OK=1: a lock taken by hand)
+    anyway = MB.anyway_asked(anyway)             # (--bench-anyway / SAGUARO_BENCH_ANYWAY=1: go on whatever it holds)
     if lock_ok:
         for p, who in MB.held_locks(MB.lock_names(backend, gpus)):
             say(f"  using the GPU lock already held ({p}: {who or 'no note'}); it stays as it is")
-    why = MB.wait_quiet(backend, gpus, wait_min, say, lock_ok=lock_ok)
-    if why:
-        fail("this machine is not quiet enough for a speed number: " + "; ".join(why),
-             f"wait for it (or give it longer: {ME} --bench --bench-wait <minutes>), then run --bench again")
+    quiet_notes = []                             # (issue #4: the small holders the check notes instead of refusing)
+    if anyway:                                   # (no waiting for a quiet machine: the findings are said and reported)
+        say("  --bench-anyway: the run goes on whatever the machine holds - no waiting for a quiet one")
+        why = MB.machine_quiet(backend, gpus, lock_ok=lock_ok, notes=quiet_notes)
+        for x in why:
+            warn(f"not quiet, going on anyway: {x}")
+    else:
+        why = MB.wait_quiet(backend, gpus, wait_min, say, lock_ok=lock_ok, notes=quiet_notes)
+        if why:
+            fail("this machine is not quiet enough for a speed number: " + "; ".join(why),
+                 f"wait for it (or give it longer: {ME} --bench --bench-wait <minutes>), then run --bench again")
+    for x in quiet_notes:
+        say(f"  noted, not refused: {x}")
+    quiet_report = list(quiet_notes)             # (the report says what was there: the noted holders - and, with
+    if anyway:                                   #  --bench-anyway, what the check found that would have refused)
+        quiet_report += [f"not quiet, run anyway (--bench-anyway): {x}" for x in why]
     t_quiet = time.time() - t_all
     try:
         locks = MB.take_locks(backend, gpus, note, held_ok=lock_ok)
@@ -7598,6 +7730,9 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     finally:
         MB.release_locks(locks, note)
     out = ROOT / "saguaro-bench.txt"
+    # (issue #4: the report says what the machine held - the small holders noted instead of refused, and, with
+    #  --bench-anyway, what the check found that would have refused)
+    lines = lines + quiet_report
     # the engine's own lines: the log (stderr) and, this side alone, what its session read off its stdout too
     # (QFN prints its STAT speed lines there - the only place its own decode figures appear)
     engine_out = run["engine_lines"] if not compare else \
@@ -8929,6 +9064,38 @@ def ds4_ram_installer(a) -> dict:
             **({"ram_budget_menu": rb[1]} if rb[1] is not None else {})}
 
 
+# SAGUARO_DS4_EP: static expert-parallel decode (the engine's ep_reserve, src/ds4/ds4_model.cu) - the setup writes it
+# where the engine's own preconditions hold, so a stock --setup on a multi-GPU box no longer misses what mangonel ran
+# by hand.  What the engine refuses at the load is said here before a config carries it into a start that cannot run:
+# a non-GGUF pack (EP reads a GGUF's MXFP4 experts), the helper GPU (SAGUARO_DS4_HELPER at any index: its "0" is a
+# GPU, not off - the engine refuses EP beside any configured helper), uneven tensor parallel
+# (SAGUARO_DS4_TP_GGUF_UNEVEN), the recent slots (SAGUARO_DS4_RECENT above 0, or the 32 SAGUARO_DS4_LAND defaults
+# them to on a GGUF) and one card (EP pairs cards).  The
+# expert room a partner's pool takes (SAGUARO_DS4_EP_SHARE of the card's expert room) stays the engine's own check at
+# the load - the free VRAM there is the setup's to guess.  AMD: the EP path builds for HIP (the HIP-compat check is
+# green on it) but was never measured on an AMD card - and the module warm EP forces is a no-op there, its kernel
+# interposer CUDA-only - so the setup leaves EP off on AMD, opt-in through the config's env as before.
+DS4_EP_REFUSALS = ("SAGUARO_DS4_HELPER", "SAGUARO_DS4_TP_GGUF_UNEVEN", "SAGUARO_DS4_RECENT", "SAGUARO_DS4_LAND")
+
+
+def ds4_ep_pairs(pc: dict, gguf: bool, hip: bool, env: dict) -> str | None:
+    """SAGUARO_DS4_EP_PAIRS for the cards this setup chooses when the engine's own EP preconditions hold (the comment
+    above), else None - the setup writes no SAGUARO_DS4_EP then.  The pairs are the cards in turn, as the engine
+    numbers them (the server's CUDA_VISIBLE_DEVICES is the config's "gpu" list, so 0 .. n-1): "0:1,2:3" on four,
+    "0:1" on two, an odd last card left without a partner (the engine skips a device no pair names)."""
+    if hip or not gguf:
+        return None
+    gpus = pc.get("gpus") or []
+    if len(gpus) < 2:
+        return None
+    for k in DS4_EP_REFUSALS:                      # (the engine refuses EP beside these; a config carrying one
+        off = (None, "") if k == "SAGUARO_DS4_HELPER" else (None, "", "0")   # (the helper's "0" is a GPU index -
+        v = env.get(k)                             #  a helper at index 0 - not off: ep_reserve refuses EP beside
+        if v is not None and str(v) not in off:    #  any configured helper, helper_id >= 0.  The server str()s the
+            return None                            #  config's env into the engine's, so the rule reads it the same)
+    return ",".join(f"{i}:{i + 1}" for i in range(0, len(gpus) - 1, 2))
+
+
 def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
                      quant: str = "exl3", vision: bool | None = None) -> Path:
     """saguaro-ds4.json and run-saguaro-ds4.sh (an install from before 1.2.2: maya-ds4.json, found either way).  A
@@ -9003,6 +9170,12 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
             cfg[k] = old[k]
             kept.append(k)
     env = merge_env(ds4_ram_env(old.get("env"), a), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
+    ep = ds4_ep_pairs(pc, quant not in DS4_EXL3, hip, env)   # (the engine's own EP preconditions: the rule's comment)
+    if ep is not None:
+        env["SAGUARO_DS4_EP"] = "1"
+        env["SAGUARO_DS4_EP_PAIRS"] = ep
+        ok(f"expert-parallel decode: the cards paired {ep} (SAGUARO_DS4_EP=1, SAGUARO_DS4_EP_PAIRS; each card keeps a "
+           f"pool of its partner's layers' hottest CPU-lane experts for decode - SAGUARO_DS4_EP=0 turns it off)")
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     # kept conversations: the engine keeps a displaced conversation aside and in its slot folder by default
@@ -9357,6 +9530,12 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
             cfg[k] = old[k]
             kept.append(k)
     env = merge_env(ds4_ram_env(old.get("env"), a), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
+    ep = ds4_ep_pairs(pc, True, hip, env)   # (ERNIE's pack is a GGUF's: the engine's own EP preconditions, the rule's comment)
+    if ep is not None:
+        env["SAGUARO_DS4_EP"] = "1"
+        env["SAGUARO_DS4_EP_PAIRS"] = ep
+        ok(f"expert-parallel decode: the cards paired {ep} (SAGUARO_DS4_EP=1, SAGUARO_DS4_EP_PAIRS; each card keeps a "
+           f"pool of its partner's layers' hottest CPU-lane experts for decode - SAGUARO_DS4_EP=0 turns it off)")
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     # the same kept-conversations machinery as the DeepSeek configs (SAGUARO_DS4_SLOT_KEEP=0 turns it off): one
@@ -11362,6 +11541,24 @@ def qwen4_download(a, d: Path, ent: dict, what: str, need: bool = True) -> list 
     return fs
 
 
+def qwen4_part_files(a, d: Path, ent: dict, what: str) -> list | None:
+    """A Qwen4 download's part - the picture tower, the MTP drafter, the DMTP drafter - in d / <its folder>: the files
+    already on disk where the existing configs' model paths point are used in place and said (issue #4: before offering
+    any download, look where the configs point and the earlier default folders), else qwen4_download offers the
+    download.  `d` is the model folder; a part is optional like its download (None when declined), and a found copy is
+    used only while whole - a truncated one is left for the download."""
+    sub = ent.get("folder") or ""
+    dl = (d / sub) if sub else d
+    if any(file_incomplete(ent, dl / n) for n in ent["files"]):
+        rel = Path(d.name) / sub if sub else Path(d.name)
+        found = find_model_on_disk(config_model_dirs(d.parent), rel, list(ent["files"]),
+                                   whole=lambda p: file_incomplete(ent, p) is None)
+        if found is not None:
+            ok(f"{what}: already on disk - used from {found} (no download)")
+            return [found / n for n in ent["files"]]
+    return qwen4_download(a, dl, ent, what, need=False)
+
+
 def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
     """The quant's files - a published one's two (the model, then its n-gram table), downloaded into
     <model folder>/<quant folder> or used in place from --gguf-dir; else one GGUF in --gguf-dir or the model folder,
@@ -11382,6 +11579,17 @@ def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
                      "--gguf-dir takes the folder with both of the quant's .gguf files, or leave it out to download")
             ok(f"{Q.shown('qwen4', f'{m}-{q}')}: your files, used in place ({src})")
             return [src / n for n in ent["files"]]
+        # (a setup again of a model outside this setup's models folder - issue #4: before offering the download,
+        #  look where the existing configs' model paths point and the earlier default folders' models/.  Only when
+        #  this setup's own copy is not already whole - so a whole copy here is never shadowed by one elsewhere -
+        #  and a found copy is used only while it is whole: a truncated one is left for the download, as before.)
+        if any(file_incomplete(ent, src / n) for n in ent["files"]):
+            sub = Path(d.name) / ent["folder"] if ent.get("folder") else Path(d.name)
+            found = find_model_on_disk(config_model_dirs(d.parent), sub, list(ent["files"]),
+                                       whole=lambda p: file_incomplete(ent, p) is None)
+            if found is not None:
+                ok(f"{Q.shown('qwen4', f'{m}-{q}')}: already on disk - used from {found} (no download)")
+                return [found / n for n in ent["files"]]
         got = qwen4_download(a, src, ent, Q.shown("qwen4", f"{m}-{q}", ent["download_gb"]))
         if got is not None:
             ok(f"{Q.shown('qwen4', f'{m}-{q}')}: {sum(f.stat().st_size for f in got) / 1e9:.1f} GB in {src} (the "
@@ -11805,7 +12013,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         return None
     mmproj = None
     if Q4F.published(m) and e.get("mmproj") and e.get("pictures") and not getattr(a, "no_vision", False):
-        got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
+        got = qwen4_part_files(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower")
         mmproj = got[0] if got else None               # 8: the picture tower, only once pictures are on
     qwen4_engine_path(m, files, lib_dirs=meta.get("lib_dirs"))   # (the engine's own word: "compiled", or the setup stops)
     pack = qwen4_pack_step(a, d, files, llama, e["kind"] != "moe", q)   # 6
@@ -11816,13 +12024,12 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         #  MTP GGUF of a quant without the block; every backend drafts)
         drafter = files[0]
         if qwen4_mtp_separate(m, q):
-            got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
-                                 need=False)
+            got = qwen4_part_files(a, d, qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter")
             drafter = got[0] if got else None
     dmtp = None
     if drafter is not None and getattr(a, "draft", None) == "dmtp" and e.get("dmtp"):
         # (opt-in: Piggy12/Qwen4-35B-A3B-dmtp continues the MTP's first draft; pinned, sha256-checked, 0.7 GB)
-        got = qwen4_download(a, d / e["dmtp"]["folder"], qwen4_entry(m, "dmtp"), f"{e['name']}'s DMTP drafter", need=False)
+        got = qwen4_part_files(a, d, qwen4_entry(m, "dmtp"), f"{e['name']}'s DMTP drafter")
         dmtp = got[0].parent if got else None
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, mmproj=mmproj, vexe=vexe,
                               exe=exe, drafter=drafter, dmtp=dmtp)   # 9
@@ -14610,6 +14817,10 @@ def main() -> int:
     ap.add_argument("--bench-lock-ok", action="store_true", help="--bench: accept a GPU lock that is already held "
                     "(one you took by hand for this run; also SAGUARO_BENCH_LOCK_OK=1) - by default a held lock stops "
                     "the benchmark")
+    ap.add_argument("--bench-anyway", action="store_true", help="--bench: run on whatever the machine holds - the "
+                    "quiet check's findings are said and written to saguaro-bench.txt instead of refusing the run, "
+                    "and it does not wait (a small holder - under 1 GiB on a card under 5%% busy - is noted and gone "
+                    "past without this; also SAGUARO_BENCH_ANYWAY=1)")
     ap.add_argument("--bench-tokens", type=Path, metavar="FILE", help="--bench: also write every request's greedy "
                     "tokens to this JSON file (tools/maya_golden.py: saved answers)")
     ap.add_argument("--bench-text-ref", metavar="REF", help="--bench: cut the 2K / 8K prompts from the docs of this "
@@ -14711,8 +14922,9 @@ def main() -> int:
             have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
         if not have:
             fail("Saguaro is not set up here yet", f"run {ME} first")
-        more = {k: v for k, v in (("lock_ok", a.bench_lock_ok), ("tokens_file", a.bench_tokens),
-                                  ("text_ref", a.bench_text_ref), ("smoke", a.bench_smoke)) if v}
+        more = {k: v for k, v in (("lock_ok", a.bench_lock_ok), ("anyway", a.bench_anyway),
+                                  ("tokens_file", a.bench_tokens), ("text_ref", a.bench_text_ref),
+                                  ("smoke", a.bench_smoke)) if v}
         return bench(have[0], version, a.compare, max(1, a.bench_rounds), max(0.0, a.bench_wait),
                      parallel=a.bench_parallel == "on", **more)
 
@@ -14805,7 +15017,8 @@ def main() -> int:
         ds4 = a.model in (DS4, ERNIE) or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None
         ernie = a.model == ERNIE or Q.ernie_key(prev)
         quant = (choose_ernie_quant(a, prev) if ernie else choose_ds4_quant(a, prev)) if ds4 else None
-        fam = "ernie" if ernie else "deepseek" if ds4 else {HY4: "hy4", IK2: "ik2", QFN: "qfn"}.get(a.model, "glm")
+        fam = "ernie" if ernie else "deepseek" if ds4 else {HY4: "hy4", IK2: "ik2", QFN: "qfn", QWEN4: "qwen4",
+                LING: "ling", MM3: "minimax"}.get(a.model, "glm")
         if a.backend == "intel" and not a.model:       # (the Intel backend's one model for now: its refusals, or
             fam = "ik2"                                #  this PC's card - the v1.1.90 preview)
         pc = check_pc(a, "deepseek" if fam == "ernie" else fam, gguf=ds4 and quant not in DS4_EXL3)

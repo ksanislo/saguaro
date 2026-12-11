@@ -26,7 +26,9 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -120,7 +122,8 @@ public:
     /// drained but still closed (a split: fatal, one failed request earlier than the stale-verifier shape).
     std::string timed_out_note();
 
-    /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).
+    /// `max_t` <= kVerifyMaxT (<= kVerifyWideMaxT with SAGUARO_BURST_WIDE on; the engine passes at most
+    /// kVerifyMaxT while it is off).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
 
@@ -216,6 +219,15 @@ public:
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
+
+    /// Per-request Looped adapter configuration (propagates down `next_` to every stage in a layer split):
+    /// `passes == 1` switches to a lazily-captured stock single-pass CUDA graph bank (bypassing extra passes,
+    /// LoRAs, workspace/mixer, and LoopCD); `passes >= 2` runs the loaded looped graphs with live per-token
+    /// LoopCD-Hidden (`cd_omega`, optional `<think>`-span gating starting from `in_thinking`).
+    bool set_loop_request(int passes, float cd_omega, bool cd_thinking, bool in_thinking, std::string& err);
+
+    /// Update the committed `<think>`-span tracking state on this stage and any successors without changing `passes`.
+    void set_loop_cd_in_thinking(bool in_thinking);
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
@@ -583,7 +595,7 @@ private:
     const int32_t* hist_d_ = nullptr;   ///< penalty-history row (set_history); null = no penalties apply
     const int32_t* spec_q_ = nullptr;   ///< set_spec_q: the drafter's q rows for the next window (host)
     int spec_nq_ = 0;
-    int32_t* d_spec_ = nullptr;          ///< device: kVerifyMaxT draft ids, then kVerifyMaxT q rows
+    int32_t* d_spec_ = nullptr;          ///< device: kVerifyWideMaxT draft ids, then kVerifyWideMaxT q rows
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling
 #if defined(SAGUARO_GPU_METAL)
@@ -679,9 +691,11 @@ private:
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
     // [level]: the graphs bake the session's RoPE level (the indexer's position base, SAGUARO_YARN_ELASTIC): a set per level
-    cudaGraphExec_t exec_[2][9] = {};
-    cudaGraphExec_t exec_nr_[2][9] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
-    bool launched_[2][9] = {}, launched_nr_[2][9] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    // burst-b1: the second index is the window size 0..kVerifyGraphSlots-1 (kVerifyMaxT with the switch off,
+    // kVerifyWideMaxT with SAGUARO_BURST_WIDE on)
+    cudaGraphExec_t exec_[2][strata::kernels::kVerifyGraphSlots] = {};
+    cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyGraphSlots] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    bool launched_[2][strata::kernels::kVerifyGraphSlots] = {}, launched_nr_[2][strata::kernels::kVerifyGraphSlots] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int lv() const;   ///< the level of the session the solo graphs run on (0 plain, 1 YaRN)
     // fork 34a35db (SAGUARO_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
@@ -691,6 +705,26 @@ private:
     cudaStream_t side2_ = nullptr;
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
     cudaGraphExec_t commit_exec_[2] = {};   // [level]
+    // Per-request loop_passes == 1 stock single-pass bypass: a second graph bank (lazily captured on the first
+    // bypassed request) that select_loop_bypass swaps with the looped bank in exec_ / exec_nr_ / commit_exec_
+    struct LoopGraphs {
+        cudaGraphExec_t exec[2][strata::kernels::kVerifyGraphSlots] = {};
+        cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyGraphSlots] = {};
+        bool launched[2][strata::kernels::kVerifyGraphSlots] = {};
+        bool launched_nr[2][strata::kernels::kVerifyGraphSlots] = {};
+    };
+    LoopGraphs bypass_graphs_;
+    cudaGraphExec_t bypass_commit_exec_[2] = {};
+    bool bypass_loaded_ = false;
+    void select_loop_bypass(bool bypass);
+    // Per-request LoopCD-Hidden state (the omega read inside the captured graphs comes from the mapped
+    // h_cd_omega_ / m_cd_omega_ staging, refilled by stage_inputs from these)
+    bool loop_req_set_ = false;
+    float loop_cd_omega_ = 0.0f;
+    bool loop_cd_thinking_ = false;
+    bool loop_cd_in_thinking_ = false;
+    float* h_cd_omega_ = nullptr;
+    float* m_cd_omega_ = nullptr;
 
     // ---- P125z2 (the host K/V race): the elastic pools' epoch the captured graphs are stamped at ----
     // Every window/commit/batch graph bakes the streamed states' host-copy bases; when qsa_host_grow /
@@ -781,7 +815,7 @@ private:
     std::vector<int> tap_owned_;                  ///< the taps this stage captures (global slots, owned order)
     std::FILE* tap_file_ = nullptr;
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
-    uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
+    uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyWideMaxT * kNonfiniteBlocks flags (burst-b1: the wide window's rows)
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
     uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
@@ -807,7 +841,7 @@ private:
     bool commit_pending_ = false;
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     struct FlagSet { uint32_t* flag; uint32_t value; };
-    FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
+    FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
@@ -825,6 +859,9 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;   // Looped adapter residual checkpoints
+    float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // Looped adapter GDN a/b LoRA scratch
+    float *cd_omega_ = nullptr;                                          // Looped adapter per-token LoopCD omega [T]
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns

@@ -546,7 +546,7 @@ class _Amd:
         try:
             with open(os.path.join(self.dev, "product_name"), encoding="utf-8") as f:
                 got = f.read().strip()
-        except (OSError, TypeError):
+        except (OSError, TypeError, UnicodeDecodeError):
             got = ""
         return got or amd_card_names().get(self.pci() or "") or "AMD Radeon"
 

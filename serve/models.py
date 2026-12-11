@@ -1015,8 +1015,10 @@ def command(cfg: dict) -> dict:
 def config_paths(root: Path) -> list:
     """The installed models' configs, the most recently used first (saguaro.py's configs()).  Both name families
     (tools/config_names.py: saguaro-<model>.json, the older maya-<model>.json still found, a model under both names
-    is the new one); beside them the page keeps its own files - <config>.shared-settings.json and a model's live
-    Turbo sidecar <config>.turbo.json - and neither is a model."""
+    is the new one); beside them the page and the server keep their own files - <config>.shared-settings.json, a
+    model's live Turbo sidecar <config>.turbo.json and the server's conversation labels <config>.conv-sessions.json
+    - and none is a model, nor is any json whose content carries neither the engine ("exe") nor its arguments
+    ("args") (the list's own rule: config_names.list_configs)."""
     try:
         return sorted(config_names.list_configs(root), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:

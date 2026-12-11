@@ -183,6 +183,9 @@ bool same_scaling(const RopeScaling& a, const RopeScaling& b) {
 }
 // opt-in: SAGUARO_ROPE_TABLE=1 (the table's angles differ from the fast-math ones in the last bits, so outputs move)
 bool g_rope_table_forced = false;
+}  // namespace
+// exported (mrope.hpp): layer.cpp's qsa_rope_table_skipped reads it - SAGUARO_ROPE_TABLE_LAZY leaves the session's
+// table out exactly when this is off and the native rope and indexer kernels compute their angles
 bool rope_table_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("SAGUARO_ROPE_TABLE");
@@ -190,7 +193,6 @@ bool rope_table_enabled() {
     }();
     return on || g_rope_table_forced;
 }
-}  // namespace
 void rope_table_force(bool on) { g_rope_table_forced = on; }
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling, int min_pos) {
     rope_tab[mrope_dev()] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos, min_pos}, scaling};

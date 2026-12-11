@@ -22,6 +22,7 @@
 #pragma once
 
 #include "strata/core/expert_cache.hpp"
+#include "strata/core/pcie_model.hpp"   // S3 (b): the PcieModel the dispatch carries
 #include "strata/core/host_gate.hpp"   // P125z2: complement_gate_
 #include "strata/core/host_ram_plan.hpp"   // bl30: the host-RAM plan's wants beside the tier's
 #include "strata/core/pinned.hpp"
@@ -40,6 +41,7 @@
 #include <condition_variable>
 #include <deque>
 #include <cstdlib>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -443,95 +445,9 @@ struct GpuPlanSink {
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
 };
 
-/// Verifier::set_pcie_balance: a verify window's costs, fitted to each layer's measured times (ms, least squares with
-/// forgetting): the CPU pool's time with n_c CPU and n_p PCIe experts, a + c n_c + d n_p (none: p0) - d is the PCIe
-/// copies' DRAM reads slowing the pool, as the pool and the link read the same RAM - and the GPU's, g0 + g n_p.  A
-/// layer then reads over PCIe the m of its nmiss misses that minimizes max(GPU, CPU). Measured: an RTX 5090 + 9950X3D
-/// pool is DRAM-bound (moving experts to PCIe left the pool's time where it was, d ~ c: few move), one worker on
-/// ggml-cpu's dot is not (d ~ 0: most move). Until both fits have data, and while `on` is off, pcie_num's share.
-struct PcieModel {
-    bool on = false;
-    double a = 0, c = 0, d = 0, p0 = 0, g0 = 0, g = 0;   ///< the fits (read by `pick`)
-    int np0 = 0;
-    double A[3][3] = {}, B[3] = {};   ///< the CPU fit's normal equations, [1, n_c, n_p]
-    double C[2][2] = {}, D[2] = {};   ///< the GPU fit's, [1, n_p]
-    int ncpu = 0, ngpu = 0, ngpu_p = 0;   ///< samples in each (ngpu_p: with a PCIe expert)
-    uint32_t explore = 0;
-    static void mean(double& v, int& n, double x) {   // the first 16 evenly, then 1/20 each
-        if (n < 16) v += (x - v) / ++n;
-        else v += 0.05 * (x - v);
-    }
-    /// One layer's times: the pool's `p` with `n_c` CPU and `n_p` PCIe experts, the GPU's `gpu` (ms).
-    void sample(int n_c, int n_p, double p, double gpu) {
-        constexpr double lam = 0.995;   // ~200 layers' memory: a few windows
-        if (n_c == 0) mean(p0, np0, p);
-        else {
-            const double x[3] = {1.0, (double) n_c, (double) n_p};
-            for (int i = 0; i < 3; ++i) {
-                B[i] = lam * B[i] + x[i] * p;
-                for (int j = 0; j < 3; ++j) A[i][j] = lam * A[i][j] + x[i] * x[j];
-            }
-            ++ncpu;
-        }
-        const double y[2] = {1.0, (double) n_p};
-        for (int i = 0; i < 2; ++i) {
-            D[i] = lam * D[i] + y[i] * gpu;
-            for (int j = 0; j < 2; ++j) C[i][j] = lam * C[i][j] + y[i] * y[j];
-        }
-        ++ngpu;
-        ngpu_p += n_p > 0;
-    }
-    /// Solve both fits (after a window). A ridge keeps a fit whose counts barely vary near its mean ratio.
-    void solve() {
-        if (ncpu >= 8) {
-            double M[3][4];
-            for (int i = 0; i < 3; ++i) {
-                for (int j = 0; j < 3; ++j) M[i][j] = A[i][j] + (i == j && i > 0 ? 1e-3 * A[0][0] : 0.0);
-                M[i][3] = B[i];
-            }
-            bool ok = true;
-            for (int k = 0; k < 3 && ok; ++k) {   // Gauss-Jordan, partial pivot
-                int piv = k;
-                for (int i = k + 1; i < 3; ++i) if (std::abs(M[i][k]) > std::abs(M[piv][k])) piv = i;
-                if (std::abs(M[piv][k]) < 1e-12) { ok = false; break; }
-                for (int j = 0; j < 4; ++j) std::swap(M[k][j], M[piv][j]);
-                for (int i = 0; i < 3; ++i) {
-                    if (i == k) continue;
-                    const double f = M[i][k] / M[k][k];
-                    for (int j = k; j < 4; ++j) M[i][j] -= f * M[k][j];
-                }
-            }
-            if (ok) {
-                a = std::max(M[0][3] / M[0][0], 0.0);
-                c = std::max(M[1][3] / M[1][1], 0.0);
-                d = std::clamp(M[2][3] / M[2][2], 0.0, c);   // a PCIe expert slows the pool at most as one of its own
-            }
-        }
-        if (ngpu >= 8 && ngpu_p >= 4) {
-            const double det = C[0][0] * C[1][1] - C[0][1] * C[1][0];
-            if (std::abs(det) > 1e-12) {
-                g0 = std::max((D[0] * C[1][1] - C[0][1] * D[1]) / det, 0.0);
-                g = std::max((C[0][0] * D[1] - C[1][0] * D[0]) / det, 0.0);
-            }
-        }
-    }
-    bool ready() const { return on && ncpu >= 8 && ngpu_p >= 4; }
-    /// The PCIe count for a layer of `nmiss` misses (`fixed`: pcie_num's).  Every 64th layer with a miss that would
-    /// keep them all on one side moves one to the other, so both fits keep seeing both.
-    int pick(int nmiss, int fixed) {
-        int m = fixed;
-        if (ready()) {
-            double best = 1e300;
-            for (int k = 0; k <= nmiss; ++k) {
-                const double cpu = nmiss - k > 0 ? a + c * (nmiss - k) + d * k : p0;
-                const double t = std::max(g0 + g * k, cpu);
-                if (t < best - 1e-6) { best = t; m = k; }
-            }
-        }
-        if (on && nmiss >= 1 && (++explore & 63u) == 0) m = m == 0 ? 1 : m == nmiss ? nmiss - 1 : m;
-        return m;
-    }
-};
+/// The CPU / PCIe split model (SAGUARO_PCIE_BALANCE) moved to strata/core/pcie_model.hpp by S3 (b),
+/// so a CPU test can pin the plan it makes (tests/core/pcie_model_test); included here, where the
+/// dispatch holds one and `pcie_model` is its instance.
 
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing (P2.T10).
 struct ForesightSwap;
@@ -702,6 +618,11 @@ struct ExpertDispatch {
     int64_t stale_x = 0;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
+    /// S3 (d): of those, how many CPU jobs read ONE blob for 2+ token rows (the multi-token kernels' whole
+    /// point, docs/S3-9070-CPU-LANE.md (d)) and how many rows they covered: `multi_rows - multi_groups` is
+    /// the blob reads the 2+-row steps saved.  Counted by count_multi_jobs (strata/core/multi_rows.hpp).
+    int64_t multi_groups = 0;
+    int64_t multi_rows = 0;
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
     PeerExperts* peer = nullptr;
     int64_t peer_entries = 0;      ///< routed entries the peer served in verify windows
@@ -973,8 +894,11 @@ public:
     const uint8_t* blob_stable(int64_t layer, int64_t expert) override;
     int blob_parts(int64_t layer, int64_t expert, BlobPart* out) override;
     void note_async_read(const uint8_t* blob, void* stream) override;
-    /// Windows, opt-in with SAGUARO_FILE_RELEASE=1: trim the file mapping's full pages after their expert reaches
-    /// VRAM. Never touches the resident complement or staging buffers. Disabled by default.
+    /// The file pages of one expert back to the OS.  Windows, opt-in with SAGUARO_FILE_RELEASE=1: trim the file
+    /// mapping's full pages after their expert reaches VRAM.  Linux/POSIX (the basalt PR 1781 release): the blob's
+    /// pages leave the mapping (MADV_DONTNEED over their whole-page range - a page shared with a neighbour stays
+    /// with it) and, with `--drop-expert-pages`, the file cache too (POSIX_FADV_DONTNEED after the madvise); a
+    /// tracked blob's SSD-cache node is forgotten first.  Never touches the resident complement or staging buffers.
     uint64_t release(int64_t layer, int64_t expert) override;
     /// P124e: give the resident complement's coldest experts back to the OS (madvise, and their working-set lock
     /// undone) so a growing conversation's K/V can be pinned; reads of a trimmed expert go back to the files.
@@ -1018,6 +942,26 @@ public:
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
+    /// CS-T: a bounded page cache for the experts served from the mapped file (the SSD tier).  `blob()` returns
+    /// pointers into the mapping, and the OS keeps those file pages until pressure, so on a small-RAM machine the
+    /// mapped part of the pack grows the process's `RssFile` through a decode.  With a budget and/or a headroom floor
+    /// set, every touched mapped blob is tracked in LRU order and the least-recent ones are dropped (`madvise`
+    /// DONTNEED on their page-rounded ranges; Windows keeps its working-set trim in `release`) once the tracked bytes
+    /// exceed the budget, or the RAM that is free BESIDES this cache falls below the headroom.  Budget 0 = no cap,
+    /// headroom 0 = no floor; both 0 = off, with `blob()` unchanged on the hot path.  Only experts actually served
+    /// from the file count - the RAM complement, homes/top-up, staged exchange buffers and the GGUF in place's
+    /// staging buffers do not.
+    void set_ssd_expert_cache(uint64_t budget_bytes, uint64_t headroom_bytes);
+    /// `--drop-expert-pages`: the pages of a blob the engine drops (an eviction, or `release`) leave the file cache
+    /// too (`POSIX_FADV_DONTNEED` after the `madvise`), so the OS can only keep what the engine still counts; the
+    /// next use re-reads them from the file.  With it off, a dropped blob's pages stay cached and the OS reclaims
+    /// them under pressure.  Works without `set_ssd_expert_cache`: `release` drops pages whether or not they are tracked.
+    void set_drop_expert_pages(bool on);
+    /// Bytes of mapped-expert pages the cache currently accounts (the LRU's total).
+    uint64_t ssd_expert_cache_bytes() const;
+    /// Whole blobs dropped back to the file since `set_ssd_expert_cache` (or the last `close`).
+    int64_t ssd_expert_cache_evictions() const { return ssd_cache_evictions_.load(std::memory_order_relaxed); }
+
     bool transient(int64_t layer, int64_t expert) const override;
     double cached_share(int64_t samples) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
@@ -1372,6 +1316,36 @@ private:
     bool unmapped_ = false;   ///< pp-opt: drop_mapping closed the view (base_ stays as the "opened" mark only)
     bool startup_ub_ = false;                 ///< begin_startup_unbuffered: until end_startup_unbuffered
     uint64_t startup_blob_bytes_ = 0, startup_us_ = 0;   ///< the staged reads' counters at its begin (put back at the end)
+
+    // CS-T: the bounded SSD page cache (basalt PR 1781) - see set_ssd_expert_cache above.
+    struct SsdCacheNode {
+        int64_t layer = 0, expert = 0;
+        uint64_t bytes = 0;
+    };
+    void note_file_expert(int64_t layer, int64_t expert);
+    void evict_ssd_cache_headroom_locked();
+    /// Drops the blob's pages and forgets its LRU node; returns the bytes the node accounted.  `forget` only forgets
+    /// (an explicit `release` drops the pages itself).
+    uint64_t drop_ssd_expert_locked(int64_t layer, int64_t expert, bool forget);
+#if !defined(_WIN32)
+    /// MADV_DONTNEED over the blob's whole-page range within the mapping (a page shared with a neighbour the CPU
+    /// may still read stays, as ArenaExpertSource::release keeps it); false when no whole page lies inside or the
+    /// advice failed.  `off` is the blob's offset in the mapping, `bytes` its size.
+    bool drop_mapped_blob_pages(uint64_t off, uint64_t bytes) const;
+#endif
+
+    std::atomic<bool> ssd_cache_on_{false};   ///< the hot-path gate: budget or headroom is set
+    mutable std::mutex ssd_cache_mu_;
+    uint64_t ssd_cache_budget_ = 0;     // 0 = no budget cap
+    uint64_t ssd_cache_headroom_ = 0;   // 0 = no floor; else RAM free besides this cache is kept at/above it
+    uint64_t ssd_cache_bytes_ = 0;
+    uint64_t ssd_cache_tick_ = 0;
+    uint32_t ssd_cache_headroom_tick_ = 0;   // the headroom check runs every kHeadroomEvery touches
+    std::list<SsdCacheNode> ssd_cache_lru_;   // front = least recent
+    std::vector<std::pair<std::list<SsdCacheNode>::iterator, uint32_t>> ssd_cache_map_;
+    std::vector<uint8_t> ssd_cache_in_;
+    std::atomic<int64_t> ssd_cache_evictions_{0};
+    bool drop_expert_pages_ = false;    // set before the first touch; read under ssd_cache_mu_
 };
 
 // ================================ THE RESIDENT ARENA (R2.1) ================================

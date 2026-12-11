@@ -25,6 +25,7 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q8il.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -1681,6 +1682,22 @@ struct IlQ6K {
             const float dc[2] = {d8[0][c], d8[1][c]};
             out[c] = q6_q8_dot_impl(r.vl, r.vh, uc, r.scales, r.d, dc);
         }
+    }
+};
+// Q8_0 (the P40's dense type; SAGUARO_SM61_Q8IL): the dot is small_q8_dot's own expression - q8il_dot, the header
+// q8il_rows_test pins - on the same two int8 words and the same block scale as SmallTraits<Q80Block, 8>::apply.
+struct IlQ8_0 {
+    using F = SmallTraits<Q80Block, 8>;
+    static constexpr bool PM = false;
+    template <int NC, class X>
+    __device__ static void apply(const F::W& r, const X& x, int kby, int iqs, float (&out)[NC]) {
+        int u0[NC], u1[NC];
+        x.u(kby, iqs, u0);
+        x.u(kby, iqs + 1, u1);
+        float d8[NC];
+        x.scales(kby, d8);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) out[c] = q8il_dot(r.v[0], r.v[1], u0[c], u1[c], r.d0, d8[c]);
     }
 };
 
@@ -3422,6 +3439,12 @@ constexpr IlRows kIlRows_61[] = {
     {13, {{2, 0, 4, 4, 4}, {2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}}},   // Q5_K
     {14, {{0, 0, 2, 2, 2}, {0, 4, 4, 4, 4}, {2, 4, 2, 2, 2}}},   // Q6_K
     {11, {{2, 2, 2, 2, 2}, {2, 2, 2, 2, 2}, {1, 1, 1, 1, 1}}},   // Q3_K
+    // Q8_0 (SAGUARO_SM61_Q8IL, the batched decode rows): 2 rows a warp wherever n_out >= 2048 (the measured 61
+    // cells' home), small matrices keep native_mmvq's kernels.  Not card-measured yet - every cell is bitwise
+    // native_mmvq (q8il_rows_test here, mmvq_il_parity's Q8_0 cases on the card), so this row is speed alone:
+    // retune it with mmvq_il_parity --bench --emit-table on the P40.  1.3.6 ships Q8_0 IL off on sm_61 (the
+    // p40-nonfinite-136 blocker), so these rows apply only under SAGUARO_SM61_Q8IL=1; no other card has Q8_0 rows.
+    {8,  {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q8_0
 };
 // RTX 30-series (sm_86), 143-dense: read off mmvq_il_parity --bench --emit-table on an RTX A4000 with the engine's real
 // shapes (the output projections have 6144 inputs, not 4096), per cell the rows count whose worst measured shape is under
@@ -3476,10 +3499,19 @@ constexpr IlRows58 kIlRows58_120[] = {   // 4 = 2 rows a warp here (launch_il_ro
     {14, {{0, 2, 4, 4, 4}, {0, 4, 2, 4, 2}, {0, 2, 4, 2, 2}, {0, 4, 4, 4, 2}}},   // Q6_K
     {11, {{0, 2, 4, 2, 4}, {0, 2, 2, 4, 4}, {0, 2, 2, 2, 4}, {0, 4, 2, 2, 2}}},   // Q3_K
 };
+// Pascal (sm_61) for 5..8 columns (the verify window past four rows), Q8_0 only, SAGUARO_SM61_Q8IL: the same
+// 2-rows-a-warp default as its 2..4-column cells, small matrices 0.  A design default off-card, speed only
+// (bitwise native_mmvq, mmvq_il_parity's Q8_0 cases T 5-8); 1.3.6 ships Q8_0 IL off on sm_61, so these rows apply
+// only under SAGUARO_SM61_Q8IL=1, and SAGUARO_MMVQ_IL_WIDE=0 turns the whole 5..8-column path off.  No other card has
+// 5..8-column Q8_0 rows.
+constexpr IlRows58 kIlRows58_61[] = {
+    {8, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q8_0 (4 = 2 rows a warp)
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
+    {61, kIlRows58_61, sizeof(kIlRows58_61) / sizeof(IlRows58)},   // the P40's batched Q8_0 rows (SAGUARO_SM61_Q8IL)
 };
 // One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels (SAGUARO_MMVQ_IL_T1=0 turns this off).
 struct Il1Rows { int type; uint8_t r[5]; };
@@ -3509,6 +3541,25 @@ bool il_env_on(const char* name) {
 }
 bool il_t1_on() { static const bool on = il_env_on("SAGUARO_MMVQ_IL_T1"); return on; }
 bool il_q3k_on() { static const bool on = il_env_on("SAGUARO_MMVQ_IL_Q3K"); return on; }
+// Pascal (sm_61, the P40): Q8_0 joins the interleaved multi-row family for the verify window's batched rows (the
+// decoding chats + MTP draft rows): one weight-block load, one dp4a chain per column, bitwise the per-row kernel
+// (q8il_rows_test off-card, mmvq_il_parity's Q8_0 cases on the card).
+//
+// 1.3.6 rc1 blocker (p40-nonfinite-136): ON by default on sm_61 this kernel made the P40's logits non-finite at every
+// position - a prompt window at 0, a decode window at 29, every request - while 1.3.5, with no Q8_0 IL path, is fine.
+// The manager's bisect isolated it: SAGUARO_SM61_Q8IL=0 makes the greedy output bitwise 1.3.5's.  The arithmetic is
+// the per-row kernel's own (q8il.hpp's q8il_dot is small_q8_dot's expression, and q8il_rows_test pins the batched
+// walk and a byte-wise scalar reference bit for bit), and a bounded int32 dot plus two fp16 block scales cannot yield
+// a non-finite, so the cause is this card's execution of the batched kernel, not the math.  Paul's box is the only
+// sm_61 build path and it builds with CUDA 12.0 (CUDA 13 dropped sm_61), so a codegen fix can be neither reproduced
+// nor verified on this cardless box.  Q8_0 IL therefore ships default OFF on sm_61 for 1.3.6: unset or =0 keeps Q8_0
+// on native_mmvq's per-row kernels (bitwise 1.3.5), =1 opts the kernel back in (the SAGUARO_SM61_Q8ROWS1 idiom) for
+// the manager's on-card investigation and retune.  Only 6.1 has a Q8_0 table, so no other card takes the kernel
+// unless a test names rows for type 8 with SAGUARO_MMVQ_IL_ROWS / native_mmvq_il_tune.
+bool sm61_q8il_on() {
+    static const bool on = [] { const char* v = std::getenv("SAGUARO_SM61_Q8IL"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 struct IlArch { int cc; const IlRows* t; size_t n; };
 constexpr IlArch kIlArch[] = {
     {60, kIlRows_60, sizeof(kIlRows_60) / sizeof(IlRows)},   // Pascal GP100: measured on a Tesla P100
@@ -3561,6 +3612,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
         static const bool wide = il_env_on("SAGUARO_MMVQ_IL_WIDE");
         if (!wide) return 0;
         if (type == 11 && !il_q3k_on()) return 0;
+        if (type == 8 && !sm61_q8il_on()) return 0;   // SAGUARO_SM61_Q8IL off (1.3.6 default; =1 opts in): Q8_0 keeps native_mmvq's kernels
         for (const Il58Arch& a : kIl58Arch)
             if (a.cc == cc)
                 for (size_t i = 0; i < a.n; ++i)
@@ -3578,6 +3630,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
         return 0;
     }
     if (type == 11 && !il_q3k_on()) return 0;   // SAGUARO_MMVQ_IL_Q3K=0: Q3_K keeps native_mmvq's kernels
+    if (type == 8 && !sm61_q8il_on()) return 0;   // SAGUARO_SM61_Q8IL off (1.3.6 default; =1 opts in): Q8_0 keeps native_mmvq's kernels
     const IlRows* t = kIlRowsShared;
     size_t n = sizeof(kIlRowsShared) / sizeof(IlRows);
     static const bool own120 = il_env_on("SAGUARO_MMVQ_IL_120");   // 147-verify: =0 gives a big 12.0 card the shared table again
@@ -3643,10 +3696,34 @@ bool il_arch_ok() {
 }
 }  // namespace
 
+namespace {
+// SAGUARO_SM61_Q8IL INFO counters (the X11 idiom): the first take names the switch, then a line every 8192 takes;
+// native_mmvq_sm61_q8il_taken() > 0 proves the kernel ran.  Counted when the launch is issued, not before.
+std::atomic<unsigned long long> g_q8il{0};
+void q8il_note() {
+    // Named for the card that took it.  Only cc 6.1 has Q8_0 rows, so the P40 reads exactly the line the docs quote
+    // while a test forcing type-8 rows elsewhere (SAGUARO_MMVQ_IL_ROWS / native_mmvq_il_tune) says which card and
+    // where the rows came from, instead of claiming the P40's switch on an A4000.
+    const unsigned long long n = g_q8il.fetch_add(1, std::memory_order_relaxed);
+    const int cc = il_cc();
+    char card[12] = "sm61";
+    if (cc != 61) std::snprintf(card, sizeof card, "cc%d", cc);
+    const char* why = cc == 61 ? " (SAGUARO_SM61_Q8IL=1 opts it in; 1.3.6 ships it off on sm_61)"
+                               : " (a test's SAGUARO_MMVQ_IL_ROWS / native_mmvq_il_tune, not this card's table)";
+    if (n == 0)
+        std::fprintf(stderr, "saguaro q8 rows %s: on - batched Q8_0 decode rows run the interleaved dp4a kernel%s\n",
+                     card, why);
+    else if (n % 8192 == 0)
+        std::fprintf(stderr, "saguaro q8 rows %s: %llu calls\n", card, n);
+    std::fflush(stderr);
+}
+}  // namespace
+
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
-           (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
+           (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11 ||
+            ggml_type == 8);   // Q8_0: rows only from sm_61's tables (SAGUARO_SM61_Q8IL), or a test's
 }
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
@@ -3656,7 +3733,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         return;
     }
     const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
-    validate_shape(n_in, ncols, QK);
+    validate_shape(n_in, ncols, ggml_type == 8 ? Q8K : QK);   // Q8_0's block is 32 values, the table's types 256
     validate_pointer(weights);
     if (ncols == 1) x_il = x_q8_1;   // one column: the plain blocks, no interleaved copy
     validate_pointer(x_il);
@@ -3669,9 +3746,15 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     case 13: launch_il_rows<IlQ5K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 14: launch_il_rows<IlQ6K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
     case 11: launch_il_rows<IlQ3K>(r, weights, x_il, y, n_in, n_out, ncols, s); break;
+    case 8: launch_il_rows<IlQ8_0>(r, weights, x_il, y, n_in, n_out, ncols, s); q8il_note(); break;
     }
     launch_check();
 }
+
+// SAGUARO_SM61_Q8IL, the engine's view: enabled() is the choice for this device (the switch, and a Q8_0 table
+// exists only on cc 6.1); taken() counts the calls the kernel took - 0 proves it never ran.
+bool native_mmvq_sm61_q8il_enabled() { return sm61_q8il_on() && il_cc() == 61; }
+unsigned long long native_mmvq_sm61_q8il_taken() { return g_q8il.load(std::memory_order_relaxed); }
 
 #else  // HIP: no interleaved path
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
@@ -3688,6 +3771,8 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 void native_mmvq_il_tune(int) {}
+bool native_mmvq_sm61_q8il_enabled() { return false; }
+unsigned long long native_mmvq_sm61_q8il_taken() { return 0; }
 #endif  // !__HIPCC__
 
 } // namespace strata::kernels

@@ -105,6 +105,7 @@ bool same_checkpoint(const ConversationCheckpoint& a, const ConversationCheckpoi
 
 bool same(const SavedConversation& a, const SavedConversation& b) {
     if (a.geometry != b.geometry || a.layer_lo != b.layer_lo || a.layer_hi != b.layer_hi || a.cvec != b.cvec ||
+        a.loop_key != b.loop_key ||
         !same_checkpoint(a.live, b.live) || a.checkpoints.size() != b.checkpoints.size() || a.kv.size() != b.kv.size())
         return false;
     for (size_t i = 0; i < a.checkpoints.size(); ++i)
@@ -200,6 +201,51 @@ int main() {
         const fs::path again = dir / "again.bin";
         check(session_file_write(again.string(), original, id, written, error), "second write");
         check(slurp(again) == slurp(good), "format is deterministic");
+    }
+    // the looped adapter's execution-mode key: a 16-byte LOOPKEY1 trailer at the end of the payload when the image
+    // carries one (loop_key != 0), consumed on read; a stock image (loop_key == 0) is byte-identical to before
+    {
+        const uint64_t loop_key = 0x0102030405060708ull;
+        SavedConversation looped = original;
+        looped.loop_key = loop_key;
+        const fs::path p = dir / "looped.bin";
+        check(session_file_write(p.string(), looped, id, written, error), "looped write succeeds");
+        check(written == fs::file_size(good) + 16, "the trailer is exactly 16 bytes past the stock file");
+        SavedConversation back;
+        size_t read = 0;
+        check(session_file_read(p.string(), id, back, read, error), "looped read succeeds");
+        check(read == written && back.loop_key == loop_key && same(looped, back), "the loop key round trips");
+        // the trailer is part of the payload: its checksum covers it, and a stock file never carries one
+        SavedConversation stock;
+        check(session_file_read(good.string(), id, stock, read, error) && stock.loop_key == 0,
+              "a stock file reads back with no loop key");
+        // a corrupted trailer magic is refused, not silently misread
+        std::vector<char> bad = slurp(p);
+        bad[bad.size() - 16 - 16] ^= 1;   // the LOOPKEY1 magic's first byte (payload end - 16 trailer bytes)
+        const fs::path bp = dir / "looped_bad.bin";
+        spit(bp, bad);
+        check(rejects(bp, id, "trailing payload"), "a corrupted loop-key trailer is rejected");
+        // the streamed (sources) write carries it too
+        SavedConversation meta = looped;
+        meta.kv.clear();
+        std::vector<SessionKvSource> sources;
+        for (const auto& k : looped.kv) {
+            SessionKvSource s;
+            s.format = k.format; s.cells = k.cells; s.heads = k.heads; s.head_dim = k.head_dim;
+            s.page_size = k.page_size; s.pooled_rows = k.pooled_rows; s.idx_dim = k.idx_dim;
+            const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+            for (size_t i = 0; i < 5; ++i) s.sizes[i] = parts[i]->size();
+            s.read = [parts](size_t part, size_t offset, void* dst, size_t n) {
+                return parts[part]->read(dst, offset, n);
+            };
+            sources.push_back(std::move(s));
+        }
+        const fs::path sp = dir / "looped_streamed.bin";
+        check(session_file_write(sp.string(), meta, sources, id, written, error), "looped streamed write succeeds");
+        check(written == fs::file_size(good) + 16, "the streamed file carries the same 16-byte trailer");
+        SavedConversation sback;
+        check(session_file_read(sp.string(), id, sback, read, error) && sback.loop_key == loop_key,
+              "the streamed read returns the loop key");
     }
     // saving over an existing file replaces it (MoveFileExW on Windows, rename elsewhere)
     {

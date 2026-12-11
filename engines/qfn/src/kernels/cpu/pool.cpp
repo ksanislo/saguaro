@@ -946,7 +946,9 @@ void ExpertPool::prepare(bool stage) {
     }
     strata::core::diag_pool_fn().store(&diag_active_pool);
     split_.resize((size_t) kMaxSplit);
-    split_multi_.resize((size_t) kMaxSplitMulti);
+    // burst-b2: split_multi_ grows on demand in run_split_multi / run_split_multi_native (up to kMaxSplitMulti),
+    // so a run that never goes wide allocates only the experts it routes - the per-entry buffers carry the wide
+    // window's MAXT rows.
 }
 
 void ExpertPool::start_workers(bool pin, const std::vector<int>& cores) {
@@ -1368,6 +1370,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
         return;
     }
     const auto t0 = std::chrono::steady_clock::now();
+    if (split_multi_.size() < (size_t) n) split_multi_.resize((size_t) n);   // burst-b2: on demand, up to kMaxSplitMulti
     mjobs_ = jobs;
     mrows_ = (int64_t) n * FF;
     mtasks_ = phase_tasks(mrows_);
@@ -1392,6 +1395,9 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
+    // burst-b2: the buffers grow on demand up to kMaxSplitMulti (one batch's worth at a time below)
+    const int need = std::min(kMaxSplitMulti, n);
+    if ((int) split_multi_.size() < need) split_multi_.resize((size_t) need);
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);

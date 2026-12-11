@@ -18,11 +18,15 @@
 #include <array>
 #include <string>
 
+#include "strata/kernels/verify_kernels.hpp"
+
 namespace strata::spec {
 
 class DraftPolicy {
 public:
-    static constexpr int kMaxT = 8;
+    // burst-b1: the tables reach the wide verify window's cap (kVerifyWideMaxT, SAGUARO_BURST_WIDE); the
+    // engine's construction passes at most kVerifyMaxT while the switch is off, so the default is unchanged.
+    static constexpr int kMaxT = strata::kernels::kVerifyWideMaxT;
     static constexpr int kBuckets = 4;
     static constexpr int kCtxBuckets = 3;   // SAGUARO_SPEC_COST: row costs per context length (< 6K, < 24K, longer)
 
@@ -58,6 +62,16 @@ public:
     /// SAGUARO_SPEC_COST: a round time far above what is known for that width (the first use of a width captures its graph; a stalled
     /// round) counts as a tenth of a sample, so one capture cannot price a width out of use.  Off: the cost EMA as it always was.
     void set_robust(bool on) { robust_ = on; }
+    /// SAGUARO_SPEC_CAL: draft_rate()'s prior becomes the acceptance basalt's verified windows measured for a draft's
+    ///   probability bin (draft_cum.hpp's calibrated table, a6052564) instead of the draft's own probability.  Their
+    ///   model and hardware - a starting prior, not our measurement.  Off: the prior as it always was.
+    void set_cal_prior(bool on) { cal_prior_ = on; }
+    /// SAGUARO_SPEC_DRAFT_RULE: the chain's chance becomes basalt's DraftRule controller's (a NInfer port, Apache-2.0):
+    ///   the measured survival at that depth blended with the draft's own probability in log-odds (0.35 / 0.65).
+    ///   Off: draft_rate()'s blend.  Takes precedence over set_cal_prior in the chain.
+    void set_draft_rule(bool on) { draft_rule_ = on; }
+    /// The chance keep_draft() gives draft idx at probability p under the current switches (the trace and the tests).
+    double chain_chance(int idx, float p) const;
 
     /// COST-AWARE MTP WINDOW (SAGUARO_SPEC_COST=1): the MTP chain is drafted one step at a time; after draft j (probability p_j)
     ///   E_j = 1 + q_0 + .. + q_j,  q_i = prod_{k<=i} a(p_k)   a() = the acceptance measured for MTP drafts of that probability
@@ -74,12 +88,15 @@ public:
     /// Draft `idx` (0-based, probability p) was just computed: update `st` and say whether to compute draft idx + 1.
     /// idx == 0 starts a new chain.  `cap` = the widest window (rows).
     bool keep_draft(ChainState& st, int idx, float p, int cap) const;
-    /// After a round of the MTP window T whose drafts were p[0..T-1): `accepted` of them held.  Teaches draft_rate().
+    /// After a round of the MTP window T whose drafts were p[0..T-1): `accepted` of them held.  Teaches draft_rate(),
+    /// and with set_draft_rule on the DraftRule controller's attempts and accepts by depth.
     void observe_probs(const float* p, int n_window_drafts, int accepted);
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
 
     /// BURST-A (SAGUARO_BURST_EDIT): the streak trigger.  Back-to-back FULL lookup windows (t at the policy's
-    /// cap - 8 rows, kVerifyMaxT, in the engine's construction) with no MTP draft in between mark a copy
+    /// cap - kVerifyMaxT in the engine's construction, kVerifyWideMaxT with SAGUARO_BURST_WIDE on, and the bet's
+    /// width under SAGUARO_BURST_BET) with no MTP
+    /// draft in between mark a copy
     /// burst: `kBurstStreak` of them in a row make `burst_active()` true, and the engine raises the suffix
     /// drafter's burst-edit re-lock (strata/spec/suffix_drafter.hpp) while it is.  An MTP window, a partial
     /// lookup window or a chained window (its MTP drafts) ends the streak.  The switch changes no pick -
@@ -90,10 +107,29 @@ public:
     int burst_streak() const { return burst_streak_; }
     bool burst_active() const { return burst_edit_ && burst_streak_ >= kBurstStreak; }
 
+    /// BURST-B2 (SAGUARO_BURST_BET, default 0): the AIMD bet over the lookup window's width during a copy
+    /// burst (docs/design/burst-b.md 3.6, the DankAttn arm's bet shape; the engine arms it with
+    /// SAGUARO_BURST_EDIT's streak - no streak, no bet).  A 64-row window is only worth it while the drafts
+    /// hold, so the width the policy may pick starts at the ordinary cap (kVerifyMaxT) and only a burst
+    /// raises it: a profitable full-width round adds a step toward the cap (additive increase), a full-width
+    /// round that misses its expectation or runs over its priced cost halves the width and holds it for a
+    /// few rounds (multiplicative decrease), and a round that ends the streak resets it.  The bet caps what
+    /// choose()/chain() may pick - the policy's own expectation still makes the final call within the
+    /// ceiling - and the streak's "full" window is the bet's width.  Off, or no burst, the policy runs
+    /// exactly as burst-b1's.  The bet changes no output: verification is exact for any window size
+    /// (docs/design/burst-b.md 5), so it moves speed only.
+    void set_bet(bool on);
+    bool bet() const { return bet_on_; }
+    /// The width choose()/chain() work under now: the bet's width while it is on, the policy's cap otherwise.
+    int bet_width() const { return bet_on_ ? t_bet_ : max_t_; }
+
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
     bool stale(int t) const;               // a size not measured for a long stretch of rounds
+    void bet_update(bool lookup, int t, int accepted, int match, double round_ms, double priced);
+    void bet_reset();
+    float rule_surv(int j) const;          // the DraftRule controller's measured survival at depth j
 
     int max_t_;
     double margin_;
@@ -105,11 +141,18 @@ private:
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
     double clamp_sample(int t, double ms) const;
+    double learned_cost(int t, double ms) const;   // a size's cost after one more round of `ms`
     static constexpr int kPBuckets = 8;
     std::array<double, kPBuckets> pa_ok_{}, pa_n_{};       // MTP drafts reached / accepted by probability bucket (decayed)
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> last_{};   // the round at which each size was last measured
     bool burst_edit_ = false;           // SAGUARO_BURST_EDIT: the streak trigger counts and reports
     int burst_streak_ = 0;              // back-to-back full lookup windows, no MTP in between
+    bool bet_on_ = false;               // SAGUARO_BURST_BET: the AIMD bet over the lookup window's width
+    int t_bet_ = 0;                     // the bet's current width (set_bet; 0 until armed)
+    int bet_hold_ = 0;                  // a decrease holds the width this many rounds (no increase)
+    bool cal_prior_ = false;                               // SAGUARO_SPEC_CAL: the prior is the measured bin table
+    bool draft_rule_ = false;                              // SAGUARO_SPEC_DRAFT_RULE: the chain's chance is the survival blend
+    std::array<float, kMaxT> ra_att_{}, ra_acc_{};         // the DraftRule controller's attempts / accepts by depth (decayed)
 };
 
 }  // namespace strata::spec

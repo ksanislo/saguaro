@@ -285,6 +285,19 @@ inline int64_t pin_cap_share(int64_t left, int64_t keep, int64_t planned, int64_
     return (int64_t) (f * (double) n);
 }
 
+// Whether the RAM tier's pin goes through the registered path (mmap, fault-in, cudaHostRegister - glm_fast_path's
+// numa_pinned) rather than the driver's pinned allocator (cudaHostAlloc, hipHostMalloc under HIP).  Two or more NUMA
+// nodes register as they always have - the placement across them is the point.  One node: AMD's Linux registers too,
+// because the allocator's pages count against TTM's page limit (half the RAM by default), past which the kernel swaps
+// them out - a 69 GB pool on a 91 GB RX 9070 XT box swapped in and out at 100-400 MB/s (src/mm3/mm3_model.cu's note;
+// registered memory stays out of that accounting, which is why mm3 defaults to it on AMD Linux) - while NVIDIA's
+// allocator is sound on one node and stays, its builds byte-identical.  `hip`: the build's MAYA_USE_HIP.  `nodes`:
+// the machine's NUMA node count, 0 when sysfs does not say.  `numa_off`: the operator's refusal (SAGUARO_GLM_NUMA=0).
+inline bool tier_registers(bool hip, int nodes, bool numa_off) {
+    if (numa_off) return false;
+    return nodes >= 2 || (hip && nodes == 1);
+}
+
 // The shared GPU memory a Windows APU's RAM tier leaves free above it and what is pinned after it (glm_fast_path's
 // apu_shared_room): an eighth of Windows' shared GPU memory limit, 1 to 4 GB, in whole 256 MB.  With the prompt
 // path's buffers in place (a GLM-5.3 quant the batched prompt path now covers) a Radeon 8065S (15.84 GB limit) failed
@@ -417,6 +430,41 @@ inline uint64_t glm_hip_alloc_step(uint64_t min_gran) {
     constexpr uint64_t kStep = 2ull << 20;   // (2 MiB: the coarsest thing the sibling engines never go under)
     if (min_gran == 0) return kStep;         // (no reported minimum: the step itself; the support test is elsewhere)
     return min_gran >= kStep ? min_gran : ((kStep + min_gran - 1) / min_gran) * min_gran;
+}
+
+// (k4b, PLAN-k4b-glm-hip-58-granules) how a HIP grow's access grant is cut into hipMemSetAccess calls, and the
+// granule cap on one call.  The 12-05 mortar card batch (RX 9070 XT / gfx1201) hung every GLM Maya-L start in the
+// expert pool's first grow: the zeroing hipMemset of the ~58th 2 MiB granule never finished (GPU 100%, no fault,
+// no hip 700, dmesg quiet), deterministic to the granule.  The reading the plan records: ONE whole-prefix
+// hipMemSetAccess over many mappings is not applied past some count on this ROCm - the grant answered hipSuccess
+// but never gave the high granules their access, and the fill that named one spun.  The fix grants each grow's
+// OWN newly mapped span - the shape ik2's card-batch-6 (src/ik2/ik2_vmm.hpp's map_units) and QFN's commit_run
+// proved on this card, and the CUDA branch of src/core/glm_multi.cu has always used - split so no single grant
+// covers more than this many granules, which also keeps a large grow (the elastic state's fixed part, ~1500
+// granules in one vmm_back) off the same wall.  Pure arithmetic, so tests/glm_memory_test.cpp checks it without
+// a card (the same reason as the env words and the alloc step above).
+inline constexpr size_t kGlmVmmGrantChunkGranules = 32;
+
+// One hipMemSetAccess range: where in the reservation it starts and how long it is (a whole number of granules).
+struct GlmVmmGrantRange {
+    size_t off = 0;
+    size_t bytes = 0;
+};
+
+// The ranges a grow of [off, off + bytes) of a reservation grants, in order: the grow's OWN newly mapped span,
+// cut into chunks of at most chunk_granules granules (0 asks the default).  Together they cover [off, off +
+// bytes) exactly and in order, each is a whole number of granules, and no chunk is longer than chunk_granules
+// granules.  A grow that does not extend the reservation's backed prefix is granted exactly its own span - the
+// prefix forms are gone (the 12-05 wall) - so this answers the same for every grow, abutting the base or behind
+// a gap alike.  bytes 0 (or no granule) grants nothing.
+inline std::vector<GlmVmmGrantRange> glm_vmm_grant_plan(size_t off, size_t bytes, size_t gran,
+                                                         size_t chunk_granules = kGlmVmmGrantChunkGranules) {
+    std::vector<GlmVmmGrantRange> out;
+    if (bytes == 0 || gran == 0) return out;
+    const size_t per = (chunk_granules == 0 ? kGlmVmmGrantChunkGranules : chunk_granules) * gran;
+    for (size_t done = 0; done < bytes; done += per)
+        out.push_back(GlmVmmGrantRange{off + done, std::min(per, bytes - done)});
+    return out;
 }
 
 // G21 (PLAN-g21-glm-elastic-streaming): the streamed VRAM ring on the ELASTIC state.  With --kv-streaming the

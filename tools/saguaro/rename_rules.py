@@ -286,6 +286,41 @@ EXC_TEXT = [
     # macro comments in ds4_iq.cu, ds4_pdl.cuh, ling's sources).  Kept, reported by --check
     ("tools/check_pre75.py", re.compile(BRAND_OLD.upper() + r"_[A-Z0-9_]+")),
     ("tools/test_check_pre75.py", re.compile(BRAND_OLD.upper() + r"_[A-Z0-9_]+")),
+    # INT-136: the integration's own texts name the strata side on purpose, and a strata->maya pass would
+    # make them false.  legacy-names.md and the arch14 designs ARE the strata/maya duality inventory - a
+    # rewrite pairs "maya:: / maya::" namespaces and "include/maya + include/maya" trees, collapses OQ-6's
+    # three-way "(saguaro::? maya::? strata::?)" question and renames the engines/qfn targets (strata_kernels,
+    # strata_prefill, strata_mmq, _strata_pre75, STRATA_KQ_ABI_VERSION, -DSTRATA_VERSION) onto the root
+    # tree's different maya_* names; the two ROADMAPs quote upstream PolyStrata's own switch and vendored
+    # names (their point is those names arrive renamed only when taken); INT-136-LIST.md quotes the branch
+    # commit messages verbatim; SETTINGS.md's MTP_HEAD2 row and RELEASE-CHECKS.md's check_non_linux row name
+    # the upstream magic and the real strata:: symbol filter; check_non_linux.py and check_pre75.py's test
+    # gate the QFN sources and spell their real defines and macros (6strata, STRATA_DP4A, dp4a.hpp's path);
+    # test_setup_find_models.py's docstring says the older maya-<model>.json name on purpose (the C122
+    # pattern above).  The exception list, not a reword - the way every entry above does it.  Kept,
+    # reported by --check
+    ("INT-136-LIST.md", re.compile(r"(?i)strata")),
+    ("ROADMAP-polystrata.md", re.compile(r"(?i)strata")),
+    ("ROADMAP-qwen38-27b.md", re.compile(r"(?i)strata")),
+    ("docs/RELEASE-CHECKS.md", re.compile(r"strata::")),
+    ("docs/SETTINGS.md", re.compile(r"STRATA_QWEN4_DRAFT_HEAD2")),
+    ("docs/design/arch14/D-cpu-dispatch.md", re.compile(r"(?i)strata")),
+    ("docs/design/arch14/D-platform.md", re.compile(r"(?i)strata")),
+    ("docs/design/arch14/SUMMARY.md", re.compile(r"(?i)strata")),
+    ("docs/design/arch14/arch14-kernel-libs.md", re.compile(r"(?i)strata")),
+    ("docs/design/arch14/arch14-platform-dup.md", re.compile(r"(?i)strata")),
+    ("docs/design/arch14/cpu-simd.md", re.compile(r"(?i)strata")),
+    # legacy-names.md lists BOTH old families as its subject - the top-level options line spells the real
+    # current MAYA_* CMake options (MAYA_BUILD_TESTS and friends are what a configure passes today).  The
+    # pattern covers each old-name token whole, not just its prefix: the settings decision pass keeps an
+    # occurrence only when one span covers it entire (rename_env.in_spans)
+    ("docs/design/arch14/legacy-names.md", re.compile(r"(?i)(?:strata|maya)[A-Za-z0-9_]*")),
+    ("docs/design/arch14/ondisk-formats.md", re.compile(r"(?i)strata")),
+    ("docs/design/arch14/ondisk-formats.md", re.compile(r"maya-<model>\.json")),
+    ("tools/check_non_linux.py", re.compile(r"(?i)strata")),
+    ("tools/check_pre75.py", re.compile(r"STRATA_DP4A|include/strata/")),
+    ("tools/test_check_pre75.py", re.compile(r"STRATA_DP4A|strata/kernels/")),
+    ("tools/test_setup_find_models.py", re.compile(r"maya-<model>\.json")),
 ]
 
 

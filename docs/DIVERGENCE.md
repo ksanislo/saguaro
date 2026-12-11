@@ -161,7 +161,11 @@ upstream reads are renamed in the engine; a config's bare keys are rewritten at 
     `SAGUARO_DS4_ELASTIC_BUDGET_MB`, `SAGUARO_DS4_ELASTIC_CONV_TOKENS` (1048576 positions) or `_MB` overruling it), `SAGUARO_DS4_ELASTIC_TAKE`
     on unless `=0` (256 MiB a card); shipped by the 11-11 / 11-12 installs (ref/ROLLBACK.md:258-259). Gain: n2 +4.6 % vs the elastic live build,
    +10.9 % vs pre-elastic, reads +0.4 %, experts 4.30 -> 4.93 GB (ref/PERF-LEDGER.md:45). Exact (a memory-layout
-   change).
+   change). Under `--tp` the take now reaches a tensor-parallel group giving its tail as one (bl20): every member
+   gives the same granule count at once and the group's head drives the take and the give-back, so a `--tp` box's
+   conversations no longer carve their whole context at load. A group qualifies when its members split evenly and
+   its layers are GGUF MXFP4 with one class (`src/ds4/ds4_elastic_group.hpp`); an uneven or EXL3 group's caches
+   stand whole as before, and one GPU is untouched. The `--tp 2` card runs are with the manager.
 4. **NUMA staging: every card's pinned hand-off and staging buffers on its own NUMA node.**
    Where: `numa_stage()` in `src/ds4/ds4_model.cu`. Switch and default: `SAGUARO_DS4_NUMA_STAGE=1` (off by default, live
    since 11-15; 56-60 pinned buffers, 18.1 GB with the reader and shadows). Gain: solo +4.4 %, n2 +6.3 %, reads
@@ -308,9 +312,12 @@ The MiniMax-M3.1-Flash engine (saguaro-mm3), our proof-of-concept profile on May
 6. **Saved conversations.** Why: llama-swap unloads the model between chats; a 25.7K read costs ~60 s of re-read.
    Where: the slot store in `src/mm3/mm3_main.cpp:389`/`:584`, the rule in `src/mm3/mm3_state_gate.hpp`
    (`Model::state_ok` / `state_refusal` in `mm3_model.hpp`), the rows of both layouts in `mm3_model.cu`, the
-   draft's ring rows in `src/mm3/mm3_dspark.cu`.
+   draft's ring rows in `src/mm3/mm3_dspark.cu`, the tensor-parallel path's rows in `src/mm3/mm3_tp.cu`.
    Switch and default: `SAGUARO_MM3_SLOT_DIR=/opt/llm/var/<model>/sessions` with `SAGUARO_MM3_SLOT_GB` /
-   `_MIN` / `_DAYS`; off when unset, and refused (a note, not silence) with `--tp`. Since bl4 a run with the
+   `_MIN` / `_DAYS`; off when unset. Since bl5 the tensor-parallel path (`--tp`) saves too: its TpEngine
+   gathers the members' head shards into the file's full rows (member m holds the global KV heads
+   `[m*mkv, (m+1)*mkv)`, mkv = n_kv / tp), so a file written under `--tp` restores on a layer-split start
+   and the reverse, and the park trio rides the same rows. Since bl4 a run with the
    DSpark drafter loaded saves too: the draft's ring rows ride the file's trailing "dspark" section (a 40-byte
    header, then the rows in position order, placed at their positions by the run that reads them); a file saved
    without the drafter, or an old file with no section, restores with the window reset - the drafts are weak
@@ -597,7 +604,17 @@ since 1.3.x - Strata's own server and the generator that extracted the driver fr
     (its off switch `SAGUARO_SM61_DEFAULTS=0`) and `tools/card_tests/p40_sweep.sh` is the sweep that fills it; the
     bit-exact Turing-side switches that work on Pascal got sm_61 twins behind their own opt-ins
     (`SAGUARO_ATTN_V3` on cc 6.x, `SAGUARO_ARGMAX_ROWS_SM61`, `SAGUARO_SM61_Q8ROWS1` - see the Pascal rows of
-    `docs/SETTINGS.md`), all off by default until that sweep says otherwise.
+    `docs/SETTINGS.md`), all off by default until that sweep says otherwise.  The prompt side got its own int8 path
+    in S4 (12-03): `SAGUARO_MMQ_DP4A=1` (CUDA builds, cc 6.x cards only, logged once when taken) runs the K-quant
+    and Q8_0 experts' prompt products on dp4a tiles - `src/kernels/cuda/dp4a_mmq.cu` over the shared arithmetic of
+    `include/strata/kernels/dp4a_mmq.hpp`, wired behind `dp4a::active()` in `src/prefill/moe_mmq.cu`: the q8_1
+    activations staged per token tile, the weights read in their GGUF blocks (the value/byte orders transcribed
+    from `include/strata/artifact/dequant.hpp`), the products in int32 `__dp4a` with FP32 per-group scales - the
+    sm_75 MMQ tile with the mma replaced by the instruction Pascal does have, aimed at the FP16-dequant read path
+    the sm_61 audit found compute-bound (ref/SURVEY-single-card-20261203.md).  Answer-changing (a new int8 product:
+    neither the FP16 path's bits nor llama.cpp MMQ's), and nothing enters the sm_61 defaults table until the card
+    says so; pinned CPU-side by `src/kernels/dp4a_tile_parity.cpp` (value layouts against `dequant.hpp`, the block
+    walk against a scalar walk) and shaped by `src/kernels/dp4a_tile_bench.cpp`.
  15. **Turbo: drop and skip, per request.** Why: the request-level Turbo (the chat's bolt, Settings > Turbo, live)
      is a GLM feature; the QFN engine applies both since its s1 skip. Where: `turbo_drop_apply`
      (`src/core/verify.cpp`) for drop; for skip the wire value is translated to the kernel bar once in

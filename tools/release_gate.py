@@ -36,12 +36,19 @@ Around the steps that load a model - served-smoke, monitor, page, restart-saves 
 mortar rc2 failed served-smoke because production was loaded beside the beta engine; Paul had to stop his Qwen4
 by hand) - the gate clears production off the cards first, per host: a CLAIM line in the host's /tmp/gpu-status
 (removed after), the host's agents held, production stopped, and ALWAYS restored (a trap EXIT - the script's
-try/finally).  mangonel: `sudo -n systemctl stop llama-swap` / start, /tmp/mangonel.hold;  mortar: the saguaro
+try/finally).  The stop waits on the server's OWN state first (plan gate-inflight-check - the log-quiet wait
+cut answers under --batch, 12-10 08:31 / 09:10: 4 + 3 production answers cut, because the engine writes no
+per-second progress then): after the hold the gate polls GET <server>/metrics until live.active == 0 and
+live.queued == 0, up to 10 min, then AWAY (never stop with answers running) - mangonel through llama-swap's
+/upstream/<model id>/metrics, mortar through the service's /metrics, Paul's box through his server's own port's
+/metrics (read-only);  --metrics-url names one when a default is not it and --key-file holds the production
+server's API key (the gate's key handling: sent as x-api-key, never printed, never written to the host).  The
+log quiet check stays only as the fallback when /metrics does not answer (not loaded = nothing in flight).
+mangonel: `sudo -n systemctl stop llama-swap` / start, /tmp/mangonel.hold;  mortar: the saguaro
 service, stopped only if it was active and started only if it was;  Paul's box: ONLY its production Qwen4 server
-process (`serve/server.py ... saguaro-qwen4-35b-a3b-ud-q4_k_xl.json`, SIGTERM, wait), once its own log shows no
-request for 5 min (llama-swap's journal does NOT log requests), never llama-swap's unload API, and the agents
-held with /tmp/paul.hold on mangonel (llama-swap reloads the pinned model on demand afterwards);  the Mac runs
-its own gate locally: unchanged.  Before a model step, a card whose VRAM another process holds mostly is a FAIL
+process (`serve/server.py ... saguaro-qwen4-35b-a3b-ud-q4_k_xl.json`, SIGTERM, wait), never llama-swap's unload
+API, and the agents held with /tmp/paul.hold on mangonel (llama-swap reloads the pinned model on demand
+afterwards);  the Mac runs its own gate locally: unchanged.  Before a model step, a card whose VRAM another process holds mostly is a FAIL
 naming it (served_smoke.py already NOTEs it; the gate fails).  On Paul's box GPU 1 is re-checked right before
 the step - llama-swap may reload at once for an in-flight request: stopped once more, else the host is AWAY with
 the reason (the step's exit 254).
@@ -52,12 +59,20 @@ not run is a FAIL, not AWAY - --release refuses while any host has no recorded r
 have PASSed: a release needs basic checks that ran.  The release notes' check line (printed with the release
 commands) lists which hosts the rc passed on.
 
+Before any host is touched, the gate runs tools/check_non_linux.py on the checkout it is run from: the Mac
+build's platform/ and core/ sources compiled in both worlds (the Linux definitions and the non-Linux stubs a Mac
+compiles) and their symbols compared - a Linux-only signature change whose stub was not updated (12-05's
+numa_bind broke the macOS link and was found only on the Mac) refuses the deployment here, on the box with the
+compiler, instead of on a deploy.  The check SKIPs - exit 0 - on a box with no C++ compiler; --dry-run prints
+and runs nothing, so it never reaches the pre-check.
+
 The beta install is set up once with the stock commands (its model, its own port, beside production); the gate
 updates its code and runs the checks.  The served-smoke and restart-saves steps run the install's own run config
 (--config, or its most recently used saguaro-*.json) on the gate's own port.
 
 Exit code: 0 a PASS or a recorded AWAY, 1 a FAIL, 2 nothing ran (unknown host, the production
-install as --beta, an unreachable host, a step's own AWAY - its exit 254 - or --release refused).
+install as --beta, an unreachable host, a step's own AWAY - its exit 254 - the non-Linux stubs pre-check refusing
+the checkout, or --release refused).
 The pure parts (the steps' command generation, the table, the release plan) need no ssh and no GPU:
 tools/test_release_gate.py.
 """
@@ -102,6 +117,21 @@ AWAY_RC = 254                      # a step's "cannot run here now" verdict: the
 # Paul's box: production is the Qwen4 server llama-swap pins (ttl 0 - it never unloads by itself).
 P40_LOG = "/opt/llm/saguaro/saguaro-qwen4-35b-a3b-ud-q4_k_xl.log"   # the server's own log: the requests are its lines (llama-swap's journal does NOT log requests)
 P40_CFG = "saguaro-qwen4-35b-a3b-ud-q4_k_xl.json"
+# The in-flight wait (plan gate-inflight-check): the release gate's "quiet" log check cut answers under
+# --batch (12-10 08:31 / 09:10: 4 + 3 production answers cut - under --batch the engine writes no per-second
+# progress, so the log can be quiet while answers are running).  The stop now waits on the server's OWN state
+# instead: GET <server>/metrics -> live.active == 0 and live.queued == 0, up to INFLIGHT_MIN after the agents'
+# hold, then AWAY (never stop with answers running).  The log quiet check stays only as the fallback when
+# /metrics does not answer (not loaded = nothing in flight).  The endpoints are the hosts' facts: mangonel's
+# read goes through llama-swap's /upstream/<model id>/metrics (the swap's port and the model's id default to
+# what the hosts run), mortar's to the service's port, Paul's to his server's own port (read from the
+# production config, read-only);  --metrics-url names one when a default is not it, and --key-file holds the
+# production server's API key (the gate's key handling: read here, sent as x-api-key, never printed, never
+# written to the host).
+INFLIGHT_MIN = 10          # the plan: up to 10 min after the hold, then AWAY
+INFLIGHT_EVERY = 5         # the poll's own sleep, seconds (the loop counts INFLIGHT_MIN * 60 / INFLIGHT_EVERY)
+MANGONEL_METRICS = "http://127.0.0.1:8080/upstream/qwen4-35b-a3b/metrics"   # (llama-swap's default port, the model's llama-swap id)
+MORTAR_METRICS = "http://127.0.0.1:8080/metrics"                            # (the service's port: the setup's default)
 # The hold that keeps the agents off during Paul's box's model steps: the agents that manage Paul's box run
 # on mangonel (the plan: /tmp/paul.hold on mangonel), so the gate touches and removes it over ssh to mangonel
 # around each of those steps (run_host).  mangonel's own hold (/tmp/mangonel.hold) is inside its step's script.
@@ -112,9 +142,10 @@ PAUL_HOLD = ("mangonel", "/tmp/paul.hold")
 def steps_for(host: str, ref: str, a) -> list:
     """(name, shell script) per step, in the order the gate runs them - the pure command generation the tests pin.
     Every script stays inside the beta install (a.beta) and on the gate's own ports: production and its ports are
-    never named - except the per-host prod-clear blocks around the model steps (the plan gate-prod-stop), which
-    name only what the plan gives (Paul's log, the production server's command line).  A step's exit code is its
-    verdict; a step's exit 254 (AWAY_RC) is the host's AWAY with the script's reason."""
+    never named - except the per-host prod-clear blocks around the model steps (the plans gate-prod-stop and
+    gate-inflight-check), which name only what the plans give (the production logs, the production config's port
+    for the in-flight read, the production server's command line).  A step's exit code is its verdict; a step's
+    exit 254 (AWAY_RC) is the host's AWAY with the script's reason."""
     beta = shlex.quote(a.beta)
     steps = [("update", _step_update(ref, beta)),
              ("build-log", _step_build_log(beta)),
@@ -125,27 +156,27 @@ def steps_for(host: str, ref: str, a) -> list:
              ("restart-saves", _step_restart_saves(beta, a))]
     if a.load:
         steps.append(("load", _step_load(beta, a)))
-    return [(name, _clear_around(host, ref, name, script)) for name, script in steps]
+    return [(name, _clear_around(host, ref, a, name, script)) for name, script in steps]
 
 
 # ------------------------------------------------------------------ clearing production off the cards (gate-prod-stop)
-def _clear_around(host: str, ref: str, name: str, script: str) -> str:
+def _clear_around(host: str, ref: str, a, name: str, script: str) -> str:
     """The plan (gate-prod-stop): around the steps that load a model the gate claims the cards, stops production
     and ALWAYS restores it.  The Mac is never wrapped (it runs its own gate locally)."""
     if host == "mac" or name not in MODEL_STEPS:
         return script
-    return _prod_wrap(host, ref) + script
+    return _prod_wrap(host, ref, a) + script
 
 
-def _prod_wrap(host: str, ref: str) -> str:
+def _prod_wrap(host: str, ref: str, a) -> str:
     """The block before a model step: claim the cards (a CLAIM line in the host's /tmp/gpu-status, removed after),
-    hold the host's agents, stop production, and check the cards are clear.  A trap EXIT restores all of it - the
-    script's try/finally: however the step ends (pass, fail, or its own AWAY), production is back and the claim
-    is gone."""
+    hold the host's agents, stop production - once its own /metrics says nothing is in flight (plan
+    gate-inflight-check) - and check the cards are clear.  A trap EXIT restores all of it - the script's
+    try/finally: however the step ends (pass, fail, or its own AWAY), production is back and the claim is gone."""
     return (_claim_block(ref)
             + _restore_block(host)
             + _hold_block(host)
-            + _stop_block(host)
+            + _stop_block(host, a)
             + (_paul_recheck() if host == "paul" else "")
             + _vram_block(host))
 
@@ -198,37 +229,134 @@ def _hold_block(host: str) -> str:
     return ""
 
 
-def _stop_block(host: str) -> str:
-    """Production stopped, per host - the plan's ways, never anything else's."""
+def _metrics_url_for(host: str, a) -> str:
+    """The /metrics URL the in-flight wait reads: --metrics-url when given, else the host's default.  Paul's
+    box has no default here - its script builds the URL from the production config's port (the plan: his
+    server's /metrics on its port)."""
+    if getattr(a, "metrics_url", None):
+        return a.metrics_url
+    return {"mangonel": MANGONEL_METRICS, "mortar": MORTAR_METRICS}.get(host, "")
+
+
+def _inflight_wait(host: str, a) -> str:
+    """The in-flight wait block of a host's prod-clear (plan gate-inflight-check), between the hold and the
+    stop: the server's own /metrics says whether an answer is running (live.active / live.queued) and the stop
+    happens only at 0 / 0 - up to INFLIGHT_MIN after the hold, then AWAY (AWAY_RC), never a stop that cuts an
+    answer.  The log quiet check (the plan's fallback) runs only when /metrics does not answer: mangonel's and
+    Paul's log checks stay as they were; mortar's plan names no log, so there a dead /metrics proceeds with a
+    NOTE (the service's stop is graceful: an in-flight request is wrapped up, SAGUARO_ENGINE_WRAP_S).  The key
+    (--key-file, a.prod_key) goes out as x-api-key and is never printed; the parse runs on the beta install's
+    own python - a read that fails for any reason is "down", the fallback, never a false idle."""
+    py = f"{shlex.quote(a.beta)}/.venv/bin/python"
+    key = shlex.quote(getattr(a, "prod_key", "") or "")
+    url = _metrics_url_for(host, a)
+    head = ""
+    if host == "paul" and not url:
+        # the plan: Paul's read is his server's own /metrics on its port - the port from the production
+        # config (read-only, like the log), 8080 when the config does not say
+        head = (f"# Paul's in-flight read (the plan): his server's own /metrics on its port - the port\n"
+                f"# from the production config (read-only), {P40_CFG} does not say it or it cannot be read:\n"
+                f"# 8080\n"
+                f'P40_PORT=$("{py}" -c \'import json,sys; print(json.load(open(sys.argv[1])).get("port", 8080))\' '
+                f'"{PRODUCTION}/$P40_CFG" 2>/dev/null)\n'
+                'case "$P40_PORT" in \'\'|*[!0-9]*) P40_PORT=8080;; esac\n'
+                'GATE_METRICS_URL="http://127.0.0.1:$P40_PORT/metrics"\n')
+    else:
+        head = f"GATE_METRICS_URL={shlex.quote(url)}\n"
     if host == "mangonel":
-        # an answer in flight is never cut: the agents are held above, so wait (<= 5 min) for production's log to go
-        # quiet for 20 s - a stop mid-answer ends it with an error (12-09 03:10 / 03:23)
+        fallback = ("      # the fallback (the plan): the log quiet check, only when /metrics does not answer\n"
+                    '      if [ -z "$(find "$PLOG" -newermt "-20 seconds" 2>/dev/null)" ]; then gate_inflight=1; fi\n')
+    elif host == "paul":
+        fallback = ("      # the fallback (the plan): the last REQUEST line's age (the housekeeping lines -\n"
+                    "      # RAM pressure etc. - are not use); no log or an old last request: nothing in flight\n"
+                    '      last=$(tail -c 4000000 "$P40_LOG" 2>/dev/null | grep -aE "^[0-9-]+ [0-9:.]+ '
+                    '(\\[saguaro\\] done:|saguaro serve: prompt )" | tail -1 | cut -c1-19)\n'
+                    '      if [ ! -f "$P40_LOG" ] || [ -z "$last" ] || [ $(( $(date +%s) - $(date -d "$last" +%s) )) '
+                    '-ge 300 ]; then gate_inflight=1; fi\n')
+    else:
+        fallback = ("      # the plan names no log for mortar: a dead /metrics proceeds with the stop - the\n"
+                    "      # service's stop is graceful (an in-flight request is wrapped up: SAGUARO_ENGINE_WRAP_S),\n"
+                    "      # so nothing is cut\n"
+                    '      echo "NOTE: /metrics did not answer and mortar has no log fallback: proceeding with the stop (graceful)"\n'
+                    "      gate_inflight=1\n")
+    polls = INFLIGHT_MIN * 60 // INFLIGHT_EVERY
+    return (head
+            + "# --- the in-flight wait (plan gate-inflight-check): the server's own /metrics says whether an\n"
+            + "# answer is running - live.active / live.queued - and the stop happens only at 0 / 0.  The log\n"
+            + "# quiet check is the fallback only when /metrics does not answer (not loaded = nothing in\n"
+            + "# flight).  Up to 10 min after the hold, then AWAY - never stop with answers running.  (12-10:\n"
+            + "# the log wait cut 4 + 3 production answers under --batch - the engine writes no per-second\n"
+            + "# progress, so the log is quiet while answers run.)\n"
+            + f"GATE_KEY={key}\n"
+            + f"GATE_PY={py}\n"
+            + "gate_metrics_idle() {\n"
+            + "  # idle | busy | down: the server's own state; down = the read failed (-> the fallback)\n"
+            + "  local body st\n"
+            + '  if [ -n "$GATE_KEY" ]; then\n'
+            + '    body=$(curl -fsS --max-time 5 -H "x-api-key: $GATE_KEY" "$GATE_METRICS_URL" 2>/dev/null) || { echo down; return; }\n'
+            + "  else\n"
+            + '    body=$(curl -fsS --max-time 5 "$GATE_METRICS_URL" 2>/dev/null) || { echo down; return; }\n'
+            + "  fi\n"
+            + "  st=$(printf '%s' \"$body\" | \"$GATE_PY\" -c '\n"
+            + "import json, sys\n"
+            + "try:\n"
+            + '    live = json.load(sys.stdin).get("live") or {}\n'
+            + "except Exception:\n"
+            + '    print("down")\n'
+            + "    sys.exit(0)\n"
+            + 'a, q = live.get("active"), live.get("queued")\n'
+            + "if a is None or q is None:\n"
+            + '    print("down")\n'
+            + "elif int(a) == 0 and int(q) == 0:\n"
+            + '    print("idle")\n'
+            + "else:\n"
+            + '    print("busy %s %s" % (a, q))\n'
+            + "' 2>/dev/null)\n"
+            + "  case \"$st\" in\n"
+            + "    idle|busy*|down) printf '%s\\n' \"$st\" ;;\n"
+            + "    *) echo down ;;\n"
+            + "  esac\n"
+            + "}\n"
+            + "gate_inflight=''\n"
+            + f"for _ in $(seq 1 {polls}); do            # ({INFLIGHT_MIN} min: {polls} x {INFLIGHT_EVERY} s)\n"
+            + "  st=$(gate_metrics_idle)\n"
+            + '  case "$st" in\n'
+            + "    idle) gate_inflight=1 ;;\n"
+            + "    down)\n"
+            + fallback
+            + "  esac\n"
+            + '  [ -n "$gate_inflight" ] && break\n'
+            + f"  sleep {INFLIGHT_EVERY}\n"
+            + "done\n"
+            + 'if [ -z "$gate_inflight" ]; then\n'
+            + '  echo "AWAY: production still had answers running after ' + str(INFLIGHT_MIN) + ' min (the last /metrics said: $st) - not stopped; never cut one"\n'
+            + f"  exit {AWAY_RC}\n"
+            + "fi\n")
+
+
+def _stop_block(host: str, a) -> str:
+    """Production stopped, per host - the plan's ways, never anything else's.  Each way waits on the
+    in-flight wait first (plan gate-inflight-check): the stop happens only once the server's own /metrics
+    says nothing is in flight (live.active == 0 and live.queued == 0), up to 10 min, then AWAY."""
+    if host == "mangonel":
+        # an answer in flight is never cut: the agents are held above, so wait (<= 10 min) on the server's
+        # own /metrics, then stop llama-swap (12-09 03:10 / 03:23, 12-10 08:31 / 09:10: stops mid-answer)
         return (f'PLOG={MANGONEL_LOG}\n'
-                'for _ in $(seq 1 60); do [ -z "$(find "$PLOG" -newermt "-20 seconds" 2>/dev/null)" ] && break; sleep 5; done\n'
-                'sudo -n systemctl stop llama-swap || { echo "could not stop llama-swap (sudo -n refused?)"; exit 1; }\n')
+                + _inflight_wait("mangonel", a)
+                + 'sudo -n systemctl stop llama-swap || { echo "could not stop llama-swap (sudo -n refused?)"; exit 1; }\n')
     if host == "mortar":
+        wait = _inflight_wait("mortar", a)
         return ('GATE_WAS_ACTIVE=""\n'
                 "if sudo -n systemctl is-active --quiet saguaro; then GATE_WAS_ACTIVE=1; fi\n"
                 'if [ -n "$GATE_WAS_ACTIVE" ]; then\n'
-                '  sudo -n systemctl stop saguaro || { echo "could not stop the saguaro service (sudo -n refused?)"; exit 1; }\n'
+                + wait
+                + '  sudo -n systemctl stop saguaro || { echo "could not stop the saguaro service (sudo -n refused?)"; exit 1; }\n'
                 "fi\n")
     # Paul: ONLY the production Qwen4 server process (never llama-swap's unload API), and only once its own
-    # log shows no request for 5 min - a log still being written may mean a request in flight.
+    # state says nothing is in flight (plan gate-inflight-check) - a log still being written is the fallback.
     return (f"P40_LOG={P40_LOG}\nP40_CFG={P40_CFG}\n"
-            "# no request in the server's own log for 5 min (llama-swap's journal does NOT log requests);\n"
-            "# a log still being written may mean a request in flight: wait it out, then AWAY, never cut one\n"
-            "quiet=''\n"
-            "for _ in $(seq 1 40); do\n"
-            "  # the last REQUEST line's age (its housekeeping lines - RAM pressure etc. - are not use)\n"
-            '  last=$(tail -c 4000000 "$P40_LOG" 2>/dev/null | grep -aE "^[0-9-]+ [0-9:.]+ (\\[saguaro\\] done:|saguaro serve: prompt )" | tail -1 | cut -c1-19)\n'
-            '  if [ ! -f "$P40_LOG" ] || [ -z "$last" ] || [ $(( $(date +%s) - $(date -d "$last" +%s) )) -ge 300 ]; then quiet=1; break; fi\n'
-            "  sleep 15\n"
-            "done\n"
-            'if [ -z "$quiet" ]; then\n'
-            '  echo "AWAY: production Qwen4\'s log ($P40_LOG) was still being written - a request may be running; not stopped"\n'
-            f"  exit {AWAY_RC}\n"
-            "fi\n"
-            "# stop ONLY the production Qwen4 server process (SIGTERM, wait); the gate's own beta install is\n"
+            + _inflight_wait("paul", a)
+            + "# stop ONLY the production Qwen4 server process (SIGTERM, wait); the gate's own beta install is\n"
             "# excluded by name, and llama-swap's unload API is never touched\n"
             "p40_stop() {\n"
             "  pids=''\n"
@@ -365,28 +493,41 @@ test -f saguaro-report.txt || {{ echo "saguaro-report.txt was not written"; exit
 
 def _config_pick(a) -> str:
     """The CFG block shared by the steps that run against the install's own server (monitor, page): the config
-    named with --config when there is one (and it must exist), else the beta install's most recently used
-    saguaro-*.json - no config means the install is not set up, and the step says so."""
+    named with --config when there is one (and it must exist), else the beta install's most recently used config -
+    listed by the install's own tools/config_names.py (the house idiom of the page step's browser gate), so the
+    sidecars beside a config are never taken for one (its conversation labels - 1.3.5's <config>.conv-sessions.json -
+    or a bench result: the list skips them by name and by content).  No config means the install is not set up,
+    and the step says so."""
     cfg = shlex.quote(a.config) if a.config else ""
     return (f'if [ ! -f {cfg} ]; then echo "the config {a.config} is not on the host"; exit 1; fi\n'
             f'CFG={cfg}\n' if a.config else
-            'CFG=$(ls -t "$BETA"/saguaro-*.json 2>/dev/null | grep -v "/saguaro-bench.json$" | head -1)\n'
-            'if [ -z "$CFG" ]; then echo "no run config (saguaro-*.json) in $BETA: the beta install is not set '
+            'CFG=$("$BETA/.venv/bin/python" -c \'import sys; sys.path.insert(0, "tools"); import config_names; '
+            'ps = config_names.list_configs("."); '
+            'print(max(ps, key=lambda p: p.stat().st_mtime) if ps else "")\' 2>/dev/null)\n'
+            'if [ -z "$CFG" ]; then echo "no run config in $BETA: the beta install is not set '
             'up"; exit 1; fi\n')
 
 
 def _server_up(a) -> str:
     """The PORT/start block shared by those steps: the config's port (8080 when the config does not say), and -
-    when the server is not already answering on it - the stock start (nohup ./saguaro.sh --config), waited for
-    until /health answers or $started dies, the wait a.start_timeout seconds long.  After it, $started names the
-    process the step started ('' when the server was already up) and $PORT the port - _server_down stops it."""
+    when the server is not already answering on it - the stock start in its own process group (setsid where it
+    exists; macOS has no setsid(1), so there the install's own python does os.setsid() and execs the stock start -
+    1.3.5-rc4's Mac gate: a start that was no group of its own survived `kill -- -pid` and kept :8091), waited
+    for until /health answers or $started dies, the wait a.start_timeout seconds long.  After it, $started names
+    the process the step started ('' when the server was already up) and $PORT the port - _server_down stops it."""
     waits = max(1, a.start_timeout // 2)
     return f"""PORT=$("$BETA/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("port", 8080))' "$CFG" 2>/dev/null)
 [ -n "$PORT" ] || PORT=8080
 started=''
 if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/null; then
   echo "the install's server is not answering on its port $PORT: starting it (the stock start)"
-  setsid nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &   # own process group: the stop takes the server too
+  if command -v setsid >/dev/null 2>&1; then
+    setsid nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &   # own process group: the stop takes the server too
+  else
+    # macOS has no setsid(1): the install's own python makes the child its own session and group leader (os.setsid)
+    # and execs the stock start - $! is then the group's leader, as on the setsid path
+    "$BETA/.venv/bin/python" -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &
+  fi
   started=$!
   up=''
   for _ in $(seq 1 {waits}); do
@@ -402,20 +543,41 @@ if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/
     echo "the server did not come up in {a.start_timeout} s; saguaro-gate-server.log:"
     tail -5 saguaro-gate-server.log
     kill -- -"$started" 2>/dev/null; sleep 5; kill -9 -- -"$started" 2>/dev/null   # (an error page outlives a plain TERM of the wrapper)
-    exit 1
+{_port_free()}    exit 1
+  fi
+fi
+"""
+
+
+def _port_free() -> str:
+    """The port check after the group stop (1.3.6: the Mac rc4 gate's stop left its server on :8091 - macOS has no
+    setsid(1), so the start was no group of its own and `kill -- -pid` missed it): whatever still holds the port
+    is named (ps) and killed, TERM then -9.  A host without lsof skips the check."""
+    return """holders=$(command -v lsof >/dev/null 2>&1 && lsof -ti ":$PORT" 2>/dev/null)
+if [ -n "$holders" ]; then
+  echo "the port $PORT is still held after the stop - what holds it:"
+  for pid in $holders; do ps -p "$pid" -o pid=,command= 2>/dev/null || echo "  pid $pid (already gone)"; done
+  kill $holders 2>/dev/null
+  sleep 3
+  holders=$(lsof -ti ":$PORT" 2>/dev/null)
+  if [ -n "$holders" ]; then
+    echo "still held after the TERM - KILL:"
+    for pid in $holders; do ps -p "$pid" -o pid=,command= 2>/dev/null || echo "  pid $pid (already gone)"; done
+    kill -9 $holders 2>/dev/null
   fi
 fi
 """
 
 
 def _server_down() -> str:
-    """The stop block for what _server_up started: SIGTERM, a moment, then -9 - only when the step started it
-    (a server that was already up, a service of the install, is never touched)."""
+    """The stop block for what _server_up started: SIGTERM, a moment, then -9, then the port verified free
+    (_port_free names and kills whatever still holds it) - only when the step started it (a server that was
+    already up, a service of the install, is never touched)."""
     return """if [ -n "$started" ]; then
   kill -- -"$started" 2>/dev/null
   sleep 5
   kill -9 -- -"$started" 2>/dev/null
-fi
+""" + _port_free() + """fi
 """
 
 
@@ -723,7 +885,15 @@ def main(argv=None) -> int:
     ap.add_argument("--steady-s", type=int, default=120, help="--load's steady window (seconds)")
     ap.add_argument("--saves-items", default="disk", help="the restart-saves step's items (saves_check.py)")
     ap.add_argument("--start-timeout", type=int, default=600, help="the monitor step's wait for the install's "
-                                                                   "server to come up (seconds)")
+                                                                     "server to come up (seconds)")
+    ap.add_argument("--metrics-url", default=None, metavar="URL",
+                    help="the production server's /metrics URL for the in-flight wait (plan gate-inflight-check; "
+                         "default: mangonel " + MANGONEL_METRICS + " via llama-swap, mortar " + MORTAR_METRICS +
+                         ", Paul's box his server's own port read from the production config)")
+    ap.add_argument("--key-file", default=None, metavar="F",
+                    help="a file holding the production server's API key (the gate's key handling for the "
+                         "in-flight wait's /metrics reads: sent as x-api-key, never printed, never written to "
+                         "the host; --dry-run prints it masked)")
     ap.add_argument("--jsonl", default=None, help=f"the gate's record (default {GATE_JSONL})")
     a = ap.parse_args(argv)
 
@@ -749,6 +919,13 @@ def main(argv=None) -> int:
               f"({BETA_DEFAULT}) and its own ports")
         return 2
     a.beta = beta
+    a.prod_key = ""
+    if a.key_file:
+        try:
+            a.prod_key = Path(a.key_file).read_text(encoding="utf-8-sig").strip()
+        except OSError as e:
+            print(f"cannot read the key file {a.key_file}: {e.strerror or e}")
+            return 2
     path = jsonl_path(a)
     if a.away is not None:
         record(path, {"ts": now(), "ref": a.ref, "host": a.host, "verdict": "AWAY", "reason": a.away, "steps": {}})
@@ -760,19 +937,44 @@ def main(argv=None) -> int:
         print(f"beta install: {a.beta} - the gate never writes into the production install, nor uses its ports")
         if a.host != "mac":
             print("around the model steps (served-smoke, monitor, page, restart-saves, load): the cards are claimed "
-                  f"(a CLAIM line in the host's {STATUS_FILE}, removed after), production is stopped "
-                  "(mangonel: llama-swap; mortar: the saguaro service, only if it was active; "
-                  "Paul's box: ONLY its production Qwen4 server process, once its own log shows no request "
-                  "for 5 min) and ALWAYS restored; a card whose VRAM another process holds mostly is a "
-                  "FAIL naming it")
+                  f"(a CLAIM line in the host's {STATUS_FILE}, removed after), production is stopped once its own "
+                  "/metrics says nothing is in flight (live.active / live.queued at 0 / 0 - up to "
+                  f"{INFLIGHT_MIN} min after the hold, then AWAY, never a stop that cuts an answer; the log quiet "
+                  "check is the fallback when /metrics does not answer - plan gate-inflight-check): "
+                  "mangonel: llama-swap, read through its /upstream/<model id>/metrics; mortar: the saguaro "
+                  "service, only if it was active; Paul's box: ONLY its production Qwen4 server process, read "
+                  "through its server's own port) and ALWAYS restored; a card whose VRAM another process holds "
+                  "mostly is a FAIL naming it")
         if a.host == "paul":
             print("Paul's box's agents are held for its model steps: /tmp/paul.hold on mangonel, "
                   "touched and removed around each of them")
         for name, script in steps:
             print(f"\n--- {name} ---   (ssh {a.host} {' '.join(remote_shell(a.host))})")
-            print(script.rstrip("\n"))
+            print(_mask_key(script, a).rstrip("\n"))
         return 0
+    # the non-Linux stubs pre-check (the module docstring): on this checkout, before any host is touched - a
+    # tree whose non-Linux stubs drifted from its Linux definitions cannot build on the Mac, and the gate does
+    # not deploy it to find that out there.  (The check SKIPs - exit 0 - on a box with no C++ compiler.)
+    print("--- stubs (local: tools/check_non_linux.py on this checkout) ---", flush=True)
+    check = subprocess.run([sys.executable, str(ROOT / "tools" / "check_non_linux.py")],
+                           capture_output=True, text=True)
+    print((check.stdout or "") + (check.stderr or ""), end="")
+    if check.returncode != 0:
+        print(f"refused: the non-Linux stubs check failed on this checkout - the Mac build breaks where its "
+              f"non-Linux stubs drifted from the Linux definitions (12-05, numa_bind); fix it before the gate "
+              f"deploys {a.ref}")
+        return 2
     return run_host(a.host, a.ref, a, path)
+
+
+def _mask_key(script: str, a) -> str:
+    """--dry-run's printout with the production key masked: the key file's content is read here and embedded
+    in the step's script (it travels over ssh's stdin, never printed, never written to the host) - --dry-run
+    must not be the one place it leaks."""
+    key = getattr(a, "prod_key", "")
+    if key:
+        script = script.replace(f"GATE_KEY={shlex.quote(key)}", "GATE_KEY='***'")
+    return script
 
 
 if __name__ == "__main__":

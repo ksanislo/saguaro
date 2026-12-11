@@ -256,6 +256,28 @@ inline std::string beside_profile(const std::string& profile_path, const std::st
     return profile_path.substr(0, slash + 1) + name;
 }
 
+/// The table's home in the config's var dir - the one its sessions use.  --session-dir names the folder the run
+/// writes its session files to, and the setup keeps them in <var>/sessions, so the var dir - where the table
+/// belongs, beside expert-profile.bin and clear of the session folder's size cap and max-age eviction - is
+/// session_dir's parent (bl38fix step 2: a test config reusing a production expert profile used to write the
+/// table into the production var dir).  A run with no --session-dir has no var dir of its own and keeps the
+/// expert profile's folder, exactly as beside_profile did.  "" when neither names a folder: no persistent home,
+/// and the caller leaves the switch off as it did with no profile.
+inline std::string table_home(const std::string& session_dir, const std::string& profile_path,
+                              const std::string& name) {
+    std::string home;
+    if (!session_dir.empty()) {
+        const std::filesystem::path parent = std::filesystem::path(session_dir).parent_path();
+        if (!parent.empty()) home = parent.string();
+    }
+    if (home.empty() && !profile_path.empty()) {
+        const std::filesystem::path parent = std::filesystem::path(profile_path).parent_path();
+        if (!parent.empty()) home = parent.string();
+    }
+    if (home.empty()) return std::string();
+    return (std::filesystem::path(home) / name).string();
+}
+
 /// One shape the first-start sweep measures: `phase` says which bucket family `t` belongs to (provenance), the
 /// key is (dtype, n, k, ldy = n, t).  The engine's dense projections - the prompt path's chunk GEMMs and the
 /// decode path's few-token ones - for both model shapes (the widths dense_f32_min_t and the prompt path's own

@@ -6,6 +6,7 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -63,8 +64,12 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
-    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
+    // the Looped adapter's extra passes own isolated GDN / QSA state slots of their own (passes 1..T-1 over the
+    // core layers); unloaded: both are 0 and the counts below are the stock ones
+    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
+    const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
+    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
+    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0) + extra_g;
     uint64_t n = 0;
     if (slot > 0) {   // a batch slot: its sequence state only (session_init)
         n += (uint64_t) gdn_n * gdn_state_floats(g) * 4 + SESSION_STATE_ALIGN;
@@ -103,17 +108,23 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.layer_hi = layer_hi;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    // the Looped adapter's extra passes: their isolated GDN / QSA state slots follow this range's base ones
+    // (build_loop_schedule hands out exactly these ordinals); unloaded: 0 + 0, the stock carve
+    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
+    const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
     s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
+    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
     s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
     if (slot > 0) {
         if (g.n_qsa_layers() > 0 && share_rope == nullptr) return 0;
         // a batch slot: the windows use the stage session's scratch and RoPE table, the slot's sequence state only
         s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
         const uint64_t one = qsa_state_bytes(g, max_cells, false, 0, slot == 2);
         s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * one : 0);
-        s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+        // the array carries the range's ordinals plus the loop adapter's extra-pass QSA states (qsa_alloc above)
+        const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
+        s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
         for (int64_t j = 0; j < s.qsa_alloc; ++j)
             if (qsa_state_init(g, max_cells, (uint8_t*) s.qsa_state_arena + (uint64_t) j * one,
                                s.qsa_states[s.qsa_ord0 + j], share_rope, 0, slot == 2) == 0)
@@ -136,7 +147,10 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    // the array carries the range's ordinals plus the loop adapter's extra-pass QSA states (qsa_alloc above):
+    // build_loop_schedule hands the extra passes' QSA slots the ordinals right after the base range's
+    const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
+    s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
     // P124e (round 4): the block-score scratch (one fp32 per cell of the selection) is part of the context, not of
     // the session's fixed shape: with the VRAM-follow rule on it gets addresses + the start step here, and
     // qsa_buffers_bytes left its bytes out of the arena.  (It grows with the host copies: session_host_fit.)

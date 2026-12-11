@@ -53,6 +53,22 @@ public:
     bool encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err);
     void set_images(std::vector<Model::Image> images);
 
+    // ---- (bl5) the conversation's state: the SAME .bin Model::state_save writes (mm3_state_gate.hpp's rows -
+    // per layer K's codes, K's scales, V's codes, V's scales and the index keys, every position's row holding ALL
+    // n_kv heads: the members' head shards gathered in member order) and the same park trio (S7), so a file
+    // written under --tp restores on a layer-split start and the reverse.  Model's state_save / state_load /
+    // park_* / state_id forward here when the tensor-parallel path is loaded (mm3_model.cu).
+    bool state_save(int n, std::FILE* f, std::string& err);
+    bool state_load(int n, std::FILE* f, std::string& err, int n_file = 0);
+    /// the folder's identity string - the same bytes a layer-split run of the same pack and cache formats
+    /// writes (Model::state_id), so the two restore each other's files
+    std::string state_id() const;
+    size_t park_bytes(int n) const;
+    int park_begin(int n, uint8_t* dst, size_t bytes, std::string& err);
+    bool park_capture(int id, std::string& err);
+    bool park_write(int id, std::FILE* f, std::string& err);
+    void park_end(int id);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> p;

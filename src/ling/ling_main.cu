@@ -1872,10 +1872,14 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             model.conv_bind(pick);
             // reuse: the conversation's own state first (a chat's next turn landing back on its slot), then the
             // shared restore points, then clean - solo's rule, per conversation (the one deepest-prefix rule,
-            // ling_restore.hpp)
+            // ling_restore.hpp).  kv-priority: the reuse path trusts cv.tokens as standing in the device rows, so
+            // it is refused for any conversation whose trunk backing the relief walk dropped (kv_drop_conv records
+            // the eviction) - that conversation falls to the restore / reset below, which re-back and re-write the
+            // rows before the read starts.
             if (!cv.tokens.empty() && cv.tokens.size() < r.ids.size() &&
                 std::equal(cv.tokens.begin(), cv.tokens.end(), r.ids.begin()) &&
-                ling::sys::pics_match_prefix(cv.pics, a.pics, cv.tokens.size())) {
+                ling::sys::pics_match_prefix(cv.pics, a.pics, cv.tokens.size()) &&
+                !model.kv_conv_evicted(pick)) {
                 a.reused = cv.tokens.size();           // (its state stands in its own buffers: nothing to restore)
             } else {
                 const int best_snap = ling::sys::deepest_prefix_snap(snaps, r.ids, a.pics);
@@ -1908,6 +1912,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     a.reused = 0;
                 }
             }
+            // (kv-priority: the fallback above re-backed and re-wrote the rows - the snapshot restore writes them,
+            //  the reset stands the state at 0 for the prefill to write from - so the host-side token state stands
+            //  in the device rows again and the eviction is cleared for every GPU the span touched)
+            model.kv_conv_clear_evicted(pick);
             // (the read starts where the state stands: prefill() never resets the KDA state for its pos0, it only
             //  advances it by the tokens it is handed, so the caller must stand the state at pos0 first - solo's
             //  `cur_pos = reused` does exactly that. Starting the first piece at 0 while reused > 0 would feed

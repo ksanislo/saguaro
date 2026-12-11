@@ -380,6 +380,26 @@ struct TpEngine::Impl {
             cudaSetDevice(m.id);
             if (m.s) cudaStreamSynchronize(m.s);
         }
+        // (bl5) every park job's own stream and events (as Model's release path frees them): a park's copies
+        // are waited for before its objects go
+        for (ParkJob& pj : park_jobs) {
+            for (size_t mi = 0; mi < M.size(); ++mi) {
+                cudaSetDevice(M[mi].id);
+                if (mi < pj.park_s.size() && pj.park_s[mi] != nullptr) {
+                    cudaStreamSynchronize(pj.park_s[mi]);
+                    cudaStreamDestroy(pj.park_s[mi]);
+                    pj.park_s[mi] = nullptr;
+                }
+                if (mi < pj.gate.size() && pj.gate[mi] != nullptr) {
+                    cudaEventDestroy(pj.gate[mi]);
+                    pj.gate[mi] = nullptr;
+                }
+                if (mi < pj.done.size() && pj.done[mi] != nullptr) {
+                    cudaEventDestroy(pj.done[mi]);
+                    pj.done[mi] = nullptr;
+                }
+            }
+        }
         draftm.reset();
         vis.reset();
         for (size_t i = 0; i < owned.size(); ++i) {
@@ -975,7 +995,10 @@ struct TpEngine::Impl {
             }
             st.kv_ring = kv_ring;
             st.kv_host_gb = (double) total / (1u << 30);
+            st.kv_host_bytes = (long long) total;   // (the INFO's kv_ram_bytes and SlotStore's park pool sizing -
+                                                    //  as the layer split's are, mm3_model.cu / mm3_main.cpp)
         }
+        st.kv_pos_bytes = (long long) (k::kv_bytes(o.kv_k, o.kv_v, (size_t) g.n_kv) * (size_t) g.n_layers);
         // the profile: routings [layer][expert]
         prof.assign((size_t) g.n_layers * g.n_exp, 0);
         bool have_prof = false;
@@ -2842,6 +2865,573 @@ struct TpEngine::Impl {
         }
         return true;
     }
+
+    // ---- (bl5) the conversation's state (the .bin Model::state_save writes, and the park image beside
+    // it): the members' head shards gathered into the file's full rows (mm3_state_gate.hpp's tp_gather_row /
+    // tp_scatter_row - member m holds the global KV heads [m*mkv, (m+1)*mkv)), position-chunked through the
+    // scratch below.  The caches: per layer, per member (Slice) the K / V codes and scales - BF16 in kc / vc,
+    // a quantized format in kvq's codes and scales - and the index keys, which every member of the group
+    // holds WHOLE (the indexer's key is one row a position, computed from the unsliced index_k_proj:
+    // replicated - saved from the group's first member, restored to all of them).  Streamed
+    // (--kv-streaming: kvh.ring > 0) the rows come out of / go back into kvh's pinned host copy (every
+    // position of it, no device work); resident they are the VRAM caches themselves, chunk by chunk over
+    // the bus (Model's rows_io_dev pattern).  Model::state_save / state_load / park_* / state_id forward
+    // here when the tensor-parallel path is loaded (mm3_model.cu).
+    static constexpr size_t kStateChunk = 4096;   // (positions a chunk carries between the caches and the file)
+    std::vector<uint16_t> ic_scratch;   // (the index-key rows: grown once and kept, as Model's are)
+    std::vector<int> tag_scratch;       // ... and the ring's tags (state_load's ring fill)
+    std::vector<uint8_t> kv_scratch;    // (state_save / state_load: a chunk's gathered / scattered full rows -
+                                        //  the file's shape - and one member's shard of it, between the VRAM
+                                        //  caches and the file)
+    std::vector<uint8_t> park_scratch;  // (park_capture's own: the members' shards of one chunk out of the
+                                        //  VRAM caches - the serve thread's inline saves run beside parks and
+                                        //  share neither scratch with them)
+    struct TpStatePlan {   // (bl5) one layer's rows for the state: the group's members, the file's row bytes
+                           // (every head), and the members' shard bases - the host copy's rows when streamed,
+                           // the VRAM caches' when resident
+        std::vector<int> mem;   // the group's members (indices into M)
+        int mkv = 0;            // the KV heads a member holds (n_kv / t)
+        bool streamed = false;
+        int ring = 0;           // (the VRAM ring's rows; 0: the VRAM caches are resident)
+        size_t kcb = 0, ksb = 0, vcb = 0, vsb = 0, icb = 0;   // (the file's row bytes: every head; icb a row)
+        std::vector<uint8_t*> kc, ks, vc, vs;   // [member] the shard bases
+        uint16_t* ic = nullptr;   // (replicated: the group's first member's index-key rows)
+        int ic_dev = 0;
+        uint8_t* dst = nullptr;   // (the park: where the image holds the layer's rows)
+    };
+    TpStatePlan state_plan(int li) const {
+        TpStatePlan pl;
+        const Layer& l = L[(size_t) li];
+        const Group& gr = G[(size_t) l.group];
+        const int t = (int) gr.mem.size();
+        pl.mkv = g.n_kv / t;
+        pl.mem.assign(gr.mem.begin(), gr.mem.end());
+        pl.kcb = (size_t) k::kv_code_bytes(o.kv_k) * (size_t) g.n_kv;
+        pl.ksb = (size_t) k::kv_scale_bytes(o.kv_k) * (size_t) g.n_kv;
+        pl.vcb = (size_t) k::kv_code_bytes(o.kv_v) * (size_t) g.n_kv;
+        pl.vsb = (size_t) k::kv_scale_bytes(o.kv_v) * (size_t) g.n_kv;
+        pl.icb = (size_t) g.ix_dim * 2;
+        pl.streamed = l.sl[0].kvh.ring > 0;
+        pl.ring = l.sl[0].kvh.ring;
+        for (int j = 0; j < t; ++j) {
+            const Slice& S = l.sl[(size_t) j];
+            if (pl.streamed) {
+                pl.kc.push_back(o.kv_k == k::kKvBf16 ? (uint8_t*) S.kvh.kc : S.kvh.q.kc);
+                pl.ks.push_back(S.kvh.q.ks);
+                pl.vc.push_back(o.kv_v == k::kKvBf16 ? (uint8_t*) S.kvh.vc : S.kvh.q.vc);
+                pl.vs.push_back(S.kvh.q.vs);
+            } else {
+                pl.kc.push_back(o.kv_k == k::kKvBf16 ? (uint8_t*) S.kc : S.kvq.kc);
+                pl.ks.push_back(S.kvq.ks);
+                pl.vc.push_back(o.kv_v == k::kKvBf16 ? (uint8_t*) S.vc : S.kvq.vc);
+                pl.vs.push_back(S.kvq.vs);
+            }
+        }
+        pl.ic = l.sl[0].ic;
+        pl.ic_dev = M[(size_t) gr.mem[0]].id;
+        return pl;
+    }
+    // (bl5) one K / V array's rows [0, n) to / from f: the file's full rows (every head - the members'
+    // shards gathered in member order), position-chunked through `stage` (kStateChunk rows) and one member's
+    // shard `shard` (the resident layout's bus transfers).  `bases`: the members' shard bases (the plan's
+    // kc / ks / vc / vs).  `skip`: rows past n the file holds (a restore of a shorter state), jumped over
+    // after the read - as Model's rows_io / rows_io_dev skip them.
+    bool rows_io_tp(std::FILE* f, size_t n, size_t skip, const TpStatePlan& pl, uint8_t* const* bases, size_t cb,
+                    bool save, uint8_t* stage, uint8_t* shard, std::string& err) {
+        const size_t t = pl.mem.size(), mkv = (size_t) pl.mkv, rb = t * mkv * cb;
+        if (rb == 0 || n == 0) return true;
+        std::vector<uint8_t*> ptrs(t);
+        for (size_t a = 0; a < n; a += kStateChunk) {
+            const size_t m = std::min(kStateChunk, n - a);
+            if (save) {
+                if (pl.streamed) {   // (the host copy: no device work - the rows gathered straight out of it)
+                    for (size_t j = 0; j < t; ++j) ptrs[j] = bases[j] + a * mkv * cb;
+                    for (size_t i = 0; i < m; ++i) {
+                        tp_gather_row(stage + i * rb, ptrs.data(), (int) t, pl.mkv, cb);
+                        for (size_t j = 0; j < t; ++j) ptrs[j] += mkv * cb;
+                    }
+                } else {   // (the VRAM caches: a chunk at a time per member, gathered out of the shard)
+                    for (size_t j = 0; j < t; ++j) {
+                        cudaSetDevice(M[(size_t) pl.mem[j]].id);
+                        if (cudaMemcpy(shard, bases[j] + a * mkv * cb, m * mkv * cb, cudaMemcpyDeviceToHost) !=
+                            cudaSuccess) {
+                            err = "saved conversations: a cache row did not come out of VRAM";
+                            return false;
+                        }
+                        for (size_t i = 0; i < m; ++i)
+                            std::memcpy(stage + i * rb + j * mkv * cb, shard + i * mkv * cb, mkv * cb);
+                    }
+                }
+                if (std::fwrite(stage, 1, m * rb, f) != m * rb) {
+                    err = "saved conversations: a write failed";
+                    return false;
+                }
+            } else {
+                if (std::fread(stage, 1, m * rb, f) != m * rb) {
+                    err = "saved conversations: a read failed";
+                    return false;
+                }
+                if (pl.streamed) {   // (the rows land in the host copy and the ring behind it)
+                    for (size_t j = 0; j < t; ++j) ptrs[j] = bases[j] + a * mkv * cb;
+                    for (size_t i = 0; i < m; ++i) {
+                        tp_scatter_row(ptrs.data(), stage + i * rb, (int) t, pl.mkv, cb);
+                        for (size_t j = 0; j < t; ++j) ptrs[j] += mkv * cb;
+                    }
+                } else {   // (the rows land in the VRAM caches: scattered into the shard, up in one copy)
+                    for (size_t j = 0; j < t; ++j) {
+                        for (size_t i = 0; i < m; ++i)
+                            std::memcpy(shard + i * mkv * cb, stage + i * rb + j * mkv * cb, mkv * cb);
+                        cudaSetDevice(M[(size_t) pl.mem[j]].id);
+                        if (cudaMemcpy(bases[j] + a * mkv * cb, shard, m * mkv * cb, cudaMemcpyHostToDevice) !=
+                            cudaSuccess) {
+                            err = "saved conversations: a cache row did not go back into VRAM";
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return skip == 0 || fseeko(f, (off_t) (skip * rb), SEEK_CUR) == 0;
+    }
+    bool state_save(int n, std::FILE* f, std::string& err) {
+        if (L.empty() || g.n_kv % tp != 0 || n <= 0 || n > o.max_ctx) {
+            err = "saved conversations: not with this model's settings";
+            return false;
+        }
+        for (Member& m : M) {
+            cudaSetDevice(m.id);
+            cudaDeviceSynchronize();
+        }
+        ic_scratch.resize((size_t) n * g.ix_dim);   // (grown once and kept, as Model's are)
+        const size_t icn = ic_scratch.size();
+        const size_t kcb1 = k::kv_code_bytes(o.kv_k), ksb1 = k::kv_scale_bytes(o.kv_k);
+        const size_t vcb1 = k::kv_code_bytes(o.kv_v), vsb1 = k::kv_scale_bytes(o.kv_v);
+        const size_t maxrb = std::max(std::max(kcb1 * (size_t) g.n_kv, ksb1 * (size_t) g.n_kv),
+                                      std::max(vcb1 * (size_t) g.n_kv, vsb1 * (size_t) g.n_kv));
+        if (kv_scratch.size() < 2 * kStateChunk * maxrb) kv_scratch.resize(2 * kStateChunk * maxrb);
+        uint8_t* stage = kv_scratch.data();
+        uint8_t* shard = stage + kStateChunk * maxrb;
+        for (int li = 0; li < (int) L.size(); ++li) {
+            const TpStatePlan pl = state_plan(li);
+            if (!rows_io_tp(f, (size_t) n, 0, pl, pl.kc.data(), kcb1, true, stage, shard, err) ||
+                (ksb1 && !rows_io_tp(f, (size_t) n, 0, pl, pl.ks.data(), ksb1, true, stage, shard, err)) ||
+                !rows_io_tp(f, (size_t) n, 0, pl, pl.vc.data(), vcb1, true, stage, shard, err) ||
+                (vsb1 && !rows_io_tp(f, (size_t) n, 0, pl, pl.vs.data(), vsb1, true, stage, shard, err)))
+                return false;
+            // the index keys: replicated (every member holds the group's whole rows), saved from the first
+            cudaSetDevice(pl.ic_dev);
+            if (cudaMemcpy(ic_scratch.data(), pl.ic, icn * 2, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                std::fwrite(ic_scratch.data(), 2, icn, f) != icn) {
+                err = "saved conversations: the index keys not written";
+                return false;
+            }
+        }
+        if (draftm) {   // (bl4) the trailing "dspark" section: the same bytes Model::state_save appends
+            if (!draftm->state_save(n, f, err)) {
+                err = "saved conversations: " + err;
+                return false;
+            }
+        }
+        return true;
+    }
+    bool state_load(int n, std::FILE* f, std::string& err, int n_file = 0) {
+        if (n_file < n) n_file = n;
+        const size_t sk = (size_t) (n_file - n);   // (the file's rows past the n read: skipped)
+        if (L.empty() || g.n_kv % tp != 0 || n <= 0 || n > o.max_ctx) {
+            err = "saved conversations: not with this model's settings";
+            return false;
+        }
+        for (Member& m : M) {
+            cudaSetDevice(m.id);
+            cudaDeviceSynchronize();
+        }
+        ic_scratch.resize((size_t) n * g.ix_dim);
+        const size_t icn = ic_scratch.size();
+        const size_t kcb1 = k::kv_code_bytes(o.kv_k), ksb1 = k::kv_scale_bytes(o.kv_k);
+        const size_t vcb1 = k::kv_code_bytes(o.kv_v), vsb1 = k::kv_scale_bytes(o.kv_v);
+        const size_t maxrb = std::max(std::max(kcb1 * (size_t) g.n_kv, ksb1 * (size_t) g.n_kv),
+                                      std::max(vcb1 * (size_t) g.n_kv, vsb1 * (size_t) g.n_kv));
+        if (kv_scratch.size() < 2 * kStateChunk * maxrb) kv_scratch.resize(2 * kStateChunk * maxrb);
+        uint8_t* stage = kv_scratch.data();
+        uint8_t* shard = stage + kStateChunk * maxrb;
+        for (int li = 0; li < (int) L.size(); ++li) {
+            const Layer& l = L[(size_t) li];
+            const TpStatePlan pl = state_plan(li);
+            if (!rows_io_tp(f, (size_t) n, sk, pl, pl.kc.data(), kcb1, false, stage, shard, err) ||
+                (ksb1 && !rows_io_tp(f, (size_t) n, sk, pl, pl.ks.data(), ksb1, false, stage, shard, err)) ||
+                !rows_io_tp(f, (size_t) n, sk, pl, pl.vc.data(), vcb1, false, stage, shard, err) ||
+                (vsb1 && !rows_io_tp(f, (size_t) n, sk, pl, pl.vs.data(), vsb1, false, stage, shard, err)))
+                return false;
+            // the index keys: read (and the file's rows past n skipped), uploaded to EVERY member of the
+            // group - all of them hold the rows whole (a plain cache here: no tier bounds to set, Model's
+            // ic_bounds_all has nothing to bound)
+            if (std::fread(ic_scratch.data(), 2, icn, f) != icn ||
+                (sk && fseeko(f, (off_t) (sk * (size_t) g.ix_dim * 2), SEEK_CUR) != 0)) {
+                err = "saved conversations: a read failed";
+                return false;
+            }
+            for (size_t j = 0; j < pl.mem.size(); ++j) {
+                cudaSetDevice(M[(size_t) pl.mem[j]].id);
+                if (cudaMemcpy(l.sl[j].ic, ic_scratch.data(), icn * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "saved conversations: the index keys not uploaded";
+                    return false;
+                }
+            }
+            if (!pl.streamed) continue;   // (the resident layout has no ring to fill: the rows are where they live)
+            // the VRAM ring: the last positions' rows, every other row's tag none (as Model's state_load
+            // fills its ring - per member, the member's shard of the rows just read back)
+            const int R = pl.ring;
+            const size_t t = pl.mem.size();
+            tag_scratch.assign((size_t) R, -1);
+            int* tag = tag_scratch.data();
+            const int p0 = std::max(0, n - R);
+            const size_t rcb = (size_t) pl.mkv * kcb1, rks = (size_t) pl.mkv * ksb1;
+            const size_t rvb = (size_t) pl.mkv * vcb1, rvs = (size_t) pl.mkv * vsb1;
+            for (size_t j = 0; j < t; ++j) {
+                const Slice& S = l.sl[j];
+                cudaSetDevice(M[(size_t) pl.mem[j]].id);
+                uint8_t* vk = o.kv_k == k::kKvBf16 ? (uint8_t*) S.kc : S.kvq.kc;
+                uint8_t* vv = o.kv_v == k::kKvBf16 ? (uint8_t*) S.vc : S.kvq.vc;
+                for (int a = p0; a < n;) {
+                    const int r = a % R, mrun = std::min(n - a, R - r);   // (a run of positions to the ring's end)
+                    struct Arr { uint8_t* dst; const uint8_t* src; size_t rb; };
+                    const Arr arrs[4] = {{vk, pl.kc[j], rcb}, {S.kvq.ks, pl.ks[j], rks},
+                                         {vv, pl.vc[j], rvb}, {S.kvq.vs, pl.vs[j], rvs}};
+                    for (const Arr& x : arrs)
+                        if (x.rb && x.dst && cudaMemcpy(x.dst + (size_t) r * x.rb, x.src + (size_t) a * x.rb,
+                                                        (size_t) mrun * x.rb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                            err = "saved conversations: the ring not filled";
+                            return false;
+                        }
+                    for (int i = 0; i < mrun; ++i) tag[(size_t) (r + i)] = a + i;
+                    a += mrun;
+                }
+                if (cudaMemcpy(S.kvh.tag, tag, (size_t) R * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "saved conversations: the ring's tags not set";
+                    return false;
+                }
+            }
+        }
+        if (draftm) {   // (bl4) the trailing section, when the file has one: its rows are placed at their
+                        // positions and mark the draft's valid run.  An old file (no section), a short one,
+                        // or one whose section is not the loaded draft's resets the window (as Model's).
+            uint8_t hdr[kDsparkHeaderBytes];
+            DsparkSection hs{};
+            const bool sec = std::fread(hdr, 1, sizeof hdr, f) == sizeof hdr;
+            if (sec) dspark_header_get(hdr, hs);
+            const auto& dg = draftm->geo();
+            if (sec && dspark_header_ok(hs) && hs.layers == (uint64_t) dg.n_layers &&
+                hs.kv == (uint64_t) dg.n_kv * dg.hd) {
+                if (!draftm->state_load(n, n_file, hs, f, err)) {
+                    err = "saved conversations: " + err;
+                    return false;
+                }
+            } else
+                draftm->reset();
+        }
+        return true;
+    }
+    std::string state_id() const {
+        return "mm3-state-1 layers=" + std::to_string(g.n_layers) + " kv=" + std::to_string(g.n_kv) + " ix=" +
+               std::to_string(g.ix_dim) + " kf=" + std::to_string(o.kv_k) + " vf=" + std::to_string(o.kv_v) +
+               " rot=" + std::to_string(o.kv_rot ? 1 : 0);
+    }
+
+    // ---- (bl5) the park trio (S7, the pool in mm3_park.hpp, the worker in mm3_main.cpp): the same bytes
+    // state_save writes, in the same order, staged in the caller's buffer first (park_capture, on the
+    // worker) - so a parked conversation restores with its drafter's window intact, as Model's does.
+    static constexpr int kParkJobs = 4;
+    struct ParkJob {
+        // (as Model's: live claimed LAST by park_begin once the job is planned, cleared LAST by park_end
+        // once every field is torn down - the serve loop keeps decoding beside it)
+        std::atomic<bool> live{false};
+        int n = 0;
+        uint8_t* dst = nullptr;
+        size_t bytes = 0;
+        std::vector<TpStatePlan> plans;   // (the layers' plans, capacity L.size() from the first park)
+        // (bl4) the draft's section, planned by park_begin into the image right after the layers' rows -
+        // the same bytes state_save appends
+        std::array<uint8_t, kDsparkHeaderBytes> dhdr{};
+        uint8_t* dsec_dst = nullptr;
+        std::vector<DsparkSeg> dsegs;
+        // one entry per member (M's order): this job's own copy stream and its two events, made at its first
+        // park and kept for the next - `gate` is recorded on the member's compute stream by park_begin,
+        // `done` ends the job's own copies
+        std::vector<cudaStream_t> park_s;
+        std::vector<cudaEvent_t> gate, done;
+        ParkJob() = default;
+        ParkJob(const ParkJob&) = delete;
+        ParkJob& operator=(const ParkJob&) = delete;
+        ParkJob(ParkJob&& o) noexcept
+            : live(o.live.load(std::memory_order_relaxed)), n(o.n), dst(o.dst), bytes(o.bytes),
+              plans(std::move(o.plans)), dhdr(o.dhdr), dsec_dst(o.dsec_dst), dsegs(std::move(o.dsegs)),
+              park_s(std::move(o.park_s)), gate(std::move(o.gate)), done(std::move(o.done)) {}
+    };
+    std::vector<ParkJob> park_jobs;
+    size_t park_bytes(int n) const {
+        if (L.empty() || g.n_kv % tp != 0 || n <= 0) return 0;
+        StateRows r;
+        r.kcb = (size_t) k::kv_code_bytes(o.kv_k) * g.n_kv;
+        r.ksb = (size_t) k::kv_scale_bytes(o.kv_k) * g.n_kv;
+        r.vcb = (size_t) k::kv_code_bytes(o.kv_v) * g.n_kv;
+        r.vsb = (size_t) k::kv_scale_bytes(o.kv_v) * g.n_kv;
+        r.icb = (size_t) g.ix_dim * 2;
+        return state_file_bytes(r, (size_t) n, L.size()) + (draftm ? draftm->state_bytes(n) : 0);
+    }
+    int park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
+        if (L.empty() || g.n_kv % tp != 0 || n <= 0 || n > o.max_ctx) {
+            err = "saved conversations: not with this model's settings";
+            return -1;
+        }
+        const size_t want = park_bytes(n);
+        if (want == 0 || bytes < want) {
+            err = "saved conversations: the park buffer is smaller than the conversation";
+            return -1;
+        }
+        if (park_jobs.empty()) {
+            park_jobs.resize(kParkJobs);
+            for (auto& j : park_jobs) j.plans.reserve(L.size());
+        }
+        int id = -1;
+        for (size_t i = 0; i < park_jobs.size(); ++i)
+            if (!park_jobs[i].live.load(std::memory_order_acquire)) {
+                id = (int) i;
+                break;
+            }
+        if (id < 0) {
+            err = "saved conversations: no park buffer free";
+            return -1;
+        }
+        ParkJob& j = park_jobs[(size_t) id];
+        j.n = n;
+        j.dst = dst;
+        j.bytes = want;
+        j.plans.clear();
+        uint8_t* at = dst;
+        for (int li = 0; li < (int) L.size(); ++li) {
+            TpStatePlan pl = state_plan(li);
+            pl.dst = at;
+            at += (size_t) n * (pl.kcb + pl.ksb + pl.vcb + pl.vsb) + (size_t) n * pl.icb;
+            j.plans.push_back(pl);
+        }
+        j.dsec_dst = nullptr;
+        j.dsegs.clear();
+        if (draftm) {
+            draftm->park_state(n, at, j.dhdr, j.dsegs);
+            j.dsec_dst = at;
+        }
+        // the gate: what the parked caches could still be written by is in each member's queue at this point -
+        // the park waits for that alone (a cudaDeviceSynchronize would wait for the conversations still
+        // decoding beside it)
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            prev = M.empty() ? 0 : M.front().id;
+        }
+        const auto bail = [&](const std::string& why) {
+            cudaSetDevice(prev);
+            j.plans.clear();   // (live was never set: the slot is still nobody's)
+            err = why;
+            return -1;
+        };
+        if (j.park_s.empty()) {   // (the job's CUDA objects, once: no stream or event is made per park)
+            j.park_s.assign(M.size(), nullptr);
+            j.gate.assign(M.size(), nullptr);
+            j.done.assign(M.size(), nullptr);
+        }
+        for (size_t mi = 0; mi < M.size(); ++mi) {
+            Member& m = M[mi];
+            if (cudaSetDevice(m.id) != cudaSuccess)
+                return bail("park: CUDA" + std::to_string(m.id) + ": no device");
+            if (j.park_s[mi] == nullptr &&
+                cudaStreamCreateWithFlags(&j.park_s[mi], cudaStreamNonBlocking) != cudaSuccess)
+                return bail("park: a copy stream did not start");
+            if (j.gate[mi] == nullptr && cudaEventCreateWithFlags(&j.gate[mi], cudaEventDisableTiming) != cudaSuccess)
+                return bail("park: a gate event did not start");
+            if (j.done[mi] == nullptr && cudaEventCreateWithFlags(&j.done[mi], cudaEventDisableTiming) != cudaSuccess)
+                return bail("park: a copy event did not start");
+            if (cudaEventRecord(j.gate[mi], m.s) != cudaSuccess) return bail("park: the gate did not record");
+        }
+        cudaSetDevice(prev);
+        j.live.store(true, std::memory_order_release);   // (claimed last: a worker that gets this id sees a whole job)
+        return id;
+    }
+    bool park_capture(int id, std::string& err) {
+        if (id < 0 || id >= (int) park_jobs.size() || !park_jobs[(size_t) id].live.load(std::memory_order_acquire)) {
+            err = "park: no such job";
+            return false;
+        }
+        ParkJob& j = park_jobs[(size_t) id];
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            prev = M.empty() ? 0 : M.front().id;
+        }
+        bool ok = true;
+        // (1) the one wait: the parked conversation's own last forwards are done before a row is read - and
+        // nothing the other conversations queue meanwhile, so their decode does not stop for this
+        for (size_t mi = 0; mi < M.size(); ++mi) {
+            cudaSetDevice(M[mi].id);
+            if (mi >= j.gate.size() || j.gate[mi] == nullptr || cudaEventSynchronize(j.gate[mi]) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "park: waiting for the parked conversation's forwards failed";
+                ok = false;
+                break;
+            }
+        }
+        // (2) every row: the streamed layout's K / V arrays out of the members' host copies gathered into the
+        // image, the resident layout's out of the VRAM caches on the job's copy streams behind the gate this
+        // thread already waited for, and the index keys (replicated) out of the group's first member
+        const size_t kcb1 = k::kv_code_bytes(o.kv_k), ksb1 = k::kv_scale_bytes(o.kv_k);
+        const size_t vcb1 = k::kv_code_bytes(o.kv_v), vsb1 = k::kv_scale_bytes(o.kv_v);
+        for (size_t li = 0; ok && li < j.plans.size(); ++li) {
+            const TpStatePlan& pl = j.plans[li];
+            const size_t t = pl.mem.size(), mkv = (size_t) pl.mkv, nn = (size_t) j.n;
+            uint8_t* at = pl.dst;
+            const size_t cbs[4] = {kcb1, ksb1, vcb1, vsb1};
+            const size_t rbs[4] = {pl.kcb, pl.ksb, pl.vcb, pl.vsb};
+            const uint8_t* const* bases[4] = {pl.kc.data(), pl.ks.data(), pl.vc.data(), pl.vs.data()};
+            for (int ai = 0; ai < 4 && ok; ++ai) {
+                if (rbs[ai] == 0) continue;
+                if (pl.streamed) {   // (the host copy: gather the full rows straight into the image)
+                    std::vector<uint8_t*> ptrs(t);
+                    for (size_t j2 = 0; j2 < t; ++j2) ptrs[j2] = (uint8_t*) bases[ai][j2];
+                    for (size_t a = 0; a < nn; ++a) {
+                        tp_gather_row(at + a * rbs[ai], ptrs.data(), (int) t, pl.mkv, cbs[ai]);
+                        for (size_t j2 = 0; j2 < t; ++j2) ptrs[j2] += mkv * cbs[ai];
+                    }
+                } else {
+                    // (the resident rows: every member's shard of a chunk out of VRAM on the job's copy
+                    //  streams, gathered into the image - the serve thread's inline saves run beside parks,
+                    //  so the scratch is this path's own)
+                    if (park_scratch.size() < t * kStateChunk * cbs[ai])
+                        park_scratch.resize(t * kStateChunk * cbs[ai]);
+                    uint8_t* sh = park_scratch.data();
+                    std::vector<uint8_t*> srcs(t), ptrs(t);
+                    for (size_t a = 0; a < nn; a += kStateChunk) {
+                        const size_t m = std::min(kStateChunk, nn - a);
+                        for (size_t j2 = 0; j2 < t; ++j2) {
+                            srcs[j2] = sh + j2 * kStateChunk * cbs[ai];
+                            cudaSetDevice(M[(size_t) pl.mem[j2]].id);
+                            if (cudaMemcpyAsync(srcs[j2], bases[ai][j2] + a * mkv * cbs[ai], m * mkv * cbs[ai],
+                                                cudaMemcpyDeviceToHost, j.park_s[(size_t) pl.mem[j2]]) !=
+                                cudaSuccess) {
+                                (void) cudaGetLastError();
+                                err = "park: a K / V cache row did not come out of VRAM";
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
+                        for (size_t j2 = 0; j2 < t; ++j2) {
+                            cudaSetDevice(M[(size_t) pl.mem[j2]].id);
+                            if (cudaStreamSynchronize(j.park_s[(size_t) pl.mem[j2]]) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                err = "park: a copy did not land";
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
+                        for (size_t i = 0; i < m; ++i) {
+                            for (size_t j2 = 0; j2 < t; ++j2) ptrs[j2] = srcs[j2] + i * mkv * cbs[ai];
+                            tp_gather_row(at + (a + i) * rbs[ai], ptrs.data(), (int) t, pl.mkv, cbs[ai]);
+                        }
+                    }
+                }
+                if (ok) at += nn * rbs[ai];
+            }
+            if (!ok) break;
+            // the index keys: out of the group's first member's VRAM on that member's stream, the done event
+            // ending the job's own copies (as Model's records it after every layer's keys)
+            const size_t mi = (size_t) pl.mem[0];
+            cudaSetDevice(M[mi].id);
+            if (mi >= j.done.size() || j.done[mi] == nullptr ||
+                cudaMemcpyAsync(at, pl.ic, nn * (size_t) g.ix_dim * 2, cudaMemcpyDeviceToHost, j.park_s[mi]) !=
+                    cudaSuccess ||
+                cudaEventRecord(j.done[mi], j.park_s[mi]) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "park: the index keys did not copy";
+                ok = false;
+            }
+        }
+        // (bl4) the draft's section: the header's bytes, then the ring's runs out of the head member's VRAM on
+        // this job's stream for it behind its gate - the gate above already waited, so the runs are stable.
+        // The done event is recorded again after them, so the wait below covers every copy of the job.
+        if (ok && j.dsec_dst != nullptr) {
+            const size_t mi = (size_t) head_m;
+            std::memcpy(j.dsec_dst, j.dhdr.data(), j.dhdr.size());
+            if (mi >= j.park_s.size() || j.park_s[mi] == nullptr || mi >= j.gate.size() || j.gate[mi] == nullptr) {
+                (void) cudaGetLastError();
+                err = "park: the draft's GPU has no park stream";
+                ok = false;
+            } else {
+                for (const DsparkSeg& sg : j.dsegs) {
+                    if (cudaMemcpyAsync(sg.dst, sg.src, sg.bytes, cudaMemcpyDeviceToHost, j.park_s[mi]) !=
+                        cudaSuccess) {
+                        (void) cudaGetLastError();
+                        err = "park: the draft's ring did not come out of VRAM";
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok && cudaEventRecord(j.done[mi], j.park_s[mi]) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "park: the draft's copy event did not start";
+                    ok = false;
+                }
+            }
+        }
+        // (3) the copies are waited for here: when this returns, no queued copy reads the rows it copied (the
+        // serve loop may write over that conversation again) and none writes the buffer (so it can be written
+        // out, freed, reused)
+        for (size_t mi = 0; mi < M.size(); ++mi) {
+            cudaSetDevice(M[mi].id);
+            if (mi >= j.done.size() || j.done[mi] == nullptr) continue;
+            if (cudaEventSynchronize(j.done[mi]) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "park: a copy did not land";
+                ok = false;
+            }
+        }
+        cudaSetDevice(prev);
+        return ok;
+    }
+    bool park_write(int id, std::FILE* f, std::string& err) {
+        if (id < 0 || id >= (int) park_jobs.size() || !park_jobs[(size_t) id].live.load(std::memory_order_acquire)) {
+            err = "park: no such job";
+            return false;
+        }
+        const ParkJob& j = park_jobs[(size_t) id];
+        if (std::fwrite(j.dst, 1, j.bytes, f) != j.bytes) {
+            err = "saved conversations: a write failed";
+            return false;
+        }
+        return true;
+    }
+    void park_end(int id) {
+        if (M.empty()) return;
+        if (id < 0 || id >= (int) park_jobs.size() || !park_jobs[(size_t) id].live.load(std::memory_order_acquire))
+            return;
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            prev = M.front().id;
+        }
+        ParkJob& j = park_jobs[(size_t) id];
+        for (size_t mi = 0; mi < M.size(); ++mi) {
+            cudaSetDevice(M[mi].id);
+            if (mi < j.park_s.size() && j.park_s[mi] != nullptr) cudaStreamSynchronize(j.park_s[mi]);
+        }
+        cudaSetDevice(prev);
+        j.n = 0;
+        j.dst = nullptr;
+        j.bytes = 0;
+        j.plans.clear();
+        j.live.store(false, std::memory_order_release);   // (last: the slot reads free only once it is wholly
+                                                          //  empty, so a park_begin beside this worker cannot
+                                                          //  take a half-torn job)
+    }
 };
 
 TpEngine::TpEngine() : p(new Impl) {}
@@ -2912,5 +3502,22 @@ bool TpEngine::encode_image(const uint8_t* rgb, int width, int height, std::vect
     return p->vis->encode(rgb, width, height, rows, err);
 }
 void TpEngine::set_images(std::vector<Model::Image> images) { p->imgs = std::move(images); }
+
+// ---- (bl5) the conversation's state: the same .bin and park trio as the layer-split path - the members'
+// head shards gathered into the file's full rows (Impl's state_plan / rows_io_tp, mm3_state_gate.hpp's
+// tp_gather_row / tp_scatter_row).  Model's state_save / state_load / park_* / state_id forward here when
+// the tensor-parallel path is loaded (mm3_model.cu).
+bool TpEngine::state_save(int n, std::FILE* f, std::string& err) { return p->state_save(n, f, err); }
+bool TpEngine::state_load(int n, std::FILE* f, std::string& err, int n_file) {
+    return p->state_load(n, f, err, n_file);
+}
+std::string TpEngine::state_id() const { return p->state_id(); }
+size_t TpEngine::park_bytes(int n) const { return p->park_bytes(n); }
+int TpEngine::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
+    return p->park_begin(n, dst, bytes, err);
+}
+bool TpEngine::park_capture(int id, std::string& err) { return p->park_capture(id, err); }
+bool TpEngine::park_write(int id, std::FILE* f, std::string& err) { return p->park_write(id, f, err); }
+void TpEngine::park_end(int id) { p->park_end(id); }
 
 }  // namespace mm3

@@ -389,6 +389,60 @@ int main() {
         check(cache.put(std::move(no_cp)) && cache.parked_prefix_tokens({1, 2, 3, 9}, {}, {}, true) == 0,
               "an entry without checkpoints is never reported");
     }
+    {   // The looped adapter's execution-mode key: a parked conversation and the retained K/V are offered only to
+        // a request running the same mode (loop_passes / the loop config), never across modes.
+        auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
+        {
+            auto s = image({1, 2, 3});
+            s.loop_key = 7;
+            ConversationCheckpoint c;
+            c.ids = {1, 2};
+            s.checkpoints.push_back(c);
+            ConversationCache cache(4096, 4);
+            check(cache.put(std::move(s)), "park a looped conversation");
+            check(cache.best(std::vector<int64_t>{1, 2, 9, 4}, {}, true).tokens == 0,
+                  "a stock request does not match a looped conversation");
+            auto m = cache.best(std::vector<int64_t>{1, 2, 9, 4}, {}, true, false, 7);
+            check(m.tokens == 2 && !m.live, "the same loop mode falls back to the looped checkpoint");
+            check(cache.best(a, {}, true).tokens == 0, "a stock request does not match the live state either");
+            check(cache.best(a, {}, true, false, 7).tokens == 3, "the same loop mode matches the live prefix");
+            check(cache.best(a, {}, true, false, 8).tokens == 0, "another loop mode matches nothing");
+        }
+        {
+            const std::vector<int32_t> live_ids = {1, 2, 3, 4, 60, 70};
+            const std::vector<ConversationCheckpoint> chain = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 60})};
+            SavedConversation same = image({1, 2, 3, 4, 60, 70});
+            same.checkpoints = chain;
+            same.loop_key = 7;
+            ConversationCache cache(1 << 20, 8);
+            check(cache.put(std::move(same)), "park a looped conversation with a checkpoint chain");
+            check(cache.parked_prefix_tokens(live_ids, {}, chain, true) == 0,
+                  "a stock outgoing state supersedes nothing looped");
+            check(cache.parked_prefix_tokens(live_ids, {}, chain, true, 7) == 5,
+                  "the looped outgoing state supersedes the looped entry");
+            check(cache.drop_superseded(live_ids, {}, chain, true, 7) == 1,
+                  "drop_superseded removes it for the same mode only");
+            check(cache.size() == 0, "the entry is gone");
+        }
+        {
+            auto kv = [](size_t n) {
+                std::vector<ConversationKv> v(1);
+                v[0].k.resize(n, 1);
+                return v;
+            };
+            const std::vector<int32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8};
+            ConversationCache cache(1 << 20, 4);
+            cache.retain(kv(500), 8, {}, ids, 7);
+            check(cache.take_reuse_for(ids).unchanged_tokens == 0,
+                  "retained looped K/V is refused for a stock park");
+            cache.retain(kv(500), 8, {}, ids);
+            check(cache.take_reuse_for(ids, 7).unchanged_tokens == 0,
+                  "retained stock K/V is refused for a looped park");
+            cache.retain(kv(500), 8, {}, ids, 7);
+            check(cache.take_reuse_for(ids, 7).unchanged_tokens == 8,
+                  "the matching loop mode reuses the retained K/V");
+        }
+    }
     {
         // borrowing: a NEW conversation that starts with a checkpoint inside a parked one (a sibling subagent with
         // the same system prompt and tools) restores from it and leaves it parked; the same conversation going on

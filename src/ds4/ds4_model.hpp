@@ -275,6 +275,11 @@ public:
     /// Stop does, but keeps the chunks read - feed() / feed_mark() return true having taken fed() of their tokens (the
     /// rest a later feed's; feed_mark's checkpoint then not kept).  Not on a run that goes layer by layer.
     void set_yield(std::function<bool()> f);
+    /// SAGUARO_DS4_LAYER_YIELD=N (one GPU, opt-in): while a run of chunks goes through the layers and `wants` is true, the
+    /// chunk waits after every N-th layer and `run` (the main thread: the other conversations' round of tokens) goes
+    /// between, then the chunk goes on.  `run` must leave the bound conversation as it found it and start no run of chunks
+    /// (the device's thread waits in this one).  nullptr: off.
+    void set_between(std::function<bool()> wants, std::function<void()> run);
     int fed() const;   // the tokens the last feed() / feed_mark() took (all of them unless a yield)
     /// A request starts (before its prompt): DISK_SKIP_AUTO may switch back on here, never mid-answer.
     void begin_request();
@@ -424,6 +429,12 @@ public:
     /// What a saved conversation must match: this engine's version, this model's geometry and files and the drafter's
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
+
+    /// (SAGUARO_DS4_GRAPHS) graphs on or off from here on in this model, the window counter reset - the same-state
+    /// check (tools and the --graphs-check run): decode a stretch eager, slot_load back, decode it with the graphs
+    /// replaying, the two token streams must be one.  The environment's switch stays what it was: arming here only
+    /// opens what it allowed.
+    void graphs_arm(bool on);
 
     /// The vision tower: the token every position of an image's span carries (-1: no tower).
     int image_token() const;

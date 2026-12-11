@@ -429,5 +429,33 @@ class BuildPyCheckTools(unittest.TestCase):
         self.assertEqual(self.check(win=True, clang_cl=None, backend="hip"), "")
 
 
+class CheckFlowFamilyResolution(unittest.TestCase):
+    """The --check flow's family dict includes QWEN4 (and LING, MM3 for completeness), so --check --model Qwen4
+    resolves to "qwen4" and check_pc prints the clang-cl line for it."""
+
+    def test_qwen4_is_in_the_family_dict(self):
+        """The --check flow at saguaro.py:14728 resolves the family from the model name.  QWEN4 must be in the
+        dict so that --check --model Qwen4 resolves to "qwen4" (not "glm"), which triggers the clang-cl check."""
+        import inspect
+        source = inspect.getsource(maya)
+        # Find the --check flow's family dict (around line 14728)
+        check_flow_start = source.index("if a.check:")
+        check_flow_section = source[check_flow_start:check_flow_start + 2000]
+        # The dict should include QWEN4
+        self.assertIn("QWEN4: \"qwen4\"", check_flow_section,
+                      "The --check flow's family dict does not include QWEN4: --check --model Qwen4 would "
+                      "resolve to \"glm\" and not print the clang-cl line")
+
+    def test_ling_and_mm3_are_in_the_family_dict(self):
+        """LING and MM3 are also added for completeness (they don't need clang-cl, but the dict should match
+        choose_family's dict)."""
+        import inspect
+        source = inspect.getsource(maya)
+        check_flow_start = source.index("if a.check:")
+        check_flow_section = source[check_flow_start:check_flow_start + 2000]
+        self.assertIn("LING: \"ling\"", check_flow_section)
+        self.assertIn("MM3: \"minimax\"", check_flow_section)
+
+
 if __name__ == "__main__":
     unittest.main()

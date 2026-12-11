@@ -34,10 +34,10 @@ namespace maya::core {
 // ask for it - CMakeLists.txt's HIP branches).  The HIP grows keep the shape the RX 9070 XT accepted for Hy4 in
 // 1.2.6 (src/hy4/hy4_model.cu's G15 / G16 card fixes, the same rules ik2's card rows proved): whole 2 MiB granule
 // steps (glmfast::glm_hip_alloc_step), a reservation taken at alignment 0, one allocation per grow mapped at its
-// own offset, the access grant over the whole backed prefix from a reservation's base where the bytes below the
-// grow really are backed (a prefix grant may not name unmapped VA), that grow's own span otherwise (ik2's / QFN's
-// run form, handles kept until the give-back - the 12-02 card check's refused abutting grant was the pair hy4
-// released at the map), the fresh granule zeroed before any kernel names it (hy4's HIP rule: what a fresh page
+// own offset, the access grant over that grow's OWN newly mapped span in chunks of at most 32 granules (k4b: the
+// 12-05 card batch's whole-prefix grant - G16's shape here - was not applied past ~58 mappings on the RX 9070 XT,
+// so every grow now grants its own span, ik2's card-batch-6 / QFN's commit_run shape, handles kept until the
+// give-back), the fresh granule zeroed before any kernel names it (hy4's HIP rule: what a fresh page
 // holds is nobody's promise), one hipMemUnmap per allocation at the give-back (on ROCm one mapping IS one
 // allocation - a span across mappings comes back whole, refused), and every refusal named by its HIP call and
 // code in the err (ik2's card-row rule: a VMM-API refusal leaves the runtime's last error clean).  Where a HIP
@@ -189,16 +189,25 @@ size_t vmm_granule(int dev) {
     hipGetLastError();
     return step;
 }
+// (k4) SAGUARO_GLM_VMM_DEBUG: say every reservation's base and size as it is taken.  A dmesg amdgpu page
+// fault names the address it faulted on; with the reservation lines an address maps onto the reservation
+// that owns it (and onto the granule the engine log's refusal lines name by offset) - which is what the
+// 12-05 start's "hipMemMap refused: hip 700" needed to be pinned to a caller.  The WIP 68e076fc6 probe
+// printed this line to answer exactly that; it ships as the permanent diagnostic.
+bool vmm_debug() {
+    static const bool on = getenv("SAGUARO_GLM_VMM_DEBUG") != nullptr;
+    return on;
+}
 // the primitives the shared bodies call - ROCm's.  A reservation at alignment 0 (ik2's card row: a
 // recommended-aligned reservation lands its offset-0 step and nothing past it; QFN has always asked 0); one
-// allocation per grow mapped whole at its own offset; the grant prefix-first from the reservation's base when
-// the grow really extends the backed prefix (from_base), this grow's own span otherwise, with hy4's form
-// learning if a driver takes the other one; fresh granules zeroed before a kernel can name them (blocking
-// memset, hy4's rule: the grow runs ahead of every launch that names these positions); the handle KEPT until
-// the give-back (QFN's proven pairing for run/span grants on this card - hy4's refused 12-02 grant abutted a
-// mapping whose handle it had already released).
+// allocation per grow mapped whole at its own offset; the grant over this grow's OWN newly mapped span in chunks
+// of at most 32 granules (k4b: prefix-first from the reservation's base - G16's shape here - was the 12-05
+// wall, a whole-prefix grant not applied past ~58 mappings; from_base is taken and not used, as on CUDA);
+// fresh granules zeroed before a kernel can name them (blocking memset, hy4's rule: the grow runs ahead of
+// every launch that names these positions); the handle KEPT until the give-back (QFN's proven pairing for
+// run/span grants on this card - hy4's refused 12-02 grant abutted a mapping whose handle it had already
+// released).
 uintptr_t vmm_reserve(int dev, size_t va, size_t gran, std::string& why) {
-    (void) dev;    // (HIP binds the device at hipMemCreate; the range itself is deviceless)
     (void) gran;   // (alignment 0: the proven shape, whatever the granule)
     hipDeviceptr_t p = 0;
     const int rc = hipMemAddressReserve(&p, va, 0, 0, 0);
@@ -207,6 +216,9 @@ uintptr_t vmm_reserve(int dev, size_t va, size_t gran, std::string& why) {
         hipGetLastError();
         return 0;
     }
+    if (vmm_debug())
+        std::fprintf(stderr, "glm elastic: HIP%d: reservation of %llu MiB at %p (SAGUARO_GLM_VMM_DEBUG)\n", dev,
+                     (unsigned long long) (va >> 20), (void*) p);
     return (uintptr_t) p;
 }
 void vmm_addr_free(uintptr_t p, size_t va) {
@@ -216,9 +228,9 @@ bool vmm_back(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
               std::vector<unsigned long long>& hs, bool from_base, std::string& why) {
     // one hipMemCreate / hipMemMap PER GRANULE mapped at its own offset (ik2's batch 6 rule: on ROCm one
     // mapping IS one allocation and memory comes back only in whole allocations - so this call's granules and
-    // the give-back's unmaps are the same units; hy4's grows and QFN's chunks are the same shape), then ONE
-    // access grant over the freshly mapped run (ik2's map_units), then the memset, then the handles ride in hs
-    // until vmm_unback takes the granules down again.
+    // the give-back's unmaps are the same units; hy4's grows and QFN's chunks are the same shape), then the
+    // access grant over this call's freshly mapped span (glmfast::glm_vmm_grant_plan, chunked at 32 granules -
+    // k4b), then the memset, then the handles ride in hs until vmm_unback takes the granules down again.
     hipMemAllocationProp p{};
     p.type = hipMemAllocationTypePinned;
     p.location.type = hipMemLocationTypeDevice;
@@ -257,49 +269,28 @@ bool vmm_back(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
     a.location.type = hipMemLocationTypeDevice;
     a.location.id = dev;
     a.flags = hipMemAccessFlagsProtReadWrite;
-    // (G16) the grant forms, hy4's learning kept per process: a grow is O(log) a conversation, and the retry
-    // bounds the cost wherever two AMD cards in one run ever disagree.  A prefix grant over a grow that does NOT
-    // extend the backed prefix would name unmapped VA between the base and the grow - no card has ever been
-    // asked that, and both APIs document the range's bytes as needing a mapping: those grows only ever see the
-    // span form (ik2 / QFN's proven run shape, handles kept).
-    static std::atomic<int> g_form{0};   // 0: prefix first, 1: grow's span first
-    int rc1 = hipSuccess, rc2 = hipSuccess;
-    bool tried2 = false;
-    if (from_base) {
-        if (g_form.load(std::memory_order_relaxed) == 0 || off == 0) {
-            rc1 = hipMemSetAccess((hipDeviceptr_t) base, off + bytes, &a, 1);
-            if (rc1 != hipSuccess) {
-                rc2 = hipMemSetAccess((hipDeviceptr_t) ((char*) base + off), bytes, &a, 1);
-                tried2 = true;
-            }
-        } else {
-            rc1 = hipMemSetAccess((hipDeviceptr_t) ((char*) base + off), bytes, &a, 1);
-            if (rc1 != hipSuccess) {
-                rc2 = hipMemSetAccess((hipDeviceptr_t) base, off + bytes, &a, 1);
-                tried2 = true;
-            }
+    // (k4b) the grant is this grow's OWN newly mapped span, cut into chunks of at most
+    // glmfast::kGlmVmmGrantChunkGranules granules - never the whole backed prefix.  The 12-05 card batch hung
+    // every GLM start at the expert pool's ~58th granule: the one whole-prefix hipMemSetAccess over 58 mappings
+    // answered hipSuccess but was not applied past some count on this ROCm, so the high granules never got their
+    // access and the zeroing fill that named one spun (GPU 100%, no fault, no hip 700, dmesg quiet).  Granting
+    // the grow's own span is the shape ik2's card-batch-6 and QFN's commit_run proved on this card and the CUDA
+    // branch has always used; the chunk cap keeps a single large grow (the elastic state's fixed part) off the
+    // same wall.  from_base is taken and not used - every grow now grants its own span, abutting the base or
+    // behind a gap alike - as the CUDA branch's vmm_back already does.
+    (void) from_base;
+    int rc1 = hipSuccess;
+    glmfast::GlmVmmGrantRange failed{};
+    for (const glmfast::GlmVmmGrantRange& g : glmfast::glm_vmm_grant_plan(off, bytes, gran)) {
+        const int rc = hipMemSetAccess((hipDeviceptr_t) ((char*) base + g.off), g.bytes, &a, 1);
+        if (rc != hipSuccess) {
+            rc1 = rc;
+            failed = g;
+            break;
         }
-    } else {
-        rc1 = hipMemSetAccess((hipDeviceptr_t) ((char*) base + off), bytes, &a, 1);
     }
-    const bool granted = rc1 == hipSuccess || (tried2 && rc2 == hipSuccess);
-    if (granted && rc1 != hipSuccess) {   // (the other form is the one this driver takes: remember, say once)
-        g_form.store(off == 0 ? 0 : (g_form.load(std::memory_order_relaxed) == 0 ? 1 : 0), std::memory_order_relaxed);
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true))
-            std::fprintf(stderr, "glm elastic: HIP%d: hipMemSetAccess took the %s grant (the other said hip %d); "
-                         "later grows ask it first\n", dev, g_form.load(std::memory_order_relaxed) == 1 ?
-                         "grow's span" : "whole backed prefix", rc1);
-    }
-    if (!granted) {
-        hip_why(why, from_base && g_form.load(std::memory_order_relaxed) == 0 ? "hipMemSetAccess on the whole backed prefix"
-                                                                              : "hipMemSetAccess on the grow's span",
-                rc1, from_base ? off + bytes : bytes, from_base ? 0 : off);
-        if (tried2) {
-            std::string w2;
-            hip_why(w2, "and on the other grant form", rc2, from_base ? bytes : off + bytes, from_base ? off : 0);
-            why += ", " + w2;
-        }
+    if (rc1 != hipSuccess) {
+        hip_why(why, "hipMemSetAccess on the grow's span", rc1, failed.bytes, failed.off);
         hipGetLastError();
         roll_back();
         return false;
@@ -312,6 +303,21 @@ bool vmm_back(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
     const int ms = hipMemset((char*) base + off, 0, bytes);
     if (ms != hipSuccess) {
         hip_why(why, "hipMemset after the map", ms, bytes, off);
+        hipGetLastError();
+        roll_back();
+        return false;
+    }
+    // (k4) the fill is this granule's last device op and the next vmm_back call's first VMM call sits right
+    // behind it: a fill whose page fault the driver processes late poisons the context and surfaces as a
+    // hip 700 at a LATER call's hipMemMap - the 12-05 start's "hipMemMap refused: hip 700" in the expert
+    // pool, with the amdgpu fault in dmesg and nothing between the two naming a caller.  Wait the fill out
+    // HERE, so a failure - if it has one - is this granule's own refusal, named at its own offset and rolled
+    // back, and the grow stops where the fault is; where hipMemset already blocks this is a no-op wait on an
+    // idle device (one per granule, the same order as the grant and the memset around it).  The WIP 68e076fc6
+    // probe synced here to catch exactly this; it ships as the guard.
+    const int sy = hipDeviceSynchronize();
+    if (sy != hipSuccess) {
+        hip_why(why, "hipDeviceSynchronize after the zeroing fill", sy, bytes, off);
         hipGetLastError();
         roll_back();
         return false;
@@ -349,7 +355,8 @@ struct Glm5Model::Elastic {
     struct Grow {
         size_t off = 0, cap = 0, backed = 0;   // bytes: where in the reservation, how many it may take, backed now
         double bpt = 0;                        // bytes a position
-        bool prefix = false;                   // the region abuts the backed fixed part: its grows extend the prefix
+        bool prefix = false;                   // the region abuts the backed fixed part (a layout marker; the k4b
+                                               //  grant no longer branches on it - every grow grants its own span)
         // (G21) the streamed layout's VRAM ring: one latent region a DSA layer, `page` positions a slot.  Its
         // backed prefix is the resolve's sweep cap (ctl[kKvCtlBacked]); the ring steps like the other regions.
         bool ring = false;
@@ -412,9 +419,9 @@ struct Glm5Model::ElPool {
         Layer& y = L[(size_t) il];
         const size_t end = std::min(y.h.size() * gran, ((size_t) slots * y.stride + gran - 1) / gran * gran);
         size_t added = 0;
-        const bool from_base = y.off == 0;   // (the first layer extends the reservation's backed prefix; the
-                                             //  others' granules grow behind gaps other layers may not have
-                                             //  filled yet, and take ik2's / QFN's span grant form on HIP)
+        const bool from_base = y.off == 0;   // (k4b: passed to vmm_back for the signature, as the CUDA branch's
+                                             //  caller does - the HIP grant no longer branches on it, every grow
+                                             //  granting its own span; the first layer still starts at the base)
         while (y.mapped < end) {
             std::string why;
             std::vector<unsigned long long> one;
@@ -533,7 +540,11 @@ bool Glm5Model::pool_give(size_t bytes, std::string& err) {
             }
         }
         if (best < 0) {
-            err = "glm elastic: CUDA" + std::to_string(dev_) + " no expert slots left to give a context";
+            // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the refusal says what it held -
+            // the bytes asked, the bytes the pool gave, and the floor it kept (a route's experts and the spares)
+            err = "glm elastic: CUDA" + std::to_string(dev_) + " no expert slots left to give a context (" +
+                  std::to_string(bytes >> 20) + " MiB asked, " + std::to_string(got >> 20) + " MiB given, floor: " +
+                  std::to_string(floor_slots) + " slots a layer: a route's experts and the spares)";
             return false;
         }
         const int lo = elp_->L[(size_t) best].live - bj, hi = elp_->L[(size_t) best].live;
@@ -762,9 +773,9 @@ bool Glm5Model::el_create(int64_t ctx, SeqCtx& c, std::string& err, bool back_fi
         r.off = (size_t) gr[0];
         r.cap = (size_t) gr[1];
         r.bpt = gr[2];
-        // (the HIP grant shape: a region that abuts the backed fixed part extends the reservation's contiguous
-        //  backed prefix and is granted from its base (hy4's G16 form); later regions sit behind gaps that are
-        //  still address space only, and their granules take the grow-span form instead)
+        // (k4b: `prefix` records that the region abuts the backed fixed part - a layout marker now.  The grant no
+        //  longer branches on it: every grow grants its own newly mapped span in chunks (vmm_back), abutting the
+        //  base or behind a gap alike, so the old G16 prefix-vs-span split is gone with the 12-05 wall)
         r.prefix = gi == 0 && r.off == fixed;
         if (gr[3] != 0.0) {   // (G21) a streamed ring region: slots of the indexer's pool, ctl[kKvCtlBacked]'s count
             r.ring = true;

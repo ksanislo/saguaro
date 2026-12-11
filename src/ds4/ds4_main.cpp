@@ -2,6 +2,7 @@
 //
 //   maya-ds4 --pack <model>/maya-ds4 --ids 0,128803,... --n 16          greedy tokens after the ids
 //   maya-ds4 --pack ... --ids ... --dump-logits out.f32                every position's logits (the oracle's check)
+//   maya-ds4 --pack ... --ids ... --graphs-check 64 [--n 0]            the same-state graphs check (SAGUARO_DS4_GRAPHS)
 //   maya-ds4 --pack ... --serve                                       Maya's engine protocol on stdin / stdout
 //
 // --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop pause
@@ -2879,14 +2880,26 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         // the next `piece` tokens of its prompt into its conversation (a STOP ends it here, its DONE written); `yield`:
         // the piece ends early at a chunk the model reaches once a line is waiting
+        // (DS4_LAYER_YIELD: the running answers' round between a chunk's layers - round_turn, set below it; the model
+        //  calls it only with the setting on)
+        std::function<void()> between_round;
         const auto read_turn = [&](Act& a, size_t piece, bool yield) {
             bind(a.seq);
             const long long rid = a.r.rid;
             if (yield) m.set_yield([&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; });
+            // (the round binds the answers' conversations: this one bound again before the chunk goes on)
+            m.set_between([&] { return std::any_of(acts.begin(), acts.end(), [](const std::unique_ptr<Act>& p) {
+                                  return !p->reading && !p->done;
+                              }); },
+                          [&, s = a.seq] {
+                              between_round();
+                              bind(s);
+                          });
             const bool read =
                 prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); },
                              [&in, rid] { return in.paused(rid); }, a.P, piece);
             m.set_yield(nullptr);
+            m.set_between(nullptr, nullptr);
             if (!read) {
                 a.ended = a.done = true;
                 return;
@@ -3618,6 +3631,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
             }
         };
+        between_round = round_turn;
         // the next prompt in line reads a piece (its first token picked once it is all read), then goes to the back.
         // Alone - no other prompt read, no answer running - the rest of it in one run, the pipeline full throughout,
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
@@ -4748,6 +4762,123 @@ int check_parts(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
     return same_last && same_again && same_toks ? 0 : 1;
 }
 
+// --yield-check (tests, with --parallel N and DS4_LAYER_YIELD): the --ids prompt read in conversation 0 alone (its
+// last row's logits), and conversations 1..N-1 - the --ids prompt's first 64 + 8 i tokens each - n greedy tokens alone;
+// then the answers started again and the prompt read again with Model::set_between stepping them (step_multi) in every
+// pause between a chunk's layers, the rest of their tokens after it.  The read's logits must be the same bit for bit;
+// the answers' rows are counted as --multi-check's are (with borrowed slots the experts under the chunk's buffers are
+// on the CPU lane during a round, so their last bits can follow it).  --no-expert-cache keeps the experts where the
+// load put them in both passes.
+int check_yield(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
+    const int N = m.seq_count(), V = m.vocab(), A = N - 1;
+    std::string err;
+    const auto fail = [&](const char* what) {
+        std::fprintf(stderr, "yield check: %s: %s\n", what, err.empty() ? "no logits" : err.c_str());
+        return 1;
+    };
+    const auto read = [&](int i, const std::vector<int>& p) -> bool {
+        m.seq_bind(i);
+        m.reset();
+        for (size_t done = 0; done < p.size();) {
+            const size_t k = std::min<size_t>((size_t) m.feed_unit(), p.size() - done);
+            if (!m.feed(p.data() + done, (int) k, done + k == p.size() ? 1 : 0, err)) return false;
+            done += k;
+        }
+        return true;
+    };
+    std::vector<std::vector<int>> asks((size_t) A);
+    for (int a = 0; a < A; ++a)
+        asks[(size_t) a].assign(ids.begin(), ids.begin() + (long) std::min(ids.size(), (size_t) (64 + 8 * a)));
+    std::vector<float> lg, read_alone;
+    if (!read(0, ids) || !m.logits(read_alone)) return fail("the read alone");
+    std::vector<std::vector<int>> alone((size_t) A), together((size_t) A);
+    std::vector<std::vector<std::vector<float>>> lg_alone((size_t) A);
+    for (int a = 0; a < A; ++a) {
+        if (!read(a + 1, asks[(size_t) a])) return fail("an answer's prompt");
+        int tok = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+        alone[(size_t) a].push_back(tok);
+        for (int k = 1; k < n; ++k) {
+            if (!m.step(tok, true, err) || !m.logits(lg)) return fail("an answer alone");
+            lg_alone[(size_t) a].push_back(lg);
+            tok = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+            alone[(size_t) a].push_back(tok);
+        }
+    }
+    for (int a = 0; a < A; ++a) {
+        if (!read(a + 1, asks[(size_t) a])) return fail("an answer's prompt");
+        together[(size_t) a].push_back(m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0));
+    }
+    long long rows = 0, same_rows = 0;
+    double max_d = 0;
+    // (a row is compared while its answer's tokens so far are all the ones alone: the same history - after a token
+    //  that differs, its logits are another context's; split_gap: at the first token that differs, its two logits' margins)
+    std::vector<char> same_so_far((size_t) A, 1);
+    std::vector<std::pair<float, float>> split_gap((size_t) A);
+    int rounds = 0, k_at = 1;   // (k_at: the answers' next token; rounds: the steps taken between a chunk's layers)
+    bool ok = true;
+    std::vector<int> sv((size_t) A), tv((size_t) A);
+    const auto round = [&]() -> bool {   // (one token each, as the server's round)
+        for (int a = 0; a < A; ++a) {
+            sv[(size_t) a] = a + 1;
+            tv[(size_t) a] = together[(size_t) a].back();
+        }
+        if (!m.step_multi(sv.data(), tv.data(), A, err) || !m.logits(lg) || lg.size() < (size_t) A * V) return false;
+        for (int a = 0; a < A; ++a) {
+            together[(size_t) a].push_back(m.sample_multi(a, 0.0f, 1.0f, 0, 0.0f, 0, 0));
+            if (!same_so_far[(size_t) a]) continue;
+            const float* x = lg_alone[(size_t) a][(size_t) k_at - 1].data();
+            const float* y = lg.data() + (size_t) a * V;
+            ++rows;
+            if (std::memcmp(x, y, (size_t) V * 4) == 0) ++same_rows;
+            else
+                for (int v = 0; v < V; ++v) max_d = std::max(max_d, (double) std::fabs(x[v] - y[v]));
+            const int ta = alone[(size_t) a][(size_t) k_at], tt = together[(size_t) a].back();
+            if (ta != tt) {   // (alone's pick against together's, in each pass's logits: how near a tie it was)
+                same_so_far[(size_t) a] = 0;
+                split_gap[(size_t) a] = {x[ta] - x[tt], y[tt] - y[ta]};
+            }
+        }
+        ++k_at;
+        return true;
+    };
+    m.set_between([&] { return ok && k_at < n; },
+                  [&] {
+                      ok = ok && round();
+                      if (ok) ++rounds;
+                      m.seq_bind(0);   // (the reading conversation bound again before the chunk goes on)
+                  });
+    std::vector<float> read_together;
+    const bool read_ok = read(0, ids) && m.logits(read_together);
+    m.set_between(nullptr, nullptr);
+    if (!read_ok) return fail("the read beside the answers");
+    if (!ok) return fail("a round between layers");
+    while (k_at < n)
+        if (!round()) return fail("an answer after the read");
+    const bool read_same = read_together.size() == read_alone.size() &&
+                           std::memcmp(read_alone.data(), read_together.data(), read_alone.size() * 4) == 0;
+    double read_d = 0;
+    if (!read_same && read_together.size() == read_alone.size())
+        for (size_t v = 0; v < read_alone.size(); ++v)
+            read_d = std::max(read_d, (double) std::fabs(read_alone[v] - read_together[v]));
+    bool tokens_same = true;
+    for (int a = 0; a < A; ++a) {
+        size_t d = 0;
+        while (d < alone[(size_t) a].size() && alone[(size_t) a][d] == together[(size_t) a][d]) ++d;
+        tokens_same = tokens_same && d == alone[(size_t) a].size();
+        if (d < alone[(size_t) a].size())
+            std::printf("yield check: answer %d differs from token %zu on (alone's pick ahead by %.3g there, the other's "
+                        "by %.3g in its own logits)\n", a + 1, d, split_gap[(size_t) a].first, split_gap[(size_t) a].second);
+    }
+    std::printf("yield check: a %zu-token read beside %d answers, %d of their tokens between its layers%s; the read's "
+                "logits %s; the answers' logits, while their tokens are the ones alone, bit for bit in %lld of %lld rows (max |d| "
+                "%.3g), their tokens the same: "
+                "%s\n", ids.size(), A, rounds, rounds == 0 ? " (none: DS4_LAYER_YIELD not set, or not used for this run)" : "",
+                read_same ? "the same bit for bit" : "DIFFER", same_rows, rows, max_d,
+                tokens_same ? "yes" : "no");
+    if (!read_same) std::printf("yield check: the read's logits differ by up to %.3g\n", read_d);
+    return read_same && rounds > 0 ? 0 : 1;
+}
+
 // --marks-check (tests): the --ids prompt with restore points at every whole chunk short of its end, read as the server
 // reads such a prompt - in one call that keeps them on the way (feed_marks) - and as it stopped at each before (feed()
 // up to it, mark() there, feed_mark() of the rest).  With the points on the chunks' bounds both reads take the same
@@ -5130,12 +5261,13 @@ int main(int argc, char** argv) {
     maya::ds4::Options o;
     std::string ids_s, dump, eos, ppl;   // (eos: --eos, else the pack's eos_token_id)
     int n = 0, window = 16, suffix_draft = 3;
+    int graphs_check = 0;   // (--graphs-check N: the same-state graphs check - decode N eager, restore, N replayed)
     bool spec = true;
     bool dspark_on_asked = false;   // (--dspark on given: a pack without drafter blocks is then told)
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
     unsigned long long cli_seed = 1;
     bool rewind_check = false;
-    bool serve_mode = false, multi_check = false, parts_check = false, marks_check = false, describe = false, dspark_set = false;
+    bool serve_mode = false, multi_check = false, yield_check = false, parts_check = false, marks_check = false, describe = false, dspark_set = false;
     std::string prof_run, prof_out, spec_eval_path;
     int sampler_n = 0;
     std::string images, enc_rgb, enc_out;
@@ -5235,6 +5367,7 @@ int main(int argc, char** argv) {
         else if (a == "--n") n = std::atoi(val("--n").c_str());
         else if (a == "--window") window = std::max(1, std::atoi(val("--window").c_str()));   // (> 16: the chunked prompt path)
         else if (a == "--dump-logits") dump = val("--dump-logits");
+        else if (a == "--graphs-check") graphs_check = std::max(1, std::atoi(val("--graphs-check").c_str()));
         else if (a == "--ppl") ppl = val("--ppl");
         else if (a == "--ablate") o.ablate = val("--ablate");
         else if (a == "--ablate-layer") o.ablate_layer = (int) num("--ablate-layer", 1, 4096, true);
@@ -5243,6 +5376,7 @@ int main(int argc, char** argv) {
         else if (a == "--parallel") o.seqs = (int) num("--parallel", 1, 8, true);   // (--serve: conversations at once)
         else if (a == "--multi-check") multi_check = true;   // (tests: --parallel's rows against each alone)
         else if (a == "--parts-check") parts_check = true;   // (tests: a prompt in parts against one call)
+        else if (a == "--yield-check") yield_check = true;   // (tests: a read paused between layers against it alone)
         else if (a == "--marks-check") marks_check = true;   // (tests: restore points kept in one read, or stopping at each)
         else if (a == "--rewind-check") rewind_check = true;   // (tests: rewind(p) against a read to p)
         else if (a == "--pack-info") describe = true;
@@ -5275,6 +5409,10 @@ int main(int argc, char** argv) {
     }
     if (parts_check && ids_s.empty()) {
         std::fprintf(stderr, "--parts-check needs --ids (a prompt of two chunks or more)\n");
+        return 2;
+    }
+    if (yield_check && (o.seqs < 2 || ids_s.empty())) {
+        std::fprintf(stderr, "--yield-check needs --parallel 2..8, --ids (a prompt of a chunk or more) and DS4_LAYER_YIELD\n");
         return 2;
     }
     if (multi_check && (o.seqs < 2 || ids_s.empty())) {
@@ -5327,6 +5465,17 @@ int main(int argc, char** argv) {
 #endif
     }
     o.vision_only = !enc_rgb.empty();
+    // (--graphs-check: the expert cache holds still for the check's length - a swap landing in or between the
+    //  two stretches changes the arithmetic an expert runs in (measured, TP2, eager against eager: with swaps
+    //  free the two stretches of one state diverge ~3 of 8 times, with the swap rule beyond every expert's heat
+    //  0 of 8) - the check compares engines, not placements.  Set here, before the engine reads the rule)
+    if (graphs_check > 0) {
+#if defined(_WIN32)
+        _putenv_s("SAGUARO_DS4_CACHE_MARGIN", "1e9");
+#else
+        setenv("SAGUARO_DS4_CACHE_MARGIN", "1e9", 1);
+#endif
+    }
     maya::ds4::Model m;
     std::string err;
     o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
@@ -5367,6 +5516,7 @@ int main(int argc, char** argv) {
     }
     if (multi_check) return check_multi(m, parse_ids(ids_s), std::max(2, n));
     if (parts_check) return check_parts(m, parse_ids(ids_s), std::max(2, n));
+    if (yield_check) return check_yield(m, parse_ids(ids_s), std::max(2, n));
     if (marks_check) return check_marks(m, parse_ids(ids_s), std::max(2, n));
     if (rewind_check) return check_rewind(m, parse_ids(ids_s), std::max(2, n));
     if (!ppl.empty()) {   // --ppl FILE: a line a sequence of ids (BOS + text), each in one forward, tokens 2.. scored
@@ -5512,6 +5662,101 @@ int main(int argc, char** argv) {
     const long long io0 = io_read_bytes();
     std::fprintf(stderr, "prompt's host time: layers %.0f ms, head wait %.0f, Engram waits %.0f, CPU lane %.0f\n",
                  s0.layer_ms - sp.layer_ms, s0.head_ms - sp.head_ms, s0.engram_ms - sp.engram_ms, s0.cpu_ms - sp.cpu_ms);
+    if (graphs_check > 0) {
+        // (--graphs-check N, the same-state graphs check: this base's prompt path is not deterministic across runs
+        // - measured, eager against eager, the FP16 GEMM experts of a multi-row prompt - so a replay is proven
+        // against a reference decoded from the very state it starts from: N greedy steps eager, the state
+        // slot_load'ed back, the same N steps with the graphs on, the two token streams one.  With
+        // SAGUARO_DS4_GRAPHS unset the second stretch runs eager too, and the check proves only itself; the first
+        // divergence, if any, says where)
+        std::vector<uint8_t> slot;
+        std::string cerr_;
+        // the expert cache settles first: its swaps move experts between the lane and the GPU as the heat builds,
+        // and a stretch whose cache moves under it compares placements, not engines - the warmup runs the check's
+        // own length once, discarded and eager, before the state is taken (so the replayed stretch captures its
+        // buckets fresh, too)
+        m.graphs_arm(false);
+        int wtok = -1;
+        for (int i = 0; i < graphs_check; ++i) {
+            if (wtok < 0) wtok = m.sample(0.0f, 1.0f, 1, 0.0f, cli_seed, 0);
+            if (wtok < 0 || !m.step(wtok, true, cerr_)) {
+                std::fprintf(stderr, "saguaro ds4: graphs check: the warmup failed: %s\n", cerr_.c_str());
+                return 1;
+            }
+            wtok = m.sample(0.0f, 1.0f, 1, 0.0f, cli_seed, 0);
+            if (wtok < 0) return 1;
+        }
+        const int64_t spos = m.pos();
+        if (m.slot_save(slot, cerr_) == 0) {
+            std::fprintf(stderr, "saguaro ds4: graphs check: the state would not save: %s\n", cerr_.c_str());
+            return 1;
+        }
+        // the state's own next token: the logits of its last position, taken now (a slot restores the conversation,
+        // not the logits buffer - sampling it after the load would read whatever the stretch before left there, and
+        // the two stretches would compare that staleness, not the engines).  Greedy's own rule, the largest score
+        // then the lowest index
+        std::vector<float> lg;
+        int tok0 = -1;
+        if (m.logits(lg)) {
+            float best = -1e30f;
+            for (size_t i = 0; i < lg.size(); ++i)
+                if (lg[i] > best) {
+                    best = lg[i];
+                    tok0 = (int) i;
+                }
+        }
+        if (tok0 < 0) {
+            std::fprintf(stderr, "saguaro ds4: graphs check: the state's logits would not read\n");
+            return 1;
+        }
+        unsigned long long sc = 0;
+        auto stretch = [&](std::vector<int>& toks_out) {
+            // the decode loop the run itself runs - the prompt lookup's rounds with their verify windows (a
+            // T=3 window's every replay), the resting steps (a T=1 window's), one after another: both stretches
+            // see the same proposals from the same state, and every kind of window the replay will ever meet
+            toks_out.clear();
+            int tok = tok0;   // (both stretches start from the state's own next token, not a sample)
+            if (tok < 0) return false;
+            std::vector<int> got;
+            for (;;) {
+                toks_out.push_back(tok);
+                if (tok == 1 || (int) toks_out.size() >= graphs_check) break;
+                if (got.empty()) {
+                    int off = 0, acc = 0;
+                    if (!round(m, tok, graphs_check - (int) toks_out.size(), true, o.dspark_conf, 0.0f, 1.0f, 1,
+                               0.0f, cli_seed, sc, got, off, acc, cerr_, -1.0f, lk.get(), nullptr)) {
+                        std::fprintf(stderr, "saguaro ds4: graphs check: a round failed: %s\n", cerr_.c_str());
+                        return false;
+                    }
+                    std::reverse(got.begin(), got.end());
+                }
+                tok = got.back();
+                got.pop_back();
+            }
+            return true;
+        };
+        m.graphs_arm(false);
+        std::vector<int> eager_toks;
+        if (!stretch(eager_toks)) return 1;
+        if (!m.slot_load(slot.data(), slot.size(), spos, cerr_)) {
+            std::fprintf(stderr, "saguaro ds4: graphs check: the state would not load back: %s\n", cerr_.c_str());
+            return 1;
+        }
+        m.graphs_arm(true);
+        std::vector<int> replayed_toks;
+        if (!stretch(replayed_toks)) return 1;
+        m.graphs_arm(false);
+        size_t at = 0;
+        while (at < eager_toks.size() && at < replayed_toks.size() && eager_toks[at] == replayed_toks[at]) ++at;
+        const bool same = at == eager_toks.size() && at == replayed_toks.size();
+        std::string verdict = same ? std::string("eager and replayed identical")
+                                   : "DIVERGED: first at " + std::to_string(at) + ", eager " +
+                                         std::to_string(at < eager_toks.size() ? eager_toks[at] : -1) + ", replayed " +
+                                         std::to_string(at < replayed_toks.size() ? replayed_toks[at] : -1);
+        std::fprintf(stderr, "graphs check: %s (%zu tokens)\n", verdict.c_str(), at);
+        std::printf("GC %s %zu %zu\n", same ? "IDENTICAL" : "DIVERGED", eager_toks.size(), replayed_toks.size());
+        std::fflush(stdout);
+    }
     const bool prof = std::getenv("SAGUARO_DS4_PROFILE") != nullptr;   // (nsys --capture-range=cudaProfilerApi: the decode alone)
     if (prof && rep == reps - 1) cudaProfilerStart();   // (the last pass)
     std::vector<int> out;

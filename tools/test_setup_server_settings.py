@@ -34,7 +34,9 @@ class InheritServerSettings(unittest.TestCase):
         """set_up with _set_up replaced by one that writes `cfg` (what a model's setup step writes)."""
         def fake(a, prev):
             p = self.root / name
-            p.write_text(json.dumps(cfg), encoding="utf-8")
+            # ("exe": what a model's setup step really writes - the 1.3.6 list rule (a json carrying neither the
+            # engine nor its arguments is no config) is how a setup again finds the config to keep settings from)
+            p.write_text(json.dumps({"exe": str(self.root / "saguaro-engine"), **cfg}), encoding="utf-8")
             return p
         with patch.object(maya, "_set_up", side_effect=fake):
             return maya.read_json(maya.set_up(self.a, {}))
@@ -56,7 +58,9 @@ class InheritServerSettings(unittest.TestCase):
 
     def test_a_setup_again_keeps_its_own_and_the_models_effort(self):
         self.put("saguaro-glm.json", {"host": "0.0.0.0", "api_key": "other", "reasoning_effort": "low"}, 0)
-        self.put("saguaro-q.json", {"api_key": "mine", "idle_unload_s": 300, "port": 8085, "reasoning_effort": "max"}, 100)
+        self.put("saguaro-q.json", {"exe": str(self.root / "saguaro-engine"), "api_key": "mine", "idle_unload_s": 300,
+                                    "port": 8085, "reasoning_effort": "max"}, 100)   # ("exe": the 1.3.6 list rule -
+                                                                                      # a config carries the engine)
         cfg = self.setup_writes("saguaro-q.json", {"port": 8080, "reasoning_effort": "high"})
         self.assertEqual((cfg["api_key"], cfg["idle_unload_s"], cfg["port"]), ("mine", 300, 8085))
         self.assertNotIn("host", cfg)                                # (its own config had none: not the others')
@@ -65,19 +69,21 @@ class InheritServerSettings(unittest.TestCase):
     def test_a_setup_again_keeps_a_hand_set_effort_the_setup_reset(self):
         """The 1.2.11 deploy bug: a setup again wrote the model default over a hand-set effort (mortar's "xhigh")."""
         self.put("saguaro-glm.json", {"host": "0.0.0.0", "reasoning_effort": "high"}, 0)   # (most recent: ignored)
-        self.put("saguaro-mortar.json", {"api_key": "m", "reasoning_effort": "xhigh"}, 100)
+        self.put("saguaro-mortar.json", {"exe": str(self.root / "saguaro-engine"),   # ("exe": the 1.3.6 list rule)
+                                         "api_key": "m", "reasoning_effort": "xhigh"}, 100)
         cfg = self.setup_writes("saguaro-mortar.json", {"reasoning_effort": "high"})       # (the model default)
         self.assertEqual(cfg["reasoning_effort"], "xhigh")
 
     def test_given_options_win(self):
-        self.put("saguaro-glm.json", {"host": "0.0.0.0", "api_key": "k", "port": 8090})
+        self.put("saguaro-glm.json", {"exe": str(self.root / "saguaro-engine"), "host": "0.0.0.0",
+                                      "api_key": "k", "port": 8090})   # ("exe": the 1.3.6 list rule)
         self.a.port = 9000
         cfg = self.setup_writes("saguaro-new.json", {"port": 9000, "host": "127.0.0.1"})
         self.assertEqual((cfg["port"], cfg["host"], cfg["api_key"]), (9000, "127.0.0.1", "k"))
 
     def test_first_install_changes_nothing(self):
         cfg = self.setup_writes("saguaro-new.json", {"port": 8080, "reasoning_effort": "high"})
-        self.assertEqual(cfg, {"port": 8080, "reasoning_effort": "high"})
+        self.assertEqual(cfg, {"exe": str(self.root / "saguaro-engine"), "port": 8080, "reasoning_effort": "high"})
 
     def test_allow_and_idle_unload_flags_are_written_and_kept(self):
         """--allow / --idle-unload: written into the config, kept by a setup again without them."""
@@ -93,7 +99,8 @@ class InheritServerSettings(unittest.TestCase):
         self.assertEqual(cfg["idle_unload_s"], 0)
 
     def test_flags_win_over_the_kept_settings(self):
-        self.put("saguaro-q.json", {"allow": ["10.0.0.0/8"], "idle_unload_s": 300}, 100)
+        self.put("saguaro-q.json", {"exe": str(self.root / "saguaro-engine"),   # ("exe": the 1.3.6 list rule)
+                                    "allow": ["10.0.0.0/8"], "idle_unload_s": 300}, 100)
         self.a.idle_unload = 1.5
         cfg = self.setup_writes("saguaro-q.json", {"port": 8080})
         self.assertEqual((cfg["allow"], cfg["idle_unload_s"]), (["10.0.0.0/8"], 1.5))

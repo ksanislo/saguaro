@@ -54,7 +54,11 @@ It first asks which model to set up:
   sources and checks every file against its pinned size (and, once downloaded, its sha256: `tools/ds4/download.json`, `download-3.5bpw.json`);
   `--model-dir DIR` uses files you already have; the pack is `DIR/maya-ds4/` (`tools/ds4/pack.py`, about a minute);
   pictures need nothing more - the model's own vision tower runs in the engine; the config is `saguaro-ds4.json`, with
-  tensor parallel across pairs of equal GPUs (`--tp 2`). The engine balances its own layer split; `./saguaro.sh --calibrate`
+  tensor parallel across pairs of equal GPUs (`--tp 2`). On two or more NVIDIA cards a GGUF quant's setup also writes
+  expert-parallel decode: `SAGUARO_DS4_EP=1`, the cards chosen paired in `SAGUARO_DS4_EP_PAIRS` - each card keeps a
+  pool of its partner's layers' hottest CPU-lane experts and computes them for it on decode (4x T4: solo 12 -> 23
+  tok/s, four chats 16.9 -> 31; [SETTINGS.md](SETTINGS.md#deepseek-the-pcie-lane)); one card or AMD: not written.
+  The engine balances its own layer split; `./saguaro.sh --calibrate`
   (not offered by the setup) measures each `--tp` that groups your GPUs differently and fewer CPU threads, an engine
   start each (about an hour on 9 GPUs), and keeps the fastest answers whose long prompts still read at 60% of the
   config's own `--tp`'s speed; a setting the engine does not start with is left out (`tools/calibrate_ds4_tp.py`; the
@@ -155,7 +159,9 @@ It first asks which model to set up:
   on Apple Silicon `--backend metal` sets it up too, in the two quants whose experts stream from the SSD
   (GSQ-RCO IQ3_S and UD-Q4_K_XL, a context of 16384 to 262144, no pictures and no draft layer there -
   [METAL.md](METAL.md)).
-  NVIDIA from Pascal on (compute capability 6.1: a Tesla P40 is what it is measured on): one GPU of 16 GB or more, or up
+  NVIDIA from Pascal on (compute capability 6.0 and newer: a Tesla P40 is what it is measured on; a Tesla P100 (6.0)
+  gets its own FP16 kernels but has not run it for us yet - the setup says so loudly, [P100-TESTING.md](P100-TESTING.md)
+  is how to test it), the same for Qwen4: one GPU of 16 GB or more, or up
   to four equal ones taking the 48
   layers in turn (`--gpus A,B,C,D`; four "16 GB" sm_75 cards get the live 4x Tesla T4 server's own split); AMD: one
   RDNA 3 / 4 GPU of 16 GB or more, an APU not yet. `--check` prints the layout it would write for your cards, or the
@@ -384,7 +390,7 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
 | `--vision-dir FOLDER` | GLM-5.3-Flash: the folder with the vision encoder's files (`mmproj-GLM-5.3-Flash-F16.gguf`, `GLM-5.3-Flash-vocab.gguf`) when they are not in `<model folder>/vision`, the model folder or the folder above it |
 | `--llama-dir DIR` | a llama.cpp checkout at the pinned commit, instead of downloading its source |
 | `--report` | write `saguaro-report.txt`: this PC, the setup and the engine's log lines a bug report needs |
-| `--bench` | a standard speed test of the installed model, with Saguaro stopped: one warm-up answer, three answers of 256 tokens (greedy, thinking off), 2K and 8K prompts 3 times each, and (`--bench-parallel on`, the default) 1, 2 and 4 2K prompts at once; writes `saguaro-bench.txt` and `saguaro-bench.json`. `--bench-smoke`: two short answers only (does it load and answer). `--compare BUILD` (a Saguaro folder or a git ref) alternates another build on the same files, `--bench-rounds N` (2) times each. `--bench-wait MIN` (10) waits for a quiet machine; `--bench-lock-ok` accepts a GPU lock you hold; `--bench-tokens FILE` saves the greedy tokens; `--bench-text-ref REF` cuts the prompts from another ref's docs |
+| `--bench` | a standard speed test of the installed model, with Saguaro stopped: one warm-up answer, three answers of 256 tokens (greedy, thinking off), 2K and 8K prompts 3 times each, and (`--bench-parallel on`, the default) 1, 2 and 4 2K prompts at once; writes `saguaro-bench.txt` and `saguaro-bench.json`. `--bench-smoke`: two short answers only (does it load and answer). `--compare BUILD` (a Saguaro folder or a git ref) alternates another build on the same files, `--bench-rounds N` (2) times each. `--bench-wait MIN` (10) waits for a quiet machine; `--bench-lock-ok` accepts a GPU lock you hold; `--bench-anyway` (or `SAGUARO_BENCH_ANYWAY=1`) runs on whatever the machine holds - the quiet check's findings are written to `saguaro-bench.txt` instead of refusing the run, and it does not wait. A small holder (under 1 GiB on a card under 5% busy) is noted in the report and gone past without any flag. `--bench-tokens FILE` saves the greedy tokens; `--bench-text-ref REF` cuts the prompts from another ref's docs |
 | `--rebuild`, `--repack` | compile the engine / build the pack again |
 | `--full-build-output` | every line of the compilers on the screen. Without it each compile step shows one progress line and writes the compilers' output to `build-engine.log` / `build-vision.log` in the install folder (its last lines are shown when a step stops). `SAGUARO_BUILD_OUTPUT=full` does the same |
 | `--calibrate` | tune the engine for this PC (see [Tuning](SETTINGS.md) and the [tuning guide](TUNING.md)): GLM's CPU lane, DeepSeek's `--tp` and CPU threads, MiniMax's [prefill calibration](SETTINGS.md#minimax-m31-flash) (the chunk and the matrix products' library a prompt is read with); Qwen4's compiled engine is QFN's, so it takes QFN's tuning (the PCIe share, the draft floor, the CPU workers, its MTP drafter measured on and off); then start; with `--no-start` only tune |

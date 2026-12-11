@@ -134,6 +134,9 @@ public:
     struct FastStats {
         uint64_t tokens = 0, hits = 0, misses = 0, miss_layers = 0;
         uint64_t ram_hits = 0, disk_reads = 0, promotions = 0, cpu_experts = 0, disk_skips = 0;
+        // S3 (d): win_cpu_merged's 2+-token experts and their rows (saved reads = rows - groups), and the
+        // draft layer's lane entries under SAGUARO_GLM_MTP_LANE
+        uint64_t win_groups = 0, win_rows = 0, mtp_lane = 0;
         double ms = 0, miss_ms = 0, disk_ms = 0, cpu_ms = 0;
         int64_t pool_slots = 0, pool_used = 0, ram_slots = 0, ram_used = 0;
         double pool_gb = 0, ram_gb = 0;
@@ -260,7 +263,7 @@ public:
     /// the OPEN conversations besides the running ones, the preload counters (issued up, issued down, landed up, landed bytes)
     static void conv_publish(const std::vector<uint8_t>& flags);
     static void conv_others_set(int n);
-    static void conv_reading_set(int n);   // prompts being read now (a computed target's preload waits for them)
+    static void conv_reading_set(int n);   // prompts being read now (the computed targets' preload and the idle pass wait)
     /// CONV_SHADOW: the running sequences (a bit each); a sequence's lru clocks out (a conversation's frozen set) / in
     static void shadow_running_set(uint32_t mask);
     static void shadow_token();   // (CONV_SHADOW_WARM: a decoded token while no prompt is read)
@@ -271,8 +274,12 @@ public:
     static void conv_prefetch_counts(uint64_t out[4]);
     static bool conv_preload_on();
     static uint32_t conv_level_of(int il, int e);   // 0 outside the allocation, else 1..65 (the floor highest)
-    void conv_preload_sync();   // this part: its preload copies landed (before lending)
+    void conv_preload_sync();   // this part: its preload / idle-pass copies landed (before lending)
     void conv_preload_locked(int mode);   // F->mu held; 0 a boundary, 1 beside a prompt read, 2 a read's start
+    /// SAGUARO_GLM_IDLE_PREFETCH=1 (X8, F->mu held, the service thread's quiet ring): the published target's
+    /// RAM-resident experts into FREE slots over the idle link - the boundary preload's free-slot half, never a
+    /// victim, no table edit (live at the next boundary's landing step); the card's one link bucket shared with it
+    void idle_preload_locked();
     void conv_preload_into(int il, int slot);   // F->mu held (CONV_PAIR): a freed slot's own preload
     bool snapshot_restore();
     int64_t snapshot_pos() const { return snap_pos_; }
@@ -289,6 +296,13 @@ public:
     /// for the copy (as every checkpoint call does).  A turn that starts within 512 tokens of the snapshot gets no
     /// ckpt_save at its own start; this one costs the prompt nothing.  False (+ err) when it cannot start.
     bool ckpt_save_snapshot(int slot, std::string& err);
+    /// kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the checkpoint's host buffers back to the
+    /// OS - every part's ckpt_buf_[slot] cleared and shrunk, ckpt_pos_[slot] = -1 (ckpt_restore then says the
+    /// slot holds none, as the driver's own drop does).  The relief's checkpoint give (the serve loop's walk,
+    /// src/program/generate.cpp): a prompt that needed the checkpoint reads from its position on again.  The
+    /// caller owns the driver's list entry (the serve loop's ckpts): this only takes the bytes back - and says
+    /// how many it took (the relief's accounting).
+    size_t ckpt_release(int slot);
     /// Conversation slots: the snapshot (its KDA states) and every DSA cache's rows up to its position, every half,
     /// written to a file; slot_load puts them back as the live state and the snapshot, so a conversation set aside
     /// while others ran continues where it was.  The bytes written, or 0 + err.
@@ -823,6 +837,15 @@ public:
     /// only a cache and nothing writes rows back into it), and a released arena re-pins ZERO-FILLED, so the whole
     /// written past would read as zeros for every later host read.
     void kv_pinned_release();
+    /// kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the expert RAM tier's on-demand give for a
+    /// growing conversation's K/V - every part's tier, the classes pinned in pieces only (SAGUARO_GLM_GIVE_BACK's,
+    /// or Windows'), their last idle piece freed (its held experts' device table entries zeroed, the pieces
+    /// unpinned) until `bytes` are handed back or none is left above the floor (16 slots a class: a miss always
+    /// has somewhere to land).  The bytes given, 0 when no class can (the default Linux tier is one mapping -
+    /// it gives nothing; the walk goes on to the parks and the checkpoints).  The boundary give's own steps,
+    /// under F->mu (glm_fast_path.cu's SAGUARO_GLM_GIVE_BACK block): safe from the thread that asks - the
+    /// Reader thread's pin refusals included.
+    uint64_t kv_relieve_ram(uint64_t bytes, std::string& err);
     /// ... and its block reads since the start, every part summed: those the selections named, those read from RAM
     struct KvStreamStats {
         uint64_t lookups = 0, misses = 0;
@@ -860,6 +883,9 @@ public:
     bool decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, const std::function<bool(int)>& emit,
                      int64_t& produced, std::string& err);
     uint64_t spec_steps_ = 0, spec_hits_ = 0;              // speculative positions, accepted
+    /// SAGUARO_GLM_LOOKUP (glm_lookup.hpp): the prompt lookup decode_dflash's pipelined rounds draft from beside the
+    /// drafter - the caller's, holding the prompt before the call (GlmLookup::begin); nullptr: none.
+    struct GlmLookup* dflash_lookup_ = nullptr;
     double spec_t_[4] = {0, 0, 0, 0};                      // SAGUARO_GLM_SPEC_PROF host phases of spec_head/tail
     int64_t spec_n_ = 0;
     cudaEvent_t spec_ev_[3] = {nullptr, nullptr, nullptr}; // ... and the device span of each token
@@ -1006,6 +1032,7 @@ public:
     void el_pool_free();
     bool pool_give(size_t bytes, std::string& err);               // this part: free `bytes` of expert slots for contexts
     void pool_take_back();                                        // this part: slack beyond the base budget -> experts
+    uint64_t kv_relieve_ram_part(uint64_t bytes, std::string& err);  // this part: the RAM tier's pieces for a growing K/V
     bool seq_reserve_all(int s, int64_t tokens, std::string& err);   // every part: s backs `tokens`, experts give way
     void pool_take_back_all();
 

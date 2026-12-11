@@ -26,6 +26,7 @@
 #pragma once
 
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cstdint>
 #include <cstddef>
@@ -139,7 +140,10 @@ void s2_expert_vnni_q(const uint8_t* blob, const ActQ& a1, float* out, ExpertScr
 /// ONCE per block for all tokens; only the VNNI dot and the accumulation run per token. Every token's output
 /// is bitwise equal to `s2_expert_vnni_q` on that token (same operation order per token). Legacy activation
 /// contract only; with `expert_set_oracle_q8_0(true)` it falls back to one `s2_expert_vnni_q` per token.
-inline constexpr int MAXT = 8;
+/// burst-b2: 64 - the wide verify window's cap (SAGUARO_BURST_WIDE, kVerifyWideMaxT; 16 in burst-b1); a window
+/// routes at most its rows to one expert. The multi-token kernels' instantiations below 8 run the window's tokens
+/// in groups of 8 at the entry points (s2_expert_vnni_multi & co), so the per-token arithmetic is unchanged.
+inline constexpr int MAXT = strata::kernels::kVerifyWideMaxT;
 /// Plan v0.3 P4: the expert in row ranges, so several threads can share one expert.  `s2_expert_gu_rows` writes
 /// ff[r] = silu(gate_r . x) * (up_r . x) for r in [r0, r1) (of FF); `s2_expert_down_rows` writes out[r] for r in
 /// [r0, r1) (of H) from the intermediate's quantized image.  Together with `act_quant_q8_1(ff, FF, a2)` in

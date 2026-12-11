@@ -833,6 +833,11 @@ struct Glm5Model::FastState {
     uint64_t diag_disk[8] = {}, diag_lend_evict = 0, diag_drop = 0, diag_ram_evict = 0, diag_lend = 0, diag_lend_park = 0, diag_b = 0;
     uint64_t diag_resident_skip = 0;   // RAM-resident mode: spare refills skipped (no free RAM slot, no drop)
     uint64_t diag_dup = 0, diag_adopt = 0;   // the boundary's clean-up: duplicate RAM copies freed, lost ones adopted
+    // SAGUARO_GLM_ADMIT=all: a decode's disk read with no free RAM slot takes the least recently used RAM expert's
+    // slot of a layer this token has passed (the route service thread's), and the boundary forgets the evicted
+    // experts' table entries; admit_evict counts them
+    std::vector<int> admit_cleared;
+    uint64_t admit_evict = 0;
     // SAGUARO_GLM_TIER_VERIFY=1 (debug, off by default; fast_boundary): after every boundary the device's own tables are
     // read back and checked against the host's - a RAM entry that points at a slot which no longer holds the expert
     // ("stale": the next expert written there would be computed under this one's name), an expert resident in two
@@ -861,7 +866,10 @@ struct Glm5Model::FastState {
         bool pf = false;   // SAGUARO_GLM_CONV_PREFETCH's
     };
     std::vector<BgMove> bg;
-    bool bg_hold = false;   // lend_tail: no new moves while the pool's tail is lent
+    // lend_tail/lend_slots: no new moves while the pool's tail is lent; read and written under F->mu (the idle pass is
+    // the cross-thread reader, holding F->mu from its check through its push: a hold set under the same lock cannot
+    // slip between them) - atomic pf_bg's kind, so no read outside the lock could ever be a race either
+    std::atomic<bool> bg_hold{false};
     volatile int* route_error_h = nullptr;   // in the mapped ring allocation, visible after compute completion
     uint64_t bg_up = 0, bg_down = 0;
     std::vector<cudaEvent_t> ev_free;
@@ -1020,6 +1028,8 @@ struct Glm5Model::FastState {
     uint64_t rt_e0 = 0, rt_us0 = 0, rt_r0 = 0; // the counters at the window's start
     int rt_windows = 0, rt_changes = 0;        // windows looked at, splits changed
     double rt_c_ms = 0.0;                      // the CPU's cost an expert the split in use was planned with
+    // S3 (b) SAGUARO_GLM_LANE_INFO: the realized split's window bases (lane_drift_check's INFO line)
+    uint64_t li_e0 = 0, li_us0 = 0, li_m0 = 0, li_d0 = 0, li_t0 = 0;
     int rt_dir = 0;                            // the last window's way off it (+1 slower, -1 faster, 0 within 15%)
     double rt_prev_ms = 0.0;                   // ... and its cost an expert
     bool lane_pending = false;                 // the lane and the service thread wait for fast_setup_finish
@@ -1042,6 +1052,9 @@ struct Glm5Model::FastState {
     } cpu_win;
     std::vector<float> cpu_x3;                               // EXL3: per expert gate / up inputs, h, down input, out
     std::atomic<uint64_t> cpu_experts{0}, cpu_routes{0}, cpu_us{0};
+    // S3 (d): win_cpu_merged's 2+-token experts and rows (the blob reads saved is rows - groups), and the
+    // draft layer's lane entries under SAGUARO_GLM_MTP_LANE (glm_win_merge.hpp)
+    std::atomic<uint64_t> wm_groups{0}, wm_rows{0}, mtp_lane{0};
     // SAGUARO_GLM_SPEC_CANCEL=1 (the pipelined two-half decode, a head half of one GPU): the head's speculative pass reads
     // the pinned, host-mapped word spec_live_h at every layer (skip_gate) into spec_skip_d - 1: its draft still stands,
     // 0: the draft was wrong, its heavy kernels do nothing from that layer on and the redo can start at once
