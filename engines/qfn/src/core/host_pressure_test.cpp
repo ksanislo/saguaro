@@ -122,9 +122,10 @@ int main() {
         }
         // PLAN-slot-takeover-stall's question, pinned: the 12-07 "RAM pressure stage 1/2" lines on a box
         // with 146 GiB free - which signal can fire there?  MemAvailable cannot (the floor is 2 GiB); it
-        // is PSI over the bar or a pswpin that rises AT ALL (one page between two 1 Hz samples).  Session
-        // saves' page-cache churn reaches the rule only through PSI (writeback and reclaim stalls count
-        // as memory stalls), never through the box's free RAM.
+        // is PSI over the bar or a pswpin that rises over its bar (256 pages between two 1 Hz samples -
+        // PLAN-ple-disk-stalls item 3: one page is the box breathing, not pressure).  Session saves'
+        // page-cache churn reaches the rule only through PSI (writeback and reclaim stalls count as memory
+        // stalls), never through the box's free RAM.
         {
             hp::PressureSample big = calm_sample();
             big.available = 146 * G;
@@ -138,8 +139,13 @@ int main() {
             hp::PressureSample big_swap = big;
             big_swap.pswpin = 12345;
             big_swap.pswpin_prev = 12344;
-            check(hp::pressure_now(big_swap), "146 GiB available and ONE swapped-in page since the last sample: "
-                                             "pressure - the rise is the signal, not the level");
+            check(!hp::pressure_now(big_swap), "146 GiB available and ONE swapped-in page since the last "
+                                              "sample: no pressure - one page is the box breathing "
+                                              "(PLAN-ple-disk-stalls item 3, the bar's own reason)");
+            big_swap.pswpin = 12344 + hp::kSwapinBarPages;
+            check(hp::pressure_now(big_swap), "146 GiB available and the bar's rise (256 pages a sample) "
+                                             "since the last sample: pressure - the rate is the signal, "
+                                             "not the level");
         }
     }
 
