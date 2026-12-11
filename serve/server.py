@@ -7586,6 +7586,28 @@ class Service:
             return without_reasoning(answer)
         return answer
 
+    @staticmethod
+    def lowered_think_budget(budget: int, max_new, forced: int = 1, *,
+                             reserve_answer: bool = False) -> tuple[int, int | None]:
+        """-> (budget, soft) for a request whose output limit is `max_new` (None or 0: none): `forced` tokens of the
+        close count toward that limit (</think>: 1).  A limit of THINK_TINY_LIMIT or less lowers the budget (a side
+        request such as a title must still get an answer: a reserve is kept for it) and leaves it at that - no soft;
+        a larger one is the client's cap on the whole output and leaves the budget alone unless `reserve_answer` is
+        set (Qwen4: keeps a quarter of `max_new`, 512..8192 tokens, so a client's `max_tokens` at or below the
+        thinking budget still closes the thinking and leaves room for the answer).  Otherwise `soft` is the budget at
+        which the reasoning is closed at its next sentence or line end, and `budget` the hard one THINK_GRACE tokens
+        later (at most half the room the limit leaves after it; no room: no soft, #613)."""
+        if max_new and int(max_new) <= THINK_TINY_LIMIT:
+            reserve_floor = max(0, int(os.environ.get("SAGUARO_GLM_THINK_RESERVE", "1024") or 1024))
+            reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
+            return (max(1, min(budget, int(max_new) - reserve - forced)), None)
+        if max_new and reserve_answer:
+            reserve = min(max(int(max_new) // 4, 512), 8192)
+            budget = max(1, min(budget, int(max_new) - reserve - forced))
+        room = (int(max_new) - budget - forced) // 2 if max_new else THINK_GRACE
+        grace = max(0, min(THINK_GRACE, room))
+        return (budget + grace, budget) if grace > 0 else (budget, None)
+
     def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """run()'s answer, every event of it."""
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
@@ -7782,20 +7804,14 @@ class Service:
                 # with a preferred floor of SAGUARO_GLM_THINK_RESERVE, 1024, capped at half the limit). A larger
                 # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
                 # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
-                # reasoning. The forced </think> also consumes one token of max_new, so account for it.
+                # reasoning - except with reserve_answer (Qwen4), where a client's max_tokens at or below the budget
+                # keeps a quarter of the limit, 512..8192 tokens, for the answer instead. The forced </think> also
+                # consumes one token of max_new, so account for it (lowered_think_budget).
                 think_budget = self.think_budget
                 soft = None                             # (the budget closed at a sentence's or line's end: _sliced)
-                if budgeted and max_new and int(max_new) <= THINK_TINY_LIMIT:
-                    reserve_floor = max(0, int(os.environ.get("SAGUARO_GLM_THINK_RESERVE", "1024") or 1024))
-                    reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
-                    think_budget = max(1, min(think_budget, int(max_new) - reserve - 1))
-                elif budgeted:
-                    # the engine's own close THINK_GRACE tokens later (at most half the room max_tokens leaves after
-                    # the budget); the reasoning ends at its first sentence or line end past the budget (#613)
-                    room = (int(max_new) - think_budget - 1) // 2 if max_new else THINK_GRACE
-                    grace = max(0, min(THINK_GRACE, room))
-                    if grace > 0:
-                        soft, think_budget = think_budget, think_budget + grace
+                if budgeted:
+                    think_budget, soft = self.lowered_think_budget(
+                        think_budget, max_new, 1, reserve_answer=bool(getattr(self.template, "qwen4", False)))
                 if bool(thinking) and self.ink_close and max_new and int(max_new) <= THINK_TINY_LIMIT:
                     # Inkling 2 (saguaro-ik2 closes no thinking itself): the same reserve for the answer as above -
                     # the server closes the reasoning at a sentence's or line's end past it, at the latest halfway

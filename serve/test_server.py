@@ -3518,6 +3518,44 @@ class ThinkingBudgetAtASentenceEnd(unittest.TestCase):
         self.assertIn("think_soft=100 think_stop=1,3", StrataEngine.sampling_keys(smp))
 
 
+class AnswerRoomReserve(unittest.TestCase):
+    """Qwen4: a client's max_tokens at or below the thinking budget (max_tokens=32768 against the default 32768
+    budget) left the answer no room - the engine closed the thinking at the budget and the answer was cut to nothing.
+    The budget now keeps a quarter of max_tokens (512..8192 tokens) for the answer, closes </think> inside
+    max_tokens and delivers non-empty content; other models (the reserve off) are unchanged."""
+
+    def test_lowered_think_budget(self):
+        # the exact case the fix is for (max_tokens=32768 against the default 32768 budget)
+        self.assertEqual(Service.lowered_think_budget(32768, 32768, reserve_answer=True), (24575 + 512, 24575))
+        self.assertEqual(Service.lowered_think_budget(32768, 16384, reserve_answer=True), (12287 + 512, 12287))
+        self.assertEqual(Service.lowered_think_budget(32768, 4096, reserve_answer=True), (3071 + 512, 3071))
+        # a smaller budget and a larger max_tokens stay untouched
+        self.assertEqual(Service.lowered_think_budget(16384, 32768, reserve_answer=True), (16384 + 512, 16384))
+        self.assertEqual(Service.lowered_think_budget(32768, 65536, reserve_answer=True), (32768 + 512, 32768))
+        # other models (the default reserve_answer=False) are unchanged: no room left, no soft, the budget alone
+        self.assertEqual(Service.lowered_think_budget(32768, 32768), (32768, None))
+        # a tiny limit keeps its own reserve and no soft, Qwen4 or not
+        self.assertEqual(Service.lowered_think_budget(32768, 512, reserve_answer=True), (255, None))
+
+    def test_a_qwen4_request_at_its_budget_gets_its_answer(self):
+        # run()'s wiring: the reserve is asked for the Qwen4 template only
+        tok = ThinkTok()
+        engine = BudgetEngine(tok, ThinkingBudgetAtASentenceEnd.SENT, "Done.")
+        svc = Service(engine, tok, ChatTemplate(ROOT / "tools/qwen4/chat_template.jinja"))
+        self.assertTrue(svc.template.qwen4)
+        svc.think_budget = 2048
+        events = list(svc.run(tok.encode("Plan the roofs."), True, None, 2048, {}, threading.Event()))
+        call = engine.calls[0]
+        self.assertEqual(call["_think_budget"], 1791)   # (2048 - a 512 reserve - 1 forced close, then the grace)
+        self.assertEqual(call["_think_soft"], 1535)
+        reasoning = "".join(e.text for k, e in events if k == "event" and e.kind == "reasoning")
+        content = "".join(e.text for k, e in events if k == "event" and e.kind == "content")
+        self.assertTrue(reasoning)
+        self.assertLess(len(reasoning), 2048)
+        self.assertTrue(content.startswith("Done."))
+        self.assertEqual([e for k, e in events if k == "done"][0]["finish"], "stop")
+
+
 class MalformedToolCallAnswers(unittest.TestCase):
     """#613: a tool call the parser could not read failed the whole request - 24K tokens of work lost, only an error
     for the client.  Now it goes on as written: as the answer's text, or (once announced) as an incomplete call."""
