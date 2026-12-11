@@ -2064,6 +2064,27 @@ static uint64_t file_tier_activity() {
 #endif
 }
 
+// stall-disk-wait: the engine's threads in state D (uninterruptible sleep, almost always a disk wait) - the
+// watchdog's disk-wait signal, the same count disk_wait_threads() prints for the stall report.  Sampled each
+// second by the serve watchdog; 0 where /proc is unavailable (Windows, macOS), where the tier's counters stand alone.
+static uint64_t disk_wait_thread_count() {
+#if defined(__linux__)
+    uint64_t waiting = 0;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+        std::ifstream st(e.path() / "stat");
+        std::string line;
+        std::getline(st, line);
+        const size_t rp = line.rfind(')');
+        if (rp == std::string::npos || rp + 2 >= line.size() || line[rp + 2] != 'D') continue;
+        ++waiting;
+    }
+    return waiting;
+#else
+    return 0;
+#endif
+}
+
 std::string stage_text() {
     const strata::core::Progress& p = strata::core::progress();
     std::string s = std::string(p.where.load()) + " " + std::to_string((long long) p.detail.load());
@@ -15457,7 +15478,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     auto sample = [&]() {
                         return strata::core::WatchdogSample{strata::core::progress_now_ms(), p.beats.load(),
                                                             p.busy.load(), file_tier_activity(), p.ticks.load(),
-                                                            p.allow_until_ms.load()};
+                                                            p.allow_until_ms.load(), disk_wait_thread_count()};
                     };
                     st.tick(sample(), limit_ms, io_limit_ms);   // the thread's own start is the last quiet moment
                     for (;;) {

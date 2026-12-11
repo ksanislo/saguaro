@@ -105,8 +105,9 @@ inline void progress_allow(int64_t seconds) {
 // here; the engine ends when `tick` says Fire.  Split out so watchdog_test pins it on the CPU without a device.
 
 /// One second of the watchdog's readings: the clock, the beats, whether a request is in flight, the file tier's
-/// work as the OS counts it (major faults + bytes read; 0 where unavailable - #1407), the layers served, and a
-/// blocking step's explicit allowance (progress_allow's end, 0: none).
+/// work as the OS counts it (major faults + bytes read; 0 where unavailable - #1407), the layers served, a
+/// blocking step's explicit allowance (progress_allow's end, 0: none), and the engine's threads in state D
+/// (uninterruptible sleep, almost always a disk wait - stall-disk-wait; 0 where unavailable).
 struct WatchdogSample {
     int64_t now_ms = 0;
     uint64_t beats = 0;
@@ -114,6 +115,7 @@ struct WatchdogSample {
     uint64_t activity = 0;
     uint64_t ticks = 0;
     int64_t allow_until_ms = 0;
+    uint64_t d_threads = 0;
 };
 
 enum class WatchdogVerdict { Keep, NoteSlow, Fire };
@@ -129,8 +131,9 @@ struct WatchdogState {
 
     /// One second: a request that is not busy, or whose beats moved, resets the whole state.  A quiet request past
     /// `limit_ms` (SAGUARO_WATCHDOG_S) is allowed up to `io_limit_ms` (SAGUARO_WATCHDOG_IO_S; no larger than
-    /// `limit_ms`: no allowance) all the while the tier was being read within the last 10 s - NoteSlow once, then
-    /// Keep - and past every allowance (the io window, or a blocking step's `allow_until_ms`), Fire.
+    /// `limit_ms`: no allowance) all the while the tier was being read - or a thread was in state D, the disk wait
+    /// the tier's counters under-count on a drive slower than the busy threshold - within the last 10 s: NoteSlow
+    /// once, then Keep - and past every allowance (the io window, or a blocking step's `allow_until_ms`), Fire.
     WatchdogVerdict tick(const WatchdogSample& s, int64_t limit_ms, int64_t io_limit_ms) {
         if (!s.busy || s.beats != last_beats) {
             last_beats = s.beats;
@@ -142,7 +145,7 @@ struct WatchdogState {
             noted = false;
             return WatchdogVerdict::Keep;
         }
-        if (s.activity >= activity + 16) active_ms = s.now_ms;   // 16 = faults + MiB read in a second: busy
+        if (s.activity >= activity + 16 || s.d_threads > 0) active_ms = s.now_ms;   // 16 = faults + MiB read in a second: busy; a thread in D is the disk wait the counters miss on a slow drive (stall-disk-wait)
         activity = s.activity;
         if (s.now_ms - beat_ms < limit_ms) return WatchdogVerdict::Keep;
         if (io_limit_ms > limit_ms && s.now_ms - io_ms < io_limit_ms && s.now_ms - active_ms < 10000) {

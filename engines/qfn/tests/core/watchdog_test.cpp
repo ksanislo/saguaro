@@ -21,8 +21,8 @@ using strata::core::WatchdogState;
 using strata::core::WatchdogVerdict;
 
 WatchdogSample samp(int64_t now_ms, uint64_t beats, bool busy = true, uint64_t activity = 0, uint64_t ticks = 0,
-                    int64_t allow_until_ms = 0) {
-    return WatchdogSample{now_ms, beats, busy, activity, ticks, allow_until_ms};
+                    int64_t allow_until_ms = 0, uint64_t d_threads = 0) {
+    return WatchdogSample{now_ms, beats, busy, activity, ticks, allow_until_ms, d_threads};
 }
 
 constexpr int64_t kSec = 1000;
@@ -74,6 +74,30 @@ int main() {
         act += 20;
         check(st.tick(samp(kIoLimit, 5, true, act), kLimit, kIoLimit) == WatchdogVerdict::Fire,
               "the allowance's end fires even with the tier reading");
+    }
+    // stall-disk-wait: a disk wait that is moving bytes - threads in state D - is "slow, not stuck" even when the
+    // tier's counters are below the busy threshold (a drive reading at ~4 MiB/s): NoteSlow once, then Keep to the
+    // allowance's end.  The D threads are what hold it; a real hang (no D threads, tier quiet) fires at the limit.
+    {
+        WatchdogState st;
+        st.tick(samp(0, 5, true, 0, 0, 0, 8), kLimit, kIoLimit);   // 8 threads in D from the start
+        uint64_t act = 0;
+        for (int64_t t = kSec; t < kLimit; t += kSec) {
+            act += 4;   // ~4 MiB/s: below the 16/s busy threshold
+            check(st.tick(samp(t, 5, true, act, 0, 0, 8), kLimit, kIoLimit) == WatchdogVerdict::Keep,
+                  "under the limit the D threads change nothing");
+        }
+        act += 4;
+        check(st.tick(samp(kLimit, 5, true, act, 0, 0, 8), kLimit, kIoLimit) == WatchdogVerdict::NoteSlow,
+              "the first second past the limit with threads in D: NoteSlow (not Fire)");
+        for (int64_t t = kLimit + kSec; t < kIoLimit; t += kSec) {
+            act += 4;
+            check(st.tick(samp(t, 5, true, act, 0, 0, 8), kLimit, kIoLimit) == WatchdogVerdict::Keep,
+                  "the D threads hold the allowance, said once");
+        }
+        act += 4;
+        check(st.tick(samp(kIoLimit, 5, true, act, 0, 0, 8), kLimit, kIoLimit) == WatchdogVerdict::Fire,
+              "the allowance's end fires even with threads in D");
     }
     // a beat inside the allowance starts a new window (and the note may come again)
     {
