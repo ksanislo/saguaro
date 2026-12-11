@@ -21,6 +21,7 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
+#include <strata/core/window_graph.hpp>
 #include <strata/core/window_guard.hpp>
 #include <cstdio>
 
@@ -515,6 +516,12 @@ private:
     std::chrono::steady_clock::time_point x_since_{};   ///< (the server's) the last layer served, for ms_wait
     bool x_runs_ = true;    ///< set_external_server's `runs`
     bool fl_ext_ = false;   ///< the pipelined window in flight is served externally
+    // #9342 (Strata PR 9342): the zero-doorbell verdict (ar_on()) the pipelined window in flight was captured
+    // and launched with - pl_launch takes it once, after refresh_ar, and service serves the STORED verdict for
+    // the window's whole life.  A loan landing between launch and service must not flip the window to the other
+    // variant's service: the launched graph then waits for doorbell rings the host now withholds (or finishes
+    // without ringing any) and the window times out at its first layer (#267).
+    bool fl_ar_ = false;
     bool external_window() const;
     void start_external(int T, int G, int64_t total, bool ple, const uint32_t* ple_rows);
     /// The launching thread's checks while the server serves: a graph that ended (or failed) with a layer still to
@@ -616,7 +623,7 @@ private:
     /// every window then runs the doorbell graph (exec_nr_ / the batch key's top bit), the same as a stage that never
     /// was all-resident.  refresh_ar() looks at the host table before each window.
     bool ar_off_ = false;
-    bool ar_on() const { return all_resident_ && !ar_off_; }
+    bool ar_on() const { return window_zero_doorbell(all_resident_, ar_off_); }   // #9342: the verdict window_graph.hpp describes
     void refresh_ar();
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
