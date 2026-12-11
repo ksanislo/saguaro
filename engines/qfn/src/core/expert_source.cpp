@@ -75,6 +75,7 @@ void host_ring_record_arena(int op, int dev, uint64_t base, uint64_t size, const
 #include <sched.h>
 #include <sys/syscall.h>
 #endif
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 // a 64-bit seek (as in pinned.cu): the 32-bit `fseek` wraps past 4 GiB, and the spelling differs per platform
 #ifndef STRATA_FSEEK64

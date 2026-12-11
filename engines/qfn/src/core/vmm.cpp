@@ -1,4 +1,5 @@
 #include "strata/core/vmm.hpp"
+#include "strata/core/window_guard.hpp"
 #include "strata/core/vmm_exit.hpp"   // P124e round 9 (manager card): do not call a torn-down runtime at exit
 
 #if !defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906) && !defined(SAGUARO_GPU_METAL)
@@ -429,6 +430,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
     if (!mapped(i)) return 0;
     const Api& a = api();
     const VmmChunk h = h_[(size_t) i];
+    SAGUARO_GUARD_WAIT("hipMemUnmap");   // (it waits for the card: window_guard.hpp)
     if (hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != hipSuccess) { (void) hipGetLastError(); return 0; }
     h_[(size_t) i] = 0;
     va_log("unmap", dev_, (uint64_t) base_ + (uint64_t) i * gran_, gran_, va_tag_);   // (SAGUARO_DEBUG_VA)

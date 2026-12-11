@@ -2459,6 +2459,40 @@ ConvStateSizes conv_state_sizes(const strata::core::ModelGeometry& g, const stra
     return z;
 }
 
+/// While a ConvSyncScope stands, this thread's device_sync() waits for these streams and events (those of the device it
+/// is on) and its own copies, not for the whole device and without the capture lock.
+struct ConvStreams {
+    std::vector<std::pair<int, cudaStream_t>> streams;   // (device, stream)
+    std::vector<std::pair<int, cudaEvent_t>> events;     // after commits queued on a stage's window stream
+    static cudaError_t run(void* self) {
+        const ConvStreams& c = *static_cast<ConvStreams*>(self);
+        if (const cudaError_t e = strata::core::conversation_detail::narrow_sync(c.streams); e != cudaSuccess) return e;
+        int dev = 0;
+        if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) return e;
+        for (const auto& [d, ev] : c.events)
+            if (d == dev)
+                if (const cudaError_t e = cudaEventSynchronize(ev); e != cudaSuccess) return e;
+        return cudaSuccess;
+    }
+};
+struct ConvSyncScope {   // (this thread only)
+    bool on;
+    cudaError_t (*was)(void*) = nullptr;   // (scopes nest)
+    void* was_arg = nullptr;
+    ConvSyncScope(bool o_, ConvStreams* s) : on(o_) {
+        if (!on) return;
+        was = strata::core::device_sync_override();
+        was_arg = strata::core::device_sync_override_arg();
+        strata::core::device_sync_override() = &ConvStreams::run;
+        strata::core::device_sync_override_arg() = s;
+    }
+    ~ConvSyncScope() {
+        if (!on) return;
+        strata::core::device_sync_override() = was;
+        strata::core::device_sync_override_arg() = was_arg;
+    }
+};
+
 /// Copies the running state out (this session's carve only).  The caller has synchronized the device.
 bool checkpoint_save(ConvCheckpoint& c, const strata::core::SessionState& ss, const strata::core::ModelGeometry& g) {
     std::string error;
@@ -3171,6 +3205,7 @@ static void saguaro_fatal_trace(int sig) {
     std::raise(sig);
 }
 #endif
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 int main(int argc, char** argv) {
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
@@ -7770,8 +7805,10 @@ int main(int argc, char** argv) {
     // mid-DMA out of the complement (the PLE shrink is host-side and needs no quiet).
     strata::core::set_host_relief([srcp, pt = &ple_table](uint64_t bytes) -> uint64_t {
         if (bytes == 0) return 0;
+        static std::mutex one;   // (two growths at once: the caches give to one at a time; never held over a wait for a card)
         uint64_t got = 0;
         {   // cheapest to refetch first: the PLE row cache (a cache, not the table - the rows it drops are re-read)
+            const std::lock_guard<std::mutex> lk(one);
             constexpr uint64_t kPLEFloorRows = 65536;   // the cache keeps serving, small (RAM pressure stage 3's floor)
             const uint64_t cap = pt->row_cache_rows();
             const uint64_t rb = pt->row_bytes();
@@ -7797,6 +7834,7 @@ int main(int argc, char** argv) {
                     (void) strata::core::device_sync();
                     (void) cudaGetLastError();
                 }
+            const std::lock_guard<std::mutex> lk(one);
             got += srcp->relieve_ram(rest);
         }
         return got;
@@ -13361,6 +13399,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                        ") - a GPU hang; on Windows the driver is then reset";
             return false;
         };
+        // the main context's stage k, for a thread beside the serving one: its prompt path's streams write that session (its
+        // last window's commit was waited for before the read began), a slot's window in flight does not
+        auto main_writers = [&](size_t k) {
+            ConvStreams w;
+            w.streams.emplace_back(k == 0 ? ver.device() : stages[k - 1]->dev, k == 0 ? main_stream : (cudaStream_t) stages[k - 1]->stream);
+            (k == 0 ? sp : stages[k - 1]->sp).session_streams(w.streams);
+            return w;
+        };
         StageThreads ckpt_threads;   // SAGUARO_CKPT_THREADS: the later stages' parts of a checkpoint (started on first use)
         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
             ckpt_why.clear();
@@ -13398,6 +13444,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     try {
                         const Clock::time_point p0 = Clock::now();
                         const strata::core::OnDevice on(k == 0 ? -1 : stages[k - 1]->dev);
+                        ConvStreams w = main_writers(k);
+                        const ConvSyncScope own(strata::core::off_window_server(), &w);
                         const cudaError_t e = strata::core::device_sync();
                         if (e != cudaSuccess) {
                             why[k] = std::string(": the GPU stopped responding before it (") + cudaGetErrorString(e) +
@@ -13453,6 +13501,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     t0 = t1;
                 };
                 double sync_ms = 0.0, save_ms = 0.0;
+                ConvStreams w;
+                for (size_t k = 0; k <= stages.size(); ++k)
+                    for (const auto& x : main_writers(k).streams) w.streams.push_back(x);
+                const ConvSyncScope own(strata::core::off_window_server(), &w);
                 if (!gpu_sync_ok()) return false;
                 lap(sync_ms);
                 if (!checkpoint_save(c, ss, g)) return false;
@@ -13668,6 +13720,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     part_next[i] = done + o.prompt_cache_every;
                     ConvCheckpoint part;   // this stage's state at `done` (its stream is synchronized)
                     part.ids.assign(cur.begin(), cur.begin() + done);
+                    ConvStreams w = main_writers(i);
+                    const ConvSyncScope own(strata::core::off_window_server(), &w);
                     if (!checkpoint_save(part, stage_ss, g)) {
                         // #3350: the copy ran out of memory (not the GPU): leave this part out. The set at `done` is then
                         // incomplete and the checkpoint is skipped below, as for a part that was never made
@@ -15242,6 +15296,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         }
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
+        strata::core::set_window_server();   // (this thread answers the windows from here on)
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
         // PLAN-bl31: the host-RAM pressure monitor - a 1 Hz host-only beat (VramLive::beat's thread pattern,
@@ -18428,25 +18483,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // background fills (several ride the legacy stream), PLE io, the adaptive tier. Where the stream list
         // cannot bound this conversation's writers (`park_own_ok` below), no scope is set and every sync stays
         // the whole-device sync of before. The wait-set itself is `park::wait_streams` (unit-tested).
-        struct ConvStreams {
-            std::vector<std::pair<int, cudaStream_t>> streams;   // (device, stream)
-            static cudaError_t run(void* self) {
-                return strata::core::conversation_detail::narrow_sync(static_cast<ConvStreams*>(self)->streams);
-            }
-        };
-        struct ConvSyncScope {   // (this thread only)
-            bool on;
-            ConvSyncScope(bool o_, ConvStreams* s) : on(o_) {
-                if (!on) return;
-                strata::core::device_sync_override() = &ConvStreams::run;
-                strata::core::device_sync_override_arg() = s;
-            }
-            ~ConvSyncScope() {
-                if (!on) return;
-                strata::core::device_sync_override() = nullptr;
-                strata::core::device_sync_override_arg() = nullptr;
-            }
-        };
+        // (ConvStreams / ConvSyncScope: beside checkpoint_save)
         // the shapes the stream list below bounds: the whole model on one card (no layer split, so no stage
         // sessions and no pipelined decode - `pipe` requires a split), no prompt read running beside (its chunks
         // queue on streams of their own), no concurrent doorbell serving. Anything else keeps the device sync.
@@ -19431,6 +19468,25 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto stage_prefill = [&](size_t k) -> strata::prefill::Prefill& { return k == 0 ? sp : stages[k - 1]->sp; };
         auto stage_ss = [&](size_t k) -> strata::core::SessionState& { return k == 0 ? ss : stages[k - 1]->ss; };
         auto stage_stream = [&](size_t k) -> cudaStream_t { return k == 0 ? main_stream : (cudaStream_t) stages[k - 1]->stream; };
+        // What can still be writing a slot that decodes in no window: its last windows' commits and the prompt path's own
+        // streams.  Asked on the serving thread, before the read's thread starts; that thread's copies of the slot wait
+        // for these and never for a window in flight, which the serving thread may need this thread out of the way to answer
+        auto slot_writers = [&] {
+            ConvStreams w;
+            for (size_t k = 0; k <= stages.size(); ++k) {
+                const int dev = k == 0 ? stage_verifier(0).device() : stages[k - 1]->dev;
+                w.streams.emplace_back(dev, stage_stream(k));
+                (k == 0 ? sp : stages[k - 1]->sp).session_streams(w.streams);
+                stage_verifier((int) k).commit_events(w.events);
+            }
+            return w;
+        };
+        // (a stage's part of a checkpoint, saved on that stage's own thread as the chunk ends: only its read writes the slot)
+        auto stage_writers = [&](size_t k) {
+            ConvStreams w;
+            (k == 0 ? sp : stages[k - 1]->sp).session_streams(w.streams);
+            return w;
+        };
         auto adm_thread_cpus = [] {
             strata::aux_cpus::pin_current_thread();
 #if !defined(_WIN32)
@@ -20358,6 +20414,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (done == j.msg_at || done == j.turn_at || done >= j.read_end) return true;   // (saved anyway)
                     ConvCheckpoint part;
                     part.ids.assign(j.r.ids.begin(), j.r.ids.begin() + done);
+                    ConvStreams w = stage_writers(k);
+                    const ConvSyncScope own(true, &w);
                     if (!checkpoint_save(part, *bslot_ss[k][(size_t) b], g)) {
                         if (!checkpoint_failure_is_survivable()) { err = "saving the slot's grid checkpoint failed"; return false; }
                         std::fprintf(stderr, "saguaro serve: slot %d: grid checkpoint at %lld skipped: its state could not be "
@@ -20447,7 +20505,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             adm_stop.store(false);
             adm_reading = b;
             const int64_t rows0 = pipe_rows;
-            auto sync_stages = [&]() -> bool {
+            ConvStreams writers = slot_writers();
+            auto sync_stages = [&]() -> bool {   // (on the read's thread, and on this one once it has ended)
+                const ConvSyncScope own(true, &writers);
                 for (size_t k = 0; k < n_st; ++k) {
                     const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
                     if (strata::core::device_sync() != cudaSuccess) return false;
@@ -20459,6 +20519,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // last token - or up to the chunk where a shorter admission takes over
             auto read = [&](std::string& err) -> bool {
                 if (!j.started) {
+                    const ConvSyncScope own(true, &writers);
                     for (size_t k = 0; k < n_st; ++k) {
                         const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
                         strata::core::SessionState& x = *bslot_ss[k][(size_t) b];
@@ -20526,6 +20587,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (!run(j.msg_at)) return false;
                     if (paused) return true;
                     if (!sync_stages()) { err = "a device sync before the slot's message checkpoint failed"; return false; }
+                    const ConvSyncScope own(true, &writers);
                     j.msg_ck = ConvCheckpoint{};
                     j.msg_ck.ids.assign(ids.begin(), ids.begin() + j.msg_at);
                     j.msg_ck.msg_tail = true;
@@ -20550,6 +20612,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (!run(j.turn_at)) return false;
                     if (paused) return true;
                     if (!sync_stages()) { err = "a device sync before the slot's turn checkpoint failed"; return false; }
+                    const ConvSyncScope own(true, &writers);
                     j.turn_ck = ConvCheckpoint{};
                     j.turn_ck.ids.assign(ids.begin(), ids.begin() + j.turn_at);
                     bool ck_ok = true;
@@ -21222,7 +21285,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 AdmJob* jp = j.get();
                 // the slot's state to `resume` (its checkpoint or zero) and its drafter, on a thread: a restore waits
                 // for the devices, which may be reading another admission's piece
-                jp->setup = std::thread([&, jp, b] {
+                jp->setup = std::thread([&, jp, b, writers = slot_writers()]() mutable {
+                    const ConvSyncScope own(true, &writers);
                     AdmJob& jr = *jp;
                     adm_thread_cpus();
                     std::string e2;
@@ -21328,6 +21392,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                         pj->on_stage_chunk.push_back([&, jp, k, b](int64_t done, std::string& err) -> bool {
                             if (done != jp->msg_at) return true;
                             ConvCheckpoint& part = jp->mparts[k];
+                            ConvStreams w = stage_writers(k);
+                            const ConvSyncScope own(true, &w);
                             part.ids.assign(jp->r.ids.begin(), jp->r.ids.begin() + jp->msg_at);
                             if (!checkpoint_save(part, *bslot_ss[k][(size_t) b], g)) {
                                 if (!checkpoint_failure_is_survivable()) { err = "saving the slot's message checkpoint failed"; return false; }
@@ -21345,6 +21411,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                             if (done != z) return true;
                             // (the map's entries were made before the pieces were queued: only this stage writes [k])
                             ConvCheckpoint& part = jp->gparts.at(z)[k];
+                            ConvStreams w = stage_writers(k);
+                            const ConvSyncScope own(true, &w);
                             part.ids.assign(jp->r.ids.begin(), jp->r.ids.begin() + z);
                             if (!checkpoint_save(part, *bslot_ss[k][(size_t) b], g)) {
                                 if (!checkpoint_failure_is_survivable()) { err = "saving the slot's grid checkpoint failed"; return false; }
@@ -21361,6 +21429,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                         pj->on_stage_chunk.push_back([&, jp, k, b](int64_t done, std::string& err) -> bool {
                             if (done != jp->turn_at) return true;
                             ConvCheckpoint& part = jp->parts[k];
+                            ConvStreams w = stage_writers(k);
+                            const ConvSyncScope own(true, &w);
                             part.ids.assign(jp->r.ids.begin(), jp->r.ids.begin() + jp->turn_at);
                             if (!checkpoint_save(part, *bslot_ss[k][(size_t) b], g)) {
                                 // #3350: a copy out of memory leaves this part out (no turn checkpoint); an unwell GPU fails

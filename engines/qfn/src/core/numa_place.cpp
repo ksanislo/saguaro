@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <set>
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 namespace strata::core {
 

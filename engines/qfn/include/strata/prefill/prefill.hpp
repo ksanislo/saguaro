@@ -206,6 +206,8 @@ public:
     static int64_t pipe_key(double value);
     /// The stages of the prompt path from this one on (1 without a layer split).
     int stage_count() const;
+    /// The streams this stage's reads write a session on (what a copy of that session must wait for).
+    void session_streams(std::vector<std::pair<int, cudaStream_t>>& out) const;
     /// --prefill-pipe on a layer split's first stage: the chunk an `n`-token segment is read in when it is read whole
     /// (pipeline_chunk over chunk(), the stage count and pipe_setting()), or 0 when the pipe is off here (one stage,
     /// value 0, or a later stage) and the buffers' chunk applies.  The engine plans a segment once, on its whole

@@ -21,6 +21,7 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
+#include <strata/core/window_guard.hpp>
 #include <cstdio>
 
 #include "strata/core/expert_source.hpp"
@@ -276,6 +277,12 @@ public:
     bool deferred_pending() const { return !dwin_.empty(); }
     /// The group at `hbase` can be launched here without waiting: its last deferred commit has run.
     bool batch_launch_ready(int hbase);
+    void batch_ended() { b_running_ = false; b_mark_.end(); }
+    /// The events after this stage's queued commits, for a thread that must wait for one slot's last write and not for
+    /// the windows behind it.  Taken on the serving thread; the events live as long as the verifier.
+    void commit_events(std::vector<std::pair<int, cudaEvent_t>>& out) const {
+        for (const auto& kv : dcommit_ev_) if (kv.second != nullptr) out.emplace_back(device_, kv.second);
+    }
     bool batch_busy() const { return b_running_.load(std::memory_order_acquire); }
     /// Serves the layers of this stage's window that have rung (the CPU pool and the flags), with no CUDA call: 1 once
     /// every layer is served (or the window raises no host doorbells), 0 while one is still to ring.  batch_poll
@@ -472,6 +479,7 @@ private:
     // batch_launch / batch_poll (with external serving, batch_serve runs on another thread: running and the served
     // layer count are atomics, set by batch_launch before running)
     std::atomic<bool> b_running_{false};
+    WindowMark b_mark_, fl_mark_, run_mark_;   // this verifier's windows in the device's count (window_guard.hpp)
     std::atomic<int64_t> b_k_{0};
     int64_t b_steps_ = 0;
     bool b_ple_ = false;            ///< batch_serve reads the window's PLE rows beside layer 0 ...

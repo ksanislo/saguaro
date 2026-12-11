@@ -86,6 +86,7 @@
 #include <cstring>
 #include <exception>
 #include <immintrin.h>
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 #if defined(SAGUARO_GPU_METAL)
 // The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
@@ -3618,6 +3619,9 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     // P125z2: the enqueue is inside the pools' gates, the epoch checked INSIDE them (FIX-FIRST 3); a give-back
     // between the capture and the gates re-captures outside them and tries again (review #12 F1)
     cudaError_t le = cudaSuccess;
+    run_mark_.begin(device_);
+    struct Unmark { WindowMark& m; const int& ok; ~Unmark() { if (ok == 0) m.end(); } };
+    const Unmark unmark{run_mark_, prelaunched_};
     if (!solo_gated_launch(T, [&] { le = cudaGraphLaunch(ar_off_ ? exec_nr_[lv()][T] : exec_[lv()][T], cs_); return true; },
                            "prelaunch", err))
         return false;
@@ -3647,6 +3651,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // or this thread would serve the window as the other variant
     const bool pre = prelaunched_ == T;
     prelaunched_ = 0;
+    struct RunEnd { WindowMark& m; ~RunEnd() { m.end(); } } run_end{run_mark_};   // (begun at the launch below, or by prelaunch)
     if (!pre && pre_launch_ && !pre_launch_(cs_, err)) return false;   // (a prelaunched window's was served with the first stage's)
     if (!pre) refresh_ar();
     // P125z2: the window graph bakes the session's host bases: if a give-back re-registered a host copy since
@@ -3712,6 +3717,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+        run_mark_.begin(device_);
         // P125z2: the window's graph nodes write the session's host copies; enter their pools' gates for the
         // LAUNCH (the give-back thread waits on this gate before its device sync + unregister, so once a
         // give-back is under way no window can be enqueued against a base it is about to release). The
@@ -4917,6 +4923,10 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     if (defer && batch_self_commits(rows, S)) defer = false;
     // P125z2: window + commit graph enqueue, inside the rows' slots' pool gates (the graphs write host rows).
     cudaError_t le;
+    b_mark_.begin(device_);   // (before the gates: a thread that holds one has had its wait)
+    struct Unmark { WindowMark& m; const bool& ok; ~Unmark() { if (!ok) m.end(); } };
+    bool launched = false;
+    const Unmark unmark{b_mark_, launched};
     {
         const HostGateSet gates = host_gates_rows(rows, S);
         HostGateSet::Guard gate_guard(gates);   // FIX-FIRST 3: refuse a graph a give-back moved since stage_batch
@@ -4948,6 +4958,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     b_k_ = 0;
     b_steps_ = le_ - lb_;
     ring_now();
+    launched = true;
     b_running_.store(true, std::memory_order_release);   // last: an external server reads the rest after it
     return true;
 }
@@ -5171,7 +5182,7 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err, bool wa
     if (!b_running_) return 1;
 #if defined(SAGUARO_GPU_METAL)
     ++windows;
-    b_running_ = false;
+    batch_ended();
     return 1;
 #endif
     // set_external_serve: another thread serves the doorbells (batch_serve) and this one only checks for a window that
@@ -5191,12 +5202,12 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err, bool wa
                 note_never_rang(lb_ + k, q);   // P124w: name the window that stopped ringing
                 err = "verify batch: layer " + std::to_string(lb_ + k) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
-                b_running_ = false;
+                batch_ended();
                 return -1;
             }
             if (now - last_ring() > std::chrono::seconds(20)) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + k) + timed_out_note();
-                b_running_ = false;
+                batch_ended();
                 return -1;
             }
             return 0;
@@ -5218,12 +5229,12 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err, bool wa
                 note_never_rang(lb_ + b_k_.load(), q);   // P124w: name the window that stopped ringing
                 err = "verify batch: layer " + std::to_string(lb_ + b_k_) + " never rang (" +
                       (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
-                b_running_ = false;
+                batch_ended();
                 return -1;
             }
             if (now - last_ring() > std::chrono::seconds(20)) {
                 err = "verify batch: timed out at layer " + std::to_string(lb_ + b_k_) + timed_out_note();
-                b_running_ = false;
+                batch_ended();
                 return -1;
             }
         }
@@ -5232,18 +5243,18 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err, bool wa
     // (a blocking sync where this thread may wait: polling the driver from here slows the window's end)
     const cudaError_t q = wait ? cudaStreamSynchronize(cs_) : cudaStreamQuery(cs_);
     if (q == cudaErrorNotReady) return 0;
-    if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
+    if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); batch_ended(); return -1; }
     const cudaError_t qc = wait ? cudaStreamSynchronize(copy_) : cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
-    if (!b_ple_err_.empty()) { err = std::move(b_ple_err_); b_ple_err_.clear(); b_running_ = false; return -1; }
+    if (!b_ple_err_.empty()) { err = std::move(b_ple_err_); b_ple_err_.clear(); batch_ended(); return -1; }
     if (prof_on_) collect_profile();
     if (last_stage()) {
-        if (!sample_rows(S, err)) { b_running_ = false; return -1; }
+        if (!sample_rows(S, err)) { batch_ended(); return -1; }
         for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
     }
     ++windows;
-    b_running_ = false;
+    batch_ended();
     progress_beat();
     return 1;
 }
@@ -5539,6 +5550,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     cudaError_t le = cudaSuccess;   // P125z2: inside the pools' gates, checked there (review #12 F1: re-captured on a race)
+    fl_mark_.begin(device_);
+    struct Unmark { WindowMark& m; const bool& ok; ~Unmark() { if (!ok) m.end(); } };
+    const Unmark unmark{fl_mark_, fl_active_};
     if (!solo_gated_launch(T, [&] { le = cudaGraphLaunch(exec_[lv()][T], cs_); return true; }, "the pipelined window", err))
         return false;
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
@@ -5685,6 +5699,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     fl_active_ = false;
+    fl_mark_.end();
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));

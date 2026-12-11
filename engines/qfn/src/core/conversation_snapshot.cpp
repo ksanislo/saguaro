@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <cstdio>
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 #if defined(SAGUARO_GPU_METAL)
 namespace strata::metal_engine {

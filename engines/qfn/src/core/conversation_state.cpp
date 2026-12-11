@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 namespace strata::core {
 namespace {

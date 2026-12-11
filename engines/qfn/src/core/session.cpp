@@ -33,6 +33,7 @@
 #else
 #define STRATA_SPIN_PAUSE() ((void) 0)
 #endif
+#include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 namespace strata::core {
 namespace {
