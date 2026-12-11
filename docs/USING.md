@@ -351,7 +351,11 @@ and live in the REPORT:
 | daily write budget | `SAGUARO_WRITE_BUDGET_GIB=G` | caps the day at G GiB | past the budget the oldest queued turn save goes and new ones are refused (turn saves only; parks, compactions and the exit save write as usual) |
 | exit save off | `SAGUARO_EXIT_SAVE=0` | the shutdown's writes back | a conversation whose last turn was not saved re-reads its prompt after a restart |
 
-What to pick, per workload (a recommendation, not a default - the setup's defaults stay until Ken picks):
+Since 1.3.6 the default is `SAGUARO_TURN_SAVE_DELAY_S=120` (Ken 12-11): the replay over a week of mangonel's real logs puts it at ~19% of the
+writes of saving every turn, and the card A/B (12 conversations x 3 turns) measured returning turns no slower (first token
+1.23 s median vs 1.48 s). `SAGUARO_TURN_SAVE_DELAY_S=0` goes back to saving every turn at once.
+
+What else to pick, per workload:
 
 - **agent workloads like mangonel** (12 slots, bursts of turns with long pauses between): the delay is the lever
   (their bursts return within seconds-to-minutes; ~30% of today at 120 s on the replay), plus

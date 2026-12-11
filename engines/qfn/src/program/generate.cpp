@@ -19102,6 +19102,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // conversations' files read together on the NVMe while the serve loop is elsewhere.  Batch mode caps
                 // by the slots (a request per slot); with --batch off, queued single requests still read ahead, so 4.
                 so.fetch_threads = o.batch > 0 ? (size_t) std::min(4, o.batch) : (size_t) 4;
+                // a turn's save waits 120 s and is dropped when the conversation goes on first: ~1/5 of the writes on
+                // mangonel's real traffic (save-tuning replay, 12-11); SAGUARO_TURN_SAVE_DELAY_S=0 writes every turn
+                so.turn_save_delay = std::chrono::seconds(120);
                 sdir = std::make_shared<strata::core::SessionDir>(std::move(so));
                 // save-tuning (SAGUARO_TURN_SAVE_DELAY_S): the holds can now drop a write-behind save the
                 // conversation went past (TurnHold::begin / ::reset); the holds outlive the folder's scope here
