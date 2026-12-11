@@ -18897,6 +18897,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             return true;
         };
         auto refill_one = [&](PfPart& p, std::string& e) -> bool {
+            p.sp->room.returned();
             if (p.lent.empty()) return true;
             return refill_issue(p, e) && refill_wait(p, e);
         };
@@ -18908,6 +18909,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             BatchStallPhase _stp(stall_watch, "expert cache refill");   // PLAN-no-hard-stalls: phase marker
             const auto t_rf = Clock::now();
             int64_t n_lent = 0, n_parts = 0;
+            for (PfPart& p : pf_parts) p.sp->room.returned();
             for (PfPart& p : pf_parts)
                 if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
             if (n_parts > 1 && !refill_serial) {
@@ -18958,6 +18960,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             int64_t n_lent = 0;
             for (size_t k = 0; k < pf_parts.size(); ++k) {
                 PfPart& p = pf_parts[k];
+                p.sp->room.returned();
                 if (p.lent.empty()) continue;
                 const strata::core::OnDevice on(p.dev);
                 if (lazy_stream[k] == nullptr &&
@@ -18999,6 +19002,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
         // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
         // participant's own cache, and marking only that participant's own layers
+        for (PfPart& p : pf_parts) p.sp->room.returned();   // (from here on every slot may hold an expert)
         int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
         auto lend_want = [&](int64_t tokens) -> int64_t {
             // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -19167,6 +19171,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         }
                     }
                 p.lent_chunk = want_p;
+                p.sp->room.lent();
             }
             for (const PfPart& p : pf_parts)
                 if (p.first >= 0) seg_lend = std::max(seg_lend, p.lent_chunk);
@@ -20507,6 +20512,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // [j.at, z): false on an error; `paused` when it stopped early (j.at is where)
                 auto run = [&](int64_t z) -> bool {
                     if (z <= j.at) return true;
+                    if (z > j.read_end) {   // past the loan this read was given: its buffers would lie over live experts
+                        err = "a prompt pass past the end of its read (token " + std::to_string(z) + " of " +
+                              std::to_string(j.read_end) + ")";
+                        return false;
+                    }
                     const int64_t a = j.at, c = sp.plan_chunk(z - a, a);
                     if (c > 0) {
                         const bool chunked = c < std::min(z - a, sp.chunk());
@@ -20521,6 +20531,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     paused = stopped >= 0;
                     return true;
                 };
+                if (j.read_end <= j.at) return true;   // (the slot's windows read it all: nothing was lent)
                 if (j.msg_at > j.at) {
                     if (!run(j.msg_at)) return false;
                     if (paused) return true;

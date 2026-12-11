@@ -3228,6 +3228,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     m.kv_bytes_run = 0;
     m.kv_passes_run = 0;
     m.kv_pairs_run = 0;
+    if (!room.may_run(m.borrowed, m.device, err)) return false;
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     // SAGUARO_PREFILL_MULTI: a queued prompt's own session and callbacks on this stage

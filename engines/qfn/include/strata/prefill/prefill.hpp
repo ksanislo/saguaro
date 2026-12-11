@@ -15,6 +15,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/prefill/loan_room.hpp"
 
 #include <deque>
 #include <atomic>
@@ -373,6 +374,7 @@ public:
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
     /// mid-prompt checkpoint takes each stage's part.  Runs on that stage's thread, with its device current.
     std::function<bool(int64_t done, std::string& err)> on_stage_chunk;
+    LoanRoom room;   ///< whether borrowed buffers are this path's now: serve says so at each lend and refill
 
     /// U5 read heartbeat (output only): called between the layer passes of every chunk (on every stage's thread,
     /// while it reads): `pass`/`passes` the pass's index and this stage's layer count, `staged` whether the pass
