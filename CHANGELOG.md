@@ -19,7 +19,18 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.6 (release candidate rc1, 2026-12-10)
+### Saguaro 1.3.6 (release candidate rc2, 2026-12-11)
+
+- **Qwen4: a chat left alone decodes at full speed whatever came before it.** After a neighbour ended, a chat stayed on the slower
+  several-chats path (RX 9070 XT: 62-65 % of its lone speed, 4 x T4: 90-94 %); now 97.5-100.5 % and 99.7-101.6 %. One card and several
+  cards share one decode loop, and prompts are read and saved chats restored straight into the slot that answers.
+- **Two chats at once are faster:** RX 9070 XT 114 to 135-139 tok/s in all, 4 x T4 123 to 153 tok/s. Running chats are slowed less by
+  a long prompt on the T4s (30 to 35-41 tok/s each beside a 29K read); that prompt's first token comes about 1 s later (11.9 to 12.9 s).
+- **Idle chats give their VRAM back to the experts** where experts are missing, and slots use free VRAM before they take any.
+- **A request without memory for its slot waits for room** instead of failing when others run.
+- **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
+
+#### Since 1.3.5 (rc1, 2026-12-10)
 
 - **Fixed: the host RAM plan no longer prints an over-committed line for a PLE table locked in RAM (`--ple-io auto` or `ram`, mlock OK).** 1.3.5-rc2 made FileExpertSource's host-RAM plan count the PLE table's own bytes as a want when the table is in RAM (ram mode carries no row cache - the table IS the PLE consumer's RAM), so the sum of PLE-in-RAM + the expert tier + the room stays under the machine's RAM. But a LOCKED table's pages are unevictable, so the free-RAM reading taken at pin time already excludes them: counting them again double-counts, and on a ~23-30 GiB-available box with a named `--resident-budget-gib` and mlock OK the plan computed an overage of up to the table's bytes and printed "cut the PLE row cache: 10.73 -> X GiB" on a machine that has room and cuts nothing (the PLE cut is display-only - the tier's executed cut cannot fire there). The table's bytes are now counted only when the table is NOT locked - an unlocked Mmap table's file-backed pages are reclaimable, so the reading still counts them and the plan must subtract them (rc2's shape, unchanged); a locked table keeps the row cache's want, as Direct does. `ple_auto_test` (CPU only) pins both shapes: the locked table's plan fits ("all as asked"), the unlocked rc2 shape's figures stand.
 
