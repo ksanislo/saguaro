@@ -68,4 +68,11 @@ consistency fix (jesdga95/basalt 2bf7cb03, PR #1580 - the gate family built on t
 gate paths; MIT License, Copyright (c) 2026 Jesús Gulfo), behind the SAGUARO_GR_EXPF_GATES build option (default
 off): engines/qfn's src/kernels/cuda/fused_gr.cu and src/kernels/cuda/cvec.cu.
 
+Turing fused prompt experts (engines/qfn/src/prefill/moe_fused_iq.cu): the sm_75 fused prompt-expert kernels - the
+Turing format set and pair check (kT75Formats, t75_setup, t75_pair_ok, t75_ww), the PR 9285 down-projection kernels
+(IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K) and the PR 9283 W8 warp-specialized form (behind SAGUARO_PF_FUSED_W8) - are ported
+from Strata's src/prefill/moe_fused_iq.cu (MIT License, Copyright (c) 2026 Strata contributors -
+https://github.com/Niko1221/Strata, PRs #9285 and #9283). The port is itself a clean-room implementation informed by
+Strata's kernels; the kernel files name their source at the top.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

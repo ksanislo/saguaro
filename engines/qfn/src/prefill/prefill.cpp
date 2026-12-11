@@ -1504,6 +1504,27 @@ const MmqPlan& mmq_plan() {
             std::fprintf(stderr, "saguaro: prompt MMQ sorts the full expert groups (SAGUARO_MMQ_GROUP_SORT=1): %lld of %lld "
                                  "layers\n", (long long) ns, (long long) layers);
         }
+        // Turing (SAGUARO_PF_FUSED_SM75): which layers the fused int8 kernels take at start - the card A/B's readout.
+        // Off Turing nothing prints (the line is this port's only start-up output, and only on a 7.5 card with a native
+        // pack); the count is the layers the native kernels cover and that are not Hadamard-folded (a folded layer takes
+        // MMQ, the fused kernels do not rotate)
+        static const bool t75_card = [] {
+            int dev = 0, major = 0, minor = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) return false;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+            return major == 7 && minor == 5;
+        }();
+        if (t75_card && lay.native) {
+            int64_t nf = 0;
+            for (int64_t l = 0; l < layers; ++l) {
+                const auto& f = lay.fmt[(size_t) l];
+                if (f.had_gu || f.had_d) continue;
+                if (fused::native_supported(f.gu_type, f.d_type)) ++nf;
+            }
+            std::fprintf(stderr, "saguaro: prompt experts: %lld of %lld layers on the fused int8 kernels (the rest MMQ / FP16)\n",
+                         (long long) nf, (long long) layers);
+        }
         return p;
     }();
     return plan;

@@ -119,6 +119,15 @@ __host__ __device__ constexpr size_t smem_bytes(int t, int ww, int astages = AST
     return (size_t) 2 * weight_rows(ww) * (WLD + 16) + (size_t) astages * tile_rows(ww) * AB +
            (size_t) tile_rows(ww) * 4 + grid_bytes(t);
 }
+// Turing (sm_75, SAGUARO_PF_FUSED_SM75): the i-quant gate/up formats and the IQ4_NL down that have a set-up instance of native_kernel there, one bit each (DevInfo::t75_set; a down's bits are
+// 8 up).  The kernels are the same source as sm_80+'s (the Turing MMAs are m8n8k16, mma32 / mma16 above); the block gets 64 KB of shared memory there, so a format is set up only if its
+// instance fits (setup_ww), and its 64-row (WW 4) instance only if that fits too (t75_w4).  kT75Formats is the list of formats taken on Turing (a commit adds one format at a time).
+__host__ __device__ constexpr int t75_slot(int t) {
+    return t == T_IQ2_XXS ? 0 : t == T_IQ2_XS ? 1 : t == T_IQ2_S ? 2 : t == T_IQ3_XXS ? 3 : t == T_IQ3_S ? 4 : t == T_IQ4_XS ? 5 : t == T_IQ4_NL ? 6 : -1;
+}
+__host__ __device__ constexpr unsigned t75_bit(int t, bool gu) { return t75_slot(t) < 0 ? 0u : 1u << (t75_slot(t) + (gu ? 0 : 8)); }
+constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, false) | t75_bit(T_IQ2_S, true) | t75_bit(T_IQ3_XXS, true) | t75_bit(T_IQ4_XS, true) |
+                                 t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true);
 
 // moe_fused.cu's grouping tables (the same layout: fused::group writes them)
 struct Tables {
@@ -495,6 +504,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
     constexpr int ACT_LD = NS * AB;                       // bytes per activation row: 3200 (a token), 800 (a row's H) at Flash-Next
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
+    constexpr int RAW = raw_words(WT) > 5 ? raw_words(WT) : 5;   // the raw words of a sub-block: 5, or the K-quant formats' more
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t* wt = smem;                                               // [2][WR][WLD] decoded int8 weights
     float* ws = (float*) (smem + 2 * WT_BYTES);                       // [2][WR][4] their scales per 16 values
@@ -539,7 +549,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
         constexpr bool GU256 = GU && WT != T_Q2_0;
         auto unit = [&](int s) -> const uint8_t* {                  // the block of stage s's sub-block
             if (GU256) return wrow + (s >> 2) * BS;
-            return WT == T_IQ4_NL ? wrow + (2 * s + uj) * BS : wrow + s * BS;
+            return (WT == T_IQ4_NL || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;   // 32-value blocks: two a stage
         };
         auto sub = [&](int s) { return GU256 ? 2 * (s & 3) + uj : uj; };
         // the weight bytes into L2 ahead of the register loads (one stage ahead only - less than a DRAM round trip):
@@ -568,7 +578,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                 if (r < nrows) cp16(st + r * AB + q * 16, act + (size_t) srow[r] * ACT_LD + s * AB + q * 16);
             }
         };
-        auto put = [&](const uint32_t (&raw)[5], int buf) {
+        auto put = [&](const uint32_t (&raw)[RAW], int buf) {
             if (!dec) return;
             uint32_t q[8];
             float s0, s1;
@@ -583,7 +593,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
             if (s < NS) load_act(s);
             cp_commit();
         }
-        uint32_t raw[5] = {0, 0, 0, 0, 0};
+        uint32_t raw[RAW] = {};
         if (dec) load_unit<WT>(unit(0), sub(0), raw);
         put(raw, 0);
         if (dec) load_unit<WT>(unit(1), sub(1), raw);
@@ -612,6 +622,17 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                 for (int n = 0; n < 2; ++n)
 #pragma unroll
                     for (int cc = 0; cc < 2; ++cc) dx[n][cc] = *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
+                // (the formats with a minimum, CUDA K-quant opt-in) the activation codes' sums per 32 values, bytes 72-79
+                float2 sx[2][2];
+                if constexpr (has_min(WT)) {
+#pragma unroll
+                    for (int n = 0; n < 2; ++n)
+#pragma unroll
+                        for (int cc = 0; cc < 2; ++cc) {   // d_x times the sum, once a stage: the minimum term is then one FMA
+                            const float2 sm = *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 72);
+                            sx[n][cc] = make_float2(dx[n][cc].x * sm.x, dx[n][cc].y * sm.y);
+                        }
+                }
                 if constexpr (WT == T_Q2_0 && T75_DEV) {
                     // Turing, Q2_0: one d per 64 values, so the stage's two halves share their weight scale - each row's dot
                     // is d (dx_0 dot_0 + dx_1 dot_1): the activation scales per half, then d once
@@ -669,6 +690,8 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                                 for (int q = 0; q < 4; ++q) {
                                     const float p = (q < 2 ? wa0 : wb0) * (h ? dx[n][q & 1].y : dx[n][q & 1].x);
                                     acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
+                                    if constexpr (has_min(WT))   // w = s0 q + s1: + s1 d_x (sum of the codes), as native_w11_kernel
+                                        acc[i][n][q] = fmaf(q < 2 ? wa1 : wb1, h ? sx[n][q & 1].y : sx[n][q & 1].x, acc[i][n][q]);
                                 }
                             }
                         }
@@ -705,7 +728,23 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                     for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
                     const int r = nb0 + 8 * n + 2 * tig + c;
-                    if (r < nrows) {
+                    if constexpr (has_min(WT)) {   // (K-quant gate/up, SAGUARO_PF_FUSED_KQ=1, CUDA) the down formats with a minimum (Q5_1) read the codes' sum per 32 values from the H block's spare bytes 72-79, as quant_act_nat_kernel writes them for the activations and HIP's native_w11_kernel for H: the same codes, summed over the warp's 32 features
+                        int code[4], cs = 0;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) { code[i] = __float2int_rn(h[i] * inv); cs += code[i]; }
+#pragma unroll
+                        for (int o = 4; o < 32; o <<= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);
+                        if (r < nrows) {
+                            uint8_t* o = out + (size_t) (row0 + r) * (H_BLK * AB) + (blk >> 1) * AB;
+                            const int hh = blk & 1;
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) o[32 * hh + 8 * i + g] = (uint8_t) (int8_t) code[i];
+                            if (g == 0) {
+                                *(float*) (o + 64 + 4 * hh) = am / 127.0f;
+                                *(float*) (o + 72 + 4 * hh) = (float) cs;
+                            }
+                        }
+                    } else if (r < nrows) {
                         uint8_t* o = out + (size_t) (row0 + r) * (H_BLK * AB) + (blk >> 1) * AB;
                         const int hh = blk & 1;
 #pragma unroll
@@ -1195,8 +1234,11 @@ unsigned blocks(int64_t n, int per) { return (unsigned) ((n + per - 1) / per); }
 struct DevInfo {
     bool done = false, ok = false;
     bool w12 = false;   // gfx12 (RDNA4): the native kernels only - the Q2_0 pack's (moe_fused.cu) are not ported there
-    bool t75 = false;   // Turing (SAGUARO_PF_FUSED_SM75): the Q2_0 / Q2_0 layers only (what was set up and checked there)
+    bool t75 = false;   // Turing (SAGUARO_PF_FUSED_SM75): the set-up instances (Q2_0 / Q2_0, the i-quant pairs of kT75Formats, and under SAGUARO_PF_FUSED_KQ=1 the K-quant family)
     bool s120 = false;  // compute capability 12.0 (sm120_series.hpp): the default for the formats measured there
+    unsigned t75_set = 0, t75_w4 = 0;   // Turing: the i-quant gate/up and IQ4_NL down instances set up (t75_bit), and those whose 64-row (WW 4) instance fits 64 KB too
+    bool kq = false, kq8 = false;       // Turing (SAGUARO_PF_FUSED_KQ=1): the K-quant gate/up (Q4_K / Q5_K) and the Q8_0 down kernels set up
+    int occ_kq = 1, occ_kq8 = 1;        // their blocks per multiprocessor (their own, as occ)
     int sms = 0, occ = 1;
 };
 std::mutex g_mu;
@@ -1229,6 +1271,17 @@ template <int T, bool GU, int WW> bool setup_ww(int& occ) {
     return true;
 }
 template <int T, bool GU> bool setup_one(int& occ) { return setup_ww<T, GU, 4>(occ) && setup_ww<T, GU, 2>(occ); }
+// Turing: one i-quant instance pair.  The 128-row (WW 2) instance must fit and be set up; the 64-row one (WW 4: 256 weight rows, about 6 KB more shared memory) only if it fits 64 KB too.
+// A format not in kT75Formats is left out.  A failed WW 2 set-up leaves occ as it was.
+template <int T, bool GU> void t75_setup(DevInfo& d, int& occ) {
+    if ((kT75Formats & t75_bit(T, GU)) == 0) return;
+    int o = occ;
+    if (!setup_ww<T, GU, 2>(o)) return;
+    int o4 = o;
+    if (setup_ww<T, GU, 4>(o4)) { d.t75_w4 |= t75_bit(T, GU); o = o4; }
+    occ = o;
+    d.t75_set |= t75_bit(T, GU);
+}
 #endif
 
 #if defined(__HIPCC__)
@@ -1259,6 +1312,15 @@ static int occ_blocks(bool w12, int type, bool gu) {
     return w12 && gu && (type == T_IQ2_S || type == T_IQ2_XS) ? 3 : 4;
 }
 #endif
+// opt-in on top of SAGUARO_PF_FUSED=1: SAGUARO_PF_FUSED_KQ=1 takes UD-Q4_K_XL's formats (the output differs from the FP16
+// expert path's at rounding level; KL-gated, see aurora_s23.md)
+bool kq_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_PF_FUSED_KQ");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 const DevInfo& dev_info() {
     int dev = 0;
     cudaGetDevice(&dev);
@@ -1310,6 +1372,24 @@ const DevInfo& dev_info() {
     if (major < 8) {   // Turing: the canonical Q2_0 pack's kernels (the codebook formats' do not fit 64 KB at 4 warps a row)
         d.t75 = true;
         d.ok = setup_one<T_Q2_0, true>(occ) && setup_one<T_Q2_0, false>(occ);
+        // the i-quant pairs (kT75Formats) on the same kernels, in a build that takes the Turing set (SAGUARO_PF_FUSED_SM75); SAGUARO_PF_FUSED_SM75_IQ=0 leaves them off (a diagnostic: the int8 dp4a kernels again)
+        static const bool iq_off = [] { const char* v = std::getenv("SAGUARO_PF_FUSED_SM75_IQ"); return v != nullptr && v[0] == '0'; }();
+        if (d.ok && !iq_off) {
+            t75_setup<T_IQ2_XXS, true>(d, occ); t75_setup<T_IQ2_XS, true>(d, occ); t75_setup<T_IQ2_S, true>(d, occ);
+            t75_setup<T_IQ3_XXS, true>(d, occ); t75_setup<T_IQ3_S, true>(d, occ); t75_setup<T_IQ4_XS, true>(d, occ);
+            t75_setup<T_IQ4_NL, false>(d, occ);
+        }
+        // TUNE-0216: the K-quant pairs on Turing (UD-Q4_K_XL's gate/up Q4_K / Q5_K with down Q5_1, five layers Q8_0), under the same switch as sm_80+ (SAGUARO_PF_FUSED_KQ=1).  Only the
+        // 128-row (WW 2) instance is set up (t75_ww takes it for every format outside kT75Formats), and only where it fits the card's 64 KB; each family has its own occupancy, as on
+        // sm_80+.  SAGUARO_PF_FUSED_SM75_KQ=0 leaves them off (a diagnostic: the int8 kernels again).
+        static const bool kq75_off = [] { const char* v = std::getenv("SAGUARO_PF_FUSED_SM75_KQ"); return v != nullptr && v[0] == '0'; }();
+        if (d.ok && !kq75_off && kq_on()) {
+            if (int o4 = 1 << 20; setup_ww<T_Q4_K, true, 2>(o4) && setup_ww<T_Q5_K, true, 2>(o4) && setup_ww<T_Q5_1, false, 2>(o4)) {
+                d.kq = true;
+                d.occ_kq = o4;
+                if (int o5 = 1 << 20; setup_ww<T_Q8_0, false, 2>(o5)) { d.kq8 = true; d.occ_kq8 = o5; }
+            }
+        }
         d.occ = d.ok ? occ : 1;
         cudaGetLastError();
         return d;
@@ -1323,15 +1403,6 @@ const DevInfo& dev_info() {
     return d;
 }
 
-// opt-in on top of SAGUARO_PF_FUSED=1: SAGUARO_PF_FUSED_KQ=1 takes UD-Q4_K_XL's formats (the output differs from the FP16
-// expert path's at rounding level; KL-gated, see aurora_s23.md)
-bool kq_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("SAGUARO_PF_FUSED_KQ");
-        return v != nullptr && v[0] == '1';
-    }();
-    return on;
-}
 // SAGUARO_PF_F16=1 (gfx11): the formats native_f16_kernel takes (the K-quants are moe_f16_kq.cu's)
 bool f16_gu(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS;
@@ -1341,6 +1412,7 @@ bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
 #if !defined(__HIPCC__)
            || (t == T_Q2_0 && dev_info().t75)   // the canonical Q2_0 pack's gate/up: Turing opt-in only (sm_80+ keeps MMQ for it)
+           || ((t == T_Q4_K || t == T_Q5_K) && dev_info().kq)   // Turing (SAGUARO_PF_FUSED_KQ=1): the K-quant gate/up dev_info set up
 #endif
 #if defined(__HIPCC__)
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
@@ -1350,6 +1422,9 @@ bool gu_covered(int t) {
 }
 bool d_covered(int t) {
     return t == T_Q2_0 || t == T_IQ4_NL
+#if !defined(__HIPCC__)
+           || ((t == T_Q5_1 && dev_info().kq) || (t == T_Q8_0 && dev_info().kq8))   // Turing (SAGUARO_PF_FUSED_KQ=1): the K-quant families' downs dev_info set up
+#endif
 #if defined(__HIPCC__)
            || ((t == T_Q5_1 || t == T_Q8_0) && kq_on())
 #endif
@@ -1365,6 +1440,24 @@ bool d_covered_on(int t, const DevInfo& d) {
     (void) d;
     return d_covered(t);
 }
+
+#if !defined(__HIPCC__)
+// Turing: whether the pair has set-up kernels here - the canonical Q2_0 pair, or an i-quant gate/up of kT75Formats (t75_set) with an IQ4_NL (t75_set) or Q2_0 down
+// (TUNE-0216: and the K-quant family dev_info set up on Turing: Q4_K / Q5_K with Q5_1 or Q8_0)
+bool t75_pair_ok(const DevInfo& d, int gu_type, int d_type) {
+    if (gu_type == T_Q2_0) return d_type == T_Q2_0;
+    if (gu_type == T_Q4_K || gu_type == T_Q5_K) return d.kq && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8));
+    if (t75_bit(gu_type, true) == 0 || (d.t75_set & t75_bit(gu_type, true)) == 0) return false;
+    return d_type == T_Q2_0 || (t75_bit(d_type, false) != 0 && (d.t75_set & t75_bit(d_type, false)) != 0);
+}
+// Turing: the instances a launch can run.  The 64-row (WW 4) instance of a format that did not fit 64 KB does not exist, so such a launch takes the 128-row one
+int t75_ww(const DevInfo& d, const NativeGeom& g, int ww) {
+    if (ww != 4) return ww;
+    const bool gu4 = g.gu_type == T_Q2_0 || (d.t75_w4 & t75_bit(g.gu_type, true)) != 0;
+    const bool d4 = g.d_type == T_Q2_0 || (d.t75_w4 & t75_bit(g.d_type, false)) != 0;
+    return gu4 && d4 ? 4 : 2;
+}
+#endif
 
 #if defined(__HIPCC__)
 int host_astages() { return ASTAGES; }   // (#2145 defines it for CUDA above; HIP keeps the one depth)
@@ -1429,8 +1522,10 @@ bool native_supported(int gu_type, int d_type) {
     // default: only these three; the Q2_0 one (148-amd) is on Linux only: on Windows it is opt-in (SAGUARO_PF_FUSED=1) until tested there
     if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS && !(gu_type == T_Q2_0 && strata::core::kGfx12PromptDefaultsOn)) return false;
     const DevInfo& d = dev_info();
+#if !defined(__HIPCC__)
+    if (d.t75) return d.ok && t75_pair_ok(d, gu_type, d_type);   // Turing: its own set-up (dev_info); the pair check covers Q2_0 / Q2_0, the i-quant pairs and the K-quant family
+#endif
     if (!d.ok || !d_covered_on(d_type, d)) return false;
-    if (d.t75 && (gu_type != T_Q2_0 || d_type != T_Q2_0)) return false;
     if (env < 0) return d.w12;
     return requested() || d.w12;
 }
@@ -1529,12 +1624,35 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         return;
     }
 #endif
-    const int ww = pick_ww(n, n_expert);
+    int ww = pick_ww(n, n_expert);
+#if !defined(__HIPCC__)
+    if (d.t75) ww = t75_ww(d, g, ww);   // Turing: the 64-row instance only where it was set up (dev_info)
+#endif
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
     // ones inside a larger item end at once
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_OUT / weight_rows(ww)), (int64_t) d.sms * d.occ);
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_OUT / weight_rows(ww)), (int64_t) d.sms * d.occ);
+#if !defined(__HIPCC__)
+    if (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) {   // Turing (SAGUARO_PF_FUSED_KQ=1; gu_covered / d_covered_on checked d.kq above): their own occupancy
+        const unsigned k_gu = (unsigned) std::min<int64_t>(tiles * (GU_OUT / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
+        const unsigned k_d = (unsigned) std::min<int64_t>(tiles * (D_OUT / weight_rows(ww)), (int64_t) d.sms * d.occ_kq);
+        if (g.d_type != T_Q5_1 && !(g.d_type == T_Q8_0 && d.kq8)) {
+            std::fprintf(stderr, "prefill fused experts (native): K-quant gate/up with down type %d is not covered here\n", g.d_type);
+            std::exit(1);
+        }
+        if (g.gu_type == T_Q4_K) launch<T_Q4_K, true>(ww, k_gu, b, g, tb, xa, src, ha, nullptr, s);
+        else launch<T_Q5_K, true>(ww, k_gu, b, g, tb, xa, src, ha, nullptr, s);
+        if (g.d_type == T_Q8_0) {   // its own occupancy
+            const unsigned k8 = (unsigned) std::min<int64_t>(tiles * (D_OUT / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
+            launch<T_Q8_0, false>(ww, k8, b, g, tb, ha, src, nullptr, dm, s);
+        } else {
+            launch<T_Q5_1, false>(ww, k_d, b, g, tb, ha, src, nullptr, dm, s);
+        }
+        ck(cudaGetLastError(), "experts_native");
+        return;
+    }
+#endif
     switch (g.gu_type) {
         case T_IQ2_XXS: launch<T_IQ2_XXS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_IQ2_XS: launch<T_IQ2_XS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
