@@ -68,4 +68,6 @@ consistency fix (jesdga95/basalt 2bf7cb03, PR #1580 - the gate family built on t
 gate paths; MIT License, Copyright (c) 2026 Jesús Gulfo), behind the SAGUARO_GR_EXPF_GATES build option (default
 off): engines/qfn's src/kernels/cuda/fused_gr.cu and src/kernels/cuda/cvec.cu.
 
+Qwen4-35B-A3B's DFlash2 drafter (`--draft dflash2`) runs Strata's Dflash2Drafter and its CUDA kernels (MIT, credited above) on the RadixArk/Qwen4-35B-A3B-Dflash2 block-drafter checkpoint (Apache License 2.0 - https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2, revision e2d573467f835d61d460885e34eb2b0fdd52f187), packed from its config.json and model.safetensors into the DF2P v1 format the Flash-Next drafter reads.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
