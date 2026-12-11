@@ -5476,6 +5476,17 @@ int main(int argc, char** argv) {
         setenv("SAGUARO_DS4_CACHE_MARGIN", "1e9", 1);
 #endif
     }
+    // Prompt-only runs (--ppl - each sequence one forward, no token decoded; --profile-run - the profile read
+    // and the routing counted) never decode, so their lane verdicts are not decode sessions': reading or
+    // writing the shared <pack>/lane-times.txt from them could stick a "lane off" verdict onto the host's
+    // later decode starts (#1561).  An explicit SAGUARO_DS4_LANE_CAL still wins.
+    if ((!ppl.empty() || !prof_run.empty()) && std::getenv("SAGUARO_DS4_LANE_CAL") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("SAGUARO_DS4_LANE_CAL", "none");
+#else
+        setenv("SAGUARO_DS4_LANE_CAL", "none", 1);
+#endif
+    }
     maya::ds4::Model m;
     std::string err;
     o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
