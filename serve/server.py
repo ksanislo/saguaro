@@ -8522,6 +8522,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
+        if kw.get("_gen_tail"):                            # (PLAN-port-conv-reuse: every round re-renders - the
+            sampling["_gen_tail"] = kw["_gen_tail"]        #  reply's opening and the turn's messages are this
+        if kw.get("_turn") is not None:                    #  round's, not the first one's: the engine must
+            sampling["_turn"] = kw["_turn"]                #  remember each round's own turn, not round 1's)
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
 
 
