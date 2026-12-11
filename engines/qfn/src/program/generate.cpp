@@ -18469,8 +18469,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                         strata::program::batch_groups::remap_rows(G.lay, gmem.data() + (size_t) pick * GS);
                         G.hbase = strata::program::batch_groups::piped_mtp_hbase(pick, pm_group_rows);
                         // PLAN-solo-mode-flag-2: the idle this group's lone slot waited between its last window's
-                        // gated drafts landing and this window's launch (the summary line's idle figure)
-                        if (G.pm_lone && G.pm_t2_set) {
+                        // gated drafts landing and this window's launch (the summary line's idle figure).
+                        // PLAN-solo-mode-flag-3 (review nit): a gap the pump spent holding the window back for
+                        // something else - a read owning the pools, a VLEND / VRECLAIM pause, a RAM short - is not
+                        // the slot's idle and is not counted; what remains is an upper bound (the commit's landing
+                        // on stage 0 can still be in it)
+                        if (G.pm_lone && G.pm_t2_set && may_start && !share_live && !vlen_hold && !ram_short) {
                             pm_lone_idle_ms +=
                                 std::chrono::duration<double, std::milli>(Clock::now() - G.pm_t2).count();
                             ++pm_lone_gaps;
