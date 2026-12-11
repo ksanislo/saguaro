@@ -24,6 +24,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Qwen4: a chat left alone decodes at full speed whatever came before it.** After a neighbour ended, a chat stayed on the slower
   several-chats path (RX 9070 XT: 62-65 % of its lone speed, 4 x T4: 90-94 %); now 97.5-100.5 % and 99.7-101.6 %. One card and several
   cards share one decode loop, and prompts are read and saved chats restored straight into the slot that answers.
+- **Monitor:** with every expert on the GPUs the page no longer says that most experts run on the CPU.
 - **Two chats at once are faster:** RX 9070 XT 114 to 135-139 tok/s in all, 4 x T4 123 to 153 tok/s. Running chats are slowed less by
   a long prompt on the T4s (30 to 35-41 tok/s each beside a 29K read); that prompt's first token comes about 1 s later (11.9 to 12.9 s).
 - **Idle chats give their VRAM back to the experts** where experts are missing, and slots use free VRAM before they take any.

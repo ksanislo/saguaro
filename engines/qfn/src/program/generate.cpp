@@ -16044,10 +16044,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             const strata::program::StatTiers tiers =
                 strata::program::stat_tiers(all_experts, all_bytes, v_used, v_bytes,
                                             comp_used, (double) comp_bytes, o.mmap_experts);
-            std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f ram_fetch=%.3f disk=%.3f promo=%.3f "
+            const double vhit = strata::program::stat_vram_hit(h, look, v_used, all_experts);
+            char vhit_s[32] = "";
+            if (vhit >= 0.0) std::snprintf(vhit_s, sizeof vhit_s, "vram_hit=%.4f ", vhit);
+            std::printf("STAT tok_s=%.2f ms_tok=%.2f %sram_fetch=%.3f disk=%.3f promo=%.3f "
                         "vram_used=%lld vram_slots=%lld ram_used=%lld ram_gb=%.1f vram_gb=%.1f disk_gb=%.1f "
                         "draft_acc=%lld draft_off=%lld active=%d\n",
-                        n / std::max(1e-9, el), 1000.0 * el / n, (double) h / (double) std::max<int64_t>(1, look),
+                        n / std::max(1e-9, el), 1000.0 * el / n, vhit_s,
                         (double) std::max<int64_t>(0, look - h) / n,
                         (double) std::max<int64_t>(0, src.file_reads() - bstat_files0) / n,
                         (double) std::max<int64_t>(0, promo_now() - bstat_promo0) / n,

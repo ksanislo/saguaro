@@ -37,4 +37,11 @@ inline StatTiers stat_tiers(int64_t all_experts, double all_expert_bytes, int64_
     return t;
 }
 
+/// The STAT line's vram_hit: hits / lookups, or -1 (not measured: the field is left out) when nothing was looked up.
+/// With every expert in VRAM the windows never ask the cache, so that reading is 1, not 0 of 0.
+inline double stat_vram_hit(int64_t hits, int64_t lookups, int64_t vram_used, int64_t all_experts) {
+    if (lookups > 0) return (double) hits / (double) lookups;
+    return all_experts > 0 && vram_used >= all_experts ? 1.0 : -1.0;
+}
+
 }  // namespace strata::program
