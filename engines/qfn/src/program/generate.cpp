@@ -29910,8 +29910,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
                 // the copy-ahead skip (Strata 7afbfa4): the suffix drafter already proposes the next round's window
                 // (a match of at least the gate) - the DFlash2 pass this round would save is thrown away, so the
-                // round's draft is deferred to the round's start, where the copy takes the window
-                if (df2_fastdraft && df2_greedy_run && o.suffix_draft > 0 && !first_window) {
+                // round's draft is deferred to the round's start, where the copy takes the window.  (S_mtp > 1 ||
+                // S > 1): the resolution takes a copy only when the MTP window or the policy's cap can widen past
+                // one row - with both at 1 (a degenerate --spec 1) the skip could never pay off (review N3)
+                if (df2_fastdraft && df2_greedy_run && o.suffix_draft > 0 && !first_window && (S_mtp > 1 || S > 1)) {
                     sfx.set_burst_active(policy.burst_active());
                     const int ks = sfx.propose(S - 1, sbuf.data());
                     if (strata::spec::skip_draft_for_copy_ahead(strata::spec::kSuffixCopyGate, ks, sfx.last_match())) {
