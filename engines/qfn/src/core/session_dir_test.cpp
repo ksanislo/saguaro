@@ -1171,6 +1171,36 @@ int main() {
         }
         fs::remove_all(d8);
     }
+    // stall-disk-wait: the fetch-site gate's contract.  The serve loop skips the folder's reader pool and the read
+    // when best_tokens(ids) <= beat (fetch_run only takes an entry deeper than beat, and best_tokens is the same
+    // in-memory match): a request that needs no saved conversation never waits for the folder's I/O.
+    {
+        const fs::path dg = dir / "gate";
+        fs::create_directories(dg);
+        {
+            SessionDir sd(opts(dg, id));
+            sd.open();
+            const auto saved = tokens(400000, 500);
+            sd.write(std::make_shared<SavedConversation>(conv(saved, 1)));
+            sd.flush();
+            // a new chat: its ids continue no saved conversation - best_tokens 0, so the gate (best_tokens > beat,
+            // beat >= 0) skips, and fetch() at any beat returns nothing (no file read, no queue wait)
+            const auto fresh = tokens(410000, 56);
+            check(sd.best_tokens(fresh, {}, false) == 0, "gate: a new chat matches nothing");
+            int64_t t = 0;
+            check(!sd.fetch(fresh, {}, false, 0, t), "gate: fetch returns nothing for a new chat");
+            // a returning conversation: its next turn's ids match the saved file - best_tokens > 0, the gate
+            // proceeds, and fetch() at a beat below it returns the conversation
+            auto back = saved;
+            back.push_back(7);
+            check(sd.best_tokens(back, {}, false) == (int64_t) saved.size(), "gate: a returning conversation matches");
+            auto got = sd.fetch(back, {}, false, 0, t);
+            check(got && got->live.ids == saved, "gate: fetch returns the saved conversation below its beat");
+            // the gate proceeds exactly when best_tokens > beat: at beat == best_tokens there is nothing to do
+            check(!sd.fetch(back, {}, false, (int64_t) saved.size(), t), "gate: fetch returns nothing at beat == best_tokens");
+        }
+        fs::remove_all(dg);
+    }
     {   // a stray temporary file an earlier run's interrupted write left goes at open: counted toward the cap otherwise
         const fs::path dt = fs::temp_directory_path() / ("strata-sessiondir-tmp-" + std::to_string(
             std::chrono::steady_clock::now().time_since_epoch().count()));

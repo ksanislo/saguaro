@@ -2065,6 +2065,27 @@ static uint64_t file_tier_activity() {
 #endif
 }
 
+// stall-disk-wait: the engine's threads in state D (uninterruptible sleep, almost always a disk wait) - the
+// watchdog's disk-wait signal, the same count disk_wait_threads() prints for the stall report.  Sampled each
+// second by the serve watchdog; 0 where /proc is unavailable (Windows, macOS), where the tier's counters stand alone.
+static uint64_t disk_wait_thread_count() {
+#if defined(__linux__)
+    uint64_t waiting = 0;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+        std::ifstream st(e.path() / "stat");
+        std::string line;
+        std::getline(st, line);
+        const size_t rp = line.rfind(')');
+        if (rp == std::string::npos || rp + 2 >= line.size() || line[rp + 2] != 'D') continue;
+        ++waiting;
+    }
+    return waiting;
+#else
+    return 0;
+#endif
+}
+
 std::string stage_text() {
     const strata::core::Progress& p = strata::core::progress();
     std::string s = std::string(p.where.load()) + " " + std::to_string((long long) p.detail.load());
@@ -15646,7 +15667,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     auto sample = [&]() {
                         return strata::core::WatchdogSample{strata::core::progress_now_ms(), p.beats.load(),
                                                             p.busy.load(), file_tier_activity(), p.ticks.load(),
-                                                            p.allow_until_ms.load()};
+                                                            p.allow_until_ms.load(), disk_wait_thread_count()};
                     };
                     st.tick(sample(), limit_ms, io_limit_ms);   // the thread's own start is the last quiet moment
                     for (;;) {
@@ -24513,28 +24534,34 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (auto& im : sdir->take_preloaded()) conversations.put(std::move(im), 0, park_clock(), true);
                 const auto held_best = conversations.best(ids, req_imgs, want_cvec, yarn_plain, want_loop_key);
                 const std::vector<int32_t> ids32(ids.begin(), ids.end());   // the files hold 32-bit token ids
-                // F10: if the stdin reader queued this text request's file on the folder's reader pool, take that job
-                // and wait for its read - the bytes are what fetch() below would return for these ids (the same
-                // read_file, the same match).  A picture request (req_imgs not empty) is never pre-read; a request
-                // whose ids match no queued job, or a job settled with no image (dropped before a reader reached it,
-                // or its read deferred for RAM), reads inline exactly as before.  Whether the job's file is deep
-                // enough to use is the check below (a file beating nothing already held is not taken, as fetch() at
-                // this beat would not return it); an image taken back from the writer and not used goes to the cache.
-                strata::core::FetchJobPtr job;
-                if (req_imgs.empty()) job = sdir->take_fetch_job(ids32, want_cvec);
-                bool read_inline = true;
-                if (job) {
-                    job->wait();
-                    if (job->image) {
-                        fetched = std::move(job->image);
-                        from_disk = job->tokens;
-                        fetched_ram = job->in_ram;
-                        read_inline = false;
+                // stall-disk-wait: a request that needs no saved conversation never waits for the folder's I/O.
+                // fetch_run only takes an entry deeper than this beat, and best_tokens is the same in-memory match
+                // (it reads nothing), so best_tokens <= beat is exactly when the fetch below would do no work: a
+                // new chat skips the reader pool's queue wait (job->wait) and the read instead of sitting behind it.
+                const int64_t beat = std::max({resume, slot_tokens, held_best.tokens});
+                if (sdir->best_tokens(ids32, req_imgs, want_cvec) > beat) {
+                    // F10: if the stdin reader queued this text request's file on the folder's reader pool, take that job
+                    // and wait for its read - the bytes are what fetch() below would return for these ids (the same
+                    // read_file, the same match).  A picture request (req_imgs not empty) is never pre-read; a request
+                    // whose ids match no queued job, or a job settled with no image (dropped before a reader reached it,
+                    // or its read deferred for RAM), reads inline exactly as before.  Whether the job's file is deep
+                    // enough to use is the check below (a file beating nothing already held is not taken, as fetch() at
+                    // this beat would not return it); an image taken back from the writer and not used goes to the cache.
+                    strata::core::FetchJobPtr job;
+                    if (req_imgs.empty()) job = sdir->take_fetch_job(ids32, want_cvec);
+                    bool read_inline = true;
+                    if (job) {
+                        job->wait();
+                        if (job->image) {
+                            fetched = std::move(job->image);
+                            from_disk = job->tokens;
+                            fetched_ram = job->in_ram;
+                            read_inline = false;
+                        }
                     }
+                    if (read_inline)
+                        fetched = sdir->fetch(ids32, req_imgs, want_cvec, beat, from_disk, &fetched_ram);
                 }
-                if (read_inline)
-                    fetched = sdir->fetch(ids32, req_imgs, want_cvec, std::max({resume, slot_tokens, held_best.tokens}),
-                                          from_disk, &fetched_ram);
             }
             const auto parked = conversations.best(ids, req_imgs, want_cvec, yarn_plain, want_loop_key);
             // Q11: the deepest conversation this prompt is being matched against - the live one, the main chain's,
