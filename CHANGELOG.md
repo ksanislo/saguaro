@@ -19,6 +19,12 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.6 (release candidate, unreleased)
+
+- **Fixed:** a decoding chat could stall and fail while another chat's prompt was being read and borrowing expert slots
+  (its window ran the wrong graph and waited for a ring that never came; 4 x T4: 17 of 50 benchmark jobs failed); a
+  window is now served by the graph it was launched with.
+
 ### Saguaro 1.3.6 (release candidate rc4, 2026-12-11)
 
 - **Qwen4: a chat left alone decodes at full speed whatever came before it.** After a neighbour ended, a chat stayed on the slower
