@@ -30,6 +30,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Fixed: a long saved chat that came back while another one was answering could crash the engine** (rc2 to rc4).
 - **A request without memory for its slot waits for room** instead of failing when others run.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
+- **A wave of upstream (Project Maya) fixes and speedups, ported:** DeepSeek GGUF packs with experts in RAM decode faster (the CPU lane's
+  jobs wait per entry instead of on a barrier and the longest job takes the batch first; `SAGUARO_DS4_CPU_FLOW=0` goes back); the DS4
+  store's calibration and watchdog fixes (a RAM-store miss no longer skews lane timing, a `--ppl` or profile run can no longer flip the
+  host's lane policy for good, null guards, a shorter lock hold); Qwen4 chats whose `max_tokens` meets the thinking budget now get their
+  answer instead of empty output; Ling's sampled decode runs about 18 % faster for the same tokens; GLM's host event waits sleep instead
+  of burning a core per draft round; the loop guard's per-request work on long agent sessions drops from tens of ms to single digits with
+  `SAGUARO_LOOP_GUARD_MEMO=1` (off by default).
 
 #### Since 1.3.5 (rc1, 2026-12-10)
 
