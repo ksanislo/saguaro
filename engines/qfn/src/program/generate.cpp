@@ -143,7 +143,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/batch_groups.hpp"
-#include "strata/program/solo_in_place.hpp"
+#include "strata/program/window_plan.hpp"
 #include "strata/program/vlen_pause.hpp"
 #include "strata/program/vlen_preempt.hpp"
 #include "strata/program/fast_lane.hpp"
@@ -6425,19 +6425,7 @@ int main(int argc, char** argv) {
     bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
     // SAGUARO_PIPED_MTP=1: the pipelined slot groups run --batch-mtp's drafts (it implies --batch-mtp on a layer split)
     if (piped_mtp_env && !stages.empty()) batch_mtp = true;
-    // SAGUARO_SOLO_IN_PLACE (default on; PLAN-solo-mode-flag - the engine is multi-conversation from the start and
-    // "solo" is the speed-ups for a slot running alone): a slot left alone in the batch decodes at solo speed IN
-    // PLACE - its window becomes the solo loop's chain (its token + its own drafter's min_p-gated proposals,
-    // committed by accepted prefix) on the slot's own sessions, and drops back to rc1's shape in place when another
-    // conversation arrives (no copy either way).  The draft width follows the active conversations by one rule
-    // (solo_in_place::chain_width, PLAN-solo-mode-flag-2): the solo chain while one conversation decodes,
-    // SAGUARO_PIPED_MTP_DRAFTS a window while 2..SAGUARO_PIPED_MTP_MAX decode (rc1's shape), none above it - and
-    // it runs beside the pipelined groups (SAGUARO_PIPED_MTP) too: a lone slot's group window then carries the same
-    // chain.  SAGUARO_SOLO_IN_PLACE=0 opts out: today's shapes, no chain.  It implies --batch-mtp's slot drafters,
-    // chained as wide as the solo windows: the gate below decides for both, said and turned off together.
-    const char* solo_ip_env = std::getenv("SAGUARO_SOLO_IN_PLACE");
-    bool solo_in_place = solo_ip_env == nullptr || (solo_ip_env[0] != '\0' && solo_ip_env[0] != '0');
-    if (solo_in_place && o.batch >= 2) batch_mtp = true;
+    if (o.batch >= 2) batch_mtp = true;   // the slots draft wherever the gate below lets them
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
 #if defined(SAGUARO_GPU_METAL)
@@ -6465,14 +6453,6 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "saguaro generate: WARNING: --batch-mtp is off: %s\n", why);
             batch_mtp = false;
         }
-    }
-    if (solo_in_place && !batch_mtp) {
-        // (PLAN-solo-mode-flag-2's nit: with no batch slots there are no slot drafters and never were - the flag
-        // has nothing to act on and saying it is off would mislead; with slots, the --batch-mtp gate above has
-        // already said why the drafters are off)
-        if (o.batch >= 2)
-            std::fprintf(stderr, "saguaro generate: SAGUARO_SOLO_IN_PLACE is off: the slot drafters it needs did not load\n");
-        solo_in_place = false;
     }
     // The most slots, up to n, whose windows hold at most kVerifyMaxT rows each: n itself up to that, more only as
     // pipelined groups on a layer split - the groups as resolved below (a number given, auto, or the default's one
@@ -6673,10 +6653,7 @@ int main(int argc, char** argv) {
     }
 
     const bool piped_mtp = piped_mtp_env && batch_mtp && o.batch > 0 && o.batch_groups > 1 && !stages.empty();
-    // (PLAN-solo-mode-flag: SAGUARO_SOLO_IN_PLACE runs beside the pipelined groups - a lone slot's group window
-    // carries the solo chain, the width rule below scaling it with the active slots - where it was forced off)
-    // SAGUARO_SOLO_IN_PLACE: the slot drafters chain as wide as the solo windows do (S_mtp - 1 drafts, the solo
-    // loop's own cap), never past a window's worth of proposals - a slot's draft buffer holds kVerifyMaxT
+    // the MTP's window of a conversation alone: its token and --mtp-max-t - 1 drafts
     const int solo_s_mtp = std::min(o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec,
                                     strata::kernels::kVerifyMaxT);
     // drafts per slot and window (SAGUARO_PIPED_MTP_DRAFTS, default --spec - 1 as the solo windows), and the rows a
@@ -6700,8 +6677,21 @@ int main(int argc, char** argv) {
         return m != nullptr ? (int64_t) std::max(0, std::atoi(m)) : (int64_t) 96;
     }();
     const int pm_group_rows = !piped_mtp ? 0 : fast_lane_max > 0 ? (int) strata::kernels::kVerifyMaxT
-                              : strata::program::batch_groups::piped_mtp_group_rows(
-                                    o.batch / o.batch_groups, pm_drafts, strata::kernels::kVerifyMaxT);
+                              : std::max(strata::program::batch_groups::piped_mtp_group_rows(
+                                             o.batch / o.batch_groups, pm_drafts, strata::kernels::kVerifyMaxT),
+                                         std::min(o.spec, (int) strata::kernels::kVerifyMaxT));
+    // what a decode window may carry (window_plan.hpp)
+    strata::program::window_plan::Limits plan_limits;
+    plan_limits.rows = piped_mtp ? pm_group_rows : strata::kernels::kVerifyMaxT;
+    plan_limits.max_context = o.max_context;
+    if (batch_mtp) {
+        plan_limits.mtp_alone = solo_s_mtp - 1;
+        plan_limits.mtp_shared = piped_mtp ? pm_drafts : 1;
+        plan_limits.mtp_active_max = piped_mtp_max;
+        plan_limits.copy_drafts = o.suffix_draft > 0 ? std::min(o.spec, (int) strata::kernels::kVerifyMaxT) - 1 : 0;
+        plan_limits.copy_active_max = 1;
+        plan_limits.chain = piped_mtp ? pm_drafts : std::max(0, solo_s_mtp - 1);
+    }
     if (piped_mtp)
         std::fprintf(stderr, "saguaro generate: SAGUARO_PIPED_MTP: %d pipelined groups of %d slots keep up to %d MTP "
                              "draft%s per slot (windows of up to %d rows) while at most %d conversation%s decode "
@@ -6840,11 +6830,7 @@ int main(int argc, char** argv) {
                                  vram_free_note().c_str());
                     return 1;
                 }
-                // the serial windows verify one proposal per slot - SAGUARO_SOLO_IN_PLACE (default on): a chain as
-                // wide as the solo windows' on the serial path, for the slot left alone to verify in place; under
-                // SAGUARO_PIPED_MTP the group window's rows are the width rule's (solo_in_place::chain_width, at
-                // the launch), and the drafter keeps up to SAGUARO_PIPED_MTP_DRAFTS per round
-                d->set_max_drafts(piped_mtp ? pm_drafts : solo_in_place ? std::max(0, solo_s_mtp - 1) : 1);
+                d->set_max_drafts(plan_limits.chain);
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 // SAGUARO_KV_HOST_ELASTIC: its host copy follows the slot's (backed now for what the slot already is)
                 strata::core::SessionState& owner = *bslot_ss.back()[(size_t) b];
@@ -14758,9 +14744,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                                        // SAGUARO_PIPED_MTP: a window holds live slots only, so an idle slot keeps its
                                        // conversation for its next turn (the server picks slots by what they hold)
                                        (piped_mtp ? " slot_keep=1" : "") +
-                                       // SAGUARO_SOLO_IN_PLACE: a slot left alone decodes at solo speed in place -
-                                       // a chain window on its own sessions (the word says the slot drafters run)
-                                       (solo_in_place ? " solo_in_place=1" : "") +
                                        // P125m: a prompt read on the main loop's leg (solo, or an old-school batch
                                        // admission) steps aside between LAYERS of a chunk (P125j, SAGUARO_LAYER_PAUSE,
                                        // off with =0): the server may cut such a read by a priority STOP - the pause
@@ -15583,6 +15566,63 @@ vs.d_skip_usage = gs.d_skip_usage;
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         long long admit_max_new = 0;
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
+        auto active_total = [&] { int n = 0; for (const BSlot& b : bs) n += b.active ? 1 : 0; return n; };
+        std::vector<strata::program::window_plan::SlotText> slot_text(
+            bs.size(), strata::program::window_plan::SlotText(std::max(1, o.suffix_draft)));
+        for (auto& t : slot_text) t.drafter().set_burst_edit(burst_edit);
+        // slot b as window_plan::plan takes it
+        auto plan_slot = [&](int b) {
+            BSlot& sl = bs[(size_t) b];
+            strata::program::window_plan::Slot m;
+            m.slot = b;
+            m.active = sl.active;
+            if (!sl.active) return m;
+            m.x = sl.x;
+            m.p = sl.p;
+            m.left = sl.max_new - sl.produced;
+            if (sl.lane) {
+                m.prompt = sl.lane_ids.data() + sl.p;
+                m.n_prompt = (int64_t) sl.lane_ids.size() - sl.p;
+                return m;
+            }
+            if (!batch_mtp || !sl.draft_ready) return m;
+            m.draft = sl.draft.data();
+            m.n_draft = sl.n_draft;
+            m.n_sure = std::min(sl.n_draft, slot_mtp[(size_t) b]->sure_drafts());
+            if (plan_limits.copy_drafts > 0 && active_total() <= plan_limits.copy_active_max) {
+                slot_text[(size_t) b].follow(sl.ids, sl.x, sl.t0.time_since_epoch().count());
+                m.text = &slot_text[(size_t) b].drafter();
+                m.text->set_burst_active(policy.burst_active());
+            }
+            return m;
+        };
+        // a window of one conversation as the draft policy learns from it: its rows and what they cost.  Not one beside a
+        // prompt read, nor one that captured its graph
+        struct PlanRound {
+            int rows = 0, match = 0;   // rows 0: nothing to learn from
+            bool copy = false;
+            uint64_t captures = 0;
+        };
+        auto window_captures = [&] {
+            uint64_t n = ver.batch_captures();
+            for (const auto& st : stages) n += st->ver.batch_captures();
+            return n;
+        };
+        auto plan_round = [&](const strata::program::window_plan::Plan& L, int member) {
+            PlanRound u;
+            bool reading = in_prompt_read;
+            for (const BSlot& b : bs) reading = reading || b.reading;
+            if (reading || active_total() != 1 || bs[(size_t) L.rows[0]].lane || !bs[(size_t) L.rows[0]].draft_ready) return u;
+            u.rows = L.n[member];
+            u.match = L.match[member];
+            u.copy = L.copy[member];
+            u.captures = window_captures();
+            return u;
+        };
+        auto learn_round = [&](const PlanRound& u, int kept, double ms) {
+            if (u.rows > 0 && active_total() == 1 && window_captures() == u.captures)
+                policy.observe(u.copy, u.rows, kept - 1, u.match, ms);
+        };
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) return false;
@@ -16253,23 +16293,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             int64_t n = 0;
             for (size_t b = 0; b < bs.size(); ++b)
                 if (bs[b].active)
-                    // SAGUARO_SOLO_IN_PLACE (default on): the next window may be the solo chain or the band's -
-                    // the watermark keeps room for the widest it can be: the solo width alone, or (PLAN-solo-mode-
-                    // flag-2's band, SAGUARO_PIPED_MTP_DRAFTS a window on the pipelined groups - wider than the
-                    // solo width when --mtp-max-t is under --spec) the wider of the two.  The flag off: today's
-                    // figures - the pipelined groups' SAGUARO_PIPED_MTP_DRAFTS, --batch-mtp's one draft a slot
-                    // (its two-row window), none: each equals the window it backs (the serial win_need, the
-                    // pipelined g_need), so the off path stands as it is.
-                    n += strata::core::session_slot_need(*bslot_ss[k][b],
-                                                         strata::core::slot_grow_target(bs[b].p + 2 +
-                                                                                              (solo_in_place && batch_mtp
-                                                                                                   ? (piped_mtp
-                                                                                                          ? std::max(solo_s_mtp - 1,
-                                                                                                                    pm_drafts)
-                                                                                                          : solo_s_mtp - 1)
-                                                                                                   : piped_mtp ? pm_drafts
-                                                                                                   : batch_mtp ? 1 : 0),
-                                                                                              eslot_step, o.max_context));
+                    n += strata::core::session_slot_need(
+                        *bslot_ss[k][b], strata::core::slot_grow_target(
+                                             bs[b].p + strata::program::window_plan::cells_ahead(plan_limits, active_total()),
+                                             eslot_step, o.max_context));
             return n;
         };
         // card k is quiet (no window in flight there, no prompt chunk being read): idle slots keep only what their
@@ -17152,14 +17179,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         bool share_live = false;
         auto batch_step = [&]() -> bool {
             if (share_live) return true;
-            int S = 0;
-            int rows[strata::kernels::kVerifyMaxT] = {};
-            int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
-            int64_t pos[strata::kernels::kVerifyMaxT] = {};
-            int first[strata::kernels::kVerifyMaxT] = {}, active[strata::kernels::kVerifyMaxT] = {};
-            int nrow[strata::kernels::kVerifyMaxT] = {};   ///< each slot's rows in this window: 1, --batch-mtp's 2; SAGUARO_SOLO_IN_PLACE: a lone slot's chain
+            int32_t outb[strata::kernels::kVerifyMaxT] = {};
             static size_t next_slot = 0;
-            // Each MTP slot uses two rows; rotate slots when more than four are active.
+            // the slots take turns when a window cannot hold them all
             // (every card is quiet between these windows; between a prompt's chunks its caches give nothing: a slot that
             // needs them sits this window out)
             if (!lazy_fly.empty() && !in_prompt_read && !lazy_land(false, err)) {   // (quiet between these windows)
@@ -17170,10 +17192,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const std::function<bool(size_t)> none = [](size_t) { return false; };
             if (eslots_on)
                 for (size_t k = 0; k < bslot_ss.size(); ++k) elastic_idle(k, !in_prompt_read, -1);
-            // SAGUARO_SOLO_IN_PLACE: a slot's window may be the solo-wide chain (its token + its drafter's
-            // proposals), so its cells are backed for the widest it can be (the flag off: today's figures -
-            // --batch-mtp's two rows and the next window's token row)
-            const int win_need = solo_in_place && batch_mtp ? solo_s_mtp + 1 : batch_mtp ? 3 : 2;
+            const int64_t win_need = strata::program::window_plan::cells_ahead(plan_limits, active_total());
             for (int b = 0; b < (int) bs.size(); ++b)
                 if (bs[(size_t) b].active)
                     e_hold[(size_t) b] = slot_yarn(b, bs[(size_t) b].p + win_need, in_prompt_read ? none : all_quiet) == 2;
@@ -17183,64 +17202,23 @@ vs.d_skip_usage = gs.d_skip_usage;
                         e_hold[(size_t) b] = slot_grow_or_end(b, bs[(size_t) b].p + win_need,
                                                               in_prompt_read ? none : all_quiet) == 2;
             }
-            int A = 0;
-            // SAGUARO_SOLO_IN_PLACE (default on; PLAN-solo-mode-flag-2): the draft width follows the active slots -
-            // one rule (solo_in_place::chain_width): the solo chain while one conversation decodes (its token and
-            // the proposals its own drafter kept, --spec-min-p gated at draft time, n_draft, capped by what it could
-            // keep or verify in the context and the window's free rows), rc1's shape - one draft a slot, --batch-mtp's
-            // two rows - while 2..SAGUARO_PIPED_MTP_MAX decode, none above it - a second conversation arriving drops
-            // the chain to the band in place.  (The serial windows run only where SAGUARO_PIPED_MTP's pipelined
-            // groups do not - piped_mtp implies more pipes than one - so the band's width here is one.)  The flag
-            // off (=0): today's shapes - one row, --batch-mtp's two.
-            int nlive = 0;
-            for (int b = 0; b < (int) bs.size(); ++b)
-                if (bs[(size_t) b].active && !e_hold[(size_t) b]) ++nlive;
-            const int chain_w = solo_in_place && batch_mtp
-                    ? strata::program::solo_in_place::chain_width(nlive, solo_s_mtp - 1, 1, piped_mtp_max) : 0;
-            const bool solo_chain = chain_w > 0;
+            strata::program::window_plan::Slot members[strata::kernels::kVerifyMaxT];
+            int active[strata::kernels::kVerifyMaxT] = {}, A = 0, nlive = 0;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active || e_hold[(size_t) b]) continue;
-                if (!solo_chain && S + (batch_mtp ? 2 : 1) > strata::kernels::kVerifyMaxT) break;
-                int w = 0;   // the slot's draft rows
-                if (batch_mtp) {
-                    if (solo_in_place && !bs[(size_t) b].draft_ready) {
-                        // PLAN-solo-mode-flag-3 (step 3): the slot's drafter rested while the width was 0 (its
-                        // drafts stale, cleared at the verdict above SAGUARO_PIPED_MTP_MAX) - a one-row window;
-                        // this round's verdict drafts afresh (the round's catch-up runs for its cells), as the
-                        // piped path's slot does on the band's return.  Verification is exact either way.
-                        w = 0;
-                    } else if (!bs[(size_t) b].draft_ready) {
-                        err = "batch MTP: a live slot has no draft";
-                        return false;
-                    } else if (solo_in_place)
-                        // (alone: only the drafts that clear --spec-min-p, as the solo loop verifies)
-                        w = strata::program::solo_in_place::chain_drafts(
-                                nlive == 1 ? std::min(bs[(size_t) b].n_draft, slot_mtp[(size_t) b]->sure_drafts())
-                                           : bs[(size_t) b].n_draft, chain_w,
-                                bs[(size_t) b].max_new - bs[(size_t) b].produced,
-                                bs[(size_t) b].p, o.max_context, strata::kernels::kVerifyMaxT - S - 1);
-                    else
-                        w = 1;   // (--batch-mtp's two rows, the flag off: as today)
-                }
-                if (S + 1 + w > strata::kernels::kVerifyMaxT) continue;
-                first[A] = S;
-                active[A] = b;
-                ++A;
-                rows[S] = b;
-                tok[S] = bs[(size_t) b].x;
-                pos[S] = bs[(size_t) b].p;
-                ++S;
-                for (int j = 0; j < w; ++j) {
-                    rows[S] = b;
-                    tok[S] = bs[(size_t) b].draft[(size_t) j];
-                    pos[S] = bs[(size_t) b].p + 1 + j;
-                    ++S;
-                }
-                nrow[A - 1] = 1 + w;
+                ++nlive;
+                if (A < strata::kernels::kVerifyMaxT) active[A++] = b;
             }
-            if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
-            if (S == 0) return true;
+            if (A == 0) return true;
+            for (int a = 0; a < A; ++a) members[a] = plan_slot(active[a]);
+            const strata::program::window_plan::Plan L = strata::program::window_plan::plan(plan_limits, nlive, members, A, policy);
+            const int S = L.S;
+            const int *rows = L.rows, *first = L.first, *nrow = L.n;
+            const int32_t* tok = L.tok;
+            const int64_t* pos = L.pos;
+            const PlanRound round = plan_round(L, 0);
+            if (batch_mtp) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
             drive.d.layers = 0;
@@ -17325,9 +17303,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             } adapt_run;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
                 adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
-            // Accept the proposal only when the target picked it and there is room to emit both tokens.
-            // SAGUARO_SOLO_IN_PLACE: a chain window's accepted prefix is the same rule generalised (the flag off:
-            // the two-row rule, as today).
             std::vector<int> keep(bs.size(), 0);
             bool eosr[strata::kernels::kVerifyMaxT] = {};
             for (int r = 0; r < S; ++r)
@@ -17335,18 +17310,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (int a = 0; a < A; ++a) {
                 const int b = active[a], i = first[a];
                 const BSlot& sl = bs[(size_t) b];
-                // (SAGUARO_SOLO_IN_PLACE: a one-row window - the flag gated its proposals out - commits its own
-                // token alone; the two-row expression below would read a row that is not there)
-                keep[b] = solo_in_place && batch_mtp
-                        ? (nrow[a] > 1
-                                   ? strata::program::solo_in_place::keep_prefix(outb + i, tok + i, eosr + i, nrow[a],
-                                                                                 sl.produced, sl.max_new, sl.p,
-                                                                                 o.max_context, sl.stop)
-                                   : 1)
-                        : batch_mtp && outb[i] == tok[i + 1] && !eosr[i] && !sl.stop &&
-                          sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
+                keep[b] = strata::program::window_plan::accepted(nrow[a], outb + i, tok + i, eosr + i, sl.stop, sl.produced,
+                                                                 sl.max_new, sl.p, o.max_context);
             }
-            if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err, solo_in_place) : ver.commit_slots(err))) {
+            if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err, true) : ver.commit_slots(err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
@@ -17360,8 +17327,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
                 // the slot's own MTP figures (its BDONE carries them) and the STAT line's engine-wide totals:
-                // the window's proposals (SAGUARO_SOLO_IN_PLACE: the lone slot's chain; --batch-mtp: its one),
-                // accepted when the target picked them (keep - 1)
+                // the window's proposals, accepted when the target picked them (keep - 1)
                 BSlot& sl = bs[(size_t) active[a]];
                 sl.draft_acc += keep[active[a]] - 1;
                 sl.draft_off += nrow[a] > 1 ? nrow[a] - 1 : 0;
@@ -17410,23 +17376,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     sl.p += 1;
                 }
                 if (batch_mtp && sl.active) {
-                    if (solo_in_place && chain_w == 0) {
-                        // PLAN-solo-mode-flag-3 (step 3): above SAGUARO_PIPED_MTP_MAX the width is 0 and the window
-                        // carried no draft row - the 12-10 runs measured drafting anyway at 0 of 2998 accepted and
-                        // 3.5 ms a window (mortar, two chats): the slot's drafter rests here (no round, no steps, no
-                        // residual copy) and the width's return drafts afresh (the first drafted window's round runs
-                        // for the cells up to its accepted row, as stage_round always does).  The drafter's K/V for
-                        // the cells between is not caught up - the same gap the piped path's above-the-band slots
-                        // have had; the drafts it reads from are verified exactly, so the tokens are the target's
-                        // greedy ones either way (REPORT-solo-mode-flag-3).
+                    if (!strata::program::window_plan::drafting(plan_limits, nlive)) {
                         sl.draft_ready = false;
                     } else {
-                        // The slot's residual rows - this window's own count (SAGUARO_SOLO_IN_PLACE: the chain window's
-                        // rows; --batch-mtp: its two), the final residuals of the last stage (ver.final_R_all() follows
-                        // the chain, so with a layer split they are on the last stage's GPU, where the drafters are).
-                        // The copy is queued on the drafter's own stream after the window's host sync, so the draft
-                        // graph reads it.  Under the flag the round carries --spec-min-p and reports the proposals it
-                        // kept (n_draft): the next window is as wide as those drafts are, as the solo loop's is.
+                        // The slot's residual rows in this window, from the last stage (ver.final_R_all() follows the chain),
+                        // where the drafters are; the copy is queued on the drafter's own stream after the window's host
+                        // sync, so the draft graph reads it
                         const int nr = nrow[t];
                         const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                         const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
@@ -17436,8 +17391,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                             slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
                             !slot_mtp[(size_t) b]->draft(nr, outb + first[t], pos[first[t]], keep[b] - 1,
                                                          sl.draft.data(), err, nullptr,
-                                                         solo_in_place ? (float) o.spec_min_p : 0.0f,
-                                                         solo_in_place ? &sl.n_draft : nullptr)) {
+                                                         (float) o.spec_min_p, &sl.n_draft)) {
                             std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                             return false;
                         }
@@ -17463,6 +17417,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 apply_pending(true);   // the copies land and the tables follow (the next window plans from them)
                 bt_adapt_wait += msd(wa, Clock::now());
             }
+            learn_round(round, keep[active[0]], msd(w0, Clock::now()));
             strata::core::progress().busy.store(was_busy);
             report_batch_window(S, A, !batch_on(), w0);
             batch_stat_line(A);
@@ -17676,7 +17631,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             int active = 0;                  ///< live slots at launch; S can also include idle padding rows
             Clock::time_point started;       ///< the group window's first stage launch
             // SAGUARO_PIPED_MTP: the window's explicit rows (live slots only, a draft row after its slot's token)
-            strata::program::batch_groups::Layout lay;
+            strata::program::window_plan::Plan lay;
+            PlanRound round;                 ///< ... and what the draft policy learns from it
+            int round_kept = 0;
             int hbase = 0;
             bool drafting = false;           ///< its slots' drafts are running: its next window waits for them
             int gate_t = -1;                 ///< PLAN-solo-mode-flag-3: the slot whose gated chain is in flight (-1: none);
@@ -17720,7 +17677,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return 1;
             }
         }
-        auto active_total = [&] { int n = 0; for (const BSlot& x : bs) n += x.active ? 1 : 0; return n; };
         // SAGUARO_FAST_LANE: per slot, the drafter's catch-up over a lane window (the rows buffer is read until it lands:
         // the next copy into it waits for this event on the device)
         std::vector<cudaEvent_t> lane_cu_ev(bs.size(), nullptr);
@@ -17852,7 +17808,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             pm_win_ms += std::chrono::duration<double, std::milli>(G.pm_t1 - G.pm_t0).count();
             // PLAN-solo-mode-flag-2: a conversation alone in its slot ran this window (the shape is the solo
             // chain's): it counts in the lone slot's own timing figures for the summary line
-            const bool lone_win = solo_in_place && active_total() == 1;
+            const bool lone_win = active_total() == 1;
             if (lone_win) {
                 ++pm_lone_wins;
                 pm_lone_win_ms += std::chrono::duration<double, std::milli>(G.pm_t1 - G.pm_t0).count();
@@ -17872,7 +17828,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bool eos[strata::kernels::kVerifyMaxT] = {};
                 for (int j = 0; j < L.n[t]; ++j)
                     eos[j] = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + j]) != o.eos_ids.end();
-                keep[b] = strata::program::batch_groups::piped_mtp_keep(L.n[t], outb + i, L.tok + i, eos, sl.stop,
+                keep[b] = strata::program::window_plan::accepted(L.n[t], outb + i, L.tok + i, eos, sl.stop,
                                                                       sl.produced, sl.max_new, sl.p, o.max_context);
                 pm_prop += L.n[t] - 1;
                 pm_acc += keep[b] - 1;
@@ -17951,7 +17907,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             // the drafts: the slots' final residual rows copied on the last stage's stream (its next window follows
             // them there), each drafter's stream waits for that copy
-            if (!strata::program::batch_groups::piped_mtp_on(active_total(), piped_mtp_max)) {
+            if (!strata::program::window_plan::drafting(plan_limits, active_total())) {
                 // PLAN-solo-mode-flag-3 (step 3): above the band the groups leave the draft path - the slots' drafts
                 // from before are stale from here on (their windows carry none).  Cleared so the band's return lays
                 // out a one-row window and this round's verdict drafts afresh, as the serial path's rested slot does
@@ -18019,7 +17975,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // rc1's pipelined path (draft_launch + draft_poll) launched every step every round and never read
                 // --spec-min-p: that is the 2.0 ms of "drafting after the picks" the 12-10 card runs measured.
                 // The band (2..SAGUARO_PIPED_MTP_MAX) keeps rc1's draft_launch/draft_poll: that path never gated.
-                if (solo_in_place && active_total() == 1) {
+                if (active_total() == 1) {
                     if (cudaStreamWaitEvent(d.stream(), pm_rows_ev, 0) != cudaSuccess ||
                         !d.draft_gate_launch(L.n[t], outb + L.first[t], L.pos[L.first[t]], keep[b] - 1,
                                              (float) o.spec_min_p, err)) {
@@ -18027,6 +17983,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         return false;
                     }
                     G.gate_t = t;
+                    G.round_kept = keep[b];
                     continue;
                 }
                 if (cudaStreamWaitEvent(d.stream(), pm_rows_ev, 0) != cudaSuccess ||
@@ -18058,6 +18015,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     bs[(size_t) b].draft_ready = true;
                     G.pm_t2 = Clock::now();
                     G.pm_t2_set = true;
+                    learn_round(G.round, G.round_kept, std::chrono::duration<double, std::milli>(G.pm_t2 - G.pm_t0).count());
                     ++pm_lone_drafts_n;
                     pm_lone_draft_ms += std::chrono::duration<double, std::milli>(G.pm_t2 - G.pm_t1).count();
                     continue;
@@ -18401,20 +18359,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (pick < 0) continue;
                     rr = pick + 1;
                     // its rows' slots backed on every stage before the window starts (pad rows: cell 0)
-                    // (SAGUARO_PIPED_MTP: a slot's window may also write its drafts' cells; SAGUARO_FAST_LANE: a lane
-                    // slot's whole window; SAGUARO_SOLO_IN_PLACE: the group window's draft rows are the width rule's
-                    // - a lone slot's group window is the solo chain, the band's SAGUARO_PIPED_MTP_DRAFTS while
-                    // 2..SAGUARO_PIPED_MTP_MAX decode, none above)
+                    // (SAGUARO_FAST_LANE: a lane slot's whole window)
                     auto g_need = [&](int t) {
                         const BSlot& sl = bs[(size_t) gm(pick, t)];
-                        return sl.p + 2 + (sl.lane ? (int) strata::kernels::kVerifyMaxT
-                                                   : piped_mtp
-                                                         ? (solo_in_place
-                                                                    ? strata::program::solo_in_place::chain_width(
-                                                                              active_total(), solo_s_mtp - 1, pm_drafts,
-                                                                              piped_mtp_max)
-                                                                    : pm_drafts)
-                                                         : 0);
+                        return sl.p + (sl.lane ? 2 + (int64_t) strata::kernels::kVerifyMaxT
+                                               : strata::program::window_plan::cells_ahead(plan_limits, active_total()));
                     };
                     if (yarn_rows) {
                         bool wait = false;
@@ -18436,45 +18385,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                         ++G.active;
                     }
                     if (piped_mtp) {   // live slots only, each with its draft while few conversations decode
-                        constexpr int MT = strata::kernels::kVerifyMaxT;
-                        bool act[MT] = {};
-                        int nd[MT] = {};
-                        int32_t xs[MT] = {}, dr[MT * 8] = {};
-                        int64_t ps[MT] = {}, left[MT] = {}, lane_left[MT] = {};
-                        const int32_t* lane_src[MT] = {};
-                        bool any_lane = false;
-                        for (int t = 0; t < GS && t < MT; ++t) {
-                            const BSlot& sl = bs[(size_t) gm(pick, t)];
-                            act[t] = sl.active;
-                            nd[t] = sl.draft_ready ? sl.n_draft : 0;
-                            if (solo_in_place && nd[t] > 0 && active_total() == 1)   // alone: as the serial window's
-                                nd[t] = std::min(nd[t], slot_mtp[(size_t) gm(pick, t)]->sure_drafts());
-                            xs[t] = sl.x;
-                            for (int j = 0; j < 8 && j < MT; ++j) dr[t * 8 + j] = sl.draft[(size_t) j];
-                            ps[t] = sl.p;
-                            left[t] = sl.max_new - sl.produced;
-                            if (sl.active && sl.lane) {   // SAGUARO_FAST_LANE: its next prompt tokens are its rows
-                                lane_left[t] = (int64_t) sl.lane_ids.size() - sl.p;
-                                lane_src[t] = sl.lane_ids.data() + sl.p;
-                                any_lane = true;
-                            }
-                        }
-                        const bool pm_on = strata::program::batch_groups::piped_mtp_on(active_total(), piped_mtp_max);
-                        // SAGUARO_SOLO_IN_PLACE (default on; PLAN-solo-mode-flag-2): the same one rule as the serial
-                        // windows - a lone slot's group window carries the solo chain, SAGUARO_PIPED_MTP_DRAFTS a
-                        // window while 2..SAGUARO_PIPED_MTP_MAX decode (rc1's shape), none above it, where the
-                        // groups leave the draft path (pm_on); the flag off: SAGUARO_PIPED_MTP_DRAFTS throughout
-                        const int lay_drafts = solo_in_place
-                                ? strata::program::solo_in_place::chain_width(active_total(), solo_s_mtp - 1, pm_drafts,
-                                                                              piped_mtp_max)
-                                : pm_drafts;
-                        G.lay = any_lane ? strata::program::fast_lane::layout(0, GS, act, lane_left, lane_src, nd, xs,
-                                                                              dr, ps, left, pm_on, lay_drafts, pm_group_rows,
-                                                                              o.max_context)
-                                         : strata::program::batch_groups::piped_mtp_layout(
-                                               0, GS, act, nd, xs, dr, ps, left, pm_on, lay_drafts, pm_group_rows,
-                                               o.max_context);
-                        strata::program::batch_groups::remap_rows(G.lay, gmem.data() + (size_t) pick * GS);
+                        strata::program::window_plan::Slot members[strata::kernels::kVerifyMaxT];
+                        const int count = std::min(GS, (int) strata::kernels::kVerifyMaxT);
+                        for (int t = 0; t < count; ++t) members[t] = plan_slot(gm(pick, t));
+                        G.lay = strata::program::window_plan::plan(plan_limits, active_total(), members, count, policy);
+                        G.round = {};
+                        for (int t = 0; t < count; ++t)
+                            if (G.lay.first[t] == 0) G.round = plan_round(G.lay, t);
                         G.hbase = strata::program::batch_groups::piped_mtp_hbase(pick, pm_group_rows);
                         // PLAN-solo-mode-flag-2: the idle this group's lone slot waited between its last window's
                         // gated drafts landing and this window's launch (the summary line's idle figure).
@@ -27978,11 +27895,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // (PLAN-slot-takeover-stall: with the handoff off this thread the drafter's first proposal
                     // rides the landing - the slot's K/V is in place only then)
                     if (batch_mtp && !takeover) {
-                        // SAGUARO_SOLO_IN_PLACE: the first chain is gated by --spec-min-p as the solo loop's
+                        // the first chain is gated by --spec-min-p as the solo loop's
                         // draft_first is (n_draft says how many proposals it kept)
                         if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
                                                                         sl.p - 1, sl.draft.data(), err, nullptr,
-                                                                        solo_in_place ? (float) o.spec_min_p : 0.0f,
+                                                                        (float) o.spec_min_p,
                                                                         &sl.n_draft)) {
                             std::fprintf(stderr, "saguaro batch: MTP admission for slot %d failed: %s\n",
                                          admit_slot, err.c_str());

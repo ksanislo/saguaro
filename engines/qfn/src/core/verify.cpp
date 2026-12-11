@@ -4094,6 +4094,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     std::string list;
     for (int t = 0; t < S; ++t) list += (t ? "," : "") + std::to_string(rows[t]);
     std::fprintf(stderr, "saguaro verify: captured the batch window over slots %s\n", list.c_str());
+    ++batch_captures_;
     return true;
 }
 

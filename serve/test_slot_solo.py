@@ -1,6 +1,5 @@
 """PLAN-solo-mode-flag: the QFN engine is multi-conversation from the start - every request goes to a batch slot
-(BGEN) from its first token, and a slot left alone decodes at solo speed in place (the engine's
-SAGUARO_SOLO_IN_PLACE), so there is no solo-vs-slot split and no copy between the two homes either way.  The main
+(BGEN) from its first token, and a slot left alone decodes at solo speed in place, so there is no solo-vs-slot split and no copy between the two homes either way.  The main
 context is the batch-admit fallback's emergency home only (serve/test_batch_admit_fallback.py).
 
 Two long conversations that alternate without overlapping settle in their own slots: each one's next turn is

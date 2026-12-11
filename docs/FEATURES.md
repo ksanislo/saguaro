@@ -226,8 +226,8 @@ this section is the feature list — every feature, switch and behaviour, how it
   the engine announces it `b3acbff1c`; every shutdown wait prints where it is `293980bf9`.
 - **Slot keep / solo routing** — there is no solo routing any more: every request goes to a batch slot from its
   first token (`f6e06677cf`, PLAN-solo-mode-flag), and a slot that is the only active one decodes at solo speed in
-  place (`SAGUARO_SOLO_IN_PLACE`, default on) — its window the solo loop's chain, `--spec-min-p`-gated, dropped for
-  rc1's batch shape when a second conversation arrives. What stays are the engine's two slot optimisations:
+  place — its window the MTP drafts that clear `--spec-min-p` or a copy of earlier text, shared out when a second
+  conversation arrives (`window_plan.hpp`). What stays are the engine's two slot optimisations:
   `SAGUARO_SLOT_KEEP` (on): a conversation that already has a batch slot keeps it — its next turn reads into that
   slot instead of the main context `aaf1b50fd`, fixed in the generated source `f6592ec3e`; `SAGUARO_SLOT_SOLO` (on):
   the main context's outgoing conversation is not parked when a batch slot holds it and the request only rewinds its

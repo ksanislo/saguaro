@@ -70,8 +70,6 @@ REVIEW: dict[str, str] = {
                              'over (the takeover, its parallel gives and its worker never run)',
     "SAGUARO_SLOT_TAKEOVER_BUDGET": 'inert: the takeover it sizes never runs (no batch slots under --repeatable)',
     "SAGUARO_SLOT_TAKEOVER_QUEUE": 'inert: the takeover it caps never runs (no batch slots under --repeatable)',
-    "SAGUARO_SOLO_IN_PLACE": 'inert: it implies --batch-mtp, which needs --batch 2 or more - repeatable pins batch '
-                             '0, so no slots exist and the gate turns it off ("it needs --batch 2 or more")',
     "SAGUARO_SPEC_ADAPT_EVERY": 'inert: the dflash2 warm-up block is gated on adapt_every > 0, pinned 0',
     "SAGUARO_SPEC_ADAPT_SM86": 'inert: sm_86 only sets the two above, whose block is skipped',
     "SAGUARO_SPEC_ADAPT_WARM": 'inert: the warm-up block is gated on adapt_every > 0',

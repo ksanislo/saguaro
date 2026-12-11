@@ -17,8 +17,8 @@ uint64_t mix(uint64_t x) {
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
-    size_t cap = 1;
-    while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
+    size_t cap = 1024;
+    while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 (append grows it)
     table_.assign(cap, Slot{});
     mask_ = cap - 1;
     hist_.reserve(capacity_tokens);
@@ -46,10 +46,22 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
             return &s;
         }
     }
-    return nullptr;                                         // table full: the history outgrew its capacity
+    return nullptr;
+}
+
+void SuffixDrafter::reserve(size_t tokens) {
+    size_t cap = table_.size();
+    while (cap < tokens * 2) cap <<= 1;
+    if (cap == table_.size()) return;
+    std::vector<Slot> old(cap, Slot{});
+    old.swap(table_);
+    mask_ = cap - 1;
+    for (const Slot& s : old)
+        if (s.key != 0) *find_slot(s.key, true) = s;
 }
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
+    reserve(hist_.size() + n);
     for (size_t i = 0; i < n; ++i) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;

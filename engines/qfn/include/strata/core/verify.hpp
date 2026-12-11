@@ -255,6 +255,7 @@ public:
     /// held now: what the server keeps free for the layouts still to come.
     uint64_t batch_graph_bytes() const { return bgraph_n_ ? bgraph_bytes_ / bgraph_n_ : 0; }
     size_t batch_layouts() const { return exec_bm_.size(); }
+    uint64_t batch_captures() const { return batch_captures_; }   ///< batch window graphs captured so far
 
     // ---- The stages of a layer split as a PIPELINE.  A batch window over the slot GROUP
     // [base, base + S) is launched on ONE stage with its commit right behind it on the stage's stream (a batch window
@@ -455,6 +456,7 @@ private:
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     uint64_t bgraph_bytes_ = 0, bgraph_n_ = 0, bgraph_evictions_ = 0;   ///< batch_graph_bytes; evictions (and reliefs) so far
+    uint64_t batch_captures_ = 0;
     int last_rows_[8] = {};                ///< the slots of the last batch window's rows
     int row_level(int slot) const;
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs

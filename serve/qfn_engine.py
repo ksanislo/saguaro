@@ -2149,8 +2149,7 @@ class StrataEngine:
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Every request goes to a slot from its first token (PLAN-solo-mode-flag): BGEN into a free slot
         (the one holding the prompt's start, else empty, else least recent), then the slot's own BT lines until
-        BDONE.  A slot left alone decodes at solo speed in place - the engine's SAGUARO_SOLO_IN_PLACE (the solo
-        chain on the slot's own sessions) - so there is no solo-vs-slot split and no copy between the two homes
+        BDONE.  A slot left alone decodes at solo speed in place, on its own sessions, so there is no solo-vs-slot split and no copy between the two homes
         either way.  The main context is the batch-admit fallback's emergency home only: an admission a slot could
         not hold (BADM 0 ram / solo) goes on there while nothing else decodes.  Several requests run at once; the
         control lines (prompt reading, admission) are taken one request at a time - and a long prompt read gives way
@@ -2498,8 +2497,7 @@ class StrataEngine:
                             raise_bad_finish(f[3])
                         if f[3:4] == ["ram"]:                    # no RAM: the slot keeps what it holds
                             raise_bad_finish("ram")
-                        # (PLAN-solo-mode-flag: a slot left alone decodes at solo speed in place - the engine's
-                        # SAGUARO_SOLO_IN_PLACE - so the request is never moved back to the solo path mid-reply)
+                        # (PLAN-solo-mode-flag: a slot left alone decodes at solo speed in place, so the request is never moved back to the solo path mid-reply)
                         return
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
