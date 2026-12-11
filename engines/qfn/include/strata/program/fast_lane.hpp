@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 
 namespace strata::program::fast_lane {
 
@@ -41,6 +42,20 @@ inline void catchup_next(const int32_t* ids, int64_t n, int64_t p, int rows, int
         const int64_t c = p + t + 1;
         out[t] = c < n ? ids[c] : pick;
     }
+}
+
+/// What the request of a prompt read that ended as `fin` is told.  A slot that ran out of memory has answered nothing:
+/// the request goes on in the main context (`elsewhere`; `why` is the reason the server knows, as for an admission
+/// with no room), and its control lines end as an admission's do (`length`), not as a failed request.
+struct ReadEnd {
+    const char* finish;
+    const char* why;
+    bool elsewhere;
+};
+inline ReadEnd read_end(const char* fin) {
+    if (std::strcmp(fin, "ram") == 0) return {"length", "ram", true};
+    if (std::strcmp(fin, "vram") == 0 || std::strcmp(fin, "length") == 0) return {"length", "solo", true};
+    return {fin, fin, false};
 }
 
 }  // namespace strata::program::fast_lane

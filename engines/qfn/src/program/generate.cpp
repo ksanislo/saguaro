@@ -17214,6 +17214,43 @@ vs.d_skip_usage = gs.d_skip_usage;
         // is whole (no window of it is in flight), so it stays a cache
         // 0: backed; 2: wait for a busy card (the caller tries again later); 1: it ended
         bool ram_short = false;   // a slot waits for RAM an idle conversation can give once nothing is in flight
+        // Every ending of a slot: its state, and the line its request is waiting for.  A slot still reading its prompt
+        // (the lane) is waited for on the control lines (DONE + BADM) or at its admission (BRA), never at a BDONE.
+        // `keep`: the slot holds exactly sl.ids (no window of it in flight) and stays a cache
+        auto slot_end = [&](int b, const char* fin, bool keep) {
+            BSlot& sl = bs[(size_t) b];
+            if (sl.lane) {
+                const strata::program::fast_lane::ReadEnd e = strata::program::fast_lane::read_end(fin);
+                if (sl.lane_ctl) {
+                    const int64_t n = (int64_t) sl.lane_ids.size();
+                    std::printf("DONE 0 %lld %.1f 0.0 %s 0 0 %lld 0 0 0 0 0.0 %lld\nBADM %d 0%s%s\n", (long long) n,
+                                std::chrono::duration<double, std::milli>(Clock::now() - sl.lane_t0).count(), e.finish,
+                                (long long) sl.lane_resume, (long long) (n - sl.lane_resume), b, e.elsewhere ? " " : "",
+                                e.elsewhere ? e.why : "");
+                } else {
+                    std::printf("BRA %d 0 %s\n", b, e.why);
+                }
+            } else {
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, bdone_stats(b).c_str());
+                bdone_say(b, fin, ms);
+            }
+            std::fflush(stdout);
+            sl.active = sl.lane = sl.lane_ctl = sl.lane_tail = false;
+            sl.lane_ids.clear();
+            sl.cached = keep && o.prompt_cache > 0 && !sl.img && !sl.tainted;
+            if (keep) return;
+            sl.draft_ready = false;
+            sl.ids.clear();
+            for (ConvCheckpoint& c : sl.checks)
+                if (ckpt_pool.on()) ckpt_pool.give(std::move(c));
+            sl.checks.clear();
+        };
+        // a STOP is for the request on the control lines: its lane read ends at its next window
+        auto lane_take_stop = [&] {
+            if (!stop_req.load()) return;
+            for (BSlot& sl : bs) if (sl.active && sl.lane && sl.lane_ctl) sl.stop = true;
+        };
         auto slot_grow_or_end = [&](int b, int64_t need, const std::function<bool(size_t)>& quiet) -> int {
             BatchStallPhase _stp(stall_watch, "slot grow or end");   // PLAN-no-hard-stalls: phase marker
             BSlot& sl = bs[(size_t) b];
@@ -17246,13 +17283,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                          ram ? "no RAM is left to pin its context, and no idle conversation is left to give it (SAGUARO_KV_HOST_ELASTIC)"
                              : vram ? "no VRAM is left for its context, and the card's expert cache has given all it can (SAGUARO_KV_VRAM_ELASTIC)"
                                     : "the slot budget has no room to grow (SAGUARO_ELASTIC_SLOTS_MIB)");
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-            const char* fin = ram ? "ram" : vram ? "vram" : "length";
-            std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, bdone_stats(b).c_str());
-            bdone_say(b, fin, ms);
-            std::fflush(stdout);
-            sl.active = false;
-            sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+            slot_end(b, ram ? "ram" : vram ? "vram" : "length", true);
             return 1;
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
@@ -17463,8 +17494,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto slot_yarn = [&](int b, int64_t need, const std::function<bool(size_t)>& quiet) -> int {
             BSlot& sl = bs[(size_t) b];
             const bool cross = bslot_ss[0][(size_t) b]->rope_level == 0;
-            if (!yarn_rows || (cross && need <= yarn_thr)) return 0;
-            const char* why = nullptr;
+            static const bool test_refuse = std::getenv("SAGUARO_TEST_YARN_REFUSE") != nullptr;   // (a test: no room for a read)
+            const bool refuse = test_refuse && sl.lane;
+            if (!refuse && (!yarn_rows || (cross && need <= yarn_thr))) return 0;
+            const char* why = refuse ? "SAGUARO_TEST_YARN_REFUSE" : nullptr;
             for (size_t k = 0; k < bslot_ss.size() && why == nullptr; ++k) {
                 const strata::core::SessionState& u = *bslot_ss[k][(size_t) b];
                 if (yarn_fit(k, u, need, false)) continue;
@@ -17492,12 +17525,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             if (why == nullptr) return 0;
             std::fprintf(stderr, "saguaro batch: SAGUARO_YARN_ELASTIC: slot %d ends at %lld tokens: %s\n", b, (long long) sl.p, why);
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-            std::printf("BDONE %d %lld length %.1f%s\n", b, (long long) sl.produced, ms, bdone_stats(b).c_str());
-            bdone_say(b, "length", ms);
-            std::fflush(stdout);
-            sl.active = false;
-            sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+            strata::core::device_fatal_if_sticky("a slot's move to YaRN");
+            slot_end(b, "vram", true);   // (the rows and the move both want memory of the card: never `length`)
             return 1;
         };
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
@@ -17737,40 +17766,23 @@ vs.d_skip_usage = gs.d_skip_usage;
             BSlot& sl = bs[(size_t) b];
             const int64_t n = (int64_t) sl.lane_ids.size();
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.lane_t0).count();
-            auto ctl_done = [&](int produced, const char* why) {   // the control lines' end of a read (its DONE)
-                std::printf("DONE %d %lld %.1f 0.0 %s 0 0 %lld 0 0 0 0 0.0 %lld\nBADM %d %d\n", produced, (long long) n, ms,
-                            why, (long long) sl.lane_resume, (long long) (n - sl.lane_resume), b, produced);
-            };
-            auto end_read = [&](const char* why) {
-                if (sl.lane_ctl) ctl_done(0, why);
-                else std::printf("BRA %d 0 %s\n", b, why);
-                std::fflush(stdout);
-                sl.active = false;
-                sl.lane = false;
-                sl.cached = false;
-                sl.draft_ready = false;
-                sl.ids.clear();
-                sl.lane_ids.clear();
-                for (ConvCheckpoint& c : sl.checks)   // (the lane's reads stay droppable: see the fl_verdict note above)
-                    if (ckpt_pool.on()) ckpt_pool.give(std::move(c));
-                sl.checks.clear();
-            };
             bool nf = false;
             for (int r = i; r < i + rows; ++r) nf = nf || vk.nonfinite_in(r);
             if (nf) {
                 std::fprintf(stderr, "saguaro batch: non-finite logits (#879) in slot %d's fast-lane read at position %lld: "
                                      "the read ends (BRA 0)\n", b, (long long) sl.p);
                 nan_flush = true;
-                end_read("nonfinite");
+                slot_end(b, "nonfinite", false);
                 return true;
             }
             const strata::program::fast_lane::Step st = strata::program::fast_lane::step(rows, sl.p, n);
             for (int j = 0; j < st.keep; ++j) sl.ids.push_back(tok[i + j]);
             ++sl.lane_windows;
+            lane_take_stop();
             if (sl.stop && !sl.lane_tail) {   // (a long read's tail ends first: the answer's end keeps what was read)
                 std::fprintf(stderr, "saguaro batch: slot %d: its fast-lane read was cancelled at %lld of %lld tokens\n", b,
                              (long long) st.p, (long long) n);
-                end_read("cancel");
+                slot_end(b, "cancel", false);
                 return true;
             }
             const int32_t y = st.done ? outb[i + st.pick_row] : 0;
@@ -17807,8 +17819,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.lane_tail = false;
             sl.t0 = Clock::now();   // (its decode from here, as a read through the prompt path's)
             if (sl.lane_ctl) {
-                std::printf("T %d\n", (int) y);
-                ctl_done(1, "length");
+                std::printf("T %d\nDONE 1 %lld %.1f 0.0 length 0 0 %lld 0 0 0 0 0.0 %lld\nBADM %d 1\n", (int) y, (long long) n, ms,
+                            (long long) sl.lane_resume, (long long) (n - sl.lane_resume), b);
             } else {
                 std::printf("BRA %d 1 prompt=%lld reused=%lld read_ms=%.1f wait_ms=%.1f\n", b, (long long) n,
                             (long long) sl.lane_resume, ms, sl.adm_wait_ms);
@@ -17822,11 +17834,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
             const char* fin = eos ? "stop" : sl.produced >= sl.max_new ? "length" : sl.p + 2 > o.max_context ? "length" : nullptr;
             if (fin != nullptr) {
-                const double tms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, tms, bdone_stats(b).c_str());
-                bdone_say(b, fin, tms);
-                sl.active = false;
-                sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                slot_end(b, fin, true);
             } else {
                 sl.x = y;
             }
@@ -17902,13 +17910,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::fprintf(stderr, "saguaro batch: non-finite logits (#879) in slot %d at position %lld: it "
                                          "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
                                  b, (long long) sl.p);
-                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                    std::printf("BDONE %d %lld nonfinite %.1f%s\n", b, (long long) sl.produced, ms,
-                                bdone_stats(b).c_str());
-                    bdone_say(b, "nonfinite", ms);
-                    sl.active = false;
-                    sl.cached = false;
-                    sl.checks.clear();
+                    slot_end(b, "nonfinite", false);
                     nan_flush = true;
                     continue;
                 }
@@ -17925,13 +17927,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
-                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms,
-                                    bdone_stats(b).c_str());
-                        bdone_say(b, fin, ms);
-                        sl.active = false;
-                        // (its deferred commit is queued on every stage ahead of anything that reads the slot)
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        slot_end(b, fin, true);   // (its commit is queued ahead of anything that reads the slot)
                         break;
                     }
                     sl.x = y;
@@ -18074,13 +18070,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::fprintf(stderr, "saguaro batch: slot %d ends at position %lld: no VRAM for its window on stage %d "
                                      "(%s); the request fails, the engine goes on\n", b, (long long) sl.p, k + 1,
                              why.c_str());
-                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                std::printf("BDONE %d %lld vram %.1f%s\n", b, (long long) sl.produced, ms, bdone_stats(b).c_str());
-                bdone_say(b, "vram", ms);
-                sl.active = false;
-                sl.cached = false;
-                sl.draft_ready = false;
-                sl.checks.clear();
+                slot_end(b, "vram", false);
             }
             std::fflush(stdout);
         };
@@ -18271,7 +18261,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (!sl.active) continue;
                         const int64_t need = sl.p + (sl.lane ? 2 + (int64_t) strata::kernels::kVerifyMaxT
                                                              : strata::program::window_plan::cells_ahead(plan_limits, active_total()));
-                        if ((yarn_rows && slot_yarn(b, need, stage_quiet) == 2) ||
+                        if (slot_yarn(b, need, stage_quiet) == 2 ||
                             (efit_on && sl.active && slot_grow_or_end(b, need, stage_quiet) == 2)) {
                             ++held;
                             continue;
@@ -23023,6 +23013,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!adm_run(line)) return 1;
                 continue;
             }
+            lane_take_stop();
             stop_req.store(false);   // a STOP that arrived between requests is stale
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,

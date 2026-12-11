@@ -131,6 +131,17 @@ int main() {
         check(b.keep == 3 && b.p == 6 && b.done && b.pick_row == 2, "step: the last window: its last row's pick is the first token");
     }
 
+    {   // a read that ends early: only memory sends the request on elsewhere, and never as a failed or cut answer
+        const auto is = [](const fl::ReadEnd& e, const char* f, const char* w, bool m) {
+            return std::strcmp(e.finish, f) == 0 && std::strcmp(e.why, w) == 0 && e.elsewhere == m;
+        };
+        check(is(fl::read_end("ram"), "length", "ram", true), "read end: no RAM goes on elsewhere");
+        check(is(fl::read_end("vram"), "length", "solo", true), "read end: no VRAM goes on elsewhere");
+        check(is(fl::read_end("length"), "length", "solo", true), "read end: no slot budget goes on elsewhere");
+        check(is(fl::read_end("nonfinite"), "nonfinite", "nonfinite", false), "read end: non-finite logits end the request");
+        check(is(fl::read_end("cancel"), "cancel", "cancel", false), "read end: a cancel ends the request");
+    }
+
     std::printf("%s\n", g_fail == 0 ? "fast_lane_test: all passed" : "fast_lane_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }
