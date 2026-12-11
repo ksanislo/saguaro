@@ -109,6 +109,24 @@ __device__ __forceinline__ void pv_frags_hl(const float* P, int ld, int gid, int
     f = __half22float2(h[2]); ah[3] = pack_h2(p02 - f.x, p03 - f.y);
 }
 
+// The same fragment from the scores slab transposed (prompt_attn_kernel's Smem, basalt 63b10c087's layout): the
+// element (row, cell) sits at P[cell * ld + row], so gid's four cells read four different rows of the slab instead of
+// four consecutive floats - the reads that collided 4-way per bank in [row][cell] (gid + 2 * tig) now spread over
+// ld's odd stride.  ld is the slab's stride: 9 for the G = 8 tile, 25 for the G = 12 tile.  The values and the
+// arithmetic are the old reader's bit for bit.
+[[maybe_unused]] __device__ __forceinline__ void pv_frags_hl_t(const float* P, int ld, int gid, int cA, int cB,
+                                                                float w0, float w1, float w2, float w3,
+                                                                uint32_t* ah) {
+    const float p00 = P[(size_t) cA * ld + gid] * w0, p01 = P[(size_t) (cA + 1) * ld + gid] * w1;
+    const float p02 = P[(size_t) cB * ld + gid] * w2, p03 = P[(size_t) (cB + 1) * ld + gid] * w3;
+    ah[0] = pack_h2(p00, p01);
+    ah[2] = pack_h2(p02, p03);
+    const __half2* h = reinterpret_cast<const __half2*>(ah);
+    float2 f;
+    f = __half22float2(h[0]); ah[1] = pack_h2(p00 - f.x, p01 - f.y);
+    f = __half22float2(h[2]); ah[3] = pack_h2(p02 - f.x, p03 - f.y);
+}
+
 // KV_MODE 1: int8 codes + fp16 scale per 64 values. KV_MODE 0: fp16 values (scales 1).
 // KV_MODE 3 (hybrid K8V4): K as mode 1, V as mode 0 - the row's q4_0 blocks are dequantized to fp16 at
 // gather, so everything downstream of the load is the mode-0 V path; the caller un-rotates the output.
@@ -131,7 +149,17 @@ struct Smem {
     typename std::conditional<KV_MODE == 1 && PF, SharedRows, Rows>::type kv;
     float ks[CH][NG];
     float vs[CH][NG];
-    float s[QR][CH + 1];
+    // The chunk's scores, transposed (basalt 63b10c087's layout): element (row, cell) at st[cell][row].  The old
+    // [row][cell] slab with its CH + 1 stride put p.v's fragment reads - a lane reads row gid's cells cA, cA + 1,
+    // cB, cB + 1, i.e. gid * (CH + 1) + cA + ... - and the score writes up to 4-way to a bank (the warp's 32
+    // (gid, tig) pairs land on gid + 2 * tig, which spans 14 values, four lanes deep at 6 and 7); transposed with
+    // an odd stride they land at most 2-way (st[c][gid] -> 18 * tig + gid: four blocks of eight consecutive banks
+    // with four doubled), and the softmax's walk over a row (8 threads x PER consecutive cells of one row) stays
+    // conflict-free at either stride: st[sub * PER + j][r], one bank per lane when the stride is odd (9 for the
+    // G = 8 tile's 8 rows, 25 for the G = 12 tile's 16).  Pure layout: the same values in the same places of the
+    // computation, bit for bit (qsa_prompt_attn_parity / qsa_pattn_parity on the card).
+    static constexpr int kSST = kHL ? 9 : 25;
+    float st[CH][kSST];
     float qmax[THREADS / 32];
     float alpha[16];
     float lsum[16];
@@ -387,11 +415,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 sc[3] = fmaf(tg[3], s1, sc[3]);
             }
             const int c = cb + 2 * tig;
-            S.s[gid][c] = c < nh ? sc[0] * qdown : -INFINITY;
-            S.s[gid][c + 1] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
+            S.st[c][gid] = c < nh ? sc[0] * qdown : -INFINITY;
+            S.st[c + 1][gid] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
             if constexpr (!kHL) {
-            S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
-            S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
+            S.st[c][gid + 8] = c < nh ? sc[2] * qdown : -INFINITY;
+            S.st[c + 1][gid + 8] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
             }
         }
         __syncthreads();
@@ -409,7 +437,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             const int r = t >> 3, sub = t & 7;
             float x[PER], mx = -INFINITY;
 #pragma unroll
-            for (int j = 0; j < PER; ++j) { x[j] = S.s[r][sub * PER + j]; mx = fmaxf(mx, x[j]); }
+            for (int j = 0; j < PER; ++j) { x[j] = S.st[sub * PER + j][r]; mx = fmaxf(mx, x[j]); }
 #pragma unroll
             for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
             const float m_old = S.mrow[r];
@@ -418,7 +446,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
             for (int j = 0; j < PER; ++j) {
                 const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
-                S.s[r][sub * PER + j] = e;
+                S.st[sub * PER + j][r] = e;
                 sum += e;
             }
 #pragma unroll
@@ -459,13 +487,13 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                             w3 = S.vs[cB + 1][vg] * vup;
                 uint32_t ah[4], al[4];
                 if constexpr (kHL) {
-                    pv_frags_hl(&S.s[0][0], CH + 1, gid, cA, cB, w0, w1, w2, w3, ah);
+                    pv_frags_hl_t(&S.st[0][0], Smem<KV_MODE, PF>::kSST, gid, cA, cB, w0, w1, w2, w3, ah);
                     (void) al;
                 } else {
-                const float p00 = S.s[gid][cA] * w0, p01 = S.s[gid][cA + 1] * w1;
-                const float p10 = S.s[gid + 8][cA] * w0, p11 = S.s[gid + 8][cA + 1] * w1;
-                const float p02 = S.s[gid][cB] * w2, p03 = S.s[gid][cB + 1] * w3;
-                const float p12 = S.s[gid + 8][cB] * w2, p13 = S.s[gid + 8][cB + 1] * w3;
+                const float p00 = S.st[cA][gid] * w0, p01 = S.st[cA + 1][gid] * w1;
+                const float p10 = S.st[cA][gid + 8] * w0, p11 = S.st[cA + 1][gid + 8] * w1;
+                const float p02 = S.st[cB][gid] * w2, p03 = S.st[cB + 1][gid] * w3;
+                const float p12 = S.st[cB][gid + 8] * w2, p13 = S.st[cB + 1][gid + 8] * w3;
                 ah[0] = pack_h2(p00, p01);
                 ah[1] = pack_h2(p10, p11);
                 ah[2] = pack_h2(p02, p03);
