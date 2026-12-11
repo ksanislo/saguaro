@@ -6,12 +6,15 @@
 // The .meta staged behind a park's state image (src/mm3/mm3_meta.hpp) is pinned here too: its bytes, and where its
 // tokens begin inside them, which is how a still-parking conversation is asked which tokens it holds (mm3_main.cpp's
 // Park::toks) - the review's H1 was that offset 8 bytes too far into the token array.
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "mm3_meta.hpp"
@@ -208,6 +211,63 @@ int worker_rules() {
     return 0;
 }
 
+/// the write-behind delay (delay_s, SAGUARO_TURN_SAVE_DELAY_S): a posted park's COPY lands at once - the staging
+/// is never held - but its file WRITE waits out the delay from the post; wait() urges a park's write now (the read
+/// of a returning conversation wants the file), and the exit's flush and stop write every queued park past the
+/// delay (a server's QUIT has a budget the delay must not eat).
+int delay_rules() {
+    mm3::ParkQueue q;
+    q.delay_s = 60.0;   // (a minute: the scenarios are measured in ms)
+    Log log;
+    std::atomic<bool> wrote{false};
+    auto job = [&](long long key) {
+        mm3::ParkQueue::Job j;
+        j.key = key;
+        j.cache = key;
+        j.lease = -1;
+        j.copy = [](std::string&) { return true; };
+        j.write = [&log, &wrote, key](std::string&) {
+            log.add("write" + std::to_string(key));
+            wrote = true;
+            return true;
+        };
+        return j;
+    };
+
+    // (1: the copy lands, the write waits out the delay - the file is not there yet)
+    q.post(job(1));
+    q.wait_copy(1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(q.busy(1));
+    CHECK(q.queued() == 1);
+    CHECK(log.size() == 0);
+
+    // (2: wait() urges - the write starts now, well under the delay)
+    const auto t0 = std::chrono::steady_clock::now();
+    q.wait(1);
+    CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 5.0);
+    CHECK(wrote.load());
+    CHECK(log.one_of({{"write1"}}));
+    CHECK(q.reap().size() == 1);
+
+    // (3: the exit does not wait out a delay: flush writes every queued park now)
+    q.post(job(2));
+    q.post(job(3));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto t1 = std::chrono::steady_clock::now();
+    q.flush();
+    CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() < 5.0);
+    CHECK(log.size() == 3);
+    CHECK(q.reap().size() == 2);
+
+    // (4: the destructor with it - stop() writes what is queued and the join is not held by the delay)
+    q.post(job(4));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    q.stop();
+    CHECK(log.size() == 4);
+    return 0;
+}
+
 /// the .meta staged behind a park's state image (mm3_meta.hpp, the same bytes the inline save writes): the folder's
 /// layout, and the offset a still-parking conversation's tokens are read from - mm3_main.cpp's Park::toks is
 /// `block + img + toks_off`, so an offset 8 bytes too far skips the conversation's first two tokens and reads its
@@ -259,6 +319,7 @@ int meta_rules() {
 int main() {
     if (pool_rules() != 0) return 1;
     if (worker_rules() != 0) return 1;
+    if (delay_rules() != 0) return 1;
     if (meta_rules() != 0) return 1;
     std::printf("mm3_park_test: ok\n");
     return 0;
