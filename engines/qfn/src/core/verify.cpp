@@ -293,6 +293,14 @@ bool one_row_per_slot(const int* rows, int S) {
     return S >= 1;
 }
 bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && one_row_per_slot(rows, S); }
+// Every row of a batch window is one slot's (a conversation decoding alone): the window and its commit take the solo
+// window's launches - one selection, K/V resolve, attention and append for all its rows - on that slot's session.
+const bool g_lone_rows = [] { const char* v = std::getenv("SAGUARO_LONE_ROWS"); return v == nullptr || v[0] != '0'; }();
+bool lone_rows(const int* rows, int S) {
+    for (int i = 1; i < S; ++i)
+        if (rows[i] != rows[0]) return false;
+    return g_lone_rows && S >= 1 && !batch_self_commits(rows, S);
+}
 
 // The shared expert runs on its own stream, forked off and joined back per layer (`sh_fork` in record_window).  The
 // overlap pays off on CUDA, where it was added (cfd3b72).  On HIP a cross-stream event dependency costs more than the
@@ -1339,6 +1347,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
     // SAGUARO_BATCH_SELF_COMMIT: the window keeps its rows (no commit graph, nothing to snapshot for one)
     const bool keep_rows = batch_rec_ && batch_self_commits(brow_, T);
+    const bool lone = batch_rec_ && lone_rows(brow_, T);
+    const bool rowwise = batch_rec_ && !lone;         // the rows may be several slots'
+    SessionState& ks = lone ? *slots_[(size_t) brow_[0]] : ss;   // the K/V and recurrent state of a one-session window
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
@@ -1637,7 +1648,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     !native_of(wout, v.name("ssm_out.weight"), err))
                     return false;
                 const int64_t gi = gdn_idx[(size_t) l];
-                float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+                float* state = ks.gdn_state + (size_t) (gi - ks.gdn_ord0) * gdn_floats;
                 float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 float* hb = h_L_ + (size_t) gi * MT * C;
@@ -1676,10 +1687,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fork(1);
                     nm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV, df_side_[1]);
                 }
-                const bool fuse_ab = fuse_convab_on() && !br && !batch_rec_ && !prof_on_ && !sidem && !ab_q8;   // the side mixer computes the gates on its branch
+                const bool fuse_ab = fuse_convab_on() && !br && !rowwise && !prof_on_ && !sidem && !ab_q8;   // the side mixer computes the gates on its branch
                 if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 stamp(l, 2, grp);
-                if (batch_rec_) {   // contiguous rows may be proposals for the same slot
+                if (rowwise) {   // contiguous rows may be proposals for the same slot
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -1726,7 +1737,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* v = std::getenv("SAGUARO_BATCH_GDN_GROUPS");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
-                if (batch_rec_ && gdn_groups_on && te - tb <= 8) {
+                if (rowwise && gdn_groups_on && te - tb <= 8) {
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -1740,7 +1751,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                                                           y_, (int) HK, (int) HV, false, cs);
                 } else
-                if (batch_rec_) {   // each slot's recurrence over its own proposed-token group
+                if (rowwise) {   // each slot's recurrence over its own proposed-token group
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -1757,13 +1768,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 6, grp);
                 // SAGUARO_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                if (!g_qfuse() || rowwise) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else { il_ready = false; xf_ = y_ + (size_t) tb * ZV; }
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
-                const QsaState& st = ss.qsa_states[qi];
+                const QsaState& st = ks.qsa_states[qi];
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
                                 *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
@@ -1851,11 +1862,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
                 };
                 auto idx_append = [&](cudaStream_t ns) {
-                    if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                    if (dec_batch && !g_no_batch_kv && !rowwise) {
                         const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                         native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
-                                                        n, ss.rope_level ? strata::kernels::kRopeYarnOff : 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                        rope_scaling(), ns);
+                                                        n, ks.rope_level ? strata::kernels::kRopeYarnOff : 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                        rope_scaling(), ns, row_rope ? pos_thw + tb * 3 : nullptr);
                     } else {
                         for (int t = tb; t < te; ++t) {
                             const QsaState& sx = slot_ss(t).qsa_states[qi];
@@ -1957,7 +1968,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sidem) idx_snap(cs);
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token (a
                 // batch's rows each have their own K/V, so that case keeps the loop)
-                if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                if (dec_batch && !g_no_batch_kv && !rowwise) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
@@ -2012,7 +2023,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 10, grp);
                 bool streamed = false;   // a streamed KV cache keeps the per-row resolve-then-attend order
-                if (batch_rec_ && g_qsa_slots)
+                if (rowwise && g_qsa_slots)
                     for (int t = tb; t < te; ++t) streamed = streamed || slot_ss(t).qsa_states[qi].kv_mode == 1;
                 // SAGUARO_BATCH_ATTN_ROWS=1: the window's rows in ONE launch per step - scores with each row's
                 // own indexer keys, the top-k over all rows (row-independent), attention with each row's own pools -
@@ -2022,7 +2033,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const char* v = std::getenv("SAGUARO_BATCH_ATTN_ROWS");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
-                bool rows_ok = batch_rec_ && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
+                bool rows_ok = rowwise && attn_rows && te - tb <= strata::kernels::kAttnRowsMax;
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 if (rows_ok) {
                     const int n_rows = te - tb;
@@ -2043,7 +2054,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                attn_ + tb * NH * HD, n_rows, cs);
                 } else
-                if (batch_rec_ && g_qsa_slots && !streamed) {
+                if (rowwise && g_qsa_slots && !streamed) {
                     // the rows' block scores, top-k and attention, up to 8 rows per launch.  The rows only read
                     // their slots' keys and K/V here and write their own scores/sel/scratch/attn rows, so running
                     // each step for all rows before the next is the per-row loop's result
@@ -2076,7 +2087,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                       attn_scratch_ + (size_t) t * attn_scratch_floats_,
                                                       attn_ + t * NH * HD, 1, cs);
                     }
-                } else if (batch_rec_) {   // each row selects and attends over its own slot's K/V
+                } else if (rowwise) {   // each row selects and attends over its own slot's K/V
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
                         qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + t * IQ * ID, step_ + t * kStepCount, 1,
@@ -4113,9 +4124,58 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        // one slot's rows: every layer's commit in capture_commit's batched launches, on that slot's session
+        bool gdn_batched = false, qsa_batched = false;
+        static const bool commit_batch = [] { const char* e = std::getenv("SAGUARO_COMMIT_BATCH"); return !e || e[0] != '0'; }();
+        if (commit_batch && lone_rows(rows, S)) {
+            SessionState& sx = *slots_[(size_t) rows[0]];
+            const int32_t* keep = commitb_ + (size_t) rows[0] * CB;
+            QsaIndexerLayers il;
+            int nq = 0, n_gdn = 0;
+            int64_t mc = -1;
+            bool fits = !g_no_batch_kv;
+            for (int64_t l = lb_, qi = qsa_index; l < le_ && ok; ++l) {
+                if (!is_qsa_layer(g, l)) {
+                    ++n_gdn;
+                    ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
+                    continue;
+                }
+                const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
+                if (!wikn) { ok = false; break; }
+                const QsaState& st = sx.qsa_states[qi];
+                fits = fits && nq < QsaIndexerLayers::kMax && (mc < 0 || st.max_cells == mc);
+                if (fits) {
+                    mc = st.max_cells;
+                    il.gamma[nq] = (const float*) wikn->data;
+                    il.tail_src[nq] = tail_snap_b_ + ((size_t) rows[0] * nQ + qi) * TS;
+                    il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
+                    il.block_pos[nq] = st.idx_block_pos;
+                    ++nq;
+                }
+                ++qi;
+            }
+            if (ok && n_gdn > 0)
+                gdn_batched = gdn_commit_layers(
+                    sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                    (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size, qkv_L_ + (size_t) gdn_index * MT * C,
+                    MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
+                    beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, S, n_gdn,
+                    keep, cs_);
+            if (ok && fits && nq > 0) {
+                il.thw = CB > 2 + MT ? keep + 2 + MT : nullptr;
+                native_qsa_indexer_append_steps_layers(idx_raw_L_ + (size_t) qsa_index * MT * ID, MT * ID, keep + 2, 1, S,
+                                                       sx.rope_level ? strata::kernels::kRopeYarnOff : 0, EPS, il, nq, s, mc,
+                                                       rope_scaling(), cs_);
+                qsa_batched = true;
+            }
+        }
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
-            if (!is_qsa_layer(g, l)) {
+            if (is_qsa_layer(g, l) && qsa_batched) {
+                ++qsa_index;
+            } else if (!is_qsa_layer(g, l) && gdn_batched) {
+                ++gdn_index;
+            } else if (!is_qsa_layer(g, l)) {
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 // SAGUARO_BATCH_GDN_GROUPS=1: one-row groups (no --batch-mtp proposals) commit their recurrence
