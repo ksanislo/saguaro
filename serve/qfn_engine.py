@@ -1155,6 +1155,7 @@ class StrataEngine:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.no_room = 0                            # requests no slot had memory for, waiting for one to end
+            self.solo_leg = None                        # the one of them (its cancel) that the main context answers
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
@@ -2194,6 +2195,8 @@ class StrataEngine:
                 if to_solo:             # (slots are taken with the control lines held: none can start behind this check)
                     with self.slot_cv:
                         to_solo = not any(self.slot_busy)
+                    if not to_solo:
+                        self._end_solo_leg(cancel)
                 if to_solo:
                     to_solo = False
                     # the fallback's leg: the main context holds this conversation (the admission read it and
@@ -2238,6 +2241,7 @@ class StrataEngine:
                             give_way()
                             yield None
                     phase = "none"                          # its DONE is read
+                    self._end_solo_leg(cancel)
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2535,6 +2539,7 @@ class StrataEngine:
                 self.last = {**self.last, "reused": reused0}
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
+            self._end_solo_leg(cancel)
             if holding:
                 self.ctl.release()
             if admit_wait:
@@ -2590,10 +2595,18 @@ class StrataEngine:
                         self.slot_claims.discard(slot)
                         self.slot_cv.notify_all()
 
+    def _end_solo_leg(self, cancel) -> None:
+        """The main context is done with this request (see _leave_slot): the next one that waits for room may go on."""
+        with self.slot_cv:
+            if self.solo_leg is cancel:
+                self.solo_leg = None
+                self.slot_cv.notify_all()
+
     def _leave_slot(self, slot: int, why: str, cancel, left: int):
         """A slot has no memory for its request: the slot is freed, and the request waits until another one ends - that
         gives its memory back - yielding None heartbeats.  Returns True when nothing else runs (it goes on in the main
-        context), else False (a slot is tried again).  Call it without the control lines; the slot is the caller's no more."""
+        context, one request at a time, until _end_solo_leg), else False (a slot is tried again).  Call it without the
+        control lines; the slot is the caller's no more."""
         self.slot_live[slot] = None
         with self.slot_cv:
             self.slot_busy[slot] = False
@@ -2610,13 +2623,15 @@ class StrataEngine:
         try:
             beat = time.monotonic()
             while not cancel.is_set():
-                if self.exit_code() is not None:
+                if not self.alive():                    # (exit_code() waits for the end of a running one)
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
                 with self.slot_cv:
-                    if not any(self.slot_busy):
-                        return True
-                    if any(not self.slot_busy[b] or self.slot_live[b] is not live for b, live in before.items()):
-                        return False
+                    if self.solo_leg is None:
+                        if not any(self.slot_busy):
+                            self.solo_leg = cancel
+                            return True
+                        if any(not self.slot_busy[b] or self.slot_live[b] is not live for b, live in before.items()):
+                            return False
                     self.slot_cv.wait(timeout=0.5)
                 if time.monotonic() - beat >= 10.0:
                     beat = time.monotonic()
