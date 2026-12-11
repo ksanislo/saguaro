@@ -16594,7 +16594,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (n <= 0 || G == 0) return 0;
             if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
             const int64_t keep = ((std::max<int64_t>(o.vram_reserve_mib, strata::core::vram::safe_floor_mib()) + 1024) << 20) +
-                                 (k == 0 ? vlen_extra_b.load(std::memory_order_relaxed) : 0);
+                                 (k == 0 ? in_shared->vlen_extra_b.load(std::memory_order_relaxed) : 0);
             n = strata::program::fresh_chunks(n, (int64_t) fb, keep, G);
             if (n <= 0) return 0;
             const int64_t got = (int64_t) strata::core::qsa_slot_budget_add(dev, (uint64_t) (n * G)) / G;
