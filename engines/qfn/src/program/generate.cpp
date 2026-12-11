@@ -28070,9 +28070,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 admit_slot = -1;
             }
             // SAGUARO_TURN_SAVE: the main session's conversation as this turn left it (a slot's own save covers one it
-            // holds: turn_tick).  After the reply's last commit has landed; a stopped reply that kept its conversation too.
+            // holds: turn_tick; one that just moved into a slot is saved there when its answer ends).  After the reply's last
+            // commit has landed; a stopped reply that kept its conversation too.
             if (sdir && turn_save_on && live_ok && !live.empty()) {
-                bool in_slot = false;
+                bool in_slot = moved_to >= 0 && live_imgs.empty();
                 for (size_t b = 0; b < bs.size(); ++b) {
                     const BSlot& sl = bs[b];
                     // turn_tick's own conditions: a holder it would refuse (tainted, mid read, ...) must not leave
@@ -28382,7 +28383,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return (uint64_t) std::max<int64_t>(0, (int64_t) ids.size() - from) * kv_token + kStateBytes;
             };
             // the live conversation: 0 nothing, 1 on disk already, 2 append, 3 straight to disk
-            const bool live_saveable = live_ok && !live.empty() && !spill_skip_rewind && read_pause.pos < 0;
+            bool live_in_slot = false;   // (a slot that went on with it is written below)
+            for (const BSlot& sl : bs)
+                live_in_slot = live_in_slot || (sl.cached && !sl.active && !sl.tainted && !sl.img && sl.ids.size() > live.size() &&
+                                                strata::program::conv_cache::held_by_slot(live, sl.ids));
+            const bool live_saveable = live_ok && !live.empty() && !live_in_slot && !spill_skip_rewind && read_pause.pos < 0;
             const int live_how = !live_saveable ? 0 : on_disk(turn_main, live) ? 1 : delta_ok(turn_main) ? 2 : 3;
             std::vector<int> slot_save;
             size_t slots_on_disk = 0;
