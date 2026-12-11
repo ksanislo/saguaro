@@ -8,6 +8,7 @@
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
 #include "maya/kernels/exl3.hpp"
+#include "maya/kernels/q8_1_finite.hpp"
 #include <cstring>   // (the graphs' launch hook below: std::memcpy of a kernel pointer, CUDA and HIP alike)
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_expert_bench.hpp"
@@ -2895,30 +2896,36 @@ __device__ __forceinline__ float lat_f(uint16_t v) { return __half2float(__ushor
 __device__ __forceinline__ uint16_t lat_h(float v) { return __half_as_ushort(__float2half(v)); }
 // the INT8 latent records (lat8_rec_bytes): value c of the record at rec
 __device__ __forceinline__ float lat8_f(const uint8_t* rec, int kv_lora, int c) {
-    return (float) ((const int8_t*) rec)[c] * __half2float(((const __half*) (rec + kv_lora))[c >> 5]);
+    const float d = __half2float(((const __half*) (rec + kv_lora))[c >> 5]);
+    // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+    return (float) ((const int8_t*) rec)[c] * (isfinite(d) ? d : 0.0f);
 }
 // latent value c of cell: FP16 rows or INT8 records
 __device__ __forceinline__ float lat_any(const uint16_t* lat, bool q8, int kv_lora, int cell, int c) {
     return q8 ? lat8_f((const uint8_t*) lat + (size_t) lat8_rec_bytes(kv_lora) * cell, kv_lora, c)
               : lat_f(lat[(size_t) kv_lora * cell + c]);
 }
-// one latent row into its INT8 record: lane l of the warp holding values [32 w, 32 w + 32) stores value c
+// one latent row into its INT8 record: lane l of the warp holding values [32 w, 32 w + 32) stores value c.
+// The value is held to the finite half range and the scale/cap run the shared finite quantization (basalt PR 1999):
+// a huge latent cannot store an inf scale or dequantize past fp16's range here either.
 __device__ __forceinline__ void lat8_store_warp(float y, uint8_t* rec, int kv_lora, int c, int lane) {
-    float amax = fabsf(y);
+    const float yq = q8_1_finite(y);
+    float amax = fabsf(yq);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const __half d16 = __float2half(amax / 127.0f);
-    const float d = __half2float(d16);
-    const int q = d > 0.0f ? max(-127, min(127, __float2int_rn(y / d))) : 0;
+    const q8_group gs = q8_group_quant(amax);
+    const int q = gs.sf > 0.0f ? max(-gs.qcap, min(gs.qcap, __float2int_rn(yq / gs.sf))) : 0;
     ((int8_t*) rec)[c] = (int8_t) q;
-    if (lane == 0) ((__half*) (rec + kv_lora))[c >> 5] = d16;
+    if (lane == 0) ((__half*) (rec + kv_lora))[c >> 5] = __ushort_as_half(gs.sbits);
 }
-// value c of a latent row y into row `row` of a cache (FP16 rows, or INT8 records written by whole warps)
+// value c of a latent row y into row `row` of a cache (FP16 rows, or INT8 records written by whole warps).
+// The FP16 row's value is held to the finite half range, as the INT8 record holds it: past fp16's max it would
+// store inf (basalt PR 1999).
 __device__ __forceinline__ void lat_put(uint16_t* lat, int64_t row, float y, bool q8, int kv_lora, int c) {
     if (q8)
         lat8_store_warp(y, (uint8_t*) lat + (size_t) lat8_rec_bytes(kv_lora) * row, kv_lora, c, c & 31);
     else
-        lat[(size_t) kv_lora * row + c] = lat_h(y);
+        lat[(size_t) kv_lora * row + c] = lat_h(q8_1_finite(y));
 }
 // ---------------------------------------------------------------- DSA
 __global__ void __launch_bounds__(512) dsa_prep_kernel(const MAYA_GRID_CONSTANT DsaPrepArgs a) {
@@ -3595,7 +3602,9 @@ __global__ void __launch_bounds__(128) mla_split_mma_kernel(const float* __restr
                 const int cell = s_cell[s];
                 const uint8_t* rec = (const uint8_t*) lat + (size_t) lat8_rec_bytes(MLA_KV) * (cell < 0 ? 0 : cell);
                 v[j] = cell < 0 ? make_uint4(0, 0, 0, 0) : *(const uint4*) (rec + 16 * c16);
-                st[j] = cell < 0 ? 0.0f : __half2float(((const __half*) (rec + MLA_KV))[c16 >> 1]);
+                // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+                const float s0 = cell < 0 ? 0.0f : __half2float(((const __half*) (rec + MLA_KV))[c16 >> 1]);
+                st[j] = isfinite(s0) ? s0 : 0.0f;
             }
 #pragma unroll
             for (int j = 0; j < NL; ++j) {

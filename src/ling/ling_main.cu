@@ -27,6 +27,7 @@
 #include "maya/program/read_beat.hpp"
 #include "maya/program/read_layers.hpp"
 #include "maya/program/bg_writer.hpp"
+#include "maya/program/stall_watch.hpp"   // (PLAN-nhs-other-engines: the batch stall detector's policy and state)
 
 #include "hy4_kernels.cuh"
 
@@ -1035,6 +1036,16 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
     } wd_guard{wd_stop, wd_thread};
 
+    // PLAN-nhs-other-engines: the batch stall detector (the no-hard-stalls rule - nothing in normal serving may
+    // freeze every conversation for seconds - ported from QFN's stall_watch.hpp).  This engine has no
+    // batch-window loop: the gap is measured from the last token emitted for a running request (window_done at
+    // the two T emits), and `decoding` is the watchdog's own g_wd_busy - a request being served - so a held
+    // loop is said only while there is something to stall.  The phase markers wrap the operations the audit
+    // names as able to hold this loop: a snapshot's capture (push_snap), a conversation read back, an idle
+    // conversation's set-aside.
+    maya::program::BatchStallWatch stall_watch;
+    stall_watch.decoding = [] { return g_wd_busy.load(); };
+
     // PC-measured auto-drafting decision when default_spec_k < 0
     DraftDecision cal_dec;
     if (has_mtp && default_spec_k < 0 && draft_measure) {
@@ -1120,6 +1131,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     if (max_snaps > 0 || !rdir.empty()) ready_word += " keepread";   // (the words above name what the cut keeps;
     std::printf("%s\n", ready_word.c_str());                         //  keepread only where restore points exist)
     std::fflush(stdout);
+    maya::program::stall_watch_startup(stall_watch);   // (PLAN-nhs-other-engines: the detector says it is on, once)
     std::fprintf(stderr, "saguaro generate: maya-ling serve (GEN/GENI/VLEND/VRECLAIM/STOP/PAUSE/WRAP/QUIT)%s\n",
                  nconv > 1 ? " --parallel: GEN needs rid=<id>, lines tag <rid>, STOP/PAUSE <rid>" : "");
 
@@ -1239,10 +1251,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             if (bgw != nullptr && bgw->state(key) != maya::program::BgWriter::State::no &&
                 bgw->state(key) != maya::program::BgWriter::State::yes)
                 continue;   // (bl14: queued or being written by the writer - counted in its held bytes above)
-            char fname[64];
-            std::snprintf(fname, sizeof fname, "%016llx.lingrp", (unsigned long long) key);
             std::error_code ec;
-            if (std::filesystem::exists(std::filesystem::path(rdir) / fname, ec)) continue;   // (on disk already)
+            if (std::filesystem::exists(ling::sys::restore_point_path(rdir, key), ec))
+                continue;   // (on disk already)
             todo.push_back(sp);
             est += ling::sys::restore_snapshot_ram_bytes(*sp);
         }
@@ -1277,6 +1288,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         for (const auto& s : snaps) {
             if (s->tokens.size() == toks.size() && s->tokens == toks && s->pics == pics) return;
         }
+        // PLAN-nhs-other-engines: the snapshot's capture (save_kda_snapshot, the state out of the cards) - the
+        // disk write goes to the BgWriter (SAGUARO_LING_RESTORE_BG); a refused submit's synchronous write and
+        // the .lingrp fallback ride inside this scope
+        maya::program::BatchStallPhase _stp(stall_watch, "a conversation set aside (the state copied out of the cards)");
         ling::Model::KdaSnapshot sp_val;
         model.save_kda_snapshot(sp_val, toks, pics, persist_disk || !rdir.empty());
         auto sp = std::make_shared<ling::Model::KdaSnapshot>(std::move(sp_val));
@@ -1287,32 +1302,53 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             // is written then not kept, as today: the job then holds the only reference until written).  The
             // failure message rides the drained Result's key back to the serve thread (bg_drain below); a
             // refused submit (the held cap) writes synchronously, as before.
-            bool queued = false;
+            const uint64_t key = ling::sys::restore_snapshot_hash(*sp, model.restore_expect().key);
+            // evict-skip-saved: the folder already holds exactly this point - its file (the name is the
+            // point's identity: the model key mixed with the tokens and the pictures' hashes, so the same
+            // name is the same conversation's same state at the same length) or a write of it queued or
+            // running in the writer: no second write, on this thread or the writer's - the exit save's own
+            // check, on the main path.  The RAM cache takes the point below as today: the read path joins
+            // RAM points only, so a point evicted from the cache and pushed again is worth keeping here
+            // even though its file stands.
+            bool stands = false;
             if (bgw != nullptr) {
-                const uint64_t key = ling::sys::restore_snapshot_hash(*sp, model.restore_expect().key);
-                auto serr = std::make_shared<std::string>();
-                ling::Model* const mp = &model;
-                maya::program::BgWriter::Job job;
-                job.key = key;
-                job.bytes = nb;
-                job.write = [sp, serr, mp, dir = rdir](const std::atomic<bool>& cancel) -> bool {
-                    if (cancel.load(std::memory_order_relaxed)) return false;   // (claim / drop_queued asked it)
-                    std::string err;
-                    const maya::exit_save::Timed timed;   // (this run's write rate: the exit save's estimate)
-                    if (!mp->save_restore_disk(*sp, dir, err)) {
-                        *serr = err;
-                        return false;
-                    }
-                    timed.done(ling::sys::restore_snapshot_ram_bytes(*sp));
-                    return true;
-                };
-                queued = bgw->submit(std::move(job));
-                if (queued) bg_errs[key] = std::move(serr);
+                const auto st = bgw->state(key);
+                stands = st != maya::program::BgWriter::State::no && st != maya::program::BgWriter::State::yes;
             }
-            if (!queued) {
-                std::string serr;
-                if (!model.save_restore_disk(*sp, rdir, serr) && !serr.empty()) {
-                    std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
+            if (!stands) {
+                std::error_code ec;
+                stands = std::filesystem::exists(ling::sys::restore_point_path(rdir, key), ec);
+            }
+            if (stands) {
+                std::fprintf(stderr, "ling restore: a point of %zu tokens is already saved at its length: no write\n",
+                             toks.size());
+            } else {
+                bool queued = false;
+                if (bgw != nullptr) {
+                    auto serr = std::make_shared<std::string>();
+                    ling::Model* const mp = &model;
+                    maya::program::BgWriter::Job job;
+                    job.key = key;
+                    job.bytes = nb;
+                    job.write = [sp, serr, mp, dir = rdir](const std::atomic<bool>& cancel) -> bool {
+                        if (cancel.load(std::memory_order_relaxed)) return false;   // (claim / drop_queued asked it)
+                        std::string err;
+                        const maya::exit_save::Timed timed;   // (this run's write rate: the exit save's estimate)
+                        if (!mp->save_restore_disk(*sp, dir, err)) {
+                            *serr = err;
+                            return false;
+                        }
+                        timed.done(ling::sys::restore_snapshot_ram_bytes(*sp));
+                        return true;
+                    };
+                    queued = bgw->submit(std::move(job));
+                    if (queued) bg_errs[key] = std::move(serr);
+                }
+                if (!queued) {
+                    std::string serr;
+                    if (!model.save_restore_disk(*sp, rdir, serr) && !serr.empty()) {
+                        std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
+                    }
                 }
             }
         }
@@ -1430,6 +1466,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         };
         auto emit_token = [&](Act& a, int tok) -> bool {
             std::printf("T %lld %d\n", a.r.rid, tok);
+            stall_watch.window_done(std::chrono::steady_clock::now());   // (PLAN-nhs-other-engines: a token went out - the gap resets)
             std::fflush(stdout);
             ++a.produced;
             beat("decode");
@@ -1489,6 +1526,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 try {
                     beat("restore");
                     model.conv_bind(a.conv);           // (the restore writes the BOUND conversation's rows)
+                    // PLAN-nhs-other-engines: the restore's rows into the model - here, on the loop
+                    maya::program::BatchStallPhase _stp(stall_watch, "a conversation read back into its cache");
                     model.restore_kda_snapshot(*snaps[(size_t) keep_si]);
                     cv.tokens = snaps[(size_t) keep_si]->tokens;
                     cv.pics = snaps[(size_t) keep_si]->pics;
@@ -1556,6 +1595,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             if (seg_n <= 0) { a.cut_i++; return 0; }
             model.conv_bind(a.conv);
             beat("prefill");
+            // PLAN-nhs-other-engines: one read segment's prefill - the others' decode steps run between the
+            // segments, so a segment that holds the loop past the bar is named
+            maya::program::BatchStallPhase _stp(stall_watch, "a prompt read's segment");
             a.pass_t0 = now_ms();
             const float* logits = nullptr;
             // (int-134: the live beat within the segment - the stages' layers tick, read_layers.hpp)
@@ -1886,6 +1928,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 if (best_snap >= 0) {
                     beat("restore");
                     try {
+                        // PLAN-nhs-other-engines: the restore's rows into the model - here, on the loop
+                        maya::program::BatchStallPhase _stp(stall_watch, "a conversation read back into its cache");
                         model.restore_kda_snapshot(*snaps[(size_t) best_snap]);
                     } catch (const ling::GpuFaultError& e) {
                         std::printf("ERR %lld %s\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", a.r.rid, e.what(),
@@ -2037,6 +2081,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 return 0;
             }
             if (l == "VLEND") {
+                maya::program::BatchStallPhase _stp(stall_watch, "the vision encoder's lend");   // (PLAN-nhs-other-engines)
                 size_t mib = 0;
                 std::string verr;
                 if (model.vlend(mib, verr)) std::printf("VLENT %zu\n", mib);
@@ -2045,6 +2090,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 return 0;
             }
             if (l == "VRECLAIM") {
+                maya::program::BatchStallPhase _stp(stall_watch, "the vision encoder's reclaim");   // (PLAN-nhs-other-engines)
                 std::string verr;
                 if (model.vreclaim(verr)) std::printf("VRECLAIMED\n");
                 else std::printf("ERR %s\n", verr.c_str());
@@ -2139,6 +2185,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         bg_drain();   // (bl14: the finished background writes' outcomes, said on the serve thread)
         if (line == "QUIT") break;
         if (line == "VLEND") {
+            maya::program::BatchStallPhase _stp(stall_watch, "the vision encoder's lend");   // (PLAN-nhs-other-engines)
             size_t mib = 0;
             std::string verr;
             if (model.vlend(mib, verr)) std::printf("VLENT %zu\n", mib);
@@ -2147,6 +2194,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             continue;
         }
         if (line == "VRECLAIM") {
+            maya::program::BatchStallPhase _stp(stall_watch, "the vision encoder's reclaim");   // (PLAN-nhs-other-engines)
             std::string verr;
             if (model.vreclaim(verr)) std::printf("VRECLAIMED\n");
             else std::printf("ERR %s\n", verr.c_str());
@@ -2228,6 +2276,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 // reservation cannot back) end the request here, not the serve loop: same ERR + DONE cancel
                 // and recovery the prefill's catch below gives, or the engine would die on a refused snapshot
                 try {
+                    // PLAN-nhs-other-engines: the restore's rows into the model - here, on the loop
+                    maya::program::BatchStallPhase _stp(stall_watch, "a conversation read back into its cache");
                     model.restore_kda_snapshot(*snaps[(size_t) best_snap]);
                 } catch (const ling::GpuFaultError& e) {
                     std::printf("ERR %s\nDONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", e.what(), r.ids.size());
@@ -2390,6 +2440,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 try {
                     const ling::Model::KdaSnapshot& sp = *snaps[(size_t) keep_si];
                     beat("restore");
+                    // PLAN-nhs-other-engines: the restore's rows into the model - here, on the loop
+                    maya::program::BatchStallPhase _stp(stall_watch, "a conversation read back into its cache");
                     model.restore_kda_snapshot(sp);
                     live_tokens = sp.tokens;
                     live_pics = sp.pics;
@@ -2493,6 +2545,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
 
         auto emit_token = [&](int tok) -> bool {
             std::printf("T %d\n", tok);
+            stall_watch.window_done(std::chrono::steady_clock::now());   // (PLAN-nhs-other-engines: a token went out - the gap resets)
             std::fflush(stdout);
             ++produced;
             beat("decode");

@@ -89,7 +89,7 @@ class Internal(unittest.TestCase):
         self.assertIn("maya::g()", out)
 
     def test_pack_format_and_maya_line_kept(self):
-        cpp = ('int strata_pack_size(); int strata_fmt(); int strata_kq();   // the Strata pack format stays\n'
+        cpp = ('int strata_pack_size(); int strata_fmt();   // the Strata pack format stays\n'
                '#include "strata_fmt/x.h"\n')
         out = run(F("src/a.cpp", cpp))[0]["src/a.cpp"]
         self.assertEqual(out, cpp)

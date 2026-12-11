@@ -59,12 +59,17 @@ __device__ __forceinline__ uint2 lat8_q4_f32(uint32_t w, float d) {
 #endif
 }
 __device__ __forceinline__ bool lat8_normal(__half d) { return (__half_as_ushort(d) & 0x7C00u) != 0; }
+// a group saved before the write clamp holds an inf or NaN scale (exponent bits all 1): read it as 0, not as
+// 0 * inf = NaN - a lost group reads as zero instead of poisoning attention (basalt PR 1999's read-side guard)
+__device__ __forceinline__ __half lat8_scale(__half d) {
+    return (__half_as_ushort(d) & 0x7C00u) == 0x7C00u ? __ushort_as_half(0) : d;
+}
 // values [4 c4, 4 c4 + 4) of a record (an FP16 row's uint2 there).  NVIDIA's FP16 multiply keeps subnormals and the
 // zeros' signs as the F32 product does (every scale checked on a V100), so only AMD takes the F32 product for such a
 // scale - the branch alone cost the V100's prompt attention the whole gain (3.42 -> 3.69 s at 8K)
 __device__ __forceinline__ uint2 lat8_h4(const uint8_t* rec, int kv, int c4) {
     const uint32_t w = ((const uint32_t*) rec)[c4];
-    const __half d = ((const __half*) (rec + kv))[(4 * c4) >> 5];
+    const __half d = lat8_scale(((const __half*) (rec + kv))[(4 * c4) >> 5]);
 #if defined(MAYA_USE_HIP)
     if (!lat8_normal(d)) return lat8_q4_f32(w, __half2float(d));
 #endif
@@ -73,7 +78,7 @@ __device__ __forceinline__ uint2 lat8_h4(const uint8_t* rec, int kv, int c4) {
 // values [8 c8, 8 c8 + 8) of a record (an FP16 row's uint4 there)
 __device__ __forceinline__ uint4 lat8_h8(const uint8_t* rec, int kv, int c8) {
     const uint2 w = ((const uint2*) rec)[c8];
-    const __half d = ((const __half*) (rec + kv))[c8 >> 2];
+    const __half d = lat8_scale(((const __half*) (rec + kv))[c8 >> 2]);
 #if defined(MAYA_USE_HIP)
     if (!lat8_normal(d)) {
         const uint2 lo = lat8_q4_f32(w.x, __half2float(d)), hi = lat8_q4_f32(w.y, __half2float(d));

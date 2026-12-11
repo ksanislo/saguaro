@@ -40,7 +40,7 @@ namespace {
 #if defined(SAGUARO_MMQ_KQUANTS)
 // MODEL-UPDATE Phase 1: the K-quant products through MMQ are on by default since PA9 (SAGUARO_MMQ_KQ=0 declines;
 // the setup wrote =1 on every config, AMD included, so a hand-made one kept the FP16 prompt path); on CUDA their
-// kernels are the strata_kq library (mmq_kq_loader.cpp), opened when a K-quant format is first asked for
+// kernels are the saguaro_kq library (mmq_kq_loader.cpp), opened when a K-quant format is first asked for
 bool kq_ok() {
 #if defined(SAGUARO_KQ_DSO)
     return kq::available();
@@ -320,8 +320,8 @@ __global__ void prep_group_kernel(GuardTab g, int64_t guard, uint8_t* tail_gu, u
 }
 
 // the pointer-table MMQ per type: the engine's own instances (CMake's SAGUARO_MMQ_TAB_TYPES, by default the native
-// packs' nine, all checked bit for bit by prefill_mmq_tab_test), then strata_kq_tab's (SAGUARO_MMQ_TAB_KQ_TYPES: the
-// K-quant experts, next to strata_kq's gathered ones).  false: no instance - that type keeps the gather
+// packs' nine, all checked bit for bit by prefill_mmq_tab_test), then saguaro_kq_tab's (SAGUARO_MMQ_TAB_KQ_TYPES: the
+// K-quant experts, next to saguaro_kq's gathered ones).  false: no instance - that type keeps the gather
 bool run_tab(ggml_backend_cuda_context* ctx, const mmq_args* a, const mmq_x_tab* tab, cudaStream_t s) {
     const ggml_type t = a ? a->type_x : GGML_TYPE_COUNT;
 #define STRATA_TAB_CASE(T) case T: return ctx == nullptr || mul_mat_q_tab_case<T>(*ctx, *a, *tab, s)

@@ -60,6 +60,7 @@
 #include "mm3_cpu.hpp"
 #include "mm3_env.hpp"
 #include "mm3_kernels.cuh"
+#include "mm3_kv_relief.hpp"
 #include "mm3_lane_plan.hpp"
 #include "mm3_meta.hpp"
 #include "mm3_model.hpp"
@@ -75,6 +76,7 @@
 #include "maya/program/restore.hpp"
 #include "maya/program/exit_save.hpp"
 #include "maya/program/session_cap.hpp"
+#include "maya/program/stall_watch.hpp"   // (PLAN-nhs-other-engines: the batch stall detector's policy and state)
 #include "maya/program/vram_live.hpp"
 #include "maya/program/read_beat.hpp"
 #include "maya/program/read_layers.hpp"
@@ -950,6 +952,15 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
     // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from the chunk loop's pp_line below
     maya::program::ReadBeat read_beat;
+    // PLAN-nhs-other-engines: the batch stall detector (the no-hard-stalls rule ported from QFN's stall_watch.hpp).
+    // Solo serve runs one request at a time: the gap is measured from the last emitted token (window_done at the
+    // T emit), and `decoding` is `serving` - set while a request is being served - so a held loop is said only
+    // while there is something to stall.  The markers wrap the operations the audit names: a conversation set
+    // aside, a cache's parked copy waited for, a conversation read back.
+    maya::program::BatchStallWatch stall_watch;
+    bool serving = false;
+    stall_watch.decoding = [&serving] { return serving; };
+    maya::program::stall_watch_startup(stall_watch);   // (PLAN-nhs-other-engines: the detector says it is on, once)
     // (parity audit, shared/server gap: READY says its own `keepread` - P124j's keep of a STOPped read has no switch
     //  here, so the word always rides: the tokens it read stand in the state, its cancel DONE reports how far it read
     //  (the DONE's reused), and the next request of the same prompt reads only the rest.  serve/server.py takes
@@ -980,6 +991,7 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
     unsigned long long counter = 0;
     std::string line, err;
     while (in.next(line)) {
+        serving = false;   // (PLAN-nhs-other-engines: between requests nothing is served - the detector is quiet)
         if (line == "QUIT") {
             if (held.empty() && slots.would_save(state)) {   // (the conversation in the cache: the next start reads on)
                 // (A2 item 2: the exit's estimate said to the server, which waits that long instead of its fixed 50 s)
@@ -1008,6 +1020,7 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             std::fflush(stdout);
             continue;
         }
+        serving = true;   // (PLAN-nhs-other-engines: this request is being served - the detector watches the loop)
         std::vector<Pic> pics;
         if (!r.file.empty() && !read_pics(r.file, pics, err)) {
             std::printf("ERR %s\n", err.c_str());
@@ -1044,15 +1057,27 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         if (slots.on && !abl && pics.empty()) {
             // the conversation in the cache, about to be dropped past `from`: set aside first (S7: copied into the
             // pool and written by the park worker, so this thread is done with it here)
-            if (from + slots.min_tokens / 2 < state.size() && held.empty()) slots.save(m, state);
+            if (from + slots.min_tokens / 2 < state.size() && held.empty()) {
+                // PLAN-nhs-other-engines: the pool's park is off this thread; the inline fallback (no room in the
+                // pool, a park that could not start) is the part that can hold the loop
+                maya::program::BatchStallPhase _stp(stall_watch, "a conversation set aside (the state copied out of the cards)");
+                slots.save(m, state);
+            }
         }
         // (S7: this cache's park, if one is still copying, lands its copy before anything is read into these rows -
         //  that copy only, and only now: its file keeps being written while this request reads and decodes)
-        slots.await_cache(0);
+        {
+            maya::program::BatchStallPhase _stp(stall_watch, "a cache's parked copy waited for");   // (PLAN-nhs-other-engines)
+            slots.await_cache(0);
+        }
         if (slots.on && !abl && pics.empty()) {
             // ... and a saved one the request continues further than the cache does, read back
             std::vector<int> got;
-            const int lr = slots.load(m, r.ids, from, got);
+            int lr = 0;
+            {
+                maya::program::BatchStallPhase _stp(stall_watch, "a conversation read back into its cache");   // (PLAN-nhs-other-engines)
+                lr = slots.load(m, r.ids, from, got);
+            }
             if (lr > 0) {
                 state = std::move(got);
                 held.clear();
@@ -1235,6 +1260,7 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         // one token out: false when the answer ends with it (an end token, max_new, the context)
         auto emit = [&](int t) -> bool {
             std::printf("T %d\n", t);
+            stall_watch.window_done(std::chrono::steady_clock::now());   // (PLAN-nhs-other-engines: a token went out - the gap resets)
             ++produced;
             if (L != nullptr) L->sfx.append(t);
             if (in_think && t == r.think_end) in_think = false;
@@ -1454,6 +1480,13 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
     // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from the chunk loop below
     maya::program::ReadBeat read_beat;
+    // PLAN-nhs-other-engines: the batch stall detector (the no-hard-stalls rule ported from QFN's stall_watch.hpp).
+    // This engine has no batch-window loop: the gap is measured from the last emitted token (window_done at the
+    // T emit), and `decoding` is "a request is running" (wired once `run` exists, below).  The markers wrap the
+    // operations the audit names: a conversation set aside, a cache's parked copy waited for, a conversation read
+    // back, a prompt read's chunk.
+    maya::program::BatchStallWatch stall_watch;
+    maya::program::stall_watch_startup(stall_watch);   // (PLAN-nhs-other-engines: the detector says it is on, once)
     // (the same words as solo's: a STOP <rid> keeps that sequence's read (its state holds the tokens it read, the
     //  cancel DONE reports how far, release() hands the sequence back holding them, and the next request of that
     //  prompt takes the sequence whose tokens it extends the most) - P124j - and `pause` says the server's fair
@@ -1500,6 +1533,11 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         mm3::Cands cd;
     };
     std::vector<std::unique_ptr<Gen>> run;
+    // PLAN-nhs-other-engines: the stall detector's "requests were decoding" - a request is running (done ones
+    // leave at the next sweep)
+    stall_watch.decoding = [&run] {
+        return std::any_of(run.begin(), run.end(), [](const std::unique_ptr<Gen>& g) { return !g->done; });
+    };
     std::deque<std::string> waiting;   // GEN lines no idle sequence could take yet
     maya::restore::Deferred<std::string> deferred;   // GEN lines waiting for their conversation's read
     const bool full_env = std::getenv("MM3_FULL_LOGITS") != nullptr;
@@ -1555,6 +1593,7 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
     };
     auto emit = [&](Gen& g, int t) -> bool {
         std::printf("T %d %d\n", g.rid, t);
+        stall_watch.window_done(std::chrono::steady_clock::now());   // (PLAN-nhs-other-engines: a token went out - the gap resets)
         ++g.produced;
         ++multi_n;
         if (g.in_think && t == g.r.think_end) g.in_think = false;
@@ -1830,14 +1869,26 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         size_t bfrom2 = bfrom;
         if (slots.on && !abl && pics.empty()) {   // (as serve(): the cache it drops set aside, a saved one read back)
             m.bind(best);
-            if (bfrom + slots.min_tokens / 2 < S.state.size() && S.held.empty()) slots.save(m, S.state, best);
+            if (bfrom + slots.min_tokens / 2 < S.state.size() && S.held.empty()) {
+                // PLAN-nhs-other-engines: the pool's park is off this thread; the inline fallback (no room in the
+                // pool, a park that could not start) is the part that can hold the loop
+                maya::program::BatchStallPhase _stp(stall_watch, "a conversation set aside (the state copied out of the cards)");
+                slots.save(m, S.state, best);
+            }
         }
         // (S7: the park of THIS sequence's cache lands its copy before this request reads into those rows - the
         //  conversations decoding beside it keep running, and their parks (and every park's file write) run behind)
-        slots.await_cache(best);
+        {
+            maya::program::BatchStallPhase _stp(stall_watch, "a cache's parked copy waited for");   // (PLAN-nhs-other-engines)
+            slots.await_cache(best);
+        }
         if (slots.on && !abl && pics.empty()) {
             std::vector<int> got;
-            const int lr = slots.load(m, r.ids, bfrom, got);
+            int lr = 0;
+            {
+                maya::program::BatchStallPhase _stp(stall_watch, "a conversation read back into its cache");   // (PLAN-nhs-other-engines)
+                lr = slots.load(m, r.ids, bfrom, got);
+            }
             if (lr > 0) {
                 S.state = std::move(got);
                 S.held.clear();
@@ -1894,6 +1945,9 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
                                                       (int64_t) m.n_layers(),
                                                       [&] { return now() * 1e3 - g.t0 - g.gap_ms; });
         for (size_t a = bfrom2; a < ids.size();) {
+            // PLAN-nhs-other-engines: one chunk's forward - the others' decode steps run between the chunks, so a
+            // chunk that holds the loop past the bar is named
+            maya::program::BatchStallPhase _stp(stall_watch, "a prompt read's chunk");
             const int T = (int) std::min<size_t>((size_t) W, ids.size() - a);
             const bool last = a + (size_t) T == ids.size();
             if (last) g.use_c = !full_env && cands_for(g.r, ids, {}, g.cd);   // (the first token's history: the prompt)
@@ -1991,6 +2045,42 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             std::fflush(stdout);
         }
     };
+    // kv-priority (Ken 12-07 RULE context-wins-over-caches): the relief a growing conversation's K/V takes from
+    // before its elastic host K/V's pin refuses - the idle conversations' pinned host K/V, least recently used
+    // first, never the growing one (it is the request being admitted).  Each victim gives its whole elastic host
+    // K/V back to the OS (m.kvh_release_conv, which syncs the cards quiet first) and its serve-side cache is
+    // cleared, so it reads from token 0 - or its saved file, slots.load's own - when it comes back: "parked
+    // first under pressure".  The expert RAM tier and the index cache's host tier are NOT walked (the inventory,
+    // scratch/kvp-mm3/inventory.md): each is ONE pinned region with no granular give-back, and the setup sizes
+    // them (saguaro.py's mm3_context_limit / mm3_recommended_context).  serve()'s single sequence has no idle
+    // conversation to take from, so only this multi-conversation loop registers the walk.  It runs on the serve
+    // thread only - every ctx_ensure caller (admit, the decode steps, state_load's copy, :495) is this thread -
+    // so the seqs it walks need no lock.
+    mm3::set_kv_relief([&](uint64_t bytes, int growing) -> uint64_t {
+        std::vector<int> order(seqs.size());
+        for (size_t i = 0; i < seqs.size(); ++i) order[i] = (int) i;
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return seqs[(size_t) a].used < seqs[(size_t) b].used; });
+        uint64_t got = 0;
+        for (int s : order) {
+            if (got >= bytes) break;
+            if (s == growing || seqs[(size_t) s].busy) continue;   // (never the growing conversation, nor a running one)
+            const size_t freed = m.kvh_release_conv(s);
+            if (freed == 0) continue;                              // (nothing pinned here)
+            seqs[(size_t) s].state.clear();                        // (its cache is gone: it reads from token 0, or its file, on)
+            seqs[(size_t) s].held.clear();
+            got += freed;
+            std::fprintf(stderr,
+                         "saguaro mm3: KV streaming: conversation %d gave %.2f MB of pinned host K / V back to "
+                         "conversation %d's grow (%.2f of %.2f MB asked)\n",
+                         s, (double) freed / 1048576.0, growing, (double) got / 1048576.0,
+                         (double) bytes / 1048576.0);
+        }
+        return got;
+    });
+    struct KvReliefScope {
+        ~KvReliefScope() { mm3::set_kv_relief(nullptr); }
+    } kv_relief_scope;
     std::string line;
     while (!quit) {
         if (run.empty() && waiting.empty() && deferred.empty() && !m.ctx_give(0.25)) {

@@ -111,6 +111,15 @@ __host__ __device__ constexpr int raw_words(int t) {
     return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : 5;
 }
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S; }
+#if defined(__HIPCC__)
+// The signed i-quant formats a DOWN row can take on the gfx12 fused int8-down opt-in (SAGUARO_PF_FUSED_IQD):
+// IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S - the codebook gate/up formats the fused kernels already decode, now
+// walkable as a down's 256-value super-blocks too.  IQ4_XS is the sixth down, named beside it at each use.  HIP only:
+// every use (KQD256, d_covered_on, occ_d) is behind __HIPCC__, so the CUDA build never sees it (no unused function).
+__host__ __device__ constexpr bool iq_down_format(int t) {
+    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S;
+}
+#endif
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
          : t == T_IQ3_S ? 512 * 4 : 0;
@@ -831,6 +840,11 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     constexpr int ACT_LD = NS * AB;
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
+    // (SAGUARO_PF_FUSED_IQD, gfx12) a K-quant / i-quant DOWN walks its 256-value super-blocks the way the gate/up
+    // instances do (n_ff a multiple of 256: Qwen4's 512) - the down side of the CUDA kernel's GU256.  False for every
+    // other instance: the gate/up ones keep their value, and the downs already here (Q2_0, Q5_1, Q8_0, IQ4_NL) are no
+    // 256-value super-blocks, so their addressing is untouched.
+    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_IQ4_XS || iq_down_format(WT)) && D_ROWS_K % 256 == 0;
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
     __shared__ __align__(16) uint8_t wtbuf[2 * NW_ROWS * WLD];
     uint8_t(*wt)[NW_ROWS][WLD] = reinterpret_cast<uint8_t(*)[NW_ROWS][WLD]>(wtbuf);
@@ -867,10 +881,10 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         const uint8_t* wrow = GU ? blob + ((ur & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ur >> 1)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
         auto unit = [&](int s) -> const uint8_t* {
-            if (GU && WT != T_Q2_0) return wrow + (s >> 2) * BS;   // (Q2_0 gate/up: 64-value blocks, one a stage, like its down)
+            if ((GU && WT != T_Q2_0) || KQD256) return wrow + (s >> 2) * BS;   // (Q2_0 gate/up: 64-value blocks, one a stage, like its down)
             return (WT == T_IQ4_NL || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
         };
-        auto sub = [&](int s) { return GU && WT != T_Q2_0 ? 2 * (s & 3) + uj : uj; };
+        auto sub = [&](int s) { return (GU && WT != T_Q2_0) || KQD256 ? 2 * (s & 3) + uj : uj; };
         auto put = [&](const uint32_t (&raw)[raw_words(WT)], int buf) {
             uint32_t q[8];
             float s0, s1;
@@ -1196,6 +1210,8 @@ struct DevInfo {
     bool done = false, ok = false;
     bool w12 = false;   // gfx12 (RDNA4): the native kernels only - the Q2_0 pack's (moe_fused.cu) are not ported there
     bool t75 = false;   // Turing (SAGUARO_PF_FUSED_SM75): the Q2_0 / Q2_0 layers only (what was set up and checked there)
+    bool t75_iq = false;  // Turing: the codebook formats' gate/up set up at 2 warps a row (the 4-warp ones do not fit
+                          // 64 KB) - the IQ packs' prompt experts on the int8 tensor cores (097a4628a's idea, #340)
     bool s120 = false;  // compute capability 12.0 (sm120_series.hpp): the default for the formats measured there
     int sms = 0, occ = 1;
 };
@@ -1310,6 +1326,16 @@ const DevInfo& dev_info() {
     if (major < 8) {   // Turing: the canonical Q2_0 pack's kernels (the codebook formats' do not fit 64 KB at 4 warps a row)
         d.t75 = true;
         d.ok = setup_one<T_Q2_0, true>(occ) && setup_one<T_Q2_0, false>(occ);
+        // 097a4628a's idea (PolyStrata #340): the codebook formats' gate/up on the int8 tensor cores at 2 warps a row,
+        // which fits the 64 KB budget (IQ2_S, the largest, 53,760 B; the 4-warp ones do not) - the IQ packs' prompt
+        // experts, opt-in with the same SAGUARO_PF_FUSED_SM75.  The down stays IQ4_NL / Q2_0 (IQ4_NL fits at both
+        // widths).  Only when the Q2_0 path itself is up, so a device that cannot run the fused path runs none of it.
+        if (d.ok) {
+            d.t75_iq = setup_ww<T_IQ2_XXS, true, 2>(occ) && setup_ww<T_IQ2_XS, true, 2>(occ) &&
+                       setup_ww<T_IQ2_S, true, 2>(occ) && setup_ww<T_IQ3_XXS, true, 2>(occ) &&
+                       setup_ww<T_IQ3_S, true, 2>(occ) && setup_ww<T_IQ4_XS, true, 2>(occ) &&
+                       setup_one<T_IQ4_NL, false>(occ);
+        }
         d.occ = d.ok ? occ : 1;
         cudaGetLastError();
         return d;
@@ -1328,6 +1354,19 @@ const DevInfo& dev_info() {
 bool kq_on() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_PF_FUSED_KQ");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+// opt-in on top of SAGUARO_PF_FUSED=1, gfx12 only (SAGUARO_PF_FUSED_IQD=1): a signed i-quant down (iq_down_format),
+// an IQ4_XS down and a Q4_K down take native_w11_kernel's down instance instead of gather + FP16-dequantize +
+// hipBLASLt.  The same decoders as the gate/up instances, walking 256-value super-blocks along the down's K (n_ff),
+// so only builds whose n_ff is a multiple of 256 (Qwen4's 512) take it (d_covered_on checks that).  Unset or 0: the
+// earlier route, byte-identical.  The output differs from the MMQ / FP16 expert path at rounding level (int8/fused);
+// KL-gated like SAGUARO_PF_FUSED_KQ.
+bool iqd_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_PF_FUSED_IQD");
         return v != nullptr && v[0] == '1';
     }();
     return on;
@@ -1361,6 +1400,9 @@ bool d_covered(int t) {
 bool d_covered_on(int t, const DevInfo& d) {
 #if defined(__HIPCC__)
     if (t == T_Q8_0 && !d.w12 && f16::requested()) return true;
+    // (SAGUARO_PF_FUSED_IQD=1, gfx12) a signed i-quant down, an IQ4_XS down and a Q4_K down, on a build whose down K
+    // is a multiple of 256 (the KQD256 walk); d_covered's Q5_1 / Q8_0 stay behind SAGUARO_PF_FUSED_KQ
+    if ((iq_down_format(t) || t == T_IQ4_XS || t == T_Q4_K) && d.w12 && D_ROWS_K % 256 == 0 && iqd_on()) return true;
 #endif
     (void) d;
     return d_covered(t);
@@ -1430,7 +1472,13 @@ bool native_supported(int gu_type, int d_type) {
     if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS && !(gu_type == T_Q2_0 && strata::core::kGfx12PromptDefaultsOn)) return false;
     const DevInfo& d = dev_info();
     if (!d.ok || !d_covered_on(d_type, d)) return false;
-    if (d.t75 && (gu_type != T_Q2_0 || d_type != T_Q2_0)) return false;
+    // Turing: the Q2_0 pack's Q2_0 / Q2_0, and (SAGUARO_PF_FUSED_SM75, set up at 2 warps a row) the IQ packs'
+    // codebook gate/up with IQ4_NL / Q2_0 down - 097a4628a's idea (PolyStrata #340)
+    if (d.t75) {
+        const bool gu_ok = gu_type == T_Q2_0 || (d.t75_iq && gu_covered(gu_type));
+        const bool d_ok = d_type == T_Q2_0 || (d.t75_iq && d_covered(d_type));
+        if (!gu_ok || !d_ok) return false;
+    }
     if (env < 0) return d.w12;
     return requested() || d.w12;
 }
@@ -1465,7 +1513,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #else
         const bool occ_gu = g.gu_type == T_IQ2_XXS || g.gu_type == T_IQ2_XS || g.gu_type == T_IQ2_S ||
                             g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS || g.gu_type == T_Q2_0;
-        const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL;
+        const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL ||
+                           iq_down_format(g.d_type) || g.d_type == T_IQ4_XS;   // (SAGUARO_PF_FUSED_IQD's downs do not spill under the cap, as their gate/up instances; a Q4_K down spills 100+ and keeps the old launch)
 #endif
         if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
             std::fprintf(stderr, "prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
@@ -1522,6 +1571,16 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         else if (g.d_type == T_Q2_0) STRATA_NW_D(T_Q2_0);
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
+        // (SAGUARO_PF_FUSED_IQD=1, gfx12; d_covered_on checked it above) a signed i-quant down, an IQ4_XS down and a
+        // Q4_K down, each walking its 256-value super-blocks (KQD256), so they reach here only on a build whose n_ff is
+        // a multiple of 256 (Qwen4's 512); the K-quant instance keeps the plain launch (a Q4_K down spills under the cap)
+        else if (g.d_type == T_IQ3_S) STRATA_NW_D(T_IQ3_S);
+        else if (g.d_type == T_IQ3_XXS) STRATA_NW_D(T_IQ3_XXS);
+        else if (g.d_type == T_IQ2_S) STRATA_NW_D(T_IQ2_S);
+        else if (g.d_type == T_IQ2_XS) STRATA_NW_D(T_IQ2_XS);
+        else if (g.d_type == T_IQ2_XXS) STRATA_NW_D(T_IQ2_XXS);
+        else if (g.d_type == T_IQ4_XS) STRATA_NW_D(T_IQ4_XS);
+        else if (g.d_type == T_Q4_K) STRATA_NW_D(T_Q4_K);
         else STRATA_NW_D(T_IQ4_NL);
 #undef STRATA_NW_D
 #undef STRATA_F16_LAUNCH
@@ -1529,7 +1588,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         return;
     }
 #endif
-    const int ww = pick_ww(n, n_expert);
+    int ww = pick_ww(n, n_expert);
+    // Turing: the codebook formats are set up at 2 warps a row only (the 4-warp ones do not fit 64 KB of shared
+    // memory), so they always run at 2 - 097a4628a's idea (PolyStrata #340).  Q2_0 keeps pick_ww (both widths up).
+    if (d.t75 && d.t75_iq && g.gu_type != T_Q2_0 && gu_covered(g.gu_type)) ww = 2;
     // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
     // ones inside a larger item end at once
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);

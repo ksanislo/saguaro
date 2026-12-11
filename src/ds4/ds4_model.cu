@@ -64,6 +64,7 @@
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/sampler.hpp"
 #include "maya/platform/dedicated.hpp"
+#include "maya/platform/host_ram.hpp"
 #include "maya/platform/saguaro_env.hpp"
 using maya::platform::saguaro_env;
 #include "maya/platform/idle_gate.hpp"
@@ -135,7 +136,10 @@ size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 // kernel can still give back - so the free is MemAvailable less DS4_UMA_HEADROOM_GIB (6) when that is larger, and
 // every budget read from it (the experts' placement, the vision tower's room) sees it.  A discrete GPU, HIP and
 // Windows: the driver's figures, as before
-uint64_t ram_avail();
+// the RAM under mem_info's figures: MemAvailable and the reclaimable ZFS ARC, capped by the cgroup limits of a
+// container or a systemd slice (port-cgroup-free-mem: maya::platform::host_ram.hpp, the one helper); `paths`
+// points the helper at a fixture
+uint64_t ram_avail(const maya::platform::RamProbePaths& paths = {});
 cudaError_t mem_info(size_t* free_b, size_t* total_b) {
     const cudaError_t e = cudaMemGetInfo(free_b, total_b);
 #if !defined(_WIN32) && !defined(MAYA_USE_HIP)
@@ -302,9 +306,10 @@ uint64_t zfs_arc_reclaimable() {
     }
     return have_size && have_floor && size > floor ? size - floor : 0;
 }
-// the RAM this process can still get: MemAvailable, and below it the tightest cgroup v2 limit on the way to the root
-// (its limit less what is charged, the page cache counted as free: the kernel takes it back); ~0: not known
-uint64_t ram_avail() {
+// the RAM this process can still get: MemAvailable (and the reclaimable ZFS ARC under it), and below that the room
+// under the cgroup limits of this group and its ancestors - v2 and v1 (its limit less what is charged, the page
+// cache counted as free: the kernel takes it back); ~0: not known
+uint64_t ram_avail(const maya::platform::RamProbePaths& paths) {
 #if defined(_WIN32)
     return os::ram_avail();
 #endif
@@ -323,30 +328,12 @@ uint64_t ram_avail() {
         const uint64_t ceiling = total != 0 ? total : ~uint64_t{0};
         avail += std::min(zfs_arc_reclaimable(), ceiling > avail ? ceiling - avail : 0);
     }
-    std::string cg = read_file("/proc/self/cgroup");   // "0::/user.slice/..."
-    const size_t at = cg.find("0::");
-    if (at == std::string::npos) return avail;
-    cg = cg.substr(at + 3);
-    cg = cg.substr(0, cg.find('\n'));
-    for (;;) {
-        const std::string dir = "/sys/fs/cgroup" + (cg == "/" ? std::string() : cg);
-        const std::string mx = read_file(dir + "/memory.max");
-        if (!mx.empty() && mx.compare(0, 3, "max") != 0) {
-            const uint64_t lim = std::strtoull(mx.c_str(), nullptr, 10);
-            const uint64_t cur = std::strtoull(read_file(dir + "/memory.current").c_str(), nullptr, 10);
-            uint64_t file = 0;
-            std::istringstream st(read_file(dir + "/memory.stat"));
-            std::string k;
-            uint64_t v = 0;
-            while (st >> k >> v)
-                if (k == "file") file = v;
-            const uint64_t used = cur > file ? cur - file : 0;
-            avail = std::min(avail, lim > used ? lim - used : 0);
-        }
-        if (cg.empty() || cg == "/") break;
-        const size_t sl = cg.rfind('/');
-        cg = sl == 0 || sl == std::string::npos ? "/" : cg.substr(0, sl);
-    }
+    // (port-cgroup-free-mem: the room under this group's limits and those of each ancestor - v2 and v1, the
+    // tightest winning - caps what this process may use; the helper credits the reclaimable file cache, as this
+    // reader's memory.stat walk always did)
+    if (const auto room = maya::platform::cgroup_headroom_bytes(paths, /*credit_file_cache=*/true);
+        room && (avail == ~uint64_t{0} || *room < avail))
+        avail = *room;
     return avail;
 }
 
@@ -7453,8 +7440,9 @@ struct Model::Impl {
             return;
         }
         // (DS4_FLOW_DIRECT=1: a pinned copy (cp_dma) DMA'd in place from its NUMA parts, as copy_streamed does off the
-        //  flow - no reader's memcpy into staging first; the same bytes in the ring)
-        static const bool direct = std::getenv("SAGUARO_DS4_FLOW_DIRECT") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_FLOW_DIRECT")) != 0;
+        //  flow - no reader's memcpy into staging first; the same bytes in the ring.  Unset: on only for
+        //  --mmap-experts auto's part copy (flow_copy_dma, set in copy_experts), off otherwise)
+        const bool direct = flow_copy_dma;
         if (direct && in_ram && copy_mode && l.nm == 1 && stream_direct(l, e)) {
             it.direct = l.ram[(size_t) e];
             ++c.it_ram;
@@ -9868,7 +9856,8 @@ struct Model::Impl {
     // most-routed first.  --mmap-experts off: all that fit beside kRamMargin (a warning if not all do); auto: all of
     // them when the RAM holds every one with kAutoCopyRoom more to spare, else none (#339: copied, decode +22% on 4x V100
     // with 504 GB, ~2x on a 20 GB Ada with 255 GB, +23% on 4x RTX 3090 with 126 GB - the experts were read from the SSD
-    // at every token in place; a PART copied cost decode speed on 32 / 64 GB, so auto never copies a part); on: none -
+    // at every token in place; a PART copied cost decode speed on 32 / 64 GB, so auto copies a part only with
+    // SAGUARO_DS4_COPY_PART=1 - PR 1649's port, for the RAM that holds most of them but not all); on: none -
     // read in place; DS4_COPY_GB=<n>: the
     // hottest n GB (the static hybrid, for tests).  Each copy in NH parts on the NUMA nodes (DS4_COPY_NUMA=1: one), read from the files in file
     // order by a few threads, anonymous memory on huge pages (Windows: plain), not pinned (only the CPU reads it; what
@@ -9947,8 +9936,9 @@ struct Model::Impl {
                                                           : std::max(0.0, (double) avail - (double) ram_margin()) +
                                                                 (huge ? (double) pool : 0.0),
                                     commit_room());
-        // (auto: all or none - a part copied cost decode speed on 64 GB and on 32 GB of RAM, but every expert in RAM
-        // keeps the SSD out of the decode: #339's reports)
+        // (auto: all or none by default - a part copied cost decode speed on 64 GB and on 32 GB of RAM, but every expert
+        // in RAM keeps the SSD out of the decode: #339's reports.  SAGUARO_DS4_COPY_PART=1 copies the most-routed part
+        // when the RAM holds most of them but not all: PR 1649's port, default off until the card A/B)
         // (auto beside an integrated GPU: none - its own allocations, the experts it holds and what it allocates
         // later, come out of the same RAM, and every CPU-lane copy beside them leaves the machine too little of it;
         // DS4_COPY_ALL=1: the fit alone decides, as on a discrete GPU; =0: auto never copies).  NVIDIA only: an AMD APU
@@ -9964,11 +9954,28 @@ struct Model::Impl {
 #endif
         const int force_all = tri_of(saguaro_env("DS4_COPY_ALL"));
         const bool auto_all = o.mmap_experts < 0 && copy_all_auto(all, can, (double) kAutoCopyRoom, integ, force_all);
-        double budget = strict_ram ? all : (o.mmap_experts == 0 ? std::min(all, can) : auto_all ? all : 0.0);
+        // (PR 1649's part copy, behind SAGUARO_DS4_COPY_PART=1 - default off until the card A/B, unlike upstream
+        // where it is on with auto): when not all fit, the most-routed part is copied (sized as --mmap-experts off
+        // sizes it) when the RAM holds at least DS4_COPY_PART_MIN (kAutoPartMin: 0.80) of their bytes; above 1 never
+        double part_min = kAutoPartMin;   // (SAGUARO_DS4_COPY_PART_MIN=<share>: above 1 never a part)
+        if (const char* v = saguaro_env("DS4_COPY_PART_MIN")) part_min = std::atof(v);
+        const bool auto_part = tri_of(saguaro_env("DS4_COPY_PART")) == 1 && o.mmap_experts < 0 && !auto_all &&
+                               copy_part_auto(all, can, (double) kAutoCopyRoom, part_min, integ, force_all);
+        double budget = strict_ram ? all
+                                   : (o.mmap_experts == 0 || auto_part ? std::min(all, can) : auto_all ? all : 0.0);
+        // the prompt path DMAs the copies from where they lie: SAGUARO_DS4_FLOW_DIRECT=0/1; unset: on for auto's
+        // part copy (the configuration #1075 measured), off otherwise as before
+        const int dma_env = tri_of(saguaro_env("DS4_FLOW_DIRECT"));
+        flow_copy_dma = dma_env >= 0 ? dma_env != 0 : auto_part;
         if (auto_all)
             std::fprintf(stderr, "saguaro ds4: --mmap-experts auto: the CPU lane's experts (%.1f GB) fit the RAM this process can "
                                  "get (%.1f GB): copied into RAM (--mmap-experts on keeps them in the files)\n",
                          all / 1e9, can / 1e9);
+        else if (auto_part)
+            std::fprintf(stderr, "saguaro ds4: --mmap-experts auto: the RAM this process can get (%.1f GB) holds %.0f %% of the CPU "
+                                 "lane's experts (%.1f GB): the most-routed copied, the others read in place, the "
+                                 "prompt path DMAs the copies (SAGUARO_DS4_COPY_PART_MIN=%.2f; --mmap-experts on copies none)\n",
+                         can / 1e9, 100.0 * can / all, all / 1e9, part_min);
         else if (o.mmap_experts < 0 && integ && force_all < 0 && all + (double) kAutoCopyRoom <= can)
             std::fprintf(stderr, "saguaro ds4: --mmap-experts auto: an integrated GPU shares this RAM - the CPU lane's experts "
                                  "(%.1f GB) stay in the files (DS4_COPY_ALL=1 copies them when they fit)\n", all / 1e9);
@@ -10504,6 +10511,8 @@ struct Model::Impl {
     // tp 8 (orcarouter's Mix-256G), the 72 readers ~33 GB/s together, the prompt's limit (nsys: each member's thread
     // staging ~20 of 38 s).  All or none (DS4_COPY_PIN=0: none - the staging, as before); zc_pin's chunks count
     bool cp_dma = false;
+    bool flow_copy_dma = false;   // (the prompt path DMAs copied experts from where they lie - copy_experts decides:
+                                  // SAGUARO_DS4_FLOW_DIRECT=0/1, unset on for --mmap-experts auto's part copy)
     bool cp_pin_early = false;   // (DS4_PIN_OVERLAP: cp_pin runs beside the copy, before copy_mode is set)
     static bool pin_overlap() {
         static const bool on = std::getenv("SAGUARO_DS4_PIN_OVERLAP") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_PIN_OVERLAP")) != 0;

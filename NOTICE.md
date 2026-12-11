@@ -43,6 +43,40 @@ data/draft_vocab_qwen4.bin is their terminal/data/draft_vocab.bin (the curated 1
 9fb8d0ce0); MIT License, Copyright (c) the PolyStrata contributors -
 https://github.com/simplexai-labs/PolyStrata. The kernel files name their source at the top.
 
+The QFN engine's PcieAuto fast-link rule - SAGUARO_PCIE_FAST_LINK (engines/qfn/include/strata/core/pcie_fast_link.hpp,
+engines/qfn/src/core/pcie_fast_link_test.cpp, and its generate.cpp wiring) - ports Strata PR #8859's
+STRATA_PCIE_FAST_LINK (MIT License, Copyright (c) 2026 Strata contributors - https://github.com/Niko1221/Strata):
+the opt-in shape, the measured-link gate (>= 20 GB/s, and >= 0.75 of the CPU pool's rate when PcieAuto refines)
+and the jump to pcie_frac 1.0 are upstream's; the 0.60 ceiling, the 1.85 pool factor and the discrete gate's
+reading are this tree's.
+
+The fused MoE prompt experts' Q4_K / i-quant down projections on AMD gfx12 (engines/qfn, SAGUARO_PF_FUSED_IQD,
+engines/qfn/src/prefill/moe_fused_iq.cu) re-implement the idea of Strata PRs #8795 and #8791 (Niko1221/Strata; MIT
+License, Copyright (c) 2026 Strata contributors - https://github.com/Niko1221/Strata). Strata's Qwen4 engine is a
+different codebase, so this is a re-implementation of the fused Q4_K-down / gfx12 int8-down path, not a patch.
+
+The QFN engine's --batch slot VRAM reclaim and range guards - SAGUARO_BATCH_SLOT_RECLAIM, slot_drafter_rows and
+fit_solo_windows (engines/qfn/include/strata/program/batch_groups.hpp, engines/qfn/src/program/batch_groups_test.cpp,
+and their generate.cpp wiring) - port Strata PR 8765's --batch fixes (MIT License, Copyright (c) 2026 Strata
+contributors - https://github.com/Niko1221/Strata): the reclaim's shape (the not-kept slot sessions' carves freed
+so the expert cache holds them), the two range guards (the slot drafter's rows capped at the window; the requests'
+own windows cut to the verifier's rows at serve start) and the error strings they guard are upstream's; this tree's
+slot machinery is this tree's - the share_rope borrow that makes Strata's rope-table rebuild unnecessary, the absent
+wide_read arm and --lookup-max-t flag the helpers' comments name, and the switch itself.
+
+The opt-in CUDA device stack limit, `SAGUARO_CUDA_STACK_BYTES` (src/core/device.cu and
+engines/qfn/src/core/device.cu), ports the idea of Strata PR 9092 + #8973 (Strata; MIT License, Copyright (c) 2026
+Strata contributors - https://github.com/Niko1221/Strata): an opt-in `cudaDeviceSetLimit(cudaLimitStackSize)`
+behind a switch, default off. An idea port, not a code port - no Strata code was read or copied; the switch, its
+wiring and the measured stack-frame figures (docs/SETTINGS.md) are this tree's own.
+
+Q5_0 expert dots (engines/qfn/src/kernels/cuda/iq_kernels.cu's vec_dot_q5_0_q8_1): ported from Basalt
+(https://github.com/jesdga95/basalt, MIT License, Copyright (c) 2026 Jesus Gulfo), commit f8cefca6 "kernels: the
+Q5_0 expert dot takes its -16 offset against the quantized activations": the constant -16 per-weight offset now
+multiplies the sum of the quantized activations the codes meet (the dp4a chain's own sum, as Q5_1's min term does),
+not the q8_1 block's float sum (ds.y), which misses the activations' rounding - SwiGLU outputs are not zero-mean, so
+a Q5_0 expert down came out with about twice the error of every other down type.
+
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
 
@@ -74,5 +108,74 @@ Qwen4's fused hyper-connection read and its pending control-vector write follow 
 consistency fix (jesdga95/basalt 2bf7cb03, PR #1580 - the gate family built on the precise expf, matching the other
 gate paths; MIT License, Copyright (c) 2026 Jesús Gulfo), behind the SAGUARO_GR_EXPF_GATES build option (default
 off): engines/qfn's src/kernels/cuda/fused_gr.cu and src/kernels/cuda/cvec.cu.
+
+PolyStrata (engines/qfn): the GPU NUMA affinity bind (`SAGUARO_NUMA_CARD`, off by default) ports PolyStrata's PR 607 -
+their engine/src/poly/cpu_topology.hpp's GPU-node decision helpers and engine/src/poly/engine.cpp's stay_near GPU-node
+half - into engines/qfn (include/strata/platform/gpu_numa.hpp, src/platform/numa_cpus.cpp's
+numa_allowed_cpus_by_node, src/program/generate.cpp's bind block); MIT License, Copyright (c) the PolyStrata
+contributors - https://github.com/simplexai-labs/PolyStrata. Their page-cache branch is not ported (this tree has no
+stay_near's expert spans to sample). The files name their source at the top. Contributing branch:
+saguaro/q1-port-numa-gpu-affinity.
+
+The Turing int8 prompt path for Qwen4's IQ packs (engines/qfn/src/prefill/moe_fused_iq.cu, SAGUARO_PF_FUSED_SM75)
+is an idea port of PolyStrata's commit 097a4628a (PR #340, "Turing int8 prompt products for Qwen4"): the codebook
+formats' gate/up on the int8 tensor cores at 2 warps a row. PolyStrata is MIT (Copyright (c) 2026 Niko1221 and the
+Strata contributors / VecSzn and the PolyStrata contributors - https://github.com/simplexai-labs/PolyStrata); the
+kernels are this project's own - the source commit is not reachable from this tree, so no code was copied.
+
+Qwen4-35B-A3B's DFlash2 drafter (`--draft dflash2`) runs Strata's Dflash2Drafter and its CUDA kernels (MIT, credited above) on the RadixArk/Qwen4-35B-A3B-Dflash2 block-drafter checkpoint (Apache License 2.0 - https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2, revision e2d573467f835d61d460885e34eb2b0fdd52f187), packed from its config.json and model.safetensors into the DF2P v1 format the Flash-Next drafter reads.
+
+DeepSeek's `--mmap-experts auto` part copy carries Project Maya's PR 1649 (router0mail;
+https://github.com/mw00/project-maya; MIT License, Copyright (c) the Project Maya contributors): the decision rule
+(`copy_part_auto`, `kAutoPartMin` in src/ds4/ds4_prompt_mem.hpp) and its test block (tests/ds4_prompt_mem_test.cpp)
+are the PR's, and src/ds4/ds4_model.cu's `copy_experts` wiring (the budget, the start line and the flow's DMA of the
+copies) adapts the PR's hunks to this tree - opt-in behind `SAGUARO_DS4_COPY_PART=1`, default off, where upstream's
+is on with `--mmap-experts auto`.
+
+GLM-5.3-Flash's prompts on Pascal: src/kernels/cuda/glm_batch.cu's register-tiled FP32 prompt attention
+(mla_attn_f32t_kernel, SAGUARO_GLM_PREFILL_ATTN_TILED) and src/core/glm_prefill.cu's dense projections through MMQ
+(SAGUARO_GLM_PASCAL_MMQ) port mw00/project-maya PRs #1653 and #1650 (autemetry-james; MIT - the Project Maya credit
+above covers their code): the two kernels as proposed, the settings renamed SAGUARO_* and defaulted off until the
+P40 A/B, and the PRs' glm-dsa-only clamp / FP16-guard calls dropped with the tree that has no glm-dsa prompt path.
+
+Free RAM under cgroup limits - include/maya/platform/host_ram.hpp, tools/host_mem.py and the RAM readers rewired
+onto them - re-implemented from the idea of Basalt PR 1670 (https://github.com/jesdga95/basalt, MIT License,
+Copyright (c) 2026 Jesus Gulfo), commits 8a16349bb + f61c39009: every RAM reading a decision is sized from takes
+min(MemAvailable, the room under this process's cgroup limits - v2 memory.max - memory.current, v1's equivalent),
+so a container or a systemd slice with a limit sizes from the room it may use, not the host's figure (the class of
+1.3.5's start OOM).  No Basalt code is copied; engines/qfn's strata::core::host_available_memory, already in this
+tree, was the reference.
+
+DeepSeek's exact-FP32 prompt-chunk all-reduce (src/ds4/ds4_kernels.cu: allreduce_dma_f32 and the
+ar_sum_zc_kernel / ar_from_zc_kernel kernels, the ar_zc_blocks grid cap) ports Project Maya's PR
+#1609 + #1610 (TheOfficialAmos; mw00/project-maya, MIT License - LICENSE): a tensor-parallel group's
+prompt-chunk all-reduce summing the members' partials exactly, in FP32 and in member order, when
+SAGUARO_DS4_AR_F16=0 (before, the setting reached the decode only and a prompt chunk's all-reduce
+stayed FP16), and the opt-in SAGUARO_DS4_AR_ZC_BLOCKS cap on the zero-copy all-reduce kernels' grid
+(the same bits at any value) - reimplemented for this tree's SAGUARO_ env-var names and the chunk's
+F32-sized rows and sums.
+
+A finite half range for the K/V cache - the int8/fp16 K/V writers and their readers across engines/qfn, the src/ tree,
+hy4 and ling, and the shared q8_1_finite.hpp (q8_1_finite, q8_group_quant) they all run - re-implemented from the idea
+of Basalt PR 1999 (https://github.com/jesdga95/basalt, MIT License, Copyright (c) 2026 Jesús Gulfo), an open PR at
+head f305d2492e: every K/V writer holds its value and its int8 group's stored scale inside fp16's finite range and caps
+the code so code * scale cannot round back to inf, and every reader of an int8 KV scale reads a scale already stored as
+inf or NaN as 0, so a huge activation cannot poison attention (the class of a saved conversation that every later turn
+restored and failed the same way).  No Basalt code is copied; the arithmetic is re-implemented as this tree's own -
+engines/qfn's strata::kernels and include/maya/kernels q8_1_finite.hpp.
+
+PolyStrata (serve): the held dead tool-markup block - the output parser's hold of a tool call written as markup it
+cannot read (Qwen4's function tag without its '=', serve/frontend.py's OutputParser), so a real call in the same
+reply drops it instead of the client rendering the dead XML beside a call it already made - re-implements the idea
+of PolyStrata's PR 598, fix/tool-markup-beside-call (their ToolMarkupHold in terminal/serve); MIT License,
+Copyright (c) the PolyStrata contributors - https://github.com/simplexai-labs/PolyStrata.  No code copied: their
+hold is an event-level filter over their parser's events, ours the parser's own hold at its malformed-call path;
+the file names its source in the comments.
+
+The Windows serve-shutdown fixes in serve/qfn_engine.py and serve/server.py (never closing a pipe a reader thread
+still blocks on, waiting out a kill TerminateProcess refused on a child stuck in ExitProcess, and never starting a
+second engine beside one that has not ended) port the idea of Project Basalt's fixes (jesdga95/basalt, commits
+720f7f35c and c9b7991e5; MIT License, Copyright (c) 2026 Jesús Gulfo -
+https://github.com/jesdga95/basalt): the shapes were re-implemented for this tree's drivers, no code copied.
 
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

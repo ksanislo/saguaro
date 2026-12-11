@@ -112,7 +112,7 @@ this section is the feature list — every feature, switch and behaviour, how it
   GPU refines it in its first decode windows), `--pool-workers` / `--pool-cores` / `--pool-affinity`, `--host-core`,
   `--aux-cpus` — SETTINGS.md; Pascal takes the CPU prefill share up to 3072-token chunks by default `dd590ad4f`.
 - **MMQ int8 prompt kernels** — `SAGUARO_MMQ_KQ` (on by default since PA9, `=0` the FP16 path): the K-quant experts' prompt products through llama.cpp's MMQ int8
-  kernels instead of the FP16 dequant path (the `strata_kq` library beside the engine; other rounding — changes the
+  kernels instead of the FP16 dequant path (the `saguaro_kq` library beside the engine; other rounding — changes the
   answers), `_LAYERS` picks layers; `_DIRECT` reads the resident experts in place in their cache slots (bitwise the
   same as gathering; `2`: the guard layout A/B); `_KTAIL` skips a row's padded zero tail; `_SWIGLU_Q8` fuses SwiGLU
   into the down product's q8_1 quantize (changes the answers) — SETTINGS.md; the HIP parity test `1bc41fa7f`.

@@ -37,20 +37,32 @@ struct df2_q4_block {
 };
 static_assert(sizeof(df2_q4_block) == 18 && offsetof(df2_q4_block, qs) == 2, "the Q4_0 block is 18 bytes");
 
-/// A rounded multiply that no compiler contracts into an FMA (the device's __fmul_rn; the host's plain multiply,
-/// with the test translation unit compiled -ffp-contract=off).
+/// A rounded multiply that no compiler contracts into an FMA.  The CUDA device takes __fmul_rn, which NVIDIA never
+/// contracts; every other shape takes the plain multiply (the test translation unit is compiled -ffp-contract=off).
+/// A HIP build takes the plain multiply under `#pragma clang fp contract(off)`, NOT the __fmul_rn form: HIP's
+/// __fmul_rn is itself a plain product clang may fuse into the caller's add, so the spelling buys nothing - the
+/// pragma is what keeps an inlined a*b + c pair two roundings and a code from moving at a tie (the tree's
+/// card-verified pattern for exactly this: iq_kernels.cu's swiglu_q8_1_entries_kernel, the gfx906 shim's
+/// strata_fmul_rn).  The pragma governs both HIP passes and clang honours it in the host pass too, so no pass
+/// depends on ROCm carrying the intrinsic's name.
 STRATA_HD inline float df2_mul_rn(float a, float b) {
 #if defined(__CUDA_ARCH__)
     return __fmul_rn(a, b);
+#elif defined(__HIPCC__)
+#pragma clang fp contract(off)
+    return a * b;
 #else
     return a * b;
 #endif
 }
 
-/// The rounded add above's partner.
+/// The rounded add above's partner (same three shapes; under HIP the add takes the same pragma).
 STRATA_HD inline float df2_add_rn(float a, float b) {
 #if defined(__CUDA_ARCH__)
     return __fadd_rn(a, b);
+#elif defined(__HIPCC__)
+#pragma clang fp contract(off)
+    return a + b;
 #else
     return a + b;
 #endif

@@ -167,6 +167,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     }
     On on(device);
     device_ = device;
+    apply_stack_limit(device);   // SAGUARO_CUDA_STACK_BYTES: the peer card's stack limit before its kernels launch
     // scratch first, so the slots take what is really left
     int64_t ff = strata::kernels::cpu::FF;
     if (lay.native)

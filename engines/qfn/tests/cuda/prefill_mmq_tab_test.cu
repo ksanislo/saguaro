@@ -21,7 +21,7 @@
 // product row bitwise equal, when mmq::whole_tiles says so for this card (else only reported). Sorting the partial
 // group too (SAGUARO_MMQ_RESIDENT_SORT_NE) is reported, not required.
 // The K-quant experts' types (Q4_K / Q5_K / Q6_K gate/up, Q5_1 down, and the Q4_K + Q5_1 / Q4_K + Q8_0 / Q5_K + Q8_0
-// pairs of UD-Q4_K_XL) get the same parts when the build has their pointer table (strata_kq_tab, run with
+// pairs of UD-Q4_K_XL) get the same parts when the build has their pointer table (saguaro_kq_tab, run with
 // SAGUARO_MMQ_KQ=1 SAGUARO_MMQ_DIRECT=1); every type is checked only if CMake's SAGUARO_TAB_TEST_TYPES lists it, and a
 // listed type without a table, or an unlisted one with a table, fails.
 // Exit 77 without a CUDA device of sm_75 or newer or without the pointer-table build.

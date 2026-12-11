@@ -1710,6 +1710,11 @@ class OutputParser:
         # fence, the current line, and the backticks of the current paragraph
         self.fence, self.line, self.ticks = "", "", 0
         self.malformed: list[str] = []   # the bodies of calls that did not parse (#613), for the server's log
+        # a call written as markup the parser cannot read (Qwen4's <function> without the '=', PolyStrata PR 598):
+        # held here instead of going out as content, so a real call that follows in the same reply drops it rather
+        # than the client rendering the dead XML beside a call it already made.  Released as content when the reply
+        # goes on past it or ends without a call.
+        self._held_markup = ""
         self._reset_scan()
 
     def _track(self, text: str) -> str:
@@ -1758,12 +1763,24 @@ class OutputParser:
         """... and a held segment went out as the reasoning (another model message followed it)."""
         return isinstance(self.dsml, InklingRewriter) and self.dsml.noted
 
+    def _flush_held_markup(self, out: list) -> None:
+        """A held dead-markup block (PolyStrata PR 598) goes out as the answer's text when the reply goes on past it
+        or ends without a real call replacing it; a real call drops it instead - when it is announced (_start_call)
+        or parses (see _feed)."""
+        if self._held_markup:
+            out.append(Event("content", self._track(self._held_markup)))
+            self._held_markup = ""
+
     def _release_raw(self) -> list[Event]:
         """A held segment (holding) goes out now, as the answer's text - where the server ends or judges the answer
         before finish() (the loop guard's stop, an engine error).  [] when nothing is held."""
-        if self.finished or not self.holding:
+        if self.finished:
             return []
-        return self._feed(self.dsml.release())
+        out: list[Event] = []
+        self._flush_held_markup(out)          # (PolyStrata PR 598: a held dead-markup block goes out too)
+        if self.holding:
+            out += self._feed(self.dsml.release())
+        return out
 
     @property
     def call_opened(self) -> bool:
@@ -1783,6 +1800,9 @@ class OutputParser:
         self.vend = "</parameter>"   # what ends the value being streamed
 
     def _start_call(self, name: str, out: list, args) -> None:
+        # PolyStrata PR 598: a call has come out - a held dead-markup block is the same call written as markup the
+        # parser could not read, so it is dropped rather than released into content beside this call
+        self._held_markup = ""
         self.scall = ToolCall(name=name, arguments={})
         if self.dsml is not None and "::" in name:
             self.scall.namespace = name.split("::", 1)[0]
@@ -2063,6 +2083,15 @@ class OutputParser:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
+                # PolyStrata PR 598: a held dead-markup block goes out as the answer's text when the reply goes on
+                # past it; a call opening here keeps it held - the mark itself, a call mark still arriving (the buf
+                # a prefix of it, leading whitespace dropped as the call-opening check below drops it), or the mark
+                # with the call's body already after it.  A real call drops the block (_start_call, the parse);
+                # a malformed one joins it (see the MalformedToolCall arm).
+                if self._held_markup:
+                    probe = self.buf.lstrip()
+                    if not (probe.startswith(self.call_start) or self.call_start.startswith(probe)):
+                        self._flush_held_markup(out)
                 m = self.buf.find(THINK_AGAIN)
                 if m >= 0 and self.call_start not in self.buf[:m]:
                     # MiniMax thinks again after an answer part: what follows is reasoning until its next </think>
@@ -2101,6 +2130,11 @@ class OutputParser:
                                                    else (self.call_start,))
                     while j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
+                    if self._held_markup:
+                        # PolyStrata PR 598: a dead-markup block is held; what the buf holds now is its whitespace
+                        # or a call mark still arriving (the flush above keeps those held) - it waits with the
+                        # block: the next piece decides, a call resolving the block, text releasing it first
+                        j = 0
                     if j > 0:
                         out.append(Event("content", self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
@@ -2159,8 +2193,13 @@ class OutputParser:
                 except MalformedToolCall as e:
                     # a call that does not parse never fails the whole answer (#613: 24K tokens lost to one): one
                     # already announced goes out as written so far, marked incomplete (as one the output ended
-                    # inside); one that never got that far is the answer's text, as the model wrote it.  `malformed`
-                    # keeps the body for the server's log
+                    # inside); one that never got that far is held, not sent as content (PolyStrata PR 598): Qwen4
+                    # writes the same call twice on some turns - once as markup the parser cannot read (<function>
+                    # without the '='), once as the real call - and releasing the dead block into content would make
+                    # the client render the XML beside a call it already made.  A real call drops it (announced:
+                    # _start_call; parsed: below); blocks that follow one another join the held one, and the reply
+                    # going on past them or ending without a call releases them (see _flush_held_markup).
+                    # `malformed` keeps the body for the server's log
                     self.malformed.append(e.body)
                     if self.scall is not None:
                         rest, self.buf = self.buf, body          # (_close_scan reads the body's unscanned rest)
@@ -2168,7 +2207,7 @@ class OutputParser:
                         self.buf = rest
                         out.append(Event("tool_call", call=self.scall, complete=False))
                     else:
-                        out.append(Event("content", self._track(self.call_start + body + self.call_end)))
+                        self._held_markup += self.call_start + body + self.call_end
                     self._reset_scan()
                     self.state, self.lead = "content", True
                     continue
@@ -2176,6 +2215,10 @@ class OutputParser:
                     call.namespace = call.name.split("::", 1)[0]
                 if self.scall is not None:
                     call.id = self.scall.id
+                # PolyStrata PR 598: a real call has come out - a held dead-markup block is the same call written
+                # as markup the parser could not read, so it is dropped rather than released into content (the
+                # client would render the XML beside a call it already made).
+                self._held_markup = ""
                 out.append(Event("tool_call", call=call, complete=complete))
                 self._reset_scan()
                 self.state, self.lead = "content", True
@@ -2187,7 +2230,9 @@ class OutputParser:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content)."""
         if self.finished:
             return []
-        out = self._feed(self.dsml.finish()) if self.dsml is not None else []
+        out: list[Event] = []
+        self._flush_held_markup(out)          # PolyStrata PR 598: a held dead-markup block ends as the answer's text
+        out += self._feed(self.dsml.finish()) if self.dsml is not None else []
         if self.state == "reasoning" and self.quoted_think_end and self.buf:
             out += self._feed("", final=True)
         if self.finished:

@@ -1031,6 +1031,10 @@ public:
     uint8_t* el_pool_alloc(const std::vector<std::array<size_t, 3>>& layers, std::vector<size_t>& offs, std::string& err);
     void el_pool_free();
     bool pool_give(size_t bytes, std::string& err);               // this part: free `bytes` of expert slots for contexts
+    // #8: this part: the budget covers `more` more bytes - when it does not, the expert pool gives the shortfall
+    // (glmfast::el_pool_short; pool_give's line names the hand-over).  The one room-finder seq_reserve_all and
+    // seq_grow both call, so a grow that the budget stopped borrows from the pool instead of refusing
+    bool el_grow_room(size_t more, std::string& err);
     void pool_take_back();                                        // this part: slack beyond the base budget -> experts
     uint64_t kv_relieve_ram_part(uint64_t bytes, std::string& err);  // this part: the RAM tier's pieces for a growing K/V
     bool seq_reserve_all(int s, int64_t tokens, std::string& err);   // every part: s backs `tokens`, experts give way

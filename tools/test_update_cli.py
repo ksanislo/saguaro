@@ -449,6 +449,10 @@ class UpdateKeepsTheEngineFromBefore(unittest.TestCase):
     This fakes the build that fails worst: one that deletes the engine's whole folder, leaves a partial output, and
     exits 1.  No GPU, no real compile: the build is replaced.)"""
 
+    # (the K-quant library names beside the engine: the post-rename set a current engine dlopens - the ABI
+    #  names in mmq_kq_abi.hpp; the pre-rename generation is the subclass's)
+    KQ_NAMES = ("libsaguaro_kq.so", "libsaguaro_kq_tab.so")
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -457,9 +461,9 @@ class UpdateKeepsTheEngineFromBefore(unittest.TestCase):
         self.qdir.mkdir()
         self.exe = self.qdir / "saguaro-qfn"
         self.exe.write_bytes(b"engine-qfn-before")
-        self.kq = self.qdir / "libstrata_kq.so"                       # (the K-quant MMQ's, beside the engine)
+        self.kq = self.qdir / self.KQ_NAMES[0]                       # (the K-quant MMQ's, beside the engine)
         self.kq.write_bytes(b"kq-lib-before")
-        self.kqtab = self.qdir / "libstrata_kq_tab.so"
+        self.kqtab = self.qdir / self.KQ_NAMES[1]
         self.kqtab.write_bytes(b"kq-tab-lib-before")
         self.inst.configs["qfn"] = self.inst.root / "saguaro-qfn.json"
         self.inst.configs["qfn"].write_text(json.dumps(
@@ -512,6 +516,16 @@ class UpdateKeepsTheEngineFromBefore(unittest.TestCase):
         self.assertTrue(any("the engine from before is back in place" in w for w in warns), warns)
         self.assertFalse(any("could not be put back" in w for w in warns), warns)
         self.assertFalse((self.inst.build / SG.UPDATE_PREV_DIR).exists())
+
+
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class UpdateKeepsTheEngineFromBeforePreRename(UpdateKeepsTheEngineFromBefore):
+    """(the rollback's other generation: an install whose engine predates the kq-lib-rename dlopens the pre-rename
+    names, and --update rolling back to it has to keep those - ENGINE_RUNTIMES carries both name sets so the update
+    works whichever side of the rename the install sits on: the post-rename set alone would fix the 1.3.6-onward
+    updates and break the 1.3.5-to-1.3.6 one.)"""
+
+    KQ_NAMES = ("libstrata_kq.so", "libstrata_kq_tab.so")   # (the pre-rename set drop_stale_kq_libs removes)
 
 
 @unittest.skipUnless(HAVE_GIT, "git is not installed")

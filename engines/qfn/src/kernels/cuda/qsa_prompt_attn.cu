@@ -207,8 +207,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             }
             const int c = t / 4, g = t % 4;
             const long long r = row_of(c0, c);
-            pa = r >= 0 ? __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g])) : 0.0f;
-            pb = r >= 0 ? __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g])) : 0.0f;
+            // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
+            const float ka = r >= 0 ? __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g])) : 0.0f;
+            const float kb = r >= 0 ? __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g])) : 0.0f;
+            pa = isfinite(ka) ? ka : 0.0f;
+            pb = isfinite(kb) ? kb : 0.0f;
         }
     };
     if constexpr (PREFETCH) fetch(0);
@@ -323,11 +326,15 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const long long r = S.row[c];
                 float a = 0.0f, b = 0.0f;
                 if (r >= 0) {
+                    // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
                     if constexpr (KV_MODE == 1) {
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
-                        b = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        const float ka = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        const float kb = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        a = isfinite(ka) ? ka : 0.0f;
+                        b = isfinite(kb) ? kb : 0.0f;
                     } else if constexpr (KV_MODE == 3) {   // K as int8, V dequantized to fp16 (scale 1)
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        const float ka = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        a = isfinite(ka) ? ka : 0.0f;
                         b = 1.0f;
                     } else {
                         a = b = 1.0f;
@@ -674,8 +681,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
             rv[j] = ok ? __ldg(reinterpret_cast<const uint4*>(p.v_q + off)) : make_uint4(0, 0, 0, 0);
 #endif
         }
-        ksr = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.k_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
-        vsr = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.v_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
+        const float ks0 = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.k_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        const float vs0 = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.v_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        ksr = isfinite(ks0) ? ks0 : 0.0f;
+        vsr = isfinite(vs0) ? vs0 : 0.0f;
     };
     float ksn, vsn;
     issue(row_of(cell_of(lane)), 0, ksn, vsn);
@@ -933,8 +943,11 @@ __global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const flo
             cp_async16(&S.kv[st][warp][0][0][0] + swz(cell, pc * 16), p.k_q + off, ok);
             cp_async16(&S.kv[st][warp][1][0][0] + swz(cell, pc * 16), p.v_q + off, ok);
         }
-        ksr = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.k_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
-        vsr = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.v_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
+        const float ks0 = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.k_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        const float vs0 = r >= 0 ? __half2float(__ushort_as_half(__ldg(p.v_scale + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        ksr = isfinite(ks0) ? ks0 : 0.0f;
+        vsr = isfinite(vs0) ? vs0 : 0.0f;
     };
     float ksn, vsn;
     issue(row_of(cell_of(ci0 * CH2 + lane)), 0, ksn, vsn);
@@ -1306,7 +1319,9 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
             cp_async16(&S.kv[warp][kv][0][0] + swz(cell, pc * 16), pool + off, ok);
         }
         const uint16_t* sc = kv == 0 ? p.k_scale : p.v_scale;
-        S.sc[warp][kv][lane] = r >= 0 ? __half2float(__ushort_as_half(__ldg(sc + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
+        const float s0 = r >= 0 ? __half2float(__ushort_as_half(__ldg(sc + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
+        S.sc[warp][kv][lane] = isfinite(s0) ? s0 : 0.0f;
     };
     long long r_nxt = row_of(cell_of(lane));   // chunk 0
     issue(r_nxt, 0);
@@ -1737,11 +1752,15 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 const long long r = S.row[rbuf][c];
                 float a = 0.0f, b = 0.0f;
                 if (r >= 0) {
+                    // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
                     if constexpr (KV_MODE == 1) {
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
-                        b = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        const float ka = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        const float kb = __half2float(__ushort_as_half(p.v_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        a = isfinite(ka) ? ka : 0.0f;
+                        b = isfinite(kb) ? kb : 0.0f;
                     } else if constexpr (KV_MODE == 3) {   // K as int8, V dequantized to fp16 (scale 1)
-                        a = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        const float ka = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        a = isfinite(ka) ? ka : 0.0f;
                         b = 1.0f;
                     } else {
                         a = b = 1.0f;
@@ -2128,13 +2147,18 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
         if (row >= 0) {
             const uint4* src = reinterpret_cast<const uint4*>(p.v_q + row * HD + dim0);
             d.v[0] = __ldg(src); d.v[1] = __ldg(src + 1); d.v[2] = __ldg(src + 2); d.v[3] = __ldg(src + 3);
-            d.vsc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
+            // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
+            const float vsc0 = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
+            d.vsc = isfinite(vsc0) ? vsc0 : 0.0f;
         }
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const long long rr = __shfl(row, nt * 16 + col);
             d.ksc[nt] = 0.0f;
-            if (rr >= 0) d.ksc[nt] = __half2float(__ushort_as_half(__ldg(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
+            if (rr >= 0) {
+                const float ksc0 = __half2float(__ushort_as_half(__ldg(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
+                d.ksc[nt] = isfinite(ksc0) ? ksc0 : 0.0f;
+            }
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
 #pragma unroll

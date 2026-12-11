@@ -51,11 +51,13 @@
 #endif
 #include "maya/kernels/cpu/pool.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/platform/host_ram.hpp"
 #include "maya/program/exit_save.hpp"
 #include "maya/program/session_cap.hpp"
 #include "maya/program/read_beat.hpp"
 #include "maya/program/read_layers.hpp"
 #include "maya/program/slot_persist.hpp"   // (bl15: which slot's conversation is saved before its slot is overwritten)
+#include "maya/program/stall_watch.hpp"   // (PLAN-nhs-other-engines: the batch stall detector's policy and state)
 // the commit and the release this binary was built from (cmake/build_id.cmake, at every build): --drafting auto's key
 #if __has_include("maya_build_id.h")
 #include "maya_build_id.h"
@@ -924,7 +926,8 @@ cudaStream_t g_kv_cs = nullptr;
 cudaEvent_t g_ring_ready[kKvRing] = {}, g_ring_done[kKvRing] = {};
 bool g_kv_streaming = false;               // any visit streamed (the token and block paths without their graphs)
 int g_depth = 0;            // SAGUARO_IK2_DEPTH=N (CLI tests): the prompt placed at position N, the cache before it zeros
-// the RAM the system has free now (bytes; 0 unknown)
+// the RAM the system has free now (bytes; 0 unknown) - under the cgroup limits of a container or a systemd slice
+// (port-cgroup-free-mem: maya::platform::host_ram.hpp, the one helper)
 size_t host_ram_avail() {
 #ifdef _WIN32
     MEMORYSTATUSEX ms{};
@@ -937,7 +940,8 @@ size_t host_ram_avail() {
     unsigned long long av_kb = 0;
     while (std::fgets(line, sizeof line, mi)) std::sscanf(line, "MemAvailable: %llu kB", &av_kb);
     std::fclose(mi);
-    return (size_t) av_kb * 1024;
+    if (av_kb == 0) return 0;
+    return (size_t) maya::platform::ram_under_cgroup_limits(av_kb * 1024);
 #endif
 }
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
@@ -11638,6 +11642,9 @@ long long hot_mem_avail(long long* total) {
         }
         std::fclose(f);
     }
+    // (port-cgroup-free-mem: in a container or a systemd slice with a limit the RAM this process may use is the
+    // cgroup's room, not the host's MemAvailable - maya::platform::host_ram.hpp)
+    if (av > 0) av = (long long) maya::platform::ram_under_cgroup_limits((uint64_t) av);
 #endif
     if (total) *total = tot;
     return av;
@@ -12709,6 +12716,9 @@ int main(int argc, char** argv) {
                     std::sscanf(line, "MemAvailable: %llu kB", &av_kb);
                 }
                 std::fclose(mi);
+                // (port-cgroup-free-mem: in a container or a systemd slice with a limit the RAM this process may use
+                // is the cgroup's room, not the host's MemAvailable - maya::platform::host_ram.hpp)
+                if (av_kb > 0) av_kb = (unsigned long long) maya::platform::ram_under_cgroup_limits(av_kb * 1024) / 1024;
                 const size_t margin = std::max<size_t>((size_t) 8 << 30, (size_t) (tot_kb * 1024 / 10));
                 const size_t room = av_kb * 1024 > margin ? (size_t) (av_kb * 1024 - margin) : 0;
                 if (av_kb && room < fr0) fr0 = room;
@@ -15204,6 +15214,15 @@ int main(int argc, char** argv) {
                 if (sn.dr.size() == ik2::draft::ring_bytes(drafter)) ik2::draft::rings_copy(drafter, sn.dr.data(), save);
             }
         };
+        // PLAN-nhs-other-engines: the batch stall detector (the no-hard-stalls rule - nothing in normal serving may
+        // freeze every conversation for seconds - ported from QFN's stall_watch.hpp).  This engine has no
+        // batch-window loop: the gap is measured from the last token emitted for a running request (window_done
+        // at the T emits), and `decoding` is the watchdog's own g_wd_busy - a request being served - so a held
+        // loop is said only while there is something to stall.  The phase markers wrap the operations the audit
+        // names as able to hold this loop: a conversation set aside (its rows out of the cards, the folder's write
+        // synchronous on the overwrite path), a conversation read back, a cache's parked copy waited for.
+        maya::program::BatchStallWatch stall_watch;
+        stall_watch.decoding = [] { return g_wd_busy.load(); };
         // ---- conversations kept beside the one in the cache.  The model holds one conversation's state: the K / V
         // rows of the layers without a window (a row a position), and what a snapshot holds.  A conversation set
         // aside is those rows and its snapshots in host memory; coming back copies them in - nothing is read again,
@@ -15380,6 +15399,24 @@ int main(int argc, char** argv) {
         // stay as they are
         auto park_active = [&]() {
             if (keep_n <= 0 || hist.size() < 16) return;
+            // evict-skip-saved: the folder already holds exactly this conversation (the same tokens and
+            // picture hashes): no capture, no write.  Its head goes back into the table - the read-back
+            // that brought it here took the entry out - so a request continuing it reads it back as any
+            // saved one's, and the cache's rows go to the next conversation.
+            Conv head;
+            if (tbl.already_saved(hist, hist_sig, &head) && !head.hist.empty()) {
+                head.used = tbl.tick();
+                parked.push_back(std::move(head));
+                say("a conversation of " + std::to_string(hist.size()) +
+                    " tokens is already saved at its length: no write");
+                snaps.assign(n_snaps, Snap{});
+                snap_next = 0;
+                act_file.clear();
+                return;
+            }
+            // PLAN-nhs-other-engines: the set-aside's capture (its rows and snapshots out of the cards) and the
+            // trim's write (the BgWriter's queue, or synchronous on a refused submit / SAGUARO_IK2_SLOT_BG=0)
+            maya::program::BatchStallPhase _stp(stall_watch, "a conversation set aside (the state copied out of the cards)");
             const double tp = now();
             bool have_end = false;
             for (const auto& sn : snaps) have_end = have_end || sn.pos == (int) hist.size();
@@ -15446,6 +15483,9 @@ int main(int argc, char** argv) {
         // stretch of the elastic K / V that could not be committed - the one failure the growth can cause,
         // which fails the request
         auto unpark = [&](int j, int upto) -> int {
+            // PLAN-nhs-other-engines: the take-back's read waited for (its own, off the serve thread) and the
+            // rows into the model - both here, on the loop
+            maya::program::BatchStallPhase _stp(stall_watch, "a conversation read back into its cache");
             const double tp = now();
             // (bl12 step 3: a write of it in flight is dropped or stopped and waited for - the payload is in
             //  RAM either way, so there is no read)
@@ -15736,6 +15776,7 @@ int main(int argc, char** argv) {
             std::printf("@READY ctx %d\n", g_kv_run);
         }
         std::fflush(stdout);
+        maya::program::stall_watch_startup(stall_watch);   // (PLAN-nhs-other-engines: the detector says it is on, once)
         // stdin on a thread: a STOP while a request runs is seen at once (the request loop looks at g_cancel)
         // (static: the reader thread is detached and may outlive this scope at QUIT)
         static std::mutex in_m;
@@ -15949,6 +15990,17 @@ int main(int argc, char** argv) {
                 SlotH& S = sh[s];
                 const int n = upto < 0 ? (int) S.hist.size() : upto;
                 if (n <= 0) return false;
+                std::vector<int> hist_n(S.hist.begin(), S.hist.begin() + n);
+                std::vector<uint64_t> sig_n(S.sig.begin(), S.sig.begin() + std::min<size_t>((size_t) n, S.sig.size()));
+                // evict-skip-saved: the folder already holds exactly this conversation (up to the snapshot
+                // at `upto` when the caller cuts there): no capture, no write - the slot is overwritten next
+                if (tbl.already_saved(hist_n, sig_n)) {
+                    say("a conversation of " + std::to_string(n) + " tokens is already saved at its length: no write");
+                    return true;
+                }
+                // PLAN-nhs-other-engines: the capture (full_rows, the rows out of the cards) and save_now's
+                // synchronous folder write - the slot is overwritten next, so the write waits here (bl15)
+                maya::program::BatchStallPhase _stp(stall_watch, "a conversation set aside (the state copied out of the cards)");
                 Conv cv;
                 cv.payload = std::make_shared<ik2::convs::ConvPayload>();
                 bool have_end = false;
@@ -15965,8 +16017,8 @@ int main(int argc, char** argv) {
                     cv.payload->snaps.push_back(std::move(end));
                 }
                 if (full_rows(cv, n, true)) return false;
-                cv.hist.assign(S.hist.begin(), S.hist.begin() + n);
-                cv.sig.assign(S.sig.begin(), S.sig.begin() + std::min<size_t>((size_t) n, S.sig.size()));
+                cv.hist = std::move(hist_n);
+                cv.sig = std::move(sig_n);
                 cv.used = tbl.tick();
                 return tbl.save_now(cv);   // (room made first, written on this thread: the slot is overwritten next)
             };
@@ -16069,7 +16121,14 @@ int main(int argc, char** argv) {
                     //  request as solo's does; no snapshot at the join leaves the slot as it was)
                     Conv cv;
                     const double tp = now();
-                    if (!conv_read_async(parked[jb].file, cv, false)) {
+                    bool rd_ok = false;
+                    {
+                        // PLAN-nhs-other-engines: the wait is the request's own read landing (the read itself is
+                        // off the serve thread, restore.hpp)
+                        maya::program::BatchStallPhase _stp(stall_watch, "a saved conversation's read waited for");
+                        rd_ok = conv_read_async(parked[jb].file, cv, false);
+                    }
+                    if (!rd_ok) {
                         say("a saved conversation could not be read: " + parked[jb].file);
                         parked.erase(parked.begin() + jb);
                         jb = -1;
@@ -16092,7 +16151,12 @@ int main(int argc, char** argv) {
                         //  restore takes the whole of it with its latest snapshots; else the conversation's start
                         //  up to the snapshot the request goes another way from - it stays whole in the folder)
                         const bool whole_join = r_best == cv.hist.size() && r_best < r.ids.size();
-                        const int ur = restore_into_bound(
+                        int ur = 0;
+                        {
+                            // PLAN-nhs-other-engines: the rows into the model (full_rows' H2D) and the snapshots'
+                            // copy back - both here, on the loop
+                            maya::program::BatchStallPhase _stp(stall_watch, "a conversation read back into its cache");
+                            ur = restore_into_bound(
                             [&](Conv& c2, int n, bool whole2, int at) -> Snap& {
                                 for (auto& sn : snaps)
                                     if (sn.slot == s) sn.pos = -1;   // (the slot's old snapshots: the rows under
@@ -16119,6 +16183,7 @@ int main(int argc, char** argv) {
                                 return snaps[put];
                             },
                             cv, whole_join ? -1 : (int) r_best, S.hist, S.sig, &S.last);
+                        }
                         if (ur == 1) {
                             // (its rows needed a stretch the K / V could not commit: the request fails as solo's
                             //  does - the slot stands as it was (the rows never landed, the old snapshots never
@@ -16357,6 +16422,9 @@ int main(int argc, char** argv) {
                 // one prompt pass: the earliest reader's (act is in arrival order)
                 for (auto& r : act) {
                     if (r.phase != 1) continue;
+                    // PLAN-nhs-other-engines: one pass's forward - the others' decode steps run between the passes,
+                    // so a pass that holds the loop past the bar is named
+                    maya::program::BatchStallPhase _stp(stall_watch, "a prompt read's pass");
                     bind_slot(M, r.slot);
                     // (PF1: equal passes of the read [cached, end), a light tail kept)
                     const size_t W = (size_t) std::max<int64_t>(
@@ -16408,6 +16476,7 @@ int main(int argc, char** argv) {
                     }
                     ++r->n_out;
                     std::printf("T %d %d\n", r->rid, r->tok);
+                    stall_watch.window_done(std::chrono::steady_clock::now());   // (PLAN-nhs-other-engines: a token went out - the gap resets)
                     if (std::find(eos_ids.begin(), eos_ids.end(), r->tok) != eos_ids.end()) {
                         done_line(*r, "stop");
                         r->phase = 3;
@@ -17076,6 +17145,7 @@ int main(int argc, char** argv) {
                 pending_sample = -1;
                 ++n_out;
                 std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", tok);
+                stall_watch.window_done(std::chrono::steady_clock::now());   // (PLAN-nhs-other-engines: a token went out - the gap resets)
                 std::fflush(stdout);
                 if (std::find(stops.begin(), stops.end(), tok) != stops.end()) {
                     reason = "stop";
@@ -17144,6 +17214,7 @@ int main(int argc, char** argv) {
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
+                        stall_watch.window_done(std::chrono::steady_clock::now());   // (PLAN-nhs-other-engines: a token went out - the gap resets)
                         hist.push_back(next[j]);
                         lk.append(next[j]);
                     }

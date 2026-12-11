@@ -116,6 +116,8 @@ import ling_fit as LINGF  # noqa: E402  Ling-3.2-air: the fit planner (the Model
 import qfn_fit as QF  # noqa: E402  Qwen3.8-Flash-Next on NVIDIA: the fit, the context and the layer split
 import qwen4_fit as Q4F  # noqa: E402  the Qwen4 family on saguaro-qfn: its catalog and memory fit
 import ram_budget as RB  # noqa: E402  "How much RAM can Saguaro use?": the shared question's rule and words
+import host_mem as HM  # noqa: E402  "How much RAM may this process use?": MemAvailable under the cgroup limits of a
+#  container or a systemd slice (port-cgroup-free-mem; the C++ twin the engines go through is maya/platform/host_ram.hpp)
 
 WIN = S.WIN
 ME = "START-SAGUARO.bat" if WIN else "./saguaro.sh"      # how this is started, for the messages
@@ -1130,7 +1132,8 @@ _wrap_gpus()
 
 def _mem_gb_real() -> tuple:
     """(total, available) RAM in GiB - the engine sizes its RAM tier from MemAvailable and ZFS's reclaimable ARC (on
-    Windows ullAvailPhys)."""
+    Windows ullAvailPhys), under the cgroup limits of a container or a systemd slice (port-cgroup-free-mem: the
+    available figure is the room this process may actually use; the total stays the machine's)."""
     if WIN:
         m = S._memory_status()
         return m.ullTotalPhys / 2**30, m.ullAvailPhys / 2**30
@@ -1148,7 +1151,12 @@ def _mem_gb_real() -> tuple:
     except (OSError, ValueError):
         pass
     avail = info.get("MemAvailable", 0.0)
-    return info.get("MemTotal", 0.0), avail + zfs_arc_gb() if avail > 0 else avail
+    if avail > 0:
+        avail += zfs_arc_gb()
+        room = HM.cgroup_headroom_bytes()      # bytes, None on a host or where no limit is visible
+        if room is not None:
+            avail = min(avail, room / 2**30)
+    return info.get("MemTotal", 0.0), avail
 
 
 def apple_silicon() -> bool:
@@ -1333,6 +1341,15 @@ def qfn_ram_question(a, ram: float, experts_gib: float, tier, what: str, old: di
     if bare and budget is not None and budget <= bare + 0.05:
         return "0.01", menu, budget            # (the bare minimum: the engine's least tier, every expert from the disk)
     return (int(budget - held) if below else None), menu, (budget if below else None)
+
+
+def qwen4_expert_gib(m: str, q: str, gguf=None) -> float:
+    """The routed experts the engine's RAM tier can hold - the stock config's one RAM arena of them all.  The Qwen4
+    RAM question's (qfn_ram_question) claim, NOT the fit's spill: the spill is what is left after the cards' VRAM,
+    and on a big card it is small.  The 1.3.6-rc1 gate's Paul box (a P40, 31 GB) spilled 1.43 GiB - under the 8 GiB
+    floor qfn_ram_question skips at - so the question was skipped and --ram-budget-gib never written, while the
+    engine loaded the 19.92 GiB arena and the kernel OOM-killed it (plan qfn-ram-tier-overcommit)."""
+    return Q4F.weights_gib(m, q, gguf=gguf) * (1.0 - Q4F.dense_fraction(m))
 
 
 def ram_budget_fixed(a, ram_gib: float, need_gib: float, what: str, why: str) -> None:
@@ -2258,6 +2275,15 @@ def win_exit_note(rc, lib_dirs: list | None = None) -> str | None:
 
 
 # ------------------------------------------------------------------------------------------------ 1. the PC
+def keep_config_gpus(a, prev) -> None:
+    """A setup again (--yes, no --gpu/--gpus named): the cards this install's config ran on, kept unless told
+    otherwise - any size, the single-card install included.  The 1.3.6-rc1 gate's Paul box (plan
+    qfn-ram-tier-overcommit part 3): a 2x Tesla P40 install on GPU 1 alone was re-picked to both cards by --yes
+    ("gpu": [1] -> [1, 0], + layer_split + parallel) because the keep only fired for a multi-card config."""
+    if not getattr(a, "gpu", None) and not getattr(a, "gpus", None) and (prev.get("gpu") or []):
+        a.gpus = ",".join(str(i) for i in prev["gpu"])
+
+
 def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
     """The GPUs the model runs on: --gpu / --gpus, else asked when several can share it (all of them recommended)."""
     byid = {g["index"]: g for g in found}
@@ -3236,6 +3262,26 @@ def fresh_qfn_build(bdir: Path) -> None:
         shutil.rmtree(bdir, ignore_errors=True)
 
 
+# (the kernel libraries' old name until 1.3.5's kq-lib-rename, split so scanning this file finds no complete old
+#  name to rename - the trick tools/saguaro/rename_rules.py's rule table uses)
+_KQ_LIB_OLD = "st" + "rata_kq"
+KQ_LIB_STALE = ("lib" + _KQ_LIB_OLD + ".so", "lib" + _KQ_LIB_OLD + "_tab.so",
+                _KQ_LIB_OLD + ".dll", _KQ_LIB_OLD + "_tab.dll")
+
+
+def drop_stale_kq_libs(folder: Path) -> None:
+    """1.3.5 renamed QFN's kernel libraries: the engine opens libsaguaro_kq.so + libsaguaro_kq_tab.so (saguaro_kq*.dll
+    on Windows) from its own folder.  An older install left the old names in the same folder; the new engine never
+    opens them, but a stale copy beside the engine is a trap (a binary from before the rename run from this folder
+    still finds them, and an LD_LIBRARY_PATH or a hand-made config could too), so every QFN build removes them once,
+    beside the engine it just compiled."""
+    for name in KQ_LIB_STALE:
+        p = folder / name
+        if p.exists():
+            p.unlink()
+            say(f"  removed {name} an older install left beside the engine (the kernel libraries are libsaguaro_kq* now)")
+
+
 def arch_setting(archs) -> str:
     """CMAKE_CUDA_ARCHITECTURES for these GPUs: the compute capabilities of the cards choose_gpus() took, by name -
     never "native", which also builds for every other card in the PC (a Quadro P400 display card beside V100s: sm_61,
@@ -3381,6 +3427,8 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
             "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     ok(f"engine compiled: {exe_for_target(target)}")
+    if target == QFN_TARGET:
+        drop_stale_kq_libs(exe_for_target(target).parent)   # (an older install's kernel libraries, never loaded again)
     return meta
 
 
@@ -4110,7 +4158,13 @@ UPDATE_PREV_DIR = "update-prev-backup"
 # mmq_kq_loader.cpp dlopens them from the engine's own folder; CUDA and Windows - Metal and HIP build no kq
 # library) and the Intel oneMKL shim (CMakeLists.txt's maya-onemkl, which the engine loads from beside itself).
 # The engine from before is only working with its own set, so a failed build has to leave them with the engine.
+# The K-quant libraries carry BOTH naming generations: the kq-lib-rename renamed them strata_kq -> saguaro_kq
+# (mmq_kq_abi.hpp's STRATA_KQ_LIB_NAME), and the engine from before - what a failed build rolls back to - may
+# predate or postdate that rename: a pre-rename engine dlopens libstrata_kq.so, a post-rename one
+# libsaguaro_kq.so.  Each generation's set has to come back with its own engine (drop_stale_kq_libs keeps the
+# old names out of every QFN build folder, so only a pre-rename engine's folder still carries them).
 ENGINE_RUNTIMES = ("libstrata_kq.so", "libstrata_kq_tab.so", "strata_kq.dll", "strata_kq_tab.dll",
+                   "libsaguaro_kq.so", "libsaguaro_kq_tab.so", "saguaro_kq.dll", "saguaro_kq_tab.dll",
                    "libmaya-onemkl.so", "maya-onemkl.dll")
 
 
@@ -11277,8 +11331,7 @@ def set_up_qfn(a, prev: dict) -> Path | None:
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    if not getattr(a, "gpu", None) and not getattr(a, "gpus", None) and len(prev.get("gpu") or []) > 1:
-        a.gpus = ",".join(str(i) for i in prev["gpu"])   # (a setup again: the cards the config ran on, unless told)
+    keep_config_gpus(a, prev)                          # (a setup again: the cards the config ran on, unless told)
     a.qfn_prev_files_dir = inst.get("files_dir")      # (qfn_files_step: a setup again finds the files there)
     pc = check_pc(a, "qfn")                            # 1
     windows_being_tested(QFN_SHOWN, Q.QFN_ENGINE)
@@ -11948,8 +12001,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     """A Qwen4 model on saguaro-qfn, steps 1-9: the PC (NVIDIA up to four cards, or one AMD GPU; no Mac), the model,
     quant and context, the engine, the files (made by tools/qwen4_dayone.py when missing), the pack, the config."""
     inst = prev.get("installer") or {}
-    if not getattr(a, "gpu", None) and not getattr(a, "gpus", None) and len(prev.get("gpu") or []) > 1:
-        a.gpus = ",".join(str(i) for i in prev["gpu"])
+    keep_config_gpus(a, prev)                          # (a setup again: the cards the config ran on, unless told)
     pc = check_pc(a, "qwen4")                          # 1
     if pc.get("backend") == "metal":
         return set_up_qwen4_mac(a, prev, pc)
@@ -11986,14 +12038,16 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     rec = Q4F.default_context(m, ctx_cards, quant=q, ram_gb=ram)
     ctx = choose_context(a, prev_ctx, cat["contexts"], rec)
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
-    # (the experts outside VRAM: one arena of them all; a smaller RAM answer caps them in a --resident-budget-gib tier)
-    spill = Q4F.fit(m, q, ctx_cards, ram, pc.get("backend") or "cuda", ctx=ctx).get("spill_gib") or 0.0
+    # (the engine's RAM tier: every routed expert, the stock shape's one arena of them all; a smaller RAM answer
+    # caps them in a --resident-budget-gib tier.  The question's claim is the expert set, not the fit's spill -
+    # qwen4_expert_gib, plan qfn-ram-tier-overcommit.)
+    experts = qwen4_expert_gib(m, q, gguf=own)
     stem = f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}"
     if ram < Q4F.min_ram_gib(q, ctx):    # (measured floors, LOWMEM-SIM.md ROUND 3: the engine's least at this context + the OS)
         warn(f"a {context_label(ctx)} context fills about {Q4F.min_ram_gib(q, ctx) - Q4F.OS_ALLOWANCE_GIB:.0f} GB of this PC's "
              f"{ram:.0f} GB with the model's least RAM tier (and {Q4F.OS_ALLOWANCE_GIB:.0f} GB left to the system): "
              "expect swapping or the engine stopped for lack of memory - a shorter context or more RAM")
-    a.qwen4_rb = qfn_ram_question(a, ram, spill, None, Q.shown("qwen4", f"{m}-{q}"),
+    a.qwen4_rb = qfn_ram_question(a, ram, experts, None, Q.shown("qwen4", f"{m}-{q}"),
                                   read_json(CN.locate(ROOT, stem)) or (prev if Q.qwen4_key(prev or {}) else {}),
                                   bare=Q4F.engine_floor_gib(q))
     if a.qwen4_rb[0] == "0.01" and ctx > 65536:   # (the bare-minimum RAM holds a 64K context, measured)
@@ -14684,7 +14738,7 @@ def main() -> int:
                                         "any bit rate (whole by its own index; its own sampling and chat template are "
                                         "used); it must be writable - the pack (Inkling: the tokenizer folder) is "
                                         "written inside it")
-    ap.add_argument("--ds4-quant", choices=list(DS4_QUANTS) + [DS4_ABL_ALIAS],
+    ap.add_argument("--ds4-quant", choices=list(DS4_QUANTS) + [DS4_ABL_ALIAS] + list(ERNIE_QUANTS) + [ERNIE_ALIAS],
                     help=f"{DS4}'s files: maya-s = Project Maya's quant (the experts in 2-3 bits; the default once "
                          "published; maya-m: 3.4 bits, once published; maya-xs: ~1.6 bits, with its own "
                          "2-bit drafter: the whole model in a 128 GB PC's memory), gguf-q8 = unsloth's UD-Q8_K_XL GGUF, gguf-q4 = its UD-Q4_K_XL "
@@ -14695,7 +14749,8 @@ def main() -> int:
                          "abliterated-128g / abliterated-256g = orcarouter's abliterated model (its refusals removed) "
                          "as its Mix-128G / Mix-256G GGUF (~114 / ~236 GB of VRAM + RAM, with Saguaro's Q6_K n-gram "
                          "tables; a gated repo: HF_TOKEN or `hf auth login`), abliterated = the one that fits this "
-                         "PC; a Saguaro "
+                         "PC; ernie-xs / ernie-s / ernie-m = ERNIE-5.5-Flash's Maya quants on the same engine "
+                         "(docs/ERNIE55.md), ernie = the size this PC's memory holds; a Saguaro "
                          "quant also as --model deepseek-maya-s / -maya-m / -maya-xs")
     ap.add_argument("--mm3-quant", choices=list(MM3_QUANTS) + list(Q.MM3_QUANT_ALIASES),
                     help=f"{MM3}'s files: exl3 = Mia-AiLab's EXL3 quant at 3.5 bits (NVIDIA; pictures, DSpark), "

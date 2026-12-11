@@ -171,7 +171,7 @@ void set_bounds(int32_t* dst, int32_t rows, void* stream);
 bool tab_built();
 /// `tab_built`, `fits`, rows a multiple of 128 (no fallback tiles) and a pointer-table instance for the type (the
 /// engine's: CMake's SAGUARO_MMQ_TAB_TYPES, by default the native packs' nine Q2_0 IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S
-/// IQ4_NL IQ4_XS Q8_0; then strata_kq_tab's, open with SAGUARO_MMQ_KQ=1 SAGUARO_MMQ_DIRECT=1: Q4_K Q5_K Q5_1 Q6_K and
+/// IQ4_NL IQ4_XS Q8_0; then saguaro_kq_tab's, open with SAGUARO_MMQ_KQ=1 SAGUARO_MMQ_DIRECT=1: Q4_K Q5_K Q5_1 Q6_K and
 /// optionally Q8_0, SAGUARO_MMQ_TAB_KQ_TYPES; never Q5_0).
 bool tab_fits(int ggml_type, int64_t w_rows);
 /// The bytes past a [rows, cols] matrix that its last row's final K tile reads (the largest over-read of any

@@ -13,6 +13,7 @@
 #include <string>
 
 #include "../ds4/ds4_os.hpp"
+#include "maya/platform/host_ram.hpp"
 
 #if !defined(_WIN32)
 #include <cerrno>
@@ -38,7 +39,8 @@ inline std::string read_small(const std::string& path) {
 #endif
 
 /// The RAM this process can still get, in bytes: Linux MemAvailable (the page cache counts as free) and, below it, the
-/// tightest cgroup v2 limit on the way to the root; Windows the available physical memory.  0: not known.
+/// room under the cgroup limits of this group and its ancestors (v2 and v1 - maya::platform::host_ram.hpp, the one
+/// helper every src/ engine's reader goes through); Windows the available physical memory.  0: not known.
 inline uint64_t ram_avail() {
 #if defined(_WIN32)
     const uint64_t a = sys::ram_avail();
@@ -50,24 +52,10 @@ inline uint64_t ram_avail() {
         const size_t at = mi.find("MemAvailable:");
         if (at != std::string::npos) avail = std::strtoull(mi.c_str() + at + 13, nullptr, 10) << 10;
     }
-    std::string cg = read_small("/proc/self/cgroup");   // "0::/user.slice/..."
-    const size_t at = cg.find("0::");
-    if (at == std::string::npos) return avail;
-    cg = cg.substr(at + 3);
-    cg = cg.substr(0, cg.find('\n'));
-    for (int depth = 0; depth < 64; ++depth) {
-        const std::string dir = "/sys/fs/cgroup" + (cg == "/" ? std::string() : cg);
-        const std::string mx = read_small(dir + "/memory.max");
-        if (!mx.empty() && mx.compare(0, 3, "max") != 0) {
-            const uint64_t lim = std::strtoull(mx.c_str(), nullptr, 10);
-            const uint64_t cur = std::strtoull(read_small(dir + "/memory.current").c_str(), nullptr, 10);
-            const uint64_t left = lim > cur ? lim - cur : 0;
-            if (avail == 0 || left < avail) avail = left;
-        }
-        if (cg == "/" || cg.empty()) break;
-        const size_t sl = cg.find_last_of('/');
-        cg = sl == 0 || sl == std::string::npos ? "/" : cg.substr(0, sl);
-    }
+    // (port-cgroup-free-mem: in a container or a systemd slice with a limit the RAM this process may use is the
+    // cgroup's room, not the host's MemAvailable - the tightest ancestor wins, as the reader above always did for v2)
+    const auto room = maya::platform::cgroup_headroom_bytes();
+    if (room && (!avail || *room < avail)) return *room;
     return avail;
 #endif
 }

@@ -597,7 +597,8 @@ class ToolHelp(unittest.TestCase):
                              ("save_restore", "save/restore check as a tool"),
                              ("end_marker", "end-marker check as a tool"),
                              ("elastic_start", "elastic-start check as a tool"),
-                             ("dflash_vs_mtp", "the X12 card check as a tool")):
+                             ("dflash_vs_mtp", "the X12 card check as a tool"),
+                             ("pcie_fast_link_ab", "the SAGUARO_PCIE_FAST_LINK card A/B")):
             with self.subTest(tool=tool):
                 r = subprocess.run([sys.executable, f"tools/card_tests/{tool}.py", "--help"],
                                    capture_output=True, text=True, cwd=str(root), timeout=60)
@@ -610,7 +611,7 @@ class ToolsCompile(unittest.TestCase):
     def test_the_card_check_modules_import_and_help(self):
         import py_compile
         for f in ("cardrun.py", "pause.py", "save_restore.py", "end_marker.py", "elastic_start.py",
-                  "dflash_vs_mtp.py"):
+                  "dflash_vs_mtp.py", "pcie_fast_link_ab.py"):
             py_compile.compile(str(Path(__file__).resolve().parent / f), doraise=True)
 
 

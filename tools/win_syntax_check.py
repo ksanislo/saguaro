@@ -49,7 +49,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 QFN = REPO / "engines" / "qfn"
 COMPAT = REPO / "include" / "maya" / "hip_compat"
-QFN_TARGETS = ("saguaro-qfn", "strata_kq", "strata_kq_tab")
+QFN_TARGETS = ("saguaro-qfn", "saguaro_kq", "saguaro_kq_tab")
 # the top project's engine targets (CMakeLists.txt: maya's program is named saguaro-glm, the target keeps its old
 # one - ninja -t inputs takes both a target's name and its output).  saguaro-ik2 is among them since win2-ik2: its
 # build no longer refuses Windows (the NOT WIN32 gate is gone), so there is a Windows side to check

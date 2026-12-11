@@ -2,6 +2,7 @@
 #include "strata/kernels/yarn_step.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 
 #include <cuda_runtime.h>
@@ -53,22 +54,25 @@ __global__ void q8_kernel(int8_t* __restrict__ k_q, uint16_t* __restrict__ k_sca
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
     __shared__ float x[ROT];
     __shared__ float warp_max[2];
-    x[t] = (float) k_q[row * head_dim + t] * f32_from_f16(k_scale[row * groups]);
+    // a group saved before the write clamp holds an inf scale: read it as 0, not as code * inf = NaN
+    const float sc = f32_from_f16(k_scale[row * groups]);
+    x[t] = (float) k_q[row * head_dim + t] * (isfinite(sc) ? sc : 0.0f);
     __syncthreads();
-    const float y = rerotate_one(x, tab, tb, thw, p0, cell, t);
+    // the re-rotated value is held to the finite half range and requantized with the shared finite-scale
+    // arithmetic (basalt PR 1999), as kv_q8.cu's append holds it
+    const float y = q8_1_finite(rerotate_one(x, tab, tb, thw, p0, cell, t));
     float a = fabsf(y);
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
     if ((t & 31) == 0) warp_max[t >> 5] = a;
     __syncthreads();
-    const uint16_t sbits = f16_from_f32(fmaxf(warp_max[0], warp_max[1]) / 127.0f);
-    const float sf = f32_from_f16(sbits);
+    const q8_group gs = q8_group_quant(fmaxf(warp_max[0], warp_max[1]));
     int q = 0;
-    if (sf > 0.0f) {
-        q = __float2int_rn(y / sf);
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    if (gs.sf > 0.0f) {
+        q = __float2int_rn(y / gs.sf);
+        q = q < -gs.qcap ? -gs.qcap : (q > gs.qcap ? gs.qcap : q);
     }
     k_q[row * head_dim + t] = (int8_t) q;
-    if (t == 0) k_scale[row * groups] = sbits;
+    if (t == 0) k_scale[row * groups] = gs.sbits;
 }
 
 __global__ void f16_kernel(uint16_t* __restrict__ k_pool, const int32_t* __restrict__ table, long long c0, long long p0,
@@ -82,7 +86,8 @@ __global__ void f16_kernel(uint16_t* __restrict__ k_pool, const int32_t* __restr
     __shared__ float x[ROT];
     x[t] = f32_from_f16(k_pool[row * head_dim + t]);
     __syncthreads();
-    const float y = rerotate_one(x, tab, tb, thw, p0, cell, t);
+    // held to the finite half range, as the INT8 re-quantization holds it: past fp16's max it would store inf
+    const float y = q8_1_finite(rerotate_one(x, tab, tb, thw, p0, cell, t));
     k_pool[row * head_dim + t] = f16_from_f32(y);
 }
 

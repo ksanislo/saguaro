@@ -46,7 +46,10 @@ INT_OLD, INT_NEW = "st" + "rata", "ma" + "ya"          # upstream v1.1.75's own 
 UP = INT_OLD.upper()
 
 # lowercase words that are code names upstream renamed (cmake targets, a few helpers); others (the Strata pack
-# format's strata_fmt / strata_pack / strata_inkling, libstrata_kq) stay
+# format's strata_fmt / strata_pack / strata_inkling - they name files on users' disks -) stay.  The kq libraries'
+# old name was on this list until the kq-lib-rename (1.3.5): the QFN kernel libraries are OUR build artifacts,
+# renamed libsaguaro_kq* / saguaro_kq*.dll, so the old name names nothing that stays (the CHANGELOG's history
+# line is skipped with the register; a stray old name in a CMake file should not survive a rename pass as it is)
 INT_CODE_WORDS = {"mmq", "cpu_pause", "store_fence", "engine", "mmq_pool_slab", "dp4a_sm60", "q2_kernel",
                   "kernels_cpu", "kernels", "hipblas_set_workspace_noop", "profile_version_test",
                   "profile_save_test", "ik_oracle", "ik_oracle_help", "glm_maya_sync_test", "gguf_reader_test",
@@ -54,7 +57,7 @@ INT_CODE_WORDS = {"mmq", "cpu_pause", "store_fence", "engine", "mmq_pool_slab", 
                   "core", "spec", "program", "artifact", "ngram", "plan"}
 # engines/qfn's own CMake option names, quoted where they stay STRATA_ (docs/FEATURES.md: the gone Pascal gate)
 INT_KEEP_UPPER = {"STRATA_EXPERIMENTAL_SM60"}
-INT_KEEP_LOWER = re.compile(r"^(fmt|pack|inkling|kq|kq_tab|fmt_test|fmt_gpu_test|ref|tokenizer)\b")
+INT_KEEP_LOWER = re.compile(r"^(fmt|pack|inkling|fmt_test|fmt_gpu_test|ref|tokenizer)\b")
 
 # engines/qfn keeps its own include/strata tree (INTERNAL_SKIP_PATHS): a path into it named from OUR tree
 # (engines/qfn/include/strata/program/x.hpp) says where the file really lives - not residue, never rewritten
@@ -321,6 +324,24 @@ EXC_TEXT = [
     ("tools/check_pre75.py", re.compile(r"STRATA_DP4A|include/strata/")),
     ("tools/test_check_pre75.py", re.compile(r"STRATA_DP4A|strata/kernels/")),
     ("tools/test_setup_find_models.py", re.compile(r"maya-<model>\.json")),
+    # INT-136C: the merges' own texts name QFN's strata side from outside its tree, in the short forms the
+    # family's engines/qfn/ protections do not cover (a bare strata/... path, a strata:: symbol, the
+    # "include" / "strata" path pieces): the two DESIGN docs and the arch14 D-handshake describe the Qwen4/
+    # dflash2 port and its STRATA_/MAYA_ magic duality - the arch14 siblings above are kept whole for the
+    # same reason - and the D-handshake rewrite would collapse B.4's two-magics contrast; the two headers'
+    # comments and host_mem.py name the QFN tree's real strata::core / strata/kernels counterparts they were
+    # ported beside; the PCIe card test and its mirror name QFN's real header path - engines/qfn keeps
+    # include/strata, so every one of these texts is correct as it stands and a strata->maya pass would make
+    # them false (the card test's HEADER would stop resolving).  The exception list, not a reword - the way
+    # every entry above does it.  Kept, reported by --check
+    ("DESIGN-qwen4-dflash2.md", re.compile(r"(?i)strata")),
+    ("DESIGN-qwen4-dflash2-metal.md", re.compile(r"(?i)strata")),
+    ("docs/design/arch14/D-handshake.md", re.compile(r"(?i)strata")),
+    ("include/maya/kernels/q8_1_finite.hpp", re.compile(r"strata/kernels/q8_1_finite\.hpp")),
+    ("include/maya/platform/host_ram.hpp", re.compile(r"strata::core::host_available_memory")),
+    ("tools/card_tests/pcie_fast_link_ab.py", re.compile(r"strata/core/pcie_fast_link\.hpp")),
+    ("tools/card_tests/test_pcie_fast_link_ab.py", re.compile(r"strata")),
+    ("tools/host_mem.py", re.compile(r"strata::core::host_available_memory")),
 ]
 
 

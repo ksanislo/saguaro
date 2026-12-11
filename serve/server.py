@@ -196,6 +196,7 @@ from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
+from serve.env_switches import SWITCHES as ENGINE_ENV_SWITCHES  # noqa: E402  (generated: the engines' SAGUARO_* reads)
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
@@ -2174,6 +2175,13 @@ class StrataEngine:
             self.proc.wait(timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        if self.proc.poll() is None:
+            # still running after the kill and the wait - on Windows a child stuck in ExitProcess whose
+            # TerminateProcess was refused, still holding the card: starting a second engine here would put
+            # two on one card.  Say so (an EngineDied, so every handler answers it with a clean 503), and let
+            # a later request try once this one has exited (upstream basalt c9b7991e5; the QFN driver guards
+            # the same shape in serve/qfn_engine.py)
+            raise EngineDied("the engine is still releasing GPU/RAM; retry starting after it exits")
         wait_gpu_release(self.proc.pid)
         with self._routes_lock:                         # requests still waiting on the dead one: it is gone
             for q in self._routes.values():
@@ -2532,7 +2540,8 @@ class StrataEngine:
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
-        except OSError:                                  # the pipe is gone: the engine died (not the client)
+        except (OSError, ValueError):                  # the pipe is gone (or a stop closed it under this request,
+            #  PLAN-shutdown-inflight): the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
         heard, stall = time.monotonic(), {}               # the last line's time; the stall watchdog's samples
@@ -2651,7 +2660,7 @@ class StrataEngine:
                     try:
                         self.proc.stdin.write("STOP\n")
                         self.proc.stdin.flush()
-                    except OSError:
+                    except (OSError, ValueError):         # (a stop closed the pipe under this request: nothing to stop)
                         pass
                 # Not bounded like the multi one: one conversation shares one line queue, so going on before this
                 # request's DONE handed its lines (T ... DONE) to the next request, and every request after it read
@@ -2742,7 +2751,8 @@ class StrataEngine:
         try:
             self.proc.stdin.write(line + "\n")
             self.proc.stdin.flush()
-        except OSError:
+        except (OSError, ValueError):                    # the pipe is gone (or a stop closed it: the caller between
+            #  requests hears the engine's end, not a raw ValueError - PLAN-shutdown-inflight)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         end = time.time() + timeout
         while True:
@@ -2764,7 +2774,7 @@ class StrataEngine:
         try:
             self.proc.stdin.write("WRAP\n")
             self.proc.stdin.flush()
-        except OSError:
+        except (OSError, ValueError):                    # (the pipe is gone or already closed by a stop: nothing to wrap)
             pass
 
     def _generate_multi(self, ids, max_new, sampling, cancel, embeddings=None):
@@ -2790,7 +2800,8 @@ class StrataEngine:
             try:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
                 self.proc.stdin.flush()
-            except OSError:
+            except (OSError, ValueError):                # the pipe is gone (or a stop closed it under this request,
+                #  PLAN-shutdown-inflight): the engine died (not the client)
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
             heard, stall = time.monotonic(), {}
             # how long a wait before the checks (the engine-wide stall watchdog, this request's own quiet): 10 s, or
@@ -2823,7 +2834,7 @@ class StrataEngine:
                         try:
                             self.proc.stdin.write(f"STOP {rid}\n")
                             self.proc.stdin.flush()
-                        except OSError:
+                        except (OSError, ValueError):     # (a stop closed the pipe under this request: nothing to stop)
                             pass
                         done = True                        # nothing of its own to drain: later lines are dropped
                         raise ValueError(f"the engine never answered this request ({quiet:.0f} s without a line of "
@@ -2903,7 +2914,7 @@ class StrataEngine:
                     try:
                         self.proc.stdin.write(f"STOP {rid}\n")
                         self.proc.stdin.flush()
-                    except OSError:
+                    except (OSError, ValueError):             # (a stop closed the pipe under this request: nothing to stop)
                         pass
                 # The drain is bounded: an engine that does not honour the STOP (or whose DONE for this rid was
                 # already dropped) left this loop waiting for a line that never came, holding the request's place in
@@ -2952,7 +2963,7 @@ class StrataEngine:
             else:
                 self.proc.stdin.write("PAUSE keep\n" if keep else "PAUSE\n")
             self.proc.stdin.flush()
-        except OSError:
+        except (OSError, ValueError):                     # (a stop closed the pipe under this request: nothing to pause)
             pass
 
     def stop(self):
@@ -2961,7 +2972,7 @@ class StrataEngine:
             try:
                 self.proc.stdin.write("STOP\n")
                 self.proc.stdin.flush()
-            except OSError:
+            except (OSError, ValueError):                 # (a stop closed the pipe already: nothing to stop)
                 pass
 
     def close(self):
@@ -3576,6 +3587,32 @@ def ik2_lt_store(cfg: dict) -> Path | None:
     return path
 
 
+def legacy_env_names(cfg: dict) -> list:
+    """A config's "env" keys the engines no longer read under those names: every key that is NOT SAGUARO_-prefixed
+    whose SAGUARO_<key> form is a switch the engines do read (ENGINE_ENV_SWITCHES, generated from the source -
+    serve/env_switches.py).  A pre-1.3.2 config (mangonel's DeepSeek hand configs: 25 / 10 keys DS4_*) kept working
+    with every such switch silently OFF - DeepSeek's load went 43 s -> 18.6 min (DS4_COPY_DIRECT ignored).  Keys of
+    neither kind (CUDA_*, HIP_*, OMP_*, ...) are not these, nor are the old MAYA_* / STRATA_* names
+    (tools/saguaro/migrate_configs.py's).  Sorted, for the one start line's list."""
+    e = cfg.get("env")
+    if not isinstance(e, dict):
+        return []
+    return sorted(str(k) for k in e
+                  if not str(k).startswith("SAGUARO_") and "SAGUARO_" + str(k) in ENGINE_ENV_SWITCHES)
+
+
+def legacy_env_names_note(cfg: dict) -> str | None:
+    """The ONE loud start line for a config whose "env" carries old setting names (legacy_env_names): every key and
+    its new name, and the tool that renames them.  The text to print, else None.  Message only."""
+    old = legacy_env_names(cfg)
+    if not old:
+        return None
+    name = cfg.get("model_name") or Path(str(cfg.get("exe") or "")).stem or "this config"
+    pairs = ", ".join(f"{k} -> SAGUARO_{k}" for k in old)
+    return (f"[saguaro] config {name}: {len(old)} settings use old names the engine ignores: {pairs} "
+            "(rename them; tools/migrate_env_names.py <config> does it, keeping a .bak)")
+
+
 def child_env(cfg: dict) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
@@ -3586,11 +3623,19 @@ def child_env(cfg: dict) -> dict:
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     # engine settings the config carries (AMD: the GEMM tuning table): each setting has one name (issue #686)
-    for k, v in (cfg.get("env") or {}).items():
+    cfg_env = cfg.get("env") or {}
+    for k, v in cfg_env.items():
         env[str(k)] = str(v)
-    # DeepSeek's / Hy4's bare DS4_X / HY4_X (before 1.3.x): the engines read only SAGUARO_DS4_X / SAGUARO_HY4_X now -
-    # say so instead of dropping them silently (saguaro.py's start rewrites a config's; this catches the shell's too)
-    for k in [k for k in env if re.fullmatch(r"(?:DS4|HY4)_[A-Z0-9_]+", k)]:
+    # Old setting names the engines no longer read (a pre-1.3.2 config's env: the engines read only SAGUARO_*
+    # since): ONE loud start line per config naming every key and its new name, instead of the setting going
+    # silently OFF (legacy_env_names_note; tools/migrate_env_names.py renames them)
+    if note := legacy_env_names_note(cfg):
+        print(note, flush=True)
+    # DeepSeek's / Hy4's bare DS4_X / HY4_X the start line above does not name (from the shell, or a name whose
+    # SAGUARO_ form is gone for good): the engines read only SAGUARO_DS4_X / SAGUARO_HY4_X now - say so instead of
+    # dropping them silently (saguaro.py's start rewrites a config's)
+    covered = set(legacy_env_names(cfg))
+    for k in [k for k in env if re.fullmatch(r"(?:DS4|HY4)_[A-Z0-9_]+", k) and k not in covered]:
         print(f"[saguaro] NOTE: {k} is not read any more: the engine reads SAGUARO_{k}"
               + (" (set too, that value is used)" if "SAGUARO_" + k in env else ""), file=sys.stderr, flush=True)
     # Hy4-flash: what its engine measures once on this PC (the CPU lane's 4-bit copies, the prompt route's rates,
@@ -8210,6 +8255,12 @@ class Service:
                                           "was cut there (not the token limit)") from e
                     else:
                         finish = "error"
+                        if self.stopping:                 # (PLAN-shutdown-inflight: the server's own stop ended this
+                            #  request - its engine pipe closed under it, or the engine's last word came with the
+                            #  STOP/QUIT: an end the server chose, said as one, never a 400 carrying the text)
+                            print(f"[saguaro] a request ended: {self.stop_why or 'the server is shutting down'}"
+                                  f" (the engine's last word: {e})", flush=True)
+                            raise EngineStopped(f"stopped: {self.stop_why or 'the server is shutting down'}") from e
                         print(f"[saguaro] the engine reported an error: {e}", flush=True)
                         if getattr(e, "body", None):                    # (a malformed tool call: the whole of it, #613)
                             print(f"[saguaro] the malformed tool call, whole ({len(e.body)} characters): {e.body!r}", flush=True)
@@ -9216,7 +9267,12 @@ def make_handler(svc: Service):
                 self._json(404, {"error": {"message": "model not found"}})
                 return
             if op == "unload":
-                state = svc.unload()
+                from serve import qfn_engine as QE          # (lazy, as everywhere else in this file)
+                try:
+                    state = svc.unload()
+                except QE.EngineStuck as e:                 # the engine is still releasing GPU/RAM - on Windows a
+                    self._json(503, {"error": {"message": str(e)}})   #  child stuck in ExitProcess holds the card:
+                    return                                  #  a 503 that says so, never a dropped connection
                 if state == "busy":
                     self._json(409, {"error": {"message": "a request is running or waiting; unload when idle"}})
                 elif state == "unsupported":
@@ -9296,6 +9352,7 @@ def make_handler(svc: Service):
                 self._json(200, {"pull": svc.pull_slot().snapshot()})
 
         def _mapi_post(self, path: str):
+            from serve import qfn_engine as QE          # (lazy, as everywhere else in this file)
             try:
                 req = self._mapi_json()
                 if path == "/api/show":
@@ -9326,6 +9383,10 @@ def make_handler(svc: Service):
                 if self.answer_started:
                     raise
                 self._json(400, {"error": str(e)})
+            except QE.EngineStuck as e:                 # the engine is still releasing GPU/RAM - on Windows a
+                if self.answer_started:                 #  child stuck in ExitProcess holds the card: a 503 that
+                    raise                              #  says so, never a dropped connection (as /models/unload's
+                self._json(503, {"error": str(e)})      #  own handler answers the unload behind keep_alive 0)
 
         def _mapi_delete(self, req: dict):
             name = req.get("model") or req.get("name")
@@ -10037,6 +10098,22 @@ def make_handler(svc: Service):
                 return
             self._json(code, {"error": {"type": kind, "message": message}})
 
+        def _shutdown_503(self, message):
+            """The server is stopping (PLAN-shutdown-inflight): a request its stop cut - or one still waiting - gets
+            a 503 that says so, with a Retry-After the client may honour against the next start.  Never a 400:
+            nothing was wrong with the request.  Once an answer has begun (a stream), only the log has it, as _fail."""
+            if self.answer_started:
+                print(f"[saguaro] request ended by the stop: {message}", file=sys.stderr, flush=True)
+                self.close_connection = True
+                return
+            body = json.dumps({"error": {"type": "server_error", "message": message}}).encode()
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", "5")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self):
             if not self._authorized() or self._foreign_page():
                 return
@@ -10226,10 +10303,22 @@ def make_handler(svc: Service):
             except ValueError as e:                          # (a ContextOverflow with its code: #432)
                 if self.answer_started:
                     self._fail(400, "invalid_request_error", str(e))
+                elif svc.stopping and not isinstance(e, ContextOverflow):
+                    # (PLAN-shutdown-inflight: the server's stop ended this request - its engine pipe closed under
+                    #  it, or the engine's last word came with the STOP/QUIT: a 503 the client may retry, and the
+                    #  reason in the log - never a 400 carrying the exception's text)
+                    print(f"[saguaro] a request ended by the stop ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+                    self._shutdown_503(svc.stop_why or "the server is shutting down")
                 else:
                     self._json(400, error_body(e))
             except EngineDied as e:
-                self._fail(503, "server_error", f"{e}; the next request restarts it")
+                if svc.stopping:
+                    # (the server's own stop cut it - EngineStopped - or its engine pipe closed under it: a 503 that
+                    #  says the server is shutting down, with a Retry-After; not "; the next request restarts it",
+                    #  for here there is no next request)
+                    self._shutdown_503(str(e))
+                else:
+                    self._fail(503, "server_error", f"{e}; the next request restarts it")
             except (KeyError, TypeError, AttributeError, IndexError) as e:
                 # a field of the wrong shape (Strata: a 400 with the traceback in the log, not a dropped connection)
                 traceback.print_exc()
@@ -10620,7 +10709,9 @@ def make_handler(svc: Service):
                 cancel.set()                                 # client went away: stop the engine
                 chunks.close()
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
-                err = {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}}
+                # (PLAN-shutdown-inflight: the server's stop cut it - no "the next request restarts it" for that)
+                why = str(e) if svc.stopping else f"{e}; the next request restarts it"
+                err = {"error": {"type": "server_error", "message": why}}
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
@@ -10712,7 +10803,9 @@ def make_handler(svc: Service):
                 cancel.set()
                 events.close()
             except EngineDied as e:                          # mid-stream: Anthropic's error event
-                err = {"type": "error", "error": {"type": "api_error", "message": f"{e}; the next request restarts it"}}
+                # (PLAN-shutdown-inflight: the server's stop cut it - no "the next request restarts it" for that)
+                why = str(e) if svc.stopping else f"{e}; the next request restarts it"
+                err = {"type": "error", "error": {"type": "api_error", "message": why}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}

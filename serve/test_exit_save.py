@@ -5,13 +5,18 @@
 from __future__ import annotations
 
 import io
+import os
 import subprocess
+import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
 from serve import qfn_engine as QE
+from serve import test_models as TM        # (the Served harness: the real server on the mock engine, no GPU)
+import serve.server as SV                  # (the line driver: finding 2's guard)
 
 
 class Budget(unittest.TestCase):
@@ -117,8 +122,86 @@ class FakeProc:
 
 def engine(proc):
     e = QE.StrataEngine.__new__(QE.StrataEngine)
-    e.proc, e.pump, e.log = proc, None, None
+    e.proc, e.pump, e.err_pump, e.log = proc, None, None, None
     return e
+
+
+class BlockedStdout:
+    """A pipe a reader thread stays blocked on - the Windows zombie shape (the engine is gone, a helper child that
+    inherited the write end holds the pipe): readline waits until the gate is set, close() is recorded."""
+
+    def __init__(self):
+        self.gate = threading.Event()
+        self.was_closed = False
+
+    def readline(self):
+        self.gate.wait()
+        return ""
+
+    def close(self):
+        self.was_closed = True
+
+
+class TrackedStdout(io.StringIO):
+    def __init__(self, text=""):
+        super().__init__(text)
+        self.was_closed = False
+
+    def close(self):
+        self.was_closed = True
+        super().close()
+
+
+class FakeLog:
+    def __init__(self):
+        self.was_closed = False
+
+    def write(self, s):
+        return len(s)
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.was_closed = True
+
+
+class RefusedKillProc(FakeProc):
+    """Windows: TerminateProcess raises PermissionError (WinError 5) when the child is stuck in ExitProcess - but
+    this one ends a moment later anyway (reap_s after the refused kill)."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.kills = 0
+
+    def kill(self):
+        self.kills += 1
+        self.t_kill = time.monotonic()
+        raise PermissionError(5, "Access is denied")
+
+
+class ZombieProc(RefusedKillProc):
+    """The child will not end: the kill is refused and poll() keeps saying it runs."""
+
+    def poll(self):
+        return None
+
+
+class StubProc:
+    """restart()'s guard: an engine either still running (wait raises at once, poll says so) or gone."""
+
+    def __init__(self, alive):
+        self.alive, self.pid, self.returncode = alive, 424242, None
+        self.stdout = []                      # _ready_pump: an instant EOF
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def wait(self, timeout=None):
+        if self.alive:
+            raise subprocess.TimeoutExpired("engine", timeout)
+        self.returncode = 0
+        return 0
 
 
 class Close(unittest.TestCase):
@@ -170,6 +253,234 @@ class Close(unittest.TestCase):
         self.assertIsInstance(err, QE.EngineStuck)
         self.assertIn("still runs", out)
         self.assertNotIn("Traceback", out)
+
+    # -- the Windows shutdown-deadlock class (upstream basalt 720f7f35c / c9b7991e5) --------------------------
+
+    def test_a_live_pump_keeps_its_pipe_and_the_log(self):
+        # the engine is gone (poll says so) but the pump thread still blocks on stdout - a Windows helper child
+        # holds the pipe's write end.  Closing stdout under the blocked reader hangs the close: it is left to
+        # the thread, and so is the log its ERR lines would write to
+        proc = FakeProc()
+        proc.returncode = 0                       # ended: close() goes straight to the cleanup
+        out, log = BlockedStdout(), FakeLog()
+        proc.stdout = out
+        e = engine(proc)
+        e.log = log
+        pump = threading.Thread(target=lambda: list(iter(out.readline, "")), daemon=True)
+        e.pump = pump
+        pump.start()
+        self.addCleanup(pump.join, 5)             # (LIFO: the gate goes first, then the join)
+        self.addCleanup(out.gate.set)
+        _out, err = self.run_close(e)
+        self.assertIsNone(err)
+        self.assertFalse(out.was_closed)
+        self.assertFalse(log.was_closed)
+        self.assertIsNone(e.proc)
+        self.assertTrue(e.ended)
+
+    def test_a_finished_pump_lets_the_streams_go(self):
+        proc = FakeProc()
+        proc.returncode = 0
+        out = TrackedStdout("DONE 2 3 1.0 1.0 stop 0 0 0 0 0\n")
+        proc.stdout = out
+        e = engine(proc)
+        e.log = FakeLog()
+        pump = threading.Thread(target=lambda: list(proc.stdout), daemon=True)
+        e.pump = pump
+        pump.start()
+        pump.join(5)
+        _out, err = self.run_close(e)
+        self.assertIsNone(err)
+        self.assertTrue(out.was_closed)
+        self.assertTrue(e.log.was_closed)
+        self.assertIsNone(e.proc)
+
+    def test_a_live_err_pump_keeps_the_log(self):
+        # the stderr copy thread (piped logs) still blocks: the log stays for it, stdout (no pump) goes
+        proc = FakeProc()
+        proc.returncode = 0
+        out = TrackedStdout("")
+        proc.stdout = out
+        e = engine(proc)
+        e.log = FakeLog()
+        err_stream = BlockedStdout()
+        err = threading.Thread(target=lambda: list(iter(err_stream.readline, "")), daemon=True)
+        e.err_pump = err
+        err.start()
+        self.addCleanup(err.join, 5)
+        self.addCleanup(err_stream.gate.set)
+        _out, err2 = self.run_close(e)
+        self.assertIsNone(err2)
+        self.assertTrue(out.was_closed)
+        self.assertFalse(e.log.was_closed)
+        self.assertIsNone(e.proc)
+
+    def test_a_refused_kill_is_waited_for(self):
+        # TerminateProcess refused (WinError 5, a child stuck in ExitProcess) - but the child ends anyway:
+        # the wait runs and close() succeeds (upstream basalt c9b7991e5)
+        proc = RefusedKillProc(quit_s=None, reap_s=0.1)
+        e = engine(proc)
+        out, err = self.run_close(e)
+        self.assertIsNone(err)
+        self.assertEqual(proc.kills, 1)
+        self.assertIn("killed and reaped", out)
+        self.assertIsNone(e.proc)
+
+    def test_a_refused_kill_that_never_ends_is_engine_stuck(self):
+        # the old shape returned here as a success while the zombie held the GPU - the next request would
+        # have spawned a second engine beside it
+        proc = ZombieProc(quit_s=None)
+        e = engine(proc)
+        out, err = self.run_close(e)
+        self.assertIsInstance(err, QE.EngineStuck)
+        self.assertEqual(proc.kills, 1)
+        self.assertIsNotNone(e.proc)              # not cleaned up: it is still running
+
+
+class StartGuard(unittest.TestCase):
+    """A start whose engine is STILL running never spawns another one beside it (upstream basalt c9b7991e5)."""
+
+    def test_init_raises_when_the_engine_will_not_end(self):
+        e = QE.StrataEngine.__new__(QE.StrataEngine)
+        proc = StubProc(alive=True)
+        with mock.patch.object(QE, "popen", return_value=proc) as spawn, \
+                mock.patch.object(QE, "end_leftover_engines"), \
+                redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(QE.EngineStuck) as ctx:
+                QE.StrataEngine("fake/saguaro-qfn", [])
+        self.assertEqual(spawn.call_count, 1)     # no retry beside the running engine
+        self.assertIn("still releasing GPU/RAM", str(ctx.exception))
+
+    def test_restart_raises_instead_of_trying_again(self):
+        e = QE.StrataEngine.__new__(QE.StrataEngine)
+        e.proc, e.pump, e.err_pump, e.log = StubProc(alive=True), None, None, None
+        e.info, e.max_context, e.spawn = {}, 0, ("fake/saguaro-qfn", [])
+        with mock.patch.object(QE.StrataEngine, "close", return_value=None), \
+                mock.patch.object(QE.StrataEngine, "__init__", side_effect=QE.EngineDied("boom")) as init, \
+                mock.patch.object(QE.StrataEngine, "RESTART_RETRY_S", 0.01), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaises(QE.EngineStuck):
+                e.restart(tries=2)
+        self.assertEqual(init.call_count, 1)      # the second start never happened
+
+    def test_restart_tries_again_when_the_engine_is_gone(self):
+        e = QE.StrataEngine.__new__(QE.StrataEngine)
+        e.proc, e.pump, e.err_pump, e.log = StubProc(alive=False), None, None, None
+        e.info, e.max_context, e.spawn = {}, 0, ("fake/saguaro-qfn", [])
+        with mock.patch.object(QE.StrataEngine, "close", return_value=None), \
+                mock.patch.object(QE.StrataEngine, "__init__",
+                                 side_effect=[QE.EngineDied("boom"), None]) as init, \
+                mock.patch.object(QE.StrataEngine, "RESTART_RETRY_S", 0.01), \
+                redirect_stdout(io.StringIO()):
+            e.restart(tries=3)
+        self.assertEqual(init.call_count, 2)
+
+
+class LineRestartGuard(unittest.TestCase):
+    """The line driver's restart (server.py's StrataEngine): an engine that is STILL running after the kill and
+    the wait - Windows' refused TerminateProcess (WinError 5) on a child stuck in ExitProcess - never gets a
+    second engine spawned beside it (REVIEW-RESULT finding 2; the shape c9b7991e5 guards, StartGuard's QFN
+    counterpart)."""
+
+    class Proc(StubProc):
+        def kill(self):        # the line driver's restart kills the old engine itself (QFN's kills in close())
+            pass
+
+    def engine(self):
+        e = SV.StrataEngine.__new__(SV.StrataEngine)
+        e.info, e.max_context, e.spawn = {}, 0, ("fake/saguaro-glm", [])
+        e._routes, e._routes_lock, e._sent, e._rids = {}, threading.Lock(), {}, None
+        e.ended = e.stalled = True
+        return e
+
+    def test_restart_raises_when_the_engine_will_not_end(self):
+        e = self.engine()
+        e.proc = self.Proc(alive=True)
+        with redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(SV.EngineDied) as ctx:
+                e.restart()
+        self.assertIn("still releasing GPU/RAM", str(ctx.exception))
+        self.assertNotIn("Traceback", out)
+
+    def test_restart_starts_again_when_the_engine_is_gone(self):
+        e = self.engine()
+        e.proc = self.Proc(alive=False)
+        with mock.patch.object(SV, "wait_gpu_release") as gpu, \
+                mock.patch.object(SV.StrataEngine, "__init__", return_value=None) as init, \
+                redirect_stdout(io.StringIO()):
+            e.restart()
+        self.assertEqual(init.call_count, 1)          # (the normal path: kill, wait, start again)
+        gpu.assert_called_once_with(e.proc.pid)
+
+
+class FailedStartLog(unittest.TestCase):
+    """REVIEW-RESULT nit 3: __init__'s failed-start path gated its log close on ready_pump - but the log's only
+    writer there is err_pump (the stderr copy; ready_pump only queues lines, and its session notes never touch
+    the log).  The log now goes when err_pump has ended - so the failed engine's last stderr lines reach the log
+    the crash diagnostics read (start_log_tail / start_failure_hint) - and stays for it while it lives, as
+    close() does; a ready_pump still blocked no longer keeps the log open across the retry recursion's new start."""
+
+    class Proc:
+        """The engine exited before READY: poll says so, its stdout an instant EOF, its stderr as given."""
+
+        def __init__(self, stderr):
+            self.stderr, self.stdin = stderr, io.StringIO()
+            self.stdout, self.pid, self.returncode = TrackedStdout(""), 424242, 1
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    def run_failed_start(self, stderr):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "engine.log")
+            with mock.patch.object(QE.logctx, "ENABLED", True), \
+                    mock.patch.object(QE, "popen", return_value=self.Proc(stderr)), \
+                    mock.patch.object(QE, "end_leftover_engines"), \
+                    mock.patch.object(QE, "transient_start_failure", return_value=False), \
+                    mock.patch.object(QE.logctx.StampedLog, "close") as log_close, \
+                    redirect_stdout(io.StringIO()):
+                with self.assertRaises(QE.EngineDied):
+                    QE.StrataEngine("fake/saguaro-qfn", [], log=log)
+            return log_close
+
+    def test_a_live_err_pump_keeps_the_log(self):
+        # the stderr copier still blocks (Windows: a helper child holds the write end): the log stays for it,
+        # its lines still landing - the old code closed it under the thread, dropping exactly those lines
+        stream = BlockedStdout()
+        self.addCleanup(stream.gate.set)
+        self.run_failed_start(stream).assert_not_called()
+
+    def test_a_finished_err_pump_lets_the_log_go(self):
+        self.run_failed_start(io.StringIO("")).assert_called_once()
+
+
+class UnloadStuck(TM.Served):
+    """An unload that finds the engine still releasing GPU/RAM (Windows: a child stuck in ExitProcess holds the
+    card) answers 503 with the one line at BOTH unload call sites - /models/unload's, and the Ollama /api's
+    keep_alive 0 behind it - never a dropped connection (REVIEW-RESULT finding 1's twin sites, nit 5)."""
+
+    def setUp(self):
+        super().setUp()
+        self.svc.model_management = True
+        self.stuck = QE.EngineStuck("Strata is still releasing GPU/RAM; retry unloading after it exits")
+
+    def test_models_unload_answers_503(self):
+        with mock.patch.object(self.svc, "unload", side_effect=self.stuck):
+            s, b = self.req("POST", "/models/unload", {})
+        self.assertEqual(s, 503)
+        self.assertIn("still releasing GPU/RAM", b["error"]["message"])
+
+    def test_ollama_keep_alive_zero_answers_503(self):
+        with mock.patch.object(self.svc, "unload", side_effect=self.stuck):
+            s, b = self.req("POST", "/api/chat", {"messages": [], "keep_alive": 0})
+        self.assertEqual(s, 503)
+        self.assertIn("still releasing GPU/RAM", b["error"])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@
 #include "maya/kernels/elementwise.hpp"
 #include "maya/kernels/quantize_act.hpp"
 #include "maya/kernels/s2_expert_grouped.hpp"
+#include "maya/platform/host_ram.hpp"
 
 #include <cuda_runtime.h>
 
@@ -170,43 +171,6 @@ const uint8_t* cache_complement_blob_or_fallback(
 namespace {
 constexpr uint64_t kPinnedMemoryHeadroom = 8ull << 30;
 
-#if defined(__linux__)
-bool read_cgroup_memory_stat(const std::filesystem::path& path, uint64_t current,
-                             detail::CgroupMemoryStat& stat) {
-    std::ifstream input(path / "memory.stat");
-    if (!input) return false;
-
-    bool inactive_file = false, file_dirty = false, file_writeback = false;
-    std::string line;
-    while (std::getline(input, line)) {
-        std::istringstream fields(line);
-        std::string key;
-        uint64_t value = 0;
-        if (!(fields >> key >> value)) return false;
-        fields >> std::ws;
-        if (!fields.eof()) return false;
-
-        if (key == "inactive_file") {
-            if (inactive_file) return false;
-            inactive_file = true;
-            stat.inactive_file = value;
-        } else if (key == "file_dirty") {
-            if (file_dirty) return false;
-            file_dirty = true;
-            stat.file_dirty = value;
-        } else if (key == "file_writeback") {
-            if (file_writeback) return false;
-            file_writeback = true;
-            stat.file_writeback = value;
-        }
-    }
-    if (!input.eof() || !inactive_file || !file_dirty || !file_writeback) return false;
-    stat.current = current;
-    stat.valid = true;
-    return true;
-}
-#endif
-
 bool available_memory_bytes(uint64_t& bytes) {
 #if defined(_WIN32)
     MEMORYSTATUSEX status{};
@@ -227,42 +191,12 @@ bool available_memory_bytes(uint64_t& bytes) {
             value <= std::numeric_limits<uint64_t>::max() / 1024) bytes = value * 1024;
     }
     if (bytes == 0) return false;
-    // Account for the tightest cgroup-v2 ancestor limit when its normal mount is visible.
-    // This is a point-in-time guard, not a reservation against concurrent allocations.
-    std::ifstream groups("/proc/self/cgroup");
-    if (!groups) return false;
-    bool resolved_v2 = false;
-    while (std::getline(groups, line)) {
-        if (line.rfind("0::/", 0) != 0) continue;
-        const std::filesystem::path root("/sys/fs/cgroup");
-        auto path = (root / line.substr(4)).lexically_normal();
-        if (path.string().rfind(root.string(), 0) != 0 || !std::filesystem::is_directory(path)) return false;
-        resolved_v2 = true;
-        while (path.string().rfind(root.string(), 0) == 0) {
-            std::ifstream limit_file(path / "memory.max"), current_file(path / "memory.current");
-            std::string limit;
-            uint64_t current = 0;
-            const bool readable = bool(limit_file >> limit) && bool(current_file >> current);
-            // The host's root cgroup has no memory.max; ordinary child groups must expose their limits.
-            if (!readable && !(path == root && !std::filesystem::exists(path / "memory.max") &&
-                               std::filesystem::exists(path / "cgroup.controllers"))) return false;
-            if (readable && limit != "max") {
-                try {
-                    size_t consumed = 0;
-                    const uint64_t cap = std::stoull(limit, &consumed);
-                    if (consumed != limit.size()) return false;
-                    detail::CgroupMemoryStat stat;
-                    if (!read_cgroup_memory_stat(path, current, stat)) return false;
-                    uint64_t cgroup_available = 0;
-                    if (!detail::cgroup_available_bytes(cap, stat, cgroup_available)) return false;
-                    bytes = std::min(bytes, cgroup_available);
-                } catch (...) { return false; }
-            }
-            if (path == root) break;
-            path = path.parent_path();
-        }
-    }
-    return resolved_v2;
+    // Account for the cgroup limits above this process (port-cgroup-free-mem: maya::platform::host_ram.hpp, the
+    // one helper - v2 and v1, the group and each of its ancestors, the reclaimable file cache credited as the
+    // memory.stat reading here always was).  This is a point-in-time guard, not a reservation against concurrent
+    // allocations.
+    if (const auto room = maya::platform::cgroup_headroom_bytes({}, true); room && *room < bytes) bytes = *room;
+    return true;
 #else
     const long pages = sysconf(_SC_AVPHYS_PAGES);
     const long page_bytes = sysconf(_SC_PAGESIZE);

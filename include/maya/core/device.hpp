@@ -36,6 +36,15 @@ DeviceInfo device_info(int ordinal = 0);
 // Comma-separated HIP architectures compiled into the binary; empty on CUDA.
 const char* compiled_gpu_archs();
 
+// SAGUARO_CUDA_STACK_BYTES (CUDA builds): the per-thread kernel stack limit, in bytes, for device `ordinal` -
+// Strata PR 9092 + #8973's opt-in, ported.  The driver's default stands unless the variable names a positive
+// byte count; the limit is then raised on that device's context, once per device (later calls are cheap).  A
+// kernel whose compiled stack frame is larger than the limit fails at launch (an out-of-resources error), so
+// the value must be at or above the engine's largest frame - docs/SETTINGS.md names what the engines compile
+// to.  The limit changes no kernel's arithmetic: output bits are identical either way.  HIP and SYCL builds
+// have nothing to set here and say so once if the variable is set.
+void apply_stack_limit(int ordinal);
+
 class CudaError : public std::runtime_error {
 public:
     CudaError(const std::string& what, int code) : std::runtime_error(what), code_(code) {}

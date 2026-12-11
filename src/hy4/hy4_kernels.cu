@@ -5,6 +5,7 @@
 #include "hy4_lend.hpp"
 #include "maya/kernels/fresh_load.hpp"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
+#include "maya/kernels/q8_1_finite.hpp"
 #include "maya/kernels/rdna_wmma.hpp"
 
 #if !defined(MAYA_USE_HIP)
@@ -1038,12 +1039,15 @@ __global__ void kv_store_kernel(const float* __restrict__ kv, int kv_lora, int n
     for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) ss += x[i] * x[i];
     ss = block_sum(ss);
     const float r = 1.0f / sqrtf(ss / (float) kv_lora + eps);
-    for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) dst[i] = __float2half_rn(x[i] * r * w[i]);
+    // the values are held to the finite half range (basalt PR 1999): past fp16's max they would store inf, and one
+    // inf poisons every attention row that reads it
+    for (int i = threadIdx.x; i < kv_lora; i += blockDim.x)
+        dst[i] = __float2half_rn(maya::kernels::q8_1_finite(x[i] * r * w[i]));
     for (int i = threadIdx.x; i < n_rot / 2; i += blockDim.x) {
         float a = x[kv_lora + 2 * i], b = x[kv_lora + 2 * i + 1];
         rope_pair(a, b, (float) p, i, n_rot, base);
-        dst[kv_lora + 2 * i] = __float2half_rn(a);
-        dst[kv_lora + 2 * i + 1] = __float2half_rn(b);
+        dst[kv_lora + 2 * i] = __float2half_rn(maya::kernels::q8_1_finite(a));
+        dst[kv_lora + 2 * i + 1] = __float2half_rn(maya::kernels::q8_1_finite(b));
     }
     if (tag) kv_mirror(dst, host, row / 2, tag, slot, p, htag, hidx, hres);
 }
@@ -1076,16 +1080,19 @@ __global__ void kv_store_q8_kernel(const float* __restrict__ kv, int kv_lora, in
     const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
     __half* sc = (__half*) (dst + kv_lora);
     __half* rp = sc + kv_lora / 32;
-    for (int i = threadIdx.x; i < n_rot; i += blockDim.x) rp[i] = __float2half_rn(v[kv_lora + i]);
+    // the rotated part's values and the latent's scales are held to the finite half range (basalt PR 1999): past
+    // fp16's max the values would store inf, and a latent past ~8.3M would overflow its scale to inf
+    for (int i = threadIdx.x; i < n_rot; i += blockDim.x)
+        rp[i] = __float2half_rn(maya::kernels::q8_1_finite(v[kv_lora + i]));
     for (int b = wp; b < kv_lora / 32; b += nw) {
-        const float x0 = v[32 * b + lane];
+        const float x0 = maya::kernels::q8_1_finite(v[32 * b + lane]);
         float am = fabsf(x0);
         for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-        const __half dh = __float2half_rn(am / 127.0f);
-        const float d = __half2float(dh);
-        const int q = d > 0.0f ? max(-127, min(127, __float2int_rn(x0 / d))) : 0;
+        // the shared finite-scale quantization, as the GLM latent records' and kv_q8's writers run it
+        const maya::kernels::q8_group gs = maya::kernels::q8_group_quant(am);
+        const int q = gs.sf > 0.0f ? max(-gs.qcap, min(gs.qcap, __float2int_rn(x0 / gs.sf))) : 0;
         dst[32 * b + lane] = (uint8_t) (int8_t) q;
-        if (lane == 0) sc[b] = dh;
+        if (lane == 0) sc[b] = __ushort_as_half(gs.sbits);
     }
     for (int i = kv_lora + kv_lora / 16 + 2 * n_rot + threadIdx.x; i < rb; i += blockDim.x) dst[i] = 0;   // (its pad)
     if (tag) kv_mirror(dst, host, rb / 4, tag, slot, p, htag, hidx, hres);
@@ -1138,7 +1145,9 @@ __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__
                 const uint8_t* rp = (const uint8_t*) cache_v + (size_t) rows[r] * rb;
                 if (col < 256) {
                     const char2 qv = *(const char2*) (rp + 2 * col);
-                    const float d = __half2float(*(const __half*) (rp + 512 + 2 * (col >> 4)));
+                    // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+                    const float d0 = __half2float(*(const __half*) (rp + 512 + 2 * (col >> 4)));
+                    const float d = isfinite(d0) ? d0 : 0.0f;
                     tile[r][col] = __floats2half2_rn(d * (float) qv.x, d * (float) qv.y);
                 } else {
                     tile[r][col] = *(const __half2*) (rp + 544 + 4 * (col - 256));
@@ -1227,8 +1236,11 @@ __global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q,
                 const unsigned wd[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
                 for (int qd = 0; qd < 4; ++qd) {
-                    sc[r][hf * 8 + 2 * qd] = __half2float(__ushort_as_half((unsigned short) (wd[qd] & 0xffffu)));
-                    sc[r][hf * 8 + 2 * qd + 1] = __half2float(__ushort_as_half((unsigned short) (wd[qd] >> 16)));
+                    // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+                    const float s0 = __half2float(__ushort_as_half((unsigned short) (wd[qd] & 0xffffu)));
+                    const float s1 = __half2float(__ushort_as_half((unsigned short) (wd[qd] >> 16)));
+                    sc[r][hf * 8 + 2 * qd] = isfinite(s0) ? s0 : 0.0f;
+                    sc[r][hf * 8 + 2 * qd + 1] = isfinite(s1) ? s1 : 0.0f;
                 }
             }
             __syncthreads();
@@ -1413,7 +1425,9 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
             } else if (!Q8 || w >= 64) {
                 *dst = nx[k];
             } else {   // (attn_kernel's dequantization: d * q rounded to F16)
-                const float d = (float) __builtin_bit_cast(_Float16, (unsigned short) nx[k].z);
+                // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+                const float d0 = (float) __builtin_bit_cast(_Float16, (unsigned short) nx[k].z);
+                const float d = isfinite(d0) ? d0 : 0.0f;
                 const uint32_t b[2] = {nx[k].x, nx[k].y};
                 _Float16 o[8];
 #pragma unroll
@@ -1573,7 +1587,9 @@ __global__ void __launch_bounds__(256) attn_tc_kernel(const float* __restrict__ 
                 const uint8_t* rp = (const uint8_t*) cache_v + (size_t) row * rb;
                 if (w < 64) {   // (8 int8 values times their block's scale, rounded to F16 as attn2_kernel's)
                     const uint2 b = *(const uint2*) (rp + 8 * w);
-                    const float d = __half2float(__ushort_as_half(*(const uint16_t*) (rp + 512 + 2 * (w >> 2))));
+                    // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+                    const float d0 = __half2float(__ushort_as_half(*(const uint16_t*) (rp + 512 + 2 * (w >> 2))));
+                    const float d = isfinite(d0) ? d0 : 0.0f;
                     const uint32_t bw[2] = {b.x, b.y};
                     __half2 o[4];
 #pragma unroll
@@ -1762,7 +1778,9 @@ __global__ void __launch_bounds__(256) attn_flash_kernel(const float* __restrict
             const int i = tid + 256 * j, r = i / 72, w = i % 72;
             uint4 u = pre[j];
             if (Q8 && w < 64) {
-                const float d = __half2float(__ushort_as_half((uint16_t) u.z));
+                // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+                const float d0 = __half2float(__ushort_as_half((uint16_t) u.z));
+                const float d = isfinite(d0) ? d0 : 0.0f;
                 const uint32_t bw[2] = {u.x, u.y};
                 __half2 o[4];
 #pragma unroll
@@ -2480,7 +2498,9 @@ __global__ void kv_deq_kernel(const uint8_t* __restrict__ cache, int ring, int k
     const uint8_t* rp = (fh ? host : cache) + r * rb;
     if (2 * c < kv_lora) {
         const char2 qv = *(const char2*) (rp + 2 * c);
-        const float d = __half2float(*(const __half*) (rp + kv_lora + 2 * (c >> 4)));
+        // a group saved before the write clamp holds an inf scale: read it as 0, not as 0 * inf = NaN
+        const float d0 = __half2float(*(const __half*) (rp + kv_lora + 2 * (c >> 4)));
+        const float d = isfinite(d0) ? d0 : 0.0f;
         dst[i] = __floats2half2_rn(d * (float) qv.x, d * (float) qv.y);
     } else {
         dst[i] = *(const __half2*) (rp + kv_lora + kv_lora / 16 + 2 * (2 * c - kv_lora));

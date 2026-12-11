@@ -378,6 +378,12 @@ if(MAYA_BUILD_TESTS)
   add_executable(give_back_policy_test tests/give_back_policy_test.cpp)
   target_include_directories(give_back_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME give_back_policy_test COMMAND give_back_policy_test)
+  # port-cgroup-free-mem: the one RAM helper for the src/ engines' decisions - MemAvailable under the cgroup
+  # limits, v2 and v1, on fixture directories standing in for /proc and /sys/fs/cgroup (no GPU, no CUDA)
+  add_executable(host_ram_test tests/host_ram_test.cpp)
+  target_include_directories(host_ram_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(host_ram_test PRIVATE maya_warnings)
+  add_test(NAME host_ram_test COMMAND host_ram_test)
   # the X14 layer-major chunk grouping behind SAGUARO_DS4_READ_GROUP: the group order (a permutation of the run's
   # (chunk, layer) units for every size) and the byte maths (src/ds4/ds4_read_group.hpp; no GPU, no CUDA)
   add_executable(ds4_read_group_test tests/ds4_read_group_test.cpp)
@@ -426,6 +432,13 @@ if(MAYA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(bg_writer_test PRIVATE Threads::Threads)
   add_test(NAME bg_writer_test COMMAND bg_writer_test)
+  # the batch stall detector's policy and state (include/maya/program/stall_watch.hpp, PLAN-nhs-other-engines):
+  # the no-hard-stalls rule's port from QFN (saguaro/q1-no-hard-stalls) - the bar's parsing, the one-line-per-stall
+  # decision, the watch's arm/latch/reset (host code only, no GPU, no CUDA - as the tests above)
+  add_executable(stall_watch_test tests/stall_watch_test.cpp)
+  target_include_directories(stall_watch_test PRIVATE include)
+  target_link_libraries(stall_watch_test PRIVATE maya_warnings Threads::Threads)
+  add_test(NAME stall_watch_test COMMAND stall_watch_test)
   # maya-ds4's conversation slot table and its state rules (src/ds4/ds4_slots.hpp, bl11): ram -> writing -> disk,
   # take and drop while writing (claim), the cap loop's pick skipping a writing slot - against a real BgWriter
   # (host code only, no GPU, no CUDA - as the tests above)
@@ -1653,6 +1666,10 @@ int main() {
     # (the drafting window by the drafter's probability: the pure decision - the drafts' probabilities and the record
     #  of the judged give the width, no GPU)
     add_executable(ik2_conf_window_test tests/ik2_conf_window_test.cpp)
+    # (the Hopper prefill path's keep-or-off decision: the switch, the card, and the loaded image's own code as the
+    #  probe kernel reports it - fa_wgmma's rule, no GPU)
+    add_executable(ik2_wgmma_test tests/ik2_wgmma_test.cpp)
+    add_test(NAME ik2_wgmma_test COMMAND ik2_wgmma_test)
     if(NOT _ik2_hip)
     # (the offload path's exact lane: the GPU's rows against the CPU's forms bit for bit; the staging plan, the fetch)
     add_executable(ik2_off_test tests/ik2_off_test.cu ${_ik2_lane_sources})
@@ -2649,7 +2666,7 @@ endif()
 # ---- saguaro-qfn: Qwen3.8-Flash-Next's engine (engines/qfn, Strata's tree with its own CMake project - its targets share
 # names with this project's, so it builds as an external project) with the live QFN build's options (tools/qfn/build.sh;
 # the same compiler, flags, ggml checkout and kq-library types, so the same compiled code). Output in <build>/qfn:
-# saguaro-qfn (the strata target's OUTPUT_NAME - no renaming), libstrata_kq.so + libstrata_kq_tab.so (one set, loaded
+# saguaro-qfn (the strata target's OUTPUT_NAME - no renaming), libsaguaro_kq.so + libsaguaro_kq_tab.so (one set, loaded
 # from the binary's folder).
 option(SAGUARO_QFN "Build the QFN engine (engines/qfn) as saguaro-qfn" OFF)
 set(SAGUARO_QFN_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp" CACHE PATH "the llama.cpp checkout engines/qfn takes ggml from")
@@ -2726,7 +2743,7 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     list(APPEND _qfn_extra -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
                            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
   endif()
-  set(_qfn_build ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata strata_kq strata_kq_tab)
+  set(_qfn_build ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata saguaro_kq saguaro_kq_tab)
   if(_qfn_old AND NOT _qfn_new)
     list(JOIN _qfn_old "$<SEMICOLON>" _qfn_archs)
     set(_qfn_gen "${CMAKE_GENERATOR}")
@@ -2748,7 +2765,7 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     message(STATUS "Saguaro: saguaro-qfn for sm_${_qfn_new_archs} (this build's arch list)")
   endif()
   if(_qfn_gen MATCHES "Makefiles")   # (the outer make's jobserver: `cmake --build` would start a serial make)
-    set(_qfn_build $(MAKE) strata strata_kq strata_kq_tab)
+    set(_qfn_build $(MAKE) strata saguaro_kq saguaro_kq_tab)
   endif()
   if(_qfn_gen MATCHES "Ninja")
     set(_qfn_make_arg ${_qfn_make})

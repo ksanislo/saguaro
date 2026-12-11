@@ -11,7 +11,7 @@
 #                                         one for Pascal/Volta with the reason and where the 12.x toolkit lives)
 #   --arch <list>                         CMAKE_CUDA_ARCHITECTURES (default 75; e.g. 61 for a Tesla P40, 70 for a
 #                                         V100 - those need a CUDA 12.x toolkit, refused up front on CUDA 13)
-# Output: <dir>/qfn/saguaro-qfn, Qwen3.8-Flash-Next and Qwen4-35B-A3B in one binary (+ libstrata_kq.so, libstrata_kq_tab.so).  VISION=1 also builds the picture
+# Output: <dir>/qfn/saguaro-qfn, Qwen3.8-Flash-Next and Qwen4-35B-A3B in one binary (+ libsaguaro_kq.so, libsaguaro_kq_tab.so).  VISION=1 also builds the picture
 # reader (<dir>-vision/bin/vision-qfn).  The whole option set is tools/build.py's (--backend hip / metal too).
 set -eu
 R=$(cd "$(dirname "$0")/../.." && pwd)

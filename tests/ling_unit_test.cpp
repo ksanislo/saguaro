@@ -17,6 +17,8 @@
 //  14. bl14's push-then-evict-while-writing: the cache + BgWriter pattern at the header level (a fake write
 //      fn) - eviction while the write runs frees the cache's hold only, the over-budget point's job holds the
 //      only reference, a failed write drains ok=false (maya/program/bg_writer.hpp)
+//  15. evict-skip-saved's decision at the restore folder: the point's path is its identity (model key mixed
+//      with the tokens and the pictures' hashes), save_restore_file writes exactly it (ling_restore.hpp)
 #include "ling_conv_pick.hpp"
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
@@ -1335,6 +1337,65 @@ static void test_elastic_kv_reservation_per_conversation() {
     std::printf("PASS test_elastic_kv_reservation_per_conversation\n");
 }
 
+// evict-skip-saved at Ling's restore folder: the point's file name is its identity - the model key mixed
+// with the tokens and the pictures' hashes - so restore_point_path is what push_snap and the exit save
+// check for "already saved at its length" (QFN's SessionDir::already_saved's shape): the same tokens,
+// the same pictures and the same key are the same path (the file stands, no second write), and a longer
+// / shorter / different token list, different pictures or a different model key are another path (the
+// write proceeds).  And save_restore_file writes exactly that path, so the file the check finds is the
+// point's own.
+static void test_restore_point_saved_decision() {
+    namespace fs = std::filesystem;
+    const fs::path td = fs::temp_directory_path() / ("ling_rp_skip_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(td, ec);
+    fs::create_directories(td, ec);
+
+    const auto ex = make_test_expect(8192, 0);
+    const std::vector<int> toks{10, 20, 30, 40, 50, 60, 70, 80};
+    const auto sp = make_test_snap(ex, toks);
+    const uint64_t key = ling::sys::restore_snapshot_hash(sp, ex.key);
+    const std::string here = ling::sys::restore_point_path(td.string(), key);
+
+    // the same identity at the same length: the same path - a file there is the point, no second write
+    EXPECT(ling::sys::restore_point_path(td.string(), ling::sys::restore_snapshot_hash(sp, ex.key)) == here,
+           "the same point hashes to the same path");
+    // the conversation grew, was rewound, is another one's, carries other pictures, or runs under another
+    // model key: another path - the write proceeds
+    auto grew = sp;
+    grew.tokens.push_back(90);
+    EXPECT(ling::sys::restore_point_path(td.string(), ling::sys::restore_snapshot_hash(grew, ex.key)) != here,
+           "a longer point is another file");
+    auto shorter = sp;
+    shorter.tokens.resize(4);
+    EXPECT(ling::sys::restore_point_path(td.string(), ling::sys::restore_snapshot_hash(shorter, ex.key)) != here,
+           "a shorter point is another file");
+    auto other = sp;
+    other.tokens[3] = 41;
+    EXPECT(ling::sys::restore_point_path(td.string(), ling::sys::restore_snapshot_hash(other, ex.key)) != here,
+           "another conversation's tokens are another file");
+    auto pics = sp;
+    pics.pics[0].second = 0xDEADBEEF;
+    EXPECT(ling::sys::restore_point_path(td.string(), ling::sys::restore_snapshot_hash(pics, ex.key)) != here,
+           "other pictures are another file");
+    auto ex2 = ex;
+    ex2.key.model_id = "another-model.gguf";
+    EXPECT(ling::sys::restore_point_path(td.string(), ling::sys::restore_snapshot_hash(sp, ex2.key)) != here,
+           "another model's key is another file");
+
+    // save_restore_file writes exactly the path: the point on disk is found by the check, and reads back
+    std::string err;
+    EXPECT(ling::sys::save_restore_file(sp, ex, td.string(), 64ULL << 20, err), "save valid .lingrp: %s", err.c_str());
+    EXPECT(fs::exists(here), "the saved point stands at its path");
+    ling::sys::RestoreSnapshotData loaded;
+    std::string reason;
+    EXPECT(ling::sys::load_restore_file(fs::path(here), ex, loaded, reason), "the point reads back: %s", reason.c_str());
+    EXPECT(loaded.tokens == sp.tokens && loaded.pics == sp.pics, "the file is the point's own");
+
+    fs::remove_all(td, ec);
+    std::printf("PASS test_restore_point_saved_decision\n");
+}
+
 int main() {
     test_expert_slot_order_regression();
     test_restore_validation_and_model_keys();
@@ -1350,6 +1411,7 @@ int main() {
     test_serve_wire_control_lines();
     test_conv_pick_rule();
     test_deepest_prefix_snap_rule();
+    test_restore_point_saved_decision();
     test_push_evict_while_writing();
     test_elastic_kv_reservation_covers_drafter();
     test_hip_alloc_step();

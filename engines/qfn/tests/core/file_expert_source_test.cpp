@@ -645,31 +645,55 @@ void test_numa_slice_ranges() {
 
 void test_resident_memory_budget() {
     using strata::core::detail::clamp_resident_budget;
+    using strata::core::detail::tier_room;
     constexpr uint64_t GiB = 1ull << 30, margin = 256ull << 20, headroom = 4 * GiB;
     constexpr uint64_t unlimited = std::numeric_limits<uint64_t>::max();
+    // PLAN-qfn-ram-tier-overcommit: the tier's default room - the rule QFN uses for the PLE room (ple_auto.hpp:
+    // the room left is MemAvailable less the tier, the committed K/V and the plan's 4 GiB) turned around: the
+    // free RAM less the committed K/V and the headroom, saturating, never over the reading.
+    require(tier_room(20 * GiB, unlimited, 0, headroom) == 16 * GiB,
+            "the tier's room is the available less the headroom (no K/V committed)");
+    require(tier_room(20 * GiB, unlimited, 1 * GiB, headroom) == 15 * GiB,
+            "the committed K/V comes out of the tier's room (the PLE room rule, turned around)");
+    require(tier_room(20 * GiB, 10 * GiB, 1 * GiB, headroom) == 5 * GiB,
+            "the Windows commit capacity limits the room as the reading's min");
+    require(tier_room(5 * GiB, unlimited, 1 * GiB, headroom) == 0 &&
+            tier_room(3 * GiB, unlimited, 0, headroom) == 0,
+            "the room saturates at 0 when the K/V and the headroom cover (or pass) the reading");
+    require(tier_room(unlimited, unlimited, unlimited, headroom) == 0,
+            "the saturating addition does not wrap the room into all of it");
+    // the clamp: kv = 0 is the headroom-only room a NAMED budget is clamped by, as it was
     // #730: RAM can hold the requested cache, but Windows cannot commit it.
-    require(clamp_resident_budget(66 * GiB, 69 * GiB, 47 * GiB, headroom) == 43 * GiB - margin,
+    require(clamp_resident_budget(66 * GiB, 69 * GiB, 47 * GiB, 0, headroom) == 43 * GiB - margin,
             "a RAM budget exceeded available commit capacity");
-    require(clamp_resident_budget(66 * GiB, 47 * GiB, 69 * GiB, headroom) == 43 * GiB - margin,
+    require(clamp_resident_budget(66 * GiB, 47 * GiB, 69 * GiB, 0, headroom) == 43 * GiB - margin,
             "a RAM budget exceeded available physical memory");
-    require(clamp_resident_budget(40 * GiB, 69 * GiB, 47 * GiB, headroom) == 40 * GiB,
+    require(clamp_resident_budget(40 * GiB, 69 * GiB, 47 * GiB, 0, headroom) == 40 * GiB,
             "a smaller explicit budget was changed");
-    require(clamp_resident_budget(unlimited, 69 * GiB, 47 * GiB, headroom) == 43 * GiB - margin,
+    require(clamp_resident_budget(unlimited, 69 * GiB, 47 * GiB, 0, headroom) == 43 * GiB - margin,
             "the what-fits budget ignored commit capacity");
-    require(clamp_resident_budget(66 * GiB, 47 * GiB, unlimited, headroom) == 43 * GiB - margin,
+    require(clamp_resident_budget(66 * GiB, 47 * GiB, unlimited, 0, headroom) == 43 * GiB - margin,
             "a platform without a commit reading lost its RAM limit");
-    require(clamp_resident_budget(43 * GiB, 69 * GiB, 47 * GiB, headroom) == 43 * GiB,
+    require(clamp_resident_budget(43 * GiB, 69 * GiB, 47 * GiB, 0, headroom) == 43 * GiB,
             "a budget that exactly fits received the clamping margin");
-    require(clamp_resident_budget(66 * GiB, 69 * GiB, 0, headroom) == 0,
+    require(clamp_resident_budget(66 * GiB, 69 * GiB, 0, 0, headroom) == 0,
             "exhausted commit capacity was treated as unlimited");
-    require(clamp_resident_budget(66 * GiB, 0, 69 * GiB, headroom) == 0,
+    require(clamp_resident_budget(66 * GiB, 0, 69 * GiB, 0, headroom) == 0,
             "exhausted RAM produced a positive budget");
-    require(clamp_resident_budget(66 * GiB, 69 * GiB, headroom - 1, headroom) == 0 &&
-                clamp_resident_budget(66 * GiB, 69 * GiB, headroom, headroom) == 0,
+    require(clamp_resident_budget(66 * GiB, 69 * GiB, headroom - 1, 0, headroom) == 0 &&
+                clamp_resident_budget(66 * GiB, 69 * GiB, headroom, 0, headroom) == 0,
             "subtracting headroom underflowed");
-    require(clamp_resident_budget(66 * GiB, 69 * GiB, headroom + margin - 1, headroom) == 0 &&
-                clamp_resident_budget(66 * GiB, 69 * GiB, headroom + margin, headroom) == 0,
+    require(clamp_resident_budget(66 * GiB, 69 * GiB, headroom + margin - 1, 0, headroom) == 0 &&
+                clamp_resident_budget(66 * GiB, 69 * GiB, headroom + margin, 0, headroom) == 0,
             "subtracting the clamping margin underflowed");
+    // PLAN-qfn-ram-tier-overcommit: the what-fits sizing (the tier's default, no --resident-budget-gib) counts
+    // the committed K/V - the auto tier yields its room to the K/V, the same clamp the PLE decision counts with
+    require(clamp_resident_budget(unlimited, 20 * GiB, unlimited, 1 * GiB, headroom) == 15 * GiB - margin,
+            "the what-fits clamp sizes the auto tier to the room less the K/V and the clamp's margin");
+    require(clamp_resident_budget(unlimited, 20 * GiB, unlimited, 16 * GiB, headroom) == 0,
+            "a K/V past the room leaves the what-fits tier nothing");
+    require(clamp_resident_budget(15 * GiB - margin, 20 * GiB, unlimited, 1 * GiB, headroom) == 15 * GiB - margin,
+            "a what-fits budget that exactly fits the room less the K/V was unchanged");
 }
 
 void test_cgroup_memory_budget() {
