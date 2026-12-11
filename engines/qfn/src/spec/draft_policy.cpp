@@ -138,8 +138,9 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
-        // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
-        if (best_t < t_full && q >= 0.85 && stale(t_full)) p.t = t_full;
+        // a wider size measured only once or twice, or long ago, is measured again: one slow window (the experts of a
+        // text that has just begun are still on their way to the GPU) cannot price it out
+        if (best_t < t_full && q >= 0.85 && (cost_n_[bk_][t_full] < kProbes || stale(t_full))) p.t = t_full;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
@@ -155,7 +156,8 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     t = std::clamp(t, 1, kMaxT);
     if (round_ms > 0) {
         round_ms = clamp_sample(t, round_ms);
-        const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
+        // a running mean for the first samples; what a size cost long ago counts as much as this one round
+        const double alpha = stale(t) ? 0.5 : std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0));
         cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
@@ -263,7 +265,8 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
     if (burst_edit_) burst_streak_ = 0;   // burst-a: a chained window carries the MTP's drafts - the streak ends
     if (round_ms > 0) {
         round_ms = clamp_sample(t, round_ms);
-        const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
+        // a running mean for the first samples; what a size cost long ago counts as much as this one round
+        const double alpha = stale(t) ? 0.5 : std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0));
         cost_[bk_][t] = cost_n_[bk_][t] > 0 ? (1.0 - alpha) * cost_[bk_][t] + alpha * round_ms : round_ms;
         cost_n_[bk_][t] += 1.0;
         last_[bk_][t] = rounds_;
