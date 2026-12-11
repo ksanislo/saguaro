@@ -2110,12 +2110,38 @@ void MtpDrafter::live_prefetch_ple(int32_t tok) {
     live_pss_->ple.table->prefetch_rows(rows16);
 }
 #else
-// The Mac's batch slots draft nothing (the engine turns their drafters off at start).
-bool MtpDrafter::draft_launch(int, const int32_t*, int64_t, int, int, float, std::string& err) {
-    err = "mtp: the Mac's batch slots do not draft";
-    return false;
+// The Mac's draft is one synchronous round: the window reads its rows in place - the slot's own group in R_ (its
+// mtp_row0) and its own K/V (the window's sets are the slots', one each) - so there is nothing to wait for.  The
+// launch does the work and the poll reports it done, which is the two-part contract the pipelined slot groups ask
+// for.  A round longer than the caller asked for is truncated here: the cells past it are overwritten by the next
+// round, as draft()'s own rows are
+bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, int n_drafts, float min_p,
+                              std::string& err) {
+    if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+    if (live_) { err = "mtp: a draft is still in flight"; return false; }
+    live_tok_.assign((size_t) std::max(max_t_ - 1, 1), 0);
+    live_prob_.assign((size_t) std::max(max_t_ - 1, 1), 0.0f);
+    live_min_p_ = min_p;
+    live_t0_ = Clock::now();
+    int n = 0;
+    if (!draft(T, tokens, p, a, live_tok_.data(), err, live_prob_.data(), min_p, &n)) return false;
+    live_n_ = std::min(n, std::max(n_drafts, 0));
+    live_max_ = live_n_;
+    live_p_ = live_n_ > 0 ? live_prob_[(size_t) (live_n_ - 1)] : 1.0f;
+    live_ended_ = true;
+    live_ = true;
+    return true;
 }
-int MtpDrafter::draft_poll(int32_t*, int*, std::string&) { return 1; }
+
+int MtpDrafter::draft_poll(int32_t* drafts, int* n_drafts, std::string& err) {
+    if (!live_) return 1;
+    for (int j = 0; j < live_n_; ++j) drafts[j] = live_tok_[(size_t) j];
+    for (int j = live_n_; j < max_t_ - 1; ++j) drafts[j] = 0;
+    *n_drafts = live_n_;
+    sure_ = live_n_ > 0 && !chain_rule_ && live_p_ < live_min_p_ ? live_n_ - 1 : live_n_;
+    live_ = false;
+    return 1;
+}
 void MtpDrafter::live_prefetch_ple(int32_t) {}
 #endif
 

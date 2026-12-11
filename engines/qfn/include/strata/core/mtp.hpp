@@ -254,6 +254,10 @@ private:
     SessionState* live_pss_ = nullptr;
     int32_t live_ple_prev_[2] = {0, 0};
     bool live_ple_ = false;
+    // the Mac's round (draft_launch does the work in one synchronous draft(), draft_poll reports it): the drafts and
+    // their probabilities, held between the two
+    std::vector<int32_t> live_tok_;
+    std::vector<float> live_prob_;
     void live_prefetch_ple(int32_t tok);
     bool capture_step(int j, bool coupled, std::string& err);
     cudaGraphExec_t step_exec_[9] = {};
