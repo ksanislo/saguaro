@@ -15233,6 +15233,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
                                        " batch_groups=" + std::to_string(o.batch_groups) +
+                                       // 0: the slots draft nothing (a Mac): the server runs a lone request in the main context
+                                       " slot_drafts=" + std::to_string(batch_mtp ? 1 : 0) +
                                        // G10 (audit A1 "QFN: S"): slot_keepread=1 says this build keeps a batch read
                                        // a priority cut stopped IN ITS SLOT - the slot-admit machine's shape: the
                                        // part read stays in the slot, its BRA 0 says kept=<n>, and the next BGEN

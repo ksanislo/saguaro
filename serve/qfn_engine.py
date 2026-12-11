@@ -1130,6 +1130,11 @@ class StrataEngine:
         # INFO slot_keep=1 (SAGUARO_PIPED_MTP: a window holds live slots only): an idle slot keeps its conversation, so
         # pick_slot chooses by what the slots hold, as without pipelined groups
         self.slot_keep = bool(self.batch) and str(self.info.get("slot_keep") or "") == "1"
+        # INFO slot_drafts=0: the slots draft nothing.  Where the main context does, a request that runs alone belongs there
+        spec = self.info.get("spec")
+        self.lone_in_main = (bool(self.batch) and str(self.info.get("slot_drafts")) == "0" and
+                             str(self.info.get("mtp")) == "1" and str(self.info.get("slot_cache")) == "1" and
+                             isinstance(spec, int) and spec >= 2)
         self.slot_busy = [False] * self.batch
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
         # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
@@ -1155,7 +1160,7 @@ class StrataEngine:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.no_room = 0                            # requests no slot had memory for, waiting for one to end
-            self.solo_leg = None                        # the one of them (its cancel) that the main context answers
+            self.solo_leg = None                        # the request (its cancel) that the main context answers
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
@@ -2153,7 +2158,9 @@ class StrataEngine:
         (the one holding the prompt's start, else empty, else least recent), then the slot's own BT lines until
         BDONE.  A slot left alone decodes at solo speed in place, on its own sessions, so there is no solo-vs-slot split and no copy between the two homes
         either way.  The main context is the batch-admit fallback's emergency home only: an admission a slot could
-        not hold (BADM 0 ram / solo) goes on there while nothing else decodes.  Several requests run at once; the
+        not hold (BADM 0 ram / solo) goes on there while nothing else decodes.  Only an engine whose slots cannot draft
+        (lone_in_main) also answers a request there while it is alone, with its drafts: it moves to a slot when another
+        one comes, and back when it is left alone.  Several requests run at once; the
         control lines (prompt reading, admission) are taken one request at a time - and a long prompt read gives way
         at a chunk boundary to a waiting request with a much shorter prompt (#656: `BYIELD <slot>`; the part read
         waits in a slot and the read goes on after).  A consumer that stops early leaves the engine in step: an
@@ -2192,6 +2199,8 @@ class StrataEngine:
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                if not to_solo and self.lone_in_main:
+                    to_solo = self._claim_main(cancel)
                 if to_solo:             # (slots are taken with the control lines held: none can start behind this check)
                     with self.slot_cv:
                         to_solo = not any(self.slot_busy)
@@ -2201,7 +2210,8 @@ class StrataEngine:
                     to_solo = False
                     # the fallback's leg: the main context holds this conversation (the admission read it and
                     # made its first token; the slot refused it - no RAM / no VRAM), so it goes on here with the
-                    # solo path's full MTP chain.  Nothing else decodes (the fallback's own check), and a request
+                    # solo path's full MTP chain.  (lone_in_main: it starts here, or the engine copies it back from its
+                    # slot.)  Nothing else decodes (the fallback's own check), and a request
                     # arriving meanwhile steps the leg aside (BYIELD) or takes it over in a slot below.
                     head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -2469,6 +2479,7 @@ class StrataEngine:
                 if direct and cancel.is_set() and not stop_sent:   # (a BSTOP while it was queued may have come too late)
                     self._send(f"BSTOP {slot}")
                     stop_sent = True
+                to_main = False         # (lone_in_main) its BSTOP is out, to go on in the main context
                 while True:
                     try:
                         line = self.slot_q[slot].get(timeout=10.0)
@@ -2493,6 +2504,10 @@ class StrataEngine:
                                 stop_sent = True
                             continue
                         yield t
+                        if (self.lone_in_main and not stop_sent and not embeddings and t not in EOS_IDS and
+                                int(max_new) - len(out) >= self.TO_MAIN_MIN_LEFT and self._left_alone(slot)):
+                            self._send(f"BSTOP {slot}")
+                            to_main = stop_sent = True
                     elif line.startswith("BDONE "):
                         phase = "none"
                         f = line.split()
@@ -2504,6 +2519,22 @@ class StrataEngine:
                             raise_bad_finish(f[3])
                         if f[3:4] == ["ram"]:                    # no RAM: the slot keeps what it holds
                             raise_bad_finish("ram")
+                        left = int(max_new) - len(out)
+                        if to_main and f[3:4] == ["cancel"] and not cancel.is_set() and left > 0 and out[-1] not in EOS_IDS:
+                            # on in the main context (the engine copies the slot's state there), or in a slot again when
+                            # another request came meanwhile
+                            carry_leg(carry, self.last)
+                            if reused0 is None:
+                                reused0 = (self.last or {}).get("reused")
+                            self.slot_live[slot] = None
+                            self.slot_used[slot] = time.time()
+                            with self.slot_cv:
+                                self.slot_busy[slot] = False
+                                self.slot_claims.discard(slot)
+                                self.slot_cv.notify_all()
+                            slot, gen0, stop_sent = None, None, False
+                            prompt = list(ids) + out
+                            break
                         # (PLAN-solo-mode-flag: a slot left alone decodes at solo speed in place, so the request is never moved back to the solo path mid-reply)
                         return
         finally:
@@ -2594,6 +2625,22 @@ class StrataEngine:
                         self.slot_busy[slot] = False
                         self.slot_claims.discard(slot)
                         self.slot_cv.notify_all()
+
+    lone_in_main = False    # set at the engine's start (INFO slot_drafts=0)
+    TO_MAIN_MIN_LEFT = 32   # a request left alone in a slot moves only with this many tokens still allowed (max_tokens)
+
+    def _claim_main(self, cancel) -> bool:
+        """lone_in_main: the main context is this request's until _end_solo_leg, when it is the only one."""
+        with self.slot_cv:
+            if any(self.slot_busy) or self.waiting or self.admitting or self.no_room or self.solo_leg is not None:
+                return False
+            self.solo_leg = cancel
+            return True
+
+    def _left_alone(self, slot: int) -> bool:
+        with self.slot_cv:
+            return (not any(v for b, v in enumerate(self.slot_busy) if b != slot) and
+                    not (self.waiting or self.admitting or self.no_room))
 
     def _end_solo_leg(self, cancel) -> None:
         """The main context is done with this request (see _leave_slot): the next one that waits for room may go on."""
