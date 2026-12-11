@@ -21,6 +21,12 @@ batch_poll in src/core/verify.cpp, and window_graph_test - ported from Strata PR
 launching the wrong graph while a prompt borrows expert slots; MIT License, Copyright (c) the Strata contributors,
 as above).
 
+Strata #9295 (the Turing prompt path, engines/qfn): the prompt block scorer's per-call CTA range (scores_thread_br,
+SAGUARO_SCORES_THREAD_BR - qsa_select.cu) and the prompt attention's Turing conflict-free probability layout (Smem2T's
+p2 (even, odd) pairs and the rotated q.k partials - qsa_prompt_attn.cu) are ported from Strata (MIT License,
+Copyright (c) 2026 Strata contributors - https://github.com/Niko1221/Strata); the same bits as the code they replace,
+and qsa_scores_parity now covers the scorer's new small-context range.
+
 SSD expert page cache (engines/qfn's FileExpertSource - engines/qfn/src/core/expert_source.cpp - the generate
 engine's --ssd-expert-cache-mib / --ssd-expert-cache-headroom-mib / --drop-expert-pages, and the
 file_expert_source_test's cache test): ported from Basalt (https://github.com/jesdga95/basalt, MIT License,
