@@ -374,6 +374,13 @@ def engine_refusal(message: str) -> ValueError:
         return EngineOutOfVram(f"{VRAM_SHORT} - {message}")
     return ValueError(message)
 
+class ContextTooLong(ValueError):
+    """PLAN-room-wait-bound: a request no slot has memory for whose conversation cannot fit the engine's context even
+    with it to itself - waiting for room can never answer it.  A ValueError with the server's context_length_exceeded
+    code (#432's, serve/server.py's ContextOverflow), so the client is told the sizes and not kept waiting."""
+    code = "context_length_exceeded"
+
+
 def raise_bad_finish(finish) -> None:
     """The request's end the engine reported as a failure of its own: #879's non-finite logits, no VRAM, or no RAM."""
     if finish == "nonfinite":
@@ -1160,6 +1167,11 @@ class StrataEngine:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.no_room = 0                            # requests no slot had memory for, waiting for one to end
+            # PLAN-room-wait-bound: a request no slot has memory for must not wait for ever.  After ROOM_ELDER_TRIES
+            # refusals or ROOM_ELDER_WAIT_S seconds of waiting (whichever is first) it is an elder: new requests that
+            # have not started wait behind it, so the running ones end and it gets the main context.
+            self.room_elders: set = set()               # the elders (their cancels), waiting for the main context
+            self.room_blocked = 0                       # ... of the control-line waiters, those an elder holds back
             self.solo_leg = None                        # the request (its cancel) that the main context answers
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
@@ -2082,11 +2094,14 @@ class StrataEngine:
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (SAGUARO_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new]           # (length, arrival, ordered: SAGUARO_ADMIT_SHORT_FIRST)
+        entry = [plen, time.monotonic(), new, cancel]   # (length, arrival, ordered: SAGUARO_ADMIT_SHORT_FIRST,
+                                                        #  whose request: the room-wait bound's elders)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
         beat = time.monotonic()
+        behind = False                                  # PLAN-room-wait-bound: an elder waits for the main context
+                                                        #  and this request is not it: it waits behind the elder
         try:
             while True:
                 deadline = getattr(cancel, "_strata_queue_deadline", None)
@@ -2098,7 +2113,12 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    now_behind = bool(self.room_elders) and cancel not in self.room_elders
+                    if now_behind != behind:
+                        self.room_blocked += 1 if now_behind else -1
+                        behind = now_behind
+                    turn = (not behind
+                            and (after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1))
                     if turn and new and ADMIT_SHORT_FIRST > 0:
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
@@ -2128,6 +2148,8 @@ class StrataEngine:
                     yield None
         finally:
             with self.slot_cv:
+                if behind:
+                    self.room_blocked -= 1
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
@@ -2149,9 +2171,12 @@ class StrataEngine:
                                            e[1]))
 
     def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
+        (PLAN-room-wait-bound: one waiting behind an elder for the main context is not - it cannot go on anyway.)"""
         with self.slot_cv:
-            return any(e[0] * 2 <= plen for e in self.wait_lens)
+            def going_on(e):
+                return not (self.room_elders and len(e) > 3 and e[3] not in self.room_elders)
+            return any(e[0] * 2 <= plen for e in self.wait_lens if going_on(e))
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Every request goes to a slot from its first token (PLAN-solo-mode-flag): BGEN into a free slot
@@ -2189,6 +2214,9 @@ class StrataEngine:
         yields, refused = 0, 0
         to_solo = False     # a memory-refused admission (BADM 0 ram / solo) goes on in the solo session
         again = False       # ... or waited for room and tries a slot again
+        room_tries = 0      # PLAN-room-wait-bound: how many times a slot refused this request's memory ...
+        room_since = 0.0    # ... and when it first waited for room (after ROOM_ELDER_TRIES / ROOM_ELDER_WAIT_S
+                            # whichever is first, new requests wait behind it)
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # every request goes to a slot (BGEN) from its first token (PLAN-solo-mode-flag): the
@@ -2229,7 +2257,9 @@ class StrataEngine:
                     self._ctl_erred = False
                     def others():
                         with self.slot_cv:
-                            return self.waiting > self.no_room   # (one no slot could hold waits for this leg's end)
+                            return (self.waiting - self.room_blocked > self.no_room
+                                    )   # (one no slot could hold waits for this leg's end; one waiting behind an
+                                         #  elder for it waits for the leg too, PLAN-room-wait-bound)
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
@@ -2288,7 +2318,10 @@ class StrataEngine:
                             if deadline is not None and time.monotonic() >= deadline:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt)
+                                # PLAN-room-wait-bound: an elder waits for the main context and this request is not
+                                # it - a request that has not started waits behind the elder, even with a slot free
+                                behind = bool(self.room_elders) and cancel not in self.room_elders
+                                slot = None if behind else self.pick_slot(prompt)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2316,7 +2349,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt) is None:
+                                if self.pick_slot(prompt) is None or behind:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -2419,6 +2452,8 @@ class StrataEngine:
                         phase = "slot" if cont else "none"
                         direct = True
                         if cont:
+                            self._room_elder_leave(cancel)   # PLAN-room-wait-bound: answered in a slot now - the
+                            #                                 requests waiting behind it go on
                             self.last = adm["figures"]
                             # G10: the engine's own figure wins over the booked kept= (a slot taken over in the
                             #  meantime or a prompt read again from 0 must not leave the continue line of
@@ -2429,7 +2464,10 @@ class StrataEngine:
                         elif adm.get("why") in ("ram", "solo"):
                             # no slot memory for this prompt, nothing of it read: it waits for room
                             gone, slot, gen0, again = slot, None, None, True
-                            to_solo = yield from self._leave_slot(gone, adm["why"], cancel, left)
+                            room_tries += 1
+                            room_since = room_since or time.monotonic()
+                            to_solo = yield from self._leave_slot(gone, adm["why"], cancel, left,
+                                                                  room_tries, room_since, len(prompt))
                         elif adm.get("kept"):
                             # G10: the stopped read kept its part in this slot (`BRA 0 cancel kept=<n>`): book it as
                             # what the slot holds, so this prompt's next BGEN is routed back and continues the read.
@@ -2437,6 +2475,9 @@ class StrataEngine:
                         break
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     phase = "slot" if cont else "none"
+                    if cont:
+                        self._room_elder_leave(cancel)       # PLAN-room-wait-bound: answered in a slot now - the
+                        #                                    requests waiting behind it go on
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2458,7 +2499,10 @@ class StrataEngine:
                         holding = False
                         prompt, left = list(ids) + out, int(max_new) - len(out)
                         gone, slot, gen0, again = slot, None, None, True
-                        to_solo = yield from self._leave_slot(gone, adm_why, cancel, left)
+                        room_tries += 1
+                        room_since = room_since or time.monotonic()
+                        to_solo = yield from self._leave_slot(gone, adm_why, cancel, left,
+                                                              room_tries, room_since, len(prompt))
                         break
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         continue                            # gave way: again once the shorter request is in
@@ -2571,6 +2615,8 @@ class StrataEngine:
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
             self._end_solo_leg(cancel)
+            self._room_elder_leave(cancel)             # PLAN-room-wait-bound: whatever ended it, the requests
+            #                                          waiting behind it go on
             if holding:
                 self.ctl.release()
             if admit_wait:
@@ -2628,12 +2674,32 @@ class StrataEngine:
 
     lone_in_main = False    # set at the engine's start (INFO slot_drafts=0)
     TO_MAIN_MIN_LEFT = 32   # a request left alone in a slot moves only with this many tokens still allowed (max_tokens)
+    ROOM_ELDER_TRIES = 3      # PLAN-room-wait-bound: a request no slot has memory for becomes an elder after this
+    ROOM_ELDER_WAIT_S = 60.0  # many refusals, or after this long waiting for room - whichever is first
+
+    def _room_elder_set(self, cancel) -> None:
+        """PLAN-room-wait-bound: this request has waited for room long enough (or too many times): from now on new
+        requests that have not started wait behind it, so the running ones end and it gets the main context.
+        Idempotent; it leaves with _room_elder_leave when the request is answered or ends."""
+        with self.slot_cv:
+            if cancel not in self.room_elders:
+                self.room_elders.add(cancel)
+                self.slot_cv.notify_all()
+
+    def _room_elder_leave(self, cancel) -> None:
+        """This request is answered (in a slot or the main context) or has ended: the requests waiting behind it go on."""
+        with self.slot_cv:
+            if cancel in self.room_elders:
+                self.room_elders.discard(cancel)
+                self.slot_cv.notify_all()
 
     def _claim_main(self, cancel) -> bool:
         """lone_in_main: the main context is this request's until _end_solo_leg, when it is the only one."""
         with self.slot_cv:
             if any(self.slot_busy) or self.waiting or self.admitting or self.no_room or self.solo_leg is not None:
                 return False
+            if any(e is not cancel for e in self.room_elders):
+                return False                      # the room-wait bound: an elder waits for the main context
             self.solo_leg = cancel
             return True
 
@@ -2649,11 +2715,16 @@ class StrataEngine:
                 self.solo_leg = None
                 self.slot_cv.notify_all()
 
-    def _leave_slot(self, slot: int, why: str, cancel, left: int):
+    def _leave_slot(self, slot: int, why: str, cancel, left: int, tries: int = 0, since: float = 0.0, plen: int = 0):
         """A slot has no memory for its request: the slot is freed, and the request waits until another one ends - that
         gives its memory back - yielding None heartbeats.  Returns True when nothing else runs (it goes on in the main
-        context, one request at a time, until _end_solo_leg), else False (a slot is tried again).  Call it without the
-        control lines; the slot is the caller's no more."""
+        context, one request at a time, until _end_solo_leg), else False (a slot is tried again).  `tries`: how many
+        times a slot has refused this request's memory, `since`: when it first waited for room - after
+        ROOM_ELDER_TRIES refusals or ROOM_ELDER_WAIT_S seconds (whichever is first) the request becomes an elder: new
+        requests that have not started wait behind it (_room_elder_set), so the running ones end and it gets the main
+        context.  `plen`: the prompt's tokens - a conversation that cannot fit the context even alone (PLAN-room-wait-
+        bound) is refused at once with its sizes, not waited for.  Call it without the control lines; the slot is the
+        caller's no more."""
         self.slot_live[slot] = None
         with self.slot_cv:
             self.slot_busy[slot] = False
@@ -2662,6 +2733,12 @@ class StrataEngine:
             before = {b: self.slot_live[b] for b, v in enumerate(self.slot_busy) if v}
         if cancel.is_set() or left <= 0:
             raise_bad_finish("ram" if why == "ram" else "vram")
+        ctx = getattr(self, "max_context", 0)
+        if plen and 0 < ctx and plen + left > ctx:      # PLAN-room-wait-bound: it can never be answered, even in
+            raise ContextTooLong(                       #  the main context alone - waiting for room cannot help
+                f"maximum context length is {ctx:,} tokens; this conversation's prompt ({plen:,} tokens) and the "
+                f"{left:,} tokens still allowed do not fit it even alone, so waiting for a slot cannot answer it; "
+                "requests are never truncated")
         print(f"[saguaro] slot {slot} could not hold this conversation"
               f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it "
               + (f"waits for one of {len(before)} running requests to end" if before else
@@ -2672,6 +2749,9 @@ class StrataEngine:
             while not cancel.is_set():
                 if not self.alive():                    # (exit_code() waits for the end of a running one)
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+                if (tries >= self.ROOM_ELDER_TRIES
+                        or (since and time.monotonic() - since >= self.ROOM_ELDER_WAIT_S)):
+                    self._room_elder_set(cancel)        # new requests wait behind it from here on
                 with self.slot_cv:
                     if self.solo_leg is None:
                         if not any(self.slot_busy):
