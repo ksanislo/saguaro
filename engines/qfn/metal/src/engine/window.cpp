@@ -249,13 +249,18 @@ public:
     // slots_[i] registered (nullptr: that slot drafts nothing).  The MTP K/V sets below are the slots', one each, so
     // a batch slot's drafts read and write their own K/V beside the others'
     std::vector<const strata::core::QsaState*> mtp_kv_of_;
-    // (mtp_load_pending, once the drafters have registered: each registered K/V state to the slot whose drafter owns
-    // it.  A state no slot holds is dropped - its conversation left, or it is the solo drafter's and slot 0 holds it)
-    void mtp_kv_bind(const std::vector<const strata::core::QsaState*>& sts) {
+    // the registered (K/V state, owning session) pairs, as the drafters handed them (mtp_kv_register): the window
+    // resolves each owner to the slot that holds its session.  The state is MtpDrafter::st_, a value member no
+    // qsa_states array holds, so slot_of_kv cannot see it - the owning session is the link to the slot
+    std::vector<std::pair<const strata::core::QsaState*, const strata::core::SessionState*>> mtp_kv_reg_;
+    // (mtp_load_pending and add_slots, once the drafters have registered and the slots exist: each registered K/V
+    // state to the slot whose session owns it.  A state whose session no slot holds is dropped - its conversation left)
+    void mtp_kv_bind(const std::vector<std::pair<const strata::core::QsaState*, const strata::core::SessionState*>>& reg) {
+        mtp_kv_reg_ = reg;
         mtp_kv_of_.assign((size_t) kMaxSlots, nullptr);
-        for (const strata::core::QsaState* st : sts) {
-            const int i = slot_ix_of(slot_of_kv(st));
-            if (i >= 0 && i < kMaxSlots) mtp_kv_of_[(size_t) i] = st;
+        for (const auto& so : mtp_kv_reg_) {
+            const int i = slot_ix_of(slot_of(so.second));
+            if (i >= 0 && i < kMaxSlots) mtp_kv_of_[(size_t) i] = so.first;
         }
     }
     // the prompt through mac-kern's prompt kernels (prompt_chain.inc)
@@ -1879,6 +1884,7 @@ bool Window::add_slots(const std::vector<strata::core::SessionState*>& ss, std::
         bslot_.push_back(y);
     }
     std::fprintf(stderr, "strata metal: batch windows of up to %zu conversations beside the main one\n", bslot_.size());
+    mtp_kv_bind(mtp_kv_reg_);   // (the batch slots now exist: bind the drafters that registered before them)
     return true;
 }
 
@@ -3681,15 +3687,16 @@ bool mtp_load(const std::string& rt_dir, int max_t, std::string& err) {
     return true;
 }
 // the drafters that registered their K/V state (MtpDrafter::load: the main one and each batch slot's, as they are
-// made).  The window binds them to slots at its init (mtp_load_pending -> mtp_kv_bind)
-std::vector<const strata::core::QsaState*> g_mtp_kv;
-void mtp_kv_register(const strata::core::QsaState* st) {
+// made), each with the session that owns it.  The window binds them to slots at its init (mtp_load_pending ->
+// mtp_kv_bind) and again when the batch slots are added (add_slots)
+std::vector<std::pair<const strata::core::QsaState*, const strata::core::SessionState*>> g_mtp_kv;
+void mtp_kv_register(const strata::core::QsaState* st, const strata::core::SessionState* owner) {
     if (st == nullptr) return;
-    for (const strata::core::QsaState* x : g_mtp_kv)
-        if (x == st) return;
-    g_mtp_kv.push_back(st);
-    // (a batch slot's drafter is made after the decode window, so the window is up here: bind it now, as
-    // mtp_load_pending does for the ones that registered before)
+    for (const auto& x : g_mtp_kv)
+        if (x.first == st) return;
+    g_mtp_kv.emplace_back(st, owner);
+    // (the window may already be up - a drafter made after it binds now; the ones registered before it are bound by
+    // mtp_load_pending, and the batch slots' by add_slots once those slots exist)
     if (g_window != nullptr) g_window->mtp_kv_bind(g_mtp_kv);
 }
 bool mtp_load_pending(Window* w, std::string& err) {

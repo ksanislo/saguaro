@@ -69,8 +69,9 @@
 // draft hand over to it; bind has nothing to bind there.
 namespace strata::metal_engine {
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
-void mtp_kv_register(const strata::core::QsaState* st);   // the drafter's K/V state: the window's own buffers, one set
-                                                          // per slot (the window resolves `st` to the slot that owns it)
+void mtp_kv_register(const strata::core::QsaState* st, const strata::core::SessionState* owner);   // the drafter's K/V
+                                                          // state and the session that owns it: the window binds `st`
+                                                          // to the slot that holds `owner` (one set per slot)
 bool mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
                  std::string& err);
 bool mtp_draft(const strata::core::QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
@@ -351,7 +352,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     max_t_ = max_t;
     // the drafter's K/V lives in the window (window_kv_pools); its extent is the trunk's, so snapshots carry it
     st_.max_cells = ss.qsa_states != nullptr ? ss.qsa_states[0].max_cells : 0;
-    strata::metal_engine::mtp_kv_register(&st_);
+    strata::metal_engine::mtp_kv_register(&st_, &ss);
     return strata::metal_engine::mtp_load(rt_dir, max_t, err);
 #endif
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
