@@ -30,6 +30,12 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Fixed: a long saved chat that came back while another one was answering could crash the engine** (rc2 to rc4).
 - **A request without memory for its slot waits for room** instead of failing when others run.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
+- **Fixed: a full card, a missing Python package or a drafter on the wrong card could end the engine instead of one request** - a
+  layer split's later card keeps a priced workspace for the windows it captures on first use and refuses at start, naming the card
+  and what makes room, when the reserve leaves no expert slot (SAGUARO_SPLIT_POSTCACHE_MIB); the chunked GDN read on a split's
+  stage thread returns its failure and the plain recurrence answers the request instead; the start names the Python package the
+  model's tokenizer could not import, with the install line; and the DFlash2/DMTP drafters load on SAGUARO_PRIMARY_DEVICE, not
+  device 0 (Strata #9240).
 
 #### Since 1.3.5 (rc1, 2026-12-10)
 
