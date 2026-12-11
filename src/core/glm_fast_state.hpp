@@ -53,8 +53,14 @@ inline bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 inline bool wait_event(cudaEvent_t ev, const char* what, std::string& err) {
-    cudaError_t e;
-    while ((e = cudaEventQuery(ev)) == cudaErrorNotReady) std::this_thread::yield();
+    // (a short spin for the wait's first microseconds, then a sleep backoff - the yield-only loop once burned a
+    // whole core per draft round while the NextN chain ran)
+    cudaError_t e = cudaErrorNotReady;
+    for (int i = 0; e == cudaErrorNotReady; ++i) {
+        e = cudaEventQuery(ev);
+        if (i < 8) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
     return cuda_ok(e, what, err);
 }
 
