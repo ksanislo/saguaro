@@ -17644,6 +17644,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             int hbase = 0;
             bool drafting = false;           ///< its slots' drafts are running: its next window waits for them
             Clock::time_point pm_t0, pm_t1;  ///< its window's stage-0 launch, its verdict
+            Clock::time_point pm_t2{};       ///< (PLAN-solo-mode-flag-2) its lone window's gated drafts landed
+            bool pm_t2_set = false, pm_lone = false;   ///< ... and whether its last window was a lone slot's
             bool dpend[strata::kernels::kVerifyMaxT] = {};
         };
         std::vector<PGroup> pg((size_t) (piped ? o.batch_groups : 0));
@@ -17666,6 +17668,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         int64_t pm_prop = 0, pm_acc = 0;   // SAGUARO_PIPED_MTP: drafts verified, accepted
         int64_t pm_wins = 0, pm_rowsum = 0, pm_drafts_n = 0;
         double pm_win_ms = 0.0, pm_draft_ms = 0.0;   // launch -> verdict per window; verdict -> drafts landed
+        // PLAN-solo-mode-flag-2: the lone slot's own figures for the summary line - its windows (launch -> verdict),
+        // its gated drafts (verdict -> drafts landed, the solo loop's gated MtpDrafter::draft), and the idle between
+        // its windows (drafts landed -> the group's next window launched), so a card run can tell the slot's shape
+        // apart from the solo loop's (window ms, draft ms, idle ms)
+        int64_t pm_lone_wins = 0, pm_lone_drafts_n = 0, pm_lone_gaps = 0;
+        double pm_lone_win_ms = 0.0, pm_lone_draft_ms = 0.0, pm_lone_idle_ms = 0.0;
         cudaEvent_t pm_rows_ev = nullptr;  // the last stage's residual rows copied for the drafters
         if (piped_mtp) {
             const strata::core::OnDevice on_last(stage_verifier(n_pipe - 1).device());
@@ -17804,6 +17812,14 @@ vs.d_skip_usage = gs.d_skip_usage;
             ++pm_wins;
             pm_rowsum += L.S;
             pm_win_ms += std::chrono::duration<double, std::milli>(G.pm_t1 - G.pm_t0).count();
+            // PLAN-solo-mode-flag-2: a conversation alone in its slot ran this window (the shape is the solo
+            // chain's): it counts in the lone slot's own timing figures for the summary line
+            const bool lone_win = solo_in_place && active_total() == 1;
+            if (lone_win) {
+                ++pm_lone_wins;
+                pm_lone_win_ms += std::chrono::duration<double, std::milli>(G.pm_t1 - G.pm_t0).count();
+                G.pm_lone = true;
+            }
             std::vector<int> keep(bs.size(), 1);
             bool lane_w[strata::kernels::kVerifyMaxT] = {};   // SAGUARO_FAST_LANE: group slot t's rows were prompt rows
             for (int t = 0; t < GS; ++t) {
@@ -17941,6 +17957,32 @@ vs.d_skip_usage = gs.d_skip_usage;
                         return false;
                     }
                     lane_cu_live[(size_t) b] = 1;
+                    continue;
+                }
+                // PLAN-solo-mode-flag-2 (cause 1): a conversation alone in its slot drafts the way the solo loop
+                // does - the same gated MtpDrafter::draft its spec loop's draft_next calls: the round is launched,
+                // then each step only while its probability clears --spec-min-p (mtp.cpp's draft()), so a draft
+                // below the threshold costs no GPU work and ends the chain, and the proposals this round keeps are
+                // the ones that cleared it - the next window, laid out from this n_draft, is as narrow as they are.
+                // rc1's pipelined path (draft_launch + draft_poll) launched every step every round and never read
+                // --spec-min-p: that is the 2.0 ms of "drafting after the picks" the 12-10 card runs measured.
+                // The solo loop is serial the same way, and with one conversation decoding there is no other
+                // group's window to stall (a prompt read in flight waits at most one draft a window, as the solo
+                // loop's own rounds wait for theirs).  The band (2..SAGUARO_PIPED_MTP_MAX) keeps rc1's
+                // draft_launch/draft_poll: that path never gated.
+                if (solo_in_place && active_total() == 1) {
+                    if (cudaStreamWaitEvent(d.stream(), pm_rows_ev, 0) != cudaSuccess ||
+                        !d.draft(L.n[t], outb + L.first[t], L.pos[L.first[t]], keep[b] - 1,
+                                 bs[(size_t) b].draft.data(), err, nullptr, (float) o.spec_min_p,
+                                 &bs[(size_t) b].n_draft)) {
+                        std::printf("ERR batch MTP slot %d: %s\n", b, err.empty() ? "the draft failed" : err.c_str());
+                        return false;
+                    }
+                    bs[(size_t) b].draft_ready = true;
+                    G.pm_t2 = Clock::now();
+                    G.pm_t2_set = true;
+                    ++pm_lone_drafts_n;
+                    pm_lone_draft_ms += std::chrono::duration<double, std::milli>(G.pm_t2 - G.pm_t1).count();
                     continue;
                 }
                 if (cudaStreamWaitEvent(d.stream(), pm_rows_ev, 0) != cudaSuccess ||
@@ -18365,6 +18407,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                                                o.max_context);
                         strata::program::batch_groups::remap_rows(G.lay, gmem.data() + (size_t) pick * GS);
                         G.hbase = strata::program::batch_groups::piped_mtp_hbase(pick, pm_group_rows);
+                        // PLAN-solo-mode-flag-2: the idle this group's lone slot waited between its last window's
+                        // gated drafts landing and this window's launch (the summary line's idle figure)
+                        if (G.pm_lone && G.pm_t2_set) {
+                            pm_lone_idle_ms +=
+                                std::chrono::duration<double, std::milli>(Clock::now() - G.pm_t2).count();
+                            ++pm_lone_gaps;
+                        }
+                        G.pm_lone = false;
+                        G.pm_t2_set = false;
                         G.pm_t0 = Clock::now();
                         G.S = G.lay.S;
                         G.active = G.lay.active;
@@ -18462,8 +18513,20 @@ vs.d_skip_usage = gs.d_skip_usage;
                                  (double) pm_rowsum / (double) pm_wins, pm_win_ms / (double) pm_wins,
                                  pm_draft_ms / (double) std::max<int64_t>(pm_drafts_n, 1),
                                  (double) (pm_rowsum - pm_prop + pm_acc) / (double) pm_wins);
+                if (pm_lone_wins > 0)   // PLAN-solo-mode-flag-2: the lone slot's own window, draft and idle - the
+                    // shape the solo loop runs at, for the card run to tell the slot's shape apart from it
+                    std::fprintf(stderr, "saguaro batch (pipelined): lone slot: %lld windows, %.1f ms launch to picks, "
+                                         "gated drafts %.1f ms after (%lld rounds), %.1f ms idle between windows "
+                                         "(%lld gaps)\n",
+                                 (long long) pm_lone_wins, pm_lone_win_ms / (double) pm_lone_wins,
+                                 pm_lone_draft_ms / (double) std::max<int64_t>(pm_lone_drafts_n, 1),
+                                 (long long) pm_lone_drafts_n,
+                                 pm_lone_idle_ms / (double) std::max<int64_t>(pm_lone_gaps, 1),
+                                 (long long) pm_lone_gaps);
                 pm_acc = pm_prop = pm_wins = pm_rowsum = pm_drafts_n = 0;
                 pm_win_ms = pm_draft_ms = 0.0;
+                pm_lone_wins = pm_lone_drafts_n = pm_lone_gaps = 0;
+                pm_lone_win_ms = pm_lone_draft_ms = pm_lone_idle_ms = 0.0;
                 for (int k = 0; k < n_pipe; ++k) {
                     const std::string pr = stage_verifier(k).profile_report();
                     if (!pr.empty()) std::fprintf(stderr, "saguaro batch GPU stages, stage %d (ms/window):%s\n", k + 1, pr.c_str());
