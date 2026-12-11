@@ -1030,6 +1030,117 @@ class Collapse(unittest.TestCase):
         self.assertIsNone(LG.collapse(msgs))
 
 
+class RepeatedQuestions(unittest.TestCase):
+    """wrong-1796997655 / wrong-1796988770 (rebuilt: the case files live under /data/llm/bench, outside the
+    worktree, and are not in the git history): a chat that asks the same thing three times had its answers left out
+    of the prompt - a paragraph the model wrote in three of its answers is what a loop looks like, so the collapse
+    cut them and the questions went out with no answers between them, and the model answered the wrong one.  A
+    repeated question with a repeated answer is not a loop, and a cut never leaves a question (a user turn that asked
+    something) without its answer.  Real loops are still cut: a paragraph repeated inside one answer, and repeated
+    answers to different or empty user turns."""
+
+    Q = "What is the capital of Australia?"
+    A = ("The capital of Australia is Canberra. It was chosen in 1913 as a compromise between Sydney and Melbourne, "
+         "and it has been the seat of the Australian Parliament ever since.")
+    P = "The daemon restarts nightly because the unit file carries a watchdog timer that fires after a drop."
+
+    def chat(self, *pairs):
+        """The (question, answer) pairs of a chat; the caller adds the question now being answered."""
+        msgs = []
+        for q, a in pairs:
+            msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+        return msgs
+
+    def effective(self, msgs):
+        """collapse()'s prompt for a conversation that carries a loop (asserted), or the messages unchanged."""
+        self.assertTrue(LG.echoes(msgs), "the conversation must carry a loop for the collapse to run")
+        c = LG.collapse(msgs)
+        return (c.messages if c is not None else msgs), c
+
+    def every_question_answered(self, msgs):
+        """Every user turn that asked something - except the last, the question being answered now - has answer text
+        after it, before the next user turn."""
+        users = [i for i, m in enumerate(msgs) if m.get("role") == "user" and (m.get("content") or "").strip()]
+        for i in users[:-1]:
+            self.assertTrue(any(x.get("role") == "assistant" and (x.get("content") or "").strip()
+                                for x in msgs[i + 1:] if x.get("role") != "user"),
+                            f"question turn {i} left with no answer: {(msgs[i].get('content') or '')[:40]!r}")
+
+    def answers_of(self, msgs):
+        return [m for m in msgs if m.get("role") == "assistant" and (m.get("content") or "").strip()]
+
+    # ---- item 1: a repeated question keeps its answer ----
+    def test_the_same_question_asked_again_keeps_its_answer(self):
+        msgs = self.chat((self.Q, self.A), (self.Q, self.A), (self.Q, self.A)) \
+            + [{"role": "user", "content": self.Q}]
+        out, _ = self.effective(msgs)
+        self.every_question_answered(out)                       # no question left hanging ...
+        self.assertEqual(len(self.answers_of(out)), 3)          # ... and every answer stays
+        self.assertEqual([m["content"] for m in self.answers_of(out)], [self.A] * 3)
+
+    def test_a_repeated_question_keeps_its_reasoning_too(self):
+        msgs = []
+        for _ in range(3):
+            msgs += [{"role": "user", "content": self.Q},
+                     {"role": "assistant", "content": "Canberra.", "reasoning_content": self.A}]
+        msgs += [{"role": "user", "content": self.Q}]
+        out, _ = self.effective(msgs)
+        self.every_question_answered(out)
+        self.assertEqual([m.get("reasoning_content") for m in out if m.get("role") == "assistant"], [self.A] * 3)
+
+    def test_a_cut_never_orphans_a_question(self):
+        # three different questions, each answered with the same single paragraph: cutting the repeats would leave
+        # two questions with no answer, so the floor keeps each turn's answer (and nothing is left out)
+        msgs = self.chat(("why does the daemon restart?", self.P),
+                         ("what about the staging host?", self.P),
+                         ("and the fix?", self.P)) \
+            + [{"role": "user", "content": "thanks"}]
+        out, _ = self.effective(msgs)
+        self.every_question_answered(out)
+        self.assertEqual(len(self.answers_of(out)), 3)
+
+    # ---- item 2: real loops are still cut ----
+    def test_a_paragraph_repeated_inside_one_answer_is_cut(self):
+        msgs = self.chat(("why does the daemon restart?", self.P + "\n\n" + self.P + "\n\nMask it until the patch."),
+                         ("and the staging host?", self.P + "\n\nStaging reboots confirmed it."),
+                         ("why does the daemon restart?", self.P + "\n\nMask it until the patch.")) \
+            + [{"role": "user", "content": "thanks"}]
+        out, c = self.effective(msgs)
+        self.assertIsNotNone(c)                                 # ... the collapse did cut
+        first = self.answers_of(out)[0]["content"]
+        self.assertEqual(first.count(self.P), 1)                # the inside repeat is gone, one copy stays
+        self.assertIn("Mask it until the patch.", first)
+
+    def test_a_repeated_answer_to_a_different_question_is_cut(self):
+        msgs = self.chat(("why does the daemon restart?", self.P + "\n\nMask it until the patch."),
+                         ("what about the staging host?", self.P + "\n\nStaging reboots confirmed it."),
+                         ("and the fix?", self.P + "\n\nSo mask it and ship.")) \
+            + [{"role": "user", "content": "thanks"}]
+        out, c = self.effective(msgs)
+        self.assertIsNotNone(c)
+        answers = self.answers_of(out)
+        self.assertEqual(answers[0]["content"].count(self.P), 1)        # the first keeps it ...
+        self.assertEqual(answers[1]["content"].count(self.P), 0)        # ... the repeats to the different questions are cut
+        self.assertEqual(answers[2]["content"].count(self.P), 0)
+        self.assertIn("Staging reboots confirmed it.", answers[1]["content"])   # the new text stays
+        self.assertIn("So mask it and ship.", answers[2]["content"])
+        self.every_question_answered(out)
+
+    def test_a_repeated_answer_to_an_empty_user_turn_is_cut(self):
+        # an empty user turn asked nothing, so its repeated answer is cut like any other loop's (the floor does not
+        # fire for a turn that asked nothing)
+        msgs = [{"role": "user", "content": "why does the daemon restart?"},
+                {"role": "assistant", "content": self.P},
+                {"role": "user", "content": ""},
+                {"role": "assistant", "content": self.P},
+                {"role": "user", "content": ""},
+                {"role": "assistant", "content": self.P},
+                {"role": "user", "content": "thanks"}]
+        out, c = self.effective(msgs)
+        self.assertIsNotNone(c)
+        self.assertEqual(len(self.answers_of(out)), 1)          # only the first turn's answer survives
+
+
 class GuardedUsage(unittest.TestCase):
     """After the guard, the engine goes on from prompt + the kept tokens: the request reports its own prompt's
     figures, not that call's (a guarded MiniMax answer said 5,919 cached tokens of a 246-token prompt)."""
