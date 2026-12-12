@@ -1303,9 +1303,11 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
-        # PLAN-port-conv-reuse: the last turns this engine answered, by their tokens (TurnReuse).  Kept across a
-        # restart's __init__ like slot_cv, but emptied there: a new engine process holds nothing, so a record's
-        # tokens reuse nothing and rewriting a prompt for them would only differ from the client's for nothing.
+        # PLAN-port-conv-reuse: the last turns this engine answered, by their tokens (TurnReuse).  Carried across a
+        # restart's __init__ so its hits/missed figures span the server's life rather than one engine process's, but
+        # emptied there: a new engine process holds nothing, so a record's tokens reuse nothing and rewriting a prompt
+        # for them would only differ from the client's for nothing.  (Nothing waits on it the way slot_cv's waiters
+        # do - carrying the object is for the figures, not a necessity.)
         if "turns" not in self.__dict__:
             self.turns = TurnReuse()
         self.turns.forget()
