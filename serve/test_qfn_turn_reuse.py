@@ -243,6 +243,12 @@ class StubEngine:
         self.max_context = 262144
 
 
+class NoTurnsEngine:
+    """An engine without a turn log - every engine but the qfn one (REVIEW-RESULT N1)."""
+
+    max_context = 262144
+
+
 class PrepareSplices(unittest.TestCase):
     """The real Service.prepare(), over the real Qwen template and the byte tokenizer: the turn an agent client
     sends back is answered with the engine's own tokens, and the prompt's prefix holds to its last one."""
@@ -312,6 +318,14 @@ class PrepareSplices(unittest.TestCase):
         msgs1, _, _ = self._turn1("app.py")
         msgs2, _ = self._turn2(msgs1, {"role": "assistant", "content": "app.py"})
         self.assertEqual(self.svc.engine.turns.ring[-1]["messages"], msgs1)   # what prepare() rendered, and when
+
+    def test_an_engine_without_a_turn_log_carries_no_turn_key(self):
+        # (REVIEW-RESULT N1: the feature-OFF path is unchanged - a non-qfn engine's request carries no "_turn"
+        #  key at all, so nothing about it differs from before the feature was ported)
+        svc = Service(NoTurnsEngine(), self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        msgs, schemas, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 32000})
+        svc.prepare(msgs, schemas, kw, 32000)
+        self.assertNotIn("_turn", kw)
 
 
 class QfnTok(ByteTokenizer):
