@@ -341,6 +341,14 @@ elseif(SAGUARO_ENABLE_CUDA)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
   endif()
   enable_language(CUDA)
+  # (#2280: cudart and cuBLAS come from the CUDA compiler's own toolkit: without a root, FindCUDAToolkit can take
+  # them from a distribution package's library root instead - Debian's nvidia-cuda-toolkit (CUDA 12.x) beside a
+  # CUDA 13 nvcc - and the engine then builds, loads and runs against an older cuBLAS whose heuristics do not know
+  # the newer cards.  An explicit -DCUDAToolkit_ROOT or the environment variable keeps its own selection.  This
+  # sub-build is its own cmake process, so the top level's default does not reach it.)
+  if(NOT DEFINED CUDAToolkit_ROOT AND NOT DEFINED ENV{CUDAToolkit_ROOT} AND CMAKE_CUDA_COMPILER_TOOLKIT_ROOT)
+    set(CUDAToolkit_ROOT "${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}")
+  endif()
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)

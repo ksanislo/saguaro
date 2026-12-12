@@ -43,6 +43,14 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   `-DCMAKE_BUILD_TYPE`, the `CMAKE_BUILD_TYPE` environment variable, a toolchain's choice and multi-config
   generators all keep theirs. One consequence on MSVC: a plain configure is Release when the PDB options are chosen,
   so a release build now gets the PDB issue #31 promised (Basalt's fix for their issue #2312, commit 68317419).
+- **Fixed: a CUDA build links the cudart/cuBLAS of the nvcc that compiled it, not an older distro package beside
+  it.** On a host carrying both the distro nvidia-cuda-toolkit (Debian/Ubuntu, CUDA 12.x) and a newer nvcc (CUDA
+  13), CMake's toolkit search could take cudart and cuBLAS from the distro package: the engine built and ran
+  against the older cuBLAS, which for dense fp16 products falls back to a single pinned SIMT kernel - upstream
+  measured about half the prefill throughput on such a host (decode unchanged), and on the newest cards the older
+  cuBLAS does not know the architecture at all. The toolkit root now defaults to the CUDA compiler's own toolkit;
+  an explicit `-DCUDAToolkit_ROOT` or the environment variable still wins, and on a single-toolkit host nothing
+  changes - the fix moves no arithmetic (Basalt's fix for their issue #2280, commit fb5aba0a).
 
 ### Saguaro 1.3.6 (2026-12-11)
 

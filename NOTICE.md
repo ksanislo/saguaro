@@ -210,4 +210,12 @@ License, Copyright (c) 2026 Jesús Gulfo), carried nearly as-is: the variable pr
 the logic is Basalt's.  CMake 4.x with MSVC initializes the build type to Debug before project() runs, so a default
 set after project() never fired there.
 
+The CUDA toolkit-root default - the four lines before find_package(CUDAToolkit) in CMakeLists.txt and
+engines/qfn/CMakeLists.txt, setting CUDAToolkit_ROOT to CMAKE_CUDA_COMPILER_TOOLKIT_ROOT when neither the variable
+nor the environment sets it - ports Basalt's commit fb5aba0a (their issue #2280; https://github.com/jesdga95/basalt,
+MIT License, Copyright (c) 2026 Jesús Gulfo) nearly as-is: the comments are this tree's, the block is theirs.
+Without it, FindCUDAToolkit can resolve cudart/cuBLAS from a distribution package's library root beside a newer
+nvcc, and the engine silently runs against the older cuBLAS - about half the prefill throughput in upstream's
+measurement (their issue #2280's body).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
