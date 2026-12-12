@@ -1,227 +1,199 @@
-# REVIEW-RESULT — solo-loop-removal (role: reviewer, read-only, cycle 3)
+# REVIEW-RESULT — solo-loop-removal (role: reviewer, read-only, cycle 4)
 
-Verdict: **FIX-FIRST**
+Verdict: **MERGE-WITH-NITS**
 
-Reviewed `git diff 3e72339715714a0d922de4edbc4948f7278e8e19..HEAD` — 16 commits: the 6 the first review saw
-(`ca966c1178`..`f3175a9d53`), cycle 2's two fix commits (`4b9d97c52a`, `25ce279245`) and its FIX-REPORT
-(`1a8194d48c`), cycle 2's REVIEW-RESULT (`5110b15630`), and cycle 3's five fix commits (`12b3a40fdc`, `a7f01a4b27`,
-`bc4e474a0f`, `f3efd521ce`, `108ded6fda`) with its FIX-REPORT (`b686c86e5c`) — against
-`PLAN-solo-loop-removal.md`, `REPORT-solo-loop-removal.md`, cycle 2's REVIEW-RESULT (findings 1-8) and
-`FIX-REPORT.md`. No code was edited.
+Reviewed `git diff 3e72339715714a0d922de4edbc4948f7278e8e19..HEAD` — 20 commits: the 6 the first review saw
+(`ca966c1178`..`f3175a9d53`), cycle 2's two fixes and report (`4b9d97c52a`, `25ce279245`, `1a8194d48c`) and its
+REVIEW-RESULT (`5110b15630`), cycle 3's five fixes and report (`12b3a40fdc`, `a7f01a4b27`, `bc4e474a0f`,
+`f3efd521ce`, `108ded6fda`, `b686c86e5c`), cycle 3's REVIEW-RESULT (`d1c043a94e`), and this cycle's two fix
+commits (`cb1c7ae395`, `7eeb2635b5`) with their FIX-REPORT (`6011ca23ed`) — against
+`PLAN-solo-loop-removal.md`, `REPORT-solo-loop-removal.md`, cycle 3's REVIEW-RESULT (finding 1 + nits 2-3 + the
+carry) and `FIX-REPORT.md` (cycle 4). No code was edited.
 
-Cycle 2's four actionable findings are each fixed in the commits they name, and I verified all four fixes
-against the code below. One gap survives cycle 2's blocker, in the narrower case the FIX-REPORT claims is
-covered: on a card where not even ONE slot session fits, the `fit < 1` carve still zeroes `--batch` AFTER the
-`--serve needs --batch` exit-2 check has passed, so the engine starts with zero slots and every request fails —
-the same "starts up and answers nothing" shape the branch exists to remove, and a regression against rc5, which
-answered that config through its solo loop. The FIX-REPORT's claim to the contrary (FIX-REPORT.md:36-38) is
-wrong, so the manager's card tests — which trust the report — do not cover it. One line of fix closes it.
+Cycle 3's three actionable items are each fixed in the commit they name, and I verified all three against the
+code below — including an exhaustive check that no serve path reaches READY with zero slots any more. The
+fourth-cycle carry (serve/qfn_engine.py's stale comment and dead `carry_leg`) is legitimate under the brief's
+explicit no-hand-edit rule: the prescribed generator workflow does not exist in this tree (verified below), so
+it stays carried. One new nit of mine (a one-shot `--repeatable` start-up WARNING) and the disclosed
+follow-ups ride below. The merge is conditioned on the manager's card tests: the plan's bar ("nowhere slower
+than the release before") can only be judged on a card, and no card was run or touched here.
 
 ---
 
-## Cycle 2's findings — verified
+## Cycle 3's findings — verified
 
-### 1. [Blocker] `fit < 2` turned `--batch 1` off — FIXED for the universal case (`12b3a40fdc`), but the "not even one session fits" case still slips past the exit-2 check → finding 1 below
+### 1. [High] the `fit < 1` carve zeroed `--batch` AFTER the `--serve needs --batch` exit-2 check — FIXED (`cb1c7ae395`)
 
-The check is now `fit < 1` (generate.cpp:6880) with the message reworded, and the `else` branch's
-`slots_in_windows` clamp is a no-op at 1 as claimed (`slots_in_windows` returns `n` when `n <= kVerifyMaxT`,
-generate.cpp:6688-6690). The gate already takes one slot (batch_gate.hpp:19-24, pinned by
-batch_gate_test.cpp:29). A default install on a card where the slots fit now carves one session and runs —
-card test 1 confirms (`INFO batch_slots=1`, `slot_drafts=1` with `--mtp`). What the fix did NOT close is the
-ordering hole the carve shares with the check; that is finding 1 below, traced in full there.
+The `fit < 1` branch (generate.cpp:6882-6895) now prints the "not one slot session fits" WARNING, clears
+`bslot_ss`, sets `o.batch = 0`, and — the fix — `if (o.serve)` prints the "--serve needs --batch 1 or more"
+message and `return 2` (generate.cpp:6891-6895). Verified against the code:
 
-### 2. [Blocker] two test modules encoded the removed behavior — FIXED (`f3efd521ce`, `108ded6fda`)
+- The message is byte-identical to the check above's (extracted both strings and diffed: identical).
+- Both `return 2`s sit in the same function and scope (`main`; the diff hunk header confirms), so the new exit
+  needs no cleanup the old check's exit did not also skip. `bslot_ss.clear()` before the return is pre-existing
+  context (not added by this commit); the process exits, so the OS reclaims whatever `SessionState`'s plain
+  struct (no user destructor — session.hpp:32) leaves behind.
+- The fixer chose the in-branch re-check over moving the :6738 check below the carve, citing the review's own
+  caveat. Correct call: `resolve_groups_auto` (:6766), the `--batch-groups` divide warning (:6767-6771) and
+  `qsa_set_host_elastic_slots(o.serve && o.batch > 0)` (:6776) all read `o.batch` between the check and the
+  carve, and the in-branch choice leaves every one of their orderings untouched.
+- **The startup matrix is now closed — I enumerated every way `o.batch` can end at 0 under `--serve`:** the only
+  two `o.batch = 0` sites in the file are the gate-off at :6725 (BEFORE the :6738-6742 serve check, so exit 2)
+  and the carve at :6886 (now caught by the new re-check). `slots_in_windows` cannot return 0 (`kVerifyMaxT = 8`,
+  verify_kernels.hpp:22, and the decrement loop stops at `cap`), and the Mac clamp sets `kMetalMaxSlots = 3`
+  (batch_gate.hpp:15), never 0. `split_same` and negative `--batch` still exit 2 through the gate (:6723-6725 →
+  :6738). So no serve run reaches READY with zero slots through the engine's own exit any more.
+- The carve is serve-only in practice: the gate zeroes any non-serve `o.batch != 0` at :6725 ("it needs --serve",
+  batch_gate.hpp:18) before the carve's `if (o.batch > 0)` at :6778, so the new `if (o.serve)` re-check is always
+  in force where it lives, and the non-serve fall-through (`o.batch = 0`, one-shot path separate) is unchanged.
+- The FIX-REPORT's account matches the code on every point I checked (the false cycle-3 claim corrected, the
+  WARNING printing first, the new card-test row added).
 
-Both modules are rewritten in place and I traced them against the production code:
+### 2. [Nit] the comment misstated the old bug's outcome — FIXED (`cb1c7ae395`)
 
-- `serve/test_batch_admit_fallback.py` drives the real driver (`QE.StrataEngine.generate_batched`,
-  `_leave_slot`) against a fake engine that speaks the compiled engine's lines, and its assertions match
-  production exactly: the BADM parse carries the marker into `_ctl_result[2]` (serve/qfn_engine.py:1859-1861,
-  `f[3] if len(f) >= 4`); `_leave_slot` prints the pinned strings verbatim ("could not hold this conversation",
-  "no RAM" / "no VRAM / no slot budget", "waits for one of N running requests to end", "fails: nothing else
-  runs", serve/qfn_engine.py:2530-2534) and raises through `raise_bad_finish` mapping ram→`EngineOutOfRam`,
-  vram→`EngineOutOfVram` (serve/qfn_engine.py:377-384, :2529, :2552); the unmarked-BADM scope pin rides the
-  `raise_bad_finish(self._done_finish())` no-op at :2357-2358 (the fake's DONE carries finish "length", which
-  `raise_bad_finish` does not raise on); `EngineSpeaksIt`'s three pins exist (generate.cpp:27878-27879,
-  :28097). The wait/retry protocol is deadlock-safe: `_leave_slot` frees its OWN slot and notifies before
-  capturing `before` (serve/qfn_engine.py:2522-2527), and a partner's end is caught either by the busy/live
-  check (:2542) or by the finally's `slot_live[slot] = None` + `notify_all` (:2466-2467, :2506-2509) — so the
-  SeveralWithoutRoom pile-up drains and every request fails honestly. The fake notes `BROKEN` if the driver
-  ever sends `GEN`/`GENI` again (:69-71, :255-257) — the retired shape cannot come back silently.
-- `serve/test_lone_in_main.py` keeps the scaffolding and `SlotsThatDraft`; the new `OneSlotEverywhere` pins the
-  one-slot truth (lone request in its slot on a draft-less engine, neighbours, pictures as `BGENI`, cancel frees
-  its slot) and `no_main_context()` (:144-147) pins that no `GEN`/`GENI`/bare `STOP` goes out for a batch
-  request. Its `slot_drafts` pin matches generate.cpp:15253 (the INFO comment beside it was corrected in the
-  same commit; the pinned string is unchanged). `idle()` no longer reads the removed `solo_leg`.
-- The fixer's runs are recorded (8/8 in 12.7 s, 12/12 in 3.4 s — FIX-REPORT.md:76-78). Not re-run here: the
-  plan names no test modules; the static trace above is my verification.
+The comment beside the carve (generate.cpp:6877-6881) now says the old `fit < 2` bug turned the server's default
+`--batch 1` off and that — the check running BEFORE the carve — "the engine then started with zero slots and
+answered nothing - REVIEW-RESULT cycle 2 finding 1", and points at the new re-check. The record now teaches the
+right sequence, as the review directed.
 
-### 3. [Medium] Mac (Metal) + `"parallel"` >= 4 refused to start — FIXED (`a7f01a4b27`)
+### 3. [Nit] the stale `a_pl_idle` comment block — FIXED (`7eeb2635b5`)
 
-The clamp (generate.cpp:6711-6724) fires exactly when `off_reason` said Mac-cap and the refusal is avoidable:
-`off != nullptr && on_mac && o.serve && !split_same && o.batch > kMetalMaxSlots` — which matches the gate's
-semantics (batch_gate.hpp:18-24: the Mac-cap reason comes only with serve, a real batch, and no split).
-Verified: it sits AFTER the `--batch-mtp` Metal refusal (generate.cpp:6659-6682), so the Mac's 3 slots run
-undrafted as before; a negative `--batch` and `split_same` keep the refusal (the clamp needs `batch > 3` and
-`!split_same`); `off_reason` and `batch_gate_test.cpp` are untouched and consistent (the test pins
-`off_reason`, which did not change); and the server already handles the engine running fewer slots than asked
-("parallel requests: N asked, the engine runs M", serve/qfn_engine.py:1104-1106). `syntax_check.sh` compiles
-with `-DSAGUARO_GPU_METAL`, so the clamp path is the one parsed. Card test 2 (Mac row) confirms on a card.
+Comment-only reword (generate.cpp:14542-14547): the pipelined decode loop is described in the past tense, the
+block says step 4 deleted it and `a_pl_idle` has had no setter since, the two rules "can never fire", and the
+dead mechanism rides the disclosed dead-code follow-up. Verified: no `a_pl_idle = ` assignment remains anywhere
+in the file; the only references are the declaration (:14618) and the guards (:14769, :14792), permanently inert
+as the comment now says. The companion deletion holds too: `a_pl_settle` has zero references (bc4e474a0f).
 
-### 5. [Low] `a_pl_settle` left behind — FIXED (`bc4e474a0f`)
+### 4. [Carried] serve/qfn_engine.py's stale comment and dead `carry_leg` — carry verified legitimate, fourth cycle
 
-The dead lambda is gone; my `-Wall -Wextra -fsyntax-only` run now flags only the pre-existing `p2p_ok`
-Metal-stub artifact (generate.cpp:11678, under `SAGUARO_HAVE_DFLASH2`, a region the branch never touches) —
-the `a_pl_settle` warning is gone. Behavior-safe: `a_pl_idle`'s only non-null setter was inside step 4's
-deleted pipelined-decode block (the base's assignment sites — generate.cpp:14902, :26930, :27057 at base —
-were all in deleted code), so nothing sets it now, `a_gap` (:14756) and `adapt_tick`'s pipelined branch
-(:14779) are permanently inert, and rc5's serial path also ran with it null. The stale comment block beside
-it is nit 2 below.
+The items are exactly as carried: the stale "main-context leg" comment (serve/qfn_engine.py:2380 — the retry
+head is slot-only now), the "the engine runs one at a time" wording (:1105 — `self.batch or 'one at a time'`,
+stale for any engine that reports zero slots, though finding 1's fix makes that state unreachable through the
+engine's own exit), and the dead `carry`/`add_carry`/`carry_leg` (:2170 init, :2454-2455 the only use —
+`carry` is never written since `carry_leg` has no caller, defs :4318/:4327). No behavior impact.
 
-### 4, 6, 7, 8 — disclosures verified as stated
-
-- Finding 4 (the CPU prefill share at `--batch 1`): `share_pool = o.batch <= 0 && !o.no_pool` stands
-  (generate.cpp:10835), so the share is unarmed at the new default; "the soak must judge" is the right call —
-  no CPU gate produces the numbers, and arming it unmeasured would change every single-GPU install on a hunch.
-  Card test 1's long-prompt numbers are the judge. Stands as disclosed.
-- Finding 6 (batch-0-only opt-ins): as enumerated; all opt-in or edge, none on the plan's step-3 list. The
-  stale saguaro.py setup hint is outside the diff and the advice is correct. Stands.
-- Findings 7 and 8 (serve/qfn_engine.py:2380 stale comment; dead `carry_leg`/`carry` at :2170, :2454-2455,
-  def :4318/:4327): still present, still no behavior impact. The brief forbids hand-editing that file and the
-  prescribed generator does not exist in this tree (re-verified: `tools/saguaro/extract_qfn_engine.py` and
-  `engines/qfn/serve/` are absent; the file's own header, :3, declares "This file is the source: edit it
-  directly"). Carried to a follow-up allowed to touch the file directly — third cycle now; see carried note.
+The carry's ground is sound and I re-verified it: the brief's rule is explicit ("Never edit serve/qfn_engine.py
+by hand: change engines/qfn/serve/server.py and run tools/saguaro/extract_qfn_engine.py"), and that workflow
+does not exist in this tree — `tools/saguaro/extract_qfn_engine.py` is absent and `engines/qfn/serve/` is
+absent; both were deleted by `3b064de7d9` ("serve/qfn_engine.py is the source; delete Strata's dead server"),
+which I verified is an ancestor of the base, and the file's own header (:3) declares "This file is the source:
+edit it directly". The tension is worth the record: the coder did edit this file directly for the plan's
+functional changes (`65682bfcd8`, `d6005f9b6f` — the only way those could be made), while the fixer declines
+the cosmetic cleanup under the same prohibition. That reading is conservative and consistent with cycles 2-3;
+the cleanup belongs to a follow-up allowed to touch the file directly, in one commit, per cycle 3's note.
 
 ---
 
 ## Findings (by severity)
 
-### 1. [High] the `fit < 1` carve zeroes `--batch` AFTER the `--serve needs --batch` exit-2 check — a card that cannot hold one slot session still starts up and answers nothing, and the FIX-REPORT claims otherwise
+### 1. [Nit] a one-shot `--repeatable` run now prints "--batch 1 is off: it needs --serve" at start-up
 
-The chain, all verified in the current tree:
+`apply_repeatable` (generate.cpp:4143-4152, before the gate block) pins `o.batch = 1` via repeatable.hpp:94
+(the old pin was 0). A one-shot run (no `--serve`) with `--repeatable` — or `SAGUARO_REPEATABLE=1` (:4142) —
+therefore enters the gate block (:6702, `o.batch != 0`), where `off_reason`'s `!serve` rule (batch_gate.hpp:18)
+turns batch off with the WARNING "--batch 1 is off: it needs --serve" (:6724), and the run proceeds with
+`o.batch = 0` as before. At base the pin was 0, so the gate block was skipped and no WARNING printed. Cosmetic
+only — no behavior change (every downstream read sees 0 either way) and a rare mode (repeatable is a serve
+feature; the server always passes `--serve` plus `--batch 1`) — but the WARNING names a setting the run did not
+ask for, and the :4148-4151 line still says "batch 1 (the one slot)" for a run whose batch the gate then
+zeroes. Worth a one-line guard in the follow-up (skip the pin when `!o.serve`, or skip the WARNING for the
+mode's own pin); not worth a cycle.
 
-- the only serve-needs-batch guard is generate.cpp:6738-6742 (`if (o.serve && o.batch == 0) { ...; return 2; }`);
-  nothing re-checks it after the carve (grep: the only `o.serve && o.batch == 0` site in the file; the
-  `return 2`s between the carve and READY at :15452 are all unrelated option conflicts — :7246, :8893, :9112,
-  :9142, :9227, :9236, :9242, :9317, :10772).
-- the slot carve runs at :6778 (`if (o.batch > 0)`), AFTER the check; its new `fit < 1` branch (:6880-6884)
-  prints "not one slot session fits", clears `bslot_ss` and sets `o.batch = 0` — past the point of no return.
-- so `--serve --batch 1` on a card where not one slot session fits (cudaMalloc/`session_init` failure, or the
-  elastic budget failing slot 0 — the WARNING's own words: "a smaller --max-context or KV streaming,
-  --kv-resident, makes them smaller") prints one WARNING among the start-up noise, reaches READY (:15452) and
-  serves with zero slots: INFO carries no `batch_slots` (the ternary at :15247), the server sets
-  `self.batch = 0` (serve/qfn_engine.py:1103) and prints "the engine runs one at a time" (:1105 — a string
-  that is now a lie: nothing runs one at a time), `generate()` takes the old GEN path (:2743-2751), and the
-  engine refuses every `GEN` above one token (generate.cpp:23942-23947) → every request fails. The install
-  looks alive and answers nothing — exactly cycle 2's blocker shape, in the one case the fix left open.
-- it is a regression against rc5: rc5 had no `--batch` by default, so the same card and config ran the solo
-  loop and answered. It is reachable through the normal setup flow: `qfn_parallel_slot_check` passes the
-  default (no `"parallel"`) straight through (pinned by test_batch_admit_fallback.py:369-371, `par=1`), and
-  the server now passes `--batch 1` for every config that names none (serve/qfn_engine.py:3863-3864).
-- the FIX-REPORT states the opposite (FIX-REPORT.md:36-38): "A card where not even one session fits still
-  turns batch off and meets the `--serve` check's exit 2 — the honest answer for a card that cannot hold a
-  slot at all." It does not meet the check — the check ran before the carve. Because the report claims
-  coverage, no card-test row asks for it (REPORT's test 1 and FIX-REPORT's item 1 use a card where the slots
-  fit), so the paper trail hides the hole rather than listing it.
+### 2. [Carried] serve/qfn_engine.py's stale comment and dead `carry_leg` — fourth cycle; see above
 
-Fix (small): inside the `fit < 1` branch, after `o.batch = 0`, `if (o.serve)` print the same
-"--serve needs --batch 1 or more" message and `return 2` (or move the :6738 check below the carve block —
-the gate-off cases at :6711-6724 then still exit 2, and the non-serve path is untouched either way; the
-fixer must verify nothing between :6738 and the carve's end depends on `o.batch` staying as asked). Then add
-the card-test row: a config where not one slot session fits (`--serve`, e.g. an oversized `--max-context` on
-a small card) must refuse to start with exit 2 — not start with zero slots and fail every request. Note the
-server's "the engine runs one at a time" wording (serve/qfn_engine.py:1105) is stale for a serve run that
-ends with zero slots; it rides the same follow-up as findings 7/8 (that file is not hand-editable under this
-brief).
+One commit in the follow-up allowed to touch the file directly: :2380 (the "main-context leg" comment), :1105
+(the "one at a time" wording), :2170 + :2454-2455 + :4318/:4327 (the dead `carry`/`add_carry`/`carry_leg`).
+No behavior impact either way.
 
-### 2. [Nit] the fix's own comment misstates the old bug's outcome — generate.cpp:6877-6879
+### 3. [Disclosed] the dead-code follow-ups and known regressions — stand as disclosed, no new finding
 
-"the old `fit < 2` ... turned the server's default `--batch 1` off: `--serve` then exited 2 with no slots" —
-the old bug did not exit 2; the serve check sits before the carve, so the engine started with zero slots and
-answered nothing (that was cycle 2's finding 1; the commit body of `12b3a40fdc` states it correctly). The
-comment is the permanent record of the fix and the ordering hole of finding 1 lives in the same ordering —
-reword it while fixing finding 1 so the record does not teach the wrong sequence.
-
-### 3. [Nit] stale comment block for the dead `a_pl_idle` mechanism — generate.cpp:14531-14534
-
-"the tier keeps two rules (a_pl_idle, set by that loop alone; ...)" describes the pipelined decode loop, which
-step 4 deleted, and `a_pl_idle` now has no setter anywhere (verified: no `a_pl_idle = ` assignment remains in
-the file), so the block describes rules for a mechanism that can never fire. No behavior impact (the guards
-hold; rc5's serial path also ran with it null). Same cleanup class as the disclosed read-path `pl_pw`
-deletion candidate (REPORT judgement call 3): `bc4e474a0f` removed the `pl_drain` parenthetical that pointed
-at `a_pl_settle` but missed this block. Fold into the disclosed dead-code follow-up.
-
-### 4. [Carried] serve/qfn_engine.py's stale comment and dead `carry_leg`/`carry` — see above (findings 7/8)
-
-Third cycle carried under the no-hand-edit rule; the follow-up allowed to touch the file directly should do
-serve/qfn_engine.py:2380 (the "main-context leg" comment — the retry head is slot-only), :1105 (the "one at
-a time" wording, per finding 1) and the `carry_leg`/`add_carry`/`carry = {}` dead code (:2170, :2454-2455,
-def :4318/:4327) in one commit. No behavior impact either way.
+The REPORT's judgement calls are unchanged and correctly disclosed: the one-round block's unreachable
+multi-round machinery (drafting/DraftPolicy/lookup-chain/burst under `first_window` guards), the read path's
+`pl_pw`/`read_windows_pl` pipelining, the `a_pl_idle`/due-vector mechanism (now honestly commented, 7eeb2635b5),
+the old way's first round (load-bearing — deleting it would empty the `SAGUARO_SLOT_ADMIT=0` admissions), and
+the main context's memory (still a home for the old way, so it cannot go yet). The two known regressions are
+disclosed and in the CHANGELOG under user words: Mac decode without drafts until per-slot drafting lands (the
+bar's one exception — card test 6 quantifies it), and picture turns re-reading the whole prompt (step 2's
+trade-off — card test 5 measures it). The step-4 deviation from the plan's ~1,400-line map (~700 engine +
+~180 server lines, the map predating the tree) is stated plainly in the REPORT. None of these is a review
+finding; they are the disclosed shape of the change, and the manager's card tests are the judge of the two
+regressions against the bar.
 
 ---
 
-## Gates run (all CPU-only, no GPU touched, nothing built with nvcc/hipcc)
+## Gates run (all CPU-only, no GPU touched, nothing built with nvcc/hipcc, no engine started, no test binary run)
 
 | gate | result |
 |---|---|
 | `bash scratch/syntax_check.sh` (g++ `-fsyntax-only`, Metal-compat stubs) | OK — generate.cpp parses clean at HEAD |
-| the same + `-Wall -Wextra` | 1 warning: the pre-existing `p2p_ok` stub artifact (generate.cpp:11678); `a_pl_settle`'s is gone |
+| the same + `-Wall -Wextra` | 1 warning: the pre-existing `p2p_ok` stub artifact (generate.cpp:11689). Verified pre-existing: the branch diff has no hunk in the 11500-12000 region and never mentions `p2p_ok`/`DFLASH2` |
 | `python3 tools/check_non_linux.py` | 30 of 31 OK, `mtp.cpp` skipped (no ggml.h checkout) — same as REPORT/FIX-REPORT |
 | `python3 tools/check_hip_compat.py .` | OK |
-| `python3 -m py_compile` on serve/qfn_engine.py + the three touched test files | OK |
-| test modules | NONE run — the plan names no test modules (run-only-plan-named rule); both rewritten modules verified statically above; the fixer's green runs are recorded in FIX-REPORT.md:76-78 |
+| `python3 -m py_compile` on all 8 touched serve files | OK |
+| `g++ -fsyntax-only` of `batch_gate_test.cpp` and `repeatable_test.cpp` | both parse OK against the current headers (compiled, NOT run) |
+| test modules | NONE run — the plan names no test modules (the run-only-plan-named rule); cycle 3's static traces of the two rewritten modules stand, and this cycle's commits touch no Python |
 
 ## Checked, no finding
 
-- **Feature-OFF / unchanged paths**: the fix commits touch only serve-path code — the clamp requires `o.serve`
-  and Metal; the `fit < 1` branch lives inside the carve that runs only with `o.batch > 0`; non-serve runs keep
-  `o.batch = 0`, for which the gate returns nullptr (batch_gate.hpp:19), the `<= 1` retargets behave as the
-  old `== 0` did, and the one-shot decode path is separate and untouched (cycle 2's trace stands). The
-  `a_pl_settle` deletion is behavior-neutral (above). The batch >= 2 slot decode, the old way's first round and
-  the read path are untouched by the fix commits.
-- **Locks / threads / stdout**: no new locks in the fix commits; `_leave_slot` raises outside `slot_cv`
-  (serve/qfn_engine.py:2552, outside the :2541-2546 block) and `no_room` is balanced in `try/finally`
-  (:2535/:2554); the fix commits add no engine stdout writes (the WARNING and clamp lines go to stderr), so
-  the line-interleaving pattern is unchanged.
-- **Generated file**: `serve/qfn_engine.py` is the only serve driver in the diff and is self-declared source
-  (header :3); no generator exists in this tree (re-verified: `tools/saguaro/extract_qfn_engine.py` and
-  `engines/qfn/serve/` absent — deleted by `3b064de7d9`, an ancestor of the base), so the "source + generator"
-  rule has no generator half here. The fix commits do not touch it.
-- **No secrets, no out-of-repo paths** in any added line of the six new commits (scanned; the only path-like
-  strings are in-repo references; `serve/test_lone_in_main.py:202`'s `"/tmp/pictures"` fixture predates the
-  base and the fake engine never touches the filesystem with it).
-- **Commit hygiene**: the six new commits each name only their own paths (no `git add -A`); no
-  Co-Authored-By / Claude-Session / Assisted-by trailers (grep clean); REPORT/PLAN remain uncommitted (the
-  shared exclude names them); the FIX-REPORT and REVIEW-RESULT commits touch only their own `.md`.
-- **Tests exercise the change, where CPU-testable**: the two rewritten modules pin the new server contract
-  end-to-end against the driver (including the `BROKEN` marker if `GEN`/`GENI` ever comes back); the
-  engine-side changes (`fit < 1`, the Metal clamp, the step-1 reclamation) have no CPU test — they rest on the
-  manager's card tests, consistent with the plan's no-GPU rule. The `batch_gate_test`/`repeatable_test` pins
-  are consistent with the fix commits (neither header nor `off_reason` changed; the clamp lives in generate.cpp).
+- **Feature-OFF / unchanged paths**: this cycle's commits touch only serve-path code (the re-check is inside
+  `if (o.serve)`) and comments. Non-serve one-shot runs keep `o.batch = 0` (the gate zeroes any asked batch
+  before the carve, and the carve is serve-only); the `<= 1` retargets behave as the old `== 0` did there; the
+  batch >= 2 slot decode, the old way's first round and the read path are untouched by the fix commits. The one
+  deviation is nit 1 above (one-shot `--repeatable`'s start-up WARNING), cosmetic only.
+- **Locks / threads / stdout**: the fix commits add no locks, no threads and no stdout writes — the new lines
+  are stderr `fprintf`s at single-threaded start-up, in the same pattern as the existing check's message. The
+  server's lock discipline (cycle 2/3 traces: `_leave_slot` raises outside `slot_cv`, `no_room` balanced in
+  try/finally) is unchanged — this cycle does not touch serve/qfn_engine.py.
+- **Generated file**: serve/qfn_engine.py is self-declared source (header :3; `3b064de7d9`, an ancestor of the
+  base, deleted the generator and `engines/qfn/serve/`), and the fix commits do not touch it. The brief's
+  "source + generator" rule has no generator half in this tree; the coder's direct edits to it (the two plan
+  commits) were accepted by cycles 1-3 for the same reason.
+- **No secrets, no out-of-repo paths**: scanned every added line of the full diff — the only path-like strings
+  are in-repo references and `serve/test_lone_in_main.py:202`'s `"/tmp/pictures"` fixture, which predates the
+  base and is a fake-engine identifier the fake never touches the filesystem with. No key/secret patterns.
+- **Tests exercise the change, where CPU-checkable**: `batch_gate_test.cpp` pins the new gate exactly
+  (`--batch 1` stays on, batch_gate_test.cpp:30, :50; negative `--batch` says "1 or more", :41-44) and
+  `repeatable_test.cpp` pins the new mode (batch pinned to 1, explicit `--batch 1` no conflict, `--batch 2`
+  refused naming it and leaving the view untouched). One weakness noted in passing, not a finding: the
+  repeatable test's `batch_mtp` pin only covers the default-false case, though `apply` no longer forces it off
+  (a stronger pin would set it true and check it stays). The two rewritten Python modules pin the server
+  contract end-to-end (cycle 3's trace stands; `BROKEN` marker if `GEN`/`GENI` ever comes back). The
+  engine-side changes (`fit < 1` exit, the Mac clamp, step 1's reclamation) have no CPU test — they rest on the
+  manager's card tests, consistent with the plan's no-GPU rule.
+- **Commit hygiene**: all 20 commits in the range name only their own paths (no `git add -A`); no
+  Co-Authored-By / Claude-Session / Assisted-by trailers (grep clean across the range); REPORT/PLAN/REVIEW-BRIEF
+  stay uncommitted (the shared exclude names them); the FIX-REPORT and REVIEW-RESULT commits touch only their
+  own `.md`; the diff since cycle 3's review is exactly `generate.cpp` (23 lines) + `FIX-REPORT.md`.
 
 ## GPU / card tests left to the manager
 
-None run here (no GPU, per the rule). REPORT-solo-loop-removal.md's items 1-12 and FIX-REPORT.md's items 1-4
-stand, with these changes/additions:
+None run here (no GPU, per the rule). Build fresh (new build dirs only) for CUDA, HIP and Metal. The current
+list is cycle 3's REVIEW-RESULT as restated self-contained in FIX-REPORT.md (cycle 4), items 1-5 — all stand:
 
-1. **New row (finding 1 — the gate for the fix):** a config where not ONE slot session fits (`--serve`, e.g.
-   an oversized `--max-context` on a small card, or a hand `--batch 1` with a starved card) must refuse to
-   start — exit 2 with the "--serve needs --batch" message — not start with zero slots, print "the engine runs
-   one at a time" and fail every request.
-2. **Card test 1 (one-mode soak)** remains the `fit < 1` gate: default config starts with INFO
-   `batch_slots=1`, `slot_drafts=1` (`--mtp`), the server does not warn; the card benchmark vs 1.3.6-rc5 holds
-   — and the long-prompt numbers decide finding 4 (the CPU prefill share): slower than rc5 there means
-   single-GPU batch reads need their own share path.
-3. **The Mac row (FIX-REPORT item 2):** `"parallel": 4` starts with 3 slots (WARNING "the Mac build runs at
-   most 3 conversations at once, so 3 slots", INFO `batch_slots=3`); `"parallel"` 1-3 unchanged; a
-   `split_same` config still exits 2 with its said reason; test 6's Mac decode-without-drafts number is owed.
-4. **Test 7 (no-room fallback)** is still owed for the step-1 reclamation: with another request running,
-   `BADM 0 ram`/`solo` waits and retries the slot; with nothing running the request fails `ram`/`vram`; and
-   confirm the direct path now reclaims (cycle 2 FIX-REPORT's card-7 note).
-5. **CI (CPU-only):** the whole serve suite — including the two rewritten modules (8/8 and 12/12 per
-   FIX-REPORT) and the five cycle-2 modules — plus `batch_gate_test`, `repeatable_test` and the plan's C++
-   CPU suite.
+1. **Finding 1's gate (the new row).** A config where not ONE slot session fits (`--serve`, e.g. an oversized
+   `--max-context` on a small card, or a hand `--batch 1` with a starved card) must refuse to start — exit 2
+   with the "--serve needs --batch" message, after the "not one slot session fits" WARNING — not start with
+   zero slots and fail every request.
+2. **Card test 1 (one-mode soak) — the bar.** Default single-GPU config: the engine starts with `--batch 1`
+   (INFO `batch_slots=1`, `slot_drafts=1` with `--mtp`), the server does not warn; the card benchmark vs
+   1.3.6-rc5 (lone chat 97.5-100.5% / 99.7-101.6%, two chats RX 9070 XT 114 → 135-139 tok/s, 4 x T4 123 → 153,
+   a long prompt beside a decoding chat, 32K context, idle VRAM give-back). Bar: nowhere slower than rc5 — and
+   the long-prompt numbers decide cycle 2's finding 4 (the CPU prefill share at `--batch 1`, stands as
+   disclosed).
+3. **The Mac row.** `"parallel": 4` starts with 3 slots (WARNING + INFO `batch_slots=3`), `"parallel"` 1-3
+   unchanged, a `split_same` config still exits 2; test 6's Mac decode-without-drafts number is owed (the bar's
+   one known exception).
+4. **Test 7 (no-room fallback).** With another request running, `BADM 0 ram`/`solo` waits and retries the slot;
+   with nothing running the request fails `ram`/`vram`; and the direct path reclaims (cycle 2's card-7 note).
+5. **CI (CPU-only).** The whole serve suite — the two rewritten modules (8/8 and 12/12 per cycle 3's
+   FIX-REPORT), the five cycle-2 modules — plus `batch_gate_test`, `repeatable_test` and the plan's C++ CPU
+   suite.
+
+Plus REPORT-solo-loop-removal.md's items 2-12 (PcieAuto, tail-skip, repeatable, pictures, the old way's
+byte-for-byte answer, the start-up refusals, GEN > 1's ERR), none of which the fix commits touch.
 
 REVIEW-RESULT.md is the only file written and committed (it is tracked; the shared exclude names only
-REPORT/PLAN); nothing else edited or committed; no attribution lines; no sub-agents; no GPU run, no engine
-run, no nvidia-smi; every run CPU-only and in-worktree, one at a time; relative paths only.
+REPORT/PLAN/REVIEW-BRIEF); nothing else edited or committed; no attribution lines; no sub-agents; no GPU run,
+no engine run, no nvidia-smi; every run CPU-only and in-worktree, one at a time; relative paths only; scratch
+output under `scratch/` (`review_c4b_syntax.txt`, `review_c4b_wall.txt`, `fix1.diff`, `fix3.diff`, `msg1.txt`,
+`msg2.txt`, `c4_files.txt`).
