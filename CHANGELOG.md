@@ -46,6 +46,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   the model actually wrote is put back where the client's spelling was, and the first token comes as fast as an unchanged chat's. It takes
   the answer sent back as the model's own re-spelled, so an answer the client edited or reverted has the model's original put back in its
   place - the edit is not kept.
+- **The same output, a faster prompt pass:** three kernel rewrites that are bitwise identical - the expert router picks
+  from a sorted-per-lane list instead of rescanning every expert per pick, the prompt attention's scores table avoids
+  shared-memory bank conflicts, and the 4-bit KV cache's prompt reads fetch wide aligned chunks instead of 2-byte ones.
 
 ### Saguaro 1.3.6 (2026-12-11)
 

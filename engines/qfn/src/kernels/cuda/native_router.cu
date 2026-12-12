@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/native_router_pick.hpp"
 #include "strata/core/kernel_geo.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -40,6 +41,25 @@ __device__ __forceinline__ float warp_sum(float value) {
 __device__ __forceinline__ float warp_max(float value) {
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
+    return value;
+}
+// The pick's two integer reductions (Basalt e93ed1a79's argmax, our own): xor butterflies, as the float
+// butterfly they replace was.  redux.sync would need sm_80+; the fleet's CUDA cards are T4 (sm_75) and P40
+// (sm_61), so both reductions stay portable.
+__device__ __forceinline__ uint32_t warp_max_u32(uint32_t value) {
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) {
+        const uint32_t other = __shfl_xor_sync(0xffffffffu, value, mask, 32);
+        if (other > value) value = other;
+    }
+    return value;
+}
+__device__ __forceinline__ uint32_t warp_min_u32(uint32_t value) {
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) {
+        const uint32_t other = __shfl_xor_sync(0xffffffffu, value, mask, 32);
+        if (other < value) value = other;
+    }
     return value;
 }
 // PLAN-turbo-live: the picks a row keeps (K - its request's drop; no table: all K)
@@ -105,26 +125,36 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     float selected = 0.0f, selected_sum = 0.0f;
     bool alive_lane = true;
     int top1 = 0;
+    // Basalt c6dc00aa6's shape, our own code: the lane's V experts sorted once (value descending, in-lane index
+    // ascending - the tie rule), then each rank the two integer reductions over the lanes' heads - the largest
+    // head key, then the smallest packed (slot, lane) among the lanes holding it, the smallest expert id - and
+    // the winner's lane pops its head.  The per-pick rescan and the dynamic-index clear are gone; the picks'
+    // order and every bit of them are the old loop's (router_pick_parity.cpp pins the two shapes against each
+    // other on the CPU, bitwise).
+    uint64_t sk[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) sk[i] = router_pick::pack(values[i], i);
+    router_pick::sort_desc<V>(sk);
+    int head = 0;
+    // Rolled on purpose: the ranks are a serial chain (each pick's pop feeds the next head), so unrolling
+    // buys no overlap and costs registers - ptxas unrolled it to 80 in route_topk's case, the old loop's
+    // whole body times K.  Rolled: 41-60 across the three kernels, under each one's old count.
+#pragma unroll 1
     for (int rank = 0; rank < K; ++rank) {
-        float best = values[0];
-        int expert = lane;
-#pragma unroll
-        for (int i = 1; i < V; ++i) {
-            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
-        }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-        }
+        const uint32_t hk = head < V ? router_pick::pack_key(sk[head]) : 0u;   // 0: below every real key
+        const uint32_t m = warp_max_u32(hk);
+        const int slot = head < V ? router_pick::pack_i(sk[head]) : 0;
+        const uint32_t cand = hk == m ? ((uint32_t) slot << 5) | (uint32_t) lane : 0xFFFFFFFFu;
+        const uint32_t won = warp_min_u32(cand);
+        const int expert = (int) (won & 31) + 32 * (int) (won >> 5);
+        const float best = router_pick::unmono(m);
         if (rank == 0) top1 = expert;
         // Turbo drop / skip: a pick the row does not run aliases the top-1 at weight 0.  The top-1 itself always
         // stays (fetched if it must be); bar 0 keeps today's drop-only arithmetic, bit for bit.
         bool alive = rank < keep;
         if (alive && rank > 0 && bar != 0 && !tier_resident(tr, bar, expert)) alive = false;
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
+            ++head;
             ids[rank] = alive ? expert : top1;
             // Deliberately accumulate by WINNING EXPERT lane, not output rank.
             // Multiple selected experts in one lane add in selection order.
@@ -181,24 +211,29 @@ __global__ void route_multi(const float* __restrict__ logits, int32_t* __restric
     float selected = 0.0f, selected_sum = 0.0f;
     bool alive_lane = true;
     int top1 = 0;
+    // The sort-once + pop shape and the two integer reductions, as `route` above (same contract, n rows).
+    uint64_t sk[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) sk[i] = router_pick::pack(values[i], i);
+    router_pick::sort_desc<V>(sk);
+    int head = 0;
+    // Rolled on purpose: the ranks are a serial chain (each pick's pop feeds the next head), so unrolling
+    // buys no overlap and costs registers - ptxas unrolled it to 80 in route_topk's case, the old loop's
+    // whole body times K.  Rolled: 41-60 across the three kernels, under each one's old count.
+#pragma unroll 1
     for (int rank = 0; rank < K; ++rank) {
-        float best = values[0];
-        int expert = lane;
-#pragma unroll
-        for (int i = 1; i < V; ++i) {
-            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
-        }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-        }
+        const uint32_t hk = head < V ? router_pick::pack_key(sk[head]) : 0u;
+        const uint32_t m = warp_max_u32(hk);
+        const int slot = head < V ? router_pick::pack_i(sk[head]) : 0;
+        const uint32_t cand = hk == m ? ((uint32_t) slot << 5) | (uint32_t) lane : 0xFFFFFFFFu;
+        const uint32_t won = warp_min_u32(cand);
+        const int expert = (int) (won & 31) + 32 * (int) (won >> 5);
+        const float best = router_pick::unmono(m);
         if (rank == 0) top1 = expert;
         bool alive = rank < keep;
         if (alive && rank > 0 && bar != 0 && !tier_resident(tr, bar, expert)) alive = false;
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
+            ++head;
             ids[rank] = alive ? expert : top1;
             if (alive) selected_sum += best;
         }
@@ -250,21 +285,26 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
     float selected = 0.0f, selected_sum = 0.0f;
+    // The sort-once + pop shape and the two integer reductions, as `route` above (no turbo tables here).
+    uint64_t sk[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) sk[i] = router_pick::pack(values[i], i);
+    router_pick::sort_desc<V>(sk);
+    int head = 0;
+    // Rolled on purpose: the ranks are a serial chain (each pick's pop feeds the next head), so unrolling
+    // buys no overlap and costs registers - ptxas unrolled it to 80 in route_topk's case, the old loop's
+    // whole body times K.  Rolled: 41-60 across the three kernels, under each one's old count.
+#pragma unroll 1
     for (int rank = 0; rank < K; ++rank) {
-        float best = values[0];
-        int expert = lane;
-#pragma unroll
-        for (int i = 1; i < V; ++i) {
-            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
-        }
-#pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-        }
+        const uint32_t hk = head < V ? router_pick::pack_key(sk[head]) : 0u;
+        const uint32_t m = warp_max_u32(hk);
+        const int slot = head < V ? router_pick::pack_i(sk[head]) : 0;
+        const uint32_t cand = hk == m ? ((uint32_t) slot << 5) | (uint32_t) lane : 0xFFFFFFFFu;
+        const uint32_t won = warp_min_u32(cand);
+        const int expert = (int) (won & 31) + 32 * (int) (won >> 5);
+        const float best = router_pick::unmono(m);
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
+            ++head;
             ids[rank] = expert;
             selected_sum += best;
         }
