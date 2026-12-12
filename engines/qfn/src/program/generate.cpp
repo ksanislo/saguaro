@@ -22383,9 +22383,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // line here, in arrival order, and is read on its own below - the fast lane, or its own
                     // admission round's lane tail.  The head waits for the run either way; the long read keeps its
                     // pieces.  Rescanned when the queue changes (a line arrives or goes), not every spin: the held
-                    // search runs once per candidate line.
+                    // search runs once per candidate line.  Gated like the head loop's take: a yielding run has
+                    // stopped its reads at a piece boundary for a waiting step, and a new read set up inside that
+                    // window would run past the loan's K/V staging without the yield's stop - the withdraw and the
+                    // re-lend fire only while the run is not already yielding.
                     const bool head_blocking = !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] != '\x01';
-                    if (head_blocking && in_lines.size() != out_scan_at) {
+                    if (!yielding && head_blocking && in_lines.size() != out_scan_at) {
                         out_scan_at = in_lines.size();
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
                             if (it->empty() || (*it)[0] != '\x01') { ++it; continue; }
