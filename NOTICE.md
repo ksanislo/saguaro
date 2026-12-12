@@ -98,6 +98,13 @@ the band's algorithm are adapted from GPTware TensorFold (Copyright 2026 GPTware
 Apache License 2.0); the ported files and their unit tests (src/spec/suffix_copy_test.cpp,
 tests/core/dflash2_vocab_band_test.cpp) name their source at the top.
 
+PolyStrata (batch slots that draft, engines/qfn): the Mac build's --batch slots draft MTP proposals
+(metal/src/engine/window.cpp's per-slot groups and folds, src/core/mtp.cpp's per-slot draft K/V and its synchronous
+draft round, src/core/verify.cpp's per-slot commit, src/program/generate.cpp's lifted gate) informed by PolyStrata
+#578 (da1ce90a) and #651 (06b531c6), merged - MIT License, Copyright (c) the PolyStrata contributors -
+https://github.com/simplexai-labs/PolyStrata. Their engine is a separate tree (engine/src/poly/) and touches no .metal
+files; this is our window engine written against it, not a copy.
+
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
 

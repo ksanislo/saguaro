@@ -101,7 +101,7 @@ bool window_copy_logits(void* w, int t, float* host);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& ss, std::string& err);
 bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
                      std::string& err);
-bool window_commit_rows(void* w, std::string& err);
+bool window_commit_rows(void* w, const int* keep, std::string& err);
 }  // namespace strata::metal_engine
 #endif
 
@@ -4893,8 +4893,10 @@ bool Verifier::sample_rows(int S, std::string& err) {
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  bool defer, std::string& err) {
 #if defined(SAGUARO_GPU_METAL)
-    // one window over the slots' rows, each row its slot's own K/V and state; run and kept here (no drafts on the Mac)
-    if (S < 1 || S > 8 || defer) { err = "verify: a Metal batch window is 1 to 8 rows, all kept"; return false; }
+    // one window over the slots' rows, each row its slot's own K/V and state.  defer: the window runs and its commit
+    // waits for the verdict (commit_deferred below), as on CUDA - a slot's drafts are verified before the rows they
+    // proposed are kept.  No defer: every row is kept, the commit runs right behind the window
+    if (S < 1 || S > 8) { err = "verify: a Metal batch window is 1 to 8 rows"; return false; }
     last_batch_ = true;
     last_t_ = S;
     for (int t = 0; t < S; ++t) {
@@ -4903,9 +4905,8 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
         last_tokens_[t] = tokens[t];
     }
     (void) hbase;
-    if (!strata::metal_engine::window_run_rows(metal_, rows, S, tokens, pos, b_out_, err) ||
-        !strata::metal_engine::window_commit_rows(metal_, err))
-        return false;
+    if (!strata::metal_engine::window_run_rows(metal_, rows, S, tokens, pos, b_out_, err)) return false;
+    if (!defer && !strata::metal_engine::window_commit_rows(metal_, nullptr, err)) return false;
     b_ar_.store(ar_on(), std::memory_order_relaxed);   // #9342: the verdict this window ran with (batch_serve's reads keep the shape)
     b_running_ = true;
     return true;
@@ -5050,6 +5051,16 @@ bool Verifier::reserve_deferred(int n, std::string& err) {
 }
 
 bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
+#if defined(SAGUARO_GPU_METAL)
+    // the window ran (batch_launch_rows above, defer: its commit waited for this verdict): the accepted prefix per
+    // slot, each slot's GDN fold run at the start of its next window.  hbase names no Metal window - the engine
+    // holds the last one's groups - and last_batch_ says whether one is still uncommitted
+    (void) hbase;
+    if (!last_batch_) return true;
+    if (!strata::metal_engine::window_commit_rows(metal_, keep, err)) return false;
+    last_batch_ = false;
+    return true;
+#endif
     auto it = dwin_.find(hbase);
     if (it == dwin_.end()) return true;
     const OnDevice on_device(device_);

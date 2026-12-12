@@ -64,6 +64,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   int8 in shared memory while consumer warps run the same int8 products, bit-identical to the plain form and a few
   percent faster (Strata PR #9283, measured on their Quadro RTX 6000); other cards ignore it.  The card A/B is owed,
   and with the switches off nothing changes.
+- **Two chats at once on a Mac draft for each other:** `--batch-mtp` now runs on the Mac build (it was refused there - its batch slots
+  took one row a window, so a slot had nothing to draft). Each chat's MTP head proposes tokens the other verifies, as on CUDA and HIP;
+  the answers are the ones greedy decoding gives with drafting off.
 
 ### Saguaro 1.3.6 (2026-12-11)
 

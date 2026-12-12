@@ -6818,13 +6818,7 @@ int main(int argc, char** argv) {
     if (o.batch >= 2) batch_mtp = true;   // the slots draft wherever the gate below lets them
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
-#if defined(SAGUARO_GPU_METAL)
-        const bool on_mac = true;   // (the Mac's batch slots take one row a window: the window has no per-slot folds)
-#else
-        const bool on_mac = false;
-#endif
-        const char* why = on_mac ? "the Mac build's batch slots draft nothing (one row a slot a window)"
-                        : o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() ? "it needs --mtp"
+        const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() ? "it needs --mtp"
                         : o.spec < 2 ? "it needs --spec T (T >= 2)" : split_same
                         ? "it needs each stage of a layer split on its own GPU"
                         : !o.serve ? "it needs --serve" : nullptr;

@@ -69,10 +69,13 @@
 // draft hand over to it; bind has nothing to bind there.
 namespace strata::metal_engine {
 bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
-void mtp_kv_register(const strata::core::QsaState* st);   // the drafter's K/V state: the window's own buffers
-bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
-bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
-               int* n_drafts, std::string& err);
+void mtp_kv_register(const strata::core::QsaState* st, const strata::core::SessionState* owner);   // the drafter's K/V
+                                                          // state and the session that owns it: the window binds `st`
+                                                          // to the slot that holds `owner` (one set per slot)
+bool mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_tokens, int64_t n, int64_t cell0,
+                 std::string& err);
+bool mtp_draft(const strata::core::QsaState* kv, int T, const int32_t* tokens, int64_t p, int a, int max_steps,
+               int32_t* drafts, float* probs, float min_p, int* n_drafts, std::string& err);
 }  // namespace strata::metal_engine
 #endif
 
@@ -349,7 +352,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     max_t_ = max_t;
     // the drafter's K/V lives in the window (window_kv_pools); its extent is the trunk's, so snapshots carry it
     st_.max_cells = ss.qsa_states != nullptr ? ss.qsa_states[0].max_cells : 0;
-    strata::metal_engine::mtp_kv_register(&st_);
+    strata::metal_engine::mtp_kv_register(&st_, &ss);
     return strata::metal_engine::mtp_load(rt_dir, max_t, err);
 #endif
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
@@ -1760,7 +1763,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                          bool sync) {
 #if defined(SAGUARO_GPU_METAL)
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
+    return strata::metal_engine::mtp_prefill(&st_, next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
@@ -2108,12 +2111,38 @@ void MtpDrafter::live_prefetch_ple(int32_t tok) {
     live_pss_->ple.table->prefetch_rows(rows16);
 }
 #else
-// The Mac's batch slots draft nothing (the engine turns their drafters off at start).
-bool MtpDrafter::draft_launch(int, const int32_t*, int64_t, int, int, float, std::string& err) {
-    err = "mtp: the Mac's batch slots do not draft";
-    return false;
+// The Mac's draft is one synchronous round: the window reads its rows in place - the slot's own group in R_ (its
+// mtp_row0) and its own K/V (the window's sets are the slots', one each) - so there is nothing to wait for.  The
+// launch does the work and the poll reports it done, which is the two-part contract the pipelined slot groups ask
+// for.  A round longer than the caller asked for is truncated here: the cells past it are overwritten by the next
+// round, as draft()'s own rows are
+bool MtpDrafter::draft_launch(int T, const int32_t* tokens, int64_t p, int a, int n_drafts, float min_p,
+                              std::string& err) {
+    if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
+    if (live_) { err = "mtp: a draft is still in flight"; return false; }
+    live_tok_.assign((size_t) std::max(max_t_ - 1, 1), 0);
+    live_prob_.assign((size_t) std::max(max_t_ - 1, 1), 0.0f);
+    live_min_p_ = min_p;
+    live_t0_ = Clock::now();
+    int n = 0;
+    if (!draft(T, tokens, p, a, live_tok_.data(), err, live_prob_.data(), min_p, &n)) return false;
+    live_n_ = std::min(n, std::max(n_drafts, 0));
+    live_max_ = live_n_;
+    live_p_ = live_n_ > 0 ? live_prob_[(size_t) (live_n_ - 1)] : 1.0f;
+    live_ended_ = true;
+    live_ = true;
+    return true;
 }
-int MtpDrafter::draft_poll(int32_t*, int*, std::string&) { return 1; }
+
+int MtpDrafter::draft_poll(int32_t* drafts, int* n_drafts, std::string& err) {
+    if (!live_) return 1;
+    for (int j = 0; j < live_n_; ++j) drafts[j] = live_tok_[(size_t) j];
+    for (int j = live_n_; j < max_t_ - 1; ++j) drafts[j] = 0;
+    *n_drafts = live_n_;
+    sure_ = live_n_ > 0 && !chain_rule_ && live_p_ < live_min_p_ ? live_n_ - 1 : live_n_;
+    live_ = false;
+    return 1;
+}
 void MtpDrafter::live_prefetch_ple(int32_t) {}
 #endif
 
@@ -2127,7 +2156,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         int n = 0;
         std::vector<float> own((size_t) max_t_, 0.0f);   // (sure_drafts() needs the last step's probability)
         float* const pr = probs ? probs : own.data();
-        if (!strata::metal_engine::mtp_draft(T, tokens, p, a, max_steps, drafts, pr, min_p, &n, err)) return false;
+        if (!strata::metal_engine::mtp_draft(&st_, T, tokens, p, a, max_steps, drafts, pr, min_p, &n, err)) return false;
         sure_ = n > 0 && min_p > 0.0f && pr[n - 1] < min_p ? n - 1 : n;
         for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
         if (n_drafts) *n_drafts = n;

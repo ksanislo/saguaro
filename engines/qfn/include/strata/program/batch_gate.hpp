@@ -1,8 +1,9 @@
 // include/strata/program/batch_gate.hpp - why --batch is off, as a rule no GPU is needed to check (MP2).
 //
 // The Mac build (SAGUARO_GPU_METAL) runs --batch on its decode window's slots (metal/src/engine/window.cpp: a slot
-// per batch session beside the main one, at most kMetalMaxSlots of them, one row a slot a window - no per-slot
-// drafting there, so --batch-mtp is refused on Metal); everything else is the gate generate.cpp always had.
+// per batch session beside the main one, at most kMetalMaxSlots of them).  Its slots draft too (--batch-mtp): a
+// window carries one row plus the drafts a slot was given, each slot's accepted prefix folded per slot, and the
+// draft layer's K/V is the slots', one set each.  Everything else is the gate generate.cpp always had.
 #pragma once
 
 namespace strata::program::batch_gate {
