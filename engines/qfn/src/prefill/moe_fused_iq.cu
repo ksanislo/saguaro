@@ -1644,6 +1644,7 @@ bool w8_on() {
     static const bool on = [] { const char* v = std::getenv("SAGUARO_PF_FUSED_W8"); return v != nullptr && v[0] == '1'; }();
     return on && dev_info().t75;
 }
+std::once_flag g_w8_once;   // the W8 form's one-shot start-up line (as native_expert.cpp's announcements)
 #endif
 template <int T, bool GU>
 void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
@@ -1653,6 +1654,11 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
 #if !defined(__HIPCC__)
     if constexpr (w8_fmt(T)) {
         if (ww == 2 && w8_on()) {
+            // the W8 kernel is silent, so a W8=0/1 bit-identity run needs one line that the form actually took a
+            // launch (otherwise "W8 verified" could mean no WW 2 launch ran it at all)
+            std::call_once(g_w8_once, [] {
+                std::fprintf(stderr, "saguaro: prompt experts: the fused int8 kernels take the W8 form (SAGUARO_PF_FUSED_W8=1)\n");
+            });
             const size_t sm = smem_bytes(T, 2, host_astages());
             static bool attr[64] = {};
             int dev = 0;

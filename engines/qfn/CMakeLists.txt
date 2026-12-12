@@ -2477,6 +2477,14 @@ if(SAGUARO_NATIVE_EXPERTS)
       set_tests_properties(prefill_fused_iq_test_sm75_dn PROPERTIES ENVIRONMENT "SAGUARO_PF_FUSED_SM75=1" SKIP_RETURN_CODE 77 TIMEOUT 900)
       add_test(NAME prefill_fused_iq_test_sm75_kq COMMAND prefill_fused_iq_test --geo=qwen4 "--only=_K / Q" --no-timing)
       set_tests_properties(prefill_fused_iq_test_sm75_kq PROPERTIES ENVIRONMENT "SAGUARO_PF_FUSED_SM75=1;SAGUARO_PF_FUSED_KQ=1" SKIP_RETURN_CODE 77 TIMEOUT 900)
+      # W8 (SAGUARO_PF_FUSED_W8, Turing opt-in): only the WW 2 launches take the warp-specialized form, and with the
+      # default knobs WW 2 arises for IQ2_S alone (t75_ww's downgrade - its WW 4 instance misses 64 KB) and the K-quant
+      # family; _sm75_w8 forces WW 2 (SAGUARO_PF_FUSED_TILE=128) so the timing part's output-bits hashes cover
+      # IQ2_S / IQ2_XXS / IQ3_S / IQ3_XXS (and the reference part runs W8 too).  The manager runs it with
+      # SAGUARO_PF_FUSED_W8=0 and =1 (inherited from the ctest environment) and the hashes must match; the kernels'
+      # one-shot start-up line confirms the form actually ran.  --only=NAME per format family as well.
+      add_test(NAME prefill_fused_iq_test_sm75_w8 COMMAND prefill_fused_iq_test --geo=qwen4)
+      set_tests_properties(prefill_fused_iq_test_sm75_w8 PROPERTIES ENVIRONMENT "SAGUARO_PF_FUSED_SM75=1;SAGUARO_PF_FUSED_TILE=128" SKIP_RETURN_CODE 77 TIMEOUT 1800)
       # the MoE input quantized per token and scattered to its rows (mmq::quantize_scatter) against the per-row
       # gather: the same q8_1 bytes for every MMQ layout (--bench: both at 2K, 8K and 32K tokens)
       add_executable(prefill_mmq_scatter_test tests/cuda/prefill_mmq_scatter_test.cpp)
