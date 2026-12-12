@@ -19046,10 +19046,15 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         // `eidle` (1.3.5, eidle-nonblocking): the elastic-idle save - park_body's refusals KEEP the slot (false)
         // instead of spilling the conversation straight from the GPU to disk on this thread, and the RAM floor's
-        // refusal after the capture hands the host image to the session folder's background writer
+        // refusal after the capture hands the host image to the session folder's background writer.
+        // `skip` (PLAN-context-panel-held): when given, the evict-skip-saved writes below say through it what
+        // they skipped - 1: the conversation's newest saved copy already holds exactly these ids (nothing was
+        // written, nothing parked), 2: its turn save is in flight.  The elastic-idle line then says the slot was
+        // GIVEN BACK, not that its tokens were parked (the plan's 12-11: 64 of 68 releases took the skip path,
+        // and the line read "parked in 0 ms" where the conversation only lived on, saved on disk)
         auto persist_slot = [&](int b, bool from_this_slot, const std::vector<int32_t>& next, bool exiting,
                                 const char* why, bool ram = false, bool light = false, bool turn = false,
-                                bool eidle = false) -> bool {
+                                bool eidle = false, int* skip = nullptr) -> bool {
             BatchStallPhase _stp(stall_watch, "save a slot's conversation");   // PLAN-no-hard-stalls: phase marker
             if (!(sdir || (ram && conversations.enabled())) || b < 0 || b >= (int) bs.size()) return true;
             BSlot& sl = bs[(size_t) b];
@@ -19069,11 +19074,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (sdir->already_saved(hold.track, sl.ids, {}, sl.cvec)) {
                         std::fprintf(stderr, "saguaro batch: slot %d's conversation already saved at %zu tokens: no write (%s)\n",
                                      b, sl.ids.size(), why);
+                        if (skip) *skip = 1;
                         return true;
                     }
                     if (sdir->turn_in_flight(hold.track)) {
                         std::fprintf(stderr, "saguaro batch: slot %d's conversation turn save in flight: no write (%s)\n",
                                      b, why);
+                        if (skip) *skip = 2;
                         return true;
                     }
                 }
@@ -23249,9 +23256,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const auto t_p = Clock::now();
                 // 1.3.5 (eidle-nonblocking): eidle=true - a refusal keeps the slot (no direct-to-disk write on
                 // this thread), the capture's host image goes to the session folder's background writer, and the
-                // VRAM below goes back only once the capture (the device copy) is done
+                // VRAM below goes back only once the capture (the device copy) is done.
+                // PLAN-context-panel-held: `skip` says which write the skip path ran - then the slot was GIVEN
+                // BACK (the conversation lives on, saved on disk), not parked, and the line below says so
+                int skip = 0;
                 if (!persist_slot(b, false, {}, false, "it gives its VRAM back (SAGUARO_ELASTIC_IDLE)",
-                                  /*ram=*/true, /*light=*/false, /*turn=*/false, /*eidle=*/true)) {
+                                  /*ram=*/true, /*light=*/false, /*turn=*/false, /*eidle=*/true, &skip)) {
                     eidle_seen[(size_t) b].since = now;   // kept; tried again after another idle stretch
                     continue;
                 }
@@ -23277,13 +23287,25 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                 sl.checks.clear();
-                std::fprintf(stderr, "saguaro batch: elastic idle: slot %d idle %.0f s (%s): its %zu tokens parked in %.0f ms "
-                                     "(drain %.0f ms); freed %s\n", b,
-                             std::chrono::duration<double>(now - eidle_seen[(size_t) b].since).count(),
-                             fast_flag[(size_t) b] ? "SAGUARO_ELASTIC_IDLE_FAST_S: another conversation decodes and the "
-                                                     "expert cache is short of slots"
-                                                   : "SAGUARO_ELASTIC_IDLE_S",
-                             sl.ids.size(), park_ms, drain_ms, note.c_str());
+                if (skip)   // PLAN-context-panel-held: the evict-skip-saved path ran - nothing was written, nothing
+                            //  parked; the slot was given back (64 of 68 releases on 12-11 took this path)
+                    std::fprintf(stderr, "saguaro batch: elastic idle: slot %d idle %.0f s (%s): its %zu tokens given "
+                                         "back (%s); freed %s (drain %.0f ms)\n", b,
+                                 std::chrono::duration<double>(now - eidle_seen[(size_t) b].since).count(),
+                                 fast_flag[(size_t) b] ? "SAGUARO_ELASTIC_IDLE_FAST_S: another conversation decodes and the "
+                                                         "expert cache is short of slots"
+                                                       : "SAGUARO_ELASTIC_IDLE_S",
+                                 sl.ids.size(),
+                                 skip == 1 ? "already saved on disk" : "its turn save is in flight",
+                                 note.c_str(), drain_ms);
+                else
+                    std::fprintf(stderr, "saguaro batch: elastic idle: slot %d idle %.0f s (%s): its %zu tokens parked in %.0f ms "
+                                         "(drain %.0f ms); freed %s\n", b,
+                                 std::chrono::duration<double>(now - eidle_seen[(size_t) b].since).count(),
+                                 fast_flag[(size_t) b] ? "SAGUARO_ELASTIC_IDLE_FAST_S: another conversation decodes and the "
+                                                         "expert cache is short of slots"
+                                                       : "SAGUARO_ELASTIC_IDLE_S",
+                                 sl.ids.size(), park_ms, drain_ms, note.c_str());
                 std::printf("BIDLE %d\n", b);   // (the server: the slot holds nothing now)
                 std::fflush(stdout);
             }
