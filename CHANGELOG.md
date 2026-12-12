@@ -19,6 +19,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.7 (unreleased)
+
+- **The auto expert cache no longer reserves slots for experts that do not exist (from Strata #9449):** `--expert-cache auto` sizes the cache from the card's free VRAM, and when no expert profile is loaded that size was not bounded by the model's own expert count - a card with enough VRAM could be handed one slot per (layer, expert) pair and then some, the surplus slots phantom: VRAM sized and counted free but claimed by no expert. The auto size is now capped at the model's `n_layers * n_experts` (and at a loaded profile's pair count when there is one). Upstream's 5090: the cache fell 23.67 -> 16.88 GiB and prefill gained up to +26.8% from the headroom. The T4 / P40 / RX 9070 XT / Mac all size under the cap today, so on this fleet this is headroom for large-VRAM cards, not a behaviour change.
+
 ### Saguaro 1.3.6 (2026-12-11)
 
 - **Fixed: the loop guard no longer cuts a correct repeated answer out of the prompt.** A chat that asked the same thing three times had its answers left out - a paragraph the model wrote in three of its answers is what a loop looks like, so the collapse cut them and the questions went out with no answers between them, and the model answered the wrong one (wrong-1796997655, wrong-1796988770). A paragraph written again under a user turn whose text an earlier turn carrying it also had is the user asking the same thing and the model answering again - not a loop, it stays; and a cut never leaves a question without its answer: the first answer of a turn that asked something which the cuts would take away whole stays, text and all. Real loops are still cut - a paragraph repeated inside one answer, repeated answers to different or empty user turns, repeated tool rounds (`serve/test_loop_guard.py`'s RepeatedQuestions pins both sides).
