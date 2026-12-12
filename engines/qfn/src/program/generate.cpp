@@ -6876,12 +6876,23 @@ int main(int argc, char** argv) {
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         // PLAN-solo-loop-removal step 3: --batch 1 is a mode of its own - one slot answers every request in turn -
         // so the carve is off only when not ONE session fits (the old `fit < 2` kept the pre-step-3 assumption that
-        // batch needs two slots, and turned the server's default --batch 1 off: --serve then exited 2 with no slots).
+        // batch needs two slots and turned the server's default --batch 1 off; the --serve check above runs BEFORE
+        // this carve, so the engine then started with zero slots and answered nothing - REVIEW-RESULT cycle 2
+        // finding 1).  The serve re-check below closes the ordering hole for the not-one-fits case as well.
         if (fit < 1) {
             std::fprintf(stderr, "saguaro generate: WARNING: --batch is off: not one slot session fits (a smaller "
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
             bslot_ss.clear();
             o.batch = 0;
+            // REVIEW-RESULT cycle 3 finding 1: the --serve check above ran before this carve, so a serve run whose
+            // card cannot hold one slot session reached READY with zero slots and answered nothing (a regression
+            // against rc5, which answered that config through its solo loop).  Refuse to start instead, with the
+            // same message the check above gives.
+            if (o.serve) {
+                std::fprintf(stderr, "saguaro generate: --serve needs --batch 1 or more: the main context's solo decode loop "
+                                     "is gone; every request decodes in a batch slot (the server passes --batch 1 by default)\n");
+                return 2;
+            }
         } else {
             const int n = slots_in_windows(fit);   // (the slots that fit are held to kVerifyMaxT rows per group too)
             if (n < fit) {
