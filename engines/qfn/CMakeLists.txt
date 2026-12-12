@@ -2514,8 +2514,9 @@ if(SAGUARO_NATIVE_EXPERTS)
       # W8 (SAGUARO_PF_FUSED_W8, Turing opt-in): only the WW 2 launches take the warp-specialized form, and with the
       # default knobs WW 2 arises for IQ2_S alone (t75_ww's downgrade - its WW 4 instance misses 64 KB) and the K-quant
       # family; _sm75_w8 forces WW 2 (SAGUARO_PF_FUSED_TILE=128) so every set-up format takes it: on a Qwen4 T4 with
-      # the switches on the reference part then covers all 21 of the test's pairs under W8, and the timing part's
-      # default set (pairs 0, 1, 4, 3) hashes IQ2_S / IQ2_XXS / IQ3_S / IQ3_XXS.  The manager runs it with
+      # the switches on the reference part then covers 14 of the test's 21 pairs under W8 - the 7 Q4_K / Q5_K gate-up
+      # pairs are skipped unless --only=_K / Q - and the timing part's default set (pairs 0, 1, 4, 3) hashes IQ2_S /
+      # IQ2_XXS / IQ3_S / IQ3_XXS.  The manager runs it with
       # SAGUARO_PF_FUSED_W8=0 and =1 (inherited from the ctest environment) and the hashes must match; the kernels'
       # one-shot start-up line confirms the form actually ran.  --only=NAME per format family as well.
       add_test(NAME prefill_fused_iq_test_sm75_w8 COMMAND prefill_fused_iq_test --geo=qwen4)
