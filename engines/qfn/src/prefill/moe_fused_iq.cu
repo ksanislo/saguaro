@@ -575,6 +575,11 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
     if constexpr (grid_bytes(WT) > 0) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         for (int i = tid; i < grid_bytes(WT) / 4; i += (W8 ? W8_THREADS : THREADS)) ((uint32_t*) sgrid)[i] = gs[i];
+        // W8: the copy above is shared by the producers and the consumers, and a producer's first put -> convert reads
+        // entries a consumer thread copied - its first barrier (w8_psync, barrier 5) is the producers' alone, so without
+        // this every thread's stores land before any decode reads them (the plain form's first __syncthreads below did
+        // the same; all W8_THREADS reach this one uniformly, before the item loop)
+        __syncthreads();
     }
     uint32_t kv[4] = {0, 0, 0, 0};
     if constexpr (WT == T_IQ4_XS || WT == T_IQ4_NL) {
