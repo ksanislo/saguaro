@@ -22,6 +22,7 @@
 // (Written when nothing consumed the slots yet and `--expert-cache` defaulted to 0; setup's configs use `auto`.)
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -77,6 +78,21 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 /// files' clean pages and gives way to a device allocation.  There the figure is MemAvailable less 6 GiB for the OS
 /// and the engine's host side (SAGUARO_UMA_HEADROOM_GIB).  Elsewhere it is cudaMemGetInfo's.
 size_t device_free_bytes();
+
+/// **#9449: the cap on `--expert-cache auto`'s slot count.**  The cache holds one slot per
+/// (layer, expert) pair, so a cache sized past `n_layers * n_expert` would hold slots no expert
+/// can ever claim - phantom slots, VRAM sized, held and counted free for nothing (Strata's 5090:
+/// the cache fell 23.67 -> 16.88 GiB and prefill gained up to +26.8% from the headroom).  The auto
+/// sizing capped the slots only when a profile loaded, so the no-profile path ran uncapped; this
+/// cap is unconditional.  A profile that ranks fewer pairs is the tighter ceiling (#831: the
+/// profile is the ceiling on a native pack), so it folds in here.  `slots` is what the free-VRAM
+/// arithmetic granted; the return is what the cache may ask for.  Pure arithmetic so a CPU test
+/// pins it (the residency_report.hpp pattern); generate.cpp's auto branch is the caller.
+inline int64_t cap_auto_cache_slots(int64_t slots, size_t profile_pairs, int64_t n_layers, int64_t n_expert) {
+    int64_t cap = n_layers * n_expert;
+    if (profile_pairs > 0) cap = std::min(cap, (int64_t) profile_pairs);
+    return std::min(slots, cap);
+}
 
 /// One piece of an expert blob that lives contiguously in a source's own memory: `n` bytes at `p`, to land `at` bytes into the blob.
 struct BlobPart { const uint8_t* p; uint64_t n; uint64_t at; };

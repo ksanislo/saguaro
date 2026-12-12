@@ -8466,7 +8466,9 @@ int main(int argc, char** argv) {
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
-        if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+        // #9449: the cap is unconditional now - one slot per (layer, expert) pair, a loaded profile's
+        // pairs when there is one (cap_auto_cache_slots in expert_cache.hpp); it used to apply only with a profile.
+        slots = strata::core::cap_auto_cache_slots(slots, profile.size(), g.n_layers, g.n_expert);
 #if defined(SAGUARO_GPU_METAL)
         // Metal: the decode window reads its experts from its own arena (metal/src/engine/window.cpp), and the device copies the shared host
         // code makes - this cache included - are given back before the arena is sized.  An auto cache of everything that is "free" (14.56 GiB on
