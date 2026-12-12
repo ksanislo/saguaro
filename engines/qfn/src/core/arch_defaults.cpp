@@ -12,8 +12,10 @@ namespace strata::core {
 std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gcn_arch) {
     std::vector<std::pair<std::string, std::string>> t;
     if (strata::kernels::gfx_arch_is_gfx12(gcn_arch)) {
-        // gfx1200 / gfx1201 (RDNA4): only the PROMPT half of the gfx1151 table.  Reported exact (identical answers) on an R9700
-        // in #1478 and re-checked bitwise here (notes-142-amd.md); the decode half measured slower on that card, so it stays out.
+        // gfx1200 / gfx1201 (RDNA4): the PROMPT half of the gfx1151 table.  Reported exact (identical answers) on an R9700
+        // in #1478 and re-checked bitwise here (notes-142-amd.md); the rest of the gfx1151 decode half measured slower on
+        // that card, so it stays out - except the five rows of 9165 below, which are that half's memory motion and the
+        // lossless repack, measured exact and faster on Linux RDNA4 by Strata PR 9165 (CyberZenSec), not by notes-142.
         // SAGUARO_HCD_EXACT is left out: it needs the gfx1151 hipBLASLt tuning table, finds none on gfx12, says so on every start
         // and does nothing (measured: with and without it identical, 0.0 to +0.1%).
         // SAGUARO_GDN_CONVL2 is AMD-only on purpose: it is not bitwise on CUDA 13.3 sm_120 (#1522), and this table is never
@@ -26,6 +28,21 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
             {"SAGUARO_GDN_CONVL2", "1"},
             {"SAGUARO_GDN_NOY", "1"},
             {"SAGUARO_CVEC_FUSE", "1"},
+            // 9165 (Strata PR 9165, CyberZenSec, measured on Linux RDNA4): the bit-exact parallel batch stack and the
+            // packed Q8_0 decode layout on by default - their +15..65 % decode, 100 % token-for-token bit-exact greedy.
+            // The four batch switches are host-side memory motion and every one of them says the same bytes move
+            // (generate.cpp: the pool's "every byte is overwritten by the copy", the move's "the same bytes are
+            // restored from another container, so the tokens are the same", the copies' "the same bytes into the same
+            // places", the batch sync's "the same copies in the same order on one stream"); Q8_PACKED is the lossless
+            // load-time repack the gfx1151 table already carries (+2.3 % there, S26).  Their ROUTE_WIN and
+            // CKPT_POOL_READY have no switch in this tree and stay out.  The 9070 XT A/B (solo + 2 chats, greedy
+            // tokens equal) is owed - the notes-142 "decode half slower" finding covered the gfx1151 decode kernels,
+            // not these rows.
+            {"SAGUARO_Q8_PACKED", "1"},
+            {"SAGUARO_CKPT_POOL", "1"},
+            {"SAGUARO_SLOT_CKPT_MOVE", "1"},
+            {"SAGUARO_SLOT_COPY_DIRECT", "1"},
+            {"SAGUARO_SLOT_COPY_BATCHSYNC", "1"},
         };
         return t;
     }

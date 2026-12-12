@@ -2658,8 +2658,12 @@ of kernel switches measured exact (bitwise) there, each unless the environment a
 `SAGUARO_HCD_EXACT`, `SAGUARO_PF_PAD`, `SAGUARO_TOPK_REG_MIN_BLOCKS=4096`; decode `SAGUARO_Q8_PACKED`,
 `SAGUARO_Q6_PACKED`, `SAGUARO_MMVF_ROWS`, `SAGUARO_ATTN_LANECELL`, `SAGUARO_EXPERT_V2`, `SAGUARO_TSUM`, `SAGUARO_LFUSE`,
 `SAGUARO_GDN_SPLIT`, `SAGUARO_QFUSE`, `SAGUARO_PLE_BATCH`, `SAGUARO_SH_STREAM` (and a few more in that file).
-`SAGUARO_GFX1151_DEFAULTS=0` leaves the whole set off. RDNA 4 (gfx1200 / gfx1201) gets the first five prompt switches
-only (the decode half measured slower on an R9700); `SAGUARO_GFX12_DEFAULTS=0` leaves them off.
+`SAGUARO_GFX1151_DEFAULTS=0` leaves the whole set off. RDNA 4 (gfx1200 / gfx1201) gets those five prompt switches
+plus five more Strata measured bit-exact and faster on Linux RDNA4 (PR 9165): `SAGUARO_Q8_PACKED`,
+`SAGUARO_CKPT_POOL`, `SAGUARO_SLOT_CKPT_MOVE`, `SAGUARO_SLOT_COPY_DIRECT`, `SAGUARO_SLOT_COPY_BATCHSYNC` (the rest
+of the decode half measured slower on an R9700); `SAGUARO_GFX12_DEFAULTS=0` leaves them all off. On that arch the
+DFlash2 drafter's window is also capped at 4 tokens and pruned at a draft confidence of 0.10 unless
+`--draft-cap` / `--draft-conf` says otherwise or `SAGUARO_GFX12_DEFAULTS=0` (Strata PR 9169, bit-exact).
 
 ## Qwen4-35B-A3B (saguaro-qfn)
 

@@ -45,15 +45,21 @@ int main() {
                 CHECK(kv.first != bits);
         }
     }
-    // gfx12: the five prompt switches only, no decode switch, no bit-changing one
+    // gfx12: the five prompt switches plus 9165's bit-exact batch stack and the packed Q8_0 decode layout; no bit-changing one
     unset("SAGUARO_GFX12_DEFAULTS");
     for (const char* a : {"gfx1200", "gfx1201", "gfx1201:sramecc-:xnack-"}) {
         const auto t = arch_default_env(a);
-        CHECK(t.size() == 5);
+        CHECK(t.size() == 10);
         for (const auto& kv : t) CHECK(kv.first != "SAGUARO_HCD_EXACT");
         for (const auto& kv : t) {
-            CHECK(kv.first != "SAGUARO_Q8_PACKED" && kv.first != "SAGUARO_SH_STREAM" && kv.first != "SAGUARO_PF_GEMM" &&
+            CHECK(kv.first != "SAGUARO_SH_STREAM" && kv.first != "SAGUARO_PF_GEMM" &&
                   kv.first != "SAGUARO_PF_FUSED");
+        }
+        for (const char* w : {"SAGUARO_Q8_PACKED", "SAGUARO_CKPT_POOL", "SAGUARO_SLOT_CKPT_MOVE",
+                              "SAGUARO_SLOT_COPY_DIRECT", "SAGUARO_SLOT_COPY_BATCHSYNC"}) {
+            bool found = false;
+            for (const auto& kv : t) found = found || (kv.first == w && kv.second == "1");
+            CHECK(found);
         }
     }
     CHECK(arch_default_env("gfx12010").empty());
@@ -168,7 +174,13 @@ int main() {
     const char* five[] = {"SAGUARO_HIP_WMMA", "SAGUARO_PF_GEMM", "SAGUARO_PA_FAST", "SAGUARO_SELECT_WMMA", "SAGUARO_HC_UPMIX"};
     for (const char* k : five) unset(k);
     CHECK(apply_arch_defaults("gfx1100", false).empty());
-    CHECK(apply_arch_defaults("gfx1201", false).empty());
+    // a discrete gfx1201 card takes the gfx12 table (its own defaults, 9165's rows included), never the iGPU set.  The
+    // table's ten switches are unset first so the check does not depend on what the gfx1151 apply above left behind.
+    for (const char* k : {"SAGUARO_GDN_HEAD", "SAGUARO_GDN_PP", "SAGUARO_GDN_CONVL2", "SAGUARO_GDN_NOY", "SAGUARO_CVEC_FUSE",
+                          "SAGUARO_Q8_PACKED", "SAGUARO_CKPT_POOL", "SAGUARO_SLOT_CKPT_MOVE", "SAGUARO_SLOT_COPY_DIRECT",
+                          "SAGUARO_SLOT_COPY_BATCHSYNC"})
+        unset(k);
+    CHECK(apply_arch_defaults("gfx1201", false).size() == 10);
     CHECK(apply_arch_defaults("gfx1103", false).empty());   // integrated == false: a mixed box (iGPU + dGPU) keeps the old defaults
     for (const char* k : five) CHECK(std::getenv(k) == nullptr);
     put("SAGUARO_HC_UPMIX", "0");

@@ -26,6 +26,12 @@ SAGUARO_SCORES_THREAD_BR - qsa_select.cu) and the prompt attention's Turing conf
 p2 (even, odd) pairs and the rotated q.k partials - qsa_prompt_attn.cu) are ported from Strata (MIT License,
 Copyright (c) 2026 Strata contributors - https://github.com/Niko1221/Strata); the same bits as the code they replace,
 and qsa_scores_parity now covers the scorer's new small-context range.
+gfx12 (RDNA4) defaults (engines/qfn): the --draft dflash2 window cap of 4 and draft-confidence default of 0.10 on
+Linux RDNA4 (src/program/generate.cpp's dflash2 load block), and the arch_defaults table's SAGUARO_Q8_PACKED plus
+the SAGUARO_CKPT_POOL / SAGUARO_SLOT_CKPT_MOVE / SAGUARO_SLOT_COPY_DIRECT / SAGUARO_SLOT_COPY_BATCHSYNC batch-stack
+rows for gfx1200 / gfx1201 (src/core/arch_defaults.cpp, pinned by arch_defaults_test): ported from Strata PR 9169
+and PR 9165 (CyberZenSec; the +14.9..64.8% and +15..65% bit-exact decode measurements are theirs - MIT License,
+Copyright (c) the Strata contributors, as above).
 
 SSD expert page cache (engines/qfn's FileExpertSource - engines/qfn/src/core/expert_source.cpp - the generate
 engine's --ssd-expert-cache-mib / --ssd-expert-cache-headroom-mib / --drop-expert-pages, and the
