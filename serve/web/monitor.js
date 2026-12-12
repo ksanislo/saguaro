@@ -410,6 +410,13 @@ function ContextCard({m}) {
     const capTok = cap.tokens || 1, pctv = (100 * (cu.tokens || 0)) / capTok;
     const limit = cap.kind === "memory" ? `limit memory (${cap.which})`
                 : `limit ${fmt(cap.slots)} × ${ctxfmt(cap.max_context)} positions`;
+    // PLAN-context-panel-held: the saved conversations' session files in the OS page cache - the OS holds them in
+    // RAM (a restore reads them from there).  In the PARKED colour, its own cell beside Parked in RAM, and its
+    // bytes over the capacity's own bytes for the bar's width; NOT a bar segment and counted off nothing: the
+    // OS can drop them at any moment, so the bar and the FREE figure stay the engine's own accounting
+    const fc = C.file_cache;
+    const fcCell = fc ? {k: "filecache", label: "in RAM (file cache)", n: null, b: fc.bytes,
+      tip: "Conversations the engine gave its slot back to, whose session files the OS still holds in RAM: their next turn reads them back from there, not the drive. Not counted against the capacity - the OS can drop them at any moment."} : null;
     const segs = [
       {k: "vram", label: "In VRAM", n: cu.vram_tokens || 0, b: cu.vram_bytes,
        tip: "Positions every chat in a slot holds inside its VRAM window."},
@@ -417,11 +424,16 @@ function ContextCard({m}) {
        tip: "Positions past each chat's VRAM window, streamed in from the pinned RAM copies."},
       {k: "parked", label: "Parked in RAM", n: pk.tokens, b: pk.bytes, chats: pk.conversations,
        tip: "Conversations the engine parked in RAM outside its slots; a conversation saved on disk is not counted here."},
+      ...(fcCell ? [fcCell] : []),
       {k: "free", label: "Free", n: free, b: 0,
        tip: cap.kind === "memory" ? `Positions still to fill under the engine's memory budget (${cap.which}).`
-          : `Positions still to fill: ${fmt(cap.slots)} chats of ${ctxfmt(cap.max_context)} each.`}];
-    // the bar's widths: positions where they are known, else a stand-in so a parked tier shows at all
-    const w = (s) => (s.n != null ? s.n : (pk.bytes && s.n == null ? Math.max(1, Math.round((cu.tokens || 0) / 40)) : 0));
+         : `Positions still to fill: ${fmt(cap.slots)} chats of ${ctxfmt(cap.max_context)} each.`}];
+    // the bar's widths: positions where they are known, the file-cache cell's bytes over the capacity's own bytes
+    // (the OS holds files, not positions), else a stand-in so a parked tier shows at all
+    const capBytes = kbt ? capTok * kbt : 0;
+    const w = (s) => (s.n != null ? s.n
+      : s.k === "filecache" ? (s.b && capBytes ? Math.min(capTok, Math.max(1, Math.round((s.b / capBytes) * capTok))) : 0)
+      : (pk.bytes && s.n == null ? Math.max(1, Math.round((cu.tokens || 0) / 40)) : 0));
     const aria = `${fmt(cu.tokens || 0)} of ${fmt(cap.tokens)} tokens in use on the engine`
       + segs.filter((s) => s.k !== "free" && s.n).map((s) => `, ${s.label.toLowerCase()} ${fmt(s.n)}${s.b ? ` (${gb(s.b, 1)} GB)` : ""}`).join("")
       + (free ? `, free ${fmt(free)}` : "");
@@ -429,7 +441,8 @@ function ContextCard({m}) {
       <div class="card__head"><span class="card__title">Context</span><span class="card__sub">${limit}</span></div>
       ${ctxHead(cu.tokens || 0, cap.tokens || 0, pctv)}
       <div class="sbar" role="img" aria-label=${aria}>
-        ${segs.map((s) => html`<i class=${`c-${s.k}`} style=${`width:${(100 * w(s)) / capTok}%`}></i>`)}</div>
+        ${segs.filter((s) => s.k !== "filecache").map((s) => html`<i class=${`c-${s.k}`} style=${`width:${(100 * w(s)) / capTok}%`}></i>`)}
+      </div>
       <div class="lgrid">${segs.map(ctxCell)}</div>
       ${facts}</section>`;
   }
@@ -1062,17 +1075,24 @@ function Requests({m}) {
 // <colgroup> (PROPOSAL change 4) with the priority badge (ADDENDUM 1) and the flags column (ADDENDUM 3):
 // Prio | State | Conversation | Turns | Context | Cache | Output | tok/s | Time | Flags.  The meta line the old
 // rows carried under the name became the Turns, Context and Cache columns; an idle row's age sits in the Time
-// column ("47m"); a conversation written out to disk is an "On disk" row (ADDENDUM 5), visible, not gone.
+// column ("47m"); a conversation written out to disk is an "On disk" row (ADDENDUM 5), visible, not gone, and one
+// the engine gave its slot back to whose session file the OS page cache still holds is an "in RAM (file cache)"
+// row (PLAN-context-panel-held) - its next turn reads it back from RAM, not the drive.
 // At most 5 rows show at once, active first, the rest behind "Show N more idle"; the order is the server's
 // (active first, then by last turn), so it shifts only when a turn ends, never on a tick.
 const CONV_STATES = {waiting: ["muted", "Waiting"], queued: ["muted", "Queued"], reading: ["info", "Reading"],
                      thinking: ["accent", "Thinking"], tool: ["warn", "Tool call"], writing: ["accent", "Writing"]};
 // the row's state badge: the turn's own state, a stepped-aside turn "Paused" (ADDENDUM 2), an idle row "Idle",
-// and an "On disk" conversation (ADDENDUM 5, from its state value) - always in the fixed 84px slot.
+// a conversation the engine gave its slot back to whose session file the OS page cache still holds "in RAM
+// (file cache)" (PLAN-context-panel-held), and an "On disk" conversation (ADDENDUM 5, from its state value) -
+// always in the fixed 84px slot.
 // Pure: a page-logic test can run it.
 export function convState(c) {
   const t = c && c.turn;
   if (t) return t.paused_for_priority ? ["warn", "Paused", PAUSED_TIP] : (CONV_STATES[t.state] || ["muted", t.state || "–"]);
+  if (c.state === "file_cache")
+    return ["warn", "in RAM (file cache)",
+      "the engine gave its slot back; its session file is in the OS page cache - the OS holds it in RAM, and the next turn reads it back from there instead of the drive"];
   return c.state === "on_disk"
     ? ["warn", "On disk", "written out to disk: dropped from RAM under pressure, its next turn reads it back"]
     : ["muted", "Idle", null];
@@ -1159,7 +1179,9 @@ function Conversations({m}) {
   const convRow = (c, label, turns, extra) => {
     const t = c.turn;
     const [tone, text, btitle] = convState(c);
-    const cache = (c.cache_vram_bytes || 0) + (c.cache_ram_bytes || 0);
+    // (PLAN-context-panel-held: a released row whose session file the OS page cache holds carries its resident
+    //  bytes as cache_file_bytes - the row's size where its context sits now)
+    const cache = (c.cache_vram_bytes || 0) + (c.cache_ram_bytes || 0) + (c.cache_file_bytes || 0);
     const pct = t && t.max_tokens ? Math.min(100, (100 * (t.generated || 0)) / t.max_tokens) : null;
     const speed = !t ? (c.decode_tok_s != null ? fmt(c.decode_tok_s, 1) : null)
       : t.state === "reading" ? (t.prefill_tok_s != null ? fmt(t.prefill_tok_s) : null)

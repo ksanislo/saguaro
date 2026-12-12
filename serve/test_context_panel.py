@@ -3,7 +3,9 @@ in a slot of its positions, split VRAM / RAM / PARKED / FREE, against the bindin
 max_context x slots, or the engine's live K/V budgets over kv_bytes_token) - all against fake engines that print the
 VRAM lines with the new fields.  PLAN-context-panel-idle: only what the engine holds now counts (an idle row is
 parked or on disk, never in Used), the parked positions are the engine's own parked_tok= figure, and used + parked
-never exceed the engine's reported kv + kv_ram.  No GPU, no pack.
+never exceed the engine's reported kv + kv_ram.  PLAN-context-panel-held: an idle row the engine still holds (its
+turn ended, its slot not given back) counts like an active row, and the released rows say where their context sits
+now.  No GPU, no pack.
 
     python -m unittest serve.test_context_panel -v
 """
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +21,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import gpu_map  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import ByteTokenizer, Service, StrataEngine  # noqa: E402
+from serve.server import ByteTokenizer, Conversation, Service, StrataEngine  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 KBT = 12672        # a position's K/V bytes, QFN Q8's own figure (12 QSA layers x 1056 B)
@@ -40,14 +43,39 @@ def vram_line(dev=0, kv_room=9_000_000_000_000, kv_ram_room=0, parked=0, kv=8_00
 class FakeEngine:
     """An engine as the server sees it: its INFO facts, its VRAM lines, its chat slots."""
 
-    def __init__(self, max_context=CTX, info=None, vram=None, multi=0, batch=0):
+    def __init__(self, max_context=CTX, info=None, vram=None, multi=0, batch=0, session_dir=None):
         self.max_context = max_context
         self.info = info if info is not None else {"kv_bytes_token": KBT, "kv_resident": 0}
         self.vram = vram if vram is not None else [gpu_map.parse(vram_line())]
         self.multi, self.batch = multi, batch
+        self.session_dir = session_dir            # (PLAN-context-panel-held: the engine's session folder, None: none)
         self.proc = SimpleNamespace(pid=4242)
         self.progress = None
         self.stat = None
+
+
+class HoldingEngine(FakeEngine):
+    """PLAN-context-panel-held: an engine that says which conversations it still holds (QFN's driver: its slots'
+    held conversations, given back on the engine's BIDLE).  `holds`: the conversation ids it holds now."""
+
+    def __init__(self, holds=(), **kw):
+        super().__init__(**kw)
+        self.holds = set(holds)
+
+    def holds_conversation(self, conv_id):
+        return conv_id in self.holds
+
+
+class NamingEngine(HoldingEngine):
+    """PLAN-context-panel-held: an engine that also names a released conversation's session file - the hook the
+    per-row page-cache measure keys on.  `files`: conversation id -> path."""
+
+    def __init__(self, files=None, **kw):
+        super().__init__(**kw)
+        self.files = files or {}
+
+    def conversation_session_file(self, conv_id):
+        return self.files.get(conv_id)
 
 
 def service(engine):
@@ -267,6 +295,203 @@ class IdleRows(unittest.TestCase):
         c = service(eng)._engine_context([self.live(200_000)])
         self.assertEqual(c["used"]["tokens"], 78_914)             # (1 GB / 12672 B a position, floored)
         self.assertLessEqual(c["used"]["vram_bytes"], 1_000_000_000)
+
+
+class HeldIdle(unittest.TestCase):
+    """PLAN-context-panel-held: a conversation still in its slot after its turn (idle, not yet released - the
+    engine's BIDLE is what releases it) counts as held: in Used, split VRAM / RAM like an active row, its row's
+    Cache column filled.  Only released rows are not held, and the 1.3.6 guard keeps: used + parked never exceed
+    the engine's kv + kv_ram."""
+
+    def held_idle(self, used):
+        return {"state": "idle", "held": True, "context_used": used}
+
+    def released_idle(self, used):
+        return {"state": "idle", "held": False, "context_used": used}
+
+    def streaming(self, **kw):
+        return FakeEngine(max_context=32768, multi=2,
+                          info={"kv_bytes_token": KBT, "kv_resident": 4096},
+                          vram=[gpu_map.parse(vram_line(kv_room=500_000 * KBT))], **kw)
+
+    def test_idle_in_slot_counts_and_splits(self):
+        """The plan's example: a 176,507-token conversation idle 260 s, its turn ended but the engine still holds
+        it - in Used, split at the VRAM window like an active row."""
+        rows = [{"state": "writing", "held": True, "context_used": 6000}, self.held_idle(2000)]
+        c = service(self.streaming())._engine_context(rows)
+        self.assertEqual(c["used"]["tokens"], 8000)
+        self.assertEqual((c["used"]["vram_tokens"], c["used"]["ram_tokens"]), (4096 + 2000, 1904))
+
+    def test_a_released_idle_row_is_not_held(self):
+        """The engine gave the slot back: the row is out of Used, however big its context."""
+        rows = [self.released_idle(176_507), self.held_idle(2000)]
+        c = service(self.streaming())._engine_context(rows)
+        self.assertEqual(c["used"]["tokens"], 2000)
+
+    def test_rows_without_the_figure_keep_the_136_reading(self):
+        """An engine that reports no hold figure (every engine but QFN today): an idle row reads as 1.3.6 did -
+        not held, out of Used."""
+        c = service(self.streaming())._engine_context([{"state": "idle", "context_used": 176_507}])
+        self.assertEqual(c["used"]["tokens"], 0)
+
+    def test_the_guard_still_trims_the_held_idle_rows(self):
+        """The 1.3.6 guard keeps with the idle rows counted: used may never claim past the engine's kv + kv_ram."""
+        eng = FakeEngine(multi=2, info={"kv_bytes_token": KBT, "kv_resident": 0},
+                         vram=[gpu_map.parse(vram_line(kv=1_000_000_000))])
+        c = service(eng)._engine_context([self.held_idle(200_000)])
+        self.assertEqual(c["used"]["tokens"], 78_914)             # (1 GB / 12672 B a position, floored)
+        self.assertLessEqual(c["used"]["vram_bytes"], 1_000_000_000)
+
+    def conv_row(self, engine, cid=7, ctx=2000):
+        svc = service(engine)
+        c = Conversation(cid, "openai", "hi there")
+        c.ctx, c.last_active = ctx, time.time()
+        svc.convs[c.key] = c
+        return svc, svc._convs_list(time.time())[0]
+
+    def test_the_convs_list_claims_the_held_idle_row(self):
+        """The row's Cache column: an idle row the engine still holds carries its VRAM / RAM split, the same the
+        "Now" rows give."""
+        eng = HoldingEngine(holds={7}, max_context=32768, multi=2,
+                            info={"kv_bytes_token": KBT, "kv_resident": 4096},
+                            vram=[gpu_map.parse(vram_line(kv_room=500_000 * KBT))])
+        _, row = self.conv_row(eng)
+        self.assertEqual(row["state"], "idle")
+        self.assertIs(row["held"], True)
+        self.assertEqual(row["cache_vram_bytes"], 2000 * KBT)     # (2000 positions inside the 4096 window)
+        self.assertEqual(row["cache_ram_bytes"], 0)
+
+    def test_the_convs_list_reads_a_released_row_as_136(self):
+        """The engine let the row go: no cache claim (its session summary keeps the last confirmed figures)."""
+        eng = HoldingEngine(holds=(), max_context=32768, multi=2,
+                            info={"kv_bytes_token": KBT, "kv_resident": 4096},
+                            vram=[gpu_map.parse(vram_line(kv_room=500_000 * KBT))])
+        _, row = self.conv_row(eng)
+        self.assertIs(row["held"], False)
+        self.assertNotIn("cache_vram_bytes", row)
+        self.assertNotIn("cache_ram_bytes", row)
+
+    def test_an_engine_without_the_figure_reads_the_idle_row_as_136(self):
+        eng = FakeEngine(max_context=32768, multi=2,
+                         info={"kv_bytes_token": KBT, "kv_resident": 4096},
+                         vram=[gpu_map.parse(vram_line(kv_room=500_000 * KBT))])
+        _, row = self.conv_row(eng)
+        self.assertIsNone(row["held"])
+        self.assertNotIn("cache_vram_bytes", row)
+        self.assertNotIn("cache_ram_bytes", row)
+
+
+class FileCacheRows(unittest.TestCase):
+    """PLAN-context-panel-held step 2: a released conversation whose session file is in the OS page cache shows as
+    "in RAM (file cache)" - in the PARKED colour, with its size, separately labelled from the engine's own park -
+    and is never counted against capacity (the OS can drop it).  A released row the measure says nothing about
+    reads "on disk"."""
+
+    def streaming(self, **kw):
+        return FakeEngine(multi=2, info={"kv_bytes_token": KBT, "kv_resident": 0},
+                          vram=[gpu_map.parse(vram_line(kv_room=1000 * CTX * KBT))], **kw)
+
+    def conv_row(self, engine, cid=7, ctx=2000):
+        svc = service(engine)
+        c = Conversation(cid, "openai", "hi there")
+        c.ctx, c.last_active = ctx, time.time()
+        svc.convs[c.key] = c
+        return svc, svc._convs_list(time.time())[0]
+
+    def test_the_row_names_the_cached_file(self):
+        """The released row the engine names a session file for, and the OS holds: state "file_cache" + its
+        resident bytes (the row's Cache column), and out of Used."""
+        from unittest import mock
+        path = str(ROOT / "scratch/a.session")
+        eng = NamingEngine(holds=(), files={7: path}, multi=2,
+                           info={"kv_bytes_token": KBT, "kv_resident": 0},
+                           vram=[gpu_map.parse(vram_line(kv_room=1000 * CTX * KBT))])
+        with mock.patch("serve.file_cache.resident_bytes", return_value=3 * KBT) as res:
+            _, row = self.conv_row(eng)
+        res.assert_called_once_with(path)
+        self.assertEqual(row["state"], "file_cache")
+        self.assertIs(row["held"], False)
+        self.assertEqual(row["cache_file_bytes"], 3 * KBT)
+        self.assertNotIn("cache_vram_bytes", row)
+
+    def test_the_row_reads_on_disk_without_the_file(self):
+        """The engine naming no session file for it (every engine today: the driver does not name them yet): the
+        row reads "on disk" - the data is on disk whether the OS also caches it or not."""
+        eng = NamingEngine(holds=(), files={}, multi=2,
+                           info={"kv_bytes_token": KBT, "kv_resident": 0},
+                           vram=[gpu_map.parse(vram_line(kv_room=1000 * CTX * KBT))])
+        _, row = self.conv_row(eng)
+        self.assertEqual(row["state"], "on_disk")
+        self.assertNotIn("cache_file_bytes", row)
+
+    def test_the_panel_shows_the_folder_and_free_is_untouched(self):
+        """The Context panel's file-cache tier: the session folder's resident bytes - and FREE untouched by them,
+        the OS holding the files counting off no capacity."""
+        import tempfile
+        from unittest import mock
+        scratch = ROOT / "scratch"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as d:
+            (Path(d) / "a.session").write_bytes(b"x" * 100)
+            eng = self.streaming(session_dir=d)
+            with mock.patch("serve.file_cache.resident_bytes", return_value=5 * KBT):
+                c = service(eng)._engine_context([{"state": "on_disk", "held": False, "context_used": 2000}])
+        self.assertEqual(c["file_cache"], {"bytes": 5 * KBT})
+        self.assertEqual(c["used"]["tokens"], 0)
+        self.assertEqual(c["free"], 2 * CTX)               # (the OS holds it; the capacity does not)
+
+    def test_no_session_folder_no_tier(self):
+        """An engine that keeps no session folder: nothing is measured, the panel says nothing about it."""
+        c = service(self.streaming())._engine_context([])
+        self.assertNotIn("file_cache", c)
+
+    def test_a_row_without_the_figure_keeps_the_136_reading(self):
+        """A released row built without the held figure (the legacy reading): out of Used either way."""
+        eng = self.streaming()
+        c = service(eng)._engine_context([{"state": "file_cache", "context_used": 2000,
+                                           "cache_file_bytes": 3 * KBT}])
+        self.assertEqual(c["used"]["tokens"], 0)
+        self.assertEqual(c["free"], 2 * CTX)
+
+
+class FileCacheModule(unittest.TestCase):
+    """serve/file_cache.py itself: the folder probe measures the session files only (the .tmp strays and the old
+    q36 saves are not conversations), caches the figure a few seconds, and the primitive never raises."""
+
+    def setUp(self):
+        self.scratch = ROOT / "scratch"
+        self.scratch.mkdir(exist_ok=True)
+
+    def test_the_probe_measures_the_session_files_only_and_caches(self):
+        import tempfile
+        from unittest import mock
+        from serve import file_cache
+        with tempfile.TemporaryDirectory(dir=self.scratch) as d:
+            for name in ("a.session", "b.sessionlog", "c.tmp", "d.q36log"):
+                (Path(d) / name).write_bytes(b"x" * 10)
+            (Path(d) / "sub").mkdir()
+            probe = file_cache.FolderProbe()
+            with mock.patch.object(file_cache, "resident_bytes", return_value=100) as res:
+                self.assertEqual(probe.resident_bytes(d), 200)     # (the two session files; the rest not conversations)
+                self.assertEqual(sorted(Path(c.args[0]).name for c in res.call_args_list),
+                                 ["a.session", "b.sessionlog"])
+                self.assertEqual(probe.resident_bytes(d), 200)     # (cached a few seconds: no new measure)
+                self.assertEqual(res.call_count, 2)
+
+    def test_the_primitive_returns_a_figure_or_nothing(self):
+        import tempfile
+        from serve import file_cache
+        with tempfile.TemporaryDirectory(dir=self.scratch) as d:
+            p = Path(d) / "a.session"
+            p.write_bytes(b"x" * 8192)
+            r = file_cache.resident_bytes(str(p))
+            if sys.platform == "linux":
+                self.assertIsInstance(r, int)                    # (0 on a filesystem whose cache mincore cannot
+                self.assertGreaterEqual(r, 0)                    #  see - ZFS's ARC - and the file's size at most)
+                self.assertLessEqual(r, p.stat().st_size)
+            else:
+                self.assertIsNone(r)                             # (Mac/Windows: omitted)
+            self.assertIsNone(file_cache.resident_bytes(str(Path(d) / "gone.session")))
 
 
 if __name__ == "__main__":
