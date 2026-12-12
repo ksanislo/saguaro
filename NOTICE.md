@@ -27,6 +27,8 @@ p2 (even, odd) pairs and the rotated q.k partials - qsa_prompt_attn.cu) are port
 Copyright (c) 2026 Strata contributors - https://github.com/Niko1221/Strata); the same bits as the code they replace,
 and qsa_scores_parity now covers the scorer's new small-context range.
 
+The QFN engine's --expert-cache auto slot cap (engines/qfn's include/strata/core/expert_cache.hpp's cap_auto_cache_slots, src/program/generate.cpp's auto-sizing branch, and expert_cache_cap_test) ports Strata #9449 (MIT License, Copyright (c) 2026 Strata contributors - https://github.com/Niko1221/Strata): the auto cache's slot count is now capped unconditionally at the model's n_layers * n_experts - one slot per (layer, expert) pair - and at a loaded profile's pair count when there is one (the tighter ceiling, #831's shape), so the no-profile path no longer sizes the cache for phantom slots the model has no expert to fill. Strata's 5090: the cache fell 23.67 -> 16.88 GiB and prefill gained up to +26.8% from the headroom. The cap is pure arithmetic in a host-only header (the residency_report.hpp pattern) that a CPU test pins; the per-layer caps and Metal's auto cap are untouched.
+
 SSD expert page cache (engines/qfn's FileExpertSource - engines/qfn/src/core/expert_source.cpp - the generate
 engine's --ssd-expert-cache-mib / --ssd-expert-cache-headroom-mib / --drop-expert-pages, and the
 file_expert_source_test's cache test): ported from Basalt (https://github.com/jesdga95/basalt, MIT License,

@@ -970,6 +970,15 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     add_test(NAME residency_report_test COMMAND residency_report_test)
     set_tests_properties(residency_report_test PROPERTIES TIMEOUT 30)
   endif()
+  # #9449: the cap on --expert-cache auto's slot count - one slot per (layer, expert) pair, and a loaded
+  # profile's pairs when there is one; pure arithmetic on a host-only header, no GPU, no device call
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/expert_cache_cap_test.cpp")
+    enable_testing()
+    add_executable(expert_cache_cap_test tests/core/expert_cache_cap_test.cpp)
+    target_include_directories(expert_cache_cap_test PRIVATE include)
+    add_test(NAME expert_cache_cap_test COMMAND expert_cache_cap_test)
+    set_tests_properties(expert_cache_cap_test PROPERTIES TIMEOUT 30)
+  endif()
   # S3 (b): the CPU / PCIe split model (SAGUARO_PCIE_BALANCE) - the plan it makes from the two measured shapes
   # (a compute-bound lane streams most misses; a busy GPU or a DRAM-bound pool streams few). Same pattern.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/pcie_model_test.cpp")
