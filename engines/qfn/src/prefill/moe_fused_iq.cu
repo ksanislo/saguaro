@@ -626,6 +626,13 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
         // (IQ4_NL / Q5_1 / Q8_0) and Q2_0 keep the per-stage addressing below
         constexpr bool GU256 = (GU && WT != T_Q2_0) ||
                                (!GU && kKqDownGeo && (WT == T_IQ3_S || WT == T_IQ4_XS || WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K));
+        // a 256-value block's down reads its super-block (the (s >> 2) * BS below); with GU256 false its unit() would
+        // read wrow + s * BS - a new block every stage instead of the block's quarter - so those instances exist only
+        // where the shape's down K is whole super-blocks, and the dispatch gates them behind kKqDownGeo (the review's
+        // N-9: an ungated instance there would silently corrupt).  This makes a future enablement that forgets the
+        // gate a compile error.  Gate/up and the 32/64-value-block formats address per stage either way
+        static_assert(GU || GU256 || (WT != T_IQ3_S && WT != T_IQ4_XS && WT != T_Q4_K && WT != T_Q5_K && WT != T_Q6_K),
+                      "a 256-value block's down kernel needs the super-block addressing (GU256)");
         auto unit = [&](int s) -> const uint8_t* {                  // the block of stage s's sub-block
             if (GU256) return wrow + (s >> 2) * BS;
             return (WT == T_IQ4_NL || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;   // 32-value blocks: two a stage
@@ -1867,9 +1874,13 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             const unsigned k8 = (unsigned) std::min<int64_t>(tiles * (D_OUT / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
             launch<T_Q8_0, false>(ww, k8, b, g, tb, ha, src, nullptr, dm, s);
         } else if (kqd_down) {   // PR 9285: the Q5_K / Q6_K down, its own occupancy
-            const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_OUT / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
-            if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s);
-            else launch<T_Q6_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s);
+            if constexpr (kKqDownGeo) {   // (kqd_down implies it; the if constexpr keeps the Flash-Next copy from
+                                          // instantiating these 256-value-block downs - the review's N-9, and the
+                                          // static_assert at GU256 would reject them there)
+                const unsigned kk = (unsigned) std::min<int64_t>(tiles * (D_OUT / weight_rows(ww)), (int64_t) d.sms * (g.d_type == T_Q5_K ? d.occ_kqd5 : d.occ_kqd6));
+                if (g.d_type == T_Q5_K) launch<T_Q5_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s);
+                else launch<T_Q6_K, false>(ww, kk, b, g, tb, ha, src, nullptr, dm, s);
+            }
         } else {
             launch<T_Q5_1, false>(ww, k_d, b, g, tb, ha, src, nullptr, dm, s);
         }
@@ -1889,12 +1900,18 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
 #if !defined(__HIPCC__)
     else if (d.t75 && kKqDownGeo && g.d_type == T_Q4_K) {   // PR 9285: an IQ4_XS gate/up (its epilogue wrote the code sums) with a Q4_K down
-        const unsigned g4 = (unsigned) std::min<int64_t>(tiles * (D_OUT / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd4);
-        launch<T_Q4_K, false>(ww, g4, b, g, tb, ha, src, nullptr, dm, s);
+        if constexpr (kKqDownGeo) {   // (the condition implies it; the if constexpr keeps the Flash-Next copy from
+                                      // instantiating this 256-value-block down - the review's N-9)
+            const unsigned g4 = (unsigned) std::min<int64_t>(tiles * (D_OUT / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd4);
+            launch<T_Q4_K, false>(ww, g4, b, g, tb, ha, src, nullptr, dm, s);
+        }
     } else if (d.t75 && (g.d_type == T_IQ3_S || g.d_type == T_IQ4_XS)) {   // PR 9285: Turing's IQ3_S / IQ4_XS downs (SAGUARO_PF_FUSED_SM75_DN)
-        const unsigned gd = (unsigned) std::min<int64_t>(tiles * (D_OUT / weight_rows(ww)), (int64_t) d.sms * d.occ_t75d);
-        if (g.d_type == T_IQ3_S) launch<T_IQ3_S, false>(ww, gd, b, g, tb, ha, src, nullptr, dm, s);
-        else launch<T_IQ4_XS, false>(ww, gd, b, g, tb, ha, src, nullptr, dm, s);
+        if constexpr (kKqDownGeo) {   // (the pair check sets those downs up only where the shape has them - kT75IqDown;
+                                      // the if constexpr keeps the Flash-Next copy from instantiating them, N-9)
+            const unsigned gd = (unsigned) std::min<int64_t>(tiles * (D_OUT / weight_rows(ww)), (int64_t) d.sms * d.occ_t75d);
+            if (g.d_type == T_IQ3_S) launch<T_IQ3_S, false>(ww, gd, b, g, tb, ha, src, nullptr, dm, s);
+            else launch<T_IQ4_XS, false>(ww, gd, b, g, tb, ha, src, nullptr, dm, s);
+        }
     }
 #endif
     else launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
