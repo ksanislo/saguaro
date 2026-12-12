@@ -12168,7 +12168,6 @@ vs.d_skip_usage = gs.d_skip_usage;
         // INVARIANT: nothing pipelined is in flight outside read_windows_pl and the pipelined decode loop - both end
         // here (a checkpoint, a park, the next request and the serial paths all find both stages and the drafter idle).
         // Every window in flight is served to its end (its picks discarded), then both stages and the drafter idle.
-        // (--adapt-async: the decode loop then settles the asynchronous tier's round, a_pl_settle, see its end.)
         auto pl_drain = [&]() {
             std::string e2;
             for (int round = 0; round < 10000000; ++round) {
@@ -14917,25 +14916,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (ajob) ajob->wait();
                 strata::core::device_sync();
             }
-        };
-        // --pipeline-windows 2: the loop has drained (nothing in flight on either card): what waits for a gap goes now,
-        // and the round in flight goes on unfenced (a_pl_idle unset) from the next tick, the next request's drain.  The
-        // job's work is the host's alone, so the wait for it ends.
-        auto a_pl_settle = [&]() {
-            if (!ajob || !a_pl_idle) return;
-            ajob->wait();
-            bool idle = true;
-            for (int st = 0; st < (int) ahomes.size(); ++st) idle = idle && a_pl_idle(st);
-            if (idle) {
-                if (astate == AState::Pick) a_picked();
-                for (int st = 0; st < (int) ahomes.size(); ++st) a_gap(st);
-                if (a_res_dirty) res_upload();
-            } else {   // the loop did not drain (a window failed): the round cannot go on, the next tick says so
-                std::fprintf(stderr, "saguaro serve: adaptive tier: a window is still in flight after the pipelined loop\n");
-                a_err = true;
-            }
-            a_pl_idle = nullptr;
-            a_res_dirty = false;
         };
         // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
         // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
