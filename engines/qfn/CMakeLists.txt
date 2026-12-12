@@ -1680,7 +1680,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
 
   # #2403: the verify window's KV calls on a streamed layer and on a ring (steps appends with the host copy, batched
-  # resolve + attention, plain launches and graph replays), q4_0 / int8 / K8V4 (GPU, synthetic, no model).
+  # resolve + attention, plain launches and graph replays), fp16 / q4_0 / int8 / K8V4 (GPU, synthetic, no model).
   add_executable(kv_window_parity src/kernels/kv_window_parity.cpp)
   target_include_directories(kv_window_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_window_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})

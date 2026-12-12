@@ -3,8 +3,9 @@
 // kv_stream_parity appends one cell per call. The engine's verify window (and the MTP drafter's catch-up) appends n = 2..6
 // cells in ONE launch (kv_append_*_steps, a 3D grid with the host copy as a kernel argument), resolves the n selections
 // together, attends n queries in one batched launch, and does all of it inside a captured graph on a non-blocking
-// stream. This test drives exactly that sequence for each KV format on a layer that must evict, and on a ring over a host
-// copy (the drafter's layout), and checks
+// stream. This test drives exactly that sequence for each KV format - fp16, q4_0, int8 and K8V4, every format
+// --kv-resident streams (fp16's window appends one cell per launch, as verify.cpp's per-row call does) - on a layer that
+// must evict, and on a ring over a host copy (the drafter's layout), and checks
 //   1. the host copy equals a fully resident reference pool, byte for byte, for every cell written;
 //   2. every resident slot equals the reference block it holds (the slots never go stale);
 //   3. the streamed attention of each window equals the resident one, bitwise (n queries);
@@ -81,8 +82,10 @@ struct Pools {   // one pool set of `pages` pages in the layout of format `fmt`
             mk(codes, &p.k_q); mk(scales, &p.k_scale); mk(q4, &p.v_q4);
         } else if (fmt == k::kKvQ4) {
             mk(q4, &p.k_q4); mk(q4, &p.v_q4);
-        } else {   // kKvInt8
+        } else if (fmt == k::kKvInt8) {
             mk(codes, &p.k_q); mk(codes, &p.v_q); mk(scales, &p.k_scale); mk(scales, &p.v_scale);
+        } else {   // fp16: K and V, two bytes a value
+            mk(s.head_dim * 2, &p.k_pool); mk(s.head_dim * 2, &p.v_pool);
         }
     }
     k::QsaAttnPools attn(const int32_t* table) const {
@@ -105,9 +108,13 @@ void append_window(const Pools& pl, const int32_t* table, const int32_t* steps, 
         k::kv_append_q4_steps(pl.p.v_q4, pl.p.v_q4, table, steps, k::kStepCount, n, vc, vc, s, cs, host ? &hv : nullptr);
     } else if (fmt == k::kKvQ4) {
         k::kv_append_q4_steps(pl.p.k_q4, pl.p.v_q4, table, steps, k::kStepCount, n, kc, vc, s, cs, host);
-    } else {
+    } else if (fmt == k::kKvInt8) {
         k::kv_append_q8_steps(pl.p.k_q, pl.p.v_q, pl.p.k_scale, pl.p.v_scale, table, steps, k::kStepCount, kc, vc, cur, n, s, cs,
                               host);
+    } else {   // fp16: the engine's window appends one cell per launch (verify.cpp's per-row kv_append_step)
+        for (int t = 0; t < n; ++t)
+            k::kv_append_step(pl.p.k_pool, pl.p.v_pool, table, steps + (size_t) t * k::kStepCount, kc + (size_t) t * cur,
+                              vc + (size_t) t * cur, s, cs, host);
     }
 }
 
@@ -139,7 +146,7 @@ void fail(const char* fmt_name, const char* what, long long a = 0, long long b =
 }
 
 bool run(int fmt, bool graphs) {
-    const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : "int8";
+    const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 40000, n_blocks = (N + 3) / 4;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
@@ -324,7 +331,7 @@ bool run(int fmt, bool graphs) {
 int main() {
     std::printf("kv_window_parity: verify-window KV calls on a streamed layer and on a ring, plain launches and graph replays\n");
     bool ok = true;
-    for (int fmt : {k::kKvQ4, k::kKvInt8, k::kKvHybrid})
+    for (int fmt : {k::kKvF16, k::kKvQ4, k::kKvInt8, k::kKvHybrid})
         for (bool graphs : {false, true}) ok = run(fmt, graphs) && ok;
     std::printf(ok && g_bad == 0 ? "PASS\n" : "FAIL\n");
     return ok && g_bad == 0 ? 0 : 1;
