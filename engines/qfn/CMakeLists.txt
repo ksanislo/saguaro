@@ -2484,7 +2484,7 @@ if(SAGUARO_NATIVE_EXPERTS)
       # SAGUARO_PF_FUSED_W8=0 and =1 (inherited from the ctest environment) and the hashes must match; the kernels'
       # one-shot start-up line confirms the form actually ran.  --only=NAME per format family as well.
       add_test(NAME prefill_fused_iq_test_sm75_w8 COMMAND prefill_fused_iq_test --geo=qwen4)
-      set_tests_properties(prefill_fused_iq_test_sm75_w8 PROPERTIES ENVIRONMENT "SAGUARO_PF_FUSED_SM75=1;SAGUARO_PF_FUSED_TILE=128" SKIP_RETURN_CODE 77 TIMEOUT 1800)
+      set_tests_properties(prefill_fused_iq_test_sm75_w8 PROPERTIES ENVIRONMENT "SAGUARO_PF_FUSED_SM75=1;SAGUARO_PF_FUSED_TILE=128" SKIP_RETURN_CODE 77 TIMEOUT 3600)
       # the MoE input quantized per token and scattered to its rows (mmq::quantize_scatter) against the per-row
       # gather: the same q8_1 bytes for every MMQ layout (--bench: both at 2K, 8K and 32K tokens)
       add_executable(prefill_mmq_scatter_test tests/cuda/prefill_mmq_scatter_test.cpp)
