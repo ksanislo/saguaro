@@ -1140,7 +1140,10 @@ std::string apply_repeatable(Options& o) {
     o.pcie_frac_auto = v.pcie_frac_auto;
     o.prefill_auto = v.prefill_auto;
     o.prefill_pipe_auto = v.prefill_pipe_auto;
-    o.batch = v.batch;
+    // PLAN-int-137b N-3: --repeatable pins the slots to 1, but --batch is a --serve path - skip the pin off-serve so a
+    // one-shot run does not trip the gate's "--batch 1 is off: it needs --serve" WARNING for a setting it never asked
+    // for.  The gate would set batch to 0 anyway; every downstream read sees 0 either way.
+    o.batch = o.serve ? v.batch : 0;
     o.batch_groups = v.batch_groups;
     o.batch_groups_auto = v.batch_groups_auto;
     o.batch_mtp = v.batch_mtp;
@@ -2169,31 +2172,6 @@ double drive_read_gbps(const std::string& path, std::string& why) {
 #endif
     why = "assumed";
     return 1.5;
-}
-
-// --pipeline-windows: what the watchdog prints about the pipelined decode loop (set while it runs)
-struct PlDiag {
-    strata::core::Verifier* v[2][2] = {};
-    std::atomic<int> a_seq{0}, a_bits{0}, b_bits{0}, d_bits{0}, chain_kind{0}, doomed{0}, ending{0}, chain_live{0};
-    std::atomic<long long> iters{0};
-};
-PlDiag g_pl_diag;
-void pl_diag_print(std::FILE* f) {
-    PlDiag& d = g_pl_diag;
-    auto bits = [](int b, char* o) {
-        std::snprintf(o, 16, "%c%c%c%c%c%c", b & 1 ? 'R' : '-', b & 2 ? 'L' : '-', b & 4 ? 'F' : '-', b & 8 ? 'C' : '-',
-                      b & 16 ? 'S' : '-', b & 32 ? 'V' : '-');
-        return (const char*) o;
-    };
-    char ba[16], bb[16], bd[16];
-    std::fprintf(f, "  pipelined loop: %lld iterations; A seq %d [%s] B [%s] D [%s] (Ready Launched Finished Committed "
-                    "S1-launched S1-done); chain kind %d live %d; doomed %d ending %d\n", d.iters.load(), d.a_seq.load(),
-                 bits(d.a_bits.load(), ba), bits(d.b_bits.load(), bb), bits(d.d_bits.load(), bd), d.chain_kind.load(),
-                 d.chain_live.load(), d.doomed.load(), d.ending.load());
-    const char* names[2][2] = {{"stage 0 even", "stage 0 odd"}, {"stage 1 even", "stage 1 odd"}};
-    for (int st = 0; st < 2; ++st)
-        for (int par = 0; par < 2; ++par)
-            if (d.v[st][par] != nullptr) d.v[st][par]->diag_pipelined(f, names[st][par]);
 }
 
 // #1341 #964: CUDA_LAUNCH_BLOCKING=1 in the environment.  A verify window's graph waits on the GPU for flags the host
