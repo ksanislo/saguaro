@@ -14539,10 +14539,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         // round drained (adapt_tick(true)), before its prompt lends any slot.  Not bit-exact run to run: which window
         // first computes a swapped-in expert on the GPU (which rounds differently from the CPU) depends on when its
         // copy lands.  `j`: the swap's exchange buffer (its copy back) and bounce buffer (a_cap + j).
-        // --pipeline-windows 2: the pipelined decode loop has windows in flight on both cards at every tick (window K+1
-        // on the first while the last verifies or commits K), each one waiting on this thread at every layer (its
-        // doorbell) and planning every layer from the residency table as it is when that layer is served.  There the
-        // tier keeps two rules (a_pl_idle, set by that loop alone; unset, nothing is in flight at a tick):
+        // --pipeline-windows 2: the pipelined decode loop had windows in flight on both cards at every tick (window
+        // K+1 on the first while the last verifies or commits K), each one waiting on this thread at every layer (its
+        // doorbell) and planning every layer from the residency table as it is when that layer is served.  Step 4 of
+        // PLAN-solo-loop-removal deleted that loop and a_pl_idle has had no setter since, so nothing is in flight at
+        // a tick and the two rules below can never fire (the dead mechanism rides the disclosed dead-code
+        // follow-up; REVIEW-RESULT cycle 3 nit 3):
         //   - no CUDA call of the tier reaches a card while a window there waits on this thread.  A copy queued to a
         //     card whose window spins on a host flag can block in the driver until that window ends (issue #31, where
         //     the host waited forever), and a thread blocked in the driver can hold up this one, which the window
