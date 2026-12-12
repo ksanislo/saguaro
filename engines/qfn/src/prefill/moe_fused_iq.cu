@@ -853,7 +853,16 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                     for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
                     const int r = nb0 + 8 * n + 2 * tig + c;
-                    if constexpr (has_min(WT) || (kKqDownGeo && WT == T_IQ4_XS)) {   // (K-quant gate/up, SAGUARO_PF_FUSED_KQ=1, CUDA) the down formats with a minimum (Q5_1) read the codes' sum per 32 values from the H block's spare bytes 72-79, as quant_act_nat_kernel writes them for the activations and HIP's native_w11_kernel for H: the same codes, summed over the warp's 32 features.  (kKqDownGeo: UD-IQ3_XXS's IQ4_XS gate/up feeds a Q4_K down, which has a minimum, so the sums are written behind it too)
+                    // the sums' reader decides: the has_min gate/up's down (Q5_1 behind a Q4_K / Q5_K gate/up,
+                    // SAGUARO_PF_FUSED_KQ=1, CUDA) reads the codes' sum per 32 values from the H block's spare bytes
+                    // 72-79, as quant_act_nat_kernel writes them for the activations and HIP's native_w11_kernel for
+                    // H - the same codes, summed over the warp's 32 features.  The 9285 Q4_K down behind an IQ4_XS
+                    // gate/up is the only non-has_min gate/up whose sums are read, and only behind that down
+                    // (geo.d_type); no other format reads 72-79, so any other IQ4_XS gate/up leaves the H block as
+                    // the old kernel left it (the review's F-3: otherwise a Qwen4 IQ4_XS gate/up wrote 72-79 on
+                    // sm_80+ too, with no new switch, where its down reads nothing there)
+                    const bool sums = has_min(WT) || (kKqDownGeo && WT == T_IQ4_XS && geo.d_type == T_Q4_K);
+                    if (sums) {
                         int code[4], cs = 0;
 #pragma unroll
                         for (int i = 0; i < 4; ++i) { code[i] = __float2int_rn(h[i] * inv); cs += code[i]; }
