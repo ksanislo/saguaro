@@ -1323,11 +1323,6 @@ class StrataEngine:
         # INFO slot_keep=1 (SAGUARO_PIPED_MTP: a window holds live slots only): an idle slot keeps its conversation, so
         # pick_slot chooses by what the slots hold, as without pipelined groups
         self.slot_keep = bool(self.batch) and str(self.info.get("slot_keep") or "") == "1"
-        # INFO slot_drafts=0: the slots draft nothing.  Where the main context does, a request that runs alone belongs there
-        spec = self.info.get("spec")
-        self.lone_in_main = (bool(self.batch) and str(self.info.get("slot_drafts")) == "0" and
-                             str(self.info.get("mtp")) == "1" and str(self.info.get("slot_cache")) == "1" and
-                             isinstance(spec, int) and spec >= 2)
         self.slot_busy = [False] * self.batch
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
         # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
@@ -1373,10 +1368,9 @@ class StrataEngine:
             self.no_room = 0                            # requests no slot had memory for, waiting for one to end
             # PLAN-room-wait-bound: a request no slot has memory for must not wait for ever.  After ROOM_ELDER_TRIES
             # refusals or ROOM_ELDER_WAIT_S seconds of waiting (whichever is first) it is an elder: new requests that
-            # have not started wait behind it, so the running ones end and it gets the main context.
-            self.room_elders: set = set()               # the elders (their cancels), waiting for the main context
+            # have not started wait behind it, so the running ones end and it gets a slot.
+            self.room_elders: set = set()               # the elders (their cancels), waiting for room
             self.room_blocked = 0                       # ... of the control-line waiters, those an elder holds back
-            self.solo_leg = None                        # the request (its cancel) that the main context answers
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
@@ -2101,9 +2095,6 @@ class StrataEngine:
             elif line.startswith("ERR"):
                 self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
                 raise engine_refusal(line[4:].strip())
-            if line.startswith("DONE") and self._ctl_mode == "solo":
-                self._ctl_result = ("done", None)
-                return
 
     def _done_finish(self) -> str | None:
         """The finish field of the DONE line the control lines read last (None: none since it was cleared)."""
@@ -2394,10 +2385,9 @@ class StrataEngine:
         """--batch.  Every request goes to a slot from its first token (PLAN-solo-mode-flag): BGEN into a free slot
         (the one holding the prompt's start, else empty, else least recent), then the slot's own BT lines until
         BDONE.  A slot left alone decodes at solo speed in place, on its own sessions, so there is no solo-vs-slot split and no copy between the two homes
-        either way.  The main context is the batch-admit fallback's emergency home only: an admission a slot could
-        not hold (BADM 0 ram / solo) goes on there while nothing else decodes.  Only an engine whose slots cannot draft
-        (lone_in_main) also answers a request there while it is alone, with its drafts: it moves to a slot when another
-        one comes, and back when it is left alone.  Several requests run at once; the
+        either way.  PLAN-solo-loop-removal step 4: the main context's solo leg is gone with the engine's decode
+        loop - an admission a slot could not hold (BADM 0 ram / solo) waits for a running request to end and tries
+        a slot again; with nothing running to give its memory back, it fails.  Several requests run at once; the
         control lines (prompt reading, admission) are taken one request at a time - and a long prompt read gives way
         at a chunk boundary to a waiting request with a much shorter prompt (#656: `BYIELD <slot>`; the part read
         waits in a slot and the read goes on after).  A consumer that stops early leaves the engine in step: an
@@ -2421,103 +2411,23 @@ class StrataEngine:
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
-        phase = "none"            # (admit -> slot); "solo" once the fallback's main-context leg runs
+        phase = "none"            # (admit -> queued -> slot)
         stop_sent = False
         yields, refused = 0, 0
-        to_solo = False     # a memory-refused admission (BADM 0 ram / solo) goes on in the solo session
         again = False       # ... or waited for room and tries a slot again
         room_tries = 0      # PLAN-room-wait-bound: how many times a slot refused this request's memory ...
         room_since = 0.0    # ... and when it first waited for room (after ROOM_ELDER_TRIES / ROOM_ELDER_WAIT_S
                             # whichever is first, new requests wait behind it)
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
-            while True:   # every request goes to a slot (BGEN) from its first token (PLAN-solo-mode-flag): the
-                          # main context is the batch-admit fallback's emergency home only - a slot could not
-                          # hold the conversation and the admission's read left it there
+            while True:   # every request goes to a slot (BGEN) from its first token (PLAN-solo-mode-flag): an
+                          # admission a slot could not hold waits for room and tries a slot again (PLAN-solo-loop-removal
+                          # step 4: the main context's solo leg is gone with the engine's decode loop)
                 if not holding:
                     ok = yield from self._take_control(cancel, len(prompt))
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
-                if not to_solo and self.lone_in_main:
-                    to_solo = self._claim_main(cancel)
-                if to_solo:             # (slots are taken with the control lines held: none can start behind this check)
-                    with self.slot_cv:
-                        to_solo = not any(self.slot_busy)
-                    if not to_solo:
-                        self._end_solo_leg(cancel)
-                if to_solo:
-                    to_solo = False
-                    # the fallback's leg: the main context holds this conversation (the admission read it and
-                    # made its first token; the slot refused it - no RAM / no VRAM), so it goes on here with the
-                    # solo path's full MTP chain.  (lone_in_main: it starts here, or the engine copies it back from its
-                    # slot.)  Nothing else decodes (the fallback's own check), and a request
-                    # arriving meanwhile steps the leg aside (BYIELD) or takes it over in a slot below.
-                    head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
-                    self._last_done = None                  # (#879: this request's DONE decides below)
-                    deadline = getattr(cancel, "_strata_queue_deadline", None)
-                    if deadline is not None and time.monotonic() >= deadline:
-                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self.main_conv = (sampling or {}).get("_conv_id")   # PLAN-context-panel-held: the main context is this
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")   #  conversation's home from here on
-                    if deadline is not None:
-                        cancel._strata_queue_deadline = None
-                    started = getattr(cancel, "_strata_queue_started", None)
-                    if started is not None:
-                        started()
-                    phase = "solo"
-                    self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
-                    self._ctl_erred = False
-                    def others():
-                        with self.slot_cv:
-                            return (self.waiting - self.room_blocked > self.no_room
-                                    )   # (one no slot could hold waits for this leg's end; one waiting behind an
-                                         #  elder for it waits for the leg too, PLAN-room-wait-bound)
-
-                    def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
-                        nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
-                            with self.slot_cv:          # the slot the part read will wait in
-                                reserved = self.pick_slot(prompt)
-                                if reserved is not None:
-                                    self.slot_busy[reserved] = True
-                                    self.slot_claims.add(reserved)
-                            if reserved is not None:
-                                self._send(f"BYIELD {reserved}")
-                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way):
-                        while pending:
-                            t = pending.pop(0)
-                            out.append(t)
-                            yield t
-                        if x is None:                       # a heartbeat (False: a token, flushed above)
-                            give_way()
-                            yield None
-                    phase = "none"                          # its DONE is read
-                    self._end_solo_leg(cancel)
-                    while pending:
-                        t = pending.pop(0)
-                        out.append(t)
-                        yield t
-                    raise_bad_finish(self._done_finish())    # #879 / no VRAM (never promoted to a slot)
-                    if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
-                        slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
-                    elif reserved is not None:              # it did not give way: the slot is free again
-                        with self.slot_cv:
-                            self.slot_busy[reserved] = False
-                            self.slot_claims.discard(reserved)
-                            self.slot_cv.notify_all()
-                        reserved = None
-                    if slot is None:
-                        finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
-                        left = int(max_new) - len(out)
-                        if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
-                            return
-                        if reused0 is None:
-                            reused0 = (self.last or {}).get("reused")
-                        carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
-                                                            # the held prefix: prompt_read 1) and BDONE replace them
-                        prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                 direct = False      # SAGUARO_SLOT_ADMIT: this admission was read beside the slots
                 while True:
                     if slot is None:
@@ -2679,11 +2589,11 @@ class StrataEngine:
                         elif adm.get("why") == "nonfinite":
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         elif adm.get("why") in ("ram", "solo"):
-                            # no slot memory for this prompt, nothing of it read: it waits for room
+                            # no slot memory for this prompt, nothing of it read: it waits for room, then a slot
                             gone, slot, gen0, again = slot, None, None, True
                             room_tries += 1
                             room_since = room_since or time.monotonic()
-                            to_solo = yield from self._leave_slot(gone, adm["why"], cancel, left,
+                            yield from self._leave_slot(gone, adm["why"], cancel, left,
                                                                   room_tries, room_since, len(prompt))
                         elif adm.get("kept"):
                             # G10: the stopped read kept its part in this slot (`BRA 0 cancel kept=<n>`): book it as
@@ -2701,24 +2611,21 @@ class StrataEngine:
                         yield t
                     if not cont:
                         raise_bad_finish(self._done_finish())   # #879 / no VRAM
-                    # batch-admit-fallback: the slot could not hold the conversation, but the solo session
-                    # does - it read the prompt and made the first token, and its K/V streams from the host
-                    # with the resident window.  The engine's marker says which refusal: 'ram' (no RAM to
-                    # pin the slot's context) or 'solo' (no VRAM / no slot budget - the card's expert cache
-                    # gave all it can).  On with the solo path when nothing else decodes (it reads nothing
-                    # again), else in a slot once another request ended - never an error for a moment's
-                    # shortage, nor its one token and finish length (1.3.4 on Paul's P40: every
-                    # conversation over ~130K ended there).
+                    # batch-admit-fallback (PLAN-solo-loop-removal step 4): the slot could not hold the
+                    # conversation the main-context read left there.  The engine's marker says which refusal:
+                    # 'ram' (no RAM to pin the slot's context) or 'solo' (no VRAM / no slot budget - the card's
+                    # expert cache gave all it can).  The main context's solo leg is gone with the decode loop:
+                    # the request waits for a running one to end and tries a slot again (its prompt is read
+                    # again into it); with nothing running to give its memory back, it fails.
                     adm_why = self._ctl_result[2] if self._ctl_result and len(self._ctl_result) >= 3 else None
                     if not cont and adm_why in ("ram", "solo"):
-                        carry_leg(carry, self.last)
                         self.ctl.release()
                         holding = False
                         prompt, left = list(ids) + out, int(max_new) - len(out)
                         gone, slot, gen0, again = slot, None, None, True
                         room_tries += 1
                         room_since = room_since or time.monotonic()
-                        to_solo = yield from self._leave_slot(gone, adm_why, cancel, left,
+                        yield from self._leave_slot(gone, adm_why, cancel, left,
                                                               room_tries, room_since, len(prompt))
                         break
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
@@ -2740,7 +2647,6 @@ class StrataEngine:
                 if direct and cancel.is_set() and not stop_sent:   # (a BSTOP while it was queued may have come too late)
                     self._send(f"BSTOP {slot}")
                     stop_sent = True
-                to_main = False         # (lone_in_main) its BSTOP is out, to go on in the main context
                 while True:
                     try:
                         line = self.slot_q[slot].get(timeout=10.0)
@@ -2765,10 +2671,6 @@ class StrataEngine:
                                 stop_sent = True
                             continue
                         yield t
-                        if (self.lone_in_main and not stop_sent and not embeddings and t not in EOS_IDS and
-                                int(max_new) - len(out) >= self.TO_MAIN_MIN_LEFT and self._left_alone(slot)):
-                            self._send(f"BSTOP {slot}")
-                            to_main = stop_sent = True
                     elif line.startswith("BDONE "):
                         phase = "none"
                         f = line.split()
@@ -2782,9 +2684,8 @@ class StrataEngine:
                             raise_bad_finish("ram")
                         # PLAN-port-conv-reuse: the turn, by its tokens - the prompt as sent and every token the
                         # engine made for the reply (out[gen0:]; the slot's own held stream is that less the last
-                        # one).  A turn that ended in a hand-back to the main context is not one: its next leg reads
-                        # prompt + what it wrote, so its record would name a prompt no slot holds.
-                        if not to_main and not cancel.is_set():
+                        # one).
+                        if not cancel.is_set():
                             turn = (sampling or {}).get("_turn")
                             if turn is not None:
                                 # (the boundary's base: a call that went on after earlier segments - or made a
@@ -2798,22 +2699,8 @@ class StrataEngine:
                                 self.turn_reuse.remember(list(prompt), list(out[gen0:]) if gen0 is not None else [],
                                                     (sampling or {}).get("_gen_tail"), turn, hist)
                         left = int(max_new) - len(out)
-                        if to_main and f[3:4] == ["cancel"] and not cancel.is_set() and left > 0 and out[-1] not in EOS_IDS:
-                            # on in the main context (the engine copies the slot's state there), or in a slot again when
-                            # another request came meanwhile
-                            carry_leg(carry, self.last)
-                            if reused0 is None:
-                                reused0 = (self.last or {}).get("reused")
-                            self.slot_live[slot] = None
-                            self.slot_used[slot] = time.time()
-                            with self.slot_cv:
-                                self.slot_busy[slot] = False
-                                self.slot_claims.discard(slot)
-                                self.slot_cv.notify_all()
-                            slot, gen0, stop_sent = None, None, False
-                            prompt = list(ids) + out
-                            break
-                        # (PLAN-solo-mode-flag: a slot left alone decodes at solo speed in place, so the request is never moved back to the solo path mid-reply)
+                        # (PLAN-solo-mode-flag: a slot left alone decodes at solo speed in place, so the request is never moved back to the solo path mid-reply;
+                        #  PLAN-solo-loop-removal step 4: the main context is no longer a home at all)
                         return
         finally:
             # a consumer that left early (or an error): keep the engine and this server in step
@@ -2821,18 +2708,11 @@ class StrataEngine:
             # SAGUARO_BATCH_WRAP_SPILL: a next pass follows (a budget's wrap-up): collect what the engine ran past the stop
             spill = [] if BATCH_WRAP_SPILL and getattr(self._next_pass, "on", False) else None
             try:
-                if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
+                if phase == "admit" and (self.gen != born or not self.alive()):
                     phase = "none"                      # #1012: its engine is gone: nothing to stop or drain
-                if phase in ("solo", "admit") and self._ctl_erred:
+                if phase == "admit" and self._ctl_erred:
                     phase = "none"                      # #1059: it ended on the engine's ERR: no DONE to wait 300 s for
-                if phase == "solo":
-                    self._send("STOP")
-                    if spill is not None:
-                        spill.extend(pending)           # read but not passed on: the session holds them too
-                    self._drain_control("DONE", born=born, collect=spill)
-                    if spill is not None:
-                        self._next_pass.spill = spill
-                elif phase == "admit":
+                if phase == "admit":
                     line = self._drain_control("BADM", born=born)
                     if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
                         phase = "slot"
@@ -2848,7 +2728,6 @@ class StrataEngine:
                 self.last = {**self.last, "reused": reused0}
             if carry and isinstance(self.last, dict):
                 self.last = add_carry(carry, self.last)
-            self._end_solo_leg(cancel)
             self._room_elder_leave(cancel)             # PLAN-room-wait-bound: whatever ended it, the requests
             #                                          waiting behind it go on
             if holding:
@@ -2906,14 +2785,17 @@ class StrataEngine:
                         self.slot_claims.discard(slot)
                         self.slot_cv.notify_all()
 
-    lone_in_main = False    # set at the engine's start (INFO slot_drafts=0)
-    TO_MAIN_MIN_LEFT = 32   # a request left alone in a slot moves only with this many tokens still allowed (max_tokens)
+    # PLAN-solo-loop-removal step 4: the main context's solo leg is gone with the engine's decode loop - a request
+    # lives in a slot from its first token, and an admission a slot could not hold waits for room and tries a slot
+    # again (the engine's own admission rests the parked conversations and shrinks the cache before it refuses:
+    # step 1).  What is left of the old fallback:
+
     ROOM_ELDER_TRIES = 3      # PLAN-room-wait-bound: a request no slot has memory for becomes an elder after this
     ROOM_ELDER_WAIT_S = 60.0  # many refusals, or after this long waiting for room - whichever is first
 
     def _room_elder_set(self, cancel) -> None:
         """PLAN-room-wait-bound: this request has waited for room long enough (or too many times): from now on new
-        requests that have not started wait behind it, so the running ones end and it gets the main context.
+        requests that have not started wait behind it, so the running ones end and it gets the room.
         Idempotent; it leaves with _room_elder_leave when the request is answered or ends."""
         with self.slot_cv:
             if cancel not in self.room_elders:
@@ -2921,44 +2803,23 @@ class StrataEngine:
                 self.slot_cv.notify_all()
 
     def _room_elder_leave(self, cancel) -> None:
-        """This request is answered (in a slot or the main context) or has ended: the requests waiting behind it go on."""
+        """This request is answered or has ended: the requests waiting behind it go on."""
         with self.slot_cv:
             if cancel in self.room_elders:
                 self.room_elders.discard(cancel)
                 self.slot_cv.notify_all()
 
-    def _claim_main(self, cancel) -> bool:
-        """lone_in_main: the main context is this request's until _end_solo_leg, when it is the only one."""
-        with self.slot_cv:
-            if any(self.slot_busy) or self.waiting or self.admitting or self.no_room or self.solo_leg is not None:
-                return False
-            if any(e is not cancel for e in self.room_elders):
-                return False                      # the room-wait bound: an elder waits for the main context
-            self.solo_leg = cancel
-            return True
-
-    def _left_alone(self, slot: int) -> bool:
-        with self.slot_cv:
-            return (not any(v for b, v in enumerate(self.slot_busy) if b != slot) and
-                    not (self.waiting or self.admitting or self.no_room))
-
-    def _end_solo_leg(self, cancel) -> None:
-        """The main context is done with this request (see _leave_slot): the next one that waits for room may go on."""
-        with self.slot_cv:
-            if self.solo_leg is cancel:
-                self.solo_leg = None
-                self.slot_cv.notify_all()
-
     def _leave_slot(self, slot: int, why: str, cancel, left: int, tries: int = 0, since: float = 0.0, plen: int = 0):
-        """A slot has no memory for its request: the slot is freed, and the request waits until another one ends - that
-        gives its memory back - yielding None heartbeats.  Returns True when nothing else runs (it goes on in the main
-        context, one request at a time, until _end_solo_leg), else False (a slot is tried again).  `tries`: how many
-        times a slot has refused this request's memory, `since`: when it first waited for room - after
-        ROOM_ELDER_TRIES refusals or ROOM_ELDER_WAIT_S seconds (whichever is first) the request becomes an elder: new
-        requests that have not started wait behind it (_room_elder_set), so the running ones end and it gets the main
-        context.  `plen`: the prompt's tokens - a conversation that cannot fit the context even alone (PLAN-room-wait-
-        bound) is refused at once with its sizes, not waited for.  Call it without the control lines; the slot is the
-        caller's no more."""
+        """A slot has no memory for its request: the slot is freed, and the request waits until one of the requests
+        that was running ends - that gives its memory back - yielding None heartbeats, then a slot is tried again.
+        With nothing running there is no memory coming back (the admission already gave the card all it can), so the
+        request fails.  Always returns False: a slot is tried again - the main context is no longer a home (PLAN-solo-
+        loop-removal step 4).  `tries`: how many times a slot has refused this request's memory, `since`: when it
+        first waited for room - after ROOM_ELDER_TRIES refusals or ROOM_ELDER_WAIT_S seconds (whichever is first) the
+        request becomes an elder: new requests that have not started wait behind it (_room_elder_set), so the running
+        ones end and it gets the room.  `plen`: the prompt's tokens - a conversation that cannot fit the context even
+        alone (PLAN-room-wait-bound) is refused at once with its sizes, not waited for.  Call it without the control
+        lines; the slot is the caller's no more."""
         self.slot_live[slot] = None
         with self.slot_cv:
             self.slot_busy[slot] = False
@@ -2976,7 +2837,8 @@ class StrataEngine:
         print(f"[saguaro] slot {slot} could not hold this conversation"
               f" ({'no RAM' if why == 'ram' else 'no VRAM / no slot budget'}): it "
               + (f"waits for one of {len(before)} running requests to end" if before else
-                 "goes on in the solo session (batch-admit fallback)"), flush=True)
+                 "fails: nothing else runs to give its memory back, and the admission already rested the parked "
+                 "conversations and shrank the cache before it refused"), flush=True)
         self.no_room += 1
         try:
             beat = time.monotonic()
@@ -2987,17 +2849,17 @@ class StrataEngine:
                         or (since and time.monotonic() - since >= self.ROOM_ELDER_WAIT_S)):
                     self._room_elder_set(cancel)        # new requests wait behind it from here on
                 with self.slot_cv:
-                    if self.solo_leg is None:
-                        if not any(self.slot_busy):
-                            self.solo_leg = cancel
-                            return True
-                        if any(not self.slot_busy[b] or self.slot_live[b] is not live for b, live in before.items()):
-                            return False
+                    if any(not self.slot_busy[b] or self.slot_live[b] is not live for b, live in before.items()):
+                        return False                    # a request ended: its memory is back, a slot is tried again
+                    if not before:
+                        break                           # nothing runs and nothing ended: no room is coming back
                     self.slot_cv.wait(timeout=0.5)
                 if time.monotonic() - beat >= 10.0:
                     beat = time.monotonic()
                     yield None
-            return False
+            else:
+                return False                            # cancelled: the caller's cancel check ends the request
+            raise_bad_finish("ram" if why == "ram" else "vram")
         finally:
             self.no_room -= 1
 
@@ -4255,8 +4117,8 @@ def repeatable_args(cfg: dict, args: list[str]) -> list[str]:
     """bl33 (opt-in): the engine's --repeatable TESTING mode, on by the config's "repeatable": true OR
     SAGUARO_REPEATABLE=1 in the environment (int-134b: the env switch is the engine's own, read the same way).  The
     mode pins the knobs a greedy answer would otherwise depend on (static residency, no adaptive tier, no PCIe reads,
-    a fixed prompt chunk, no batch slots), so the same prompt gives the same tokens on every start.  Production is
-    unchanged (off unless asked).  "parallel" is not passed on (the mode runs one request at a time); the settings
+    a fixed prompt chunk, the one batch slot), so the same prompt gives the same tokens on every start.  Production is
+    unchanged (off unless asked).  "parallel" is not passed on (the mode runs the one slot in turn); the settings
     the engine refuses beside the mode that a config carries anyway are kept out of the args repeatable_sanitize
     builds - each said, never silently dropped."""
     if "--repeatable" in args:
@@ -4277,9 +4139,10 @@ def repeatable_sanitize(cfg: dict, args: list[str]) -> list[str]:
     """int-134b: under the mode the engine refuses an explicitly conflicting setting (exit 2, naming it), and the
     documented entry points must start on a config that carries those settings anyway - a setup run writes
     --prefill auto, "parallel" writes --batch, a hand config may carry --adapt-every.  So serve keeps them out of the
-    args it hands the engine, saying each so (the mode never silently overrides): --batch / --slots above 0 and
-    --adapt-every are left out (the mode pins batch 0 and static residency, and the engine refuses --adapt-every
-    beside --repeatable even at 0), and an auto --prefill becomes a fixed --prefill 2048 (the auto chunk is sized
+    args it hands the engine, saying each so (the mode never silently overrides): --batch / --slots above 1 and
+    --adapt-every are left out (the mode pins batch 1 - the one slot every request answers in turn - and static
+    residency, and the engine refuses --adapt-every beside --repeatable even at 0; --batch 1 itself is what the mode
+    pins, so it stays), and an auto --prefill becomes a fixed --prefill 2048 (the auto chunk is sized
     from the lendable VRAM and varies run to run; 2048 is the engine's own fixed fallback).  The engine still refuses
     the settings this does not name (--adapt-async, --expert-profile-save, --pcie-frac, --prefill-pipe auto) by its
     own message - bl33's design, left as it is."""
@@ -4291,7 +4154,7 @@ def repeatable_sanitize(cfg: dict, args: list[str]) -> list[str]:
     prefill_fixed = False
     while i < len(args):
         a = args[i]
-        if a in ("--batch", "--slots") and i + 1 < len(args) and _leading_int(args[i + 1]) > 0:
+        if a in ("--batch", "--slots") and i + 1 < len(args) and _leading_int(args[i + 1]) > 1:
             dropped.append(f"{a} {args[i + 1]}")
             i += 2
             continue
@@ -4310,7 +4173,7 @@ def repeatable_sanitize(cfg: dict, args: list[str]) -> list[str]:
         i += 1
     if dropped:
         print("[saguaro] under the repeatable mode, left out of the engine args: " + ", ".join(dropped)
-              + " (the mode pins batch 0 and static residency; the engine refuses them beside --repeatable)",
+              + " (the mode pins batch 1 and static residency; the engine refuses them beside --repeatable)",
               flush=True)
     if prefill_fixed:
         print(f"[saguaro] under the repeatable mode, --prefill auto becomes --prefill {REPEATABLE_PREFILL} (the auto "
@@ -4325,26 +4188,28 @@ def _leading_int(value: str) -> int:
 PARALLEL_MAX = 8      # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
-    (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
-    is said and passed on: the engine warns and adjusts (recommend, never force)."""
-    if repeatable_on(cfg):      # bl33: the repeatable mode runs one request at a time - "parallel" is not passed on
+    (--batch N); more wait their turn.  PLAN-solo-loop-removal step 3: with no --batch / --slots and "parallel" absent,
+    false or 1, the args now carry --batch 1 - the one slot answers every request in turn, the same path every install
+    runs (the main context's solo loop is gone).  A value the engine cannot use is said and passed on: the engine warns
+    and adjusts (recommend, never force)."""
+    if repeatable_on(cfg):      # bl33: the repeatable mode pins the one slot itself - "parallel" is not passed on
         n = cfg.get("parallel")
         if isinstance(n, int) and not isinstance(n, bool) and n > 1:
             src = '"repeatable": true' if cfg.get("repeatable") is True else "SAGUARO_REPEATABLE"
-            print(f'[saguaro] "parallel": {n} - ignored under {src} (the engine runs one request at a '
-                  "time, so the same prompt gives the same tokens on every start)", flush=True)
+            print(f'[saguaro] "parallel": {n} - ignored under {src} (the engine pins its one slot, so the same prompt '
+                  "gives the same tokens on every start)", flush=True)
         return []
     if "--batch" in args or "--slots" in args:
         return []
     n = cfg.get("parallel")
     if n is None or n is False:
-        return []
+        return ["--batch", "1"]
     if isinstance(n, bool) or not isinstance(n, int):
         print(f'[saguaro] "parallel" must be a whole number of requests (2..{PARALLEL_MAX}), not {n!r}: ignored',
               flush=True)
-        return []
+        return ["--batch", "1"]
     if n <= 1:
-        return []
+        return ["--batch", "1"]
     if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("SAGUARO_BATCH_MTP", "0") in ("", "0"):
         print(f'[saguaro] "parallel": {n} - a batch window holds {PARALLEL_MAX} rows: on a layer split the engine runs '
               f"more in pipelined groups (it says how many it uses), on one GPU at most {PARALLEL_MAX}", flush=True)

@@ -10,6 +10,8 @@
 //       an error naming it, never silently overridden: --repeatable sets these knobs itself, so a run that also asked
 //       for one of them is refused before it loads.  With nothing conflicting, the overrides pin residency, the PCIe
 //       share, the prompt chunk/pipe, the adaptive tier's timing and the batch slots to their repeatable values.
+//       PLAN-solo-loop-removal step 3: the batch slots pin to 1 - the one slot every request answers on, the same
+//       path the installs run, with the window shapes fixed (the auto knobs below pinned off, the drafts exact).
 //   repeatable() / set_repeatable(bool) - the mode's flag.  generate.cpp's apply_repeatable(Options&) sets it from the
 //       parsed options; the engine's env-switch lambdas (elastic give/idle, adapt overlap/lag, route priors, the
 //       batch-reads-beside-slots path) read it and force themselves off, because those switches are read through
@@ -44,10 +46,13 @@ struct RepeatableView {
     int64_t prefill_chunk = 0;        ///< the prompt chunk in force (0 = the token path); apply() leaves it fixed
     bool prefill_pipe_auto = false;   ///< --prefill-pipe auto: b/a measured on this PC (varies run to run)
     double prefill_pipe = -1.0;       ///< < 0: not given; apply() leaves a fixed value as it is
-    int batch = 0;                    ///< --batch / --slots: batched decode is not bit-identical to solo; the mode pins 0
-    int batch_groups = 1;             ///< the batch slots' pipelined groups (inert at batch 0; pinned to 1)
+    int batch = 0;                    ///< --batch / --slots: the mode pins 1 - the one slot every request answers in
+                                      ///< turn, the same path the installs run (PLAN-solo-loop-removal step 3)
+    int batch_groups = 1;             ///< the batch slots' pipelined groups (one slot, one group; pinned to 1)
     bool batch_groups_auto = false;
-    bool batch_mtp = false;           ///< --batch-mtp (inert at batch 0; pinned off)
+    bool batch_mtp = false;           ///< --batch-mtp: left to the engine - at batch 1 the slots draft wherever
+                                      ///< --mtp is given, and the drafts are verified exactly (they never change
+                                      ///< the tokens), so the mode does not pin them
 };
 
 /// The level-1 decision.  Returns the refusal message naming the first explicitly conflicting setting ("" when nothing
@@ -68,11 +73,14 @@ inline std::string apply(RepeatableView& v) {
         return "--prefill auto (the chunk sized from the lendable VRAM varies run to run; --repeatable pins a fixed chunk)";
     if (v.prefill_pipe_auto)
         return "--prefill-pipe auto (the pipeline's b/a is measured on this PC; --repeatable pins a fixed pipe)";
-    if (v.batch > 0)
-        return "--batch / --slots (batched decode is not bit-identical to solo; --repeatable pins batch 0)";
+    // PLAN-solo-loop-removal step 3: the mode runs on the one slot every request answers in turn - the same path the
+    // installs run - with the window shapes fixed.  More slots than that mix requests in a window, which is not the
+    // path; one slot asked for explicitly is what the mode pins, so it is no conflict.
+    if (v.batch > 1)
+        return "--batch / --slots (--repeatable pins batch 1, the one slot every request answers in turn; 2 or more slots mix requests in a window)";
 
     // The level-1 overrides (DESIGN.md 2/4.2-4.4): static residency, no background tier, no profile write, no PCIe
-    // reads, a fixed prompt chunk and pipe, no batch slots.  The chunk and pipe VALUES are left as the run set them
+    // reads, a fixed prompt chunk and pipe, the one slot.  The chunk and pipe VALUES are left as the run set them
     // (a fixed --prefill N / --prefill-pipe R stays; the default 0 / -1 are the token path / off, also fixed).
     v.adapt_every = 0;
     v.adapt_warm_every = 0;
@@ -83,10 +91,11 @@ inline std::string apply(RepeatableView& v) {
     v.pcie_frac_auto = false;
     v.prefill_auto = false;
     v.prefill_pipe_auto = false;
-    v.batch = 0;
+    v.batch = 1;
     v.batch_groups = 1;
     v.batch_groups_auto = false;
-    v.batch_mtp = false;
+    // batch_mtp is left to the engine: at batch 1 the slots draft wherever --mtp is given, the drafts are verified
+    // exactly and deterministic, so the tokens do not depend on them (the old batch-0 pin is inert no more)
     return "";
 }
 

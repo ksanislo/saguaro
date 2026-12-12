@@ -41,10 +41,22 @@ int main() {
         CHECK(!v.pcie_frac_auto);
         CHECK(!v.prefill_auto);
         CHECK(!v.prefill_pipe_auto);
-        CHECK(v.batch == 0);                // no batch slots
+        CHECK(v.batch == 1);                // the one slot every request answers in turn (PLAN-solo-loop-removal)
         CHECK(v.batch_groups == 1);
         CHECK(!v.batch_groups_auto);
-        CHECK(!v.batch_mtp);
+        CHECK(!v.batch_mtp);                // left to the engine: the slots draft wherever --mtp is given
+    }
+    // an explicit --batch 1 is what the mode pins, so it is no conflict; 2 or more mix requests in a window
+    {
+        RepeatableView v;
+        v.batch = 1;
+        CHECK(apply(v).empty());
+        CHECK(v.batch == 1);
+        RepeatableView w;
+        w.batch = 2;
+        CHECK(!apply(w).empty());
+        CHECK(names(apply(w), "--batch"));
+        CHECK(w.batch == 2);                // refused: nothing was overridden
     }
     // a fixed chunk / pipe stays as the run set it (only the AUTO forms are pinned off)
     {

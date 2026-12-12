@@ -10,11 +10,14 @@ namespace strata::program::batch_gate {
 
 /// Why --batch `batch` is off, or nullptr when it stays on.  `metal`: the Mac build; `serve`: --serve was given;
 /// `split_same`: one GPU carries more than one stage of the layer split.
+/// PLAN-solo-loop-removal step 3: --batch 1 is a mode of its own - one slot answers every request in turn, on the
+/// slot's sessions, with the slots' own drafts - so a single-place install no longer needs the main context's
+/// solo loop, and the gate takes one slot as well as two or more.
 constexpr int kMetalMaxSlots = 3;   // (the window's slots beside the main conversation's: Window::kMaxSlots - 1)
 inline const char* off_reason(bool metal, bool serve, int batch, bool split_same) {
     if (batch == 0) return nullptr;   // no --batch asked: nothing to switch off, nothing to say
     if (!serve) return "it needs --serve";
-    if (batch < 2) return "it needs 2 or more slots";
+    if (batch < 1) return "it needs 1 or more slots";
     if (metal && batch > kMetalMaxSlots) return "the Mac build runs at most 3 conversations at once";
     if (split_same) return "it needs each stage of a layer split on its own GPU";
     return nullptr;
