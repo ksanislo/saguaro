@@ -30,6 +30,12 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Fixed: a long saved chat that came back while another one was answering could crash the engine** (rc2 to rc4).
 - **A request without memory for its slot waits for room** instead of failing when others run.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
+- **One decode path for everything:** the main context's old solo loop is gone - every request is answered by a batch
+  slot, and a single-place install runs its one slot in turn (drafting, the measured PCIe share and the tail-skip
+  default as before).  A request a slot could not hold waits for a running request to end and tries the slot again,
+  instead of going on in the main context; on the Mac, whose slots do not draft yet, a chat left alone decodes without
+  drafts until slot drafting lands there.  `--repeatable` runs on that one slot, and `logit_bias` stays refused with
+  batch slots.
 
 #### Since 1.3.5 (rc1, 2026-12-10)
 
