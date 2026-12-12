@@ -29,8 +29,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Idle chats give their VRAM back to the experts** where experts are missing, and slots use free VRAM before they take any.
 - **A request without memory for its slot waits for room** instead of failing when others run.
 - **T4: the prompt's experts can run on the fused int8 kernels** (`SAGUARO_PF_FUSED_SM75`, off): on a 7.5 card the
-  Qwen4 / Flash-Next prompt's gate/up and down projections take a dedicated Turing kernel instead of the MMQ path; the
-  card A/B is owed, and with the switch off nothing changes.
+  Qwen4 / Flash-Next prompt's gate/up and down projections take a dedicated Turing kernel instead of the MMQ path. The
+  Qwen4 packs' downs are covered too, so with the opt-in all of a Qwen4 layer's experts fuse (its IQ3_S / IQ4_XS / Q4_K
+  / Q5_K / Q6_K downs; `SAGUARO_PF_FUSED_SM75_DN`, on, `0` rolls those downs back). The card A/B is owed, and with the
+  switches off nothing changes.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
 
 #### Since 1.3.5 (rc1, 2026-12-10)

@@ -2467,6 +2467,16 @@ if(SAGUARO_NATIVE_EXPERTS)
       target_link_libraries(prefill_fused_iq_test PRIVATE strata_mmq ggml-base ${_strata_gpu_runtime_target})
       add_test(NAME prefill_fused_iq_test COMMAND prefill_fused_iq_test)
       set_tests_properties(prefill_fused_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+      # PR 9285's Qwen4 downs on Turing: the Qwen4 shape (--geo=qwen4, the one whose n_ff 512 is a whole number of
+      # 256-value super-blocks, kKqDownGeo) with the Turing opt-in.  _sm75_dn runs the IQ3_S pairs (IQ3_XXS / IQ3_S,
+      # IQ3_S / IQ4_XS, and main's own IQ3_S / IQ4_NL, IQ3_S / Q2_0), _sm75_kq the K-quant family's Q5_K / Q6_K downs
+      # behind a Q4_K / Q5_K gate/up.  On Turing with the switches these run against the reference; where a pair is
+      # not set up (sm_80+, the downs' switch off) the test skips it, and IQ3_S / IQ4_NL and IQ3_S / Q2_0 still run
+      # under the Qwen4 shape (its copy's own coverage).  Exit 77 without a device or below sm_75.
+      add_test(NAME prefill_fused_iq_test_sm75_dn COMMAND prefill_fused_iq_test --geo=qwen4 --only=IQ3_S --no-timing)
+      set_tests_properties(prefill_fused_iq_test_sm75_dn PROPERTIES ENVIRONMENT "SAGUARO_PF_FUSED_SM75=1" SKIP_RETURN_CODE 77 TIMEOUT 900)
+      add_test(NAME prefill_fused_iq_test_sm75_kq COMMAND prefill_fused_iq_test --geo=qwen4 "--only=_K / Q" --no-timing)
+      set_tests_properties(prefill_fused_iq_test_sm75_kq PROPERTIES ENVIRONMENT "SAGUARO_PF_FUSED_SM75=1;SAGUARO_PF_FUSED_KQ=1" SKIP_RETURN_CODE 77 TIMEOUT 900)
       # the MoE input quantized per token and scattered to its rows (mmq::quantize_scatter) against the per-row
       # gather: the same q8_1 bytes for every MMQ layout (--bench: both at 2K, 8K and 32K tokens)
       add_executable(prefill_mmq_scatter_test tests/cuda/prefill_mmq_scatter_test.cpp)

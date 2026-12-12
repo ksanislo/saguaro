@@ -13,7 +13,9 @@
 // different expert ranges.  Part 2 (timing): one layer at the engine's chunks (2048, 3584, 8192 tokens; 512 experts,
 // top 10) on both paths and on MMQ's products alone (no gathers), for the IQ2_XS, IQ3_XXS and IQ3_S packs' most
 // common layers, with the grouping checked and a sample of rows against the reference.  --no-ref, --no-timing,
-// --only=NAME, --chunks=A,B.  Exit 77 without a CUDA device of sm_80 or newer.
+// --only=NAME, --chunks=A,B, --geo=qwen4 (Qwen4-35B-A3B's shape - the one PR 9285's Qwen4 downs exist for).  Exit 77
+// without a CUDA device of sm_80 or newer (Turing: with SAGUARO_PF_FUSED_SM75=1, its own set-up).
+#include "strata/core/compiled_geo.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 
@@ -38,7 +40,11 @@ namespace {
 namespace mmq = strata::prefill::mmq;
 namespace fused = strata::prefill::fused;
 
-constexpr int N = 2560, FF = 640, K = 10, GROUP = 16;
+// the loaded shape's sizes: Flash-Next's by default, Qwen4's under --geo=qwen4 (main sets them and selects the shape
+// for the fused kernels' own geometry, core/compiled_geo.hpp).  The new pairs need Qwen4's: PR 9285's downs exist
+// only where n_ff is a whole number of 256-value super-blocks (kKqDownGeo)
+int N = 2560, FF = 640, K = 10;
+constexpr int GROUP = 16;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -84,7 +90,8 @@ bool f16_on() {
     return v != nullptr && v[0] == '1';
 }
 
-// that the weights' typical size is that of a 2-3 bit expert (a few hundredths)
+// that the weights' typical size is that of a 2-3 bit expert (a few hundredths).  The sane fp16 scale goes at each
+// block's start - every format here begins with it except Q6_K, whose block ends with the 2 bytes of d
 void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt19937& rng) {
     const size_t bs = ggml_type_size(t), nb = (size_t) rows * (size_t) (cols / ggml_blck_size(t));
     std::uniform_int_distribution<int> byte(0, 255);
@@ -95,7 +102,7 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
     for (size_t i = 0; i < nb * bs; ++i) m[i] = (uint8_t) byte(rng);
     for (size_t b = 0; b < nb; ++b) {
         const ggml_fp16_t h = ggml_fp32_to_fp16(sc(rng));
-        std::memcpy(m + b * bs, &h, 2);
+        std::memcpy(m + b * bs + (t == GGML_TYPE_Q6_K ? bs - 2 : 0), &h, 2);
         if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q5_1) {   // the minimum's scale, either sign
             const ggml_fp16_t h2 = ggml_fp32_to_fp16(sc(rng) * ((rng() & 1) ? 1.0f : -1.0f) * (t == GGML_TYPE_Q5_1 ? 4.0f : 1.0f));
             std::memcpy(m + b * bs + 2, &h2, 2);
@@ -173,9 +180,9 @@ Routing sort_rows(const std::vector<int32_t>& ids, int E) {
 struct MmqBufs {
     Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
     MmqBufs(const Pair& p, int64_t rows, int E)
-        : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 1280 * 4), h((size_t) rows * FF * 4),
+        : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 2 * FF * 4), h((size_t) rows * FF * 4),
           hq(mmq::q8_bytes(rows, FF)), dm((size_t) rows * N * 4), ident((size_t) rows * 4),
-          bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::matrix_bytes(p.gu, 1280, N) + 4096),
+          bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::matrix_bytes(p.gu, 2 * FF, N) + 4096),
           grp_d(GROUP * mmq::matrix_bytes(p.d, N, FF) + 4096) {}
 };
 // `direct`: no gathers - the products read the blobs where they are (they must lie at a fixed stride, every expert
@@ -183,7 +190,7 @@ struct MmqBufs {
 void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const Routing& r, const float* x_dev,
              const int32_t* src_dev, const std::vector<const uint8_t*>& blob, int64_t rows, cudaStream_t s,
              bool direct = false, size_t stride = 0) {
-    const size_t gub = mmq::matrix_bytes(p.gu, 1280, N), db = mmq::matrix_bytes(p.d, N, FF);
+    const size_t gub = mmq::matrix_bytes(p.gu, 2 * FF, N), db = mmq::matrix_bytes(p.d, N, FF);
     const int E = (int) r.cnt.size();
     std::vector<int32_t> order;
     for (int e = 0; e < E; ++e) if (r.cnt[(size_t) e] > 0) order.push_back(e);
@@ -215,12 +222,12 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
         }
         const uint8_t* b0 = blob[(size_t) order[j0]];
         mmq::Product gu;
-        gu.w = direct ? (const void*) b0 : b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = 1280; gu.w_cols = N;
+        gu.w = direct ? (const void*) b0 : b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = 2 * FF; gu.w_cols = N;
         gu.expert_bytes = direct ? stride : gub;
         gu.n = ngx; gu.xq = b.xq.p; gu.bounds = b.bounds.as<int32_t>() + j0; gu.ids = b.ident.as<int32_t>();
-        gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 1280;
+        gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 2 * FF;
         ctx.run(gu, s);
-        mmq::swiglu(b.gu.as<float>() + r0 * 1280, b.h.as<float>() + r0 * FF, nr, FF, false, s);
+        mmq::swiglu(b.gu.as<float>() + r0 * 2 * FF, b.h.as<float>() + r0 * FF, nr, FF, false, s);
         mmq::quantize(b.h.as<float>() + r0 * FF, nullptr, b.hq.p, (int) p.d, FF, FF, nr, s);
         mmq::Product dn;
         dn.w = direct ? (const void*) (b0 + geo.down_off) : b.grp_d.p; dn.type = (int) p.d; dn.w_rows = N; dn.w_cols = FF;
@@ -649,6 +656,16 @@ int main(int argc, char** argv) {
         setenv("SAGUARO_PF_FUSED", "1", 1);
         setenv("SAGUARO_PF_FUSED_KQ", "1", 1);   // (the HIP build's Q4_K / Q5_K / Q5_1 / Q8_0 pairs)
 #endif
+        // --geo=qwen4: Qwen4-35B-A3B's shape - the fused kernels' Qwen4 copy (its n_ff 512 is a whole number of
+        // 256-value super-blocks, kKqDownGeo, so PR 9285's downs exist there and only there).  Set before anything
+        // reads a size: it selects the shape the fused entry points dispatch on (core/compiled_geo.hpp)
+        bool qwen4 = false;
+        for (int i = 1; i < argc; ++i)
+            if (std::strcmp(argv[i], "--geo=qwen4") == 0) qwen4 = true;
+        strata::geo::select(qwen4);
+        N = qwen4 ? 2048 : 2560;
+        FF = qwen4 ? 512 : 640;
+        K = qwen4 ? 8 : 10;
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
         // gfx12: only the native kernels exist (fused::available() is the Q2_0 pack's), so they decide there
@@ -668,7 +685,13 @@ int main(int argc, char** argv) {
             {GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, "IQ2_S / IQ4_NL"},   {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0, "IQ3_XXS / Q2_0"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_Q2_0, "IQ3_S / Q2_0"},       {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, "IQ4_XS / IQ4_NL"},
             // the canonical Q2_0 pack (gate/up and down Q2_0; CUDA)
-            {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, "Q2_0 / Q2_0"}};
+            {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, "Q2_0 / Q2_0"},
+            // PR 9285's Qwen4 downs on Turing (--geo=qwen4 + SAGUARO_PF_FUSED_SM75 + _SM75_DN): UD-IQ3_XXS's IQ3_S /
+            // IQ4_XS / Q4_K downs.  Elsewhere (another shape, the downs' switch off) they are skipped, not failed
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "IQ3_XXS / IQ3_S"}, {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, "IQ3_S / IQ4_XS"},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"},
+            // Qwen4 UD-Q4_K_XL's K-quant downs (--geo=qwen4 + SAGUARO_PF_FUSED_KQ=1 + _SM75_DN)
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, "Q4_K / Q5_K"}, {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, "Q4_K / Q6_K"}, {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, "Q5_K / Q6_K"}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
@@ -694,9 +717,18 @@ int main(int argc, char** argv) {
                 // the canonical Q2_0 pack's Q2_0 gate/up is the Turing opt-in's (SAGUARO_PF_FUSED_SM75=1), and on Turing that is
                 // the only pair set up: skip what this device does not take (--only=NAME still insists)
                 const bool turing_pair = p.gu == GGML_TYPE_Q2_0 && p.d == GGML_TYPE_Q2_0;
+                // PR 9285's Qwen4 entries and the K-quant gate/up family have no CUDA sm_80+ instance (the K-quants are
+                // the HIP / Turing opt-in's, the IQ3_S / IQ4_XS / Q4_K downs Turing's and only where the shape's n_ff is
+                // a whole number of 256-value super-blocks, kKqDownGeo - Qwen4's, not Flash-Next's): wherever they are
+                // not set up - another shape, SM75_DN / KQ / SM75_IQ off - they are skipped, also under --only (ctest
+                // _sm75_dn's IQ3_S and _sm75_kq's "_K / Q" run them with --geo=qwen4).  Exactly these, so the other
+                // entries still fail loudly.  (On HIP the K-quant pairs are native_supported's, so they never reach here.)
+                const bool kq_gu = p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K;
+                const bool iq_dn = (p.gu == GGML_TYPE_IQ3_XXS && p.d == GGML_TYPE_IQ3_S) || (p.gu == GGML_TYPE_IQ3_S && p.d == GGML_TYPE_IQ4_XS) ||
+                                   (p.gu == GGML_TYPE_IQ4_XS && p.d == GGML_TYPE_Q4_K) || (kq_gu && (p.d == GGML_TYPE_Q5_K || p.d == GGML_TYPE_Q6_K));
                 int major = 0;
                 cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
-                if ((major < 8 || turing_pair) && !only) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
+                if ((kq_gu || iq_dn) || ((major < 8 || turing_pair) && !only)) { std::printf("%s: not set up on this device (skipped)\n", p.name); continue; }
                 throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
             }
             if (ref) reference_part(p, s);
