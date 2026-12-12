@@ -35,10 +35,14 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   by the delay itself). The same tokens; the Qwen engines keep their delta/re-base policy and the same 120 s default
   1.3.6 gave them.
 - **Qwen4: the DFlash2 drafter gets two lossless speedups (`SAGUARO_DF2_FASTDRAFT=1`, default off).** Strata's PR #9326 (commits `7afbfa4` and `2824b77`; the copy-ahead gate and the vocab band are adapted from GPTware TensorFold, Apache-2.0 - credited in NOTICE.md), ported onto the Qwen4 DFlash2 path: (a) a copy-ahead skip - when the suffix drafter can already propose the next window from history (a match of at least 8 tokens), the round's neural drafter forward pass is skipped and the copied continuation takes the window, the deferred rows reaching the drafter's KV ring through `context()`; (b) a dynamic restricted vocab band - on Qwen4's 248,320-row head with no static draft-vocabulary file, the draft head scores `[0, 131072)` plus the 276-token special tail `[248044, 248320)` (about 47% less head traffic a round, no vocab file, no extra VRAM), an anchor token in the unscored middle band falling back to the full head for a few rounds. Both change only which tokens are drafted - the target's verify window decides every committed token, so the greedy answer is identical on and off (Strata measured +11.7% spec decode on an RTX 3090, 100% bit-exact greedy); the skip is a greedy-run speedup, a sampled run is never skipped. Off (the default) every round runs the full-head neural drafter as before. The acceptance, A/B and VRAM figures on a card are the manager's.
-- **The RX 9070 XT (RDNA4) drafts and serves slots faster out of the box, with the same answers:** the DFlash2
+- **The RX 9070 XT (RDNA4) drafts and serves slots faster out of the box:** the DFlash2
   drafter's verify window is capped at 4 tokens and pruned at a draft confidence of 0.10 on Linux RDNA4, and the
-  bit-exact checkpoint-pool / slot-copy batch stack plus the packed Q8_0 decode layout join the architecture's
-  default switches - upstream measured +15..65 % decode, token-for-token bit-exact (Strata PRs 9169 / 9165);
+  checkpoint-pool / slot-copy batch stack plus the packed Q8_0 decode layout join the architecture's default
+  switches (Strata PRs 9169 / 9165). Measured on a 9070 XT with Qwen4 UD-Q4_K_XL: a lone chat 12 % faster, 30K
+  reads 13 % faster, two chats at once 2-5 % slower. Upstream measured these token-for-token identical; on a 16 GB
+  card they are not: the packed layout keeps a second copy of 50 dense matrices (+510 MiB), so about 7 % fewer
+  experts fit in VRAM, and experts computed on the CPU round differently. Answers differ in wording, as they do
+  run to run, not in quality.
   `SAGUARO_GFX12_DEFAULTS=0` turns the defaults off.
 - **An agent's next question no longer makes the whole conversation be read again.** Agents (opencode, Hermes) send the chat back with
   the answer re-written - the reasoning left out, a tool call's arguments in another order - and the tokens stopped matching, so a long

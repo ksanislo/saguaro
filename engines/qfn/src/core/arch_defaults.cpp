@@ -33,7 +33,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
             // The four batch switches are host-side memory motion and every one of them says the same bytes move
             // (generate.cpp: the pool's "every byte is overwritten by the copy", the move's "the same bytes are
             // restored from another container, so the tokens are the same", the copies' "the same bytes into the same
-            // places", the batch sync's "the same copies in the same order on one stream"); Q8_PACKED is the lossless
+            // places", the batch sync's "the same copies in the same order on one stream"); Q8_PACKED is the bitwise-equal
             // load-time repack the gfx1151 table already carries (+2.3 % there, S26).  Their ROUTE_WIN and
             // CKPT_POOL_READY have no switch in this tree and stay out.  The 9070 XT A/B (solo + 2 chats, greedy
             // tokens equal) is owed - the notes-142 "decode half slower" finding covered the gfx1151 decode kernels,
