@@ -1271,19 +1271,20 @@ void usage() {
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
-                 "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
-                 "                       normally; --batch-mtp waves more through eight-row windows),\n"
+                 "  --batch N / --slots N  --serve: up to N requests decode together in batch slots (1..8\n"
+                 "                       normally; --batch-mtp waves more through eight-row windows; 1 = the one slot\n"
+                 "                       every request answers in turn, the path a single-place install runs),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
                  "                       window (SAGUARO_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
                   "  --batch-groups G     --batch with a layer split: the slots in G groups pipelined through the GPUs\n"
-                  "  --repeatable         opt-in TESTING mode (SAGUARO_REPEATABLE=1, the config's \"repeatable\": true):\n"
-                  "                       pins the knobs a greedy answer would otherwise depend on (static residency, no\n"
-                  "                       adaptive tier, no PCIe reads, a fixed prompt chunk/pipe, no batch slots) so the\n"
-                  "                       same prompt gives the same tokens on every start; refuses --adapt-every,\n"
-                  "                       --adapt-async, --expert-profile-save, --pcie-frac, --prefill auto,\n"
-                  "                       --prefill-pipe auto and --batch (naming the one it refuses);\n"
+                 "  --repeatable         opt-in TESTING mode (SAGUARO_REPEATABLE=1, the config's \"repeatable\": true):\n"
+                 "                       pins the knobs a greedy answer would otherwise depend on (static residency, no\n"
+                 "                       adaptive tier, no PCIe reads, a fixed prompt chunk/pipe, the one batch slot) so the\n"
+                 "                       same prompt gives the same tokens on every start; refuses --adapt-every,\n"
+                 "                       --adapt-async, --expert-profile-save, --pcie-frac, --prefill auto,\n"
+                 "                       --prefill-pipe auto and --batch 2 or more (naming the one it refuses);\n"
                   "                       docs/TUNING.md's \"Repeatable mode (testing)\"\n"
                  "  --pipeline-windows N --serve with a layer split on two GPUs (on by default for 2+ stages on AMD gfx12;\n"
                  "                       SAGUARO_PIPELINE_AUTO=0 or N=0 turns it off): one conversation's verify windows\n"
@@ -4145,9 +4146,9 @@ int main(int argc, char** argv) {
             return 2;
         }
         std::fprintf(stderr, "saguaro generate: --repeatable (level 1): chunk %lld%s pcie 0 adapt off elastic-give off "
-                             "batch 0%s; the same prompt gives the same tokens on every start\n",
+                             "batch 1 (the one slot)%s; the same prompt gives the same tokens on every start\n",
                      (long long) o.prefill_chunk, o.prefill_chunk > 0 ? "" : " (0: the token path)",
-                     o.serve ? ", one request at a time" : "");
+                     o.serve ? ", one request in the slot at a time" : "");
     }
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
@@ -6646,7 +6647,10 @@ int main(int argc, char** argv) {
     bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
     // SAGUARO_PIPED_MTP=1: the pipelined slot groups run --batch-mtp's drafts (it implies --batch-mtp on a layer split)
     if (piped_mtp_env && !stages.empty()) batch_mtp = true;
-    if (o.batch >= 2) batch_mtp = true;   // the slots draft wherever the gate below lets them
+    // PLAN-solo-loop-removal step 3: one slot drafts too - a single-place install's slot answers with the drafts
+    // the solo loop's MTP gave it, so the move to --batch 1 does not trade drafting away.  (--serve: the slots are
+    // a serve path; a one-shot run with neither asks for nothing and hears nothing.)
+    if (o.batch >= 1 && o.serve) batch_mtp = true;   // the slots draft wherever the gate below lets them
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
 #if defined(SAGUARO_GPU_METAL)
@@ -6655,7 +6659,7 @@ int main(int argc, char** argv) {
         const bool on_mac = false;
 #endif
         const char* why = on_mac ? "the Mac build's batch slots draft nothing (one row a slot a window)"
-                        : o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() ? "it needs --mtp"
+                        : o.batch < 1 ? "it needs --batch 1 or more" : o.mtp.empty() ? "it needs --mtp"
                         : o.spec < 2 ? "it needs --spec T (T >= 2)" : split_same
                         ? "it needs each stage of a layer split on its own GPU"
                         : !o.serve ? "it needs --serve" : nullptr;
@@ -10748,7 +10752,8 @@ int main(int argc, char** argv) {
         const bool use_mtp = !o.mtp.empty();
         // SAGUARO_PREFILL_HELPER_SOURCE (opt-in): the prompt path may take a blob a helper's VRAM cache already
         // holds from that cache instead of reading the files again.  The helpers are idle while a prompt is read
-        // (the serve path is serial: no batch slots), so the copy needs no ordering against their kernel streams.
+        // (the serve path is serial: with no slots, or the single slot of --batch 1 answering, nothing else
+        // decodes), so the copy needs no ordering against their kernel streams.  PLAN-solo-loop-removal step 3.
         // Everything else - the fallback's batched unbuffered reads, its pinned RAM copy, the prompt path's own
         // decisions - is forwarded unchanged.  Default off: the prompt path's source is srcp, exactly as before.
         std::vector<strata::core::RemoteExperts*> prefill_helpers;
@@ -10757,7 +10762,7 @@ int main(int argc, char** argv) {
         strata::core::ExpertSource* prefill_src = srcp;
         uint64_t helper_blobs_before = 0, helper_bytes_before = 0;
         if (const char* hv = std::getenv("SAGUARO_PREFILL_HELPER_SOURCE"); hv != nullptr && std::atoi(hv) != 0 &&
-            srcp != nullptr && !multi_gpu && stages.empty() && o.batch <= 0 && !prefill_helpers.empty()) {
+            srcp != nullptr && !multi_gpu && stages.empty() && o.batch <= 1 && !prefill_helpers.empty()) {
             prefill_helper_src = std::make_unique<strata::core::RemotePrefillSource>(*srcp, prefill_helpers);
             prefill_src = prefill_helper_src.get();
             std::fprintf(stderr, "saguaro serve: the prompt path reads the experts a helper cache holds from that "
@@ -13947,8 +13952,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         // SAGUARO_ROUTE_TAIL_SKIP: ON BY DEFAULT on CUDA builds (owner decision, 0.1.42) and on HIP gfx1200/gfx1201 (0.1.43): a missed expert that every token of
         // a verify window routes at rank 7 or lower is neither copied nor computed (answers differ slightly from 0.1.41,
         // KL ~0.003-0.006; docs/DETAILS.md).  =0 restores 0.1.41's bytes.  Nothing to do, so no default and no line, when every
-        // expert is in VRAM; off with --batch slots (a window then mixes requests, and one request's skip would depend on
-        // another's tokens) and, as in the dispatch, with a peer or helper GPU.  A layer split is fine: each stage skips by itself.
+        // expert is in VRAM; off with --batch 2 or more slots (a window then mixes requests, and one request's skip
+        // would depend on another's tokens; a single slot's window carries one request, so --batch 1 keeps the
+        // default: PLAN-solo-loop-removal step 3) and, as in the dispatch, with a peer or helper GPU.  A layer split is fine: each stage skips by itself.
         {
             const char* tse = std::getenv("SAGUARO_ROUTE_TAIL_SKIP");
             // #1884: with nearly every expert in the GPU cache (V100 32 GB, Coder IQ1_M: 94.8% of the experts, 99.9% decode hits) the few
@@ -13974,14 +13980,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (const auto& f : strata::kernels::cpu::expert_layout().fmt)
                     nvfp4_experts = nvfp4_experts || f.gu_type == strata::kernels::cpu::kNvfp4Type ||
                                     f.d_type == strata::kernels::cpu::kNvfp4Type;
-            const bool tail_default_path = tse == nullptr && !all_experts_resident && !nearly_all_cached && o.batch == 0 &&
+            const bool tail_default_path = tse == nullptr && !all_experts_resident && !nearly_all_cached && o.batch <= 1 &&
                                            decode_defaults_arch_ok() &&
                                            o.peer_device < 0;
             const bool tail_default_ok = tail_default_path && !nvfp4_experts;
             if (tail_default_path && nvfp4_experts)
                 std::fprintf(stderr, "saguaro serve: SAGUARO_ROUTE_TAIL_SKIP is off by default with NVFP4 experts (it moved an NVFP4 "
                                      "pack's answers by about as much as its quantization does); SAGUARO_ROUTE_TAIL_SKIP=7 turns it on\n");
-            if (tse == nullptr && nearly_all_cached && o.batch == 0 && o.peer_device < 0 && decode_defaults_arch_ok())
+            if (tse == nullptr && nearly_all_cached && o.batch <= 1 && o.peer_device < 0 && decode_defaults_arch_ok())
                 std::fprintf(stderr, "saguaro serve: SAGUARO_ROUTE_TAIL_SKIP is off by default: %.1f%% of the experts are in the GPU cache, so "
                                      "few are missed and skipping them costs more draft acceptance than it saves; "
                                      "SAGUARO_ROUTE_TAIL_SKIP=7 turns it on\n", 100.0 * (double) cached_experts / (double) host_res.size());
@@ -13995,7 +14001,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         PcieAuto pcie_auto;
-        if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
+        // PLAN-solo-loop-removal step 3: --batch 1 keeps the automatic share (one slot's window carries one request,
+        // as the solo loop's did); --batch 2+ stays off it (a mixed window's per-miss timing is not one request's)
+        if (o.pcie_frac_auto && !all_experts_resident && o.batch <= 1 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
             double sum = 0.0;
             for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
@@ -14003,8 +14011,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             pcie_auto.link_gbps = o.pcie_probe_gbps;
             pcie_auto.blob_bytes = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
         }
-        // PcieAuto after a decode window (the serial loop, and 0.1.44 the pipelined one at every verdict): the share, refined from
-        // the CPU pool's speed.  A layer split: every later stage takes the share its own probed link gives against the same pool
+        // PcieAuto after a decode window (the serial loop, 0.1.44 the pipelined one at every verdict, and PLAN-solo-loop-
+        // removal step 3 the single slot's batch windows in the pump): the share, refined from the CPU pool's speed.  A layer split: every later stage takes the share its own probed link gives against the same pool
         // rate, on both parities' routing (the pipelined loop's second verifier).
         auto pcie_auto_step = [&](double& req_pcie_frac) {
             if (!pcie_auto.on) return;
@@ -18386,6 +18394,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::mutex bell_mu;
         std::condition_variable bell_cv;
         std::atomic<bool> bell_waiting{false};
+        // PLAN-solo-loop-removal step 3: PcieAuto under a single slot.  A GEN request that names its own PCIe share
+        // (strata_tune) holds the refinement while it decodes - the solo loop's req_pcie_frac check - so the windows
+        // it runs do not enter the reading (the pump marks the baseline instead of refining).  Cleared at every
+        // request's top; the GEN setup sets it from the request's own key.  BGEN lines carry no share key, so a slot
+        // request never holds.
+        bool req_pcie_hold = false;
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
             ++pipe_tick;
@@ -18437,6 +18451,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 ++bt_windows;
                 ++wins_done;
                 stall_watch.window_done(Clock::now());   // PLAN-no-hard-stalls: this group's window ran
+                // PLAN-solo-loop-removal step 3: PcieAuto after a single slot's window - the share refined from the
+                // CPU pool's speed, as the solo loop's per-window step did (the batch 2+ gate keeps it off there: a
+                // mixed window's per-miss timing is not one request's).  A request holding its own share only marks.
+                if (pcie_auto.on) {
+                    if (req_pcie_hold) pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);
+                    else { double share = o.pcie_frac; pcie_auto_step(share); }
+                }
                 // X2b (the prefetch's solo gate): the group's conversations stop decoding with its last stage
                 if (drive.d.pf != nullptr)
                     drive.d.pf->decoding.fetch_sub(G.lay.active, std::memory_order_relaxed);
@@ -23450,6 +23471,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             admit_slot = -1;
             park_busy = false;
+            req_pcie_hold = false;   // PLAN-solo-loop-removal step 3: each request starts without a held share (the GEN setup may set it)
             if (!adm_direct && (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0)) {
                 const bool bimg = line.rfind("BGENI ", 0) == 0;
                 char* e1 = nullptr;
@@ -26285,6 +26307,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             ver.pause_pcie_balance(req_pcie_set);   // the measured costs keep across requests
             drive.d.pcie_num = std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
+            req_pcie_hold = req_pcie_set;   // PLAN-solo-loop-removal step 3: the pump's PcieAuto holds while this request's share is in force
             // a layer split: CUDA0's share as asked; a later GPU keeps its own (its link) unless the request sets one
             for (int st = 0; st < split_drive.n; ++st)
                 split_drive.pcie_num[st] = (st == 0 || split_same || req_pcie_frac != o.pcie_frac)

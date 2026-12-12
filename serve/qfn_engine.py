@@ -3909,8 +3909,8 @@ def repeatable_args(cfg: dict, args: list[str]) -> list[str]:
     """bl33 (opt-in): the engine's --repeatable TESTING mode, on by the config's "repeatable": true OR
     SAGUARO_REPEATABLE=1 in the environment (int-134b: the env switch is the engine's own, read the same way).  The
     mode pins the knobs a greedy answer would otherwise depend on (static residency, no adaptive tier, no PCIe reads,
-    a fixed prompt chunk, no batch slots), so the same prompt gives the same tokens on every start.  Production is
-    unchanged (off unless asked).  "parallel" is not passed on (the mode runs one request at a time); the settings
+    a fixed prompt chunk, the one batch slot), so the same prompt gives the same tokens on every start.  Production is
+    unchanged (off unless asked).  "parallel" is not passed on (the mode runs the one slot in turn); the settings
     the engine refuses beside the mode that a config carries anyway are kept out of the args repeatable_sanitize
     builds - each said, never silently dropped."""
     if "--repeatable" in args:
@@ -3931,9 +3931,10 @@ def repeatable_sanitize(cfg: dict, args: list[str]) -> list[str]:
     """int-134b: under the mode the engine refuses an explicitly conflicting setting (exit 2, naming it), and the
     documented entry points must start on a config that carries those settings anyway - a setup run writes
     --prefill auto, "parallel" writes --batch, a hand config may carry --adapt-every.  So serve keeps them out of the
-    args it hands the engine, saying each so (the mode never silently overrides): --batch / --slots above 0 and
-    --adapt-every are left out (the mode pins batch 0 and static residency, and the engine refuses --adapt-every
-    beside --repeatable even at 0), and an auto --prefill becomes a fixed --prefill 2048 (the auto chunk is sized
+    args it hands the engine, saying each so (the mode never silently overrides): --batch / --slots above 1 and
+    --adapt-every are left out (the mode pins batch 1 - the one slot every request answers in turn - and static
+    residency, and the engine refuses --adapt-every beside --repeatable even at 0; --batch 1 itself is what the mode
+    pins, so it stays), and an auto --prefill becomes a fixed --prefill 2048 (the auto chunk is sized
     from the lendable VRAM and varies run to run; 2048 is the engine's own fixed fallback).  The engine still refuses
     the settings this does not name (--adapt-async, --expert-profile-save, --pcie-frac, --prefill-pipe auto) by its
     own message - bl33's design, left as it is."""
@@ -3945,7 +3946,7 @@ def repeatable_sanitize(cfg: dict, args: list[str]) -> list[str]:
     prefill_fixed = False
     while i < len(args):
         a = args[i]
-        if a in ("--batch", "--slots") and i + 1 < len(args) and _leading_int(args[i + 1]) > 0:
+        if a in ("--batch", "--slots") and i + 1 < len(args) and _leading_int(args[i + 1]) > 1:
             dropped.append(f"{a} {args[i + 1]}")
             i += 2
             continue
@@ -3964,7 +3965,7 @@ def repeatable_sanitize(cfg: dict, args: list[str]) -> list[str]:
         i += 1
     if dropped:
         print("[saguaro] under the repeatable mode, left out of the engine args: " + ", ".join(dropped)
-              + " (the mode pins batch 0 and static residency; the engine refuses them beside --repeatable)",
+              + " (the mode pins batch 1 and static residency; the engine refuses them beside --repeatable)",
               flush=True)
     if prefill_fixed:
         print(f"[saguaro] under the repeatable mode, --prefill auto becomes --prefill {REPEATABLE_PREFILL} (the auto "
@@ -3979,26 +3980,28 @@ def _leading_int(value: str) -> int:
 PARALLEL_MAX = 8      # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
-    (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
-    is said and passed on: the engine warns and adjusts (recommend, never force)."""
-    if repeatable_on(cfg):      # bl33: the repeatable mode runs one request at a time - "parallel" is not passed on
+    (--batch N); more wait their turn.  PLAN-solo-loop-removal step 3: with no --batch / --slots and "parallel" absent,
+    false or 1, the args now carry --batch 1 - the one slot answers every request in turn, the same path every install
+    runs (the main context's solo loop is gone).  A value the engine cannot use is said and passed on: the engine warns
+    and adjusts (recommend, never force)."""
+    if repeatable_on(cfg):      # bl33: the repeatable mode pins the one slot itself - "parallel" is not passed on
         n = cfg.get("parallel")
         if isinstance(n, int) and not isinstance(n, bool) and n > 1:
             src = '"repeatable": true' if cfg.get("repeatable") is True else "SAGUARO_REPEATABLE"
-            print(f'[saguaro] "parallel": {n} - ignored under {src} (the engine runs one request at a '
-                  "time, so the same prompt gives the same tokens on every start)", flush=True)
+            print(f'[saguaro] "parallel": {n} - ignored under {src} (the engine pins its one slot, so the same prompt '
+                  "gives the same tokens on every start)", flush=True)
         return []
     if "--batch" in args or "--slots" in args:
         return []
     n = cfg.get("parallel")
     if n is None or n is False:
-        return []
+        return ["--batch", "1"]
     if isinstance(n, bool) or not isinstance(n, int):
         print(f'[saguaro] "parallel" must be a whole number of requests (2..{PARALLEL_MAX}), not {n!r}: ignored',
               flush=True)
-        return []
+        return ["--batch", "1"]
     if n <= 1:
-        return []
+        return ["--batch", "1"]
     if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("SAGUARO_BATCH_MTP", "0") in ("", "0"):
         print(f'[saguaro] "parallel": {n} - a batch window holds {PARALLEL_MAX} rows: on a layer split the engine runs '
               f"more in pipelined groups (it says how many it uses), on one GPU at most {PARALLEL_MAX}", flush=True)

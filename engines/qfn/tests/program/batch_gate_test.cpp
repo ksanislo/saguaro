@@ -27,25 +27,27 @@ int main() {
         check(off_reason(true, true, batch, false) != nullptr && std::strcmp(off_reason(true, true, batch, false), kMac) == 0,
               "Metal: 4 or more slots refused, said why");
     check(std::strcmp(off_reason(true, false, 2, false), "it needs --serve") == 0, "Metal without --serve: it needs --serve");
-    check(std::strcmp(off_reason(true, true, 1, false), "it needs 2 or more slots") == 0, "Metal --batch 1: 2 or more");
+    check(off_reason(true, true, 1, false) == nullptr, "Metal --batch 1 stays on (PLAN-solo-loop-removal: one slot is a mode)");
 
     // no --batch asked: nothing to switch off, nothing to say (on either build)
     check(off_reason(false, false, 0, false) == nullptr, "off Metal without --batch: no reason said");
     check(off_reason(true, false, 0, false) == nullptr, "on Metal without --batch: no reason said");
     check(off_reason(true, true, 0, true) == nullptr, "on Metal, --serve, no --batch: still nothing said");
 
-    // off Metal, today's gate stands, order and words included: --serve first, then the slot count, then the split
+    // off Metal, the gate's order and words: --serve first, then the slot count, then the split
     check(std::strcmp(off_reason(false, false, 4, false), "it needs --serve") == 0, "no --serve: it needs --serve");
     check(std::strcmp(off_reason(false, false, 1, true), "it needs --serve") == 0,
-          "no --serve outranks the shorter --batch and the split (today's order)");
-    check(std::strcmp(off_reason(false, true, 1, false), "it needs 2 or more slots") == 0,
-          "--batch 1: it needs 2 or more slots");
-    check(std::strcmp(off_reason(false, true, 1, true), "it needs 2 or more slots") == 0,
-          "a short --batch outranks the split (today's order)");
+          "no --serve outranks the split (today's order)");
+    check(std::strcmp(off_reason(false, true, -1, false), "it needs 1 or more slots") == 0,
+          "a negative --batch says so");
+    check(std::strcmp(off_reason(false, true, -2, true), "it needs 1 or more slots") == 0,
+          "a negative --batch outranks the split");
     check(std::strcmp(off_reason(false, true, 4, true), "it needs each stage of a layer split on its own GPU") == 0,
           "one GPU carrying several stages: each stage needs its own GPU");
 
-    // and with --serve, real slots and a stage per GPU, --batch stays on off Metal, at any count
+    // and with --serve, real slots and a stage per GPU, --batch stays on off Metal, at any count - one slot included
+    // (PLAN-solo-loop-removal step 3: --batch 1 is a mode of its own)
+    check(off_reason(false, true, 1, false) == nullptr, "--serve --batch 1 stays on off Metal");
     check(off_reason(false, true, 2, false) == nullptr, "--serve --batch 2 stays on off Metal");
     check(off_reason(false, true, 8, false) == nullptr, "--serve --batch 8 stays on off Metal");
 
