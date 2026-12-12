@@ -1,21 +1,25 @@
-"""PLAN-room-wait-bound: a request that waits for slot memory must not wait for ever.  serve/qfn_engine.py's
-batch-admit fallback (a BADM 0 ram / solo) lets a request no slot has memory for wait until another one ends and
-tries a slot again, or go on in the main context when nothing else runs; on a server that is never idle it could
-wait without end.  Now, after ROOM_ELDER_TRIES refused tries or ROOM_ELDER_WAIT_S seconds (whichever is first), the
-waiting request becomes an elder: new requests that have not started wait behind it, so the running ones end and it
-gets the main context; and a prompt that cannot fit the context even alone is refused at once with its sizes.
+"""PLAN-room-wait-bound under the one-mode contract (PLAN-solo-loop-removal): a request that waits for slot memory
+must not wait for ever - and the main context is no longer the place it ends up.  serve/qfn_engine.py's batch-admit
+refusal (a BADM 0 ram / solo) lets a request no slot has memory for wait until another one ends and tries a slot
+again, and with nothing running to give memory back it fails honestly (serve/test_batch_admit_fallback.py pins that
+half).  What the room-wait bound adds: after ROOM_ELDER_TRIES refused tries or ROOM_ELDER_WAIT_S seconds (whichever
+is first), the waiting request becomes an elder - new requests that have not started wait behind it, so the running
+ones end and room comes back - and a prompt that cannot fit the context even alone is refused at once with its
+sizes (ContextTooLong).  The fake engines here speak the compiled engine's lines and simulate the engine's own
+admission giving room on the retry (PLAN-solo-loop-removal step 1: an admission short of RAM rests the parked
+conversations and shrinks the cache before it refuses, and the retry finds room), because that is the production
+premise the wait-and-retry rides on.
 
-The properties the plan names, CPU-only against fake engines speaking the compiled engine's lines (the shape of
-serve/test_batch_admit_fallback.py's):
-  * never-idle server: with requests arriving without end keeping the slots busy, the waiting request still gets the
-    main context within its bound - no request starts while its main-context leg runs (they wait behind it), and
-    they go on after it ends;
-  * several waiting at once: they are answered one after the other, and one that arrives while an elder waits still
-    gets its answer;
+The properties the plan names, CPU-only against fake engines (the shape of serve/test_batch_admit_fallback.py's):
+  * never-idle server: with requests arriving without end keeping the slots busy, the waiting request is answered in
+    a slot within its bound - it becomes an elder, the arrivals wait behind it, and no GEN is ever sent;
+  * several waiting at once: each is refused, waits, becomes an elder, and is answered in its slot when the retry
+    finds room; one that arrives while an elder waits still waits behind it and is answered after it;
   * cancel while waiting: the waiting request ends at once, clean and without tokens; a request waiting behind an
     elder cancels at any time too, and the elder's wait is none the worse;
   * too large: a prompt that cannot fit the context even alone ends in a clear error naming the sizes
-    (ContextTooLong, the server's context_length_exceeded code), not a wait - one within the context still goes on.
+    (ContextTooLong, the server's context_length_exceeded code), not a wait - one within the context still waits
+    and is answered.
 
     nice -n 19 /opt/llm/saguaro/.venv/bin/python -m unittest serve.test_room_wait_bound -v
 """
@@ -38,10 +42,12 @@ from serve.test_batch_admit_fallback import NO_ROOM, PROMPT
 
 REPLY = [11, 12, 257]
 
-# A server that is never idle: no slot ever has room for the elder's conversation (its prompt starts at 700000+),
-# every other BGEN decodes in its slot (its first token on the control lines, then BT lines and a BDONE on the
-# slot's), and the main context answers a GEN with the fallback's three tokens.  What each request was is noted in
-# the log, in the order the engine ran them.
+# A server that is never idle: no slot ever has room for the elder's conversation (its prompt starts at 700000+)
+# until it has waited its bound out and tried again - then the engine's admission gives it room (the retry finds
+# room, as it does when the admission rested the parked conversations and shrank the cache).  Every other BGEN
+# decodes in its slot (its first token on the control lines, then BT lines and a BDONE on the slot's).  A GEN is
+# the driver's retired solo leg: the fake says so in the log rather than answer it.  What each request was is
+# noted in the log, in the order the engine ran them.
 ELDER_LOAD = r'''import queue, sys, threading, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1])
@@ -64,6 +70,7 @@ def read():
     q.put(["QUIT"])
 threading.Thread(target=read, daemon=True).start()
 REPLY = [11, 12, 257]
+elder_first = 0.0
 while True:
     f = q.get()
     if not f or f[0] == "QUIT":
@@ -71,13 +78,30 @@ while True:
     if f[0] not in ("GEN", "BGEN"):
         continue
     ids = [int(x) for x in f[-1].split(",")]
-    if f[0] == "BGEN" and ids[0] >= 700000:          # the elder's conversation: no slot ever has room for it
-        note(f"REJECT {ids[0]}")
-        print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 0 0 0 0 0 0.0 0 0", flush=True)
-        print(f"BADM {f[1]} 0 solo", flush=True)
+    if f[0] == "GEN":
+        note("BROKEN: the driver sent GEN - the solo leg is gone (PLAN-solo-loop-removal)")
         continue
-    if f[0] == "BGEN":                                # it fits: it decodes in its slot - its first token on the
-        slot, n = int(f[1]), 6                        # control lines, the rest on the slot's, then the BDONE
+    if ids[0] >= 700000:                       # the elder's conversation: no slot has room for it while it first
+        now = time.time()                      #  waits; once it has waited its bound out the admission gives room
+        if not elder_first:
+            elder_first = now
+        if now - elder_first < 1.0:
+            note(f"REJECT {ids[0]}")
+            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 0 0 0 0 0 0.0 0 0", flush=True)
+            print(f"BADM {f[1]} 0 solo", flush=True)
+            continue
+        note(f"ADMIT {ids[0]}")
+        time.sleep(0.2)                        # (the answer takes a moment: the arrivals wait behind it meanwhile)
+        print(f"T {REPLY[0]}", flush=True)
+        print(f"DONE 1 {len(ids)} 5.0 0.1 stop 0 0 0 0 0 0 0 0.0 0 0", flush=True)
+        print(f"BADM {f[1]} 1", flush=True)
+        for i in (1, 2):
+            time.sleep(0.03)
+            print(f"BT {f[1]} {REPLY[i]}", flush=True)
+        print(f"BDONE {f[1]} 3 stop 180.0", flush=True)
+        continue
+    if f[0] == "BGEN":                         # it fits: it decodes in its slot - its first token on the control
+        slot, n = int(f[1]), 6                 # lines, the rest on the slot's, then the BDONE
         note(f"BGEN {ids[0]}")
         print(f"T {REPLY[0]}", flush=True)
         print(f"DONE 1 {len(ids)} 5.0 0.1 length 0 0 0 0 0 0 0 0.0 0 0", flush=True)
@@ -87,12 +111,52 @@ while True:
             print(f"BT {slot} {REPLY[i % len(REPLY)]}", flush=True)
         print(f"BDONE {slot} {n} stop 180.0", flush=True)
         continue
-    note(f"GEN {ids[0]}")                             # the main context answers it (the fallback's leg)
-    for i in range(3):
-        time.sleep(0.03)
-        print(f"T {REPLY[i]}", flush=True)
-    note(f"DONE solo {ids[0]}")
-    print(f"DONE 3 {len(ids)} 5.0 0.1 stop 0 0 0 0 0 0 0 0.0 0 0", flush=True)
+'''
+
+# The engine gives room on the retry: a conversation's first admission is refused (nothing read, BADM 0 solo) and
+# its second is answered in the slot - the shape the production retry rides on (the engine's own admission rested
+# the parked conversations and shrank the cache before it refused, PLAN-solo-loop-removal step 1).  `--always <id>`
+# names a conversation the engine answers at once: it arrives when the slots that were busy have ended, so its
+# admission finds room the first time.
+GIVE_ROOM = r'''import sys, time
+args = sys.argv[1:]
+slots = int(args[args.index("--batch") + 1])
+always = int(args[args.index("--always") + 1])
+log = open(args[args.index("--log") + 1], "a")
+def note(s):
+    log.write(s + "\n"); log.flush()
+print(f"INFO batch_slots={slots} slot_cache=1 layer_pause=1 slot_admit=1", flush=True)
+print("INFO context=262144 kv=int8 kv_resident=0 kv_bytes_token=15360 mtp=0 turbo=0 engine=0.1.49.2", flush=True)
+print("READY 262144 stop pause keepread", flush=True)
+REPLY = [11, 12, 257]
+tried = {}
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line or line == "QUIT" or line.startswith(("STOP", "BSTOP", "BYIELD")):
+        continue
+    f = line.split()
+    if f[0] in ("GEN", "GENI"):
+        note(f"BROKEN: the driver sent {f[0]} - the solo leg is gone (PLAN-solo-loop-removal)")
+        continue
+    ids = f[-1].split(",")
+    first, slot = int(ids[0]), f[1]
+    tried[first] = tried.get(first, 0) + 1
+    if tried[first] > 1 or first == always:
+        note(f"ADMIT {first}")
+        print(f"T {REPLY[0]}", flush=True)
+        print(f"DONE 1 {len(ids)} 5.0 1.0 stop 0 0 0 0 0 0 0 0.0 0", flush=True)
+        print(f"BADM {slot} 1", flush=True)
+        for i in (1, 2):
+            time.sleep(0.01)
+            print(f"BT {slot} {REPLY[i]}", flush=True)
+        print(f"BDONE {slot} 3 stop 1.0", flush=True)
+    else:
+        note(f"REJECT {first}")
+        print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 0 0 0 0 0 0.0 0", flush=True)
+        print(f"BADM {slot} 0 solo", flush=True)
 '''
 
 
@@ -180,16 +244,18 @@ class RoomWaitBound(unittest.TestCase):
 
 
 class NeverIdleServer(RoomWaitBound):
-    """Requests arrive without end and keep the slots busy: the waiting request still gets the main context."""
+    """Requests arrive without end and keep the slots busy: the waiting request is answered in a slot."""
 
-    def test_the_waiting_request_gets_the_main_context_despite_endless_arrivals(self):
+    def test_the_waiting_request_is_answered_in_a_slot_despite_endless_arrivals(self):
         """The plan's own shape: a never-idle server.  Two requests decode over and over (no slot is ever idle for
-        long), the elder's conversation is refused every time; after its bound (ROOM_ELDER_WAIT_S here) it is an
-        elder, the arrivals wait behind it, the running ones end, and it goes on in the main context - while its leg
-        runs no new request starts, and after it they go on."""
+        long), the elder's conversation is refused while it waits; after its bound (ROOM_ELDER_WAIT_S here) it is
+        an elder, the arrivals wait behind it, and the retry finds room - the engine's admission gives it a slot and
+        it is answered there, while no GEN is ever sent (the solo leg is gone)."""
         with mock.patch.object(QE.StrataEngine, "ROOM_ELDER_TRIES", 3600), \
-                mock.patch.object(QE.StrataEngine, "ROOM_ELDER_WAIT_S", 1.0):
+                mock.patch.object(QE.StrataEngine, "ROOM_ELDER_WAIT_S", 0.4):
             eng, said, log = self.start_engine(ELDER_LOAD, ["--batch", "3"])
+            hold_a_slot(eng, 2, 2.0)                  # (a slot held while the elder waits: its wait always finds
+                                                     #  something running, so no retry finds nothing to give room)
             stop = threading.Event()
             done = []
 
@@ -206,55 +272,70 @@ class NeverIdleServer(RoomWaitBound):
             time.sleep(0.25)                          # (the slots are busy with them: the server is never idle)
             elder = Request(eng, [777777] + PROMPT, 8)
             elder.start()
+            self.assertTrue(wait_for(lambda: bool(eng.room_elders), timeout=15.0),
+                            "the waiting request never became an elder")
+            self.assertTrue(wait_for(lambda: eng.room_blocked >= 1, timeout=15.0),
+                            "the arrivals do not wait behind the elder")
             elder.join(30)
             self.assertFalse(elder.is_alive(), "the waiting request waited for ever on a never-idle server")
             self.assertIsNone(elder.raised)
-            self.assertEqual(elder.out, REPLY)        # the whole answer, from the main context
+            self.assertEqual(elder.out, REPLY)        # the whole answer, in a slot
             self.assertIn("could not hold this conversation", said.getvalue())   # (the refusals it waited through)
             lines = log_lines(log)
-            gen = next(i for i, ln in enumerate(lines) if ln == "GEN 777777")
-            end = next(i for i, ln in enumerate(lines) if ln == "DONE solo 777777")
-            self.assertGreater(gen, 0)
+            rejects = [i for i, ln in enumerate(lines) if ln == "REJECT 777777"]
+            admits = [i for i, ln in enumerate(lines) if ln == "ADMIT 777777"]
+            self.assertTrue(rejects and admits, lines)   # refused while it waited, answered on the retry
             bgens = [i for i, ln in enumerate(lines) if ln.startswith("BGEN ")]
-            self.assertTrue([i for i in bgens if i < gen], "the server was never idle: requests ran before it")
-            self.assertFalse([i for i in bgens if gen < i < end],
-                             "a new request started while the elder's main-context leg ran")
+            self.assertTrue([i for i in bgens if i < rejects[0]],
+                            "the server was never idle: requests ran before it")
+            self.assertFalse([ln for ln in lines if ln.startswith(("GEN", "BROKEN"))],
+                             "the retired solo leg went out")
             stop.set()
             for t in streams:
                 t.join(30)
                 self.assertFalse(t.is_alive())
             self.drain(*done)
-            self.assertEqual((eng.no_room, eng.room_blocked, eng.solo_leg, any(eng.slot_busy)),
-                             (0, 0, None, False))
+            self.assertEqual((eng.no_room, eng.room_blocked, any(eng.slot_busy)), (0, 0, False))
             self.assertEqual(eng.room_elders, set())
 
 
 class SeveralWaiting(RoomWaitBound):
-    """Requests no slot has room for, all at once: the main context answers them one after the other."""
+    """Requests no slot has room for, all at once: each waits, becomes an elder, and is answered in its slot when
+    the retry finds room - and one that arrives while an elder waits is answered after it, not starved."""
 
-    def test_several_refused_requests_are_answered_one_after_the_other(self):
-        """Three requests wait for room behind a running one (its end frees them); each is refused again on the
-        retry, becomes an elder after ROOM_ELDER_TRIES refusals, and is answered in the main context one after the
-        other.  A request that arrives while they wait still gets its answer."""
-        with mock.patch.object(QE.StrataEngine, "ROOM_ELDER_TRIES", 2), \
-                mock.patch.object(QE.StrataEngine, "ROOM_ELDER_WAIT_S", 3600.0):
-            eng, said, log = self.start_engine(NO_ROOM, ["--batch", "3"])
-            hold_a_slot(eng, 2, 1.2)                  # (one request runs for a moment: the three wait for its end)
+    def test_several_refused_requests_are_answered_in_their_slots_and_a_late_one_waits_behind_an_elder(self):
+        """Three requests no slot has room for wait for a running one to end (its end frees them); each is refused
+        once on the way and becomes an elder after its bound, and a request that arrives while they wait waits behind
+        them (room_blocked).  When the room comes back (the held slot ends) the engine gives it room on the retry and
+        all three are answered in their slots, the late one after them - the bound never starves it."""
+        with mock.patch.object(QE.StrataEngine, "ROOM_ELDER_TRIES", 3600), \
+                mock.patch.object(QE.StrataEngine, "ROOM_ELDER_WAIT_S", 1.0):
+            eng, said, log = self.start_engine(GIVE_ROOM, ["--batch", "3", "--always", "5000"])
+            hold_a_slot(eng, 2, 4.0)                  # (one request runs for a moment: the three wait for its end)
             reqs = [Request(eng, [1000 * k] + PROMPT, 40) for k in (2, 3, 4)]
-            for r in reqs:
-                r.start()
-            self.assertTrue(wait_for(lambda: eng.no_room >= 3, timeout=1.1),
+            for r in reqs:                            # (all at once: each is refused, waits for room, none of them
+                r.start()                             #  an elder until it has waited its bound out)
+            self.assertTrue(wait_for(lambda: eng.no_room >= 3, timeout=10.0),
                             "the refused requests do not wait for room at once")
+            self.assertTrue(wait_for(lambda: len(eng.room_elders) >= 1, timeout=10.0),
+                            "the waiting requests never become elders")
             late = Request(eng, [5000] + PROMPT, 40)  # (it arrives while they wait)
             late.start()
+            self.assertTrue(wait_for(lambda: eng.room_blocked >= 1, timeout=10.0),
+                            "the new request does not wait behind the elder")
             self.drain(*reqs, late)
-            for r, k in zip(reqs, (2, 3, 4)):
-                self.assertEqual(r.out, [1000 * k + 1] * 40)
-            self.assertEqual(late.out, [5001] * 40)
-            gens = sorted(ln.split()[1] for ln in log_lines(log) if ln.startswith("GEN "))
-            self.assertEqual(gens, ["2000", "3000", "4000", "5000"])   # each answered once, in the main context
-            self.assertEqual((eng.no_room, eng.room_blocked, eng.solo_leg, any(eng.slot_busy)),
-                             (0, 0, None, False))
+            for r in reqs:
+                self.assertEqual(r.out, REPLY)        # the whole answer, in a slot
+            self.assertEqual(late.out, REPLY)
+            lines = log_lines(log)
+            rejects = sorted(ln.split()[1] for ln in lines if ln.startswith("REJECT "))
+            admits = [ln.split()[1] for ln in lines if ln.startswith("ADMIT ")]
+            self.assertEqual(rejects, ["2000", "3000", "4000"])        # each refused once, then given room
+            self.assertEqual(sorted(admits), ["2000", "3000", "4000", "5000"])
+            self.assertEqual(admits[-1], "5000")                       # the late one is answered after the elders
+            self.assertFalse([ln for ln in lines if ln.startswith(("GEN", "BROKEN"))],
+                             "the retired solo leg went out")
+            self.assertEqual((eng.no_room, eng.room_blocked, any(eng.slot_busy)), (0, 0, False))
             self.assertEqual(eng.room_elders, set())
 
 
@@ -324,14 +405,21 @@ class TooLarge(RoomWaitBound):
         self.assertFalse(any(eng.slot_busy), "the slot was not given back")
 
     def test_a_prompt_within_the_context_still_waits_and_is_answered(self):
-        eng, said, log = self.start_engine(NO_ROOM, ["--batch", "3"])
+        eng, said, log = self.start_engine(GIVE_ROOM, ["--batch", "3", "--always", "9"])
         eng.max_context = 100
-        r = Request(eng, [7] * 50, 8)                 # (50 + 8 fit the 100: the wait and the fallback stand)
-        r.start()
-        r.join(10)
+        hold_a_slot(eng, 0, 1.0)                      # (a request runs: the wait has something to wait for)
+        r = Request(eng, [7] * 50, 8)                 # (50 + 8 fit the 100: the wait stands, and the retry is
+        r.start()                                     #  answered in a slot - the main context is no longer a home)
+        r.join(20)
         self.assertFalse(r.is_alive())
         self.assertIsNone(r.raised)
-        self.assertEqual(r.out, [8] * 8)
+        self.assertEqual(r.out, REPLY)
+        lines = log_lines(log)
+        self.assertEqual([ln for ln in lines if ln.startswith("REJECT ")], ["REJECT 7"])
+        self.assertEqual([ln for ln in lines if ln.startswith("ADMIT ")], ["ADMIT 7"])
+        self.assertFalse([ln for ln in lines if ln.startswith(("GEN", "BROKEN"))],
+                         "the retired solo leg went out")
+        self.assertFalse(any(eng.slot_busy), "the slot was not given back")
 
 
 if __name__ == "__main__":
