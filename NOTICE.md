@@ -255,6 +255,40 @@ from Strata's src/prefill/moe_fused_iq.cu (MIT License, Copyright (c) 2026 Strat
 https://github.com/Niko1221/Strata, PRs #9285 and #9283). The port is itself a clean-room implementation informed by
 Strata's kernels; the source and the PRs are named in the port's commits (the file's inline comments mark the 9285 parts).
 
+The expert cache's elastic-shrink residency fix - engines/qfn's ExpertCache::shrink retiring the residency entries of
+the tail it unmapped (src/core/expert_cache.cpp), admit bounded by the live slot count (the per-layer range clamped and
+the shared counter against it), device_slot / slot_tail null past the live end (the .cpp and include/strata/core/
+expert_cache.hpp), and the prompt path's per-expert blob pointer failing with a named error instead of reading through
+a dead slot (src/prefill/prefill.cpp's three resident-expert reads; tests/core/expert_cache_segmented_test.cpp's new
+checks) - ports the shape of Basalt's open PR #2373, fixing their issue #1942 (https://github.com/jesdga95/basalt, MIT
+License, Copyright (c) 2026 Jesús Gulfo): a prompt read right after an elastic-KV shrink hit a stale residency entry
+and read a slot the driver no longer maps (their access violation; our trigger is the --vram-elastic VRAM command).
+The PR's diff was read (gh, into scratch/) and its three parts re-implemented against this tree's tables (the cache's
+residency_ beside the engine's own host_res); no Basalt code is copied.
+
+The engine-log folder's recreation at start/restart - the parent mkdir before each of the engine log's opens
+(serve/server.py's Engine.__init__ and the two vision-log opens at the starts, serve/qfn_engine.py's driver log) -
+ports the shape of Basalt's commit 7731f3b1 (their issue #2334; https://github.com/jesdga95/basalt, MIT License,
+Copyright (c) 2026 Jesús Gulfo): open() creates the file, not its folder, and their restart() re-entered __init__
+with the stored spawn args, so a deleted log folder wedged every restart until an operator recreated it.  The
+per-open mkdir and the test (serve/test_restart_recovery.py's DeletedLogFolderRestart) are this tree's own; no
+Basalt code is copied.
+
+The implicit Release default - cmake/default_build_type.cmake, run as a top-level include (appended to
+CMAKE_PROJECT_TOP_LEVEL_INCLUDES before project(), removed after; the post-project() default deleted from
+CMakeLists.txt) - ports Basalt's commit 68317419 (their issue #2312; https://github.com/jesdga95/basalt, MIT
+License, Copyright (c) 2026 Jesús Gulfo), carried nearly as-is: the variable prefix and the comments are adapted,
+the logic is Basalt's.  CMake 4.x with MSVC initializes the build type to Debug before project() runs, so a default
+set after project() never fired there.
+
+The CUDA toolkit-root default - the four lines before find_package(CUDAToolkit) in CMakeLists.txt and
+engines/qfn/CMakeLists.txt, setting CUDAToolkit_ROOT to CMAKE_CUDA_COMPILER_TOOLKIT_ROOT when neither the variable
+nor the environment sets it - ports Basalt's commit fb5aba0a (their issue #2280; https://github.com/jesdga95/basalt,
+MIT License, Copyright (c) 2026 Jesús Gulfo) nearly as-is: the comments are this tree's, the block is theirs.
+Without it, FindCUDAToolkit can resolve cudart/cuBLAS from a distribution package's library root beside a newer
+nvcc, and the engine silently runs against the older cuBLAS - about half the prefill throughput in upstream's
+measurement (their issue #2280's body).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
 
 An agent's re-rendered reply (serve/qfn_engine.py's TurnReuse, serve/server.py's prepare): the serve-side

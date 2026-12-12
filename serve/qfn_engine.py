@@ -1113,6 +1113,8 @@ class StrataEngine:
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
+        if log:
+            Path(log).parent.mkdir(parents=True, exist_ok=True)   # (#2334: a deleted log folder is recreated at start/restart - open() creates the file, not its folder, and restart() re-enters __init__ with the stored spawn)
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         if log and logctx.ENABLED:                       # every line with the time (the engine's through a pipe, below)
             self.log = logctx.StampedLog(self.log)

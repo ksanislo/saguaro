@@ -400,19 +400,30 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    // The residency table follows the mapped prefix: a slot the shrink took holds no address any more, so it
+    // cannot remain a hit for the token path (basalt PR #2373, issue #1942; the caller also removes those experts
+    // from its own host table).
+    auto retire = [&] {
+        live_slots_ = slots_within(mapped_bytes());
+        for (int32_t& slot : residency_)
+            if (slot >= live_slots_) {
+                slot = kNotResident;
+                if (admitted_ > 0) --admitted_;
+            }
+    };
     const CUdeviceptr va = reinterpret_cast<CUdeviceptr>(base_);
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
         const CUdeviceptr p = va + (CUdeviceptr) ((uint64_t) i * (uint64_t) seg_);
         if (v.unmap(p, (size_t) seg_size_[(size_t) i]) != CUDA_SUCCESS ||
             v.release((CUmemGenericAllocationHandle) segs_[(size_t) i]) != CUDA_SUCCESS) {
             err = "the driver refused to release an expert-cache segment";
-            live_slots_ = slots_within(mapped_bytes());
+            retire();
             return false;
         }
         segs_[(size_t) i] = 0;
         mapped_segs_ = i;
     }
-    live_slots_ = slots_within(mapped_bytes());
+    retire();
     return true;
 #endif
 }
@@ -657,24 +668,25 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
+        if (hi > slots()) hi = slots();   // a shrunk tail has no address to admit into (basalt PR #2373)
         if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
     }
-    if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
+    if (next_free_ >= slots()) return kNotResident;   // full, or a shrunk tail: no eviction, deliberately - see the header
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    if (slot < 0 || slot >= live_slots_) return nullptr;   // the LIVE bound: a shrunk tail's slot has no address
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    if (slot < 0 || slot >= live_slots_) return nullptr;   // the LIVE bound: a shrunk tail's slot has no address
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
@@ -684,7 +696,7 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
     uint8_t* dst = device_slot(slot);
     if (dst == nullptr) {
         err = "ExpertCache::fill_slot: slot " + std::to_string(slot) + " is outside 0.." +
-              std::to_string(slots_ - 1);
+              std::to_string(slots() - 1);
         return false;
     }
     if (host_blob == nullptr) {

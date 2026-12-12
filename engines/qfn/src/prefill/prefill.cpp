@@ -4996,7 +4996,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     b.blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                                     ++k;
                                 } else {                  // not streamed: resident (the walk streams all others)
-                                    b.blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                                    const int32_t rs = m.host_res ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
+                                    if (rs < 0) {   // (basalt PR #2373's shape: name it, do not read through it)
+                                        err = "prefill: an expert is neither resident nor streamed";
+                                        return false;
+                                    }
+                                    b.blob[e - b.e0] = m.cache->device_slot(rs);
+                                    if (b.blob[e - b.e0] == nullptr) {
+                                        err = "prefill: a resident expert's slot is past the expert cache's live end";
+                                        return false;
+                                    }
                                     // counted whether routed or not (the routing stays on the GPU): at a streamed
                                     // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
                                     ++stats_.experts_resident;
@@ -6021,8 +6030,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int32_t e = order[j];
                                 if (stage_of[j] < 0) {
                                     ++stats_.experts_resident;
-                                    if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1,
-                                                 m.host_res[(size_t) l * m.g->n_expert + e])) return false;
+                                    const uint8_t* bp = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                                    if (bp == nullptr) {   // (basalt PR #2373's shape: name it, do not read through it)
+                                        err = "prefill: a resident expert's slot is past the expert cache's live end";
+                                        return false;
+                                    }
+                                    if (!compute(j, bp, -1, m.host_res[(size_t) l * m.g->n_expert + e])) return false;
                                 } else {
                                     if (!group_resident) {   // grouped: the flush waits once, on the group's last copy
                                         pt.mark(kPfWaitCopy, cs);
@@ -6064,7 +6077,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     const bool r0 = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                                     const uint8_t* bp = r0 ? m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e])
                                                            : (m.pp && m.pp->peer ? m.pp->peer->slot_ptr(l, e) : nullptr);   // over the cap: P2P
-                                    if (bp == nullptr) { err = "prefill: an expert is neither resident, streamed nor on the peer"; return false; }
+                                    if (bp == nullptr) {   // (basalt PR #2373's shape: a dead slot names itself)
+                                        err = r0 ? "prefill: a resident expert's slot is past the expert cache's live end"
+                                                 : "prefill: an expert is neither resident, streamed nor on the peer";
+                                        return false;
+                                    }
                                     ++stats_.experts_resident;
                                     if (!compute(j, bp, -1, r0 ? m.host_res[(size_t) l * m.g->n_expert + e] : -1)) return false;
                                     if (group_gather && gg_nslots == 0) give_back(consumed);

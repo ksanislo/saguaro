@@ -1771,6 +1771,8 @@ class StrataEngine:
         if Path(exe).name.startswith(("saguaro-ik2", "maya-ik2")) and "--model" in args[:-1]:   # (its GGUF: /props)
             self.model_path = args[args.index("--model") + 1]
         self.log_path = log
+        if log:
+            Path(log).parent.mkdir(parents=True, exist_ok=True)   # (#2334: a deleted log folder is recreated at start/restart - open() creates the file, not its folder, and restart() re-enters __init__ with the stored spawn)
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
         loading = threading.Event()                     # set once READY: the narrator below stops
         log_start = os.path.getsize(log) if log else 0
@@ -12011,6 +12013,8 @@ def start_qfn(cfg: dict, tok):
     vision = None
     vcfg = cfg.get("vision") or None
     if vcfg:
+        if cfg.get("log"):
+            Path(cfg["log"]).parent.mkdir(parents=True, exist_ok=True)   # (#2334: a deleted log folder is recreated)
         vlog = open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None
         if vcfg.get("elastic") is True:
             # the elastic encoder (QFN's own reader class): it stays down until Service._vision_up starts it
@@ -12547,6 +12551,8 @@ def main() -> int:
                 print(f"[saguaro] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                       flush=True)
             vcfg_in = cfg.get("vision") or None
+            if vcfg_in and cfg.get("log"):
+                Path(cfg["log"]).parent.mkdir(parents=True, exist_ok=True)   # (#2334: a deleted log folder is recreated)
             vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg_in else None
             # pictures: the encoder's environment, whether it runs on demand, and the engine's environment (one function,
             # also the bench's: tools/maya_bench.py start_command)

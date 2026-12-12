@@ -68,6 +68,36 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   took one row a window, so a slot had nothing to draft). Each chat's MTP head proposes tokens the other verifies, as on CUDA and HIP;
   the answers are the ones greedy decoding gives with drafting off.
 - **The Monitor's Context panel shows every conversation the box holds, whatever its state** (Ken 12-11: "any context being held in ram is worth showing"): a conversation whose turn ended but that the engine still holds - its slot not given back yet - counts in Used like a running chat's, and its Cache column is filled (before: a 176,507-token conversation idle 260 s showed nothing, while the engine held its K/V in VRAM and pinned RAM for the whole elastic-idle wait). A conversation the engine gave back to its drive shows as "in RAM (file cache)" while the OS still holds its session file in RAM - its next turn reads it back from there, not the drive - beside Parked in RAM in the same colour, with its size, and counted off no capacity (the OS can drop it any moment); otherwise its row reads "On disk". The engine's log tells the release truthfully too: when the conversation was already saved on disk, the elastic-idle line says "given back (already saved on disk)" instead of "its K tokens parked in 0 ms" - 64 of 68 releases on 12-11 took that path, and the park never happened.
+- **Fixed: a request after the expert cache gave VRAM back could crash the engine.** With `--vram-elastic`, the
+  server's VRAM command shrinks the cache when another program needs the card - and the experts in the tail it gave
+  back stayed marked resident: a later request could compute one from an address the driver no longer maps, an access
+  violation that ended the engine (the crash Basalt's open PR #2373 fixes for their issue #1942, the same shape on our
+  tables). The tail's residency entries are retired with the segments - those experts become CPU misses, as any expert
+  outside the cache is, and a grow that maps the tail again puts them back - a new admission never takes a dead slot,
+  and the prompt path that meets one says so by name instead of reading through it. `expert_cache_segmented_test`'s
+  new checks pin the shrink/grow behaviour (the run needs a card: the manager's).
+- **Fixed: a deleted engine-log folder no longer keeps the server from restarting the engine.** Opening the log
+  creates the file but not its folder, and a restart relaunches the engine with its stored command - so with the
+  log's folder deleted from under the server (a cleanup, a moved folder) every start failed and the server answered
+  a clean error while the engine never came back until someone recreated the folder by hand. The folder is now
+  recreated before the log is opened - at the start, at a restart, and for the vision log too (Basalt's fix for
+  their issue #2334, commit 7731f3b1, the same shape; `test_restart_recovery`'s DeletedLogFolderRestart covers both
+  drivers - red without the fix, green with it).
+- **Fixed: a plain `cmake` configure builds Release again, on CMake 4.x with MSVC too.** CMake 4.x initializes the
+  build type to Debug before `project()` runs, so the Release default this tree sets after `project()` never fired
+  there: a plain configure silently built a Debug engine (unoptimized, asserts on). The default now runs from a
+  top-level include - after reading the toolchain, before `project()` enables the languages - so an explicit
+  `-DCMAKE_BUILD_TYPE`, the `CMAKE_BUILD_TYPE` environment variable, a toolchain's choice and multi-config
+  generators all keep theirs. One consequence on MSVC: a plain configure is Release when the PDB options are chosen,
+  so a release build now gets the PDB issue #31 promised (Basalt's fix for their issue #2312, commit 68317419).
+- **Fixed: a CUDA build links the cudart/cuBLAS of the nvcc that compiled it, not an older distro package beside
+  it.** On a host carrying both the distro nvidia-cuda-toolkit (Debian/Ubuntu, CUDA 12.x) and a newer nvcc (CUDA
+  13), CMake's toolkit search could take cudart and cuBLAS from the distro package: the engine built and ran
+  against the older cuBLAS, which for dense fp16 products falls back to a single pinned SIMT kernel - upstream
+  measured about half the prefill throughput on such a host (decode unchanged), and on the newest cards the older
+  cuBLAS does not know the architecture at all. The toolkit root now defaults to the CUDA compiler's own toolkit;
+  an explicit `-DCUDAToolkit_ROOT` or the environment variable still wins, and on a single-toolkit host nothing
+  changes - the fix moves no arithmetic (Basalt's fix for their issue #2280, commit fb5aba0a).
 
 ### Saguaro 1.3.6 (2026-12-11)
 
