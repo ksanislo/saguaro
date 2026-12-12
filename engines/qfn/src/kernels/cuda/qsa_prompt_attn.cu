@@ -248,7 +248,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
     };
     auto fetch = [&](int c0) {
-        if constexpr (KV_MODE == 4) {
+        // Gate on PREFETCH as well as KV_MODE: launch<4> (PF=false) has PPT == 1 and never calls fetch, so the
+        // four-window pk[0..3]/pv[0..3] stores below are not instantiated on that path - they would write past a
+        // one-element array.  Dead code either way (fetch is PREFETCH-gated at every call site), but not worth
+        // compiling.  Review N-2.
+        if constexpr (KV_MODE == 4 && PREFETCH) {
             // This thread's four blocks: K and V, cells t / 8 and t / 8 + 16, all block b = t % BLKS (fixed over
             // the items, as above).  A block's 18 bytes fit the row's pieces b and b + 1 (the row is 144 B = nine
             // aligned pieces, b <= 7 -> b + 1 <= 8): two aligned uint4 loads stand in for the block's nine 2-byte
