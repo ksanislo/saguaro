@@ -6862,8 +6862,11 @@ int main(int argc, char** argv) {
             }
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
-        if (fit < 2) {
-            std::fprintf(stderr, "saguaro generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
+        // PLAN-solo-loop-removal step 3: --batch 1 is a mode of its own - one slot answers every request in turn -
+        // so the carve is off only when not ONE session fits (the old `fit < 2` kept the pre-step-3 assumption that
+        // batch needs two slots, and turned the server's default --batch 1 off: --serve then exited 2 with no slots).
+        if (fit < 1) {
+            std::fprintf(stderr, "saguaro generate: WARNING: --batch is off: not one slot session fits (a smaller "
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
             bslot_ss.clear();
             o.batch = 0;
