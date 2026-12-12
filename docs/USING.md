@@ -378,6 +378,8 @@ paths (`maya/program/restore.hpp`, `bg_writer.hpp`) and do not use SessionDir - 
 switch ported onto those paths (1.3.6: default 120 there, one parse in `maya/program/bg_writer.hpp`): their saves
 are whole files, so a queued save is dropped when the conversation goes on and the engine can serve it from RAM
 (DS4's slot hand-back, IK2's unpark, Ling's points the conversation goes past), and a chat that comes back has its
-queued write urged instead of dropped (GLM, Hy4, MM3 - the file is the only copy there); an engine that ends never
-waits out the delay. The other switches (minimum length, the write budget, the exit save off) stay Qwen-only -
+queued write urged instead of dropped (GLM, Hy4, MM3 - the file is the only copy there; Hy4's writer sorts its
+queue by due so the urged write jumps ahead, but GLM's and MM3's writers are FIFO - beside another slot's
+still-delayed write a returning chat can wait out that write's remaining delay, bounded by the delay itself); an
+engine that ends never waits out the delay. The other switches (minimum length, the write budget, the exit save off) stay Qwen-only -
 porting them means porting the folder's policy layer, which none of the other engines shares today.

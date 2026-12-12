@@ -340,8 +340,9 @@ int main() {
     }
 
     // 13. turn_save_delay_s (include/maya/program/bg_writer.hpp): SAGUARO_TURN_SAVE_DELAY_S - unset is 120 s (the
-    //     qfn default since d2cb779c4a); 0, negative or garbage is 0 (due at once, as before the switch); a
-    //     positive value is that many seconds (qfn's parse: atoll, the fraction cut)
+    //     qfn default since d2cb779c4a); 0, negative or garbage is 0 (due at once); a
+    //     positive value is that many seconds (qfn's parse: atoll, the fraction cut), past a week clamped to a
+    //     week (the due's nanosecond cast overflows past ~292 years - the review's L1)
     {
         unsetenv("SAGUARO_TURN_SAVE_DELAY_S");
         assert(maya::program::turn_save_delay_s() == 120.0);
@@ -355,6 +356,12 @@ int main() {
         assert(maya::program::turn_save_delay_s() == 30.0);
         setenv("SAGUARO_TURN_SAVE_DELAY_S", "12.9", 1);
         assert(maya::program::turn_save_delay_s() == 12.0);
+        setenv("SAGUARO_TURN_SAVE_DELAY_S", "604800", 1);
+        assert(maya::program::turn_save_delay_s() == 604800.0);   // (a week: the cap itself stands)
+        setenv("SAGUARO_TURN_SAVE_DELAY_S", "604801", 1);
+        assert(maya::program::turn_save_delay_s() == 604800.0);   // (a second past: clamped)
+        setenv("SAGUARO_TURN_SAVE_DELAY_S", "9223372036854775807", 1);
+        assert(maya::program::turn_save_delay_s() == 604800.0);   // (the overflow shape L1 names: clamped, not UB)
         unsetenv("SAGUARO_TURN_SAVE_DELAY_S");
     }
 
