@@ -19536,15 +19536,19 @@ vs.d_skip_usage = gs.d_skip_usage;
             int slot = -1;
             long long max_new = 0;
             bool img = false, main_only = false, ckpt = true;   // main_only: a key the slots do not serve
+            // BGENI: the embeddings file's path (the first token without an '=' after the keys, as GENI takes it)
+            // and #2228's per-picture keys from the server, in prompt order (a picture is its key and its grid)
+            std::string emb;
+            std::vector<uint64_t> img_keys;
             strata::kernels::SamplerParams sp;
             std::vector<int64_t> ids;
             Turbo turbo;
         };
         auto adm_parse = [&](const std::string& l, AdmReq& r) -> bool {
             r.img = l.rfind("BGENI ", 0) == 0;
-            if (r.img || l.rfind("BGEN ", 0) != 0) return false;
+            if (!r.img && l.rfind("BGEN ", 0) != 0) return false;
             char* e1 = nullptr;
-            r.slot = (int) std::strtol(l.c_str() + 5, &e1, 10);
+            r.slot = (int) std::strtol(l.c_str() + (r.img ? 6 : 5), &e1, 10);
             char* e = nullptr;
             r.max_new = std::strtoll(e1, &e, 10);
             if (e == e1) return false;
@@ -19575,6 +19579,25 @@ vs.d_skip_usage = gs.d_skip_usage;
                 else if (key == "penalty_freq") freq = fv;
                 else if (key == "penalty_present") pres = fv;
                 else if (key == "seed") seed = std::strtoull(val, nullptr, 10);
+                else if (key == "img_keys") {
+                    r.img_keys.clear();
+                    const char* q = val;
+                    while (*q != '\0') {
+                        char* qe = nullptr;
+                        const unsigned long long v = std::strtoull(q, &qe, 16);
+                        if (qe == q) { r.img_keys.clear(); break; }
+                        r.img_keys.push_back((uint64_t) v);
+                        q = *qe == ',' ? qe + 1 : qe;
+                        if (*qe != ',' && *qe != '\0') { r.img_keys.clear(); break; }
+                    }
+                }
+            }
+            if (r.img) {   // the embeddings file: the first token without an '=' (as GENI takes it)
+                while (*e == ' ') ++e;
+                const char* start = e;
+                while (*e != '\0' && *e != ' ') ++e;
+                if (e == start || std::string(start, (size_t) (e - start)).find('=') != std::string::npos) return false;
+                r.emb.assign(start, (size_t) (e - start));
             }
             std::string pe;
             if (!parse_i64_list(e, r.ids, pe)) return false;
@@ -19625,7 +19648,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (const ConvCheckpoint& c : checks)
                         if (c.imgs.empty()) main = std::max(main, pre(c.ids));
                 }
-                direct = strata::program::slot_admit_direct(false, own, main, adm_gain);
+                // PLAN-solo-loop-removal step 2: a picture reads into its slot too - the read takes the picture's
+                // rows and its own positions (adm_load_images / adm_read) - so only SAGUARO_PICTURE_SERIAL keeps it
+                // the old way, where the one table belongs to the picture requests and the slots read through it
+                direct = strata::program::slot_admit_direct(false, own, main, adm_gain) && (!r.img || !picture_serial);
                 if (trace)
                     std::fprintf(stderr, "saguaro trace: BGEN %d: %s (the slot holds %lld of %lld tokens, the main "
                                          "context %lld)\n", r.slot, direct ? "read into its slot" : "the old way",
@@ -19767,6 +19793,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             AdmReq r;
             int64_t n = 0, resume = 0, at = 0, turn_at = -1;
             int64_t read_end = 0;                 // the prompt path reads up to here, the slot's windows the rest
+            // BGENI: the picture's rows, this read's (t, h, w) per cell and its pictures' keys - built at the
+            // prepare (adm_load_images), the table uploaded at every read of it, the rows the prompt path embeds
+            // from; the slot's own reply positions come from pos3 (as the copy path's SlotRope does)
+            std::vector<float> emb_rows;
+            std::vector<const float*> row_ptr;
+            std::vector<int32_t> pos3;
+            std::vector<ImgKey> imgs;
             const ConvCheckpoint* ck = nullptr;   // the slot's checkpoint to restore before the first read
             // P125v: the start of its prompt came from ANOTHER idle slot, copied into this one at the set-up
             // (admit_reuse.hpp): where it came from (what the admitted line says) and that this slot's file starts
@@ -20324,6 +20357,77 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             slot_turbo(j.r.slot, sl.lane ? 0 : turbo_drop_of(sl.turbo), sl.lane ? 0 : turbo_skip_of(sl.turbo));   // (a prompt reads exact)
         };
+        // BGENI's prepare (PLAN-solo-loop-removal step 2): read the embeddings file and build this read's (t, h, w)
+        // per cell and its pictures' keys, as the main context's GENI builds them for itself - the job's own rows
+        // (the prompt path embeds from them), the table adm_read uploads before every read of it, and the keys a
+        // checkpoint of it compares by (#2228: a picture is its key and its grid).  Empty: ready; else the
+        // refusal's words (the admission's BRE).
+        auto adm_load_images = [&](AdmJob& j) -> std::string {
+            const int64_t n = (int64_t) j.r.ids.size();
+            const int64_t cells = (int64_t) mrope_host.size() / 3;
+            struct Img { int64_t n, nx, ny; size_t off; };
+            std::vector<Img> imgs;
+            std::FILE* f = std::fopen(j.r.emb.c_str(), "rb");
+            if (!f) return "cannot open " + j.r.emb;
+            while (true) {
+                int32_t hdr[5];
+                const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+                if (got == 0) break;
+                if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+                    (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
+                    std::fclose(f);
+                    return "bad embeddings file (expected strata-vision records of width " +
+                           std::to_string((long long) g.n_embd) + ")";
+                }
+                const size_t off = j.emb_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
+                j.emb_rows.resize(off + cnt);
+                if (std::fread(j.emb_rows.data() + off, sizeof(float), cnt, f) != cnt) {
+                    std::fclose(f);
+                    return "short embeddings file";
+                }
+                imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+            }
+            std::fclose(f);
+            j.row_ptr.assign((size_t) n, nullptr);
+            j.pos3.assign((size_t) cells * 3, 0);
+            j.imgs.clear();
+            auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
+                j.pos3[(size_t) c * 3] = (int32_t) t;
+                j.pos3[(size_t) c * 3 + 1] = (int32_t) h;
+                j.pos3[(size_t) c * 3 + 2] = (int32_t) w;
+            };
+            int64_t p = 0, k = 0;
+            size_t i = 0;
+            while (i < (size_t) n) {
+                if (j.r.ids[i] != kImagePad) { put((int64_t) i, p, p, p); ++p; ++i; continue; }
+                if (k >= (int64_t) imgs.size()) return "the prompt has more images than the embeddings file";
+                const Img& im = imgs[(size_t) k++];
+                {   // what a checkpoint compares: a picture is its grid and its embeddings (or the server's key)
+                    const int64_t grid[3] = {im.n, im.nx, im.ny};
+                    uint64_t h = fnv1a(grid, sizeof grid);
+                    if (j.r.img_keys.size() == imgs.size())
+                        h = fnv1a(&j.r.img_keys[k - 1], sizeof(uint64_t), h);
+                    else
+                        h = fnv1a(j.emb_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
+                    j.imgs.push_back({(int64_t) i, h});
+                }
+                for (int64_t t = 0; t < im.n; ++t)
+                    if ((int64_t) i + t >= n || j.r.ids[(size_t) i + (size_t) t] != kImagePad)
+                        return "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+                               " rows but fewer <|image_pad|> tokens";
+                for (int64_t t = 0; t < im.n; ++t) {
+                    const int64_t y = t / im.nx, x = t % im.nx;
+                    put((int64_t) i + t, p, p + y, p + x);
+                    j.row_ptr[i + (size_t) t] = j.emb_rows.data() + im.off + (size_t) t * (size_t) g.n_embd;
+                }
+                i += (size_t) im.n;
+                p += std::max(im.nx, im.ny);
+            }
+            if (k != (int64_t) imgs.size()) return "the embeddings file has more images than the prompt";
+            if (n > 0 && j.r.ids[(size_t) n - 1] == kImagePad) return "the prompt cannot end in an image";
+            for (int64_t c = n; c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
+            return {};
+        };
         // a job's first step (main thread): refused (BRE, done), or the slot set up to be read into
         auto adm_prepare = [&](AdmJob& j) -> AdmEnd {
             BatchStallPhase _stp(stall_watch, "admission prepare");   // PLAN-no-hard-stalls: phase marker
@@ -20351,6 +20455,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (n + j.r.max_new + 8 > o.max_context) return refuse("the prompt and max_new exceed the context");
             for (int64_t t : j.r.ids)
                 if (t < 0 || t >= n_vocab) return refuse("a token id is outside the vocabulary");
+            // BGENI: the picture's rows and this read's positions are built here (the read uploads them); a bad
+            // file refuses the admission as the main context's GENI refuses its request
+            if (j.r.img) {
+                if (!o.vision) return refuse("this engine was started without --vision");
+                if (const std::string ve = adm_load_images(j); !ve.empty()) return refuse(ve.c_str());
+            }
             // what the slot itself holds of this prompt: all it held, or one of its turn checkpoints
             auto pre = [&](const std::vector<int32_t>& p) {
                 const int64_t L = (int64_t) p.size();
@@ -20563,6 +20673,26 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             return AdmEnd::ready;
         };
+        // PLAN-solo-loop-removal step 2: the position table back to the identity - a text read after a picture one,
+        // as the request path does for a text request (slots decoding a picture conversation read their own
+        // positions, not this table).  CUDA0's table and, with a layer split, every later stage's (each device
+        // reads its own); mrope_identity stands only when the upload landed.
+        auto mrope_back_to_identity = [&]() -> bool {
+            const int64_t cells = (int64_t) mrope_host.size() / 3;
+            for (int64_t c = 0; c < cells; ++c)
+                mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
+            bool ok = strata::core::device_sync() == cudaSuccess &&
+                      cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice) == cudaSuccess;
+            for (auto& st : stages) {
+                const strata::core::OnDevice on(st->dev);
+                ok = ok && strata::core::device_sync() == cudaSuccess &&
+                           cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            if (ok) mrope_identity = true;
+            return ok;
+        };
         // read (on with) a job beside the slots: done (the slot decodes, or BRA 0 / BRE said), paused (a shorter one
         // was taken out of line: adm_short), fatal (the engine cannot go on)
         auto adm_read = [&](AdmJob& j) -> AdmEnd {
@@ -20678,6 +20808,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (done == j.msg_at || done == j.turn_at || done >= j.read_end) return true;   // (saved anyway)
                     ConvCheckpoint part;
                     part.ids.assign(j.r.ids.begin(), j.r.ids.begin() + done);
+                    part.imgs = imgs_below(j.imgs, done);   // (a picture's key and grid: empty for a text read)
                     ConvStreams w = stage_writers(k);
                     const ConvSyncScope own(true, &w);
                     if (!checkpoint_save(part, *bslot_ss[k][(size_t) b], g)) {
@@ -20715,8 +20846,33 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sp.should_stop = std::move(old_stop);
                 sp.stop_at_chunk = std::move(old_yield);
                 s0.ple = strata::core::PleRun{};
+                sp.embd_rows = nullptr;
             };
-            sp.embd_rows = nullptr;
+            if (j.r.img) {
+                // PLAN-solo-loop-removal step 2: this read's positions into every table the prompt path reads.
+                // The batch windows read no table (a per-slot rope, or none) and the main context cannot run beside
+                // a read beside the slots, so the table is this read's alone meanwhile; a read that resumes goes
+                // through here again (an old-way read between the two may have rewritten the table).
+                bool ok = strata::core::device_sync() == cudaSuccess &&
+                          cudaMemcpy(d_mrope, j.pos3.data(), j.pos3.size() * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice) == cudaSuccess;
+                for (auto& st : stages) {
+                    const strata::core::OnDevice on(st->dev);
+                    ok = ok && strata::core::device_sync() == cudaSuccess &&
+                              cudaMemcpy(st->mrope, j.pos3.data(), j.pos3.size() * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice) == cudaSuccess;
+                }
+                if (!ok) {
+                    mrope_back_to_identity();   // (leave the table as the next text read finds it)
+                    std::printf("BRE %d the image position upload failed\n", b);
+                    std::fflush(stdout);
+                    return AdmEnd::done;
+                }
+                mrope_identity = false;
+                sp.embd_rows = j.row_ptr.data();   // the picture's cells embed from the file's rows
+            } else {
+                sp.embd_rows = nullptr;
+            }
             strata::prefill::Prefill::set_pipe_request(-1.0);
             const std::vector<int64_t>& ids = j.r.ids;
             strata::core::MtpDrafter* dr = batch_mtp ? slot_mtp[(size_t) b].get() : nullptr;
@@ -20854,6 +21010,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const ConvSyncScope own(true, &writers);
                     j.msg_ck = ConvCheckpoint{};
                     j.msg_ck.ids.assign(ids.begin(), ids.begin() + j.msg_at);
+                    j.msg_ck.imgs = imgs_below(j.imgs, j.msg_at);   // (a picture's key and grid: empty for a text read)
                     j.msg_ck.msg_tail = true;
                     bool mk_ok = true;
                     for (size_t k = 0; k < n_st && mk_ok; ++k) {
@@ -20879,6 +21036,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const ConvSyncScope own(true, &writers);
                     j.turn_ck = ConvCheckpoint{};
                     j.turn_ck.ids.assign(ids.begin(), ids.begin() + j.turn_at);
+                    j.turn_ck.imgs = imgs_below(j.imgs, j.turn_at);   // (a picture's key and grid: empty for a text read)
                     bool ck_ok = true;
                     for (size_t k = 0; k < n_st && ck_ok; ++k) {
                         const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
@@ -21045,7 +21203,17 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (ckpt_pool.on())
                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
             sl = BSlot{};
-            strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
+            if (j.r.img) {
+                // PLAN-solo-loop-removal step 2: the slot's own positions for the reply, as the copy path's SlotRope:
+                // the prompt's cells, then text at cell + delta (the position the prompt continues at)
+                auto rr = std::make_shared<strata::kernels::SlotRope>();
+                rr->thw.assign(j.pos3.begin(), j.pos3.begin() + (std::ptrdiff_t) j.n * 3);
+                rr->delta = j.pos3[(size_t) j.n * 3] - (int32_t) j.n;
+                strata::kernels::slot_rope_set(b, std::move(rr));
+                sl.img = true;   // (a picture's conversation: never reused from the slot by tokens alone)
+            } else {
+                strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
+            }
             // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
             stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
             sl.active = true;
@@ -22050,6 +22218,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                         in_cv.wait_for(lk, std::chrono::milliseconds(1), [&] { return in_lines.size() != seen; });
                     adm_lines();
                     while (!yielding && !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] == '\x01') {
+                        // PLAN-solo-loop-removal step 2: a picture reads one at a time after the queue (the position
+                        // table is the read's while it runs); it stays in in_lines for adm_run's own step
+                        if (in_lines.front().rfind("\x01BGENI ", 0) == 0) break;
                         fresh.push_back(in_lines.front().substr(1));
                         in_lines.pop_front();
                     }
@@ -22162,7 +22333,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (live.empty()) {
                     std::lock_guard<std::mutex> lk(in_mu);
                     adm_lines();
-                    more = !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] == '\x01';
+                    // (a picture's line waits for adm_run's own step: it must not keep this loop going)
+                    more = !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] == '\x01' &&
+                           in_lines.front().rfind("\x01BGENI ", 0) != 0;
                     if (!more) break;
                     continue;
                 }
@@ -22252,21 +22425,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             });
             // text reads after a picture request: the position table back to the identity, as the request path does for
             // a text request (slots decoding a picture conversation read their own positions, not this table)
-            if (!mrope_identity && !mrope_host.empty()) {
-                const int64_t cells = (int64_t) mrope_host.size() / 3;
-                for (int64_t c = 0; c < cells; ++c)
-                    mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-                bool ok = strata::core::device_sync() == cudaSuccess &&
-                          cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                                     cudaMemcpyHostToDevice) == cudaSuccess;
-                for (auto& st : stages) {
-                    const strata::core::OnDevice on(st->dev);
-                    ok = ok && strata::core::device_sync() == cudaSuccess &&
-                         cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice) == cudaSuccess;
-                }
-                if (!ok) { std::printf("ERR the position table upload failed\n"); return false; }
-                mrope_identity = true;
+            if (!mrope_identity && !mrope_host.empty() && !mrope_back_to_identity()) {
+                std::printf("ERR the position table upload failed\n");
+                return false;
             }
             // --batch-mtp: every slot drafter's prompt pass reserved now, with nothing of a read in flight (a reserve
             // later would wait for the reads in the queue: SAGUARO_SLOT_ADMIT_MULTI's admissions went one by one)
@@ -22329,7 +22490,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             // a read with nothing beside it takes whole chunks and the CPU share; the queue is for reads beside the slots
             std::string next_queued;
-            bool queued = adm_multi && (batch_on() || pipe_inflight() || cy_held_n > 0);
+            // PLAN-solo-loop-removal step 2: a picture's read is one at a time (the position table is the read's
+            // while it runs), so a BGENI never goes through the queued pieces (SAGUARO_SLOT_ADMIT_MULTI's queue)
+            bool queued = adm_multi && first.rfind("BGENI ", 0) != 0 && (batch_on() || pipe_inflight() || cy_held_n > 0);
             std::unique_ptr<AdmJob> cur = queued ? nullptr : take(first);
             if (queued && !adm_multi_run(first, n_adm)) return false;
             for (; !queued;) {
@@ -22361,7 +22524,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (in_lines.empty() || in_lines.front().empty() || in_lines.front()[0] != '\x01') break;
                 const std::string l = in_lines.front().substr(1);
                 in_lines.pop_front();
-                queued = adm_multi && batch_on();
+                queued = adm_multi && batch_on() && l.rfind("BGENI ", 0) != 0;   // (a picture reads one at a time)
                 if (queued) next_queued = l;
                 else cur = take(l);
             }

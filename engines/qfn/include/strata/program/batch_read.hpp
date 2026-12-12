@@ -120,8 +120,11 @@ inline const char* slot_admit_off(const SlotAdmitSetup& s) {
 }
 
 /// One BGEN with SAGUARO_SLOT_ADMIT on: read into its slot (true), or in the main context and copied into the slot
-/// (false).  The main context stops every slot for the read, so it is for pictures, and for a prompt of which it
-/// already holds `gain` or more tokens more than the slot (gain <= 0: never for that).
+/// (false).  The main context stops every slot for the read, so the old way is for a prompt of which it already
+/// holds `gain` or more tokens more than the slot (gain <= 0: never for that).  `images` forces the old way for a
+/// caller that cannot read a picture beside the slots; a picture reads into its slot too since
+/// PLAN-solo-loop-removal (the read takes the picture's rows and its own positions), and its caller keeps it the
+/// old way only where one table serves every slot (SAGUARO_PICTURE_SERIAL).
 inline bool slot_admit_direct(bool images, int64_t slot_prefix, int64_t main_prefix, int64_t gain) {
     if (images) return false;
     return gain <= 0 || main_prefix - slot_prefix < gain;
