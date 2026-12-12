@@ -17,6 +17,8 @@
 // resident experts are excluded, and every other layer's slots are untouched.
 #include "glm_fast_state.hpp"
 #include "glm_slot_writer.hpp"   // (the background slot writer's queue: host code, tested without CUDA)
+#include "maya/program/bg_writer.hpp"   // (turn_save_delay_s: SAGUARO_TURN_SAVE_DELAY_S, QFN's switch - the write-
+                                        //  behind delay of a slot's file, 120 s by default)
 #include "vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/glm_cal.hpp"
@@ -10747,10 +10749,13 @@ bool slot_copy_run(const std::vector<SlotCopy>& tasks, uint8_t* host, bool pinne
 
 // the background writer of slot files: the queue itself is glm_slot_writer.hpp (host code, its ordering tested
 // without CUDA); the engine's instantiation writes the job's HostBuf image (pinned while the cache has room, else
-// malloc'd) and gives it back with hostbuf_put when the job ends.
+// malloc'd) and gives it back with hostbuf_put when the job ends.  The write-behind delay (SAGUARO_TURN_SAVE_DELAY_S,
+// 120 s by default) is set once here: a slot's file waits out the delay, so a conversation superseded or dropped
+// inside it is cancelled whole and never written; a returning conversation's read urges its write (slot_wait), and
+// the exit's flush (slot_flush) bypasses the delay.
 using SlotWriter = SlotWriterQ<HostBuf, &hostbuf_put>;
 SlotWriter& slot_writer() {
-    static SlotWriter w;
+    static SlotWriter w = SlotWriter(maya::program::turn_save_delay_s());
     return w;
 }
 

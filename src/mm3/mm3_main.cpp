@@ -74,6 +74,8 @@
 #include "maya/program/prompt_chunks.hpp"
 #include "maya/platform/fatal_trace.hpp"
 #include "maya/program/restore.hpp"
+#include "maya/program/bg_writer.hpp"   // (turn_save_delay_s: SAGUARO_TURN_SAVE_DELAY_S - the write-behind delay
+                                        //  of a park's file write, 120 s by default)
 #include "maya/program/exit_save.hpp"
 #include "maya/program/session_cap.hpp"
 #include "maya/program/stall_watch.hpp"   // (PLAN-nhs-other-engines: the batch stall detector's policy and state)
@@ -618,6 +620,11 @@ struct SlotStore {
         }
         if (mb == 0 || !pool.open(mb << 20)) return;
         park_on = true;
+        // (the write-behind delay, SAGUARO_TURN_SAVE_DELAY_S - 120 s by default: a park's file write waits out
+        //  the delay from its post - its copy into the pool lands first, always - so a cache taken back inside
+        //  the delay has its write urged (queue.wait) instead of waiting the delay out, and the exit's flush
+        //  writes every queued park now)
+        queue.delay_s = maya::program::turn_save_delay_s();
         char msg[160];
         std::snprintf(msg, sizeof msg, "conversations are set aside off the serve thread, into %.1f GB of pooled RAM "
                                        "(SAGUARO_MM3_PARK_MB)", (double) mb / 1024.0);

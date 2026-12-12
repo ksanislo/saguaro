@@ -51,6 +51,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -62,6 +63,23 @@
 #include <vector>
 
 namespace maya::program {
+
+/// SAGUARO_TURN_SAVE_DELAY_S (QFN's switch, engines/qfn/src/core/session_dir.cpp:145-156): how long a
+/// conversation's save waits before it is written - the write-behind delay.  Unset: 120 s (QFN's default since
+/// the commit d2cb779c4a: a week of mangonel's real logs replayed, ~19% of the writes of saving every turn;
+/// card A/B on 4x T4, returning turns' first token 1.23 s median vs 1.48 s).  Set to 0 (or a negative or garbage
+/// value): due at once - every save written as soon as the writer gets to it, as before the switch.  The parse is
+/// QFN's: atoll, <= 0 or garbage = 0.  An engine wires it into its writer's delay (BgWriter::Options::delay_s
+/// here; SlotWriterQ::delay_s for GLM, ParkQueue for MM3) and keeps its own drop-on-go-on: where the engine can
+/// serve a returning conversation from RAM it claims the queued write (claim here, cancel for GLM), where the
+/// file is the only copy it urges it (wait here, wait for GLM and ParkQueue) - the save-delay-maya REPORT says
+/// which is which per engine.
+inline double turn_save_delay_s() {
+    const char* v = std::getenv("SAGUARO_TURN_SAVE_DELAY_S");
+    if (v == nullptr) return 120.0;
+    const long long s = std::atoll(v);
+    return s > 0 ? (double) s : 0.0;
+}
 
 /// One background save: the writer calls `write` on its own thread after `delay_s` (or at a flush/urge) and
 /// reports the outcome.  `key` names the thing being saved (the engine's own id for it: a slot's conversation,

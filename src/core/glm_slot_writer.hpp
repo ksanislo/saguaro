@@ -8,6 +8,10 @@
 // (push / wait(path) / cancel / flush, the failed-write list, the queue cap) is testable without CUDA:
 // tests/glm_slot_writer_test.cpp.  The write step (the job's bytes to its temporary file) is the member `write`:
 // the engine leaves it at the default (open, write, close), a test replaces it to hold a job in flight.
+// A job's write waits out `delay_s` (SAGUARO_TURN_SAVE_DELAY_S, maya::program::turn_save_delay_s() - the engine
+// sets it) before it runs: a conversation superseded or dropped inside the delay is cancelled whole and never
+// written, a returning conversation's read urges its job (wait), and flush()/the destructor write every queued job
+// now - the exit never waits out a delay.
 #pragma once
 
 #include <algorithm>
@@ -42,6 +46,8 @@ public:
         size_t bytes = 0;
         std::function<bool(uint64_t)> after;
         bool cancelled = false;
+        std::chrono::steady_clock::time_point due{};   // (the write-behind delay: when the write may run - push sets
+                                                       //  it from delay_s, wait() urges a job to now)
     };
 
     // a save's turn to take an image of `bytes`: while the pending images and it exceed SAGUARO_GLM_SLOT_FAST_QUEUE_MB
@@ -59,6 +65,9 @@ public:
     void push(std::shared_ptr<Job> j) {
         std::lock_guard<std::mutex> lk(mu);
         if (!th.joinable()) th = std::thread([this] { run(); });
+        j->due = std::chrono::steady_clock::now() +
+                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                     std::chrono::duration<double>(delay_s));
         queued += j->bytes;
         q.push_back(j);
         pending.push_back(std::move(j));
@@ -71,7 +80,10 @@ public:
     }
     void wait(const std::string& path) {
         std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return !is_pending(path); });
+        for (const auto& j : q)
+            if (j->path == path) j->due = std::chrono::steady_clock::now();   // (the read wants the file now: the
+        cv.notify_all();                                                      //  delay does not hold a returning
+        cv.wait(lk, [&] { return !is_pending(path); });                       //  conversation's queued write)
     }
     void cancel(const std::string& path) {
         std::lock_guard<std::mutex> lk(mu);
@@ -89,7 +101,10 @@ public:
     std::pair<size_t, size_t> flush() {
         std::unique_lock<std::mutex> lk(mu);
         const std::pair<size_t, size_t> r{pending.size(), queued};
+        flushing = true;   // (the exit writes every queued job now - the delay does not hold it)
+        cv.notify_all();
         cv.wait(lk, [&] { return pending.empty(); });
+        flushing = stop;
         return r;
     }
     std::vector<std::string> failures() {
@@ -98,14 +113,23 @@ public:
         r.swap(failed);
         return r;
     }
+    // the write-behind delay in seconds (SAGUARO_TURN_SAVE_DELAY_S, maya::program::turn_save_delay_s() - the engine
+    // sets it before the first push; 0: due at once, every save written as soon as the writer gets to it).  A job
+    // waits out its delay before it runs: a conversation superseded or dropped inside it is cancelled whole (cancel:
+    // the write never happens); wait(path) urges a returning conversation's job (the file is its only copy: the read
+    // writes now); flush() and the destructor write every queued job now - the exit never waits out a delay.
+    double delay_s = 0.0;
     // the write step: the job's bytes to its temporary file, whole or not (true: written).  The engine leaves it at
     // the default (open, write, close - below); a test replaces it to hold a job in flight (cancel / wait against it)
     std::function<bool(const std::shared_ptr<Job>&)> write = &default_write;
 
-    SlotWriterQ() = default;
+    // (the delay is set here, once, where the engine constructs the writer: maya::program::turn_save_delay_s())
+    explicit SlotWriterQ(double delay = 0.0) : delay_s(delay) {}
     ~SlotWriterQ() {
         {
             std::unique_lock<std::mutex> lk(mu);
+            flushing = true;   // (the delay does not hold the exit: every queued job is written now)
+            cv.notify_all();
             cv.wait(lk, [&] { return q.empty(); });   // (what was queued is written: a normal exit keeps it)
             stop = true;
             cv.notify_all();
@@ -137,6 +161,12 @@ private:
             cv.wait(lk, [&] { return stop || !q.empty(); });
             if (q.empty()) return;
             const auto j = q.front();
+            // the write-behind delay: the job waits out its due before its turn - an urge (wait), a cancel, a flush
+            // or the stop wakes it (a job pushed at delay_s 0 is due at once)
+            if (!stop && !flushing && j->due > std::chrono::steady_clock::now()) {
+                cv.wait_until(lk, j->due);
+                continue;
+            }
             q.pop_front();
             lk.unlock();
             const auto t0 = std::chrono::steady_clock::now();
@@ -176,6 +206,7 @@ private:
     size_t queued = 0;                 // bytes of the pending jobs' images
     std::thread th;
     bool stop = false;
+    bool flushing = false;   // (flush() / the destructor: every queued job is written now, the delay does not hold it)
 };
 
 }  // namespace maya::core

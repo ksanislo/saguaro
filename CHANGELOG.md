@@ -27,6 +27,11 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   stage thread returns its failure and the plain recurrence answers the request instead; the start names the Python package the
   model's tokenizer could not import, with the install line; and the DFlash2/DMTP drafters load on SAGUARO_PRIMARY_DEVICE, not
   device 0 (Strata #9240).
+- **The Maya engines (GLM, DeepSeek, Hy4, Inkling 2, Ling, MiniMax-M3) wait 120 s before writing a chat's save**
+  (`SAGUARO_TURN_SAVE_DELAY_S`; `0` writes every save at once as before): a chat that goes on or comes back within the
+  window never pays for a write its next turn would have stolen - where the engine can serve the chat from RAM the
+  queued write is dropped, where the file is the only copy a chat that comes back has its write urged instead. The
+  same tokens; the Qwen engines keep their delta/re-base policy and the same 120 s default 1.3.6 gave them.
 
 ### Saguaro 1.3.6 (2026-12-11)
 

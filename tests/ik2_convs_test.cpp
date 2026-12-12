@@ -496,6 +496,39 @@ int main() {
         (void) lines2;
     }
 
+    // 13. the write-behind delay (SAGUARO_TURN_SAVE_DELAY_S through ConvOpts::delay_s): a submitted write
+    //     waits out the delay - a conversation taken back inside it is claimed, the queued write dropped and
+    //     the payload serves (the drop-on-go-on of the delay) - and the exit writes what is queued regardless
+    //     (BgWriter's destructor flushes past the delay)
+    {
+        Lines lines;
+        ConvOpts o = opts_for(dir.string());
+        o.delay_s = 60.0;   // (a minute: the scenario is measured in ms)
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        tbl.parked.push_back(make_conv({150, 151, 152, 153, 154, 155, 156, 157}, 1));
+        tbl.trim_parked();
+        assert(tbl.parked.size() == 1 && tbl.parked[0].writing);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        tbl.drain();
+        assert(tbl.parked[0].writing);   // (still queued under the delay: the write has not run)
+        const std::string path = ik2::convs::conv_path(o.dir, tbl.parked[0].hist);
+        assert(!fs::exists(path) && !fs::exists(path + ".tmp"));
+        assert(!tbl.claim_writing(tbl.parked[0]));   // (taken back: the queued write is dropped, not run)
+        assert(!tbl.parked[0].writing && tbl.parked[0].loaded && tbl.parked[0].payload);
+        assert(!fs::exists(path));
+        assert(drained(tbl));   // (the drain has nothing to apply: the claimed write reports nothing)
+        // (the exit writes what is queued regardless of the delay: tbl2's destruction flushes its writer)
+        const std::string path2 = ik2::convs::conv_path(o.dir, {160, 161, 162, 163, 164, 165, 166, 167});
+        {
+            Table tbl2(o, [&lines](const std::string& s) { lines(s); });
+            tbl2.parked.push_back(make_conv({160, 161, 162, 163, 164, 165, 166, 167}, 1));
+            tbl2.trim_parked();
+            assert(tbl2.parked[0].writing);
+            assert(!fs::exists(path2));
+        }
+        assert(fs::exists(path2));
+    }
+
     fs::remove_all(dir);
     std::printf("ik2_convs_test: ok\n");
     return 0;

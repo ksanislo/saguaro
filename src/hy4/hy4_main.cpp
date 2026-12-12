@@ -875,7 +875,13 @@ struct SlotStore {
         if (bg_gb != 0) {
             maya::program::BgWriter::Options bo;
             bo.max_held_bytes = bg_gb;   // (the RAM the queued and running writes hold together; a submit past it
-            bo.say = [](const std::string& msg) { note(msg); };   //  is refused and the save goes in line, as before)
+            bo.delay_s = maya::program::turn_save_delay_s();   //  is refused and the save goes in line, as before)
+            // (the write-behind delay, SAGUARO_TURN_SAVE_DELAY_S - 120 s by default: a slot's save waits out the
+            //  delay, so a slot that leaves the cache inside it is claimed whole (drop: the queued write is
+            //  dropped, its RAM back at once).  A conversation coming back is urged - load() waits its write out
+            //  (the file is its only copy: state_load takes a FILE*) - so the delay defers and batches the saves
+            //  of conversations that do not come back, and never defers one that is resumed)
+            bo.say = [](const std::string& msg) { note(msg); };
             bg = std::make_unique<maya::program::BgWriter>(std::move(bo));
         }
         for (const auto& de : fs::directory_iterator(dir, ec)) {

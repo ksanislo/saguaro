@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -200,6 +201,12 @@ private:
 /// is its file WRITTEN (the SSD's seconds, with the serve loop decoding beside it).  Two threads so a slow write
 /// never holds up the next park's copy - and every job names both its own id and the cache it was copied from, so a
 /// wait can ask for one park ("that copy only") or for everything of one cache, and never for another conversation.
+///
+/// The write-behind delay (delay_s, SAGUARO_TURN_SAVE_DELAY_S - the engine sets it before the first post): a job's
+/// WRITE waits out the delay from its post (its COPY lands first, always - the delay is the file write's, not the
+/// staging's), so a cache set aside and taken back inside the delay has its write urged (wait) instead of waiting
+/// the delay out.  0: written as soon as stage 2 gets to it.  The exit never waits a delay out: flush() and stop()
+/// write every queued park now.
 class ParkQueue {
 public:
     struct Job {
@@ -222,10 +229,17 @@ public:
     ParkQueue(const ParkQueue&) = delete;
     ParkQueue& operator=(const ParkQueue&) = delete;
 
+    // the write-behind delay in seconds (SAGUARO_TURN_SAVE_DELAY_S, maya::program::turn_save_delay_s() - the
+    // engine sets it before the first post; 0: stage 2 writes as soon as it gets to the job)
+    double delay_s = 0.0;
+
     void post(Job j) {
         std::lock_guard<std::mutex> lk(mu);
         const auto e = std::make_shared<Entry>();
         e->job = std::move(j);
+        e->due = std::chrono::steady_clock::now() +
+                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                     std::chrono::duration<double>(delay_s));
         live.push_back(e);
         q1.push_back(e);
         if (!t1.joinable()) t1 = std::thread([this] { run1(); });
@@ -261,12 +275,18 @@ public:
     /// ... and until that park is wholly finished: its file is in place, and reap() has its outcome
     void wait(long long key) {
         std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return !any(key, false, false); });
+        for (const auto& e : live)
+            if (e->job.key == key) e->due = std::chrono::steady_clock::now();   // (the read of a returning
+        cv.notify_all();                                                        //  conversation wants the file
+        cv.wait(lk, [&] { return !any(key, false, false); });                   //  now: the delay does not hold it)
     }
     /// until nothing is queued or running (the engine's end: every park of this run reached its file)
     void flush() {
         std::unique_lock<std::mutex> lk(mu);
+        flushing = true;   // (the exit writes every queued park now - the delay does not hold it)
+        cv.notify_all();
         cv.wait(lk, [&] { return q1.empty() && q2.empty() && live.empty(); });
+        flushing = stopped;
     }
     /// the finished jobs, out of the queue: the caller frees their pool blocks and applies their outcomes
     std::vector<Done> reap() {
@@ -305,6 +325,8 @@ private:
         int phase = 0;   // 0 queued, 1 copying, 2 copied, 3 writing, 4 finished
         bool ok = true;
         std::string err;
+        std::chrono::steady_clock::time_point due{};   // (the write-behind delay: when stage 2 may write it -
+                                                       //  post sets it from delay_s, wait() urges it to now)
     };
     // (mu held) a park still in flight: by its own id, or every park of one cache; `copies_only` asks only for the
     // ones whose copy has not landed yet
@@ -344,6 +366,12 @@ private:
             cv.wait(lk, [&] { return (stopped && q2.empty()) || !q2.empty(); });
             if (q2.empty()) return;
             const auto e = q2.front();
+            // the write-behind delay: the job waits out its due before its write - a wait()'s urge, a flush or
+            // the stop wakes it (a job posted at delay_s 0 is due at once)
+            if (!stopped && !flushing && e->due > std::chrono::steady_clock::now()) {
+                cv.wait_until(lk, e->due);
+                continue;
+            }
             q2.pop_front();
             e->phase = 3;
             lk.unlock();
@@ -363,6 +391,7 @@ private:
     std::vector<std::shared_ptr<Entry>> live;
     std::thread t1, t2;
     bool stopped = false;
+    bool flushing = false;   // (flush(): every queued park is written now, the delay does not hold it)
 };
 
 }  // namespace mm3

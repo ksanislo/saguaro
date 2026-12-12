@@ -104,6 +104,10 @@ struct ConvOpts {
     int keep_n = 4;          // (SAGUARO_IK2_KEEP: conversations kept in host memory)
     double keep_gb = 8.0;    // (SAGUARO_IK2_KEEP_GB: their host memory at most)
     bool bg = true;          // (SAGUARO_IK2_SLOT_BG: the write goes on a writer's queue; 0: synchronous)
+    double delay_s = 0.0;    // (SAGUARO_TURN_SAVE_DELAY_S via maya::program::turn_save_delay_s(): how long a
+                             //  submitted write waits before it runs - a conversation taken back inside the delay
+                             //  is claimed (claim_writing), the queued write dropped.  The engine sets it from
+                             //  the switch; the tests keep 0 (written as soon as the writer gets to it))
 };
 
 // The file's name: the tokens' FNV-1a, as before (ik2_main.cu's conv_write).
@@ -259,8 +263,10 @@ public:
         folder_ = maya::session_cap::Folder(fo);
         if (on_ && o_.bg)
             bgw_ = std::make_unique<maya::program::BgWriter>(maya::program::BgWriter::Options{
-                .delay_s = 0.0,   // (bl12: written as soon as the writer gets to it - a conversation taken
-                                  //  back is claimed, not delayed out)
+                .delay_s = o_.delay_s,   // (the write-behind delay, SAGUARO_TURN_SAVE_DELAY_S through ConvOpts: a
+                                         //  conversation taken back inside it is claimed - the queued write
+                                         //  dropped, the payload serves (claim_writing); 0: written as soon as
+                                         //  the writer gets to it)
                 // (at most twice SAGUARO_IK2_KEEP_GB in RAM during the writes: over that a submit is
                 //  refused and the caller writes synchronously, as today)
                 .max_held_bytes = (uint64_t) (o_.keep_gb * 1073741824.0),
