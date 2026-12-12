@@ -567,6 +567,11 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
     uint8_t* sgrid = (uint8_t*) (srow + TR);                          // the codebook
 
     static_assert(!W8 || (WW == 2 && ASTAGES_DEV == 2), "W8: the Turing WW 2 instances");
+    // W8's named-barrier counting balances only when every item's stage count is even: each item keeps qbase even, so
+    // the per-item buffer / barrier index (s & 1) stays aligned with the global stage parity - an odd NS would
+    // desynchronise the per-barrier producer-wait / consumer-arrive counts across items and deadlock the empty
+    // barriers.  Both shapes are even today (Qwen4 32 / 8, Flash-Next 40 / 10); this makes the assumption enforced
+    static_assert(!W8 || NS % 2 == 0, "W8: the stages a block takes per item are an even count");
     constexpr int NBW = W8 ? 4 : 2;                                   // n8 tiles a product warp
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
     const bool cons = !W8 || warp >= W8_PROD / 32;                    // W8: the warps after the producers run the products
