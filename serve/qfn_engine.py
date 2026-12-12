@@ -1308,9 +1308,9 @@ class StrataEngine:
         # emptied there: a new engine process holds nothing, so a record's tokens reuse nothing and rewriting a prompt
         # for them would only differ from the client's for nothing.  (Nothing waits on it the way slot_cv's waiters
         # do - carrying the object is for the figures, not a necessity.)
-        if "turns" not in self.__dict__:
-            self.turns = TurnReuse()
-        self.turns.forget()
+        if "turn_reuse" not in self.__dict__:
+            self.turn_reuse = TurnReuse()
+        self.turn_reuse.forget()
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
@@ -2695,7 +2695,7 @@ class StrataEngine:
                                 hist = (sampling or {}).get("_turn_hist")
                                 if not isinstance(hist, int) or isinstance(hist, bool) or not 0 < hist <= len(prompt):
                                     hist = len(ids) if len(prompt) > len(ids) else None
-                                self.turns.remember(list(prompt), list(out[gen0:]) if gen0 is not None else [],
+                                self.turn_reuse.remember(list(prompt), list(out[gen0:]) if gen0 is not None else [],
                                                     (sampling or {}).get("_gen_tail"), turn, hist)
                         left = int(max_new) - len(out)
                         if to_main and f[3:4] == ["cancel"] and not cancel.is_set() and left > 0 and out[-1] not in EOS_IDS:

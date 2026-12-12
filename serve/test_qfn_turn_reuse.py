@@ -239,7 +239,7 @@ class StubEngine:
     """An engine with a TurnReuse and nothing else prepare() needs."""
 
     def __init__(self):
-        self.turns = TurnReuse()
+        self.turn_reuse = TurnReuse()
         self.max_context = 262144
 
 
@@ -266,7 +266,7 @@ class PrepareSplices(unittest.TestCase):
         ids, thinking, max_new = self.svc.prepare(msgs, schemas, kw, 32000)
         tail = len(ids) - len(self.svc.render_ids(msgs, schemas, {**kw, "add_generation_prompt": False}, ""))
         gen = self.tok.encode(reply)
-        self.svc.engine.turns.remember(ids, gen, tail, msgs)
+        self.svc.engine.turn_reuse.remember(ids, gen, tail, msgs)
         return msgs, ids, gen
 
     def _turn2(self, msgs1, back, question="thanks"):
@@ -283,7 +283,7 @@ class PrepareSplices(unittest.TestCase):
             msgs2, ids2 = self._turn2(msgs1, back)
         # the line the card test watches: its second figure is the reply's own token count, not the prompt's
         self.assertIn(f"for the {len(gen1)} the engine wrote", said.getvalue())
-        self.assertEqual(self.svc.engine.turns.figures()["hits"], 1)
+        self.assertEqual(self.svc.engine.turn_reuse.figures()["hits"], 1)
         self.assertEqual(ids2[:len(ids1) + len(gen1)], ids1 + gen1)          # the engine's own tokens, in order
         self.assertNotEqual(ids2, self.svc.render_ids(msgs2, None, {}))      # ... and not the client's spelling
 
@@ -292,32 +292,32 @@ class PrepareSplices(unittest.TestCase):
         back = {"role": "assistant", "content": "<hermes:answer>Here are the files: app.py and README.md"
                                               "</hermes:answer>"}
         msgs2, ids2 = self._turn2(msgs1, back)
-        self.assertEqual(self.svc.engine.turns.figures()["hits"], 1)
+        self.assertEqual(self.svc.engine.turn_reuse.figures()["hits"], 1)
         self.assertEqual(ids2[:len(ids1) + len(gen1)], ids1 + gen1)
 
     def test_a_chat_that_ends_on_the_user_s_own_question_pays_nothing(self):
         ids, _, _ = self.svc.prepare([{"role": "user", "content": "hi"}], None, {}, 64)
-        self.assertFalse(self.svc.engine.turns.ready())
-        self.svc.engine.turns.remember(ids, [7, 8], 1, [{"role": "user", "content": "hi"}])
+        self.assertFalse(self.svc.engine.turn_reuse.ready())
+        self.svc.engine.turn_reuse.remember(ids, [7, 8], 1, [{"role": "user", "content": "hi"}])
         msgs = [{"role": "user", "content": "hi"}, {"role": "user", "content": "again"}]
         again, _, _ = self.svc.prepare(msgs, None, {}, 64)
-        self.assertEqual(self.svc.engine.turns.figures()["hits"], 0)
+        self.assertEqual(self.svc.engine.turn_reuse.figures()["hits"], 0)
         self.assertEqual(again, self.svc.render_ids(msgs, None, {}))
 
     def test_a_history_the_client_edited_falls_back_to_its_own_prompt(self):
         msgs1, ids1, gen1 = self._turn1("app.py")
         msgs2, ids2 = self._turn2(msgs1, {"role": "assistant", "content": "app.py"})
-        self.assertEqual(self.svc.engine.turns.figures()["hits"], 1)
+        self.assertEqual(self.svc.engine.turn_reuse.figures()["hits"], 1)
         edited = [{"role": "system", "content": "You are a different agent."}] + msgs1[1:]
         edited = edited + [{"role": "assistant", "content": "app.py"}, {"role": "user", "content": "thanks"}]
         ids3, _, _ = self.svc.prepare(edited, None, {}, 32000)
-        self.assertEqual(self.svc.engine.turns.figures()["hits"], 1)         # ... no second hit
+        self.assertEqual(self.svc.engine.turn_reuse.figures()["hits"], 1)         # ... no second hit
         self.assertEqual(ids3, self.svc.render_ids(edited, None, {}))
 
     def test_the_messages_ride_on_to_the_engine(self):
         msgs1, _, _ = self._turn1("app.py")
         msgs2, _ = self._turn2(msgs1, {"role": "assistant", "content": "app.py"})
-        self.assertEqual(self.svc.engine.turns.ring[-1]["messages"], msgs1)   # what prepare() rendered, and when
+        self.assertEqual(self.svc.engine.turn_reuse.ring[-1]["messages"], msgs1)   # what prepare() rendered, and when
 
     def test_an_engine_without_a_turn_log_carries_no_turn_key(self):
         # (REVIEW-RESULT N1: the feature-OFF path is unchanged - a non-qfn engine's request carries no "_turn"
@@ -361,23 +361,23 @@ class EngineRemembers(unittest.TestCase):
                                  {"role": "user", "content": "list the files"}], "max_tokens": 32000}
             msgs, schemas, kw = openai_to_messages(body)
             ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 32000)
-            self.assertFalse(engine.turns.ready())               # nothing remembered before the first turn
+            self.assertFalse(engine.turn_reuse.ready())               # nothing remembered before the first turn
             self.assertEqual(kw.get("_turn"), msgs)               # (the handler rides it on to the engine as it does)
             body = {**body, "_turn": kw.get("_turn"), "_gen_tail": kw.get("_gen_tail")}
             out = openai_collect(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
             said = out["choices"][0]["message"]
             self.assertEqual(said.get("content") or said.get("reasoning_content"), "ABCDE")   # T 65 then BT 66..69
-            self.assertTrue(engine.turns.ready())                # ... and the turn is remembered
-            self.assertEqual(engine.turns.figures()["kept"], 1)
-            rec = engine.turns.ring[-1]
+            self.assertTrue(engine.turn_reuse.ready())                # ... and the turn is remembered
+            self.assertEqual(engine.turn_reuse.figures()["kept"], 1)
+            rec = engine.turn_reuse.ring[-1]
             self.assertEqual(rec["ids"], ids)                    # the prompt as it was sent
             self.assertEqual(rec["gen"], [65, 66, 67, 68, 69])   # every token the slot wrote
             # the client sends it back re-rendered: no reasoning, the whitespace folded
             back = {"role": "assistant", "content": "ABCDE"}
             msgs2 = msgs + [back, {"role": "user", "content": "thanks"}]
             ids2, thinking2, max_new2 = svc.prepare(msgs2, schemas, {}, 32000)
-            self.assertEqual(engine.turns.figures()["hits"], 1)
-            rec = list(engine.turns.ring[-1]["ids"])
+            self.assertEqual(engine.turn_reuse.figures()["hits"], 1)
+            rec = list(engine.turn_reuse.ring[-1]["ids"])
             self.assertEqual(ids2[:len(rec)], rec)               # the remembered prompt, token for token
         finally:
             try:
@@ -405,7 +405,7 @@ class EngineRemembers(unittest.TestCase):
             produced = [10, 11, 12]                 # what an earlier segment of the answer wrote
             smp = {"_turn": msgs, "_gen_tail": kw.get("_gen_tail"), "_turn_hist": len(ids)}
             list(engine.generate(ids + produced, 32000, smp, threading.Event()))
-            rec = engine.turns.ring[-1]
+            rec = engine.turn_reuse.ring[-1]
             self.assertEqual(rec["ids"], ids + produced)               # the prompt the call ran on
             self.assertEqual(rec["hist"], len(ids) - (kw.get("_gen_tail") or 0))   # the original's length less the tail
             self.assertEqual(rec["gen"], [65, 66, 67, 68, 69])         # this call's own tokens
@@ -419,8 +419,8 @@ class EngineRemembers(unittest.TestCase):
     def test_a_restart_empties_the_records(self):
         engine, tmp = self._engine()
         try:
-            engine.turns.remember([1, 2], [3], 0, [{"role": "user", "content": "hi"}])
-            self.assertTrue(engine.turns.ready())
+            engine.turn_reuse.remember([1, 2], [3], 0, [{"role": "user", "content": "hi"}])
+            self.assertTrue(engine.turn_reuse.ready())
             # (REVIEW-RESULT N2: restart the engine for real - restart() ends the process and runs __init__ again,
             #  which empties the records: a new engine process holds nothing, so there is nothing to reuse.  The
             #  fake engine's Popen is re-applied for the restart's respawn, as it was for the first start.)
@@ -429,8 +429,8 @@ class EngineRemembers(unittest.TestCase):
             with mock.patch.object(qe.subprocess, "Popen",
                                    lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
                 engine.restart()
-            self.assertFalse(engine.turns.ready())
-            self.assertEqual(engine.turns.figures()["kept"], 0)
+            self.assertFalse(engine.turn_reuse.ready())
+            self.assertEqual(engine.turn_reuse.figures()["kept"], 0)
         finally:
             try:
                 engine.unload()

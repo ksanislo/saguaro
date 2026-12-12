@@ -6700,15 +6700,15 @@ class Service:
         # the history moved before the reply, no assistant there, a prompt that does not split where the messages
         # do - keeps the prompt as rendered.  The messages ride on to the engine (sampling's "_turn"), which
         # remembers this turn's tokens when its BDONE says the reply is finished.
-        turns = getattr(self.engine, "turns", None)
-        if turns is not None:
+        turn_reuse = getattr(self.engine, "turn_reuse", None)
+        if turn_reuse is not None:
             given["_turn"] = messages        # (on this engine's requests only: an engine without a turn log's
                                              #  request carries no such key, so the feature-OFF path is unchanged)
-            if turns.ready():
+            if turn_reuse.ready():
                 at = self._reply_index(messages)
                 head = self._turn_head(messages, at, tools, kwargs) if at is not None else None
                 if head is not None:
-                    spliced = turns.splice(messages, ids, head, at)
+                    spliced = turn_reuse.splice(messages, ids, head, at)
                     if spliced is not None and len(spliced[0]) != len(ids):
                         print(f"[saguaro] the reply the client sent back is the engine's own: {len(head)} tokens of its "
                               f"spelling set aside for the {spliced[1]} the engine wrote", flush=True)
