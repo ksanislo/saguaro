@@ -441,6 +441,7 @@ NEUTRAL: frozenset[str] = frozenset({
      "SAGUARO_PF_FUSED_SM75_IQ",
      "SAGUARO_PF_FUSED_SM75_KQ",
      "SAGUARO_PF_FUSED_TILE",
+     "SAGUARO_PF_FUSED_W8",
     "SAGUARO_PF_GEMM",
     "SAGUARO_PF_HCDOWN",
        "SAGUARO_PF_OCC",
