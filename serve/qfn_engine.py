@@ -993,6 +993,9 @@ class StrataEngine:
                   "SAGUARO_ENGINE_NICE=0 turns it off)", flush=True)
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
         sdir = next((v for k, v in zip(args, args[1:]) if k == "--session-dir"), None)
+        # PLAN-context-panel-held: the saved conversations' folder - the Monitor's Context panel measures what of
+        # it the OS page cache holds (serve/file_cache.py); None when the engine runs without one
+        self.session_dir = sdir
         if sdir:                                         # issue #1 item 4: a killed server's half-written .tmp files
             clean_stale_session_tmp(sdir)                # (older than this server, not held open; frees GBs at start)
         spawned_at = time.monotonic()
@@ -1187,6 +1190,16 @@ class StrataEngine:
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        # PLAN-context-panel-held: which conversation each slot holds (the server's conversation id, the request's
+        # own `_conv_id` sampling key).  A slot's figure is the engine's to give back: BIDLE empties slot_held and
+        # holds_conversation() then reads False for that conversation - the Monitor's row stops claiming its K/V.
+        # Stale ids are harmless: the figure is read together with slot_held, so a slot that holds nothing claims
+        # nothing however old its id is.  restart() runs __init__ again, so a new engine process claims nothing.
+        self.slot_conv: list = [None] * self.batch
+        # ... and the main context's: the solo session's home (a request alone, or the batch-admit fallback's leg).
+        # The session keeps the conversation until another one takes the home (or the process ends), so the last
+        # request's conversation is what the main context holds now
+        self.main_conv = None
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -2282,7 +2295,8 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self.main_conv = (sampling or {}).get("_conv_id")   # PLAN-context-panel-held: the main context is this
+                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")   #  conversation's home from here on
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2421,7 +2435,8 @@ class StrataEngine:
                     held_start = self._held_prefix(slot, prompt)   # G10: a read the last pass kept in this slot
                     if held_start:                                 #  (BRA 0 cancel kept=<n>): the engine reads on from
                         self.reused = held_start                   #  there - the RESUME figure the continue line wants
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    self.slot_conv[slot] = (sampling or {}).get("_conv_id")   # PLAN-context-panel-held: from this prompt on,
+                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")   #  the slot holds this conversation
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -2982,6 +2997,20 @@ class StrataEngine:
                 n["idle"] += 1
         return n
 
+    def holds_conversation(self, conv_id) -> bool:
+        """PLAN-context-panel-held: the engine still holds this conversation's K/V now.  A batch slot keeps it (its
+        slot_held, read together with the conversation id booked when the request's prompt went in), or - the solo
+        session and the batch-admit fallback's leg - the main context is its home.  False once the engine gave the
+        place back (BIDLE empties slot_held) or another conversation took the home.  The Monitor's Context panel
+        counts a held conversation's context in Used and fills its row's Cache column; a released one is the
+        engine's not to claim."""
+        if conv_id is None:
+            return False
+        for b in range(min(len(self.slot_conv), len(self.slot_held))):
+            if self.slot_conv[b] == conv_id and self.slot_held[b]:
+                return True
+        return self.main_conv == conv_id
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
@@ -2996,6 +3025,8 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.progress_new = self.progress_read_ms = self.read_done = None   # (per-request read stats, per request)
         self.prefill_tok_s_mean = None
+        self.main_conv = (sampling or {}).get("_conv_id")   # PLAN-context-panel-held: the solo session holds this
+        #  conversation from here on, until another one takes the home (or the process ends)
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"

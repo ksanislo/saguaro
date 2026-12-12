@@ -6179,12 +6179,27 @@ class Service:
             c.stat, c.last_active = None, now
         self._conv_prune(now)
 
+    def _conv_held(self, c: Conversation):
+        """PLAN-context-panel-held: is the engine still holding this idle conversation's K/V - its turn ended, but
+        the slot (or the solo session) has not been given back yet?  The engine's to say: QFN's driver knows which
+        conversation each slot holds and empties it on the engine's BIDLE (serve/qfn_engine.py).  None when the
+        engine reports no such figure (every engine but QFN today): the panel then reads the row as 1.3.6 did -
+        not held, no cache claim.  A figure, never the metrics' end: an engine that raises reads as None."""
+        holds = getattr(self.engine, "holds_conversation", None)
+        if not callable(holds):
+            return None
+        try:
+            return bool(holds(c.id))
+        except Exception:                                    # noqa: BLE001
+            return None
+
     def _convs_list(self, now) -> list:
         """(status_lock held) /metrics' live.conversations: one entry per conversation - the ones with a turn queued
         or in the engine first (their `turn` holds the per-request fields a row showed today), the idle ones after,
-        most recently used first.  The cache split is the "Now" rows' (kv_bytes_token, VRAM window), and only theirs
-        (PLAN-context-panel-idle: an idle row carries context_used but no cache_vram_bytes / cache_ram_bytes - what
-        the engine holds it now is the engine's to say)."""
+        most recently used first.  The cache split is the "Now" rows' (kv_bytes_token, VRAM window), and theirs plus
+        the idle rows the engine still holds (PLAN-context-panel-held: a turn ended but its slot not given back -
+        the engine's `holds_conversation` says); an idle row the engine let go carries context_used but no cache
+        figures (PLAN-context-panel-idle: what the engine holds it now is the engine's to say)."""
         info = getattr(self.engine, "info", None) or {}
         kbt = info.get("kv_bytes_token")
         kbt = float(kbt) if isinstance(kbt, (int, float)) and not isinstance(kbt, bool) and kbt > 0 else None
@@ -6220,11 +6235,16 @@ class Service:
                 e["state"] = state
                 e["turn"] = dict(v, state=state, prefill_tok_s=(round(max(0.0, rate), 1)
                                      if state == "reading" and rate else None))
+                e["held"] = True                        # (PLAN-context-panel-held: a row with a turn is in the engine)
                 used = (st.prompt_tokens or 0) + (st.generated or 0)
                 live_rows.append((-(v["elapsed_s"] or 0), e, used, c))
             else:
                 e["state"], e["idle_s"] = "idle", round(max(0.0, now - c.last_active), 1)
                 e["prompt_last"], e["out_last"] = c.prompt_last, c.out_last
+                # PLAN-context-panel-held: an idle row's K/V may still be the engine's - its turn ended but the
+                # slot was not given back.  The engine says (None: it reports no such figure - the row reads as
+                # 1.3.6 did, not held)
+                e["held"] = self._conv_held(c)
                 idle_rows.append((e, c.ctx, c))
         live_rows.sort(key=lambda t: t[0])
         out = [(e, used, c) for _, e, used, c in live_rows] + idle_rows
@@ -6232,10 +6252,12 @@ class Service:
         for e, used, c in out:
             e["context_used"] = used
             # PLAN-context-panel-idle: the cache claim is for what the engine holds now - a row with a turn is in
-            # a slot; an idle row's cache is the engine's to say (parked, or saved on disk and given back), so it
-            # carries no VRAM/RAM figure: the Monitor's Cache column then reads "–", and the session summary keeps
-            # its last confirmed figures.  Claiming the idle rows' cache was the Context panel's bug, row by row.
-            if kbt and e.get("state") not in NOT_HELD_NOW:
+            # a slot; PLAN-context-panel-held: so is an idle row the engine still holds (its slot not given back),
+            # and its row's Cache column is filled the same way.  An idle row the engine let go carries no
+            # VRAM/RAM figure (parked, or saved on disk and given back): the Monitor's Cache column then reads
+            # "–", and the session summary keeps its last confirmed figures.  Claiming the released rows' cache
+            # was the Context panel's bug, row by row.
+            if kbt and e.get("held", e.get("state") not in NOT_HELD_NOW):
                 e["cache_vram_bytes"] = int(min(used, win) * kbt) if stream else int(used * kbt)
                 e["cache_ram_bytes"] = int(max(0, used - win) * kbt) if stream else 0
             # PLAN-conv-titles step 4: keep the session's summary of this conversation current while its row is
@@ -6302,11 +6324,13 @@ class Service:
 
     def _engine_context(self, convs: list) -> dict | None:
         """The Monitor's Context panel as the ENGINE's context (PLAN-context-panel): what the engine holds NOW.
-        Used counts the conversations the engine holds in its slots / the main context - the rows with a turn;
-        an idle row is what the engine does NOT hold: it parked it (its bytes and positions are the PARKED
-        figures below, never counted twice) or it saved it on disk and gave the K/V back (counted in neither -
-        PLAN-context-panel-idle: summing the idle rows claimed 3.73M positions of RAM on mortar 12-10 where the
-        engine held 690K live and one park).  Used splits into VRAM (each chat's positions inside its KV window)
+        Used counts the conversations the engine holds - the rows with a turn, and the idle rows the engine still
+        holds (PLAN-context-panel-held: a turn ended but its slot not given back; the engine's `holds_conversation`
+        says, and a row built without the figure keeps the 1.3.6 reading); an idle row the engine let go is what it
+        does NOT hold: it parked it (its bytes and positions are the PARKED figures below, never counted twice) or
+        it saved it on disk and gave the K/V back (counted in neither - PLAN-context-panel-idle: summing the idle
+        rows claimed 3.73M positions of RAM on mortar 12-10 where the engine held 690K live and one park).  Used
+        splits into VRAM (each chat's positions inside its KV window)
         and RAM (its positions streamed to pinned RAM), and never claims past what the engine reports it holds -
         its lines' kv + kv_ram: a row the engine has let go is trimmed to them, so the panel never prints more
         than the engine says.  PARKED is the engine's own figures: `parked=` bytes, `parked_tok=` positions
@@ -6350,8 +6374,14 @@ class Service:
         stream = 0 < win < max_ctx                         # (the "Now" rows' split, the same rule)
         used = vram_pos = ram_pos = 0
         for e in convs:
-            if e.get("state") in NOT_HELD_NOW:
-                continue                                   # (PLAN-context-panel-idle: not what the engine holds now)
+            # PLAN-context-panel-held: a row the engine holds now counts - a turn in a slot, or an idle row whose
+            # slot it has not given back (BIDLE).  The rows built without the figure keep the 1.3.6 reading: the
+            # state not in NOT_HELD_NOW (PLAN-context-panel-idle: an idle row the engine let go is not held)
+            held = e.get("held")
+            if held is None:
+                held = e.get("state") not in NOT_HELD_NOW
+            if not held:
+                continue                                   # (not what the engine holds now)
             n = int(e.get("context_used") or 0)
             used += n
             if stream:

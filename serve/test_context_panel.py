@@ -3,7 +3,9 @@ in a slot of its positions, split VRAM / RAM / PARKED / FREE, against the bindin
 max_context x slots, or the engine's live K/V budgets over kv_bytes_token) - all against fake engines that print the
 VRAM lines with the new fields.  PLAN-context-panel-idle: only what the engine holds now counts (an idle row is
 parked or on disk, never in Used), the parked positions are the engine's own parked_tok= figure, and used + parked
-never exceed the engine's reported kv + kv_ram.  No GPU, no pack.
+never exceed the engine's reported kv + kv_ram.  PLAN-context-panel-held: an idle row the engine still holds (its
+turn ended, its slot not given back) counts like an active row, and the released rows say where their context sits
+now.  No GPU, no pack.
 
     python -m unittest serve.test_context_panel -v
 """
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +21,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import gpu_map  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import ByteTokenizer, Service, StrataEngine  # noqa: E402
+from serve.server import ByteTokenizer, Conversation, Service, StrataEngine  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 KBT = 12672        # a position's K/V bytes, QFN Q8's own figure (12 QSA layers x 1056 B)
@@ -48,6 +51,18 @@ class FakeEngine:
         self.proc = SimpleNamespace(pid=4242)
         self.progress = None
         self.stat = None
+
+
+class HoldingEngine(FakeEngine):
+    """PLAN-context-panel-held: an engine that says which conversations it still holds (QFN's driver: its slots'
+    held conversations, given back on the engine's BIDLE).  `holds`: the conversation ids it holds now."""
+
+    def __init__(self, holds=(), **kw):
+        super().__init__(**kw)
+        self.holds = set(holds)
+
+    def holds_conversation(self, conv_id):
+        return conv_id in self.holds
 
 
 def service(engine):
@@ -267,6 +282,90 @@ class IdleRows(unittest.TestCase):
         c = service(eng)._engine_context([self.live(200_000)])
         self.assertEqual(c["used"]["tokens"], 78_914)             # (1 GB / 12672 B a position, floored)
         self.assertLessEqual(c["used"]["vram_bytes"], 1_000_000_000)
+
+
+class HeldIdle(unittest.TestCase):
+    """PLAN-context-panel-held: a conversation still in its slot after its turn (idle, not yet released - the
+    engine's BIDLE is what releases it) counts as held: in Used, split VRAM / RAM like an active row, its row's
+    Cache column filled.  Only released rows are not held, and the 1.3.6 guard keeps: used + parked never exceed
+    the engine's kv + kv_ram."""
+
+    def held_idle(self, used):
+        return {"state": "idle", "held": True, "context_used": used}
+
+    def released_idle(self, used):
+        return {"state": "idle", "held": False, "context_used": used}
+
+    def streaming(self, **kw):
+        return FakeEngine(max_context=32768, multi=2,
+                          info={"kv_bytes_token": KBT, "kv_resident": 4096},
+                          vram=[gpu_map.parse(vram_line(kv_room=500_000 * KBT))], **kw)
+
+    def test_idle_in_slot_counts_and_splits(self):
+        """The plan's example: a 176,507-token conversation idle 260 s, its turn ended but the engine still holds
+        it - in Used, split at the VRAM window like an active row."""
+        rows = [{"state": "writing", "held": True, "context_used": 6000}, self.held_idle(2000)]
+        c = service(self.streaming())._engine_context(rows)
+        self.assertEqual(c["used"]["tokens"], 8000)
+        self.assertEqual((c["used"]["vram_tokens"], c["used"]["ram_tokens"]), (4096 + 2000, 1904))
+
+    def test_a_released_idle_row_is_not_held(self):
+        """The engine gave the slot back: the row is out of Used, however big its context."""
+        rows = [self.released_idle(176_507), self.held_idle(2000)]
+        c = service(self.streaming())._engine_context(rows)
+        self.assertEqual(c["used"]["tokens"], 2000)
+
+    def test_rows_without_the_figure_keep_the_136_reading(self):
+        """An engine that reports no hold figure (every engine but QFN today): an idle row reads as 1.3.6 did -
+        not held, out of Used."""
+        c = service(self.streaming())._engine_context([{"state": "idle", "context_used": 176_507}])
+        self.assertEqual(c["used"]["tokens"], 0)
+
+    def test_the_guard_still_trims_the_held_idle_rows(self):
+        """The 1.3.6 guard keeps with the idle rows counted: used may never claim past the engine's kv + kv_ram."""
+        eng = FakeEngine(multi=2, info={"kv_bytes_token": KBT, "kv_resident": 0},
+                         vram=[gpu_map.parse(vram_line(kv=1_000_000_000))])
+        c = service(eng)._engine_context([self.held_idle(200_000)])
+        self.assertEqual(c["used"]["tokens"], 78_914)             # (1 GB / 12672 B a position, floored)
+        self.assertLessEqual(c["used"]["vram_bytes"], 1_000_000_000)
+
+    def conv_row(self, engine, cid=7, ctx=2000):
+        svc = service(engine)
+        c = Conversation(cid, "openai", "hi there")
+        c.ctx, c.last_active = ctx, time.time()
+        svc.convs[c.key] = c
+        return svc, svc._convs_list(time.time())[0]
+
+    def test_the_convs_list_claims_the_held_idle_row(self):
+        """The row's Cache column: an idle row the engine still holds carries its VRAM / RAM split, the same the
+        "Now" rows give."""
+        eng = HoldingEngine(holds={7}, max_context=32768, multi=2,
+                            info={"kv_bytes_token": KBT, "kv_resident": 4096},
+                            vram=[gpu_map.parse(vram_line(kv_room=500_000 * KBT))])
+        _, row = self.conv_row(eng)
+        self.assertEqual(row["state"], "idle")
+        self.assertIs(row["held"], True)
+        self.assertEqual(row["cache_vram_bytes"], 2000 * KBT)     # (2000 positions inside the 4096 window)
+        self.assertEqual(row["cache_ram_bytes"], 0)
+
+    def test_the_convs_list_reads_a_released_row_as_136(self):
+        """The engine let the row go: no cache claim (its session summary keeps the last confirmed figures)."""
+        eng = HoldingEngine(holds=(), max_context=32768, multi=2,
+                            info={"kv_bytes_token": KBT, "kv_resident": 4096},
+                            vram=[gpu_map.parse(vram_line(kv_room=500_000 * KBT))])
+        _, row = self.conv_row(eng)
+        self.assertIs(row["held"], False)
+        self.assertNotIn("cache_vram_bytes", row)
+        self.assertNotIn("cache_ram_bytes", row)
+
+    def test_an_engine_without_the_figure_reads_the_idle_row_as_136(self):
+        eng = FakeEngine(max_context=32768, multi=2,
+                         info={"kv_bytes_token": KBT, "kv_resident": 4096},
+                         vram=[gpu_map.parse(vram_line(kv_room=500_000 * KBT))])
+        _, row = self.conv_row(eng)
+        self.assertIsNone(row["held"])
+        self.assertNotIn("cache_vram_bytes", row)
+        self.assertNotIn("cache_ram_bytes", row)
 
 
 if __name__ == "__main__":
