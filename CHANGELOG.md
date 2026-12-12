@@ -34,8 +34,8 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   / Q5_K / Q6_K downs; `SAGUARO_PF_FUSED_SM75_DN`, on, `0` rolls those downs back).  `SAGUARO_PF_FUSED_W8=1` (off) runs
   a Turing card's gate/up and down launches in a warp-specialized form instead - producer warps decode the weights to
   int8 in shared memory while consumer warps run the same int8 products, bit-identical to the plain form and a few
-  percent faster (Strata PR #9283); other cards ignore it.  The card A/B is owed, and with the switches off nothing
-  changes.
+  percent faster (Strata PR #9283, measured on their Quadro RTX 6000); other cards ignore it.  The card A/B is owed,
+  and with the switches off nothing changes.
 - **Fixed:** whole-device waits that could hang the engine beside running windows; host buffers that grew with every longer prompt.
 
 #### Since 1.3.5 (rc1, 2026-12-10)
