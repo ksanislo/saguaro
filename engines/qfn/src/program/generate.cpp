@@ -7155,11 +7155,13 @@ int main(int argc, char** argv) {
     std::function<bool(int64_t, int64_t)> solo_vram_fit;   // (cells, rope cells - the RoPE rows trail the positions in use)
     // no RAM left to pin a conversation's context: one idle conversation parked (its pinned copy given back), else the
     // RAM conversation cache's oldest dropped.  0: room was made, try again; 1: nothing left to give; 2: not now (a read
-    // or windows in flight).  `keep`: the slot asking (-1: the solo session).  Set with the batch slots
-    std::function<int(int)> ram_reclaim;
+    // or windows in flight).  `keep`: the slot asking (-1: the solo session).  `adm_self`: slot_admit_fit's own loop
+    // asks - the admission's run flags are not "someone else in flight" then, and it gives back the cache's oldest
+    // (its drop loop already rested the idle slots).  Set with the batch slots
+    std::function<int(int, bool)> ram_reclaim;
     auto solo_host_fit_r = [&](int64_t cells) -> bool {
         while (!solo_host_fit(cells))
-            if (!strata::core::qsa_host_pin_failed() || !ram_reclaim || ram_reclaim(-1) != 0) return false;
+            if (!strata::core::qsa_host_pin_failed() || !ram_reclaim || ram_reclaim(-1, false) != 0) return false;
         return true;
     };
     // P124e (round 8, manager card): the cells a prompt read on the solo conversation may index - where its
@@ -17489,12 +17491,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                     ok = slot_fit(b, upto + 1, true, all_quiet) == 0;
                 }
             // PLAN-solo-loop-removal step 1: back the slot before a memory refusal ends the admission.  The drop loop
-            // above rests the idle slots; when RAM is what is short the parked conversations give theirs too (a parked
-            // one is written to --session-dir first), exactly as a decoding slot's grow does (slot_grow_or_end's
-            // ram_reclaim loop), and the expert cache's relief ran inside the fit.  Each pass gives something back, so
-            // the loop ends; ram_reclaim returns 2 while a read or a window is in flight and nothing is taken then.
+            // above rests the idle slots; when RAM is what is short the conversation cache gives its oldest too (a
+            // parked one is written to --session-dir first), and the expert cache's relief ran inside the fit.  The
+            // admission's own run flags are not "someone else in flight" - the card is drained here - so the
+            // reclamation fires on the direct path too, as it always did on the copy_to_slot path.  Each pass gives
+            // something back, so the loop ends; ram_reclaim returns 2 while a share is live, reads are held at a piece
+            // boundary or a window is in flight, and nothing is taken then.
             while (!ok && strata::core::qsa_host_pin_failed() && ram_reclaim) {
-                const int q = ram_reclaim(b);
+                const int q = ram_reclaim(b, true);
                 if (q != 0) break;
                 ok = slot_fit(b, upto + 1, true, all_quiet) == 0;
             }
@@ -17587,7 +17591,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (backed) return 0;
             int r = slot_fit(b, need, false, quiet);
             while (r == 1 && strata::core::qsa_host_pin_failed() && ram_reclaim) {   // RAM: idle conversations give theirs
-                const int q = ram_reclaim(b);
+                const int q = ram_reclaim(b, false);
                 if (q == 2) { ram_short = true; return 2; }   // (no group starts until the pipeline drains)
                 if (q == 1) break;
                 r = slot_fit(b, need, false, quiet);
@@ -23196,12 +23200,22 @@ vs.d_skip_usage = gs.d_skip_usage;
             kmem_note();
             return true;
         };
-        ram_reclaim = [&](int keep) -> int {
-            if (conc_serving || in_prompt_read || share_live || cy_held_n > 0 || adm_active || pipe_inflight()) return 2;
+        // `adm_self` (PLAN-solo-loop-removal step 1): slot_admit_fit's own reclamation loop asks.  Two things differ
+        // then.  On the direct admission path the run's own flags (conc_serving/in_prompt_read/adm_active) are set
+        // before the fit, and the card is drained there (pipe_drain, no queued read beside the fit), so they are not
+        // "another read or window in flight" - the guard lets them pass and the reclamation fires.  And the drop loop
+        // above has already rested the idle slots: the only conversation a park could still reach is the one the fit
+        // was told to keep (the prompt's resume source, P125v), so this mode gives back the conversation cache's
+        // oldest instead - the plan's step-1 "shrink the cache to its floor".
+        ram_reclaim = [&](int keep, bool adm_self) -> int {
+            if ((!adm_self && (conc_serving || in_prompt_read || adm_active)) ||
+                share_live || cy_held_n > 0 || pipe_inflight()) return 2;
             ram_short = false;
             // the idle conversation used longest ago that holds more than its first cells
+            // (adm_self: none looked for - the drop loop above rested the idle slots, and the one a park could still
+            //  take is the conversation the fit keeps)
             int j = -1;
-            for (int b = 0; b < (int) bs.size(); ++b) {
+            for (int b = 0; !adm_self && b < (int) bs.size(); ++b) {
                 const BSlot& sl = bs[(size_t) b];
                 if (b == keep || b == admit_slot || sl.active || sl.reading || sl.partial || adm_queued[(size_t) b] ||
                     adm_paused[(size_t) b] || adm_reading == b || adm_stop_of[(size_t) b] != nullptr)
@@ -23252,7 +23266,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             return 1;
         };
         struct RamReclaimScope {   // (its captures end with this scope)
-            std::function<int(int)>& f;
+            std::function<int(int, bool)>& f;
             ~RamReclaimScope() { f = nullptr; }
         } ram_reclaim_scope{ram_reclaim};
         // --serve is driven by its server over stdin (QUIT, or EOF when the server is gone): a SIGTERM / SIGINT sent to
