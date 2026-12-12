@@ -19,6 +19,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.7 (unreleased)
+
+- **Fixed: a returning chat is answered at once, not after another chat's long read.** A chat coming back with a few new messages (96757 of its 96802 tokens reused on mangonel 12-11) had its read wait for the round already running - and when the front of the request line was a request the engine serves only after the round (an older-style request), it waited for the whole round: 45 new tokens waited 24.6 s behind another chat's 382744-token read, then took 345 ms itself. A turn whose new tokens are small (fast-lane sized, or a restore plus a short tail) now goes ahead of a line the run cannot take and is read on its own - answered at once; the long read keeps going, its time unchanged. One shared path, no new switch; the engine logs each such turn ("its N new tokens ... go ahead of the line the run cannot take").
+
 ### Saguaro 1.3.6 (2026-12-11)
 
 - **Fixed: the loop guard no longer cuts a correct repeated answer out of the prompt.** A chat that asked the same thing three times had its answers left out - a paragraph the model wrote in three of its answers is what a loop looks like, so the collapse cut them and the questions went out with no answers between them, and the model answered the wrong one (wrong-1796997655, wrong-1796988770). A paragraph written again under a user turn whose text an earlier turn carrying it also had is the user asking the same thing and the model answering again - not a loop, it stays; and a cut never leaves a question without its answer: the first answer of a turn that asked something which the cuts would take away whole stays, text and all. Real loops are still cut - a paragraph repeated inside one answer, repeated answers to different or empty user turns, repeated tool rounds (`serve/test_loop_guard.py`'s RepeatedQuestions pins both sides).
