@@ -1,199 +1,230 @@
-# REVIEW-RESULT - port-t75-fused-prompt (Turing fused prompt experts)
+# REVIEW-RESULT - port-t75-fused-prompt (Turing fused prompt experts), cycle 2
 
-**VERDICT: FIX-FIRST** - one real data race in the new W8 path (part 3, opt-in, default off) and a
-gap in the card-test instructions that would let that race ship unverified. Parts 1-2 (format set,
-pair check, K-quant, PR 9285 downs) are sound and independent of the fix; everything below the
-first two findings is nit-level. Reviewed `git diff cb90505..HEAD` (3 commits, 7 files) against
-PLAN-port-t75-fused-prompt.md and REPORT-port-t75-fused-prompt.md. No code edited.
+**VERDICT: MERGE-WITH-NITS** - the cycle-1 FIX-FIRST (F-1, the W8 shared-codebook race) and every
+other cycle-1 finding (F-2, F-3, F-4, N-5..N-9) are fixed and verified correct in the ten fix commits
+on top of the cycle-1 review (`a448254deb`). Two new nit-level findings, both documentation/machine-code
+only, no behaviour or correctness impact. Reviewed `git diff cb90505..HEAD` (13 commits: the 3 port
+commits, the cycle-1 review, and the 10 fix commits) against PLAN-port-t75-fused-prompt.md,
+REPORT-port-t75-fused-prompt.md (uncommitted, working tree) and FIX-REPORT.md. No code edited.
 
 ## What I re-ran here (CPU only - no GPU touched, per the run rules)
 
-- `nvcc -std=c++20 -c` of `moe_fused_iq.cu` and `moe_fused_iq_qwen4.cu` for sm_75 and sm_80
-  (4 combos): all EXIT=0, 0 errors. Only the two pre-existing `geo_flash::f16_gu`/`f16_d`
-  "declared but never referenced" warnings (moe_fused_iq.cu:1560,1563) - matches the report.
-  Note: llama.cpp's `ggml.h` is not in this worktree (the build fetches it), so I compiled against
-  a stub `scratch/ggml_stub/ggml.h` (the GGML_TYPE enum only; block structs and the
-  `sizeof(block_q6_K) == 210` static_assert checked against the real
-  `engines/qfn/third_party/ggml/ggml-common.h`). The report's own run used the real header.
-- `nvcc -ptx` sm_75: 216 `bar.sync`/`bar.arrive` instructions - matches the report's count.
-- `python tools/check_pre75.py`: EXIT=0, 184 sources - matches.
-- `python -m unittest tools.test_repeatable_switches`: 5 tests OK - matches.
-- HIP syntax check: not possible here (no ROCm/hipcc) - the report discloses the same; I verified
-  by inspection that every new code path is under `#if !defined(__HIPCC__)` or shared constant
-  code (see "Checklist" below). Not verified by a HIP compile.
+- `nvcc -std=c++20 -c` of `moe_fused_iq.cu` (Flash-Next TU) and `moe_fused_iq_qwen4.cu` (Qwen4 TU)
+  for sm_75 and sm_80 at HEAD (4 combos): all EXIT=0, 0 errors. Only the two pre-existing
+  `geo_flash::f16_gu`/`f16_d` "declared but never referenced" warnings (moe_fused_iq.cu:1586,1589);
+  the Qwen4 TU is warning-free. This proves the two new `static_assert`s (the W8 even-NS one at
+  :574 and the 256-value-block-down one at :634) hold for every instantiated shape in both TUs.
+  Compiled against the real llama.cpp `ggml.h` copy in `scratch/ggml_inc/` (stronger than the
+  cycle-1 review's stub; the stub's GGML_TYPE-only enum is sufficient here either way).
+- `nvcc -ptx` sm_75 of the Flash-Next TU: 171 `bar.sync`/`bar.arrive` instructions - matches the
+  FIX-REPORT's post-N-9 count (216 at cycle 1, +18 for F-1's barrier per codebook instance, -63 for
+  N-9's removed dead instances). The W8 producer/consumer machinery is real device code.
+- `python3 tools/check_pre75.py`: EXIT=0, 184 sources - the W8 barrier asm (moe_fused_iq.cu:534-537,
+  `bar.sync`/`bar.arrive`) sits under `#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)` with the
+  call sites under `__CUDA_ARCH__ >= 750` (:547), so the pre-Turing gate is clean.
+- `python3 -m unittest tools.test_repeatable_switches`: 5 tests OK - the new `getenv` read sites
+  (prefill.cpp:1514, moe_fused_iq.cu's `w8_on`) are classified, no list overlap.
+- HIP syntax check: still not possible here (no `hipcc` in this environment; `tools/hip_syntax_check.py`
+  needs `--rocm`/`--ggml`, neither present). By inspection: the new `__syncthreads` (:587), the sums
+  predicate (:876) and both `static_assert`s are inside `native_kernel`'s body under
+  `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750` (:547), which a hipcc pass does not define
+  (the repo's own `|| defined(__HIPCC__)` patterns, e.g. :242, and the working HIP build of the
+  pre-port body confirm this); `g_w8_once`/`w8_fmt`/`w8_on` and the W8 launch branch are under
+  `#if !defined(__HIPCC__)` (:1631, :1675); the prefill.cpp changes are host-only (getenv +
+  `strata::cc_major_of`/`cc_minor_of` from strata/core/emulate.hpp, already used by dev_info at
+  :1523-1524). Not verified by a HIP compile - listed for the manager below.
+- No GPU run of any kind (no CUDA/HIP test binary, no engine, no nvidia-smi). The parity test the
+  plan names is a GPU test; the card list is at the bottom.
 
-## Findings by severity
+## Cycle-1 findings: fix verification
 
-### 1. HIGH (correctness, W8 only): shared-memory codebook data race in the W8 form
+### F-1 (HIGH, W8 codebook race) - FIXED, correct
 
-`engines/qfn/src/prefill/moe_fused_iq.cu:575-578` copies the IQ codebook into shared memory
-(`sgrid`) with **all 384 W8 threads** (stride changed to `W8 ? W8_THREADS : THREADS`). In the
-non-W8 kernel the first `__syncthreads()` at :645 orders those stores before the first
-`put`/`convert` that reads `sgrid` (:711). In W8 the producers' first barrier is `w8_psync()`
-(barrier 5, **128 producer threads only**, :640/:642); the consumers never join any barrier
-before the producers' first `put(praw[u], s & 1)` at :693 -> `convert` reads `grid[...]` entries
-copied by consumer threads (e.g. IQ2_XXS entries 128-383). A producer can therefore read a
-`sgrid` word a consumer has not (yet) stored: undefined behaviour, intermittently wrong decodes
-for the five codebook formats (`grid_bytes > 0` at :117-121: IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
-IQ3_S - gate/up and IQ3_S down). IQ4_XS/IQ4_NL use register `kv` (:579-583) and the K-quant
-formats have no codebook, so they are unaffected. In practice the window is small (the producers'
-first `put` is delayed by global loads), which makes it worse to ship: the W8=0/1 hash test can
-pass by timing luck. Fix is one line of ordering - e.g. a `__syncthreads()` after the copy (all
-384 threads reach it uniformly) or have the producers copy the grid themselves and rely on the
- existing first `w8_psync`. This is the kind of thing the report's §7 concedes ("rests on
- matching Strata's ... upstream code") - but the copy stride was adapted here (THREADS ->
- W8_THREADS) and with it the ordering that made the copy safe before the first decode.
+`moe_fused_iq.cu:580-588`: a `__syncthreads()` right after the `sgrid` copy, inside the
+`if constexpr (grid_bytes(WT) > 0)` block, before the item loop. All 384 W8 threads reach it
+uniformly (nothing between kernel entry and it diverges or returns; the barrier is compile-time
+selected per instantiation, so no format's threads skip it), so every thread's stores - including
+the consumers' share of the grid - land before any producer's first `put`(:710) -> `convert`(:679)
+reads them. The five race-affected formats (grid_src :512-518: IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S)
+are the only ones that take it; IQ4_XS/IQ4_NL (register `kv`, :589-593) and the K-quant formats
+(no codebook) are untouched. No `__syncthreads` exists elsewhere in the W8 path (the item loop's
+:662/:664 pair is the non-W8 branch), so for non-codebook formats no thread calls either barrier
+form - no mixing deadlock. The non-W8 kernel gains one redundant start-up barrier for the codebook
+formats (see nit N-1 below); behaviour unchanged.
 
-### 2. MEDIUM (test adequacy): default knobs exercise W8 for only 1 of the 5 codebook formats
+### F-2 (MEDIUM, W8 coverage) - FIXED, with one documentation error (nit N-2 below)
 
-W8 launches only for `ww == 2` (:1650). With the parity test's default knobs, WW 2 arises from:
-(a) `t75_ww`'s WW4->WW2 downgrade (:1618-1624) - on Turing only IQ2_S qualifies (its WW 4
-instance needs 67840 B > 65536 B; every other `w8_fmt` format's WW 4 instance fits), and
-(b) the K-quant formats, which are always WW 2 (no WW 4 instance exists). `pick_ww`
-(:1673-1682) returns 4 at the timing part's default E=512 (test :436) for both shapes
-(rows/expert = 32/56/128), and `reference_part` (test :317, T=256, E=64) likewise. So a default
-`SAGUARO_PF_FUSED_W8=0/1` hash run (report §5.1) compares hashes for pairs[0] IQ2_S/Q2_0 only
-(the hash lives in the timing part, test :534-539, whose default set is pairs[0], [1], [4], [3]
-at :738; `--no-timing` ctest variants print no hash); IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S - four of
-the five race-affected formats of finding 1 -
-and Q2_0/IQ4_XS/IQ4_NL/Q5_1/Q8_0 never launch W8 unless `SAGUARO_PF_FUSED_TILE=128` (or
-`S20_E=256`) is set. The report's §5.1 note ("W8 only applies when t75_ww returns 2") does not
-tell the manager to force WW 2, so "W8 verified" could mean "verified for one format". The fix
-is in the card-test notes (below) and/or a ctest variant with `SAGUARO_PF_FUSED_TILE=128`;
-consider also a way to see W8 actually ran (the kernel is silent).
+1. ctest variant `prefill_fused_iq_test_sm75_w8` (engines/qfn/CMakeLists.txt:2487-2488):
+   `--geo=qwen4`, `SAGUARO_PF_FUSED_SM75=1;SAGUARO_PF_FUSED_TILE=128` (pick_ww forced to WW 2,
+   moe_fused_iq.cu:1706-1711, so every set-up format takes W8), timing on (the output-bits hash
+   prints only there, test :534-539), SKIP_RETURN_CODE 77, TIMEOUT 5400. The default timing set
+   (pairs[0],[1],[4],[3], test :738) hashes IQ2_S / IQ2_XXS / IQ3_S / IQ3_XXS - four of the five
+   race-affected gate/up formats; the reference part's error budget covers the rest, including
+   IQ2_XS/IQ4_NL and the race-affected IQ3_S down (IQ3_XXS/IQ3_S).
+2. The one-shot W8 line (moe_fused_iq.cu:1680-1682, `std::call_once` on `g_w8_once` :1668): fires
+   exactly when a WW 2 W8 launch is taken, so a matching hash without the line can no longer pass as
+   a W8 verification. `g_w8_once` is in the anonymous namespace (opened :54, closed :1716) inside
+   `SAGUARO_KGEO_NS`, i.e. per TU/geometry - the engine uses one geometry per model, so at most one
+   line per process in practice, as the FIX-REPORT claims.
+3. REPORT §5.1 (uncommitted, working tree) now tells the manager to force WW 2, diff the W8=0/1
+   hashes, check the one-shot line with `=1`, and repeat per family with `--only=` (K-quant pairs
+   first - no codebook). Correct.
 
-### 3. LOW (behaviour with the feature OFF, non-Turing): H code-sum write reachable without any new switch
+### F-3 (LOW, H code-sum write without a switch) - FIXED, correct
 
-`moe_fused_iq.cu:851-866`: the gate/up H epilogue now writes the codes' sums to the H block's
-spare bytes 72-79 under `has_min(WT) || (kKqDownGeo && WT == T_IQ4_XS)`. `kKqDownGeo` is
-compile-time true in the Qwen4 TU, and IQ4_XS gate/up is an old instantiation: on sm_80+ with
-the generic `SAGUARO_PF_FUSED=1` opt-in and a Qwen4 model (UD-IQ3_XXS), the Qwen4-TU IQ4_XS
-kernel writes those bytes where it previously did not - no new switch needed. Outputs are
-unchanged (no non-`has_min` format reads 72-79; the file's own comment at :95-96 says so, and
-HIP's `native_w11_kernel` already writes them unconditionally at :1193), but the H buffer is not
-byte-identical to the old one. Noted for the brief's "byte-identical paths" check; harmless in
-practice.
+`moe_fused_iq.cu:876-877`: the gate/up epilogue's sums condition is now
+`has_min(WT) || (kKqDownGeo && WT == T_IQ4_XS && geo.d_type == T_Q4_K)`. Reachability of the new
+arm off Turing: on sm_80+ a Q4_K down is not covered (`d_covered` :1602-1611 does not list T_Q4_K;
+`d_covered_on`'s Turing arms :1623-1625 need `d.t75`), so `native_supported` (:1754) refuses the
+pair and `experts_native`'s own gate (:1770) would exit - an IQ4_XS gate/up kernel never runs with
+`geo.d_type == T_Q4_K` on sm_80+. The 9285 pair's dispatch (:1902) is `d.t75`-gated. For every
+instance but the Qwen4 IQ4_XS one the predicate folds at compile time (`has_min`/`kKqDownGeo` are
+constexpr); the `else` arm (:893-899) is byte-identical to the pre-port epilogue. The H buffer is
+byte-identical to the pre-port one on every path but the 9285 pair, as claimed.
 
-### 4. LOW (behaviour with the feature OFF, Turing): start-up print fires with the switch off
+### F-4 (LOW, start-up print with the switch off) - FIXED, correct
 
-`engines/qfn/src/prefill/prefill.cpp:1511-1527`: the new "prompt experts: n of N layers on the
-fused int8 kernels" line is gated only by `t75_card && lay.native` - on a T4 with
-`SAGUARO_PF_FUSED_SM75` unset it prints "0 of 40 ... (the rest MMQ / FP16)", a new stderr line
-where the feature-OFF behaviour was previously silent. The plan did ask for the print (it is the
-card A/B's readout) and the count matches its comment ("layers the native kernels cover and that
-are not Hadamard-folded" - runtime fused use additionally needs a streamed chunk and no peer,
-:4940-4942). Consider gating the line on the switch being on, or keep it and accept the extra
-line; either way it is a (small) feature-OFF behaviour change. Related nit: `t75_card` tests raw
-major/minor, while `dev_info()` uses `cc_major_of` (SAGUARO_EMULATE_CC) - an emulated-CC test
-run would set up the kernels but print nothing.
+`prefill.cpp:1513-1521`: `t75_card` now reads `SAGUARO_PF_FUSED_SM75` first (off => silent, as
+before the port) and converts both attributes with `strata::cc_major_of`/`cc_minor_of`
+(include at :3, header engines/qfn/include/strata/core/emulate.hpp:23-24) - the same functions
+`dev_info()` acts on (moe_fused_iq.cu:1523-1524), so a `SAGUARO_EMULATE_CC=75` run, which sets the
+kernels up, prints too (the cycle-1 related nit). The print itself (:1522-1531) and its count
+(native_supported per non-Hadamard-folded layer) are unchanged.
 
-### 5. NIT: NOTICE.md overstates where the source is credited
+### N-5 / N-6 / N-8 / N-9 - all FIXED
 
-`NOTICE.md:76` says "the kernel files name their source at the top" - `moe_fused_iq.cu` does not
-(name Strata appears nowhere in it; only inline "PR 9285/9283" comments, and the file header
-:1-20 is the pre-existing arithmetic note). The plan's actual requirement (credit in NOTICE.md +
-commit bodies) is met by all three commits. Reword or add the header line.
+- N-5: NOTICE.md:75-76 reworded to what is true (source + PRs named in the port's commits; the
+  file's inline comments mark the 9285 parts - verified: "PR 9285" inline at moe_fused_iq.cu
+  :1539,:1563,:1876,:1902,:1908; 9283 is named in the commits only, and the rewording does not
+  claim otherwise).
+- N-6: `static_assert(!W8 || NS % 2 == 0, ...)` at moe_fused_iq.cu:574, with the why. The 4-combo
+  compile proves it for both shapes (Qwen4 32/8, Flash-Next 40/10 - all even).
+- N-8: CHANGELOG.md's W8 bullet now says "measured on their Quadro RTX 6000".
+- N-9: the three dispatch sites are behind `if constexpr (kKqDownGeo)` (:1877-1883, :1903-1907,
+  :1909-1914 - each runtime condition already implies it, so nothing reachable changes in either
+  TU), and the `static_assert` at :634-635 makes a future ungated 256-value-block-down
+  instantiation in a non-super-block shape a compile error. The Flash-Next TU no longer
+  instantiates them (the sm_75/sm_80 compiles pass with the assert in place).
+- N-7: no action, as the cycle-1 review itself concluded (benign, house pattern).
 
-### 6. NIT: W8's even-stage assumption is a comment, not an assert
+## New findings (this cycle)
 
-`moe_fused_iq.cu:669` ("the stages a block takes per item are an even count"): the named-barrier
-counting balances only when every item's `NS` is even (it keeps each item's `qbase` even, so the
-per-item buffer/barrier index `s & 1` stays aligned with the global stage parity; with an odd
-`NS` the per-barrier producer-wait/consumer-arrive counts desynchronise across items and the
-empty barriers deadlock). Both current shapes are even (Qwen4 32/8, Flash-Next 40/10), but a
-`static_assert(!W8 || NS % 2 == 0)` next to the existing one at :569 would make the assumption
-enforced rather than relied on.
+### N-1 (NIT): the F-1 barrier is not W8-gated, so the non-W8 kernel's machine code changed
 
-### 7. NIT: `static bool attr[64]` in `launch()` is an unlocked first-call race
+`moe_fused_iq.cu:587`: the new `__syncthreads()` sits in the plain `if constexpr (grid_bytes(WT) > 0)`
+block, so every codebook format's non-W8 kernel - on every card, switch or no switch - gains one
+start-up block barrier it did not have before the port. Behaviour is identical (all 512 threads
+reach it uniformly, no shared state changes between it and the item loop's existing :662/:664 pair,
+which already ordered the copy), but the brief's "byte-identical paths" check is satisfied only in
+the behavioural sense: the non-W8 machine code is no longer instruction-identical to cb90505's. An
+`if constexpr (W8)` around it would keep the old path exact. The FIX-REPORT discloses the extra
+barrier ("one extra start-up barrier for the codebook formats"); this is the residual observation.
 
-`moe_fused_iq.cu:1652`: benign (double `cudaFuncSetAttribute` with the same value, idempotent)
-and consistent with the pre-existing `host_astages()` `per[64]` pattern (:1375); noted only
-because the brief asks about threads. No action needed.
+### N-2 (NIT, documentation): the `_sm75_w8` variant's reference part covers 14 pairs, not "all 21"
 
-### 8. NIT: CHANGELOG states Strata's Quadro RTX 6000 speedup without the card caveat
+`engines/qfn/CMakeLists.txt:2481-2483` and FIX-REPORT.md:39-41 say the variant's reference part
+"covers all 21 of the test's pairs under W8". It does not: without `--only`, the test unconditionally
+skips the 7 Q4_K/Q5_K gate/up pairs at `prefill_fused_iq_test.cpp:715`
+(`only ? ... : p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K` - a skip that predates the port),
+so the default `_sm75_w8` run's reference part covers 14 pairs; the K-quant family under W8 runs
+only with `--only="_K / Q"` (as `_sm75_kq` does, CMakeLists:2478-2479). The 2nd timeout commit's
+rationale ("all 21") is therefore inflated - harmless in the safe direction (TIMEOUT 5400 has
+slack; 14 reference pairs + 4 timing pairs x 3 chunks fit easily), and FIX-REPORT §1's actual
+card-test instructions are correct (they list the per-family `--only=` runs including
+`--only="_K / Q"` with timing on). But the comment could lead a manager to believe the default
+variant verified the K-quant pairs' W8 bit-identity when it never launches them - the same
+coverage-ambiguity class as the original F-2. One-word comment fix (14, or "the 14 non-K-quant
+pairs; the K-quant family via --only").
 
-`CHANGELOG.md` (1.3.6 section, W8 bullet): "bit-identical to the plain form and a few percent
-faster (Strata PR #9283)" - the report §7 discloses that Strata's W8 numbers were measured on a
-Quadro RTX 6000, not a T4, and the T4 delta is owed. The bullet does say "The card A/B is owed",
-so this is borderline; a "(Strata, on their card)" would be more honest.
+### INFO (no action)
 
-### 9. NIT: dead kernel instances with wrong addressing exist in the Flash-Next TU
+- The W8 one-shot line prints when the branch is taken, before the launch's success is confirmed;
+  a launch failure is caught loudly (`ck(cudaGetLastError(), "experts_native")` at
+  moe_fused_iq.cu:1887/:1918), so no silent false pass is possible.
+- `g_w8_once` is per-TU (anonymous namespace inside `SAGUARO_KGEO_NS`); with one geometry per model
+  that is at most one line per process, as claimed.
 
-The K-quant dispatch branch (`moe_fused_iq.cu:1831-1853`) references `launch<T_Q4_K/Q5_K/Q6_K/
-Q8_0/Q5_1, ...>` unconditionally, so `native_kernel` for those formats is instantiated in both
-TUs. In the Flash-Next TU (`kKqDownGeo == false`) the 256-value-block downs' `GU256` is false
-(:616-618), so their `unit()` addressing (`wrow + s * BS`) would be wrong for those formats -
-harmless today because every set-up/dispatch path is gated by `kKqDownGeo`/`kqd*`, but a future
-enablement that forgets the gate would silently corrupt. A comment or a `static_assert` at the
-`GU256` definition would defuse it. (Also the source of the +9% sm_80 object size the report
-discloses.)
+## Checklist items that pass (verified this cycle)
 
-## Checklist items that pass
-
-- **Feature OFF unchanged (non-Turing):** `d.t75` is set only on sm_75 + `SAGUARO_PF_FUSED_SM75=1`
-  (:1501-1505); every new host path is gated by `d.t75`/`d.kq`/`d.kqd*`/`w8_on()` (all false
-  without the switches), `gu_covered`/`d_covered`/`d_covered_on` additions are gated by
-  `dev_info().kq/kqd/t75` or `#if !defined(__HIPCC__)`, and `native_supported`'s early Turing
-  return (:1719-1721) is unreachable off Turing. The non-W8 `native_kernel` is behaviourally
-  identical for all previously instantiated `(T, GU, WW)`: `NBW=2` reduces the n8 loops, `bq`
-  indexing and `ldsm4` addressing to the originals (`nb0 = 16*(warp/WW)`, breaks
-  `n > 0 && nb0 + 8*n >= nrows` == `n == 1 && !on1`), `RAW == 5` for the old formats, `GU256`
-  and `unit()` unchanged for Q2_0/IQ4_NL, the `has_min`/IQ4_XS-Qwen4 epilogue branch additive
-  (else-branch byte-identical to the old code), `on1` had no other use. Only exceptions: findings
-  3 and 4 (both additive/informational, no output change).
-- **Locks:** no nested acquire of `g_mu` - `dev_info()` holds it while calling `setup_ww`/
-  `t75_setup`/`kq_on`/`sm75_dn_off`, none of which lock or call back into `dev_info()`;
-  `w8_on()`/`gu_covered`/`d_covered` call `dev_info()` from unlocked callers only. Function-local
-  `static const bool` switches are magic statics (thread-safe). `DevInfo` is published under the
-  lock (`d.done` set inside it).
-- **Threads / stdout interleaving:** all new output is single-call `fprintf(stderr, ...)` (start-up
-  line prefill.cpp:1525, K-quant exit :1836, test skip lines); the existing one-shot "prompt
-  experts on the fused int8 kernels" line (prefill.cpp:4969-4972) is unchanged. No interleaving
-  risk beyond the pre-existing style.
-- **Generated file:** `serve/qfn_engine.py` not touched (it is a Python driver; no C++ content).
-- **No paths outside the repo, no secrets:** diff scanned - no absolute filesystem paths, no
-  credentials; the only external reference is the Strata GitHub URL in NOTICE/commit bodies.
-- **Commits/credits:** three commits, one per part, named paths only, no REPORT/PLAN committed,
-  no Co-Authored-By/Claude/Assisted-by lines; each commit body carries the MIT credit as the plan
-  required. CHANGELOG entry sits under the 1.3.6 section in user words.
-- **Tests that exercise parts 1-2:** the six new pairs + `--geo=qwen4` (test :691-694) run through
-  the real `fused::experts_native` against ggml's own `to_float` reference with the 1.5x RMS /
-  2x worst-row budget (:430, timing :638); ctest `_sm75_dn`/`_sm75_kq` (CMakeLists :2470-2479) select them
-  on a Turing card and skip elsewhere; the skip logic (:725-731) keeps other entries failing
-  loudly. The `1280 -> 2 * FF` generalisation (test :183-186, :193, :225-230) is identity at
-  Flash-Next's FF=640. Q6_K's decode was cross-checked against the vendored
-  `ggml-common.h` layout and the in-repo `src/ds4/ds4_q6k.cuh` reference (ql/qh/scales/d offsets,
-  the -32 bias, scale-per-16 pairing): correct. The Q5_1/Q8_0 32-value-block `unit()` addressing
-  matches HIP's proven `native_w11_kernel` (:1029-1032). W8's barrier counting was re-derived
-  (full 1-2, empty 3-4, producers' 5): balanced and deadlock-free for even `NS`, both shapes.
-  Finding 2 is the gap.
+- **Feature OFF unchanged (non-Turing):** `d.t75` set only on sm_75 + `SAGUARO_PF_FUSED_SM75=1`
+  (:1527-1531); every new host path gated by `d.t75`/`d.kq`/`d.kqd*`/`w8_on()`; F-3's sums arm is
+  unreachable off Turing (shown above); F-4's print is switch-gated; the W8 print/`g_w8_once` are
+  under `w8_on()` and `#if !defined(__HIPCC__)`. The non-W8 `native_kernel`'s NBW=2 generalisation
+  re-checked directly against cb90505's source this cycle: `nb0 = 8*NBW*(cw/WW)` == `16*(warp/WW)`,
+  `bq[n>>1][2*(n&1)]` == flat `bq[2*n]` at NBW=2 (same [1][4] layout), the break
+  `n > 0 && nb0 + 8*n >= nrows` == `n == 1 && !on1` (`on1 = nb0 + 8 < nrows`), `acc[4][NBW][4]` ==
+  `acc[4][2][4]` - the old instances are algebraically identical; the only machine-code deltas are
+  N-1's barrier and F-3's folded predicate.
+- **Locks:** no nested acquire of `g_mu` - `dev_info()` holds it across `setup_one`/`t75_setup`/
+  `setup_ww`/`kq_on`/`sm75_dn_off`, none of which lock or re-enter; `w8_on()` calls `dev_info()`
+  from unlocked callers only; the new `std::once_flag`/magic-static switches are thread-safe;
+  `std::call_once` at :1680 is race-free by construction.
+- **Threads / stdout interleaving:** all new output is single-call `fprintf(stderr, ...)` (the W8
+  one-shot :1681, the start-up line prefill.cpp:1529, the K-quant exit :1868); no new threads.
+- **W8 barrier re-derivation (independent of cycle 1):** full barriers 1+(s&1): 128 producers
+  `w8_arrive`(:713) + 256 consumers `w8_sync`(:741) = 384 = W8_THREADS; empty 3+(s&1): 128 producers
+  wait when `qbase+s >= 2`(:700) + 256 consumers arrive when `qbase+s+2 < qtotal`(:839) - every wait
+  has a matching arrive (g-2's arrive fires iff g < qtotal, always true for a written stage) and
+  vice versa; `qbase` even at every item start (NS even, enforced by :574), so `s&1` stays aligned
+  with global stage parity across items; `qtotal` (:606-611) uses the item loop's own continue
+  condition; the consumers' `qbase += NS` sits before the `!on0` skip (:845-846), keeping all 384
+  threads in lockstep (the report §4.2 adaptation); `srow` is producers'-alone under W8 behind
+  barrier 5 (:655-660) and consumers never read it. Balanced and deadlock-free for even NS.
+- **Generated file:** `serve/qfn_engine.py` not touched (absent from the whole diff; it is a Python
+  driver with no C++ content - the generator rule is not engaged).
+- **No paths outside the repo, no secrets:** the full diff scanned - no absolute filesystem paths,
+  no credentials (the only external reference is the Strata GitHub URL in NOTICE/commit bodies).
+- **Commits/credits:** the 3 port commits carry the MIT credit in their bodies; the 10 fix commits
+  touch named paths only (one file each except 971de1aa83's two), no Co-Authored-By/Claude-Session/
+  Assisted-by lines (checked each); REPORT/PLAN stay uncommitted (shared info/exclude); FIX-REPORT.md
+  and REVIEW-RESULT.md are the house-tracked report files (force-added past the exclude in prior
+  cycles; no longer excluded, `git check-ignore` rc=1). CHANGELOG's entry sits under 1.3.6 in user
+  words with the card caveat.
+- **Tests that exercise the change:** the 21-pair list with the 6 new Turing pairs, `--geo=qwen4`
+  (test :659-668, :689-694), the 1.5x RMS / 2x worst-row budget against ggml's own reference, the
+  output-bits hash (:534-539), and the three `_sm75_*` ctest variants with skip logic that fails
+  loudly for anything but the documented set (:716-732) - re-read this cycle; the `1280 -> 2*FF`
+  generalisation is identity at Flash-Next's FF=640. The Q6_K fill's scale-at-block-end change
+  (test :102-105) matches `block_q6_K`'s `d` at the block's end in
+  engines/qfn/third_party/ggml/ggml-common.h (cycle 1 cross-checked the kernel's Q6_K decode
+  against the same header and src/ds4/ds4_q6k.cuh; accepted).
 
 ## GPU tests owed (for the manager - none run here)
 
 On a T4 (sm_75), engine test build. In this order:
 
-1. **W8 bit-identity - after finding 1 is fixed.** Run `prefill_fused_iq_test` (timing on - the
-   output-bits hash, test :534-539, is printed only there) with `SAGUARO_PF_FUSED_SM75=1`,
-   `SAGUARO_PF_FUSED=1` (the test sets it), `SAGUARO_PF_FUSED_KQ=1`, and `SAGUARO_PF_FUSED_W8=0`
-   then `=1`; the hashes must match. **Force WW 2** with `SAGUARO_PF_FUSED_TILE=128` (finding 2):
-   without it only IQ2_S/Q2_0 (pairs[0]) and the K-quant pairs take W8, and the hash covers
-   pairs[0] only. Repeat per format family (`--only=IQ2_XXS`, `--only=IQ3_S`, `--only=IQ4_XS`,
-   `--only=Q2_0`, `--only=IQ4_NL`, ...) - finding 1's race affects IQ2_XXS/IQ2_XS/IQ2_S/
-   IQ3_XXS/IQ3_S specifically; a pass there is what proves the fix. K-quant pairs have no
-   codebook and are the safest first W8 run.
+1. **W8 bit-identity (first, now that F-1 is fixed).** ctest `prefill_fused_iq_test_sm75_w8` with
+   `SAGUARO_PF_FUSED_W8=0` then `=1` (inherited from the ctest environment); the timing part's
+   output-bits hashes must match, and with `=1` the one-shot line "the fused int8 kernels take the
+   W8 form (SAGUARO_PF_FUSED_W8=1)" must appear - no line, no W8 pass claimed. Note (nit N-2): the
+   default run's reference part skips the 7 K-quant gate/up pairs; repeat per family with
+   `--only=` - the K-quant pairs first (`--only="_K / Q"`, no codebook, with timing on), then
+   `--only=IQ2_XS` (the one race-affected format absent from the default hash set), `--only=IQ3_S`,
+   `--only=IQ4_XS`, `--only=Q2_0`, `--only=IQ4_NL`.
 2. **Parity / error budget (ctest):** `prefill_fused_iq_test_sm75_dn` (`--geo=qwen4 --only=IQ3_S`,
    `SAGUARO_PF_FUSED_SM75=1`) and `prefill_fused_iq_test_sm75_kq` (`--geo=qwen4 --only="_K / Q"`,
-   `SM75=1;KQ=1`) - on a T4 these run the 4 IQ3_S pairs and the 7 K-quant pairs (Q4_K/Q5_1,
-   Q4_K/Q8_0, Q5_K/Q5_1, Q5_K/Q8_0, Q4_K/Q5_K, Q4_K/Q6_K, Q5_K/Q6_K) against the reference;
-   confirm nothing printed "skipped" that should have run (a silent skip = set-up did not fit
-   64 KB, which is itself worth knowing).
-3. **Card A/B (the owed one):** fused vs the current sm_75 baseline (MMQ_KQ / DIRECT / KTAIL /
-   SWIGLU_Q8), `SAGUARO_PF_FUSED_SM75=1` on and off, on the live Qwen4 pack; also confirm the
-   start-up print's n (finding 4) and, with `SAGUARO_PF_FUSED_SM75_DN=0`, that the 9285 downs roll
-   back to MMQ/FP16.
-4. **W8 speed on the T4** (the CHANGELOG's "a few percent faster" is Strata's Quadro number -
-   finding 8): time the A/B with `SAGUARO_PF_FUSED_W8=0/1` at WW 2.
-5. **HIP (if a ROCm card/compiler is available):** `tools/hip_syntax_check.py` (needs `--rocm` and
+   `SM75=1;KQ=1`): the 4 IQ3_S and 7 K-quant pairs against the reference within 1.5x RMS / 2x worst
+   row of MMQ's; confirm nothing printed "skipped" that should have run (a silent skip = set-up did
+   not fit 64 KB, itself worth knowing). These also regression-check N-9's dispatch gating.
+3. **F-3 regression:** `prefill_fused_iq_test --geo=qwen4 --only=IQ4_XS` with
+   `SAGUARO_PF_FUSED_SM75=1` (the --only set: IQ4_XS/Q2_0, IQ4_XS/IQ4_NL, IQ3_S/IQ4_XS,
+   IQ4_XS/Q4_K): IQ4_XS/Q4_K is the 9285 pair the new sums condition serves; the other three check
+   the non-9285 IQ4_XS gate/up leaves the H block as the old kernel did. All four must be unchanged.
+4. **Card A/B (the owed one):** fused vs the current sm_75 baseline (MMQ_KQ / DIRECT / KTAIL /
+   SWIGLU_Q8 stack), `SAGUARO_PF_FUSED_SM75=1` on and off, on the live Qwen4 pack. With F-4's gate:
+   the start-up line "prompt experts: n of N layers ..." appears with the switch on (confirm n) and
+   is absent with it off; with `SAGUARO_PF_FUSED_SM75_DN=0` the 9285 downs roll back to MMQ/FP16.
+5. **W8 speed on the T4** (the CHANGELOG number is Strata's Quadro - N-8): time the A/B with
+   `SAGUARO_PF_FUSED_W8=0/1` at WW 2 (`SAGUARO_PF_FUSED_TILE=128`).
+6. **HIP (if a ROCm card/compiler is available):** `tools/hip_syntax_check.py` (needs `--rocm` and
    `--ggml`; neither is in this environment), then `hip_prefill_fused_iq`,
-   `hip_prefill_fused_iq_f16`. Parts 1-2 changed shared test source; Part 3 changed none (verified
-   by inspection: all new code is `#if !defined(__HIPCC__)`-guarded or dead constants under HIP).
+   `hip_prefill_fused_iq_f16`. The fixes changed no HIP-compiled code (verified by inspection
+   above), but the shared file changed, so the HIP build should be syntax-checked where a compiler
+   exists.
+
+## Process notes (this review)
+
+- REVIEW-RESULT.md is the only file written and committed (it is tracked from the cycle-1 review,
+  so no force-add needed this cycle); nothing else edited or committed; no attribution lines; no
+  sub-agents; no questions asked; no GPU touched. Command output under `scratch/`
+  (`scratch/review_*`). Relative paths only; no `cd`; no `git stash`.
