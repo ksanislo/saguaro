@@ -29,6 +29,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   outside the cache is, and a grow that maps the tail again puts them back - a new admission never takes a dead slot,
   and the prompt path that meets one says so by name instead of reading through it. `expert_cache_segmented_test`'s
   new checks pin the shrink/grow behaviour (the run needs a card: the manager's).
+- **Fixed: a deleted engine-log folder no longer keeps the server from restarting the engine.** Opening the log
+  creates the file but not its folder, and a restart relaunches the engine with its stored command - so with the
+  log's folder deleted from under the server (a cleanup, a moved folder) every start failed and the server answered
+  a clean error while the engine never came back until someone recreated the folder by hand. The folder is now
+  recreated before the log is opened - at the start, at a restart, and for the vision log too (Basalt's fix for
+  their issue #2334, commit 7731f3b1, the same shape; `test_restart_recovery`'s DeletedLogFolderRestart covers both
+  drivers - red without the fix, green with it).
 
 ### Saguaro 1.3.6 (2026-12-11)
 

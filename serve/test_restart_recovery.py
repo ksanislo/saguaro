@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import sys
 import tempfile
@@ -221,6 +222,58 @@ class EngineDiesMidRequest(unittest.TestCase):
         self.assertEqual(code, 503, text)
         self.assertIn("the engine stopped unexpectedly", text)
         self.assertIn("exit code -9", text)
+
+
+@unittest.skipUnless(os.name == "posix", "the fake engine is a script with a #! line")
+class DeletedLogFolderRestart(unittest.TestCase):
+    """#2334 (basalt 7731f3b1): the engine log's folder deleted under a running server - the start/restart recreates
+    it instead of failing every try.  open() creates the file, not its folder, and restart() re-enters __init__ with
+    the stored spawn, so a deleted folder used to raise FileNotFoundError from every start (ours: caught and
+    re-raised with the state restored - #351 - so the server answers a clean error, but no start succeeds until an
+    operator recreates the folder).  Both drivers: the line driver's Engine and the QFN driver's own StrataEngine."""
+
+    def _check(self, make):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            os.environ["F2_MARKER"] = str(d / "gone")
+            self.addCleanup(os.environ.pop, "F2_MARKER", None)
+            exe = d / "engine"
+            exe.write_text(f"#!{sys.executable}\n" + ENGINE)
+            exe.chmod(0o755)
+            logdir = d / "logs"
+            logdir.mkdir()
+            log = str(logdir / "engine.log")
+            eng = make(str(exe), log)
+            self.addCleanup(_kill_and_wait, eng)
+            self.assertTrue(eng.alive())                      # the first start wrote the log
+            shutil.rmtree(logdir)                             # the folder is deleted from under it
+            os.kill(eng.proc.pid, signal.SIGKILL)
+            eng.proc.wait(timeout=10)
+            time.sleep(0.3)                                   # (the pump marks the engine ended)
+            eng.restart()                                     # re-enters the start: the folder comes back
+            self.assertTrue(eng.alive())
+            self.assertTrue(Path(log).exists())               # and the log is there again
+
+    def test_line_driver(self):
+        from serve.server import StrataEngine
+        self._check(lambda exe, log: StrataEngine(exe, [], log=log))
+
+    def test_qfn_driver(self):
+        import subprocess
+        real = subprocess.Popen
+
+        def make(exe, log):
+            patcher = mock.patch.object(QE.subprocess, "Popen",
+                                        lambda cmd, **kw: real([sys.executable, exe, *cmd[1:]], **kw))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            for p in (mock.patch.object(QE.StrataEngine, "RESTART_RETRY_S", 0.01),
+                      mock.patch.object(QE, "START_RETRIES", 0)):
+                p.start()
+                self.addCleanup(p.stop)
+            return _qfn_engine_class()(exe, [], log=log)
+
+        self._check(make)
 
 
 if __name__ == "__main__":

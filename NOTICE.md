@@ -195,4 +195,12 @@ and read a slot the driver no longer maps (their access violation; our trigger i
 The PR's diff was read (gh, into scratch/) and its three parts re-implemented against this tree's tables (the cache's
 residency_ beside the engine's own host_res); no Basalt code is copied.
 
+The engine-log folder's recreation at start/restart - the parent mkdir before each of the engine log's opens
+(serve/server.py's Engine.__init__ and the two vision-log opens at the starts, serve/qfn_engine.py's driver log) -
+ports the shape of Basalt's commit 7731f3b1 (their issue #2334; https://github.com/jesdga95/basalt, MIT License,
+Copyright (c) 2026 Jesús Gulfo): open() creates the file, not its folder, and their restart() re-entered __init__
+with the stored spawn args, so a deleted log folder wedged every restart until an operator recreated it.  The
+per-open mkdir and the test (serve/test_restart_recovery.py's DeletedLogFolderRestart) are this tree's own; no
+Basalt code is copied.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
