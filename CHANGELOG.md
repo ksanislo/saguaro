@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.6 (unreleased)
+### Saguaro 1.3.6 (release candidate rc6, 2026-12-11)
 
 - **Fixed: the loop guard no longer cuts a correct repeated answer out of the prompt (PLAN-loop-guard-repeats).** A chat that asked the same thing three times had its answers left out - a paragraph the model wrote in three of its answers is what a loop looks like, so the collapse cut them and the questions went out with no answers between them, and the model answered the wrong one (wrong-1796997655, wrong-1796988770). A paragraph written again under a user turn whose text an earlier turn carrying it also had is the user asking the same thing and the model answering again - not a loop, it stays; and a cut never leaves a question without its answer: the first answer of a turn that asked something which the cuts would take away whole stays, text and all. Real loops are still cut - a paragraph repeated inside one answer, repeated answers to different or empty user turns, repeated tool rounds (`serve/test_loop_guard.py`'s RepeatedQuestions pins both sides).
 - **The wait for room is bounded, not for ever:** after 3 refused tries or 60 s, new requests wait behind the one that waits, so the running ones end and it gets the main context; a prompt too large for the context even alone is refused at once with its sizes.
