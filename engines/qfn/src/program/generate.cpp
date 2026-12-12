@@ -6708,7 +6708,19 @@ int main(int argc, char** argv) {
         const bool on_mac = false;
 #endif
         const char* off = strata::program::batch_gate::off_reason(on_mac, o.serve, o.batch, split_same);
-        if (off != nullptr) {
+        if (off != nullptr && on_mac && o.serve && !split_same &&
+            o.batch > strata::program::batch_gate::kMetalMaxSlots) {
+            // REVIEW-RESULT cycle 2 finding 3: the Mac build's decode window runs kMetalMaxSlots slots beside the
+            // main conversation, so a --batch above that clamps to the cap the way slots_in_windows clamps above
+            // kVerifyMaxT - it is not turned off.  Turning it off met the new --serve-needs-batch exit with the
+            // engine refusing to start, where rc5's solo loop kept answering one at a time; the server's contract
+            // is "the engine warns and adjusts (recommend, never force)".  (split_same keeps the refusal: the
+            // review calls exit 2 defensible there, and a negative --batch likewise.)
+            std::fprintf(stderr, "saguaro generate: WARNING: --batch %d: the Mac build runs at most %d conversations "
+                                 "at once, so %d slots\n", o.batch, (int) strata::program::batch_gate::kMetalMaxSlots,
+                         (int) strata::program::batch_gate::kMetalMaxSlots);
+            o.batch = strata::program::batch_gate::kMetalMaxSlots;
+        } else if (off != nullptr) {
             std::fprintf(stderr, "saguaro generate: WARNING: --batch %d is off: %s\n", o.batch, off);
             o.batch = 0;
         } else if (o.batch > cap && !batch_mtp) {
