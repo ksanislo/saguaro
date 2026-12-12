@@ -479,7 +479,11 @@ class Server(unittest.TestCase):
         self.assertEqual((n1, s1), (3000, {"temperature": 0, "_conv_id": 1}))   # the request's own until the loop
         period = len(BLOCK)
         self.assertEqual(p2, p1 + svc.tok.encode(HEAD + body))     # on from what was sent
-        self.assertEqual(s2, {"temperature": 0, "_conv_id": 1, "repetition_penalty": LG.LOOP_PENALTY,
+        # (_turn_hist: the server's other underscore field on a call that goes on after one started - the ORIGINAL
+        #  prompt's length (the "go" above encodes to 2 tokens), PLAN-port-conv-reuse's boundary record; the same
+        #  class as _conv_id, and the loop guard's own fields are what this test reads)
+        self.assertEqual(s2, {"temperature": 0, "_conv_id": 1, "_turn_hist": 2,
+                              "repetition_penalty": LG.LOOP_PENALTY,
                               "penalty_last_n": max(LG.PENALTY_MIN_N, 2 * period)})
         self.assertEqual(n2, 2 * period + LG.PENALTY_EXTRA)
         m = svc.metrics()
@@ -518,7 +522,8 @@ class Server(unittest.TestCase):
         self.assertEqual(len(eng.calls), 3)
         window = 2 * len(BLOCK) + LG.PENALTY_EXTRA
         self.assertEqual(eng.calls[1][1], window)
-        self.assertEqual(eng.calls[2][2], {"temperature": 0.7, "seed": 5, "_conv_id": 1})   # the request's own again
+        # (the request's own again - plus _turn_hist, the server's boundary field on the call that goes on)
+        self.assertEqual(eng.calls[2][2], {"temperature": 0.7, "seed": 5, "_conv_id": 1, "_turn_hist": 2})
         written = len(svc.tok.encode(HEAD + body)) + window
         self.assertEqual(eng.calls[2][1], 3000 - written)
 
