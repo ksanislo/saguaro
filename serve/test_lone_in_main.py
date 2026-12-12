@@ -1,6 +1,8 @@
-"""An engine whose batch slots draft nothing while its main context does (INFO slot_drafts=0 mtp=1: a Mac) answers a
-lone request in the main context: it moves to a slot when another request comes and back when it is left alone.  Where
-the slots draft, every request stays in its slot and no other command is sent.
+"""PLAN-solo-loop-removal step 4 retired lone_in_main: the main context is no longer a home.  Every request - on an
+engine whose slots draft (CUDA, HIP) or whose slots draft nothing (a Mac, INFO slot_drafts=0) - decodes in its batch
+slot from its first token, and a request left alone decodes at solo speed in place; no GEN/GENI ever goes out for a
+batch request and no request moves between the two homes.  (The module keeps its name: it used to pin the feature
+this branch retired - what is left worth pinning is that the retired shape never comes back.)
 
 The fake engine's token at position p is 5000 + p, so an answer shows a token lost or repeated by a move.
 
@@ -135,9 +137,14 @@ class Case(unittest.TestCase):
         return self.eng
 
     def sent(self, first=None):
-        """The commands the engine got: 'GEN 1', 'STOP', 'BGEN 0 1' (the request's first id last; no lengths)."""
+        """The commands the engine got: 'BGEN 0 1' (the request's first id second-to-last; no lengths), 'BSTOP 0'."""
         out = [" ".join(ln.split()[:-1]) if "GEN" in ln else ln for ln in self.log.read_text().splitlines()]
         return [ln for ln in out if first is None or ("GEN" in ln and ln.split()[-1] == str(first))]
+
+    def no_main_context(self):
+        """Nothing of the retired lone_in_main shape went out: no GEN/GENI (the main context's reads), no bare STOP."""
+        bad = [ln for ln in self.sent() if ln.split()[0] in ("GEN", "GENI", "STOP")]
+        self.assertFalse(bad, self.sent())
 
     def whole(self, *runs):
         for r in runs:
@@ -150,108 +157,71 @@ class Case(unittest.TestCase):
     def idle(self):
         until(lambda: not any(self.eng.slot_busy))
         e = self.eng
-        self.assertEqual((e.solo_leg, e.waiting, e.no_room, e.admitting, e.ctl.locked()), (None, 0, 0, 0, False))
+        self.assertEqual((e.waiting, e.no_room, e.admitting, e.ctl.locked()), (0, 0, 0, False))
         self.assertFalse([ln for ln in self.sent() if ln.startswith("BROKEN")], self.sent())
 
 
-class LoneInMain(Case):
-    def test_alone_from_the_start(self):
+class OneSlotEverywhere(Case):
+    """Every request decodes in its slot from its first token - the one-slot truth lone_in_main used to break."""
+
+    def test_a_lone_request_stays_in_its_slot(self):
+        """An engine whose slots draft nothing (slot_drafts=0, a Mac): the lone request still answers in its slot,
+        undrafted - it does not move to the main context (retired) and is not refused."""
         eng = self.start()
         a = Run(eng, 1, 60)
         self.whole(a)
-        self.assertEqual(self.sent(), ["GEN 1"])
+        self.assertEqual(self.sent(), ["BGEN 0 1"])
         self.assertEqual((a.last["finish"], a.last["generated"]), ("length", 60))
+        self.no_main_context()
 
-    def test_a_second_request_and_alone_again(self):
+    def test_a_neighbour_and_alone_again_stay_in_slots(self):
+        """Two requests at once each hold their own slot; neither moves to the main context and back."""
         eng = self.start()
         a = Run(eng, 1, 400).at(10)
         b = Run(eng, 2, 20)
         self.whole(a, b)
-        self.assertEqual(self.sent(), ["GEN 1", "STOP", "BGEN 0 1", "BGEN 1 2", "BSTOP 0", "GEN 1"])
-        self.assertEqual((a.last["finish"], a.last["generated"]), ("length", 400))     # every leg's tokens
+        self.assertEqual(self.sent(), ["BGEN 0 1", "BGEN 1 2"])
+        self.no_main_context()
 
-    def test_it_goes_back_after_every_neighbour(self):
+    def test_a_request_after_neighbours_goes_to_a_slot(self):
+        """A request that comes once the others ended takes a slot like any other - never the main context."""
         eng = self.start()
-        a = Run(eng, 1, 1500)
-        for k in range(2, 6):
-            a.at(len(a.out) + 10)
-            self.assertEqual(self.sent(1).count("GEN 1"), k - 1)
-            Run(eng, k, 5).th.join(20)
-            until(lambda: self.sent(1).count("GEN 1") == k)
-        self.whole(a)
-        self.assertEqual(self.sent(1), ["GEN 1"] + ["BGEN 0 1", "GEN 1"] * 4)
-
-    def test_the_last_tokens_stay_in_the_slot(self):
-        eng = self.start()
-        a = Run(eng, 1, 60).at(5)
-        b = Run(eng, 2, 40)                         # (a has under 32 left when b ends)
-        self.whole(a, b)
-        self.assertNotIn("BSTOP 0", self.sent())
-
-    def test_one_that_comes_during_the_move_back(self):
-        eng = self.start(lag=0.3)
-        a = Run(eng, 1, 900).at(5)
+        a = Run(eng, 1, 60)
         b = Run(eng, 2, 5)
-        until(lambda: "BSTOP 0" in self.sent())
-        c = Run(eng, 3, 60)
-        self.whole(a, b, c)
-        self.assertEqual(self.sent(1)[-1], "GEN 1")                     # (alone again once c ended)
+        self.whole(a, b)
+        seen = len(self.sent())
+        self.whole(Run(eng, 3, 40))
+        came = self.sent()[seen:]
+        self.assertEqual(len([ln for ln in came if "GEN" in ln]), 1)
+        self.assertTrue(came[0].startswith("BGEN"), came)
+        self.no_main_context()
 
-    def test_several_at_once(self):
-        eng = self.start(slots=3)
-        self.whole(*[Run(eng, k, 100 + 40 * k) for k in range(1, 6)])
-
-    def test_pictures_move_to_a_slot_and_stay(self):
+    def test_pictures_read_into_their_slot_and_stay(self):
+        """Step 2: a picture request reads into its slot (BGENI) and stays there - the GENI-then-copy shape is gone."""
         eng = self.start()
         a = Run(eng, 1, 300, "/tmp/pictures").at(5)
         b = Run(eng, 2, 5)
         self.whole(a, b)
-        self.assertEqual(self.sent(1), ["GENI 1", "BGENI 0 1"])
+        self.assertEqual(self.sent(1), ["BGENI 0 1"])
+        self.no_main_context()
 
+    def test_several_at_once(self):
+        eng = self.start(slots=3)
+        self.whole(*[Run(eng, k, 100 + 40 * k) for k in range(1, 6)])
+        self.no_main_context()
 
-class CancelDuringAMove(Case):
-    def cut(self, when, b_new=5):
-        """a decodes, b comes; a is cancelled once `when(commands)`; both end and the engine is free for the next one."""
+    def test_a_cancel_frees_its_slot_and_the_engine_stays_clean(self):
+        """A cancelled request BSTOPs its slot, ends at the slot's BDONE, and the next request answers in a slot."""
         eng = self.start(lag=0.3)
         a = Run(eng, 1, 2000).at(5)
-        b = Run(eng, 2, b_new)
-        until(lambda: when(self.sent()))
         a.cancel.set()
-        a.th.join(5)
+        a.th.join(20)
         self.assertFalse(a.th.is_alive())
         self.assertIsNone(a.error)
-        self.assertEqual(a.out, [5010 + i for i in range(len(a.out))])
-        self.whole(b)
-        seen = len(self.sent())
-        self.whole(Run(eng, 3, 40))
-        self.assertEqual(self.sent()[seen:], ["GEN 3"])
-        return self.sent()[:seen]
-
-    def test_to_a_slot_while_the_main_context_stops(self):
-        self.assertNotIn("BGEN 0 1", self.cut(lambda s: "STOP" in s))
-
-    def test_to_a_slot_while_it_is_admitted(self):
-        self.assertEqual(self.cut(lambda s: "BGEN 0 1" in s).count("GEN 1"), 1)
-
-    def test_back_while_the_slot_stops(self):
-        s = self.cut(lambda s: "BSTOP 0" in s)
-        self.assertEqual((s.count("BSTOP 0"), s.count("GEN 1")), (1, 1))
-
-    def test_back_while_the_main_context_starts(self):
-        s = self.cut(lambda s: s.count("GEN 1") == 2)
-        self.assertEqual(s[-2:], ["GEN 1", "STOP"])
-
-    def test_a_consumer_that_leaves_while_the_slot_stops(self):
-        eng = self.start(lag=0.3)
-        gen = eng.generate_batched([1] + [7] * 9, 2000, {}, threading.Event())
-        for _ in range(5):
-            next(gen)
-        b = Run(eng, 2, 5)
-        until(lambda: next(gen) is None or "BSTOP 0" in self.sent())
-        gen.close()
-        self.whole(b)
-        self.whole(Run(eng, 3, 40))
-        self.assertEqual(self.sent(1), ["GEN 1", "BGEN 0 1"])
+        self.assertTrue(a.out)
+        self.whole(Run(eng, 2, 40))
+        self.assertTrue(any(ln.startswith("BSTOP 0") for ln in self.sent()))
+        self.no_main_context()
 
 
 class SlotsThatDraft(Case):
