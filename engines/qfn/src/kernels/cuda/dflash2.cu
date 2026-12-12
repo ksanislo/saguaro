@@ -660,6 +660,60 @@ __global__ void topk_part_kernel(const float* __restrict__ logits, int n, float*
     }
 }
 
+// Split-band top-16 partial reduction over [0, n_prefix) U [tail_start, tail_start + n_tail) - the dynamic vocab
+// band's two head slices in one reduction (Strata's 2824b77).  The compact band index g maps to the true token id
+// (g < n_prefix ? g : tail_start + (g - n_prefix)), so the merge runs without an idx_map.  Split-vocab top-16
+// inspired by GPTware TensorFold (Copyright 2026 GPTware / TensorFold contributors, Apache-2.0).
+__global__ void topk_part_band_kernel(const float* __restrict__ logits_prefix, int n_prefix,
+                                      const float* __restrict__ logits_tail, int tail_start, int n_tail,
+                                      float* __restrict__ cval, int32_t* __restrict__ cidx) {
+    __shared__ float vals[TK_CHUNK_MAX];
+    __shared__ float wv[8];
+    __shared__ int wi[8];
+    const int row = blockIdx.x, blk = blockIdx.y, tid = threadIdx.x;
+    const int total = n_prefix + n_tail;
+    const int cs = (total + kDf2TopBlocks - 1) / kDf2TopBlocks;
+    const int c0 = blk * cs, c1 = min(c0 + cs, total);
+    for (int i = tid; i < cs; i += 256) {
+        const int g = c0 + i;
+        float lv = -INFINITY;
+        if (g < c1)
+            lv = (g < n_prefix) ? logits_prefix[(size_t) row * (size_t) n_prefix + g]
+                                : logits_tail[(size_t) row * (size_t) n_tail + (g - n_prefix)];
+        vals[i] = lv;
+    }
+    __syncthreads();
+    for (int k = 0; k < kDf2TopK; ++k) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        for (int i = tid; i < cs; i += 256)
+            if (better(vals[i], i, bv, bi)) { bv = vals[i]; bi = i; }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float v = wv[0];
+            int ix = wi[0];
+            for (int w = 1; w < 8; ++w)
+                if (better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; }
+            const size_t o = ((size_t) row * kDf2TopBlocks + blk) * kDf2TopK + k;
+            cval[o] = v;
+            if (v == -INFINITY) {
+                cidx[o] = -1;
+            } else {
+                const int g = c0 + ix;
+                cidx[o] = (g < n_prefix) ? g : (tail_start + (g - n_prefix));
+            }
+            if (v != -INFINITY) vals[ix] = -INFINITY;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void topk_merge_kernel(const float* __restrict__ cval, const int32_t* __restrict__ cidx, const int32_t* __restrict__ idx_map,
                                   float* __restrict__ val, int32_t* __restrict__ tok) {
     constexpr int NC = kDf2TopBlocks * kDf2TopK;
@@ -921,6 +975,18 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
     check("topk_part");
     topk_merge_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, idx_map, val, tok);
     check("topk_merge");
+}
+
+void df2_topk_band(const float* logits_prefix, int n_prefix, const float* logits_tail, int tail_start, int n_tail,
+                   int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+    const int total = n_prefix + n_tail;
+    if ((total + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk_band: too many logits per row");
+    float* cval = reinterpret_cast<float*>(scratch);
+    int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
+    topk_part_band_kernel<<<dim3(rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(logits_prefix, n_prefix, logits_tail, tail_start, n_tail, cval, cidx);
+    check("topk_part_band");
+    topk_merge_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, nullptr, val, tok);
+    check("topk_merge_band");
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
