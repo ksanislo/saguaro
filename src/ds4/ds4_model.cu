@@ -1363,6 +1363,43 @@ struct Model::Impl {
                           c.at_k.load(std::memory_order_relaxed), c.at_il.load(std::memory_order_relaxed));
             s += b;
         }
+        {   // (#831 diag in #1318's fixed shape: the handshake flag banks - where a stuck window says which side
+            //  waits.  No xcnt here: it is device memory (dalloc), which the host does not read.  The ack banks
+            //  are read with the engine's stride of 32, as it writes them - [slot][member] and [slot][device].)
+            char f[2048];
+            std::snprintf(f, sizeof f, "; win_seq %u", win_seq);
+            s += f;
+            for (size_t di = 0; di < chunks.size() && di < devs.size(); ++di) {
+                if (chunks[di] == nullptr) continue;
+                const Chunk& c = *chunks[di];
+                std::snprintf(f, sizeof f, "; D%d hf %u/%u ha", (int) di,
+                              c.hand_flag[0] ? *c.hand_flag[0] : 0u,
+                              c.hand_flag[1] ? *c.hand_flag[1] : 0u);
+                s += f;
+                if (c.hand_ack != nullptr)
+                    for (int sl = 0; sl < 2; ++sl) {
+                        std::snprintf(f, sizeof f, " %u,%u,%u,%u,%u,%u,%u,%u",
+                            c.hand_ack[((size_t) sl*8+0)*32], c.hand_ack[((size_t) sl*8+1)*32],
+                            c.hand_ack[((size_t) sl*8+2)*32], c.hand_ack[((size_t) sl*8+3)*32],
+                            c.hand_ack[((size_t) sl*8+4)*32], c.hand_ack[((size_t) sl*8+5)*32],
+                            c.hand_ack[((size_t) sl*8+6)*32], c.hand_ack[((size_t) sl*8+7)*32]);
+                        s += f;
+                    }
+            }
+            for (size_t si = 0; si < srcs.size(); ++si) {
+                const Src& sr = srcs[si];
+                std::snprintf(f, sizeof f, "; S%zu L%d rem %d f %u/%u xa", si, sr.layer, (int) sr.remote,
+                              sr.x_flag ? *sr.x_flag : 0u, sr.x_flag1 ? *sr.x_flag1 : 0u);
+                s += f;
+                if (sr.x_ack != nullptr)
+                    for (size_t sl = 0; sl < 2; ++sl) {   // [slot][device], 32 apart, as the engine writes it
+                        for (size_t r = 0; r < devs.size(); ++r) {
+                            std::snprintf(f, sizeof f, " %u", sr.x_ack[(sl * devs.size() + r) * 32]);
+                            s += f;
+                        }
+                    }
+            }
+        }
         for (const auto& r : read_helps) {   // (DS4_READ_HELP: the pair's place)
             char b[192];
             std::snprintf(b, sizeof b, "; read help CUDA%d -> CUDA%d: %s", devs[(size_t) r->own].id,
@@ -10326,7 +10363,7 @@ struct Model::Impl {
                 one = false;
                 why = "off (v1.1.27's path: DS4_STREAM=0, nothing streams)";
             } else if (std::getenv("SAGUARO_DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
-                       pcie::cal_get(lf, lane_dev_key(0) + " | lane") == "off") {
+                       pcie::cal_get(lf, lane_scope_key(0) + " | lane") == "off") {
                 one = false;
                 why = "off (v1.1.27's path: this GPU's PCIe lane streamed nothing at an earlier start - lane-times.txt "
                       "in the pack; delete it to measure again)";
@@ -13451,6 +13488,19 @@ struct Model::Impl {
     // pieces; the down bands) - an EXL3 layer's as one flowing batch a node (ds4_cpu_exl3.hpp).  yd[slot] gets each
     // row's expert output.
     using Ent = LaneEnt;
+    // (the lane's own flow - ds4_cpu_exl3.hpp's design in the GGUF family's two phases: the gate / up jobs and the
+    // down jobs of one batch, a down job of an entry waiting only for that entry's gate / up jobs (its h's quant
+    // between them a job too), not a barrier every entry pays for the slowest one's tail.  The jobs are the phases'
+    // own - the same sums, bit for bit - only their start times move; a job waits only for jobs claimed before it
+    // (every pool's tickets go in order), so the batch always ends.  SAGUARO_DS4_CPU_FLOW=0 the phases as two
+    // batches, as before)
+    struct alignas(64) FlowCnt {   // (a cache line an entry: its gate / up jobs done, its h quantized)
+        std::atomic<int> gu{0}, q{0};
+    };
+    static void flow_until(const std::atomic<int>& a, int n) {
+        while (a.load(std::memory_order_acquire) < n) cpu_relax();
+    }
+
     void run_nodes(int n, const std::function<void(int)>* f, int ph = -1) {
         static const bool stats = std::getenv("SAGUARO_DS4_CPU_STATS") != nullptr;
         if (stats && ph >= 0) {   // (each job's own time, summed: the phase's work beside its wall time)
@@ -13522,63 +13572,109 @@ struct Model::Impl {
                     gg::mx_quant(x + (size_t) t * ldx, E, (void*) x_act(en, i));
                 }
         }
+        static const bool flow =
+            std::getenv("SAGUARO_DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_CPU_FLOW")) != 0;
+        const int J0 = ne * GB, J2 = ne * DB;
+        // step 0: entry (ord ? ord[j / GB] : j / GB)'s gate / up band j % GB over node X's rows, the SwiGLU and
+        // (band_q) its quantized h band into hq; step 2: entry (ord ? ord[j / DB] : j / DB)'s down band j % DB
+        auto step0 = [&](int X, int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+            const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
+            const void* ap[gg::kMxCpuMaxN];
+            float yg[gg::kMxCpuMaxN][RB], yu[gg::kMxCpuMaxN][RB];
+            float *gp[gg::kMxCpuMaxN], *up[gg::kMxCpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                ap[i] = x_act(en, i);
+                gp[i] = yg[i];
+                up[i] = yu[i];
+            }
+            // (part X's rows, from where they are: a copy's part on node X, or the file's)
+            gg::mx_rows(ent_part(l, en, 0, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, gp);
+            gg::mx_rows(ent_part(l, en, 1, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, up);
+            for (int i = 0; i < en.n; ++i) {
+                float* h = band_q ? yg[i] : c_xhd.data() + (size_t) (en.slot0 + i) * FF + r0;
+                for (int r = r0; r < r1; ++r) {
+                    float gv = yg[i][r - r0], uv = yu[i][r - r0];
+                    if (lim > 0.0f) {
+                        gv = std::min(gv, lim);
+                        uv = std::min(std::max(uv, -lim), lim);
+                    }
+                    h[r - r0] = gv / (1.0f + std::exp(-gv)) * uv;
+                }
+                if (band_q) gg::mx_quant_blocks(h, r0 / 32, r1 / 32, hq + (size_t) (en.slot0 + i) * ha, FF);
+            }
+        };
+        auto quant1 = [&](int j) {   // (!band_q only: the entry's h, whole, quantized into hq)
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j] : j)];
+            for (int i = 0; i < en.n; ++i)
+                gg::mx_quant(c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF, hq + (size_t) (en.slot0 + i) * ha);
+        };
+        auto step2 = [&](int X, int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
+            const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
+            const void* ap[gg::kMxCpuMaxN];
+            float* yp[gg::kMxCpuMaxN];
+            // each token's h copied to this job's stack first: read in place, a call of one or two experts - 40 jobs
+            // a node on the one row both nodes' gate/up jobs just wrote - took 200+ us a down job against 15 from
+            // the copy (2-socket Xeon, one expert: 0.67 -> 0.25 ms a call).  DS4_ACT_COPY=0: read in place
+            static const bool act_copy = std::getenv("SAGUARO_DS4_ACT_COPY") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_ACT_COPY")) != 0;
+            constexpr size_t kAct = 3072;
+            alignas(64) uint8_t abuf[gg::kMxCpuMaxN * kAct];
+            for (int i = 0; i < en.n; ++i) {
+                ap[i] = hq + (size_t) (en.slot0 + i) * ha;
+                if (act_copy && ha <= kAct) {
+                    std::memcpy(abuf + (size_t) i * kAct, ap[i], ha);
+                    ap[i] = abuf + (size_t) i * kAct;
+                }
+                yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + r0;
+            }
+            gg::mx_rows(ent_part(l, en, 2, X), dr, FF, r0 - X * Eh, r1 - X * Eh, ap, en.n, yp);
+        };
+        if (!flow || ne > kSlots || !band_q) {   // (the phases as two batches, as before)
+            std::function<void(int)> f[4];
+            for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step0(X, j); };
+            run_nodes(J0, f);
+            if (!band_q)
+                for (int j = 0; j < ne; ++j) quant1(j);
+            for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step2(X, j); };
+            run_nodes(J2, f);
+            return;
+        }
+        // (SAGUARO_DS4_LANE_LPT: the flow's ticket order is entry-major, and an entry of n tokens runs n
+        //  times a 1-token entry's job - a long job landing in the middle of the wave stretches the
+        //  batch's span while the workers around it run dry (the C8 shape line read 40/17/14/28
+        //  quartiles of the span against a 25-each ideal).  The longest jobs first - the entries by
+        //  their token count, the ties in their order - the same arithmetic, the same slots and sums
+        //  (the ord mechanism's own contract), the span the makespan of a better schedule.  On by
+        //  default, bit for bit; SAGUARO_DS4_LANE_LPT=0 the entry order as it was.  A lookahead's own
+        //  order keeps precedence: its early entries compute while their SSD reads land.)
+        int lpt[kSlots];
+        if (ord == nullptr && ne > 1 && ne <= kSlots) {
+            static const bool lpt_on = [] {
+                const char* v = saguaro_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
+        }
+        alignas(64) FlowCnt fc[kSlots];
+        for (int j = 0; j < ne; ++j) fc[j].gu.store(0, std::memory_order_relaxed);
         std::function<void(int)> f[4];
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
-                const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
-                const void* ap[gg::kMxCpuMaxN];
-                float yg[gg::kMxCpuMaxN][RB], yu[gg::kMxCpuMaxN][RB];
-                float *gp[gg::kMxCpuMaxN], *up[gg::kMxCpuMaxN];
-                for (int i = 0; i < en.n; ++i) {
-                    ap[i] = x_act(en, i);
-                    gp[i] = yg[i];
-                    up[i] = yu[i];
+                if (j < J0) {
+                    step0(X, j);
+                    fc[j / GB].gu.fetch_add(1, std::memory_order_release);
+                    return;
                 }
-                // (part X's rows, from where they are: a copy's part on node X, or the file's)
-                gg::mx_rows(ent_part(l, en, 0, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, gp);
-                gg::mx_rows(ent_part(l, en, 1, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, up);
-                for (int i = 0; i < en.n; ++i) {
-                    float* h = band_q ? yg[i] : c_xhd.data() + (size_t) (en.slot0 + i) * FF + r0;
-                    for (int r = r0; r < r1; ++r) {
-                        float gv = yg[i][r - r0], uv = yu[i][r - r0];
-                        if (lim > 0.0f) {
-                            gv = std::min(gv, lim);
-                            uv = std::min(std::max(uv, -lim), lim);
-                        }
-                        h[r - r0] = gv / (1.0f + std::exp(-gv)) * uv;
-                    }
-                    if (band_q) gg::mx_quant_blocks(h, r0 / 32, r1 / 32, hq + (size_t) (en.slot0 + i) * ha, FF);
-                }
+                j -= J0;   // (a down job: the entry's gate / up jobs all done, both nodes' bands in hq)
+                flow_until(fc[j / DB].gu, NH * GB);
+                step2(X, j);
             };
-        run_nodes(ne * GB, f);
-        if (!band_q)
-            for (const Ent& en : ents)
-                for (int i = 0; i < en.n; ++i)
-                    gg::mx_quant(c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF, hq + (size_t) (en.slot0 + i) * ha);
-        for (int X = 0; X < NH; ++X)
-            f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RB, r1 = std::min(X * Eh + Eh, r0 + RB);
-                const void* ap[gg::kMxCpuMaxN];
-                float* yp[gg::kMxCpuMaxN];
-                // each token's h copied to this job's stack first: read in place, a call of one or two experts - 40 jobs
-                // a node on the one row both nodes' gate/up jobs just wrote - took 200+ us a down job against 15 from
-                // the copy (2-socket Xeon, one expert: 0.67 -> 0.25 ms a call).  DS4_ACT_COPY=0: read in place
-                static const bool act_copy = std::getenv("SAGUARO_DS4_ACT_COPY") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_ACT_COPY")) != 0;
-                constexpr size_t kAct = 3072;
-                alignas(64) uint8_t abuf[gg::kMxCpuMaxN * kAct];
-                for (int i = 0; i < en.n; ++i) {
-                    ap[i] = hq + (size_t) (en.slot0 + i) * ha;
-                    if (act_copy && ha <= kAct) {
-                        std::memcpy(abuf + (size_t) i * kAct, ap[i], ha);
-                        ap[i] = abuf + (size_t) i * kAct;
-                    }
-                    yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + r0;
-                }
-                gg::mx_rows(ent_part(l, en, 2, X), dr, FF, r0 - X * Eh, r1 - X * Eh, ap, en.n, yp);
-            };
-        run_nodes(ne * DB, f);
+        run_nodes(J0 + J2, f);
     }
     // ... the low-bit ones (ds4_iq's types): as above, through ggml-cpu's dots (gg::iq_cpu_*) - each token's input
     // quantized once to the weight type's activation (Q8_K) in its c_xh row's bytes, then (h whole) its h the same
@@ -13647,40 +13743,112 @@ struct Model::Impl {
                     gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
                 }
         }
-        std::function<void(int)> f[4];
-        for (int X = 0; X < NH; ++X)
-            f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
-                const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
-                const void* ap[gg::kMxCpuMaxN];
-                float* hp[gg::kMxCpuMaxN];
-                for (int i = 0; i < en.n; ++i) {
-                    ap[i] = x_act(en, i);
-                    hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;   // (part X's rows of h)
-                }
-                // (part X's rows, from where they are: a copy's part on node X, or the file's - whole rows, so any
-                // block size of the type)
-                gg::iq_cpu_gate_up(fm, ent_part(l, en, 0, X), ent_part(l, en, 1, X), ap, en.n, hp,
-                                   r0 - X * FFh, r1 - X * FFh, lim);
-            };
-        run_nodes(ne * GB, f);
-        for (const Ent& en : ents)
+        static const bool flow =
+            std::getenv("SAGUARO_DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_CPU_FLOW")) != 0;
+        static const bool flow_check = flow && std::getenv("SAGUARO_DS4_CPU_FLOW_CHECK") != nullptr;
+        const int J0 = ne * GB, J2 = ne * DB;
+        // step 0: entry (ord ? ord[j / GB] : j / GB)'s gate / up band j % GB over node X's rows (part X's rows of
+        // h in c_xhd); step 1: entry (ord ? ord[j] : j)'s h quantized; step 2: its down band j % DB
+        auto step0 = [&](int X, int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+            const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
+            const void* ap[gg::kMxCpuMaxN];
+            float* hp[gg::kMxCpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                ap[i] = x_act(en, i);
+                hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;   // (part X's rows of h)
+            }
+            // (part X's rows, from where they are: a copy's part on node X, or the file's - whole rows, so any
+            // block size of the type)
+            gg::iq_cpu_gate_up(fm, ent_part(l, en, 0, X), ent_part(l, en, 1, X), ap, en.n, hp,
+                               r0 - X * FFh, r1 - X * FFh, lim);
+        };
+        auto step1 = [&](int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j] : j)];
             for (int i = 0; i < en.n; ++i)
                 gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
                                  aq + (size_t) (kWin + en.slot0 + i) * E * 4);
+        };
+        auto step2 = [&](int X, int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
+            const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
+            const void* hp[gg::kMxCpuMaxN];
+            float* yp[gg::kMxCpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
+                yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
+            }
+            gg::iq_cpu_down(fm, ent_part(l, en, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+        };
+        const auto run_steps = [&] {   // (the phases as two batches, as before: the serial quant the serve thread's)
+            std::function<void(int)> f[4];
+            for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step0(X, j); };
+            run_nodes(J0, f);
+            for (int j = 0; j < ne; ++j) step1(j);
+            for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step2(X, j); };
+            run_nodes(J2, f);
+        };
+        if (!flow || ne > kSlots) {
+            run_steps();
+            return;
+        }
+        // (SAGUARO_DS4_LANE_LPT: the flow's ticket order is entry-major, and an entry of n tokens runs n
+        //  times a 1-token entry's job - a long job landing in the middle of the wave stretches the
+        //  batch's span while the workers around it run dry (the C8 shape line read 40/17/14/28
+        //  quartiles of the span against a 25-each ideal).  The longest jobs first - the entries by
+        //  their token count, the ties in their order - the same arithmetic, the same slots and sums
+        //  (the ord mechanism's own contract), the span the makespan of a better schedule.  On by
+        //  default, bit for bit; SAGUARO_DS4_LANE_LPT=0 the entry order as it was.  A lookahead's own
+        //  order keeps precedence: its early entries compute while their SSD reads land.)
+        int lpt[kSlots];
+        if (ord == nullptr && ne > 1 && ne <= kSlots) {
+            static const bool lpt_on = [] {
+                const char* v = saguaro_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
+        }
+        alignas(64) FlowCnt fc[kSlots];
+        for (int j = 0; j < ne; ++j)
+            fc[j].gu.store(0, std::memory_order_relaxed), fc[j].q.store(0, std::memory_order_relaxed);
+        std::function<void(int)> f[4];
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
-                const void* hp[gg::kMxCpuMaxN];
-                float* yp[gg::kMxCpuMaxN];
-                for (int i = 0; i < en.n; ++i) {
-                    hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
-                    yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
+                if (j < J0) {
+                    step0(X, j);
+                    fc[j / GB].gu.fetch_add(1, std::memory_order_release);
+                    return;
                 }
-                gg::iq_cpu_down(fm, ent_part(l, en, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+                j -= J0;
+                if (j < ne) {   // (the entry's h quantized once, node 0's pool alone: the serial loop's one entry)
+                    if (X == 0) {
+                        flow_until(fc[j].gu, NH * GB);
+                        step1(j);
+                        fc[j].q.store(1, std::memory_order_release);
+                    }
+                    return;
+                }
+                j -= ne;   // (a down job: its entry's h quantized, which took its gate / up jobs all done)
+                flow_until(fc[j / DB].q, 1);
+                step2(X, j);
             };
-        run_nodes(ne * DB, f);
+        run_nodes(J0 + ne + J2, f);
+        if (flow_check) {   // (the flow's outputs against the steps', bit for bit - twice the time)
+            int rows = 0;
+            for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
+            const std::vector<float> y0(c_yd.begin(), c_yd.begin() + (size_t) rows * E);
+            run_steps();
+            const bool bad = std::memcmp(y0.data(), c_yd.data(), y0.size() * 4) != 0;
+            static std::atomic<long long> calls{0}, diffs{0};
+            if (bad) ++diffs;
+            const long long nc = ++calls;
+            if (nc % 256 == 0 || bad)
+                std::fprintf(stderr, "saguaro ds4: CPU flow check (iq): %lld calls, %lld differed\n", nc, diffs.load());
+        }
     }
 
     // ... a layer of both (MXFP4 gate / up over a low-bit down, or the other way round): each role as its kind above -
@@ -13730,62 +13898,134 @@ struct Model::Impl {
                 }
         }
         const size_t gr = gg::mx_row_bytes(E), dr = gg::mx_row_bytes(FF);
-        std::function<void(int)> f[4];
-        for (int X = 0; X < NH; ++X)
-            f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
-                const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
-                const void* ap[gg::kMxCpuMaxN];
-                float* hp[gg::kMxCpuMaxN];
-                for (int i = 0; i < en.n; ++i) {
-                    ap[i] = x_act(en, i);
-                    hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;   // (part X's rows of h)
-                }
-                if (!mx_gu) {
-                    gg::iq_cpu_gate_up(fm, ent_part(l, en, 0, X), ent_part(l, en, 1, X), ap, en.n, hp,
-                                       r0 - X * FFh, r1 - X * FFh, lim);
-                    return;
-                }
-                float yg[gg::kMxCpuMaxN][64], yu[gg::kMxCpuMaxN][64];   // (RB <= 64)
-                float *gp[gg::kMxCpuMaxN], *up[gg::kMxCpuMaxN];
-                for (int i = 0; i < en.n; ++i) gp[i] = yg[i], up[i] = yu[i];
-                gg::mx_rows(ent_part(l, en, 0, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, gp);
-                gg::mx_rows(ent_part(l, en, 1, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, up);
-                for (int i = 0; i < en.n; ++i)
-                    for (int r = r0; r < r1; ++r) {   // (cpu_experts_mx's swiglu)
-                        float gv = yg[i][r - r0], uv = yu[i][r - r0];
-                        if (lim > 0.0f) {
-                            gv = std::min(gv, lim);
-                            uv = std::min(std::max(uv, -lim), lim);
-                        }
-                        hp[i][r - X * FFh] = gv / (1.0f + std::exp(-gv)) * uv;
+        static const bool flow =
+            std::getenv("SAGUARO_DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_CPU_FLOW")) != 0;
+        static const bool flow_check = flow && std::getenv("SAGUARO_DS4_CPU_FLOW_CHECK") != nullptr;
+        const int J0 = ne * GB, J2 = ne * DB;
+        // step 0: entry (ord ? ord[j / GB] : j / GB)'s gate / up band j % GB over node X's rows (part X's rows of
+        // h in c_xhd); step 1: entry (ord ? ord[j] : j)'s h quantized; step 2: its down band j % DB
+        auto step0 = [&](int X, int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
+            const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
+            const void* ap[gg::kMxCpuMaxN];
+            float* hp[gg::kMxCpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                ap[i] = x_act(en, i);
+                hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;   // (part X's rows of h)
+            }
+            if (!mx_gu) {
+                gg::iq_cpu_gate_up(fm, ent_part(l, en, 0, X), ent_part(l, en, 1, X), ap, en.n, hp,
+                                   r0 - X * FFh, r1 - X * FFh, lim);
+                return;
+            }
+            float yg[gg::kMxCpuMaxN][64], yu[gg::kMxCpuMaxN][64];   // (RB <= 64)
+            float *gp[gg::kMxCpuMaxN], *up[gg::kMxCpuMaxN];
+            for (int i = 0; i < en.n; ++i) gp[i] = yg[i], up[i] = yu[i];
+            gg::mx_rows(ent_part(l, en, 0, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, gp);
+            gg::mx_rows(ent_part(l, en, 1, X), gr, E, r0 - X * FFh, r1 - X * FFh, ap, en.n, up);
+            for (int i = 0; i < en.n; ++i)
+                for (int r = r0; r < r1; ++r) {   // (cpu_experts_mx's swiglu)
+                    float gv = yg[i][r - r0], uv = yu[i][r - r0];
+                    if (lim > 0.0f) {
+                        gv = std::min(gv, lim);
+                        uv = std::min(std::max(uv, -lim), lim);
                     }
-            };
-        run_nodes(ne * GB, f);
-        for (const Ent& en : ents)
+                    hp[i][r - X * FFh] = gv / (1.0f + std::exp(-gv)) * uv;
+                }
+        };
+        auto step1 = [&](int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j] : j)];
             for (int i = 0; i < en.n; ++i) {
                 const float* h = c_xhd.data() + (size_t) (en.slot0 + i) * FF;
                 if (mx_gu) gg::iq_cpu_quant(fm.d_act, h, FF, h_act(en, i));
                 else gg::mx_quant(h, FF, h_act(en, i));
             }
+        };
+        auto step2 = [&](int X, int j) {
+            const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
+            const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
+            const void* hp[gg::kMxCpuMaxN];
+            float* yp[gg::kMxCpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                hp[i] = h_act(en, i);
+                yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
+            }
+            if (mx_gu) {
+                gg::iq_cpu_down(fm, ent_part(l, en, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+                return;
+            }
+            for (int i = 0; i < en.n; ++i) yp[i] += r0 - X * Eh;   // (mx_rows: y from row r0 on)
+            gg::mx_rows(ent_part(l, en, 2, X), dr, FF, r0 - X * Eh, r1 - X * Eh, hp, en.n, yp);
+        };
+        const auto run_steps = [&] {   // (the phases as two batches, as before: the serial quant the serve thread's)
+            std::function<void(int)> f[4];
+            for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step0(X, j); };
+            run_nodes(J0, f);
+            for (int j = 0; j < ne; ++j) step1(j);
+            for (int X = 0; X < NH; ++X) f[X] = [&, X](int j) { step2(X, j); };
+            run_nodes(J2, f);
+        };
+        if (!flow || ne > kSlots) {
+            run_steps();
+            return;
+        }
+        // (SAGUARO_DS4_LANE_LPT: the flow's ticket order is entry-major, and an entry of n tokens runs n
+        //  times a 1-token entry's job - a long job landing in the middle of the wave stretches the
+        //  batch's span while the workers around it run dry (the C8 shape line read 40/17/14/28
+        //  quartiles of the span against a 25-each ideal).  The longest jobs first - the entries by
+        //  their token count, the ties in their order - the same arithmetic, the same slots and sums
+        //  (the ord mechanism's own contract), the span the makespan of a better schedule.  On by
+        //  default, bit for bit; SAGUARO_DS4_LANE_LPT=0 the entry order as it was.  A lookahead's own
+        //  order keeps precedence: its early entries compute while their SSD reads land.)
+        int lpt[kSlots];
+        if (ord == nullptr && ne > 1 && ne <= kSlots) {
+            static const bool lpt_on = [] {
+                const char* v = saguaro_env("DS4_LANE_LPT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (lpt_on) {
+                for (int j = 0; j < ne; ++j) lpt[j] = j;
+                std::stable_sort(lpt, lpt + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt;
+            }
+        }
+        alignas(64) FlowCnt fc[kSlots];
+        for (int j = 0; j < ne; ++j)
+            fc[j].gu.store(0, std::memory_order_relaxed), fc[j].q.store(0, std::memory_order_relaxed);
+        std::function<void(int)> f[4];
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
-                const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
-                const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
-                const void* hp[gg::kMxCpuMaxN];
-                float* yp[gg::kMxCpuMaxN];
-                for (int i = 0; i < en.n; ++i) {
-                    hp[i] = h_act(en, i);
-                    yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
-                }
-                if (mx_gu) {
-                    gg::iq_cpu_down(fm, ent_part(l, en, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+                if (j < J0) {
+                    step0(X, j);
+                    fc[j / GB].gu.fetch_add(1, std::memory_order_release);
                     return;
                 }
-                for (int i = 0; i < en.n; ++i) yp[i] += r0 - X * Eh;   // (mx_rows: y from row r0 on)
-                gg::mx_rows(ent_part(l, en, 2, X), dr, FF, r0 - X * Eh, r1 - X * Eh, hp, en.n, yp);
+                j -= J0;
+                if (j < ne) {   // (the entry's h quantized once, node 0's pool alone: the serial loop's one entry)
+                    if (X == 0) {
+                        flow_until(fc[j].gu, NH * GB);
+                        step1(j);
+                        fc[j].q.store(1, std::memory_order_release);
+                    }
+                    return;
+                }
+                j -= ne;   // (a down job: its entry's h quantized, which took its gate / up jobs all done)
+                flow_until(fc[j / DB].q, 1);
+                step2(X, j);
             };
-        run_nodes(ne * DB, f);
+        run_nodes(J0 + ne + J2, f);
+        if (flow_check) {   // (the flow's outputs against the steps', bit for bit - twice the time)
+            int rows = 0;
+            for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
+            const std::vector<float> y0(c_yd.begin(), c_yd.begin() + (size_t) rows * E);
+            run_steps();
+            const bool bad = std::memcmp(y0.data(), c_yd.data(), y0.size() * 4) != 0;
+            static std::atomic<long long> calls{0}, diffs{0};
+            if (bad) ++diffs;
+            const long long nc = ++calls;
+            if (nc % 256 == 0 || bad)
+                std::fprintf(stderr, "saguaro ds4: CPU flow check (both): %lld calls, %lld differed\n", nc, diffs.load());
+        }
     }
 
     // DS4_CPU_STATS: the CPU lane's calls, entries, rows and each phase's time, printed with the profile's save
@@ -18831,21 +19071,33 @@ struct Model::Impl {
                 if (ahead_order && !ahead_for.empty() && ahead_for[(size_t) li] == next && ents.size() > 1 &&
                     ents.size() <= (size_t) (kWin * kPicks)) {
                     const uint8_t* fa = ahead_fl.data() + (size_t) li * 1024;
-                    int n = 0;
-                    for (int pass = 0; pass < 2; ++pass)
+                    int n = 0, n_early = 0;
+                    for (int pass = 0; pass < 2; ++pass) {
                         for (size_t q = 0; q < ents.size(); ++q) {
                             const int e = ents[q].e;
                             const bool early = !file_read(l, e) || (fa[e] & 8) != 0;
                             if (early == (pass == 0)) ord[n++] = (int) q;
                         }
-                    po = ord;
+                        if (pass == 0) n_early = n;   // (the early pass done: n is its count)
+                    }
+                    // (a batch all early or all late orders nothing - its ord is the identity - and an
+                    //  order passed at all, even the identity, holds the lane's longest-jobs-first sort
+                    //  off the batch, so a fully RAM-resident host, every entry early every layer, never
+                    //  ran that sort: pass the order only where it says something, a mix)
+                    if (n_early > 0 && n_early < (int) ents.size()) po = ord;
                 }
                 if (!ents.empty()) {
+                    const int64_t misses0 = store ? store->counts().misses.load(std::memory_order_relaxed) : 0;
                     const double tc = now_ms();
                     if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
+                    // (#1580: a RAM-store miss in the call's own time skews the sample - the CPU lane read from
+                    //  the SSD inside it, not from RAM; and a window's multi-token expert is not a 1-tok/expert
+                    //  sample either.  Both are out of the retiming's warm inputs.)
+                    if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
+                    if (T > 1 && nslots != (int) ents.size()) lt.warm = false;
                     const int D = g.dim;
                     for (int t = 0; t < T; ++t) {
                         bool any = false;
@@ -19027,6 +19279,16 @@ struct Model::Impl {
         return std::string(MAYA_VERSION) + " " + __DATE__ + " " + __TIME__ + " | " + o.pack + " | " + bus + " " +
                prop.name;
     }
+    // Scope cached "lane" / "one" verdicts by runtime mode (threads, RAM store / pinned store) so an
+    // uncached or differently configured run cannot poison subsequent decode sessions (#1561).
+    std::string lane_scope_key(int di) const {
+        std::string k = lane_dev_key(di);
+        if (o.cpu_threads > 0) k += " | t" + std::to_string(o.cpu_threads);
+        if (o.ssd_cache_gb != 0.0) {
+            k += " | store";
+        }
+        return k;
+    }
     void lane_put(const std::string& key, const std::string& vals) {
         if (!ln_file.empty())
             pcie::cal_put(ln_file, key, vals,
@@ -19066,7 +19328,7 @@ struct Model::Impl {
             const double room = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
             if (exp_b <= room) continue;   // (every expert of its layers fits)
             if (ln_force.empty() &&
-                pcie::baseline_lane_off(ln_force, pcie::cal_get(ln_file, lane_dev_key((int) di) + " | lane"))) continue;
+                pcie::baseline_lane_off(ln_force, pcie::cal_get(ln_file, lane_scope_key((int) di) + " | lane"))) continue;
             void* v = nullptr;
             if (cudaMalloc(&v, (size_t) D.slots * stride) != cudaSuccess) {   // (none: this GPU's CPU lane alone)
                 cudaGetLastError();
@@ -19346,7 +19608,6 @@ struct Model::Impl {
             ln_job.ab = -1;
         }
         lt.t0 = now_ms();
-        lt.warm = false;   // (lane_answer: no timing of a window's CPU lane)
         const LaneDev& D = ln_dev[(size_t) C.dev];
         // the window's distinct experts: (tokens, expert), in RAM ones the candidates
         std::vector<std::pair<int, int>> ex;   // (-tokens, expert)
@@ -19370,6 +19631,10 @@ struct Model::Impl {
                 a = b;
             }
         }
+        // Keep CPU-lane retiming symmetric with stream-lane retiming in speculative windows: when every pick is
+        // warm in RAM and single-token per expert (checked in serve_lane), lane_note updates C.cost.c under the
+        // same concurrent memory load as C.cost.p instead of racing loaded PCIe time against unloaded startup CPU time.
+        lt.warm = (n_cold == 0);
         std::sort(ex.begin(), ex.end());
         const pcie::Costs& k = C.cost;
         int ns = 0;
@@ -19479,7 +19744,7 @@ struct Model::Impl {
         bool off = true;   // (every class of its GPU off: the next start takes no slots there)
         for (const LaneCls& K : ln_cls)
             if (K.dev == C.dev && K.stream && pcie::verdicts_allow(K.ab[0].verdict, K.ab[1].verdict, K.cold)) off = false;
-        if (off && !ln_zc_all_live) lane_put(lane_dev_key(C.dev) + " | lane", "off");
+        if (off && !ln_zc_all_live) lane_put(lane_scope_key(C.dev) + " | lane", "off");
     }
 
     // decode's check over whole decode steps (#329): lane_ab times one layer's lanes, where the split wins - and the
@@ -19551,7 +19816,7 @@ struct Model::Impl {
             for (const LaneCls& C : ln_cls)
                 if (C.stream && std::find(seen.begin(), seen.end(), C.dev) == seen.end()) {
                     seen.push_back(C.dev);
-                    if (!ln_zc_all_live) lane_put(lane_dev_key(C.dev) + " | lane", "off");
+                    if (!ln_zc_all_live) lane_put(lane_scope_key(C.dev) + " | lane", "off");
                 }
         }
     }
@@ -19959,6 +20224,9 @@ struct Model::Impl {
         // the layers that stream; the GPUs none of whose layers do give their slots back (and the times file says so).
         // (DS4_STREAM=2, tests: the slots kept, nothing streams - the CPU lane alone with the experts' placement of a
         // start that streams, the baseline a streaming run's answers compare with bit for bit)
+        std::vector<char> dev_timed_ok(ln_dev.size(), 0);
+        for (const LaneCls& C : ln_cls)
+            if (C.cost.ok() && (size_t) C.dev < dev_timed_ok.size()) dev_timed_ok[(size_t) C.dev] = 1;
         for (const Layer& l : L) {
             const int ci = cls_of[(size_t) l.il];
             if (ci < 0 || !ln_cls[(size_t) ci].cost.ok() || hold) continue;
@@ -19973,7 +20241,10 @@ struct Model::Impl {
         for (size_t di = 0; di < ln_dev.size(); ++di) {
             LaneDev& D = ln_dev[di];
             if (D.vram == nullptr || hold) continue;
-            if (ln_force.empty() && !ln_zc_all_live) lane_put(lane_dev_key((int) di) + " | lane", D.on ? "on" : "off");
+            // (#1561: a device no class was timed on says nothing about its lane - an "off" from such a run
+            //  would stick onto the next start's policy)
+            if (ln_force.empty() && !ln_zc_all_live && (D.on || dev_timed_ok[di]))
+                lane_put(lane_scope_key((int) di) + " | lane", D.on ? "on" : "off");
             if (!D.on || D.direct) lane_free((int) di);
             n_on += D.on;
         }

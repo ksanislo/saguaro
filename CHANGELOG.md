@@ -49,6 +49,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **The same output, a faster prompt pass:** three kernel rewrites that are bitwise identical - the expert router picks
   from a sorted-per-lane list instead of rescanning every expert per pick, the prompt attention's scores table avoids
   shared-memory bank conflicts, and the 4-bit KV cache's prompt reads fetch wide aligned chunks instead of 2-byte ones.
+- **A wave of upstream (Project Maya) fixes and speedups, ported:** DeepSeek GGUF packs with experts in RAM decode faster (the CPU lane's
+  jobs wait per entry instead of on a barrier and the longest job takes the batch first; `SAGUARO_DS4_CPU_FLOW=0` goes back); the DS4
+  store's calibration and watchdog fixes (a RAM-store miss no longer skews lane timing, a `--ppl` or profile run can no longer flip the
+  host's lane policy for good, null guards, a shorter lock hold); Qwen4 chats whose `max_tokens` meets the thinking budget now get their
+  answer instead of empty output; Ling's sampled decode runs about 18 % faster for the same tokens; GLM's host event waits sleep instead
+  of burning a core per draft round; the loop guard's per-request work on long agent sessions drops from tens of ms to single digits with
+  `SAGUARO_LOOP_GUARD_MEMO=1` (off by default).
 
 ### Saguaro 1.3.6 (2026-12-11)
 

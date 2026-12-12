@@ -543,17 +543,24 @@ public:
     /// Returns the chunks given back.
     size_t watch() {
         const uint64_t av = cfg_.ram_avail ? cfg_.ram_avail() : ~uint64_t{0};
-        std::lock_guard<std::mutex> lk(mu_);
-        for (size_t k = 0; k < cls_.size(); ++k)   // (the reads that landed: a failed one's slot back)
-            for (int s = cls_[k].head; s >= 0;) {
-                const int nx = slots_[(size_t) s].next;
-                settle(s);
-                s = nx;
-            }
-        if (av == ~uint64_t{0}) return 0;
-        const size_t gave = av < cfg_.floor ? shrink((size_t) (cfg_.floor - av)) : 0;
-        for (size_t k = 0; k < cls_.size(); ++k)
-            cls_[k].grow_ok = av >= cfg_.floor && av >= ram_need((int) k, chunk_n((int) k) * cls_[k].bytes);
+        // (#1580: the chunks' anon_free goes on outside mu_ - the store mutex is not held over a free of up to
+        //  the chunk size; the settle pass and the shrink's bookkeeping stay under it)
+        std::vector<std::pair<uint8_t*, size_t>> to_free;
+        size_t gave = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t k = 0; k < cls_.size(); ++k)   // (the reads that landed: a failed one's slot back)
+                for (int s = cls_[k].head; s >= 0;) {
+                    const int nx = slots_[(size_t) s].next;
+                    settle(s);
+                    s = nx;
+                }
+            if (av == ~uint64_t{0}) return 0;
+            gave = av < cfg_.floor ? shrink((size_t) (cfg_.floor - av), to_free) : 0;
+            for (size_t k = 0; k < cls_.size(); ++k)
+                cls_[k].grow_ok = av >= cfg_.floor && av >= ram_need((int) k, chunk_n((int) k) * cls_[k].bytes);
+        }
+        for (const auto& ch : to_free) os::anon_free(ch.first, ch.second);
         return gave;
     }
 
@@ -811,8 +818,9 @@ private:
         fr.pop_back();
         return s;
     }
-    // chunks given back from the end until `want` bytes are (mu_ held); returns how many
-    size_t shrink(size_t want) {
+    // chunks detached from the end until `want` bytes are (mu_ held); the caller frees `to_free` outside mu_
+    // (#1580); returns how many
+    size_t shrink(size_t want, std::vector<std::pair<uint8_t*, size_t>>& to_free) {
         size_t done = 0, gave = 0;
         while (gave < want && !chunks_.empty()) {
             const Chunk ch = chunks_.back();
@@ -832,7 +840,7 @@ private:
                          c.free.end());
             c.slots -= nalloc_ - ch.first;
             for (size_t i = ch.first; i < nalloc_; ++i) slots_[i].base = nullptr;
-            os::anon_free(ch.p, ch.bytes);
+            to_free.push_back({ch.p, ch.bytes});
             chunks_.pop_back();
             nalloc_ = ch.first;
             alloc_ -= ch.bytes;

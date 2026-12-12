@@ -232,6 +232,15 @@ include/strata/kernels/q4_win.hpp; af804272d's shape).  The upstream commits are
 upstream code was read or copied - the kernels are this project's own, re-implemented from the intake survey's
 descriptions (REPORT-up-basalt-1211.md's Top 10 #7-#9).
 
+The 12-11 wave ports from Project Maya itself (mw00/project-maya - the project this fork is built on; MIT License,
+copyright notices kept unchanged in LICENSE, credited above): the DS4 GGUF-family CPU-lane flow (69a21668aa, with
+4a7b9d504e's longest-jobs-first half and f4dfb09448's look-ahead order fix; src/ds4/ds4_model.cu), the DS4
+lane-calibration and watchdog fixes (fce044666b's #1580 and 3164a6db2b's #1561; src/ds4/), the #1318 where()
+handshake diagnostics (2b59fc5825, 33f781d4c8, 6dc7b29d4e), the loop-guard memo (1c6718767f's #1142;
+serve/loop_guard.py), the answer-room reserve (bf6d03395f; serve/server.py), the GLM sleep-backoff event waits
+(open PR #1667's 1f103646ca, sleep-backoff half; src/core/glm_fast_state.hpp, src/core/glm_window.cu) and the Ling
+one-pass top-k (e0f2f25154's #1521; src/ling/ling_main.cu).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
 
 An agent's re-rendered reply (serve/qfn_engine.py's TurnReuse, serve/server.py's prepare): the serve-side
