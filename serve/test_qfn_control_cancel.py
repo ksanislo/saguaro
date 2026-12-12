@@ -40,7 +40,11 @@ class ControlCancelTest(unittest.TestCase):
         self.assertEqual(eng.sent, ["STOP"])       # once
 
     def test_no_stop_without_cancel(self):
-        eng = self._engine(["PP 256 4096 1 100.0", "DONE 0"])
+        # The read ends the way the engine ends it (PLAN-solo-loop-removal): DONE, then the BADM that returns the
+        # control generator - the engine prints it after every read's DONE (generate.cpp's slot-read path:
+        # "DONE 1 ...\nBADM <slot> 1").  "DONE 0" alone is a read still going: the solo mode that returned the
+        # generator at DONE is gone, so the script carries the terminator too.
+        eng = self._engine(["PP 256 4096 1 100.0", "DONE 0", "BADM 0 1"])
         for _ in eng._control(threading.Event(), lambda t: None):
             pass
         self.assertEqual(eng.sent, [])
