@@ -43,11 +43,12 @@ def vram_line(dev=0, kv_room=9_000_000_000_000, kv_ram_room=0, parked=0, kv=8_00
 class FakeEngine:
     """An engine as the server sees it: its INFO facts, its VRAM lines, its chat slots."""
 
-    def __init__(self, max_context=CTX, info=None, vram=None, multi=0, batch=0):
+    def __init__(self, max_context=CTX, info=None, vram=None, multi=0, batch=0, session_dir=None):
         self.max_context = max_context
         self.info = info if info is not None else {"kv_bytes_token": KBT, "kv_resident": 0}
         self.vram = vram if vram is not None else [gpu_map.parse(vram_line())]
         self.multi, self.batch = multi, batch
+        self.session_dir = session_dir            # (PLAN-context-panel-held: the engine's session folder, None: none)
         self.proc = SimpleNamespace(pid=4242)
         self.progress = None
         self.stat = None
@@ -63,6 +64,18 @@ class HoldingEngine(FakeEngine):
 
     def holds_conversation(self, conv_id):
         return conv_id in self.holds
+
+
+class NamingEngine(HoldingEngine):
+    """PLAN-context-panel-held: an engine that also names a released conversation's session file - the hook the
+    per-row page-cache measure keys on.  `files`: conversation id -> path."""
+
+    def __init__(self, files=None, **kw):
+        super().__init__(**kw)
+        self.files = files or {}
+
+    def conversation_session_file(self, conv_id):
+        return self.files.get(conv_id)
 
 
 def service(engine):
@@ -366,6 +379,119 @@ class HeldIdle(unittest.TestCase):
         self.assertIsNone(row["held"])
         self.assertNotIn("cache_vram_bytes", row)
         self.assertNotIn("cache_ram_bytes", row)
+
+
+class FileCacheRows(unittest.TestCase):
+    """PLAN-context-panel-held step 2: a released conversation whose session file is in the OS page cache shows as
+    "in RAM (file cache)" - in the PARKED colour, with its size, separately labelled from the engine's own park -
+    and is never counted against capacity (the OS can drop it).  A released row the measure says nothing about
+    reads "on disk"."""
+
+    def streaming(self, **kw):
+        return FakeEngine(multi=2, info={"kv_bytes_token": KBT, "kv_resident": 0},
+                          vram=[gpu_map.parse(vram_line(kv_room=1000 * CTX * KBT))], **kw)
+
+    def conv_row(self, engine, cid=7, ctx=2000):
+        svc = service(engine)
+        c = Conversation(cid, "openai", "hi there")
+        c.ctx, c.last_active = ctx, time.time()
+        svc.convs[c.key] = c
+        return svc, svc._convs_list(time.time())[0]
+
+    def test_the_row_names_the_cached_file(self):
+        """The released row the engine names a session file for, and the OS holds: state "file_cache" + its
+        resident bytes (the row's Cache column), and out of Used."""
+        from unittest import mock
+        path = str(ROOT / "scratch/a.session")
+        eng = NamingEngine(holds=(), files={7: path}, multi=2,
+                           info={"kv_bytes_token": KBT, "kv_resident": 0},
+                           vram=[gpu_map.parse(vram_line(kv_room=1000 * CTX * KBT))])
+        with mock.patch("serve.file_cache.resident_bytes", return_value=3 * KBT) as res:
+            _, row = self.conv_row(eng)
+        res.assert_called_once_with(path)
+        self.assertEqual(row["state"], "file_cache")
+        self.assertIs(row["held"], False)
+        self.assertEqual(row["cache_file_bytes"], 3 * KBT)
+        self.assertNotIn("cache_vram_bytes", row)
+
+    def test_the_row_reads_on_disk_without_the_file(self):
+        """The engine naming no session file for it (every engine today: the driver does not name them yet): the
+        row reads "on disk" - the data is on disk whether the OS also caches it or not."""
+        eng = NamingEngine(holds=(), files={}, multi=2,
+                           info={"kv_bytes_token": KBT, "kv_resident": 0},
+                           vram=[gpu_map.parse(vram_line(kv_room=1000 * CTX * KBT))])
+        _, row = self.conv_row(eng)
+        self.assertEqual(row["state"], "on_disk")
+        self.assertNotIn("cache_file_bytes", row)
+
+    def test_the_panel_shows_the_folder_and_free_is_untouched(self):
+        """The Context panel's file-cache tier: the session folder's resident bytes - and FREE untouched by them,
+        the OS holding the files counting off no capacity."""
+        import tempfile
+        from unittest import mock
+        scratch = ROOT / "scratch"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as d:
+            (Path(d) / "a.session").write_bytes(b"x" * 100)
+            eng = self.streaming(session_dir=d)
+            with mock.patch("serve.file_cache.resident_bytes", return_value=5 * KBT):
+                c = service(eng)._engine_context([{"state": "on_disk", "held": False, "context_used": 2000}])
+        self.assertEqual(c["file_cache"], {"bytes": 5 * KBT})
+        self.assertEqual(c["used"]["tokens"], 0)
+        self.assertEqual(c["free"], 2 * CTX)               # (the OS holds it; the capacity does not)
+
+    def test_no_session_folder_no_tier(self):
+        """An engine that keeps no session folder: nothing is measured, the panel says nothing about it."""
+        c = service(self.streaming())._engine_context([])
+        self.assertNotIn("file_cache", c)
+
+    def test_a_row_without_the_figure_keeps_the_136_reading(self):
+        """A released row built without the held figure (the legacy reading): out of Used either way."""
+        eng = self.streaming()
+        c = service(eng)._engine_context([{"state": "file_cache", "context_used": 2000,
+                                           "cache_file_bytes": 3 * KBT}])
+        self.assertEqual(c["used"]["tokens"], 0)
+        self.assertEqual(c["free"], 2 * CTX)
+
+
+class FileCacheModule(unittest.TestCase):
+    """serve/file_cache.py itself: the folder probe measures the session files only (the .tmp strays and the old
+    q36 saves are not conversations), caches the figure a few seconds, and the primitive never raises."""
+
+    def setUp(self):
+        self.scratch = ROOT / "scratch"
+        self.scratch.mkdir(exist_ok=True)
+
+    def test_the_probe_measures_the_session_files_only_and_caches(self):
+        import tempfile
+        from unittest import mock
+        from serve import file_cache
+        with tempfile.TemporaryDirectory(dir=self.scratch) as d:
+            for name in ("a.session", "b.sessionlog", "c.tmp", "d.q36log"):
+                (Path(d) / name).write_bytes(b"x" * 10)
+            (Path(d) / "sub").mkdir()
+            probe = file_cache.FolderProbe()
+            with mock.patch.object(file_cache, "resident_bytes", return_value=100) as res:
+                self.assertEqual(probe.resident_bytes(d), 200)     # (the two session files; the rest not conversations)
+                self.assertEqual(sorted(Path(c.args[0]).name for c in res.call_args_list),
+                                 ["a.session", "b.sessionlog"])
+                self.assertEqual(probe.resident_bytes(d), 200)     # (cached a few seconds: no new measure)
+                self.assertEqual(res.call_count, 2)
+
+    def test_the_primitive_returns_a_figure_or_nothing(self):
+        import tempfile
+        from serve import file_cache
+        with tempfile.TemporaryDirectory(dir=self.scratch) as d:
+            p = Path(d) / "a.session"
+            p.write_bytes(b"x" * 8192)
+            r = file_cache.resident_bytes(str(p))
+            if sys.platform == "linux":
+                self.assertIsInstance(r, int)                    # (0 on a filesystem whose cache mincore cannot
+                self.assertGreaterEqual(r, 0)                    #  see - ZFS's ARC - and the file's size at most)
+                self.assertLessEqual(r, p.stat().st_size)
+            else:
+                self.assertIsNone(r)                             # (Mac/Windows: omitted)
+            self.assertIsNone(file_cache.resident_bytes(str(Path(d) / "gone.session")))
 
 
 if __name__ == "__main__":

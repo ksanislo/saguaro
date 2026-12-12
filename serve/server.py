@@ -78,7 +78,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import ds4_vision, gpu_map, hy4_vision, logctx, loop_guard, mm3_vision, model_api, model_pull, models, savings, turbo_live, turn_record  # noqa: E402
+from serve import ds4_vision, file_cache, gpu_map, hy4_vision, logctx, loop_guard, mm3_vision, model_api, model_pull, models, savings, turbo_live, turn_record  # noqa: E402
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 #                                                          (hy4_vision.Vision is an mm3_vision.Vision)
@@ -287,11 +287,13 @@ IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
 CTX_SLACK = 8               # `saguaro-glm --serve` rejects prompt + max_new + 8 > context: keep the same margin here
-# PLAN-context-panel-idle: the conversation-row states that are not what the engine holds now - an idle row the
-# engine parked or saved on disk and gave its K/V back (the panel counts neither in Used).  "on_disk" is a state
-# no row carries today (RequestStat.view returns only writing/reading/waiting, _convs_list only adds "idle");
-# it stays as the forward-compat name, here once so the two lists cannot drift apart
-NOT_HELD_NOW = ("idle", "on_disk")
+# PLAN-context-panel-idle: the conversation-row states that are not what the engine holds now - a released row it
+# parked or saved on disk and gave its K/V back (the panel counts neither in Used).  PLAN-context-panel-held: the
+# rows carry an explicit `held` figure now, and these states are the fallback for rows built without it (an "idle"
+# row without the figure reads as 1.3.6 did - not held).  "file_cache": a released row whose session file the OS
+# page cache holds; "on_disk": a released row whose data sits on disk (the engine's own park is neither - the
+# PARKED figures are the engine's)
+NOT_HELD_NOW = ("idle", "on_disk", "file_cache")
 TEXT_FILE_MIN, TEXT_FILE_MAX = 512 * 1024, 16 * 1024 * 1024
 # F2: after a start that failed (the card held by another program, a GPU that fell off the bus), no request tries to
 # start the engine again for this long - it gets the 503 with the reason instead - and after it a request does.
@@ -6193,6 +6195,39 @@ class Service:
         except Exception:                                    # noqa: BLE001
             return None
 
+    def _conv_file_cache(self, c: Conversation):
+        """PLAN-context-panel-held step 2: how many bytes of this released conversation's session file the OS page
+        cache holds now (serve/file_cache.py, mincore).  None when the engine names no file for it, the measure
+        cannot run here (Mac/Windows), or it says nothing - the row then reads "on disk".  A figure, never the
+        metrics' end: an engine that raises reads as None."""
+        where = getattr(self.engine, "conversation_session_file", None)
+        if not callable(where):
+            return None
+        try:
+            path = where(c.id)
+        except Exception:                                    # noqa: BLE001
+            return None
+        if not path:
+            return None
+        return file_cache.resident_bytes(str(path))
+
+    def _session_file_cache(self):
+        """PLAN-context-panel-held step 2: the saved conversations' folder - how many bytes of its session files
+        the OS page cache holds now (the folder's figure, cached a few seconds; serve/file_cache.py).  The panel
+        shows it as "in RAM (file cache)": the OS holds that context in RAM - a restore reads it from there -
+        separately labelled from the engine's own park, and never counted against capacity: the OS can drop any
+        of it.  None when the engine keeps no session folder or the measure says nothing here (Mac/Windows)."""
+        sdir = getattr(self.engine, "session_dir", None)
+        if not sdir:
+            return None
+        probe = getattr(self, "_file_cache_probe", None)
+        if probe is None:
+            probe = self._file_cache_probe = file_cache.FolderProbe()
+        try:
+            return probe.resident_bytes(str(sdir))
+        except Exception:                                    # noqa: BLE001 - a figure, never the metrics' end
+            return None
+
     def _convs_list(self, now) -> list:
         """(status_lock held) /metrics' live.conversations: one entry per conversation - the ones with a turn queued
         or in the engine first (their `turn` holds the per-request fields a row showed today), the idle ones after,
@@ -6260,6 +6295,18 @@ class Service:
             if kbt and e.get("held", e.get("state") not in NOT_HELD_NOW):
                 e["cache_vram_bytes"] = int(min(used, win) * kbt) if stream else int(used * kbt)
                 e["cache_ram_bytes"] = int(max(0, used - win) * kbt) if stream else 0
+            # PLAN-context-panel-held step 2: a released row says where its context sits now - its session file
+            # in the OS page cache ("in RAM (file cache)": the OS holds it, the next turn reads it back from
+            # there, no drive) or on disk.  The engine identifies the conversation's session file when it can
+            # (conversation_session_file); without the figure the row reads "on disk" - the data is on disk
+            # whether the OS also caches it or not, and the panel never claims what it cannot measure
+            if e["state"] == "idle" and e.get("held") is False:
+                fc = self._conv_file_cache(c)
+                if fc:
+                    e["state"] = "file_cache"
+                    e["cache_file_bytes"] = fc
+                else:
+                    e["state"] = "on_disk"
             # PLAN-conv-titles step 4: keep the session's summary of this conversation current while its row is
             # in the cache - its turns, its context and where its cache sits (VRAM / RAM).  When the row leaves
             # the cache the summary keeps these last figures: the expanded session row lists them
@@ -6336,7 +6383,10 @@ class Service:
         than the engine says.  PARKED is the engine's own figures: `parked=` bytes, `parked_tok=` positions
         (PLAN-context-panel-idle: never derived from bytes / kv_bytes_token - a parked image carries checkpoints
         and n-gram state beside its K/V, which over-stated mortar's park by a third), `parked_n=` the count; a
-        conversation saved on disk is in neither.
+        conversation saved on disk is in neither.  FILE CACHE (PLAN-context-panel-held) is the saved conversations'
+        session files in the OS page cache - the OS holds them in RAM, a restore reads them from there; separately
+        labelled from PARKED and never counted against capacity (the OS can drop them), and absent when there is
+        nothing to measure (no session folder, Mac/Windows).
         Capacity is the BINDING limit: the engine's positions (max_context x its chat slots: QFN's --batch 8, MiniMax's
         --parallel 2, ...) or its live K/V budgets - (kv_room + kv_ram_room) / kv_bytes_token, its re-reported VRAM
         lines' fields; an engine without RAM streaming has no kv_ram_room and is VRAM only - whichever is smaller.
@@ -6377,10 +6427,10 @@ class Service:
             # PLAN-context-panel-held: a row the engine holds now counts - a turn in a slot, or an idle row whose
             # slot it has not given back (BIDLE).  The rows built without the figure keep the 1.3.6 reading: the
             # state not in NOT_HELD_NOW (PLAN-context-panel-idle: an idle row the engine let go is not held)
-            held = e.get("held")
-            if held is None:
-                held = e.get("state") not in NOT_HELD_NOW
-            if not held:
+            is_held = e.get("held")
+            if is_held is None:
+                is_held = e.get("state") not in NOT_HELD_NOW
+            if not is_held:
                 continue                                   # (not what the engine holds now)
             n = int(e.get("context_used") or 0)
             used += n
@@ -6400,6 +6450,8 @@ class Service:
             used = int(used * keep)
             vram_pos = int(vram_pos * keep)
             ram_pos = used - vram_pos                       # (one floor: the split still sums to used)
+        fc_bytes = self._session_file_cache()               # (PLAN-context-panel-held: the OS page cache's share
+        #  of the saved conversations' folder - None where there is nothing to measure)
         return {"capacity": {"tokens": cap, "kind": kind, "which": which, "slots": slots,
                              "max_context": max_ctx, "positional": pos_cap, "memory": mem_cap,
                              "kv_room": kv_room, "kv_ram_room": kv_ram_room},
@@ -6408,6 +6460,11 @@ class Service:
                 "parked": {"bytes": parked, **({"tokens": parked_tok} if parked and parked_tok is not None else {}),
                            **({"conversations": parked_n} if parked_n is not None else {}),
                            **({"budget_bytes": park_budget} if park_budget is not None else {})},
+                # PLAN-context-panel-held: the saved conversations' session files in the OS page cache - the OS
+                # holds that context in RAM (a restore reads it from there), separately labelled from the engine's
+                # own park, and never counted against capacity (the OS can drop it any moment).  Absent when
+                # there is nothing to measure (no session folder, Mac/Windows)
+                **({"file_cache": {"bytes": fc_bytes}} if fc_bytes is not None else {}),
                 # (the bar's FREE: the engine's parked positions count off the capacity when it reports them -
                 #  an engine that does not say has nothing counted off, never the bytes' derived estimate)
                 "free": max(0, cap - used - (parked_tok or 0)),

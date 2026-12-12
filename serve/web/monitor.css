@@ -151,7 +151,9 @@
 /* every colour also on .sw.x: the legend swatches are <i class="sw c-vram">, and the base .sw rule (below, in
    the legend block) sits after these at equal specificity - unprefixed, it would grey every new swatch out */
 .c-vram, .sw.c-vram { background: var(--st-accent); } .c-ram, .sw.c-ram { background: var(--st-info); }
-.c-parked, .sw.c-parked { background: var(--st-warn); } .c-free, .sw.c-free { background: transparent; }
+/* PLAN-context-panel-held: the file-cache tier wears the PARKED colour - it is context out of the engine's slots
+   the OS holds in RAM, beside the engine's own park, counted off nothing */
+.c-parked, .sw.c-parked, .c-filecache, .sw.c-filecache { background: var(--st-warn); } .c-free, .sw.c-free { background: transparent; }
 .c-reused, .sw.c-reused { background: var(--st-accent); } .c-fresh, .sw.c-fresh { background: var(--st-info); }
 .c-written, .sw.c-written { background: var(--st-ok); }
 .lgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
