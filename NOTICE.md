@@ -241,6 +241,13 @@ serve/loop_guard.py), the answer-room reserve (bf6d03395f; serve/server.py), the
 (open PR #1667's 1f103646ca, sleep-backoff half; src/core/glm_fast_state.hpp, src/core/glm_window.cu) and the Ling
 one-pass top-k (e0f2f25154's #1521; src/ling/ling_main.cu).
 
+Turing fused prompt experts (engines/qfn/src/prefill/moe_fused_iq.cu): the sm_75 fused prompt-expert kernels - the
+Turing format set and pair check (kT75Formats, t75_setup, t75_pair_ok, t75_ww), the PR 9285 down-projection kernels
+(IQ3_S, IQ4_XS, Q4_K, Q5_K, Q6_K) and the PR 9283 W8 warp-specialized form (behind SAGUARO_PF_FUSED_W8) - are ported
+from Strata's src/prefill/moe_fused_iq.cu (MIT License, Copyright (c) 2026 Strata contributors -
+https://github.com/Niko1221/Strata, PRs #9285 and #9283). The port is itself a clean-room implementation informed by
+Strata's kernels; the source and the PRs are named in the port's commits (the file's inline comments mark the 9285 parts).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
 
 An agent's re-rendered reply (serve/qfn_engine.py's TurnReuse, serve/server.py's prepare): the serve-side

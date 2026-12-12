@@ -56,6 +56,14 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   answer instead of empty output; Ling's sampled decode runs about 18 % faster for the same tokens; GLM's host event waits sleep instead
   of burning a core per draft round; the loop guard's per-request work on long agent sessions drops from tens of ms to single digits with
   `SAGUARO_LOOP_GUARD_MEMO=1` (off by default).
+- **T4: the prompt's experts can run on the fused int8 kernels** (`SAGUARO_PF_FUSED_SM75`, off): on a 7.5 card the
+  Qwen4 / Flash-Next prompt's gate/up and down projections take a dedicated Turing kernel instead of the MMQ path. The
+  Qwen4 packs' downs are covered too, so with the opt-in all of a Qwen4 layer's experts fuse (its IQ3_S / IQ4_XS / Q4_K
+  / Q5_K / Q6_K downs; `SAGUARO_PF_FUSED_SM75_DN`, on, `0` rolls those downs back).  `SAGUARO_PF_FUSED_W8=1` (off) runs
+  a Turing card's gate/up and down launches in a warp-specialized form instead - producer warps decode the weights to
+  int8 in shared memory while consumer warps run the same int8 products, bit-identical to the plain form and a few
+  percent faster (Strata PR #9283, measured on their Quadro RTX 6000); other cards ignore it.  The card A/B is owed,
+  and with the switches off nothing changes.
 
 ### Saguaro 1.3.6 (2026-12-11)
 

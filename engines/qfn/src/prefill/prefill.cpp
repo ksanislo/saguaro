@@ -1,5 +1,6 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/core/capture_lock.hpp"
+#include "strata/core/emulate.hpp"   // cc_major_of / cc_minor_of (SAGUARO_EMULATE_CC), as the fused kernels' dev_info() reads the card
 #include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #if defined(SAGUARO_HAVE_DFLASH2)
@@ -1503,6 +1504,30 @@ const MmqPlan& mmq_plan() {
             }
             std::fprintf(stderr, "saguaro: prompt MMQ sorts the full expert groups (SAGUARO_MMQ_GROUP_SORT=1): %lld of %lld "
                                  "layers\n", (long long) ns, (long long) layers);
+        }
+        // Turing (SAGUARO_PF_FUSED_SM75): which layers the fused int8 kernels take at start - the card A/B's readout.
+        // Only with the switch on (the feature OFF stays the silent it was before the port - the review's F-4) and only
+        // on a 7.5 card with a native pack; the compute capability is the one dev_info() acts on, SAGUARO_EMULATE_CC
+        // counting (an emulated-CC run sets the kernels up, so it prints too).  The count is the layers the native
+        // kernels cover and that are not Hadamard-folded (a folded layer takes MMQ, the fused kernels do not rotate)
+        static const bool t75_card = [] {
+            const char* v = std::getenv("SAGUARO_PF_FUSED_SM75");
+            if (v == nullptr || v[0] != '1') return false;
+            int dev = 0, major = 0, minor = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) return false;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+            return strata::cc_major_of(major) == 7 && strata::cc_minor_of(minor) == 5;
+        }();
+        if (t75_card && lay.native) {
+            int64_t nf = 0;
+            for (int64_t l = 0; l < layers; ++l) {
+                const auto& f = lay.fmt[(size_t) l];
+                if (f.had_gu || f.had_d) continue;
+                if (fused::native_supported(f.gu_type, f.d_type)) ++nf;
+            }
+            std::fprintf(stderr, "saguaro: prompt experts: %lld of %lld layers on the fused int8 kernels (the rest MMQ / FP16)\n",
+                         (long long) nf, (long long) layers);
         }
         return p;
     }();
