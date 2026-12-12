@@ -2768,11 +2768,26 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
     if (chunked && T >= 64) {
         // the chunked prefix + the recurrence over the tail (< 64 tokens), then the out norm over all of T
         const int64_t T64 = T - T % 64;
-        gdn_chunk_recurrence(state, h, gate, beta, y, T64, stream);
-        if (T > T64)
-            gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(
-                state, h + T64 * C, gate + T64 * HV, beta + T64 * HV, y + T64 * (size_t) HV * S, T - T64);
-        gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
+        if (gdn_chunk_recurrence(state, h, gate, beta, y, T64, stream)) {
+            if (T > T64)
+                gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(
+                    state, h + T64 * C, gate + T64 * HV, beta + T64 * HV, y + T64 * (size_t) HV * S, T - T64);
+            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
+        } else {
+            // upstream-bugs-1211 (Basalt's error-exit class, a5b22d996): the chunked path RETURNED its failure
+            // (its workspace's allocation, or a launch the device refused - the reason is printed there, naming
+            // the stage and the driver's code) instead of ending the process: this runs on a layer split's
+            // per-request stage threads, where one card's refusal used to take the whole engine with it.  The
+            // plain recurrence runs the whole T in its place - the default path's own kernel, no workspace of
+            // its own, from the state the failed call left (it returns before the first state write in every
+            // reachable case: the allocation and the gate refuse before any launch, and a refused launch of
+            // the stateful kernels leaves the earlier ones' scratch, not the state).  The realistic failure -
+            // the workspace's allocation on a full card - now costs the chunked path, not the request; a
+            // context a failure did poison refuses the fallback's launches too and the check below ends the
+            // engine as it always did.
+            gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
+            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
+        }
     } else if (warp_rec) {
         // =2: the 4-accumulator chain split on the pipelined structure (FP32-level, not bit-exact);
         // =1: the sync-free bit-exact warp reduction (measured slower - kept as the bitwise control)

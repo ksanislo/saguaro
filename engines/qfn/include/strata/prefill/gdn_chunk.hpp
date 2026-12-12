@@ -120,7 +120,12 @@ int gdn_chunk_cc();
 ///
 /// FP32-level, not bit-exact against the recurrence: the same recurrence in a different summation order.
 /// Scratch (A, P and the cumsum) is a grow-only static workspace, segmented so a 32k prompt does not size it.
-void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
+///
+/// Returns false when the call could not run - its workspace's allocation failed, or the device refused a
+/// launch (the reason is printed, naming the stage and the driver's code) - instead of ending the process:
+/// this runs on a layer split's per-request stage thread, where one card's refusal used to take the engine
+/// with it (upstream-bugs-1211, Basalt's error-exit class).  The caller falls back to the plain recurrence.
+bool gdn_chunk_recurrence(float* state, const float* h, const float* gate, const float* beta, float* oc,
                           int64_t T, void* stream);
 
 }  // namespace strata::prefill

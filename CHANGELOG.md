@@ -19,6 +19,15 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.7 (unreleased)
+
+- **Fixed: a full card, a missing Python package or a drafter on the wrong card could end the engine instead of one request** - a
+  layer split's later card keeps a priced workspace for the windows it captures on first use and refuses at start, naming the card
+  and what makes room, when the reserve leaves no expert slot (SAGUARO_SPLIT_POSTCACHE_MIB); the chunked GDN read on a split's
+  stage thread returns its failure and the plain recurrence answers the request instead; the start names the Python package the
+  model's tokenizer could not import, with the install line; and the DFlash2/DMTP drafters load on SAGUARO_PRIMARY_DEVICE, not
+  device 0 (Strata #9240).
+
 ### Saguaro 1.3.6 (2026-12-11)
 
 - **Fixed: the loop guard no longer cuts a correct repeated answer out of the prompt.** A chat that asked the same thing three times had its answers left out - a paragraph the model wrote in three of its answers is what a loop looks like, so the collapse cut them and the questions went out with no answers between them, and the model answered the wrong one (wrong-1796997655, wrong-1796988770). A paragraph written again under a user turn whose text an earlier turn carrying it also had is the user asking the same thing and the model answering again - not a loop, it stays; and a cut never leaves a question without its answer: the first answer of a turn that asked something which the cuts would take away whole stays, text and all. Real loops are still cut - a paragraph repeated inside one answer, repeated answers to different or empty user turns, repeated tool rounds (`serve/test_loop_guard.py`'s RepeatedQuestions pins both sides).

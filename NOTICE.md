@@ -183,5 +183,28 @@ still blocks on, waiting out a kill TerminateProcess refused on a child stuck in
 second engine beside one that has not ended) port the idea of Project Basalt's fixes (jesdga95/basalt, commits
 720f7f35c and c9b7991e5; MIT License, Copyright (c) 2026 Jesús Gulfo -
 https://github.com/jesdga95/basalt): the shapes were re-implemented for this tree's drivers, no code copied.
+A layer split's later cards price their post-cache workspace as its own line and refuse at start when it leaves no
+room for a single expert slot (engines/qfn's src/program/generate.cpp, SAGUARO_SPLIT_POSTCACHE_MIB), following
+Basalt's StagePostCache split-budget work (jesdga95/basalt dd152e485 / d1ce85075 - the later stages' post-cache
+allocations priced from exact sizing instead of filling the card to the reserve and failing after model load;
+MIT License, Copyright (c) 2026 Jesús Gulfo).
+
+The chunked GDN prompt recurrence (engines/qfn's src/prefill/gdn_chunk.cu) returns its failure - a workspace
+allocation or a refused launch - to the caller, which falls back to the plain recurrence, instead of exiting the
+process on a layer split's per-request stage threads, following Basalt's error-exit class (jesdga95/basalt
+a5b22d996 - the prompt path's exits become error returns so the server reports the failed request and keeps
+serving; MIT License, Copyright (c) 2026 Jesús Gulfo).
+
+The server's start names the Python package the model's tokenizer could not import (serve/server.py's load, the
+failed page and the /health error carry "the model's tokenizer needs a Python package this start lacks
+(No module named 'regex'); install it - for a missing 'regex': pip install regex"), following Basalt's
+tokenizer-package check (jesdga95/basalt 5c135698f - the tokenizer's packages fail the model's checks, not the
+first request; MIT License, Copyright (c) 2026 Jesús Gulfo).
+
+Qwen3.8-Flash-Next's DFlash2 and DMTP drafters load on SAGUARO_PRIMARY_DEVICE, not device 0
+(engines/qfn's src/program/generate.cpp), following Strata PR #9240 (Stickman803 - on a host whose primary is
+not device 0 the drafter would otherwise read the verifier's taps across devices, an access violation right
+after the first verify window; MIT License, Copyright (c) the Strata contributors -
+https://github.com/Niko1221/Strata).
 
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
