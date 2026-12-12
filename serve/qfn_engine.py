@@ -2018,9 +2018,11 @@ class StrataEngine:
 
     def _control(self, cancel, on_token, stop_when=None, on_quiet=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
-        for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
-        true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
-        quiet for half a second: between two PP lines of a read whose chunks take longer than that."""
+        for each `T`; at DONE it records the figures and goes on, returning ("badm", continues, why) at BADM (the
+        admission's verdict, the line after the DONE) or ("queued", True) at BQ 1 (SAGUARO_SLOT_ADMIT: the read goes
+        on beside the slots).  `stop_when()` true sends STOP once (the request is then read to its DONE).  `on_quiet()`
+        runs whenever the engine has been quiet for half a second: between two PP lines of a read whose chunks take
+        longer than that."""
         stopped = False
         beat = time.monotonic()
         while True:
@@ -2303,8 +2305,8 @@ class StrataEngine:
             self.waiting += 1
             self.wait_lens.append(entry)
         beat = time.monotonic()
-        behind = False                                  # PLAN-room-wait-bound: an elder waits for the main context
-                                                        #  and this request is not it: it waits behind the elder
+        behind = False                                  # PLAN-room-wait-bound: an elder waits for room and this
+                                                        #  request is not it: it waits behind the elder
         try:
             while True:
                 deadline = getattr(cancel, "_strata_queue_deadline", None)
@@ -2375,7 +2377,7 @@ class StrataEngine:
 
     def _shorter_waiting(self, plen: int) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
-        (PLAN-room-wait-bound: one waiting behind an elder for the main context is not - it cannot go on anyway.)"""
+        (PLAN-room-wait-bound: one waiting behind an elder for room is not - it cannot go on anyway.)"""
         with self.slot_cv:
             def going_on(e):
                 return not (self.room_elders and len(e) > 3 and e[3] not in self.room_elders)
@@ -2404,7 +2406,6 @@ class StrataEngine:
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
-        carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         ok = yield from self._take_control(cancel, len(prompt), new=True)
         if not ok:
             return
@@ -2441,8 +2442,8 @@ class StrataEngine:
                             if deadline is not None and time.monotonic() >= deadline:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             with self.slot_cv:
-                                # PLAN-room-wait-bound: an elder waits for the main context and this request is not
-                                # it - a request that has not started waits behind the elder, even with a slot free
+                                # PLAN-room-wait-bound: an elder waits for room and this request is not it - a
+                                #  request that has not started waits behind the elder, even with a slot free
                                 behind = bool(self.room_elders) and cancel not in self.room_elders
                                 slot = None if behind else self.pick_slot(prompt)
                                 if slot is not None:
@@ -2726,8 +2727,6 @@ class StrataEngine:
                     bdone_in = True
             if reused0 is not None and isinstance(self.last, dict):
                 self.last = {**self.last, "reused": reused0}
-            if carry and isinstance(self.last, dict):
-                self.last = add_carry(carry, self.last)
             self._room_elder_leave(cancel)             # PLAN-room-wait-bound: whatever ended it, the requests
             #                                          waiting behind it go on
             if holding:
@@ -2829,8 +2828,8 @@ class StrataEngine:
         if cancel.is_set() or left <= 0:
             raise_bad_finish("ram" if why == "ram" else "vram")
         ctx = getattr(self, "max_context", 0)
-        if plen and 0 < ctx and plen + left > ctx:      # PLAN-room-wait-bound: it can never be answered, even in
-            raise ContextTooLong(                       #  the main context alone - waiting for room cannot help
+        if plen and 0 < ctx and plen + left > ctx:      # PLAN-room-wait-bound: it can never be answered - waiting
+            raise ContextTooLong(                       #  for a slot cannot help (it does not fit even alone)
                 f"maximum context length is {ctx:,} tokens; this conversation's prompt ({plen:,} tokens) and the "
                 f"{left:,} tokens still allowed do not fit it even alone, so waiting for a slot cannot answer it; "
                 "requests are never truncated")
@@ -4657,22 +4656,4 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
 # Windows names that open a device whatever their extension or folder (Microsoft, "Naming Files, Paths, and Namespaces")
 _WIN_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$", *(f"com{i}" for i in "123456789\u00b9\u00b2\u00b3"),
                 *(f"lpt{i}" for i in "123456789\u00b9\u00b2\u00b3")}
-def carry_leg(carry: dict, leg: dict) -> None:
-    """#1869: a request that decoded in a batch slot and went back to the solo path ends with the solo path's DONE, which
-    replaces the engine's figures: keep the slot leg's decode time, tokens and prompt figures to add to it."""
-    carry["decode_ms"] = carry.get("decode_ms", 0.0) + float(leg.get("decode_ms") or 0.0)
-    carry["generated"] = carry.get("generated", 0) + int(leg.get("generated") or 0)
-    carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
-    if leg.get("prompt_read") is not None:
-        carry.setdefault("prompt_read", int(leg["prompt_read"]))
-
-def add_carry(carry: dict, last: dict) -> dict:
-    """The request's totals: the earlier legs' decode time and tokens plus the final one's; the prompt figures of the leg
-    that read the prompt (the solo continuation reads next to nothing)."""
-    out = {**last, "decode_ms": float(last.get("decode_ms") or 0.0) + carry.get("decode_ms", 0.0),
-           "generated": int(last.get("generated") or 0) + carry.get("generated", 0),
-           "prompt_ms": max(float(last.get("prompt_ms") or 0.0), carry.get("prompt_ms", 0.0))}
-    if "prompt_read" in carry:
-        out["prompt_read"] = carry["prompt_read"]
-    return out
 
