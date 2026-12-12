@@ -421,8 +421,16 @@ class EngineRemembers(unittest.TestCase):
         try:
             engine.turns.remember([1, 2], [3], 0, [{"role": "user", "content": "hi"}])
             self.assertTrue(engine.turns.ready())
-            engine.turns.forget()
+            # (REVIEW-RESULT N2: restart the engine for real - restart() ends the process and runs __init__ again,
+            #  which empties the records: a new engine process holds nothing, so there is nothing to reuse.  The
+            #  fake engine's Popen is re-applied for the restart's respawn, as it was for the first start.)
+            script = Path(tmp.name) / "fake_strata.py"
+            real = qe.subprocess.Popen
+            with mock.patch.object(qe.subprocess, "Popen",
+                                   lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+                engine.restart()
             self.assertFalse(engine.turns.ready())
+            self.assertEqual(engine.turns.figures()["kept"], 0)
         finally:
             try:
                 engine.unload()
