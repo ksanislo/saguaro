@@ -2375,6 +2375,9 @@ class StrataEngine:
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
+                                    self.slot_conv[slot] = (sampling or {}).get("_conv_id")   # PLAN-context-panel-held:
+                                    #  from the taking on, the slot is this request's - a read that gives way here keeps
+                                    #  its part under THIS conversation's name, never the slot's previous holder's
                                     self.slot_kept.pop(slot, None)
                                     logctx.set_slot(slot)
                                     if admit_wait:
