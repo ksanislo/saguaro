@@ -450,6 +450,12 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
+  # PLAN resume-first-1212: the admission queue's rule - a returning turn's small read (at most the fast lane's
+  # size of new tokens after the deepest held start) goes on its own, out of line behind a line the run cannot
+  # take (header-only, CPU; the read itself and the long read's pieces are the manager's card test)
+  add_executable(admit_first_test tests/program/admit_first_test.cpp)
+  target_include_directories(admit_first_test PRIVATE include)
+  add_test(NAME admit_first_test COMMAND admit_first_test)
   add_executable(loan_room_test tests/program/loan_room_test.cpp)
   target_include_directories(loan_room_test PRIVATE include)
   add_test(NAME loan_room_test COMMAND loan_room_test)
