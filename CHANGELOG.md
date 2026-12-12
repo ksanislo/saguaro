@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.7 (unreleased)
+### Saguaro 1.3.7 (release candidate rc1, 2026-12-12)
 
 - **Fixed: a full card, a missing Python package or a drafter on the wrong card could end the engine instead of one request** - a
   layer split's later card keeps a priced workspace for the windows it captures on first use and refuses at start, naming the card
@@ -71,7 +71,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Two chats at once on a Mac draft for each other:** `--batch-mtp` now runs on the Mac build (it was refused there - its batch slots
   took one row a window, so a slot had nothing to draft). Each chat's MTP head proposes tokens the other verifies, as on CUDA and HIP;
   the answers are the ones greedy decoding gives with drafting off.
-- **The Monitor's Context panel shows every conversation the box holds, whatever its state** (Ken 12-11: "any context being held in ram is worth showing"): a conversation whose turn ended but that the engine still holds - its slot not given back yet - counts in Used like a running chat's, and its Cache column is filled (before: a 176,507-token conversation idle 260 s showed nothing, while the engine held its K/V in VRAM and pinned RAM for the whole elastic-idle wait). A conversation the engine gave back to its drive shows as "in RAM (file cache)" while the OS still holds its session file in RAM - its next turn reads it back from there, not the drive - beside Parked in RAM in the same colour, with its size, and counted off no capacity (the OS can drop it any moment); otherwise its row reads "On disk". The engine's log tells the release truthfully too: when the conversation was already saved on disk, the elastic-idle line says "given back (already saved on disk)" instead of "its K tokens parked in 0 ms" - 64 of 68 releases on 12-11 took that path, and the park never happened.
+- **The Monitor's Context panel shows every conversation the box holds, whatever its state**: a conversation whose turn ended but that the engine still holds - its slot not given back yet - counts in Used like a running chat's, and its Cache column is filled (before: a 176,507-token conversation idle 260 s showed nothing, while the engine held its K/V in VRAM and pinned RAM for the whole elastic-idle wait). A conversation the engine gave back to its drive shows as "in RAM (file cache)" while the OS still holds its session file in RAM - its next turn reads it back from there, not the drive - beside Parked in RAM in the same colour, with its size, and counted off no capacity (the OS can drop it any moment); otherwise its row reads "On disk". The engine's log tells the release truthfully too: when the conversation was already saved on disk, the elastic-idle line says "given back (already saved on disk)" instead of "its K tokens parked in 0 ms" - 64 of 68 releases on 12-11 took that path, and the park never happened.
 - **Fixed: a request after the expert cache gave VRAM back could crash the engine.** With `--vram-elastic`, the
   server's VRAM command shrinks the cache when another program needs the card - and the experts in the tail it gave
   back stayed marked resident: a later request could compute one from an address the driver no longer maps, an access
