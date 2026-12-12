@@ -203,4 +203,11 @@ with the stored spawn args, so a deleted log folder wedged every restart until a
 per-open mkdir and the test (serve/test_restart_recovery.py's DeletedLogFolderRestart) are this tree's own; no
 Basalt code is copied.
 
+The implicit Release default - cmake/default_build_type.cmake, run as a top-level include (appended to
+CMAKE_PROJECT_TOP_LEVEL_INCLUDES before project(), removed after; the post-project() default deleted from
+CMakeLists.txt) - ports Basalt's commit 68317419 (their issue #2312; https://github.com/jesdga95/basalt, MIT
+License, Copyright (c) 2026 Jesús Gulfo), carried nearly as-is: the variable prefix and the comments are adapted,
+the logic is Basalt's.  CMake 4.x with MSVC initializes the build type to Debug before project() runs, so a default
+set after project() never fired there.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.

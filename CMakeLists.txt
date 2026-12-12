@@ -8,7 +8,15 @@
 # below refuses anything older: silently building for a pre-Ampere arch would produce a binary that runs
 # and is wrong about its own performance, which is the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
+# (#2312: the default build type is set from a top-level include - after reading the toolchain, before project()
+# enables the languages; CMake 4.x with MSVC initializes it to Debug before project(), so the post-project() default
+# never fired)
+list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 project(maya VERSION 0.1.27 LANGUAGES CXX)
+list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
+if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
+  unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
+endif()
 
 # the older -DSTRATA_X spelling of the build options still works (as MAYA_X, with a deprecation note)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/maya_old_names.cmake)
@@ -43,10 +51,6 @@ if(NOT MAYA_CPU_X86 AND NOT MSVC)
   # ggml-cpu's reference sums must not be re-associated by the compiler (parity with the x86 kernels' order).
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
 endif()
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
-endif()
-
 option(MAYA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
 option(MAYA_ENABLE_HIP "Build the HIP targets for gfx1100 wave32 hardware" OFF)
 option(MAYA_PREFILL_MMQ "Build the GGML MMQ prompt path for HIP (a HIP build needs it)" OFF)

@@ -36,6 +36,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   recreated before the log is opened - at the start, at a restart, and for the vision log too (Basalt's fix for
   their issue #2334, commit 7731f3b1, the same shape; `test_restart_recovery`'s DeletedLogFolderRestart covers both
   drivers - red without the fix, green with it).
+- **Fixed: a plain `cmake` configure builds Release again, on CMake 4.x with MSVC too.** CMake 4.x initializes the
+  build type to Debug before `project()` runs, so the Release default this tree sets after `project()` never fired
+  there: a plain configure silently built a Debug engine (unoptimized, asserts on). The default now runs from a
+  top-level include - after reading the toolchain, before `project()` enables the languages - so an explicit
+  `-DCMAKE_BUILD_TYPE`, the `CMAKE_BUILD_TYPE` environment variable, a toolchain's choice and multi-config
+  generators all keep theirs. One consequence on MSVC: a plain configure is Release when the PDB options are chosen,
+  so a release build now gets the PDB issue #31 promised (Basalt's fix for their issue #2312, commit 68317419).
 
 ### Saguaro 1.3.6 (2026-12-11)
 
