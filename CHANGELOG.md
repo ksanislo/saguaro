@@ -19,6 +19,17 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.7 (unreleased)
+
+- **Fixed: a request after the expert cache gave VRAM back could crash the engine.** With `--vram-elastic`, the
+  server's VRAM command shrinks the cache when another program needs the card - and the experts in the tail it gave
+  back stayed marked resident: a later request could compute one from an address the driver no longer maps, an access
+  violation that ended the engine (the crash Basalt's open PR #2373 fixes for their issue #1942, the same shape on our
+  tables). The tail's residency entries are retired with the segments - those experts become CPU misses, as any expert
+  outside the cache is, and a grow that maps the tail again puts them back - a new admission never takes a dead slot,
+  and the prompt path that meets one says so by name instead of reading through it. `expert_cache_segmented_test`'s
+  new checks pin the shrink/grow behaviour (the run needs a card: the manager's).
+
 ### Saguaro 1.3.6 (2026-12-11)
 
 - **Fixed: the loop guard no longer cuts a correct repeated answer out of the prompt.** A chat that asked the same thing three times had its answers left out - a paragraph the model wrote in three of its answers is what a loop looks like, so the collapse cut them and the questions went out with no answers between them, and the model answered the wrong one (wrong-1796997655, wrong-1796988770). A paragraph written again under a user turn whose text an earlier turn carrying it also had is the user asking the same thing and the model answering again - not a loop, it stays; and a cut never leaves a question without its answer: the first answer of a turn that asked something which the cuts would take away whole stays, text and all. Real loops are still cut - a paragraph repeated inside one answer, repeated answers to different or empty user turns, repeated tool rounds (`serve/test_loop_guard.py`'s RepeatedQuestions pins both sides).

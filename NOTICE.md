@@ -184,4 +184,15 @@ second engine beside one that has not ended) port the idea of Project Basalt's f
 720f7f35c and c9b7991e5; MIT License, Copyright (c) 2026 Jesús Gulfo -
 https://github.com/jesdga95/basalt): the shapes were re-implemented for this tree's drivers, no code copied.
 
+The expert cache's elastic-shrink residency fix - engines/qfn's ExpertCache::shrink retiring the residency entries of
+the tail it unmapped (src/core/expert_cache.cpp), admit bounded by the live slot count (the per-layer range clamped and
+the shared counter against it), device_slot / slot_tail null past the live end (the .cpp and include/strata/core/
+expert_cache.hpp), and the prompt path's per-expert blob pointer failing with a named error instead of reading through
+a dead slot (src/prefill/prefill.cpp's three resident-expert reads; tests/core/expert_cache_segmented_test.cpp's new
+checks) - ports the shape of Basalt's open PR #2373, fixing their issue #1942 (https://github.com/jesdga95/basalt, MIT
+License, Copyright (c) 2026 Jesús Gulfo): a prompt read right after an elastic-KV shrink hit a stale residency entry
+and read a slot the driver no longer maps (their access violation; our trigger is the --vram-elastic VRAM command).
+The PR's diff was read (gh, into scratch/) and its three parts re-implemented against this tree's tables (the cache's
+residency_ beside the engine's own host_res); no Basalt code is copied.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
