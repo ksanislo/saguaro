@@ -63,6 +63,9 @@ class RepeatableConfig(unittest.TestCase):
 
     def test_parallel_still_works_without_repeatable(self):
         self.assertEqual(parallel_args({"parallel": 4}, []), ["--batch", "4"])
+        # PLAN-solo-loop-removal step 3: no "parallel" (or 1): the one slot every request answers in turn
+        self.assertEqual(parallel_args({}, []), ["--batch", "1"])
+        self.assertEqual(parallel_args({"parallel": 1}, []), ["--batch", "1"])
 
     def test_reaches_the_engine_arguments(self):
         args = engine_args({"args": ["--pack", "p"], "repeatable": True, "parallel": 4})
@@ -203,10 +206,12 @@ class RepeatableSanitize(unittest.TestCase):
         self.assertIn("--slots 8", buf.getvalue())
 
     def test_batch_zero_kept(self):
-        # the engine refuses --batch only above 0 (repeatable.hpp: v.batch > 0); --batch 0 is the mode's own pin
+        # PLAN-solo-loop-removal step 3: the engine refuses --batch only above 1 (repeatable.hpp: v.batch > 1) and
+        # pins batch 1 - the one slot; 0 is no conflict (the engine pins it to the mode's 1), and 1 is the pin itself
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             self.assertEqual(repeatable_sanitize({"repeatable": True}, ["--batch", "0"]), ["--batch", "0"])
+            self.assertEqual(repeatable_sanitize({"repeatable": True}, ["--batch", "1"]), ["--batch", "1"])
         self.assertEqual(buf.getvalue(), "")
 
     def test_prefill_auto_becomes_fixed_and_said(self):

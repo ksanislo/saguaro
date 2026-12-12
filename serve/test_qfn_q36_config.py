@@ -34,8 +34,12 @@ class Q36Config(CleanRepeatableEnv):
     def test_parallel_becomes_batch(self):
         a = engine_args(cfg(parallel=4))
         self.assertEqual(a[a.index("--batch") + 1], "4")
-        self.assertNotIn("--batch", engine_args(cfg()))
-        self.assertNotIn("--batch", engine_args(cfg(parallel=1)))
+        # PLAN-solo-loop-removal step 3: with no "parallel" - or 1 - the args carry --batch 1: the one slot
+        # answers every request in turn, the path every install runs (the solo loop is gone)
+        b = engine_args(cfg())
+        self.assertEqual(b[b.index("--batch") + 1], "1")
+        c = engine_args(cfg(parallel=1))
+        self.assertEqual(c[c.index("--batch") + 1], "1")
 
     def test_more_than_the_window_is_said(self):
         with mock.patch("builtins.print") as pr:
