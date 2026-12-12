@@ -109,5 +109,6 @@ def validate_request(req, engine, vocab_size):
         if getattr(engine, "info", {}).get("logit_bias") != 1:
             raise ValueError("logit_bias: this engine does not support token biases; use a supporting CUDA/HIP build")
         if getattr(engine, "batch", 0):
-            raise ValueError("logit_bias: continuous batching is not supported; run without --batch")
+            raise ValueError("logit_bias: continuous batching is not supported; the engine answers in batch slots, "
+                             "which do not take token biases")
     return normalized
