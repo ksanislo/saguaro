@@ -6677,6 +6677,26 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
+    @staticmethod
+    def _reply_index(messages) -> int | None:
+        """The message an agent client carries our last reply back in: the last assistant message of the history
+        with a new turn after it.  None: nothing carried back - a plain chat ends on the user's own question, and
+        an answer in progress has no reply to carry."""
+        for i in range(len(messages) - 2, -1, -1):
+            if isinstance(messages[i], dict) and messages[i].get("role") == "assistant":
+                return i
+        return None
+
+    def _turn_head(self, messages, at, tools, kwargs) -> list[int] | None:
+        """The tokens of `messages` up to and including the message at `at`, rendered with no generation prompt:
+        the head of this request's prompt that a reply carried back accounts for (prepare, PLAN-port-conv-reuse).
+        None: the template will not render those messages that way, or it rendered nothing."""
+        try:
+            head = self.render_ids(messages[:at + 1], tools, {**kwargs, "add_generation_prompt": False}, "")
+        except Exception:   # noqa: BLE001 - a template that cannot render a history ending on an assistant's turn
+            return None
+        return head or None
+
     def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
@@ -6753,6 +6773,27 @@ class Service:
                     given["_gen_tail"] = len(ids) - len(bare)
         except Exception:   # a template that cannot render without the generation prompt: the last token only
             pass
+        # PLAN-port-conv-reuse: an agent client (opencode, Hermes) sends our last reply back re-rendered - the
+        # reasoning out, a tool call's arguments in another order, a wrapper of its own - so the prompt's tokens
+        # break where the reply starts and the engine reads the whole conversation again (48 s to the first token
+        # at 262K against 0.27 s when the prefix holds).  When this request carries that reply back, the tokens
+        # between the history and the new turn go back in as the engine's own; anything else - no turn remembered,
+        # the history moved before the reply, no assistant there, a prompt that does not split where the messages
+        # do - keeps the prompt as rendered.  The messages ride on to the engine (sampling's "_turn"), which
+        # remembers this turn's tokens when its BDONE says the reply is finished.
+        turn_reuse = getattr(self.engine, "turn_reuse", None)
+        if turn_reuse is not None:
+            given["_turn"] = messages        # (on this engine's requests only: an engine without a turn log's
+                                             #  request carries no such key, so the feature-OFF path is unchanged)
+            if turn_reuse.ready():
+                at = self._reply_index(messages)
+                head = self._turn_head(messages, at, tools, kwargs) if at is not None else None
+                if head is not None:
+                    spliced = turn_reuse.splice(messages, ids, head, at)
+                    if spliced is not None and len(spliced[0]) != len(ids):
+                        print(f"[saguaro] the reply the client sent back is the engine's own: {len(head)} tokens of its "
+                              f"spelling set aside for the {spliced[1]} the engine wrote", flush=True)
+                        ids = spliced[0]
         self.embeddings.path = None
         media = media_of(messages)
         images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
@@ -7123,22 +7164,26 @@ class Service:
                 self.fifo.leave(place)
 
     @staticmethod
-    def _resumed_sampling(sampling, produced):
+    def _resumed_sampling(sampling, produced, hist=None):
         """The sampling for an engine call that goes on after `produced`: the thinking budget counts from where it got
-        to (and is gone once the thinking was closed)."""
+        to (and is gone once the thinking was closed), and - when given - `hist`, the length of the ORIGINAL prompt
+        (PLAN-port-conv-reuse): the engine remembers the turn by this call's prompt, which is the original plus what
+        the earlier segments wrote - its generation prompt is no longer at its end - so the record's boundary must be
+        measured from the original length (`_turn_hist`), not from the extended one."""
         tb = (sampling or {}).get("_think_budget")
-        if not (isinstance(tb, int) and tb > 0):
-            return sampling
-        smp = dict(sampling)
-        if (sampling or {}).get("_think_end") in produced:
-            smp.pop("_think_budget", None)
-            smp.pop("_think_end", None)
-            smp.pop("_think_soft", None)
-            smp.pop("_think_stops", None)
-        else:
-            smp["_think_budget"] = max(1, tb - len(produced))
-            if isinstance(smp.get("_think_soft"), int):
-                smp["_think_soft"] = max(1, smp["_think_soft"] - len(produced))
+        smp = dict(sampling or {})
+        if isinstance(tb, int) and tb > 0:
+            if (sampling or {}).get("_think_end") in produced:
+                smp.pop("_think_budget", None)
+                smp.pop("_think_end", None)
+                smp.pop("_think_soft", None)
+                smp.pop("_think_stops", None)
+            else:
+                smp["_think_budget"] = max(1, tb - len(produced))
+                if isinstance(smp.get("_think_soft"), int):
+                    smp["_think_soft"] = max(1, smp["_think_soft"] - len(produced))
+        if hist is not None:
+            smp["_turn_hist"] = hist
         return smp
 
     def _read_position(self):
@@ -7526,7 +7571,7 @@ class Service:
                 if cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
-                smp = self._resumed_sampling(sampling, produced)
+                smp = self._resumed_sampling(sampling, produced, len(ids))
                 continue
             if act is not None:                         # a loop: what is kept, then on from there - or the end
                 del produced[max(sent, len(produced) - act.drop):]   # (what was sent stays sent: only the held tail goes)
@@ -7537,14 +7582,14 @@ class Service:
                 if act.kind == loop_guard.STOP or len(produced) >= max_new or cancel.is_set() or self.stopping:
                     break
                 cur, left = list(ids) + produced, max_new - len(produced)
-                smp = self._resumed_sampling(sampling, produced)
+                smp = self._resumed_sampling(sampling, produced, len(ids))
                 continue
             if not cut:
                 if guard is not None and n_call < left and got >= n_call and produced[-1] not in self.stop_ids \
                         and not cancel.is_set() and not self.stopping:
                     # the guard's penalty ended that call: on with the request's own sampling, still holding the FIFO
                     cur, left = list(ids) + produced, max_new - len(produced)
-                    smp = self._resumed_sampling(sampling, produced)
+                    smp = self._resumed_sampling(sampling, produced, len(ids))
                     continue
                 break
             with self.status_lock:
@@ -7639,7 +7684,8 @@ class Service:
                 print("[saguaro] the engine had stopped; starting it again (a minute or two) ...", flush=True)
                 self.engine.restart()
             cur, left = list(ids) + produced, max_new - len(produced)
-            smp = self._resumed_sampling(sampling, produced)   # (the thinking budget counts from where it got to)
+            smp = self._resumed_sampling(sampling, produced, len(ids))   # (the thinking budget counts from where it got to;
+                                                                          #  the reply's boundary is the original prompt's end)
         if len(segments) > 1:                           # the request's figures, over all its slices
             first, last = segments[0], segments[-1]
             merged = dict(last, prompt_tokens=first.get("prompt_tokens"), reused=first.get("reused"))
@@ -8570,6 +8616,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
+        if kw.get("_gen_tail"):                            # (PLAN-port-conv-reuse: every round re-renders - the
+            sampling["_gen_tail"] = kw["_gen_tail"]        #  reply's opening and the turn's messages are this
+        if kw.get("_turn") is not None:                    #  round's, not the first one's: the engine must
+            sampling["_turn"] = kw["_turn"]                #  remember each round's own turn, not round 1's)
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
 
 
@@ -9653,6 +9703,8 @@ def make_handler(svc: Service):
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
             if kw.get("_gen_tail"):
                 oreq = {**oreq, "_gen_tail": kw["_gen_tail"]}
+            if kw.get("_turn") is not None:                 # (PLAN-port-conv-reuse: the turn's messages, for the engine)
+                oreq = {**oreq, "_turn": kw["_turn"]}
             oreq = {**oreq, "_conv_label": kw.get("_conv_label")}   # (the Monitor's conversation row: its first words)
             cancel = threading.Event()
             watch_client(self, cancel)
@@ -10667,6 +10719,8 @@ def make_handler(svc: Service):
                 sampling["_think_resume"] = kw.get("_think_resume")
                 if kw.get("_gen_tail"):
                     sampling["_gen_tail"] = kw["_gen_tail"]
+                if kw.get("_turn") is not None:             # (PLAN-port-conv-reuse: the turn's messages)
+                    sampling["_turn"] = kw["_turn"]
                 sampling["_conv_label"] = kw.get("_conv_label")   # (the Monitor's conversation row: its first words)
                 effective = {**svc.sampling_defaults, **svc.shared, **sampling}
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
@@ -10708,6 +10762,8 @@ def make_handler(svc: Service):
             req = {**req, "_think_resume": kw.get("_think_resume")}
             if kw.get("_gen_tail"):                            # the reply's opening (gt=)
                 req = {**req, "_gen_tail": kw["_gen_tail"]}
+            if kw.get("_turn") is not None:                     # (PLAN-port-conv-reuse: the turn's messages)
+                req = {**req, "_turn": kw["_turn"]}
             req = {**req, "_conv_label": kw.get("_conv_label")}   # the Monitor's conversation row: its first words
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
@@ -10815,6 +10871,8 @@ def make_handler(svc: Service):
             req = {**req, "_think_resume": kw.get("_think_resume")}
             if kw.get("_gen_tail"):                            # the reply's opening (gt=)
                 req = {**req, "_gen_tail": kw["_gen_tail"]}
+            if kw.get("_turn") is not None:                     # (PLAN-port-conv-reuse: the turn's messages)
+                req = {**req, "_turn": kw["_turn"]}
             req = {**req, "_conv_label": kw.get("_conv_label")}   # the Monitor's conversation row: its first words
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             req = {**req, "_cid": "anth-" + uuid.uuid4().hex[:24]}   # (R122: the live state can name this request)

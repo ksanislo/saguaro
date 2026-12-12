@@ -223,3 +223,10 @@ after the first verify window; MIT License, Copyright (c) the Strata contributor
 https://github.com/Niko1221/Strata).
 
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
+
+An agent's re-rendered reply (serve/qfn_engine.py's TurnReuse, serve/server.py's prepare): the serve-side
+re-injection of the engine's own tokens for the last assistant turn, so a client that sends the conversation back
+with the answer re-written does not make the whole prompt be read again.  Ported in idea from Strata's PR 9262 and
+the stacked PR 9363 (https://github.com/Niko1221/Strata, MIT License, Copyright (c) 2026 the Strata contributors);
+the code here is our own, and the exactness rule (a mismatch beyond that turn falls back to the client's own
+prompt) is ours.

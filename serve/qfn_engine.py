@@ -888,6 +888,159 @@ def session_event_text(f: dict, state: dict | None) -> str | None:
         return f"{reasons.get(why, f'removed {conv}')} ({human_bytes(size)})"
     return None
 
+# PLAN-port-conv-reuse: an agent client sends our reply back re-rendered, and the prompt's token prefix breaks.
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>|<thinking>.*?</thinking>", re.S)
+
+
+def reply_words(msg) -> str:
+    """An assistant message as one line of words, for comparing two spellings of the same reply: the reasoning out
+    (a client sends the conversation back without the reasoning_content it showed while thinking), every run of
+    whitespace folded to a single space, a tool call's arguments as JSON with the keys sorted (a client re-orders
+    them).  Two spellings of one answer agree; another answer does not."""
+    if not isinstance(msg, dict):
+        return ""
+    text = msg.get("content")
+    if isinstance(text, list):                       # (the content-parts form: {"type": "text", "text": ..})
+        text = " ".join(p.get("text") or "" for p in text if isinstance(p, dict))
+    words = " ".join(_THINK_BLOCK_RE.sub(" ", str(text or "")).split())
+    calls = []
+    for c in msg.get("tool_calls") or ():
+        if not isinstance(c, dict):
+            continue
+        fn = c.get("function") if isinstance(c.get("function"), dict) else c
+        name = str(fn.get("name") or "")
+        args = fn.get("arguments", fn.get("input"))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {"_text": " ".join(str(args).split())}
+        calls.append(name + "(" + json.dumps(args, sort_keys=True, ensure_ascii=False, default=str) + ")")
+    return (words + " " + " ".join(calls)).strip()
+
+
+class TurnReuse:
+    """PLAN-port-conv-reuse: the engine's own tokens for the turn a client sends back re-rendered.
+
+    An agent client (opencode, Hermes) sends the conversation back with our last reply in it, spelled its own way:
+    the reasoning left out, a tool call's arguments in another order, the whole thing inside a wrapper of its own.
+    Those tokens are no longer the ones this server's prompt carried, so the prompt's token prefix breaks where the
+    reply starts and the engine reads the whole conversation again - 48 s to the first token at 262K, against 0.27 s
+    when the prefix holds (upstream Strata #9262, and the stacked #9363).
+
+    One record is one answered turn: the prompt's tokens as they were sent, where the reply begins within them, every
+    token the engine made for the reply, and the request's own messages.  The splice:
+    when the next request of the same conversation carries that reply back, the tokens between the history and the
+    new turn are the engine's own - the client's spelling of our words never reaches the model, and the slot's cache
+    serves the whole prompt but the reply's last token.  Anything else - the history moved before the reply, the
+    message there is no assistant's, the prompt does not split where the messages do - gets the request's own prompt
+    back, exactly as before.  A record is dropped when the engine restarts: with no slot holding anything there is
+    nothing to reuse, and a prompt rewritten for no gain is a difference for nothing."""
+
+    KEEP = 8            # turns remembered: a chat's next turn follows its own last one, and a side request's turn
+                        # (a title, a summary) must not push the conversation's out of the ring
+
+    def __init__(self, keep: int | None = None):
+        self.keep = max(1, int(keep or self.KEEP))
+        self.ring: collections.deque = collections.deque(maxlen=self.keep)
+        self.lock = threading.Lock()
+        self.hits = 0                              # turns whose reply went back in as the engine's own tokens
+        self.missed: collections.Counter = collections.Counter()   # why a splice did not happen (a /metrics figure)
+
+    def remember(self, ids, gen, gen_tail, messages, hist=None) -> None:
+        """One answered turn: `ids` the prompt's tokens as they were sent, `gen_tail` how many of their last ones are
+        the generation prompt's (Service.prepare's _gen_tail), `gen` every token the engine made for the reply,
+        `messages` the request's own messages, and - when the call went on after earlier segments of the answer
+        (`hist`) - the length of the prompt before those segments.  The record's boundary (where the reply begins) is
+        that length less the generation prompt's: a call that ran whole has the original prompt as `ids`, so its
+        boundary is `len(ids)` less the tail, but a resumed call's `ids` carry the earlier segments too, and the
+        generation prompt is no longer at their end - `len(ids)` less the tail would overestimate the boundary by
+        everything written before the last segment, and the next turn's history check would refuse the record.
+        Nothing is remembered without all four."""
+        ids = [int(t) for t in ids or ()]
+        gen = [int(t) for t in gen or ()]
+        if not ids or not gen or not messages:
+            return
+        base = len(ids)
+        if isinstance(hist, int) and not isinstance(hist, bool) and 0 < hist <= len(ids):
+            base = hist                            # (a resumed call: the prompt before the segments that went on)
+        with self.lock:
+            self.ring.append({"ids": ids, "hist": base - max(0, min(int(gen_tail or 0), base - 1)),
+                              "gen": gen, "messages": list(messages)})
+
+    def forget(self) -> None:
+        """Every record gone (the engine restarted: its slots hold nothing, so there is nothing to reuse)."""
+        with self.lock:
+            self.ring.clear()
+
+    def ready(self) -> bool:
+        """A turn remembered, so a request that carries a reply back is worth splitting for.  A chat that has not
+        been answered yet (and any engine but this one's) pays no second render for it."""
+        with self.lock:
+            return bool(self.ring)
+
+    def splice(self, messages, prompt, head, at) -> tuple[list[int], int] | None:
+        """-> (the tokens to send for this request instead of `prompt`, how many of them are the reply's - every
+        token the engine made for it), or None for `prompt` as it is.  `messages` the
+        request's own, `prompt` its prompt as rendered, `head` the tokens of the same prompt up to and including the
+        reply it carries back - the template rendered over those messages with no generation prompt (Service.
+        prepare renders it to find where the reply's spelling ends) - and `at` the index of that reply in `messages`
+        (Service._reply_index's).
+
+        Every remembered turn is tried, newest first: a side request of its own (a title, a summary) answered
+        between two turns of this chat must not hide the chat's record.  A record whose history ends anywhere but
+        just before `at` is not this request's last turn - the chat moved on several turns since - and is passed
+        over: splicing at `at` with an older record's tokens would drop what came between."""
+        with self.lock:
+            records = list(reversed(self.ring))
+        if not records:
+            with self.lock:
+                self.missed["nothing remembered"] += 1
+            return None
+        if not isinstance(messages, list) or not isinstance(prompt, list) or not isinstance(head, list):
+            return None
+        hn, why = len(head), None
+        for rec in records:
+            prev, ids, gen, hist = rec["messages"], rec["ids"], rec["gen"], rec["hist"]
+            if len(prev) != at:
+                why = why or "not the last turn"
+                continue
+            if len(messages) <= at or messages[:len(prev)] != prev:
+                why = why or "the history moved"
+                continue
+            back = messages[at]
+            if not isinstance(back, dict) or back.get("role") != "assistant":
+                why = why or "no reply carried back"
+                continue
+            # (the guard is the message LIST, not the reply's content - the reply's own spelling is never compared,
+            #  because a client re-renders every answer and only the history and the position can be checked.  The
+            #  assumption, stated so it is a choice and not a surprise (REVIEW-RESULT M3): the assistant message
+            #  carried back IS the reply the engine wrote, re-spelled - a client that EDITS or reverts its last
+            #  answer has the engine's original tokens put back in place of the edit.  Checking the content would
+            #  mean assembling the assistant message this server sent and matching it across templates;
+            #  reply_words() is that comparison's shape, and it stays a tool, not a guard here.)
+            if hn <= hist or hn >= len(prompt) or prompt[:hn] != head:
+                why = why or "the prompt does not split"
+                continue
+            if prompt[:hist] != ids[:hist]:
+                why = why or "the history moved"
+                continue
+            out = list(ids) + list(gen) + list(prompt[hn:])
+            if len(out) != len(prompt):       # (REVIEW-RESULT L3: a verbatim client - it sent the engine's own
+                with self.lock:               #  tokens back, so the splice hands back the prompt unchanged and
+                    self.hits += 1            #  prepare keeps it as it is: counting that would overstate hits)
+            return out, len(gen)
+        with self.lock:
+            self.missed[why or "nothing remembered"] += 1
+        return None
+
+    def figures(self) -> dict:
+        """/metrics: how often the re-injection happened, and why it did not when it could have."""
+        with self.lock:
+            return {"kept": len(self.ring), "hits": self.hits,
+                    "missed": {k: v for k, v in sorted(self.missed.items())}}
+
+
 class StrataEngine:
     """The resident engine: `saguaro-qfn --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1185,6 +1338,14 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        # PLAN-port-conv-reuse: the last turns this engine answered, by their tokens (TurnReuse).  Carried across a
+        # restart's __init__ so its hits/missed figures span the server's life rather than one engine process's, but
+        # emptied there: a new engine process holds nothing, so a record's tokens reuse nothing and rewriting a prompt
+        # for them would only differ from the client's for nothing.  (Nothing waits on it the way slot_cv's waiters
+        # do - carrying the object is for the figures, not a necessity.)
+        if "turn_reuse" not in self.__dict__:
+            self.turn_reuse = TurnReuse()
+        self.turn_reuse.forget()
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
@@ -2599,6 +2760,23 @@ class StrataEngine:
                             raise_bad_finish(f[3])
                         if f[3:4] == ["ram"]:                    # no RAM: the slot keeps what it holds
                             raise_bad_finish("ram")
+                        # PLAN-port-conv-reuse: the turn, by its tokens - the prompt as sent and every token the
+                        # engine made for the reply (out[gen0:]; the slot's own held stream is that less the last
+                        # one).  A turn that ended in a hand-back to the main context is not one: its next leg reads
+                        # prompt + what it wrote, so its record would name a prompt no slot holds.
+                        if not to_main and not cancel.is_set():
+                            turn = (sampling or {}).get("_turn")
+                            if turn is not None:
+                                # (the boundary's base: a call that went on after earlier segments - or made a
+                                #  hand-back itself - has the original prompt plus what they wrote, and the
+                                #  generation prompt is no longer at its end; the server names the original
+                                #  length (_turn_hist), a hand-back this call made leaves it at `ids`.  A call
+                                #  that ran whole needs neither, and remember derives the boundary.)
+                                hist = (sampling or {}).get("_turn_hist")
+                                if not isinstance(hist, int) or isinstance(hist, bool) or not 0 < hist <= len(prompt):
+                                    hist = len(ids) if len(prompt) > len(ids) else None
+                                self.turn_reuse.remember(list(prompt), list(out[gen0:]) if gen0 is not None else [],
+                                                    (sampling or {}).get("_gen_tail"), turn, hist)
                         left = int(max_new) - len(out)
                         if to_main and f[3:4] == ["cancel"] and not cancel.is_set() and left > 0 and out[-1] not in EOS_IDS:
                             # on in the main context (the engine copies the slot's state there), or in a slot again when
