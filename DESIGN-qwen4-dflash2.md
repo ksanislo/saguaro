@@ -1,12 +1,15 @@
 # DESIGN-qwen4-dflash2 - DFlash2 block drafting for Qwen4-35B-A3B on engines/qfn
 
-PHASE 1 of PLAN-port-qwen4-dflash2.md: this design, then the CUDA implementation behind
-`--draft dflash2` for Qwen4-35B-A3B (MTP stays the default). HIP and Metal are later phases;
-§9 says what they need. The source of the port: Strata `086fbb763c` and the Q4Dflash2 series
-(REPORT-up-strata-1209.md top #1) - their main-engine `Dflash2Drafter` + CUDA kernels already run
-the Qwen4 geometry (NH=16, NKV=2, HD=128, hidden=2048, 512-wide GEMM tiles, sm_75+), and our own
-DFlash2 support for Qwen3.8-Flash-Next (core/dflash2.cpp + kernels/cuda/dflash2.cu) is the
-Flash-Next-only shape of the same machinery.
+PLAN-port-df2-qwen4.md on the 1.3.6-rc5 base: this design, the CUDA implementation behind
+`--draft dflash2` for Qwen4-35B-A3B (MTP stays the default), and the upstream acceleration package
+(REPORT-up-strata-1211.md §0.3 #2: 9326 suffix skip + restricted vocab, 9169/9165 gfx12 RDNA4
+defaults, 9194 gfx1200 GEMM row, 9276/9240 split/device fixes). The port re-applies the reviewed
+phase-1 generalisation (branch saguaro/q1-port-qwen4-dflash2; Strata `086fbb763c` + the Q4Dflash2
+series) onto this base; HIP and Metal stay later phases, §9 says what they need. The source of the
+port: Strata `086fbb763c` and the Q4Dflash2 series (REPORT-up-strata-1209.md top #1) - their
+main-engine `Dflash2Drafter` + CUDA kernels already run the Qwen4 geometry (NH=16, NKV=2, HD=128,
+hidden=2048, 512-wide GEMM tiles, sm_75+), and our own DFlash2 support for Qwen3.8-Flash-Next
+(core/dflash2.cpp + kernels/cuda/dflash2.cu) is the Flash-Next-only shape of the same machinery.
 
 Today the engine refuses `--draft dflash2` for Qwen4 (src/program/generate.cpp, the
 `kQwen4 && o.draft == "dflash2"` branch: "not available for Qwen4-35B-A3B: the MTP drafts"). This
