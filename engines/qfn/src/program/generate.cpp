@@ -156,6 +156,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/program/fast_lane.hpp"
 #include "strata/program/stall_watch.hpp"   // PLAN-no-hard-stalls step 2: the batch stall detector's policy
 #include "strata/program/admit_reuse.hpp"
+#include "strata/program/admit_first.hpp"   // PLAN resume-first-1212: a returning turn's small read goes on its own
 #include "strata/program/br_gate.hpp"
 #include "strata/program/repeatable.hpp"
 #include "strata/kernels/cvec.hpp"
@@ -20458,6 +20459,37 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             return strata::program::admit_reuse::pick(ids, images, yarn_plain, vs);
         };
+        // PLAN resume-first-1212: the deepest start the engine holds of this prompt - the admission's own resume
+        // search (adm_prepare), cheaply, for the queue's small-read test only: the slot's own cache and
+        // checkpoints, the deepest idle slot's (P125v's copy-in), a saved copy's (the RAM cache, then the folder's
+        // index without reading it).  0: none.  The candidates are the few lines behind a line the run cannot
+        // take; the lookups are the ones adm_prepare runs for the admission itself.
+        auto adm_held = [&](const AdmReq& r) -> int64_t {
+            int64_t held = 0;
+            const size_t b = (size_t) r.slot;
+            const BSlot& sl = bs[b];
+            auto pre = [&](const std::vector<int32_t>& p) -> int64_t {
+                const int64_t L = (int64_t) p.size();
+                if (L < 1 || L > (int64_t) r.ids.size() - 1) return 0;
+                for (int64_t i = 0; i < L; ++i)
+                    if (p[(size_t) i] != (int32_t) r.ids[(size_t) i]) return 0;
+                return L;
+            };
+            if (o.prompt_cache > 0 && !nan_flush && !sl.tainted && !sl.img && sl.cvec == cvec_cached) {
+                if (sl.cached) held = std::max(held, pre(sl.ids));
+                for (const ConvCheckpoint& c : sl.checks)
+                    if (c.imgs.empty()) held = std::max(held, pre(c.ids));
+            }
+            const int64_t n = (int64_t) r.ids.size();
+            const bool yarn_adm = yarn_rows && n <= yarn_thr;
+            held = std::max(held, adm_deepest_slot(r.ids, false, yarn_adm, r.slot).tokens);
+            if (o.prompt_cache > 0 && !nan_flush) {
+                const std::vector<int32_t> ids32(r.ids.begin(), r.ids.end());
+                held = std::max(held, conversations.best(ids32, {}, cvec_cached, yarn_adm, 0).tokens);
+                if (sdir) held = std::max(held, sdir->best_tokens(ids32, {}, cvec_cached));
+            }
+            return held;
+        };
         // #2409: a restore writes into buffers that exist already; the one thing it can still allocate is this thread's
         // copy stream for a card.  The card that would have to make one and has less than kRestoreFirstUseMib free
         // (0: CUDA0, k: stage k), or -1: every card can restore.
@@ -22368,6 +22400,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             };
             size_t seen = 0;
+            size_t out_scan_at = SIZE_MAX;   // PLAN resume-first-1212: the line queue's size at the last out-of-line scan
             Clock::time_point cy_pend_since{};   // review 4: when a step first waited behind these held reads
             bool cy_pend_said = false;           // (the "a read cannot settle in 0.5 s" line is said once per step)
             for (;;) {
@@ -22398,6 +22431,41 @@ vs.d_skip_usage = gs.d_skip_usage;
                     while (!yielding && !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] == '\x01') {
                         fresh.push_back(in_lines.front().substr(1));
                         in_lines.pop_front();
+                    }
+                    // PLAN resume-first-1212: the head is a line the run cannot take (an old-way request - a
+                    // \x02-marked BGEN or a GEN: the main loop serves it after the run), and every \x01 line behind
+                    // it waits for the round however small its read is (the 12-11 log: 45 new tokens waited 24.6 s
+                    // for a 382744-token read's round).  A small admission's line (admit_first.hpp: at most
+                    // SAGUARO_FAST_LANE_MAX new tokens after the deepest start the engine holds of it) goes out of
+                    // line here, in arrival order, and is read on its own below - the fast lane, or its own
+                    // admission round's lane tail.  The head waits for the run either way; the long read keeps its
+                    // pieces.  Rescanned when the queue changes (a line arrives or goes), not every spin: the held
+                    // search runs once per candidate line.  Gated like the head loop's take: a yielding run has
+                    // stopped its reads at a piece boundary for a waiting step, and a new read set up inside that
+                    // window would run past the loan's K/V staging without the yield's stop - the withdraw and the
+                    // re-lend fire only while the run is not already yielding.
+                    const bool head_blocking = !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] != '\x01';
+                    if (!yielding && head_blocking && in_lines.size() != out_scan_at) {
+                        out_scan_at = in_lines.size();
+                        for (auto it = in_lines.begin(); it != in_lines.end();) {
+                            if (it->empty() || (*it)[0] != '\x01') { ++it; continue; }
+                            AdmReq r;
+                            std::string l = it->substr(1);
+                            if (!adm_parse(l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || r.main_only ||
+                                r.ids.empty()) { ++it; continue; }
+                            const int64_t n = (int64_t) r.ids.size();
+                            const int64_t held = adm_held(r);
+                            if (!strata::program::admit_first::out_of_line(
+                                    head_blocking, strata::program::admit_first::small_read(n, held, fast_lane_max))) {
+                                ++it;
+                                continue;
+                            }
+                            std::fprintf(stderr, "saguaro batch: slot %d: its %lld new tokens (%lld held of %lld) go "
+                                                 "ahead of the line the run cannot take\n", r.slot,
+                                         (long long) (n - 1 - held), (long long) held, (long long) n);
+                            fresh.push_back(std::move(l));
+                            it = in_lines.erase(it);
+                        }
                     }
                     other = cy_on && cy_yield_line();
                     seen = in_lines.size();

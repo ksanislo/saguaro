@@ -98,6 +98,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   cuBLAS does not know the architecture at all. The toolkit root now defaults to the CUDA compiler's own toolkit;
   an explicit `-DCUDAToolkit_ROOT` or the environment variable still wins, and on a single-toolkit host nothing
   changes - the fix moves no arithmetic (Basalt's fix for their issue #2280, commit fb5aba0a).
+- **Fixed: a returning chat is answered at once, not after another chat's long read.** A chat coming back with a few new messages (96757 of its 96802 tokens reused on mangonel 12-11) had its read wait for the round already running - and when the front of the request line was a request the engine serves only after the round (an older-style request), it waited for the whole round: 45 new tokens waited 24.6 s behind another chat's 382744-token read, then took 345 ms itself. A turn whose new tokens are small (fast-lane sized, or a restore plus a short tail) now goes ahead of a line the run cannot take and is read on its own - answered at once; the long read keeps going, its time unchanged. One shared path, no new switch; the engine logs each such turn ("its N new tokens ... go ahead of the line the run cannot take").
 
 ### Saguaro 1.3.6 (2026-12-11)
 
