@@ -102,9 +102,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **One decode path for everything:** the main context's old solo loop is gone - every request is answered by a batch
   slot, and a single-place install runs its one slot in turn (drafting, the measured PCIe share and the tail-skip
   default as before).  A request a slot could not hold waits for a running request to end and tries the slot again,
-  instead of going on in the main context; on the Mac, whose slots do not draft yet, a chat left alone decodes without
-  drafts until slot drafting lands there.  `--repeatable` runs on that one slot, and `logit_bias` stays refused with
-  batch slots.
+  instead of going on in the main context; the Mac's slots draft too (--batch-mtp runs on the Mac build), so a chat
+  left alone there decodes with its slot's drafts as everywhere else.  `--repeatable` runs on that one slot, and
+  `logit_bias` stays refused with batch slots.
 - **The auto expert cache no longer reserves slots for experts that do not exist (from Strata #9449):** `--expert-cache auto` sizes the cache from the card's free VRAM, and when no expert profile is loaded that size was not bounded by the model's own expert count - a card with enough VRAM could be handed one slot per (layer, expert) pair and then some, the surplus slots phantom: VRAM sized and counted free but claimed by no expert. The auto size is now capped at the model's `n_layers * n_experts` (and at a loaded profile's pair count when there is one). Upstream's 5090: the cache fell 23.67 -> 16.88 GiB and prefill gained up to +26.8% from the headroom. The T4 / P40 / RX 9070 XT / Mac all size under the cap today, so on this fleet this is headroom for large-VRAM cards, not a behaviour change.
 
 ### Saguaro 1.3.6 (2026-12-11)
