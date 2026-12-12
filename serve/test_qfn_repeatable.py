@@ -39,7 +39,9 @@ class RepeatableConfig(unittest.TestCase):
         self.assertEqual(repeatable_args({"repeatable": None}, []), [])
         self.assertEqual(repeatable_args({"repeatable": False}, []), [])
         self.assertEqual(repeatable_args({"repeatable": 1}, []), [])       # only the word true, as the other flags read it
-        self.assertEqual(engine_args({"args": ["--pack", "p"]}), ["--pack", "p"])   # nothing is added to an ordinary config
+        # PLAN-solo-loop-removal step 3: an ordinary config gains --batch 1 (the one slot answers every request in
+        # turn); the repeatable mode itself adds nothing here (the flag comes only from "repeatable"/the env switch)
+        self.assertEqual(engine_args({"args": ["--pack", "p"]}), ["--pack", "p", "--batch", "1"])
 
     def test_true_adds_the_flag_and_says_so(self):
         buf = io.StringIO()

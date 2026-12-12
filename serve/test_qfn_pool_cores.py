@@ -13,7 +13,9 @@ class PoolCoresConfig(unittest.TestCase):
         self.assertEqual(pool_cores_args({"pool_cores": ""}, []), [])
         self.assertEqual(pool_cores_args({"pool_cores": []}, []), [])
         self.assertEqual(pool_cores_args({"pool_cores": False}, []), [])
-        self.assertEqual(engine_args({"args": ["--pack", "p"]}), ["--pack", "p"])      # nothing is added to an ordinary config
+        # PLAN-solo-loop-removal step 3: an ordinary config gains --batch 1 (the one slot answers every request in
+        # turn); pool_cores itself adds nothing here (only its own --pool-cores comes from this config key)
+        self.assertEqual(engine_args({"args": ["--pack", "p"]}), ["--pack", "p", "--batch", "1"])
 
     def test_text_and_list_forms(self):
         self.assertEqual(pool_cores_args({"pool_cores": "2,4,6,8"}, []), ["--pool-cores", "2,4,6,8"])
