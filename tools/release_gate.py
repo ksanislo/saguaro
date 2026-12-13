@@ -31,9 +31,13 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 FAIL; a host with no browser prints SKIP and passes (the Mac opens its page by hand)
   restart-saves tools/qwen4/saves_check.py --items disk --served: a conversation, the server restarted, the
                 next turn read from disk
+  long-answer   tools/qwen4/long_answer_check.py: one long answer (thinking on, --long-tokens 6000 by default -
+                past the serve watchdog's 60 s wherever the engine answers slowly), then the engine log scanned
+                for the watchdog's "no progress for" line (PLAN-metal-slot-watchdog's gate step: the 1.3.7-rc5
+                Mac's lone chat killed 4 times mid-answer, every answer longer than the limit dying with it)
   load          (--load only, for the engines that changed) tools/parity_load.py --steady-s <n>
 
-Around the steps that load a model - served-smoke, monitor, page, restart-saves and the load step (1.3.4: its mangonel rc1 and
+Around the steps that load a model - served-smoke, monitor, page, restart-saves, long-answer and the load step (1.3.4: its mangonel rc1 and
 mortar rc2 failed served-smoke because production was loaded beside the beta engine; Paul had to stop his Qwen4
 by hand) - the gate clears production off the cards first, per host: a CLAIM line in the host's /tmp/gpu-status
 (removed after), the host's agents held, production stopped, and ALWAYS restored (a trap EXIT - the script's
@@ -83,7 +87,7 @@ probe PATH, the reserve and the sm_86 arch bugs).  In order:
                 --update --config <the gate's own config> must replace the held engine through the file-in-use rule
                 (the one from before aside as <exe>.update-running) and exit 0 - a ref without the rule fails here
                 (the link cannot write the held file; the update rolls back)
-  served-smoke, monitor, page, restart-saves, load
+  served-smoke, monitor, page, restart-saves, long-answer, load
                 the model steps - the same steps the Linux hosts run, with the install's own commands - SKIP
                 (and pass) while nvidia-smi does not answer: they apply once the VM gets a GPU.  Each prints its
                 SKIP line before anything else, so a cardless VM never pays for a model load
@@ -147,7 +151,7 @@ HOSTS = {
 
 # The steps that load the model (the plan gate-prod-stop): around them the gate claims the cards, stops
 # production and ALWAYS restores it.  The Mac runs its own gate locally: never wrapped.
-MODEL_STEPS = ("served-smoke", "monitor", "page", "restart-saves", "load")   # monitor/page start the server when none is up
+MODEL_STEPS = ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "load")   # monitor/page start the server when none is up
 MANGONEL_LOG = "/opt/llm/saguaro/saguaro-qwen4-35b-a3b-ud-q4_k_xl.log"   # read only: the quiet wait before the stop
 STATUS_FILE = "/tmp/gpu-status"    # the host's card log: one CLAIM line per run, removed after
 AWAY_RC = 254                      # a step's "cannot run here now" verdict: the host is recorded AWAY with the script's reason
@@ -197,7 +201,8 @@ def steps_for(host: str, ref: str, a) -> list:
              ("served-smoke", _step_served_smoke(beta, a)),
              ("monitor", _step_monitor(beta, a)),
              ("page", _step_page(beta, a)),
-             ("restart-saves", _step_restart_saves(beta, a))]
+             ("restart-saves", _step_restart_saves(beta, a)),
+             ("long-answer", _step_long_answer(beta, a))]
     if a.load:
         steps.append(("load", _step_load(beta, a)))
     return [(name, _clear_around(host, ref, a, name, script)) for name, script in steps]
@@ -683,6 +688,19 @@ cd "$BETA" || exit 1
 """
 
 
+def _step_long_answer(beta: str, a) -> str:
+    """One long answer (PLAN-metal-slot-watchdog's gate step): tools/qwen4/long_answer_check.py on the install's
+    own config - the tool copies it with only its port, log and saved conversations moved (served_smoke's rule),
+    serves it on the gate's own port, sends one thinking answer of --long-tokens tokens (6000 by default: past
+    the serve watchdog's 60 s wherever the engine answers slowly - the 1.3.7-rc5 Mac died this way, a lone chat
+    killed 4 times mid-answer because the Metal slot decode never beat) and fails on the watchdog's "no progress
+    for" line in the engine log."""
+    return f"""BETA={beta}
+cd "$BETA" || exit 1
+{_config_pick(a)}.venv/bin/python tools/qwen4/long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens}
+"""
+
+
 def _step_load(beta: str, a) -> str:
     """The short load run, for the engines that changed (--load): tools/parity_load.py --steady-s <n>."""
     return f"""cd {beta} || exit 1
@@ -868,7 +886,8 @@ def steps_for_win(ref: str, a) -> list:
              ("served-smoke", _step_served_smoke_win(beta, a)),
              ("monitor", _step_monitor_win(beta, a)),
              ("page", _step_page_win(beta, a)),
-             ("restart-saves", _step_restart_saves_win(beta, a))]
+             ("restart-saves", _step_restart_saves_win(beta, a)),
+             ("long-answer", _step_long_answer_win(beta, a))]
     if a.load:
         steps.append(("load", _step_load_win(beta, a)))
     return steps
@@ -1117,6 +1136,17 @@ def _step_restart_saves_win(beta: str, a) -> str:
             + "Set-Location $BETA\n"
             + _win_gpu_gate("restart-saves") + _win_config_pick(a)
             + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\vision_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --saves\n'
+            + "exit $LASTEXITCODE\n")
+
+
+def _step_long_answer_win(beta: str, a) -> str:
+    """One long answer (PLAN-metal-slot-watchdog's gate step): tools/qwen4/long_answer_check.py on the install's
+    own config - one thinking answer of --long-tokens tokens, then the engine log scanned for the watchdog's
+    "no progress for" line.  SKIPs without a card."""
+    return (f"BETA={_psq(beta)}\n"
+            + "Set-Location $BETA\n"
+            + _win_gpu_gate("long-answer") + _win_config_pick(a)
+            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens}\n'
             + "exit $LASTEXITCODE\n")
 
 
@@ -1378,6 +1408,9 @@ def main(argv=None) -> int:
                                                         "(tools/parity_load.py)")
     ap.add_argument("--steady-s", type=int, default=120, help="--load's steady window (seconds)")
     ap.add_argument("--saves-items", default="disk", help="the restart-saves step's items (saves_check.py)")
+    ap.add_argument("--long-tokens", type=int, default=6000,
+                    help="the long-answer step's token budget (the plan: ~6000 - an answer that decodes past the "
+                         "serve watchdog's 60 s wherever the engine answers slowly)")
     ap.add_argument("--start-timeout", type=int, default=600, help="the monitor step's wait for the install's "
                                                                      "server to come up (seconds)")
     ap.add_argument("--metrics-url", default=None, metavar="URL",
@@ -1430,7 +1463,7 @@ def main(argv=None) -> int:
         print(f"the gate on {a.host} ({HOSTS[a.host]['desc']}): {a.ref}")
         print(f"beta install: {a.beta} - the gate never writes into the production install, nor uses its ports")
         if a.host != "mac":
-            print("around the model steps (served-smoke, monitor, page, restart-saves, load): the cards are claimed "
+            print("around the model steps (served-smoke, monitor, page, restart-saves, long-answer, load): the cards are claimed "
                   f"(a CLAIM line in the host's {STATUS_FILE}, removed after), production is stopped once its own "
                   "/metrics says nothing is in flight (live.active / live.queued at 0 / 0 - up to "
                   f"{INFLIGHT_MIN} min after the hold, then AWAY, never a stop that cuts an answer; the log quiet "

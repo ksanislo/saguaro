@@ -33,11 +33,11 @@ import release_gate as RG  # noqa: E402
 BETA = "/opt/llm/saguaro-beta"
 GGUF = "/opt/llm/models/qwen4/shard1.gguf"
 WIN_BETA = r"C:\llm\saguaro-beta"
-STEP_NAMES = ("update", "build-log", "report", "served-smoke", "monitor", "page", "restart-saves")
+STEP_NAMES = ("update", "build-log", "report", "served-smoke", "monitor", "page", "restart-saves", "long-answer")
 # the win host's steps, in order: the cardless-VM steps the plan names (update, check, setup, build-log, probe,
 # update-running), then the model steps, which SKIP while nvidia-smi does not answer
 WIN_STEP_NAMES = ("update", "check", "setup", "build-log", "probe", "update-running",
-                  "served-smoke", "monitor", "page", "restart-saves")
+                  "served-smoke", "monitor", "page", "restart-saves", "long-answer")
 # the production install as a path component (the beta install's name contains it as a substring, so the
 # lookahead keeps /opt/llm/saguaro-beta out of the match)
 PROD_RE = re.compile(re.escape(RG.PRODUCTION) + r"(?![\w-])")
@@ -46,7 +46,7 @@ PROD_RE = re.compile(re.escape(RG.PRODUCTION) + r"(?![\w-])")
 def knobs(**kw) -> argparse.Namespace:
     d = dict(beta=BETA, gguf=GGUF, exe=None, port=8091, gpu="0", mtp="3", split_gpus=0, engine_args="",
              ctx=16384, config=None, load=False, steady_s=120, saves_items="disk", start_timeout=600,
-             metrics_url=None, prod_key="", cuda_arch="86")
+             metrics_url=None, prod_key="", cuda_arch="86", long_tokens=6000)
     d.update(kw)
     return argparse.Namespace(**d)
 
@@ -300,6 +300,23 @@ class RestartSavesStep(unittest.TestCase):
         self.assertIn("--port 8091", s)
         self.assertNotIn("saves_check.py", s)
 
+class LongAnswerStep(unittest.TestCase):
+    """PLAN-metal-slot-watchdog's gate step: one long answer (thinking on, the token budget from --long-tokens)
+    through tools/qwen4/long_answer_check.py on the install's own config, the tool's server on the gate's own
+    port - the engine log scanned for the watchdog's "no progress for" line after it."""
+
+    def test_the_long_answer_check_on_the_install_config(self):
+        s = steps()["long-answer"]
+        self.assertIn("tools/qwen4/long_answer_check.py", s)
+        self.assertIn('--config "$CFG"', s)
+        self.assertIn("--root", s)
+        self.assertIn("--port 8091", s)
+        self.assertIn("--max-tokens 6000", s)                             # (the plan: ~6000)
+        self.assertIn("--max-tokens 3000", steps(long_tokens=3000)["long-answer"])
+
+    def test_the_port_knob_reaches_it(self):
+        self.assertIn("--port 8123", steps(port=8123)["long-answer"])
+
 class LoadStep(unittest.TestCase):
     def test_the_parity_load_command(self):
         s = steps(load=True)["load"]
@@ -311,15 +328,17 @@ class LoadStep(unittest.TestCase):
 
 class ProdClear(unittest.TestCase):
     """The plans gate-prod-stop and gate-inflight-check: around the steps that load a model (served-smoke,
-    monitor, page, restart-saves, load) the gate claims the cards, waits on the server's own /metrics for nothing
-    to be in flight (InflightWait), stops production and ALWAYS restores it (a trap EXIT - the script's
-    try/finally).  No ssh and no systemctl is ever really called: the scripts are asserted as text and
-    syntax-checked (SyntaxOfTheGeneratedScripts); run_host's own logic is tested with ssh_run mocked (RunHost)."""
+    monitor, page, restart-saves, long-answer, load) the gate claims the cards, waits on the server's own
+    /metrics for nothing to be in flight (InflightWait), stops production and ALWAYS restores it (a trap EXIT -
+    the script's try/finally).  No ssh and no systemctl is ever really called: the scripts are asserted as text
+    and syntax-checked (SyntaxOfTheGeneratedScripts); run_host's own logic is tested with ssh_run mocked
+    (RunHost)."""
 
     def test_only_the_model_steps_are_wrapped(self):
         for host in ("mangonel", "mortar", "paul"):
             for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs()):
-                self.assertEqual("CLAIM release-gate" in script, name in ("served-smoke", "monitor", "page", "restart-saves"),
+                self.assertEqual("CLAIM release-gate" in script,
+                                 name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer"),
                                  (host, name))
             d = dict(RG.steps_for(host, "v1.3.0-rc8", knobs(load=True)))
             self.assertIn("CLAIM release-gate", d["load"])
@@ -414,7 +433,7 @@ class InflightWait(unittest.TestCase):
             self.assertIn('live.get("queued")', s, host)                   #  plan reads, not the log's silence)
             self.assertLess(s.index("gate_metrics_idle() {"), s.index(stop), host)
         d = dict(RG.steps_for("mangonel", "v1.3.0-rc8", knobs()))
-        for name in ("served-smoke", "monitor", "page", "restart-saves"):   # (every model step, not only the smoke)
+        for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer"):   # (every model step, not only the smoke)
             self.assertIn("gate_metrics_idle", d[name], name)
 
     def test_the_wait_is_ten_minutes_then_away_never_a_stop(self):
@@ -507,9 +526,9 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(rows[-1]["verdict"], "PASS")
         holds = [s for h, s in self.calls if h == "mangonel"]
-        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 5)   # (5 model steps: smoke, monitor, page, saves, load)
+        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 6)   # (6 model steps: smoke, monitor, page, saves, long-answer, load)
         # (the hold pairs around each model step, in order)
-        for tool in ("served_smoke.py", "vision_smoke.py", "parity_load.py"):
+        for tool in ("served_smoke.py", "vision_smoke.py", "long_answer_check.py", "parity_load.py"):
             i = next(i for i, (h, s) in enumerate(self.calls) if h == "paul" and tool in s)
             self.assertEqual(self.calls[i - 1], ("mangonel", "touch /tmp/paul.hold"), tool)
             self.assertEqual(self.calls[i + 1], ("mangonel", "rm -f /tmp/paul.hold"), tool)
@@ -730,7 +749,7 @@ class WinModelSteps(unittest.TestCase):
     passes) while nvidia-smi does not answer, so a cardless VM never pays for a model load."""
 
     def test_the_card_gate_skips_before_anything_else(self):
-        for name in ("served-smoke", "monitor", "page", "restart-saves"):
+        for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer"):
             s = win_steps()[name]
             self.assertIn("Get-Command nvidia-smi", s)
             self.assertIn(f"SKIP {name}:", s)
@@ -788,6 +807,11 @@ class WinModelSteps(unittest.TestCase):
     def test_the_restart_saves_runs_the_vision_smoke_with_saves(self):
         s = win_steps()["restart-saves"]
         self.assertIn('tools\\qwen4\\vision_smoke.py --config "$CFG" --root "$BETA" --port 8091 --saves', s)
+
+    def test_the_long_answer_runs_the_check_with_the_token_budget(self):
+        s = win_steps()["long-answer"]
+        self.assertIn('tools\\qwen4\\long_answer_check.py --config "$CFG" --root "$BETA" --port 8091 --max-tokens 6000', s)
+        self.assertIn("--max-tokens 3000", win_steps(long_tokens=3000)["long-answer"])
 
     def test_the_port_knob_reaches_the_smoke_steps(self):
         self.assertIn("--port 8123", win_steps(port=8123)["served-smoke"])
