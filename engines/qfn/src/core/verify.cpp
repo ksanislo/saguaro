@@ -3637,7 +3637,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #if defined(SAGUARO_GPU_METAL)
     (void) pool;
     (void) user;
-    return strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err);
+    if (!strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err)) return false;
+    // PLAN-metal-slot-watchdog: issue #29's beat where the window ends, as run()'s CUDA tail gives it (verify.cpp's
+    // progress_at("decode") + progress_beat below).  A Metal window is the whole model's - there is no layer split's
+    // earlier stage that hands off above without one - so every finished window beats here, not per token.
+    progress_at("decode");
+    progress_beat();
+    return true;
 #endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
@@ -5201,8 +5207,13 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
 int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err, bool wait) {
     if (!b_running_) return 1;
 #if defined(SAGUARO_GPU_METAL)
+    // PLAN-metal-slot-watchdog: the window ran (batch_launch_rows above runs it to the end synchronously), so this
+    // is where it finished - the beat where batch_poll's CUDA tail gives it (verify.cpp's progress_beat below), one
+    // a finished window, not per token.  Without it a Metal slot's decode never beat and issue #29's watchdog ended
+    // every reply longer than the limit (the 1.3.7-rc5 Mac: a lone chat killed at 60 s of decoding at 52 tok/s).
     ++windows;
     batch_ended();
+    progress_beat();
     return 1;
 #endif
     // set_external_serve: another thread serves the doorbells (batch_serve) and this one only checks for a window that
