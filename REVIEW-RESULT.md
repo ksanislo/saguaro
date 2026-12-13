@@ -1,167 +1,227 @@
-# REVIEW-RESULT - slot-picture-saves (the 1.3.7-rc1 restart-saves / vision-smoke `disk` gate fix)
+# REVIEW-RESULT - metal-slot-watchdog (the 1.3.7 Mac BLOCKER: the Metal slot decode never beat issue #29's watchdog)
 
 **Verdict: MERGE.**
 
-Scope note: REVIEW-BRIEF.md:2 names the base `c2791f85b8da77b6ca7d16b030b5771f3d7ce9c2` - that is HEAD itself (the
-branch's REPORT commit `c2791f85b8`), so the brief's stated range is empty. This review covers the feature range the
-plan and report name: `git diff da6bf91c61..HEAD` (3 commits: `2b2a634c54` the fix, `b32b7327ae` the test,
-`c2791f85b8` the REPORT; 4 files, +192/-19), read-only against PLAN-slot-picture-saves.md and
-REPORT-slot-picture-saves.md. **No correctness bug.** The fix ports the main context's picture-save/restore mechanism
-to batch slots exactly as the plan asks: the slot keeps its conversation's picture keys, every save path carries them,
-the save paths' `sl.img` skips are dropped, and every reuse path still refuses a picture slot by tokens alone. Text
-conversations' behaviour is byte-identical (their keys are empty at every changed site). The plan's two named test
-modules re-ran green here (131 + 191 checks, rc 0, CPU-only build), reproducing the report's counts including the 4
-new picture checks. No findings at nit level or above; three INFO observations (section 7), none a regression and
-none in the plan's scope. The manager's card list (section 8) stands as the report wrote it.
+Scope: `git diff cde67168cba1de508992100b75664a22f5af2f84..HEAD` - 4 commits (e56e4f0ae0 verify.cpp, 3648b0d05d
+watchdog_test.cpp, 078b1648ee release_gate.py + test_release_gate.py + long_answer_check.py, cc94da4364 the REPORT),
+6 files, +568/-19 - read-only against PLAN-metal-slot-watchdog.md and REPORT-metal-slot-watchdog.md. **No correctness
+bug.** The fix beats the engine's real progress() exactly where the CUDA tails beat - one beat per finished Metal
+window, never per token, never on a failed window - and nowhere else; both verify.cpp hunks sit inside
+`#if defined(SAGUARO_GPU_METAL)` so every non-Metal translation unit is byte-identical by construction. The report's
+central claims all verified at the cited lines, including the pre-fix base's beat sites (4057/5280/5757), the
+pre-fix Metal batch_poll's missing beat, and v1.3.6's solo-loop beats (27664/28173). No findings at nit level or
+above; five INFO observations (section 7), the most substantive being a commit-count error in the report's open
+question 4 (INFO-1) that slightly changes the manager's rebase picture. The report's GPU-test list (section 9)
+stands as written; nothing was run on a GPU here.
 
-## 1. The fix, verified hunk by hunk (generate.cpp unless noted)
+## 1. The fix, verified hunk by hunk (verify.cpp at HEAD)
 
-- **`BSlot.imgs` (16217-16219)** - the slot's conversation picture keys, what the main context keeps as `live_imgs`;
-  `ImgKey` is `strata::core::ConversationImageKey` (2465). Set at the two admission paths - `adm_admit`:
-  `sl.imgs = j.imgs` (21641, after the `sl = BSlot{}` reset at 21632) and the slot-takeover admit path:
-  `sl.imgs = live_imgs` (28403, beside `sl.img = !live_imgs.empty()`); cleared at the two release paths - `slot_end`'s
-  `!keep` (17912) and `keep_stopped_read` (20413, beside its pre-existing `sl.img = false` at 20410). The `keep`
-  path (17909) retains ids and keys together. A released slot can keep a stale `img = true` (pre-existing, unchanged)
-  but `imgs` is cleared and every consumer of the stale pair requires `cached` (false after release, 17908), so it is
-  inert; every re-admission resets both (21632, 20410-20413, 28402-28403).
-- **The saves carry the keys** - `persist_slot` passes `sl.imgs` to `turn_capture` / `park_body` (19208-19210, in place
-  of the removed `static no_imgs`) and to the `already_saved` evict-skip check (19167). `ParkFrom`'s field order
-  (12865-12872: ids, imgs, checks, cvec, loop_key, slot) matches the aggregate initialisers. `turn_capture` /
-  `park_body` feed `f.imgs` into the capture's `ConversationView`s, `h.adopt_imgs` (13295) and
-  `conversations.drop_superseded` (13369) - the main context's own proven mechanism (it passes `live_imgs` at 28584
-  and 28916), so the slot path now writes the same file shape 1.3.6's main-context picture saves wrote.
-  `already_saved` compares the file's `live.imgs` against the slot's (session_dir.cpp:885), so the evict-skip is
-  correct for picture slots (its only production caller, 19167, is the updated one).
-- **The save paths' `sl.img` skips are dropped** - the `sl.cached` computation (17908: a picture slot stays a cache),
-  `turn_tick` (23432), the exit save (28892) and the `persist_slot` `others` list (19155-19156). The `others` change
-  is the right direction: a picture slot is now *excluded* from `others` (`bs[c].cached && !bs[c].img`), because
-  another slot "holding" its tokens proves nothing - two pictures share the placeholder tokens (slot_persist.hpp:20-28;
-  the exclusion only makes saves more likely, the safe direction; for text slots `cached && !img` is `cached`, as
-  before). Exit-save accounting: `on_disk` tests the slot's own `TurnHold` (28867-28870, 28894), not a cross-slot
-  token search, so two same-token picture slots cannot shadow each other there; a picture slot whose ids equal the
-  live conversation is skipped at 28893 because the live path saves it with `live_imgs` (28916); `est_bytes` counts
-  picture slots (28896), so the exit budget covers them.
-- **Every reuse path still refuses a picture slot by tokens alone** - the slot-source scan's `idle_source` gains the
-  explicit `!sl.img` (24861; necessary because `cached` no longer implies it - and the scan is text-only anyway at
-  24856); `adm_deepest_slot`'s `usable` (20523) and `admit_reuse::pick`'s pictures rule (admit_reuse.hpp:75, :88);
-  `adm_held` (20555); `adm_prepare`'s `held` (20917) and `j.resume` (20966); the fast lane (`r.img` refused at
-  21734, `same_conv` at 21754); `slot_solo`'s park-skip (25164); `live_in_slot` (28881) and the main turn save's
-  `in_slot` (28574); the long-prompt fast path (21036). A full `.cached` sweep found no consumer where a now-cached
-  picture slot changes a reuse decision: the remaining `cached` readers are save paths (intended) or reset sites.
-- **`adm_saved` matches by tokens AND picture hashes** (20609-20654) - `conversations.best(ids64, imgs, ...)` (20615,
-  20646; conversation_cache.hpp:466-490 via `conversation_prefix` at :282-294: a saved conversation matches only when
-  every one of its keys is matched in order by the request's, so a token-only lookup never matches a picture file and
-  a different picture's key never does) and `sdir->fetch(ids, imgs, ...)` (20632; session_dir.cpp:1066-1077 via
-  `match` at :851-856, the same rule). The single call site passes the request's keys (`adm_saved(next, j.imgs, ...)`,
-  20922); `j.imgs` is empty for a text request (`adm_load_images` runs only for `j.r.img`, 20887-20890). The reader
-  pool's pre-read stays token-based and is safe: `prefetch_ids` refuses GENI/BGENI (session_dir.cpp:1021), and the
-  inline `submit_fetch` (20619) fires only when `best_tokens(ids, {}, ...)` beats `beat` - a text file's match, whose
-  prefix is causally valid for the picture request (the picture sits in the request's new part; `conversation_prefix`
-  skips request images starting at or past the conversation's end, :289). The job result resolves with `imgs = {}`
-  (session_dir.cpp:989) - recorded as INFO-3.
-- **Key construction is identical on both sides** - the slot path's `adm_load_images` (20832-20839) and the main
-  context's restore (24574-24581) both compute `fnv1a(grid)` then fold the server's `img_keys` (or the embeddings'
-  rows when the server sent none), so a slot save's keys and a follow-up request's keys are the same values - the
-  hash-checked restore matches what the save wrote.
-- **`slot_persist.hpp`** - comment-only: the contract line drops "pictures" from the reasons `cached` is false
-  (:16-17), which is exactly what 17908 now does. No code change.
+- **`Verifier::run`'s Metal branch (3637-3647)** - the old `return window_run(...)` became a checked result: failure
+  returns false with no beat (the window did not finish - the CUDA tail's contract, and the batch side's error paths
+  at 5238/5243/5265/5270/5279/5282/5285 likewise beat nothing), success beats `progress_at("decode")` +
+  `progress_beat()` (3644-3645) - mirroring run()'s CUDA tail (4061-4063) exactly, including the stage name. The
+  layer-split hand-off the CUDA tail has at 4003-4007 (`le_ < g.n_layers` → next stage, no beat there, the next
+  stage's own tail beats) has no Metal counterpart - a Metal window is the whole model's (init at 848-852 returns
+  the single Metal window) - so beating on every finished window is right, once, not per token. Reached by exactly
+  the three `Verifier::run` call sites the report names: the GEN 1 first-token round (generate.cpp:27780, whose
+  T-line loop keeps its own per-token beat at 27857 - shared host code, the same double-beat CUDA's GEN 1 has),
+  the main context's verify-window prompt read (25967) and the CLI spec loop (30053).
+- **`Verifier::batch_poll`'s Metal branch (5209-5218)** - `progress_beat()` added after `batch_ended()`, the CUDA
+  tail's exact order (`++windows; batch_ended(); progress_beat();`, 5289-5291). The beat lands where the window
+  finished: Metal's `batch_launch_rows` runs `window_run_rows` synchronously (4914) and sets `b_running_` only on
+  success (4917), and `batch_ended()` (verify.hpp:281) is called from batch_poll and nowhere else in the tree - so
+  every launched Metal window's first poll beats exactly once; a failed launch never sets `b_running_` and the
+  pump returns before polling (generate.cpp:19001-19004); a poll with nothing running returns at 5208 without a
+  beat. Both call sites are single: `batch_launch_rows` at generate.cpp:19000, `batch_poll` at 18775 - the pump's
+  one launch and one poll per window, so one beat per finished window for every slot window kind (grouped,
+  fast-lane, pipelined-MTP all launch through 19000). The deferred commit (`commit_deferred`, 5059-5068) runs
+  after the poll's beat - bounded host-side work between beats, as CUDA's draft waits and the lane catch-up are
+  (mtp.cpp:2150-2167's Metal draft branch runs `mtp_draft` synchronously, bounded by the drafter's 8 steps; the
+  draft waits set only the stage name, mtp.cpp:2213/2250 - no beats there on CUDA either).
+- **The watchdog side** - the Fire line is generate.cpp:15764 (the plan's ~15766; the report's number is exact);
+  the sample lambda (15730-15734) reads `p.beats`/`p.busy` once a second; `WatchdogState::tick`
+  (progress.hpp:139-162) resets on any beat movement and Fires only a busy request quiet past the limit with no
+  allowance. The beats added are the lock-free relaxed atomics of progress.hpp:65-73 - no lock is taken anywhere
+  in the diff, nothing nests, no new thread, no new C++ stdout line (the beats are counter increments; the
+  GEN 1 T-lines and BSTAT lines are untouched).
+- **The cause the fix addresses, verified** - pre-fix (base cde67168cb): verify.cpp's beats sat at 4057 (run's CUDA
+  tail, with progress_at at 4056), 5280 (batch_poll's CUDA tail), 5757 (pl_finish) - the plan's exact numbers -
+  and Metal's batch_poll branch was `++windows; batch_ended(); return 1;` with nothing beating, Metal's run branch
+  returned `window_run`'s result before the CUDA tail; the serve loop's beats stop at the admission's last chunk
+  (generate.cpp:21342-21343, 22238-22239) and the pump re-raises busy at 18995 without a progress_at, which is
+  the stall report's "idle -1" (BusyScope's destructor sets "idle", 23970-23981). v1.3.6 beat per emitted token in
+  both solo loops (`printf("T %d\n")` + `progress_beat()` pairs at exactly 27664 and 28173 - verified with
+  `git show v1.3.6:engines/qfn/src/program/generate.cpp`); 1.3.7's solo-loop removal (the refusal at
+  generate.cpp:6877-6881, the GEN parse at 24386-24395) left the replacement unbeaten on Metal. The fix's beat
+  cadence - a window at most kVerifyMaxT rows, ~0.1-2 s at the reported 52 tok/s - sits far inside the 60 s limit.
 
-## 2. Behaviour unchanged where the plan requires it
+## 2. DO 2 - the audit's four paths, verified at the cited lines
 
-- **Text conversations are byte-identical**: `sl.imgs` is empty for every text slot, so each changed site reduces to
-  the old code - `ParkFrom{sl.ids, {empty}, ...}` vs the old `no_imgs` (19208-19210), `already_saved(..., {}, ...)`
-  (19167), `conversations.best(ids64, {}, ...)` / `sdir->fetch(ids, {}, ...)` (20615, 20632, 20646), the `others`
-  condition for a text slot (`cached && !img` == `cached`), and the dropped skips are no-ops while `img == false`.
-- **No OFF switch exists and none is owed** - this is a bug fix, unconditional. With `--session-dir` off the save
-  paths are inert (`persist_slot` returns at 19149, `turn_tick` at 23417, the exit save needs `sdir` at 28846); with
-  `o.prompt_cache <= 0` `adm_saved` returns at once (20611). One deliberate new capability: a picture request's slot
-  admission can now restore the *same picture's* conversation from the RAM cache (20615/20646 with keys - before, the
-  `{}` lookup never matched a picture conversation, so picture conversations never came back in slot admission at
-  all); token-only lookups still never match, which the new test's third check pins.
-- **The plan's Bar** - "text conversations' saves unchanged (the 120 s delay, exit flush)": the delay/flush machinery
-  (SessionDir write-behind, `cancel_turn`) is untouched by the diff; the exit flush now also writes picture slots,
-  which is the fix's point. "Off-card tests green": section 5.
+All four already beat; no code owed, as the report says: slot prompt read - the per-chunk callback beats
+(generate.cpp:21342-21343 adm_run, 22238-22239 make_piece, `progress_at("reading a prompt into a batch slot...")`
++ `progress_beat()`); slot drafter catch-up - covered by the window beats (section 1; bounded, synchronous, and
+CUDA beats nowhere in them either); slot restore from file - the takeover restore (generate.cpp:19262-19302) and
+the copies beat per copy (conversation_copy.hpp:137 copy_nonblocking's stream-sync beat, :149 copy_stream_done)
+and the RESTORE/SAVE commands carry `progress_allow` per moved block and per blocking phase (generate.cpp:24033-24039
+`moving`, 24041-24047 `blocking`; progress_allow beats, progress.hpp:99-102); the session dir's write wait beats
+and allows per moved block (session_dir.cpp:325-340 `wait_write_locked`); parked RAM copy - `copy_beating` beats
+per 1 MiB slice (conversation_copy.hpp:238-249, the beat at :246) and the park stage brackets with progress_at +
+progress_beat (generate.cpp:13331-13334 ParkStage).
 
-## 3. Locks, threads, stdout
+## 3. DO 3 - the CUDA/HIP listing, verified; their code is unchanged
 
-The diff adds no lock, no thread and no output line. `already_saved` / `turn_in_flight` (19167, 19173) and
-`submit_fetch` / `take_fetch_job` (20616-20620) take SessionDir's `mu_` from the serve thread with no other folder
-lock held - `persist_slot`'s `ConvSyncScope` (19204) comes after the `already_saved` call and is a stream-sync scope,
-not a folder lock; no nested acquire of a non-reentrant lock. `BSlot.imgs` is serve-thread-only: `bs` is touched by
-neither the stdin reader (which reaches only `in_shared` / `sdir`, 15358-15368) nor the folder's writer / reader-pool
-threads. No stdout interleaving change (no new lines; the `already saved` / `saving slot` lines are pre-existing).
+- Solo window - run()'s CUDA tail: `++windows; progress_at("decode"); progress_beat();` (verify.cpp:4061-4063);
+  the layer split's hand-off at 4003-4007 passes without one, as designed.
+- Batch window - batch_poll's CUDA tail: `++windows; batch_ended(); progress_beat();` (5289-5291); error paths
+  return -1 without a beat (5238/5243/5265/5270/5279/5282/5285) - a failed window is not a finished one. The
+  external-serving paths (batch_serve, 5147-5205) serve doorbells only; completion stays batch_poll's.
+- Pipelined window - pl_finish's `progress_beat()` (verify.cpp:5768 - the report's citation is exact); the
+  per-window waits name the stage (progress_at) and the beat is pl_finish's.
+- HIP takes the same sites: the only split in these functions is each one's Metal branch head; SAGUARO_USE_HIP /
+  SAGUARO_HIP_GFX906 compile the same CUDA tails. No HIP-specific window completion path exists.
+- The diff is two Metal-guard hunks (verified in the diff text: both hunks lie between `#if defined(SAGUARO_GPU_METAL)`
+  and `#endif`), so the CUDA/HIP arms are byte-unchanged by construction - the non-Metal preprocessor output is
+  identical, which is the feature-OFF guarantee for the engine. (nvcc is not on this box - `which nvcc` rc 1 - and
+  the report says the same; the card box's compile is formality.)
 
-## 4. The generated-file rule
+## 4. DO 4 - the test (watchdog_test.cpp), verified
 
-`serve/qfn_engine.py` is not in the diff (the report states it is untouched, and the 4-file stat confirms) - moot.
+The two new blocks (229-249, 254-264) run over the engine's real `progress()` global through a `live()` helper
+(34-37) mirroring generate.cpp's sample lambda field for field (beats, busy, ticks, allow_until; no file tier, no
+state-D threads). The fixed-loop block beats once per simulated window - the exact call the fix adds - for 120 s,
+past twice the 60 s limit: every tick Keep, the request's end (busy off, "idle") Keep. The contrast block is the
+pre-fix Metal (nothing beating): Fire at the limit - the rc5 Mac's failure pinned. Both directions of
+`WatchdogState::tick` are exercised, and the block ordering is safe: every earlier block uses synthetic samples
+(`samp`), only the new blocks touch the global, and busy is restored to false at each block's end. The CMake target
+is the existing one (engines/qfn/CMakeLists.txt:1982-1984). Built and run here: "watchdog_test: ok", rc 0 - again
+under `-fsanitize=address,undefined`, rc 0. The test pins the beat PATTERN, not verify.cpp's Metal branch itself -
+no CPU build can compile that branch (no Metal toolchain on Linux); the report says so openly (open question 3) and
+the plan's own words ("a fake slot loop that only beats through the new Metal call sites keeps the watchdog quiet
+past 60 s") are met as written. The end-to-end exercise of the real sites is the gate's long-answer step (section 5).
 
-## 5. Tests - re-run here, one module at a time, CPU only
+## 5. DO 5 - the gate step, verified
 
-Build `scratch/build-slot-picture-saves` (the report's; `ninja -n`: no work to do, binaries current with HEAD;
-`SAGUARO_ENABLE_CUDA/HIP/SYCL=OFF`, `GGML_CUDA=OFF`, `SAGUARO_BUILD_CONVERSATION_TESTS=ON` - no GPU touched).
+- tools/qwen4/long_answer_check.py (new) follows served_smoke.py's established pattern line for line where it
+  matters: the config copy moves only port/log/session-dir (104-109, vs served_smoke.py:185-188), `api_key` is
+  popped and never printed (106), `cards_held`/`load_failure` are the smoke's (57-76), the server lifecycle is the
+  smoke's (health wait 123-140, Popen with its own process group 119, the same finally/cleanup 180-186). The
+  verdict is the plan's: ONE long answer (thinking on, `chat_template_kwargs.enable_thinking`, max_tokens from
+  --max-tokens, default 6000 - the plan's ~6000; 146-148), then the engine log scanned from the pre-request offset
+  (143-144) for the watchdog's own words "no progress for" (48, 79-86) - and the answer not coming back finished
+  is a FAIL too (158-164: an engine the watchdog ended fails its request). The scan's offset logic was exercised
+  directly here: a stall line before the offset unseen, after it seen, a missing log returns [] without raising.
+  The log scanned is the right one: the server appends the engine's stderr to the config's log (serve/server.py:1776
+  opens it append, 1781-1783's Popen carries `stderr=self.log`), and nothing else in the tree prints "no progress
+  for" into it (the server's own stall watchdog words differ; the CLI's line at generate.cpp:29829 never runs under
+  --serve).
+- tools/release_gate.py: the step lands after restart-saves in steps_for (205) for every non-win host - the Mac
+  included, and _clear_around never wraps the Mac (152-157), as the report says - and in steps_for_win (890) behind
+  `_win_gpu_gate("long-answer")` (1142-1150), the cardless VM's SKIP-and-pass. MODEL_STEPS (154), the module
+  docstring's step list (34-37) and the main() print (1466) all carry it; `--long-tokens` (1411-1413, default 6000)
+  reaches both hosts' scripts; it is a model step, so the cards are claimed and production cleared around it
+  (gate-prod-stop/gate-inflight-check) exactly as around the other model steps.
+- tools/test_release_gate.py: the pins follow - STEP_NAMES/WIN_STEP_NAMES (36, 39-40), knobs' long_tokens (49),
+  the new LongAnswerStep class (command, --config/--root/--port, the 6000 default and the 3000 override, the port
+  knob), the prod-clear CLAIM membership and the gate_metrics_idle wait (338-341, 436), Paul's hold pairs 5→6 with
+  long_answer_check.py among the held tools (529-534), the win card-gate and command pins (752-756, 811-814).
+  Ran here: 112 tests, OK.
 
-- **`turn_save_test`: 131 checks passed, rc 0** - the report's count reproduces, the 4 new picture checks among them.
-  The new block (turn_save_test.cpp:475-528) pins the fix at the mechanism level: a 2000-token conversation whose
-  tokens [1500,1564) are `<|image_pad|>` and whose live state and checkpoint carry one `ConversationImageKey` at 1500
-  is saved at its turn (label "slot1", as the engine's slot saves do); a fresh SessionDir (the restart) then resolves
-  three follow-ups - the same picture's key restores it (2000 tokens, ids and imgs equal to what was saved), another
-  picture's key at the same placeholder start is NOT reused, and a token-only lookup does not match either. The
-  placeholders ride the live state AND its checkpoint (:494-497), so the another-picture refusal is pinned by the key
-  alone - tokens and all matching - which is the case the fix turns on (two pictures share those tokens). The block's
-  env reset (MIN_TOKENS/DELAY_S back to 0, :478-479) is necessary and correct: the preceding block leaks 3200/60
-  (:445-446) and the SessionDir ctor re-reads env (session_dir.cpp:145,149), which would otherwise refuse the
-  2000-token save as shorter than 3200.
-- **`session_dir_test`: 191 checks passed, rc 0** - the report's count reproduces.
-- **`slot_persist_test` not run**: the plan names the session/turn-save tests; the `slot_persist.hpp` change is
-  comment-only (verified: the whole diff is the two doc-comment lines at :16-17), so there is no behaviour the module
-  could report differently.
-- **Coverage boundary (disclosed in the report, not a finding)**: the test pins the SessionDir save/restore mechanism
-  the fix relies on; the engine-side wiring (`BSlot.imgs`, `persist_slot` / `adm_saved` passing the keys, the dropped
-  skips) is not exercised off-card - `generate.cpp` needs a GPU to build. The report's syntax-check claim
-  (CUDA 13.1 + fetched ggml headers, zero diagnostics) is taken as disclosed; the card box must compile it (section
-  8). The exit-save path writes through the same `turn_capture` / `write_turn` mechanism the test exercises.
+## 6. Feature OFF, locks/threads/stdout, generated file, paths, secrets
 
-## 6. Paths, secrets, commit hygiene
+- Feature OFF: the engine's non-Metal builds are byte-identical (section 3's guard argument). The gate's new step
+  is the plan's explicit ask ("add a step (all hosts)"), not a behaviour change to anything existing; the other
+  steps' generated scripts are untouched apart from the additions pinned by the tests.
+- Locks/threads/stdout: no new lock (progress_beat/progress_at are relaxed atomics, progress.hpp:65-73 - nothing
+  acquires, nothing can nest), no new thread, no new C++ stdout/stderr line; the Python tool's lines are its own
+  process's.
+- Generated file: serve/qfn_engine.py - empty diff (verified); verify.cpp is a source file, not generated.
+- Paths outside the repo / secrets in the diff: none new. The only /tmp in the added lines is the smoke tools'
+  established mkdtemp workdir convention (INFO-3) and the test's pin of the pre-existing paul.hold mechanism;
+  api_key is popped, never printed; no credential, key or host path beyond the existing conventions.
 
-No paths outside the repo and no secret-shaped strings in the diff (scanned: `/etc|/home|/root|/var|/data|/opt|/tmp|
-password|secret|api[_-]?key|PRIVATE KEY` - zero hits; the REPORT's prose cites no host path either - the mortar
-`/tmp` log path is the PLAN's, untracked). Per-part commits touch exactly their named files (`git show --stat`:
-`2b2a634c54` -> generate.cpp + slot_persist.hpp, `b32b7327ae` -> turn_save_test.cpp, `c2791f85b8` -> the REPORT
-only); no Co-Authored-By / Claude-Session / Assisted-by / Signed-off trailer in any of the three; the PLAN is
-untracked (excluded past info/exclude:1128) as the report states; the REPORT is force-added the house way.
+## 7. Findings (none at nit level or above; all INFO)
 
-## 7. Observations (INFO - no action owed, nothing blocking)
+- **INFO-1 - the report's open question 4 miscounts the branch's commits.** It says "this branch 7 not in rc5 -
+  the slot-picture-saves range and this run's three". Actually: `git rev-list --count HEAD ^v1.3.7-rc5` = 4 (this
+  run's three code commits + the REPORT commit), and the slot-picture-saves range is ALREADY in rc5 - the merge-base
+  of HEAD and v1.3.7-rc5 is cde67168cb, that range's own tip (= branch saguaro/q1-rel-137), and 2b2a634c54 is an
+  ancestor of rc5. The plan's "saguaro/q1-rel-137 (v1.3.7-rc5)" conflates the branch (cde67168cb) with the tag
+  (57a817ceee, which carries 27 commits not here). The substantive conclusion stands - rc5 is not an ancestor, the
+  branch is owed a rebase or cherry-pick onto rc5's tree before the Mac's gate runs it - but the rebase carries
+  this run's 4 commits, not 7, and nothing from the slot-picture-saves range needs carrying.
+- **INFO-2 - run()'s Metal branch does not increment `windows`** (verify.cpp:3640-3646) where the CUDA tail does
+  (4061). Stats-only and pre-existing (the base's Metal branch did not increment either - the diff does not
+  regress it); BSTAT and the stat lines read the batch verifiers' counters (generate.cpp:16439, 22915, 26442),
+  and batch_poll's Metal branch does increment (5214). The report discloses it (open question 2) and the plan's
+  scope is the beats; leaving it is the right scope discipline - noted so whoever pins Metal's window stats finds
+  it here first.
+- **INFO-3 - long_answer_check.py's default workdir is a `tempfile.mkdtemp` under /tmp** (long_answer_check.py:102)
+  and the gate step does not pass --work (release_gate.py:700), so gate runs put the server's work files in
+  /tmp/qwen4-long-*. That is served_smoke.py's established pattern for exactly these test servers
+  (served_smoke.py:182, :202 - same invocation shape from the gate), so it is the house convention, not a new
+  deviation; the report discloses the one /tmp directory its own dry-run created before --work was passed (empty,
+  no data). Recorded for completeness.
+- **INFO-4 - the test pins the pattern, not the site.** watchdog_test.cpp's blocks cannot compile verify.cpp's
+  Metal branches off-card (no Metal toolchain on Linux); they exercise the real progress()/WatchdogState with the
+  beats' exact call pattern, and the real sites get their first end-to-end exercise on the Mac's gate (section 9's
+  items 1-3). The report states this openly (open question 3); the plan's DO 4 asked for the fake-loop test and
+  got it.
+- **INFO-5 - the report's open question 1 (the conc_serving doorbell thread on Metal) describes the code as it
+  stands**: the thread and conc_serving at generate.cpp:22846-22888, batch_serve's head writing `*h_flag_ = 1`
+  when b_ar_ && ple.ready() && ple_stage() (verify.cpp:5155-5159), and Metal's init returning at 848-852 before
+  the CUDA host flags are allocated - so h_flag_ is null on Metal. Pre-existing, outside this plan's scope, and
+  the report's reading is right: if it fired it would crash (a null write), not stall, so the Mac's gate would
+  show it immediately. Not a finding against this diff; flagged so it is not lost.
 
-- **INFO-1**: a *different* picture with *identical* placeholder tokens taking over a picture slot whose conversation
-  was never turn-saved loses the old one: the takeover save is skipped because `slot_ids_continue(next, sl.ids)` is
-  true by tokens alone (20930; slot_persist.hpp:24). Not a regression - before the fix every picture conversation was
-  lost the same way (the slot was skipped at every save path) - and out of the plan's scope ("drop the `sl.img` skips
-  on the SAVE paths only"; making the continuation check key-aware would extend it). The gate scenario (turn save,
-  restart, hash-checked restore) is covered.
-- **INFO-2**: `adm_decide`'s `own` now counts a picture slot's token overlap (20033 - before, picture slots were never
-  cached, so `own` was 0 for them). Routing-only: `slot_admit_direct` (batch_read.hpp:128-131) is a pure comparison,
-  the admission refuses token resume from a picture slot (20917, 20966) and restores only through the hash-checked
-  lookup, so no wrong-answer path; a same-picture follow-up's `own` is the genuine prefix.
-- **INFO-3**: the fetch job's result resolves with `imgs = {}` (session_dir.cpp:989) and the inline `submit_fetch`
-  passes `{}` (20619) - safe as analysed in section 1 (text-only prefetch, causally valid text prefixes), recorded
-  because the fix's comment at 20617-20618 depends on it.
+## 8. Off-card checks run here (CPU only, one at a time; no GPU touched)
 
-## 8. The manager's card list
+- watchdog_test built standalone (`g++ -std=c++20 -Wall -Wextra -I engines/qfn/include`) → "watchdog_test: ok",
+  rc 0 (scratch/review/watchdog_test); again under `-fsanitize=address,undefined` → rc 0 (scratch/review/watchdog_test_asan).
+- Metal-world syntax check of the touched file, the house recipe:
+  `g++ -std=c++20 -fsyntax-only -x c++ -DSAGUARO_NATIVE_EXPERTS=1 -DSAGUARO_GPU_METAL=1 -DSTRATA_VERSION='"0.1.48-metal"'
+  -I engines/qfn/metal/include/metal_compat -I engines/qfn/metal/include -I engines/qfn/include -I engines/qfn/src/core
+  -I engines/qfn/third_party/ggml engines/qfn/src/core/verify.cpp` → rc 0, zero diagnostics (scratch/review/verify_syntax.log).
+- `scratch/metal-syntax/check.sh`: not present (confirmed) - nothing to run, as the report says.
+- `python3 -m unittest tools.test_release_gate` → 112 tests, OK.
+- `python3 -m py_compile` of release_gate.py, test_release_gate.py, long_answer_check.py → OK.
+- `python3 tools/check_non_linux.py` → rc 0, 30 of 31 PASS, 1 skipped (core/mtp.cpp: needs a llama.cpp checkout;
+  not modified by this diff).
+- long_answer_check.py `--dry-run` on a synthetic config with --work under scratch/review/ → rc 0, the config copy
+  (port/log/session-dir moved, api_key popped) and the server line as served_smoke's; the stall scan exercised
+  directly (before-offset line unseen, after-offset seen, missing log → [] no raise).
+- `nvcc -fsyntax-only`: not possible here - no nvcc on this box (`which nvcc` rc 1), as the report says. The diff
+  is inside `#if defined(SAGUARO_GPU_METAL)`, so the CUDA/HIP arms are byte-unchanged by construction.
+- Ancestry checks for INFO-1: merge-base HEAD v1.3.7-rc5 = cde67168cb; `rev-list --count` both ways = 4 / 27.
 
-The report's list (REPORT-slot-picture-saves.md:83-89) stands as written and complete: (1) the engine build
-(CUDA/HIP) must compile `generate.cpp` after the fix; (2) the vision-smoke `disk` step on a CUDA host, reporting the
-exact "read back" / "restored N tokens" lines and the per-request reuse for the same-picture and another-picture
-follow-ups (the read-back anchor - `sess_event=read`, session_dir.cpp:1204, rendered by serve/qfn_engine.py:870 as
-"reading ... conversation back from disk" - and the reuse line at generate.cpp:28625-28626 were both verified at the
-cited lines); (3) optionally the `release_gate.py` restart-saves step if the manager asks. This review adds nothing
-to it.
+## 9. GPU tests left to the manager (none run here - no GPU touched)
 
----
+The report's list stands as written and complete; this review adds nothing to it:
 
-This review's runs, off-card CPU only, one at a time: `turn_save_test` 131 checks rc 0, `session_dir_test` 191 checks
-rc 0 (the build's binaries, current with HEAD per `ninja -n`). The C++ engine change was read, not compiled
-(`generate.cpp` needs the card box; the report's syntax-check claim stands as disclosed). No GPU touched (no CUDA/HIP
-binary, no engine, no `nvidia-smi`); no sub-agents; no questions asked; relative paths only, no `cd`, no `git stash`,
-no `git add -A`. REVIEW-RESULT.md is the only file written and committed (force-added past the shared info/exclude
-that names it at line 42, the house way); nothing else edited or committed; scratch files under `scratch/`
-(review_generate.diff, review_full.diff, review_turn_save.stderr, review_session_dir.stderr).
+1. The Metal engine build on macOS (the qfn-metal CI job): the off-card check above is g++'s Metal world, not the
+   real Metal toolchain - the engine must compile with the fix (verify.cpp's two hunks).
+2. The Mac gate - the real test: `python tools/release_gate.py mac <ref>`, which now carries the long-answer step
+   (or by hand: load the model, one chat with thinking on and max_tokens 6000, watch the engine log). Pass = the
+   answer comes back and no "no progress for" line in the engine log.
+3. The original failing scenario on the Mac: a lone 99K-token thinking chat, max_tokens 65536 - decoding must run
+   past 60 s (the reported 52 tok/s, ~3190 tokens in 64 s) with no watchdog kill; the stall report's "idle -1"
+   stage should not reappear mid-answer.
+4. nvcc -fsyntax-only on engines/qfn/src/core/verify.cpp on a box with the CUDA toolkit - formality: both hunks
+   are Metal-guarded, the CUDA arms byte-unchanged.
+5. Optionally, the CUDA/HIP engine rebuilds (mangonel / mortar / Paul's box): formality, no behaviour change owed.
+
+Plus the manager's own call from INFO-1: the branch is owed a rebase or cherry-pick onto v1.3.7-rc5's tree (this
+run's 4 commits) before the Mac's gate runs it there, and the gate should run the rebased branch.
+
+## 10. Hygiene
+
+Four commits, each touching exactly its named files (verified with git show --stat: e56e4f0ae0 verify.cpp;
+3648b0d05d watchdog_test.cpp; 078b1648ee the three tools files; cc94da4364 the REPORT); no attribution trailers
+(grep clean); serve/qfn_engine.py untouched (the generated-file rule moot); no locks, threads or stdout lines added
+by the C++ change; PLAN untracked as the house way (the shared info/exclude names it at line 1154), REPORT
+force-added by named path past the exclude that names it at line 1155 (check-ignore --no-index rc 0, verified);
+the working tree was clean at the review's start; no paths outside the repo read or written by any command of this
+review (scratch files under scratch/review/ only: the test binaries, the syntax log, the fake config and work dir);
+no GPU, no engine, no nvidia-smi; no sub-agents; relative paths only, no cd, no git stash, no git add -A.
+REVIEW-RESULT.md is the only file written and committed, force-added past the shared info/exclude that names it at
+line 42 (the house way, as the previous run's REVIEW-RESULT commit cde67168cb did); nothing else edited or
+committed.
