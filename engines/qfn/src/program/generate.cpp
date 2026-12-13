@@ -26203,12 +26203,19 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             // --batch: a prompt read while slots are decoding goes one prompt chunk at a time (the same chunks as one
             // run: each run starts where the last ended, at a multiple of the chunk), and between two chunks the slots
-            // decode for a share of the time the chunk took (SAGUARO_BATCH_DECODE_SHARE, default 0.5), so a long
-            // prompt does not stop the others.  The slots' windows then see the cache without the slots this prompt
-            // borrowed (marked missing: those experts run on the CPU), never a prompt buffer.
+            // decode for a share of the time the chunk took (SAGUARO_BATCH_DECODE_SHARE, default 0.5; 1.0 on Metal), so
+            // a long prompt does not stop the others.  The slots' windows then see the cache without the slots this
+            // prompt borrowed (marked missing: those experts run on the CPU), never a prompt buffer.  Metal's 1.0: its
+            // pieces are whole 2048-row chunks (read_part), and a decode beside them ran 9.5 tok/s at 0.5 with 512-row
+            // pieces; with 2048-row pieces 0.5 gives the slots a third of the time, 1.0 half (19.5 tok/s, the prompt
+            // 274 tok/s; 1.5 bought +1 tok/s for -17% prompt) - M2 Max 32 GB, Qwen4-35B-A3B UD-Q4_K_XL, 15K beside.
             static const double decode_share = [] {
                 const char* v = std::getenv("SAGUARO_BATCH_DECODE_SHARE");
+#if defined(SAGUARO_GPU_METAL)
+                return v != nullptr ? std::max(0.0, std::atof(v)) : 1.0;
+#else
                 return v != nullptr ? std::max(0.0, std::atof(v)) : 0.5;
+#endif
             }();
             bool batch_fatal = false;
             int64_t il_parts = 0;   // the slots' windows run between this prompt's chunks
@@ -26879,12 +26886,22 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (int64_t q = a0; q < b0;) {
                     int64_t piece_i = piece;
                     bool capped = false;
+#if defined(SAGUARO_GPU_METAL)
+                    // Metal: no cap - the piece is the window's whole chunk (Prefill::chunk).  A chunk's cost there is
+                    // mostly the pass over every expert of each layer the arena does not hold (~4,700 streamed a
+                    // chunk on Qwen4-35B-A3B UD-Q4_K_XL, M2 Max 32 GB), whatever its rows, so the cap's 512-token
+                    // floor paid that pass four times a 2048-row chunk: 512 rows 1.8 s, 2048 rows 3.8 s beside a
+                    // decode.  The slots get their share after each piece (decode_share, 1.0 here).  (The label only.)
+                    capped = !grouped && !planned && batch_on();
+                    (void) t_beside;
+#else
                     if (!grouped && !planned && batch_on()) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_beside).count();
                         const double rate = q > a0 ? (double) (q - a0) * 1000.0 / ms : 0.0;
                         piece_i = strata::program::beside_chunk(piece, rate);
                         capped = piece_i < piece;
                     }
+#endif
                     const int64_t r = std::min(b0, q + piece_i);
                     const auto tq = Clock::now();
                     {   // (the guard ends with the piece: the decode budget below runs windows that would reset the
