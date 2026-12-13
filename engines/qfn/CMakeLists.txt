@@ -1988,6 +1988,11 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(watchdog_test tests/core/watchdog_test.cpp)
   target_include_directories(watchdog_test PRIVATE include)
   add_test(NAME watchdog_test COMMAND watchdog_test)
+  # ckpt-commit-event: the deferred commit's completion event rides a watch stream no capture claims - the ordering
+  # and the admission's capture-legality under both readings of HIP's rule, over a model of the runtime (CPU, no device)
+  add_executable(commit_watch_test tests/core/commit_watch_test.cpp)
+  target_include_directories(commit_watch_test PRIVATE include)
+  add_test(NAME commit_watch_test COMMAND commit_watch_test)
   # qe2 idea 9: the async log - the bounded line queue (order, the cut, drop-oldest with its count) and the whole
   # --serve path with a pipe for the journal: a stalled reader drops lines instead of stalling a step (CPU, threads)
   add_executable(async_log_test tests/core/async_log_test.cpp)
