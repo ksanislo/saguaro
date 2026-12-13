@@ -6301,8 +6301,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pause_.tokens = lp.tokens;
                     pause_.chunk = c0 / std::max<int64_t>(C, 1);   // the run's own chunk size: C, not m.T
                     pause_.rows.resize((size_t) lp.tokens * D);
-                    const bool landed = cudaMemcpy(pause_.rows.data(), m.R, pause_.rows.size() * sizeof(float),
-                                                   cudaMemcpyDeviceToHost) == cudaSuccess;
+                    const bool landed = strata::core::legacy_copy(pause_.rows.data(), m.R, pause_.rows.size() * sizeof(float),
+                                                                  cudaMemcpyDeviceToHost) == cudaSuccess;   // (capture-safe)
                     if (!landed) {
                         pause_ = SavedPause{};
                         err = "prefill: downloading the paused chunk's rows";

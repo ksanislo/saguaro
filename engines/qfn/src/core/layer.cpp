@@ -1478,7 +1478,7 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<strata::core::
         }
         // what the chunk held before (another pool's cells, an expert) is not K/V: zeroed, as a new session is
         for (const int64_t c : fresh)
-            if (cudaMemset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {
+            if (strata::core::legacy_memset(p.range.base() + (uint64_t) c * G, 0, (size_t) G) != cudaSuccess) {   // (capture-safe)
                 std::fprintf(stderr, "saguaro: the elastic K/V could not clear a chunk: %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return false;
@@ -2391,7 +2391,8 @@ bool qsa_window_grow_at(const QsaState& st, int64_t target_cells, int64_t fresh_
             // ctl[10] up, AFTER the chunks are mapped (design 3.2): one 4-byte copy on a quiet card.  A failure here
             // is not fatal (the kernels fall back to m.n_slots) but is said.
             const int32_t live = (int32_t) target_slots;
-            if (cudaMemcpy(st.map.ctl + strata::kernels::kKvCtlLiveSlots, &live, 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            if (strata::core::legacy_copy(st.map.ctl + strata::kernels::kKvCtlLiveSlots, &live, 4, cudaMemcpyHostToDevice) !=
+                cudaSuccess) {   // (capture-safe: a host fit beside the serving thread's window captures)
                 (void) cudaGetLastError();
                 std::fprintf(stderr, "saguaro: the resident window's ctl[%d] write failed; the window stays at its carved size\n",
                              strata::kernels::kKvCtlLiveSlots);
@@ -2521,7 +2522,7 @@ int64_t kv_window_shrink_slots(const QsaState& st, int64_t target_slots) {
     }
     // step 5: ctl[10] down.
     const int32_t live = (int32_t) target_slots;
-    if (cudaMemcpy(st.map.ctl + strata::kernels::kKvCtlLiveSlots, &live, 4, cudaMemcpyHostToDevice) != cudaSuccess)
+    if (strata::core::legacy_copy(st.map.ctl + strata::kernels::kKvCtlLiveSlots, &live, 4, cudaMemcpyHostToDevice) != cudaSuccess)
         (void) cudaGetLastError();
     // one line per shrink (design 3.5 step 5, design 4's logging): cells, MiB, to whom, the milliseconds -
     // the grow line's shape.  Said even when the tail freed no whole chunk (the live count still moved down).
@@ -2836,8 +2837,9 @@ bool rope_map(RopeGrow& r, int64_t cells, const std::function<strata::core::VmmC
     strata::kernels::build_rope_table_range(r.n_rot, r.sc, (int) r.cells, (int) to, hc.data(),
                                             hs.data());
     const uint64_t at = (uint64_t) r.cells * rope_row_bytes(r);
-    if (cudaMemcpy(r.cos.base() + at, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(r.sin.base() + at, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+    // (capture-safe: a host fit - the slot pregrow, a read's ahead-fit - runs beside the serving thread's window captures)
+    if (strata::core::legacy_copy(r.cos.base() + at, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+        strata::core::legacy_copy(r.sin.base() + at, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
         std::fprintf(stderr, "saguaro: the RoPE table could not be filled: %s\n", cudaGetErrorString(cudaGetLastError()));
         return false;
     }

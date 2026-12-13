@@ -36,6 +36,27 @@ inline cudaError_t end_capture(cudaStream_t s, cudaGraph_t* graph) {
     return e;
 }
 
+// A blocking copy / fill on the legacy stream that another thread's open capture tolerates.  HIP (ROCm <= 7.1) fails a
+// plain hipMemcpy / hipMemset from ANY thread while ANY thread captures, in every capture mode, and invalidates every
+// open capture with it (CHECK_STREAM_CAPTURING); the async call on the same legacy stream, waited out, is the same
+// order and done on return, and is not checked.  CUDA (thread-local captures) and Metal: the plain call.
+inline cudaError_t legacy_copy(void* dst, const void* src, size_t n, cudaMemcpyKind kind) {
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
+    const cudaError_t e = cudaMemcpyAsync(dst, src, n, kind, nullptr);
+    return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
+#else
+    return cudaMemcpy(dst, src, n, kind);
+#endif
+}
+inline cudaError_t legacy_memset(void* dst, int value, size_t n) {
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
+    const cudaError_t e = cudaMemsetAsync(dst, value, n, nullptr);
+    return e != cudaSuccess ? e : cudaStreamSynchronize(nullptr);
+#else
+    return cudaMemset(dst, value, n);
+#endif
+}
+
 // SAGUARO_FAST_LANE's save of an idle slot: on this thread, device_sync() waits only for the streams that can write
 // that slot (set by a scope around the save; null: the whole device, as always)
 inline cudaError_t (*&device_sync_override())(void*) {
