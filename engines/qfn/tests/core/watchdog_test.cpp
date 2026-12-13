@@ -1,6 +1,9 @@
 // The serve watchdog's decision (include/strata/core/progress.hpp's WatchdogState - issues #29, #31, #1407):
 // what the --serve thread runs once a second over the request's heartbeat, the file tier's activity and a
 // blocking step's allowance.  Header-only, CPU, no device, no threads: the clock is fed in.
+// PLAN-metal-slot-watchdog: the last two blocks run a fake Metal slot decode loop over the engine's real
+// progress() - the shape generate.cpp's pump gives a Metal stage - with its beats only where verify.cpp's
+// Metal branches now beat.
 #include "strata/core/progress.hpp"
 
 #include <cstdint>
@@ -23,6 +26,14 @@ using strata::core::WatchdogVerdict;
 WatchdogSample samp(int64_t now_ms, uint64_t beats, bool busy = true, uint64_t activity = 0, uint64_t ticks = 0,
                     int64_t allow_until_ms = 0, uint64_t d_threads = 0) {
     return WatchdogSample{now_ms, beats, busy, activity, ticks, allow_until_ms, d_threads};
+}
+
+// PLAN-metal-slot-watchdog: one second of the serve loop's readings, taken from the engine's real progress()
+// exactly as generate.cpp's watchdog thread samples it (its sample lambda): the beats the loop's call sites
+// gave, the busy flag, no file tier, no allowance, no state-D threads.
+WatchdogSample live(int64_t now_ms) {
+    strata::core::Progress& p = strata::core::progress();
+    return WatchdogSample{now_ms, p.beats.load(), p.busy.load(), 0, p.ticks.load(), p.allow_until_ms.load(), 0};
 }
 
 constexpr int64_t kSec = 1000;
@@ -207,6 +218,49 @@ int main() {
         check(st.ticks_since(samp(kLimit, 5, true, 0, 137)) == 37, "the layers since the last reset");
         st.tick(samp(kLimit + kSec, 6, true, 0, 140), kLimit, kIoLimit);   // a beat: ticks_at moves to 140
         check(st.ticks_since(samp(kLimit + 2 * kSec, 6, true, 0, 145)) == 5, "and from the new reset");
+    }
+    // PLAN-metal-slot-watchdog: a fake Metal slot decode loop - the shape generate.cpp's pump runs over a Metal
+    // stage, one window at a time (launch the window, the Metal engine runs it, batch_poll reports it finished,
+    // the verdict, the next window).  The loop's only beats are the ones the fix adds to verify.cpp's Metal
+    // branches, reached through the same progress_beat()/progress_at() they call: batch_poll's completion beat,
+    // one a finished window.  The slot's draft rounds and the lane catch-up run between those beats without
+    // any, as CUDA's do between theirs.  120 windows a second of simulated decoding - past twice the 60 s
+    // watchdog - the request stays alive.
+    {
+        strata::core::progress().busy.store(true);
+        strata::core::progress_at("request");
+        WatchdogState st;
+        int64_t now = 0;
+        st.tick(live(now), kLimit, kIoLimit);
+        for (int w = 0; w < 120; ++w) {   // one window a second: 120 s of decoding
+            now += kSec;
+            // pump launches the window (busy true; the launch is not a finished step: no beat), the window runs,
+            // and batch_poll's Metal branch reports it finished - the fix's beat:
+            strata::core::progress_beat();
+            check(st.tick(live(now), kLimit, kIoLimit) == WatchdogVerdict::Keep,
+                  "the per-finished-window beat keeps the Metal slot loop alive");
+        }
+        check(st.tick(live(now += kSec), kLimit, kIoLimit) == WatchdogVerdict::Keep,
+              "120 s of decoding: twice the limit, still alive");
+        // the request ends the way the serve loop ends it (BusyScope): busy off, the stage "idle"
+        strata::core::progress().busy.store(false);
+        strata::core::progress_at("idle");
+        check(st.tick(live(now += kSec), kLimit, kIoLimit) == WatchdogVerdict::Keep, "the request's end");
+    }
+    // the same loop without the per-window beat - the pre-fix Metal (batch_poll's Metal branch returned after
+    // batch_ended() with nothing beating, and Verifier::run's Metal branch returned before run()'s CUDA tail's
+    // beat): the watchdog fires at the limit.  This is the 1.3.7-rc5 Mac failure: a lone chat decoding fine at
+    // 52 tok/s, killed 4 times, every answer longer than the limit dying with it.
+    {
+        strata::core::progress().busy.store(true);
+        strata::core::progress_at("request");
+        WatchdogState st;
+        st.tick(live(0), kLimit, kIoLimit);
+        for (int64_t t = kSec; t < kLimit; t += kSec)
+            check(st.tick(live(t), kLimit, kIoLimit) == WatchdogVerdict::Keep, "under the limit: Keep");
+        check(st.tick(live(kLimit), kLimit, kIoLimit) == WatchdogVerdict::Fire,
+              "the pre-fix Metal loop: no beat at all, Fire at the limit");
+        strata::core::progress().busy.store(false);
     }
 
     if (failures != 0) return EXIT_FAILURE;
