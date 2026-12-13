@@ -2019,6 +2019,10 @@ bool MtpDrafter::stage_round(int& T, const int32_t* tokens, int64_t p, int a, bo
 }
 
 bool MtpDrafter::prepare_rounds(int max_T, std::string& err) {
+#if defined(SAGUARO_GPU_METAL)
+    (void) max_T; (void) err;
+    return true;   // (Metal drafts through metal_engine::mtp_draft: no rounds to capture)
+#endif
     const OnDevice on_device(device_);
     for (int T = 1; T <= std::min(max_T, max_t_); ++T)
         if (!capture_round(T, false, err)) return false;
