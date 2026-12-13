@@ -26952,9 +26952,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (decode_share <= 0.0 || !batch_on()) continue;
                     const double budget = decode_share * std::chrono::duration<double, std::milli>(Clock::now() - tq).count();
                     const auto td = Clock::now();
-                    if (!piped_decode(budget, e)) return false;
-                    ++il_parts;
-                    il_ms += std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                    if (!piped_decode(budget, e)) return false;   // (it counts il_parts / il_ms)
                     if (trace) {
                         std::fprintf(stderr, "saguaro trace: prompt chunk to %lld, then the slots decoded %.0f ms\n",
                                      (long long) q, std::chrono::duration<double, std::milli>(Clock::now() - td).count());
