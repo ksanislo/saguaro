@@ -147,8 +147,9 @@ void crash_reading_a() {
 }
 
 // Reading B (the report's open question 2): the old shape's record was enqueued outside the capture, so B alone
-// would have allowed the wait - the crash's log order (the restore error, then the capture-invalidated launch) is
-// reading A's.  Recorded here so the fix's legality under both readings is pinned against the question.
+// would have allowed the wait.  Reading A is ROCm's rule (clr rocm-6.2 .. rocm-7.1 hipEventSynchronize/hipEventQuery:
+// the event's last-record stream capturing -> hipErrorCapturedEvent + that capture invalidated); reading B is CUDA's
+// (and clr develop's, which added IsEventCaptured) - why the T4/P40 hosts never crash.  Recorded here so the fix's legality under both readings is pinned against the question.
 void crash_reading_b_note() {
     Device d;
     d.cs = d.new_stream();
@@ -208,16 +209,32 @@ void two_commits() {
     check(d.events[ev0].fires < d.events[ev1].fires, "the completion order follows the commits' order");
 }
 
-// The fallback (the watch stream could not be made): the event rides cs_ as before - the pre-fix completion order,
-// the pre-fix capture-legality.  The fix degrades to the old shape, it never loses the commit's tracking.
+// The fallback (the watch stream could not be made): the commit is waited out on the host (cudaStreamSynchronize of
+// cs_, on the serving thread, outside any capture) and the dcommit event is NOT recorded on cs_ and not live.  An
+// admission's wait of it - never recorded, or last recorded on the watch stream by an earlier commit - stays legal
+// while a capture is open on cs_: the fallback never brings the crash's shape back.
 void fallback() {
-    Device d;
-    d.cs = d.new_stream();
-    const int ev = d.new_event();
-    d.launch(d.cs, kCommit);
-    d.record(ev, d.cs);
-    d.drain();
-    check(d.events[ev].fires == kCommit, "the fallback's event fires at the commit's end");
+    for (int earlier = 0; earlier < 2; ++earlier) {
+        Device d;
+        d.cs = d.new_stream();
+        d.watch = d.new_stream();
+        const int wev = d.new_event();
+        const int ev = d.new_event();
+        if (earlier) {   // an earlier commit went the watch way
+            d.launch(d.cs, kCommit);
+            d.record(wev, d.cs);
+            d.wait(d.watch, wev);
+            d.record(ev, d.watch);
+        }
+        d.launch(d.cs, kCommit);   // this commit: no watch path, so no record at all
+        d.drain();                 // the host waits cs_ out
+        check(d.streams[d.cs].back().end == (earlier ? 2 : 1) * kCommit, "the fallback waited the commit out");
+        check(d.events[ev].stream != d.cs, "the fallback never records the dcommit event on cs_");
+        d.begin_capture(d.cs);
+        check(d.sync(ev, 1) == 0 && d.sync(ev, 2) == 0, "the admission's wait stays legal under the fallback");
+        check(d.launch_in_capture(d.cs), "and the capture survives it");
+        d.end_capture(d.cs);
+    }
 }
 
 }  // namespace

@@ -586,7 +586,7 @@ private:
     // pair on the serving thread, closed before it runs), watch_ waits it stream-ordered, and the dcommit event is
     // recorded on watch_: an admission thread's cudaEventSynchronize of it (ConvStreams::run) then never meets a
     // window capture open on cs_ (the 1.3.7 RX 9070 XT crash).  Lazily created; a watch path that cannot be made
-    // falls back to recording on cs_ as before.
+    // waits the commit out on the host instead (no record on cs_, the event not live).
     cudaStream_t watch_ = nullptr;
     cudaEvent_t watch_ev_ = nullptr;
     size_t deferred_floats() const;

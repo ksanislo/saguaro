@@ -5132,11 +5132,11 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
     // completion order: watch_ev_ marks the commit graph's end on cs_ - recorded here, outside any capture (every
     // capture of cs_ is a begin/end pair on this serving thread, closed before this call runs) - watch_ waits it
     // stream-ordered (no host wait), and the dcommit event is recorded on watch_ behind the wait: it completes exactly
-    // when the commit does, same bytes, same tokens.  A watch path that cannot be made falls back to the pre-fix
-    // shape (the event on cs_).
+    // when the commit does, same bytes, same tokens.  A watch path that cannot be made waits the commit out here
+    // instead (no event on cs_ at all).
     if (le == cudaSuccess && watch_ == nullptr && cudaStreamCreateWithFlags(&watch_, cudaStreamNonBlocking) != cudaSuccess) {
         cudaGetLastError();
-        watch_ = nullptr;   // (the event then rides cs_ as before)
+        watch_ = nullptr;   // (the commit is then waited out below)
     }
     if (le == cudaSuccess && watch_ != nullptr && watch_ev_ == nullptr &&
         cudaEventCreateWithFlags(&watch_ev_, cudaEventDisableTiming) != cudaSuccess) {
@@ -5149,13 +5149,14 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
         if (w == cudaSuccess) w = cudaStreamWaitEvent(watch_, watch_ev_, 0);
         if (w == cudaSuccess) w = cudaEventRecord(ev, watch_);
         watched = (w == cudaSuccess);
-        if (!watched) cudaGetLastError();   // (the fallback below: the event rides cs_ as before this fix)
+        if (!watched) cudaGetLastError();   // (the fallback below: the commit is waited out, no event)
     }
-    if (le == cudaSuccess && !watched && (le = cudaEventRecord(ev, cs_)) != cudaSuccess)
-        (void) cudaStreamSynchronize(cs_);   // no event follows this commit: it ends before its input words are reused
+    // no watch path: the commit ends here, and ev is NOT recorded on cs_ (HIP rejects another thread's wait of an event
+    // whose last record was on a stream that is capturing at the wait, ROCm <= 7.1); its old record, if any, is done
+    if (le == cudaSuccess && !watched) le = cudaStreamSynchronize(cs_);
     if (le != cudaSuccess) { err = std::string("verify: deferred batch commit: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
-    dcommit_live_[hbase] = true;
+    dcommit_live_[hbase] = watched;
     if (ple_stage())
         for (int t = 0; t < S;) {
             const int first = t;
