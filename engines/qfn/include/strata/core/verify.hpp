@@ -581,6 +581,14 @@ private:
     std::vector<bool> dsave_used_;
     std::map<int, cudaEvent_t> dcommit_ev_;   ///< by hbase: after its last deferred commit (live while in the map's set)
     std::map<int, bool> dcommit_live_;
+    // ckpt-commit-event: the deferred commit's completion rides a stream no capture ever claims.  commit_deferred
+    // records watch_ev_ on cs_ behind the commit graph (outside any capture - every capture of cs_ is a begin/end
+    // pair on the serving thread, closed before it runs), watch_ waits it stream-ordered, and the dcommit event is
+    // recorded on watch_: an admission thread's cudaEventSynchronize of it (ConvStreams::run) then never meets a
+    // window capture open on cs_ (the 1.3.7 RX 9070 XT crash).  Lazily created; a watch path that cannot be made
+    // falls back to recording on cs_ as before.
+    cudaStream_t watch_ = nullptr;
+    cudaEvent_t watch_ev_ = nullptr;
     size_t deferred_floats() const;
     bool deferred_copy(float* save, int S, bool to_save, std::string& err);
     bool deferred_save_live(std::string& err);

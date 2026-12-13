@@ -758,6 +758,8 @@ Verifier::~Verifier() {
     for (float* p : dsave_) cudaFree(p);
     for (auto& kv : dcommit_ev_)
         if (kv.second) cudaEventDestroy(kv.second);
+    if (watch_ev_) cudaEventDestroy(watch_ev_);
+    if (watch_) cudaStreamDestroy(watch_);
     if (h_commitb_) strata::core::host_free_guarded(h_commitb_);
     if (qcnt_) cudaFree(qcnt_);
     if (d_spec_) cudaFree(d_spec_);
@@ -5123,7 +5125,33 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
         }
         if (attempt >= 2) { err = "verify: the deferred batch commit found the host copies re-registered since capture"; return false; }
     }
-    if (le == cudaSuccess && (le = cudaEventRecord(ev, cs_)) != cudaSuccess)
+    // ckpt-commit-event: the dcommit event is recorded on watch_, a stream no capture ever claims, not on cs_ itself.
+    // An admission's checkpoint restore waits these events without the capture lock (ConvStreams::run, generate.cpp),
+    // and a wait of an event whose recording stream is capturing is rejected - the 1.3.7 RX 9070 XT crash: the failed
+    // wait poisoned the window capture that was open on cs_ and ended the engine.  The watch path keeps the same
+    // completion order: watch_ev_ marks the commit graph's end on cs_ - recorded here, outside any capture (every
+    // capture of cs_ is a begin/end pair on this serving thread, closed before this call runs) - watch_ waits it
+    // stream-ordered (no host wait), and the dcommit event is recorded on watch_ behind the wait: it completes exactly
+    // when the commit does, same bytes, same tokens.  A watch path that cannot be made falls back to the pre-fix
+    // shape (the event on cs_).
+    if (le == cudaSuccess && watch_ == nullptr && cudaStreamCreateWithFlags(&watch_, cudaStreamNonBlocking) != cudaSuccess) {
+        cudaGetLastError();
+        watch_ = nullptr;   // (the event then rides cs_ as before)
+    }
+    if (le == cudaSuccess && watch_ != nullptr && watch_ev_ == nullptr &&
+        cudaEventCreateWithFlags(&watch_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        watch_ev_ = nullptr;
+    }
+    bool watched = false;
+    if (le == cudaSuccess && watch_ != nullptr && watch_ev_ != nullptr) {
+        cudaError_t w = cudaEventRecord(watch_ev_, cs_);
+        if (w == cudaSuccess) w = cudaStreamWaitEvent(watch_, watch_ev_, 0);
+        if (w == cudaSuccess) w = cudaEventRecord(ev, watch_);
+        watched = (w == cudaSuccess);
+        if (!watched) cudaGetLastError();   // (the fallback below: the event rides cs_ as before this fix)
+    }
+    if (le == cudaSuccess && !watched && (le = cudaEventRecord(ev, cs_)) != cudaSuccess)
         (void) cudaStreamSynchronize(cs_);   // no event follows this commit: it ends before its input words are reused
     if (le != cudaSuccess) { err = std::string("verify: deferred batch commit: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
