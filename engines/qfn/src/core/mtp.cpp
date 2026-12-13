@@ -1733,6 +1733,10 @@ static bool prefill_per_group_sync() {
 }
 
 bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
+#if defined(SAGUARO_GPU_METAL)
+    (void) n; (void) err;
+    return true;   // (Metal's drafter reads its prompt through metal_engine: no prefill graphs to reserve)
+#endif
     const OnDevice on_device(device_);
     if (prefill_per_group_sync()) {
         for (int T = 1; T <= max_t_; ++T)
