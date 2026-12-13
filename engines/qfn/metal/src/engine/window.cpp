@@ -460,6 +460,7 @@ private:
 public:
     bool prompt_gemm_on(int64_t n) const;
     bool prompt_gemm_init(std::string& err);
+    int prompt_chunk_planned() const;
     bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err);
     int prompt_chunk_rows() const;
     void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold); }
@@ -2835,9 +2836,9 @@ bool Window::prompt_gemm_on(int64_t n) const {
     return on && n >= mn && pg_ != nullptr;
 }
 
-bool Window::prompt_gemm_init(std::string& err) {
-    if (pg_) return true;
-    if (stream_ && !st_->ready()) return stream_arena(err);   // it makes the prompt buffers after the arena
+// The rows of a prompt chunk (the GEMM path's buffers, made later by prompt_gemm_init; the serve loop's prompt pieces
+// are cut to it - Prefill::init on Metal).
+int Window::prompt_chunk_planned() const {
     const char* ec = std::getenv("SAGUARO_METAL_PROMPT_CHUNK");
     // Streaming: every chunk makes one pass over the layer's experts that are not in the arena, so a longer chunk
     // streams each expert fewer times. M5 Max, UD-Q5, warm: 1024 -> 700 tok/s at 4K, 2048 -> 920, 4096 -> 1,100 (32K the
@@ -2848,7 +2849,13 @@ bool Window::prompt_gemm_init(std::string& err) {
     size_t plen = sizeof phys;
     sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
     const int stream_chunk = phys >= (96ull << 30) ? 4096 : (geo::kQwen4 ? 2048 : 1024);
-    const int C = std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
+    return std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
+}
+
+bool Window::prompt_gemm_init(std::string& err) {
+    if (pg_) return true;
+    if (stream_ && !st_->ready()) return stream_arena(err);   // it makes the prompt buffers after the arena
+    const int C = prompt_chunk_planned();
     auto pg = std::make_unique<PromptGemm>();
     PromptGemm& p = *pg;
     p.MT = C;
@@ -3586,6 +3593,7 @@ bool window_ensure(const strata::core::ModelGeometry& g, strata::core::SessionSt
     int64_t nv = 0;
     return window_init(window_create(), g, ss, MAXT, max_cells, &nv, err);
 }
+int prompt_chunk_planned() { return g_the_window != nullptr ? g_the_window->prompt_chunk_planned() : 0; }
 bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err) {
     // SAGUARO_LOGPOS (the quant yardstick, the KL harness): every window's head logits are read, also the prompt's
     // windows that sample nothing (head_sampling off)

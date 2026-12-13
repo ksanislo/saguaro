@@ -141,6 +141,7 @@ void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, 
 // hands over, draft_kv declines (the MTP hook reads the window's rows itself).
 namespace strata::metal_engine {
 bool window_ensure(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int64_t max_cells, std::string& err);
+int prompt_chunk_planned();   // the window's prompt chunk (rows), once it is up
 // (into the window slot holding `ss`: the main conversation's, or a --batch slot's that set_session named)
 bool prompt_run(const strata::core::SessionState* ss, const int64_t* tokens, int64_t n, int64_t pos0,
                 const float* const* embd_rows,
@@ -1658,9 +1659,15 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 #if defined(SAGUARO_GPU_METAL)
     (void) wt; (void) src; (void) cache; (void) host_res; (void) stream; (void) borrow;
     (void) borrow_bytes;
-    m.T = chunk > 0 ? chunk : 1;
     m.ss = &ss;
-    return strata::metal_engine::window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err);
+    if (!strata::metal_engine::window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err)) return false;
+    // the chunk is the window's own (2048 rows for Qwen4-35B-A3B on a 32 GB Mac): the window reads a prompt in chunks
+    // of that size whatever it is handed, and the serve loop cuts a --batch read into pieces of chunk() - pieces of the
+    // CUDA no-loan fallback (--prefill auto's 1024) made every 2048-row chunk two, each streaming the whole
+    // non-resident expert set (~4,700 experts a chunk, whatever its rows): 1.3.7-rc8's lone reads in a slot ran at
+    // ~470 tok/s for that.  chunk 0 keeps the token path (one row).
+    m.T = chunk > 0 ? std::max(1, strata::metal_engine::prompt_chunk_planned()) : 1;
+    return true;
 #endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
