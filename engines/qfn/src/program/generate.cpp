@@ -18740,17 +18740,26 @@ vs.d_skip_usage = gs.d_skip_usage;
             const int live = active_total();
             if (!strata::program::window_plan::drafting(plan_limits, live)) return true;
             // the drafts: each slot's residual rows copied on its drafter's stream, so a round waits for no commit
+            // (Metal: no copy, no event - the slot drafter reads this window's own rows in place at mtp_row0,
+            // metal_engine::mtp_draft, exactly as the solo path's MtpDrafter::prefill / ::draft do ("the rows are
+            // the decode window's own"); the verifier's final_R_all() is null there - its init stops at the Metal
+            // window and never carves the arena R_ lives in - so the copy below would read address 0x0)
+#if !defined(SAGUARO_GPU_METAL)
             const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+#endif
             for (int t = 0; t < strata::kernels::kVerifyMaxT; ++t) {
                 const int b = G.slot[t];
                 if (L.first[t] < 0 || !bs[(size_t) b].active) continue;
                 strata::core::MtpDrafter& d = *slot_mtp[(size_t) b];
+#if !defined(SAGUARO_GPU_METAL)
                 cudaEvent_t& ev = rows_ev[(size_t) b];
                 const strata::core::OnDevice on_d(d.device());
+#endif
                 if (!d.idle(err)) {   // (its last round's final write, queued before this window ran)
                     std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                     return false;
                 }
+#if !defined(SAGUARO_GPU_METAL)
                 if ((ev == nullptr && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) ||
                     cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(), vk.final_R_all() + (size_t) L.first[t] * stride,
                                     (size_t) L.n[t] * stride * sizeof(float), cudaMemcpyDeviceToDevice, d.stream()) != cudaSuccess ||
@@ -18758,6 +18767,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::printf("ERR batch MTP slot %d: the residual rows copy failed\n", b);
                     return false;
                 }
+#endif
                 if (lane_w[t]) {   // SAGUARO_FAST_LANE: the draft layer's K/V over the prompt rows, no drafts
                     if (!d.prefill(slot_mtp_rows[(size_t) b].get(), lane_next[t], L.n[t], L.pos[L.first[t]], err, false)) {
                         std::printf("ERR batch MTP slot %d: %s\n", b, err.empty() ? "the lane catch-up failed" : err.c_str());
