@@ -97,6 +97,13 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"SAGUARO_KQ_SPLIT", "1"},       // Q4_K / Q5_K / Q6_K / Q8_0 experts decoded once per window, not once per entry
             {"SAGUARO_EXPERT_V2K", "1"},     // Q4_K | Q5_K gate/up + Q5_1 | Q8_0 down (Qwen4's 2048 / 512 is q36geo): 4 rows a warp, activations in LDS
             {"SAGUARO_SM75_Q8ROWS1", "1"},   // dense Q8_0 GEMVs: one row per block at n_out >= 2048 (sm_86's rule)
+            // issue #16's grouped dp4a expert kernel (sm61_expert_grp.cuh), on by default on sm_61 (1.3.10):
+            // P40 decode +4-5 % (UD-Q4_K_XL), and the GPU parity test PASSes at per-case relative L1 ~1e-7 - the
+            // same terms as the per-entry kernels in another summation order (ref/REPORT-sm61-grp-kl-gap.md's
+            // CPU reference puts every type's grp-vs-default at ~1e-7).  Not token-identical, so the KL against
+            // the old kernel is not the bar for a rounding-order change - the comparison is against the BF16
+            // model.  =0 drops it (a switch you set is kept, whatever it is).
+            {"SAGUARO_SM61_EXPERT_GRP", "1"},
         };
     }
     return t;

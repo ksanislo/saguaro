@@ -119,8 +119,8 @@ void scenario_default() {
 
     // the exact-switch tables (nv_defaults.cpp)
     check(strata::core::nv_default_env(6, 0).size() == 8, "sm_60: the 148-nv P100 stack");
-    check(strata::core::nv_default_env(6, 1).size() == 5,
-          "sm_61: the two measured Pascal rows plus the staged / decode-once expert family");
+    check(strata::core::nv_default_env(6, 1).size() == 6,
+          "sm_61: the two measured Pascal rows, the staged / decode-once expert family and the grouped dp4a expert kernel");
     check(strata::core::nv_default_env(7, 0).empty(), "sm_70: no exact-switch table (its IL switch is SAGUARO_SM70_TABLE)");
     check(strata::core::nv_default_env(7, 5).size() == 9, "sm_75: the K1 stack");
     check(strata::core::nv_default_env(8, 6).size() == 9, "sm_86: the 148-nv Ampere stack");

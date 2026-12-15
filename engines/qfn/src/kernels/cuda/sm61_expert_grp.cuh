@@ -1,6 +1,6 @@
-// SAGUARO_SM61_EXPERT_GRP=1 (off by default): the Qwen4 experts' gate/up and down products for Q4_K, Q5_K, Q6_K and
-// Q8_0 on a P40 - and, with the opt-in second gate SAGUARO_SM61_EXPERT_GRP_SM75=1 (also off by default), on a T4
-// (compute capability 7.5, where dp4a is native too).
+// SAGUARO_SM61_EXPERT_GRP=1 (on by default on sm_61 since 1.3.10, the sm_61 defaults table; =0 drops it): the
+// Qwen4 experts' gate/up and down products for Q4_K, Q5_K, Q6_K and Q8_0 on a P40 - and, with the opt-in second gate
+// SAGUARO_SM61_EXPERT_GRP_SM75=1 (off by default), on a T4 (compute capability 7.5, where dp4a is native too).
 // RB rows of an expert are copied to shared memory with 16-byte loads, W lanes work on each row.  A lane takes 16 weights
 // of one scale group at a time: four dp4a into one int32, then one float conversion and one scale.  The activation sums
 // that Q6_K's -32 offset and the mins of Q4_K and Q5_K need are computed once per token, when the activations are staged

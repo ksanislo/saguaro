@@ -26,6 +26,11 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   9.9-10.5 tok/s (41-49 % of solo, was 0.15), that read's first token +23 %, arrivals during a 61K read 39-46 s
   vs 74-83 s; exact with no concurrency (docs/DIVERGENCE.md's DS4 #2). The engine turns it off with the reason
   where the model does not fit it (one conversation, a tensor-parallel layer, no chunked prompt path).
+- **`SAGUARO_SM61_EXPERT_GRP` is on by default on a P40** (the sm_61 defaults table; `=0` off): issue #16's
+  grouped-dp4a expert kernel for Qwen4's Q4_K / Q5_K / Q6_K / Q8_0 experts. Measured on a P40 with UD-Q4_K_XL:
+  decode +4-5 %; the GPU parity test PASSes at per-case relative L1 ~1e-7 - the same terms as the per-entry
+  kernels in another summation order, so greedy answers can differ (the accuracy gate is the KL / checkable-question
+  set, not greedy equality).
 - **The DeepSeek setup writes the live 4x T4 + 2-socket box's tuning by the hardware it detects**: every card
   compute capability 7.5 gets the box's per-card tuning (the indexer's and the router's int8 tensor cores, the T4's
   sparse attention, and the launch-fusion / kernel-shape family - each the same bits checked at the load), a

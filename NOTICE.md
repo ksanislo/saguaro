@@ -454,15 +454,16 @@ cap, which no server wire command forces, and reported back (engine_held) rather
 empties the engine's RAM and disk tiers in one call; ours empties what this server owns and says what it does
 not, since this tree splits the cache across the server and the engine the way the Context panel already does.
 
-The sm_61 grouped expert kernel for Qwen4 (engines/qfn) - SAGUARO_SM61_EXPERT_GRP, default off: the issue #16
-reporter's patch, ported as proposed.  engines/qfn/src/kernels/cuda/sm61_expert_grp.cuh's sm61_grp_kernel stages
-16 (gate/up) or 32 (down) rows of an expert into shared memory with 16-byte loads and dp4a's 16 weights of one
-scale group at a time against the staged q8_1 activations, for the Q4_K / Q5_K / Q6_K / Q8_0 gate/up and downs at
-Qwen4's 2048x512, the activation sums Q6_K's -32 offset and Q4_K / Q5_K's mins need computed once per token at
-staging (Q8_0 needs neither: one scale per 32 weights, no activation sums).  The same terms as row_dot's in another
-summation order - not token-identical - so the switch is off by default and sm_61-gated, and the reporter's
-measured effect (2x P40, UD-Q6_K: +14..+27 % decode, +2..+5 % reads, a tie on 932 checkable questions) is theirs
-until our P40 re-measurement.  The port adds what the plan names and the proposal flagged as unchecked: the
+The sm_61 grouped expert kernel for Qwen4 (engines/qfn) - SAGUARO_SM61_EXPERT_GRP, on by default on sm_61 since
+1.3.10 (the sm_61 defaults table; =0 drops it): the issue #16 reporter's patch, ported as proposed.
+engines/qfn/src/kernels/cuda/sm61_expert_grp.cuh's sm61_grp_kernel stages 16 (gate/up) or 32 (down) rows of an
+expert into shared memory with 16-byte loads and dp4a's 16 weights of one scale group at a time against the staged
+q8_1 activations, for the Q4_K / Q5_K / Q6_K / Q8_0 gate/up and downs at Qwen4's 2048x512, the activation sums
+Q6_K's -32 offset and Q4_K / Q5_K's mins need computed once per token at staging (Q8_0 needs neither: one scale per
+32 weights, no activation sums).  The same terms as row_dot's in another summation order - not token-identical - so
+the switch is sm_61-gated and, since 1.3.10, on by default there (the sm_61 defaults table; =0 drops it), and the
+reporter's measured effect (2x P40, UD-Q6_K: +14..+27 % decode, +2..+5 % reads, a tie on 932 checkable questions)
+is theirs until our P40 re-measurement.  The port adds what the plan names and the proposal flagged as unchecked: the
 alignment check (down_off declines at launch - the current kernel takes the fall-through - and each group's base is
 checked in the kernel with a byte-at-a-time copy, the bases arriving in device-side plan arrays no caller keeps a
 host copy of; every placement this tree has rounds expert slots to 256 bytes, so that copy is insurance, never the
