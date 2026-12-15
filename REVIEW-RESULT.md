@@ -1,171 +1,111 @@
-# REVIEW-RESULT - rdna-mall-residency (SAGUARO_RDNA_MALL)
+VERDICT: MERGE-WITH-NITS
 
-**Verdict: MERGE-WITH-NITS**
+Reviewed `git diff aaf9e5805a..HEAD` (commit `0c16e37db4` the change, `68b2ce8c26` the report) against
+`PLAN-hip-fp-atomics-flag.md` and `REPORT-hip-fp-atomics-flag.md`. The change sets
+`-munsafe-fp-atomics` on the wave32 RDNA HIP builds only, in two CMake files. No correctness bug found:
+the change is minimal, purely additive, correctly gated, and safe. The nits below are report-accuracy and
+scope-confirmation items; none block the merge. No GPU, no engine, no `nvidia-smi` was used; no test module
+was run (the plan names none - see Notes).
 
-Reviewed `git diff aaf9e5805a..HEAD` (c69efec76d steps 1-2, a63406506f step 3, d5214de7a3 step 4; 11 files,
-+571/-86) read-only against PLAN-rdna-mall-residency.md and REPORT-rdna-mall-residency.md. No correctness bug;
-the feature-OFF path is byte-identical; no new locks/threads; the generated switch table is current; the bench
-port is faithful; rdna-followup's code is untouched; no out-of-repo paths, no secrets. Two NITs (neither blocks
-the merge) and four INFOs below. I ran the CPU-only checks one at a time (all pass) and independently exercised
-the new header's host side under g++; I ran nothing that touches a GPU.
+## What the change does (verified against the tree)
 
----
+- `cmake/hip_backend.cmake:131-140` - adds `-munsafe-fp-atomics` to `maya_hip_runtime` (the maya root
+  build: `src/ds4`, `src/kernels` incl. glm/exl3, `src/hy4`, `src/mm3`, `src/ling`, `src/ik2`, ...),
+  gated `if(NOT MAYA_HIP_WAVE64)`, genex `$<$<COMPILE_LANGUAGE:HIP>:...>` so the host compiler never
+  sees it. Mirrors the existing `-ffp-contract=on` pattern at `:128-130`. Target-scoped, not
+  `add_compile_options`, so it cannot leak to other targets.
+- `engines/qfn/cmake/hip_backend.cmake:122-138` - the same flag on `strata_hip_runtime` (the QFN engine,
+  where `skip_usage` lives), gated by a `gfx9*` scan of `SAGUARO_HIP_ARCH_LIST`.
 
-## Findings by severity
+## Verified correct
 
-### NIT 1 - no committed test exercises the change; the host logic was proven only in a throwaway scratch program
+1. **The only device float atomic in the tree is `skip_usage`, and it targets device memory.** An
+   independent enumeration of every `atomic*` site under `src/ engines/ bench/ tests/ include/` (excluding
+   `third_party/`) found device float atomics only at `engines/qfn/src/kernels/cuda/native_router.cu:169`
+   (`route`), `:246` (`route_multi`), `:404` (`turbo_drop_k`) - all
+   `atomicAdd(&tr.skip_usage[...], 1.0f)`. `TurboRoute::skip_usage` is `float*`
+   (`engines/qfn/include/strata/kernels/native_router.hpp:34`); the buffer is `cudaMalloc`+`cudaMemset`
+   device memory (`engines/qfn/src/program/generate.cpp:12006-12008`, `:12015-12016`), read back with
+   `cudaMemcpy ... DeviceToHost` (`:12031`, `:12037`), declared "device [n_layers * n_expert]"
+   (`engines/qfn/include/strata/core/verify.hpp:77`). It is **not** host-mapped (`cudaHostAllocMapped`)
+   and **not** fine-grained/managed, so the native (unsafe) atomic is correct here; and the accumulated
+   value is an integer count in a float (exact to 2^24), so native-vs-CAS is bit-identical at these
+   magnitudes. The `f16` "range" trackers are `atomicMax` on `unsigned` bit patterns
+   (`engines/qfn/src/prefill/kernels.cu:65-66`, `gemm.cu:92-93`), not float atomics. The
+   `std::atomic<double>` hits (`src/core/glm_fast_path.cu:1001`, `src/ling/ling_model.hpp:625`,
+   `src/ik2/ik2_lane.hpp:100`, ...) are host-side and unaffected by a GPU device flag. The report's safety
+   argument (sections 2 and 5) holds.
+2. **The flag actually reaches `skip_usage`.** `native_router.cu` compiles into `strata_kernels`
+   (`engines/qfn/CMakeLists.txt:679`, `:704`), which PUBLIC-links `strata_core` (`:735`), which
+   PUBLIC-links the GPU runtime target (`:648`); `_strata_gpu_runtime_target = strata_hip_runtime` under
+   `SAGUARO_ENABLE_HIP` (`:389`). `cmake/hip_backend.cmake` is included under `SAGUARO_ENABLE_HIP`
+   (`:150-152`), and its HIP-language glob (`engines/qfn/cmake/hip_backend.cmake:158-163`) covers
+   `src/kernels/cuda/native_router.cu`. So the report's "this is the effective change" claim (section 4)
+   is accurate.
+3. **Feature-OFF behaviour is byte-identical.** A wave64/CDNA build takes neither block (root:
+   `MAYA_HIP_WAVE64` ON; qfn: the arch check refuses `gfx9*`), so it compiles exactly as before. The root
+   wave32 build has no float atomic today, so the flag is a no-op there and its binary is unchanged. Both
+   edits are additive `if` blocks; no existing code path is touched.
+4. **Arch gating is sound.** Root `_maya_hip_wave64` = gfx906/908/90a/942/950
+   (`cmake/hip_backend.cmake:23`, computed at `:53-58`); an empty arch list is FATAL_ERROR before the new
+   block (`:59-61`). The qfn arch validation (`engines/qfn/cmake/hip_backend.cmake:20-36`) refuses any
+   `gfx9*` (FATAL_ERROR), so its `gfx9*` guard is unreachable today (nit 2). The `SAGUARO_HIP_GFX906`
+   compat path (`engines/qfn/CMakeLists.txt:305-323`) routes through `CUDA::cudart`, not
+   `strata_hip_runtime`, so it correctly does not receive the flag - consistent with the CDNA exclusion.
+5. **Coverage of the plan's "any HIP target".** Only two `hip_backend.cmake` files exist in the tree, and
+   both were changed. `tools/build.py` and `tools/hip/build_maya_windows.bat` route through CMake (covered).
+   `tools/ds4/build_ernie_rx.sh` is a standalone `hipcc` script (nit 1). The vision reader compiles upstream
+   ggml; the Intel SYCL path maps atomics to `sycl_compat` and is not amdgcn. ggml/llama.cpp is added via
+   `add_subdirectory` and does not link `maya_hip_runtime`, so the flag does not reach it - consistent with
+   the report's out-of-scope note (section 9.4). No HIP target is missed.
+6. **No locks / threads / stdout concerns.** The diff is build-configuration only; there is no runtime
+   code, no lock, no thread, and no stdout interleaving to review.
+7. **Generated-file rule respected.** `serve/qfn_engine.py` is not in the diff, and a build flag requires
+   no regeneration. `engines/qfn/serve/server.py` and `tools/saguaro/extract_qfn_engine.py` are untouched.
+8. **`tools/test_hip_archs.py` is unaffected.** It reads `cmake/hip_backend.cmake` only up to
+   `enable_language(HIP)` (`tools/test_hip_archs.py:16`; that statement is at line 93 of the file), and the
+   edit is at `:131-140`, after that point, so the extracted prefix is byte-identical.
+9. **No secrets, no out-of-repo paths** in either changed file. Both commit messages credit scoria
+   ("idea from scoria") as the plan requires.
 
-The plan names no test module, and the change is GPU-behaviour-only (load hints), so the real exercise is the
-card test (REPORT section 6, the manager's). But the brief asks specifically about "tests that really exercise
-the change", and no committed test imports or exercises `engines/qfn/include/strata/kernels/rdna_mall.hpp`. The
-coder exercised the header's host side in `scratch/mall_hdr_check.cpp` / `scratch/mall_hdr_dbg.cpp` (REPORT
-section 5), which are uncommitted and gone from this worktree.
+## Findings (by severity)
 
-I reproduced the check independently: `scratch/review_mall_host.cpp` (g++ -std=c++17, host side only - the device
-helpers are guarded out under `#if defined(__CUDA_ARCH__) || defined(__HIPCC__)` at rdna_mall.hpp:97) compiles and
-passes all six cases - the arch gate (`arch_ok` rdna_mall.hpp:67 true for gfx1201/gfx1200/gfx1100/gfx1151-with-
-suffix, false for gfx906/gfx90a/sm_90/null), default-off, the registry (`mark_hot`/`hot`, null ignored), on-path
-(`nt_arg` = 1 for a main-stream pointer, 0 for a hot-set pointer after `init("gfx1201")` with the env set), the
-gfx906 refusal, and env-unset-off. So the host logic is correct; it is just not under a committed test.
+### Low
 
-This matches the house pattern (the SAGUARO_BURST_WIDE include-only precedent, verify_kernels.hpp:46, and the
-int-1310c / ds4-stock-config-parity runs), so it is not a blocker - but a one-case CPU test of `init`/`arch_ok`/
-`nt_arg`/`mark_hot` would put the policy's host side under CI the way the rest of the tree's switch logic is.
+1. **Report section 4 overstates `build_ernie_rx.sh`: "its three sources ... contain no atomics at all" is
+   not literally true.** `src/ds4/ds4_gguf.cu` and `src/ds4/ds4_iq.cu` do contain atomic references - but
+   only host-side `std::atomic<int>` / `std::atomic<unsigned long long>` (e.g. `ds4_gguf.cu:31`, `:1365`;
+   `ds4_iq.cu:1510`, `:1520`); none of the three files has a device `atomicAdd/atomicMax/...` call. The
+   conclusion (the script needs no flag) is still correct, because host-side integer atomics are unaffected
+   by `-munsafe-fp-atomics` (a device float-atomic flag). Suggest rewording to "no device atomics (only
+   host-side `std::atomic<int>`)". No code impact.
+2. **The `gfx9*` guard in `engines/qfn/cmake/hip_backend.cmake:129-138` is dead code today.** The arch
+   validation above it (`:20-36`) FATAL_ERRORs any `gfx9*`, and no validated/community/unvalidated list
+   contains a `gfx9*` arch, so `_strata_hip_cdna` can never be ON. It is defensive, clearly commented, and
+   the report flags it (section 9.3) - a trivial observation, not a defect.
+3. **Scope is broader than the plan's parenthetical.** The plan says "gfx11/gfx12"; the flag is applied to
+   all wave32 RDNA (gfx10xx-gfx12xx). This is safe (no-op where a generation lacks native float atomics,
+   benefit where it has them; the only float atomic is on device memory) and the coder flags it as open
+   question section 9.1. The manager may want to confirm the broader scope or tighten to a `gfx1[12]`
+   match. No code impact either way.
 
-### NIT 2 - the MTP drafter's own draft head is not marked hot; the REPORT's "through the registry" line overstates it
+### Notes (not findings)
 
-`mark_hot` is called in exactly two places: mtp.cpp:410/411 and :452/453 (the `dense_ + t.off` / `dense4_ + off`
-tensor bases, both load branches) and dmtp.cpp:561 (the DMTP draft head, in `bind`). The MTP drafter's *own*
-draft head - `dhead_`, the row-subset copy built at mtp.cpp:1015/1041/1049 - is **not** marked, and neither is
-the main head it falls back to (`head_->weights()`, mtp.cpp:1541).
+- **No test module was run, correctly.** The plan names none, and the run constraint is to run only
+  plan-named modules, one at a time. The real test of this change is a HIP compile plus the deferred mortar
+  A/B, which need ROCm/GPU; the plan itself says "No GPU; the mortar A/B comes later." The coder's CPU-only
+  CMake harness (`scratch/flagtest/`, gitignored) extracts both added blocks verbatim and checks the gate
+  logic; I confirmed the harness blocks match the diff and the genex/gating is sound. I did not run it (it
+  is not a plan-named module).
+- **Flag acceptance is unverified here** (this environment has no ROCm/clang/hipcc). `-munsafe-fp-atomics`
+  is the correct flag name (matches scoria, `ref/scoria-CMakeLists.txt:25`, `:68`, and
+  `ref/scoria-DESIGN.md:255`), but whether the deployed ROCm/clang accepts it is a GPU-step item (report
+  section 8.1). If it were rejected, the build would fail loudly at configure/compile - not a silent
+  correctness risk.
 
-Why this is a nit and not a bug: the draft-head logits call (mtp.cpp:1541 `native_mmvq(...)`) reaches the wired
-`small_mmvq` only when the head type is one of the four wired formats **and** `ncols == 1` (native_mmvq.cu:1954
-routes `ncols > 1` to the unwired `launch_multi`; only `ncols == 1` hits `native_small_mmvq_kernel` at :1966/1968).
-In the stock configuration the head is Q6_K, which dispatches to the unwired `native_q6_k_mmvq` (native_mmvq.cu:3377)
-and stays normal regardless of the registry; and a multi-token draft window (`ncols = T > 1`) also stays normal via
-`launch_multi`. The one configuration where the draft head would stream non-temporal is `--mtp-q4 head` (which
-re-quantises `dhead_` to Q4_0, mtp.cpp:300, so `native_mmvq` type 2 -> `native_q4_0_mmvq` -> wired `small_mmvq`)
-**and** a single-token window (`ncols = 1`) - a degenerate, opt-in case, and performance-only (the tokens are
-still byte-identical; the Q4_0 head is ~71 MB and does not fit the 64 MB MALL anyway).
+## GPU tests left to the manager (none run here)
 
-The REPORT section 3 line "the drafter's / DMTP head's ncols = 1 calls stay normal through the registry" is
-accurate for the DMTP head (marked, dmtp.cpp:561) but reads as if it also covers the MTP `dhead_`, which is not
-in the registry. Worth a one-line clarification in the REPORT; no code change is owed for correctness.
-
----
-
-## INFO (observations, no action owed)
-
-- **INFO A - the HIP and CUDA compiles are unverified on this box (disclosed).** No ROCm and no nvcc here, so the
-  engine's HIP build and a CUDA build of the touched sources are owed to the manager (REPORT section 6 item 1). The
-  C++ reads as compilable: default arguments on `__global__` kernels have pre-existing precedent in this very file
-  (`bf16_f32_mmvf_rows_kernel`'s `w_aux = nullptr, y_aux = nullptr, ldy_aux = 0` predate the change; the diff only
-  appends `int nt_w = 0`), the device-helper guards are consistent (rdna_mall.hpp:97 `__CUDA_ARCH__ || __HIPCC__`;
-  the `__ldcs` path further gated `__HIPCC__ && !SAGUARO_HIP_GFX906` at :104/:116/:128), and every launch site of
-  the three changed kernels passes the new argument (grepped - native_bf16.cu:252/253/259/260/263/264/337-343,
-  iq_kernels.cu:4087/4170/4217-4243/6489-6496, native_mmvq.cu:1966/1968). The host side compiles and runs under
-  g++ (NIT 1).
-
-- **INFO B - the uncovered streams are disclosed, not hidden.** The policy does not wire native_mmvq's per-format
-  and multi-column kernels, the Split / per-entry expert family (including Qwen4 q36geo's expert down,
-  `launch_down<13>`), or S26 (whose `NT=true` instantiation has never been compiled - confirmed dead: `STRATA_NT_LOAD`
-  at iq_kernels.cu:3656, and every `S26Split<21/20, ...>::load` call site passes `false` at iq_kernels.cu:3808/3900/
-  3922). REPORT open question 1 names each with its reason. A scope limit, not a defect.
-
-- **INFO C - `mark_hot` runs unconditionally, switch or no switch.** mtp.cpp:410/411/452/453 and dmtp.cpp:561 insert
-  into the static set at load even when `SAGUARO_RDNA_MALL` is unset. No observable effect (with the policy off,
-  `on()` is false so `nt_arg` returns 0 - rdna_mall.hpp:93), a one-time negligible load cost, and it matches the
-  existing lock-free `q8_packed_registry` pattern (native_mmvq.cu:2116), which is also populated unconditionally.
-  Noted for the record only.
-
-- **INFO D - the registry is write-once and never erased, so it is safer than the pattern it copies.** Unlike
-  `q8_packed_registry` (which has `erase()` calls at native_mmvq.cu:2394/2420/2449), `hot_set()` is only ever
-  inserted (rdna_mall.hpp:86) - marked at load, read-only at dispatch, no concurrent mutation. REPORT open question
-  6 already notes the set grows for the process lifetime (bounded by the model's tensor count).
-
----
-
-## Verified correct (the brief's check items, with evidence)
-
-- **Feature OFF is byte-identical.** With the switch unset, `init` sets `state() = false` (rdna_mall.hpp:75), so
-  `on()` is false and `nt_arg` returns 0 for every pointer (:93); every wired kernel therefore runs `nt_w = 0`. Each
-  load helper then takes its plain-load path (`ld_i32`/`ld_b2pair`/`ld_u32`, rdna_mall.hpp:102/114/126), and the
-  multi-column bf16 kernel keeps its `__ldg` read-only path verbatim on the off branch (native_bf16.cu:107/113). The
-  substituted loads are value-identical to the ones they replace: `ld_i32(p)` == `p[i]` == `get_int_b4`
-  (iq_kernels.cu:58); `ld_b2pair((uint16_t*)p + 2i)` == `get_int_b2`/`load_int_b2` (iq_kernels.cu:52,
-  native_mmvq.cu:369) - the little-endian pair combine `x16[0] | (x16[1] << 16)` equals the single aligned int load
-  the NT path emits; checked for every S27 format (iq_kernels.cu:1305-1440) and all four `small_q8_dot` overloads
-  (native_mmvq.cu:723-790).
-
-- **Load hints only - ON is byte-identical too.** `__ldcs` maps to `__builtin_nontemporal_load` (include/maya/
-  hip_compat/intrinsics.hpp:199, force-included into every HIP source via cuda_runtime.h:182 + hip_backend.cmake's
-  `-include`); a cache hint does not change the value. The 4-byte alignment guard (rdna_mall.hpp:104/116/128) falls
-  back to the plain load on the addresses a 34-byte (Q4_0) / 110-byte (Q3_K) block stride misaligns, so no NT load is
-  ever issued on a misaligned address.
-
-- **Build-config safety.** CUDA: `init` is inside `#if defined(SAGUARO_USE_HIP)` (generate.cpp:3842/3862), so it is
-  never called and `state()` stays false; the helpers' `__ldcs` path is gated out and they plain-load. gfx906 compat:
-  `arch_ok` is false (gfx906 is in neither compiled list, gfx_arch.hpp:23/30) **and** the helpers are gated out by
-  `!defined(SAGUARO_HIP_GFX906)` - doubly off. Metal/SYCL: the device helpers are guarded out (rdna_mall.hpp:97);
-  only the host part (which compiles anywhere - pure `<unordered_set>`/`<getenv>` + the string-matching gfx_arch.hpp)
-  is built, and `nt_arg` is 0 because `init` never runs.
-
-- **Locks / threads / stdout.** No new lock. `hot_set()` and `state()` are function-local statics (magic-static
-  init), marked at load (single-threaded) and read at dispatch - the same lock-free shape as `q8_packed_registry`
-  (native_mmvq.cu:2116), and write-once (INFO D). `init` runs on the main thread at start, before any engine thread
-  (generate.cpp:3862, in the same HIP-arch block as `apply_arch_defaults`). The one new output is a single `fprintf`
-  to stderr - the `saguaro rdna-mall: ACTIVE (...)` marker and its refusal sibling (generate.cpp:3865-3870) - so no
-  stdout line-interleaving concern.
-
-- **Generated file.** `serve/qfn_engine.py` is **not** in the diff (untouched - the plan's engine change needed no
-  Python; `engines/qfn/serve/` does not exist in this tree). `serve/env_switches.py` is the regenerated table
-  (+`SAGUARO_RDNA_MALL`, one line) and `tools/gen_env_switch_table.py --check` is rc 0, so it matches the generator's
-  output from source. `tools/test_repeatable_switches.py` scans `engines/qfn/src` only (test_repeatable_switches.py:23/
-  771), so the include-only read is correctly invisible - the SAGUARO_BURST_WIDE precedent (verify_kernels.hpp:46),
-  confirmed: 5 tests OK.
-
-- **Bench port is faithful.** `tools/hip/mall_bench.hip`'s body is byte-identical to `ref/scoria-bench_mall_bench.hip`
-  from the `#include <hip/hip_runtime.h>` line down (diffed `tail -n +18` vs `tail -n +6`: identical); only the
-  header comment is new (credit, the two questions, scoria's gfx1100 numbers, the gfx1201 64 MB straddle note, the
-  build lines). Standalone, no CMake target, as the original.
-
-- **rdna-followup coordination honoured.** Every `iq_kernels.cu` hunk is confined to the S27 `load` traits
-  (1305-1440), `s27_gu_kernel`/`s27_down_kernel` (4032-4170), `s27_launch`/`s27_launch_ts` (4205-4246) and the
-  `native_expert_grouped` V2K branch (6479-6496). `kql_stage` (iq_kernels.cu:4446-4468), the grid_pad machinery and
-  the WMMA code are byte-identical (no hunk touches them).
-
-- **No out-of-repo paths, no secrets.** Scanned the full diff for `/home/`, `/Users/`, `/root/`, key/secret/token/
-  password/PRIVATE-key patterns: none. `git diff --check`: clean (no whitespace errors).
-
-- **CPU-only checks re-run here, one at a time, all pass** (matching REPORT section 5): `python3 -m unittest
-  tools.test_repeatable_switches` 5 OK; `python3 tools/test_settings_doc.py` 5 OK; `/opt/llm/saguaro/.venv/bin/python
-  serve/test_legacy_env_warn.py` 13 OK; `python3 tools/gen_env_switch_table.py --check` rc 0; `python3
-  tools/check_hip_compat.py` rc 0.
-
-- **Inventory citations spot-checked.** `STRATA_NT_LOAD` dead (iq_kernels.cu:3656; S26Split call sites :3808/3900/
-  3922 all pass `false`); `STRATA_Q8P_LOAD` (native_mmvq.cu:2048, a gfx12 default); `kql_stage`'s `__ldcs` staging
-  (iq_kernels.cu:4446-4468, off by default on RDNA); the `__ldcs` -> `__builtin_nontemporal_load` mapping
-  (intrinsics.hpp:199); the gfx11/gfx12 arch lists (gfx_arch.hpp:23/30). The SETTINGS.md paragraph lands inside the
-  Qwen4-35B-A3B section (docs/SETTINGS.md:2712-2793) and cites the DS4 `SAGUARO_DS4_EXL3_NT` precedent (:2283).
-
----
-
-## GPU owed to the manager (none run in this review)
-
-This box has no ROCm and no nvcc, and the cards serve other work, so nothing GPU was built or run here. Owed to the
-manager, per REPORT section 6:
-
-1. The engine's HIP build (`-DSAGUARO_ENABLE_HIP=ON`, `CMAKE_HIP_ARCHITECTURES=gfx1201`) and a CUDA build of the
-   same tree (the touched files: native_bf16.cu, iq_kernels.cu, native_mmvq.cu, mtp.cpp, dmtp.cpp, generate.cpp,
-   rdna_mall.hpp) - the compiles this review could not run (INFO A).
-2. `tools/hip/mall_bench.hip`: `hipcc -O3 --offload-arch=gfx1201` (and gfx1100 for the XTX box), run on an idle card.
-3. The A/B: Qwen4-35B-A3B decode solo and 2 chats with MTP, `SAGUARO_RDNA_MALL` unset vs `=1`, same prompts, greedy -
-   the `saguaro rdna-mall: ACTIVE` marker present/absent, **byte-identical answers** off vs on (any difference is a
-   bug, not a trade), and the tok/s the policy is for.
-4. The expert-stream arm on gfx1100 (`SAGUARO_EXPERT_V2K=1`, and `SAGUARO_KQL=3` for comparison), and the head2
-   straddle question (`SAGUARO_MTP_HEAD2=1` vs the Q8_0 head).
-
-(Review wrote only this file; no code edited, nothing committed, no GPU/engine/nvidia-smi touched, no sub-agents,
-relative paths only, no cd, no git stash, no git add -A. scratch/review_mall_host.cpp is the reviewer's independent
-host-side check, scratch/ stays out.)
+Per report section 8: (1) HIP compile of the root and QFN builds for a wave32 arch (gfx1100/gfx1201),
+confirming the flag is accepted and the two `message(STATUS ...)` lines appear; (2) a gfx942 configure
+confirming the flag is NOT passed (root via `MAYA_HIP_WAVE64`; qfn refuses `gfx9*`); (3) the deferred
+mortar A/B measuring the `skip_usage` router atomic and confirming decode output is unchanged.
