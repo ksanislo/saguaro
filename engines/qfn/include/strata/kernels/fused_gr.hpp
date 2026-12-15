@@ -50,7 +50,33 @@ struct FusedGrArgs {
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;
     const float* s_up = nullptr;
+    /// SAGUARO_HC_FUSE=1 (opt-in, default 0; idea from scoria - docs/HC-FUSE-MAP.md rewrite 2): the read's up kernel
+    /// also produces the router's logits, so the router's GEMV launch has nothing left to do.  Set on every token's
+    /// args or none (the weight pointers' rule): `w_router` is ffn_gate_inp.weight as the manifest stores it
+    /// (bf16 [n_expert][n_embd]), `r_acc` the launch's 64-bit fixed-point accumulator ([T][n_expert], ZERO on entry,
+    /// the last block of the launch resets it - it is self-cleaning), `r_cnt` its one counter (ZERO on entry,
+    /// self-cleaning), and `r_logits` the read's logits base - token k of the launch's row goes to
+    /// r_logits + k * n_expert (every token of a read carries the SAME base: the chunk's first token's row).
+    /// The mixed stays bitwise the read's; the logits are NOT (another summation order and a 2^-32 quantization -
+    /// a near-tie between experts can move, as SAGUARO_ROUTER_SPLITK's does).  A read that cannot carry them
+    /// (SAGUARO_HC_REQ8 / SAGUARO_HC_Q8 weights, no router geometry) refuses them - the fields are cleared, the
+    /// plain read runs, and the caller must then keep its own GEMV (hc_router_fuse_ok is the caller's gate).
+    const uint16_t* w_router = nullptr;
+    int n_expert = 0;
+    long long* r_acc = nullptr;
+    unsigned* r_cnt = nullptr;
+    float* r_logits = nullptr;
 };
+
+/// SAGUARO_HC_FUSE's switch (default 0).  The fusion engages only on the paths whose router GEMV it can replace
+/// and whose read can carry the fields; everything else keeps the separate GEMV.
+bool hc_router_fuse_enabled();
+/// The per-card selftest (Verifier::init calls it beside fused_gr_check when the switch is on): the fused up
+/// kernel's mixed bitwise the read's, its logits within a tight tolerance of bf16_gemv_fp32_mmvf_multi's on the
+/// same mixed, and the accumulator self-cleaned to zero.  A card that fails or cannot run it refuses the fusion.
+void hc_router_fuse_check();
+/// The switch on AND this card's check passed - the caller's single gate for skipping the router's GEMV.
+bool hc_router_fuse_ok();
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 /// SAGUARO_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).

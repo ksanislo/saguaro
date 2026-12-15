@@ -8,6 +8,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/bf16_bits.hpp"
+#include "strata/kernels/bf16_gemv.hpp"   // SAGUARO_HC_FUSE's check: the router GEMV the fused logits are compared against
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "s26_tsum.cuh"
@@ -18,6 +19,7 @@
 
 #include <atomic>
 #include <type_traits>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -626,7 +628,110 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32_kernel(GrMulti m) {
     }
 }
 
+// ================================ SAGUARO_HC_FUSE=1: the up kernel also makes the router's logits ================
+// (idea from scoria, scoria-DESIGN.md "Decode megakernel": "The router is linear in `mixed`: the hc_up+mix stage
+// that produces mixed[k..k'] also accumulates partial router logits ... Top-8 + softmax is then recomputed
+// redundantly by every workgroup".  Here top-k stays its own launch and the finish is DS4's hc_mix_split pattern
+// (src/ds4/ds4_kernels.cu:529-559): the block that ends the launch's counter runs the dependent stage.)
+// Every row's lane sums, xor tree and epilogue are gr_up_multi_kernel's, so `mixed`, `R_out`, `lo`, `rs`,
+// `inject` and the q8_1 image stay bitwise the read's.  The router part is new arithmetic: a block's UPM_COLS
+// columns of `mixed` contribute to every expert's logit as f32(bf16(w_router[e][d])) . mixed[d] - the router
+// GEMV's products (bf16 weights against fp32 activations, native_bf16.cu's mmvf kernel), in another summation
+// order and through a 2^-32 fixed point (scoria's fx_add, scoria-src_kernels_hc.h:26-31: 64-bit accumulator,
+// integer adds commute, so the sum is deterministic): a near-tie between experts can move, as
+// SAGUARO_ROUTER_SPLITK's does (verify.cpp's splitk note).  The last block converts the accumulator to the
+// float logits and zeroes it and the counter for the next launch (graph replays included).  The Q8 / REQ8
+// weight reads cannot carry it: fused_gr_read_multi refuses the fields there.
+constexpr double kHrFxInv = 1.0 / 4294967296.0;   // 2^-32, exact: the fixed point's scale
+__device__ __forceinline__ void hr_fx_add(long long* p, float v) {
+    atomicAdd(reinterpret_cast<unsigned long long*>(p), (unsigned long long)__float2ll_rn(v * 4294967296.0f));
+}
 
+template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
+__global__ void __launch_bounds__(THREADS) gr_up_router_kernel(GrMulti m) {
+    __shared__ __align__(16) float lo[MAX_T][LR];
+    __shared__ float g[MAX_T][HC][UPM_COLS];
+    __shared__ float mixed_s[MAX_T][UPM_COLS];
+    __shared__ int last;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int T = EXACT_T ? MAX_T : m.T;
+    const int d0 = blockIdx.x * UPM_COLS;
+    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    __syncthreads();
+    for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
+        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+        const Bf16x8 wa = unpack8(__ldg(w4 + lane));
+        const Bf16x8 wb = unpack8(lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0));
+        // the epilogue inputs of this lane's token, fetched while the dots run
+        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
+        bool apply = false;
+        if (lane < T) {
+            const FusedGrArgs& a = m.a[lane];
+            rv = a.R[i];
+            wn = a.w_norm[i];
+            rsc = a.rs[c];
+            apply = a.apply;
+            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (int k = 0; k < MAX_T; ++k) {
+            if (!EXACT_T && k >= T) break;
+            float acc = dot8u_ptr(wa, lo[k] + lane * 8);
+            if (lane < LR / 8 - 32) acc += dot8u_ptr(wb, lo[k] + (32 + lane) * 8);
+            acc = warp_sum(acc);
+            if (lane == k) mine = acc;
+        }
+        if (lane < T) {
+            if (apply) {
+                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+                m.a[lane].R_out[i] = rv;
+            }
+            const float x = rv * wn * rsc;
+            g[lane][c][dd] = x * sigmoidf_(mine);
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < T * UPM_COLS; i += THREADS) {
+        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        const float v = s / (float) HC;
+        m.a[k].mixed[d0 + col] = v;
+        mixed_s[k][col] = v;
+    }
+    __syncthreads();
+    // the router's partial logits: this block's columns, one thread an expert, the columns ascending
+    const int n_exp = m.a[0].n_expert;
+    const uint16_t* __restrict__ wr = m.a[0].w_router;
+    long long* __restrict__ racc = m.a[0].r_acc;
+    for (int e = t; e < n_exp; e += THREADS) {
+        const uint16_t* row = wr + (size_t) e * N;
+        for (int k = 0; k < T; ++k) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int j = 0; j < UPM_COLS; ++j)
+                acc = fmaf(__uint_as_float((uint32_t) row[d0 + j] << 16), mixed_s[k][j], acc);
+            hr_fx_add(&racc[(size_t) k * n_exp + e], acc);
+        }
+    }
+    // the block that ends the launch's counter (DS4 hc_mix_split's pattern) finishes the fixed point
+    __threadfence();
+    __syncthreads();
+    if (t == 0) last = atomicAdd(m.a[0].r_cnt, 1u) == gridDim.x - 1 ? 1 : 0;
+    __syncthreads();
+    if (last) {
+        const volatile long long* va = racc;
+        for (int i = t; i < T * n_exp; i += THREADS) {
+            m.a[0].r_logits[i] = (float) ((double) va[i] * kHrFxInv);
+            atomicExch(reinterpret_cast<unsigned long long*>(const_cast<long long*>(racc + i)), 0ull);
+        }
+        if (t == 0) atomicExch(m.a[0].r_cnt, 0u);
+    }
+    if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);   // S26 SAGUARO_QFUSE, as gr_up_multi_kernel
+}
 
 // ================================ hc read v3 (opt-in: SAGUARO_GR_V3=1) - two kernels, stream-split ================
 // The norm kernel runs on only T blocks (~16 us of pure latency per call) and `down` on 41 blocks (~280 GB/s).
@@ -1342,6 +1447,18 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+    if (m.a[0].r_logits != nullptr && !q8w) {   // SAGUARO_HC_FUSE=1: the up kernel also makes the router logits
+        switch (no_multi_gr ? kFusedGrMaxT : n_tok) {
+            case 1: gr_up_router_kernel<1, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+            case 2: gr_up_router_kernel<2, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+            case 3: gr_up_router_kernel<3, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+            case 4: gr_up_router_kernel<4, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+            case 5: gr_up_router_kernel<5, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+            case 6: gr_up_router_kernel<6, true><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+            default: gr_up_router_kernel<kFusedGrMaxT, false><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+        }
+        return;
+    }
 #if STRATA_GR_FAST_BUILD
     if (fast && !q8w) gr_up_fast_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
     else
@@ -1403,6 +1520,8 @@ int env_variant() {
 
 // per device: the variant `fused_gr_check` chose (0 = not checked yet)
 std::atomic<int> g_variant[64];
+// per device, SAGUARO_HC_FUSE=1: the state `hc_router_fuse_check` left (0 = not checked yet, 1 = ok, -1 = refused)
+std::atomic<int> g_router_fuse[64];
 
 
 #if STRATA_GR_FAST_BUILD
@@ -2357,6 +2476,32 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         for (int t = 0; t < n_tok; ++t) m.a[t].q8_mixed = nullptr;
     m.xn = xn_scratch;
     m.T = n_tok;
+    // SAGUARO_HC_FUSE: the router fields ride the up kernel; a read that cannot carry them (the Q8 / REQ8 weight
+    // reads, an incomplete or inconsistent set) refuses them - the fields are cleared, the plain read runs, and
+    // the caller's own router GEMV must then run (hc_router_fuse_ok is the caller's gate, and it checks the same
+    // conditions, so this refusal is the safety net, not the decision)
+    if (m.a[0].r_logits != nullptr) {
+        bool rok = m.a[0].w_router != nullptr && m.a[0].n_expert > 0 && m.a[0].r_acc != nullptr &&
+                   m.a[0].r_cnt != nullptr && m.a[0].s_down == nullptr && m.a[0].s_up == nullptr &&
+                   m.a[0].q8_down == nullptr && m.a[0].q8_up == nullptr;
+        for (int t = 1; t < n_tok && rok; ++t)
+            rok = m.a[t].w_router == m.a[0].w_router && m.a[t].n_expert == m.a[0].n_expert &&
+                  m.a[t].r_acc == m.a[0].r_acc && m.a[t].r_cnt == m.a[0].r_cnt && m.a[t].r_logits == m.a[0].r_logits;
+        if (!rok) {
+            static std::atomic<bool> said{false};
+            bool expected = false;
+            if (said.compare_exchange_strong(expected, true))
+                std::fprintf(stderr, "saguaro hc: SAGUARO_HC_FUSE's router fields were refused by this read (the Q8 / "
+                                     "REQ8 weight reads and incomplete sets do not carry them): the router's own GEMV runs\n");
+            for (int t = 0; t < n_tok; ++t) {
+                m.a[t].w_router = nullptr;
+                m.a[t].n_expert = 0;
+                m.a[t].r_acc = nullptr;
+                m.a[t].r_cnt = nullptr;
+                m.a[t].r_logits = nullptr;
+            }
+        }
+    }
     cudaStream_t st = (cudaStream_t) stream;
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
         launch_q8(m, xn_scratch, st, stamp_buf, stamp_i0);   // S23 experiment: SAGUARO_HC_Q8=1
@@ -2402,7 +2547,11 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             split3[dev3] = split;
         }
     }
-    const int split = v3 && dev3 >= 0 && dev3 < 64 && a[0].s_down == nullptr && a[0].s_up == nullptr ? split3[dev3] : -1;
+    // SAGUARO_HC_FUSE: v3's two kernels carry no router logits, so a read with the fields keeps the default read
+    const int split = v3 && dev3 >= 0 && dev3 < 64 && a[0].s_down == nullptr && a[0].s_up == nullptr &&
+                              a[0].r_logits == nullptr
+                          ? split3[dev3]
+                          : -1;
     if (split > 0) {   // 2 kernels; scratch = partials + sums of squares
         float* part = xn_scratch;
         float* ssg = xn_scratch + (size_t) n_tok * HC * 2 * PR;   // room for S = 2
@@ -2438,7 +2587,9 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     // fused_gr_read, so the multi-token read is then no longer bitwise equal to T single-token calls (gr_parity's
     // contract); off by default for that reason.
     static const bool split_on = std::getenv("SAGUARO_GR_SPLIT") && std::string(std::getenv("SAGUARO_GR_SPLIT")) == "1";
-    if (split_on && a[0].s_down == nullptr) {   // its K-split down reads bf16 rows (not SAGUARO_HC_REQ8)
+    // SAGUARO_HC_FUSE: this read's finish sums in another order and carries no router logits, so a read with the
+    // fields keeps the default read (its up kernel is the one that makes them)
+    if (split_on && a[0].s_down == nullptr && a[0].r_logits == nullptr) {   // its K-split down reads bf16 rows (not SAGUARO_HC_REQ8)
         const bool fast = gr_fast();
         if (fast) gr_norm_fast_kernel<<<n_tok, THREADS, 0, st>>>(m);
         else gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
@@ -2712,6 +2863,226 @@ void fused_gr_check() {
     std::fprintf(stderr, "saguaro hc: CUDA%d: the hyper-connection read runs as %s%s\n", dev, what[use],
                  use >= kHcSplit ? "; checked bit for bit against the plain read on this card (SAGUARO_HC_SPLIT=1 or 0 "
                                    "for the earlier ones)" : "");
+}
+
+// ================================ SAGUARO_HC_FUSE=1: the switch, the per-card state and the check ================
+bool hc_router_fuse_enabled() {
+    static const bool on = [] { const char* e = std::getenv("SAGUARO_HC_FUSE"); return e != nullptr && std::atoi(e) != 0; }();
+    return on;
+}
+
+bool hc_router_fuse_ok() {
+    if (!hc_router_fuse_enabled()) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return dev >= 0 && dev < 64 && g_router_fuse[dev].load() == 1;
+}
+
+// The check (Verifier::init calls it beside fused_gr_check when the switch is on): random bf16 weights and
+// inputs, T 1..3 with the pending write, on this card's chosen read variant.  What must hold: the fused up
+// kernel's mixed / R_out / lo / rs / inject BITWISE the read's (its rows are gr_up_multi_kernel's code plus the
+// router part), its logits within 1e-4 of max(1, |logit|) of bf16_gemv_fp32_mmvf_multi on the same mixed (another
+// summation order and a 2^-32 quantization - bounded, not bitwise, like SAGUARO_ROUTER_SPLITK's), and the
+// accumulator and counter zeroed again (self-cleaning, for the next launch and the graph replays).  A failure or
+// a check that cannot run refuses the fusion for this card; the caller's gate is hc_router_fuse_ok.
+void hc_router_fuse_check() {
+    if (!hc_router_fuse_enabled()) return;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64 || g_router_fuse[dev].load() != 0) return;
+    g_router_fuse[dev].store(-1);   // a check that does not complete refuses
+    const int ne = KG::kNE;
+    constexpr int TM = 3;
+    std::mt19937 rng(20261215u);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> h_down((size_t) LR * D), h_up((size_t) D * LR), h_inj((size_t) HC * D),
+        h_router((size_t) ne * N);
+    std::vector<float> h_norm(D), h_R((size_t) TM * D), h_bo((size_t) TM * N), h_ip((size_t) TM * HC);
+    for (auto& w : h_down) w = bf16_from_f32(0.02f * nd(rng));
+    for (auto& w : h_up) w = bf16_from_f32(0.05f * nd(rng));
+    for (auto& w : h_inj) w = bf16_from_f32(0.02f * nd(rng));
+    for (auto& w : h_router) w = bf16_from_f32(0.05f * nd(rng));
+    for (auto& w : h_norm) w = 1.0f + 0.1f * nd(rng);
+    for (auto& x : h_R) x = nd(rng);
+    for (auto& x : h_bo) x = 0.5f * nd(rng);
+    for (auto& x : h_ip) x = 2.0f * nd(rng);
+
+    const size_t bytes = (h_down.size() + h_up.size() + h_inj.size() + h_router.size()) * 2 +
+                         (h_norm.size() + h_R.size() + h_bo.size() + h_ip.size()) * 4 +
+                         (size_t) 2 * (2 * TM * D + TM * LR + 2 * TM * HC + TM * N) * 4 +   // A and B's sets
+                         (size_t) 2 * TM * ne * 4 + (size_t) TM * ne * 8 + 1024;            // logits, r_acc, slack
+    uint8_t* base = nullptr;
+    std::string why;
+    if (cudaMalloc((void**) &base, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        std::fprintf(stderr, "saguaro hc: CUDA%d: SAGUARO_HC_FUSE=1 is off: the check could not run (no room for it)\n", dev);
+        return;
+    }
+    size_t off = 0;
+    auto take = [&](size_t b) { void* p = base + off; off += (b + 255) / 256 * 256; return p; };
+    uint16_t* d_down = (uint16_t*) take(h_down.size() * 2);
+    uint16_t* d_up = (uint16_t*) take(h_up.size() * 2);
+    uint16_t* d_inj = (uint16_t*) take(h_inj.size() * 2);
+    uint16_t* d_router = (uint16_t*) take(h_router.size() * 2);
+    float* d_norm = (float*) take(h_norm.size() * 4);
+    float* d_R = (float*) take(h_R.size() * 4);
+    float* d_bo = (float*) take(h_bo.size() * 4);
+    float* d_ip = (float*) take(h_ip.size() * 4);
+    struct Set { float *R_out, *xn, *lo, *rs, *inj, *mixed; };
+    Set sets[2];
+    for (Set& s : sets) {
+        s.R_out = (float*) take((size_t) TM * D * 4); s.xn = (float*) take((size_t) TM * D * 4);
+        s.lo = (float*) take((size_t) TM * LR * 4); s.rs = (float*) take((size_t) TM * HC * 4);
+        s.inj = (float*) take((size_t) TM * HC * 4); s.mixed = (float*) take((size_t) TM * N * 4);
+    }
+    float* lgA = (float*) take((size_t) TM * ne * 4);
+    float* lgB = (float*) take((size_t) TM * ne * 4);
+    long long* racc = (long long*) take((size_t) TM * ne * 8);
+    unsigned* rcnt = (unsigned*) take(64);
+
+    cudaStream_t st = nullptr;
+    bool ok = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+              cudaMemcpyAsync(d_down, h_down.data(), h_down.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_up, h_up.data(), h_up.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_inj, h_inj.data(), h_inj.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_router, h_router.data(), h_router.size() * 2, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_norm, h_norm.data(), h_norm.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_R, h_R.data(), h_R.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_bo, h_bo.data(), h_bo.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemcpyAsync(d_ip, h_ip.data(), h_ip.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+              cudaMemsetAsync(racc, 0, (size_t) TM * ne * 8, st) == cudaSuccess &&
+              cudaMemsetAsync(rcnt, 0, 64, st) == cudaSuccess;
+    if (!ok) why = "setting up the check failed";
+    const int variant = fused_gr_variant();
+    std::vector<float> h1, h2;
+    std::vector<long long> ha;
+    float worst_em = 0.0f, worst_m = 0.0f;
+    for (int T = 1; T <= TM && ok; ++T) {
+        FusedGrArgs a[2][TM];
+        for (int v = 0; v < 2; ++v) {
+            const Set& s = sets[v];
+            const size_t span = (size_t) ((uint8_t*) (s.mixed + (size_t) TM * N) - (uint8_t*) s.R_out);
+            ok = cudaMemsetAsync(s.R_out, 0xFF, span, st) == cudaSuccess;   // the whole set's span
+            for (int k = 0; k < T; ++k) {
+                FusedGrArgs& x = a[v][k];
+                x.R = d_R + (size_t) k * D; x.R_out = s.R_out + (size_t) k * D; x.apply = true;
+                x.bo_prev = d_bo + (size_t) k * N; x.inj_prev = d_ip + (size_t) k * HC;
+                x.w_norm = d_norm; x.w_down = d_down; x.w_up = d_up; x.w_inject = d_inj; x.eps = 1e-6f;
+                x.lo = s.lo + (size_t) k * LR; x.rs = s.rs + (size_t) k * HC;
+                x.inject_out = s.inj + (size_t) k * HC; x.mixed = s.mixed + (size_t) k * N;
+                if (v == 1) {   // B carries the router fields; A is the read as it runs today
+                    x.w_router = d_router; x.n_expert = ne;
+                    x.r_acc = racc; x.r_cnt = rcnt; x.r_logits = lgB;
+                }
+            }
+        }
+        if (!ok) { why = "setting up the check's sets failed"; break; }
+        for (int v = 0; v < 2; ++v) {
+            GrMulti m;
+            for (int k = 0; k < T; ++k) m.a[k] = a[v][k];
+            m.xn = sets[v].xn;
+            m.T = T;
+            launch_multi(m, variant, st, nullptr, 0);
+        }
+        if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
+            why = "a kernel of the check failed";
+            ok = false;
+            break;
+        }
+        try {
+            bf16_gemv_fp32_mmvf_multi(sets[0].mixed, N, d_router, lgA, ne, N, ne, T, (cudaStream_t) st);
+        } catch (const std::exception& e) {
+            why = std::string("the check's GEMV: ") + e.what();
+            ok = false;
+            break;
+        }
+        // mixed / R_out / lo / rs / inject bitwise the read's
+        auto same = [&](const float* d1, const float* d2, size_t n, const char* what2) {
+            h1.resize(n);
+            h2.resize(n);
+            if (cudaMemcpyAsync(h1.data(), d1, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaMemcpyAsync(h2.data(), d2, n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+                why = std::string("reading back the check failed (") + what2 + ")";
+                return false;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t u1, u2;
+                std::memcpy(&u1, &h1[i], 4);
+                std::memcpy(&u2, &h2[i], 4);
+                if (u1 != u2) {
+                    char buf[128];
+                    std::snprintf(buf, sizeof buf, "%s differs at %zu for T=%d", what2, i, T);
+                    why = buf;
+                    return false;
+                }
+            }
+            return true;
+        };
+        ok = same(sets[0].mixed, sets[1].mixed, (size_t) T * N, "mixed") &&
+             same(sets[0].R_out, sets[1].R_out, (size_t) T * D, "R") &&
+             same(sets[0].lo, sets[1].lo, (size_t) T * LR, "lo") &&
+             same(sets[0].rs, sets[1].rs, (size_t) T * HC, "rs") &&
+             same(sets[0].inj, sets[1].inj, (size_t) T * HC, "inject");
+        if (!ok) break;
+        // the logits: bounded against the GEMV's on the same mixed
+        h1.resize((size_t) T * ne);
+        h2.resize((size_t) T * ne);
+        if (cudaMemcpyAsync(h1.data(), lgA, (size_t) T * ne * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaMemcpyAsync(h2.data(), lgB, (size_t) T * ne * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            why = "reading back the logits failed";
+            ok = false;
+            break;
+        }
+        float emax = 0.0f, mmax = 0.0f;
+        for (size_t i = 0; i < h1.size(); ++i) {
+            emax = std::max(emax, std::fabs(h2[i] - h1[i]));
+            mmax = std::max(mmax, std::fabs(h1[i]));
+        }
+        worst_em = std::max(worst_em, emax);
+        worst_m = std::max(worst_m, mmax);
+        if (!(emax <= 1e-4f * std::max(1.0f, mmax))) {
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "the fused logits differ from the GEMV's by %.3g (max |logit| %.3g) at T=%d",
+                          emax, mmax, T);
+            why = buf;
+            ok = false;
+            break;
+        }
+        // the accumulator and the counter self-cleaned (the next launch and the graph replays find them zero)
+        ha.resize((size_t) TM * ne);
+        if (cudaMemcpyAsync(ha.data(), racc, (size_t) TM * ne * 8, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            why = "reading back the accumulator failed";
+            ok = false;
+            break;
+        }
+        for (size_t i = 0; i < ha.size() && ok; ++i)
+            if (ha[i] != 0) { why = "the accumulator did not self-clean"; ok = false; }
+        unsigned hc0 = 0;
+        if (ok && cudaMemcpyAsync(&hc0, rcnt, 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            why = "reading back the counter failed";
+            ok = false;
+        }
+        if (ok && hc0 != 0) { why = "the counter did not self-clean"; ok = false; }
+    }
+    if (st != nullptr) {
+        cudaStreamSynchronize(st);
+        cudaStreamDestroy(st);
+    }
+    cudaFree(base);
+    cudaGetLastError();
+    if (ok) {
+        g_router_fuse[dev].store(1);
+        std::fprintf(stderr, "saguaro hc: CUDA%d: SAGUARO_HC_FUSE=1: the up kernel's router logits ran - mixed bitwise "
+                             "the read's, the logits within %.2g of the router GEMV's (max |logit| %.3g), the accumulator "
+                             "and the counter self-cleaned; the router's GEMV launch is skipped where the fusion engages\n",
+                     dev, worst_em, worst_m);
+    } else {
+        g_router_fuse[dev].store(-1);
+        std::fprintf(stderr, "saguaro hc: CUDA%d: SAGUARO_HC_FUSE=1 is off here: %s\n", dev, why.c_str());
+    }
 }
 
 
@@ -3025,6 +3396,13 @@ void fused_gr_persist_init() {
     if (dev < 0 || dev >= 64 || hcp::g_dev[dev].tried) return;
     hcp::DevState& st = hcp::g_dev[dev];
     st.tried = true;
+    if (hc_router_fuse_enabled()) {   // SAGUARO_HC_FUSE: the persistent read carries no router logits, and the
+                                      // fusion's up kernel is the one that makes them (max_t stays 0, so no read
+                                      // ever runs it - fused_gr_read_persist returns false)
+        std::fprintf(stderr, "saguaro hc: CUDA%d: SAGUARO_HC_PERSIST=1 is off: SAGUARO_HC_FUSE=1 takes the router's "
+                             "logits in the up kernel, which the persistent read does not\n", dev);
+        return;
+    }
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, dev);
     if (prop.warpSize != 32) {
@@ -3193,6 +3571,9 @@ bool fused_gr_read_persist(const FusedGrArgs*, int, void*) { return false; }
     KGX(void, fused_gr_check, (), ())                                                                                    \
     KGX(int, fused_gr_variant, (), ())                                                                                   \
     KGX(void, fused_gr_persist_init, (), ())                                                                             \
-    KGX(bool, fused_gr_read_persist, (const FusedGrArgs* a, int n_tok, void* stream), (a, n_tok, stream))
+    KGX(bool, fused_gr_read_persist, (const FusedGrArgs* a, int n_tok, void* stream), (a, n_tok, stream))                \
+    KGX(bool, hc_router_fuse_enabled, (), ())                                                                            \
+    KGX(void, hc_router_fuse_check, (), ())                                                                              \
+    KGX(bool, hc_router_fuse_ok, (), ())
 SAGUARO_KGEO_ENTRY_POINTS(STRATA_FUSED_GR_API)
 }  // namespace strata::kernels
