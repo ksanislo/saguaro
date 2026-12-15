@@ -449,6 +449,12 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(splitk_test src/kernels/splitk_test.cpp)
   target_include_directories(splitk_test PRIVATE include)
   add_test(NAME splitk_test COMMAND splitk_test)
+  # SAGUARO_HC_FUSE=1: the fused up kernel's router logits and the whole hyper-connection read mirrored op for
+  # op against a double-precision reference (CPU; the plan's step 3, ref/scoria-bench_hc_bench.hip's check - the
+  # kernels' parity on a card is hc_router_fuse_check's, at Verifier::init)
+  add_executable(hc_router_fuse_test src/kernels/hc_router_fuse_test.cpp)
+  target_include_directories(hc_router_fuse_test PRIVATE include)
+  add_test(NAME hc_router_fuse_test COMMAND hc_router_fuse_test)
   # the window router's gate (Strata #3476's STRATA_ROUTE_WIN as SAGUARO_ROUTE_WIN): the switch's answer per
   # build and env value, the batched path's predicate (header-only, CPU; the window's bitwise routing against
   # the per-token calls is route_window_parity's, on a card)
