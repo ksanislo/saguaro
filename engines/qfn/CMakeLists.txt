@@ -455,6 +455,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(route_window_test tests/core/route_window_test.cpp)
   target_include_directories(route_window_test PRIVATE include)
   add_test(NAME route_window_test COMMAND route_window_test)
+  # SAGUARO_QFN_EP's load-time arithmetic (the pairs' parsing, the ring, the share's limit, the heat-ordered greedy
+  # pick and the group's static re-partition: header-only, CPU - the exchange's card behaviour is the manager's A/B)
+  add_executable(qfn_ep_test tests/core/qfn_ep_test.cpp)
+  target_include_directories(qfn_ep_test PRIVATE include)
+  add_test(NAME qfn_ep_test COMMAND qfn_ep_test)
   # BasinKV (ported from PolyStrata, src/basinkv/): the host-side config, window partitioning, footprint
   # estimate and WHT sign generation (CPU; the pool's GPU tests - basinkv_test below - are the card's)
   add_executable(basinkv_host_test src/basinkv/basinkv_host_test.cpp src/basinkv/basinkv.cpp)

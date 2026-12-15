@@ -74,6 +74,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
+#include "strata/core/qfn_ep.hpp"   // SAGUARO_QFN_EP: the group's static re-partition arithmetic (pure CPU)
 #include "strata/core/read_backing.hpp"
 #include "strata/core/slot_give_guard.hpp"
 #include "strata/core/layer.hpp"
@@ -9024,8 +9025,13 @@ int main(int argc, char** argv) {
     // ONCE: with `slots` pairs and `slots` slots the cache is full when this returns, so the decode-time
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
     // the policy rather than a hint.
+    // SAGUARO_QFN_EP=1 over a layer split: the profile does not fill the tiers - the group's static re-partition
+    // does (the EP block below, after the stage caches are sized): each card's cache holds its heat-ordered share
+    // of EVERY layer's experts, not its own layers' profiled pairs.  The fills below stay byte-identical without
+    // the switch.
+    const bool ep_fill = qfn_ep_on() && multi_gpu && !split_same && !split_at.empty();
     int64_t prefilled = 0;
-    if (!profile.empty() && srcp != nullptr) {
+    if (!ep_fill && !profile.empty() && srcp != nullptr) {
         // #369 (dag08): per layer, a full layer skips only its own pairs - each layer takes its hottest experts until
         // its range is full (one full layer used to end the whole fill, leaving most layers empty)
         const bool per_layer = xcache.per_layer_admission();
@@ -9277,7 +9283,10 @@ int main(int argc, char** argv) {
                          (long long) filled, st.profile.size());
             return true;
         };
-        if (strata::core::parallel_load_mode() == 1 && srcp == &arena_src) {   // (the arena's blobs: plain pointers)
+        if (ep_fill) {
+            // SAGUARO_QFN_EP: the stage caches stay as sized (the room the card's share was capped by); the EP
+            // block below refills them with the group's static re-partition, serially and verified
+        } else if (strata::core::parallel_load_mode() == 1 && srcp == &arena_src) {   // (the arena's blobs: plain pointers)
             stage_fills.push_back(fill_stage);
         } else if (!fill_stage(err)) {
             return 1;
@@ -9294,6 +9303,231 @@ int main(int argc, char** argv) {
         if (std::find(ok.begin(), ok.end(), 0) != ok.end()) return 1;
         std::fprintf(stderr, "saguaro generate: layer split: %zu stage caches filled at once in %.1f s (SAGUARO_PARALLEL_LOAD)\n",
                      stage_fills.size(), std::chrono::duration<double>(Clock::now() - tf).count());
+    }
+    // SAGUARO_QFN_EP's residency table: (layer * n_expert + expert) -> the group card that holds it, -1: no card
+    // (the CPU lane computes the pick).  The EP block below writes it; the split's drives read it (the exchange,
+    // step 3 of DESIGN-qwen4-ep 4.5).  Empty without the switch: nothing reads it, and the dispatch's EP path is
+    // inert exactly as the mode is off.
+    std::vector<int32_t> ep_own;
+    if (qfn_ep_on()) {
+        if (!multi_gpu || split_at.empty()) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 (expert parallel decode) needs --layer-split "
+                                 "over two or more cards, each on its own GPU (the group is the split's cards); "
+                                 "without it there is nothing to re-divide\n");
+            return 1;
+        }
+        std::string epe;
+        // the group's cards: the engine's own device and the split's stages, in the split's order
+        int ep_dev0 = 0;
+        (void) cudaGetDevice(&ep_dev0);
+        std::vector<int> ep_devs;
+        std::vector<strata::core::ExpertCache*> ep_caches;
+        ep_devs.push_back(ep_dev0);
+        ep_caches.push_back(&xcache);
+        for (const auto& st : stages) {
+            ep_devs.push_back(st->dev);
+            ep_caches.push_back(&st->cache);
+        }
+        const int n_ep = (int) ep_devs.size();
+        // the refusals the mode's own prerequisites carry (the rest of the gates - sync decode, dmtp without P2P,
+        // Metal - are the EP start's, below with the split's wiring)
+        if (o.expert_cache_remote[0] > 0) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 refuses --expert-cache-device1 (the helper GPUs "
+                                 "and EP would put the same experts on two cards)\n");
+            return 1;
+        }
+        if (!native_pack) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 refuses a non-native pack (the exchange runs the "
+                                 "native expert kernels on the holding card, as the peer tier does)\n");
+            return 1;
+        }
+        if (o.no_pool) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 refuses --no-pool (the CPU lane computes the "
+                                 "experts no card of the group holds)\n");
+            return 1;
+        }
+        if (srcp == nullptr) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 needs the expert source (the re-partition fills "
+                                 "the caches from it)\n");
+            return 1;
+        }
+        if (profile.empty()) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 needs --expert-profile: the re-partition is "
+                                 "ordered by its heat, and the residency it fills decides the hits\n");
+            return 1;
+        }
+        if (xcache.slots() <= 0) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 needs an expert cache on the first card "
+                                 "(--expert-cache): the re-partition re-divides the caches' room, and CUDA0's holds "
+                                 "no slots\n");
+            return 1;
+        }
+        if (strata::core::qsa_kv_elastic()) {
+            // the elastic K/V gives the cache's slots up to the K/V as the context grows (and refills them from the
+            // profile): it moves experts between slots at runtime, which the static re-partition's residency table
+            // (ep_own, fixed at load) cannot follow - a moved expert would misroute.  EP and elastic K/V are both
+            // opt-in; run EP without it (or the K/V without EP).
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 refuses the elastic K/V (--kv-grow): it gives the "
+                                 "expert cache's slots up to the K/V and refills them at runtime, and the re-partition "
+                                 "residency is static - a moved expert would misroute\n");
+            return 1;
+        }
+        // SAGUARO_QFN_EP_PAIRS (default 0:1,2:3, CUDA ids): the pairs through the group's cards, then the ring the
+        // re-partition fills in - every card of the split in exactly one pair (qfn_ep.hpp's shape, DS4's beside it)
+        const char* epv = std::getenv("SAGUARO_QFN_EP_PAIRS");
+        const std::string eps = epv != nullptr ? epv : "0:1,2:3";
+        auto gi_of = [&](int id) {
+            for (int i = 0; i < n_ep; ++i)
+                if (ep_devs[(size_t) i] == id) return i;
+            return -1;
+        };
+        std::vector<std::pair<int, int>> ep_pairs;
+        if (!strata::core::qfn_ep_parse_pairs(eps, gi_of, ep_pairs, epe)) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP_PAIRS=%s: %s\n", eps.c_str(), epe.c_str());
+            return 1;
+        }
+        std::vector<int> ep_ring;
+        if (!strata::core::qfn_ep_ring(ep_pairs, n_ep, ep_ring, epe)) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP_PAIRS=%s: %s\n", eps.c_str(), epe.c_str());
+            return 1;
+        }
+        // SAGUARO_QFN_EP_SHARE (default 1.0, 0.05 .. 1.0): the share of a card's expert room the group re-divides;
+        // less keeps the card's own layers' hottest experts as its hot set (DESIGN-qwen4-ep 4.2)
+        double ep_share_v = 1.0;
+        if (const char* sv = std::getenv("SAGUARO_QFN_EP_SHARE")) {
+            if (!strata::core::qfn_ep_share_ok(sv)) {
+                std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP_SHARE=%s: 0.05 .. 1.0\n", sv);
+                return 1;
+            }
+            ep_share_v = strata::core::qfn_ep_share(sv);
+        }
+        // the heat: the profile's rank (hottest first), 1.0 at the top down toward 0; unprofiled experts 0 (ties in
+        // candidate order, the stable sort's rule)
+        const auto& eplay = strata::kernels::cpu::expert_layout();
+        std::vector<double> ep_heat((size_t) (g.n_layers * g.n_expert), 0.0);
+        for (size_t r = 0; r < profile.size(); ++r) {
+            const int64_t l = profile[r].first, e = profile[r].second;
+            if (l >= 0 && l < g.n_layers && e >= 0 && e < g.n_expert)
+                ep_heat[(size_t) (l * g.n_expert + e)] = 1.0 - (double) r / (double) profile.size();
+        }
+        // the candidates: every (layer, expert), the caches' own accounting's bytes (the slot's stride, guard and
+        // all - what the re-partition's caps and the refill's room check both read)
+        std::vector<strata::core::QfnEpCand> ep_cands;
+        ep_cands.reserve((size_t) (g.n_layers * g.n_expert));
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const size_t bb = (size_t) (native_pack
+                                            ? strata::core::ExpertCache::slot_stride((int64_t) eplay.blob_bytes(l), slot_guard)
+                                            : eplay.blob_bytes(l));
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                ep_cands.push_back({(int) l, (int) e, ep_heat[(size_t) ((size_t) l * (size_t) g.n_expert + (size_t) e)], bb});
+        }
+        // the cards' rooms: the caches as sized - the re-partition divides what is already there, it adds nothing
+        // (DESIGN-qwen4-ep 3.1: "a re-partition of a fixed room, not an addition")
+        std::vector<size_t> ep_caps(ep_caches.size(), 0), ep_keep_caps(ep_caches.size(), 0);
+        for (size_t c = 0; c < ep_caches.size(); ++c) {
+            const size_t room = (size_t) ep_caches[c]->bytes();
+            ep_caps[c] = (size_t) (ep_share_v * (double) room) & ~(size_t) 255;
+            ep_keep_caps[c] = room > ep_caps[c] ? room - ep_caps[c] : 0;
+        }
+        // the shares: each card's hot set first (share < 1.0: its own layers' hottest, out of the room it keeps),
+        // then the group's greedy fill in ring order over what is left (qfn_ep_partition, ep_select_pool's shape)
+        std::vector<std::vector<strata::core::QfnEpCand>> ep_per(ep_caches.size());
+        std::vector<uint8_t> ep_taken((size_t) (g.n_layers * g.n_expert), 0);
+        for (size_t c = 0; c < ep_caches.size(); ++c) {
+            const int64_t lb = c == 0 ? 0 : stages[c - 1]->lb;
+            const int64_t le = c == 0 ? stages[0]->lb : stages[c - 1]->le;
+            std::vector<strata::core::QfnEpCand> own;
+            for (const auto& x : ep_cands)
+                if (x.layer >= lb && x.layer < le) own.push_back(x);
+            for (const auto& x : strata::core::qfn_ep_select_pool(own, ep_keep_caps[c])) {
+                ep_per[c].push_back(x);
+                ep_taken[(size_t) x.layer * (size_t) g.n_expert + (size_t) x.e] = 1;
+            }
+        }
+        std::vector<std::vector<strata::core::QfnEpCand>> ep_part;
+        std::vector<strata::core::QfnEpCand> ep_rest;
+        for (const auto& x : ep_cands)
+            if (!ep_taken[(size_t) x.layer * (size_t) g.n_expert + (size_t) x.e]) ep_rest.push_back(x);
+        const std::vector<strata::core::QfnEpCand> ep_left =
+            strata::core::qfn_ep_partition(ep_rest, ep_ring, ep_caps, ep_part);
+        for (size_t c = 0; c < ep_part.size(); ++c)
+            for (const auto& x : ep_part[c]) {
+                ep_per[c].push_back(x);
+                ep_taken[(size_t) x.layer * (size_t) g.n_expert + (size_t) x.e] = 1;
+            }
+        if (!ep_left.empty() && ep_share_v >= 1.0) {
+            // the refusal the design names (DESIGN-qwen4-ep 4.5 step 5, the fit table's check): the group's room
+            // cannot hold the re-partition - a card cannot hold its share
+            size_t ep_lb = 0;
+            for (const auto& x : ep_left) ep_lb += x.bytes;
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1: the re-partition does not fit - %zu experts "
+                                 "(%.2f GiB) have no room in the group's caches (a card cannot hold its share); "
+                                 "free VRAM on the split's cards, a smaller --max-context (the KV cache grows with "
+                                 "it), or a lower SAGUARO_QFN_EP_SHARE to keep hot sets\n",
+                         ep_left.size(), (double) ep_lb / 1073741824.0);
+            return 1;
+        }
+        // the residency table the plan resolves each pick through
+        strata::core::qfn_ep_write_residency(ep_per, g.n_layers, g.n_expert, ep_own);
+        // refill each cache with the card's share.  The caches were sized for the stage's own profile pairs, so
+        // each is reopened around its share's slots - the same room (the share's bytes are capped by what the
+        // cache already holds); a card whose share does not fit refuses here, naming the card (the design's gate).
+        auto ep_refill = [&](size_t c, std::string& e) -> bool {
+            strata::core::ExpertCache& cc = *ep_caches[c];
+            const int dev = ep_devs[c];
+            const int64_t room = (int64_t) cc.bytes();
+            const strata::core::OnDevice on(dev);
+            std::vector<int64_t> sized;
+            int64_t used = 0;
+            for (const auto& x : ep_per[c]) {
+                const int64_t b = (int64_t) eplay.blob_bytes(x.layer);
+                const int64_t stride = (int64_t) strata::core::ExpertCache::slot_stride(b, slot_guard);
+                if (used + stride > room) {
+                    e = "the share's slots need more room than the cache holds";
+                    return false;
+                }
+                sized.push_back(b);
+                used += stride;
+            }
+            cc.close();
+            cc.set_slot_guard(slot_guard);
+            cc.set_per_layer_admission(false);   // the re-partition lays the slots out, not per-layer ranges
+            if (!cc.open_sized(sized, g.n_layers, g.n_expert, e)) return false;
+            int64_t filled = 0;
+            for (const auto& x : ep_per[c]) {
+                const int32_t slot = cc.admit(x.layer, x.e);
+                if (slot == strata::core::kNotResident) {
+                    e = "the cache's slots ran out mid-share";
+                    return false;
+                }
+                const uint8_t* b = srcp->blob_stable(x.layer, x.e);
+                if (b == nullptr || !cc.fill_slot_blocking(slot, b, e, (int64_t) eplay.blob_bytes(x.layer))) return false;
+                ++filled;
+            }
+            if (filled == 0 || !cc.verify_slot(cc.slot_of(ep_per[c][0].layer, ep_per[c][0].e),
+                                               srcp->blob_stable(ep_per[c][0].layer, ep_per[c][0].e), e,
+                                               (int64_t) eplay.blob_bytes(ep_per[c][0].layer)))
+                return false;
+            return true;
+        };
+        for (size_t c = 0; c < ep_caches.size(); ++c) {
+            if (!ep_refill(c, epe)) {
+                std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1, CUDA%d: %s\n", ep_devs[c], epe.c_str());
+                return 1;
+            }
+        }
+        // The re-partition is static: the residency table (ep_own) and the caches' contents are fixed at load, so
+        // the adaptive tier's swaps - which move experts between slots and rounds - are off under EP (the design's
+        // "the adaptive VRAM tier and the RAM tier stop being able to rebalance for the EP'd layers",
+        // DESIGN-qwen4-ep 3.1).  Forced here, said at load: a stale residency table would misroute a pick, which
+        // is worse than no tier.  (The RAM tier's copies stay: they feed the prompt path and the CPU lane's
+        // fallbacks, where an expert is an ordinary CPU-lane expert - ds4_ep.hpp's ep_swappable's rule.)
+        if (o.adapt_every != 0 || o.adapt_async != 0)
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1: the adaptive tier's swaps are off (adapt_every "
+                                 "%d -> 0, --adapt-async %d -> 0): the re-partition is static and the residency "
+                                 "table is fixed at load\n", o.adapt_every, o.adapt_async);
+        o.adapt_every = 0;
+        o.adapt_async = 0;
     }
     if (multi_gpu)
         std::fprintf(stderr, "saguaro generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
