@@ -2667,6 +2667,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     else
                         wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
                 }
+                // SAGUARO_QFN_EP (DESIGN-qwen4-ep 4.5 step 4): the kind-2 rows this wait admits are not only this
+                // card's CPU share - the expert-parallel group's other cards compute the experts they hold and
+                // scatter them into the same mapped rows (m_ymiss_), drained (PeerExperts::finish) before the
+                // flag is raised.  The group's rows ride THIS in-graph wait - the combine half of the exchange's
+                // sync, in the captured graph beside wait_handoff at its head - so the host pays no combine spin,
+                // unlike DS4's two host spins (src/ds4/ds4_model.cu:18448, :28230).
                 stamp(l, 23, grp);
                 if (zc_here) {   // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from m_ymiss_ and GPU hits from hit_out
                 } else if (remote_opt_)   // #578: the helper's rows come back reduced; skip them as well

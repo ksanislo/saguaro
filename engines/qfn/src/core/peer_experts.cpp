@@ -398,6 +398,24 @@ bool PeerExperts::finish(float* out, std::string& err) {
     return true;
 }
 
+bool PeerExperts::release(std::string& err) {
+    if (launched_rows_ == 0) return true;   // nothing launched, or already finished
+    On on(device_);
+    const auto t0 = std::chrono::steady_clock::now();
+    cudaError_t e = cudaSuccess;
+    // a bounded spin (DS4's ep_release waits at most 2 s): this runs after a failure, so a stuck stream must not
+    // hang the pool thread forever - the share is given up on and close() synchronizes the stream afterwards
+    while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
+        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() > 2000.0) {
+            launched_rows_ = 0;
+            err = "peer experts: a released share did not drain";
+            return false;
+        }
+    }
+    launched_rows_ = 0;
+    return ck(e, "release", err);
+}
+
 bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
     // SAGUARO_QFN_EP: an external-cache tier's residency is the group's static re-partition, fixed at load - it
     // never swaps (a swapped expert would misroute the fixed ep_own table).  Defensive: the driver only adapts the

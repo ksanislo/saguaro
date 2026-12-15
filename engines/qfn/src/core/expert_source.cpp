@@ -5791,6 +5791,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                              d.fs->holding(l, e);
                   });
     }
+    // SAGUARO_QFN_EP (DESIGN-qwen4-ep 4.5 step 4): the entries this dispatch has enqueued to the group's cards,
+    // and the release a failure performs - the counterpart of DS4's ep_release.  A failure after the launch leaves
+    // the already-launched holders' rows unread; releasing drains them (bounded) so the next window is not queued
+    // behind work nobody will read, and counts them in EpGroup::released for the load/periodic line (step 6).
+    int64_t ep_enq = 0;
+    auto ep_release = [&]() {
+        if (d.ep == nullptr) return;
+        std::string rerr;
+        for (int c = 0; c < d.ep->n; ++c) {
+            if (c == d.ep_self || d.ep->holders[(size_t) c] == nullptr) continue;
+            if (!d.ep->holders[(size_t) c]->release(rerr))
+                std::fprintf(stderr, "saguaro: %s (layer %lld)\n", rerr.c_str(), (long long) d.layers);
+        }
+        d.ep->released += ep_enq;
+    };
     if (d.ep != nullptr) {                 // SAGUARO_QFN_EP: start the group's other cards' shares before the CPU's own work
         std::string perr;
         for (int c = 0; c < d.ep->n; ++c) {
@@ -5802,6 +5817,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             // (static mode skips the rest), so the rows land in the owner's parts buffer, rows not partial sums
             if (!h->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
                 std::fprintf(stderr, "saguaro: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
+                ep_release();
                 d.failed = true;
                 d.fail = "an expert-parallel card's experts could not be launched";
                 d.fail_layer = d.layers;
@@ -5810,6 +5826,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int64_t got = h->entries() - before;
             d.ep->card_entries[c] += got;
             d.ep->enqueued += got;
+            ep_enq += got;
         }
         ++d.ep->layers_served;
     } else if (d.peer != nullptr) {        // multi-GPU: start the second GPU's share before the CPU's own work
@@ -6053,6 +6070,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (h == nullptr) continue;
             if (!h->finish(out, perr)) {
                 std::fprintf(stderr, "saguaro: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
+                ep_release();   // this holder's share and any later one's are unanswered: release them (bounded)
                 d.failed = true;
                 d.fail = "an expert-parallel card's experts failed";
                 d.fail_layer = d.layers;

@@ -80,6 +80,12 @@ public:
                 std::string& err, float* out = nullptr);
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
+    /// SAGUARO_QFN_EP (DESIGN-qwen4-ep 4.5 step 4): releases a launched-but-unfinished share after a failed
+    /// window - the counterpart of DS4's ep_release.  The rows are discarded; only the stream is waited on, and
+    /// with a bound (finish()'s spin is unbounded and this runs after a failure), so the next window's launch is
+    /// not queued behind work whose rows the owner will never read.  Returns false (setting `err`) if the share
+    /// did not drain in time; the caller counts the released entries either way.
+    bool release(std::string& err);
 
     /// Adaptive tier: swap up to `max_swaps` experts routed at least twice that neither the primary (`res0`, slot
     /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
