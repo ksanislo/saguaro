@@ -437,6 +437,22 @@ bool slot_copy_batchsync_env() {
     }();
     return on;
 }
+// SAGUARO_QFN_EP (read once; default off): expert-parallel decode beside a layer split - the split's cards each hold
+// a static, heat-ordered share of EVERY layer's experts (qfn_ep.hpp's arithmetic, re-partitioned at load), and a
+// decode pick whose expert another card of the group holds is computed there: the peer exchange carries the expert's
+// output ROWS into the owner's parts buffer before the combine (rows, not partial sums - the window stays bit-exact,
+// peer_experts.hpp's property).  It lifts the --peer-device + --layer-split refusal below (the exchange is the group's
+// own user of the peer machinery) and brings the gates with it (DESIGN-qwen4-ep 4.5): sync-only decode, --draft dmtp
+// unless every hop is P2P, Metal, a card that cannot hold its share.  SAGUARO_QFN_EP_PAIRS (default 0:1,2:3) sets the
+// ring order and each hop's transport, SAGUARO_QFN_EP_SHARE the share of a card's expert room the group re-divides,
+// SAGUARO_QFN_EP_DEBUG the stall lines.  DS4 owns SAGUARO_DS4_EP; this is the QFN engine's own mode.
+bool qfn_ep_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_QFN_EP");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
 
 // perf-review D-4: the lent slots are refilled with queued copies and one wait; SAGUARO_REFILL_BLOCKING=1 waits on each
 // A file-backed arena on AMD (SAGUARO_ARENA_MMAP; the engine raises ROCclr's pin-in-place threshold, see main): an
@@ -4468,12 +4484,19 @@ int main(int argc, char** argv) {
         return 2;
     }
     // the peer tier is the second card's only user: a layer split or a remote expert cache would put a second engine
-    // part (and a second copy of the same experts) on it
+    // part (and a second copy of the same experts) on it.  SAGUARO_QFN_EP=1 lifts the layer-split half of that refusal
+    // (DESIGN-qwen4-ep 4.5 step 1): expert parallel makes the peer exchange the layer split's own user - the group's
+    // cards hold static quarters of every layer's experts and compute each other's picks through this very tier - so
+    // the combination is allowed there.  Without the switch the refusal and its words stay exactly as they were, and
+    // the remote-expert-cache half is never lifted (EP and the helper GPUs would put the same experts on two cards).
     if (o.peer_device >= 1 && (!o.layer_split.empty() || o.expert_cache_remote[0] > 0)) {
-        std::fprintf(stderr, "saguaro generate: --peer-device cannot be combined with %s\n",
-                     !o.layer_split.empty() ? "--layer-split (use one or the other)"
-                                            : "--expert-cache-device1..3 (the peer tier already caches experts there)");
-        return 2;
+        const bool ep_lifts = qfn_ep_on() && !o.layer_split.empty() && o.expert_cache_remote[0] == 0;
+        if (!ep_lifts) {
+            std::fprintf(stderr, "saguaro generate: --peer-device cannot be combined with %s\n",
+                         !o.layer_split.empty() ? "--layer-split (use one or the other)"
+                                                : "--expert-cache-device1..3 (the peer tier already caches experts there)");
+            return 2;
+        }
     }
 
     if (o.native_flash_attn_short && o.max_context > 256) {
