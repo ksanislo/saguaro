@@ -876,6 +876,25 @@ template<int TY> inline bool split_off() { return kq_type<TY> && !kq_split_on();
 template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY == 146);
 // the trellis types stage their int8 codebook (4 KB) too, but only where it pays: tq_stage_on() below (compute capability 6.0)
 template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 18 || TY == 19 || TY == 21 || TY == 22 || TY == 29 || kTqType<TY>);
+// The decode-once (Split) family's coverage, for the staged-expert path the sm_75 / sm_61 defaults tables turn on
+// (core/nv_defaults.cpp).  Every i-quant the engine's expert ladders use has a Split: IQ2_XXS 16, IQ2_XS 17,
+// IQ3_XXS 18, IQ1_S 19, IQ4_NL 20, IQ3_S 21, IQ2_S 22, IQ4_XS 23, IQ1_M 29 (kSplit below; each load/apply mirrors
+// Fmt<TY>::dot's operations in order, so a column is bitwise the per-entry kernel's).  They are never split_off -
+// kq_type is the K-quants only - so the decode-once path is unconditional for them (the K-quants Q4_K 12 / Q5_K 13 /
+// Q6_K 14 / Q8_0 8 take SplitK but run per-entry unless SAGUARO_KQ_SPLIT=1, the kq_type comment above).  kStageIqGrid
+// puts the seven grid formats' codebook grid in shared memory once a block (the grouped kernels also stage it through
+// GridOf/DotG's LDS mode); IQ3_XXS 18 / IQ3_S 21 additionally wait on SAGUARO_IQ_STAGE_TABLES - measured noise on a
+// P100 and 3-13% slower on a 3090 Ti (stage_tables_on's comment) - so the P40 card load decides, not the default.
+// IQ4_NL 20 / IQ4_XS 23 read the 16-value kvalues_iq4nl codebook - a 16-byte table in ggml-common.h (a __device__
+// table in CUDA builds; s_gemv.cu also keeps a __constant__ copy), trivially L1-resident, no grid to stage (GridOf<23>
+// says "no grid"), and Q2_0 42 has none.  Bitwise proof per type: qwen4_quant_exact
+// (Qwen4's 2048 x 512, GPU and CPU, the decode-once kernels against the per-entry ones and the format's reference
+// dot) covers IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS; iq_multi_parity (Flash-Next's
+// shape, GPU) covers IQ4_NL and the rest.  Q2_K 10 and Q3_K 11 are in no format list - this tree has no expert or
+// dense GEMV kernel for them (the NT512 note at the grouped experts says so; Q3_K appears only as the Q2_0 file's
+// token_embd dequant, dq_q3_k) - so there is nothing here to stage for them and adding them is new kernel work, not
+// an extension of this family (docs/QUANT-PLAN.md's 2026-10-06 "decode kernels ... Q2_K 10 and Q3_K 11" line is the
+// Maya-era plan, not this tree).
 
 template<> inline constexpr bool kSplit<16> = true;
 template<> struct Split<16> {   // IQ2_XXS
