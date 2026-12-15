@@ -94,7 +94,7 @@ inline int nt_arg(const void* weights) { return (on() && !hot(weights)) ? 1 : 0;
 
 // ---- device side: the load helpers ------------------------------------------------------------------
 
-#if defined(__CUDA_ARCH__) || defined(__HIPCC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 
 /// A 4-byte weight word: the non-temporal load when asked for and 4-byte aligned (the dword NT load needs no
 /// alignment on AMD, but the guard keeps the hint off the addresses a 34-byte / 110-byte block stride misaligns),
