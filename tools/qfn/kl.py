@@ -6,16 +6,29 @@
 # then a ~1k-token tail read through the verify windows (--short-read) with SAGUARO_LOGPOS / SAGUARO_LOGPOS_TOPK=64: the
 # log-probabilities of every tail position, which see the K/V the prompt path wrote (upstream's "after a 16K prompt"
 # method, docs/UNSLOTH_Q4.md).  SAGUARO_DUMP_FIRST_LOGITS adds the full-vocabulary logits after each whole prompt.
-#   kl.py build --out kl-set.json                        tokenize the prompt set (CPU; run once, the ids are frozen)
+#   kl.py build --out kl-set.json [--tokenizer DIR]   tokenize the prompt set (CPU; run once, the ids are frozen)
 #   kl.py run --config CFG.json --set kl-set.json --out DIR   one engine, every prompt once (GPUs: the lead only)
 #   kl.py compare REF_DIR RUN_DIR [...] [--json F]    the table + verdict per run against REF (the base arm)
+#
+# build's prompt sources are a FIXED LIST OF FILES IN THE REPO (OPS_DOCS / YAML_DOCS / NOTE_DOCS below, the engine's
+# own sources in agent_prompt), so every host at the same commit builds the same set; the chat-boundary ids
+# (IM_START / IM_END) are read from the --tokenizer directory's own token table, not hard-coded, so the same tool
+# builds a Qwen3.8 pack's or a Qwen4 pack's set.  The frozen Qwen4 set is tools/qfn/kl-set-qwen4.json.
 import argparse, json, math, os, pathlib, queue, re, subprocess, sys, threading, time
 
-IM_START, IM_END = 248045, 248046
 TOPK = 64
 TAIL = 1024
 TOK_DIR = os.environ.get("QFN_TOKENIZER", "/opt/llm/models/Qwen3.8-Flash-Next-UD-Q4_K_XL/pack/tokenizer")
-SRC = str(pathlib.Path(__file__).resolve().parents[2] / "engines" / "qfn")
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SRC = str(ROOT / "engines" / "qfn")
+# The prompt sources, repo-relative and fixed (every host at this commit builds the same set): the operations
+# docs, the CI's YAML, the design notes - concatenated, each prompt takes its `head` tokens from the front.
+OPS_DOCS = ["docs/USING.md", "docs/SETUP.md", "docs/TUNING.md", "docs/TROUBLESHOOTING.md",
+            "docs/MONITOR.md", "docs/SPEEDS.md", "docs/BENCHMARKS.md"]
+YAML_DOCS = [".github/workflows/tests.yml", ".github/workflows/macos.yml",
+             ".github/workflows/windows.yml", ".github/workflows/badges.yml"]
+NOTE_DOCS = ["DESIGN-qwen4-dflash2.md", "DESIGN-qwen4-dflash2-metal.md",
+             "docs/design/burst-edit.md", "docs/design/kv-vram-elastic.md"]
 # determinism: what the windows compute must not depend on timing (PCIe share probes, adaptive expert moves, CPU share)
 DROP_VALUE = {"--expert-profile-save", "--conversation-cache-mib", "--conversation-cache-slots", "--short-read",
               "--adapt-every", "--pcie-frac", "--suffix-draft", "--prompt-cache"}
@@ -27,16 +40,15 @@ RULE = {"kl": 0.01, "top1": 0.98, "top1_conf": 0.995, "conf_gap": 0.5, "ppl": 0.
 
 
 # ------------------------------------------------------------------------------------------------ build
-def tokenizer():
-    sys.path.insert(0, SRC + "/tools")
+def tokenizer(tk_dir):
+    """The model's pack tokenizer/ directory (the setup writes it: vocab.json, merges.txt, token_type.json,
+    tokenizer.json), read by the reference tokenizer - the same one serve/server.py uses, so the ids here are the
+    ids a chat prompt of the same text gets.  Its tokenizer.json names the pre-tokenizer ("qwen35" for
+    Qwen3.8-Flash-Next's pack, "qwen4" - Qwen3.5's split with ignore_merges - for Qwen4's), and the chat-boundary
+    ids come out of its token table: special_tokens["<|im_start|>"] / ["<|im_end|>"]."""
+    sys.path.insert(0, str(ROOT / "tools"))
     import strata_tokenizer as ST
-    tp = pathlib.Path(TOK_DIR)
-    vocab = json.loads((tp / "vocab.json").read_text(encoding="utf-8"))
-    toks = [None] * len(vocab)
-    for t, i in vocab.items():
-        toks[i] = t
-    return ST.Tokenizer(toks, (tp / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                        json.loads((tp / "token_type.json").read_text()))
+    return ST.Tokenizer.from_dir(tk_dir)
 
 
 def lines(path, a=1, b=None):
@@ -44,14 +56,14 @@ def lines(path, a=1, b=None):
     return "".join(L[a - 1:b])
 
 
-def doc_prompt(tok, name, kind, text, head):
+def doc_prompt(tok, im_start, im_end, name, kind, text, head):
     """user: <ask> + the first `head` tokens of text; assistant (the scored tail): the next TAIL tokens of it."""
     ids = tok.encode(text)
     if len(ids) < head + TAIL:
         head = len(ids) - TAIL
     ask = tok.encode(f"user\n[{name}] Continue the following {kind} exactly from where it stops.\n\n")
     hdr = tok.encode("assistant\n<think>\n\n</think>\n\n", parse_special=True)
-    return [IM_START] + ask + ids[:head] + [IM_END] + tok.encode("\n") + [IM_START] + hdr + ids[head:head + TAIL]
+    return [im_start] + ask + ids[:head] + [im_end] + tok.encode("\n") + [im_start] + hdr + ids[head:head + TAIL]
 
 
 TOOLS = [("read_file", "Read a file of the repository, optionally a line range.",
@@ -62,9 +74,11 @@ TOOLS = [("read_file", "Read a file of the repository, optionally a line range."
          ("edit_file", "Replace an exact string in a file.", {"path": "string", "old": "string", "new": "string"})]
 
 
-def agent_prompt(tok):
-    """A coding-agent transcript (Qwen tool-call format) whose tool responses are real files of the engine; the scored
-    tail is the last tool response: the next part of a file the agent already read the start of."""
+def agent_prompt(tok, im_start, im_end):
+    """A coding-agent transcript (Qwen tool-call format) whose tool responses are real files of the repository; the
+    scored tail is the last tool response: the next part of a file the agent already read the start of.  Every file
+    it reads is named repo-relative and exists in this tree (the transcript's own sources used to live in the
+    engine's vendored docs/ and tools/, pruned with the rest of the product in f5ec61040b / 3b064de7d9)."""
     sp = lambda s: tok.encode(s, parse_special=True)   # noqa: E731
     tools = "\n".join(json.dumps({"type": "function", "function": {"name": n, "description": d, "parameters": {
         "type": "object", "properties": {k: {"type": v} for k, v in p.items()}, "required": list(p)[:1]}}})
@@ -75,10 +89,10 @@ def agent_prompt(tok):
               "within <tools></tools> XML tags:\n<tools>\n" + tools + "\n</tools>\n\nFor each function call, return a json "
               "object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n"
               "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>")
-    ids = [IM_START] + sp(sysmsg) + [IM_END] + sp("\n")
+    ids = [im_start] + sp(sysmsg) + [im_end] + sp("\n")
 
     def turn(role, body):
-        return [IM_START] + sp(role + "\n" + body) + [IM_END] + sp("\n")
+        return [im_start] + sp(role + "\n" + body) + [im_end] + sp("\n")
 
     def call(think, name, args):
         return turn("assistant", f"<think>\n{think}\n</think>\n\n<tool_call>\n" +
@@ -89,42 +103,45 @@ def agent_prompt(tok):
 
     def grep(pat, rel):
         out = []
-        for i, l in enumerate(pathlib.Path(SRC, rel).read_text(errors="replace").splitlines(), 1):
+        for i, l in enumerate((ROOT / rel).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
             if re.search(pat, l):
                 out.append(f"{rel}:{i}:{l}")
         return "\n".join(out[:60]) + "\n"
 
-    ids += turn("user", "How does the engine write the teacher-forced log-probabilities (STRATA_LOGPOS) and how does "
-                        "tools/quant_quality.py turn them into KL numbers? I want to add a top-5 overlap column.")
-    steps = [("Find where STRATA_LOGPOS is read first.", "grep", {"pattern": "STRATA_LOGPOS", "path": "src"},
-              grep(r"STRATA_LOGPOS", "src/program/generate.cpp") + grep(r"STRATA_LOGPOS", "src/core/verify.cpp")),
+    ids += turn("user", "How does the engine write the teacher-forced log-probabilities (SAGUARO_LOGPOS) and how does "
+                        "tools/qfn/kl.py turn them into KL numbers? I want to add a top-5 overlap column.")
+    steps = [("Find where SAGUARO_LOGPOS is read first.", "grep", {"pattern": "SAGUARO_LOGPOS",
+                                                                   "path": "engines/qfn/src"},
+              grep(r"SAGUARO_LOGPOS", "engines/qfn/src/program/generate.cpp")
+              + grep(r"SAGUARO_LOGPOS", "engines/qfn/src/core/verify.cpp")),
              ("The prompt's window loop is in generate.cpp; read it.", "read_file",
-              {"path": "src/program/generate.cpp", "start_line": 12740, "end_line": 12900},
-              lines(SRC + "/src/program/generate.cpp", 12740, 12900)),
+              {"path": "engines/qfn/src/program/generate.cpp", "start_line": 26348, "end_line": 26508},
+              lines(SRC + "/src/program/generate.cpp", 26348, 26508)),
              ("Now the writer itself in verify.cpp.", "read_file",
-              {"path": "src/core/verify.cpp", "start_line": 3090, "end_line": 3260},
-              lines(SRC + "/src/core/verify.cpp", 3090, 3260)),
-             ("Check how the docs describe the yardstick.", "read_file",
-              {"path": "docs/QUANTS.md", "start_line": 1, "end_line": 120}, lines(SRC + "/docs/QUANTS.md", 1, 120)),
+              {"path": "engines/qfn/src/core/verify.cpp", "start_line": 4180, "end_line": 4340},
+              lines(SRC + "/src/core/verify.cpp", 4180, 4340)),
+             ("Check how the short-read windows are described.", "read_file",
+              {"path": "engines/qfn/include/strata/program/short_reads.hpp", "start_line": 1, "end_line": 66},
+              lines(SRC + "/include/strata/program/short_reads.hpp", 1, 66)),
              ("Read the tool from the top.", "read_file",
-              {"path": "tools/quant_quality.py", "start_line": 1, "end_line": 260},
-              lines(SRC + "/tools/quant_quality.py", 1, 260))]
+              {"path": "tools/qfn/kl.py", "start_line": 1, "end_line": 260},
+              lines(str(ROOT / "tools" / "qfn" / "kl.py"), 1, 260))]
     for think, name, args, out in steps:
         ids += call(think, name, args) + resp(out)
     ids += call("The compare function is further down; read the rest.", "read_file",
-                {"path": "tools/quant_quality.py", "start_line": 260, "end_line": 380})
-    tail = tok.encode(lines(SRC + "/tools/quant_quality.py", 260, 380))[:TAIL]
-    return ids + [IM_START] + sp("user\n<tool_response>\n") + tail
+                {"path": "tools/qfn/kl.py", "start_line": 260, "end_line": 380})
+    tail = tok.encode(lines(str(ROOT / "tools" / "qfn" / "kl.py"), 260, 380))[:TAIL]
+    return ids + [im_start] + sp("user\n<tool_response>\n") + tail
 
 
-def cuts(ids, short_read, root=2048):
+def cuts(ids, short_read, im_start, root=2048):
     """The engine's split of a fresh prompt (generate.cpp: root_at, turn_at, n - 1) and whether each part goes through
     the windows (<= short_read tokens) - the head must be batched, the tail windowed."""
     n = len(ids)
-    turn_at = max(i for i in range(1, n) if ids[i] == IM_START)
+    turn_at = max(i for i in range(1, n) if ids[i] == im_start)
     root_at = -1
     for i in range(1, turn_at):
-        if ids[i] == IM_START:
+        if ids[i] == im_start:
             root_at = i if i >= root else -1
             break
     parts, at = [], 0
@@ -134,32 +151,41 @@ def cuts(ids, short_read, root=2048):
     return parts
 
 
+def docs_text(names):
+    """The fixed list of repo files concatenated (the prompt sources: every host at this commit reads the same)."""
+    return "".join((ROOT / n).read_text(encoding="utf-8", errors="replace") + "\n\n" for n in names)
+
+
 def cmd_build(a):
-    tok = tokenizer()
-    D = "/data/llm/docs/"
-    ops = "".join(pathlib.Path(D + f).read_text() + "\n\n" for f in (
-        "README.md", "TOPOLOGY.md", "RUNBOOK.md", "OPERATIONS.md", "ROLLBACK.md", "MODELS.md", "REMOTE-ACCESS.md",
-        "BENCHMARKING.md", "MEASURED-FACTS.md", "ALTERNATIVES-TRIED.md", "LAYOUT.md"))
-    ops += pathlib.Path("/data/llm/prompts/h3-director.md.long-version").read_text()
-    notes = "".join(pathlib.Path("/data/llm/logs/strata/" + f).read_text() + "\n\n"
-                    for f in ("README.md", "PLAN-multicard.md", "STATE-multicard.md"))
-    P = [("prose-ops", doc_prompt(tok, "prose-ops", "operations notes", ops, 20000)),
-         ("code-cpp", doc_prompt(tok, "code-cpp", "C++ source file", lines(SRC + "/src/program/generate.cpp", 11900), 28000)),
-         ("agent-tools", agent_prompt(tok)),
-         ("yaml-config", doc_prompt(tok, "yaml-config", "YAML configuration file",
-                                    pathlib.Path(D + "llama-swap-config-ANNOTATED-archive-20260926.yaml").read_text(), 12000)),
-         ("code-py", doc_prompt(tok, "code-py", "Python source file", lines(SRC + "/serve/server.py", 1), 14000)),
-         ("prose-notes", doc_prompt(tok, "prose-notes", "engineering notes", notes, 11000))]
-    short_read = max(len(ids) - 1 - max(i for i in range(1, len(ids)) if ids[i] == IM_START) for _, ids in P) + 8
+    tok = tokenizer(a.tokenizer)
+    im_start = tok.special_tokens.get("<|im_start|>")
+    im_end = tok.special_tokens.get("<|im_end|>")
+    if im_start is None or im_end is None:
+        raise SystemExit(f"{a.tokenizer}: no <|im_start|>/<|im_end|> control token in this tokenizer's token table")
+    print(f"tokenizer: {a.tokenizer} (pre {tok.pre}, ignore_merges {tok.ignore_merges}, "
+          f"vocab {len(tok.tokens)}; im_start {im_start}, im_end {im_end})")
+    P = [("prose-ops", doc_prompt(tok, im_start, im_end, "prose-ops", "operations notes",
+                                  docs_text(OPS_DOCS), 20000)),
+         ("code-cpp", doc_prompt(tok, im_start, im_end, "code-cpp", "C++ source file",
+                                 lines(SRC + "/src/program/generate.cpp", 11900), 28000)),
+         ("agent-tools", agent_prompt(tok, im_start, im_end)),
+         ("yaml-config", doc_prompt(tok, im_start, im_end, "yaml-config", "YAML configuration file",
+                                    docs_text(YAML_DOCS), 12000)),
+         ("code-py", doc_prompt(tok, im_start, im_end, "code-py", "Python source file",
+                                lines(str(ROOT / "serve" / "server.py"), 1), 14000)),
+         ("prose-notes", doc_prompt(tok, im_start, im_end, "prose-notes", "engineering notes",
+                                    docs_text(NOTE_DOCS), 11000))]
+    short_read = max(len(ids) - 1 - max(i for i in range(1, len(ids)) if ids[i] == im_start) for _, ids in P) + 8
     out = []
     for name, ids in P:
-        parts = cuts(ids, short_read)
+        parts = cuts(ids, short_read, im_start)
         if any(w for _, _, w in parts[:-1]) or not parts[-1][2] or parts[-1][1] - parts[-1][0] < TAIL:
             raise SystemExit(f"{name}: bad split {parts}")
         win = parts[-1][1] - parts[-1][0]
         print(f"{name:12s} {len(ids):6d} tokens: batched {parts[-1][0]:6d}, windows {win} (scored)")
         out.append({"name": name, "ids": ids, "turn_at": parts[-1][0], "scored": win})
-    pathlib.Path(a.out).write_text(json.dumps({"short_read": short_read, "topk": TOPK, "prompts": out}))
+    pathlib.Path(a.out).write_text(json.dumps({"short_read": short_read, "topk": TOPK,
+                                               "im_start": im_start, "im_end": im_end, "prompts": out}))
     print(f"wrote {a.out}: {len(out)} prompts, {sum(len(p['ids']) for p in out)} tokens, --short-read {short_read}")
     return 0
 
@@ -199,6 +225,8 @@ def cmd_run(a):
         env[k] = v
     env.update({"SAGUARO_LOGPOS": str(out / "logpos.tsv"), "SAGUARO_LOGPOS_TOPK": str(TOPK),
                 "SAGUARO_DUMP_FIRST_LOGITS": str(out / "first")})
+    if st.get("im_end") is not None:   # the logpos extra column's id: the engine's own default is Qwen3.8's
+        env["SAGUARO_LOGPOS_EXTRA"] = str(st["im_end"])
     cmd = engine_cmd(cfg, st["short_read"]) + a.arg
     print("engine:", " ".join(cmd), flush=True)
     print("env:", " ".join(f"{k}={v}" for k, v in sorted(env.items()) if k.startswith(("SAGUARO_", "CUDA_", "HIP_"))), flush=True)
@@ -480,6 +508,12 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("build")
     p.add_argument("--out", required=True)
+    p.add_argument("--tokenizer", default=TOK_DIR,
+                   help="a model's pack tokenizer/ directory (the setup writes it: vocab.json, merges.txt, "
+                        "token_type.json, tokenizer.json); the chat-boundary ids and the pre-tokenizer come from "
+                        "it.  Default: $QFN_TOKENIZER or the Qwen3.8-Flash-Next pack on the lead's box - on any "
+                        "other host (or for Qwen4) name the pack's tokenizer dir, e.g. "
+                        "<models>/Qwen4-35B-A3B/pack-ud-iq3_xxs/tokenizer")
     p = sub.add_parser("run")
     p.add_argument("--config", required=True)
     p.add_argument("--set", required=True)
