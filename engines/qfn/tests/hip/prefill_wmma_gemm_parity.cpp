@@ -1,4 +1,4 @@
-// tests/hip/prefill_wmma_gemm_parity.cpp - Numerical parity test for RDNA3 WMMA GEMM kernels.
+// tests/hip/prefill_wmma_gemm_parity.cpp - Numerical parity test for RDNA3 / RDNA4 WMMA GEMM kernels.
 #include <cuda_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -272,7 +272,11 @@ int main() {
                 device, properties.name, properties.gcnArchName, properties.warpSize);
     // No matrix cores (RDNA2 and older, gfx906): the kernel declines every shape, so the suite has nothing to compare
     // and reports that as a skip (exit 77, SKIP_RETURN_CODE in CMake), as hip_prompt_attn_wmma does, not a failure.
-    if (!strata::kernels::gfx_arch_is_gfx11_wmma(properties.gcnArchName)) {
+    // gfx11 (RDNA3 / RDNA3.5) and gfx12 (RDNA4) both carry the kernels: the gfx12 code object's intrinsics are the
+    // _gfx12 forms with the other lane layout (wmma_gemm.cu's header), and the exact-representability rationale
+    // above holds the same for them (FP32 accumulation of exact binary fractions).
+    if (!strata::kernels::gfx_arch_is_gfx11_wmma(properties.gcnArchName) &&
+        !strata::kernels::gfx_arch_is_gfx12_wmma(properties.gcnArchName)) {
         std::printf("WMMA GEMM parity SKIPPED: %s has no WMMA matrix cores (the kernel declines every shape here)\n",
                     properties.gcnArchName);
         return 77;

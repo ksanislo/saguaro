@@ -4386,6 +4386,12 @@ bool expdec_down(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cu
 // for Q8_0).  Here a warp first copies its P consecutive rows into shared memory with 16-byte loads, all in flight at
 // once, then runs Fmt<TY>::dot on them: each original lane's calls in its order, then warp_sum's butterfly (the levels
 // >= 32 / P inside the thread), so every output is the row_dot bits.  P rows a warp in sub-warps of 32 / P lanes.
+// On a HIP build (AMD wave32, gfx11 / gfx12) the family runs as written: Fmt<TY>::dot's __dp4a is the compat layer's
+// signed dot4 - __builtin_amdgcn_sudot4 with both operands signed, the same four signed x signed products accumulated
+// mod 2^32 as __builtin_amdgcn_sdot4 / v_dot4_i32_i8 (include/maya/hip_compat/intrinsics.hpp; its parity against the
+// byte-wise CPU reference is tests/hip/intrinsics.cpp's signed dot4 arm) - and the shuffles / barriers / streaming
+// loads map the same way.  The default stays off on RDNA until the card A/B clears it (SAGUARO_KQL=1..3 switches it
+// on); the bitwise bar against the per-entry kernels is iq_multi_parity's KQL arms, which run on the HIP build too.
 template<int TY> struct KqlBlk;
 template<> struct KqlBlk<12> { static constexpr int bytes = sizeof(block_q4_K); };
 template<> struct KqlBlk<13> { static constexpr int bytes = sizeof(block_q5_K); };
@@ -4418,6 +4424,17 @@ int kql_gu_rows(int gt) { static const int v = env_int_or("SAGUARO_KQL_GU_P", 0)
 // unset: 4 for Q5_1 (80 registers), 2 for Q8_0 (4 takes 128: two blocks an SM)
 int kql_d_rows(int dt) { static const int v = env_int_or("SAGUARO_KQL_D_P", 0); return v == 1 || v == 2 || v == 4 ? v : dt == 8 ? 2 : 4; }
 int kql_warps() { static const int v = env_int_or("SAGUARO_KQL_WARPS", 8); return v == 4 ? 4 : 8; }
+
+// The wave32 tuning constants of the family (HIP RDNA, gfx11 / gfx12, and every wave32 target the same code runs
+// on).  Rows per wave (P, SAGUARO_KQL_GU_P / SAGUARO_KQL_D_P) keep the compiled defaults above: on wave32 the
+// sub-warp split (32 / P lanes a row), the per-lane item order and the two reduction levels are the Turing kernel's,
+// so every output is the per-entry kernel's bit for bit (iq_multi_parity's KQL arms compare them on device).  The
+// LDS budget is what a wave32 workgroup may claim - 64 KiB, the same limit the glm_batch WMMA tiles are sized
+// against - and the static_asserts in kql_gu_p / kql_down_p pin every compiled geometry inside it; the NT512
+// variant's launch checks it at run time and falls through to the 256-thread kernel (the same rows, the same bits)
+// when 16 warps x P x RB would not fit.
+constexpr int kKqlMaxWarps = 8;                 // the 256-thread variants' most (SAGUARO_KQL_WARPS is 4 or 8)
+constexpr size_t kKqlLdsBudget = (size_t) 64 * 1024;
 
 // One warp: rows src[0 .. P) (contiguous, P * RB bytes) into s_w, 16 bytes a lane-load when aligned.
 template<int BYTES>
@@ -4608,11 +4625,15 @@ void kql_gu_p(int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr, con
               const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L, float* gate, float* up) {
     constexpr int K = kGeoN / Fmt<TG>::qk * Fmt<TG>::ipb, RB = (K / Fmt<TG>::ipb) * KqlBlk<TG>::bytes;
     static_assert(kGeoN % Fmt<TG>::qk == 0 && (2 * kGeoFF) % (8 * P) == 0 && (2 * kGeoFF) % (4 * P) == 0, "kql gate/up tiles");
+    // the wave32 LDS budget: the staged rows of the 256-thread variants at their most (kKqlMaxWarps warps)
+    static_assert((size_t) kKqlMaxWarps * P * RB <= kKqlLdsBudget, "kql gate/up staged rows exceed the wave32 LDS budget");
     // SAGUARO_GU_NT512 (the port): the commit's gate - n_embd 2048 and a K-quant / Q8_0 gate/up (KQL's types all
-    // are): the same rows over 16 warps a block, bit-identical; the kernel reads its warp count from blockDim.x
+    // are): the same rows over 16 warps a block, bit-identical; the kernel reads its warp count from blockDim.x.
+    // The LDS budget is checked at run time (16 warps x P x RB): over it - Q8_0 at P 2 on the 2048 shape - the
+    // launch falls through to the 256-thread kernel below, the same rows in the same order, the same bits.
     if constexpr (kGuNt512Type<TG>) {
         static_assert((2 * kGeoFF) % (16 * P) == 0, "kql gate/up tiles at 16 warps");
-        if (gu_nt512() && L.n_embd == 2048) {
+        if (gu_nt512() && L.n_embd == 2048 && (size_t) 16 * P * RB <= kKqlLdsBudget) {
             const dim3 grid((unsigned) (2 * L.n_ff / (16 * P)), (unsigned) gy);
             kql_gu_kernel<TG, K, P, 512><<<grid, 512, (size_t) 16 * P * RB, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
@@ -4627,11 +4648,14 @@ void kql_down_p(int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr, c
                 const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
     constexpr int K = kGeoFF / Fmt<TD>::qk * Fmt<TD>::ipb, RB = (K / Fmt<TD>::ipb) * KqlBlk<TD>::bytes;
     static_assert(kGeoFF % Fmt<TD>::qk == 0 && kGeoN % (8 * P) == 0 && kGeoN % (4 * P) == 0, "kql down tiles");
+    // the wave32 LDS budget: the staged rows of the 256-thread variants at their most (kKqlMaxWarps warps)
+    static_assert((size_t) kKqlMaxWarps * P * RB <= kKqlLdsBudget, "kql down staged rows exceed the wave32 LDS budget");
     // SAGUARO_GU_NT512 (the port): the commit's gate - n_embd 2048 and a K-quant / Q8_0 down (the Q5_1 is not in
-    // its gate and keeps the 256-thread kernel): the same rows over 16 warps a block, bit-identical
+    // its gate and keeps the 256-thread kernel): the same rows over 16 warps a block, bit-identical; the LDS
+    // budget is checked at run time as in kql_gu_p (over it, the fall-through below runs the same rows)
     if constexpr (kGuNt512Type<TD>) {
         static_assert(kGeoN % (16 * P) == 0, "kql down tiles at 16 warps");
-        if (gu_nt512() && L.n_embd == 2048) {
+        if (gu_nt512() && L.n_embd == 2048 && (size_t) 16 * P * RB <= kKqlLdsBudget) {
             const dim3 grid((unsigned) (L.n_embd / (16 * P)), (unsigned) gy);
             kql_down_kernel<TD, K, P, 512><<<grid, 512, (size_t) 16 * P * RB, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             return;

@@ -278,10 +278,15 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
 }
 
 // SAGUARO_KQL (native_expert_set_mode 9): the staged-row kernels against the old ones, every SAGUARO_KQL_GU_P /
-// SAGUARO_KQL_D_P / SAGUARO_KQL_WARPS the environment picks; also with blobs 4 bytes off 16-byte alignment
-void check_kql(int gu, int dt, cudaStream_t s, std::mt19937& rng) {
+// SAGUARO_KQL_D_P / SAGUARO_KQL_WARPS the environment picks; also with blobs 4 bytes off 16-byte alignment.
+// Both compiled geometries: the staged kernels only take the layout their binary compiled for (kql_gu_fits /
+// kql_down_fits: n_embd / n_ff the shape's), so on the other one both sides run the old kernels and the arm pins
+// that no launch or layout changes - as check_grouped's off-shape arms already do.  The HIP (gfx11 / gfx12) runs
+// of this harness are the family's bitwise bar against the per-entry kernels there: the staged rows' dot is the
+// compat layer's signed dot4 and its order is the old kernels', so the same memcmp-equal holds on device.
+void check_kql(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
     for (int skew : {0, 4}) {
-        Grouped G(gu, dt, 2560, 640, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng, skew);
+        Grouped G(gu, dt, H, FF, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng, skew);
         const auto a = G.result(true, s);
         k::native_expert_set_mode(9, 0);
         const auto b = G.result(false, s);
@@ -290,11 +295,12 @@ void check_kql(int gu, int dt, cudaStream_t s, std::mt19937& rng) {
         bool finite = true;
         for (size_t i = 0; i < a.size(); ++i) {
             diff += std::memcmp(&a[i], &b[i], 4) != 0;
-            if (i < (size_t) G.n_ent * 2560) finite = finite && std::isfinite(b[i]);
+            if (i < (size_t) G.n_ent * H) finite = finite && std::isfinite(b[i]);
         }
         const bool ok = diff == 0 && finite;
-        std::printf("%-8s/%-7s  2560 x  640  SAGUARO_KQL staged rows%s, %d groups, %d entries: %s\n", name_of(gu), name_of(dt),
-                    skew ? " (unaligned blobs)" : "", G.n_groups, G.n_ent, ok ? "bitwise equal to the old kernels" : "FAIL");
+        std::printf("%-8s/%-7s  %4lld x %4lld  SAGUARO_KQL staged rows%s, %d groups, %d entries: %s\n", name_of(gu), name_of(dt),
+                    (long long) H, (long long) FF, skew ? " (unaligned blobs)" : "", G.n_groups, G.n_ent,
+                    ok ? "bitwise equal to the old kernels" : "FAIL");
         if (!ok) {
             std::printf("  %zu of %zu floats differ%s\n", diff, a.size(), finite ? "" : ", non-finite outputs");
             ++g_fail;
@@ -456,8 +462,11 @@ int main(int argc, char** argv) {
     for (int gu : {12, 13}) check_grouped(gu, 13, 2048, 512, s, rng);   // Qwen3.6-35B-A3B's geometry
     check_grouped(8, 8, 2560, 640, s, rng);   // Flash-Next's Q8_0 pack (320 dots a gate/up row: the full-warp rows)
     for (int gu : {12, 13})
-        for (int dt : {7, 8}) check_kql(gu, dt, s, rng);
-    check_kql(8, 8, s, rng);
+        for (int dt : {7, 8}) check_kql(gu, dt, 2560, 640, s, rng);
+    check_kql(8, 8, 2560, 640, s, rng);
+    for (int gu : {12, 13})
+        for (int dt : {7, 8}) check_kql(gu, dt, 2048, 512, s, rng);   // Qwen4-35B-A3B's geometry (the 2048 shape)
+    check_kql(8, 8, 2048, 512, s, rng);
     check_q8_1_finite(s, rng);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);

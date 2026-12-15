@@ -113,6 +113,11 @@ endif()
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11")
   target_compile_definitions(strata_hip_runtime INTERFACE SAGUARO_WMMA_GFX11=1)
 endif()
+# the same for gfx12 (RDNA4): the _gfx12 intrinsics (wmma_gemm.cu's F16 / BF16 dense GEMM) compile for a
+# gfx1200 / gfx1201 device pass only, and the host pass defines no __gfx12xx__ either
+if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx12")
+  target_compile_definitions(strata_hip_runtime INTERFACE SAGUARO_WMMA_GFX12=1)
+endif()
 target_link_libraries(strata_hip_runtime INTERFACE hip::host)
 # The shim renames the CUDA runtime to HIP, force-included into every host and device source. On Windows the host
 # compiler is ROCm's clang++ too (tools/hip/build_windows.bat: CMake refuses to mix cl.exe with Clang HIP), which takes

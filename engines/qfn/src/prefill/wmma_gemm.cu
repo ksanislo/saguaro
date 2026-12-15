@@ -1,13 +1,17 @@
-// src/prefill/wmma_gemm.cu - RDNA3 WMMA FP16 & BF16 GEMM for Strata prefill (gfx1100).
+// src/prefill/wmma_gemm.cu - RDNA3 / RDNA4 WMMA FP16 & BF16 GEMM for Strata prefill (gfx1100, gfx1201).
 //
 // Computes Y[t, n] = beta * Y[t, n] + sum_k W[n, k] * X[t, k] using RDNA3 WMMA intrinsics:
 //   * X is T x K row-major (leading dim K), fp16 or bf16
 //   * W is N x K row-major (leading dim K), fp16 or bf16
 //   * Y is T x N row-major with leading dimension ldy >= N, fp32
 //
-// Hardware: AMD RDNA3 (gfx1100, e.g. RX 7900 XTX)
+// Hardware: AMD RDNA3 (gfx1100, e.g. RX 7900 XTX) and RDNA4 (gfx1200 / gfx1201, e.g. RX 9070 XT / R9700)
 //   * v_wmma_f32_16x16x16_f16_w32 intrinsic (__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
 //   * v_wmma_f32_16x16x16_bf16_w32 intrinsic (__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32)
+//   * gfx12 (RDNA4) takes the same products with the _gfx12 intrinsics
+//     (__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12 / _bf16_w32_gfx12) and another lane layout: a lane gives
+//     8 of the k-step's 16 values (8 (l / 16) .. + 7, the two wave halves covering it between them) and holds
+//     D[8 (l / 16) + i][l % 16] - wmma_out_row() below and qsa_select.cu's SEL_ROW carry the mapping.
 //   * Wave32 doubled input fragment: lane t (lane_lo = t & 15) holds row lane_lo of A (16 elements along K)
 //     and column lane_lo of B (16 elements along K). Lanes 16..31 duplicate lanes 0..15.
 //   * Wave32 C output mapping: lane t holds column lane_lo of 16x16 output tile,
@@ -29,13 +33,13 @@
 #include <atomic>
 #include <cstring>
 
-// SAGUARO_WMMA_GFX11 is defined by the BUILD (CMakeLists.txt, from CMAKE_HIP_ARCHITECTURES), not inferred
-// from compiler macros: measured on this toolchain the HOST pass of a HIP compile does not define
+// SAGUARO_WMMA_GFX11 / SAGUARO_WMMA_GFX12 are defined by the BUILD (CMakeLists.txt, from CMAKE_HIP_ARCHITECTURES),
+// not inferred from compiler macros: measured on this toolchain the HOST pass of a HIP compile does not define
 // __gfx1100__ but does define __HIP_DEVICE_COMPILE__, so a compiler-macro guard here silently selected the
 // "return false" stub at the bottom of this file for the very symbol the engine links - the WMMA path then
 // never ran, while the same file compiled with hipcc (as the probes do) took the real branch.  One
 // build-defined macro is uniform across the host and device passes.
-#if defined(SAGUARO_WMMA_GFX11)
+#if defined(SAGUARO_WMMA_GFX11) || defined(SAGUARO_WMMA_GFX12)
 
 using v8fp32 = float __attribute__((ext_vector_type(8)));
 
@@ -57,8 +61,40 @@ static bool strata_wmma_gfx11_device() {
     return c == 1;
 }
 
+// The same answer for gfx12 (RDNA4): the gfx1200 / gfx1201 entries of the arch table (gfx_arch.hpp), whose device
+// passes carry the same kernels with the _gfx12 intrinsics and the lane mapping wmma_out_row() below.
+static bool strata_wmma_gfx12_device() {
+    static std::atomic<int> cache[64];   // 0 unknown, 1 yes, 2 no
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+    int c = cache[dev].load(std::memory_order_acquire);
+    if (c == 0) {
+        hipDeviceProp_t prop{};
+        const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess && strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName);
+        c = ok ? 1 : 2;
+        cache[dev].store(c, std::memory_order_release);
+    }
+    return c == 1;
+}
+
+// Does the CURRENT device run this file's two WMMA GEMM kernels (either generation)?  The S23 kernels below
+// (namespace pfg) stay gfx11-only: their gates (strata_pf_padded_gemm_available and the pf / hcdown entry points)
+// keep checking strata_wmma_gfx11_device() alone.
+static bool strata_wmma_device() { return strata_wmma_gfx11_device() || strata_wmma_gfx12_device(); }
+
 // The same answer for host code that decides whether to pad an activation's row stride (prefill.cpp, SAGUARO_PF_PAD).
 bool strata_pf_padded_gemm_available() { return strata_wmma_gfx11_device(); }
+
+// The row of a lane's result value i (hi: the lane's half of the wave, l / 16): gfx11 interleaves the wave's two
+// halves over the tile's rows (2 i + hi); gfx12 (RDNA4) gives a lane 8 consecutive rows (8 hi + i) - the mapping
+// include/maya/kernels/rdna_wmma.hpp's wmma_row and qsa_select.cu's SEL_ROW carry for the same intrinsics.
+__device__ __forceinline__ int wmma_out_row(int i, int hi) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return 8 * hi + i;
+#else
+    return 2 * i + hi;
+#endif
+}
 
 template <typename ElemT>
 struct WmmaTraits;
@@ -69,9 +105,22 @@ struct WmmaTraits<_Float16> {
     __device__ static inline v8fp32 mma(vec_t a, vec_t b, v8fp32 c) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
         return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+        // gfx12: the instruction takes each lane's 8 of the k-step's 16 values (8 (l / 16) .. + 7) - the slice
+        // include/maya/kernels/rdna_wmma.hpp's wmma_f16 makes for the same intrinsic; the callers keep loading
+        // the lane's full 16-value fragment.
+        using h8 = _Float16 __attribute__((ext_vector_type(8)));
+        const int k0 = (int) (threadIdx.x & 31) / 16 * 8;
+        h8 aa, bb;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            aa[i] = a[k0 + i];
+            bb[i] = b[k0 + i];
+        }
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(aa, bb, c);
 #else
         (void) a; (void) b; (void) c;
-        __builtin_trap();   // a device pass without the gfx11 intrinsic: the runtime gate never launches it, and a stray launch must not return zeros
+        __builtin_trap();   // a device pass without the gfx11 / gfx12 intrinsic: the runtime gate never launches it, and a stray launch must not return zeros
 #endif
     }
 };
@@ -82,6 +131,18 @@ struct WmmaTraits<__bf16> {
     __device__ static inline v8fp32 mma(vec_t a, vec_t b, v8fp32 c) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
         return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+#elif defined(__gfx1200__) || defined(__gfx1201__)
+        // as above, the bf16 intrinsic - its fragments go as the 16-bit patterns in short vectors, the form
+        // ds4_kernels.cu's attn_wmma and qsa_select.cu's wmma_bf16 carry for the same builtin
+        using s8 = short __attribute__((ext_vector_type(8)));
+        const int k0 = (int) (threadIdx.x & 31) / 16 * 8;
+        s8 aa, bb;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            aa[i] = __builtin_bit_cast(short, a[k0 + i]);
+            bb[i] = __builtin_bit_cast(short, b[k0 + i]);
+        }
+        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(aa, bb, c);
 #else
         (void) a; (void) b; (void) c;
         __builtin_trap();   // see above
@@ -138,7 +199,7 @@ __global__ void gemm_wmma_16x16_1w(
     if (out_n < N) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int out_m = m_tile + 2 * i + lane_hi;
+            const int out_m = m_tile + wmma_out_row(i, lane_hi);
             if (out_m < T) {
                 float* dst = Y + (int64_t)out_m * ldy + out_n;
                 if (beta == 0.0f) {
@@ -246,7 +307,7 @@ __global__ void gemm_wmma_64x64_4w(
         if (out_n < N) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int out_m = m_tile_wave + 2 * i + lane_hi;
+                const int out_m = m_tile_wave + wmma_out_row(i, lane_hi);
                 if (out_m < T) {
                     float* dst = Y + (int64_t)out_m * ldy + out_n;
                     if (beta == 0.0f) {
@@ -271,9 +332,10 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
                                              void* stream) {
     if (!X || !W || !Y) return false;
     if (T <= 0 || N <= 0 || K <= 0) return false;
-    // Runtime gate (review): run only on gfx11 devices, whatever this build compiled for.  The build-time
-    // SAGUARO_WMMA_GFX11 macro controls whether the intrinsics compile; this check controls whether they run.
-    if (!strata_wmma_gfx11_device()) return false;
+    // Runtime gate (review): run only on devices whose code object carries these kernels - the gfx11 and gfx12
+    // entries of the arch table, whatever this build compiled for.  The build-time SAGUARO_WMMA_GFX11 /
+    // SAGUARO_WMMA_GFX12 macros control whether the intrinsics compile; this check controls whether they run.
+    if (!strata_wmma_device()) return false;
     if (K % 16 != 0) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
     if (ldy <= 0) ldy = N;
