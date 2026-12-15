@@ -3122,3 +3122,13 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o}")
   endforeach()
 endif()
+
+# The per-model copies (<name>_qwen4.cu = #define SAGUARO_KGEO_QWEN4 1 + #include "<name>.cu") rebuild when their base file
+# changes: the depfile did not carry the included .cu, so an update linked a stale copy (undefined geo_qwen4:: symbols).
+file(GLOB_RECURSE _saguaro_kgeo_copies CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*_qwen4.cu")
+foreach(_c IN LISTS _saguaro_kgeo_copies)
+  string(REGEX REPLACE "_qwen4\\.cu$" ".cu" _b "${_c}")
+  if(EXISTS "${_b}")
+    set_source_files_properties("${_c}" PROPERTIES OBJECT_DEPENDS "${_b}")
+  endif()
+endforeach()
