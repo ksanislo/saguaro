@@ -1318,7 +1318,7 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86 (or sm_75 / sm_6x with their Q8ROWS1
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
             ((major == 8 && minor == 6) || (strata::is_sm75(major, minor) && sm75_q8rows1_env()) ||
-             (major == 6 && (sm61_q8rows1_env() || sm75_q8rows1_env())))   // Pascal (P40 / P100): SAGUARO_SM61_Q8ROWS1 (the sweep's twin) or SAGUARO_SM75_Q8ROWS1 (the sm_61 table's row)
+             (major == 6 && (sm61_q8rows1_env() || sm75_q8rows1_env()))))   // Pascal (P40 / P100): SAGUARO_SM61_Q8ROWS1 (the sweep's twin) or SAGUARO_SM75_Q8ROWS1 (the sm_61 table's row)
             c = 2;
 #endif
         (void) cudaGetLastError();
