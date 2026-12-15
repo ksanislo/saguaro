@@ -1,200 +1,147 @@
-# REVIEW-RESULT - port-sm61-expert-grp-v2
+# REVIEW-RESULT - int-ds4-1310: MERGE-WITH-NITS
 
-VERDICT: MERGE-WITH-NITS
+Reviewed `git diff 482bf006e05f4410fa4501245d7d1528f2b0156d..HEAD` (the four --no-ff merges 852437432e /
+5ce6160c2d / 8703dd4d22 / 04080a9f88, the cleanup 44e938c0bb, the report 41ec18faa0; 18 files, +1156/-9, the
+report itself +183 of it - the report's "+973/-9 over 17 files" checks out exactly) against
+PLAN-int-ds4-1310.md and REPORT-int-ds4-1310.md, read-only. No correctness bug found; the merge is faithful to
+all four branches and to the plan (order, --no-ff per branch, the one REVIEW-RESULT.md add/add conflict quoted
+in 8703dd4d22 and resolved to the plan's agent-file clause, the five branch agent files git rm'd in 44e938c0bb -
+`git ls-files` confirms the tree is clean of REPORT-*/PLAN-*/REVIEW-*/scratch/ except this task's own report,
+committed per the plan's ask and the house pattern). Three NITs, all cosmetic or observability-only; none blocks
+the card batch.
 
-Reviewed `git diff 4ecdd93718d6f551c7647612e3fd86866eabee26..HEAD` (3 commits: 377e8d9077 the Q8_0 kernel + dispatch
-heads + parity extension, 94169b3848 the docs, 4f3c23fb7d the REPORT) against PLAN-port-sm61-expert-grp-v2.md and
-REPORT-port-sm61-expert-grp-v2.md. No code was edited; this file is the only write. No GPU of any kind was touched
-(no CUDA/HIP test binary, no engine, no nvidia-smi; no nvcc or ROCm on this box); every check below is CPU-only, run
-one at a time. The delivered diff is technically sound - the Q8_0 port is correct as far as source-level and
-CPU-mirror verification can take it, the off path is byte-identical by the v1 construction, the docs' numbers all
-trace to ref/issue-16-comment2.md, and every CPU claim in the REPORT reproduces. The one finding that needs the
-manager's decision before merge is MEDIUM-1: the plan's two UPDATE items (dated Ken 12-14) are carried nowhere in
-the diff and named nowhere in the REPORT - with timeline evidence that they arrived after the coder's run, this is
-a scope question to dispose, not a defect in what was delivered.
+## What was checked (and how)
+
+- **Merge structure**: the graph matches the report's table - four merge commits, each with the plan's branch tip
+  as second parent (e966adac96 / 5bbd30fb37 / 31e334c6ab / 77c3f9c825), in the plan's order; merge 1's first
+  parent is the base 482bf006e0 (clean by construction, as claimed). The conflict resolution is recorded in
+  8703dd4d22's message with both sides quoted, per the plan.
+- **The net diff against base** was read file by file (the only correct review surface for a merge sequence):
+  the arch-tables mechanism (src/ds4/ds4_arch_defaults.{hpp,cpp}, the call at src/ds4/ds4_main.cpp:5569-5613),
+  the zero-copy combine (src/ds4/ds4_model.cu:2246, 5644, 28488-28491), the lookup skip
+  (src/ds4/ds4_sfx_skip.hpp, include/maya/spec/suffix_drafter.hpp's two predicates, round()'s skip block at
+  src/ds4/ds4_main.cpp:541-563, Lookup::t_mtp at :436/:591, Model::drafts_sampled_at at
+  src/ds4/ds4_model.cu:29570), the recent-pick signal (src/ds4/ds4_prefetch_recent.hpp, the wiring at
+  src/ds4/ds4_model.cu:2296-2301, 5877-5884, 6080-6083, 15355-15379, 15402-15421, 15552-15565, 19077,
+  19170-19179), the docs/CHANGELOG/NOTICE/CMakeLists changes and the three tests.
+- **Feature-OFF byte-identity**: zero-copy - `zc_combine` false keeps `halloc`, the `cudaMemcpyAsync` and
+  `combine(d.ed, ..., d.cpu_part, ...)` (ds4_model.cu:5644, 28489, 28491), term for term the base's.
+  Lookup-skip - the skip block is unreachable with `sfx_skip` false (ds4_main.cpp:541); the one new off-path
+  write is `lk->t_mtp = keep + 1` (ds4_main.cpp:591), an unobservable member store (the branch review's NIT-1,
+  disclosed). Prefetch-recent - every touchpoint is behind `pf_recent > 0` (ds4_model.cu:15402, 15552, 19170,
+  6080); `pf_heat` returns immediately at 0 (15360); the end-of-run line is gated by
+  `s.pf_recent > s0.pf_recent` (ds4_main.cpp:6022), false at 0. The one reordering - xp_ask's `m <= 0` check
+  moved below the recent pass (the split check sits at ds4_model.cu:15545 and :15565) - is side-effect-free
+  and identical in behaviour at `pf_recent == 0` (both branches `continue`). Arch-tables - the mechanism is
+  default-ON but the tables ship
+  empty, so apply sets nothing and prints nothing; the only new off-path behaviour is the read-only driver
+  queries (cudaGetDeviceCount + the per-device attribute/property reads), disclosed as the branch's nit;
+  verified the block sits after the --version (:5433), --help (:5470) and --pack-info (:5483) returns and
+  before `maya::ds4::Model m` (:5615), so those paths never touch a GPU and the tables land before the load
+  reads any switch, as the plan and comment say.
+- **Locks / threads / stdout**: no new lock and no nested acquire - the recent-pick ring `pf_rec` is
+  mutex-free by design and its three touchpoints (record at ds4_model.cu:19179, the reads inside ahead_ask and
+  xp_ask) are all inside `serve_lane()` (:18967), one thread, launched once (:6107); xp_ask's recent pass runs
+  under the existing `xp_mu` but touches no other lock (pf_heat / prefetch_candidates are pure; store->guess
+  takes the store's own lock, never xp_mu - and ahead_ask is never called under xp_mu). The pf_heat/pf_heatv/
+  pf_cand/pf_ids scratch are serve_lane-confined, as the comments say. Every new start-up / end-of-run line
+  (ds4_main.cpp:5634, 6023; ds4_model.cu:5878-5884; the arch-tables' apply line) goes to stderr, so the
+  stdout T-line stream is untouched; the arch-tables line prints single-threaded, before Model's threads exist.
+- **Generated files**: `serve/qfn_engine.py` - empty diff vs the base (checked), untouched by any merge.
+  `serve/env_switches.py` - regenerated; re-ran `tools/gen_env_switch_table.py --check` with the venv python on
+  this tree: rc 0, the six new names exactly the literals the sources read (three off-switches by their
+  literal-getenv shape per the branch's rationale, the other three by the scan).
+- **Tests that really exercise the change**: the plan's three ctest targets, re-run one at a time on this tree
+  (the build dir scratch/build-int-ds4-1310 is current with HEAD - `ninja -n`: no work to do):
+  ds4_arch_defaults_test 1/1 Passed, ds4_sfx_skip_test 1/1 Passed, ds4_store_test 1/1 Passed (main calls both
+  new cases, tests/ds4_store_test.cpp:1376-1377). The suites pin what is host-testable: the gate's arithmetic
+  (incl. QFN's named cases and a real SuffixDrafter round sequence), the ring's bookkeeping and the store's
+  queue over recents-fed guesses note by note, the tables' per-arch dispatch / off-switches / user-wins. The
+  engine-side wiring (round()'s skip, the two recent passes, the combine path) is CUDA code no CPU test can
+  reach - it is covered by the build (below) and the manager's card A/Bs, as the plan splits it.
+- **Build check**: verified from the record - scratch/build.log ends [113/113] rc 0, zero error lines in the
+  configure or build log; the 13 maya-ds4 objects exist (incl. the new ds4_arch_defaults.cpp.o, and the changed
+  ds4_main.cpp.o / ds4_model.cu.o) and saguaro-ds4 (58 MB) is linked; the log's 41 warning lines are exactly
+  the report's per-file breakdown (exl3.cu 14,
+  weights.cpp 9, glm_fast.cu 8, ds4_kernels.cu 7, shared_expert/s2_gemv_quads/glm_ffn 1 each - all in files no
+  branch touches) and zero warnings in ds4_main.cpp / ds4_model.cu / ds4_arch_defaults.cpp or any new header.
+  No GPU was touched by the review either: compile-only evidence, CPU tests only.
+- **Paths / secrets**: no absolute path and no secret-like string in the code diff (grep over the src/include/
+  tests/docs/serve/CHANGELOG/NOTICE hunks: zero matches; the /usr/local/cuda-13.1 reference is the build
+  command in the report, not code). `git diff --check`: clean. No paths outside the repo anywhere in the diff.
 
 ## Findings
 
-### MEDIUM-1 - the plan's UPDATE and UPDATE 2 (PLAN-port-sm61-expert-grp-v2.md:15-16) are unimplemented and unmentioned; the manager must dispose
+### NITs (cosmetic / observability-only; none blocks)
 
-The plan as it stands carries two items beyond steps 1-4, and the diff carries neither:
+1. **`pf_recent_hit` is only ever counted where the gate's lookahead is active** - the hit sits under
+   `if (fl != nullptr)` (src/ds4/ds4_model.cu:19077), and `fl` is null unless DS4_AHEAD's lookahead is on for
+   the layer; ring-only configurations (DS4_PREFETCH on, DS4_AHEAD off) count the recent guesses into
+   `st.pf_recent` (ds4_model.cu:15562) but nothing can ever count their recall, so the end-of-run line
+   (src/ds4/ds4_main.cpp:6023) reads "0 of the picks at the layers they led were theirs" however well the
+   signal performs. Even with AHEAD on, only ahead_ask's recents carry bit 32 - the ring's recent guesses are
+   counted as handed but never as hit. Metric-only (no decode effect), but §7's arm 3 tells the manager to read
+   that line: in a ring-only or mixed config read the CPU-lane-miss share instead, and treat the line's M as
+   lookahead-recall-only.
+2. **`sfx_skip` is read at static-init time** (src/ds4/ds4_main.cpp:511), i.e. before main applies the arch
+   tables (:5569+). Harmless today - the tables are empty and SAGUARO_DS4_SFX_SKIP is not a row candidate -
+   but a future sm_75-table member of that name would never reach the gate (the static has already read the
+   unset variable). Worth a line of comment where the first member joins a table: switches read into
+   statics/early members are not table-fillable.
+3. **Missing trailing newlines** in four new/changed files (their last lines): src/ds4/ds4_arch_defaults.hpp:52,
+   src/ds4/ds4_prefetch_recent.hpp:98, tests/ds4_arch_defaults_test.cpp:94, tests/ds4_sfx_skip_test.cpp:137
+   (plus the already-disclosed src/ds4/ds4_sfx_skip.hpp:55 and the report itself). The arch-tables branch fixed
+   its .cpp's but not its .hpp's; purely cosmetic.
 
-- **UPDATE (PLAN:15) - the sm_61 default, prepared.** "If the P40 card test shows it faster, SAGUARO_SM61_EXPERT_GRP
-  becomes an sm_61 DEFAULT (all four types, Q8_0 included). Prepare that: write the sm_61 table row and its docs as a
-  separate last commit, so the manager can keep or drop it after the card test." No such commit exists: the sm_61
-  defaults table (engines/qfn/src/core/nv_defaults.cpp:69-87, the `mj == 6 && mn == 1` branch) still carries only
-  SAGUARO_PATTN_SM60 (:78) and SAGUARO_DENSE_F32 (:85), and the docs keep the switch opt-in. Note the table's own
-  entry rule (:71-75's comment: a switch joins "only when it is faster on a P40 AND its greedy tokens equal the
-  default's (GDN_CHUNK changes bits, so never)") excludes this non-bitwise switch by its own terms - v1's REPORT open
-  question 5 recorded exactly that ("the sm_61 defaults rule can never admit a non-bitwise switch"), and the UPDATE
-  overrides it with Ken's rationale ("it rounds less than row_dot"). The prepared-commit shape is the right way to
-  hold that decision open; it was not written.
-- **UPDATE 2 (PLAN:16) - the sm_75 opt-in.** "Let SAGUARO_SM61_EXPERT_GRP=1 run on sm_75 (T4) as an OPT-IN only (no
-  T4 table change): widen the gate to cc 6.1 and 7.5, same kernels (dp4a is native on both), tolerance test covers
-  both." The gate still admits 6.1 only (engines/qfn/src/kernels/cuda/sm61_expert_grp.cuh:200,
-  `maj == 6 && mnr == 1 ? 2 : 1`), the parity test still skips off 6.1
-  (engines/qfn/src/kernels/sm61_expert_grp_parity.cpp:340-343, and its :13-14 header), and the docs still say
-  sm_61-only (docs/SETTINGS.md's row, NOTICE.md's "sm_61-gated"). No widening, no T4 arm.
+### INFOs
 
-**Timeline evidence that these arrived after the coder's run** (stated because it decides the disposition): the
-separate PLAN-UPDATE-port-sm61-expert-grp-v2.md (untracked) has mtime 22:46:41 - inside the coder's active window
-(first scratch artifact 22:40:58, first commit 23:06:04); the PLAN file's own mtime, 23:16:53, coincides to the
-second with REVIEW-BRIEF.md and opencode.json - the review setup; and the REPORT (committed 23:16:05) mentions
-neither UPDATE, addresses nor disclaims them. The coder's v1 pattern was to act on UPDATEs it had (0298247c42,
-de066da65e and 59cca1cf7b each carry "UPDATE 2's item ..." in their messages), so the REPORT's silence is most
-consistent with the UPDATEs never having been re-issued to it. This review cannot prove which side of the coder's
-run the append to PLAN happened on - hence a manager decision, not a fix demand:
+- **The report's "six CUDA ones" lists seven files** (REPORT-int-ds4-1310.md §5) - and seven .cu objects are
+  in the build dir (ds4_model, ds4_kernels, ds4_vision, ds4_gguf, ds4_iq, ds4_lt, ds4_peer_calibrate). A
+  wording slip; the substance (all compiled under nvcc 13.1 sm_75, rc 0) is verified.
+- **The branch-disclosed nits ride along accurately** (REPORT §9.8): the unguarded-reading `t_mtp` store
+  (ds4_main.cpp:591 - the store is guarded by `lk != nullptr`; the branch's nit is that the store is unobserved
+  while the switch is off), the skipped round's DC cost without this round's `set_context`
+  (the skip's observe_cost at ds4_main.cpp:561 vs the normal path's set_context at :575 and observe_cost at
+  :615; both-switches-on, speed-only), `d.cpu_part` still allocated
+  under `zc_combine` (ds4_model.cu:5349 - VRAM waste only when the switch is on), t_mtp persisting across
+  requests. None changes a token; the card A/Bs judge them.
+- **The zero-copy combine's ordering argument** (ds4_model.cu:28483-28489's comment) holds the same invariant
+  the copy it replaces relied on (h_part rewritten only after the stream consumed it, via the next layer's
+  route sync); the added seq_cst fence makes the host-side publish explicit. The branch's open items
+  (whether DS4_SYNC is worth measuring at all, the d.cpu_part allocation) are already listed for the manager
+  in REPORT §8/§9 - agreed, no engine-side blocker.
+- **The arch-tables' empty-rows test pins the mechanism, not a value** (tests/ds4_arch_defaults_test.cpp) -
+  the test says so itself and grows a value check when a member joins; the member A/B that fills the rows is
+  the manager's card task (REPORT §8). Agreed with the plan's byte-identity-forcing deviation.
+- The skip path's bookkeeping mirrors the existing from_lk / lookup-alone paths term for term (verify ->
+  `counter += acc + 1` -> out -> rl.note -> policy.observe -> lk->windows/offered/accepted -> dc->alone.
+   observe_cost; ds4_main.cpp:549-562 vs :604-626), `drafts_sampled_at` is draft()'s own predicate verbatim
+  (ds4_model.cu:29570 vs :20636), and `sk.drafts >= 1` always (the gate requires pick.t > 1 and proposals > 0),
+  so the skip never verifies an empty window. The gate itself is pure and its test covers the wiring's inputs
+  (the branch review's split, accepted).
 
-- **(a)** confirm the UPDATEs postdate the run and re-issue them as a follow-up task. UPDATE 2 is small: widen
-  `sm61_grp_cc_ok` (sm61_expert_grp.cuh:200) to (6,1) or (7,5), widen the parity test's skip and header
-  (sm61_expert_grp_parity.cpp:13-14, :340-343) to run both cc's, update the docs rows; the manager's own item is the
-  mangonel A/B against the T4 staged family (EXPERT_V2K/KQ_SPLIT). One card-side fact for it: CC 7.5 also carries
-  64 KB shared per SM, so the Q8_0 gate/up instantiation's ~37 KB (INFO-2) gives one block per SM on T4 too.
-- **(b)** treat them as in-scope for this branch and direct them here - the delivered code is the right base for
-  both (the kernel is type-templated and the cc gate is one condition).
+## GPU tests owed to the manager (none run here - no card was touched)
 
-Either way the diff merges: no correctness defect, the off path unchanged, and UPDATE 1's card-test condition has
-not been met anyway (no card time was taken this run - REPORT §5.5).
+The report's §7 (the ONE combined 4x T4 EP card plan: baseline + the SM75_DEFAULTS=0 smoke + each of
+ZERO_COPY_COMBINE / SFX_SKIP / PREFETCH_RECENT=8 on + all on, --suffix-draft on every arm, 1/2/4 chats decode +
+32K read, greedy byte-compare vs baseline) plus §8's per-branch loads are all owed and correctly listed: the
+per-arch regression loads and the member A/B that fills the arch tables; the zero-copy hmap smoke and the
+DS4_SYNC/no-EP A/B (`--tp 1`, no `--threads`); the lookup-skip four-arm A/B (skip off/on x DS4_DRAFT_COST
+off/on) and the sampled-drafts witness; the prefetch-recent gate-shape cross, EP on/off and the
+multi-conversation question; the HIP compile if a ROCm box is in the batch. The report's §7 arm expectations
+(the empty table byte-identical, B a no-op under EP, C's 1-chat-only + trust warm-up caveats, D's
+placement-class judge) match what the code does; the §9 open questions are the right ones. This review adds one
+reading note: NIT-1 above - in a ring-only config the end-of-run recall line reads 0 by construction.
 
-### NIT-1 - the T == 8 instantiation keeps an s_b it never uses (sm61_expert_grp.cuh:45, :69, :103-122)
+## Verdict
 
-The reporter's `if constexpr (T != 8)` guard on the staged activation sums (sm61_expert_grp.cuh:69) is taken as
-written (REPORT §3), but the `__shared__ int s_b[NH]` declaration (:45) stays for every T: the Q8_0 branch
-(:103-122) reads no s_b, so the instantiation carries 512 unused shared bytes (GU; inside the ~37 KB figure). No
-occupancy change (37888 vs 37376 both land one block per CC 6.x SM's 64 KB), and the shape is the reporter's own -
-harmless, noted for completeness, no action owed.
+**MERGE-WITH-NITS** - no correctness bug; feature-OFF paths unchanged in every observable respect (the arch
+mechanism's read-only start-up queries excepted, disclosed); locks/threads/stdout clean; the generated files
+current (qfn_engine.py untouched, env_switches.py the generator's output, --check rc 0 re-run); the plan's three
+CPU test targets re-run one at a time on this tree, all passed; no paths outside the repo, no secrets. The three
+NITs are for the next touch of these files, not a blocker for the card batch.
 
-### INFO-1 - check_hip_compat.py's SyntaxWarning on this box is pre-existing, not this diff's
-
-`tools/check_hip_compat.py` prints `<string>:1: SyntaxWarning: 'int' object is not callable` on this box's Python
-3.13 while still exiting 0 with its pass line. Traced: the tool's `_eval_if` (tools/check_hip_compat.py:156) evals
-`#if __has_include(...)` conditions as `0(...)` - triggered by include/maya/hip_compat/cublas_v2.h. The tool is
-untouched by this diff, the diff adds no #if directive, and none of the four changed code files contains
-__has_include. Recorded so a future run does not read it as a new regression.
-
-### INFO-2 - the shared-memory arithmetic behind REPORT §3's occupancy flag, re-checked
-
-Q8_0 gate/up static shared per block: 34816 (s_w, WQ*4 uint32 = 2176*16) + 2048 (s_q) + 512 (s_d) + 512 (s_b) =
-37888 B, inside the 48 KB per-block static limit as the REPORT says; against CC 6.x's 64 KB shared per SM, two
-blocks do not fit (75776 > 65536), so the Q8_0 instantiation runs one block per SM where the Q6_K (~29.3 KB) and
-Q5_K (~25 KB) ones fit two - the occupancy effect the REPORT routes to the card test, confirmed arithmetically. The
-down instantiation (~18 KB) is unaffected.
-
-## What was verified (with the evidence)
-
-**The Q8_0 branch is correct as far as this box can establish** (sm61_expert_grp.cuh:103-122), checked line by
-line:
-
-- Indexing: `bo = sub * ROW + kb * BB` is a 16-byte multiple for T == 8 (BB 272 = 16*17, ROW 2176 = 16*136 GU /
-  544 = 16*34 down), so `o = bo + 34 * (k & 7)` has o mod 4 in {0, 2} and `odd = ((o + 2) & 2) << 3` is exactly 16
-  for an even block index m = k & 7 and 0 for an odd one - the REPORT §3's claim, re-derived.
-- Extraction: `lp = s_w + ((o + 2) >> 2)` plus the 64-bit shift chain equals `__funnelshift_r(l, l1, odd)` for
-  odd in {0, 16} (the tree's own HIP rule's form, 5d990bee00); reproduced here: 200000 cases, both shifts, 0 fails.
-  The extracted 32 bytes equal the block's qs at BOTH alignments, and the `j == 7 && !odd ? 0u : lp[j + 1]` guard
-  bounds every read: for m odd at the row's last block the guarded word would cross the image end; for m even
-  (m <= 6) lp[8]'s bytes o+32..o+36 sit in the next block, which exists, and stay inside WQ*16 (max word index
-  8695 < 8704 GU, 4343 < 4352 down). The d read (`__half2float` at byte o, o always even) is a natural 16-bit
-  load.
-- Pairing and scales: s_q[2k]/s_q[2k+1] through the int4 view are activation block k's 32 q8_1 values in order
-  (the staging at :63-69 puts block (tid >> 1)'s half (tid & 1) in slot tid); u[j] pairs with qs bytes [4j, 4j+4);
-  `s_d[2 * k]` is block k's scale (threads 2k and 2k+1 stage the same xb's `ds[0]`) - term for term the fallback
-  `vec_dot_q8_0_q8_1`'s `d8_0 * d8_1 * sumi` (iq_kernels.cu:595-604, `__low2float(bq8_1->ds)` included). The int32
-  accumulator is bounded: |a| <= 32 * 128 * 128 = 524288.
-- kSm61GrpBlk (:32): `T == 8 ? 8 * 34` first, the rest reordered from the reporter's - the same mapping for
-  T in {8, 12, 13, 14} (8 -> 272, 12 -> 144, 13 -> 176, 14 -> 210), verified equivalent.
-
-**Port fidelity (the plan's steps 1-2).** The reporter's v2 T == 8 branch (ref/issue-16-comment2.md:223-243) vs
-this tree's: identical but for the one required transformation (the 64-bit shift for `__funnelshift_r`) and the
-comments - their v2 verbatim would indeed reintroduce the 5d990bee00 HIP blocker, as REPORT §3 says. Their dispatch
-heads (ref/issue-16-comment2.md:137, :147) match iq_kernels.cu:4654 and :4748 character for character. The v1 -> v2
-diff was re-derived from the two extractions (scratch/v1.cuh.txt, scratch/v2.cuh.txt): the Q5_K and Q6_K branch
-bodies are byte-identical, the v2 diff touches only the header comment, kSm61GrpBlk, the s_b guard and the two new
-branches - step 1's confirmation holds at source level (SASS itself needs the card box's nvcc; REPORT §6.3 owns
-that). The Q4_K verdict re-verified: scratch/q4k_theirs.txt vs scratch/q4k_ours.txt differ in exactly one line, the
-static_assert, and ours is strictly stronger - it pins dm @ 0 / scales @ 4 / qs @ 16, the layout the branch's uint4
-load at bb + 16 and `k_scale_min(b->scales, ...)` assume (block_q4_K confirmed at ggml-common.h:329-337). Keeping
-ours meets the plan's rule (theirs not flawed, ours not worse, their line weaker - adopting it would be churn).
-
-**The wiring around the branch.** STRATA_GU_FMTS / STRATA_D_FMTS carry X(8) (iq_kernels.cu:797-798), Fmt<8> and
-vec_dot_q8_0_q8_1 exist (:782-783, :595), iq_row_bytes case 8 = (n/32) * 34 (:5112), is_iq(8) in both arms
-(:3461/:3463), and the grouped switches take type 8 through the two lists (:6019, :6043) - the instantiation the
-new heads call already existed, as REPORT §3 says. The alignment gate holds for every Q8_0 shape: down_off =
-2 * n_ff * gu_row (iq_kernels.cu:5256) = 2 * 512 * 2176 = 2228224 = 16 * 139264 for gu type 8, and all four gu
-rows (1152 / 1408 / 1680 / 2176) are 16-byte multiples, so no covered type combination is declined by
-`L.down_off % 16` (sm61_expert_grp.cuh:209). The kernel-side base check + byte-copy fallback is type-agnostic
-(:55-60) and fills the same shared memory the branch reads; ROW * RB is a 16-byte multiple for both halves, so
-`r0 * ROW` keeps the fast path's alignment (REPORT §3's arithmetic re-checked).
-
-**The parity test really exercises the change.** types = {8, 12, 13, 14} (sm61_expert_grp_parity.cpp:351-355,
-14 under the default build's SAGUARO_Q6K_EXPERTS, CMakeLists.txt:105) give 16 gate/up x down pairs x 2 plans = 32
-tolerance cases at the house 3e-2 bound, 14 of them exercising T == 8 in at least one half (the 7 pairs containing
-8 x 2 plans) - counted, matching REPORT §3. The ref record count moves 20 -> 34 and the check arm's magic/count
-validation refuses a stale file loudly (:295-299). random_rows handles type 8 correctly: block_values(8) = 32
-(:83, pre-existing), a finite fp16 d written at every 34-byte block's offset 0 with qs left random (:93-102; the
-34-byte stride lands on block boundaries because both row sizes are 34-byte multiples - 544 = 16*34, 2176 = 64*34),
-and the comment now says so (:85-87). The bitwise arms (the 2560 declined shape, Q2_0 both halves - type 42 fails
-the heads' if constexpr, so the fall-through is total) and the (13, 13) zero-blob fallback case are unchanged;
-REPORT §3's reason a Q8_0 fallback case would add nothing is sound (the byte-copy path has no T-dependent code and
-zero blobs zero every term regardless of branch). The ctest registration is the v1 one, comment updated
-(CMakeLists.txt:1486-1499).
-
-**Feature-OFF is byte-identical by the v1 construction.** The heads sit ahead of every existing gate and
-`sm61_grp_launch` returns false on its first test with the switch off (sm61_expert_grp.cuh:208); the TG == 8 /
-TD == 8 additions only add a false-returning call inside launch_gu<8> / launch_down<8>, whose fall-through is the
-pre-existing code. No new lock, no new thread; the only stdout/stderr surface is the start-up line, which prints
-only when the switch is read on, one line, through the same read-once magic static as v1 (sm61_expert_grp.cuh:180-186,
-the string now names Q8_0) - no new interleaving surface.
-
-**Generated files.** serve/qfn_engine.py and serve/env_switches.py are untouched (neither is in the diff's seven
-files); no new SAGUARO_* switch is introduced (the kernel reads the existing one in the kernel TU), so no
-regeneration is owed: tools/gen_env_switch_table.py --check rc 0 re-run.
-
-**Docs vs the plan and the reference.** The SETTINGS.md row and NOTICE.md paragraph carry the plan's step-4 facts
-(types Q4_K / Q5_K / Q6_K / Q8_0, not token-identical, sm_61 only, credit as in v1) and every quoted number traces
-to ref/issue-16-comment2.md: the 2x P40 decode +15..+24 % (UD-Q4_K_XL, :15-21) and Q8_0 +22..+46 % (:15-21, third
-column), the 8.7K / 35.5K reads flat (:22-23, :76-77), 1834 vs 1830 right of 1860 on the 620-question set (:94),
-and the JSON +9 -> +18 % over the v1 patch (:28, quoted in REPORT §2). The coverage claims (UD-Q6_K's Q8_0 layer
-joins, a Q8_0 quant's experts join) follow from the dispatch heads plus the pre-existing type-8 wiring above.
-
-**Commit hygiene.** Three commits, each touching exactly its named files (377e8d9077: the .cuh, iq_kernels.cu, the
-parity test, the CMakeLists comment; 94169b3848: NOTICE.md + docs/SETTINGS.md; 4f3c23fb7d: the REPORT alone,
-force-added past the shared info/exclude's REPORT-*.md rule, the house way); no Co-Authored-By / Claude-Session /
-Assisted-by trailers (grep over the three messages: none); the 257 added lines carry no out-of-repo path and no
-secret (scan: 0 hits). Steps 1-2 carrying no commit of their own is disclosed and sound (a confirmation and a
-keep-ours verdict change no file; their record is 377e8d9077's message and REPORT §1-§2).
-
-**Tests run here, CPU-only, one at a time - every REPORT claim reproduces:**
-
-1. scratch/q80_check.cpp rebuilt `-std=c++20 -O1 -fsanitize=address,undefined -Wall -Wextra` and run: 0 failures -
-   the extraction equals qs at both alignments, the int32 accumulator equals the exact int64 sum, the float term
-   sits within 1e-5 relative of the exact double reference, no read past the image (both shapes, 120 images,
-   exactly-sized 16-byte-aligned allocations), plus the 200000-case shift-form check. (The harness mirrors the
-   branch line for line; its reference is written from the block layout, not from the branch's own arithmetic.)
-2. The parity test's host syntax with the stub header (scratch/stub/cuda_runtime.h): `g++ -std=c++20 -fsyntax-only
-   -Wall -Wextra` clean with SAGUARO_Q6K_EXPERTS on and off (the v1 method; the real nvcc compile is owed).
-3. tools/check_hip_compat.py rc 0 (with INFO-1's pre-existing warning); tools/check_pre75.py rc 0, 185 sources.
-4. tools/test_settings_doc.py 5 OK; tools/test_tuning_doc.py 3 OK; tools/gen_env_switch_table.py --check rc 0.
-
-## GPU / card tests owed to the manager (none run here)
-
-REPORT §5's list is endorsed as written and complete for this diff: (1) the sm_61 CUDA compile (nvcc 12.x - CUDA 13
-dropped Pascal): the T == 8 branch, its static_asserts and the dispatch edits are uncompiled anywhere; (2) the HIP
-compile (or tools/hip_syntax_check.py with ROCm) - the shift-form transformation is the 5d990bee00 blocker's gate
-and their v2 verbatim would fail it; (3) `ctest -R sm61_expert_grp` on a P40, both arms - the 32 tolerance cases
-(the 14 Q8_0 ones gate the new branch's numerics; if one fails, REPORT §5.3's first suspects - the `(o + 2) >> 2` /
-`odd` indexing and the `s_d[2 * k]` scale - are the right places to look), the bitwise arms, the fallback; (4) the
-full engine build + the existing expert tests with the switch off; (5) the plan's P40 card load exactly as REPORT
-§5.5 spells it out (UD-Q4_K_XL, UD-Q6_K, a Q8_0 quant if the box has one; off vs on with the same binary, 1-4
-chats, 8K/32K reads with an EMPTY session folder per load - the reporter's session-folder trap noted; KL vs
-default and the checkable-question sets as the accuracy gate; greedy equality not expected), the reporter's numbers
-labelled theirs until re-measured. If MEDIUM-1's disposition (a) or (b) directs UPDATE 2, add: the sm_75 compile,
-the parity test's widened arms on a T4, and the manager's mangonel A/B against the T4 staged family. UPDATE 1's
-table row stays gated on item (5)'s outcome whichever way it is disposed.
-
-## Process
-
-REVIEW-RESULT.md is the only file written and committed (named-path force-add past the shared info/exclude that
-names it, the house way); nothing else edited or committed; no GPU (no CUDA/HIP test binaries, no engine, no
-nvidia-smi); no sub-agents; no questions asked; relative paths only; no cd / cd ..; no git stash; no git add -A;
-scratch/ holds this review's artifacts (the rebuilt scratch/q80_check_review, scratch/review_added.txt,
-scratch/chc_copy.py - gitignored, left in place as evidence, alongside the coder's own).
+Review-run housekeeping: REVIEW-RESULT.md the only file written (force-added past the shared info/exclude that
+names it, the house way) and committed; no code edited; no GPU, no engine, no nvidia-smi; no sub-agents; no
+questions asked; relative paths only, no cd, no git stash, no git add -A; the diff dump and this run's notes
+under scratch/ (untracked).

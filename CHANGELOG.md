@@ -34,6 +34,16 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   is taken at the verdict, and the idle line reports the skip rate. Only fires at copy_active_max 1; default off;
   the four-arm card A/B (skip off/on crossed with `SAGUARO_MTP_DRAFT_PASSES` off/on, greedy answers byte-equal,
   decode not slower) is not yet measured.
+- **New opt-in `SAGUARO_DS4_SFX_SKIP=1`: the DeepSeek-V4.1 engine can skip a round's DSpark block draft launch
+  when its prompt lookup (`--suffix-draft`) holds a long reliable match** (the same port of Basalt #2403, on DS4's
+  draft chain). A round whose lookup match clears the floor (the 2xLONG_ORDER match floor, the window's own room,
+  the draft policy's trust at lookup_rate >= 0.90 over its measured windows) verifies the lookup's proposal instead
+  of DSpark's drafts; the skipped round's lesson is taken at the verdict, the drafter's rings still seed with what
+  verify keeps, and the round counts as the lookup's own (`lk_kept`/`lk_offered` at DONE). Verification is exact
+  for any window, so the greedy answers are byte-equal on vs off; drawn drafts (`SAGUARO_DS4_DSPARK_SAMPLE=1`)
+  keep their launch. Needs the prompt lookup on (`--suffix-draft`); default off; the four-arm card A/B (skip off/on
+  crossed with `SAGUARO_DS4_DRAFT_COST` off/on, greedy answers byte-equal, decode not slower) is not yet measured,
+  as QFN's above is.
 - **New opt-in `SAGUARO_GRID_PAD=1`: the native MMVQ and bf16 launch grids pad on RDNA4** (port of Strata #2492).
   A grid that sits just under a whole multiple of the device's wave slots (a 4095-block decode grid on a 4096-slot
   device, for one) pads up, and the padded workgroups exit before row indexing, so greedy answers stay

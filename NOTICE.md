@@ -142,7 +142,10 @@ The drafter-launch skip (SAGUARO_SFX_SKIP, default off) ports Basalt PR #2403's 
 (SuffixDrafter::fill_tokens), the shared replaces_launch() predicate with its grammar gate, and the policy learning
 from skipped rounds - from jesdga95/basalt (MIT License, Copyright (c) 2026 Jesús Gulfo, commits 269f5f2154,
 c762ada1d3 and 0f76aa5c8a): engines/qfn's include/strata/spec/suffix_drafter.hpp, include/strata/program/
-window_plan.hpp and src/program/generate.cpp's batch pump.
+window_plan.hpp and src/program/generate.cpp's batch pump.  The same port for the DeepSeek-V4.1 engine
+(SAGUARO_DS4_SFX_SKIP, default off) carries the two predicates into include/maya/spec/suffix_drafter.hpp (QFN's
+grammar argument dropped - this tree has no grammar-carrying requests) and the round's skip into
+src/ds4/ds4_sfx_skip.hpp and src/ds4/ds4_main.cpp's round(), over DS4's own DraftPolicy::trust.
 
 PLE reader robustness (engines/qfn/src/ngram/ple_reader.cpp and its selftest): ported from Basalt
 (https://github.com/jesdga95/basalt, MIT License, Copyright (c) 2026 Jesús Gulfo), commit ce7c648a's PLE reader

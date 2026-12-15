@@ -479,6 +479,13 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_ep_test tests/ds4_ep_test.cpp)
   target_link_libraries(ds4_ep_test PRIVATE maya_warnings)
   add_test(NAME ds4_ep_test COMMAND ds4_ep_test)
+  # the per-architecture defaults tables (src/ds4/ds4_arch_defaults.cpp; PLAN-ds4-arch-tables.md, Brief 2 of
+  # ref/REPORT-ds4-qfn-ideas.md): the table contents per arch, the user-wins rule and the off-switches -
+  # QFN's engines/qfn/src/core/nv_defaults_test.cpp / arch_defaults_test.cpp's shape (host code only, no GPU,
+  # no CUDA - as the tests above)
+  add_executable(ds4_arch_defaults_test tests/ds4_arch_defaults_test.cpp src/ds4/ds4_arch_defaults.cpp)
+  target_link_libraries(ds4_arch_defaults_test PRIVATE maya_warnings)
+  add_test(NAME ds4_arch_defaults_test COMMAND ds4_arch_defaults_test)
   # saved conversations' disk reads off the serve thread, one helper for every engine (include/maya/program/restore.hpp;
   # no GPU: the reads are file reads and the reader is handed in)
   add_executable(restore_test tests/restore_test.cpp)
@@ -1059,7 +1066,8 @@ int main() {
   if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
-                              src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp)
+                              src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp
+                              src/ds4/ds4_arch_defaults.cpp)
     set_target_properties(maya-ds4 PROPERTIES OUTPUT_NAME saguaro-ds4)   # the program's name (the target keeps its old one)
     target_include_directories(maya-ds4 PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
     # the commit and the release `maya-ds4 --version` and --verbose name, written at every build (cmake/build_id.cmake:
@@ -2244,6 +2252,11 @@ if(MAYA_BUILD_TESTS)
   add_executable(draft_cost_test src/spec/draft_cost_test.cpp)
   target_link_libraries(draft_cost_test PRIVATE maya_spec)
   add_test(NAME draft_cost_test COMMAND draft_cost_test)
+  # SAGUARO_DS4_SFX_SKIP's round decision (src/ds4/ds4_sfx_skip.hpp; Basalt #2403's port): which rounds skip the
+  # DSpark draft launch, the match floor, the window's own room, the policy's trust - host code only, no GPU
+  add_executable(ds4_sfx_skip_test tests/ds4_sfx_skip_test.cpp)
+  target_link_libraries(ds4_sfx_skip_test PRIVATE maya_spec)
+  add_test(NAME ds4_sfx_skip_test COMMAND ds4_sfx_skip_test)
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)
