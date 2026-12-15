@@ -1,111 +1,142 @@
-VERDICT: MERGE-WITH-NITS
+# REVIEW-RESULT - p40-sweep-batch
 
-Reviewed `git diff aaf9e5805a..HEAD` (commit `0c16e37db4` the change, `68b2ce8c26` the report) against
-`PLAN-hip-fp-atomics-flag.md` and `REPORT-hip-fp-atomics-flag.md`. The change sets
-`-munsafe-fp-atomics` on the wave32 RDNA HIP builds only, in two CMake files. No correctness bug found:
-the change is minimal, purely additive, correctly gated, and safe. The nits below are report-accuracy and
-scope-confirmation items; none block the merge. No GPU, no engine, no `nvidia-smi` was used; no test module
-was run (the plan names none - see Notes).
+VERDICT: **MERGE**
 
-## What the change does (verified against the tree)
+Read-only review of `git diff aaf9e5805a68cb598fca0620db7a5a79ad56b708..HEAD` (three commits: 5881b2c774 the
+patch, b1e37985c1 the test, 70b83bd135 the report; 3 files, +289/-3) against PLAN-p40-sweep-batch.md and
+REPORT-p40-sweep-batch.md. No correctness bug, no feature-OFF regression, no generated-file or secret issue.
+The findings below are all INFO; nothing blocks the merge.
 
-- `cmake/hip_backend.cmake:131-140` - adds `-munsafe-fp-atomics` to `maya_hip_runtime` (the maya root
-  build: `src/ds4`, `src/kernels` incl. glm/exl3, `src/hy4`, `src/mm3`, `src/ling`, `src/ik2`, ...),
-  gated `if(NOT MAYA_HIP_WAVE64)`, genex `$<$<COMPILE_LANGUAGE:HIP>:...>` so the host compiler never
-  sees it. Mirrors the existing `-ffp-contract=on` pattern at `:128-130`. Target-scoped, not
-  `add_compile_options`, so it cannot leak to other targets.
-- `engines/qfn/cmake/hip_backend.cmake:122-138` - the same flag on `strata_hip_runtime` (the QFN engine,
-  where `skip_usage` lives), gated by a `gfx9*` scan of `SAGUARO_HIP_ARCH_LIST`.
+## What the change is
 
-## Verified correct
+`tools/card_tests/p40_sweep.sh`'s `wait_summary()` waited only for the engine's `saguaro serve: prompt ...`
+summary line. On a `--batch` (parallel > 1) config 1.3.9 serves every request in a batch slot, which never
+writes that line, so each request waited out the 1800 s limit (issue #4, comment 1215). The change adds
+`match_summary()` next to the `SUMMARY` regex: it tries the `serve:` line first and, when that misses, waits
+for the slot's `saguaro batch: slot S's answer done (...)` line and takes that slot's latest
+`slot S admitted beside the decoding slots: N prompt tokens (R reused) read in X ms` line before it, returning
+the same 8 groups the `serve:` line gave (read tok/s = (N - R) / X). `wait_summary`'s loop now calls
+`match_summary` instead of `SUMMARY.search`.
 
-1. **The only device float atomic in the tree is `skip_usage`, and it targets device memory.** An
-   independent enumeration of every `atomic*` site under `src/ engines/ bench/ tests/ include/` (excluding
-   `third_party/`) found device float atomics only at `engines/qfn/src/kernels/cuda/native_router.cu:169`
-   (`route`), `:246` (`route_multi`), `:404` (`turbo_drop_k`) - all
-   `atomicAdd(&tr.skip_usage[...], 1.0f)`. `TurboRoute::skip_usage` is `float*`
-   (`engines/qfn/include/strata/kernels/native_router.hpp:34`); the buffer is `cudaMalloc`+`cudaMemset`
-   device memory (`engines/qfn/src/program/generate.cpp:12006-12008`, `:12015-12016`), read back with
-   `cudaMemcpy ... DeviceToHost` (`:12031`, `:12037`), declared "device [n_layers * n_expert]"
-   (`engines/qfn/include/strata/core/verify.hpp:77`). It is **not** host-mapped (`cudaHostAllocMapped`)
-   and **not** fine-grained/managed, so the native (unsafe) atomic is correct here; and the accumulated
-   value is an integer count in a float (exact to 2^24), so native-vs-CAS is bit-identical at these
-   magnitudes. The `f16` "range" trackers are `atomicMax` on `unsigned` bit patterns
-   (`engines/qfn/src/prefill/kernels.cu:65-66`, `gemm.cu:92-93`), not float atomics. The
-   `std::atomic<double>` hits (`src/core/glm_fast_path.cu:1001`, `src/ling/ling_model.hpp:625`,
-   `src/ik2/ik2_lane.hpp:100`, ...) are host-side and unaffected by a GPU device flag. The report's safety
-   argument (sections 2 and 5) holds.
-2. **The flag actually reaches `skip_usage`.** `native_router.cu` compiles into `strata_kernels`
-   (`engines/qfn/CMakeLists.txt:679`, `:704`), which PUBLIC-links `strata_core` (`:735`), which
-   PUBLIC-links the GPU runtime target (`:648`); `_strata_gpu_runtime_target = strata_hip_runtime` under
-   `SAGUARO_ENABLE_HIP` (`:389`). `cmake/hip_backend.cmake` is included under `SAGUARO_ENABLE_HIP`
-   (`:150-152`), and its HIP-language glob (`engines/qfn/cmake/hip_backend.cmake:158-163`) covers
-   `src/kernels/cuda/native_router.cu`. So the report's "this is the effective change" claim (section 4)
-   is accurate.
-3. **Feature-OFF behaviour is byte-identical.** A wave64/CDNA build takes neither block (root:
-   `MAYA_HIP_WAVE64` ON; qfn: the arch check refuses `gfx9*`), so it compiles exactly as before. The root
-   wave32 build has no float atomic today, so the flag is a no-op there and its binary is unchanged. Both
-   edits are additive `if` blocks; no existing code path is touched.
-4. **Arch gating is sound.** Root `_maya_hip_wave64` = gfx906/908/90a/942/950
-   (`cmake/hip_backend.cmake:23`, computed at `:53-58`); an empty arch list is FATAL_ERROR before the new
-   block (`:59-61`). The qfn arch validation (`engines/qfn/cmake/hip_backend.cmake:20-36`) refuses any
-   `gfx9*` (FATAL_ERROR), so its `gfx9*` guard is unreachable today (nit 2). The `SAGUARO_HIP_GFX906`
-   compat path (`engines/qfn/CMakeLists.txt:305-323`) routes through `CUDA::cudart`, not
-   `strata_hip_runtime`, so it correctly does not receive the flag - consistent with the CDNA exclusion.
-5. **Coverage of the plan's "any HIP target".** Only two `hip_backend.cmake` files exist in the tree, and
-   both were changed. `tools/build.py` and `tools/hip/build_maya_windows.bat` route through CMake (covered).
-   `tools/ds4/build_ernie_rx.sh` is a standalone `hipcc` script (nit 1). The vision reader compiles upstream
-   ggml; the Intel SYCL path maps atomics to `sycl_compat` and is not amdgcn. ggml/llama.cpp is added via
-   `add_subdirectory` and does not link `maya_hip_runtime`, so the flag does not reach it - consistent with
-   the report's out-of-scope note (section 9.4). No HIP target is missed.
-6. **No locks / threads / stdout concerns.** The diff is build-configuration only; there is no runtime
-   code, no lock, no thread, and no stdout interleaving to review.
-7. **Generated-file rule respected.** `serve/qfn_engine.py` is not in the diff, and a build flag requires
-   no regeneration. `engines/qfn/serve/server.py` and `tools/saguaro/extract_qfn_engine.py` are untouched.
-8. **`tools/test_hip_archs.py` is unaffected.** It reads `cmake/hip_backend.cmake` only up to
-   `enable_language(HIP)` (`tools/test_hip_archs.py:16`; that statement is at line 93 of the file), and the
-   edit is at `:131-140`, after that point, so the extracted prefix is byte-identical.
-9. **No secrets, no out-of-repo paths** in either changed file. Both commit messages credit scoria
-   ("idea from scoria") as the plan requires.
+## Verification against the brief's checklist (file:line for each)
 
-## Findings (by severity)
+1. **Correctness - no bug found.**
+   - The port is faithful: the committed region (`tools/card_tests/p40_sweep.sh:1250-1271`) is **byte-identical**
+     to the reporter's tested patch (`ref/issue-4-comment-1215.md:62-83`), diffed clean; the `wait_summary` edit
+     (`tools/card_tests/p40_sweep.sh:1293,1296`) matches the reporter's hunk exactly.
+   - The two batch regexes match the engine's current log shapes: admitted at
+     `engines/qfn/src/program/generate.cpp:16483` (`adm_first`), answer-done at
+     `engines/qfn/src/program/generate.cpp:16523` (`bdone_say`), serve: summary at
+     `engines/qfn/src/program/generate.cpp:29154`. The done-line's `(fin)` group is matched by `\([^)]*\)`;
+     every `fin` value (`stop`/`length`/`ram`/`vram`/`nonfinite`/`cancel`, set at generate.cpp:18823 and the
+     `slot_end` callers at :18268-19190) contains no `)`, so the match is safe.
+   - The read-token accounting is consistent with the serve: path: the batch admitted line's `adm_tokens = n`
+     and `adm_reused = j.resume` (generate.cpp:22124-22125, also :22312-22313), so `(tok - reused)` is the fresh
+     read count exactly as the serve: path's `read_n = fresh = n - resume` (generate.cpp:28723-28724); the decode
+     rate (group 8) is the engine's own figure from the done line, as on the serve: path.
+   - The 8 returned groups line up with the downstream reads: `fig["dec_"+c] = float(g[7])` and
+     `fig["read_"+read_ctx] = float(g[4])` (`tools/card_tests/p40_sweep.sh:1328,1330`) - g[4] is the read tok/s
+     (computed) and g[7] the decode tok/s, in both shapes.
+   - The "latest admitted before the done wins" and the `finditer(text, 0, d.start())` bound correctly reject an
+     admission after the done and another slot's admission; the sweep's requests are strictly sequential
+     (`ask()` blocks, then `wait_summary(off, ...)` with `off = size(elog)` captured before each request -
+     `tools/card_tests/p40_sweep.sh:1325-1327,1337-1339`), so each slice carries one request's two lines.
+   - The reporter's figures reproduce: 6,595 read in 6,931 ms -> 951.5, and the 29-token warm-up -> 79.7
+     (checked by hand and by the unit test).
 
-### Low
+2. **Feature-OFF behaviour unchanged (byte-identical path).** `match_summary` tries `SUMMARY.search` first and
+   returns `m.groups()` on a hit (`tools/card_tests/p40_sweep.sh:1259-1261`), so any config that writes the
+   `serve:` line reads exactly as before - including when both shapes are present (the `serve:` line wins in
+   either order; `tools/test_p40_sweep_summary.py:125-127`). The batch path is reached only when no `serve:`
+   line is present, i.e. only the previously-broken (1800 s timeout) case changes. `wait_summary`'s 0.5 s
+   settle, offset handling and stop message are untouched (`tools/card_tests/p40_sweep.sh:1294-1299`).
 
-1. **Report section 4 overstates `build_ernie_rx.sh`: "its three sources ... contain no atomics at all" is
-   not literally true.** `src/ds4/ds4_gguf.cu` and `src/ds4/ds4_iq.cu` do contain atomic references - but
-   only host-side `std::atomic<int>` / `std::atomic<unsigned long long>` (e.g. `ds4_gguf.cu:31`, `:1365`;
-   `ds4_iq.cu:1510`, `:1520`); none of the three files has a device `atomicAdd/atomicMax/...` call. The
-   conclusion (the script needs no flag) is still correct, because host-side integer atomics are unaffected
-   by `-munsafe-fp-atomics` (a device float-atomic flag). Suggest rewording to "no device atomics (only
-   host-side `std::atomic<int>`)". No code impact.
-2. **The `gfx9*` guard in `engines/qfn/cmake/hip_backend.cmake:129-138` is dead code today.** The arch
-   validation above it (`:20-36`) FATAL_ERRORs any `gfx9*`, and no validated/community/unvalidated list
-   contains a `gfx9*` arch, so `_strata_hip_cdna` can never be ON. It is defensive, clearly commented, and
-   the report flags it (section 9.3) - a trivial observation, not a defect.
-3. **Scope is broader than the plan's parenthetical.** The plan says "gfx11/gfx12"; the flag is applied to
-   all wave32 RDNA (gfx10xx-gfx12xx). This is safe (no-op where a generation lacks native float atomics,
-   benefit where it has them; the only float atomic is on device memory) and the coder flags it as open
-   question section 9.1. The manager may want to confirm the broader scope or tighten to a `gfx1[12]`
-   match. No code impact either way.
+3. **Locks / threads / stdout interleaving - not applicable, nothing introduced.** `match_summary` is a pure
+   function (text in, tuple-or-None out); the diff adds no lock, no thread, no global state. It only reads the
+   engine's stderr log (`elog`, the per-run engine stderr - `tools/card_tests/p40_sweep.sh:1187,1402`), the same
+   stream the batch lines are written to (`fprintf(stderr, ...)`); no write-side interleaving is added.
 
-### Notes (not findings)
+4. **Generated file untouched.** `git diff --name-only <base>..HEAD -- serve/` is empty; `serve/qfn_engine.py`
+   and `serve/env_switches.py` are not in the diff, so no generator re-run is owed and nothing can be stale.
 
-- **No test module was run, correctly.** The plan names none, and the run constraint is to run only
-  plan-named modules, one at a time. The real test of this change is a HIP compile plus the deferred mortar
-  A/B, which need ROCm/GPU; the plan itself says "No GPU; the mortar A/B comes later." The coder's CPU-only
-  CMake harness (`scratch/flagtest/`, gitignored) extracts both added blocks verbatim and checks the gate
-  logic; I confirmed the harness blocks match the diff and the genex/gating is sound. I did not run it (it
-  is not a plan-named module).
-- **Flag acceptance is unverified here** (this environment has no ROCm/clang/hipcc). `-munsafe-fp-atomics`
-  is the correct flag name (matches scoria, `ref/scoria-CMakeLists.txt:25`, `:68`, and
-  `ref/scoria-DESIGN.md:255`), but whether the deployed ROCm/clang accepts it is a GPU-step item (report
-  section 8.1). If it were rejected, the build would fail loudly at configure/compile - not a silent
-  correctness risk.
+5. **Tests really exercise the change.** `tools/test_p40_sweep_summary.py` extracts the shipped
+   `SUMMARY`/`BATCH_READ`/`BATCH_DONE`/`match_summary` region out of `tools/card_tests/p40_sweep.sh` itself
+   (between `SUMMARY = re.compile` and `MODEL = json.load`, both unique anchors - `:30-37`) and execs it, so a
+   break in the shipped matcher fails the test rather than passing on a copy. Coverage: the `serve:` shape's 8
+   groups (plain, reused, the cancelled "N of M" variant, found among other lines), the batch shape's 8 groups
+   (the reporter's production + warm-up figures, a reused read counted once), latest-admitted-before-done,
+   admitted-after-done / no-admitted / other-slot's-admitted all -> None, `serve:`-wins precedence, empty/
+   non-matching -> None. `EngineFormatTest` (`:135-153`) pins the three line shapes verbatim in
+   `engines/qfn/src/program/generate.cpp`, so an engine reword fails here instead of as an on-card 1800 s stall.
+   Ran it: **15 tests, OK** (the plan's named module, run once). The extract-and-run approach is the house way -
+   `tools/test_p40_sweep_disk.py:35-48` takes the shell functions the same way - and the new test's file mode
+   (100644, invoked via `python3 <file>`) matches its siblings.
 
-## GPU tests left to the manager (none run here)
+6. **No paths outside the repo, no secrets.** The test resolves its inputs from `Path(__file__).resolve().parent
+   .parent` (`tools/test_p40_sweep_summary.py:25-27`) - repo-relative only. The diff adds no absolute path, no
+   credential, no token. `git diff --check` is clean (no whitespace errors).
 
-Per report section 8: (1) HIP compile of the root and QFN builds for a wave32 arch (gfx1100/gfx1201),
-confirming the flag is accepted and the two `message(STATUS ...)` lines appear; (2) a gfx942 configure
-confirming the flag is NOT passed (root via `MAYA_HIP_WAVE64`; qfn refuses `gfx9*`); (3) the deferred
-mortar A/B measuring the `skip_usage` router atomic and confirming decode output is unchanged.
+## Step 3 (the check the plan asked for) - findings accurate, no code change owed
+
+Verified the report's claims against the tree:
+- `bench/card-1310/arms.py:379` `REUSED_LINE` matches only the `saguaro serve: prompt ... reused` line - the same
+  serve:-only assumption. Not fatal and guarded: the bench measures from the API `timings`
+  (`serve/server.py:8612` -> `request_timings` at `:8665`, built from the engine's DONE **or** BDONE -
+  `serve/server.py:8471`), and the engine-log reuse assertion degrades to `arms.reused_note()`'s "the '0 reused'
+  line was not found - the assertion checked nothing" note with the run kept (`bench/card-1310/run_batch.py:750-757`,
+  `bench/card-1310/arms.py:402-411`). On a batch config every rep would carry that note; widening `REUSED_LINE`
+  is a reasonable follow-up, and the plan asked to check, not to fix.
+- `bench/card-1310/run_batch.py:146` (and card-138's twin at `bench/card-138/run_batch.py:131`) `REQUEST_LINE`
+  matches `[saguaro] done:` OR `saguaro serve: prompt ` - safe, because the server prints `[saguaro] done:` for
+  every completed request including batch-slot answers (`serve/server.py:8625`).
+- `bench/card-138/arms.py` measures from `timings` only (its `:31,:195-210`) - no engine-log summary assumption.
+- The same assumption noted out of scope is real: `tools/card_tests/park_beside_stream.py:300` `PROMPT_RX` reads
+  the serve: line for the restore check.
+
+## Findings by severity
+
+**Blocking (FIX-FIRST): none.**
+
+**NITs (should fix, non-blocking): none.** The patch is a faithful port of a field-tested change, the serve:
+path is kept first, the test runs the shipped code and guards the engine's log shapes, and the report's
+citations check out.
+
+**INFO (for the record / the manager):**
+1. *Zero-token batch answer has no done line.* `bdone_say` returns early when `sl.produced <= 0`
+   (`engines/qfn/src/program/generate.cpp:16522`), so such a request never gets a BATCH_DONE line and
+   `wait_summary` stops the run after its 1800 s with its message. This is deliberate and better than reading
+   another request's figures; the report documents it and lists it as GPU-owed item 3. No action needed beyond
+   the manager's confirmation.
+2. *What a "parallel-1" re-run actually logs on 1.3.9.* `engines/qfn/src/program/generate.cpp:6934-6940` says the
+   solo decode loop is gone, `--serve` needs `--batch 1` or more (the server passes `--batch 1` by default) and
+   "every request decodes in a batch slot". If a `--batch 1` config therefore also logs the batch lines rather
+   than the `serve:` summary on 1.3.9, GPU-owed item 2 ("a parallel-1 config re-run ... to confirm the serve:
+   path still reads as before") would exercise the batch matcher with a single slot rather than the `serve:`
+   path. This does **not** affect the patch's correctness - the `serve:` path is kept first for any engine or
+   config that does write the line, and the batch path is what 1.3.9 serve mode produces - but the manager may
+   want to note which shape a parallel-1 re-run logs, so the regression check is read against the right path.
+3. *Test anchor fragility (minor, fails loudly).* `matcher()` keys on the two anchor strings; if either is
+   renamed the test raises `ValueError` rather than passing on stale code, which is the safe direction. The same
+   pattern is used by `tools/test_p40_sweep_disk.py`, so it is the house convention, not a new risk.
+
+## GPU owed to the manager (none run in this review)
+
+Confirmed against the report; all are card/engine work and were left untouched here (no CUDA/HIP binary, no
+engine, no nvidia-smi load):
+1. The end-to-end batch sweep the patch is for (`--only SAGUARO_DENSE_F32=1 --pairs 2` on a parallel-8
+   production config, then the 15-pair SIDE_MIXER=2 / FUSE_DECODE=1 / ARGMAX_ROWS_SM61=1 sweep).
+2. A parallel-1 config re-run of any arm (see INFO 2 for what it exercises on 1.3.9).
+3. A batch-slot answer that ends with zero tokens - confirm the run stops with the `wait_summary` message rather
+   than hanging elsewhere.
+
+## Process notes
+
+- Ran only the plan's named test module, once: `python3 tools/test_p40_sweep_summary.py` - 15 tests OK (CPU-only,
+  stdlib, no card, no model). `bash -n tools/card_tests/p40_sweep.sh` was already clean per the report; the
+  script was not executed (it would start a server on a card).
+- No GPU, no engine run, no nvidia-smi load. No sub-agents. Stayed inside the worktree (relative paths only; no
+  `cd`, no `git stash`, no path outside it). `scratch/review/` holds only the two throwaway diff-comparison files
+  used to confirm the port is byte-identical; nothing under `scratch/` is committed.
+- `REVIEW-RESULT.md` is the only file written. It is named by the shared `info/exclude`, so it is committed
+  force-added past that ignore - the house way the precedent review (`07d95577e3`) used. No code edited, no other
+  file staged or committed (`git add` named-path, never `-A`), no attribution lines.
