@@ -4613,13 +4613,15 @@ __global__ void __launch_bounds__(NT) kql_down_kernel(const unsigned long long* 
 
 // the compiled geometry only (n_embd kGeoN, n_ff kGeoFF): the dot counts are template constants.  Qwen4's FF 512 also
 // takes Q5_K downs (whole 256-blocks a row; Flash-Next's 640 cannot hold them)
+bool kql_gu_type(int t) { return t == 12 || t == 13 || t == 8; }
+bool kql_down_type(int t) { return t == 7 || t == 8 || (KG::kQwen4 && t == 13); }
 bool kql_gu_fits(const NativeExpertLayout& L) {
     return (kql_bits() & 1) && !g_old_kernels && L.n_embd == kGeoN && L.n_ff == kGeoFF && L.tail_off == 0 && L.had_block == 0 &&
-           (L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 8);
+           kql_gu_type(L.gu_type);
 }
 bool kql_down_fits(const NativeExpertLayout& L) {
     return (kql_bits() & 2) && !g_old_kernels && L.n_embd == kGeoN && L.n_ff == kGeoFF && L.tail_off == 0 && L.had_block == 0 &&
-           (L.d_type == 7 || L.d_type == 8 || (KG::kQwen4 && L.d_type == 13));
+           kql_down_type(L.d_type);
 }
 template<int TG, int P>
 void kql_gu_p(int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
@@ -6355,6 +6357,32 @@ void native_expert_set_sm75_mma(int on) { g_sm75_mma = on != 0; }
 int native_expert_sm75_mma() { return sm75_mma_mode() ? 1 : 0; }
 bool native_expert_sm75_mma_takes(const NativeExpertLayout& L) { return sm75_mma_fits(L, nullptr); }
 
+// The startup line's answers (generate.cpp; the SAGUARO_ROUTE_WIN pattern): the bits, and per a layer's format
+// which kernel decode picks - the staged kernel or the per-entry one, and the first gate the latter fails when
+// the bits cover it (kql_gu_fits / kql_down_fits's own order via kql_gu_type / kql_down_type, so the two never
+// drift).  Outside the file's anonymous namespace like the entry points it serves (core/kernel_geo.hpp's
+// dispatch reaches both shape copies' definitions).
+int native_expert_kql_bits() { return kql_bits(); }
+KqlPick native_expert_kql_pick(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int had_block) {
+    KqlPick p;
+    p.k_geo_n = kGeoN;
+    p.k_geo_ff = kGeoFF;
+    const int bits = kql_bits();
+    if (bits == 0) return p;
+    NativeExpertLayout L = native_expert_layout(gu_type, d_type, n_embd, n_ff);
+    L.had_block = had_block;   // verify.cpp's own setting (the down fold; the gu half reads the same field)
+    auto why = [&](bool gu) {
+        if (g_old_kernels) return 1;
+        if (L.n_embd != kGeoN || L.n_ff != kGeoFF) return 2;
+        if (L.tail_off != 0) return 3;
+        if (L.had_block != 0) return 4;
+        return (gu ? kql_gu_type(L.gu_type) : kql_down_type(L.d_type)) ? 0 : 5;
+    };
+    if (bits & 1) { p.gu = kql_gu_fits(L); p.why_gu = p.gu ? 0 : why(true); }
+    if (bits & 2) { p.down = kql_down_fits(L); p.why_down = p.down ? 0 : why(false); }
+    return p;
+}
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -7128,6 +7156,8 @@ namespace strata::kernels {
     KGX(void, native_expert_set_sm75_mma, (int on), (on)) \
     KGX(int, native_expert_sm75_mma, (), ()) \
     KGX(bool, native_expert_sm75_mma_takes, (const NativeExpertLayout& L), (L)) \
+    KGX(int, native_expert_kql_bits, (), ()) \
+    KGX(KqlPick, native_expert_kql_pick, (int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int had_block), (gu_type, d_type, n_embd, n_ff, had_block)) \
     KGX(bool, gemm_iq_f16_grouped, (int ty, const void* W, size_t expert_bytes, int n_out, int K, const void* X, int ldx, const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream), (ty, W, expert_bytes, n_out, K, X, ldx, bounds, n_experts, max_rows, Y, ldy, stream)) \
     KGX(void, iq_set_old_kernels, (bool old), (old)) \
     KGX(bool, iq_old_kernels, (), ())

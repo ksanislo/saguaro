@@ -90,6 +90,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/grid_pad.hpp"   // SAGUARO_GRID_PAD's startup line (grid_pad_on)
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -117,6 +118,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #endif
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/gemm.hpp"
+#include "../prefill/wmma_gemm.h"   // SAGUARO_WMMA_GEMM's startup line (strata_wmma_gemm_status)
 #include "strata/prefill/gemm_autotune.hpp"
 #include "strata/prefill/tap_split.hpp"   // PLAN-bl36: which stage of a layer split captures which tap row
 #if defined(SAGUARO_PREFILL_MMQ)
@@ -5185,6 +5187,140 @@ int main(int argc, char** argv) {
                              : "the verify window is one row (the per-token call)");
         }
     }
+#endif
+#if !defined(SAGUARO_GPU_METAL)
+    {   // The RDNA paths' startup lines (the SAGUARO_ROUTE_WIN pattern above; PLAN-rdna-followup step 1): each
+        // path switched on says it is ACTIVE and what it takes, or says on-but-not-taken with the reason - a run
+        // that never proved a path ran cannot pass for one that did.  A switch left off stays silent, the window
+        // router's line does the same.  The three paths the arch-rdna-kernels card load measures: SAGUARO_KQL
+        // (the staged decode family, iq_kernels.cu), SAGUARO_GRID_PAD (the gfx12 launch padding, grid_pad.hpp)
+        // and SAGUARO_WMMA_GEMM (the dense WMMA GEMM before hipBLASLt, wmma_gemm.cu).
+        int dev0 = 0;
+        cudaDeviceProp rp0{};
+        const bool have_dev0 = cudaGetDevice(&dev0) == cudaSuccess && cudaGetDeviceProperties(&rp0, dev0) == cudaSuccess;
+        if (!have_dev0) (void) cudaGetLastError();
+        const auto card0 = [&]() {
+            if (!have_dev0) return std::string("(the device query failed)");
+            std::string c = rp0.name;
+#if defined(SAGUARO_USE_HIP)
+            if (rp0.gcnArchName[0] != '\0') c += " (" + std::string(rp0.gcnArchName) + ")";
+#else
+            c += " (sm_" + std::to_string(rp0.major) + std::to_string(rp0.minor) + ")";
+#endif
+            return c;
+        };
+        // SAGUARO_KQL: per quantization type, which kernel decode picks - the staged kql_gu_kernel /
+        // kql_down_kernel over the pack's native layers, or the per-entry kernels with the gate that refused.
+        const int kql = strata::kernels::native_expert_kql_bits();
+        if (kql != 0) {
+            const auto& klay = strata::kernels::cpu::expert_layout();
+            struct Agg { bool taken = false; int why = 0; };   // per ggml type: staged / the first reason not
+            std::map<int, Agg> gu_agg, dn_agg;
+            int k_geo_n = 0, k_geo_ff = 0;
+            for (int64_t l = 0; l < (int64_t) klay.fmt.size(); ++l) {
+                const auto& f = klay.fmt[(size_t) l];
+                const strata::kernels::KqlPick pk = strata::kernels::native_expert_kql_pick(
+                    f.gu_type, f.d_type, f.n_embd, f.n_ff, f.had_d ? f.had_block : 0);
+                if (k_geo_n == 0) { k_geo_n = pk.k_geo_n; k_geo_ff = pk.k_geo_ff; }
+                auto& ga = gu_agg[f.gu_type];
+                if (pk.gu) ga.taken = true; else if (ga.why == 0) ga.why = pk.why_gu;
+                auto& da = dn_agg[f.d_type];
+                if (pk.down) da.taken = true; else if (da.why == 0) da.why = pk.why_down;
+            }
+            const auto why_text = [&](int why, int type, bool gu) {
+                switch (why) {
+                case 1: return std::string("SAGUARO_OLD_IQ_MMVQ=1 (the older kernels run)");
+                case 2: return "the layer's shape is not the compiled geometry (" + std::to_string(k_geo_n) + " x " +
+                               std::to_string(k_geo_ff) + ")";
+                case 3: return "the blob carries an NVFP4 tail";
+                case 4: return "the experts are Hadamard-folded";
+                case 5: return std::string("the ") + (gu ? "gate/up type " : "down type ") +
+                               strata::ggml_type_name((uint32_t) type) +
+                               (gu ? " is not one of the family's (Q4_K / Q5_K / Q8_0)"
+                                   : " is not one of the family's (Q5_1 / Q8_0, Q5_K on Qwen4)");
+                default: return std::string("the staged kernel does not take it");
+                }
+            };
+            std::string gu_staged, dn_staged, rest;
+            for (const auto& kv : gu_agg)
+                if (kv.second.taken) {
+                    if (!gu_staged.empty()) gu_staged += ", ";
+                    gu_staged += strata::ggml_type_name((uint32_t) kv.first);
+                }
+            for (const auto& kv : dn_agg)
+                if (kv.second.taken) {
+                    if (!dn_staged.empty()) dn_staged += ", ";
+                    dn_staged += strata::ggml_type_name((uint32_t) kv.first);
+                }
+            for (const auto& kv : gu_agg)
+                if (!kv.second.taken && kv.second.why != 0) {
+                    if (!rest.empty()) rest += "; ";
+                    rest += "gate/up " + strata::ggml_type_name((uint32_t) kv.first) + ": " + why_text(kv.second.why, kv.first, true);
+                }
+            for (const auto& kv : dn_agg)
+                if (!kv.second.taken && kv.second.why != 0) {
+                    if (!rest.empty()) rest += "; ";
+                    rest += "down " + strata::ggml_type_name((uint32_t) kv.first) + ": " + why_text(kv.second.why, kv.first, false);
+                }
+            std::string gu_clause = gu_staged.empty() ? std::string() : ", gate/up " + gu_staged + " on kql_gu_kernel";
+            std::string dn_clause = dn_staged.empty() ? std::string() : ", down " + dn_staged + " on kql_down_kernel";
+            if (!gu_clause.empty() || !dn_clause.empty()) {
+                std::fprintf(stderr, "saguaro generate: staged decode: ACTIVE - SAGUARO_KQL=%d, %s%s%s (the rows "
+                             "staged into shared memory; bitwise the per-entry kernels, iq_multi_parity's KQL arms)%s\n",
+                             kql, card0().c_str(), gu_clause.c_str(), dn_clause.c_str(),
+                             rest.empty() ? "" : ("; the rest on the per-entry kernels - " + rest).c_str());
+            } else {
+                std::fprintf(stderr, "saguaro generate: staged decode: SAGUARO_KQL=%d is on but not taken - %s\n", kql,
+                             klay.fmt.empty()
+                                 ? "the pack is the canonical Q2_0 form (no native expert layers); the staged family is the native packs' decode (native_expert_grouped)"
+                                 : rest.empty() ? "no layer's gate/up or down is one of the family's"
+                                                : rest.c_str());
+            }
+        }
+        // SAGUARO_GRID_PAD: the native MMVQ / bf16 mmvf launches' grid padding (grid_pad.hpp), gfx12 only.
+        if (strata::kernels::grid_pad_on()) {
+#if defined(SAGUARO_USE_HIP)
+            if (have_dev0 && strata::kernels::gfx_arch_is_gfx12(rp0.gcnArchName)) {
+                const unsigned slots = strata::kernels::grid_pad_slots(rp0.multiProcessorCount,
+                                                                       rp0.maxThreadsPerMultiProcessor, rp0.warpSize);
+                const std::string slot_note =
+                    slots ? "; " + std::to_string(slots) + " wave slots" : std::string();
+                std::fprintf(stderr, "saguaro generate: grid padding: ACTIVE - SAGUARO_GRID_PAD, %s: the native MMVQ / "
+                             "bf16 mmvf launches pad their grids past wave-slot multiples (grid_pad_apply%s); the "
+                             "padded workgroups retire at the entry guards - the bits cannot move\n",
+                             card0().c_str(), slot_note.c_str());
+            } else {
+                std::fprintf(stderr, "saguaro generate: grid padding: SAGUARO_GRID_PAD is on but not taken - %s\n",
+                             have_dev0 ? ("the device is " + card0() + ", the padding is gfx12 (RDNA4) only").c_str()
+                                       : "the device query failed");
+            }
+#else
+            std::fprintf(stderr, "saguaro generate: grid padding: SAGUARO_GRID_PAD is on but not taken - the CUDA "
+                         "build keeps its launch geometry (the padding is a HIP / gfx12 path)\n");
+#endif
+        }
+#if defined(SAGUARO_USE_HIP)
+        // SAGUARO_WMMA_GEMM: the dense WMMA GEMM before hipBLASLt (wmma_gemm.cu), gfx11 / gfx12.  gemm.cu's own
+        // reading of the switch (set and non-empty and not '0'); the status is wmma_gemm.cu's device gate.
+        {
+            const char* wv = std::getenv("SAGUARO_WMMA_GEMM");
+            if (wv && wv[0] != 0 && wv[0] != '0') {
+                const int st = strata_wmma_gemm_status();
+                if (st == 1) {
+                    std::fprintf(stderr, "saguaro generate: dense WMMA GEMM: ACTIVE - SAGUARO_WMMA_GEMM, %s: the "
+                                 "prompt path's FP16 / BF16 dense GEMMs take wmma_gemm's kernels before hipBLASLt "
+                                 "for T >= 16, K a multiple of 16, beta 0 or 1 (the sums round differently than "
+                                 "hipBLASLt's - the KL gate, tools/qfn/kl.py, before any default move)\n",
+                                 card0().c_str());
+                } else {
+                    std::fprintf(stderr, "saguaro generate: dense WMMA GEMM: SAGUARO_WMMA_GEMM is on but not taken - %s\n",
+                                 st == 0
+                                     ? "this build carries no WMMA GEMM kernels (CMAKE_HIP_ARCHITECTURES has no gfx11 / gfx12 target)"
+                                     : ("the device is " + card0() + ", the kernels run on the gfx11 / gfx12 cards only").c_str());
+                }
+            }
+        }
+#endif
 #endif
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.

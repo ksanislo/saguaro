@@ -261,6 +261,12 @@ struct DeclinedShape {
     const char* reason;
 };
 
+/// One of the large-tile kernel's shapes (gemm_wmma_gfx12_128x256's gate: T >= 64, N >= 1024, K a multiple
+/// of 64 - PLAN-rdna-followup step 2).
+struct BigShape {
+    int64_t T, N, K;
+};
+
 } // namespace
 
 int main() {
@@ -286,10 +292,11 @@ int main() {
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
 
     // Allocate reusable device buffers sized for the maximum test dimensions:
-    // Max T = 127, Max N = 256, Max K = 80, Max ldy = 256 + 16.
-    constexpr size_t kMaxXBytes = 127 * 80 * sizeof(uint16_t);
-    constexpr size_t kMaxWBytes = 256 * 80 * sizeof(uint16_t);
-    constexpr size_t kMaxYBytes = (127 * (256 + 16) + 64) * sizeof(float);
+    // Max T = 256, Max N = 2048, Max K = 256, Max ldy = 2048 + 16.  (The 2048 / 256 are the large-tile
+    // kernel's shapes below - PLAN-rdna-followup step 2; the grid above stays at its own maxima.)
+    constexpr size_t kMaxXBytes = 256 * 256 * sizeof(uint16_t);
+    constexpr size_t kMaxWBytes = 2048 * 256 * sizeof(uint16_t);
+    constexpr size_t kMaxYBytes = (256 * (2048 + 16) + 64) * sizeof(float);
 
     DeviceBuffer dx(kMaxXBytes);
     DeviceBuffer dw(kMaxWBytes);
@@ -330,6 +337,15 @@ int main() {
         {16, 0, 16, 16, 0.0f, "N <= 0 (N=0)"},
         {16, 16, 0, 16, 0.0f, "K <= 0 (K=0)"},
         {-1, 16, 16, 16, 0.0f, "T < 0 (T=-1)"},
+    };
+
+    // The large-tile kernel's shapes (gemm_wmma_gfx12_128x256's gate: T >= 64, N >= 1024, K a multiple of 64 -
+    // PLAN-rdna-followup step 2): partial and whole M-tiles (BM 128 - T 64 / 65 clamp the last tile's rows, 129
+    // and 256 span two), the BN 256 column tiles, one to four BK 64 slabs; kConfigs brings both betas and both
+    // ldy forms as in the grid above.  On a gfx11 card the dispatch falls through to the 64x64_4w kernel and
+    // these check that one instead - both routes are held to the same 4-ULP bar.
+    const std::vector<BigShape> k_big_shapes = {
+        {64, 1024, 64}, {65, 1024, 128}, {127, 1024, 256}, {129, 2048, 64}, {129, 2048, 128}, {256, 2048, 256},
     };
 
     size_t passed_count = 0;
@@ -416,6 +432,34 @@ int main() {
                                 decl.reason, dtype_str, decl.T, decl.N, decl.K, decl.ldy, decl.beta);
                 }
             }
+        }
+
+        // The large-tile kernel's shapes (k_big_shapes above): the same runner, the same 4-ULP bar.
+        for (const auto& bs : k_big_shapes) {
+            size_t b_passed = 0, b_skipped = 0;
+            double b_max_abs = 0.0;
+            for (const auto& cfg : kConfigs) {
+                const int64_t ldy = bs.N + cfg.ldy_offset;
+                double case_max_abs = 0.0;
+                case_seed = case_seed * 1664525u + 1013904223u;
+
+                const CaseStatus status = run_gemm_case(
+                    dx, dw, dy, stream, is_bf16, bs.T, bs.N, bs.K, ldy, cfg.beta,
+                    case_seed, case_max_abs, &first_mismatch, failure_count);
+
+                if (status == CaseStatus::Passed) {
+                    passed_count++;
+                    b_passed++;
+                    b_max_abs = std::max(b_max_abs, case_max_abs);
+                    global_max_abs = std::max(global_max_abs, case_max_abs);
+                } else if (status == CaseStatus::Skipped) {
+                    skipped_count++;
+                    b_skipped++;
+                }
+            }
+            std::printf("  dtype=%s big T=%3ld N=%4ld K=%3ld: %zu passed, %zu skipped, max_abs=%.9g %s\n",
+                        dtype_str, bs.T, bs.N, bs.K, b_passed, b_skipped, b_max_abs,
+                        (failure_count == 0) ? "PASS" : "FAIL");
         }
     }
 

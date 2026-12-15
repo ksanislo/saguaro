@@ -102,6 +102,13 @@ struct WmmaTraits;
 template <>
 struct WmmaTraits<_Float16> {
     using vec_t = _Float16 __attribute__((ext_vector_type(16)));
+    /// The fragment of the 16 contiguous values at `p` (16-byte aligned): the S23 kernels' frag - two 16-byte
+    /// loads bit-cast to the vector type (pfg::frag's own pattern, one helper for both element types).
+    __device__ static inline vec_t frag(const _Float16* p) {
+        const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
+        const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        return __builtin_bit_cast(vec_t, w);
+    }
     __device__ static inline v8fp32 mma(vec_t a, vec_t b, v8fp32 c) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
         return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
@@ -128,6 +135,12 @@ struct WmmaTraits<_Float16> {
 template <>
 struct WmmaTraits<__bf16> {
     using vec_t = __bf16 __attribute__((ext_vector_type(16)));
+    /// As above - pfg::bfrag's pattern (the bf16 fragment goes as its 16-bit patterns in the short vectors).
+    __device__ static inline vec_t frag(const __bf16* p) {
+        const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
+        const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+        return __builtin_bit_cast(vec_t, w);
+    }
     __device__ static inline v8fp32 mma(vec_t a, vec_t b, v8fp32 c) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
         return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
@@ -326,6 +339,114 @@ __global__ void gemm_wmma_64x64_4w(
     store_acc(c_acc3, n_tile + 48);
 }
 
+// ===========================================================================
+// Variant 3 (PLAN-rdna-followup step 2): the S23-class tiling for gfx12 (RDNA4), the dense path's large shapes.
+// The 64x64_4w tile above is too small to beat hipBLASLt on these cards - 32 FLOP a byte (a block reads 64 rows
+// of X and 64 of W per 16 k and computes 64 x 64 x 16), one barrier per 16 k, the next W tile only double-
+// buffered in LDS, no grouped block order - and the -53 % the mortar card load measured against hipBLASLt is that
+// tiling, not the matrix cores (the gfx12 lane layout above is the one rdna_wmma.hpp and qsa_select.cu carry, and
+// the parity test's 4-ULP bar holds on gfx1201).  This is pfg::kernel_bk64's design - the one that measured
+// 38.0 -> 41.3 TFLOPS against tuned hipBLASLt's 25-27 on gfx1151 (s23/gemm_probe11.hip) - with the gfx12 pieces:
+// the _gfx12 intrinsics through WmmaTraits (each lane gives 8 of the k-step's 16 values), the result rows through
+// wmma_out_row (a lane's 8 consecutive rows), and the X / W strides the dense dispatch guarantees (K, contiguous).
+// 128 x 256 blocks (85 FLOP a byte), BK 64 in one LDS tile (54 KiB of the 64 KiB a wave32 workgroup may claim)
+// with the next slab in 12 named staging registers (2 barriers a slab, the loads in flight under the sums), 8
+// waves of 64 x 64, grouped tile order (8 row tiles sweep all column tiles: the weights stream from DRAM once per
+// group).  FP32 accumulation in another k order than hipBLASLt: rounding-level (the KL gate, tools/qfn/kl.py,
+// before any default move).  Gated to gfx12 at build (SAGUARO_WMMA_GFX12 - a gfx11-only build's pass compiles the
+// body empty) and at run time (strata_wmma_gfx12_device): the dispatch below launches it only on a gfx12 card.
+// ===========================================================================
+template <typename ElemT>
+__global__ void __launch_bounds__(256) gemm_wmma_gfx12_128x256(
+    const uint16_t* __restrict__ X, const uint16_t* __restrict__ W, float* __restrict__ Y,
+    int64_t T, int64_t N, int64_t K, int64_t ldy, int accumulate) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr int BM = 128, BN = 256, BK64 = 64, LDK64 = BK64 + 8, WN = 64, GM = 8;
+    using traits = WmmaTraits<ElemT>;
+    using frag_t = typename traits::vec_t;
+    __shared__ __align__(16) ElemT sA[BM][LDK64];
+    __shared__ __align__(16) ElemT sB[BN][LDK64];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int wm = wave & 1, wn = wave >> 1;
+    const int num_m = (T + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
+    const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
+    const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
+    const int sr = tid >> 3, sq = tid & 7;            // 32 rows per pass, 8 x 8 values per row
+    // The clamped row reads (kernel_bk64's min): the last M / N tile's rows past the shape read the last
+    // valid row - harmless, the stores mask them.  A ternary, not min: T / N are int64 here (the dense
+    // dispatch's), and the clamp stays in 64-bit arithmetic either way.
+    auto ldA = [&](int k0, int r) -> uint4 {
+        const int64_t row = m0 + r < T ? m0 + r : T - 1;
+        return *reinterpret_cast<const uint4*>(X + row * K + k0 + 8 * sq);
+    };
+    auto ldB = [&](int k0, int r) -> uint4 {
+        const int64_t row = n0 + r < N ? n0 + r : N - 1;
+        return *reinterpret_cast<const uint4*>(W + row * K + k0 + 8 * sq);
+    };
+    uint4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6, rb7;
+    auto load = [&](int k0) {
+        ra0 = ldA(k0, sr); ra1 = ldA(k0, sr + 32); ra2 = ldA(k0, sr + 64); ra3 = ldA(k0, sr + 96);
+        rb0 = ldB(k0, sr); rb1 = ldB(k0, sr + 32); rb2 = ldB(k0, sr + 64); rb3 = ldB(k0, sr + 96);
+        rb4 = ldB(k0, sr + 128); rb5 = ldB(k0, sr + 160); rb6 = ldB(k0, sr + 192); rb7 = ldB(k0, sr + 224);
+    };
+    auto store = [&]() {
+        *reinterpret_cast<uint4*>(&sA[sr][8 * sq]) = ra0; *reinterpret_cast<uint4*>(&sA[sr + 32][8 * sq]) = ra1;
+        *reinterpret_cast<uint4*>(&sA[sr + 64][8 * sq]) = ra2; *reinterpret_cast<uint4*>(&sA[sr + 96][8 * sq]) = ra3;
+        *reinterpret_cast<uint4*>(&sB[sr][8 * sq]) = rb0; *reinterpret_cast<uint4*>(&sB[sr + 32][8 * sq]) = rb1;
+        *reinterpret_cast<uint4*>(&sB[sr + 64][8 * sq]) = rb2; *reinterpret_cast<uint4*>(&sB[sr + 96][8 * sq]) = rb3;
+        *reinterpret_cast<uint4*>(&sB[sr + 128][8 * sq]) = rb4; *reinterpret_cast<uint4*>(&sB[sr + 160][8 * sq]) = rb5;
+        *reinterpret_cast<uint4*>(&sB[sr + 192][8 * sq]) = rb6; *reinterpret_cast<uint4*>(&sB[sr + 224][8 * sq]) = rb7;
+    };
+    v8fp32 acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = v8fp32{0, 0, 0, 0, 0, 0, 0, 0};
+    load(0);
+    store();
+    __syncthreads();
+    const int ar = 64 * wm + l16, br = WN * wn + l16;
+    for (int k0 = 0; k0 < K; k0 += BK64) {
+        const bool more = k0 + BK64 < K;
+        if (more) load(k0 + BK64);   // the next slab stays in the staging registers under this one's sums
+#pragma unroll
+        for (int ks = 0; ks < BK64; ks += 16) {
+            const frag_t a0 = traits::frag(&sA[ar][ks]), a1 = traits::frag(&sA[ar + 16][ks]),
+                         a2 = traits::frag(&sA[ar + 32][ks]), a3 = traits::frag(&sA[ar + 48][ks]);
+            const frag_t b0 = traits::frag(&sB[br][ks]), b1 = traits::frag(&sB[br + 16][ks]),
+                         b2 = traits::frag(&sB[br + 32][ks]), b3 = traits::frag(&sB[br + 48][ks]);
+#define G12_ROW(i, a)                                                                                                 \
+    acc[i][0] = traits::mma(a, b0, acc[i][0]);                                                                        \
+    acc[i][1] = traits::mma(a, b1, acc[i][1]);                                                                        \
+    acc[i][2] = traits::mma(a, b2, acc[i][2]);                                                                        \
+    acc[i][3] = traits::mma(a, b3, acc[i][3]);
+            G12_ROW(0, a0) G12_ROW(1, a1) G12_ROW(2, a2) G12_ROW(3, a3)
+#undef G12_ROW
+        }
+        if (more) {
+            __syncthreads();   // every wave is done reading the tile
+            store();
+            __syncthreads();
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + WN * wn + 16 * j + l16;
+            if (n >= N) continue;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + 64 * wm + 16 * i + wmma_out_row(e, hi);
+                if (m < T) {
+                    float* y = Y + (size_t) m * ldy + n;
+                    *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
+                }
+            }
+        }
+#endif
+}
+
 template <typename ElemT>
 static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* W, float* Y,
                                              int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
@@ -343,6 +464,17 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
 
     hipStream_t s = static_cast<hipStream_t>(stream);
 
+#if defined(SAGUARO_WMMA_GFX12)
+    // The S23-class tiling (gemm_wmma_gfx12_128x256 above): the dense path's large shapes on a gfx12 device -
+    // the build's gfx12 pass AND the device's arch (a gfx11-only build's pass compiles the body empty, and the
+    // runtime gate keeps it from launching anywhere but a gfx12 card).  The shape gates are kernel_bk64's own
+    // regime on gfx1151 (T >= 64, N >= 1024, K a multiple of 64); every other shape keeps the two kernels below.
+    if (strata_wmma_gfx12_device() && T >= 64 && N >= 1024 && K % 64 == 0) {
+        const unsigned grid = (unsigned) (((T + 127) / 128) * ((N + 255) / 256));
+        gemm_wmma_gfx12_128x256<ElemT><<<grid, 256, 0, s>>>(X, W, Y, T, N, K, ldy, beta == 1.0f ? 1 : 0);
+        return hipGetLastError() == hipSuccess;
+    }
+#endif
     if (T >= 32 && N >= 32) {
         dim3 block(128);
         dim3 grid((uint32_t)((N + 63) / 64), (uint32_t)((T + 63) / 64), 1);
@@ -366,6 +498,10 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            void* stream) {
     return strata_wmma_gemm_dispatch<__bf16>(X, W, Y, T, N, K, ldy, beta, stream);
 }
+
+// The startup line's answer (wmma_gemm.h): this build compiled the real kernels (the SAGUARO_WMMA_GFX11 /
+// _GFX12 macros), so the question is only the device's - the same gate the dispatch checks.
+int strata_wmma_gemm_status() { return strata_wmma_device() ? 1 : 2; }
 
 // ===========================================================================
 // S23 (opt-in SAGUARO_PF_GEMM=1): the prompt projections' FP16 GEMM on gfx11 (gfx1151: 30-33 TFLOPS on the 16K-row
@@ -818,4 +954,8 @@ bool strata_wmma_gemm_bf16(const uint16_t*, const uint16_t*, float*,
                            void*) {
     return false;
 }
+
+// The startup line's answer (wmma_gemm.h): this build compiled the stub (no gfx11 / gfx12 target), so no device
+// can run the kernels.
+int strata_wmma_gemm_status() { return 0; }
 #endif
