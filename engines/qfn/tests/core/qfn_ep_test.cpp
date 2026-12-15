@@ -11,6 +11,7 @@
 #include <vector>
 
 using strata::core::qfn_ep_align256;
+using strata::core::qfn_ep_holder;
 using strata::core::qfn_ep_parse_pairs;
 using strata::core::qfn_ep_partition;
 using strata::core::qfn_ep_ring;
@@ -164,6 +165,65 @@ static void test_residency() {
     EXPECT(res[1] == 0 && res[0] == -1 && res[2] == -1, "a fresh table zeroes the rest (the assign clears it)");
 }
 
+// The exchange's routing (DESIGN-qwen4-ep 4.5 step 3): the dispatch resolves each pick through the residency table
+// the re-partition wrote, and qfn_ep_holder is that resolution - the card that computes the pick when the running
+// card does not hold it, or -1 (the running card holds it, or no card does and the CPU lane takes it).
+static void test_holder() {
+    // card 0 holds (0,1) and (1,0); card 1 holds (0,0) and (2,1); (1,1) and (2,0) are no card's
+    std::vector<std::vector<QfnEpCand>> per_card = {{{0, 1, 0.5, 100}, {1, 0, 0.4, 100}},
+                                                    {{0, 0, 0.6, 100}, {2, 1, 0.3, 100}}};
+    std::vector<int32_t> res;
+    qfn_ep_write_residency(per_card, 3, 2, res);
+    const int32_t* own = res.data();
+    // another card's expert: that card computes it (kind 2)
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 0, 1, 1) == 0, "card 0's expert, run on card 1: card 0 computes it");
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 1, 0, 1) == 0, "card 0's other expert, run on card 1: card 0 computes it");
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 0, 0, 0) == 1, "card 1's expert, run on card 0: card 1 computes it");
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 2, 1, 0) == 1, "card 1's other expert, run on card 0: card 1 computes it");
+    // the running card's own expert: it computes it through its own cache (a kind-0 hit), never routed away
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 0, 1, 0) == -1, "an expert the running card holds is not routed away");
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 0, 0, 1) == -1, "the same from the other side");
+    // no card's expert: the CPU lane
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 1, 1, 0) == -1, "an expert no card took is the CPU lane's");
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 2, 0, 1) == -1, "the same from the other side");
+    // a table never written, and a holder outside the group: both read as no holder
+    EXPECT(qfn_ep_holder(nullptr, 3, 2, 2, 0, 0, 0) == -1, "a null table routes nothing");
+    std::vector<std::vector<QfnEpCand>> wide = {{{0, 0, 0.5, 100}}, {}, {{1, 1, 0.5, 100}}};
+    std::vector<int32_t> res2;
+    qfn_ep_write_residency(wide, 2, 2, res2);   // card 2 holds (1,1), but the group is two cards
+    EXPECT(qfn_ep_holder(res2.data(), 2, 2, 2, 1, 1, 0) == -1, "a holder outside the group reads as no holder");
+    // bounds, exactly as ExpertCache::slot_of checks them
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, -1, 0, 0) == -1, "a negative layer routes nothing");
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 3, 0, 0) == -1, "a layer past the table routes nothing");
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 0, -1, 0) == -1, "a negative expert routes nothing");
+    EXPECT(qfn_ep_holder(own, 3, 2, 2, 0, 2, 0) == -1, "an expert past the row routes nothing");
+    EXPECT(qfn_ep_holder(own, 0, 2, 2, 0, 0, 0) == -1 && qfn_ep_holder(own, 3, 0, 2, 0, 0, 0) == -1,
+           "a zero dimension routes nothing");
+    // the routing agrees with the re-partition it reads: every expert a card took is that card's when another runs
+    std::vector<QfnEpCand> c;
+    for (int l = 0; l < 4; ++l)
+        for (int e = 0; e < 4; ++e) c.push_back({l, e, (double) (16 - (l * 4 + e)), 100});
+    std::vector<int> ring;
+    std::string err;
+    EXPECT(qfn_ep_ring({{0, 1}, {2, 3}}, 4, ring, err), "the ring (err: %s)", err.c_str());
+    std::vector<std::vector<QfnEpCand>> parts;
+    EXPECT(qfn_ep_partition(c, ring, {400, 400, 400, 400}, parts).empty(), "the whole re-partition fits");
+    std::vector<int32_t> res3;
+    qfn_ep_write_residency(parts, 4, 4, res3);
+    bool agree = true;
+    for (int l = 0; l < 4; ++l)
+        for (int e = 0; e < 4; ++e) {
+            const int32_t holder = res3[(size_t) (l * 4 + e)];
+            for (int self = 0; self < 4; ++self) {
+                const int got = qfn_ep_holder(res3.data(), 4, 4, 4, l, e, self);
+                const int want = (holder >= 0 && holder != self) ? holder : -1;
+                if (got != want) agree = false;
+            }
+        }
+    EXPECT(agree, "the routing returns exactly the card the re-partition placed each expert on (unless it is the "
+                  "running card's)");
+}
+
 int main() {
     test_share();
     test_pairs();
@@ -171,6 +231,7 @@ int main() {
     test_pool();
     test_partition();
     test_residency();
+    test_holder();
     if (g_fail != 0) {
         std::fprintf(stderr, "qfn_ep_test: %d FAILED\n", g_fail);
         return 1;

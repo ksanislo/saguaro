@@ -44,17 +44,31 @@ public:
     bool open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
               ExpertSource& src, int64_t n_layers, int64_t n_expert, int reserve_mib, int64_t max_slots,
               std::string& err);
+    /// SAGUARO_QFN_EP (DESIGN-qwen4-ep 4.5 step 3): opens the tier on `device` over an ALREADY-FILLED cache - the
+    /// group card's own expert cache, holding its static share of every layer's experts (the re-partition,
+    /// qfn_ep.hpp).  No pairs are picked and nothing is filled: `launch` reads each entry's slot from `cache` and
+    /// computes it with the same kernels as the owner's hit path.  `static_mode_`: an entry the cache does not hold
+    /// is skipped, not an error - the group's cards each hold a share, so a launch sees the whole window's kind-2
+    /// entries and computes only the ones this card holds.  The rows land in the owner's parts buffer (the `out`
+    /// `launch`/`finish` are handed), rows not partial sums, so the layer split's bit-exactness survives.
+    bool open_external(int device, const ExpertCache& cache, ExpertSource& src, int64_t n_layers, int64_t n_expert,
+                       std::string& err);
     void close();
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
 
     /// Whether the peer holds (layer, expert) right now.
-    bool has(int64_t layer, int64_t expert) const { return res_[(size_t) (layer * n_expert_ + expert)] >= 0; }
+    bool has(int64_t layer, int64_t expert) const {
+        if (ext_ != nullptr) return ext_->slot_of(layer, expert) >= 0;
+        return res_[(size_t) (layer * n_expert_ + expert)] >= 0;
+    }
 
     /// The device address of (layer, expert)'s blob on the peer, or null when it is not resident.
     const uint8_t* slot_ptr(int64_t layer, int64_t expert) {
-        const int32_t sl = res_[(size_t) (layer * n_expert_ + expert)];
-        return sl >= 0 ? cache_.device_slot(sl) : nullptr;
+        const int32_t sl = ext_ != nullptr ? ext_->slot_of(layer, expert)
+                                           : res_[(size_t) (layer * n_expert_ + expert)];
+        if (sl < 0) return nullptr;
+        return ext_ != nullptr ? ext_->device_slot(sl) : cache_.device_slot(sl);
     }
     /// Whether the primary (device 0) and the peer can read each other's memory directly (NVLink / PCIe P2P).
     bool p2p() const { return p2p_; }
@@ -87,6 +101,12 @@ private:
     bool p2p_ = false;
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;
+    /// SAGUARO_QFN_EP: an already-filled cache this tier computes from (open_external).  Null: the tier owns
+    /// `cache_` (open).  When set, `launch`/`has`/`slot_ptr` read slots from it and `close` leaves it open.
+    const ExpertCache* ext_ = nullptr;
+    /// SAGUARO_QFN_EP: a launch skips the entries this card does not hold instead of refusing them - the group's
+    /// cards each hold a share, so a launch sees the whole window's kind-2 entries.
+    bool static_mode_ = false;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land

@@ -160,4 +160,20 @@ inline void qfn_ep_write_residency(const std::vector<std::vector<QfnEpCand>>& pe
         }
 }
 
+// The exchange's routing (DESIGN-qwen4-ep 4.5 step 3): the card that computes (layer, expert) when `self` does not
+// hold it, or -1 - self holds it (the layer's owner computes it through its own cache, a kind-0 hit), no card took
+// it (the CPU lane does), or the table was never written.  The dispatch reads the residency table the re-partition
+// wrote (qfn_ep_write_residency) per pick: an entry whose holder is another card is the kind-2 entry that card
+// computes, its row landing in the owner's parts buffer before the combine (rows, not partial sums).  Bounds-checked
+// exactly like ExpertCache::slot_of (layer and expert in range, or -1 rather than reading whatever is adjacent).
+inline int qfn_ep_holder(const int32_t* own, int64_t n_layers, int64_t n_expert, int n_cards, int64_t layer,
+                         int64_t expert, int self) {
+    if (own == nullptr || n_layers <= 0 || n_expert <= 0 || layer < 0 || layer >= n_layers || expert < 0 ||
+        expert >= n_expert)
+        return -1;
+    const int32_t c = own[(size_t) (layer * (size_t) n_expert + (size_t) expert)];
+    if (c < 0 || c == self || c >= n_cards) return -1;
+    return (int) c;
+}
+
 }  // namespace strata::core

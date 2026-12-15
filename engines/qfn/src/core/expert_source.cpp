@@ -5534,6 +5534,12 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+bool EpGroup::launched_direct() const {
+    for (int c = 0; c < n; ++c)
+        if (holders[c] != nullptr && holders[c]->launched_direct()) return true;
+    return false;
+}
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
     using namespace strata::kernels::cpu;
@@ -5622,7 +5628,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
                 if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
+                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e) &&
+                    !(d.ep != nullptr && d.ep->holds(d.layers, e, d.ep_self) >= 0)) ++nmiss;
             }
         }
         // SAGUARO_ROUTE_TAIL_SKIP=R (default 7 on CUDA serve, =0 off; changes the output): a missed expert that EVERY token of the window routes
@@ -5631,7 +5638,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const int tail_rank = tail_skip_rank();
         bool skip_d[kMaxWindowEntries];
         for (int q = 0; q < nd; ++q) skip_d[q] = false;
-        if (tail_rank > 0 && d.peer == nullptr && d.remote_count == 0) {
+        // SAGUARO_QFN_EP: the group's cards hold shares of every layer's experts, so a non-resident pick is a
+        // holder's kind-2 entry, not a CPU miss to tail-skip - the gate stays off beside the group
+        if (tail_rank > 0 && d.peer == nullptr && d.ep == nullptr && d.remote_count == 0) {
             int minr[kMaxWindowEntries];
             for (int q = 0; q < nd; ++q) minr[q] = 99;
             for (int64_t i = 0; i < n; ++i) {
@@ -5681,6 +5690,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                  : (size_t) slot * (size_t) d.cache_blob));
                 } else if (d.peer != nullptr && d.peer->has(d.layers, e)) {
                     kd = 2;                        // multi-GPU: the second GPU computes it
+                } else if (d.ep != nullptr && d.ep->holds(d.layers, e, d.ep_self) >= 0) {
+                    kd = 2;                        // SAGUARO_QFN_EP: another card of the group computes it
                 } else if (helper_holds(e)) {
                     // left to the helper: kind -1 until RemoteExperts::begin() claims the row (see above)
                 } else if (d.fs != nullptr && d.fs->take(d.layers, e, ptr, seen_miss < nmiss - m)) {
@@ -5744,7 +5755,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (dropped(i)) { kind[i] = -3; continue; }
             kind[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
-                    : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
+                    : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2
+                    : (e >= 0 && e < d.n_expert && d.ep != nullptr && d.ep->holds(d.layers, e, d.ep_self) >= 0) ? 2 : -1;
         }
     }
     // X2 (SAGUARO_QFN_PREFETCH): this window has now planned layer L, and the PCIe link sits idle while the CPU
@@ -5759,7 +5771,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // (the 9070 XT's 268K full-list/heat copies were "not the experts the CPU lane was going to compute").
     if (d.pf != nullptr && d.fs != nullptr) {
         const uint64_t xwin = d.fs->completed.load(std::memory_order_acquire);
-        if (d.pf->lane_plan != 0 && d.peer == nullptr && d.remote_count == 0) {
+        // SAGUARO_QFN_EP: the group's cards hold shares, so the CPU lane's picks are not a single card's - the
+        // lane plan stays off beside the group (the full record below is what runs)
+        if (d.pf->lane_plan != 0 && d.peer == nullptr && d.ep == nullptr && d.remote_count == 0) {
             static thread_local std::vector<int32_t> lane_ids;
             lane_ids.clear();
             for (int64_t i = 0; i < n; ++i)
@@ -5777,7 +5791,28 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                              d.fs->holding(l, e);
                   });
     }
-    if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
+    if (d.ep != nullptr) {                 // SAGUARO_QFN_EP: start the group's other cards' shares before the CPU's own work
+        std::string perr;
+        for (int c = 0; c < d.ep->n; ++c) {
+            if (c == d.ep_self) continue;   // this card computes its own share through the hit path
+            PeerExperts* h = d.ep->holders[c];
+            if (h == nullptr) continue;
+            const int64_t before = h->entries();
+            // the whole window's kind-2 entries are handed to every holder; each computes the ones it holds
+            // (static mode skips the rest), so the rows land in the owner's parts buffer, rows not partial sums
+            if (!h->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
+                std::fprintf(stderr, "saguaro: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
+                d.failed = true;
+                d.fail = "an expert-parallel card's experts could not be launched";
+                d.fail_layer = d.layers;
+                return;
+            }
+            const int64_t got = h->entries() - before;
+            d.ep->card_entries[c] += got;
+            d.ep->enqueued += got;
+        }
+        ++d.ep->layers_served;
+    } else if (d.peer != nullptr) {        // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
             std::fprintf(stderr, "saguaro: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
@@ -5897,8 +5932,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 else ++d.offload_entries;                       // #588: PCIe or another GPU
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
+                // SAGUARO_QFN_EP: likewise a holder's direct launch (a holder that did not go direct has its row
+                // memcpy'd in by finish, after this loop, so leaving it unzeroed here is equally safe);
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
-                if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
+                if (!((kind[i] == 2 && ((d.peer != nullptr && d.peer->launched_direct()) ||
+                                         (d.ep != nullptr && d.ep->launched_direct()))) ||
                       (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
                     std::memset(row, 0, (size_t) H * sizeof(float));
                 continue;
@@ -6007,7 +6045,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
     }
-    if (d.peer != nullptr) {                 // multi-GPU: the second GPU's rows, into the same mapped rows
+    if (d.ep != nullptr) {                 // SAGUARO_QFN_EP: the group's other cards' rows, into the same mapped rows
+        std::string perr;
+        for (int c = 0; c < d.ep->n; ++c) {
+            if (c == d.ep_self) continue;
+            PeerExperts* h = d.ep->holders[c];
+            if (h == nullptr) continue;
+            if (!h->finish(out, perr)) {
+                std::fprintf(stderr, "saguaro: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);
+                d.failed = true;
+                d.fail = "an expert-parallel card's experts failed";
+                d.fail_layer = d.layers;
+                return;
+            }
+        }
+    } else if (d.peer != nullptr) {        // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {
             std::fprintf(stderr, "saguaro: %s (layer %lld)\n", perr.c_str(), (long long) d.layers);

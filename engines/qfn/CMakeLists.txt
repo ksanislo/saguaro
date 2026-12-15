@@ -456,7 +456,8 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(route_window_test PRIVATE include)
   add_test(NAME route_window_test COMMAND route_window_test)
   # SAGUARO_QFN_EP's load-time arithmetic (the pairs' parsing, the ring, the share's limit, the heat-ordered greedy
-  # pick and the group's static re-partition: header-only, CPU - the exchange's card behaviour is the manager's A/B)
+  # pick, the group's static re-partition and the exchange's routing qfn_ep_holder: header-only, CPU - the exchange's
+  # card behaviour is the manager's A/B)
   add_executable(qfn_ep_test tests/core/qfn_ep_test.cpp)
   target_include_directories(qfn_ep_test PRIVATE include)
   add_test(NAME qfn_ep_test COMMAND qfn_ep_test)

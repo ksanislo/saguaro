@@ -102,7 +102,8 @@ void PeerExperts::close() {
         On on(device_);
         if (stream_) cudaStreamSynchronize(stream_);
         if (refill_) cudaStreamSynchronize(refill_);
-        cache_.close();
+        // SAGUARO_QFN_EP: an external-cache tier does not own its cache - the group's card keeps it open
+        if (ext_ == nullptr) cache_.close();
         if (d_x_) cudaFree(d_x_);
         if (d_out_) cudaFree(d_out_);
         if (d_meta_) cudaFree(d_meta_);
@@ -121,6 +122,8 @@ void PeerExperts::close() {
     d_sx_ = d_sh_ = nullptr;
     stream_ = refill_ = nullptr;
     refill_ev_ = nullptr;
+    ext_ = nullptr;
+    static_mode_ = false;
     device_ = -1;
 }
 
@@ -245,6 +248,56 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     return true;
 }
 
+bool PeerExperts::open_external(int device, const ExpertCache& cache, ExpertSource& src, int64_t n_layers,
+                                int64_t n_expert, std::string& err) {
+    close();
+    int count = 0;
+    if (!ck(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
+    if (device < 0 || device >= count) {
+        err = "peer experts: CUDA device " + std::to_string(device) + " is not visible (" + std::to_string(count) +
+              " devices; set CUDA_VISIBLE_DEVICES)";
+        return false;
+    }
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    n_layers_ = n_layers;
+    n_expert_ = n_expert;
+    src_ = &src;
+    res_.assign((size_t) (n_layers * n_expert), kNotResident);
+    // SAGUARO_QFN_EP: the group card's own cache, already holding its static share (the re-partition).  Nothing is
+    // picked or filled here; launch reads each entry's slot from `cache`.  The exchange rides the owner's parts
+    // buffer (host memory), so no peer access is probed or enabled.
+    ext_ = &cache;
+    static_mode_ = true;
+    p2p_ = false;
+    On on(device);
+    device_ = device;
+    apply_stack_limit(device);   // SAGUARO_CUDA_STACK_BYTES: the card's stack limit before its kernels launch
+    // scratch, as open() allocates it (the same kernels run here as on the owner's hit path)
+    int64_t ff = strata::kernels::cpu::FF;
+    if (lay.native)
+        for (const auto& f : lay.fmt) ff = std::max<int64_t>(ff, f.n_ff);
+    const size_t scratch = std::max<size_t>((size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, ff),
+                                            strata::kernels::native_expert_scratch_bytes(CAP, ff));
+    const bool alloc_ok =
+        ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
+        ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "refill stream", err) &&
+        ck(cudaEventCreateWithFlags(&refill_ev_, cudaEventDisableTiming), "event", err) &&
+        ck(cudaHostAlloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
+        ck(cudaHostAlloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
+        ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
+        ck(cudaMalloc((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err) &&
+        ck(cudaMalloc((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err) &&
+        ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
+        ck(cudaMalloc(&d_q8_, (size_t) CAP * (H / 32) * 36), "activations", err) &&
+        ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
+    if (!alloc_ok) { close(); return false; }
+    if (strata::kernels::cpu::hadamard_spec().any()) {   // APR: this device's copies of the sign vectors
+        d_sx_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) H), (int) H);
+        d_sh_ = strata::kernels::hadamard_device_signs(strata::kernels::cpu::hadamard_signs((int) ff), (int) ff);
+    }
+    return true;
+}
+
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                          const int32_t* kind, std::string& err, float* out) {
     static const bool direct_env = [] { const char* v = std::getenv("SAGUARO_PEER_DIRECT"); return v == nullptr || std::atoi(v) != 0; }();
@@ -263,9 +316,18 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         for (int64_t j = 0; j < i; ++j)
             if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
         if (seen) continue;
-        const int32_t slot = res_[(size_t) (layer * n_expert_ + ids[i])];
-        if (slot < 0) { err = "peer experts: an entry was planned for the peer but is not resident"; return false; }
-        m.ptr[groups] = (unsigned long long) cache_.device_slot(slot);
+        // SAGUARO_QFN_EP: an external-cache tier reads the slot from the group card's own cache; the launch was
+        // handed the whole window's kind-2 entries, so an entry this card does not hold is skipped (another card
+        // of the group computes it), not refused.
+        const int32_t slot = ext_ != nullptr ? ext_->slot_of(layer, ids[i])
+                                             : res_[(size_t) (layer * n_expert_ + ids[i])];
+        if (slot < 0) {
+            if (static_mode_) continue;
+            err = "peer experts: an entry was planned for the peer but is not resident";
+            return false;
+        }
+        m.ptr[groups] = (unsigned long long) (ext_ != nullptr ? ext_->device_slot(slot)
+                                                              : cache_.device_slot(slot));
         m.start[groups] = rows;
         for (int64_t j = i; j < n; ++j)
             if (kind[j] == 2 && ids[j] == ids[i]) {
@@ -337,6 +399,10 @@ bool PeerExperts::finish(float* out, std::string& err) {
 }
 
 bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
+    // SAGUARO_QFN_EP: an external-cache tier's residency is the group's static re-partition, fixed at load - it
+    // never swaps (a swapped expert would misroute the fixed ep_own table).  Defensive: the driver only adapts the
+    // open()-mode peer, which EP does not open.
+    if (ext_ != nullptr) return true;
     if (!pending_.empty() || max_swaps <= 0) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
     struct Swap { float gain; int32_t layer, in, out; };

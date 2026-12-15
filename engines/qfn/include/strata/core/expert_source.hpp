@@ -29,6 +29,7 @@
 #include "strata/core/exchange_storage.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/core/ram_giveback_policy.hpp"   // PLAN-repin-off-batch: the take-back's step knob and round driver
+#include "strata/core/qfn_ep.hpp"   // SAGUARO_QFN_EP: the re-partition's pure arithmetic; the exchange's routing (qfn_ep_holder)
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -472,6 +473,39 @@ struct GpuPlanSink {
 struct ForesightSwap;
 struct QfnPrefetch;
 
+/// SAGUARO_QFN_EP (DESIGN-qwen4-ep 4.5 step 3): the expert-parallel group - the layer split's cards, each holding a
+/// static, heat-ordered share of EVERY layer's experts (the re-partition, qfn_ep.hpp).  `own` is the residency table
+/// (layer*n_expert+expert -> the holding card, -1: no card, the CPU lane computes the pick).  `holders[c]` is card c's
+/// peer tier in external-cache mode (peer_experts.hpp): it computes the experts it holds from its OWN cache, with the
+/// same kernels as the owner's hit path, and writes the per-expert output ROWS into the owner's parts buffer before
+/// the combine - rows, not partial sums, so the layer split's bit-exactness survives (DESIGN-qwen4-ep 4.3).  The
+/// dispatch routes each pick to its holder (kind 2); `self` is the card the dispatch runs on, so a pick this card
+/// holds is never routed away from itself.
+struct EpGroup {
+    static constexpr int kMax = 8;
+    const int32_t* own = nullptr;        ///< [n_layers * n_expert] -> the holding card, -1: the CPU lane
+    int64_t n_layers = 0;
+    int64_t n_expert = 0;
+    PeerExperts* holders[kMax] = {};     ///< one per card of the group (external-cache mode)
+    int n = 0;                           ///< the group's cards
+    /// The card that computes (layer, expert) when `self` does not hold it, or -1 (self holds it, or no card does -
+    /// the CPU lane).  The routing itself is qfn_ep.hpp's qfn_ep_holder (pure, CPU-tested); this is the group's
+    /// accessor over its own table.
+    int holds(int64_t layer, int64_t expert, int self) const {
+        return qfn_ep_holder(own, n_layers, n_expert, n, layer, expert, self);
+    }
+    /// Whether any holder wrote its rows straight into the owner's parts buffer this window (the dispatch must not
+    /// zero those rows).  Out of line: PeerExperts is only forward-declared here.
+    bool launched_direct() const;
+    // Counters for the load + periodic line (DESIGN-qwen4-ep 4.5 step 6); the driver reports them, control flow
+    // never reads them.  Atomic: under SAGUARO_STAGE_SERVE / --pipeline-windows the group's pool threads run
+    // concurrently and each increments the counters for the cards it launched.
+    std::atomic<int64_t> card_entries[kMax] = {};   ///< routed entries each card computed
+    std::atomic<int64_t> enqueued = 0;              ///< routed entries enqueued to the group's cards
+    std::atomic<int64_t> released = 0;              ///< entries a failed window released (its unanswered takes)
+    std::atomic<int64_t> layers_served = 0;         ///< layer windows the group served
+};
+
 struct ExpertDispatch {
     ForesightSwap* fs = nullptr;   ///< Foresight swap space (SAGUARO_FS_SLOTS; null = off)
     /// X2 (SAGUARO_QFN_PREFETCH): the decode-side guess feeding `fs` (see qfn_prefetch.hpp).  Null = off: the
@@ -645,6 +679,12 @@ struct ExpertDispatch {
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
     PeerExperts* peer = nullptr;
     int64_t peer_entries = 0;      ///< routed entries the peer served in verify windows
+    /// SAGUARO_QFN_EP: the expert-parallel group (the layer split's cards).  When set, a pick this card does not
+    /// hold (EpGroup::holds) is kind 2 and the holding card computes it (kind 2's rows land in this card's parts
+    /// buffer before the combine).  `ep_self` is this dispatch's card in the group; the split's drives set it per
+    /// stage.  Null without the switch: the EP path is inert exactly as the mode is off.
+    EpGroup* ep = nullptr;
+    int ep_self = 0;
     /// Set when `dispatch` could not produce an answer.  The loop itself has no error channel, so this is
     /// where a source failure surfaces: the driver checks it after `session_loop` returns rather than the
     /// engine computing from a half-filled `parts`.

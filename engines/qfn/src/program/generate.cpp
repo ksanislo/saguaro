@@ -1723,6 +1723,10 @@ struct SplitDrive {
     const uint64_t* cache_slot_off[kMax] = {};
     int pcie_num[kMax] = {};
     Drive* own[kMax] = {};                        ///< SAGUARO_STAGE_SERVE: each stage's own Drive (null: the base, re-pointed)
+    /// SAGUARO_QFN_EP: the card each stage runs on - stage st is card st (card 0 is CUDA0, card st is the stage
+    /// st-1 card).  drive_pool_split sets d.ep_self per stage (the group itself is the base Drive's d.ep, shared
+    /// by every stage) so the dispatch routes each pick to its holder and never to the card running the layer.
+    int ep_self[kMax] = {};
 };
 
 /// SAGUARO_STAGE_SERVE: a stage Drive's counters and failure move into the base Drive (the one every report reads).
@@ -1777,6 +1781,7 @@ void drive_sync(Drive& st, const Drive& base) {
     st.d.dres_check = base.d.dres_check;
     st.d.cache_blob = base.d.cache_blob;
     st.d.split_rows = base.d.split_rows;
+    st.d.ep = base.d.ep;   // SAGUARO_QFN_EP: the group's exchange (ep_self is set per stage by the caller)
 }
 
 void drive_pool_stage(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -1789,6 +1794,7 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t 
     if (Drive* own = s->own[st]) {   // SAGUARO_STAGE_SERVE: the stage's pool, on this thread; the base keeps the counts
         drive_sync(*own, *s->base);
         own->d.plan = s->plan[st];
+        own->d.ep_self = s->ep_self[st];   // SAGUARO_QFN_EP: this stage's card in the group
         own->d.failed = s->base->d.failed;   // (a failure latches for the rest of the window, as with one Drive)
         drive_pool_stage(own, x_f, ids, n_tok, k, out, layer);
         drive_fold(*own, *s->base);
@@ -1799,6 +1805,7 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t 
     d.d.cache_base = s->cache_base[st];
     d.d.cache_slot_off = s->cache_slot_off[st];
     d.d.pcie_num = s->pcie_num[st];
+    d.d.ep_self = s->ep_self[st];   // SAGUARO_QFN_EP: this stage's card in the group (d.ep is the base's already)
     drive_pool_multi(s->base, x_f, ids, n_tok, k, out, layer);
 }
 
@@ -3981,7 +3988,10 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    strata::core::set_peer_portable(o.peer_device >= 1);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation);
+    // SAGUARO_QFN_EP: the group's holder cards write their rows into the owner's mapped parts buffer, so the flag
+    // is on there too - the exchange rides the same portable mapped rows the peer tier was made portable for
+    strata::core::set_peer_portable(o.peer_device >= 1 || qfn_ep_on());
     {   // the RAM guard (parking, session save/restore): --memory-limit-mib, else SAGUARO_MEMORY_LIMIT_MIB, else none
         int64_t mib = o.memory_limit_mib;
         if (mib < 0) {
@@ -9309,6 +9319,13 @@ int main(int argc, char** argv) {
     // step 3 of DESIGN-qwen4-ep 4.5).  Empty without the switch: nothing reads it, and the dispatch's EP path is
     // inert exactly as the mode is off.
     std::vector<int32_t> ep_own;
+    // The exchange (step 3): one peer tier per group card, in external-cache mode over that card's own
+    // (re-partitioned) cache, and the group that routes each pick to its holder.  A fixed array (PeerExperts is
+    // non-copyable); the slots past the group's cards stay default-constructed (device_ < 0, close() a no-op).
+    // Empty without the switch: ep_group.n stays 0 and the dispatch's EP path is null, inert exactly as the mode
+    // is off.
+    strata::core::PeerExperts ep_holders[strata::core::EpGroup::kMax];
+    strata::core::EpGroup ep_group;
     if (qfn_ep_on()) {
         if (!multi_gpu || split_at.empty()) {
             std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 (expert parallel decode) needs --layer-split "
@@ -9528,6 +9545,29 @@ int main(int argc, char** argv) {
                                  "table is fixed at load\n", o.adapt_every, o.adapt_async);
         o.adapt_every = 0;
         o.adapt_async = 0;
+        // The exchange (step 3): one peer tier per group card, in external-cache mode over that card's own
+        // re-partitioned cache.  Nothing is picked or filled here - the cache already holds the card's share -
+        // each tier only takes the scratch the grouped kernels need on that card.  A card whose tier will not open
+        // refuses here, naming the card, as the fit refusal above does.
+        if (n_ep > strata::core::EpGroup::kMax) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1: the group has %d cards, more than the exchange "
+                                 "holds (%d); use a split of %d cards or fewer\n", n_ep,
+                         (int) strata::core::EpGroup::kMax, (int) strata::core::EpGroup::kMax);
+            return 1;
+        }
+        for (int c = 0; c < n_ep; ++c) {
+            if (!ep_holders[(size_t) c].open_external(ep_devs[(size_t) c], *ep_caches[(size_t) c], *srcp, g.n_layers,
+                                                      g.n_expert, epe)) {
+                std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1, CUDA%d: %s\n", ep_devs[(size_t) c],
+                             epe.c_str());
+                return 1;
+            }
+        }
+        ep_group.own = ep_own.data();
+        ep_group.n_layers = g.n_layers;
+        ep_group.n_expert = g.n_expert;
+        ep_group.n = n_ep;
+        for (int c = 0; c < n_ep; ++c) ep_group.holders[(size_t) c] = &ep_holders[(size_t) c];
     }
     if (multi_gpu)
         std::fprintf(stderr, "saguaro generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
@@ -9673,8 +9713,12 @@ int main(int argc, char** argv) {
     }
 
     // ---- Multi-GPU: the second GPU's expert tier, filled with the ranked pairs the primary does not hold
+    // SAGUARO_QFN_EP: not opened - the group's holders (the EP block above, one peer tier per split card in
+    // external-cache mode) ARE the peer exchange here, and a second tier filled from the profile would hold
+    // experts the re-partition has already placed elsewhere (a misroute).  --peer-device beside the split is
+    // allowed under the switch (step 1) but the group, not this tier, runs.
     strata::core::PeerExperts peer;
-    if (o.peer_device >= 1) {
+    if (o.peer_device >= 1 && !qfn_ep_on()) {
         if (profile.empty() || srcp == nullptr || o.expert_cache <= 0) {
             std::fprintf(stderr, "saguaro generate: --peer-device needs --expert-profile and the expert cache\n");
             return 1;
@@ -9706,6 +9750,7 @@ int main(int argc, char** argv) {
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
     drive.d.peer = peer.valid() ? &peer : nullptr;
+    drive.d.ep = ep_group.n > 0 ? &ep_group : nullptr;   // SAGUARO_QFN_EP: the group's exchange (null without the switch)
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
     drive.d.split_rows = !o.no_split_rows;
     drive.d.pool = &pool;
@@ -12552,6 +12597,7 @@ int main(int argc, char** argv) {
                 split_drive.cache_base[st] = drive.d.cache_base;
                 split_drive.cache_slot_off[st] = drive.d.cache_slot_off;
                 split_drive.pcie_num[st] = pcie_num_of(o.pcie_frac);
+                split_drive.ep_self[st] = st;   // SAGUARO_QFN_EP: stage st runs on the group's card st
             }
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
@@ -18853,6 +18899,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         d->d.cache_base = split_drive.cache_base[k];
                         d->d.cache_slot_off = split_drive.cache_slot_off[k];
                         d->d.pcie_num = split_drive.pcie_num[k];
+                        d->d.ep_self = k;   // SAGUARO_QFN_EP: stage k runs on the group's card k (drive_sync does not move it)
                         drive_sync(*d, drive);
                         sv->vers.push_back(&vk);
                         sv->drives.push_back(std::move(d));
