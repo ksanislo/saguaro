@@ -2910,7 +2910,7 @@ void hc_router_fuse_check() {
     const size_t bytes = (h_down.size() + h_up.size() + h_inj.size() + h_router.size()) * 2 +
                          (h_norm.size() + h_R.size() + h_bo.size() + h_ip.size()) * 4 +
                          (size_t) 2 * (2 * TM * D + TM * LR + 2 * TM * HC + TM * N) * 4 +   // A and B's sets
-                         (size_t) 2 * TM * ne * 4 + (size_t) TM * ne * 8 + 1024;            // logits, r_acc, slack
+                         (size_t) 2 * TM * ne * 4 + (size_t) TM * ne * 8 + 32 * 256;        // logits, r_acc, take()'s 256-B rounding of ~24 pieces
     uint8_t* base = nullptr;
     std::string why;
     if (cudaMalloc((void**) &base, bytes) != cudaSuccess) {
