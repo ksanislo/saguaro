@@ -39,12 +39,13 @@ def _tensor_bytes(name, dims, ggml_type):
     return nel // per * bpb
 
 
-def write_dflash(path: pathlib.Path, tensors, extra_kv=()) -> pathlib.Path:
+def write_dflash(path: pathlib.Path, tensors, extra_kv=(), arch="dflash") -> pathlib.Path:
     """A minimal GGUF v3: tensors is [(name, ggml_type, dims, data)] (dims ggml-order, ne0 first); extra_kv is
     [(name, gguf_type, value)] more metadata (gguf_type 4 a uint32, 9 an array of uint32s).  The converter copies
-    bytes, so the data is filler of the right length - what matters is the type, the dims and the name."""
+    bytes, so the data is filler of the right length - what matters is the type, the dims and the name.  arch: the
+    general.architecture value (a synthetic trunk file's is the model's - "deepseek41" for 1214's)."""
     body = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 1 + len(extra_kv)))
-    body += _s(b"general.architecture") + struct.pack("<I", 8) + _s(b"dflash")
+    body += _s(b"general.architecture") + struct.pack("<I", 8) + _s(arch.encode())
     for name, typ, value in extra_kv:
         body += _s(name.encode()) + struct.pack("<I", typ)
         if typ == 4:
@@ -155,6 +156,67 @@ class DrafterPackGguf(unittest.TestCase):
         trunk is that model's (5120 / 40 / 384), the same values pack_gguf.py's dspark_fill would take."""
         _, info = self.convert()
         self.assertEqual(info["config"], pg.DSPARK_V41_FLASH)
+
+    # 1214's trunk GGUF carries the drafter's geometry (download_gguf.json's 1214 / "drafter": block_size 5,
+    # expert_count 128, expert_used_count 3, markov_rank 256, target_layers 37,38,39) - the plan's drafting arm's
+    # numbers; a synthetic trunk file standing in for it, the deepseek41.* spelling geometry()'s trunk path reads.
+    TRUNK_1214 = [("deepseek41.dspark.block_size", 4, 5), ("deepseek41.dspark.noise_token_id", 4, 128799),
+                  ("deepseek41.dspark.markov_rank", 4, 256), ("deepseek41.dspark.expert_count", 4, 128),
+                  ("deepseek41.dspark.expert_used_count", 4, 3),
+                  ("deepseek41.dspark.target_layers", 9, [37, 38, 39])]
+
+    def write_trunk(self, extra_kv):
+        trunk = self.dir / "trunk"
+        trunk.mkdir(exist_ok=True)
+        write_dflash(trunk / "trunk-00001-of-00006.gguf", [], extra_kv=extra_kv, arch="deepseek41")
+        return trunk
+
+    def test_geometry_takes_the_trunks_dspark_keys(self):
+        """A dflash file carrying no dspark.* keys, converted with --trunk: the trunk's deepseek41.dspark.* keys are
+        the geometry - 1214's own (the manifest's drafter note), not the V4.1-Flash fallback's copy of it."""
+        trunk = self.write_trunk(self.TRUNK_1214)
+        dflash = write_dflash(self.dir / "plain.gguf", synthetic_dflash())
+        out = self.dir / "dspark-trunk"
+        conv.convert(dflash, out, trunk)
+        info = json.loads((out / "dspark.json").read_text())
+        self.assertEqual(info["config"], {"dspark_block_size": 5, "dspark_noise_token_id": 128799,
+                                          "dspark_markov_rank": 256, "dspark_n_routed_experts": 128,
+                                          "dspark_num_experts_per_tok": 3, "dspark_target_layer_ids": [37, 38, 39]})
+
+    def test_geometry_prefers_the_files_own_keys_over_the_trunks(self):
+        """A dflash file carrying its own dspark.* keys: they win over a --trunk's - the file is the drafter's own
+        record, the trunk only its model's."""
+        trunk = self.write_trunk(self.TRUNK_1214)
+        extra = [("dflash.dspark.block_size", 4, 7), ("dflash.dspark.noise_token_id", 4, 1000),
+                 ("dflash.dspark.markov_rank", 4, 64), ("dflash.dspark.expert_count", 4, 32),
+                 ("dflash.dspark.expert_used_count", 4, 2), ("dflash.dspark.target_layers", 9, [1, 2, 3])]
+        dflash = write_dflash(self.dir / "own2.gguf", synthetic_dflash(), extra_kv=extra)
+        out = self.dir / "dspark-own2"
+        conv.convert(dflash, out, trunk)
+        info = json.loads((out / "dspark.json").read_text())
+        self.assertEqual(info["config"], {"dspark_block_size": 7, "dspark_noise_token_id": 1000,
+                                          "dspark_markov_rank": 64, "dspark_n_routed_experts": 32,
+                                          "dspark_num_experts_per_tok": 2, "dspark_target_layer_ids": [1, 2, 3]})
+
+    def test_geometry_a_trunk_leaving_a_key_out_falls_back(self):
+        """A trunk whose dspark.* keys are incomplete (all six must be there): the V4.1-Flash fallback's values, as
+        without a trunk - 1214's numbers either way (its trunk IS that model's)."""
+        trunk = self.write_trunk([("deepseek41.dspark.block_size", 4, 5)])   # (only the block size)
+        dflash = write_dflash(self.dir / "plain2.gguf", synthetic_dflash())
+        out = self.dir / "dspark-trunk2"
+        conv.convert(dflash, out, trunk)
+        info = json.loads((out / "dspark.json").read_text())
+        self.assertEqual(info["config"], pg.DSPARK_V41_FLASH)
+
+    def test_geometry_a_trunk_folder_with_no_gguf_is_refused_with_words(self):
+        """An empty --trunk folder: the worded refusal, not a bare IndexError (NIT-3 - the step-1 fix turned the old
+        TypeError into that, still unworded)."""
+        trunk = self.dir / "empty-trunk"
+        trunk.mkdir()
+        dflash = write_dflash(self.dir / "plain3.gguf", synthetic_dflash())
+        with self.assertRaises(SystemExit) as cm:
+            conv.convert(dflash, self.dir / "dspark-trunk3", trunk)
+        self.assertIn("holds no .gguf", str(cm.exception))
 
     def test_bin_is_drafter_packs_layout(self):
         """dspark.bin: the plain tensors sorted, then each role's experts back to back, 256-byte alignment between

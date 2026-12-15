@@ -456,6 +456,32 @@ class Config(unittest.TestCase):
         p, c = self.write(args())                                     # (NVIDIA: as before)
         self.assertNotIn("--ssd-cache", c["args"])
 
+    def test_dspark_none_when_the_pack_has_a_drafter(self):
+        """write_config_ds4's drafting line (the speed calibration's first half, saguaro.py:9448): a pack whose
+        tensors.txt carries the drafter's 't mtp.' lines - the 1214 dflash drafter's pack is one (pack_gguf.py's
+        drafter path writes the mtp.* tensors that way, tools/ds4/pack_gguf.py:645-654) - gets --dspark none:
+        the stock config runs --dspark none until the speed calibration finds that drafting pays here.  A pack
+        with no drafter gets no --dspark at all (the engine's own default).  The 1214 identity (model=
+        DS4_1214) rides the same line: the config's model_name / installer.quant are 1214's."""
+        pc = {"gpus": [{"index": i} for i in range(3)]}
+        pack = self.root / "maya-ds4"
+        pack.mkdir()
+        (pack / "tensors.txt").write_text("file 0 m-00001-of-00006.gguf\nt mtp.0.attn.wq_a.weight BF16 0 0 2 1\n")
+        p = maya.write_config_ds4(args(), pc, {"lib_dirs": []}, pack, 131072, Path("/models"), Path("/m/DS"),
+                                  model=maya.DS4_1214)
+        c = json.loads(p.read_text())
+        a = c["args"]
+        self.assertEqual(a.count("--dspark"), 1)
+        self.assertEqual(a[a.index("--dspark") + 1], "none")
+        self.assertEqual(c["model_name"], maya.DS4_1214_MODEL_NAME)
+        self.assertEqual(c["installer"]["quant"], maya.DS4_1214)
+        plain = self.root / "maya-ds4-nod"
+        plain.mkdir()
+        (plain / "tensors.txt").write_text("file 0 m-00001-of-00006.gguf\nt layers.0.attn.wq_a.weight BF16 0 0 2 1\n")
+        p.unlink()                                                # (no config before: the second start's own)
+        p = maya.write_config_ds4(args(), pc, {"lib_dirs": []}, plain, 131072, Path("/models"), Path("/m/DS"))
+        self.assertNotIn("--dspark", json.loads(p.read_text())["args"])
+
 
 class ExpertParallel(unittest.TestCase):
     """SAGUARO_DS4_EP - the setup writes it (and SAGUARO_DS4_EP_PAIRS for the cards it chooses) where the engine's
@@ -2124,6 +2150,30 @@ class Drafting(unittest.TestCase):
         c = json.loads(p.read_text())
         self.assertEqual(c["args"][-2:], ["--dflash", "/m/d.bin"])
         self.assertEqual(c["installer"]["draft"], "dflash2")
+        self.assertFalse(maya.needs_speed_calibration(c))
+
+    def test_1214_config_enters_the_speed_calibration(self):
+        """The measure path is family-based and model-blind (PLAN-ds4-dspark-1214-cal's item 2 - whether
+        write_config_ds4's --drafting measure path handles the 1214 drafter): a 1214 config - installer.quant
+        DeepSeek-V4.1-Flash-1214, its pack's 't mtp.' lines, the live box's --parallel 4 - needs the speed
+        calibration like any DeepSeek's (the --parallel gate is MiniMax's alone, needs_speed_calibration), and
+        speed_calibration() dispatches it to speed_calibration_ds4, which measures --dspark none vs on through
+        CDS.run and keeps the faster (CDS.with_dspark)."""
+        pack = self.dir / "maya-ds4"
+        pack.mkdir()
+        (pack / "tensors.txt").write_text("file 0 m-00001-of-00006.gguf\nt mtp.0.attn.wq_a.weight BF16 0 0 2 1\n")
+        cfg = {"exe": "/m/build/saguaro-ds4",
+               "args": ["--pack", str(pack), "--dspark", "none", "--parallel", "4"],
+               "installer": {"family": "deepseek", "quant": maya.DS4_1214}}
+        p = self.write(cfg)
+        self.assertTrue(maya.needs_speed_calibration(json.loads(p.read_text())))
+        with patch.object(maya, "speed_calibration_ds4", return_value=True) as sc:
+            self.assertTrue(maya.speed_calibration(p))
+        self.assertTrue(sc.called)
+        self.assertEqual(sc.call_args[0][0], p)
+        # (once a calibration is recorded - the faster kept - a start does not measure by itself)
+        c = json.loads(p.read_text())
+        c["installer"]["speed_calibration"] = {"kept": "dspark"}
         self.assertFalse(maya.needs_speed_calibration(c))
 
 

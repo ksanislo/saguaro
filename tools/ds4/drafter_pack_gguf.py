@@ -139,7 +139,11 @@ def geometry(g: pg.Gguf, trunk: pathlib.Path | None) -> dict:
     if own:
         return own
     if trunk is not None:
-        tg = pg.Gguf(next(sorted(trunk.glob("*.gguf"))))
+        cands = sorted(trunk.glob("*.gguf"))
+        if not cands:
+            raise SystemExit("%s: the trunk folder holds no .gguf file - --trunk wants the folder that holds the "
+                             "trunk's shards" % trunk)
+        tg = pg.Gguf(cands[0])
         a = tg.kv.get("general.architecture")
         geo = {"dspark_block_size": tg.kv.get("%s.dspark.block_size" % a, 0),
                "dspark_noise_token_id": tg.kv.get("%s.dspark.noise_token_id" % a, 0),

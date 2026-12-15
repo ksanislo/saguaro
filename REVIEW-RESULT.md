@@ -1,125 +1,206 @@
-# REVIEW-RESULT-sm61-grp-sm75-optin - review of `saguaro/q1-sm61-grp-sm75-optin` (SAGUARO_SM61_EXPERT_GRP_SM75, the T4 opt-in)
+# REVIEW-RESULT.md - second pass: MERGE-WITH-NITS
 
-**VERDICT: MERGE-WITH-NITS**
+**MERGE-WITH-NITS.** Reviewed `git diff aaf9e5805a68cb598fca0620db7a5a79ad56b708..HEAD` (12 commits: the coder's
+five - `dfaaa63a95` geometry chain + `--trunk` fix, `8523bf0d1a` measure-path tests, `b2211a408a` drafter_vram.py,
+`f364a3a096` the arms tool, `6902973c0a` the REPORT - then the first review's `55be43b917` (FIX-FIRST: HIGH-1,
+MEDIUM-1, NIT-1/2/3), then the five fix commits `b3012f4bf0` / `0ce1cc2606` / `adafceb3b3` / `8a6c71ddde` /
+`a7fcdf3c7b` and `ce27fed42d` (FIX-REPORT.md); 11 files, +1438/-4) read-only against PLAN/REPORT/FIX-REPORT.
+**All five first-pass findings are fixed and verified below**; what remains is three doc-level NITs, none touching
+behaviour. Read-only: no code edited; REVIEW-RESULT.md the only file written (force-added past the shared
+`info/exclude` that names it - `REVIEW-RESULT.md`, line 42 - the house way). CPU only, inside the worktree: no
+GPU, no engine, no CUDA/HIP binary, no `nvidia-smi` load (the one module that shells out ran with the
+`scratch/bin/nvidia-smi` stub on PATH), `TMPDIR=scratch` on every run, nothing outside the repo touched.
 
-Reviewed `git diff aaf9e5805a68cb598fca0620db7a5a79ad56b708..HEAD` (int-1310d, 5 commits: e12da6441d the switch +
-precedence, b94e8720d1 the parity test on sm_75, fc76348097 the switch table + repeatable list, 5f60012041 the
-SETTINGS.md row, 1203e0f871 the REPORT) against PLAN-sm61-grp-sm75-optin.md and REPORT-sm61-grp-sm75-optin.md.
-Eight files, +282/-24. No code was edited by this review; the only command that touched the tree was the one
-plan-named CPU test below. No GPU of any kind was touched (no CUDA/HIP binary, no engine, no nvidia-smi load).
+## 1. The five first-pass findings - all fixed, each re-verified against the tree
 
-## Findings
+**HIGH-1 (arm tool parsed stdout lines that never reach engine.log) - FIXED, `b3012f4bf0`.** The fix is correct
+and I re-verified every regex against the real engine format strings, character for character:
 
-### Nits (do not block the merge)
+* `serve/server.py:1804-1805` starts the engine `stdout=subprocess.PIPE, stderr=self.log`; `_pump`
+  (`:2011-2033`) consumes the stdout in-process (VRAM lines to `_vram_line`, `:2042-2052`; DONE/DP routed,
+  `:2056-2106`) and never writes it to the log - the fact `burst_edit_ab.py`'s commit `15c1fa1148` (verified an
+  ancestor of the base) records. What the log holds is the engine's stderr.
+* `SERVE_RE` (`tools/card_tests/dspark1214_arms.py:72-73`) matches the single path's serve line
+  (`src/ds4/ds4_main.cpp:2571-2576`: "saguaro ds4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms
+  (%.1f tok/s), %lld generated in %.0f ms (%.2f tok/s); CPU lane ...") - groups 4/5 are generated/decode-ms, as
+  `parse_facts` reads them (`:149-151`).
+* `REQ_RE` (`:74-76`) matches the multi path's per-request line (`ds4_main.cpp:2925-2931`: "request %lld: prompt
+  ... %lld generated in %.0f ms (%.2f tok/s, %zu conversations running; drafts %lld of %lld kept, DSpark %lld of
+  %lld)") - groups 5/6/8/9/10/11 are generated/decode-ms/accepted/offered/ds_kept/ds_offered, exactly what
+  `parse_facts` takes (`:158-166`). The request line carries the drafts split unconditionally (even 0 of 0), so
+  the `none` arm on the multi path still serves.
+* `KEPT_RE` (`:77`) matches the single path's kept line (`ds4_main.cpp:2579`, emitted only when `d_off > 0`);
+  its "kept (DSpark" shape cannot also match the multi request line's "kept, DSpark", and `parse_facts` `continue`s
+  after REQ_RE - no double count. `CAP_RE` (`:78`) matches `ds4_model.cu:9593-9595` ("DSpark block %d: %d of its
+  %d experts' slots in VRAM, at most %d", emitted per mtp block only when `DRAFT_VRAM` is set - absence handled,
+  `caps` stays empty). `CPU_LANE_RE` (`:79`) matches `ds4_main.cpp:2584-2586` (single path, `SAGUARO_DS4_DRAFT_VRAM`
+  set). `NO_DRAFTER` (`:80`) is contained in the refusal (`ds4_main.cpp:5627-5629`), which the engine emits only
+  for `--dspark on` (`dspark_on_asked`), matching grade's on-only gate (`dspark1214_arms.py:274-277`).
+* No false positives across the engine's other stderr lines: the prompt-lookup line ("prompt lookup: ...") and the
+  paused line ("request %lld paused ...") match neither SERVE_RE ("serve: prompt") nor REQ_RE ("serve: request").
+* The natural-stop gate is the HTTP answers' `finish_reason` (`cardrun.answer_of`, `cardrun.py:378-384`, taken at
+  `dspark1214_arms.py:252`) plus `served >= len(answers)` (`:188`); `read_log_settled` (`:119-128`) covers the
+  stdout-then-stderr race (the engine's `fflush(stdout)` DONE precedes the stderr line, so the HTTP reply can land
+  first) with a bounded 10 s wait, then grades what is there. The drafter's VRAM bytes come from `GET /metrics`'
+  `gpu_map` (`vram_from_metrics` `:94-106`, `metrics_vram` `:109-116`, fetched before `srv.stop()` at `:253-255`) -
+  the server's own copy of the panel: `serve/server.py:6641` returns `"gpu_map": self._gpu_map(cards)` and
+  `serve/gpu_map.py:142-144`'s `view` entries carry `dev`/`total`/`free`/`drafter`, the four keys the tool reads;
+  `gpu_map` is None for an engine without VRAM lines and a dead `/metrics` degrades to no figure - never a gate
+  (`:115-116`).
+* The tests were re-pinned on real-shaped logs (`tools/card_tests/test_dspark1214_arms.py:25-48`: stderr-only
+  `single_log`/`parallel_log`, the unnatural stop through `finish_reason` `:99-100`, the VRAM check as
+  `vram_from_metrics` over a metrics dict `:109-117`, a new no-draft-lines case for the `none` arm `:82-89`) -
+  16 OK re-run by me.
 
-1. **The sm75-mma branch's one-shot "took" line can fire when the branch yields to grp** -
-   `engines/qfn/src/kernels/cuda/iq_kernels.cu:6399`: `if (sm75_mma_fits(L, s) && !grp_wins)` evaluates
-   `sm75_mma_fits(L, s)` first, and the query emits its one-shot `saguaro sm75-mma:` note inside the call
-   (`iq_kernels.cu:4754` -> `sm75_mma_note`, `iq_kernels.cu:4730`), the line the code itself documents as "the card
-   test's proof it ran" (`iq_kernels.cu:4727-4729`). So with `SAGUARO_SM75_EXPERT_MMA=1` and both grp switches on
-   on a 7.5+ card, the note prints although the branch yields and no mma kernel runs - a card test gating on that
-   line would wrongly conclude mma took. Fix: `if (!grp_wins && sm75_mma_fits(L, s))` - short-circuits, and is
-   behavior-identical whenever `grp_wins` is false (everywhere today). Same family as the report's disclosed open
-   question 1 (`native_expert_sm75_mma_takes`, `iq_kernels.cu:6356`, does not consult the precedence); worth fixing
-   together with it if the manager's `iq_multi_parity _sm75_mma` arm ever runs under the A/B's switch config.
+**MEDIUM-1 (the OFF baseline loaded the drafter) - FIXED, `adafceb3b3`.** `--drafting-list` defaults to `none,on`
+(`dspark1214_arms.py:305-309`). The engine does tell the two apart - `ds4_main.cpp:5386-5391`: `spec = v != "off";
+o.dspark = v != "none";   // none: not even loaded` - so `none` is the plan's "without it" and the calibration's own
+baseline (`tools/calibrate_ds4.py:111`: the two arms are ("none", "none", "without drafting") and ("dspark", "on",
+"DSpark")). The distinction is disclosed in the tool's docstring (`:37-41`), the help text (`:306-309`) and REPORT
+§4's bullet; `off` still runs when the list carries it.
 
-### Observations (no action owed; recorded for the record)
+**NIT-1 (grade() ignored --drafting-list) - FIXED, `0ce1cc2606`.** `grade` (`dspark1214_arms.py:258-298`) walks
+every mode of the list per parallel count: the `on` arm carries the drafting gates (`:274-279`), every other mode
+the "offered no DSpark drafts" gate named with its own mode (`:280-282`), the first mode is the baseline each of
+the rest is compared against (`:283-297`), and a single-mode run prints each arm's line on its own (`:286-289`).
+Missing arms still fail (`:269-270`). Tests: the `none,on` pair grades PASS
+(`test_dspark1214_arms.py:176-183`), a longer `none,off,on` list grades every arm (`:185-194`), a missing arm still
+fails (`:196-199`).
 
-1. **On a 7.5 card the parity test's tolerance cases pass even if the grp kernel never ran.** The dump arm's
-   reference is what the card answers with the switches off (`sm61_expert_grp_parity.cpp:333-334`; on a T4 that is
-   KQL - `kql_bits()`' Turing default 3, `iq_kernels.cu:4404-4421`), and if the check arm's precedence were broken
-   the check arm would run KQL too and match the reference bitwise - rel L1 0, under the 3e-2 bound
-   (`sm61_expert_grp_parity.cpp:243`). So the test exercises the kernel's numerics on T4 (it would catch a kernel
-   bug given working dispatch, and the bitwise arms pin the declined shape/type) but cannot by itself prove the
-   switch took effect there; the report correctly places that proof in the manager's A/B log-line check
-   (REPORT §5.2: both log lines, the KQL/V2K lines going quiet). The property is inherent to the two-arm design
-   and equally true on the P40 - not a regression of this diff. A positive assertion (the check arm's stderr
-   carrying `saguaro sm61-expert-grp:`, or at least one tolerance case with rel L1 > 0) would make the 7.5 arm
-   self-proving; the manager's §5.1 settling pair is the real gate either way.
-2. **Log-line timing shifts when the first switch is explicitly on.** With `SAGUARO_SM61_EXPERT_GRP=1`, the
-   `saguaro sm61-expert-grp:` line can now print on the first `native_expert_grouped` call of any type, because
-   `sm61_grp_precedence` reads the switch on every call (`iq_kernels.cu:6390` -> `sm61_expert_grp.cuh:240`),
-   where at base the read happened only when a covered-type `launch_gu`/`launch_down` head ran
-   (`iq_kernels.cu:5027`, `iq_kernels.cu:5121`). Informational only - the documented meaning ("the engine says
-   ... when the switch is read on", the `SAGUARO_SM61_EXPERT_GRP` row of `docs/SETTINGS.md`) still holds, and
-   with the default off nothing prints on any card, so the feature-OFF clause is untouched.
+**NIT-2 (the report's DRAFT_VRAM spelling) - FIXED, `8a6c71ddde`.** Report-only. Verified: `saguaro_env`
+(`include/maya/platform/saguaro_env.hpp:10-12`) prepends `SAGUARO_` and reads nothing else, and the read at
+`ds4_model.cu:8807` is `saguaro_env("DS4_DRAFT_VRAM")` - only the prefixed spelling is live, as REPORT §1's row now
+says; the engine's comment at `:8799` ("or DS4_DRAFT_VRAM") is not what the read takes, and the row says so. The
+duplicated `getenv` at `ds4_main.cpp:2583` is pre-existing dead code (both halves read the same prefixed name) -
+correctly left alone.
 
-## What was verified (with the evidence)
+**NIT-3 (the empty-trunk crash was unworded) - FIXED, `a7fcdf3c7b`.** `geometry()`'s trunk path now checks the glob
+and raises a worded `SystemExit` naming the folder (`tools/ds4/drafter_pack_gguf.py:142-145`: "the trunk folder holds
+no .gguf file - --trunk wants the folder that holds the trunk's shards"), the module's own refusal shape (as
+`convert()`'s architecture check at `:160-162`). Test: `test_drafter_pack_gguf.py`'s
+`test_geometry_a_trunk_folder_with_no_gguf_is_refused_with_words` - 14 OK re-run by me.
 
-1. **Correctness of the precedence** - `sm61_grp_precedence` (`sm61_expert_grp.cuh:239-246`) is exactly the
-   launch's own guard set (`sm61_grp_launch`, `sm61_expert_grp.cuh:250-251`: GRP on, `n_embd == kGeoN`,
-   `n_ff == kGeoFF`, no tail, `kGeoN == 2048`, `cc_ok`, `down_off % 16 == 0`) plus dev class 3 (7.5 with the
-   switch) and both halves' types in {8, 12, 13, 14} - the same set as the kernel's `if constexpr` instantiation
-   (`iq_kernels.cu:5027`, `iq_kernels.cu:5121`) and the kernel's four type branches (`sm61_expert_grp.cuh:82`
-   Q6_K, `:108` Q8_0, `:128` Q4_K, `:150` Q5_K). Wherever the predicate is true the launch is guaranteed to take
-   the whole call; no path yields a branch and then declines the kernel. Uncovered types (Q5_1 7 among them) keep
-   the paths below, as documented. The predicate is false before any device query when either switch is off
-   (`sm61_expert_grp.cuh:240-241`).
-2. **The four yielding branches are the complete set on sm_75** - S26 (types 21/20, `iq_kernels.cu:6372`),
-   sm75-mma (`:6399`, gated), KQL (`:6426`, gated), v2k (`:6487`, gated), fused_gu / LDS / AMD gu (types
-   16-23/29/42, `:6543-6600`), fused SwiGLU (`:6555`, gated), expdec gu (types 16/17/18/21/22, `:4267-4269`),
-   expdec down (`!kQwen4` + 20/42, `:4271-4273`), down_ws (n_ff 640 + d 20/42 + cc 6.x, `:5424-5438`), LDS/AMD
-   down (d 20/23/42), trellis down (144/146) - none meets a covered layout (2048/512, types 8/12/13/14). Turing's
-   exp mode (4; `sm75_down_em` 4->0 past 30 groups, `:6295-6304`) routes covered types to `launch_gu` /
-   `launch_down`, whose heads try the grp kernel first (`:5027`, `:5121`). The report's "no gate was needed
-   elsewhere" claim holds.
-3. **Feature OFF is byte-identical** - with either switch unset: `grp_wins` false (`iq_kernels.cu:6390-6393`),
-   the four `&& !grp_wins` gates are pure conjunctions (`:6399`, `:6426`, `:6487`, `:6555`), and
-   `sm61_grp_cc_ok()` == (class >= 2) (`sm61_expert_grp.cuh:227-229`) equals the base's `per_dev == 2` because
-   class 3 requires the switch (`:221`); HIP returns 1 as before (`:210-211`). The parity test's dump arm is
-   unchanged and the card gate widens only on 7.5 (`sm61_expert_grp_parity.cpp:346-350`) - the intended feature.
-   The T4 defaults table (`nv_defaults.cpp`) and the test's case structure are untouched (not in the diff).
-4. **A P40 keeps today's precedence** - dev class 2, never 3 (`sm61_expert_grp.cuh:222`: class 3 requires
-   maj 7 / mnr 5), so `grp_wins` is false on 6.1 whatever the switch says; the switch is routing-inert there
-   (its log line when explicitly set is the only observable difference - disclosed, REPORT §4).
-5. **Locks, threads, stdout** - no new locks and no nested acquisition anywhere in the diff. The two switch reads
-   are C++11 magic statics (single thread-safe initialization, `sm61_expert_grp.cuh:184-193`, `:197-206`); the new
-   stderr line follows the sibling's one-shot pattern, so no interleaving regression. `sm61_grp_dev_class`'s
-   per-device cache (`:208-226`) is the same lock-free shape as `gu_swiglu_on` (`iq_kernels.cu:5072-5096`) and
-   `sm75_mma_device` (`:4711-4724`) - a benign same-value race at worst - and the switch is read once per process,
-   so the cached class cannot go stale under it (report open question 6).
-6. **Generated files** - `serve/qfn_engine.py` untouched (last changed at the base, 0c561f79cf; not in the diff),
-   so no `tools/saguaro/extract_qfn_engine.py` run was owed, as the report says. `serve/env_switches.py` carries
-   the one generated addition (`:1772`); I ran `tools/gen_env_switch_table.py --check` myself: rc 0, and the table
-   is 1896 switches, sorted in file, the scan picking the new `std::getenv` up (`tools/gen_env_switch_table.py:22-23`).
-   `tools/test_repeatable_switches.py:647` classifies the new read NEUTRAL beside its sibling - consistent with the
-   module's definition (level 1 neither forces nor inerts a card-routing switch; the sibling is NEUTRAL too) and
-   with the read regex (`:29`). I did not re-run that module (not a plan-named module); the classification checks
-   out by reading.
-7. **Tests exercise the change** - the ctest check arm's ENVIRONMENT carries both switches
-   (`engines/qfn/CMakeLists.txt:1523`), verified in the generated
-   `scratch/build-sm75-optin/qfn/CTestTestfile.cmake:257-260` (fixture pair, SKIP_RETURN_CODE 77 and TIMEOUT 300
-   unchanged). The test sets both switches before the first kernel call (`sm61_expert_grp_parity.cpp:331-334`)
-   and the bitwise arms stay bitwise on a T4 through the declined shape (2560, `:368`) and uncovered type (42/42,
-   `:369`) - both fail the precedence and `sm61_grp_launch` declines them too, so both arms run the same per-entry
-   kernels; fb-1B (`:393-416`) keeps exercising the kernel's byte-copy path (the in-kernel base check,
-   `sm61_expert_grp.cuh:58-66`). `SAGUARO_Q6K_EXPERTS=ON` in the build
-   (`scratch/build-sm75-optin/qfn/CMakeCache.txt:989`), so the type-14 instance is compiled and tested
-   (`sm61_expert_grp_parity.cpp:358-362`). I ran one plan-named CPU test directly:
-   `ctest --test-dir scratch/build-sm75-optin/qfn -R "^nv_defaults_test$"` - passed (0.00 s), confirming the T4
-   defaults table the plan says stays is intact. The coder's full CPU-subset run (174 one at a time: 172 passed,
-   `pool_cores_test` and `pool_tasks_test` failing, `scratch/ctest-cpu-results.txt:101,104`) is on record; both
-   link only `strata_kernels_cpu`, built solely from `src/kernels/cpu/*` which the diff does not touch, and the
-   failures are host topology / timing on this 2-NUMA box - attributed to the host, and I concur; the report's
-   open question 5 (base confirmation) is the right follow-up.
-8. **Build** - `scratch/build-sm75-optin.log` ends `[202/202] Linking CXX executable saguaro-qfn` with 275 warning
-   lines, all at pre-existing spots: zero in `sm61_expert_grp.cuh`, and none in the edited `iq_kernels.cu` region
-   (the qwen4-copy warnings sit at 3828/3939/3956/4107/4190/5675/6056 - baseline lines, log lines 1880-2006,
-   2112). Both geo copies compiled (`iq_kernels.cu.o`, `iq_kernels_qwen4.cu.o`, log lines 1879, 2010). The
-   sub-build log has 25 warning lines, zero in `sm61_expert_grp_parity.cpp`
-   (`scratch/build-sm75-optin-tests.log:171,517` - the parity object and link are clean).
-9. **No paths outside the repo, no secrets** - the eight files reference only repo-relative paths; the CMake test
-   uses `${CMAKE_CURRENT_BINARY_DIR}`; no credentials or tokens anywhere; the report's cmake line uses `$PWD`
-   (the worktree's own path) and the system nvcc.
-10. **Commits** - five, each touching exactly the files the report's table names (checked with `git show --stat`);
-    no Co-Authored-By / Assisted-by / session trailers (`git log --format=%B | grep`: none); working tree clean;
-    REPORT tracked, PLAN and REVIEW-BRIEF untracked per the house convention.
+**Not fixed, with reasons I accept:** `tools/card_tests/dflash_vs_mtp.py:89-113` carries the same latent
+stdout-parsing defect HIGH-1 names - I verified it is untouched by this diff (0 commits in the range) and is an
+ancestor of the base, so it is pre-existing and out of scope; FIX-REPORT's deferral to the manager is the right
+call.
 
-## GPU owed to the manager (nothing run here)
+## 2. The rest of the diff re-verified (the first review's sound findings, spot-checked again)
 
-Unchanged from REPORT §5, and none of it was run by this review: the settling parity pair on the T4 and the P40
-(it has never run on any card), the plan's A/B with the two log lines and the KQL/V2K lines going quiet, the KL
-confirmation flow, the 116 GPU tests (`scratch/ctest-gpu-final.txt`, dispatch-adjacent first), and the carried-over
-sm_61-target and HIP compiles. With Nit 1 in mind: if the `iq_multi_parity _sm75_mma` arm is run with the grp
-switches on, its `takes()` query and the dispatch will disagree (report open question 1) - fix Nit 1 and the query
-together before trusting that arm's proof lines under the A/B config.
+* **Geometry chain (step 1):** `DSPARK_V41_FLASH` is the plan's numbers (`tools/ds4/pack_gguf.py:222-224`: block 5,
+  noise 128799, markov rank 256, 128 experts top 3, target layers 37-39); the engine reads the six keys at
+  `ds4_model.cu:614-616` and treats `d_block` 0 + no `mtp.0.attn.wq_a` as the drafter not loaded (`:618-620`);
+  `dspark_fill` fills what the trunk lacks from the drafter's `.json` (`pack_gguf.py:240-249`); the drafter's
+  tensors ride `tensors.txt` as `t mtp.*` lines (`pack_gguf.py:645-654`, `:684-689`) - the line
+  `tools/calibrate_ds4.py:70-79`'s `has_drafter` reads. The three `geometry()` tests (trunk's keys taken, the file's
+  own winning, an incomplete trunk falling back) and the two `dspark_fill` seam tests pin every seam; the
+  `--trunk` fix itself (`sorted(...)[0]`, `drafter_pack_gguf.py:142`) is on a path that crashed before (TypeError
+  on `next(list)`), so no behaviour that worked has changed.
+* **Measure path (step 2):** model-blind end to end - `write_config_ds4` writes `--dspark none` when
+  `CDS.has_drafter` sees the pack's `t mtp.` lines (`saguaro.py:9448-9449`); `needs_speed_calibration:6463-6476`
+  gates deepseek/minimax on `has_drafter` + no recorded calibration, the `--parallel` gate being MiniMax's alone,
+  so the live box's `--parallel 4` 1214 config still measures; `speed_calibration:6505-6506` dispatches deepseek to
+  `speed_calibration_ds4:6626` -> `CDS.run` (the two arms none vs on, `calibrate_ds4.py:111`); `set_up_ds4`
+  (`saguaro.py:9619-9631`) converts 1214's dflash GGUF into the model folder's own `dspark/` and names the pack's
+  `--drafter` explicitly. The two new tests (`test_setup_ds4.py`'s `test_dspark_none_when_the_pack_has_a_drafter`
+  and `test_1214_config_enters_the_speed_calibration`) pin the line and the dispatch; 128 OK re-run with the
+  nvidia-smi stubbed.
+* **drafter_vram.py (step 3):** the split matches the engine's placement - per-block cap `min(n_exp, cap)`
+  (`drafter_vram.py:63-70` vs `ds4_model.cu`'s `vram_cap`, `:8796-8798`), experts read from the pack file, the rest
+  dense; markov 132.6 MB (2 x 129280 x 256 x 2 B BF16) and fc 83.6 MB (15360 x 5120 x 1.0625 B Q8_0) check out
+  against the map report's shapes. 4 OK re-run.
+* **The arms tool's concurrency and hygiene:** `ThreadPoolExecutor(max_workers=par)` over stateless `cardrun.ask`
+  HTTP calls (`dspark1214_arms.py:250-251`) - no shared mutable state, no locks, no nested acquire; `pool.map`
+  keeps reply order so the pairs' answer agreement compares like for like. Each arm gets its own out folder, log and
+  mark (`cardrun.py:206-249`, `:456-476`), so no cross-arm log contamination; `srv.stop()` in `finally` (`:254-255`)
+  and `CardServer.stop()`'s port-owner cleanup (`cardrun.py:497-520`) cover a dead arm. `set_arm_args` (`:83-91`)
+  mirrors the repo's own `set_arg` convention (`saguaro.py:5963-5968`), and repo-managed writes keep a single
+  `--dspark` (`with_dspark` removes all before appending, `calibrate_ds4.py:61-67`; `write_config_ds4` writes it
+  once), so the first-occurrence replace cannot desync from the engine's last-occurrence-wins parse on a real
+  config.
+
+## 3. Cross-cutting checks (the brief's list)
+
+* **Feature OFF unchanged:** the only production change in the whole diff is `drafter_pack_gguf.py`'s `geometry()`
+  - a converter tool, opt-in, on a path that crashed (TypeError) before step 1; the manager's real path (no
+  `--trunk`) takes the file's own keys or the fallback, unchanged. No engine, serve or saguaro.py change; the two
+  new tools are opt-in card-run tools. `git diff --stat` over `serve/ src/ include/ engines/` is empty.
+* **Generated files:** `serve/qfn_engine.py` and every generated file are out of the diff - the rule is honoured
+  (nothing to regenerate).
+* **Locks / threads / stdout interleaving:** see §2 - no new locks, the executor shares no mutable state, and the
+  tool reads only the engine's stderr (the log) and the server's own `/metrics`; the engine's stdout never reaches
+  the log and the tool no longer pretends otherwise.
+* **Tests that really exercise the change:** yes - the arm tool's parsers are pinned on logs shaped like the real
+  ones (re-verified against the C++ format strings above), the grade's gates on recorded facts, the geometry at
+  every seam, the measure path's line and dispatch. The one thing no CPU test can pin is the live engine's exact
+  output on the box - which is what the manager's arm run measures.
+* **No paths outside the repo, no secrets:** the diff adds no absolute path (grep over added lines for /data, /tmp,
+  /opt, /home, /Users: none); the only `api_key` mentions are docstring prose ("no api_key"); the tools read the
+  run config and write only under `--out` (default `scratch/...`, gitignored).
+* **Commit hygiene:** 12 commits, one per step/fix/report, no `Co-Authored-By` / `Assisted-by` / session trailers
+  (checked); `git status` clean; PLAN untracked past the shared exclude (`info/exclude:1348`), REPORT /
+  REVIEW-RESULT / FIX-REPORT force-added past the exclude that names them (`:28`, `:42`, `:43`, `:1349`),
+  `scratch/` gitignored (`.gitignore:22`).
+
+## 4. Tests re-run (CPU only, one module at a time, `TMPDIR=scratch`)
+
+The plan names no test modules (REPORT's Disclosed says so), so I ran the modules the diff touches, as the coder
+did - every count matches FIX-REPORT exactly:
+
+| module | result |
+|---|---|
+| `python tools/card_tests/test_dspark1214_arms.py -v` | **Ran 16 tests, OK** |
+| `python -m unittest tools.test_drafter_pack_gguf` | **Ran 14 tests, OK** |
+| `python -m unittest tools.test_ds4_drafter` | **Ran 13 tests, OK** |
+| `PATH=scratch/bin:... python -m unittest tools.test_setup_ds4` (nvidia-smi stubbed) | **Ran 128 tests, OK** |
+| `python -m unittest tools.test_drafter_vram` | **Ran 4 tests, OK** |
+| `python tools/card_tests/dspark1214_arms.py --help` | rc 0 |
+| `python -m py_compile` on all eight changed Python files | clean |
+
+(Python is `/opt/llm/saguaro/.venv/bin/python`; the report ran `python3` - same tree, same results.)
+
+## 5. Findings
+
+**HIGH / MEDIUM: none.** All five first-pass findings are fixed (§1).
+
+**NIT-1** `tools/card_tests/dspark1214_arms.py:192` - `tok_s`'s docstring still says "from the arm's DONE totals";
+after HIGH-1's fix the totals come from the serve/request stderr lines and the DONE lines are not parsed at all.
+Doc-only, in the very function whose data source changed - worth the one-word fix whenever the file is next open.
+
+**NIT-2** `tools/test_drafter_vram.py` ends without a trailing newline (the diff's "\ No newline at end of file").
+Cosmetic.
+
+**NIT-3** `REPORT-ds4-dspark-1214-cal.md`'s "Tests run" table still carries the pre-fix counts (13 for
+`test_drafter_pack_gguf`, 12 for `test_dspark1214_arms`) while HEAD's modules run 14 and 16; FIX-REPORT.md carries
+the updated counts, so the pair reconciles - but the REPORT's §3/§4 prose was updated by the fix commits while its
+table was not, so a reader of the REPORT alone sees stale numbers. Doc-only.
+
+## 6. GPU owed to the manager (none run here; the FIX-REPORT's list, re-stated)
+
+1. The real conversion: `python tools/ds4/drafter_pack_gguf.py --dflash <the real dflash gguf> --list` (expect 0
+   UNMAPPED), then the real conversion + pack (setup's `ds4_1214_drafter_step` does both).
+2. The embed/head order confirmation: `python tools/ds4/dspark_ref.py --dump <dump> --shards <1017 drafter shards>
+   --pack <the pack> --head` - settles the `markov_w1`/`markov_w2` pair (REPORT open question 1; a scramble would
+   show first in the arms' OFF/ON answer agreement).
+3. The exact VRAM budget: `python tools/ds4/drafter_vram.py --dspark <model>/dspark/dspark.json --vram-cap 32`.
+4. **The six arms** (UNBLOCKED - HIGH-1 fixed, baseline decided): `./tools/card_tests/dspark1214_arms.py <config>
+   --port 8091 --draft-env SAGUARO_DS4_DRAFT_VRAM=32 SAGUARO_DS4_DRAFT_COST=1` - 1/2/4 chats x none/on, then the
+   same without `--draft-env`; the acceptance / tok-s / drafter-VRAM / CPU-lane figures per arm are the plan's
+   -28 %-vs-1017 answer. The speed calibration (`./saguaro.sh --config <cfg> --speed-calibration`) measures the
+   solo none-vs-on figure.
+5. The optional A/Bs: `SAGUARO_DS4_MARKOV_Q8=1`, `SAGUARO_DS4_DRAFT_DEV`/`SAGUARO_DS4_DRAFT_GPU`,
+   `SAGUARO_DS4_ROUND_LOG`.
+6. The standing CUDA sm_75 build precondition (this branch changes no engine source either).
+
+## Disclosed
+
+* Second-pass review: the first pass (`55be43b917`, FIX-FIRST) is part of the diff and its five findings are the
+  ones fixed by `b3012f4bf0` / `0ce1cc2606` / `adafceb3b3` / `8a6c71ddde` / `a7fcdf3c7b`; I re-verified each fix
+  against the tree (§1) rather than taking FIX-REPORT's word, and re-ran every module the diff touches (§4).
+* No GPU test run or needed: the geometry, the measure path and the log parsing are CPU-side facts; every card-side
+  figure is bounded in the reports and turned into a tool or a manager item (§6). No engine, no CUDA/HIP binary, no
+  `nvidia-smi` load (stubbed), no server started.
+* Worked unattended: no questions asked; relative paths only; no `cd`, no `git stash`, no `git add -A`, no
+  sub-agents; scratch files (none needed beyond the test runs' own `TMPDIR=scratch` temp dirs) under `scratch/`.
+* REVIEW-RESULT.md the only file written and committed (named path, force-added past the shared `info/exclude` that
+  names it - the `55be43b917` precedent); no attribution lines.
