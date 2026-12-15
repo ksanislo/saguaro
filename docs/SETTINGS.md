@@ -2777,6 +2777,20 @@ read-beside family, the NUMA keys, ...) plus the two below.
 | `SAGUARO_MMQ_KQ` | 1 (the engine's default since PA9; the setup writes it) | the K-quant MMQ prompt kernels - the Flash-Next section's row |
 | `SAGUARO_Q8_PACKED` | on with Strix Halo (gfx1151, the engine's arch defaults) and Pascal (its Q8_0 kernel), off elsewhere | `1`: the packed Q8_0 decode copy (gfx1151: +2.3 % decode); `0`: decode reads the GGUF layout - the same tokens (Pascal keeps its packed kernel either way) |
 
+**The Infinity Cache (MALL) residency policy** (`SAGUARO_RDNA_MALL`, opt-in - load hints only, the tokens never change).
+Idea from scoria (MIT, (c) 2026 WeiZheng Huang): on RDNA a normal weight load allocates in the MALL (the 96 MB Infinity
+Cache on gfx1100, 64 MB on gfx1201), so a token's main weight stream evicts the small data the next verify step reads
+again; a non-temporal load (`slc dlc`) streams past the MALL and leaves it alone. `1` makes the engine's main weight
+streams read non-temporal - the BF16 dense projections (`bf16_f32_mmvf` family), the S27 expert kernels the
+`SAGUARO_EXPERT_V2K` path runs, and the ncols = 1 Q8_0 / IQ4_NL / Q4_0 / Q5_0 MMVQ - while the hot set keeps normal
+loads and stays cached across the verify steps: the MTP drafter's dense tensors and the DMTP draft head (marked at
+load), the router, the norms and the MTP K/V window (kernels the policy never touches). gfx11 / gfx12 only; on any
+other card, and in every CUDA / gfx906 / Metal build, the switch does nothing. The engine says
+`saguaro rdna-mall: ACTIVE` on stderr at start when it is on - the card test's marker. The streams not wired yet (the
+multi-column MMVQ family, the Split / per-entry experts, S26) and the Qwen4 hot set's size against the 64 MB MALL are
+in `REPORT-rdna-mall-residency.md`; `tools/hip/mall_bench.hip` (scoria's bench, ported) shows the cache effect on the
+card. The DS4 engine's own equivalent for its EXL3 decode kernels is `SAGUARO_DS4_EXL3_NT` above.
+
 ## Ling-3.2-air (saguaro-ling)
 
 Engine `saguaro-ling` (`src/ling`), run and set up per [LING.md](LING.md). The elastic knobs go in the config's

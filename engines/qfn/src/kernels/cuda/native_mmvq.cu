@@ -31,6 +31,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/mmvq_il_table.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/rdna_mall.hpp"   // SAGUARO_RDNA_MALL: the MALL residency policy's load helpers (nt_w)
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/compiled_geo.hpp"
 #include "s26_tsum.cuh"
@@ -722,11 +723,12 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
 // Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
 // as the pinned CUDA dot does; a signed-integer code substitution would differ.
 __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
-                                             const Q81Block* __restrict__ x, int iqs) {
+                                             const Q81Block* __restrict__ x, int iqs, bool nt_w = false) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int v = load_int_b2(w->qs, iqs + i);
+        // SAGUARO_RDNA_MALL: nt_w - the weight's code words read non-temporal (the policy's main stream)
+        const int v = rdna_mall::ld_b2pair((const uint16_t*) w->qs + 2 * (iqs + i), nt_w);
         const int vi0 = (v >> 0) & 0x0f0f0f0f;
         const int vi1 = (v >> 4) & 0x0f0f0f0f;
         sumi = STRATA_DP4A(vi0, reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
@@ -738,12 +740,13 @@ __device__ __forceinline__ float small_q8_dot(const Q40Block* __restrict__ w,
 }
 
 __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
-                                             const Q81Block* __restrict__ x, int iqs) {
+                                             const Q81Block* __restrict__ x, int iqs, bool nt_w = false) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int vl = load_int_b2(w->qs, iqs + i);
-        const int vh = load_int_b2(w->qh, 0) >> (4 * (iqs + i));
+        // SAGUARO_RDNA_MALL: nt_w - the weight's code words read non-temporal (the policy's main stream)
+        const int vl = rdna_mall::ld_b2pair((const uint16_t*) w->qs + 2 * (iqs + i), nt_w);
+        const int vh = rdna_mall::ld_b2pair((const uint16_t*) w->qh, nt_w) >> (4 * (iqs + i));
         int vi0 = (vl >> 0) & 0x0f0f0f0f;
         vi0 |= (vh << 4) & 0x00000010;
         vi0 |= (vh << 11) & 0x00001000;
@@ -763,11 +766,12 @@ __device__ __forceinline__ float small_q8_dot(const Q50Block* __restrict__ w,
 }
 
 __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
-                                             const Q81Block* __restrict__ x, int iqs) {
+                                             const Q81Block* __restrict__ x, int iqs, bool nt_w = false) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int v = load_int_b2(w->qs, iqs + i);
+        // SAGUARO_RDNA_MALL: nt_w - the weight's code words read non-temporal (the policy's main stream)
+        const int v = rdna_mall::ld_b2pair((const uint16_t*) w->qs + 2 * (iqs + i), nt_w);
         const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
         sumi = STRATA_DP4A(v, u, sumi);
     }
@@ -777,12 +781,13 @@ __device__ __forceinline__ float small_q8_dot(const Q80Block* __restrict__ w,
 }
 
 __device__ __forceinline__ float small_q8_dot(const IQ4NLBlock* __restrict__ w,
-                                             const Q81Block* __restrict__ x, int iqs) {
+                                             const Q81Block* __restrict__ x, int iqs, bool nt_w = false) {
     const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const int2 v = iq4_table_lookup(load_int_b2(w->qs, iqs + i));
+        // SAGUARO_RDNA_MALL: nt_w - the weight's code words read non-temporal (the policy's main stream)
+        const int2 v = iq4_table_lookup(rdna_mall::ld_b2pair((const uint16_t*) w->qs + 2 * (iqs + i), nt_w));
         sumi = STRATA_DP4A(v.x, q8[i], sumi);
         sumi = STRATA_DP4A(v.y, q8[i + 4], sumi);
     }
@@ -796,7 +801,7 @@ template<typename Weight, int Qi, bool SmallK>
 __launch_bounds__(WARPS * WARP, 1)
 __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
                                          const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) {
+                                         float* __restrict__ y, int n_in, int n_out, int nt_w = 0) {
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -810,7 +815,7 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                tmp[i] += small_q8_dot(w + block, x + kbx, kqs);
+                tmp[i] += small_q8_dot(w + block, x + kbx, kqs, nt_w != 0);   // nt_w: SAGUARO_RDNA_MALL's weight stream
             }
         }
     }
@@ -1954,12 +1959,13 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* w = static_cast<const Weight*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    const int nt_w = rdna_mall::nt_arg(weights);   // SAGUARO_RDNA_MALL: off for a hot-set pointer (the drafter's, the dflash head's)
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_small_mmvq_kernel<Weight, Qi, true><<<grid_pad_apply(blocks), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_small_mmvq_kernel<Weight, Qi, true><<<grid_pad_apply(blocks), threads, 0, s>>>(w, x, y, n_in, n_out, nt_w);
     } else {
-        native_small_mmvq_kernel<Weight, Qi, false><<<grid_pad_apply(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out);
+        native_small_mmvq_kernel<Weight, Qi, false><<<grid_pad_apply(unsigned(n_out)), threads, 0, s>>>(w, x, y, n_in, n_out, nt_w);
     }
     launch_check();
 }

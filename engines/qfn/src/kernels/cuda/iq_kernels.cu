@@ -10,6 +10,7 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/rdna_mall.hpp"   // SAGUARO_RDNA_MALL: the MALL residency policy's load helpers (nt_w)
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/sm75_mma.hpp"   // the INT8 tensor-core decode experts' shared arithmetic (SAGUARO_SM75_EXPERT_MMA)
 #include "strata/kernels/lane_xor.hpp"
@@ -1304,13 +1305,15 @@ template<> struct Split<42> {   // Q2_0
 template<int TY> struct S27;
 template<> struct S27<12> {   // Q4_K
     struct W { int v[2]; uint16_t aux[2]; half2 dm; };
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    // nt_w (SAGUARO_RDNA_MALL): the weight's code words read non-temporal (the policy's main expert stream); the
+    // block's scales and d stay on the plain loads (a few bytes a block, and k_scale_min is shared with other callers)
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, bool nt_w = false) {
         const block_q4_K* b = (const block_q4_K*) vbq + kbx;
         W r;
         const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
         const int* q4 = (const int*) (b->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-        r.v[0] = q4[0];
-        r.v[1] = q4[4];
+        r.v[0] = rdna_mall::ld_i32(q4, nt_w);
+        r.v[1] = rdna_mall::ld_i32(q4 + 4, nt_w);
         k_scale_min(b->scales, bq8_offset, r.aux);
         r.dm = b->dm;
         return r;
@@ -1334,16 +1337,16 @@ template<> struct S27<12> {   // Q4_K
 };
 template<> struct S27<13> {   // Q5_K
     struct W { int vl[2]; int vh[2]; uint16_t aux[2]; half2 dm; };
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, bool nt_w = false) {   // nt_w: see S27<12>
         const block_q5_K* b = (const block_q5_K*) vbq + kbx;
         W r;
         const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
         const int* ql = (const int*) (b->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
         const int* qh = (const int*) (b->qh + 4 * ((iqs / 2) % 4));
-        r.vl[0] = ql[0];
-        r.vl[1] = ql[4];
-        r.vh[0] = qh[0] >> bq8_offset;
-        r.vh[1] = qh[4] >> bq8_offset;
+        r.vl[0] = rdna_mall::ld_i32(ql, nt_w);
+        r.vl[1] = rdna_mall::ld_i32(ql + 4, nt_w);
+        r.vh[0] = rdna_mall::ld_i32(qh, nt_w) >> bq8_offset;
+        r.vh[1] = rdna_mall::ld_i32(qh + 4, nt_w) >> bq8_offset;
         k_scale_min(b->scales, bq8_offset, r.aux);
         r.dm = b->dm;
         return r;
@@ -1367,12 +1370,12 @@ template<> struct S27<13> {   // Q5_K
 };
 template<> struct S27<7> {   // Q5_1
     struct W { int vl[VDR_Q5_1]; int qh; half2 dm; };
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, bool nt_w = false) {   // nt_w: see S27<12>
         const block_q5_1* b = (const block_q5_1*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int i = 0; i < VDR_Q5_1; ++i) r.vl[i] = get_int_b4(b->qs, iqs + i);
-        r.qh = get_int_b4(b->qh, 0);
+        for (int i = 0; i < VDR_Q5_1; ++i) r.vl[i] = rdna_mall::ld_i32((const int*) b->qs + iqs + i, nt_w);
+        r.qh = rdna_mall::ld_i32((const int*) b->qh, nt_w);
         r.dm = b->dm;
         return r;
     }
@@ -1404,11 +1407,11 @@ template<> struct S27<7> {   // Q5_1
 };
 template<> struct S27<8> {   // Q8_0
     struct W { int q[VDR_Q8_0]; float d; };
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, bool nt_w = false) {   // nt_w: see S27<12>
         const block_q8_0* b = (const block_q8_0*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int i = 0; i < VDR_Q8_0; ++i) r.q[i] = get_int_b2(b->qs, iqs + i);
+        for (int i = 0; i < VDR_Q8_0; ++i) r.q[i] = rdna_mall::ld_b2pair((const uint16_t*) b->qs + 2 * (iqs + i), nt_w);
         r.d = __half2float(b->d);
         return r;
     }
@@ -1422,13 +1425,13 @@ template<> struct S27<8> {   // Q8_0
 };
 template<> struct S27<14> {   // Q6_K: vec_dot_q6_K_q8_1 split at its q8_1 reads (Qwen4-35B-A3B UD-Q4_K_XL downs 16-39)
     struct W { int vl, vh; int8_t sc[QR6_K]; float d; };
-    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, bool nt_w = false) {   // nt_w: see S27<12>
         const block_q6_K* b = (const block_q6_K*) vbq + kbx;
         const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
         const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
         W r;
-        r.vl = get_int_b2(b->ql, iqs);
-        r.vh = get_int_b2(b->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
+        r.vl = rdna_mall::ld_b2pair((const uint16_t*) b->ql + 2 * iqs, nt_w);
+        r.vh = rdna_mall::ld_b2pair((const uint16_t*) b->qh + 2 * ((QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)), nt_w) >> vh_shift;
 #pragma unroll
         for (int i = 0; i < QR6_K; ++i) r.sc[i] = b->scales[scale_offset + 4 * i];
         r.d = __half2float(b->d);
@@ -4029,7 +4032,7 @@ __global__ void __launch_bounds__(NT) s27_gu_kernel(const unsigned long long* __
                                                     const int32_t* __restrict__ n_groups,
                                                     const int32_t* __restrict__ ent_tok,
                                                     const block_q8_1* __restrict__ xq, NativeExpertLayout L,
-                                                    float* __restrict__ gate, float* __restrict__ up) {
+                                                    float* __restrict__ gate, float* __restrict__ up, int nt_w) {
     static_assert(NT == 256 || (NT == 512 && kGuNt512Type<TG>), "s27_gu_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     using F = Fmt<TG>;
     using S = S27<TG>;
@@ -4081,7 +4084,7 @@ __global__ void __launch_bounds__(NT) s27_gu_kernel(const unsigned long long* __
             const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
             typename S::W w[RPW];
 #pragma unroll
-            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs);
+            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs, nt_w != 0);   // nt_w: SAGUARO_RDNA_MALL's weight stream
 #pragma unroll
             for (int q = 0; q < RPW; ++q)
 #pragma unroll
@@ -4122,7 +4125,7 @@ __global__ void __launch_bounds__(NT) s27_down_kernel(const unsigned long long* 
                                                       const int32_t* __restrict__ n_groups,
                                                       const int32_t* __restrict__ ent_dst,
                                                       const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                      float* __restrict__ out) {
+                                                      float* __restrict__ out, int nt_w) {
     static_assert(NT == 256 || (NT == 512 && kGuNt512Type<TD>), "s27_down_kernel: NT = 512 is for the K-quant and Q8_0 formats");
     using F = Fmt<TD>;
     using S = S27<TD>;
@@ -4167,7 +4170,7 @@ __global__ void __launch_bounds__(NT) s27_down_kernel(const unsigned long long* 
             const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
             typename S::W w[RPW];
 #pragma unroll
-            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs);
+            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs, nt_w != 0);   // nt_w: SAGUARO_RDNA_MALL's weight stream
 #pragma unroll
             for (int q = 0; q < RPW; ++q)
 #pragma unroll
@@ -4202,7 +4205,8 @@ __global__ void __launch_bounds__(NT) s27_down_kernel(const unsigned long long* 
 template<int TG, int TD, bool LX, int RG, int RD, bool TS>
 void s27_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
-                const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
+                const block_q8_1* X, float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh,
+                int mall_nt = 0) {   // mall_nt: SAGUARO_RDNA_MALL's weight-stream flag for the kernels below
     // SAGUARO_GU_NT512 (the port): the commit's gate per half - n_embd 2048 and a K-quant / Q8_0 type (a Q5_1 down
     // is not in its gate and keeps the 256-thread kernel); NT = 512 spreads the same rows over 16 warps,
     // bit-identical.  The grids' x are exact: n_ff % 32 == 0 is checked at the entry and n_embd is 2048 here.
@@ -4210,36 +4214,36 @@ void s27_launch(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
     if (nt) {
         if constexpr (kGuNt512Type<TG>) {
             const dim3 g((unsigned) (2 * L.n_ff / ((512 / 32) * RG)), (unsigned) cap_groups);
-            s27_gu_kernel<TG, LX, RG, TS, 512><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            s27_gu_kernel<TG, LX, RG, TS, 512><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
         } else {
             const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * RG)), (unsigned) cap_groups);
-            s27_gu_kernel<TG, LX, RG, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            s27_gu_kernel<TG, LX, RG, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
         }
     } else {
         const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * RG)), (unsigned) cap_groups);
-        s27_gu_kernel<TG, LX, RG, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        s27_gu_kernel<TG, LX, RG, TS><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
     }
     s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
     if (nt) {
         if constexpr (kGuNt512Type<TD>) {
             const dim3 g((unsigned) (L.n_embd / ((512 / 32) * RD)), (unsigned) cap_groups);
-            s27_down_kernel<TD, LX, RD, TS, 512><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            s27_down_kernel<TD, LX, RD, TS, 512><<<g, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, mall_nt);
         } else {
             const dim3 gd((unsigned) (L.n_embd / (8 * RD)), (unsigned) cap_groups);
-            s27_down_kernel<TD, LX, RD, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            s27_down_kernel<TD, LX, RD, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, mall_nt);
         }
     } else {
         const dim3 gd((unsigned) (L.n_embd / (8 * RD)), (unsigned) cap_groups);
-        s27_down_kernel<TD, LX, RD, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        s27_down_kernel<TD, LX, RD, TS><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, mall_nt);
     }
 }
 template<int TG, int TD>
 void s27_launch_ts(bool ts, const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
                    const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                    const int32_t* ent_dst, const int32_t* ent_tok, const block_q8_1* X, float* gate, float* up, float* h,
-                   block_q8_1* hq, float* out, long long nh) {
-    if (ts) s27_launch<TG, TD, true, 4, 4, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
-    else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh);
+                   block_q8_1* hq, float* out, long long nh, int mall_nt = 0) {
+    if (ts) s27_launch<TG, TD, true, 4, 4, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh, mall_nt);
+    else s27_launch<TG, TD, true, 4, 4, false>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh, mall_nt);
 }
 
 // ---- EXPDEC launch: knobs, shapes, rows per block
@@ -6516,18 +6520,21 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == kGeoN && L.n_ff == kGeoFF) || q36geo)) {
         static const bool ts = [] { const char* v = std::getenv("SAGUARO_TSUM"); return v && v[0] == '1'; }();
         const long long nh = (long long) cap_entries * L.n_ff;
-#define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
+        // SAGUARO_RDNA_MALL: the expert stream is a main weight stream - non-temporal when the policy is on (the
+        // drafter's Q2_0 experts never reach here: V2K's gate is Q4_K / Q5_K gate-up only)
+        const int mall_nt = rdna_mall::on() ? 1 : 0;
+#define STRATA_V2K(G, D) s27_launch_ts<G, D>(ts, L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh, mall_nt)
         if (q36geo) {
             // the gate/up of the V2K path (4 rows per warp, the chunk's activations in LDS) + SwiGLU/q8_1, and the old down kernel:
             // for n_ff 512 the new down kernel measured slower (15.1 vs 13.4 us per layer on gfx1201, R9700)
             if (gu_nt512()) {   // SAGUARO_GU_NT512 (the port): q36geo's n_embd is 2048 and Q4_K / Q5_K are in the commit's gate; its down takes launch_down's own NT = 512 branch
                 const dim3 g5((unsigned) (2 * L.n_ff / (16 * 4)), (unsigned) cap_groups);
-                if (L.gu_type == 12) s27_gu_kernel<12, true, 4, false, 512><<<g5, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-                else s27_gu_kernel<13, true, 4, false, 512><<<g5, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                if (L.gu_type == 12) s27_gu_kernel<12, true, 4, false, 512><<<g5, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
+                else s27_gu_kernel<13, true, 4, false, 512><<<g5, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
             } else {
                 const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * 4)), (unsigned) cap_groups);
-                if (L.gu_type == 12) s27_gu_kernel<12, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-                else s27_gu_kernel<13, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                if (L.gu_type == 12) s27_gu_kernel<12, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
+                else s27_gu_kernel<13, true, 4, false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, mall_nt);
             }
             s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
             const int dr = (!g_old_kernels && !g_no_sub16_gu) ? dn_sub_rows(13) : 8;   // Qwen4's FF 512: the 8-lane rows

@@ -82,6 +82,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/core/slot_sizing.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/rdna_mall.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -3857,6 +3858,18 @@ int main(int argc, char** argv) {
                 }
             }
             strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu);
+            // SAGUARO_RDNA_MALL (PLAN-rdna-mall-residency, the idea from scoria): the MALL residency policy - the main
+            // weight streams read non-temporal, the drafter / router / norms / K/V-window hot set keeps normal loads.
+            // Resolved here, before any engine code reads it; the ACTIVE line is the card test's marker.
+            strata::kernels::rdna_mall::init(ad.gcnArchName);
+            if (strata::kernels::rdna_mall::env_requested()) {
+                if (strata::kernels::rdna_mall::on())
+                    std::fprintf(stderr, "saguaro rdna-mall: ACTIVE (%s: SAGUARO_RDNA_MALL=1 - the main weight streams "
+                                         "read non-temporal, the hot set keeps normal loads)\n", ad.gcnArchName);
+                else
+                    std::fprintf(stderr, "saguaro rdna-mall: SAGUARO_RDNA_MALL=1 has no effect here (%s is not a "
+                                         "gfx11 / gfx12 card)\n", ad.gcnArchName);
+            }
 #if defined(_WIN32)
             const bool win_host = true;
 #else

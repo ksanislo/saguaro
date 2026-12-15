@@ -1,144 +1,171 @@
-# REVIEW-RESULT - rdna-followup (git diff aaf9e5805a..HEAD, 3 commits)
+# REVIEW-RESULT - rdna-mall-residency (SAGUARO_RDNA_MALL)
 
-**Verdict: MERGE-WITH-NITS** - no correctness bug found in the two code commits; the findings below are
-test-hardening and cosmetic items, none blocking. The new kernel (gemm_wmma_gfx12_128x256) has never executed
-anywhere (no ROCm on this host); its first run is REPORT §4 arm 2 (the manager's) - that is disclosed, not hidden.
+**Verdict: MERGE-WITH-NITS**
 
-Scope reviewed: `git diff aaf9e5805a68cb598fca0620db7a5a79ad56b708..HEAD` (131c18ae76 step 1, ce3704ed54 step 2,
-3e621c5c59 step 3's report) against PLAN-rdna-followup.md and REPORT-rdna-followup.md. Re-ran the CPU-only checks
-one at a time (no GPU, no engine, nothing outside the worktree): tools/gen_env_switch_table.py --check rc 0;
-tools/test_repeatable_switches.py 5 OK; scratch/gfx12_tile_check.cpp rebuilt and run - OK (grouped-order bijection,
-LDS coverage, compute reads, result store, slab/barrier counts); scratch/kql_pick_check.cpp rebuilt and run - OK;
-scratch/macro_check.cpp rebuilt and run - rc 0; g++ -std=c++20 -fsyntax-only on scratch/hdr_check.cpp and
-hdr_check2.cpp - rc 0. The plan names no CPU test module; the HIP targets (hip_prefill_wmma_gemm_parity,
-iq_multi_parity) are owed on the build box and listed under "GPU tests left to the manager" below.
+Reviewed `git diff aaf9e5805a..HEAD` (c69efec76d steps 1-2, a63406506f step 3, d5214de7a3 step 4; 11 files,
++571/-86) read-only against PLAN-rdna-mall-residency.md and REPORT-rdna-mall-residency.md. No correctness bug;
+the feature-OFF path is byte-identical; no new locks/threads; the generated switch table is current; the bench
+port is faithful; rdna-followup's code is untouched; no out-of-repo paths, no secrets. Two NITs (neither blocks
+the merge) and four INFOs below. I ran the CPU-only checks one at a time (all pass) and independently exercised
+the new header's host side under g++; I ran nothing that touches a GPU.
 
-## Findings
+---
 
-### Medium
+## Findings by severity
 
-1. **The parity test cannot tell "the new kernel ran" from "it never launched"** -
-   engines/qfn/tests/hip/prefill_wmma_gemm_parity.cpp:437-463. The six k_big_shapes go through run_gemm_case,
-   which returns Skipped (not Failed) when strata_wmma_gemm_f16/bf16 returns false (prefill_wmma_gemm_parity.cpp:170-174).
-   On a gfx12 card every big shape meets the new kernel's gates (T >= 64, N >= 1024, K % 64 == 0 -
-   wmma_gemm.cu:472), so the only way a big shape is Skipped on gfx12 is the launch itself failing
-   (`hipGetLastError() != hipSuccess`, wmma_gemm.cu:474) - yet the test exits 0 on that (the small grid keeps
-   passed_count > 0; the zero-passed guard at :489 only catches all-skipped). The per-shape line
-   ("big T=...: N passed, M skipped", :460-462) exposes it to a human, and REPORT §4 arm 2's bar says the six
-   shapes must run through the 128 x 256 kernel, so the manager would see "0 passed, 4 skipped" - but the binary
-   should fail outright: on a gfx11/gfx12 card (the arch check at :284-289 already distinguishes), a Skipped big
-   shape is a launch failure, not a decline. Also means a build missing SAGUARO_WMMA_GFX12 silently falls back to
-   64x64_4w and the shapes still "pass". Suggested fix (a few lines): in the big-shape loop, count a Skipped big
-   shape as a failure when the card is gfx11/gfx12 WMMA-capable. Not FIX-FIRST: the fallback is safe (the kernel
-   returns false, the caller falls to hipBLASLt - no garbage), and the run process covers detection.
+### NIT 1 - no committed test exercises the change; the host logic was proven only in a throwaway scratch program
 
-### Nits
+The plan names no test module, and the change is GPU-behaviour-only (load hints), so the real exercise is the
+card test (REPORT section 6, the manager's). But the brief asks specifically about "tests that really exercise
+the change", and no committed test imports or exercises `engines/qfn/include/strata/kernels/rdna_mall.hpp`. The
+coder exercised the header's host side in `scratch/mall_hdr_check.cpp` / `scratch/mall_hdr_dbg.cpp` (REPORT
+section 5), which are uncommitted and gone from this worktree.
 
-2. **Stale rationale comment in the parity test** - prefill_wmma_gemm_parity.cpp:34-37 says "For K <= 80 ... the
-   integer numerator cannot exceed 80 * 64 = 5120 ... max 20.0". The new shapes run K up to 256: the numerator
-   reaches 256 * 64 = 16384 (plus the beta=1 pre-fill), still < 2^24, so exactness in fp32 in any k order still
-   holds and the 4-ULP bar is conservative - but the comment should say K <= 256 / 16384 to stay true.
+I reproduced the check independently: `scratch/review_mall_host.cpp` (g++ -std=c++17, host side only - the device
+helpers are guarded out under `#if defined(__CUDA_ARCH__) || defined(__HIPCC__)` at rdna_mall.hpp:97) compiles and
+passes all six cases - the arch gate (`arch_ok` rdna_mall.hpp:67 true for gfx1201/gfx1200/gfx1100/gfx1151-with-
+suffix, false for gfx906/gfx90a/sm_90/null), default-off, the registry (`mark_hot`/`hot`, null ignored), on-path
+(`nt_arg` = 1 for a main-stream pointer, 0 for a hot-set pointer after `init("gfx1201")` with the env set), the
+gfx906 refusal, and env-unset-off. So the host logic is correct; it is just not under a committed test.
 
-3. **The device query runs even with every switch off** - engines/qfn/src/program/generate.cpp:5198-5201:
-   cudaGetDevice + cudaGetDeviceProperties execute at block entry before any of the three switch checks, so an
-   all-off run (the common one) pays a startup query the window-router pattern (generate.cpp:5161-5162) avoids by
-   querying lazily inside its ACTIVE branch. Harmless (host-side, no output, the context exists after the weight
-   load at :5107), but it is new work on the off path; moving the query into the first branch that needs it would
-   make "a switch left off stays silent" literally true down to the query.
+This matches the house pattern (the SAGUARO_BURST_WIDE include-only precedent, verify_kernels.hpp:46, and the
+int-1310c / ds4-stock-config-parity runs), so it is not a blocker - but a one-case CPU test of `init`/`arch_ok`/
+`nt_arg`/`mark_hot` would put the policy's host side under CI the way the rest of the tree's switch logic is.
 
-4. **On Turing the KQL line prints with the switch unset** - kql_bits() defaults to 3 on sm_75 (iq_kernels.cu:4404-4421),
-   so generate.cpp:5214-5215's line fires on default Turing runs ("ACTIVE - SAGUARO_KQL=3, ..."). That is the
-   path's real default (it runs there since K1), not a bug, but REPORT §1 step 1's "a switch left off stays silent"
-   reads differently on a T4 box, where unset is not off. Worth one sentence in the report so the manager is not
-   surprised by the line on a control arm there.
+### NIT 2 - the MTP drafter's own draft head is not marked hot; the REPORT's "through the registry" line overstates it
 
-5. **The WMMA ACTIVE line over-claims bf16 coverage** - generate.cpp:5309-5313 says "the prompt path's FP16 / BF16
-   dense GEMMs take wmma_gemm's kernels", but the bf16 route additionally requires SAGUARO_WMMA_BF16 unset-or-on
-   and ldx == 0 (gemm.cu:1384-1387), and the f16 route first offers SAGUARO_PF_GEMM (gemm.cu:1526). The line is a
-   summary, and the on-but-not-taken / KL-gate framing carries the caveat, but with SAGUARO_WMMA_BF16=0 set the
-   line would name a dtype the run does not take.
+`mark_hot` is called in exactly two places: mtp.cpp:410/411 and :452/453 (the `dense_ + t.off` / `dense4_ + off`
+tensor bases, both load branches) and dmtp.cpp:561 (the DMTP draft head, in `bind`). The MTP drafter's *own*
+draft head - `dhead_`, the row-subset copy built at mtp.cpp:1015/1041/1049 - is **not** marked, and neither is
+the main head it falls back to (`head_->weights()`, mtp.cpp:1541).
 
-6. **SAGUARO_KQL outside 0..3 gets a misleading reason** - generate.cpp:5273-5280: with e.g. SAGUARO_KQL=4 (neither
-   bit set) the not-taken line says "no layer's gate/up or down is one of the family's" when the truth is "the bits
-   select neither half". kql_bits() passes the env value through (iq_kernels.cu:4409); unrealistic input, cosmetic.
+Why this is a nit and not a bug: the draft-head logits call (mtp.cpp:1541 `native_mmvq(...)`) reaches the wired
+`small_mmvq` only when the head type is one of the four wired formats **and** `ncols == 1` (native_mmvq.cu:1954
+routes `ncols > 1` to the unwired `launch_multi`; only `ncols == 1` hits `native_small_mmvq_kernel` at :1966/1968).
+In the stock configuration the head is Q6_K, which dispatches to the unwired `native_q6_k_mmvq` (native_mmvq.cu:3377)
+and stays normal regardless of the registry; and a multi-token draft window (`ncols = T > 1`) also stays normal via
+`launch_multi`. The one configuration where the draft head would stream non-temporal is `--mtp-q4 head` (which
+re-quantises `dhead_` to Q4_0, mtp.cpp:300, so `native_mmvq` type 2 -> `native_q4_0_mmvq` -> wired `small_mmvq`)
+**and** a single-token window (`ncols = 1`) - a degenerate, opt-in case, and performance-only (the tokens are
+still byte-identical; the Q4_0 head is ~71 MB and does not fit the 64 MB MALL anyway).
 
-## Checks that passed (the brief's list, item by item)
+The REPORT section 3 line "the drafter's / DMTP head's ncols = 1 calls stay normal through the registry" is
+accurate for the DMTP head (marked, dmtp.cpp:561) but reads as if it also covers the MTP `dhead_`, which is not
+in the registry. Worth a one-line clarification in the REPORT; no code change is owed for correctness.
 
-- **Correctness of the new kernel (wmma_gemm.cu:359-448)**: a line-for-line port of pfg::kernel_bk64
-  (wmma_gemm.cu:600-680) with the three documented deltas - the gfx12 result rows via wmma_out_row (8 * hi + e,
-  wmma_gemm.cu:91-96, the rdna_wmma.hpp / qsa_select.cu mapping), traits::frag / traits::mma instead of pfg's
-  gfx11 intrinsics (the new frag helpers at wmma_gemm.cu:105-111 / 138-144 are pfg::frag / bfrag's two-uint4
-  pattern), and int64 T / N with ternary row clamps (kernel_bk64's min() clamps, :614-619) plus stride K instead
-  of ldx / ldw. Independently re-derived: the grouped block order is a bijection for whole and partial tiles
-  (scratch harness, plus my own read of :381-386); the 256-thread loads cover sA rows 0..127 and sB rows 0..255
-  x cols 0..63 exactly once (:392-405); the compute reads map wave (wm, wn) to A rows 64*wm.. and B rows 64*wn..
-  with ar / br = ... + l16 exactly as the card-proven 64x64_4w kernel's fragment reads (:283-296 - 16 contiguous
-  values of one row per lane, the same layout the existing kernels and the parity bar carry); the store covers
-  each of the 128 x 256 outputs exactly once with the n < N / m < T masks (:432-445), so padding columns and end
-  guards stay untouched (the test's guard checks, :180-209). Barrier structure: 2 per slab after the first, the
-  next slab staged in 12 named uint4 registers that never touch LDS - no read-after-write / write-after-read race
-  (:410-428). Alignment: LDK64 = 72 gives 144 B rows (9 x 16 B), frag's two uint4 loads and the store's uint4
-  writes are 16 B aligned; the global loads are 16 B aligned under the K % 64 gate and the X / W base alignment
-  the existing 64x64_4w kernel's uint4 loads already assume (:262-266). Static LDS 55,296 B is within the 64 KiB
-  the tree's own budget pins (kKqlLdsBudget, iq_kernels.cu:4438; the tree already instantiates 56,320 B).
-- **Gating**: build (SAGUARO_WMMA_GFX12 from CMAKE_HIP_ARCHITECTURES, cmake/hip_backend.cmake:119; the body's
-  __gfx1200__ / __gfx1201__ guard, wmma_gemm.cu:363, makes a gfx11 pass compile it empty) and run
-  (strata_wmma_gfx12_device(), wmma_gemm.cu:66-81, the dispatch's own arch check's sibling, plus the shape gate)
-  - a failed launch returns false through hipGetLastError (the PF dispatch's convention, wmma_gemm.cu:920) so the
-  caller falls to hipBLASLt instead of returning garbage. wmma_gemm.cu is compiled for SAGUARO_ENABLE_HIP only
-  (CMakeLists.txt:1105-1107), and strata_wmma_gemm_status is defined exactly once per build (real section :504,
-  stub section :958-960; header wmma_gemm.h:61-65) - no ODR conflict.
-- **Feature OFF unchanged**: the new kernel is reachable only through strata_wmma_gemm_f16 / _bf16, which gemm.cu
-  calls only under SAGUARO_WMMA_GEMM set (gemm.cu:1383, 1523) - the dense path's bytes with the switch off are
-  identical to the base. The startup lines print only for an ON switch - the gates at generate.cpp:5214 (kql != 0),
-  5281 (grid_pad_on) and 5306 (the env reading); the off path's only addition is the device query (finding 3).
-  The kql_gu_type / kql_down_type factoring
-  (iq_kernels.cu:4616-4624) leaves kql_gu_fits / kql_down_fits' semantics byte-identical (the only in-tree caller,
-  native_expert_grouped's gate at :6441, sees the same predicate), and the type IDs check out against
-  ggml_type_name (gguf_reader.hpp:56-90: 7 Q5_1, 8 Q8_0, 12 Q4_K, 13 Q5_K - the line's family lists and the
-  report's UD-Q4_K_XL claim match). native_expert_kql_pick's why codes 1..5 are kql_gu_fits / kql_down_fits' own
-  gate order, and the had_block input mirrors verify.cpp:2599's `f.had_d ? f.had_block` setting
-  (generate.cpp:5223). The new KGX lines (iq_kernels.cu:7146-7147) resolve through kernel_geo.hpp:86-96's
-  dispatch for both shape copies (scratch/macro_check.cpp re-run rc 0; the functions sit outside the file's
-  anonymous namespaces at the same scope the entry points they serve use - iq_kernels.cu:6360-6384, the
-  internal-linkage call from native_expert_grouped at :6441 is the existing precedent).
-- **Locks / threads / stdout**: no new locks; the new code is startup-only, main-thread, before any graph capture
-  or worker spawn (generate.cpp:5191-5324, inside main after the weight load). All six lines go to stderr, the
-  window-router's own stream (generate.cpp:5170-5187) - no stdout interleaving. The atomic device caches the
-  dispatch touches (wmma_gemm.cu:66-83) are pre-existing.
-- **Generated file**: serve/qfn_engine.py is untouched by the diff - and it is the source ("This file is the
-  source: edit it directly", serve/qfn_engine.py:3), not a generator product of the edited C++; no generated file
-  changed, so the source + generator rule is vacuously satisfied. tools/gen_env_switch_table.py --check rc 0 and
-  tools/test_repeatable_switches.py 5 OK (re-run): no new switch names, the WMMA read site
-  (generate.cpp:5306-5307) mirrors gemm.cu:1383's reading exactly (set, non-empty, not '0').
-- **Tests exercise the change**: the parity test's k_big_shapes meet the new kernel's gates on gfx12 and fall
-  through to 64x64_4w on gfx11 (both routes, same 4-ULP bar); the device buffers grow to the new maxima and cover
-  them (prefill_wmma_gemm_parity.cpp:297-299: 256 x 256 X, 2048 x 256 W, 256 x (2048 + 16) + 64 Y - I checked
-  every big shape's X / W / Y footprint against these). The inputs stay exact binary fractions for K up to 256
-  (products multiples of 2^-8, numerator <= 16384 < 2^24, exact in fp32 in any k order), so the bar holds for the
-  new kernel's accumulation order - the finding 2 comment is stale, the math is not. Off-card, the index arithmetic
-  is the scratch harnesses (re-run, OK); the kernel body itself needs hipcc, which this host lacks - disclosed in
-  REPORT §2 / open question 1.
-- **No paths outside the repo, no secrets**: the diff contains no absolute path, credential or key (the only
-  /opt mentions are the report's own "no /opt/rocm" prose). Commits are per step with named files
-  (git add, never -A), no Co-Authored-By / Claude-Session / Assisted-by lines (grep clean), and serve/ is
-  untouched.
-- **Plan conformance**: step 1's three startup lines exist in the SAGUARO_ROUTE_WIN pattern (ACTIVE with what the
-  path takes, or on-but-not-taken with the reason; generate.cpp:5268 / 5288 / 5310 - the report's line numbers
-  check). Step 2's reading covers tile sizes, LDS use, bytes a block reads (32 -> 85 FLOP a byte), the gfx12 WMMA
-  layout verdict (correct, with the in-tree precedents), and the estimate (kernel_bk64's measured 38.0 -> 41.3
-  TFLOPS against tuned hipBLASLt's 25-27 on gfx1151, wmma_gemm.cu:595-598); the verdict "fixable, ~135 lines" is
-  under the ~300 bar and implemented. Occupancy (registers per wave) is the one item the report gestures at (12
-  staging registers, 8 waves) without a number - kernel_bk64's measured profile on gfx1151 is the evidence, and
-  the card A/B prices it; noted, not held against. Step 3's arms (REPORT §4) match the plan's arm list, carry the
-  ACTIVE-line bar per ON arm, and put the hipcc build check (arm 1) and every GPU item on the manager.
+---
 
-## GPU tests left to the manager (never run here - no ROCm on this host, per the run brief)
+## INFO (observations, no action owed)
 
-From REPORT §4, in its order: (1) the HIP builds - the gfx1201 and gfx1100;gfx1201 multi-arch strata-qfn targets
-and the test targets, -Wall -Wextra clean, no new warnings in generate.cpp / wmma_gemm.cu / iq_kernels.cu;
-(2) hip_prefill_wmma_gemm_parity on gfx1201 - gemm_wmma_gfx12_128x256's first execution anywhere (exit 0 not 77,
-the full grid AND the six big shapes through the new kernel, then SAGUARO_WMMA_PARITY_EXACT=1 for raw deltas;
-watch finding 1's skip case); (3) iq_multi_parity + the SAGUARO_KQ_SPLIT=1 variant; (4-6) the engine A/B arms -
-KQL =0 vs =3, GRID_PAD =0 vs =1 (greedy 8/8 IDENTICAL bars), WMMA =0 vs =1 (prompt tok/s + the KL gate,
-tools/qfn/kl.py), each ON arm's log showing its ACTIVE line.
+- **INFO A - the HIP and CUDA compiles are unverified on this box (disclosed).** No ROCm and no nvcc here, so the
+  engine's HIP build and a CUDA build of the touched sources are owed to the manager (REPORT section 6 item 1). The
+  C++ reads as compilable: default arguments on `__global__` kernels have pre-existing precedent in this very file
+  (`bf16_f32_mmvf_rows_kernel`'s `w_aux = nullptr, y_aux = nullptr, ldy_aux = 0` predate the change; the diff only
+  appends `int nt_w = 0`), the device-helper guards are consistent (rdna_mall.hpp:97 `__CUDA_ARCH__ || __HIPCC__`;
+  the `__ldcs` path further gated `__HIPCC__ && !SAGUARO_HIP_GFX906` at :104/:116/:128), and every launch site of
+  the three changed kernels passes the new argument (grepped - native_bf16.cu:252/253/259/260/263/264/337-343,
+  iq_kernels.cu:4087/4170/4217-4243/6489-6496, native_mmvq.cu:1966/1968). The host side compiles and runs under
+  g++ (NIT 1).
+
+- **INFO B - the uncovered streams are disclosed, not hidden.** The policy does not wire native_mmvq's per-format
+  and multi-column kernels, the Split / per-entry expert family (including Qwen4 q36geo's expert down,
+  `launch_down<13>`), or S26 (whose `NT=true` instantiation has never been compiled - confirmed dead: `STRATA_NT_LOAD`
+  at iq_kernels.cu:3656, and every `S26Split<21/20, ...>::load` call site passes `false` at iq_kernels.cu:3808/3900/
+  3922). REPORT open question 1 names each with its reason. A scope limit, not a defect.
+
+- **INFO C - `mark_hot` runs unconditionally, switch or no switch.** mtp.cpp:410/411/452/453 and dmtp.cpp:561 insert
+  into the static set at load even when `SAGUARO_RDNA_MALL` is unset. No observable effect (with the policy off,
+  `on()` is false so `nt_arg` returns 0 - rdna_mall.hpp:93), a one-time negligible load cost, and it matches the
+  existing lock-free `q8_packed_registry` pattern (native_mmvq.cu:2116), which is also populated unconditionally.
+  Noted for the record only.
+
+- **INFO D - the registry is write-once and never erased, so it is safer than the pattern it copies.** Unlike
+  `q8_packed_registry` (which has `erase()` calls at native_mmvq.cu:2394/2420/2449), `hot_set()` is only ever
+  inserted (rdna_mall.hpp:86) - marked at load, read-only at dispatch, no concurrent mutation. REPORT open question
+  6 already notes the set grows for the process lifetime (bounded by the model's tensor count).
+
+---
+
+## Verified correct (the brief's check items, with evidence)
+
+- **Feature OFF is byte-identical.** With the switch unset, `init` sets `state() = false` (rdna_mall.hpp:75), so
+  `on()` is false and `nt_arg` returns 0 for every pointer (:93); every wired kernel therefore runs `nt_w = 0`. Each
+  load helper then takes its plain-load path (`ld_i32`/`ld_b2pair`/`ld_u32`, rdna_mall.hpp:102/114/126), and the
+  multi-column bf16 kernel keeps its `__ldg` read-only path verbatim on the off branch (native_bf16.cu:107/113). The
+  substituted loads are value-identical to the ones they replace: `ld_i32(p)` == `p[i]` == `get_int_b4`
+  (iq_kernels.cu:58); `ld_b2pair((uint16_t*)p + 2i)` == `get_int_b2`/`load_int_b2` (iq_kernels.cu:52,
+  native_mmvq.cu:369) - the little-endian pair combine `x16[0] | (x16[1] << 16)` equals the single aligned int load
+  the NT path emits; checked for every S27 format (iq_kernels.cu:1305-1440) and all four `small_q8_dot` overloads
+  (native_mmvq.cu:723-790).
+
+- **Load hints only - ON is byte-identical too.** `__ldcs` maps to `__builtin_nontemporal_load` (include/maya/
+  hip_compat/intrinsics.hpp:199, force-included into every HIP source via cuda_runtime.h:182 + hip_backend.cmake's
+  `-include`); a cache hint does not change the value. The 4-byte alignment guard (rdna_mall.hpp:104/116/128) falls
+  back to the plain load on the addresses a 34-byte (Q4_0) / 110-byte (Q3_K) block stride misaligns, so no NT load is
+  ever issued on a misaligned address.
+
+- **Build-config safety.** CUDA: `init` is inside `#if defined(SAGUARO_USE_HIP)` (generate.cpp:3842/3862), so it is
+  never called and `state()` stays false; the helpers' `__ldcs` path is gated out and they plain-load. gfx906 compat:
+  `arch_ok` is false (gfx906 is in neither compiled list, gfx_arch.hpp:23/30) **and** the helpers are gated out by
+  `!defined(SAGUARO_HIP_GFX906)` - doubly off. Metal/SYCL: the device helpers are guarded out (rdna_mall.hpp:97);
+  only the host part (which compiles anywhere - pure `<unordered_set>`/`<getenv>` + the string-matching gfx_arch.hpp)
+  is built, and `nt_arg` is 0 because `init` never runs.
+
+- **Locks / threads / stdout.** No new lock. `hot_set()` and `state()` are function-local statics (magic-static
+  init), marked at load (single-threaded) and read at dispatch - the same lock-free shape as `q8_packed_registry`
+  (native_mmvq.cu:2116), and write-once (INFO D). `init` runs on the main thread at start, before any engine thread
+  (generate.cpp:3862, in the same HIP-arch block as `apply_arch_defaults`). The one new output is a single `fprintf`
+  to stderr - the `saguaro rdna-mall: ACTIVE (...)` marker and its refusal sibling (generate.cpp:3865-3870) - so no
+  stdout line-interleaving concern.
+
+- **Generated file.** `serve/qfn_engine.py` is **not** in the diff (untouched - the plan's engine change needed no
+  Python; `engines/qfn/serve/` does not exist in this tree). `serve/env_switches.py` is the regenerated table
+  (+`SAGUARO_RDNA_MALL`, one line) and `tools/gen_env_switch_table.py --check` is rc 0, so it matches the generator's
+  output from source. `tools/test_repeatable_switches.py` scans `engines/qfn/src` only (test_repeatable_switches.py:23/
+  771), so the include-only read is correctly invisible - the SAGUARO_BURST_WIDE precedent (verify_kernels.hpp:46),
+  confirmed: 5 tests OK.
+
+- **Bench port is faithful.** `tools/hip/mall_bench.hip`'s body is byte-identical to `ref/scoria-bench_mall_bench.hip`
+  from the `#include <hip/hip_runtime.h>` line down (diffed `tail -n +18` vs `tail -n +6`: identical); only the
+  header comment is new (credit, the two questions, scoria's gfx1100 numbers, the gfx1201 64 MB straddle note, the
+  build lines). Standalone, no CMake target, as the original.
+
+- **rdna-followup coordination honoured.** Every `iq_kernels.cu` hunk is confined to the S27 `load` traits
+  (1305-1440), `s27_gu_kernel`/`s27_down_kernel` (4032-4170), `s27_launch`/`s27_launch_ts` (4205-4246) and the
+  `native_expert_grouped` V2K branch (6479-6496). `kql_stage` (iq_kernels.cu:4446-4468), the grid_pad machinery and
+  the WMMA code are byte-identical (no hunk touches them).
+
+- **No out-of-repo paths, no secrets.** Scanned the full diff for `/home/`, `/Users/`, `/root/`, key/secret/token/
+  password/PRIVATE-key patterns: none. `git diff --check`: clean (no whitespace errors).
+
+- **CPU-only checks re-run here, one at a time, all pass** (matching REPORT section 5): `python3 -m unittest
+  tools.test_repeatable_switches` 5 OK; `python3 tools/test_settings_doc.py` 5 OK; `/opt/llm/saguaro/.venv/bin/python
+  serve/test_legacy_env_warn.py` 13 OK; `python3 tools/gen_env_switch_table.py --check` rc 0; `python3
+  tools/check_hip_compat.py` rc 0.
+
+- **Inventory citations spot-checked.** `STRATA_NT_LOAD` dead (iq_kernels.cu:3656; S26Split call sites :3808/3900/
+  3922 all pass `false`); `STRATA_Q8P_LOAD` (native_mmvq.cu:2048, a gfx12 default); `kql_stage`'s `__ldcs` staging
+  (iq_kernels.cu:4446-4468, off by default on RDNA); the `__ldcs` -> `__builtin_nontemporal_load` mapping
+  (intrinsics.hpp:199); the gfx11/gfx12 arch lists (gfx_arch.hpp:23/30). The SETTINGS.md paragraph lands inside the
+  Qwen4-35B-A3B section (docs/SETTINGS.md:2712-2793) and cites the DS4 `SAGUARO_DS4_EXL3_NT` precedent (:2283).
+
+---
+
+## GPU owed to the manager (none run in this review)
+
+This box has no ROCm and no nvcc, and the cards serve other work, so nothing GPU was built or run here. Owed to the
+manager, per REPORT section 6:
+
+1. The engine's HIP build (`-DSAGUARO_ENABLE_HIP=ON`, `CMAKE_HIP_ARCHITECTURES=gfx1201`) and a CUDA build of the
+   same tree (the touched files: native_bf16.cu, iq_kernels.cu, native_mmvq.cu, mtp.cpp, dmtp.cpp, generate.cpp,
+   rdna_mall.hpp) - the compiles this review could not run (INFO A).
+2. `tools/hip/mall_bench.hip`: `hipcc -O3 --offload-arch=gfx1201` (and gfx1100 for the XTX box), run on an idle card.
+3. The A/B: Qwen4-35B-A3B decode solo and 2 chats with MTP, `SAGUARO_RDNA_MALL` unset vs `=1`, same prompts, greedy -
+   the `saguaro rdna-mall: ACTIVE` marker present/absent, **byte-identical answers** off vs on (any difference is a
+   bug, not a trade), and the tok/s the policy is for.
+4. The expert-stream arm on gfx1100 (`SAGUARO_EXPERT_V2K=1`, and `SAGUARO_KQL=3` for comparison), and the head2
+   straddle question (`SAGUARO_MTP_HEAD2=1` vs the Q8_0 head).
+
+(Review wrote only this file; no code edited, nothing committed, no GPU/engine/nvidia-smi touched, no sub-agents,
+relative paths only, no cd, no git stash, no git add -A. scratch/review_mall_host.cpp is the reviewer's independent
+host-side check, scratch/ stays out.)
