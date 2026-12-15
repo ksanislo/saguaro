@@ -261,8 +261,9 @@ struct DeclinedShape {
     const char* reason;
 };
 
-/// One of the large-tile kernel's shapes (gemm_wmma_gfx12_128x256's gate: T >= 64, N >= 1024, K a multiple
-/// of 64 - PLAN-rdna-followup step 2).
+/// One of the large-tile shapes (T >= 64, N >= 1024, K a multiple of 64 - the regime of the removed
+/// gemm_wmma_gfx12_128x256, PLAN-rdna-followup step 2; PLAN-wmma-gfx12-fix step 1 took that kernel off
+/// gfx12's path, hipBLASLt answering the regime now).
 struct BigShape {
     int64_t T, N, K;
 };
@@ -293,7 +294,7 @@ int main() {
 
     // Allocate reusable device buffers sized for the maximum test dimensions:
     // Max T = 256, Max N = 2048, Max K = 256, Max ldy = 2048 + 16.  (The 2048 / 256 are the large-tile
-    // kernel's shapes below - PLAN-rdna-followup step 2; the grid above stays at its own maxima.)
+    // shapes below - PLAN-rdna-followup step 2; the grid above stays at its own maxima.)
     constexpr size_t kMaxXBytes = 256 * 256 * sizeof(uint16_t);
     constexpr size_t kMaxWBytes = 2048 * 256 * sizeof(uint16_t);
     constexpr size_t kMaxYBytes = (256 * (2048 + 16) + 64) * sizeof(float);
@@ -339,11 +340,14 @@ int main() {
         {-1, 16, 16, 16, 0.0f, "T < 0 (T=-1)"},
     };
 
-    // The large-tile kernel's shapes (gemm_wmma_gfx12_128x256's gate: T >= 64, N >= 1024, K a multiple of 64 -
-    // PLAN-rdna-followup step 2): partial and whole M-tiles (BM 128 - T 64 / 65 clamp the last tile's rows, 129
-    // and 256 span two), the BN 256 column tiles, one to four BK 64 slabs; kConfigs brings both betas and both
-    // ldy forms as in the grid above.  On a gfx11 card the dispatch falls through to the 64x64_4w kernel and
-    // these check that one instead - both routes are held to the same 4-ULP bar.
+    // The large-tile shapes (the removed gemm_wmma_gfx12_128x256's regime: T >= 64, N >= 1024, K a multiple of
+    // 64 - PLAN-rdna-followup step 2): partial and whole M-tiles (BM 128 - T 64 / 65 clamp the last tile's rows,
+    // 129 and 256 span two), the BN 256 column tiles, one to four BK 64 slabs; kConfigs brings both betas and
+    // both ldy forms as in the grid above.  On a gfx11 card the dispatch falls through to the 64x64_4w kernel and
+    // these check that one instead - both routes are held to the same 4-ULP bar.  On a gfx12 card the dispatch now
+    // declines these shapes (PLAN-wmma-gfx12-fix step 1: the 128x256 kernel that took them spilled - VGPR 256 +
+    // 956 B/lane of scratch, rocprofv3 on mortar's RX 9070 XT - and hipBLASLt answers the regime), so they skip
+    // there rather than fail.
     const std::vector<BigShape> k_big_shapes = {
         {64, 1024, 64}, {65, 1024, 128}, {127, 1024, 256}, {129, 2048, 64}, {129, 2048, 128}, {256, 2048, 256},
     };
@@ -434,7 +438,8 @@ int main() {
             }
         }
 
-        // The large-tile kernel's shapes (k_big_shapes above): the same runner, the same 4-ULP bar.
+        // The large-tile shapes (k_big_shapes above): the same runner, the same 4-ULP bar (Skipped on gfx12,
+        // where the dispatch declines the regime - PLAN-wmma-gfx12-fix step 1).
         for (const auto& bs : k_big_shapes) {
             size_t b_passed = 0, b_skipped = 0;
             double b_max_abs = 0.0;
