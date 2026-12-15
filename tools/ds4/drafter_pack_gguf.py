@@ -20,9 +20,26 @@ The grouped output projection `attn_output_a.weight` maps to `mtp.N.attn.wo_a.we
 drafter path splits into the engine's `mtp.N.attn.wo_a.slice.<gi>` entries (a 3-D [groups][o_lora][in] flattened to
 2-D first, as the trunk path does); its LAYER spelling `attn.wo_a.slice` is the trunk's post-split name, not one the
 drafter's blocks load under.
-The dflash file was outside the worktree when this was written, so its own tensor spellings are the one thing not
-verified here: a name this does not map is REFUSED and listed, never guessed - run `--list` against the file and add
-anything unexpected to map_name().
+The file's six top-level tensors (not under `blk.`) map to the heads and the seed the engine's DSpark loader reads
+beside the blocks (map_top below), under `mtp.0.` for the seed and `mtp.<last>.` for the last block's own - `last`
+the highest block the file's `blk.N.` tensors hold, so a two-block file's output_norm lands at `mtp.1.norm.weight`:
+
+    fc.weight              [15360, 5120]  -> mtp.0.main_proj.weight          (the seed: taps of the three target
+    enc.output_norm.weight [5120]         -> mtp.0.main_norm.weight           layers 37..39 through it, ds4_model.cu
+                                                                                 :8508-8509, dspark_ref.py:171)
+    output_norm.weight     [5120]         -> mtp.<last>.norm.weight           (the drafter's final norm, d_norm,
+                                                                                 ds4_model.cu:8456)
+    conf_proj.weight       [5376, 1]      -> mtp.<last>.confidence_head.proj.weight
+                                                                                 (5376 = 5120 + 256: dim + markov
+                                                                                 rank, ds4_model.cu:8493)
+    markov_w1.weight       [256, 129280]  -> mtp.<last>.markov_head.embed.weight   (the table the previous token's
+    markov_w2.weight       [256, 129280]  -> mtp.<last>.markov_head.head.weight    row indexes, ds4_model.cu:8495-8503)
+
+w1 is the embed and w2 the head by the same convention the repo's other dflash reader follows (src/ik2/ik2_draft.hpp:
+"markov_w1[prev]" - w1 is the table indexed by the previous token); both are [vocab, rank] here, so the shapes cannot
+tell them apart - a manager run of dspark_ref.py --head against the real file is what would confirm the pair.
+A name this does not map is REFUSED and listed, never guessed - run `--list` against the file and add anything
+unexpected to map_name() / map_top().
 
     python tools/ds4/drafter_pack_gguf.py --dflash <dflash.gguf> --out <folder> [--trunk <1214 folder>]
     python tools/ds4/drafter_pack_gguf.py --dflash <dflash.gguf> --list
@@ -62,6 +79,26 @@ def map_name(rest: str, block: int):
     if rest.split(".")[0] in HEADS:                           # (markov_head.embed.weight, confidence_head.weight, ...)
         return "mtp.%d.%s" % (block, rest), "plain"
     return None
+
+
+# the file's six top-level tensors (the seed and the last block's heads / final norm) -> the engine's names under
+# `mtp.`; the block they hang off is the file's own (the highest blk.N. it holds), so `last` is passed in, not fixed
+TOP = {"fc.weight": "mtp.0.main_proj.weight",                  # taps of target layers 37..39 (3 x 5120) through it
+       "enc.output_norm.weight": "mtp.0.main_norm.weight",     # (the seed, ds4_model.cu:8508-8509, dspark_ref.py:171)
+       "output_norm.weight": "mtp.%d.norm.weight",             # (the drafter's final norm, d_norm, ds4_model.cu:8456)
+       "conf_proj.weight": "mtp.%d.confidence_head.proj.weight",       # (5376 = dim + markov rank, ds4_model.cu:8493)
+       "markov_w1.weight": "mtp.%d.markov_head.embed.weight",          # (the previous token's table row - the
+       "markov_w2.weight": "mtp.%d.markov_head.head.weight"}           #  ik2_draft.hpp's "markov_w1[prev]"}
+
+
+def map_top(name: str, last: int):
+    """A top-level dflash tensor's -> the engine's name, or None when unmapped.  `last` is the last block's index
+    (the file's own blk.N. tensors' highest - the engine reads the final norm and the two heads under mtp.<last>.).
+    (target, kind) like map_name: these are all "plain"."""
+    if last < 0 or name not in TOP:
+        return None
+    t = TOP[name]
+    return (t % last if "%d" in t else t), "plain"
 
 
 def q8_0_to_bf16(data: bytes, shape) -> bytes:
@@ -121,6 +158,7 @@ def convert(dflash: pathlib.Path, out: pathlib.Path, trunk: pathlib.Path | None 
     if arch != "dflash":
         raise SystemExit("%s: architecture %r, not dflash - this converts a DSpark drafter GGUF" % (dflash.name, arch))
     cfg = geometry(g, trunk)
+    last = max((int(m.group(1)) for name, _, _, _ in g.tensors if (m := BLOCK.match(name))), default=-1)
     tensors, unmapped = {}, []
     with dflash.open("rb") as f:
         for name, typ, dims, off in g.tensors:
@@ -137,7 +175,7 @@ def convert(dflash: pathlib.Path, out: pathlib.Path, trunk: pathlib.Path | None 
             f.seek(g.data_start + off)
             data = f.read(nbytes)
             m = BLOCK.match(name)
-            target, kind = (map_name(m.group(2), int(m.group(1))) if m else (None, None)) or (None, None)
+            target, kind = (map_name(m.group(2), int(m.group(1))) if m else map_top(name, last)) or (None, None)
             if target is None:
                 unmapped.append(name)
                 continue
@@ -185,12 +223,13 @@ def listing(dflash: pathlib.Path) -> int:
     would become (or "UNMAPPED").  The check the real file needs before the conversion is trusted."""
     g = pg.Gguf(dflash)
     print("%s: architecture %r, %d tensors" % (dflash.name, g.kv.get("general.architecture"), len(g.tensors)))
+    last = max((int(m.group(1)) for name, _, _, _ in g.tensors if (m := BLOCK.match(name))), default=-1)
     counts = {}
     for name, typ, dims, off in g.tensors:
         tname = pg.TYPES[typ][0] if typ in pg.TYPES else "type %d" % typ
         counts[tname] = counts.get(tname, 0) + 1
         m = BLOCK.match(name)
-        target, kind = (map_name(m.group(2), int(m.group(1))) if m else (None, None)) or (None, None)
+        target, kind = (map_name(m.group(2), int(m.group(1))) if m else map_top(name, last)) or (None, None)
         print("  %-44s %-6s %-18s -> %s" % (name, tname, dims, ("%s [%s]" % (target, kind)) if target else "UNMAPPED"))
     print("by type: %s" % ", ".join("%s %d" % (k, v) for k, v in sorted(counts.items())))
     return 0

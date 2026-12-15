@@ -2,7 +2,9 @@
 dflash GGUF converted, the dspark.json / dspark.bin it writes checked (names, dtypes, the experts an entry each, the
 markov head BF16, the geometry), and the pack's own drafter reader (pack_gguf.drafter_experts / dspark_fill) taking the
 result.  No GPU, no network, no real 300 GB model - the dflash file itself was outside the worktree, so the synthetic
-one stands in for it and the name mapping is the part a real file still has to confirm (drafter_pack_gguf.py --list).
+one stands in for it: the real file's six top-level tensors are covered by name and shape (REAL_TOP below, from the
+manager's --list in ref/dflash-list.txt), the markov_w1 / markov_w2 pair's embed / head order the one thing a
+synthetic file cannot settle (dspark_ref.py --head on the real file is).
 
     python -m unittest tools.test_drafter_pack_gguf -v
 """
@@ -88,6 +90,18 @@ def synthetic_dflash(tensors=None):
         out.append(("blk.%d.ffn_gate_exps.weight" % b, GGML["MXFP4"], [32, 32, 2], bytes(1088)))
         out.append(("blk.%d.markov_head.embed.weight" % b, GGML["BF16"], [8, 16], bytes(256)))
     return out
+
+
+# the real file's six top-level tensors (not under blk.), by name and ggml dims, from the manager's --list
+# (ref/dflash-list.txt): the seed (fc over the three target layers' taps + its norm) and the last block's final norm,
+# confidence projection and the markov head's two factors.  Shapes as the real file's: fc [15360, 5120] = the three
+# target layers x 5120, conf_proj [5376, 1] = 5120 + markov rank 256, markov_w1 / w2 [256, 129280] = rank x vocab.
+REAL_TOP = [("fc.weight", GGML["Q8_0"], [15360, 5120]),
+            ("enc.output_norm.weight", GGML["F32"], [5120]),
+            ("conf_proj.weight", GGML["F32"], [5376, 1]),
+            ("markov_w1.weight", GGML["BF16"], [256, 129280]),
+            ("markov_w2.weight", GGML["BF16"], [256, 129280]),
+            ("output_norm.weight", GGML["F32"], [5120])]
 
 
 class DrafterPackGguf(unittest.TestCase):
@@ -184,13 +198,15 @@ class DrafterPackGguf(unittest.TestCase):
                                           "dspark_num_experts_per_tok": 2, "dspark_target_layer_ids": [1, 2, 3]})
 
     def test_an_unmapped_tensor_is_refused(self):
-        """A name map_name() does not know is refused and listed, never guessed - the real file's spellings are the
-        one thing a synthetic file cannot settle."""
-        bad = [("blk.0.some_unknown_thing.weight", GGML["F32"], [4, 4], bytes(64))]
+        """A name map_name() / map_top() does not know is refused and listed, never guessed - a spelling this does not
+        cover must stop the conversion, not land in the pack under a wrong name."""
+        bad = [("blk.0.some_unknown_thing.weight", GGML["F32"], [4, 4], bytes(64)),
+               ("some_top_unknown.weight", GGML["F32"], [4, 4], bytes(64))]
         dflash = write_dflash(self.dir / "bad.gguf", bad)
         with self.assertRaises(SystemExit) as cm:
             conv.convert(dflash, self.dir / "out")
         self.assertIn("some_unknown_thing", str(cm.exception))
+        self.assertIn("some_top_unknown", str(cm.exception))
 
     def test_a_q8_0_markov_head_is_dequantised_to_bf16(self):
         """The engine's TP-head check wants the markov embed BF16; a Q8_0 one is dequantised here (the Q8_0 file's is
@@ -206,6 +222,44 @@ class DrafterPackGguf(unittest.TestCase):
         self.assertEqual(dt["mtp.0.markov_head.embed.weight"], "BF16")
         markov = [t for t in info["tensors"] if t[0] == "mtp.0.markov_head.embed.weight"][0]
         self.assertEqual(markov[3], 128 * 2, "vocab x rank x 2 bytes of BF16")
+
+    def test_the_real_file_six_top_level_tensors_map(self):
+        """The real file's six top-level tensors (REAL_TOP, from the manager's --list in ref/dflash-list.txt) map to
+        the names the engine's DSpark loader reads beside the blocks (ds4_model.cu:8456, :8493, :8495-8503,
+        :8508-8509): fc / enc.output_norm the seed under mtp.0., output_norm / conf_proj / markov_w1 / markov_w2
+        under mtp.<last>. - here last is 2, the file's three blocks.  A file with no blk.N. tensor leaves the top-level
+        ones unmapped (last = -1) and so is refused."""
+        tensors = [("blk.%d.attn_q_a.weight" % b, GGML["F32"], [4, 8], bytes(range(128))) for b in range(3)]
+        for name, typ, dims in REAL_TOP:
+            tensors.append((name, typ, dims, bytes(_tensor_bytes(name, dims, typ))))
+        _, info = self.convert(tensors)
+        dt = {t[0]: t[1] for t in info["tensors"]}
+        self.assertEqual(dt["mtp.0.main_proj.weight"], "Q8_0")
+        self.assertEqual(dt["mtp.0.main_norm.weight"], "F32")
+        self.assertEqual(dt["mtp.2.norm.weight"], "F32")
+        self.assertEqual(dt["mtp.2.confidence_head.proj.weight"], "F32")
+        self.assertEqual(dt["mtp.2.markov_head.embed.weight"], "BF16")
+        self.assertEqual(dt["mtp.2.markov_head.head.weight"], "BF16")
+        # torch order (ggml's ne0 innermost, reversed): fc [5120, 15360] = dim x the three target layers' taps,
+        # conf_proj [1, 5376] = 1 x (dim + markov rank), the markov factors [129280, 256] = vocab x rank
+        sh = {t[0]: t[4] for t in info["tensors"]}
+        self.assertEqual(sh["mtp.0.main_proj.weight"], [5120, 15360])
+        self.assertEqual(sh["mtp.2.confidence_head.proj.weight"], [1, 5376])
+        self.assertEqual(sh["mtp.2.markov_head.embed.weight"], [129280, 256])
+        self.assertEqual(sh["mtp.2.markov_head.head.weight"], [129280, 256])
+
+    def test_the_last_block_index_is_the_file_s_own(self):
+        """<last> is the file's own highest blk.N. (map_top takes it from convert / listing, not a fixed 3): a
+        two-block file's final norm, confidence projection and markov factors land under mtp.1.; the seed is always
+        block 0's; with no block in the file (last = -1) nothing top-level maps."""
+        self.assertEqual(conv.map_top("output_norm.weight", 1)[0], "mtp.1.norm.weight")
+        self.assertEqual(conv.map_top("conf_proj.weight", 1)[0], "mtp.1.confidence_head.proj.weight")
+        self.assertEqual(conv.map_top("markov_w1.weight", 1)[0], "mtp.1.markov_head.embed.weight")
+        self.assertEqual(conv.map_top("markov_w2.weight", 1)[0], "mtp.1.markov_head.head.weight")
+        self.assertEqual(conv.map_top("fc.weight", 1)[0], "mtp.0.main_proj.weight")
+        self.assertEqual(conv.map_top("enc.output_norm.weight", 1)[0], "mtp.0.main_norm.weight")
+        self.assertIsNone(conv.map_top("fc.weight", -1))
+        self.assertIsNone(conv.map_top("something_else.weight", 2))
 
 
 if __name__ == "__main__":
