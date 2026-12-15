@@ -347,7 +347,9 @@ int main() {
     // these check that one instead - both routes are held to the same 4-ULP bar.  On a gfx12 card the dispatch now
     // declines these shapes (PLAN-wmma-gfx12-fix step 1: the 128x256 kernel that took them spilled - VGPR 256 +
     // 956 B/lane of scratch, rocprofv3 on mortar's RX 9070 XT - and hipBLASLt answers the regime), so they skip
-    // there rather than fail.
+    // there rather than fail; SAGUARO_WMMA_GFX12_128=1 (step 2's opt-in kernel) puts a kernel back on them and
+    // these check the 128x128 tiling to the same bar - the shapes span its BM 128 / BN 128 tiles and its one to
+    // four BK 64 slabs.
     const std::vector<BigShape> k_big_shapes = {
         {64, 1024, 64}, {65, 1024, 128}, {127, 1024, 256}, {129, 2048, 64}, {129, 2048, 128}, {256, 2048, 256},
     };
@@ -439,7 +441,8 @@ int main() {
         }
 
         // The large-tile shapes (k_big_shapes above): the same runner, the same 4-ULP bar (Skipped on gfx12,
-        // where the dispatch declines the regime - PLAN-wmma-gfx12-fix step 1).
+        // where the dispatch declines the regime - PLAN-wmma-gfx12-fix step 1 - unless SAGUARO_WMMA_GFX12_128=1
+        // puts the step 2 kernel back on them).
         for (const auto& bs : k_big_shapes) {
             size_t b_passed = 0, b_skipped = 0;
             double b_max_abs = 0.0;
