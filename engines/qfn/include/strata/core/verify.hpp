@@ -890,6 +890,9 @@ private:
     float* tail_snap_ = nullptr;                              // per QSA layer
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
+    long long* r_acc_ = nullptr;   // SAGUARO_HC_FUSE=1: the router logits' fixed-point accumulator [T][n_expert]
+    unsigned* r_cnt_ = nullptr;    // (its one launch counter; the arena's zero-fill is their entry state and the
+                                   // fused up kernel's last block resets both - fused_gr.cu's gr_up_router_kernel)
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
     int32_t* plan_ = nullptr;                                     // device copy of the plan block
     uint8_t* staging_ = nullptr;                                  // VRAM slots for the PCIe share of the misses

@@ -850,6 +850,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     strata::kernels::q8_coal_init();   // SAGUARO_HC_Q8_COALESCED into this card's g_q8_coal, once per card, OUTSIDE any graph capture (bl38 had it lazy in launch_q8_t; a cudaMemcpyToSymbol inside a capture fails on HIP)
     strata::kernels::fused_gr_persist_init();   // opt-in SAGUARO_HC_PERSIST=1 (HIP)
+    strata::kernels::hc_router_fuse_check();   // opt-in SAGUARO_HC_FUSE=1 (idea from scoria): the per-card check beside fused_gr_check; a card that fails it refuses the fusion
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;
@@ -1107,6 +1108,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        // SAGUARO_HC_FUSE=1: the router logits' fixed-point accumulator and its one launch counter (the arena's
+        // zero-fill above is their entry state; the fused up kernel's last block resets both - fused_gr.cu)
+        r_acc_ = b.take<long long>(T * (uint64_t) g.n_expert);
+        r_cnt_ = b.take<unsigned>(1);
         // qe7: the split-K partials' buffer (SAGUARO_ROUTER_SPLITK / SAGUARO_GDNAB_SPLITK), sized for the
         // larger of the router's rows (n_expert) and a/b's (2 * ssm_v_heads); nullptr while both are off
         splitk_ = (g_router_splitk() > 0 || g_gdnab_splitk() > 0)
@@ -1670,6 +1675,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             pending = false;
         }
+        // SAGUARO_HC_FUSE=1 (idea from scoria; docs/HC-FUSE-MAP.md rewrite 2): set below, before the FFN-half read -
+        // the read's up kernel then also makes the router's logits (fused_gr.cu's gr_up_router_kernel: deterministic
+        // 64-bit fixed point, the last block finishes them) and the router's GEMV launch is skipped.  Captured by
+        // reference: the half-0 call below runs with it false.
+        const WeightRef* w_router = v.get("ffn_gate_inp.weight");
+        bool hc_router_fuse = false;
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
             // burst-b1: the multi read's contract is up to kFusedGrMaxT rows (its arg array and the up
             // kernel's staging); a wide window's rows run in groups of kFusedGrMaxT, each group one call -
@@ -1695,6 +1706,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         a.q8_cnt = qcnt_;
                         if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                         else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
+                    }
+                    if (half == 1 && hc_router_fuse) {   // SAGUARO_HC_FUSE=1: the up kernel also makes the router logits
+                        a.w_router = (const uint16_t*) w_router->data;
+                        a.n_expert = (int) NE;
+                        a.r_acc = r_acc_;
+                        a.r_cnt = r_cnt_;
+                        a.r_logits = logits_ + (size_t) c0 * NE;   // the chunk's first token's row; the kernel adds k * n_expert
                     }
                 }
                 if (strata::kernels::fused_gr_read_persist(fa, m, cs)) { persist_ran = true; continue; }   // SAGUARO_HC_PERSIST=1; q8_mixed is never set there
@@ -2350,6 +2368,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return false;
         }
         stamp(l, 16, grp);
+        // SAGUARO_HC_FUSE=1 (idea from scoria; docs/HC-FUSE-MAP.md rewrite 2): the FFN-half read's up kernel
+        // accumulates the router's logits in the same launch (fused_gr.cu's gr_up_router_kernel) and the router's
+        // GEMV launch below is skipped.  It engages only where the fused logits are consumed as they are - the loop
+        // adapter's router (its LoRA delta and the top-k ride on) or the compiled shape's native batched router -
+        // and where the read can carry the fields (no SAGUARO_HC_REQ8 / SAGUARO_HC_Q8 weights on the FFN half; the
+        // reads that refuse them - SAGUARO_GR_V3 / SAGUARO_GR_SPLIT / SAGUARO_HC_PERSIST - fall back to the default
+        // read, which is the one that carries them, inside fused_gr.cu).  The logits' summation order changes (a
+        // near-tie between experts can move, as SAGUARO_ROUTER_SPLITK's does - the card A/B's KL harness is the
+        // gate); mixed stays bitwise the read's.
+        const bool has_gate_l = loop_on && loop_adapter().has_lora(pass, l, LoopTarget::kMoeGate);
+        const bool nat = native_router_enabled() && native_router_geo_fits(NE, K);
+        hc_router_fuse = strata::kernels::hc_router_fuse_ok() && w_router != nullptr &&
+                         w_router->kind == WeightKind::Bf16InF32 && wd[1]->q8_scale == nullptr && wu[1]->q8_scale == nullptr &&
+                         wd[1]->hc_q8 == nullptr && wu[1]->hc_q8 == nullptr &&
+                         (has_gate_l || (dec_batch && n > 1 && nat));
         const bool q8_ffn = gr_read_group(1, true, inj_, inj2_);   // true: nat_xq_ holds the MoE input's q8_1 (SAGUARO_QFUSE)
         stamp(l, 32, grp);   // the profile only: the FFN-side read ends here, the router starts
         // with CPU experts in the window the shared expert forks off once the doorbell is published (it no longer
@@ -2367,8 +2400,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (SAGUARO_DEC_BATCH=0: old)
-        const WeightRef* w_router = v.get("ffn_gate_inp.weight");
-        const bool has_gate_l = loop_on && loop_adapter().has_lora(pass, l, LoopTarget::kMoeGate);
+        // (w_router, has_gate_l and nat are computed above the FFN-half read: SAGUARO_HC_FUSE needs them there)
         // S26 SAGUARO_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = (!has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
@@ -2386,14 +2418,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         trv.stats = hits_.turbo_stats;
         trv.layer = (int32_t) l;
         trv.n_expert = (int32_t) g.n_expert;
-        const bool nat = native_router_enabled() && native_router_geo_fits(NE, K);
         if (has_gate_l && w_router != nullptr) {
             // the looped adapter's router LoRA: the logits take their delta before the top-k (the LFUSE gate-row
             // fusion steps aside above - it cannot ride this GEMV); the top-k is the stock batched path's, turbo's
             // drop / skip / residency riding along as they do there
             try {
-                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                          NE, n, cs);
+                if (!hc_router_fuse)   // SAGUARO_HC_FUSE=1: the read's up kernel already wrote logits_
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                              NE, n, cs);
                 loop_lora_add(mixed_ + (size_t) tb * N, (int) N, logits_ + (size_t) tb * NE, (int) NE, pass, l,
                               LoopTarget::kMoeGate, n, cs);
                 if (nat)
@@ -2407,22 +2439,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         } else if (dec_batch && n > 1 && w_router != nullptr && nat) {
             try {
-                if (g_router_splitk() > 0 && splitk_ != nullptr && n <= strata::kernels::kVerifyMaxT) {   // burst-b1: the split keeps the <= 8-row path (kPartK)
-                    // qe7: the router projection's inner dimension split (SAGUARO_ROUTER_SPLITK, kernels/splitk.hpp).
-                    // The aux fusion (SAGUARO_LFUSE's shared-expert gate riding this launch) does not ride it: with
-                    // the split the gate takes shared_expert_multi's own path (sg_ready stays false, as without
-                    // LFUSE).  The partials' combine reorders the sum - a near-tie can move, the card A/B's KL
-                    // harness is the gate (docs/SETTINGS.md)
-                    bf16_gemv_fp32_mmvf_splitk(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                               NE, N, NE, n, g_router_splitk(), splitk_, cs);
-                } else {
-                    if (w_sgi != nullptr)
-                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                                 logits_ + tb * NE, NE, N, NE, n,
-                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                    if (!sg_ready)
-                    bf16_gemv_fp32_mmvf_cols(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
-                                             N, NE, n, cs);   // burst-b1: chunks the rows in groups of 8 (the aux fusion above refuses them past 8)
+                if (!hc_router_fuse) {   // SAGUARO_HC_FUSE=1: the read's up kernel already wrote logits_ (the split's
+                                         // note below applies to it as well: a near-tie can move)
+                    if (g_router_splitk() > 0 && splitk_ != nullptr && n <= strata::kernels::kVerifyMaxT) {   // burst-b1: the split keeps the <= 8-row path (kPartK)
+                        // qe7: the router projection's inner dimension split (SAGUARO_ROUTER_SPLITK, kernels/splitk.hpp).
+                        // The aux fusion (SAGUARO_LFUSE's shared-expert gate riding this launch) does not ride it: with
+                        // the split the gate takes shared_expert_multi's own path (sg_ready stays false, as without
+                        // LFUSE).  The partials' combine reorders the sum - a near-tie can move, the card A/B's KL
+                        // harness is the gate (docs/SETTINGS.md)
+                        bf16_gemv_fp32_mmvf_splitk(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                                   NE, N, NE, n, g_router_splitk(), splitk_, cs);
+                    } else {
+                        if (w_sgi != nullptr)
+                            sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                     logits_ + tb * NE, NE, N, NE, n,
+                                                                     (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                        if (!sg_ready)
+                        bf16_gemv_fp32_mmvf_cols(mixed_ + tb * N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                                 N, NE, n, cs);   // burst-b1: chunks the rows in groups of 8 (the aux fusion above refuses them past 8)
+                    }
                 }
                 native_router_geo_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, &trv);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
