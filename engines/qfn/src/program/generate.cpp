@@ -5240,10 +5240,10 @@ int main(int argc, char** argv) {
                 auto& da = dn_agg[f.d_type];
                 if (pk.down) da.taken = true; else if (da.why == 0) da.why = pk.why_down;
             }
-            const auto why_text = [&](int why, int type, bool gu) {
+            const auto why_text = [&](int why, int type, bool gu) -> std::string {
                 switch (why) {
                 case 1: return std::string("SAGUARO_OLD_IQ_MMVQ=1 (the older kernels run)");
-                case 2: return "the layer's shape is not the compiled geometry (" + std::to_string(k_geo_n) + " x " +
+                case 2: return std::string("the layer's shape is not the compiled geometry (") + std::to_string(k_geo_n) + " x " +
                                std::to_string(k_geo_ff) + ")";
                 case 3: return "the blob carries an NVFP4 tail";
                 case 4: return "the experts are Hadamard-folded";
@@ -5268,12 +5268,12 @@ int main(int argc, char** argv) {
             for (const auto& kv : gu_agg)
                 if (!kv.second.taken && kv.second.why != 0) {
                     if (!rest.empty()) rest += "; ";
-                    rest += "gate/up " + strata::ggml_type_name((uint32_t) kv.first) + ": " + why_text(kv.second.why, kv.first, true);
+                    rest += std::string("gate/up ") + strata::ggml_type_name((uint32_t) kv.first) + ": " + why_text(kv.second.why, kv.first, true);
                 }
             for (const auto& kv : dn_agg)
                 if (!kv.second.taken && kv.second.why != 0) {
                     if (!rest.empty()) rest += "; ";
-                    rest += "down " + strata::ggml_type_name((uint32_t) kv.first) + ": " + why_text(kv.second.why, kv.first, false);
+                    rest += std::string("down ") + strata::ggml_type_name((uint32_t) kv.first) + ": " + why_text(kv.second.why, kv.first, false);
                 }
             std::string gu_clause = gu_staged.empty() ? std::string() : ", gate/up " + gu_staged + " on kql_gu_kernel";
             std::string dn_clause = dn_staged.empty() ? std::string() : ", down " + dn_staged + " on kql_down_kernel";
@@ -5334,6 +5334,7 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+    }
 #endif
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
