@@ -105,6 +105,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/route_window.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/mtp_pass.hpp"
@@ -5132,6 +5133,57 @@ int main(int argc, char** argv) {
     strata::kernels::native_gdn_set_enabled(o.native_gdn);
     strata::kernels::native_router_set_enabled(o.native_router);
     strata::kernels::native_qsa_set_enabled(o.native_qsa);
+#if !defined(SAGUARO_GPU_METAL)
+    {   // The window router's startup line (the card test's proof it ran - Strata #3476's STRATA_ROUTE_WIN as
+        // SAGUARO_ROUTE_WIN, route_window.hpp): ACTIVE when the verify window's routing takes moe_route_window's
+        // batched path.  The predicate is route_window.hpp's route_window_status_of - the function
+        // route_window_test pins - fed with THIS RUN's inputs: the model's runtime geometry (g, K), the decode
+        // batch (SAGUARO_DEC_BATCH, verify.cpp's precondition on both batched window branches), and n = 2, the
+        // smallest window the batched path takes (a one-row window falls back to the per-token calls inside
+        // moe_route_window).  On without the batched path says why in one line, so a run that never proved the
+        // router ran cannot pass for one that did.
+        const bool win_on = strata::core::route_window_on();
+        const bool dec_batch = [] { const char* v = std::getenv("SAGUARO_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+        const char* per_tok = std::getenv("SAGUARO_ROUTE_PER_TOKEN");
+        // The verify router's own predicate (verify.cpp: native_router_enabled() && native_router_geo_fits),
+        // on the model's runtime geometry (g, K) - a pruned variant, the GSQ-RCO Coder's fewer experts say,
+        // differs from the compiled shape, and the verify router's gate reads the model's.
+        const bool fits = strata::kernels::native_router_enabled() &&
+                          strata::kernels::native_router_geo_fits(g.n_expert, K);
+        const strata::core::route_window_status status = strata::core::route_window_status_of(
+            win_on, dec_batch, o.native_bf16, fits, per_tok != nullptr, 2);
+        if (status == strata::core::route_window_status::kActive) {
+            cudaDeviceProp rp{};
+            int dev = 0;   // the engine's current device (SAGUARO_PRIMARY_DEVICE's cudaSetDevice ran above), not a hardcoded 0
+            const bool have_dev = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&rp, dev) == cudaSuccess;
+            std::string card = have_dev ? std::string(rp.name) : std::string("(the device query failed)");
+#if defined(SAGUARO_USE_HIP)
+            if (have_dev && rp.gcnArchName[0] != '\0') card += " (" + std::string(rp.gcnArchName) + ")";
+#else
+            if (have_dev) card += " (sm_" + std::to_string(rp.major) + std::to_string(rp.minor) + ")";
+#endif
+            const std::string& model = !o.native_preset.empty() ? o.native_preset : o.pack;
+            const size_t slash = model.find_last_of("/\\");
+            std::fprintf(stderr,
+                         "saguaro generate: route window: ACTIVE - SAGUARO_ROUTE_WIN, %s (%lld experts, top-%lld), %s: "
+                         "the verify window's rows route in one BF16 projection + one top-k per layer "
+                         "(moe_route_window), bitwise the per-token calls (route_window_parity)\n",
+                         slash == std::string::npos ? model.c_str() : model.c_str() + slash + 1,
+                         (long long) g.n_expert, (long long) K, card.c_str());
+        } else if (status != strata::core::route_window_status::kSwitchOff) {
+            std::fprintf(stderr, "saguaro generate: route window: SAGUARO_ROUTE_WIN is on but not taken - %s\n",
+                         status == strata::core::route_window_status::kDecBatchOff
+                             ? "SAGUARO_DEC_BATCH=0 (the verify window's batched branches are off; the rows route per token)"
+                         : status == strata::core::route_window_status::kNativeRouterFits
+                             ? "the native router takes the model's shape (its multi-row routing runs instead)"
+                         : status == strata::core::route_window_status::kNoNativeBf16
+                             ? "the native BF16 projections are off (--native / --native-bf16 set them; the window's rows route per token)"
+                         : status == strata::core::route_window_status::kPerToken
+                             ? "SAGUARO_ROUTE_PER_TOKEN is set (the per-token calls)"
+                             : "the verify window is one row (the per-token call)");
+        }
+    }
+#endif
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;

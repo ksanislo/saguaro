@@ -449,6 +449,12 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(splitk_test src/kernels/splitk_test.cpp)
   target_include_directories(splitk_test PRIVATE include)
   add_test(NAME splitk_test COMMAND splitk_test)
+  # the window router's gate (Strata #3476's STRATA_ROUTE_WIN as SAGUARO_ROUTE_WIN): the switch's answer per
+  # build and env value, the batched path's predicate (header-only, CPU; the window's bitwise routing against
+  # the per-token calls is route_window_parity's, on a card)
+  add_executable(route_window_test tests/core/route_window_test.cpp)
+  target_include_directories(route_window_test PRIVATE include)
+  add_test(NAME route_window_test COMMAND route_window_test)
   # BasinKV (ported from PolyStrata, src/basinkv/): the host-side config, window partitioning, footprint
   # estimate and WHT sign generation (CPU; the pool's GPU tests - basinkv_test below - are the card's)
   add_executable(basinkv_host_test src/basinkv/basinkv_host_test.cpp src/basinkv/basinkv.cpp)
