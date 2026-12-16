@@ -1,11 +1,14 @@
 // tests/core/qfn_ep_test.cpp - SAGUARO_QFN_EP's load-time arithmetic (expert-parallel decode beside a layer split,
-// DESIGN-qwen4-ep 4.5 step 2): the share's limit, the pairs' parsing, the ring the pairs give, the heat-ordered
-// greedy pick and the group's static re-partition with its residency table the load runs through
-// include/strata/core/qfn_ep.hpp (src/ds4/ds4_ep.hpp + tests/ds4_ep_test.cpp's shape: pure functions, no GPU, no
-// CUDA - as route_window_test).  The exchange's card behaviour is the manager's A/B.
+// DESIGN-qwen4-ep 4.5 step 2) and the exchange's routing parity (step 7): the share's limit, the pairs' parsing,
+// the ring the pairs give, the heat-ordered greedy pick, the group's static re-partition with its residency table
+// the load runs through, and - on a CPU-only mock - that an EP'd window combines to the unsplit run's bits
+// (DESIGN-qwen4-ep 4.3).  All of it through include/strata/core/qfn_ep.hpp (src/ds4/ds4_ep.hpp +
+// tests/ds4_ep_test.cpp's shape: pure functions, no GPU, no CUDA - as route_window_test).  The exchange's card
+// behaviour and the logits' real witness (the KL against the unsplit run) are the manager's A/B.
 #include "strata/core/qfn_ep.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -224,6 +227,95 @@ static void test_holder() {
                   "running card's)");
 }
 
+// The exchange's parity on a CPU-only mock (DESIGN-qwen4-ep 4.3/4.5 step 7): a window's picks route through the
+// re-partition's residency to their holders, every row lands at the ROUTER's index (the combine's order), and the
+// combine - sum of w[i] * parts[i] in routing order, moe_combine_parts's rule (layer.cpp) - gives the unsplit
+// run's bits: an expert gives bit-identical rows on either card (peer_experts.hpp: the same kernels from the same
+// activations), so WHO computes a row cannot change the window.  The mock stands in for the window's expert half:
+// the row is a deterministic function of (layer, expert, token) - the same on every card - and the exchange runs
+// as the dispatch runs it: the whole window's kind-2 entries are handed to every holder, each computes the ones
+// its own cache holds (static mode skips the rest), and the rows land in the owner's parts buffer.  Every entry
+// must be written exactly once - a gap is a row the combine reads as zero, the misroute this test exists to catch
+// - and the combined window must equal the unsplit run's bit for bit.  The logits' real witness (the KL against
+// the unsplit run) is the manager's card A/B (step 8); this is the CPU-only half of the design's ask.
+static void test_parity() {
+    const int64_t n_layers = 3, n_expert = 8, n_tok = 2, k = 3, H = 4;
+    // the re-partition: the default pairs' ring; 24 experts x 50 B over caps of 350 B - 7 + 7 + 7 + 3, every
+    // card holds something and nothing is left (share 1.0's fit)
+    std::vector<QfnEpCand> c;
+    for (int64_t l = 0; l < n_layers; ++l)
+        for (int64_t e = 0; e < n_expert; ++e)
+            c.push_back({(int) l, (int) e, (double) (24 - (int) (l * n_expert + e)), 50});
+    std::vector<int> ring;
+    std::string err;
+    EXPECT(qfn_ep_ring({{0, 1}, {2, 3}}, 4, ring, err), "the ring (err: %s)", err.c_str());
+    std::vector<std::vector<QfnEpCand>> parts;
+    EXPECT(qfn_ep_partition(c, ring, {350, 350, 350, 350}, parts).empty(), "the whole re-partition fits");
+    std::vector<int32_t> own;
+    qfn_ep_write_residency(parts, n_layers, n_expert, own);
+    bool all_held = own.size() == (size_t) (n_layers * n_expert);
+    for (const int32_t h : own) all_held = all_held && h >= 0;
+    EXPECT(all_held, "at share 1.0 every expert of every layer finds a card (the residency holds none back)");
+    // the row: the same bits on every card - the property the mode rests on, in one function
+    auto row_of = [&](int64_t l, int64_t e, int64_t t, float* r) {
+        for (int64_t d = 0; d < H; ++d) r[d] = (float) (((l * 31 + e * 7 + t * 3 + d) % 97) - 48) / 64.0f;
+    };
+    // the combine's rule (moe_combine_parts): out[t] = sum_j w[t*k + j] * parts[t*k + j], in routing order
+    auto combine = [&](const std::vector<float>& p, const float* w, std::vector<float>& out) {
+        out.assign((size_t) n_tok * H, 0.0f);
+        for (int64_t t = 0; t < n_tok; ++t)
+            for (int64_t j = 0; j < k; ++j) {
+                const int64_t i = t * k + j;
+                for (int64_t d = 0; d < H; ++d)
+                    out[(size_t) (t * H + d)] += w[i] * p[(size_t) (i * H + d)];
+            }
+    };
+    std::vector<float> w((size_t) (n_layers * n_tok * k));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = (float) ((i % 7) + 1) / 8.0f;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const int self = (int) (l % 4);   // the layer split's owner of layer l (the mock's split)
+        const int64_t n = n_tok * k;
+        std::vector<int32_t> ids((size_t) n), kind((size_t) n, 0);
+        for (int64_t i = 0; i < n; ++i) {
+            ids[(size_t) i] = (int32_t) ((l * 5 + i * 3 + 1) % n_expert);
+            kind[(size_t) i] =
+                qfn_ep_holder(own.data(), n_layers, n_expert, 4, l, ids[(size_t) i], self) >= 0 ? 2 : 0;
+        }
+        std::vector<float> p((size_t) n * H, 0.0f), q((size_t) n * H, 0.0f);   // the EP'd window's and the unsplit run's parts
+        std::vector<int> wrote((size_t) n, 0);
+        // the holders write their rows first (the dispatch launches them before the CPU's own work), at the
+        // router's index, in the owner's parts buffer - the exchange's property
+        for (int h = 0; h < 4; ++h) {
+            if (h == self) continue;   // this card computes its own share through the hit path
+            for (int64_t i = 0; i < n; ++i) {
+                if (kind[(size_t) i] != 2 || own[(size_t) (l * n_expert + ids[(size_t) i])] != h) continue;
+                row_of(l, ids[(size_t) i], i / k, p.data() + (size_t) i * H);
+                ++wrote[(size_t) i];
+            }
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            if (kind[(size_t) i] == 0) {   // the owner's own share
+                row_of(l, ids[(size_t) i], i / k, p.data() + (size_t) i * H);
+                ++wrote[(size_t) i];
+            }
+            row_of(l, ids[(size_t) i], i / k, q.data() + (size_t) i * H);   // the unsplit run: one card, every row
+        }
+        bool once = true;
+        for (int64_t i = 0; i < n; ++i) once = once && wrote[(size_t) i] == 1;
+        EXPECT(once, "layer %lld: every entry is written exactly once - no gap (a zero row is a misroute the "
+                     "combine would read), no double", (long long) l);
+        EXPECT(std::memcmp(p.data(), q.data(), p.size() * sizeof(float)) == 0,
+               "layer %lld: the parts buffer equals the unsplit run's bit for bit, whoever computed each row",
+               (long long) l);
+        std::vector<float> pe, ue;
+        combine(p, w.data() + (size_t) l * n, pe);
+        combine(q, w.data() + (size_t) l * n, ue);
+        EXPECT(std::memcmp(pe.data(), ue.data(), pe.size() * sizeof(float)) == 0,
+               "layer %lld: the combined window equals the unsplit run's bit for bit (the logits' CPU-only mock; "
+               "the real witness is the manager's KL A/B)", (long long) l);
+    }
+}
+
 int main() {
     test_share();
     test_pairs();
@@ -232,6 +324,7 @@ int main() {
     test_partition();
     test_residency();
     test_holder();
+    test_parity();
     if (g_fail != 0) {
         std::fprintf(stderr, "qfn_ep_test: %d FAILED\n", g_fail);
         return 1;
