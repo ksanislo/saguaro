@@ -59,7 +59,7 @@ No GPU, no engine run, no CUDA compile on this host (the plan's note; the cards 
 - `python3 -m unittest tools.test_repeatable_switches`: 5 OK (the four switches are the diff; NEUTRAL).
 - `python3 tools/gen_env_switch_table.py --check`: OK (1899 switches).
 - `python3 tools/test_settings_doc.py`: 5 OK (the four rows well-formed).
-- `serve.test_legacy_env_warn`: 13 OK - with the venv's python (`/data/llm/saguaro-test-136/.venv`); the system python3 lacks jinja2, as int-1310d recorded.
+- `serve.test_legacy_env_warn`: 13 OK - with the install's venv python (`.venv/bin/python`, as docs/INKLING2.md and bench/card-138 name it; the system python3 lacks jinja2, as int-1310d recorded).
 
 ## 5. GPU owed to the manager (nothing was run here - the cards serve other work)
 
