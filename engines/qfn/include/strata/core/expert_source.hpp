@@ -504,6 +504,13 @@ struct EpGroup {
     std::atomic<int64_t> enqueued = 0;              ///< routed entries enqueued to the group's cards
     std::atomic<int64_t> released = 0;              ///< entries a failed window released (its unanswered takes)
     std::atomic<int64_t> layers_served = 0;         ///< layer windows the group served
+    // The periodic line's denominators (step 6): the picks the group's dispatches served, by where they went - the
+    // group's cards take the kind-2 entries (card_entries per card, enqueued in total), the CPU lane the kind -1
+    // ones (experts no card of the group holds); the rest is the owner's VRAM (kind 0) plus the PCIe/skipped/dropped
+    // few, as DS4's line's "the rest in the owner's VRAM" reads them.
+    std::atomic<int64_t> picks = 0;                 ///< routed entries the group's dispatches served
+    std::atomic<int64_t> self_vram = 0;             ///< ... that stayed in the owner card's VRAM (kind 0)
+    std::atomic<int64_t> cpu_lane = 0;              ///< ... that went to the CPU lane (kind -1)
 };
 
 struct ExpertDispatch {

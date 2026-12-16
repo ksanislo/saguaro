@@ -129,6 +129,10 @@ private:
     std::vector<int32_t> row_of_;                     ///< compact row -> original entry
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
+    /// SAGUARO_QFN_EP_DEBUG (DESIGN-qwen4-ep 4.2, DS4's stall-report shape): the layer the current launch serves
+    /// and whether the stall line already said so - finish()'s spin names them once per launch.
+    int64_t dbg_layer_ = -1;
+    bool dbg_said_ = false;
 };
 
 }  // namespace strata::core

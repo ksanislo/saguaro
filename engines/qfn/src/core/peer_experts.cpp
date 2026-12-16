@@ -26,6 +26,10 @@ static bool g_peer_portable = false;
 void set_peer_portable(bool on) { g_peer_portable = on; }
 bool peer_portable() { return g_peer_portable; }
 
+// SAGUARO_QFN_EP_DEBUG (read once; DESIGN-qwen4-ep 4.2/4.5 step 6): the stall line's switch, SAGUARO_DS4_EP_DEBUG's
+// counterpart (src/ds4/ds4_model.cu's ep_debug).  finish()'s spin names the holder once per launch past the bound.
+static const bool ep_debug = [] { const char* v = std::getenv("SAGUARO_QFN_EP_DEBUG"); return v != nullptr && std::atoi(v) != 0; }();
+
 namespace {
 
 SAGUARO_GEO_DERIVED(int64_t, H, strata::kernels::cpu::H);
@@ -305,6 +309,8 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     launched_direct_ = false;
     launched_rows_ = 0;
     row_of_.clear();
+    dbg_layer_ = layer;   // SAGUARO_QFN_EP_DEBUG: the stall line names the layer this launch serves
+    dbg_said_ = false;
     const int64_t n = n_tok * k;
     if (n > CAP) { err = "peer experts: window too large"; return false; }
     Meta& m = *(Meta*) h_meta_;
@@ -387,6 +393,20 @@ bool PeerExperts::finish(float* out, std::string& err) {
         // spin on the stream (a blocking sync would sleep the pool thread and wake it late)
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
+            // SAGUARO_QFN_EP_DEBUG (DS4's stall-report shape, src/ds4/ds4_model.cu's ep_watch: a queued job
+            // unanswered for 10 s): the holder's share unanswered past the bound - say it once per launch, naming
+            // the card and the layer.  finish()'s spin is unbounded (step 4's note): this is how a stuck card is
+            // told apart from a slow one.
+            if (ep_debug && !dbg_said_) {
+                const double stall_s =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (stall_s > 10000.0) {
+                    dbg_said_ = true;
+                    std::fprintf(stderr, "saguaro: SAGUARO_QFN_EP_DEBUG: the CUDA%d tier has not answered layer %lld "
+                                         "for %.1f s (%lld rows in flight) - the card may be stuck\n",
+                                 device_, (long long) dbg_layer_, stall_s / 1000.0, (long long) launched_rows_);
+                }
+            }
         }
         if (!ck(e, "finish", err)) return false;
     }

@@ -9621,6 +9621,55 @@ int main(int argc, char** argv) {
         ep_group.n_expert = g.n_expert;
         ep_group.n = n_ep;
         for (int c = 0; c < n_ep; ++c) ep_group.holders[(size_t) c] = &ep_holders[(size_t) c];
+        // The load line (DESIGN-qwen4-ep 4.5 step 6, DS4's ep_select INFO's shape - src/ds4/ds4_model.cu:18494:
+        // what the pool holds, and of a token's picks by the profile where they go): what the group is, what each
+        // card holds, and of the profile's pairs - the heat ranking standing in for a token's picks at load -
+        // where their experts went.  Without it the mode cannot be told apart from a silent fallback.
+        {
+            std::vector<int> ep_owner_of((size_t) g.n_layers, 0);   // a layer's own card: the layer split's owner
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                for (int c = 0; c < n_ep; ++c) {
+                    const int64_t lb = c == 0 ? 0 : stages[(size_t) c - 1]->lb;
+                    const int64_t le = c == 0 ? stages[0]->lb : stages[(size_t) c - 1]->le;
+                    if (l >= lb && l < le) {
+                        ep_owner_of[(size_t) l] = c;
+                        break;
+                    }
+                }
+            }
+            int64_t pr_self = 0, pr_group = 0, pr_none = 0;
+            for (const auto& pr : profile) {
+                const int64_t l = pr.first, e = pr.second;
+                if (l < 0 || l >= g.n_layers || e < 0 || e >= g.n_expert) continue;
+                const int32_t h = ep_own[(size_t) (l * (size_t) g.n_expert + (size_t) e)];
+                if (h < 0) ++pr_none;
+                else if (h == ep_owner_of[(size_t) l]) ++pr_self;
+                else ++pr_group;
+            }
+            std::string ring;
+            for (size_t i = 0; i < ep_ring.size(); ++i) {
+                if (i) ring += "->";
+                ring += "CUDA" + std::to_string(ep_devs[(size_t) ep_ring[i]]);
+            }
+            char buf[128];
+            std::string holds;
+            for (int c = 0; c < n_ep; ++c) {
+                double gb = 0;
+                for (const auto& x : ep_per[(size_t) c]) gb += (double) eplay.blob_bytes(x.layer) / 1e9;
+                std::snprintf(buf, sizeof buf, "%sCUDA%d %zu (%.2f GB)", c == 0 ? "" : ", ", ep_devs[(size_t) c],
+                              ep_per[(size_t) c].size(), gb);
+                holds += buf;
+            }
+            const int64_t prn = pr_self + pr_group + pr_none;
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1: the group re-divides the caches: pairs %s, "
+                                 "ring %s, share %.2f; holds: %s; of the profile's %lld pairs, %.1f%% stay on the "
+                                 "layer's own card, %.1f%% go to another card of the group, %.1f%% are left to the "
+                                 "CPU lane\n",
+                         eps.c_str(), ring.c_str(), ep_share_v, holds.c_str(), (long long) prn,
+                         prn > 0 ? 100.0 * (double) pr_self / (double) prn : 0.0,
+                         prn > 0 ? 100.0 * (double) pr_group / (double) prn : 0.0,
+                         prn > 0 ? 100.0 * (double) pr_none / (double) prn : 0.0);
+        }
     }
     if (multi_gpu)
         std::fprintf(stderr, "saguaro generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));

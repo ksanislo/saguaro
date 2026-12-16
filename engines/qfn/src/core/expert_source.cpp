@@ -5807,6 +5807,17 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         d.ep->released += ep_enq;
     };
     if (d.ep != nullptr) {                 // SAGUARO_QFN_EP: start the group's other cards' shares before the CPU's own work
+        // The periodic line's numerators (step 6): this window's picks, by where they went - the group's cards take
+        // the kind-2 entries the launches below hand them, the CPU lane the kind -1 ones (experts no card of the
+        // group holds).  Counted before the launches: kind[] is final here, and the line reads every counter.
+        int64_t nsv = 0, ncl = 0;
+        for (int64_t i = 0; i < n_tok * k; ++i) {
+            if (kind[i] == 0) ++nsv;
+            else if (kind[i] == -1) ++ncl;
+        }
+        d.ep->picks += n_tok * k;
+        d.ep->self_vram += nsv;
+        d.ep->cpu_lane += ncl;
         std::string perr;
         for (int c = 0; c < d.ep->n; ++c) {
             if (c == d.ep_self) continue;   // this card computes its own share through the hit path
@@ -5828,7 +5839,34 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             d.ep->enqueued += got;
             ep_enq += got;
         }
-        ++d.ep->layers_served;
+        const int64_t ls = ++d.ep->layers_served;
+        if (ls % 16384 == 0) {               // (step 6: every 16384 layer windows, where their picks went - DS4's
+            // periodic line's shape (src/ds4/ds4_model.cu's ep_reqs, every 16384 requests of the split layers).
+            // Without it the mode cannot be told apart from a silent fallback: enqueued 0 over many windows IS the
+            // fallback.  Exactly one thread sees each multiple: the increment's own value.)
+            const int64_t pk = d.ep->picks.load(std::memory_order_relaxed);
+            if (pk > 0) {
+                char buf[96];
+                std::string where;
+                for (int c = 0; c < d.ep->n; ++c) {
+                    const PeerExperts* h = d.ep->holders[(size_t) c];
+                    const int64_t ce = d.ep->card_entries[(size_t) c].load(std::memory_order_relaxed);
+                    std::snprintf(buf, sizeof buf, "%sCUDA%d %.1f%%", c == 0 ? "" : ", ",
+                                  h != nullptr ? h->device() : c, 100.0 * (double) ce / (double) pk);
+                    where += buf;
+                }
+                std::fprintf(stderr, "saguaro: SAGUARO_QFN_EP: %lld layer windows: of their picks %.1f%% to the "
+                                     "group's cards (%s), %.1f%% on the CPU lane, %.1f%% in the owner's VRAM; "
+                                     "%lld entries enqueued, %lld released\n",
+                             (long long) ls,
+                             100.0 * (double) d.ep->enqueued.load(std::memory_order_relaxed) / (double) pk,
+                             where.c_str(),
+                             100.0 * (double) d.ep->cpu_lane.load(std::memory_order_relaxed) / (double) pk,
+                             100.0 * (double) d.ep->self_vram.load(std::memory_order_relaxed) / (double) pk,
+                             (long long) d.ep->enqueued.load(std::memory_order_relaxed),
+                             (long long) d.ep->released.load(std::memory_order_relaxed));
+            }
+        }
     } else if (d.peer != nullptr) {        // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
