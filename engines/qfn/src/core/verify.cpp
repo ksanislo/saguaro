@@ -1109,9 +1109,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         // SAGUARO_HC_FUSE=1: the router logits' fixed-point accumulator and its one launch counter (the arena's
-        // zero-fill above is their entry state; the fused up kernel's last block resets both - fused_gr.cu)
-        r_acc_ = b.take<long long>(T * (uint64_t) g.n_expert);
-        r_cnt_ = b.take<unsigned>(1);
+        // zero-fill above is their entry state; the fused up kernel's last block resets both - fused_gr.cu).
+        // Carved only when the switch is on, the way splitk_ below is: off, gr_up_router_kernel never runs and reads
+        // neither, and leaving the take out keeps the arena's layout - every buffer after ids_'s device address
+        // (nat_xq_, staging_, parts_, head_logits_ ...) - byte-for-byte the pre-merge one.  Carving them unconditionally
+        // shifted all of it by T*n_expert*8 + 256 bytes (16640 at T 8, n_expert 256), which is not the off path and is
+        // what the 4x T4 solo-decode regression traced to (REPORT-hc-fuse-solo-regress.md).
+        if (strata::kernels::hc_router_fuse_enabled()) {
+            r_acc_ = b.take<long long>(T * (uint64_t) g.n_expert);
+            r_cnt_ = b.take<unsigned>(1);
+        }
         // qe7: the split-K partials' buffer (SAGUARO_ROUTER_SPLITK / SAGUARO_GDNAB_SPLITK), sized for the
         // larger of the router's rows (n_expert) and a/b's (2 * ssm_v_heads); nullptr while both are off
         splitk_ = (g_router_splitk() > 0 || g_gdnab_splitk() > 0)
