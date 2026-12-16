@@ -4509,6 +4509,18 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+#if defined(SAGUARO_GPU_METAL)
+    // DESIGN-qwen4-ep 4.4/4.5 step 5's Metal gate: the switch says so rather than sit unread.  Unified memory has
+    // no PCIe exchange to pay - every device sees every byte, the working set is already shared (uma_cache.hpp) -
+    // and the Mac build runs one device (docs/MODELS.md's fit table): expert parallel there would be pure overhead.
+    // The refusal is at the validation, before any of the mode's CUDA-only machinery runs.
+    if (qfn_ep_on()) {
+        std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 refuses on Metal: unified memory has no PCIe "
+                             "exchange to pay - every device sees every byte and the working set is already shared, "
+                             "so expert parallel there would be pure overhead\n");
+        return 2;
+    }
+#endif
 
     if (o.native_flash_attn_short && o.max_context > 256) {
         std::fprintf(stderr, "saguaro generate: --native-flash-attn-short requires --max-context <=256\n");
@@ -9346,8 +9358,49 @@ int main(int argc, char** argv) {
             ep_caches.push_back(&st->cache);
         }
         const int n_ep = (int) ep_devs.size();
-        // the refusals the mode's own prerequisites carry (the rest of the gates - sync decode, dmtp without P2P,
-        // Metal - are the EP start's, below with the split's wiring)
+        // The gates (DESIGN-qwen4-ep 4.5 step 5), refusals with a reason as DS4's are (src/ds4/ds4_model.cu,
+        // ep_reserve).  Metal's is at the validation above - the mode's machinery is CUDA-only - and the fit gate
+        // (a card cannot hold its share) is below, where the re-partition refuses; these two are here, before the
+        // re-partition's work:
+        //  - sync-only decode: DS4's rule is "EP runs on async windows only" (ep_reserve refuses sync decode and
+        //    short async windows).  QFN's counterpart: the exchange is per layer per window, so a run whose every
+        //    window is one token pays it per token with no amortisation (DESIGN-qwen4-ep 2.2).  One token a round
+        //    is a single conversation with no drafter (T = use_mtp ? S_mtp : 1), or a 1-row window; --batch's
+        //    window amortises its S rows the same way a drafter's does.
+        const int ep_win =
+            std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, std::min(o.spec, strata::kernels::kVerifyMaxT));
+        if (o.batch <= 1 && (o.mtp.empty() || ep_win <= 1)) {
+            std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 refuses a run whose every decode window is one "
+                                 "token: the exchange is per layer per window, so a 1-token window pays it per token "
+                                 "with no amortisation (DS4's rule: EP runs on async windows only); run with a "
+                                 "drafter (--mtp, --spec 2 or more) or --batch\n");
+            return 1;
+        }
+#if defined(SAGUARO_HAVE_DFLASH2)
+        //  - --draft dmtp unless every hop is P2P: the DMTP drafter's tap copies ride the peer link (PLAN-bl36's
+        //    rule below with the split's wiring: every stage must reach the drafter's card peer to peer).  EP brings
+        //    that rule up front and refuses rather than falls back: a boundary that is not P2P is the QPI's
+        //    (mangonel's 1->2, the 2x P40 box's), and the EP exchange would run over the same links (DESIGN-qwen4-ep
+        //    4.4) - the run ends with the reason instead of silently mixing the drafter's fallback into an EP run.
+        //    (The dm_split check below stays the tap copies' guard for the split without the switch, where it falls
+        //    back to the MTP with its reason.)
+        if (use_dm) {
+            for (int b = 0; b + 1 < n_ep; ++b) {
+                int can = 0;
+                if (cudaDeviceCanAccessPeer(&can, ep_devs[(size_t) b], ep_devs[(size_t) (b + 1)]) != cudaSuccess ||
+                    can == 0) {
+                    std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 refuses --draft dmtp: CUDA%d cannot "
+                                         "reach CUDA%d peer to peer (the DMTP tap copies need every boundary P2P; "
+                                         "the split without the switch falls back to the MTP there, but under EP "
+                                         "the exchange would run over the same non-P2P links - run --draft dmtp "
+                                         "without SAGUARO_QFN_EP, or the MTP drafter with it)\n",
+                                 ep_devs[(size_t) b], ep_devs[(size_t) (b + 1)]);
+                    return 1;
+                }
+            }
+        }
+#endif
+        // the refusals the mode's own prerequisites carry
         if (o.expert_cache_remote[0] > 0) {
             std::fprintf(stderr, "saguaro generate: SAGUARO_QFN_EP=1 refuses --expert-cache-device1 (the helper GPUs "
                                  "and EP would put the same experts on two cards)\n");
