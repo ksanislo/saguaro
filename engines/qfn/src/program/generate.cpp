@@ -9574,9 +9574,16 @@ int main(int argc, char** argv) {
                 if (b == nullptr || !cc.fill_slot_blocking(slot, b, e, (int64_t) eplay.blob_bytes(x.layer))) return false;
                 ++filled;
             }
-            if (filled == 0 || !cc.verify_slot(cc.slot_of(ep_per[c][0].layer, ep_per[c][0].e),
-                                               srcp->blob_stable(ep_per[c][0].layer, ep_per[c][0].e), e,
-                                               (int64_t) eplay.blob_bytes(ep_per[c][0].layer)))
+            if (filled == 0) {   // the re-partition placed nothing here - the ring's earlier cards' caps absorbed
+                                 // everything this card's cap could have taken (uneven cache rooms at share 1.0;
+                                 // the hot-set pass only covers share < 1.0).  Refused with the reason, as every
+                                 // other EP refusal is: a blank reason named no card and no why.
+                e = "the re-partition left this card no experts";
+                return false;
+            }
+            if (!cc.verify_slot(cc.slot_of(ep_per[c][0].layer, ep_per[c][0].e),
+                                srcp->blob_stable(ep_per[c][0].layer, ep_per[c][0].e), e,
+                                (int64_t) eplay.blob_bytes(ep_per[c][0].layer)))
                 return false;
             return true;
         };
