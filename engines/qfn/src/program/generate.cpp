@@ -18957,6 +18957,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (off == nullptr && split_same) off = "--split-device 0";
             if (off == nullptr && drive.d.lookahead != nullptr) off = "the routing-aware prefetch (SAGUARO_LOOKAHEAD=0)";
             if (off == nullptr && drive.d.peer != nullptr) off = "a peer device";
+            // SAGUARO_QFN_EP: the group's holders are shared by every stage's Drive (drive_sync copies d.ep, and
+            // each stage sets its own ep_self), and the stages' threads serve windows at once - two stages
+            // dispatching different layers would call the same holder's launch/finish with no lock in the path
+            // (PeerExperts has no mutex), corrupting both windows' plans silently.  The peer-device refusal above
+            // is the precedent: a shared cross-card tier that cannot take concurrent serving turns this off.
+            if (off == nullptr && drive.d.ep != nullptr)
+                off = "SAGUARO_QFN_EP (the group's holders take one window at a time)";
             if (off == nullptr && drive.routing != nullptr) off = "--dump-routing";
             if (off == nullptr && o.no_pool) off = "--no-pool";
             if (off != nullptr)
