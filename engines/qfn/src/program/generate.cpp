@@ -5792,8 +5792,10 @@ int main(int argc, char** argv) {
         // compute routed experts every layer (the primary alone did ~25 of ~30 per layer-window).  Of the first
         // SAGUARO_PEER_HOT_AT (default 8700, ~ the primary's slots) ranks, every pair with floor((r+1)f) > floor(rf)
         // moves to just after that point: the primary fills past them, the peer (which takes what the primary does
-        // not hold, in order) gets them first.
-        if (o.peer_device >= 1) {   // default 0.45 (measured: 0.3-0.6 all better than 0; 0 = off, e.g. for the gate)
+        // not hold, in order) gets them first.  SAGUARO_QFN_EP: the peer tier is not opened beside the group (the
+        // group IS the exchange), so the flag is inert here - and the re-rank would reorder the profile the
+        // re-partition's hot set and greedy fill read, for a tier that is not there.
+        if (o.peer_device >= 1 && !qfn_ep_on()) {   // default 0.45 (measured: 0.3-0.6 all better than 0; 0 = off, e.g. for the gate)
             const char* ph = std::getenv("SAGUARO_PEER_HOT");
             const double f = ph ? std::atof(ph) : 0.45;
             const char* pa = std::getenv("SAGUARO_PEER_HOT_AT");
@@ -6641,7 +6643,9 @@ int main(int argc, char** argv) {
             for (const auto& st : stages) bind_devs.push_back(st->dev);
         for (int r = 0; r < 3; ++r)
             if (o.expert_cache_remote[(size_t) r] > 0 && remote_dev[r] >= 0) bind_devs.push_back(remote_dev[r]);
-        if (o.peer_device >= 1) bind_devs.push_back(o.peer_device);
+        // SAGUARO_QFN_EP: the peer tier is not opened beside the group, so the flag's card is not a participating
+        // one here - the group's cards are the split's, already in the list above.
+        if (o.peer_device >= 1 && !qfn_ep_on()) bind_devs.push_back(o.peer_device);
         strata::platform::GpuNumaBindInput in{};
         in.enabled = true;
         in.threads = 1;
@@ -20312,7 +20316,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         if (!o.session_dir.empty() && o.session_dir_gib != 0) {
             std::string why;
             if (o.prompt_cache <= 0) why = "needs --prompt-cache > 0";   // parking optional: without it, disk only
-            else if (o.peer_device >= 1) why = "does not support --peer-device";
+            // SAGUARO_QFN_EP: the refusal is the peer tier's, and the tier is not opened beside the group - the
+            // flag is inert, so it refuses nothing here (EP itself is no bar to the session dir, as today)
+            else if (o.peer_device >= 1 && !qfn_ep_on()) why = "does not support --peer-device";
             else if (multi_gpu && stages.empty()) why = "does not support this multi-GPU mode";
             strata::core::SessionDir::Options so;
             if (why.empty() && !session_identity(so.id, why, {})) why = "session identity: " + why;
@@ -24942,7 +24948,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // one GPU: the draft layer's K/V when a drafter runs (path B's Qwen4 has none: its empty state is
                 // not part of the file, as the session dir's turn saves already do)
                 auto solo_draft = [&]() -> const strata::core::QsaState* { return use_mtp ? &mtp.kv_state() : nullptr; };
-                if (o.peer_device >= 1) { refuse("session files do not support --peer-device"); continue; }
+                // SAGUARO_QFN_EP: as the session dir's - the peer tier is not opened beside the group, the flag
+                // is inert, and EP itself is no bar to the session files (the refusal is the tier's, not the mode's)
+                if (o.peer_device >= 1 && !qfn_ep_on()) { refuse("session files do not support --peer-device"); continue; }
                 if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
                 if (!ver.wait_commit(err)) {
