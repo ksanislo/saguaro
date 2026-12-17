@@ -34,8 +34,9 @@ A test release for the gates on every host, not a release candidate.
 
 - **Memory ledger:** every engine allocation is booked to an owner (weights, experts, K/V, scratch, reserves) in one
   ledger, reconciled against what the driver reports; route allocations go through it, the Metrics page reads it.
-- **Planner:** at load the planner works out what the configured context and parallel count need on each card and
-  in host RAM, and reports it; it reports and warns only, it does not refuse a load.
+- **Planner (a tool for now):** `mem-plan --plan <facts + config>` works out what a configuration's context and
+  parallel count need on each card and in host RAM and prints the verdict; it does not run at load yet (that comes
+  with a later 1.4 beta) and refuses nothing.
 - **Settings and tuning files:** settings and per-card tuning come from generated TOML tables instead of hand-kept
   code lists.
 - **The Mac in the gate set:** the release gate runs the QFN Metal engine on the Mac (UD-IQ3_XXS, 2 x 512K).
