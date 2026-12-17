@@ -1537,6 +1537,14 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   add_test(NAME sm61_expert_grp_parity COMMAND sm61_expert_grp_parity ${CMAKE_CURRENT_BINARY_DIR}/sm61_grp_ref.bin check)
   set_tests_properties(sm61_expert_grp_parity PROPERTIES FIXTURES_REQUIRED sm61_grp_ref SKIP_RETURN_CODE 77 TIMEOUT 300
                        ENVIRONMENT "SAGUARO_SM61_EXPERT_GRP=1;SAGUARO_SM61_EXPERT_GRP_SM75=1")
+  # PR #25's P40 expert kernels (SAGUARO_P40_EXPERT) against the switch-off path, bitwise, on a Qwen4 GGUF's real
+  # experts (GPU, cc 6.1; needs a model path, so not a ctest: p40_expert_bitwise_test <first shard .gguf>)
+  if(SAGUARO_ENABLE_CUDA AND NOT WIN32)
+    add_executable(p40_expert_bitwise_test tests/kernels/p40_expert_bitwise_test.cu)
+    set_target_properties(p40_expert_bitwise_test PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+    target_include_directories(p40_expert_bitwise_test PRIVATE include ${_strata_gpu_include_directories})
+    target_link_libraries(p40_expert_bitwise_test PRIVATE strata_kernels strata_artifact ${_strata_gpu_runtime_target})
+  endif()
   if(SAGUARO_HIP_GFX906)
     add_test(NAME native_grouped_fused_parity COMMAND native_grouped_parity)
     set_tests_properties(native_grouped_fused_parity PROPERTIES
