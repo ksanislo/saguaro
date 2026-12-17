@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 namespace strata::metal_engine {
 
@@ -184,6 +185,26 @@ inline PressureStep pressure_step(int level, int was, double since_ms, double ar
 /// a give-back by that rule was never taken back and the arena only shrank.
 inline bool pressure_regrow_fits(const ArenaMem& m, double footprint, double bytes, double limit) {
     return bytes <= limit && footprint + bytes + arena_ple_reserve(m) <= footprint_cap(m);
+}
+
+/// 1.3.11 (Ken 12-13: "the engine should give way for KV when needed, speeds can reduce from more offloading to ram or
+/// ssd, but things shouldn't stop working when resources get scarce"): may the K/V of an IDLE conversation be asked to
+/// give its cells back now (the host saves the conversation first; it resumes from the RAM conversation cache or the
+/// session folder)?  Yes when the engine's footprint plus `grow` (the K/V about to grow; 0 when nothing grows) passes the
+/// cap it plans by (footprint_cap: where Window::kv_room lets the K/V grow anyway), or when macOS's memory pressure is
+/// critical (`level` 2).  A warn (1) alone is the streamed arena's to answer (pressure_step gives it back a step at a
+/// time); a critical is what is left when that was not enough.  The 1.3.10 long-ctx step on the M2 Max 32 GB: 28.7 GB of
+/// the 26.8 GB cap, 4.0 GB of it an idle slot's K/V still holding an earlier 204K-token conversation.
+inline bool kv_idle_give(const ArenaMem& m, double footprint, double grow, int level) {
+    return level >= 2 || footprint + grow > footprint_cap(m);
+}
+
+/// A slot taking another conversation of `want` cells (the copy-in rewrites its K/V from cell 0): the capacity its K/V
+/// keeps - the one it has unless that is two growth steps more than the conversation needs, then the conversation's
+/// rounded up to a step (never under `first`): kv_room's trim of the solo window, for the batch slots
+inline int64_t kv_take_cap(int64_t cap, int64_t want, int64_t first, int64_t step, int64_t max_cells) {
+    if (cap <= first || cap <= want + 2 * step) return cap;
+    return std::min(max_cells, std::max(first, (want + step - 1) / step * step));
 }
 
 /// The stepped fill: may the next `step` bytes of the arena be filled while macOS has `available_now` free + purgeable?

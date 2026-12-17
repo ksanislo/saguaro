@@ -232,6 +232,12 @@ public:
     // rest back at its first window - Qwen4-35B-A3B to 1M on a 32 GB Mac
     bool kv_room(int64_t want, int64_t* room, std::string& why);
     std::string footprint_parts(double foot) const;   // what the engine's footprint is made of, for kv_room's lines
+    // 1.3.11: an idle conversation's K/V gives way (arena_budget.h: kv_idle_give, kv_take_cap; the host's vram_reclaim
+    // picks the conversation, saves it, and calls kv_give on its slot)
+    bool kv_short(int64_t want, std::string& why);   // this slot's K/V grown to `want` cells: should an idle one give way?
+    bool kv_holds() const { return s_->cap > std::min<int64_t>(max_cells_, kKvFirst); }   // more than the first capacity
+    uint64_t kv_give();            // this slot's K/V back to its first capacity, no cell kept (the bytes freed)
+    void kv_take(int64_t cells);   // this slot takes another conversation of `cells` cells: its K/V trimmed to it
     ArenaMem kv_mem() const;
     // metal-ctx-check-1311 (PLAN-metal-ctx-check-1311): the load-time context check's and the HMEM/KMEM
     // gauges' figures, off the window - the unified-memory numbers the CUDA/HIP builds' pinned-host copies
@@ -3467,6 +3473,47 @@ void Window::kv_fit(int64_t cells, bool trim) {
     if (shrank) arena_regrow("the K/V shrank", true);
 }
 
+// 1.3.11 (Ken 12-13: "the engine should give way for KV when needed, speeds can reduce from more offloading to ram or
+// ssd, but things shouldn't stop working when resources get scarce").  Through 1.3.10 a batch slot's K/V on the Mac only
+// grew: kv_room's trim (shrink_to) is the solo request's (window_kv_room, slot 0), and the host's give-way of an idle
+// conversation (generate.cpp's vram_reclaim: save it, then give its slot's memory back) never ran here - its callers are
+// the CUDA slot budget's failed fits, and its pick looks at the CUDA ring (slot_cells, -1 on Metal).  The 1.3.10 long-ctx
+// step: an idle slot still held an earlier 204K-token conversation's 262144 cells (4.0 GB) while the conversation being
+// answered grew past the engine's footprint cap; a batch slot that took a 259-token conversation kept its 262144 cells.
+// Now the host asks kv_short at a request's start and on its idle tick, and an idle conversation's slot gives back.
+bool Window::kv_short(int64_t want, std::string& why) {
+    const ArenaMem am = kv_mem();
+    const int64_t to = want > s_->cap ? std::min<int64_t>(max_cells_, (want + kKvStep - 1) / kKvStep * kKvStep) : s_->cap;
+    const double gb = 1e9, grow = (double) (to - s_->cap) * (double) kv_cell_bytes(), foot = proc_mem().footprint;
+    const MemPressure mp = mem_pressure();
+    if (!kv_idle_give(am, foot, grow, mp.level)) return false;
+    char b[160];
+    if (foot + grow > footprint_cap(am))
+        std::snprintf(b, sizeof b, "the engine holds %.1f GB of the %.1f GB it plans by%s", foot / gb, footprint_cap(am) / gb,
+                      grow > 0 ? (", " + std::to_string((int) (grow / 1e6)) + " MB more for a K/V").c_str() : "");
+    else
+        std::snprintf(b, sizeof b, "macOS's memory pressure is critical, %.0f%% of the RAM available", mp.pct);
+    why = std::string(b) + " - " + footprint_parts(foot);
+    return true;
+}
+
+uint64_t Window::kv_give() {
+    if (!kv_holds()) return 0;
+    const double f0 = proc_mem().footprint;
+    s_->used = 0;   // (nothing kept: the host saved the conversation and zeroes the session next)
+    s_->shrink_to = -1;
+    kv_resize(std::min<int64_t>(max_cells_, kKvFirst));
+    return (uint64_t) std::max(0.0, f0 - proc_mem().footprint);
+}
+
+void Window::kv_take(int64_t cells) {
+    const int64_t to = kv_take_cap(s_->cap, cells, std::min<int64_t>(max_cells_, kKvFirst), kKvStep, max_cells_);
+    if (to >= s_->cap) return;
+    s_->shrink_to = -1;
+    kv_resize(to);   // (keeps the cells below `to` it holds: a conversation returning to its slot keeps its start)
+    arena_regrow("a batch slot's K/V shrank", true);
+}
+
 // what the arena gave a longer K/V, back: after a trim by the fill's own rule (a set SAGUARO_METAL_ARENA_GB, as the
 // stock Qwen4 configs have, is its size whatever macOS keeps); at a request that fits only above macOS's keep
 void Window::arena_regrow(const char* when, bool trimmed) {
@@ -3774,6 +3821,27 @@ void window_kv_reserve(const strata::core::QsaState* st, int64_t cells) {
     if (x == nullptr) return;
     Window::Use u(*g_the_window, x->ss);
     g_the_window->kv_fit(cells, false);   // (no trim: a save checks it too)
+}
+// 1.3.11: an idle conversation's K/V gives way (generate.cpp's vram_reclaim on Metal); `ss` null: the solo session's slot
+bool window_kv_short(const strata::core::SessionState* ss, int64_t want, std::string& why) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    Window::Use u(*g_the_window, ss);
+    return u.ok() && g_the_window->kv_short(want, why);
+}
+bool window_kv_holds(const strata::core::SessionState* ss) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    Window::Use u(*g_the_window, ss);
+    return u.ok() && g_the_window->kv_holds();
+}
+uint64_t window_kv_give(const strata::core::SessionState* ss) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return 0;
+    Window::Use u(*g_the_window, ss);
+    return u.ok() ? g_the_window->kv_give() : 0;
+}
+void window_kv_take(const strata::core::SessionState* ss, int64_t cells) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return;
+    Window::Use u(*g_the_window, ss);
+    if (u.ok()) g_the_window->kv_take(cells);
 }
 bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt) {
     if (g_the_window == nullptr || !g_the_window->ready()) return false;

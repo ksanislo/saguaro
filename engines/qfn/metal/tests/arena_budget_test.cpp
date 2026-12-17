@@ -154,6 +154,20 @@ int main() {
     check(pressure_regrow_fits(m2, 12.0 * kGB, 6.0 * kGB, 6.1 * kGB), "M2 Max: the arena 3 GB of 14.4 (12 GB held): 6 GB back", 0);
     check(!pressure_regrow_fits(m2, 12.0 * kGB, 6.2 * kGB, 6.1 * kGB), "M2 Max: no more than pressure_step allows", 0);
     check(!pressure_regrow_fits(m2, 25.0 * kGB, 1.5 * kGB, 6.1 * kGB), "M2 Max: 25 GB held: the cap (26.8 - 0.5) stops it", 0);
+    // 1.3.11: an idle conversation's K/V gives way (kv_idle_give) - the 1.3.10 long-ctx step on the M2 Max 32 GB (cap
+    // 26.8 GB): 28.7 GB held at 133365 tokens, 4.0 of it an idle slot still holding an earlier 204K conversation
+    check(kv_idle_give(m2, 28.7 * kGB, 0.0, 0), "M2 Max: 28.7 GB held of the 26.8 GB cap: an idle K/V gives way", 28.7 * kGB);
+    check(kv_idle_give(m2, 25.9 * kGB, 1.0 * kGB, 0), "25.9 GB held, a K/V growing 1 GB past the cap: it gives way", 26.9 * kGB);
+    check(!kv_idle_give(m2, 25.9 * kGB, 0.8 * kGB, 0), "25.9 GB held, the K/V grows 0.8 GB to 26.7: under the cap, it stays", 26.7 * kGB);
+    check(!kv_idle_give(m2, 20.0 * kGB, 0.0, 1), "a warn under the cap: the arena's to answer, the idle K/V stays", 20.0 * kGB);
+    check(kv_idle_give(m2, 20.0 * kGB, 0.0, 2), "a critical under the cap: the idle K/V gives way", 20.0 * kGB);
+    // kv_take_cap: a batch slot taking another conversation (32768 first cells, 65536 a step, 262144 at most)
+    const int64_t F = 32768, S = 65536, M = 262144;
+    check(kv_take_cap(262144, 259, F, S, M) == S, "262144 cells, a 259-token conversation: 65536 (kv_room's trim of slot 0)", 0);
+    check(kv_take_cap(262144, 70000, F, S, M) == 131072, "262144 cells, 70000 needed: 131072 (a step above it)", 0);
+    check(kv_take_cap(262144, 140000, F, S, M) == 262144, "262144 cells, 140000 needed: within two steps, kept", 0);
+    check(kv_take_cap(131072, 100, F, S, M) == 131072, "131072 cells, 100 needed: within two steps of the first, kept", 0);
+    check(kv_take_cap(F, 10, F, S, M) == F, "the first capacity: kept", 0);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

@@ -9,6 +9,13 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 bool window_ctx_figures(CtxFigures& f);   // metal-ctx-check-1311: the window's unified-memory figures
 }
+namespace strata::core { struct SessionState; }
+namespace strata::metal_engine {   // 1.3.11: an idle conversation's K/V gives way (window.cpp)
+bool window_kv_short(const strata::core::SessionState* ss, int64_t want, std::string& why);
+bool window_kv_holds(const strata::core::SessionState* ss);
+uint64_t window_kv_give(const strata::core::SessionState* ss);
+void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
+}
 #endif
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/logit_bias.hpp"
@@ -7751,6 +7758,11 @@ int main(int argc, char** argv) {
     // give; 2: not now (a read or windows in flight).  `k`: the short card;  `keep`: the slot asking (-1: the solo
     // session).  Only a device fault ends the request (the caller's sticky check).  Set with the batch slots
     std::function<int(size_t, int)> vram_reclaim;
+#if defined(SAGUARO_GPU_METAL)
+    // 1.3.11: on the Mac vram_reclaim gives an idle conversation's K/V back to the unified memory (window.cpp:
+    // window_kv_give) when the decode window says memory is short (window_kv_short) - this is why, for its line
+    std::string metal_give_why;
+#endif
     auto solo_host_fit_r = [&](int64_t cells) -> bool {
         while (!solo_host_fit(cells))
             if (!strata::core::qsa_host_pin_failed() || !ram_reclaim || ram_reclaim(-1, false) != 0) return false;
@@ -18529,6 +18541,13 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         auto slot_admit_fit = [&](int b, int64_t upto, std::string& e, int keep = -1) -> bool {
             BatchStallPhase _stp(stall_watch, "admission's slot fit");   // PLAN-no-hard-stalls: phase marker
+#if defined(SAGUARO_GPU_METAL)
+            // 1.3.11: the slot's K/V trimmed to the conversation it takes (window.cpp kv_take - kv_room's trim, which
+            // only the solo window had: the 1.3.10 long-ctx step's batch slot took a 259-token conversation and kept
+            // the earlier one's 262144 cells)
+            for (size_t k = 0; k < bslot_ss.size(); ++k)
+                strata::metal_engine::window_kv_take(bslot_ss[k][(size_t) b].get(), upto + 1);
+#endif
             if (!efit_on) return true;   // (P124e: elastic VRAM ring OR elastic host copies - the slots' memory follows
                                          // their conversations in both kinds; pinned-whole slots keep the old fast return)
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -24015,6 +24034,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         // SAGUARO_ELASTIC_IDLE_FAST_S instead of the timer (strata::program::idle_reclaim)
         std::vector<strata::program::SlotIdleSeen<Clock::time_point>> eidle_seen(bs.size());
         Clock::time_point eidle_last{};
+#if defined(SAGUARO_GPU_METAL)
+        Clock::time_point metal_give_t{};   // (eidle_tick's look at the Mac's memory, every 2 s)
+#endif
         const double eidle_s = elastic_idle_seconds();
         const double eidle_fast_s = elastic_idle_fast_seconds();
         if (eidle_on) {
@@ -24499,6 +24521,15 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
         auto eidle_tick = [&]() -> bool {
             BatchStallPhase _stp(stall_watch, "elastic idle tick");   // PLAN-no-hard-stalls: phase marker
+#if defined(SAGUARO_GPU_METAL)
+            // 1.3.11 (window.cpp kv_short): between windows, past the engine's footprint cap (an answer's K/V grew there)
+            // or under macOS's critical memory pressure, an idle conversation's K/V gives way - one each look, 2 s apart
+            // (vram_reclaim: the one used longest ago, saved first; not while a read or a window is in flight)
+            if (vram_reclaim && Clock::now() - metal_give_t >= std::chrono::seconds(2)) {
+                metal_give_t = Clock::now();
+                if (strata::metal_engine::window_kv_short(nullptr, 0, metal_give_why)) (void) vram_reclaim(0, -1);
+            }
+#endif
             if (!strata::program::vlen_pause::idle_ticks(eidle_on, give_on)) return true;
             vlen_consume();   // review 4: a lend the stdin reader took is pending here too (the idle path runs the step)
             if ((vlen_pending || vlen_reclaim_pending) && !conc_serving && !in_prompt_read && !share_live &&
@@ -24712,7 +24743,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const BSlot& sl = bs[(size_t) b];
                 pc[(size_t) b].busy = sl.active || sl.reading || sl.partial || adm_queued[(size_t) b] ||
                                       adm_paused[(size_t) b] || adm_reading == b || adm_stop_of[(size_t) b] != nullptr;
+#if defined(SAGUARO_GPU_METAL)
+                // (the Mac: the decode window's K/V past its first capacity - there is no ring; slot_cells stays -1)
+                pc[(size_t) b].holds = strata::metal_engine::window_kv_holds(bslot_ss[k][(size_t) b].get());
+#else
                 pc[(size_t) b].holds = bslot_ss[k][(size_t) b]->slot_cells > 1;   // (a resting slot's ring is already at 1)
+#endif
                 pc[(size_t) b].t0 = std::chrono::duration<double>(sl.t0.time_since_epoch()).count();
             }
             const int j = strata::program::vram_park_pick(pc, keep, admit_slot, admit_give);
@@ -24720,6 +24756,19 @@ vs.d_skip_usage = gs.d_skip_usage;
             BSlot& sj = bs[(size_t) j];
             const size_t held = sj.ids.size();
             if (sj.cached) (void) persist_slot(j, false, {}, false, "it gives its VRAM to another conversation", true);
+#if defined(SAGUARO_GPU_METAL)
+            // the decode window's K/V of the slot back to its first capacity, then the session starts over
+            uint64_t freed = 0;
+            for (size_t q = 0; q < bslot_ss.size(); ++q) {
+                strata::core::SessionState& u = *bslot_ss[q][(size_t) j];
+                freed += strata::metal_engine::window_kv_give(&u);
+                strata::core::session_zero(u, g, nullptr, nullptr);
+            }
+            // and the whole capture its last turn save left for a park to adopt (TurnHold::adopt_cap - a host copy of
+            // the conversation's K/V, about 15 KB a token, in the same unified memory): the save above did without it or
+            // took it, and nothing else adopts it once the slot holds nothing
+            turn_slot[(size_t) j].adopt_clear();
+#else
             const double pinned0 = (double) strata::core::qsa_kv_host_bytes() / 1073741824.0;
             for (size_t q = 0; q < bslot_ss.size(); ++q) {
                 strata::core::SessionState& u = *bslot_ss[q][(size_t) j];
@@ -24729,15 +24778,22 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::core::session_zero(u, g, nullptr, nullptr);   // its K/V map named the page slots given back
                 if (strata::core::device_sync() != cudaSuccess) return 1;
             }
+#endif
             sj.cached = false;
             if (ckpt_pool.on())
                 for (ConvCheckpoint& c : sj.checks) ckpt_pool.give(std::move(c));
             sj.checks.clear();
+#if defined(SAGUARO_GPU_METAL)
+            std::fprintf(stderr, "saguaro batch: memory is short (%s): idle slot %d parks its %zu tokens - its K/V gives "
+                                 "%.2f GB back; it resumes from the conversation cache or the session folder, nothing lost\n",
+                         metal_give_why.c_str(), j, held, (double) freed / 1e9);
+#else
             std::fprintf(stderr, "saguaro batch: no VRAM left for %s's context: idle slot %d parks its %zu tokens - its "
                                  "K/V window, follow pools and backing give way to the host tier (%.2f -> %.2f GiB "
                                  "pinned for K/V); it resumes from there, nothing lost\n",
                          keep < 0 ? "the solo session" : ("slot " + std::to_string(keep)).c_str(), j, held, pinned0,
                          (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+#endif
             strata::platform::protocol_printf("BIDLE %d\n", j);   // (the server: the slot holds nothing now)
             // q1-rc3-fixes: settle only - may_give would hand the freed chunks straight back to the expert cache
             // (elastic_idle's take_back) before the caller's fit retries, and the fit would fail again
@@ -25687,6 +25743,23 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::fprintf(stderr, "saguaro serve: %s - this answer may run to %lld tokens\n", why.c_str(),
                                  (long long) (room - n - 8));
                     max_new = room - n - 8;
+                }
+                // 1.3.11 (Ken 12-13, window.cpp kv_short): past the engine's footprint cap with what kv_room gives already
+                // given (the pooled park blocks, the expert arena to its least), or under macOS's critical memory pressure,
+                // the idle conversations' K/V gives way - the one used longest ago first, saved before it gives (the
+                // CUDA give-way's last step, vram_reclaim); the admission's own slot first when it is not this prompt's
+                // source (the hand-off overwrites it), last when it may be (the read then resumes from its save).  The
+                // prompt and the reply's first stretch are what grows now; the rest grows as it comes (the idle tick).
+                if (vram_reclaim) {
+                    if (admit_slot >= 0 && admit_slot < (int) bs.size()) {
+                        const BSlot& as = bs[(size_t) admit_slot];
+                        bool src = as.partial || (as.cached && strata::program::starts_prompt(ids, as.ids));
+                        for (const ConvCheckpoint& c : as.checks) src = src || strata::program::starts_prompt(ids, c.ids);
+                        admit_give = src ? strata::program::AdmitGive::Last : strata::program::AdmitGive::First;
+                    }
+                    const int64_t grows_to = n + std::min<int64_t>(max_new, kSoloPinAhead) + 8;
+                    while (strata::metal_engine::window_kv_short(nullptr, grows_to, metal_give_why) && vram_reclaim(0, -1) == 0) {}
+                    admit_give = strata::program::AdmitGive::Never;
                 }
             }
 #endif
