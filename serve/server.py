@@ -3640,6 +3640,29 @@ def ik2_lt_store(cfg: dict) -> Path | None:
     return path
 
 
+# Names 1.4 deleted (p6-delete-names; ref/DELETIONS-FOR-KEN.md): the engines read none of them any more - each is
+# pinned to its compiled default (the four behaviour-changing ones) or went with its feature (the DEAD names' doc
+# rows).  A config's env or the shell still carrying one is named once at load (child_env's NOTE line, the
+# legacy_env_names complaint's kind) instead of being silently ignored.  SAGUARO_OFFLINE is deliberately not here:
+# the tree still writes it into the engine's env (engines/qfn/strata_control/offline.py's OFFLINE_ENV and
+# qfn_engine's ImportError fallback) as a marker for tools outside the tree, so it is kept, not deleted.
+DELETED_ENV_NAMES = {
+    "SAGUARO_ALLOWED_HOSTS": "the config's \"allowed_hosts\" key is the live surface",
+    "SAGUARO_DROP_CACHE_ON_EXIT": "nothing reads it; the start's cache hint names the drop_caches command",
+    "SAGUARO_GLM_CPU_PIN": "the CPU lane pins itself: Linux hosts with two NUMA nodes or more, left to the OS otherwise",
+    "SAGUARO_GLM_KDA_GRAPH": "pinned to the compiled default: GLM decode graphs on in CUDA builds unless "
+                             "SAGUARO_GLM_DEFER_CPU is set, off in HIP builds",
+    "SAGUARO_GLM_MULTI_BOUNDARY": "pinned to 32, the multi-conversation tier-boundary cadence's only value",
+    "SAGUARO_KEEP_EMPTY_TURNS": "nothing reads it; an empty completed assistant turn is dropped from the next prompt",
+    "SAGUARO_NO_PRESET": "nothing reads or sets it; the start applies the active saved tuning",
+    "SAGUARO_OWNER_ATTEST_KEY": "nothing reads it; no launch-attestation key env surface exists",
+    "SAGUARO_REPLICA_START": "nothing reads it; the config's \"replicas\" engines start together",
+    "SAGUARO_REPLY_REUSE": "nothing reads it; no reply-reuse env surface exists",
+    "SAGUARO_SM75_Q8G_ROWS": "pinned to 2, the Turing Q8G kernel's rows per warp",
+    "SAGUARO_TELEMETRY_KEY": "the config's \"telemetry_read_key\" is the live surface",
+}
+
+
 def legacy_env_names(cfg: dict) -> list:
     """A config's "env" keys the engines no longer read under those names: every key that is NOT SAGUARO_-prefixed
     whose SAGUARO_<key> form is a switch the engines do read (ENGINE_ENV_SWITCHES, generated from the source -
@@ -3691,6 +3714,10 @@ def child_env(cfg: dict) -> dict:
     for k in [k for k in env if re.fullmatch(r"(?:DS4|HY4)_[A-Z0-9_]+", k) and k not in covered]:
         print(f"[saguaro] NOTE: {k} is not read any more: the engine reads SAGUARO_{k}"
               + (" (set too, that value is used)" if "SAGUARO_" + k in env else ""), file=sys.stderr, flush=True)
+    # Names 1.4 deleted (DELETED_ENV_NAMES): a config's env or the shell still carrying one is named once at load,
+    # instead of the setting going silently nowhere (the legacy_env_names complaint's kind)
+    for k in sorted(k for k in env if k in DELETED_ENV_NAMES):
+        print(f"[saguaro] NOTE: {k} is no longer read: {DELETED_ENV_NAMES[k]}", file=sys.stderr, flush=True)
     # Hy4-flash: what its engine measures once on this PC (the CPU lane's 4-bit copies, the prompt route's rates,
     # --drafting auto's choice) and SAGUARO_HY4_HOT's scores are kept in files - the config's env names them, else the data
     # folder's; the prompt route is measured before READY on this install's docs (SAGUARO_HY4_MEASURE_IDS)
