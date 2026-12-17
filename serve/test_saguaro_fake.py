@@ -7,10 +7,13 @@ What the stand-in owes the server, and what these pin:
     loads like any engine;
   * a request is answered with the fake model's tokens (models/fake: logits = hash(tokens)) - the same tokens the
     model declares, so a test can pin them without a card;
-  * an admission the card cannot hold is not a request failure (BADM 0 solo: the driver waits for room and tries a
-    slot again - RCA item C - and the request is answered once the one-shot refusal is behind it);
-  * a card too small for the prompt's K/V is honest the other way: the request is never refused for memory (RCA
-    item C), it waits visibly for the engine's give and only its caller ends it;
+  * an admission refused once is waited out and ANSWERED on the retry (BADM 0 solo -> the engine's own give
+    completes within NO_ROOM_WAIT_S, a slot is tried again - paul-kv-giveway-164k-2's RCA item C: a conversation
+    within the context is not failed for one refusal);
+  * a card that can NEVER hold the prompt's K/V - the need past everything the card can free (the capacity rule
+    itself, not just the knob) - ends the request with the clear error carrying the numbers within seconds, not a
+    wait for ever (wait-forever-refusal: the int-14a hang's shape - the 1.3.10 driver retried such a refusal for
+    ever, 319 identical retries in ref/fake-requests.log);
   * a long prompt read gives way to a waiting shorter request (BYIELD -> YIELDED), and the read goes on from where
     it stopped - the give-way's shape on the fakes (the plan's item 1: what serve/ and the QFN admission/give-way
     path need).
@@ -31,6 +34,7 @@ if str(ROOT) not in sys.path:
     sys.path[:0] = [str(ROOT)]
 
 from serve import qfn_engine as QE
+from serve.qfn_engine import EngineOutOfVram
 import models.fake as MF
 
 SCRIPT = ROOT / "models" / "fake" / "saguaro_fake.py"
@@ -104,44 +108,37 @@ class SaguaroFakeTest(unittest.TestCase):
         self.assertEqual(self.eng.last.get("prompt_tokens"), 64)
         self.assertEqual(self.eng.last.get("finish"), "length")
 
-    def test_an_admission_the_card_cannot_hold_waits_and_is_answered(self):
-        # ADMIT_FAIL=1: the stand-in refuses the first admission (BADM 0 solo).  RCA item C + PLAN-solo-loop-removal
-        # step 4 (the tree since paul-kv-180k item 3): a refused admission is not a request failure - the driver
-        # waits for room and tries a slot again, and the request is answered once the one-shot refusal is behind it.
+    def test_an_admission_refused_once_is_waited_out_and_answered_on_the_retry(self):
+        # RCA item C (paul-kv-giveway-164k-2): one refusal is the engine's own give completing - the request waits
+        # it out (heartbeats), tries a slot again, and is ANSWERED; it is not failed for the refusal.  The bound
+        # wait-forever-refusal adds counts refusals in a row with nothing running: ONE is item C's course, not the
+        # end (ROOM_IDLE_REFUSALS_MAX is two).
         self.start(ADMIT_FAIL=1)
-        tokens = self.ask([7, 8, 9], 4)
-        self.assertEqual(tokens, MF.answer_tokens([7, 8, 9], 4), "answered after the refusal, not failed by it")
+        self.assertEqual(self.ask([7, 8, 9], 4), MF.answer_tokens([7, 8, 9], 4))
         self.assertTrue(self.wait_for_log("refused=solo"), "the refusal is in the engine's log")
         # the engine goes on: the next request is answered (the knob refused ONE admission)
         self.assertEqual(self.ask([1, 2, 3], 2), MF.answer_tokens([1, 2, 3], 2))
 
-    def test_a_card_too_small_for_the_prompt_waits_and_is_never_refused(self):
-        # 1 MiB of card: a 128-token prompt's K/V (128 x 15360 B) does not fit.  RCA item C
-        # (paul-kv-giveway-164k-2, the tree since v1.3.10): a conversation within --max-context is NEVER refused
-        # for memory at request time - ContextTooLong and device faults are the only request-time refusals left -
-        # so the request waits visibly for the engine's give (heartbeats out, never silent) and only its caller
-        # ends it: the card's sizing guard is the load-time guarantee, not a request-time refusal.
+    def test_a_card_that_can_never_hold_the_prompt_ends_with_the_numbers_not_a_wait(self):
+        # 1 MiB of card: a 128-token prompt's K/V (128 x 15360 = 1966080 B) is more than the card can EVER free -
+        # the capacity rule refuses every admission and the need is past everything the engine can give.  The
+        # request ends with the clear error carrying the numbers within seconds (wait-forever-refusal: the 1.3.10
+        # driver waited for ever - the int-14a hang's 319 identical retries), and the engine goes on for what fits.
         self.start(VRAM_MIB=1)
         ids = list(range(128))
         self.assertGreater(MF.SPEC.prompt_bytes(len(ids)), 1 << 20)
-        cancel = threading.Event()
-        ended = {}
-
-        def ask():
-            try:
-                ended["tokens"] = [t for t in self.eng.generate_batched(list(ids), 4, {}, cancel) if t is not None]
-            except BaseException as e:                    # noqa: BLE001 - the test asserts nothing is raised
-                ended["error"] = e
-
-        th = threading.Thread(target=ask)
-        th.start()
-        time.sleep(3.0)                                   # long enough for a refusal to have happened
-        self.assertTrue(th.is_alive(), "a conversation within the context is never refused for memory (RCA item C)")
-        self.assertNotIn("error", ended)
-        cancel.set()
-        th.join(30)
-        self.assertFalse(th.is_alive(), "the caller's cancel ends the wait")
-        self.assertNotIn("error", ended)
+        t0 = time.monotonic()
+        with self.assertRaises(EngineOutOfVram) as cm:
+            self.ask(ids, 4)
+        took = time.monotonic() - t0
+        self.assertLess(took, 30.0, "the hopeless wait ran past seconds - the bound did not fire")
+        msg = str(cm.exception)
+        for needle in ("128", "262,144", "waiting for a slot cannot answer it"):
+            self.assertIn(needle, msg)
+        self.assertTrue(self.wait_for_log("refused=solo free=1048576 need=1966080"),
+                        "the engine's own numbers are in its log")
+        # the engine goes on: a prompt the card CAN hold is answered (only this conversation's need was hopeless)
+        self.assertEqual(self.ask([4, 5, 6], 2), MF.answer_tokens([4, 5, 6], 2))
 
     def test_a_long_read_gives_way_to_a_shorter_one(self):
         self.start(CHUNK=64, CHUNK_MS=10)
