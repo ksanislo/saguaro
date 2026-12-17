@@ -145,6 +145,27 @@ class HipSetupTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 maya.check_pc(self.a)
 
+    def test_a_one_card_config_keeps_its_card_through_the_hip_picker(self):
+        """1.3.11 hotfix (mortar, 9070 XT + an iGPU): a setup again with --yes on a single-card HIP config keeps
+        the card - as a.gpu, an int, not a.gpus "0", which the check's --gpus branch (the split's) refused with
+        "runs on one GPU or splits the model across two or more" (len(want) < 2).  No flag, and --gpu 0 given."""
+        self.a.gpu = None
+        maya.keep_config_gpus(self.a, {"gpu": [0]})
+        self.assertEqual((self.a.gpu, self.a.gpus), (0, None))
+        self.assertEqual(maya.check_pc(self.a)["gpus"], [self.gpus[0]])
+        # --gpu 0 given: counts as given (0 is not None), the config's set is not kept over it
+        self.a.gpu, self.a.gpus = 0, None
+        maya.keep_config_gpus(self.a, {"gpu": [1]})
+        self.assertEqual((self.a.gpu, self.a.gpus), (0, None))
+        self.assertEqual(maya.check_pc(self.a)["gpus"], [self.gpus[0]])
+
+    def test_a_two_card_config_keeps_both_cards(self):
+        """The multi-card keep, as before: a.gpus, through the split's branch (the larger card first)."""
+        self.a.gpu = None
+        maya.keep_config_gpus(self.a, {"gpu": [0, 1]})
+        self.assertEqual((self.a.gpu, self.a.gpus), (None, "0,1"))
+        self.assertEqual([g["index"] for g in maya.check_pc(self.a)["gpus"]], [1, 0])
+
     def test_two_gpu_split_config(self):
         tables = self.root / "tools/hip"
         tables.mkdir(parents=True)

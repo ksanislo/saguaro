@@ -626,6 +626,40 @@ class Steps(unittest.TestCase):
         _, c = self.write(args())                       # (NVIDIA: as before, the engine's own default)
         self.assertNotIn("--reserve-gb", c["args"])
 
+    def test_the_kept_reserve_notice_stays_off_the_apu_and_off_a_fresh_setup(self):
+        """1.3.11 hotfix item 4 (the review's MAJOR): Ling's APU reserve is deliberately RAM-based (max(8 GB, 10% of
+        the RAM)), not the display rule's, and saguaro-ling's engine takes no --vram-reserve-mib - so a fresh APU
+        setup, and a setup again on the same APU (the setup writes its RAM-based figure back; nothing is kept), say
+        nothing; the notice fired on every Ling APU setup, claiming the value this very setup wrote was the config
+        before's kept reserve, with advice the engine would ignore.  A --reserve-gb set by hand on a discrete card,
+        which a setup again keeps, says it - through the config's own flag, never --vram-reserve-mib."""
+        apu = {"backend": "hip", "gpus": [{"index": 0, "name": "AMD Radeon 8065S", "arch": "gfx1151", "vram_gb": 0.5,
+                                           "vendor": "amd"}]}
+        said = []
+        with mock.patch.object(maya, "mem_gb", lambda: (187.0, 170.0)), \
+                mock.patch.object(maya, "ok", lambda msg: said.append(msg)):
+            p, c = self.write(args(backend="hip"), pc=apu, meta={"lib_dirs": ["/opt/rocm/lib"]})
+            self.assertEqual(c["args"][c["args"].index("--reserve-gb") + 1], "18.7")   # (max(8 GB, 10% of the RAM))
+            self.assertFalse(any("MiB stands" in s for s in said), said)   # (a fresh setup keeps nothing)
+            said.clear()
+            _, c = self.write(args(backend="hip"), pc=apu)
+            self.assertEqual(c["args"][c["args"].index("--reserve-gb") + 1], "18.7")
+            self.assertFalse(any("MiB stands" in s for s in said), said)   # (the setup again: the same figure, nothing kept)
+            p.unlink()
+            card = {"backend": "hip", "gpus": [{"index": 0, "name": "Radeon RX 7900 XT", "arch": "gfx1100",
+                                                "vram_gb": 20.0, "vendor": "amd"}]}
+            _, c = self.write(args(backend="hip"), pc=card)
+            self.assertEqual(c["args"][c["args"].index("--reserve-gb") + 1], "3.0")
+            c["args"][c["args"].index("--reserve-gb") + 1] = "1.0"
+            p.write_text(json.dumps(c), encoding="utf-8")
+            said.clear()
+            _, c = self.write(args(backend="hip"), pc=card)
+            self.assertEqual(c["args"][c["args"].index("--reserve-gb") + 1], "1.0")   # (kept: no silent change)
+            line = next((s for s in said if "MiB stands" in s), None)
+            self.assertIsNotNone(line, said)
+            self.assertIn("edit the config's --reserve-gb", line)
+            self.assertNotIn("--vram-reserve-mib 3072", line)   # (the engine has no such setting: it is not advised)
+
     def test_the_engine_path_follows_the_backend(self):
         """The card fix: an AMD build lands in build-hip (as every other family's does), so Ling's engine path has to
         follow the backend too - select_build_backend left LING_EXE on build/, which is the one file nothing wrote."""

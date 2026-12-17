@@ -1074,20 +1074,24 @@ class Qwen4Gpus(unittest.TestCase):
         """plan qfn-ram-tier-overcommit part 3: a --yes re-run keeps the install's own GPU set - any size - unless
         --gpu/--gpus names cards.  The 1.3.6-rc1 gate's Paul box: a 2x Tesla P40 install on GPU 1 alone was
         re-picked to both cards ("gpu": [1] -> [1, 0], + layer_split + parallel) because the keep only fired for
-        a multi-card config."""
+        a multi-card config.  1.3.11 hotfix: a single card is kept as a.gpu (an int) - the HIP check reads a lone
+        card through a.gpu, its --gpus branch is the split's - and several as a.gpus."""
         a = args(yes=True)                                   # (the single-card install: the bug's own shape)
         maya.keep_config_gpus(a, {"gpu": [1]})
-        self.assertEqual(a.gpus, "1")
+        self.assertEqual(a.gpu, 1)
+        self.assertIsNone(a.gpus)
         with mock.patch.object(maya, "mem_gb", return_value=(200.0, 190.0)):
             got = [g["index"] for g in maya.choose_gpus(a, self.P40, maya.QF.MIN_CC, "qwen4")]
         self.assertEqual(got, [1])                           # (the install's card, not the picker's [0, 1])
-        # the multi-card install: kept (as before)
+        # the multi-card install: kept as a.gpus (as before)
         a = args(yes=True)
         maya.keep_config_gpus(a, {"gpu": [0, 1]})
         self.assertEqual(a.gpus, "0,1")
+        self.assertIsNone(a.gpu)
         # --gpu / --gpus named: the user's choice wins, the config's set is not kept over it
         a = args(yes=True, gpu=2)
         maya.keep_config_gpus(a, {"gpu": [1]})
+        self.assertEqual(a.gpu, 2)
         self.assertIsNone(a.gpus)
         a = args(yes=True, gpus="0,1")
         maya.keep_config_gpus(a, {"gpu": [1]})
@@ -1096,6 +1100,20 @@ class Qwen4Gpus(unittest.TestCase):
         a = args(yes=True)
         maya.keep_config_gpus(a, {})
         self.assertIsNone(a.gpus)
+        self.assertIsNone(a.gpu)
+
+    def test_gpu_zero_counts_as_given_on_the_cuda_paths_too(self):
+        """1.3.11 hotfix: --gpu 0 is given (0 is not None) - the config's set is not kept over it, and the CUDA
+        picker reads a.gpu 0 as a named card (not the picker's); a kept single card flows through as a.gpu too."""
+        a = args(gpu=0)
+        maya.keep_config_gpus(a, {"gpu": [1]})
+        self.assertEqual((a.gpu, a.gpus), (0, None))
+        self.assertEqual(self.pick(self.P40, gpu=0), [0])
+        a = args()
+        maya.keep_config_gpus(a, {"gpu": [0]})
+        self.assertEqual((a.gpu, a.gpus), (0, None))
+        with mock.patch.object(maya, "mem_gb", return_value=(200.0, 190.0)):
+            self.assertEqual([g["index"] for g in maya.choose_gpus(a, self.P40, maya.QF.MIN_CC, "qwen4")], [0])
 
 
 class PackPerQuant(unittest.TestCase):

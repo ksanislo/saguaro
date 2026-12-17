@@ -407,6 +407,23 @@ class Reserve(unittest.TestCase):
             self.assertEqual(self.reserve([apu], backend="hip"), "3.0")     # (its desktop is on the APU too)
         self.assertEqual(self.reserve([card], backend="hip", vram=2048), "2.0")
 
+    def test_the_kept_reserve_is_said_when_the_cards_now_drive_no_display(self):
+        """1.3.11 hotfix item 4, in the GiB the flag carries: a card that no longer drives the display (the monitor
+        moved to the iGPU) - a setup again keeps the old --reserve-gb (keep_args), no silent change, and the setup
+        line says the display state detected now would give a different reserve and how to apply it
+        (--vram-reserve-mib N).  An equal rule says nothing."""
+        t4 = {"name": "Tesla T4", "vram_gb": 15.0, "arch": "75"}
+        headless = {**t4, "display": False, "vram_used_gb": 0.1}
+        said = []
+        with patch.object(maya, "ok", lambda msg: said.append(msg)):
+            value = self.reserve([headless], old={"args": ["--reserve-gb", "3.0"]})
+        self.assertEqual(value, "3.0")                                    # (kept: no silent change)
+        self.assertTrue(any("MiB stands" in s and "512" in s and "--vram-reserve-mib 512" in s for s in said), said)
+        said.clear()
+        with patch.object(maya, "ok", lambda msg: said.append(msg)):
+            self.reserve([headless], old={"args": ["--reserve-gb", "0.5"]})
+        self.assertFalse(any("MiB stands" in s for s in said), said)      # (the rule agrees: nothing said)
+
 
 class Gguf(unittest.TestCase):
     """Project Maya's GGUF quants of MiniMax: the manifest (unpublished: no revision, no sha256), the choice, AMD allowed for

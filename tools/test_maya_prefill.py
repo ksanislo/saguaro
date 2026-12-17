@@ -180,6 +180,29 @@ class PrefillConfigTests(unittest.TestCase):
         self.assertEqual(args[args.index("--vram-reserve-mib") + 1], "0")
         self.assertEqual(args.count("--vram-reserve-mib"), 1)
 
+    def test_the_kept_reserve_is_said_when_the_cards_now_drive_no_display(self):
+        """1.3.11 hotfix item 4: a card that no longer drives the display (the monitor moved to the iGPU) - a setup
+        again with --yes keeps the old --vram-reserve-mib (keep_args), no silent change, and the setup line says the
+        display state detected now would give a different reserve (3072 desktop vs 512 headless) and how to apply
+        it (--vram-reserve-mib N).  An equal rule says nothing."""
+        self.write([0])                                          # (the first setup: 3072, unknown cards count as a desktop's)
+        headless = {"gpus": [{"index": 0, "name": "GPU", "vram_gb": 24, "display": False, "vram_used_gb": 0.1}]}
+        said = []
+        with patch.object(maya, "ok", lambda msg: said.append(msg)):
+            p = maya.write_config(self.a, headless, {}, self.model / "pack", "test", 32768, self.root / "models",
+                                  None, ("local", self.first))
+        args = maya.read_json(p)["args"]
+        self.assertEqual(args[args.index("--vram-reserve-mib") + 1], "3072")   # (kept: no silent change)
+        self.assertTrue(any("MiB stands" in s and "512" in s and "--vram-reserve-mib 512" in s for s in said), said)
+        said.clear()
+        with patch.object(maya, "ok", lambda msg: said.append(msg)):
+            p = maya.write_config(self.a, {"gpus": [{"index": 0, "name": "GPU", "vram_gb": 24}]},
+                                  {}, self.model / "pack", "test", 32768, self.root / "models", None,
+                                  ("local", self.first))
+        args = maya.read_json(p)["args"]
+        self.assertEqual(args[args.index("--vram-reserve-mib") + 1], "3072")
+        self.assertFalse(any("MiB stands" in s for s in said), said)   # (the rule agrees: nothing said)
+
     def test_dflash2_drafter_in_the_config(self):
         # a DFlash2 setup: --dflash with the drafter's file, the answer kept for the next setup, its own tuning key
         pc = {"gpus": [{"index": i, "name": "GPU", "vram_gb": 24} for i in (0, 1)]}

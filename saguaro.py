@@ -1533,6 +1533,41 @@ def gpu_reserve_why(gpus) -> str:
     return "the desktop may run on the GPU and allocate beside the engine"
 
 
+def kept_reserve_says(a, pc: dict, kept, flag: str, per_mib: float,
+                      apply_flag: str | None = "--vram-reserve-mib") -> None:
+    """A setup again keeps the config before's VRAM reserve (keep_args): the kept value stands - no silent change -
+    but when the display state detected now would give a different one (a card that no longer drives the display,
+    the monitor moved to the iGPU: 3072 where a desktop drives the card, 512 where none does), the setup line says
+    so: what the config before holds, what the rule gives on the cards as they are now, and the flag that applies
+    it.  `kept` is what keep_args kept for this setup and `flag` the reserve argument among them: the line is the
+    config before's to say, so a value equal to what this setup writes itself - or a fresh setup's, which keeps
+    nothing - says nothing (the 4xT4 Hy4 layout's own --reserve-gb 0.5 and Ling's APU RAM-based --reserve-gb are
+    written by the setup, not kept).  `per_mib` MiB per unit (1 for the MiB flags, 1024 for GiB, 1e9/1048576 for a
+    decimal GB); `apply_flag` None where the family's engine has no --vram-reserve-mib mapping (Ling): the line
+    then names the config's own flag, not one the engine would ignore."""
+    if getattr(a, "vram_reserve_mib", None) is not None:
+        return    # (given now: the setup writes it, above the rule - its own line says so)
+    value = None
+    for entry in kept or []:
+        parts = str(entry).split(None, 1)
+        if len(parts) == 2 and parts[0] == flag:
+            value = parts[1]
+    if value is None:
+        return    # (nothing kept from the config before: this setup writes the reserve itself)
+    try:
+        kept_mib = float(value) * per_mib
+    except (TypeError, ValueError):
+        return    # (a kept reserve no number reads)
+    gpus = pc.get("gpus") or []
+    rule = gpu_reserve_mib(gpus)
+    if abs(kept_mib - rule) < 2:
+        return
+    how = f"- {apply_flag} {rule} applies it" if apply_flag is not None else \
+        f"- this engine takes no --vram-reserve-mib: edit the config's {flag} to apply it"
+    ok(f"VRAM kept free: the config before's {kept_mib:.0f} MiB stands; on the cards as they are now the rule would "
+       f"give {rule} MiB ({gpu_reserve_why(gpus)}) {how}")
+
+
 # (#1156) whose reserve a config's is, for the engines' measured extra beside it (src/core/vram_late.hpp): the MiB the
 # SETUP wrote by itself on an AMD GPU - the engines then keep the default rule (nothing extra kept unless that reserve
 # would be used up) - or "0": set by the user (--vram-reserve-mib), the measured extra is kept on top
@@ -2305,9 +2340,16 @@ def keep_config_gpus(a, prev) -> None:
     """A setup again (--yes, no --gpu/--gpus named): the cards this install's config ran on, kept unless told
     otherwise - any size, the single-card install included.  The 1.3.6-rc1 gate's Paul box (plan
     qfn-ram-tier-overcommit part 3): a 2x Tesla P40 install on GPU 1 alone was re-picked to both cards by --yes
-    ("gpu": [1] -> [1, 0], + layer_split + parallel) because the keep only fired for a multi-card config."""
-    if not getattr(a, "gpu", None) and not getattr(a, "gpus", None) and (prev.get("gpu") or []):
-        a.gpus = ",".join(str(i) for i in prev["gpu"])
+    ("gpu": [1] -> [1, 0], + layer_split + parallel) because the keep only fired for a multi-card config.
+    A single card is kept as a.gpu (an int), several as a.gpus: the HIP check reads a lone card through a.gpu -
+    its --gpus branch is the split's, and "0" there failed "one GPU or two or more" with len(want) < 2 (the
+    1.3.11 hotfix, mortar's 9070 XT + iGPU box).  "--gpu 0" counts as given: the check is 'is None', not
+    truthiness - 0 is a card."""
+    if getattr(a, "gpu", None) is None and getattr(a, "gpus", None) is None and (prev.get("gpu") or []):
+        if len(prev["gpu"]) == 1:
+            a.gpu = int(prev["gpu"][0])
+        else:
+            a.gpus = ",".join(str(i) for i in prev["gpu"])
 
 
 def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
@@ -6255,6 +6297,8 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         kept += keep_profile(old, cfg["args"])
         if kept:
             ok("kept from the config before: " + ", ".join(kept))
+        if not metal:      # (the kept reserve stands; said when the display state now gives another - item 4)
+            kept_reserve_says(a, pc, kept, "--vram-reserve-mib", 1)
     if metal and flag_value(cfg["args"], "--expert-profile-save") == str(pack / "expert-profile.bin"):
         # (the learned profile is this install's: the shared <model folder>/metal/ copy moved in by its owner)
         oa = read_json(cfg_path).get("args") or [] if cfg_path.exists() else []
@@ -9836,6 +9880,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if hip:
             rmark = (mark_reserve, mib)   # (#1156: the setup's own - the engine keeps the default rule beside it)
         ok(f"VRAM kept free on each GPU: {mib} MiB ({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)")
+    kept_reserve_says(a, pc, kept, "--reserve-mib", 1)   # (item 4: kept, and the state now gives another)
     # AMD on Linux: the experts VRAM and RAM cannot both hold kept in the RAM store, read past the page cache
     # (--ssd-cache auto; the engine turns it off where every expert fits in RAM) - RX 9070 XT + 91 GB, GSQ-RCO IQ2_XS:
     # decode 4.4 -> 11.1 tok/s, the same prompt speed
@@ -10226,6 +10271,7 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
         set_arg(args, "--reserve-mib", mib)
         rmark = (mark_reserve, mib) if hip else None
         ok(f"VRAM kept free on each GPU: {mib} MiB ({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)")
+    kept_reserve_says(a, pc, kept, "--reserve-mib", 1)   # (item 4: kept, and the state now gives another)
     ds4_state_profile(d, pack, old, args)
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
@@ -10795,6 +10841,7 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if hip:
             rmark = (mark_reserve, mib)   # (#1156: the setup's own - the engine keeps the default rule beside it)
         ok(f"VRAM kept free on each GPU: {mib / 1024:.1f} GB ({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)")
+    kept_reserve_says(a, pc, kept, "--reserve-gb", 1024)   # (item 4: kept in GiB, state now gives another)
     cfg = {"exe": str(MM3_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
            "model_name": MM3_MODEL_NAME, "gpu": [g["index"] for g in pc["gpus"]],
@@ -13672,6 +13719,10 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         put = set_vram_reserve(args, "hy4", a.vram_reserve_mib)
         rmark = (mark_reserve, None, pc.get("backend") == "hip")
         ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib: {put})")
+    # (item 4: --reserve-gb kept from the config before on the same cards - a decimal GB - said when the state now
+    #  gives another; the layout's own figure (the 4xT4's --reserve-gb 0.5) is this setup's to write, not kept:
+    #  a fresh setup and a setup again on the same cards say nothing)
+    kept_reserve_says(a, pc, kept, "--reserve-gb", 1e9 / 1048576)
     inst = {"family": "hy4", "hy4_quant": quant, "quant": HY4_QUANTS[quant]}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(HY4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
@@ -14870,6 +14921,11 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
     # (asked: the answer replaces a cap the config before wrote)
     kept = keep_args(old.get("args") or [], args,
                      tuple(f for f in LING_KEPT_FLAGS if f != "--ram-cap-gib" or rb[1] is None))
+    # (item 4: --reserve-gb kept from the config before, said when the display state now gives another.  An APU's
+    #  reserve is deliberately RAM-based (max(8 GB, 10%)), not the display rule's, and saguaro-ling's engine takes
+    #  no --vram-reserve-mib: the line names the config's own flag, and an APU setup stays silent)
+    if not any(hip_unified_memory(g) for g in pc.get("gpus") or []):
+        kept_reserve_says(a, pc, kept, "--reserve-gb", 1024, apply_flag=None)
     inst = {"family": "ling", "quant": quant_name, **({"ling_quant": key} if key else {}), "drafting": drafting}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
     cfg = {"exe": str(LING_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),

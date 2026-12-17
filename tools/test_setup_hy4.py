@@ -525,6 +525,27 @@ class Steps(unittest.TestCase):
         self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "32768")
         self.assertFalse(cfg["installer"]["measured"])
 
+    def test_the_kept_reserve_notice_only_when_a_setup_kept_it(self):
+        """1.3.11 hotfix item 4 (the review's MINOR): the measured 4xT4 layout writes --reserve-gb 0.5 itself - a
+        fresh setup and a setup again on the same cards keep nothing from the config before, so the notice stays
+        silent (it fired on every Hy4 setup of that layout, claiming the layout's own figure was the config before's
+        kept reserve).  A --reserve-gb set by hand, which a setup again on the same cards keeps, says it - with the
+        --vram-reserve-mib Hy4's engine takes."""
+        said = []
+        with patch.object(maya, "ok", lambda msg: said.append(msg)):
+            path, cfg, _ = self.write([t4(i) for i in range(4)])
+            self.assertEqual(cfg["args"][cfg["args"].index("--reserve-gb") + 1], "0.5")
+            self.assertFalse(any("MiB stands" in s for s in said), said)   # (a fresh setup keeps nothing)
+            said.clear()
+            _, cfg, _ = self.write([t4(i) for i in range(4)])
+            self.assertFalse(any("MiB stands" in s for s in said), said)   # (the setup again: the layout's own figure)
+            cfg["args"][cfg["args"].index("--reserve-gb") + 1] = "2.5"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            said.clear()
+            _, cfg, _ = self.write([t4(i) for i in range(4)])
+            self.assertEqual(cfg["args"][cfg["args"].index("--reserve-gb") + 1], "2.5")   # (kept: no silent change)
+            self.assertTrue(any("MiB stands" in s and "--vram-reserve-mib 3072" in s for s in said), said)
+
     def test_no_vision_writes_the_flag(self):
         _, cfg, _ = self.write([t4(i) for i in range(4)], a=args(no_vision=True))
         self.assertEqual(cfg["args"][-2:], ["--vision", "off"])
