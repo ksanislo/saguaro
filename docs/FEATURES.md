@@ -270,7 +270,11 @@ this section is the feature list — every feature, switch and behaviour, how it
   tokens; `auto[:SEED]` (the setup's default on a split since 1.3.2) measures it from the engine's own prompt reads
   and saves it beside the expert profile; `1` only evens out the buffers' chunk count — SETTINGS.md.
 - **Peer device** — `--peer-device N`: a second GPU as an adaptive expert-cache tier over P2P (it also computes its
-  experts' prompt rows); not with `--layer-split` — SETTINGS.md.
+  experts' prompt rows); not with `--layer-split` — SETTINGS.md. Since 1.3.11 the setup writes it on a two-card
+  NVIDIA box with mismatched cards (the smaller card's VRAM under 60 % of the larger's, the larger holding its
+  non-expert load plus a real expert share, `tools/qfn_fit.py`'s `peer_pair` / `peer_holds`): the larger card every
+  layer and the experts that fit on it, the smaller an expert-cache tier — measured +39-44 % prompt reads on a P40 +
+  GTX 1080 pair; `"no_peer": true` keeps the layer split.
 - **Replicas** — `"replicas"`: N data-parallel replicas, one engine per card group, each with its own log and CPU
   cores (`"replica_cpus": false` drops the pinning, `"replica_load_tokens"` is the load the balancer weighs);
   `SAGUARO_REPLICA_START=serial` for cards that fail a simultaneous start — SETTINGS.md.
@@ -326,7 +330,7 @@ this section is the feature list — every feature, switch and behaviour, how it
   `tokenizer`, `host`, `port`, `api_key` (a list entry may be an object giving that key a default level, a ceiling
   and a label), `allowed_hosts`, `trusted_proxies`, `cors_origins`, `allow` (CIDR lists; loopback always in),
   `priority_idle_s`, `trusted_origins`, `max_queue`, `queue_timeout`, `idle_unload_s`, `pin_model`,
-  `min_free_vram_mib`, `parallel`, `drafting`, `layer_split`, `split_skip_if_fits`, `vram_elastic`, `pool_cores`,
+  `min_free_vram_mib`, `parallel`, `drafting`, `layer_split`, `split_skip_if_fits`, `no_peer`, `vram_elastic`, `pool_cores`,
   `reasoning_effort`, `reasoning_budget_tokens`, `sampling` (+ `strata_tune`), `repeat_stop_tokens`,
   `reasoning_loop_recovery`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `tool_call_recovery`,
   `anthropic_thinking`, `codex_thread_titles` / `codex_compaction_cache`, `env_to_user`, `effort_position`,

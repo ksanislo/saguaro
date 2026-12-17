@@ -80,6 +80,15 @@ since 1.3.2 the one `saguaro-qfn`, the same program and settings as Qwen3.8-Flas
 prompt pipe (`--prefill-pipe`, `auto` measures it on each split), `--pool-workers` and the NUMA keys. Lock the T4
 clocks for any layer split - the "Pin the clocks" item above; the setup says so.
 
+- **Mismatched two-card pairs (since 1.3.11):** a two-card NVIDIA (CUDA) box whose cards are mismatched - the
+  smaller card's VRAM under 60 % of the larger's, and the larger holding everything but the experts plus a real
+  expert share - runs the engine's `--peer-device` expert-cache tier instead of the layer split: the larger card
+  every layer and the experts that fit on it, the smaller the experts that do not fit (measured, Qwen4
+  UD-Q4_K_XL, one chat, Tesla P40 24 GB + GTX 1080 8 GB: prompt reads 6K/24K/45K 768/752/719 -> 1071/1084/1019
+  tok/s, +39-44 %; decode at 3K/45K context 66.5/53.8 -> 64.6/59.8 tok/s; all 10240 experts on the two cards).
+  Equal or near-equal cards keep the layer split; `"no_peer": true` in the config forces it back
+  ([SETTINGS.md](SETTINGS.md#qwen4-35b-a3b-saguaro-qfn)).
+
 - **What it does** (4x Tesla T4, UD-Q4_K_XL, clocks locked; CHANGELOG 1.3.0): one chat 92 tok/s with drafting, 4 chats
   +30 % and 8 chats +64 % over the earlier engine, a 64K-token prompt read 17.6 s (2.4x faster), an 8K read 1.5x.
 - **Drafting** uses the model file's own MTP block (`--mtp <the model file>`, built at load in ~5 s): ~89 % of the

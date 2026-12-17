@@ -524,6 +524,64 @@ def _layout_runs(cards: list) -> bool:
                for g, m in zip(cards, card_min_gib(cards)))
 
 
+# The peer tier's rule (plan setup-peer-device-mismatch, 1.3.11): two MISMATCHED NVIDIA cards - the smaller's
+# usable VRAM below PEER_MISMATCH of the larger's (a Tesla P40 24 GB + a GTX 1080 8 GB: 33 %) - run the engine's
+# --peer-device instead of the layer split: the larger card takes every layer (its dense weights, the head, the
+# draft layer, the resident K/V, the reserves) and the experts that fit on it, the smaller one an expert-cache
+# tier (--peer-device 1, the engine's own word for it; generate.cpp refuses it beside --layer-split).  Measured on
+# Paul's box (Ken 12-16, ref/paul-layer-split-run.log vs ref/paul-peer-device-run.log, Qwen4-35B-A3B UD-Q4_K_XL,
+# one chat): 6K/24K/45K prompt reads 768/752/719 -> 1071/1084/1019 tok/s (+39..44 %), decode @3K/@45K 66.5/53.8
+# -> 64.6/59.8.  Equal or near-equal cards (2x P40, 2x T4, 4x T4) keep the layer split - unchanged, proven - and
+# so do three or more cards (the peer tier takes one peer).  The larger card must hold everything that is not an
+# expert plus a real expert share (PEER_MIN_EXPERT_GIB - the draft layer's ~0.9 GB and the engine's expert-cache
+# floor ride in it); the family's own fit prices it (qfn_fit's dense_gib / kv_resident_gib here, qwen4_fit's
+# weights_gib * dense_fraction / kv_gib there) - no second estimator.  Where the rule does not fire the config
+# stays the layer split's, byte for byte.  The engine's HIP peer decode is validated on gfx1151 alone and the
+# setups refuse more than one AMD GPU, and Metal is one unified memory: the rule is the NVIDIA (cuda) one.
+PEER_MISMATCH = 0.60          # (the smaller card's share of the larger's VRAM below which the pair is mismatched)
+PEER_MIN_EXPERT_GIB = 1.0     # (the expert-cache room the larger card keeps after its non-expert load)
+
+
+def peer_pair(cards: list) -> tuple | None:
+    """(bigger, smaller) when exactly two cards of known VRAM are a mismatched pair - the smaller's below
+    PEER_MISMATCH of the larger's - else None: one card, three or more, an unread VRAM (0) or equal / near-equal
+    cards (2x P40, 2x T4) all keep the layer split."""
+    if len(cards) != 2:
+        return None
+    a, b = cards
+    va, vb = float(a.get("vram_gb") or 0), float(b.get("vram_gb") or 0)
+    if va <= 0 or vb <= 0:
+        return None
+    big, small = (a, b) if va >= vb else (b, a)
+    if float(small.get("vram_gb") or 0) >= PEER_MISMATCH * float(big.get("vram_gb") or 0):
+        return None
+    return big, small
+
+
+def peer_holds(non_expert_gib: float, big_vram_gb: float) -> bool:
+    """True when the larger card alone holds everything that is not an expert (the dense weights, the head, the
+    draft layer, the K/V at the resident context, the reserves - `non_expert_gib` from the family's own fit) plus
+    a real expert share (PEER_MIN_EXPERT_GIB).  False: the layer split stays (the engine's peer tier runs every
+    layer on the primary, so a primary that cannot hold its non-expert load cannot run it at all)."""
+    return float(big_vram_gb) - float(non_expert_gib) >= PEER_MIN_EXPERT_GIB
+
+
+def split_args_out(args: list) -> list:
+    """The layout's engine args without the layer split's own (--trim-stage-weights, --prefill-pipe and its value):
+    the peer tier's layout runs the whole model on one card and adds --peer-device, as a one-card layout does."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == "--trim-stage-weights":
+            i += 1
+            continue
+        if args[i] == "--prefill-pipe":
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
 def best_gpus(cards: list) -> list:
     """The cards the setup takes without being told: one big card alone (it caches its experts without a split
     over the bus), else up to MAX_GROUP equal cards for a split - more cards, more experts in VRAM - else simply

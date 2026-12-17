@@ -3316,7 +3316,88 @@ class ModelsPage(unittest.TestCase):
         self.assertIn("measured on about 96 GB", small["qwen3.8-flash-next-ud-q4_k_xl"]["fit"])   # (v1.2.1-B
         self.assertIn("runs it too, slowly", small["qwen3.8-flash-next-ud-q4_k_xl"]["fit"])       #  nit: the
         self.assertIn("measured on about 96 GB", small["cyber-frost"]["fit"])                     #  measured box,
-                                                                                                  #  not a need)
+                                                                                                   #  not a need)
+
+
+class PeerTier(unittest.TestCase):
+    """plan setup-peer-device-mismatch (1.3.11) on Qwen3.8-Flash-Next: two MISMATCHED NVIDIA cards run the engine's
+    --peer-device instead of the layer split - the larger card every layer and the experts that fit on it, the
+    smaller an expert-cache tier (generate.cpp refuses --peer-device beside --layer-split, and needs
+    --expert-profile and the expert cache beside it).  Measured on the same box the plan names (Tesla P40 24 GB +
+    GTX 1080 8 GB, Qwen4-35B-A3B: +39..44 % prompt reads, ref/paul-layer-split-run.log vs
+    ref/paul-peer-device-run.log); the equal-card path stays byte for byte as before (plan step 2)."""
+
+    P40_1080 = [{"index": 0, "name": "GeForce GTX 1080", "vram_gb": 8.0, "arch": "61"},
+                {"index": 1, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61"}]   # (Paul's box, small card first:
+                                                                                    #  the config orders them itself)
+    P40S = [{"index": 0, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61"},
+            {"index": 1, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61"}]
+
+    def written(self, gpus, old=None, mem=(220.0, 200.0), ctx=65536, backend="cuda", index=True):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            models = t / "models"
+            d = models / maya.qfn_entry("ud-q4_k_xl")["name"]
+            (d / "pack").mkdir(parents=True, exist_ok=True)
+            if index:      # (the pack's index: the model's own 48 x 512 shape - the peer tier's --expert-profile;
+                (d / "pack" / "index.txt").write_text(ExpertProfileShapes.index(512))   #  and the shipped ranking
+                (t / "shipped.bin").write_bytes(ExpertProfileShapes.profile_bytes(48, 512))  #  of that shape)
+            files = [t / "gguf" / n for n in maya.qfn_entry("ud-q4_k_xl")["files"]]
+            out = io.StringIO()
+            with cpu(), patch.object(maya, "ROOT", t), patch.object(maya, "QFN_PROFILE", t / "shipped.bin"), \
+                    patch.object(maya, "mem_gb", return_value=mem), \
+                    patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    patch("sys.stdout", new=out), patch.object(maya.S, "UI", None):
+                p = maya.write_config_qfn(args(backend="cuda"), {"backend": backend, "gpus": gpus}, {},
+                                          "ud-q4_k_xl", files, d / "pack", None, ctx, models, d, old or {})
+            return json.loads(p.read_text()), out.getvalue()
+
+    def test_the_measured_pair_runs_the_peer_tier(self):
+        cfg, out = self.written(self.P40_1080)
+        a, env = cfg["args"], cfg["env"]
+        self.assertEqual(cfg["gpu"], [1, 0])                    # (the larger card first: the engine stages it as
+                                                                 #  the primary, the peer 1 - as the hand configs)
+        self.assertEqual(cfg["gpu_order"], "as_given")
+        self.assertNotIn("layer_split", cfg)                    # (generate.cpp refuses --peer-device beside it)
+        self.assertEqual(a[a.index("--peer-device") + 1], "1")
+        self.assertIn("--expert-profile", a)                    # (generate.cpp: --peer-device needs it ...)
+        self.assertIn("--expert-cache", a)                      # (... and the expert cache)
+        self.assertNotIn("--trim-stage-weights", a)             # (the split's own args and env are out: a peer
+        self.assertNotIn("--prefill-pipe", a)                   #  layout is the whole model on one card + the peer)
+        for k in maya.QF.SPLIT_ENV:
+            self.assertNotIn(k, env, k)
+        self.assertEqual(env["SAGUARO_Q8_SM60"], "1")           # (still the Pascal tuning: both cards are 6.1)
+        self.assertIn("expert-cache tier", out)                 # (the one plain line why)
+
+    def test_two_p40s_keep_the_layer_split(self):
+        """The equal-card path, byte for byte as before (plan step 2): the issue #4 box keeps its split."""
+        cfg, _ = self.written(self.P40S)
+        a, env = cfg["args"], cfg["env"]
+        self.assertEqual(cfg["layer_split"], "24")              # (equal cards: the even split, as before)
+        self.assertNotIn("--peer-device", a)
+        self.assertNotIn("gpu_order", cfg)
+        self.assertIn("--trim-stage-weights", a)
+        for k in maya.QF.SPLIT_ENV:
+            self.assertEqual(env.get(k), maya.QF.SPLIT_ENV[k], k)
+
+    def test_no_peer_forces_the_split_back(self):
+        """The config key that lets a user force the layer split back (SETTINGS.md names it): kept across a
+        setup again, and the peer tier stays out while it stands."""
+        old = {"installer": {"family": "qfn", "qwen_quant": "ud-q4_k_xl"}, "no_peer": True}
+        cfg, _ = self.written(self.P40_1080, old=old)
+        self.assertEqual(cfg["layer_split"], "12")              # (the mismatched pair's proportional split, as
+                                                                 #  before the rule: the 8 GB card takes layers 0-11)
+        self.assertNotIn("--peer-device", cfg["args"])
+        self.assertNotIn("gpu_order", cfg)
+        self.assertTrue(cfg["no_peer"])                         # (kept for the setup again)
+
+    def test_no_profile_keeps_the_split(self):
+        """generate.cpp needs --expert-profile beside --peer-device: with no pack index and no profile of the
+        model's shape there is none to write, and the split stays."""
+        cfg, _ = self.written(self.P40_1080, index=False)
+        self.assertEqual(cfg["layer_split"], "12")
+        self.assertNotIn("--peer-device", cfg["args"])
+        self.assertNotIn("--expert-profile", cfg["args"])
 
 
 if __name__ == "__main__":

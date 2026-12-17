@@ -11799,6 +11799,31 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
                  f"make a matching profile first: {sys.executable} tools/make_profile.py --no-base --n-expert "
                  f"{shape[1]} --out {profile} (a routing trace of yours - a run with --dump-routing - ranks it; "
                  "--help for the rest) and run the setup again")
+    # (plan setup-peer-device-mismatch, 1.3.11: two MISMATCHED NVIDIA cards run the engine's --peer-device instead
+    #  of the layer split - the larger card every layer and the experts that fit on it, the smaller an expert-cache
+    #  tier.  The rule and its measured case: tools/qfn_fit.py's peer_pair / peer_holds.  Where it does not fire -
+    #  equal or near-equal cards, three or more, an AMD or a Metal box, a larger card that cannot hold its
+    #  non-expert load plus a real expert share, no expert profile for the tier to start from, or the config's
+    #  "no_peer" - the layout stays the layer split's, byte for byte.)
+    peer = None
+    if (lay["layer_split"] and len(pc["gpus"]) == 2 and profile_ok and not old.get("no_peer")
+            and (pc.get("backend") or "cuda") == "cuda"):
+        pair = QF.peer_pair(pc["gpus"])
+        if pair:
+            big, small = pair
+            non_expert = (QF.dense_gib(quant) + QF.kv_resident_gib(lay["kv_resident"])
+                          + QF.ACTIVATIONS_GIB + QF.RESERVE_GIB)
+            if QF.peer_holds(non_expert, float(big.get("vram_gb") or 0)):
+                peer = (big, small)
+    if peer is not None:
+        big, small = peer
+        vbig, vsmall = float(big.get("vram_gb") or 0), float(small.get("vram_gb") or 0)
+        lay = {**lay, "layer_split": None, "args": QF.split_args_out(lay["args"]),
+               "env": QF.layout_env(False, lay["t4"], quant, qfn_cpu_info(), pascal=QF.pascal_only(pc["gpus"]))}
+        ok(f"the two cards are mismatched ({vsmall:.0f} GB and {vbig:.0f} GB): the {vsmall:.0f} GB card joins as an "
+           f"expert-cache tier (--peer-device 1) instead of splitting the layers - the {vbig:.0f} GB card holds "
+           f"everything else and the experts that fit on it, the {vsmall:.0f} GB card the rest (faster than the "
+           "layer split on a measured pair: +39-44 % prompt reads, 1.3.11)")
     args = ["--pack", str(pack), "--native", str(files[0])]
     if profile_ok:
         args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
@@ -11834,6 +11859,12 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
                                                        #  every PC gets, the split's pipelined reads and stage
                                                        #  pools, the quant's --prompt-cache, --pool-workers on a
                                                        #  multi-socket CPU - qfn_fit's plan says which)
+    if peer is not None:
+        args += ["--peer-device", "1"]                 # (the smaller card as an expert-cache tier: the engine's
+                                                       #  own flag, needs --expert-profile and the expert cache -
+                                                       #  generate.cpp "--peer-device needs --expert-profile and
+                                                       #  the expert cache"; the profile is written above or the
+                                                       #  rule above does not fire)
     args += ["--rope-scaling", "yarn", "--rope-scale", QF.yarn_scale_text(ctx), "--yarn-orig-ctx",
              str(QF.YARN_ORIG_CTX)]     # (C18: past 262144 the factor follows the chosen max - 512K: 2, 1M: 4,
                                         #  384K: 1.5 as computed; inside the trained context the 4 stays as every
@@ -11914,7 +11945,11 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
            "tokenizer": str(pack / "tokenizer"), "model_name": name, **({"backend": "hip"} if hip else {}),
-           "gpu": [g["index"] for g in pc["gpus"]],
+           "gpu": ([g["index"] for g in pc["gpus"]] if peer is None else [peer[0]["index"], peer[1]["index"]]),
+           **({"gpu_order": "as_given"} if peer is not None else {}),   # (the peer tier's cards are the order the
+                                                                        #  engine stages them in: the primary
+                                                                        #  first, the peer 1 - the measured hand
+                                                                        #  configs' own key, ref/mkcfg*.py)
            **({"layer_split": lay["layer_split"]} if lay["layer_split"] else {}), "sampling": sampling,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"vram_elastic": True} if vram_elastic else {}),   # (engine_args -> --vram-elastic: the encoder's
@@ -11936,6 +11971,8 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
         cfg["api_key"] = a.api_key
     if kept:
         ok("kept from the config before: " + ", ".join(kept))
+    if old.get("no_peer"):
+        cfg["no_peer"] = True     # (the forced layer split survives the setup again: the user said no peer tier)
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "quant": Q.QFN_QUANTS[quant],
                         **({"ram_budget_gib": rb[2]} if rb[2] is not None else {}),
@@ -12590,7 +12627,37 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         else:
             ok(f"{e['name']} splits across " + " + ".join(f"GPU {g['index']}" for g in cards) +
                " (one peer group: the split's copies go card to card)")
-    split = Q4F.layer_split(m, cards)
+    # (plan setup-peer-device-mismatch, 1.3.11: two MISMATCHED NVIDIA cards run the engine's --peer-device instead
+    #  of the layer split - the larger card every layer and the experts that fit on it, the smaller an expert-cache
+    #  tier.  The rule and its measured case: tools/qfn_fit.py's peer_pair / peer_holds, priced with this family's
+    #  own fit numbers (Q4F.weights_gib * dense_fraction, kv_gib at the resident window, the shared activation and
+    #  reserve constants).  Where it does not fire - a dense model (no expert tier), equal or near-equal cards,
+    #  three or more, an AMD or a Metal box, no expert profile for the tier to start from (generate.cpp:
+    #  "--peer-device needs --expert-profile and the expert cache"), a larger card that cannot hold its non-expert
+    #  load plus a real expert share, or the config's "no_peer" - the layout stays the layer split's, byte for byte.)
+    peer = None
+    if (len(cards) > 1 and not dense and not old.get("no_peer")
+            and (pc.get("backend") or "cuda") == "cuda"
+            and (qfn_expert_shape(pack) is not None or (var / "expert-profile.bin").exists())):
+        pair = QF.peer_pair(cards)
+        if pair:
+            big, small = pair
+            non_expert = (Q4F.weights_gib(m, q) * Q4F.dense_fraction(m)
+                          + Q4F.kv_gib(m, min(ctx, Q4F.KV_RESIDENT))
+                          + QF.ACTIVATIONS_GIB + QF.RESERVE_GIB)
+            if QF.peer_holds(non_expert, float(big.get("vram_gb") or 0)):
+                peer = (big, small)
+    if peer is not None:
+        big, small = peer
+        vbig, vsmall = float(big.get("vram_gb") or 0), float(small.get("vram_gb") or 0)
+        cards = [big, small]     # (the engine stages them in the config's order: the primary first, the peer 1)
+        split = None             # (no --layer-split: generate.cpp refuses it beside --peer-device)
+        ok(f"the two cards are mismatched ({vsmall:.0f} GB and {vbig:.0f} GB): the {vsmall:.0f} GB card holds the "
+           f"experts that do not fit on the {vbig:.0f} GB card as an expert-cache tier (--peer-device 1) instead "
+           f"of splitting the layers - the {vbig:.0f} GB card every layer and the experts that fit on it (faster "
+           "than the layer split on a measured pair: +39-44 % prompt reads, 1.3.11)")
+    else:
+        split = Q4F.layer_split(m, cards)
     if len(cards) > 1:
         t4_clock_note(cards)
     cvision, cvram_elastic = None, False
@@ -12642,6 +12709,11 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     profile = qwen4_compiled_profile(pack, var)
     if profile is not None:
         args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
+    if peer is not None:
+        args += ["--peer-device", "1"]                 # (the smaller card as an expert-cache tier: the engine's
+                                                       #  own flag, needs --expert-profile and the expert cache -
+                                                       #  generate.cpp "--peer-device needs --expert-profile and
+                                                       #  the expert cache"; the gate above has the profile)
     saves = session_saves_mode(a, old)                 # (--session-saves on|evict|off: issue #6, the QFN engine's)
     if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
         args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
@@ -12691,6 +12763,10 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
            "tokenizer": str(pack / "tokenizer"), "model_name": f"{e['name']}-{e['quants'][q]['type']}",
            "arch": "qwen4exp",
            **({"backend": "hip"} if hip else {}), "gpu": [g["index"] for g in cards],
+           **({"gpu_order": "as_given"} if peer is not None else {}),   # (the peer tier's cards are the order the
+                                                                        #  engine stages them in: the primary
+                                                                        #  first, the peer 1 - the measured hand
+                                                                        #  configs' own key, ref/mkcfg*.py)
            **({"layer_split": split} if split else {}), "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
     if par > 1:
@@ -12703,6 +12779,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         cfg["host"] = a.host
     if a.api_key:
         cfg["api_key"] = a.api_key
+    if old.get("no_peer"):
+        cfg["no_peer"] = True     # (the forced layer split survives the setup again: the user said no peer tier)
     if cvision is not None:
         cfg["vision"] = vision_entry(a, old, cvision, pc)
         if cvram_elastic:
