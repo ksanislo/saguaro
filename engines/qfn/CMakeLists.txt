@@ -2304,6 +2304,12 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(vram_park_pick_test src/program/vram_park_pick_test.cpp)
   target_include_directories(vram_park_pick_test PRIVATE include)
   add_test(NAME vram_park_pick_test COMMAND vram_park_pick_test)
+  # 1.3.11 (grow-or-wait-1311): the grow-short decision - a RAM/VRAM short is a wait, `length` keeps its end,
+  # and the one case a wait can never answer (RAM give-way exhausted, nothing else holding memory, nothing
+  # produced) ends with the clear error before any output (header-only, CPU)
+  add_executable(grow_wait_test src/program/grow_wait_test.cpp)
+  target_include_directories(grow_wait_test PRIVATE include)
+  add_test(NAME grow_wait_test COMMAND grow_wait_test)
   # PLAN-no-hard-stalls step 2: the batch stall detector's policy - the bar's parsing and the one-line-per-stall
   # decision (header-only, CPU)
   if(NOT TARGET stall_watch_test)   # (the top project defines this name too - one target per name in one CMake)

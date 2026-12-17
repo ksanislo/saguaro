@@ -1,5 +1,13 @@
 """A DONE / BDONE that says `vram` fails that request the #879 way (sent once more when nothing went out), not the
-engine; and the engine's stdout ERR lines reach its log."""
+engine; and the engine's stdout ERR lines reach its log.
+
+1.3.11 (grow-or-wait-1311): a slot whose context grow found no room is no longer ended mid-answer - the engine
+waits (the give-way runs, the window retries; engines/qfn/src/program/generate.cpp's slot_grow_or_end, the
+decision in strata/program/grow_wait.hpp), so a running answer's BDONE no longer says `ram`/`vram` for a grow
+short.  What still reaches raise_bad_finish: a window that found no VRAM on its stage (end_slots_vram - the
+window itself, not the K/V grow), the one case a wait can never answer (the RAM give-way exhausted with nothing
+else holding memory and nothing of the request streamed yet - the clear error before any output), and the
+admission refusals (_leave_slot's wait and its failure).  The driver's mapping below is unchanged."""
 import queue
 import tempfile
 import threading

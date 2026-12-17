@@ -141,6 +141,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/program/slot_budget_order.hpp"   // PLAN-p40-slot-budget-order: the give decision the load-time budget shrink waits on
 #include "strata/program/idle_reclaim.hpp"
 #include "strata/program/vram_park_pick.hpp"   // q1-rc3-fixes: the admission's own slot gives way (one owner)
+#include "strata/program/grow_wait.hpp"   // 1.3.11 (grow-or-wait-1311): the grow-short decision - wait, never end for memory
 #include "strata/program/eidle_park.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/program/vram_live.hpp"
@@ -18537,13 +18538,41 @@ vs.d_skip_usage = gs.d_skip_usage;
             kmem_note();
             return true;
         };
-        // a decoding slot whose next window would need memory the budget does not have ends there (`length`); its state
-        // is whole (no window of it is in flight), so it stays a cache
-        // 0: backed; 2: wait for a busy card (the caller tries again later); 1: it ended
+        // a decoding slot whose next window would need memory the fit cannot get WAITS there (1.3.11,
+        // grow-or-wait-1311): its state is whole (no window of it is in flight), the give-way runs, and the
+        // window retries - a conversation within --max-context is never ended for memory (Ken's binding rule;
+        // ref/P3-BREAKDOWN.md Q13).  `length` (the slot budget has no room) keeps its end.
+        // 0: backed; 2: wait (a busy card, or memory the give-way is working on); 1: it ended
         bool ram_short = false;   // a slot waits for RAM an idle conversation can give once nothing is in flight
+        // 1.3.11 (grow-or-wait-1311): the per-slot memory-wait state - whether the slot is in a wait, when its
+        // next retry (and the give-way run that rides it) is due, and when the wait line was last said.
+        struct GrowWait {
+            bool waiting = false;
+            Clock::time_point next{}, said{};
+        };
+        std::vector<GrowWait> grow_waits(bs.size());
+        auto grow_wait_active = [&] {
+            for (const GrowWait& w : grow_waits) if (w.waiting) return true;
+            return false;
+        };
+        // 1.3.11 step 3: room another conversation could still give back - its end frees the pinned RAM / the
+        // budget a waiting slot waits for.  ram_reclaim's donor search excludes what it cannot park (active,
+        // reading, partial, queued, paused, the admission's slot), and those - and any slot still holding
+        // backed cells - are the room a wait can still be answered by.
+        auto room_others_hold = [&](int b) {
+            for (size_t j = 0; j < bs.size(); ++j) {
+                if ((int) j == b) continue;
+                const BSlot& sj = bs[j];
+                if (sj.active || sj.reading || sj.partial) return true;
+                if ((int) j == admit_slot || (slot_waits && slot_waits((int) j))) return true;
+                for (const auto& v : bslot_ss)
+                    if (v[j]->slot_cells > 1 || strata::core::session_host_backed_cells(*v[j]) > ehost_step) return true;
+            }
+            return false;
+        };
         // Every ending of a slot: its state, and the line its request is waiting for.  A slot still reading its prompt
         // (the lane) is waited for on the control lines (DONE + BADM) or at its admission (BRA), never at a BDONE.
-        // `keep`: the slot holds exactly sl.ids (no window of it in flight) and stays a cache
+        // `keep`: the slot holds exactly sl.ids (no window of it is in flight) and stays a cache
         auto slot_end = [&](int b, const char* fin, bool keep) {
             BSlot& sl = bs[(size_t) b];
             if (sl.lane) {
@@ -18563,6 +18592,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bdone_say(b, fin, ms);
             }
             sl.active = sl.lane = sl.lane_ctl = sl.lane_tail = false;
+            grow_waits[(size_t) b].waiting = false;   // (1.3.11: a memory wait ends with the slot)
             sl.lane_ids.clear();
             // a picture slot stays a cache too (its saves carry `imgs`; the reuse paths still refuse it by tokens alone)
             sl.cached = keep && o.prompt_cache > 0 && !sl.tainted;
@@ -18589,12 +18619,25 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const int64_t hc = strata::core::session_host_backed_cells(u);   // -1: host copy pinned whole
                 backed = backed && (u.slot_cells < 0 || need <= u.slot_cells) && (hc < 0 || need <= hc);
             }
-            if (backed) return 0;
+            if (backed) { grow_waits[(size_t) b].waiting = false; return 0; }
+            GrowWait& w = grow_waits[(size_t) b];
+            // A stopped wait ends at once (Ken's rule: running answers finish on stop): no window of this slot is
+            // coming to process the stop, so the wait ends it as a window's verdict would - "cancel", and a lane
+            // slot keeps nothing of a cancelled read (the fl_verdict precedent above)
+            if (w.waiting && sl.stop) {
+                slot_end(b, "cancel", !sl.lane);
+                return 1;
+            }
+            if (w.waiting && Clock::now() < w.next) return 2;   // (the wait's own pace: its give-way ran at the last due)
             // paul-kv-giveway-164k: a decoding slot's grow gives the expert cache to its working minimum too - an
             // answer in flight is never ended `length` while a cache can still give way (RULE-context-wins-over-caches)
             int r = slot_fit(b, need, false, quiet, 0);
+            strata::program::grow_wait::Reclaim reclaim = strata::program::grow_wait::Reclaim::NotRun;
             while (r == 1 && strata::core::qsa_host_pin_failed() && ram_reclaim) {   // RAM: idle conversations give theirs
                 const int q = ram_reclaim(b, false);
+                reclaim = q == 0 ? strata::program::grow_wait::Reclaim::Gave
+                        : q == 1 ? strata::program::grow_wait::Reclaim::Exhausted
+                                 : strata::program::grow_wait::Reclaim::Busy;
                 if (q == 2) { ram_short = true; return 2; }   // (no group starts until the pipeline drains)
                 if (q == 1) break;
                 r = slot_fit(b, need, false, quiet, 0);
@@ -18602,19 +18645,60 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (r == 0) {
                 std::fprintf(stderr, "saguaro batch: elastic slot %d grows at %lld cells: %s\n", b, (long long) need,
                              slot_mem_note(b).c_str());
+                w.waiting = false;
                 return 0;
             }
             if (r == 2) return 2;
             strata::core::device_fatal_if_sticky("elastic slot grow");   // P125z: not a refusal if the context is dead
             const bool ram = strata::core::qsa_host_pin_failed();
-            // P124e (round 6, manager card): a device-state (VRAM) refusal ends the slot as `vram`, not as RAM or length
+            // P124e (round 6, manager card): a device-state (VRAM) refusal is `vram`, not "no RAM" - and since
+            // 1.3.11 neither ends the slot: both are the wait below.
             const bool vram = !ram && strata::core::qsa_dev_pin_failed();
-            std::fprintf(stderr, "saguaro batch: elastic slot %d ends at %lld tokens: %s\n", b, (long long) sl.p,
-                         ram ? "no RAM is left to pin its context, and no idle conversation is left to give it (SAGUARO_KV_HOST_ELASTIC)"
-                             : vram ? "no VRAM is left for its context, and the card's expert cache has given all it can (SAGUARO_KV_VRAM_ELASTIC)"
-                                    : "the slot budget has no room to grow (SAGUARO_ELASTIC_SLOTS_MIB)");
-            slot_end(b, ram ? "ram" : vram ? "vram" : "length", true);
-            return 1;
+            // 1.3.11 (grow-or-wait-1311; ref/P3-BREAKDOWN.md Q13): a conversation within --max-context is never
+            // ended for memory - a ram/vram short is a WAIT (the slot stays, the give-way runs, the window
+            // retries).  `length` (the slot budget has no room) keeps its end.  The one end a wait can never
+            // answer (step 3): the RAM give-way exhausted, no other conversation holding or running memory, and
+            // nothing of this request streamed yet - the clear error before any output (mid-answer the wait goes
+            // on, logged; the driver-side bound is wait-forever-refusal's, the same release).  slot_end's
+            // ram/vram callers left after this: end_slots_vram (a window that found no VRAM on its stage - the
+            // window itself, not the K/V grow), and slot_yarn's SAGUARO_TEST_YARN_REFUSE and its failed move to
+            // YaRN (faults, not memory shorts).
+            const strata::program::grow_wait::Verdict verdict = strata::program::grow_wait::decide(
+                strata::program::grow_wait::Fit::NoRoom, ram, vram, reclaim, room_others_hold(b), sl.produced);
+            if (verdict == strata::program::grow_wait::Verdict::EndLength ||
+                verdict == strata::program::grow_wait::Verdict::EndMemory) {
+                const bool impossible = verdict == strata::program::grow_wait::Verdict::EndMemory;
+                std::fprintf(stderr, "saguaro batch: elastic slot %d ends at %lld tokens: %s\n", b, (long long) sl.p,
+                             impossible
+                                 ? "no RAM is left to pin its context, and no idle conversation is left to give it (SAGUARO_KV_HOST_ELASTIC)"
+                                 : "the slot budget has no room to grow (SAGUARO_ELASTIC_SLOTS_MIB)");
+                w.waiting = false;
+                slot_end(b, impossible ? "ram" : "length", true);
+                return 1;
+            }
+            // Wait: the slot stays, the give-way runs on the cards that may give now (the settle path admissions
+            // ride), and the window retries at the wait's pace.  The beat keeps issue #29's watchdog off a wait
+            // that is working; the driver's heartbeats keep the client's stream alive meanwhile.
+            const auto now = Clock::now();
+            if (!w.waiting) {
+                w.waiting = true;
+                w.said = now;
+                std::fprintf(stderr, "saguaro batch: elastic slot %d waits for %s room at %lld tokens (needs %lld cells): "
+                             "the answer waits - the give-way runs and the window retries (1.3.11: a conversation "
+                             "within --max-context is never ended for memory)\n",
+                             b, ram ? "RAM" : "VRAM", (long long) sl.p, (long long) need);
+            } else if (now - w.said >= std::chrono::seconds(30)) {
+                w.said = now;
+                std::fprintf(stderr, "saguaro batch: elastic slot %d still waits for %s room at %lld tokens\n", b,
+                             ram ? "RAM" : "VRAM", (long long) sl.p);
+            }
+            if (now >= w.next) {
+                for (size_t k = 0; k < bslot_ss.size(); ++k)
+                    if (quiet(k)) elastic_idle(k, true, b);   // (the settle give-way, at the wait's pace)
+                strata::core::progress_beat();
+                w.next = now + std::chrono::milliseconds(strata::program::grow_wait::kRetryMs);
+            }
+            return 2;
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             BatchStallPhase _stp(stall_watch, "copy a conversation into a slot");   // PLAN-no-hard-stalls: phase marker
@@ -18831,7 +18915,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             strata::core::qsa_rope_yarn_trim();
         };
         // slot b's next window writes below `need` (none of it in flight): a plain slot that would pass yarn_thr moves
-        // first, a YaRN one has its rows backed.  0: ready; 2: wait for a busy card; 1: it ended (no VRAM for the rows)
+        // first, a YaRN one has its rows backed.  0: ready; 2: wait (a busy card, or VRAM the give-way is working
+        // on - 1.3.11); 1: it ended (the test hook's refusal, or a move that failed - a fault, not a memory short)
         auto slot_yarn = [&](int b, int64_t need, const std::function<bool(size_t)>& quiet) -> int {
             BSlot& sl = bs[(size_t) b];
             const bool cross = bslot_ss[0][(size_t) b]->rope_level == 0;
@@ -18865,6 +18950,39 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
             if (why == nullptr) return 0;
+            // 1.3.11 (grow-or-wait-1311): a YaRN row's room is memory of the card, and a conversation within
+            // --max-context is never ended for it - the slot waits at the same pace as slot_grow_or_end's wait.
+            // The test hook's refusal (SAGUARO_TEST_YARN_REFUSE) and a failed move (the slot tainted) keep their
+            // end below: a fault is not a wait.
+            if (why == "no VRAM for its YaRN RoPE rows") {
+                GrowWait& w = grow_waits[(size_t) b];
+                // A stopped wait ends at once (as slot_grow_or_end's: running answers finish on stop)
+                if (sl.stop) {
+                    slot_end(b, "cancel", !sl.lane);
+                    return 1;
+                }
+                const auto now = Clock::now();
+                if (w.waiting && now < w.next) return 2;
+                if (!w.waiting) {
+                    w.waiting = true;
+                    w.said = now;
+                    std::fprintf(stderr, "saguaro batch: SAGUARO_YARN_ELASTIC: slot %d waits for VRAM for its YaRN RoPE "
+                                 "rows at %lld tokens: the answer waits - the give-way runs and the window retries "
+                                 "(1.3.11: a conversation within --max-context is never ended for memory)\n",
+                                 b, (long long) sl.p);
+                } else if (now - w.said >= std::chrono::seconds(30)) {
+                    w.said = now;
+                    std::fprintf(stderr, "saguaro batch: SAGUARO_YARN_ELASTIC: slot %d still waits for VRAM for its "
+                                 "YaRN RoPE rows at %lld tokens\n", b, (long long) sl.p);
+                }
+                if (now >= w.next) {
+                    for (size_t k = 0; k < bslot_ss.size(); ++k)
+                        if (quiet(k)) elastic_idle(k, true, b);   // (the settle give-way, at the wait's pace)
+                    strata::core::progress_beat();
+                    w.next = now + std::chrono::milliseconds(strata::program::grow_wait::kRetryMs);
+                }
+                return 2;
+            }
             std::fprintf(stderr, "saguaro batch: SAGUARO_YARN_ELASTIC: slot %d ends at %lld tokens: %s\n", b, (long long) sl.p, why);
             strata::core::device_fatal_if_sticky("a slot's move to YaRN");
             slot_end(b, "vram", true);   // (the rows and the move both want memory of the card: never `length`)
@@ -24660,6 +24778,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     turn_tick();
                     kv_verify_tick();
                     if (!decode_turn()) return 1;
+                    if (!pipe_inflight() && grow_wait_active())   // (1.3.11: a slot waits for room - the loop polls at the wait's pace, it does not spin)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     continue;
                 }
                 adm_direct = adm_take(line);
