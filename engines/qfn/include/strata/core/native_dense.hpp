@@ -59,10 +59,25 @@ public:
     /// What the device lost to `load`: each matrix rounded up to the granule `cudaMalloc` backs it with.
     uint64_t allocated_bytes() const { return allocated_; }
     size_t tensor_count() const { return weights_.size() - packed_copies_; }
+    /// PR #19's second copies (SAGUARO_HC_P40's packed hyper-connection projections, SAGUARO_QKV_PACKED's packed
+    /// merged qkv / gate views): the device bytes `load` gave them, 0 when none were packed.
+    uint64_t second_copy_bytes() const { return second_copy_bytes_; }
+    /// True when at least one of them was packed by the default (the switch unset) and none was forced (`=1`):
+    /// the VRAM gate in the expert cache's auto sizing decides these; a forced one is the operator's call.
+    bool second_copy_default() const { return second_copy_default_ && !second_copy_forced_; }
+    /// Gives the second copies back: the packed planes are freed and unregistered, the readers fall back to the
+    /// GGUF layout (the pre-PR paths), and the counters reset - as if `load` had never packed them.
+    void release_second_copies();
 
 private:
     std::vector<void*> weights_;
     std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with SAGUARO_Q8_PACKED=1 (or one-copy planes)
+    std::vector<const void*> hc_p40_keys_;   // SAGUARO_HC_P40: the projections with a packed copy
+    std::vector<void*> hc_p40_copies_;       // their packed copies, parallel to hc_p40_keys_ (the GGUF keys stay resident)
+    std::vector<const void*> qkv_packed_keys_;   // SAGUARO_QKV_PACKED: the merged qkv / gate views with packed planes
+    bool second_copy_default_ = false;       // at least one packed with its switch unset
+    bool second_copy_forced_ = false;        // at least one packed with its switch =1
+    uint64_t second_copy_bytes_ = 0;         // the second copies' device bytes
     size_t packed_copies_ = 0;   // second (packed) allocations in weights_
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
