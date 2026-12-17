@@ -363,12 +363,14 @@ export function contextFacts(eng = {}, C = {}, now = Date.now() / 1000) {
 // ------------------------------------------------------------------ the context: the ENGINE's context, aggregate in use over what it can hold
 // The Context card (PROPOSAL change 6): a headline (used / capacity, compact, the share on the right), ONE 12px
 // segmented bar (every chat in a slot split into In VRAM | Streamed in RAM | Parked in RAM, and FREE to the
-// capacity - the BINDING limit, named in the sub), and a fixed four-column legend grid: swatch and label, the
-// tokens, the GB, and the parked conversations' count. Nothing comes or goes with the state - a zero shows as a
-// zero and a "–" GB. The explanations that used to be sentences beside the bar are the legend cells' tooltips, and
-// QFN's K/V facts (RAM pinned for the host copies, the context memory budgeted on the cards, each place's last turn
-// save) sit in a closed disclosure: a two-line <dl> and a fixed-layout table of the saves. Without m.context (an
-// engine printing no VRAM lines) the same shape follows the newest request, the VRAM window a marker on the bar.
+// capacity - the BINDING limit, named in the sub; and PLAN-ctx-bar-unbacked's red tail at its right edge - the
+// part of the configured context the host cannot back now, no legend cell of its own), and a fixed four-column
+// legend grid: swatch and label, the tokens, the GB, and the parked conversations' count. Nothing comes or goes
+// with the state - a zero shows as a zero and a "–" GB. The explanations that used to be sentences beside the bar
+// are the legend cells' tooltips, and QFN's K/V facts (RAM pinned for the host copies, the context memory budgeted
+// on the cards, each place's last turn save) sit in a closed disclosure: a two-line <dl> and a fixed-layout table
+// of the saves. Without m.context (an engine printing no VRAM lines) the same shape follows the newest request, the
+// VRAM window a marker on the bar.
 const pct1 = (p) => (p > 0 && p < 0.1 ? "< 0.1" : fmt(p, 1));   // (one precision for context percentages, PROPOSAL 2.3)
 const ctxHead = (used, capTok, pctv) => html`<div class="big"><span class="big__n">${compact(used)}<span class="u">/ ${compact(capTok)} tokens</span></span>
   <span class="big__p">${pct1(pctv)}%</span></div>`;
@@ -437,10 +439,23 @@ function ContextCard({m}) {
     const aria = `${fmt(cu.tokens || 0)} of ${fmt(cap.tokens)} tokens in use on the engine`
       + segs.filter((s) => s.k !== "free" && s.n).map((s) => `, ${s.label.toLowerCase()} ${fmt(s.n)}${s.b ? ` (${gb(s.b, 1)} GB)` : ""}`).join("")
       + (free ? `, free ${fmt(free)}` : "");
+    // PLAN-ctx-bar-unbacked + UPDATE 1: the part of the configured context the host cannot back now (the server's
+    // `unbacked`: its whole-context K/V less the host copies it already holds, against the RAM it may give - the
+    // 4 GiB headroom kept, the give-way-able expert tier counted) is the bar's RED tail -
+    // anchored at the RIGHT edge and growing leftwards, NOT appended after the in-use segments: in-use grows from
+    // the left, the red fills the unusable tail from the right, and where the two meet the in-use is drawn on top
+    // (a conversation that reaches into the red is still shown as in use - that is the risky state).  Its width is
+    // the unbacked bytes over the bar's own bytes; no legend cell and no text row (Ken: the monitor stays clean) -
+    // the colour and the hover title are all it gets.  Not rendered at all when the server says nothing or
+    // everything fits (width 0), on Metal and on CUDA/HIP alike where the numbers exist.
+    const ub = C.unbacked || {};
+    const ubTok = ub.bytes > 0 && capBytes ? Math.min(capTok, ub.bytes / kbt) : 0;
     return html`<section class="card" aria-label="Context">
       <div class="card__head"><span class="card__title">Context</span><span class="card__sub">${limit}</span></div>
       ${ctxHead(cu.tokens || 0, cap.tokens || 0, pctv)}
-      <div class="sbar" role="img" aria-label=${aria}>
+      <div class=${ubTok > 0 ? "sbar sbar--tail" : "sbar"} role="img" aria-label=${aria}>
+        ${ubTok > 0 ? html`<i class="c-unbacked" style=${`width:${(100 * ubTok) / capTok}%`} title=${
+          "not backed by free RAM: a conversation that grows into this may swap"}></i>` : null}
         ${segs.filter((s) => s.k !== "filecache").map((s) => html`<i class=${`c-${s.k}`} style=${`width:${(100 * w(s)) / capTok}%`}></i>`)}
       </div>
       <div class="lgrid">${segs.map(ctxCell)}</div>

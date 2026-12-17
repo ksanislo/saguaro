@@ -148,6 +148,14 @@
 .big__p { font-size: var(--st-fs-lg); font-weight: 600; color: var(--st-ink-soft); font-variant-numeric: tabular-nums; }
 .sbar { display: flex; gap: 2px; height: 12px; border-radius: var(--st-r-pill); overflow: hidden; background: var(--st-surface-3); }
 .sbar i { display: block; height: 100%; min-width: 0; transition: width 400ms var(--st-ease); }
+/* PLAN-ctx-bar-unbacked: the bar's segments are positioned so they paint above the unbacked tail, and the tail is
+   anchored at the bar's RIGHT edge (right: 0) and grows leftwards with its width - it is out of the flex flow, so
+   it takes no share of the in-use segments and no gap.  Where the two meet, the in-use is on top.  Scoped to
+   .sbar--tail, the class the Context card adds only when the tail is rendered: a bar without a tail - the
+   per-request fallback bar, the Experts card - keeps the base rule above, untouched. */
+.sbar--tail { position: relative; }
+.sbar--tail > i { position: relative; z-index: 1; }
+.sbar--tail > i.c-unbacked { position: absolute; top: 0; bottom: 0; right: 0; z-index: 0; }
 /* every colour also on .sw.x: the legend swatches are <i class="sw c-vram">, and the base .sw rule (below, in
    the legend block) sits after these at equal specificity - unprefixed, it would grey every new swatch out */
 .c-vram, .sw.c-vram { background: var(--st-accent); } .c-ram, .sw.c-ram { background: var(--st-info); }
@@ -156,6 +164,9 @@
 .c-parked, .sw.c-parked, .c-filecache, .sw.c-filecache { background: var(--st-warn); } .c-free, .sw.c-free { background: transparent; }
 .c-reused, .sw.c-reused { background: var(--st-accent); } .c-fresh, .sw.c-fresh { background: var(--st-info); }
 .c-written, .sw.c-written { background: var(--st-ok); }
+/* PLAN-ctx-bar-unbacked: the configured context the host cannot back - red, and no legend swatch of its own (the
+   card keeps its four cells: the colour and the hover title are all the tail gets) */
+.c-unbacked { background: var(--st-danger); }
 .lgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .lgrid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .lcell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }

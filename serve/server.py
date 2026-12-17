@@ -303,6 +303,10 @@ SLOT_FILE_WAIT_S = 30.0
 # page cache holds; "on_disk": a released row whose data sits on disk (the engine's own park is neither - the
 # PARKED figures are the engine's)
 NOT_HELD_NOW = ("idle", "on_disk", "file_cache")
+# PLAN-ctx-bar-unbacked: the headroom the Monitor's context bar judges the configured context against - the same
+# 4 GiB the engine keeps beside every host-RAM consumer (host_ram_plan.hpp's kReserveBytes, the headroom
+# --resident-budget-gib defaults to)
+CTX_UNBACKED_HEADROOM = 4 << 30
 TEXT_FILE_MIN, TEXT_FILE_MAX = 512 * 1024, 16 * 1024 * 1024
 # F2: after a start that failed (the card held by another program, a GPU that fell off the bus), no request tries to
 # start the engine again for this long - it gets the 503 with the reason instead - and after it a request does.
@@ -3435,6 +3439,17 @@ class Vision:
         shutil.rmtree(self.dir, ignore_errors=True)    # (#1180: the pictures it kept go with the server)
 
 
+def ram_available_bytes() -> int | None:
+    """The RAM this process may still use (PLAN-ctx-bar-unbacked): MemAvailable under this process's cgroup limits -
+    tools/host_mem.py's rule, the one every RAM reading the setup and the dashboard take - or None when the host
+    figure cannot be read (the caller then claims nothing)."""
+    try:
+        from host_mem import host_ram_available_bytes
+        return host_ram_available_bytes()
+    except (ImportError, OSError):                      # (no tools/ on the path, no /proc/meminfo: unknown)
+        return None
+
+
 def gpu_free_bytes(gpu: int) -> int | None:
     """The free memory of NVIDIA GPU `gpu` (nvidia-smi's numbering) now, or None when nvidia-smi cannot say."""
     try:
@@ -6444,6 +6459,40 @@ class Service:
         return {"cleared": {"conversations": cleared, "sessions": sessions},
                 "in_flight": in_flight, "engine_held": held}
 
+    def _context_unbacked(self) -> dict | None:
+        """PLAN-ctx-bar-unbacked + UPDATE 1: the part of the configured context the host cannot BACK now, read live
+        on every /metrics refresh (not only at the load).  `need`: the engine's pinned K/V for every session at
+        --max-context - its HMEM line's `whole`, the addresses every holder's copy reserves for the whole context,
+        the same figure the engine's load-time check judges.  The count follows the box and does not count our own
+        use against us (UPDATE 1): off `need` come the K/V host copies the engine already holds - the HMEM line's
+        `pinned`, the RAM pinned for the streaming host copies now (serve/qfn_engine.py's HMEM parse, the engine's
+        qsa_kv_host_bytes) - and onto the room come the give-way-able expert RAM tier's bytes - the KMEM line's
+        per-card `givable`, what the expert cache can still give a growing conversation (serve/qfn_engine.py's KMEM
+        parse).  `room`: MemAvailable under the cgroup limits (tools/host_mem.py's rule) less the 4 GiB headroom,
+        plus that give-way tier.  `bytes`: max(0, (need - held) - room) - so another program freeing RAM shrinks or
+        clears the red on the next refresh, something else growing brings it back, and our own conversation growing
+        (holding more host copies) moves the in-use right WITHOUT growing the red.  None when the engine reports no
+        whole-context figure (no elastic slots: no HMEM line; every engine but QFN) or the RAM cannot be read - the
+        Monitor's red segment is hidden then, as it is whenever everything fits."""
+        info = getattr(self.engine, "info", None) or {}
+        cr = info.get("context_ram")
+        whole = cr.get("whole") if isinstance(cr, dict) else None
+        need = int(whole) if isinstance(whole, (int, float)) and not isinstance(whole, bool) and whole > 0 else 0
+        if need <= 0:
+            return None
+        avail = ram_available_bytes()
+        if avail is None:
+            return None
+        held = cr.get("pinned")                                        # (the K/V host copies the engine holds now)
+        held = int(held) if isinstance(held, (int, float)) and not isinstance(held, bool) and held > 0 else 0
+        give = 0                                                       # (the expert RAM tier that can still give way)
+        for card in info.get("slot_memory") or []:
+            g = card.get("givable") if isinstance(card, dict) else None
+            if isinstance(g, (int, float)) and not isinstance(g, bool) and g > 0:
+                give += int(g)
+        room = max(0, avail - CTX_UNBACKED_HEADROOM) + give
+        return {"bytes": max(0, (need - held) - room), "need": need, "room": room}
+
     def _engine_context(self, convs: list) -> dict | None:
         """The Monitor's Context panel as the ENGINE's context (PLAN-context-panel): what the engine holds NOW.
         Used counts the conversations the engine holds - the rows with a turn, and the idle rows the engine still
@@ -6465,7 +6514,9 @@ class Service:
         Capacity is the BINDING limit: the engine's positions (max_context x its chat slots: QFN's --batch 8, MiniMax's
         --parallel 2, ...) or its live K/V budgets - (kv_room + kv_ram_room) / kv_bytes_token, its re-reported VRAM
         lines' fields; an engine without RAM streaming has no kv_ram_room and is VRAM only - whichever is smaller.
-        None when the engine prints no VRAM lines: the page keeps its old per-request headline then."""
+        None when the engine prints no VRAM lines: the page keeps its old per-request headline then.
+        UNBACKED (PLAN-ctx-bar-unbacked) is the part of the configured context the host cannot back now - the
+        engine's whole-context K/V against the RAM it may use, live - and is absent when there is nothing to say."""
         eng = self.engine
         rows = list(getattr(eng, "vram", None) or [])
         if not rows:
@@ -6527,6 +6578,7 @@ class Service:
             ram_pos = used - vram_pos                       # (one floor: the split still sums to used)
         fc_bytes = self._session_file_cache()               # (PLAN-context-panel-held: the OS page cache's share
         #  of the saved conversations' folder - None where there is nothing to measure)
+        ub = self._context_unbacked()                       # (PLAN-ctx-bar-unbacked: the bar's red tail)
         return {"capacity": {"tokens": cap, "kind": kind, "which": which, "slots": slots,
                              "max_context": max_ctx, "positional": pos_cap, "memory": mem_cap,
                              "kv_room": kv_room, "kv_ram_room": kv_ram_room},
@@ -6543,6 +6595,10 @@ class Service:
                 # (the bar's FREE: the engine's parked positions count off the capacity when it reports them -
                 #  an engine that does not say has nothing counted off, never the bytes' derived estimate)
                 "free": max(0, cap - used - (parked_tok or 0)),
+                # PLAN-ctx-bar-unbacked: the part of the configured context the host cannot back now - the bar's red
+                # tail, anchored at its right edge.  Absent when the engine reports no whole-context K/V figure or
+                # the RAM cannot be read (then the segment is hidden, as it is when everything fits)
+                **({"unbacked": ub} if ub else {}),
                 # (QFN turn saves: each place's last saved position and time - main, slotN)
                 **({"turn_saves": dict(getattr(eng, "turn_saves", None) or {})} if getattr(eng, "turn_saves", None) else {})}
 
@@ -6784,6 +6840,20 @@ class Service:
                          "Host-RAM pressure response stage: 0 calm, 1 conversation cache holds its growth, "
                          "2 its oldest on-disk park dropped, 3 PLE row cache shrunk, 4 lent RAM-tier slots returned",
                          rp_stage))
+        # PLAN-ctx-bar-unbacked: the part of the configured context the host cannot back now (the Monitor's red
+        # tail) and the two numbers behind it, read live like the panel's.  Absent while the engine reports no
+        # whole-context K/V figure or the RAM cannot be read
+        ub = self._context_unbacked()
+        if ub:
+            rows += [("saguaro_context_unbacked_bytes", "gauge",
+                      "Bytes of the configured context's K/V the host cannot back now (the engine's whole-context "
+                      "K/V less the host copies it already holds, against the RAM it may give: MemAvailable less "
+                      "the 4 GiB headroom plus the expert RAM tier that can give way)", ub["bytes"]),
+                     ("saguaro_context_unbacked_need_bytes", "gauge",
+                      "Bytes of pinned K/V the engine reserves for every session at --max-context", ub["need"]),
+                     ("saguaro_context_unbacked_room_bytes", "gauge",
+                      "Bytes of RAM the host may give the K/V: MemAvailable under the cgroup limits less 4 GiB, "
+                      "plus the expert RAM tier that can give way", ub["room"])]
         for category, values in (("cache", self.responses.stats()), ("jobs", self.response_jobs.stats())):
             gauges = {"entries", "blocks", "bytes", "inflight_bytes", "peak_inflight_bytes", "max_entries",
                       "max_bytes", "ttl_s", "records", "running", "queued", "event_bytes", "readers"}

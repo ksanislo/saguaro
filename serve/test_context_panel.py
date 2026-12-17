@@ -26,6 +26,7 @@ from serve.server import ByteTokenizer, Conversation, Service, StrataEngine  # n
 ROOT = Path(__file__).resolve().parents[1]
 KBT = 12672        # a position's K/V bytes, QFN Q8's own figure (12 QSA layers x 1056 B)
 CTX = 1048576      # 1M positions a slot
+GIB = 1 << 30      # (the host-RAM figures: the engine's headroom and its pinned K/V are counted in GiB)
 
 
 def vram_line(dev=0, kv_room=9_000_000_000_000, kv_ram_room=0, parked=0, kv=8_000_000_000,
@@ -492,6 +493,136 @@ class FileCacheModule(unittest.TestCase):
             else:
                 self.assertIsNone(r)                             # (Mac/Windows: omitted)
             self.assertIsNone(file_cache.resident_bytes(str(Path(d) / "gone.session")))
+
+
+class Unbacked(unittest.TestCase):
+    """PLAN-ctx-bar-unbacked + UPDATE 1: the part of the configured context the host cannot BACK now - the engine's
+    pinned K/V for every session at --max-context (its HMEM line's `whole`) less the K/V host copies it already
+    holds (the same line's `pinned`), against the RAM it may give (MemAvailable under the cgroup limits less the
+    4 GiB headroom PLUS the expert RAM tier that can give way - its KMEM line's per-card `givable`), read live on
+    every /metrics refresh.  The width math - fits, short, nothing to back, a room under the headroom, the held
+    copies, the give-way tier - UPDATE 1's three behavioural cases (free RAM -> the red shrinks or goes; growth
+    elsewhere -> it comes back; our own conversation growing -> in-use moves, the red stays) - and the figures
+    /metrics and /metrics/prometheus carry.  Fake engines only, no GPU, no pack."""
+
+    def engine(self, whole=None, pinned=None, givable=0):
+        """An engine whose HMEM line says `whole` (None: an engine that reports no whole-context figure - no elastic
+        slots, or every engine but QFN) and holds `pinned` of K/V host copies (None: a quarter of `whole`), with
+        `givable` bytes its expert RAM tier can still give (the KMEM line's per-card figure; 0: none)."""
+        info = {"kv_bytes_token": KBT, "kv_resident": 0}
+        if whole is not None:
+            info["context_ram"] = {"pinned": whole // 4 if pinned is None else pinned,
+                                   "whole": whole, "slots": [whole // 4, whole // 4]}
+        if givable:
+            info["slot_memory"] = [{"device": 0, "total": 8 * GIB, "free": 4 * GIB, "givable": givable}]
+        return FakeEngine(multi=2, info=info, vram=[gpu_map.parse(vram_line(kv_room=1000 * CTX * KBT))])
+
+    def unbacked(self, whole, avail, **kw):
+        from unittest import mock
+        with mock.patch("serve.server.ram_available_bytes", return_value=avail):
+            return service(self.engine(whole, **kw))._context_unbacked()
+
+    def test_everything_fits_is_no_red(self):
+        """Paul's 2 x 512K on a box with the room: 17 GiB of pinned K/V (4.25 of them held as host copies) against
+        21 GiB available (a 17 GiB room) - nothing unbacked, the segment hidden."""
+        u = self.unbacked(17 * GIB, 21 * GIB)
+        self.assertEqual(u, {"bytes": 0, "need": 17 * GIB, "room": 17 * GIB})
+
+    def test_short_is_the_part_over_the_room(self):
+        """The same pair on Paul's own box: 17.02 GiB of pinned K/V against 14.82 GiB of room - the 2.2 GiB over is
+        what the host cannot back (the load check's numbers, live; the engine holds no copies yet, so nothing comes
+        off - the held subtraction is tested on its own below)."""
+        u = self.unbacked(int(17.02 * GIB), int(18.82 * GIB), pinned=0)
+        self.assertEqual(u["room"], int(18.82 * GIB) - 4 * GIB)
+        self.assertEqual(u["need"], int(17.02 * GIB))
+        self.assertEqual(u["bytes"], int(17.02 * GIB) - (int(18.82 * GIB) - 4 * GIB))
+        self.assertLess(u["bytes"], u["need"])              # (a part of it, never the whole)
+
+    def test_a_room_under_the_headroom_leaves_the_whole_need_unbacked(self):
+        """Less free RAM than the 4 GiB headroom: the room is 0 and the whole configured context is unbacked -
+        clamped to `need`, never past it (the engine holds no copies yet)."""
+        u = self.unbacked(9 * GIB, 2 * GIB, pinned=0)
+        self.assertEqual(u, {"bytes": 9 * GIB, "need": 9 * GIB, "room": 0})
+
+    def test_the_held_copies_come_off_the_need(self):
+        """UPDATE 1: the K/V host copies the engine already holds are our own use - they come off the need, so a box
+        whose RAM already backs part of the configured context does not show that part as unbacked (the same figures
+        with nothing held would show 6 GiB)."""
+        u = self.unbacked(20 * GIB, 18 * GIB, pinned=5 * GIB)     # (need 20, held 5, room 14)
+        self.assertEqual(u, {"bytes": 1 * GIB, "need": 20 * GIB, "room": 14 * GIB})
+
+    def test_the_give_way_tier_adds_to_the_room(self):
+        """UPDATE 1: the part of the expert RAM tier that can give way to a growing conversation (the KMEM line's
+        per-card givable) counts as room - here 3 GiB of it turn 9 GiB over into 6 GiB."""
+        u = self.unbacked(20 * GIB, 15 * GIB, pinned=0, givable=3 * GIB)
+        self.assertEqual(u, {"bytes": 6 * GIB, "need": 20 * GIB, "room": 14 * GIB})   # (11 free + 3 given way)
+
+    def test_another_program_frees_ram_and_the_red_shrinks(self):
+        """UPDATE 1 case 1: the count follows the box - another program frees RAM, and on the NEXT refresh (same
+        service, the figure read live, never cached) the red is smaller or gone."""
+        from unittest import mock
+        svc = service(self.engine(20 * GIB, pinned=0))
+        with mock.patch("serve.server.ram_available_bytes", return_value=18 * GIB):
+            tight = svc._context_unbacked()
+        with mock.patch("serve.server.ram_available_bytes", return_value=24 * GIB):
+            loose = svc._context_unbacked()
+        self.assertEqual(tight["bytes"], 6 * GIB)            # (need 20 against a 14 GiB room)
+        self.assertEqual(loose["bytes"], 0)                  # (the freed 20 GiB room holds it all: the tail gone)
+
+    def test_something_else_grows_again_and_the_red_comes_back(self):
+        """UPDATE 1 case 2: the freed RAM is taken again - on the next refresh the red comes back, the same figure
+        it had before the freeing."""
+        from unittest import mock
+        svc = service(self.engine(20 * GIB, pinned=0))
+        with mock.patch("serve.server.ram_available_bytes", return_value=24 * GIB):
+            self.assertEqual(svc._context_unbacked()["bytes"], 0)
+        with mock.patch("serve.server.ram_available_bytes", return_value=18 * GIB):
+            self.assertEqual(svc._context_unbacked(), {"bytes": 6 * GIB, "need": 20 * GIB, "room": 14 * GIB})
+
+    def test_our_own_conversation_growing_moves_the_in_use_without_growing_the_red(self):
+        """UPDATE 1 case 3: our own conversation growing holds more K/V host copies (the need is the whole-context
+        figure either way) and moves the panel's in-use right - WITHOUT growing the red."""
+        from unittest import mock
+        svc = service(self.engine(20 * GIB, pinned=0))
+        with mock.patch("serve.server.ram_available_bytes", return_value=18 * GIB):
+            small = svc._engine_context([{"context_used": 1000}])
+            big = svc._engine_context([{"context_used": 9000}])
+        self.assertLess(small["used"]["tokens"], big["used"]["tokens"])       # (in-use moves right)
+        self.assertEqual(small["unbacked"], {"bytes": 6 * GIB, "need": 20 * GIB, "room": 14 * GIB})
+        self.assertEqual(small["unbacked"], big["unbacked"])                  # (the red stays)
+
+    def test_no_whole_context_figure_claims_nothing(self):
+        """An engine with no HMEM line (no elastic slots; every engine but QFN): no figure, no segment."""
+        self.assertIsNone(self.unbacked(None, 64 * GIB))
+        from unittest import mock
+        with mock.patch("serve.server.ram_available_bytes", return_value=64 * GIB):
+            self.assertIsNone(service(self.engine(0))._context_unbacked())
+
+    def test_no_ram_reading_claims_nothing(self):
+        from unittest import mock
+        with mock.patch("serve.server.ram_available_bytes", return_value=None):
+            self.assertIsNone(service(self.engine(9 * GIB))._context_unbacked())
+
+    def test_the_panel_and_the_metrics_carry_it(self):
+        """The Context panel's section, /metrics' context, and the Prometheus gauges - and its absence when there is
+        nothing to say (an engine without the figure, or a box whose RAM cannot be read)."""
+        from unittest import mock
+        with mock.patch("serve.server.ram_available_bytes", return_value=18 * GIB):
+            svc = service(self.engine(20 * GIB, pinned=0))
+            self.assertEqual(svc._engine_context([])["unbacked"],
+                             {"bytes": 6 * GIB, "need": 20 * GIB, "room": 14 * GIB})
+            m = svc.metrics()
+            json.dumps(m)
+            self.assertEqual(m["context"]["unbacked"]["bytes"], 6 * GIB)
+            text = svc.prometheus()
+        self.assertIn("# TYPE saguaro_context_unbacked_bytes gauge", text)
+        self.assertIn(f"saguaro_context_unbacked_bytes {6 * GIB}", text)
+        self.assertIn(f"saguaro_context_unbacked_need_bytes {20 * GIB}", text)
+        self.assertIn(f"saguaro_context_unbacked_room_bytes {14 * GIB}", text)
+        with mock.patch("serve.server.ram_available_bytes", return_value=64 * GIB):
+            quiet = service(self.engine(None)).prometheus()
+        self.assertNotIn("saguaro_context_unbacked", quiet)
+        self.assertNotIn("unbacked", service(self.engine(None))._engine_context([]))
 
 
 if __name__ == "__main__":

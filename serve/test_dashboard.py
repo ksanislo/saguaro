@@ -2544,6 +2544,79 @@ console.log(JSON.stringify({
         self.assertEqual(got["fbN"], [3, 0, 0])             # (fallback: three cells, no VRAM segment anywhere,
                                                             # the engine facts without the save table)
 
+    def test_the_context_bars_red_tail_is_anchored_at_the_right_and_adds_no_row(self):
+        # PLAN-ctx-bar-unbacked: the part of the configured context the host cannot back now is the Context bar's
+        # red tail - the server's context.unbacked (bytes / need / room), drawn at a quarter of the bar's bytes as
+        # a quarter of its width, BEFORE the in-use segments in the markup (the CSS anchors it at the right edge
+        # and keeps the in-use on top), with its hover title and no legend cell of its own.  Nothing is drawn when
+        # the server says nothing (an engine without the figure, a box with the room): the segment is not rendered.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m0 = JSON.parse(readFileSync(fileURLToPath(web) + "/../fixtures/metrics-mangonel.json", "utf8"));
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const card = (mm) => { st.S.conn = "ok"; st.S.metrics = mm; let page = "";
+  const cap = () => { page = renderAll(mo.MonitorPage()); return null; };
+  render(html`<${cap}/>`, el);
+  const a = page.indexOf('aria-label="Context"');
+  return page.slice(page.lastIndexOf("<", a), page.indexOf("</section>", a)); };
+const n = (s, sub) => s.split(sub).length - 1;
+const capTok = m0.context.capacity.tokens, kbt = m0.engine.kv_bytes_token;
+const quarter = {bytes: (capTok * kbt) / 4, need: capTok * kbt, room: (capTok * kbt) * 0.75};
+const withUb = card({...m0, context: {...m0.context, unbacked: quarter}});
+const zero = card({...m0, context: {...m0.context, unbacked: {bytes: 0, need: 1, room: 1}}});
+const none = card(m0);
+console.log(JSON.stringify({
+  ub: n(withUb, 'class="c-unbacked"'),
+  seg: withUb.indexOf('class="c-unbacked"') < withUb.indexOf('class="c-vram"'),
+  width: withUb.includes('<i class="c-unbacked" style="width:25%"'),
+  title: withUb.includes('title="not backed by free RAM: a conversation that grows into this may swap"'),
+  tailclass: [n(withUb, 'class="sbar sbar--tail"'), n(zero, 'class="sbar sbar--tail"'), n(none, 'class="sbar sbar--tail"')],
+  cells: [n(withUb, 'class="lcell"'), n(withUb, "c-unbacked"), n(withUb, "sw c-unbacked")],
+  inuse: ['<i class="c-vram" style="width:3.5782933235168457%">',
+          '<i class="c-ram" style="width:15.683436393737793%">',
+          '<i class="c-parked" style="width:26.41150951385498%">',
+          '<i class="c-free" style="width:54.32676076889038%">'].every((s) => withUb.includes(s)),
+  head: withUb.includes('<span class="big__p">19.3%</span>'),
+  hidden: [n(zero, 'class="c-unbacked"'), n(none, 'class="c-unbacked"')],
+}));""")
+        self.assertEqual(got["ub"], 1)                      # (one tail, never a second)
+        self.assertTrue(got["seg"])                         # (before the in-use segments: the CSS anchors it)
+        self.assertTrue(got["width"])                       # (a quarter of the bar's bytes: a quarter of its width)
+        self.assertTrue(got["title"])                       # (the hover title - the only word it gets)
+        self.assertEqual(got["cells"], [4, 1, 0])           # (four legend cells as ever; no swatch of its own)
+        self.assertTrue(got["inuse"])                       # (the in-use widths are the panel's own, unmoved)
+        self.assertTrue(got["head"])                        # (the headline too: the tail changes no figure)
+        self.assertEqual(got["hidden"], [0, 0])             # (width 0: nothing fits or nothing to say)
+        self.assertEqual(got["tailclass"], [1, 0, 0])       # (the anchoring class rides the tail alone: a bar
+                                                            # without one - the fallback bar, the Experts card -
+                                                            # keeps the base rule, the feature OFF path untouched)
+
+    def test_the_tail_is_right_anchored_in_the_css_and_under_the_in_use(self):
+        # the layout the markup above cannot show: monitor.css anchors the tail at the bar's right edge (it is out
+        # of the flex flow, so it takes no share of the in-use segments and no gap) and puts the in-use segments
+        # above it, so a conversation that grows into the red is still drawn as in use - all scoped to .sbar--tail,
+        # the class the Context card adds only with the tail, so no other bar on the page is touched
+        css = (ROOT / "serve" / "web" / "monitor.css").read_text(encoding="utf-8")
+        base = css[css.index(".sbar {"):]
+        self.assertNotIn("position", base[:base.index("}")])                  # (the base rule: no anchoring at all)
+        self.assertIn(".sbar--tail { position: relative; }", css)             # (the tail-only class anchors the bar)
+        self.assertIn(".sbar--tail > i { position: relative; z-index: 1; }", css)   # (the in-use segments paint above)
+        self.assertIn(".sbar--tail > i.c-unbacked { position: absolute; top: 0; bottom: 0; right: 0; z-index: 0; }", css)
+        self.assertIn(".c-unbacked { background: var(--st-danger); }", css)   # (red, and no legend swatch rule)
+        self.assertNotIn(".sw.c-unbacked", css)
+
 
 if __name__ == "__main__":
     unittest.main()
