@@ -36,6 +36,11 @@ Read shapes (C++), per literal occurrence, in this order:
   R6  the INDIRECT ledger below: (file, name) pairs verified by hand - for-k loops over getenv(k), a k
       variable read, vram_late.init's name arguments (they reach file_of/fixed_of), the built per-device
       SAGUARO_IK2_VRAM_GB
+  R8  the short-name builders: an env helper whose first argument carries no SAGUARO_ prefix, the builder
+      prepending the engine's (cs_env, q8_env, store_env, el_env_mb, the envi lambda, ds4_model.cu's
+      `const auto env = saguaro_env`, hy4_lane.cpp's injected env parameter) - each definition verified
+  R6b the for-k loops over a short-name list, the body reading saguaro_env(k) (the EP validation/Knob
+      loops and the EP load-time INFO loop in ds4_model.cu)
 Read shapes (Python): tools/check_env_ban.py's five shapes (P1), the constant indirection P2 (NAME =
  "SAGUARO_X" where the same file reads NAME through environ/getenv - a multi-name assignment A, B = "SAGUARO_X",
  "SAGUARO_Y" zips its names to its literals, tools/calibrate_glm.py:84), the INDIRECT ledger (P3:
@@ -115,6 +120,48 @@ CPP_READS = (
     ("one-gpu-or", re.compile(r'\bone_gpu_or\s*\(\s*"SAGUARO_([A-Za-z0-9_]+)"')),
 )
 SAGUARO_ENV_SHORT = re.compile(r'\bsaguaro_env\s*\(\s*"([A-Za-z0-9_]+)"')   # R1: reads SAGUARO_<X>
+# R8: short-name builders - env helpers whose first argument carries no SAGUARO_ prefix; the builder
+# prepends the engine's prefix (each definition verified by hand; the cite is in the Occ's note).  The
+# bare-env entries' head guard excludes cs_env/store_env/el_env_mb/envi/q8_env/saguaro_env (an _ or a
+# letter before "env"), and an argument that already carries the prefix is the literal scan's.
+CPP_SHORT_BUILDERS = (
+    ("src/ds4/ds4_model.cu", "cs_env", "SAGUARO_DS4_",
+     re.compile(r'(^|[^A-Za-z0-9_])cs_env\s*\(\s*"([A-Za-z0-9_]+)"'),
+     "cs_env prepends DS4_ (ds4_model.cu:2649-2651)"),
+    ("src/ds4/ds4_model.cu", "env", "SAGUARO_",
+     re.compile(r'(^|[^A-Za-z0-9_])env\s*\(\s*"(DS4_[A-Za-z0-9_]+)"'),
+     "const auto env = saguaro_env (ds4_model.cu:147)"),
+    ("src/ds4/ds4_model.cu", "store_env", "SAGUARO_",
+     re.compile(r'\bstore_env\s*\(\s*"(DS4_[A-Za-z0-9_]+)"'),
+     "store_env reads saguaro_env; the second argument is the unset default (ds4_model.cu:9802-9805)"),
+    ("src/ds4/ds4_model.cu", "el_env_mb", "SAGUARO_",
+     re.compile(r'\bel_env_mb\s*\(\s*"(DS4_[A-Za-z0-9_]+)"'),
+     "el_env_mb reads saguaro_env; the second argument is the unset default (ds4_model.cu:11348-11351)"),
+    ("src/ds4/ds4_model.cu", "envi", "SAGUARO_",
+     re.compile(r'\benvi\s*\(\s*"(DS4_[A-Za-z0-9_]+)"'),
+     "the envi lambda reads saguaro_env; the second argument is the unset default (ds4_model.cu:15568-15571)"),
+    ("src/ds4/ds4_gguf.cu", "q8_env", "SAGUARO_",
+     re.compile(r'\bq8_env\s*\(\s*"(DS4_[A-Za-z0-9_]+)"'),
+     "q8_env reads saguaro_env; unset is on (ds4_gguf.cu:1458-1461)"),
+    ("src/hy4/hy4_lane.cpp", "env", "SAGUARO_",
+     re.compile(r'(^|[^A-Za-z0-9_])env\s*\(\s*"(HY4_[A-Za-z0-9_]+)"'),
+     "the lane_waits/lane_reserve env parameter: production injects saguaro_env (hy4_lane.cpp:282, :402)"),
+)
+# R6b: for-k loops over a short-name list: the body reads each name through saguaro_env(k) (the
+# loop's first name on the line triggers it; every name the list carries is a read).
+SHORT_LOOPS = (
+    ("src/ds4/ds4_model.cu", "DS4_HELPER_RECENT",
+     ("DS4_HELPER_RECENT", "DS4_HELPER_RECENT_NEED", "DS4_HELPER_RECENT_WIN", "DS4_HELPER_RECENT_FILLS"),
+     "for-k loop, saguaro_env(k): the EP validation loop (:17497-17501) and the Knob loop (:17554-17558)"),
+    ("src/ds4/ds4_model.cu", "DS4_HELPER",
+     ("DS4_HELPER", "DS4_TP_GGUF_UNEVEN"),
+     "for-k loop, the on(k) lambda's saguaro_env(k) (:18476-18482): the EP refusal check"),
+    ("src/ds4/ds4_model.cu", "DS4_PREFETCH",
+     ("DS4_PREFETCH", "DS4_BORROW", "DS4_LEND_SHADOW", "DS4_FAT_LENT", "DS4_READER", "DS4_READ_HELP",
+      "DS4_COPY_SWAP"),
+     "for-k loop, the on(k) lambda's saguaro_env(k) (:18476-18479): the EP load-time INFO says which "
+     "live features run beside it"),
+)
 # R4's head: the innermost call head (possibly qualified) whose first argument is the literal - a reader
 # when its name contains "env" in any case (the tree's convention: elastic_slots_env, br_env_ms, env_on,
 # maya::glmenv::env_int, ...).  The write shapes are checked before it, so setenv/_putenv_s/unsetenv/
@@ -616,8 +663,20 @@ def scan_cpp(root: Path = ROOT) -> list:
             short = m.group(1)
             if short.startswith("SAGUARO_"):
                 continue
-            if mm3_file or "::mm3::env" in line[max(0, m.start() - 8):m.start()]:
+            if mm3_file or m.group(0).startswith("mm3::"):
                 occs.append(Occ(rel, lineno, "SAGUARO_" + short, "read", "mm3-env"))
+        # R8: the short-name builders, and the for-k loops over a short-name list
+        for b_rel, _head, prefix, rx, note in CPP_SHORT_BUILDERS:
+            if rel != b_rel:
+                continue
+            for m in rx.finditer(line):
+                arg = m.group(m.lastindex)   # the guard group or none, the name is the last group
+                if not arg.startswith("SAGUARO_"):
+                    occs.append(Occ(rel, lineno, prefix + arg, "read", "short-builder", note))
+        for l_rel, trigger, names, note in SHORT_LOOPS:
+            if rel == l_rel and "for (" in line and '"' + trigger + '"' in line:
+                for n in names:
+                    occs.append(Occ(rel, lineno, "SAGUARO_" + n, "read", "short-loop", note))
     return occs
 
 
