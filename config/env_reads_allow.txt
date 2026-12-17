@@ -1041,7 +1041,6 @@ src/core/glm_fast_path.cu	SAGUARO_GLM_CPU_LANE
 src/core/glm_fast_path.cu	SAGUARO_GLM_CPU_LANE_CHECK
 src/core/glm_fast_path.cu	SAGUARO_GLM_CPU_LANE_MAX
 src/core/glm_fast_path.cu	SAGUARO_GLM_CPU_LANE_VERIFY
-src/core/glm_fast_path.cu	SAGUARO_GLM_CPU_PIN
 src/core/glm_fast_path.cu	SAGUARO_GLM_CPU_PIN_1S
 src/core/glm_fast_path.cu	SAGUARO_GLM_CPU_PLAN
 src/core/glm_fast_path.cu	SAGUARO_GLM_CPU_RETIME
@@ -1058,7 +1057,6 @@ src/core/glm_fast_path.cu	SAGUARO_GLM_EXPERT_CACHE
 src/core/glm_fast_path.cu	SAGUARO_GLM_EXPERT_HELPER
 src/core/glm_fast_path.cu	SAGUARO_GLM_GIVE_BACK
 src/core/glm_fast_path.cu	SAGUARO_GLM_HELPER_CHECK
-src/core/glm_fast_path.cu	SAGUARO_GLM_KDA_GRAPH
 src/core/glm_fast_path.cu	SAGUARO_GLM_LANE_INFO
 src/core/glm_fast_path.cu	SAGUARO_GLM_LANE_PROF
 src/core/glm_fast_path.cu	SAGUARO_GLM_LANE_WHERE
@@ -2241,6 +2239,7 @@ tools/maya_bench.py	SAGUARO_BENCH_ANYWAY
 tools/maya_bench.py	SAGUARO_BENCH_LOCK_OK
 tools/maya_bench.py	SAGUARO_GPU_LOCKS
 tools/maya_bench.py	SAGUARO_HOT_FLAG
+tools/names_scan.py	SAGUARO_X
 tools/qwen4_dayone.py	SAGUARO_MODELS_DIR
 tools/saguaro_top/fetch.py	SAGUARO_API_KEY
 tools/saguaro_top/test_view.py	SAGUARO_TOP_GOLDENS_UPDATE

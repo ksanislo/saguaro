@@ -15447,8 +15447,8 @@ def main() -> int:
                          "the config (\"idle_unload_s\"), a setup again keeps it")
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                     help="an engine setting kept in the config, e.g. SAGUARO_GLM_RAM_HEADROOM_GB=4 (docs/SETTINGS.md); "
-                         "an empty value drops the key - --env SAGUARO_GLM_KDA_GRAPH= removes what the config before "
-                         "carries (the engine reads an empty value as unset, so nothing of it reaches the engine)")
+                         "an empty value drops the key - --env SAGUARO_GLM_RAM_HEADROOM_GB= removes what the config "
+                         "before carries (the engine reads an empty value as unset, so nothing of it reaches the engine)")
     ap.add_argument("--nvcc", help="the CUDA toolkit's nvcc to build with (default: the newest that fits your GPUs)")
     ap.add_argument("--cuda-arch", metavar="N,M",
                     help="build the engine for these CUDA architectures instead of what the chosen GPUs report "

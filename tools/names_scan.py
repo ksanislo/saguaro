@@ -349,8 +349,10 @@ NONREADS = {
         "unset loop: the bench resets it (:426)",
     ("engines/qfn/src/core/conversation_file_test.cpp", "SAGUARO_FAST_GDN"):
         "a switches-map fixture (:622)",
-    ("engines/qfn/src/core/file_expert_source_test.cpp", "SAGUARO_DROP_CACHE_ON_EXIT"):
-        "page_cache_hint().find() substring test (:596)",
+    ("engines/qfn/tests/core/file_expert_source_test.cpp", "SAGUARO_DROP_CACHE_ON_EXIT"):
+        "page_cache_hint().find() substring check (:596): the hint must NOT name the switch 1.4 deleted "
+        "(the entry's path was engines/qfn/src/core/... - the file lives under tests/; a test file's "
+        "shapeless occurrences are test-data either way)",
     ("engines/qfn/tests/program/batch_read_test.cpp", "SAGUARO_PREFILL_HELP"):
         "CHECK on the reason string (:70)",
     # docstrings, log lines, help strings and argument names that are not reads (the reads are cited)
@@ -895,44 +897,47 @@ def write_inventory(occs, path: Path) -> int:
 
 DOC_ROW = re.compile(r'^\|\s*`(SAGUARO_[A-Za-z0-9_]+)`\s*\|([^|]*)\|(.*)\|\s*$', re.M)
 
-# DEAD, verified by hand: documented in docs/SETTINGS.md and read nowhere - the sweep and a bare-name
-# grep over src/ engines/ include/ tests/ serve/ tools/ models/ configs/ bench/ saguaro.py came up empty
-# beyond the cites in the texts.  The does column carries the evidence.
+# DEAD, verified by hand: documented or set, and read nowhere.  1.4 deleted all nine (p6-delete-names, per
+# ref/DELETIONS-FOR-KEN.md): the eight rows whose names died with them are gone from docs/SETTINGS.md and
+# serve/server.py's DELETED_ENV_NAMES names each once at load; SAGUARO_OFFLINE keeps its two writes as the
+# outside-tool marker and its row says so.  The ledger stays: a name here the tree reads again is a review
+# (tools/names_check.py fails on it), and the CSV carries the nine rows until then.
 DEAD_NAMES = {
     "SAGUARO_ALLOWED_HOSTS":
-        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+        "read nowhere - deleted in 1.4; the SETTINGS.md row is gone, serve/server.py's DELETED_ENV_NAMES names it",
     "SAGUARO_DROP_CACHE_ON_EXIT":
-        "read nowhere - a stale message (engines/qfn/src/core/expert_source.cpp:171) and a test's substring "
-        "check (file_expert_source_test.cpp:596) name it; docs/SETTINGS.md's table still describes it",
+        "read nowhere - deleted in 1.4; the stale hint (engines/qfn/src/core/expert_source.cpp's page_cache_hint) "
+        "and its test's substring check were fixed with it, the SETTINGS.md row is gone",
     "SAGUARO_KEEP_EMPTY_TURNS":
-        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+        "read nowhere - deleted in 1.4; the SETTINGS.md row is gone, serve/server.py's DELETED_ENV_NAMES names it",
     "SAGUARO_NO_PRESET":
-        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+        "read nowhere - deleted in 1.4; the SETTINGS.md and TUNING.md rows are gone (no tuning worker in this "
+        "tree sets it), serve/server.py's DELETED_ENV_NAMES names it",
     "SAGUARO_OFFLINE":
-        "set and read nowhere - engines/qfn/strata_control/offline.py:60 and serve/qfn_engine.py:4584 write "
-        "it into the engine's env, nothing reads it; docs/SETTINGS.md's table still names it",
+        "set and read nowhere - deleted in 1.4 as a setting but the two writes are KEPT as the outside-tool "
+        "marker (engines/qfn/strata_control/offline.py:60 and serve/qfn_engine.py:4584); its SETTINGS.md row "
+        "says it is written for tools outside the tree, and it is deliberately not in DELETED_ENV_NAMES",
     "SAGUARO_OWNER_ATTEST_KEY":
-        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+        "read nowhere - deleted in 1.4; the SETTINGS.md row is gone, serve/server.py's DELETED_ENV_NAMES names it",
     "SAGUARO_REPLICA_START":
-        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+        "read nowhere - deleted in 1.4; the SETTINGS.md and FEATURES.md rows are gone (the \"replicas\" config "
+        "key is a separate surface), serve/server.py's DELETED_ENV_NAMES names it",
     "SAGUARO_REPLY_REUSE":
-        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+        "read nowhere - deleted in 1.4; the SETTINGS.md and FEATURES.md rows are gone, serve/server.py's "
+        "DELETED_ENV_NAMES names it",
     "SAGUARO_TELEMETRY_KEY":
-        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+        "read nowhere - deleted in 1.4; the SETTINGS.md row is gone, serve/server.py's DELETED_ENV_NAMES names it",
 }
 
 # BEHAVIOUR-CHANGING-DELETE, verified against docs/DIVERGENCE.md: a near-miss the tree itself cites as
 # measured-and-not-shipped or pinned-off.  Deleting the read changes behaviour for anyone who sets it -
 # Ken reviews each (the REPORT carries the cites).
-BCD_NAMES = {
-    "SAGUARO_GLM_KDA_GRAPH": "DIVERGENCE.md section 15: upstream's decode graphs, pinned OFF on the live "
-                             "profile, measured flat on T4",
-    "SAGUARO_GLM_CPU_PIN": "DIVERGENCE.md section 16: NUMA pinning measured 7.1 vs 16.7 tok/s - a near-miss "
-                           "kept warm",
-    "SAGUARO_GLM_MULTI_BOUNDARY": "DIVERGENCE.md section 16: n2-n4 +4.0% but beside -4.5% and TTFT +1.5% "
-                                  "FAIL - a near-miss kept warm",
-    "SAGUARO_SM75_Q8G_ROWS": "DIVERGENCE.md QFN section 16: measured, config-only, no ship",
-}
+# 1.4 (p6-delete-names) deleted all four, each pinned as ref/DELETIONS-FOR-KEN.md's after-deletion column
+# says: SAGUARO_GLM_KDA_GRAPH (the compiled default: on in CUDA builds unless SAGUARO_GLM_DEFER_CPU, off in
+# HIP), SAGUARO_GLM_CPU_PIN (the auto behaviour only, the rest<4 guard stays), SAGUARO_GLM_MULTI_BOUNDARY
+# (the literal 32), SAGUARO_SM75_Q8G_ROWS (the literal 2; the g_q8g_rows force path stays).  The ledger is
+# empty; a name here whose read is gone fails tools/names_check.py, so a re-added read is a review again.
+BCD_NAMES = {}
 
 DEBUG_SEGMENTS = frozenset("TRACE PROF PROFILING DUMP VERBOSE STATS CHECK VERIFY LOGIT BENCH CALIB GOLDEN "
                            "PARITY TEST DEBUG LOG LOGS NSYS".split())

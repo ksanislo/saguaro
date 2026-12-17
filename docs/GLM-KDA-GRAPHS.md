@@ -1,9 +1,14 @@
 # KDA layer graphs (GLM-5.3-Flash decode)
 
-`SAGUARO_GLM_KDA_GRAPH` captures the recurrent layers of GLM-5.3-Flash's decode as
-CUDA graphs and replays them token after token. Since upstream Maya v1.1.72 (taken
-here with v1.1.75) it is on by default in NVIDIA builds (`0` turns it off; AMD builds
-keep direct launches unless it is `1`; `SAGUARO_GLM_DEFER_CPU` keeps direct launches).
+The recurrent layers of GLM-5.3-Flash's decode are captured as
+CUDA graphs and replayed token after token. Since upstream Maya v1.1.72 (taken
+here with v1.1.75) they are on by default in NVIDIA builds. Since 1.4 the old
+on/off env name (`SAGUARO_GLM_KDA_GRAPH`) is deleted and the behaviour is pinned
+to its compiled default: on in NVIDIA builds unless `SAGUARO_GLM_DEFER_CPU` is
+set (which needs direct launches), off in AMD (HIP) builds. The tests A/B the
+two within one process through a test-only hook
+(`maya::core::kda_graph_force()`, include/maya/core/glm_model.hpp), not an env
+name.
 The DSA layers' attention stays direct, and their FFN side is captured too when
 `SAGUARO_GLM_DSA_FFN_GRAPH` is on (its default). Speculative passes (the spec gate),
 profiling, dumps, prefetch, lookahead, the DFlash2 drafter and a request's `graphs=0`
@@ -19,7 +24,8 @@ for the engine's life. Graphs are destroyed before their buffers.
   full-vocabulary logit rows identical bit for bit with and without graphs (snapshots, reset), and 48
   steps across CPU-plan changes finite.
 - Greedy answers (three prompts, repeatable mode and stable prompt products, CPU lane off on the V100):
-  the same tokens with graphs on and off, on the V100 (CUDA) and on a Radeon 8065S (HIP, `1`).
+  the same tokens with graphs on and off, on the V100 (CUDA) and on a Radeon 8065S (HIP, graphs forced on through
+  the test's hook).
 - Decode, default settings: +1% on one V100 that computes most of its RAM-tier experts on the CPU; no
   change on the Radeon 8065S. #795 measured +8-9% on 3x V100 + RTX 3060. On our 4x Tesla T4 profile:
   see the v1.1.75 intake's report (logs/saguaro/REPORT-upstream-v1.1.75.md).
