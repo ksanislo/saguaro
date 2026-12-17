@@ -19,6 +19,26 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.4 beta (unreleased)
+
+- **Removed: thirteen setting names, each behaviour pinned to what the code already did by default** (the
+  p6-names classification's delete classes, reviewed in ref/DELETIONS-FOR-KEN.md). The four whose values did
+  something: `SAGUARO_GLM_KDA_GRAPH` - GLM-5.3-Flash's decode graphs are pinned to the compiled default, on in
+  NVIDIA builds unless `SAGUARO_GLM_DEFER_CPU` is set, off in AMD/HIP builds (the live GLM profile's `=0` is
+  not read any more, so its graphs turn ON: measured flat on T4, 14.8-16.5 tok/s both arms, the same logits bit
+  for bit - the exact card check against the live `=0` before release is owed to the release manager); `SAGUARO_GLM_CPU_PIN` -
+  the CPU lane's pinning is the auto behaviour only, on Linux hosts with two NUMA nodes or more and left to the
+  OS elsewhere, the fewer-than-4-free-cores guard stays; `SAGUARO_GLM_MULTI_BOUNDARY` - the multi-conversation
+  tier-boundary cadence is pinned to 32; `SAGUARO_SM75_Q8G_ROWS` - the Turing Q8G kernel's rows per warp are
+  pinned to 2 (the tests' and benchmarks' force path stays). The nine read nowhere
+  (`SAGUARO_ALLOWED_HOSTS`, `SAGUARO_DROP_CACHE_ON_EXIT`, `SAGUARO_KEEP_EMPTY_TURNS`, `SAGUARO_NO_PRESET`,
+  `SAGUARO_OFFLINE`, `SAGUARO_OWNER_ATTEST_KEY`, `SAGUARO_REPLICA_START`, `SAGUARO_REPLY_REUSE`,
+  `SAGUARO_TELEMETRY_KEY`) lost their doc rows; the start's cache hint no longer tells you to set
+  `SAGUARO_DROP_CACHE_ON_EXIT`; `SAGUARO_OFFLINE` keeps its two writes - the offline paths still set it in the
+  engine's env as a marker for tools outside the tree, and nothing in the tree reads it. A config or a shell
+  still carrying any deleted name gets one start line naming it ("... is no longer read: ...") instead of the
+  setting going silently nowhere.
+
 ### Saguaro 1.3.10 (2026-12-16)
 
 - **Fixed: a long conversation within `--max-context` could be refused for lack of VRAM** ("the GPU had no free
