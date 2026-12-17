@@ -6,6 +6,7 @@
 // stage sees the same layout).  The rows travel between the stages of a layer split in hand-off buffers of
 // `handoff_rows` rows, the window's group starting at row `hbase`.
 
+#include <algorithm>
 #include <cstdint>
 
 namespace strata::core {
@@ -37,6 +38,22 @@ inline int first_row_past_backed(int S, const int64_t* pos, const int64_t* backe
     for (int t = 0; t < S; ++t)
         if (backed[t] >= 0 && pos[t] + 1 > backed[t]) return t;
     return -1;
+}
+
+/// hip-batch-fault-226k: the bound a batch window's row is checked against is NOT the slot's VRAM ring alone
+/// (`SessionState::slot_cells`).  A window over a streamed (--kv-resident) slot also indexes, by the same cell, the
+/// device follow state's page table and pooled keys, the RoPE rows it rotates positions through, and the pinned host
+/// copy - every one of them a VMM range whose mapped prefix `session_slot_fit` grows and a trim / give-way can pull
+/// back on its own.  `slot_cells` counts only the K/V ring; a row can sit inside it while sitting past one of those
+/// arrays' mapped prefix, and read a VMM address the session has already given back - the same illegal memory access
+/// the slot_cells check exists to catch (P124w), which on an RDNA4 card under a batch window is the "unspecified
+/// launch failure" that leaves the card unusable until a reboot.  `session_backed` is the session's
+/// `session_backed_cells` - the fewest cells ALL of those arrays are backed for at once.  The row is bounded by the
+/// smaller of the two.  `slot_cells` < 0 (a session that is not an elastic slot, backed whole) stays -1: never past.
+inline int64_t batch_row_bound(int64_t slot_cells, int64_t session_backed) {
+    if (slot_cells < 0) return -1;
+    if (session_backed < 0) return slot_cells;
+    return std::min(slot_cells, session_backed);
 }
 
 }  // namespace strata::core

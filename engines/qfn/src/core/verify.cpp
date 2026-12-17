@@ -4761,8 +4761,18 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     // reads VMM addresses the session has given back - the illegal memory access the mangonel crashes died of.
     // The driver's grow / admit / idle-trim guards key on `active`/`reading` flags a different thread's window
     // launch does not see, so catch it HERE, naming the slot, the rows' cell range and the backed window.
+    // hip-batch-fault-226k: `slot_cells` counts only the slot's K/V ring.  A window over a streamed slot also
+    // indexes the device follow state's page table and pooled keys, the RoPE rows and the pinned host copy by the
+    // same cell, and any of those VMM ranges can be backed less than the ring (a trim or a give-way that pulled
+    // them back on its own), so the row is bounded by the smaller of the ring and the session's `session_backed_cells`
+    // - the fewest cells ALL of those arrays are mapped for at once (the same bound the solo read path runs inside,
+    // generate.cpp's solo_backed_cells).  A row inside the ring but past one of them reads an address given back -
+    // the RDNA4 "unspecified launch failure" that left the card dead until a reboot.
     int64_t backed[kVerifyMaxT];
-    for (int t = 0; t < S; ++t) backed[t] = slots_[(size_t) rows[t]]->slot_cells;
+    for (int t = 0; t < S; ++t) {
+        const SessionState& sx = *slots_[(size_t) rows[t]];
+        backed[t] = batch_row_bound(sx.slot_cells, session_backed_cells(sx));
+    }
     if (const int past = first_row_past_backed(S, pos, backed); past >= 0) {
         err = "verify: slot " + std::to_string(rows[past]) + " row at cell " + std::to_string(pos[past]) +
               " reads past the " + std::to_string(backed[past]) + " cells backed for it";

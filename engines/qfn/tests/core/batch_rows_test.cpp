@@ -93,6 +93,28 @@ int main() {
         const int64_t none[] = {0};
         check(first_row_past_backed(1, zero, none) == 0, "an unfitted elastic slot holds nothing");
     }
+    // hip-batch-fault-226k: the bound a row is checked against is the smaller of the slot's K/V ring (slot_cells)
+    // and the session's session_backed_cells (the follow page table / pooled keys, the RoPE rows and the host copy -
+    // every array a streamed window indexes by the same cell).  A row inside the ring but past one of those arrays
+    // reads a VMM address the session gave back.
+    using strata::core::batch_row_bound;
+    {
+        check(batch_row_bound(-1, 500000) == -1, "a session backed whole is never bounded");
+        check(batch_row_bound(-1, -1) == -1, "a session backed whole with no follow bound stays -1");
+        check(batch_row_bound(233472, -1) == 233472, "no session bound falls back to the ring alone");
+        check(batch_row_bound(233472, 233472) == 233472, "a healthy slot: the arrays back as far as the ring");
+        check(batch_row_bound(233472, 262144) == 233472, "a session backed past the ring is bounded by the ring");
+        check(batch_row_bound(233472, 196608) == 196608, "a follow array pulled back inside the ring narrows the bound");
+        // the narrowing catches the row the slot_cells check let through: inside the ring (233472) but past the
+        // follow pool's mapped prefix (196608) - the 226K window that read an address given back.
+        const int64_t pos[] = {226270, 226271, 226272};
+        const int64_t ring[] = {233472, 233472, 233472};
+        check(first_row_past_backed(3, pos, ring) == -1, "the ring alone lets the 226K rows through");
+        const int64_t narrowed[] = {196608, 196608, 196608};
+        check(first_row_past_backed(3, pos, narrowed) == 0, "the narrowed bound refuses the rows past the follow prefix");
+        const int64_t at[] = {196607, 196608, 196608};
+        check(first_row_past_backed(3, at, narrowed) == 1, "the first row at the unbacked cell, not the one before it");
+    }
     if (failures != 0) return EXIT_FAILURE;
     std::printf("batch_rows_test: ok\n");
     return EXIT_SUCCESS;
