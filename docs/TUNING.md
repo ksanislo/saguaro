@@ -207,10 +207,10 @@ The config's `"parallel"` (QFN: the server passes it as `--batch N`; MiniMax: `-
 - **K/V quantisation below int8**: `--kv q4_0` / `k8v4` (Qwen), `--kv-cache fp4` (MiniMax), `SAGUARO_IK2_KV fp8`
   round the attention differently and a few top tokens can differ. int8 or fp16 is the floor for a setup you have
   not re-checked by reading its answers.
-- **The launcher's and server's own names**, never to set by hand: `SAGUARO_SWITCH`, `SAGUARO_RESERVE_RESTARTED`,
-  `SAGUARO_NO_PRESET`.
+- **The launcher's and server's own names**, never to set by hand: `SAGUARO_SWITCH`, `SAGUARO_RESERVE_RESTARTED`.
 - **Dead switches**: `SAGUARO_BATCH_READS_OVERTAKE` and `SAGUARO_PARK_STAGING_MIB` are read nowhere - a config
-  that carries them can drop them.
+  that carries them can drop them.  1.4 deleted thirteen more names (four pinned to their defaults, nine read
+  nowhere; SETTINGS.md's note names them, and a start that still carries one says so).
 
 ## 6. Repeatable mode (testing)
 

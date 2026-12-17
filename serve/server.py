@@ -3647,7 +3647,7 @@ def ik2_lt_store(cfg: dict) -> Path | None:
 # the tree still writes it into the engine's env (engines/qfn/strata_control/offline.py's OFFLINE_ENV and
 # qfn_engine's ImportError fallback) as a marker for tools outside the tree, so it is kept, not deleted.
 DELETED_ENV_NAMES = {
-    "SAGUARO_ALLOWED_HOSTS": "the config's \"allowed_hosts\" key is the live surface",
+    "SAGUARO_ALLOWED_HOSTS": "nothing reads it; this server reads no \"allowed_hosts\" key either (SETTINGS.md)",
     "SAGUARO_DROP_CACHE_ON_EXIT": "nothing reads it; the start's cache hint names the drop_caches command",
     "SAGUARO_GLM_CPU_PIN": "the CPU lane pins itself: Linux hosts with two NUMA nodes or more, left to the OS otherwise",
     "SAGUARO_GLM_KDA_GRAPH": "pinned to the compiled default: GLM decode graphs on in CUDA builds unless "
@@ -3659,7 +3659,7 @@ DELETED_ENV_NAMES = {
     "SAGUARO_REPLICA_START": "nothing reads it; the config's \"replicas\" engines start together",
     "SAGUARO_REPLY_REUSE": "nothing reads it; no reply-reuse env surface exists",
     "SAGUARO_SM75_Q8G_ROWS": "pinned to 2, the Turing Q8G kernel's rows per warp",
-    "SAGUARO_TELEMETRY_KEY": "the config's \"telemetry_read_key\" is the live surface",
+    "SAGUARO_TELEMETRY_KEY": "nothing reads it; this server reads no \"telemetry_read_key\" either (SETTINGS.md)",
 }
 
 

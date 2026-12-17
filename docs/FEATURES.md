@@ -232,9 +232,8 @@ this section is the feature list — every feature, switch and behaviour, how it
   the main context's outgoing conversation is not parked when a batch slot holds it and the request only rewinds its
   own reply `7f5ffc989`. (`SAGUARO_PARALLEL_SOLO` is retired with the split: a lone slot decodes at solo speed in
   place, so there is no going back to a solo path to switch between.)
-- **Reply reuse / wrap spill** — `SAGUARO_REPLY_REUSE`: the next turn's prompt keeps the reply's own token ids up to
-  where its text differs, and a thinking budget's stop keeps the tokens generated past it; `SAGUARO_BATCH_WRAP_SPILL`:
-  the tokens run past a budget's stop join the wrap-up under `--batch` — SETTINGS.md.
+- **Wrap spill** — `SAGUARO_BATCH_WRAP_SPILL`: the tokens run past a budget's stop join the wrap-up under
+  `--batch` — SETTINGS.md.
 - **Message-boundary checkpoints** — `SAGUARO_CACHE_MESSAGE_BOUNDARY`: the turn checkpoint an admitted read takes
   also lands on a message boundary inside the turn — SETTINGS.md.
 - **Admission copy direct** — `SAGUARO_SLOT_COPY_DIRECT`: an admission copies the session's state GPU-to-GPU across
@@ -272,8 +271,8 @@ this section is the feature list — every feature, switch and behaviour, how it
 - **Peer device** — `--peer-device N`: a second GPU as an adaptive expert-cache tier over P2P (it also computes its
   experts' prompt rows); not with `--layer-split` — SETTINGS.md.
 - **Replicas** — `"replicas"`: N data-parallel replicas, one engine per card group, each with its own log and CPU
-  cores (`"replica_cpus": false` drops the pinning, `"replica_load_tokens"` is the load the balancer weighs);
-  `SAGUARO_REPLICA_START=serial` for cards that fail a simultaneous start — SETTINGS.md.
+  cores (`"replica_cpus": false` drops the pinning, `"replica_load_tokens"` is the load the balancer weighs) —
+  SETTINGS.md.
 - **VRAM lines per card** — `--serve` prints a VRAM line per CUDA device it uses (the Monitor's format,
   serve/gpu_map.py: weight arena, native projections, head, session state, `--batch` slot sessions, expert cache,
   MTP drafter, layers; `act` besides the named parts; remote/peer expert cards get a line) `b5f4c45f7`; the K/V
@@ -338,15 +337,18 @@ this section is the feature list — every feature, switch and behaviour, how it
   short once it waited `_MAX_WAIT_S` 30), `SAGUARO_KEEP_LEFTOVERS`, `SAGUARO_REQUEST_LINES`, `SAGUARO_BATCH_TRACE`,
   `SAGUARO_MAX_BODY_MIB` (256), `SAGUARO_HTTP_BACKLOG` (256), `SAGUARO_ENGINE_NICE` (+5 on a built-in Radeon APU
   desktop), `SAGUARO_LOG_TIME` (on), `SAGUARO_ENGINE_STALL_S` (90: a frozen engine is ended and restarted),
-  `SAGUARO_START_RETRIES` (3: a ROCm `hsa_exception` death is retried), `SAGUARO_DROP_CACHE_ON_EXIT`,
-  `SAGUARO_OFFLINE`, `SAGUARO_NO_ACQUIRE`, `SAGUARO_REQUIRE_SIGNED_COMPONENTS` (+ `SAGUARO_UPDATE_TRUSTED_KEYS`),
-  `SAGUARO_HIPBLASLT_TABLE`, `SAGUARO_TELEMETRY_KEY`, `SAGUARO_OWNER_ATTEST_KEY`, `SAGUARO_HOME` /
+  `SAGUARO_START_RETRIES` (3: a ROCm `hsa_exception` death is retried),
+  `SAGUARO_OFFLINE` (written for tools outside the tree, read by nothing in it), `SAGUARO_NO_ACQUIRE`,
+  `SAGUARO_REQUIRE_SIGNED_COMPONENTS` (+ `SAGUARO_UPDATE_TRUSTED_KEYS`),
+  `SAGUARO_HIPBLASLT_TABLE`, `SAGUARO_HOME` /
   `SAGUARO_PROFILE_DIR` / `SAGUARO_INSTALL_DIR` / `SAGUARO_RUNTIME_DIR` / `SAGUARO_STATE_DIR`,
   `SAGUARO_COMPONENTS_DIR` / `SAGUARO_ENGINE_BACKEND`, `SAGUARO_SYCL_BIN`, `SAGUARO_LIFELINE` /
-  `SAGUARO_RUNTIME_PROFILE`, `SAGUARO_API_KEY`, `SAGUARO_ALLOW`, `SAGUARO_ALLOWED_HOSTS`, `SAGUARO_ENGINE_READY_S` —
+  `SAGUARO_RUNTIME_PROFILE`, `SAGUARO_API_KEY`, `SAGUARO_ALLOW`, `SAGUARO_ENGINE_READY_S` —
   SETTINGS.md env table.
 - **Dropped settings** — `SAGUARO_BATCH_READS_OVERTAKE` and `SAGUARO_PARK_STAGING_MIB` are set in some live configs
-  but read nowhere any more (SETTINGS.md note — droppable at the next edit).
+  but read nowhere any more (SETTINGS.md note — droppable at the next edit).  1.4 deleted thirteen more names (the
+  four behaviour-changing ones pinned to their defaults, nine read nowhere; SETTINGS.md's note and the CHANGELOG's
+  1.4 section name them, and a start whose env or config still carries one says so).
 
 ### Setup and fit
 

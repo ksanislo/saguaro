@@ -167,8 +167,7 @@ std::string page_cache_hint(const std::string& meminfo_text) {
     std::snprintf(msg, sizeof msg,
                   "; %.1f GiB of the RAM is file cache (earlier runs' model files, which Linux gives back on demand - "
                   "'free' showing little is normal). If the start still fails, free it with: "
-                  "sync; echo 1 | sudo tee /proc/sys/vm/drop_caches   (or start strata serve with "
-                  "SAGUARO_DROP_CACHE_ON_EXIT=1 so it releases its model files when it stops)",
+                  "sync; echo 1 | sudo tee /proc/sys/vm/drop_caches",
                   (double) cache / 1073741824.0);
     return msg;
 }
