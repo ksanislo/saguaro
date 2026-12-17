@@ -42,8 +42,7 @@ from typing import Any, Mapping
 from urllib.parse import urlparse
 
 #: Environment for children. The first group is what the Python ML stack reads; the second makes an
-#: accidental HTTP call fail immediately instead of hanging on a timeout; the third tells tools that
-#: ask that they are offline.
+#: accidental HTTP call fail immediately instead of hanging on a timeout.
 OFFLINE_ENV: dict[str, str] = {
     "HF_HUB_OFFLINE": "1",
     "TRANSFORMERS_OFFLINE": "1",
@@ -57,7 +56,6 @@ OFFLINE_ENV: dict[str, str] = {
     "HTTPS_PROXY": "",
     "http_proxy": "",
     "https_proxy": "",
-    "SAGUARO_OFFLINE": "1",
 }
 
 #: Schemes that are local by construction and therefore always allowed.

@@ -2453,7 +2453,6 @@ server itself starts in (the `"env"` block reaches only the engine). `1` turns a
 | `SAGUARO_LOG_CLIENT_META` | off | a NEW conversation logs once what the client sent beside its prompt - the session headers (`x-session-affinity`, `X-Session-Id`, `x-parent-session-id`, `X-Title`), the User-Agent and the body's `prompt_cache_key` / `user` / `metadata.*` (Anthropic's `metadata.user_id` included), each value shortened, never the prompt's text - the fields the Monitor's conversation labels are read from; never logged per request, and never unless set |
 | `SAGUARO_CACHE_CLEAR_API` | off | the server: `POST /v1/cache/clear` (Basalt #2576's shape - the ops idea for the long-running serve), emptying this server's conversation cache while the engine runs: the Conversations rows and the client sessions' records go (the labels' sidecar, kept between starts, stays; the next turn re-labels under its rule), a row with a turn running stays and is counted. The answer carries what was cleared, what stayed in flight and what the engine still held (`engine_held` - the slots' K/V goes on the engine's idle policy and the session folder on its cap; no wire command from the server forces either). `1` = on; without it the endpoint answers 501 naming this switch |
 | `SAGUARO_DEBUG` | off | echo the MCP servers' stderr to the console, and keep every generated id of a request (the raw model text a parse problem ate) |
-| `SAGUARO_OFFLINE` | unset | written (`1`) into the engine's env by the offline paths - strata_control's OFFLINE_ENV and the serve engine's offline fallback - as a marker for tools outside the tree that ask; nothing in the tree reads it (the offline policy is the env's offline group and the URL check, not this name) |
 | `SAGUARO_HOME`, `SAGUARO_PROFILE_DIR`, `SAGUARO_INSTALL_DIR`, `SAGUARO_RUNTIME_DIR`, `SAGUARO_STATE_DIR` | the install's own folders | move one of Strata's per-user folders; the file-repair checks treat everything inside one as the user's own |
 | `SAGUARO_COMPONENTS_DIR` / `SAGUARO_ENGINE_BACKEND` | the install's components / the detected GPU's | the folder of engine-component packages; name the backend (cuda, hip, ...) instead of the one the GPU detection picks |
 | `SAGUARO_REQUIRE_SIGNED_COMPONENTS` | off | refuse an unsigned or unverifiable engine package instead of taking it; `SAGUARO_UPDATE_TRUSTED_KEYS` names a file of extra feed public keys (the owner's documented override, said when in effect) |
@@ -2666,8 +2665,7 @@ and `SAGUARO_SM75_Q8G_ROWS` (pinned to 2) - and nine read nowhere: `SAGUARO_ALLO
 `SAGUARO_DROP_CACHE_ON_EXIT`, `SAGUARO_KEEP_EMPTY_TURNS`, `SAGUARO_NO_PRESET`, `SAGUARO_OFFLINE`,
 `SAGUARO_OWNER_ATTEST_KEY`, `SAGUARO_REPLICA_START`, `SAGUARO_REPLY_REUSE`, `SAGUARO_TELEMETRY_KEY`.  A config's
 env or a shell still carrying one gets one start line naming it ("... is no longer read: ...") instead of the
-setting going silently nowhere.  `SAGUARO_OFFLINE` keeps its writes: the offline paths still set it in the engine's
-env as a marker for tools outside the tree (its table row says so).
+setting going silently nowhere.
 
 Two more names are the launcher's and the server's own, not settings to set: `SAGUARO_SWITCH=1` says this start is a
 model switch made on the page (`saguaro.py` sets it when it starts again after a switch: `/health` says `switch`,

@@ -129,21 +129,22 @@ class DeletedNameWarning(unittest.TestCase):
         self.assertIn("pinned to 2", err)
         self.assertNotIn("old names", out)
 
-    def test_the_offline_marker_is_not_named(self):
-        # (SAGUARO_OFFLINE is kept, not deleted: the tree writes it for tools outside the tree - no start line)
+    def test_the_offline_marker_is_named(self):
+        # (SAGUARO_OFFLINE is deleted in 1.4: a config or shell still carrying it is named once at load)
         env, out, err = self.start(_cfg({"SAGUARO_OFFLINE": "1"}))
         self.assertEqual(env["SAGUARO_OFFLINE"], "1")
-        self.assertNotIn("SAGUARO_OFFLINE", err)
+        self.assertIn("SAGUARO_OFFLINE is no longer read", err)
         self.assertNotIn("old names", out)
 
-    def test_the_table_is_the_twelve(self):
-        # (the four behaviour-changing deletions plus the eight DEAD names whose writes went with their docs;
-        #  SAGUARO_OFFLINE stays out - its two writes are kept as the outside-tool marker)
+    def test_the_table_is_the_thirteen(self):
+        # (the four behaviour-changing deletions plus the nine DEAD names read nowhere - SAGUARO_OFFLINE is
+        #  among them now: deleted in 1.4 and named once at load like the rest)
         self.assertEqual(sorted(server.DELETED_ENV_NAMES),
                          ["SAGUARO_ALLOWED_HOSTS", "SAGUARO_DROP_CACHE_ON_EXIT", "SAGUARO_GLM_CPU_PIN",
                           "SAGUARO_GLM_KDA_GRAPH", "SAGUARO_GLM_MULTI_BOUNDARY", "SAGUARO_KEEP_EMPTY_TURNS",
-                          "SAGUARO_NO_PRESET", "SAGUARO_OWNER_ATTEST_KEY", "SAGUARO_REPLICA_START",
-                          "SAGUARO_REPLY_REUSE", "SAGUARO_SM75_Q8G_ROWS", "SAGUARO_TELEMETRY_KEY"])
+                          "SAGUARO_NO_PRESET", "SAGUARO_OFFLINE", "SAGUARO_OWNER_ATTEST_KEY",
+                          "SAGUARO_REPLICA_START", "SAGUARO_REPLY_REUSE", "SAGUARO_SM75_Q8G_ROWS",
+                          "SAGUARO_TELEMETRY_KEY"])
         for name, note in server.DELETED_ENV_NAMES.items():
             self.assertTrue(note, f"{name} has no note")
 

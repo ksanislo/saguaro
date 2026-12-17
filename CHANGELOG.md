@@ -34,10 +34,8 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   (`SAGUARO_ALLOWED_HOSTS`, `SAGUARO_DROP_CACHE_ON_EXIT`, `SAGUARO_KEEP_EMPTY_TURNS`, `SAGUARO_NO_PRESET`,
   `SAGUARO_OFFLINE`, `SAGUARO_OWNER_ATTEST_KEY`, `SAGUARO_REPLICA_START`, `SAGUARO_REPLY_REUSE`,
   `SAGUARO_TELEMETRY_KEY`) lost their doc rows; the start's cache hint no longer tells you to set
-  `SAGUARO_DROP_CACHE_ON_EXIT`; `SAGUARO_OFFLINE` keeps its two writes - the offline paths still set it in the
-  engine's env as a marker for tools outside the tree, and nothing in the tree reads it. A config or a shell
-  still carrying any deleted name gets one start line naming it ("... is no longer read: ...") instead of the
-  setting going silently nowhere.
+  `SAGUARO_DROP_CACHE_ON_EXIT`. A config or a shell still carrying any deleted name gets one start line naming
+  it ("... is no longer read: ...") instead of the setting going silently nowhere.
 
 ### Saguaro 1.3.10 (2026-12-16)
 

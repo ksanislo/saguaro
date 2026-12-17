@@ -898,9 +898,10 @@ def write_inventory(occs, path: Path) -> int:
 DOC_ROW = re.compile(r'^\|\s*`(SAGUARO_[A-Za-z0-9_]+)`\s*\|([^|]*)\|(.*)\|\s*$', re.M)
 
 # DEAD, verified by hand: documented or set, and read nowhere.  1.4 deleted all nine (p6-delete-names, per
-# ref/DELETIONS-FOR-KEN.md): the eight rows whose names died with them are gone from docs/SETTINGS.md and
-# serve/server.py's DELETED_ENV_NAMES names each once at load; SAGUARO_OFFLINE keeps its two writes as the
-# outside-tool marker and its row says so.  The ledger stays: a name here the tree reads again is a review
+# ref/DELETIONS-FOR-KEN.md): the rows whose names died with them are gone from docs/SETTINGS.md and
+# serve/server.py's DELETED_ENV_NAMES names each once at load.  SAGUARO_OFFLINE's offline.py write went with
+# them; serve/qfn_engine.py's ImportError fallback still writes it (that file may not be hand-edited and its
+# generator is absent - see FIX-REPORT).  The ledger stays: a name here the tree reads again is a review
 # (tools/names_check.py fails on it), and the CSV carries the nine rows until then.
 DEAD_NAMES = {
     "SAGUARO_ALLOWED_HOSTS":
@@ -914,9 +915,9 @@ DEAD_NAMES = {
         "read nowhere - deleted in 1.4; the SETTINGS.md and TUNING.md rows are gone (no tuning worker in this "
         "tree sets it), serve/server.py's DELETED_ENV_NAMES names it",
     "SAGUARO_OFFLINE":
-        "set and read nowhere - deleted in 1.4 as a setting but the two writes are KEPT as the outside-tool "
-        "marker (engines/qfn/strata_control/offline.py:60 and serve/qfn_engine.py:4584); its SETTINGS.md row "
-        "says it is written for tools outside the tree, and it is deliberately not in DELETED_ENV_NAMES",
+        "set and read nowhere - deleted in 1.4 as a setting; its SETTINGS.md row is gone, DELETED_ENV_NAMES "
+        "names it, and offline.py's OFFLINE_ENV write went with it, but serve/qfn_engine.py's ImportError "
+        "fallback still writes it (that file may not be hand-edited and its generator is absent - FIX-REPORT)",
     "SAGUARO_OWNER_ATTEST_KEY":
         "read nowhere - deleted in 1.4; the SETTINGS.md row is gone, serve/server.py's DELETED_ENV_NAMES names it",
     "SAGUARO_REPLICA_START":

@@ -338,7 +338,7 @@ this section is the feature list — every feature, switch and behaviour, how it
   `SAGUARO_MAX_BODY_MIB` (256), `SAGUARO_HTTP_BACKLOG` (256), `SAGUARO_ENGINE_NICE` (+5 on a built-in Radeon APU
   desktop), `SAGUARO_LOG_TIME` (on), `SAGUARO_ENGINE_STALL_S` (90: a frozen engine is ended and restarted),
   `SAGUARO_START_RETRIES` (3: a ROCm `hsa_exception` death is retried),
-  `SAGUARO_OFFLINE` (written for tools outside the tree, read by nothing in it), `SAGUARO_NO_ACQUIRE`,
+  `SAGUARO_NO_ACQUIRE`,
   `SAGUARO_REQUIRE_SIGNED_COMPONENTS` (+ `SAGUARO_UPDATE_TRUSTED_KEYS`),
   `SAGUARO_HIPBLASLT_TABLE`, `SAGUARO_HOME` /
   `SAGUARO_PROFILE_DIR` / `SAGUARO_INSTALL_DIR` / `SAGUARO_RUNTIME_DIR` / `SAGUARO_STATE_DIR`,
