@@ -68,12 +68,14 @@ the fix's intent went onto 1.4's code).
 The second 1.4 prerelease: 1.4's memory accounting foundation, with no intended change in how a model answers.
 A test release for the gates on every host, not a release candidate.
 
-- **Memory ledger:** every engine allocation is booked to an owner (weights, experts, K/V, scratch, reserves) in one
-  ledger, reconciled against what the driver reports; route allocations go through it, the Metrics page reads it.
-- **Planner:** at load the planner works out what the configured context and parallel count need on each card and
-  in host RAM, and reports it; it reports and warns only, it does not refuse a load.
-- **Settings and tuning files:** settings and per-card tuning come from generated TOML tables instead of hand-kept
-  code lists.
+- **Memory accounting groundwork (not active yet):** a ledger that books Qwen4 engine allocations to an owner
+  (weights, experts, K/V, scratch, ...), a reconcile step against the driver's figures, and the Metrics side that
+  will show it; the engine does not emit the report yet, so nothing changes on the page or in /metrics.
+- **Planner (a developer tool for now):** `mem-plan` (built with the tests) works out what a configuration's context
+  and parallel count need on each card and in host RAM and prints the verdict; it does not run at load yet and
+  refuses nothing.
+- **Settings and tuning tables (groundwork):** a settings schema (`config/settings.toml`) with a validator, and a
+  generated per-architecture tuning table; neither is read at run time yet.
 - **The Mac in the gate set:** the release gate runs the QFN Metal engine on the Mac (UD-IQ3_XXS, 2 x 512K).
 - **One CMake build** for every engine.
 - **Fixed: `--update` now migrates a build folder configured with another generator to Ninja.** Every 1.3.x install
