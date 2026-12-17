@@ -1087,11 +1087,14 @@ bool dense_f32_on() {
 // where the two stop agreeing bitwise.  Every other shape (a row slice of a weight too) keeps the FP16 call.
 int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (strata::geo::kQwen4) {
-        // Qwen4's like shapes (qkv / query 8192 x 2048, gate 4096 x 2048, out 2048 x 4096): the same thresholds, not yet
-        // measured on a P40 - run gemm_f32_parity before turning SAGUARO_DENSE_F32 on
-        if (K == 2048 && N == 8192) return 256;
-        if (K == 2048 && N == 4096) return 512;
-        if (N == 2048 && K == 4096) return 4096;
+        // Qwen4's like shapes (qkv / query 8192 x 2048, gate 4096 x 2048, out 2048 x 4096), measured on 2 x P40
+        // (issue #16): the two routes agree bitwise above T 128 / 256 / 512, and these are the T where the FP32
+        // route stops losing - below them the FP16 call wins (gate -16 % at 512, out -12 % at 768), at 8192 all
+        // three win (+6 % to +13 %).  The sign flips between neighbouring sizes (cuBLAS picking another kernel),
+        // so one minimum T cannot follow it; SAGUARO_GEMM_AUTOTUNE's prompt buckets are the per-size place.
+        if (K == 2048 && N == 8192) return 640;
+        if (K == 2048 && N == 4096) return 768;
+        if (N == 2048 && K == 4096) return 8192;
         return 0;
     }
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;

@@ -3,8 +3,8 @@
 // shapes and a sweep of chunk sizes T (GPU, synthetic, no model).  Whether the two agree is a property of the cuBLAS
 // build (measured: 12.4.5.8 on a Tesla P40, 5,201 sizes over Flash-Next's shapes): run this before setting
 // SAGUARO_DENSE_F32=1.  Two shape sets: Flash-Next's, and Qwen4-35B-A3B's like shapes (issue #14: 8192x2048,
-// 4096x2048, 2048x4096 - dense_f32_min_t's kQwen4 gate, "not yet measured on a P40"; a P40 run of this test is
-// the measurement of those shapes).
+// 4096x2048, 2048x4096 - dense_f32_min_t's kQwen4 gate, measured on 2 x P40 for issue #16; re-run this after a
+// cuBLAS change).
 //
 //     build/gemm_f32_parity [--quick | --full] [--bench] [--qwen4]
 // default: both sets, Flash-Next's then Qwen4's (--qwen4: the Qwen4 set alone).  Every 7th T from the route's first
@@ -68,10 +68,10 @@ int main(int argc, char** argv) {
     const Shape shapes[] = {{"gdn qkv", 10240, 2560, 256, false}, {"qsa query", 12288, 2560, 256, false},
                             {"gdn gate", 6144, 2560, 512, false}, {"gdn out", 2560, 6144, 4096, false},
                             {"qsa out", 2560, 4096, 4096, false},
-                            // Qwen4-35B-A3B's like shapes (qkv and query share 8192 x 2048): the same thresholds
-                            // as Flash-Next's, not yet measured on a P40 (gemm.cu, dense_f32_min_t) - issue #14
-                            {"qwen4 qkv", 8192, 2048, 256, true}, {"qwen4 gate", 4096, 2048, 512, true},
-                            {"qwen4 out", 2048, 4096, 4096, true}};
+                            // Qwen4-35B-A3B's like shapes (qkv and query share 8192 x 2048): the route's own
+                            // first T per shape (gemm.cu, dense_f32_min_t's kQwen4 gate, measured for issue #16)
+                            {"qwen4 qkv", 8192, 2048, 640, true}, {"qwen4 gate", 4096, 2048, 768, true},
+                            {"qwen4 out", 2048, 4096, 8192, true}};
     const int64_t TMAX = 8192;
     unsigned* cnt = nullptr;
     if (!ok(strata::mem_route::routed_cudaMalloc((void**) &cnt, 4), "counter")) return 1;
