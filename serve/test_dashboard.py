@@ -72,6 +72,33 @@ class Dashboard(unittest.TestCase):
         s, _, b = self.req("GET", "/health")
         self.assertEqual(json.loads(b)["version"], SAGUARO_VERSION)
 
+    def test_health_flags_an_over_allocated_context(self):
+        """PLAN-ctx-overalloc-notice: /health says whether the run config's context is over-allocated -
+        `over_allocated` always present (false when the engine reports no whole-context figure), and the two
+        figures the Monitor's red notice shows (the need against the room, the Context bar's red tail's own live
+        values) ride it when there are some.  Read live from the same Service._context_unbacked that feeds the
+        bar: freed RAM clears the flag on the next ask and the figures follow the box."""
+        s, _, b = self.req("GET", "/health")
+        h = json.loads(b)
+        self.assertEqual(s, 200)
+        self.assertFalse(h["over_allocated"])               # (the mock engine reports no whole-context figure)
+        self.assertNotIn("unbacked_need_bytes", h)
+        self.assertNotIn("unbacked_room_bytes", h)
+        from unittest import mock
+        gib = 1 << 30
+        self.engine.info = dict(self.engine.info, context_ram={"pinned": 0, "whole": 20 * gib})
+        with mock.patch("serve.server.ram_available_bytes", return_value=18 * gib):
+            s, _, b = self.req("GET", "/health")            # (need 20 GiB against a 14 GiB room: 6 GiB over)
+        h = json.loads(b)
+        self.assertEqual(s, 200)
+        self.assertTrue(h["over_allocated"])
+        self.assertEqual((h["unbacked_need_bytes"], h["unbacked_room_bytes"]), (20 * gib, 14 * gib))
+        with mock.patch("serve.server.ram_available_bytes", return_value=24 * gib):
+            s, _, b = self.req("GET", "/health")            # (the freed RAM: it fits - the flag clears, the
+        h = json.loads(b)                                   #  figures stay, the room now the bigger one)
+        self.assertFalse(h["over_allocated"])
+        self.assertEqual((h["unbacked_need_bytes"], h["unbacked_room_bytes"]), (20 * gib, 20 * gib))
+
     def test_index_busts_the_favicon_cache_with_the_version(self):
         s, _, b = self.req("GET", "/")
         html = b.decode()
@@ -2616,6 +2643,113 @@ console.log(JSON.stringify({
         self.assertIn(".sbar--tail > i.c-unbacked { position: absolute; top: 0; bottom: 0; right: 0; z-index: 0; }", css)
         self.assertIn(".c-unbacked { background: var(--st-danger); }", css)   # (red, and no legend swatch rule)
         self.assertNotIn(".sw.c-unbacked", css)
+
+    def test_the_over_allocated_notice_sits_at_the_top_only_while_the_red_is_nonzero(self):
+        # PLAN-ctx-overalloc-notice item 1: the red notice at the TOP of the Monitor page, shown ONLY while the
+        # configured context's unbacked part is non-zero - one line with the same live figures as the Context bar's
+        # red tail (the server's context.unbacked: the need against the room), the one explicit exception to "no new
+        # text rows".  Hidden when it fits (bytes 0), when the server says nothing (no unbacked) and on the
+        # fallback page (no context at all); the Context card keeps its four legend cells either way.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m0 = JSON.parse(readFileSync(fileURLToPath(web) + "/../fixtures/metrics-mangonel.json", "utf8"));
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const page = (mm) => { st.S.conn = "ok"; st.S.metrics = mm; let p = "";
+  const cap = () => { p = renderAll(mo.MonitorPage()); return null; };
+  render(html`<${cap}/>`, el);
+  return p; };
+const n = (s, sub) => s.split(sub).length - 1;
+const GIB = 1073741824;
+const ub = {bytes: 6 * GIB, need: 20 * GIB, room: 14 * GIB};
+const shown = page({...m0, context: {...m0.context, unbacked: ub}});
+const zero = page({...m0, context: {...m0.context, unbacked: {bytes: 0, need: ub.need, room: ub.room}}});
+const none = page(m0);
+const noctx = page({...m0, context: null});
+const line = "This configuration's context needs 20.0 GB of RAM at full depth; 14.0 GB is really available - conversations that grow past that may swap.";
+const cardOf = (s) => s.split('aria-label="Context"')[1].split("</section>")[0];
+console.log(JSON.stringify({
+  text: shown.includes(line),
+  danger: [n(shown, "callout callout--danger"), n(zero, "callout callout--danger"),
+           n(none, "callout callout--danger"), n(noctx, "callout callout--danger")],
+  alert: shown.includes('role="alert"'),
+  top: shown.indexOf(line) < shown.indexOf('aria-label="Throughput"'),
+  tail: [n(shown, 'class="c-unbacked"'), n(zero, 'class="c-unbacked"')],
+  cells: [n(cardOf(shown), 'class="lcell"'), n(cardOf(zero), 'class="lcell"')],
+}));""")
+        self.assertTrue(got["text"])                         # (the one line, the red segment's own live figures)
+        self.assertEqual(got["danger"], [1, 0, 0, 0])        # (shown once as a danger callout; gone when it fits,
+                                                             #  when the server says nothing, on the fallback page)
+        self.assertTrue(got["alert"])                        # (role="alert": a problem, not a status)
+        self.assertTrue(got["top"])                          # (at the TOP of the page: above the first card)
+        self.assertEqual(got["tail"], [1, 0])                # (the bar's tail rides along with the same figures)
+        self.assertEqual(got["cells"], [4, 4])               # (nothing else added: the card keeps its four cells)
+
+    def test_the_context_bar_draws_the_in_use_over_the_red_when_they_overlap(self):
+        # PLAN-ctx-overalloc-notice item 2: the overlap case - a configured context big enough that the red tail
+        # reaches INTO the in-use segments (here the in-use fills ~45.7% of the bar from the left and the tail the
+        # right 75%, so the two meet): the tail stays anchored at the bar's right edge and painted UNDER the in-use
+        # - rendered first in the markup, and the CSS gives the in-use segments z-index 1 over the tail's 0 - and
+        # the in-use widths are the panel's own, unmoved.  A tail past the bar's whole bytes is capped at the bar
+        # (100%), never over it.
+        got = self.node("""
+const mo = await import(web + "/monitor.js");
+const {fileURLToPath} = await import("node:url");
+const {readFileSync} = await import("node:fs");
+const {html, render} = await import(web + "/preact.js");
+document.createElementNS = (ns, t) => el;
+document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
+const m0 = JSON.parse(readFileSync(fileURLToPath(web) + "/../fixtures/metrics-mangonel.json", "utf8"));
+const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
+  if (Array.isArray(v)) return v.map(renderAll).join("");
+  if (typeof v !== "object") return esc(v);
+  if (typeof v.type === "function") return renderAll(v.type(v.props));
+  const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
+    .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
+  return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
+const page = (ub) => { st.S.conn = "ok";
+  st.S.metrics = {...m0, context: {...m0.context, unbacked: ub}};
+  let p = "";
+  const cap = () => { p = renderAll(mo.MonitorPage()); return null; };
+  render(html`<${cap}/>`, el);
+  return p; };
+const n = (s, sub) => s.split(sub).length - 1;
+const capTok = m0.context.capacity.tokens, kbt = m0.engine.kv_bytes_token;
+const capBytes = capTok * kbt;
+const over = page({bytes: capBytes * 0.75, need: capBytes, room: capBytes * 0.25});
+const huge = page({bytes: capBytes * 2, need: capBytes * 2, room: 0});
+console.log(JSON.stringify({
+  width: [over.includes('<i class="c-unbacked" style="width:75%"'),
+          huge.includes('<i class="c-unbacked" style="width:100%"')],
+  under: [over.indexOf('class="c-unbacked"') < over.indexOf('class="c-vram"'),
+          over.indexOf('class="c-unbacked"') < over.indexOf('class="c-free"')],
+  inuse: ['<i class="c-vram" style="width:3.5782933235168457%">',
+          '<i class="c-ram" style="width:15.683436393737793%">',
+          '<i class="c-parked" style="width:26.41150951385498%">',
+          '<i class="c-free" style="width:54.32676076889038%">'].every((s) => over.includes(s)),
+  one: [n(over, 'class="c-unbacked"'), n(huge, 'class="c-unbacked"')],
+}));""")
+        self.assertEqual(got["width"], [True, True])         # (75% of the bar's bytes as 75% of its width; a
+                                                             #  bigger figure caps at the bar, never over it)
+        self.assertEqual(got["under"], [True, True])         # (the tail first in the markup, before every in-use
+                                                             #  segment: the CSS paints the in-use over it)
+        self.assertTrue(got["inuse"])                        # (the in-use widths are the panel's own, unmoved)
+        self.assertEqual(got["one"], [1, 1])                 # (one tail each, never a second)
+        css = (ROOT / "serve" / "web" / "monitor.css").read_text(encoding="utf-8")
+        self.assertIn(".sbar--tail > i { position: relative; z-index: 1; }", css)   # (the in-use paint above)
+        self.assertIn(".sbar--tail > i.c-unbacked { position: absolute; top: 0; bottom: 0; right: 0; z-index: 0; }", css)
 
 
 if __name__ == "__main__":

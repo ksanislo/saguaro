@@ -10333,6 +10333,8 @@ def make_handler(svc: Service):
                 #  read from build/<target>.stamp beside it; None when there is none to show)
                 eng_stamp = engine_build_stamp(exe=getattr(getattr(svc, "engine", None), "spawn", (None,))[0],
                                                config_path=svc.config_path)
+                ub = svc._context_unbacked()      # (PLAN-ctx-overalloc-notice: the flag and the two figures the
+                #  Monitor's red notice shows - the same live values as the Context bar's red tail)
                 self._json(200, {"status": "updating" if svc.updater.busy() else
                                             "reloading" if svc.reloading() else "ok",
                                   "max_context": svc.engine.max_context, "model": svc.model,
@@ -10347,7 +10349,15 @@ def make_handler(svc: Service):
                                   # the web chat sends past answers' thinking back (a Qwen3.x template keeps it)
                                   "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
                                   "capabilities": svc.capabilities(), "supervisor": svc.supervisor,
-                                  "engine_stale": svc.engine_stale})
+                                  "engine_stale": svc.engine_stale,
+                                  # PLAN-ctx-overalloc-notice: whether this run's context is over-allocated (the
+                                  # config is never refused for it, it is flagged) and the two figures the
+                                  # Monitor's red notice shows - need against room, the red tail's own values.
+                                  # The flag is always there (false when the engine reports no whole-context
+                                  # figure or the RAM cannot be read); the figures ride it when there are some
+                                  "over_allocated": bool(ub and ub["bytes"] > 0),
+                                  **({"unbacked_need_bytes": ub["need"],
+                                      "unbacked_room_bytes": ub["room"]} if ub else {})})
             elif path == "/api/context":
                 # the dashboard's Context size: the range, the measured cost of the current size, a reload's state
                 if self._authorized():

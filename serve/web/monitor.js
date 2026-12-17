@@ -127,6 +127,16 @@ const FlagsCell = ({x}) => { const f = flagList(x);
 // ------------------------------------------------------------------ problems worth a line at the top
 function Banners({m}) {
   const out = [];
+  // PLAN-ctx-overalloc-notice: the run config's context is over-allocated - the red notice at the very TOP, shown
+  // ONLY while the unbacked part is non-zero, with the same live figures as the Context bar's red tail (the
+  // server's context.unbacked: the whole-context K/V the host must hold at full depth, against the RAM it may
+  // give).  Ken 12-16: a config is never refused for this, it is flagged - this one line is the explicit exception
+  // to "no new text rows", nothing else is added, and it is hidden when it fits (bytes 0) or the server says
+  // nothing (no unbacked: no elastic slots / not QFN; no context: the fallback page).
+  const ub = (m.context || {}).unbacked;
+  if (ub && ub.bytes > 0) {
+    out.push(["danger", `This configuration's context needs ${gb(ub.need, 1)} GB of RAM at full depth; ${gb(ub.room, 1)} GB is really available - conversations that grow past that may swap.`]);
+  }
   const rl = m.reload;
   if (rl && (rl.state === "waiting" || rl.state === "running")) {
     out.push(["info", `Reloading the model with a ${ctxfmt(rl.to)} context${rl.state === "waiting" ? ", after the answer being written" : ""}. Requests wait until it is back.`]);
