@@ -3264,7 +3264,9 @@ static int glm_pack_generate(const Options& o) {
     // the room a context must leave for the answer (at most what the request asked for): a long prompt goes to a
     // context with this much left after it, and its max tokens are cut to that context
     static const int64_t multi_room = (int64_t) env_num("SAGUARO_GLM_MULTI_ROOM", 16384);
-    static const int multi_boundary_every = (int) env_num("SAGUARO_GLM_MULTI_BOUNDARY", 32);
+    // the tier-boundary cadence: pinned to 32 (the old SAGUARO_GLM_MULTI_BOUNDARY knob is deleted, p6-delete-names -
+    // identical to its default; the =8 near-miss stays warm only in docs/DIVERGENCE.md section 16's ledger)
+    static const int multi_boundary_every = 32;
     // SAGUARO_GLM_MULTI_BOUNDARY_READ=N: N steps between boundaries while any prompt is read (each boundary waits on its chunk)
     static const int multi_boundary_read = (int) env_num("SAGUARO_GLM_MULTI_BOUNDARY_READ", 0);
     const auto mb_every = [&] {

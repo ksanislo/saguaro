@@ -139,8 +139,8 @@ struct Q8Planes { const int8_t* qs; const void* d; int n_in, n_out; };   // d: n
 bool native_q8_0_planes_of(const void* key, Q8Planes& out);
 /// SAGUARO_SM75_Q8G=1 (opt-in, Turing): Q8_0 calls of 2-8 columns with n_out >= SAGUARO_SM75_Q8G_MIN_OUT (2048) run a
 /// warp-per-row kernel on the GGUF layout, activations staged in shared memory; bitwise the default kernel's outputs.
-/// Tests and benchmarks: force -1 = the env switch, 0 off, 1 on (any CUDA card); rows a warp 0 = SAGUARO_SM75_Q8G_ROWS
-/// (2); min_out -1 = SAGUARO_SM75_Q8G_MIN_OUT.
+/// Tests and benchmarks: force -1 = the env switch, 0 off, 1 on (any CUDA card); rows a warp 0 = the pinned 2;
+/// min_out -1 = SAGUARO_SM75_Q8G_MIN_OUT.
 void native_q8_0_turing_tune(int force, int rows, int min_out);
 bool native_q8_0_turing_takes(int n_in, int n_out, int ncols);
 /// SAGUARO_SM75_Q8G_CHECK=1|2 (debug): per device, the calls checked against the default kernel and the outputs that differ.

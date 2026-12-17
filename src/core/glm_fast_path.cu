@@ -4149,14 +4149,13 @@ static int physical_cores() {
 //   spread  a thread a physical core, the same count on every node (cpus[i] is worker i's CPU; the rule)
 //   packed  every thread on the CPUs of one node (the GPU's) - kept only where the timing measured it clearly faster
 // lane_pin_cpus fills both; `rest` = one CPU of every core spread leaves free (the callers: the service threads).
-// Empty lists (nothing is pinned, as before): one node, no NUMA, not Linux, too few cores, SAGUARO_GLM_CPU_PIN=0.
+// Empty lists (nothing is pinned, as before): one node, no NUMA, not Linux, too few cores.
 struct LanePin {
     std::vector<int> spread, packed, rest;
 };
 static LanePin lane_pin_cpus(int threads, int gpu_node) {
     LanePin P;
 #ifdef __linux__
-    if (const char* v = getenv("SAGUARO_GLM_CPU_PIN"); v != nullptr && v[0] != '\0' && std::atoi(v) == 0) return P;
     const auto groups = cpu_groups();
     if (groups.size() < 2 || threads < 2) return P;
     std::vector<std::vector<int>> first;   // by node: one CPU of each physical core
@@ -4179,13 +4178,12 @@ static LanePin lane_pin_cpus(int threads, int gpu_node) {
             if (std::find(P.spread.begin(), P.spread.end() - 1, c) == P.spread.end() - 1) P.rest.push_back(c);
     // every GPU's service threads sit on `rest`: with too few cores left free (a lane as wide as the PC: 20 threads on
     // 2 x 10 cores leave one, four GPUs share it) the pinned lane is far slower than the OS's own placement (Xeon E5-2660 v2,
-    // 4 x T4: GLM decode 7.1 tok/s pinned, 16.7 not).  SAGUARO_GLM_CPU_PIN=1 pins all the same.
-    const char* pin1 = getenv("SAGUARO_GLM_CPU_PIN");
-    if (P.rest.size() < 4 && !(pin1 != nullptr && std::atoi(pin1) != 0)) {
+    // 4 x T4: GLM decode 7.1 tok/s pinned, 16.7 not).
+    if (P.rest.size() < 4) {
         static std::once_flag said;
         std::call_once(said, [&] {
-            std::fprintf(stderr, "glm fast: CPU lane not pinned: %d threads would leave %d cores for the GPUs' service threads "
-                                 "(SAGUARO_GLM_CPU_PIN=1 pins all the same)\n", threads, (int) P.rest.size());
+            std::fprintf(stderr, "glm fast: CPU lane not pinned: %d threads would leave %d cores for the GPUs' service threads\n",
+                         threads, (int) P.rest.size());
         });
         return LanePin{};
     }
@@ -4378,11 +4376,10 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     // (and with MTP drafting both parts run at once).  The RAM tier stays interleaved (one socket reading only its own
     // memory: 54 GB/s, interleaved 77).  By default only on a host with two NUMA nodes or more, where it measured
     // faster; on one node the unpinned pools sharing every core were (two V100s, one 14-core Xeon: 25.8 tok/s against
-    // 24.7 pinned).  SAGUARO_GLM_CPU_PIN=1 / 0 pins / unpins on any host.
+    // 24.7 pinned).  (The old SAGUARO_GLM_CPU_PIN read is deleted, p6-delete-names: the auto behaviour only.)
     std::vector<int> pin_cpus;
     int pin_node = -1;
-    const char* pin_env = getenv("SAGUARO_GLM_CPU_PIN");
-    const bool pin = pin_env != nullptr && pin_env[0] ? std::atoi(pin_env) != 0 : numa_nodes().size() >= 2;
+    const bool pin = numa_nodes().size() >= 2;
     if (n_parts_ >= 2 && !shared && threads > 0 && pin) {
         std::vector<int> gpu_node;
         for (int d : split_devs_) gpu_node.push_back(gpu_numa_node(d));
@@ -4538,11 +4535,8 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         }
         F->cpu_node = pin_node;
         F->cpu_pin = pin_cpus;
-        // one GPU's pool: only on request (SAGUARO_GLM_CPU_PIN=1) and without a drafter's two verify lanes (below) - its
-        // unpinned pool is the same lottery on paper, but the pin was measured on a split's shared pool only
-        if (n_parts_ == 1 && pin_cpus.empty() && pool_n == threads && !dflash_on_ && pin_env != nullptr &&
-            pin_env[0] != '\0' && std::atoi(pin_env) != 0)
-            lpin = lane_pin_cpus(threads, gpu_numa_node(dev_));
+        // (one GPU's pool stays unpinned: the old SAGUARO_GLM_CPU_PIN=1 request path is deleted with the name,
+        // p6-delete-names - the pin was measured on a split's shared pool only)
 #ifdef __linux__
         static const bool pin_1s_env = [] {
             const char* v = getenv("SAGUARO_GLM_CPU_PIN_1S");
@@ -4840,7 +4834,7 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         const bool packed = c_packed > 0.0 && c_packed < c_ms / 1.10;
         lane_place(packed, true);
         std::fprintf(stderr, "glm fast: CUDA%d CPU lane pinned: a thread a core over %zu NUMA nodes %.4f ms an expert, on "
-                             "one node %.4f - %s (SAGUARO_GLM_CPU_PIN=0: left to the OS)\n",
+                             "one node %.4f - %s\n",
                      dev_, cpu_groups().size(), c_ms, c_packed,packed ? "one node" : "over the nodes");
         if (packed) c_ms = c_packed;
     }
@@ -8633,14 +8627,16 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     return true;
 }
 
-// SAGUARO_GLM_KDA_GRAPH: GLM-5.3-Flash's decode layers replayed as CUDA graphs - the recurrent (KDA) layers whole, the
-// DSA layers' FFN side (SAGUARO_GLM_DSA_FFN_GRAPH); the same kernels with the same arguments, so the same tokens, with
-// fewer launches.  1 = on, 0 = off.  Unset: on in CUDA builds, unless SAGUARO_GLM_DEFER_CPU asks for its deferral (which
-// needs direct launches); AMD (HIP) builds keep direct launches unless it is 1.
-// (read at every call, as before: tests/glm_pack_graph_test.cpp switches it within one process)
+// GLM-5.3-Flash's decode layers replayed as CUDA graphs - the recurrent (KDA) layers whole, the DSA layers' FFN side
+// (SAGUARO_GLM_DSA_FFN_GRAPH); the same kernels with the same arguments, so the same tokens, with fewer launches.
+// Pinned to the compiled default (the old SAGUARO_GLM_KDA_GRAPH env name is deleted, p6-delete-names): on in CUDA
+// builds, unless SAGUARO_GLM_DEFER_CPU asks for its deferral (which needs direct launches); AMD (HIP) builds keep
+// direct launches.
+// (decided at every call, as before: tests/glm_pack_graph_test.cpp switches it within one process through
+// kda_graph_force()'s test-only hook, not an env name)
 static bool kda_graph_wanted() {
-    const char* e = getenv("SAGUARO_GLM_KDA_GRAPH");
-    if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+    const int force = kda_graph_force();
+    if (force >= 0) return force != 0;
 #if defined(MAYA_USE_HIP)
     return false;
 #else

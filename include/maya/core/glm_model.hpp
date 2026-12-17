@@ -54,6 +54,15 @@ namespace glmfast {
 class Workers;
 }  // namespace glmfast
 
+/// The decode layers' CUDA-graph switch (glm_fast_path.cu's kda_graph_wanted): -1 the compiled default (on in CUDA
+/// builds unless SAGUARO_GLM_DEFER_CPU is set, off in HIP builds), 0 direct launches, 1 graphs.  A test-only hook:
+/// tests/glm_pack_graph_test.cpp A/Bs the two within one process.  The old SAGUARO_GLM_KDA_GRAPH env read is deleted
+/// (p6-delete-names, pinned to the compiled default); the hook is not an env name.
+inline int& kda_graph_force() {
+    static int v = -1;
+    return v;
+}
+
 /// One served weight: F32 (dequantized at load) or a ggml-quantized row tensor uploaded RAW to
 /// VRAM and dotted by the device MMVQ.  type 0 = F32.
 struct WSlot {

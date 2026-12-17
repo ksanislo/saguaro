@@ -3015,7 +3015,7 @@ namespace {
 constexpr int Q8G_WARPS = 8;
 constexpr std::size_t Q8G_MAX_SMEM = 48 * 1024;
 int g_q8g_force = -1;      // native_q8_0_turing_tune: -1 the env switch, 0 off, 1 on (any CUDA card)
-int g_q8g_rows = 0;        // rows a warp (0: SAGUARO_SM75_Q8G_ROWS, default 2)
+int g_q8g_rows = 0;        // rows a warp (0: the pinned 2)
 int g_q8g_min_out = -1;    // smallest n_out taken (-1: SAGUARO_SM75_Q8G_MIN_OUT, default 2048)
 
 std::size_t q8g_smem(int ncols, int n_in) { return std::size_t(ncols) * (std::size_t(n_in) + std::size_t(n_in / 32) * sizeof(float)); }
@@ -3058,8 +3058,11 @@ bool q8g_on() {
 }
 
 int q8g_rows(int ncols) {
-    static const int env = q8g_env_int("SAGUARO_SM75_Q8G_ROWS", 2);
-    int r = g_q8g_rows > 0 ? g_q8g_rows : env;
+    // rows a warp: pinned to 2 (the old SAGUARO_SM75_Q8G_ROWS knob is deleted, p6-delete-names - identical to its
+    // default; the =4 near-miss stays warm only in docs/DIVERGENCE.md QFN section 16's ledger).  The test/bench force
+    // path (g_q8g_rows, native_q8_0_turing_tune) overrides and stays.
+    constexpr int rows = 2;
+    int r = g_q8g_rows > 0 ? g_q8g_rows : rows;
     r = r >= 4 ? 4 : r >= 2 ? 2 : 1;
     return ncols > 4 && r > 2 ? 2 : r;   // 5-8 columns: the accumulators of 4 rows would spill
 }
