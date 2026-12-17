@@ -2,9 +2,11 @@
 """tools/names_scan.py - the inventory of every SAGUARO_* name the tree reads (PLAN-p6-names-classify item 1).
 
     python3 tools/names_scan.py            # scan; write scratch/names_inventory.tsv; print the counts
+    python3 tools/names_scan.py --csv      # the same, and write config/names.csv (item 2)
 
 One row per name in the inventory: every read site (file:line) and the configs that set it (their "env"
-block).  Item 2's config/names.csv (default, what it does, class) builds on this inventory.
+block).  Item 2's config/names.csv (name, where read, default, what it does, class - the rules and the
+reviewed ledgers are where write_csv sits below) builds on this inventory.
 
 The trees, wider than tools/check_env_ban.py's C++ half on purpose - the tree carries reads there too:
   C++    src/, engines/, include/ and tests/ (the vendored third_party/ out), the same extensions and the
@@ -68,13 +70,17 @@ still a read (shapes are checked first).
 
 The classes (item 2), applied in this order (the rules and the reviewed overrides are the classification's
 record; Ken reviews the BEHAVIOUR-CHANGING-DELETE rows):
-  DEAD                     a name the tree sets (an arch-defaults table row) and reads nowhere
-  BEHAVIOUR-CHANGING-DELETE  a near-miss / experiment switch with in-tree evidence it is slated (DIVERGENCE.md
-                             cites each); deleting it changes behaviour for anyone who set it - Ken reviews
+  DEAD                     the reviewed DEAD_NAMES ledger: documented or set, read nowhere (each verified)
+  BEHAVIOUR-CHANGING-DELETE  the reviewed BCD_NAMES ledger: a near-miss / experiment switch with in-tree
+                             evidence it is slated (DIVERGENCE.md cites each); deleting it changes behaviour
+                             for anyone who set it - Ken reviews
   DEBUG                    a dev-only knob: a TRACE/PROF/DUMP/VERBOSE/STATS/CHECK/VERIFY/LOGIT/BENCH/CALIB/
-                             GOLDEN/PARITY/TEST/DEBUG/_LOG token, or read only from tools/, bench/ and tests
-  KEEP-SETTING              a user/deployment knob: set by a repo config's env, or a path/dir/file/key/cap
-                             token (SLOT_DIR, _PATH, _FILE, API_KEY, ...) -> a settings.toml key (CFG-1/2)
+                             GOLDEN/PARITY/TEST/DEBUG/LOG/NSYS token segment, or read only from tools/,
+                             bench/ and tests
+  KEEP-SETTING              a user/deployment knob: set by a repo config's env (checked before the tokens,
+                             so a config's own knob stays a setting even with a debug token in its name),
+                             or a path/file/dir/key/template suffix (_FILE, _DIR, _PATH, _TEMPLATE,
+                             _API_KEY, _KEY) -> a settings.toml key (CFG-1/2)
   TUNING                    the rest: a per-arch/per-model constant -> a tuning/*.toml row (CFG-2)
 """
 from __future__ import annotations
@@ -93,6 +99,7 @@ if str(ROOT / "tools") not in sys.path:
 import check_env_ban as C  # noqa: E402  the Python read shapes: one source
 
 INVENTORY = ROOT / "scratch" / "names_inventory.tsv"
+CSV_PATH = ROOT / "config" / "names.csv"
 
 # tools about names, not consumers of them (the docstring says why each is out)
 EXCLUDED_SCAN = {"serve/env_switches.py", "tools/gen_env_switch_table.py",
@@ -866,8 +873,295 @@ def write_inventory(occs, path: Path) -> int:
     return len(reads)
 
 
+# --- item 2: config/names.csv ------------------------------------------------------------------------------
+#
+# The columns (PLAN-p6-names-classify item 2): name, where read (file:line per read site), default,
+# what it does (one line), class.  Plus the DEAD names, which are read nowhere and so carry no site.
+#
+#   default   the code's own literal where the read site's call carries one (the second argument of
+#             env_num/env_int/store_env/el_env_mb/envi/os.getenv(..., d)/.get(..., d) - extracted from
+#             the first read site's line), else docs/SETTINGS.md's documented default, else "unset"
+#             (no literal default at the read site; the code's own fallback is in the does text).
+#             Never guessed.
+#   does      docs/SETTINGS.md's table description when the name is documented, else the read site's
+#             own comment (the same-line trailing comment, else the comment block above it), else
+#             "undocumented".  Capped at 240 characters, one line.
+#   class     DEAD (the reviewed ledger below), BEHAVIOUR-CHANGING-DELETE (the reviewed ledger below),
+#             KEEP-SETTING (a repo config's env block sets it, or a path/dir/file/key/template token),
+#             DEBUG (a dev-only token segment - TRACE/PROF/DUMP/VERBOSE/STATS/CHECK/VERIFY/LOGIT/BENCH/
+#             CALIB/GOLDEN/PARITY/TEST/DEBUG/LOG/LOGS/NSYS - or read only from tools/, bench/ and
+#             tests), TUNING (the rest).  In that order; the config-set check comes before the tokens,
+#             so a config's own knob stays a setting even when its name carries a debug token.
+
+DOC_ROW = re.compile(r'^\|\s*`(SAGUARO_[A-Za-z0-9_]+)`\s*\|([^|]*)\|(.*)\|\s*$', re.M)
+
+# DEAD, verified by hand: documented in docs/SETTINGS.md and read nowhere - the sweep and a bare-name
+# grep over src/ engines/ include/ tests/ serve/ tools/ models/ configs/ bench/ saguaro.py came up empty
+# beyond the cites in the texts.  The does column carries the evidence.
+DEAD_NAMES = {
+    "SAGUARO_ALLOWED_HOSTS":
+        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+    "SAGUARO_DROP_CACHE_ON_EXIT":
+        "read nowhere - a stale message (engines/qfn/src/core/expert_source.cpp:171) and a test's substring "
+        "check (file_expert_source_test.cpp:596) name it; docs/SETTINGS.md's table still describes it",
+    "SAGUARO_KEEP_EMPTY_TURNS":
+        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+    "SAGUARO_NO_PRESET":
+        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+    "SAGUARO_OFFLINE":
+        "set and read nowhere - engines/qfn/strata_control/offline.py:60 and serve/qfn_engine.py:4584 write "
+        "it into the engine's env, nothing reads it; docs/SETTINGS.md's table still names it",
+    "SAGUARO_OWNER_ATTEST_KEY":
+        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+    "SAGUARO_REPLICA_START":
+        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+    "SAGUARO_REPLY_REUSE":
+        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+    "SAGUARO_TELEMETRY_KEY":
+        "read nowhere - zero code occurrences; docs/SETTINGS.md's table still names it (superseded)",
+}
+
+# BEHAVIOUR-CHANGING-DELETE, verified against docs/DIVERGENCE.md: a near-miss the tree itself cites as
+# measured-and-not-shipped or pinned-off.  Deleting the read changes behaviour for anyone who sets it -
+# Ken reviews each (the REPORT carries the cites).
+BCD_NAMES = {
+    "SAGUARO_GLM_KDA_GRAPH": "DIVERGENCE.md section 15: upstream's decode graphs, pinned OFF on the live "
+                             "profile, measured flat on T4",
+    "SAGUARO_GLM_CPU_PIN": "DIVERGENCE.md section 16: NUMA pinning measured 7.1 vs 16.7 tok/s - a near-miss "
+                           "kept warm",
+    "SAGUARO_GLM_MULTI_BOUNDARY": "DIVERGENCE.md section 16: n2-n4 +4.0% but beside -4.5% and TTFT +1.5% "
+                                  "FAIL - a near-miss kept warm",
+    "SAGUARO_SM75_Q8G_ROWS": "DIVERGENCE.md QFN section 16: measured, config-only, no ship",
+}
+
+DEBUG_SEGMENTS = frozenset("TRACE PROF PROFILING DUMP VERBOSE STATS CHECK VERIFY LOGIT BENCH CALIB GOLDEN "
+                           "PARITY TEST DEBUG LOG LOGS NSYS".split())
+# a user knob's shape: a path, folder, file, key or template name - suffix-based on purpose, so a
+# behaviour switch that happens to carry FILE mid-name (MM3_FILE_EVICT) stays a tuning row
+KEEP_SUFFIXES = ("_FILE", "_DIR", "_PATH", "_TEMPLATE", "_API_KEY", "_KEY")
+
+
+def settings_doc(root: Path = ROOT) -> dict:
+    """{name: (documented default, description)} - docs/SETTINGS.md's switch-table rows."""
+    out = {}
+    for m in DOC_ROW.finditer((root / "docs" / "SETTINGS.md").read_text(encoding="utf-8")):
+        out.setdefault(m.group(1), (" ".join(m.group(2).split()), " ".join(m.group(3).split())))
+    return out
+
+
+def _tool_site(rel: str) -> bool:
+    parts = rel.split("/")
+    return ("tools" in parts or "bench" in parts or "tests" in parts
+            or parts[-1].startswith("test_") or parts[-1].endswith("_test.py"))
+
+
+def second_arg_literal(src: str, i: int):
+    """The second argument's literal of the call whose opening bracket is the innermost one before the
+    name literal at src position i - the code's own default where the helper takes one (env_num("X", 4),
+    store_env("X", 1), os.environ.get("X", d), ...).  Same line only; None when there is none or it is
+    not a literal."""
+    depth, j = 0, i
+    while j >= 0:
+        c = src[j]
+        if c in ")]}":
+            depth += 1
+        elif c in "([{":
+            if depth == 0:
+                break
+            depth -= 1
+        j -= 1
+    if j < 0:
+        return None
+    depth, quote, args, start, k, n = 0, None, [], j + 1, j + 1, len(src)
+    while k < n:
+        c = src[k]
+        if quote:
+            if c == "\\":
+                k += 2
+                continue
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                args.append(src[start:k])
+                break
+            depth -= 1
+        elif c == "," and depth == 0:
+            args.append(src[start:k])
+            start = k + 1
+        k += 1
+    if len(args) < 2:
+        return None
+    a2 = args[1].strip()
+    if re.fullmatch(r'-?\d+(\.\d+)?([eE][+-]?\d+)?[uUlLfF]*', a2) or re.fullmatch(r'["\'][^"\']*["\']', a2):
+        return a2.strip("\"'")
+    return None
+
+
+def one_line(text, cap: int = 240) -> str:
+    text = " ".join(str(text).split())
+    if len(text) <= cap:
+        return text
+    cut = text[:cap]
+    sp = cut.rfind(" ")
+    if sp < cap // 2:
+        return cut.rstrip(" ,;") + " ..."
+    return cut[:sp].rstrip(" ,;") + " ..."
+
+
+def _file_lines(rel: str, cache: dict) -> list:
+    if rel not in cache:
+        cache[rel] = (ROOT / rel).read_text(errors="replace").splitlines()
+    return cache[rel]
+
+
+def _is_comment_line(s: str) -> bool:
+    return s.startswith("//") or s.startswith("#") or s.startswith("/*") or s.startswith("*")
+
+
+def _mentions_name(text: str, name: str) -> bool:
+    """Does this comment text talk about the name?  The short name (or the full one), or at least
+    max(2, tokens-1) of its distinctive tokens - a comment saying only ADAPT is no ADAPT_LAG's."""
+    up = text.upper()
+    short = name[len("SAGUARO_"):] if name.startswith("SAGUARO_") else name
+    if short in up or name in up:
+        return True
+    toks = [t for t in short.split("_") if len(t) >= 3]
+    return len(toks) >= 2 and sum(1 for t in toks if t in up) >= max(2, len(toks) - 1)
+
+
+def comment_near(site, cache):
+    """The read site's own comment: the same line's trailing // or #, else the nearest comment above it
+    (within 20 lines, across code) that mentions the name - the paragraph it starts is what the does
+    column carries.  Crude on purpose - it feeds the does column, never a classification."""
+    lines = _file_lines(site.file, cache)
+    if not 0 < site.line <= len(lines):
+        return None
+    raw = lines[site.line - 1]
+    marker = "#" if site.file.endswith(".py") else "//"
+    idx = raw.find(marker)
+    if idx != -1:
+        t = raw[idx + len(marker):].strip()
+        if t:
+            return t
+    for back in range(1, 21):
+        ln = site.line - 1 - back
+        if ln < 0:
+            break
+        s = lines[ln].strip()
+        if not _is_comment_line(s):
+            continue
+        t = s.lstrip("/#* ").strip()
+        if t and _mentions_name(t, site.name):
+            block = [t]
+            up = ln - 1
+            count = 0
+            while up >= 0 and count < 8:     # the paragraph's start: contiguous comment lines above
+                s2 = lines[up].strip()
+                if not _is_comment_line(s2):
+                    break
+                block.append(s2.lstrip("/#* ").strip())
+                count += 1
+                up -= 1
+            return " ".join(reversed(block))
+    return None
+
+
+def extract_default(site, cache):
+    """The code's own literal default at the read site: the call's second argument on the site's line,
+    else the ternary / null-return the site's variable feeds within the next two lines.  Bounded on
+    purpose - a boolean's polarity is not read mechanically, and a wrong default is worse than none:
+    everything else stays "unset" and the does text carries the unset behaviour."""
+    lines = _file_lines(site.file, cache)
+    if not 0 < site.line <= len(lines):
+        return None
+    raw = lines[site.line - 1]
+    src = _strip_comments(raw, py=site.file.endswith(".py"))
+    toks = [site.name]
+    for p in ("SAGUARO_DS4_", "SAGUARO_"):
+        if site.name.startswith(p):
+            toks.append(site.name[len(p):])
+    for tok in toks:
+        for q in ('"', "'"):
+            i = src.find(q + tok + q)
+            if i != -1:
+                a = second_arg_literal(src, i)
+                if a:
+                    return a
+    m = re.search(r'(?:const\s+)?char\s*\*\s*(\w+)\s*=\s*(?:std::)?getenv', src)
+    if not m:
+        m = re.search(r'if\s*\(\s*(?:const\s+)?char\s*\*\s*(\w+)\s*=\s*(?:std::)?getenv', src)
+    if not m:
+        return None
+    var = re.escape(m.group(1))
+    nxt = " ".join(_strip_comments(l, py=site.file.endswith(".py")) for l in lines[site.line:site.line + 2])
+    t = re.search(r'\b' + var + r'\b[^;?]*\?[^;]*:\s*(-?\d+(?:\.\d+)?|"[^"]*")', nxt)
+    if t:
+        return t.group(1).strip('"')
+    t = re.search(r'if\s*\(\s*' + var + r'\s*==\s*nullptr\s*\)\s*return\s+(-?\d+(?:\.\d+)?)\s*;', nxt)
+    if t:
+        return t.group(1)
+    return None
+
+
+def extract_does(name, sites, doc, cache) -> str:
+    if name in doc:
+        return one_line(doc[name][1])
+    for site in sites:
+        c = comment_near(site, cache)
+        if c:
+            return one_line(c)
+    return "undocumented"
+
+
+def classify(name, sites, cfgs) -> str:
+    if name in BCD_NAMES:
+        return "BEHAVIOUR-CHANGING-DELETE"
+    if name in cfgs:
+        return "KEEP-SETTING"
+    segs = set(name.split("_"))
+    if segs & DEBUG_SEGMENTS:
+        return "DEBUG"
+    if all(_tool_site(o.file) for o in sites):
+        return "DEBUG"
+    if name.endswith(KEEP_SUFFIXES):
+        return "KEEP-SETTING"
+    return "TUNING"
+
+
+def write_csv(occs, path: Path):
+    """config/names.csv (item 2): one row per read name, then the DEAD names."""
+    reads = read_names(occs)
+    cfgs = configs_setting()
+    doc = settings_doc()
+    cache = {}
+    rows = [["name", "where_read", "default", "does", "class"]]
+    counts = {}
+    for name in sorted(reads):
+        sites = sorted(reads[name], key=lambda o: (o.file, o.line))
+        where = ";".join(f"{o.file}:{o.line}" for o in sites)
+        documented = doc.get(name)
+        dflt = (extract_default(sites[0], cache) or (documented[0] if documented else None) or "unset")
+        does = extract_does(name, sites, doc, cache)
+        cls = classify(name, sites, cfgs)
+        counts[cls] = counts.get(cls, 0) + 1
+        rows.append([name, where, one_line(dflt, 120), does, cls])
+    for name in sorted(DEAD_NAMES):
+        counts["DEAD"] = counts.get("DEAD", 0) + 1
+        rows.append([name, "read nowhere", "-", DEAD_NAMES[name], "DEAD"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        csv.writer(f, lineterminator="\n").writerows(rows)
+    return len(rows) - 1, counts
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--csv", action="store_true", help="write config/names.csv (item 2)")
     ap.add_argument("--json", default=None, help="write the occurrence ledger here (debugging)")
     a = ap.parse_args(argv)
     occs = scan_cpp(ROOT) + scan_py(ROOT)
@@ -881,6 +1175,10 @@ def main(argv=None) -> int:
           f"{n_names} names  writes: {sum(1 for o in occs if o.kind == 'write')}  "
           f"nonreads: {sum(1 for o in occs if o.kind == 'nonread')}  unclassified: {len(unclassified)}")
     print(f"inventory: {n_names} names -> {INVENTORY.relative_to(ROOT)}")
+    if a.csv:
+        n_rows, counts = write_csv(occs, CSV_PATH)
+        print(f"csv: {n_rows} rows -> {CSV_PATH.relative_to(ROOT)}  classes: "
+              + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     for o in unclassified:
         print(f"  UNCLASSIFIED {o.file}:{o.line} {o.name} | {o.note}")
     return 1 if unclassified else 0
