@@ -19,6 +19,42 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.4.0-beta.4 (prerelease)
+
+The third 1.4 prerelease: the 1.3.11 line's fixes, ported onto 1.4 (each merged from its reviewed 1.3.11 branch;
+where 1.4 had already moved the code - the one CMake, the ledger, the settings TOML, the engine's protocol channel -
+the fix's intent went onto 1.4's code).
+
+- **Fixed: a one-card HIP install could not be set up again** (`--yes`): the re-pick read the kept card list as a
+  split and refused "one GPU or two or more" even with `--gpu 0` given - a lone card is now kept as `gpu` (and
+  `--gpu 0` counts as given), and a kept VRAM reserve the display state detected now would change is announced
+  instead of silently standing.
+- **The Monitor's context bar shows the part of the configured context the host cannot back** - a red tail read
+  live from the engine's figures, recomputed on every refresh - and a red notice plus a `/health`
+  `over_allocated` flag go up while the run config's context is over-allocated: flagged, never refused.
+- **Fixed: a request whose memory can never come waited for ever** - past two idle room refusals with nothing
+  running to give memory back, it ends with the numbers in the clear (the int-14a hang's shape).
+- **A running answer is never ended for memory**: a RAM/VRAM grow short is a wait - the slot stays, the
+  give-way runs, the window retries - `length` keeps its end, and the one case a wait can never answer (the
+  RAM give-way exhausted with nothing else holding and nothing produced) ends with the clear error before any
+  output.
+- **Fixed: the batch window's backed-cells bound covered the K/V ring alone** - a row inside the ring but past
+  the follow page table's, the RoPE rows' or the pinned host copy's mapped prefix read an address given back:
+  the RDNA4 "unspecified launch failure" at a 226K batch that left the card dead until a reboot. The bound now
+  covers every array the window indexes by the cell.
+- **The load-time context check runs on Metal too**, on the window's own unified-memory figures (the HMEM/KMEM
+  gauges the server reads) - a warning, never a refusal.
+- **On the Mac an idle conversation's K/V gives way** past the footprint cap or under critical memory pressure
+  (the slot is saved first, its K/V gives its cells back), and a parked slot gives back its last turn save's
+  whole capture too; a slot taking a shorter conversation trims its K/V.
+- **The dense FP32 route's minimum T per Qwen4 shape takes the 2x P40 speed measurements** (issue #16): qkv/query
+  8192x2048 from T 640, gate 4096x2048 from 768, out 2048x4096 from 8192 - below them the FP16 call wins.
+- **The stock setup picks the engine's peer tier for mismatched two-card NVIDIA boxes** - the smaller card's
+  VRAM under 60 % of the larger's and the larger holding its non-expert load plus a real expert share:
+  `--peer-device 1` beside `--expert-profile` instead of the layer split (measured on a P40 + GTX 1080: 6K/24K/45K
+  reads 768/752/719 -> 1071/1084/1019 tok/s); equal or near-equal cards keep the split, and `"no_peer": true` in
+  the config forces it back.
+
 ### Saguaro 1.4.0-beta.3 (prerelease)
 
 - **Fixed: the NVIDIA engine build stopped in a build folder that holds Qwen4's engine as well** - the 1.4.0-beta.2
