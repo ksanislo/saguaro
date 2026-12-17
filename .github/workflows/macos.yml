@@ -122,8 +122,9 @@ jobs:
   # broke silently more than once (7aee4a31d, d2ac2bcae, f7f654685) because no CI ever compiled it. This job mirrors
   # the real Mac build - the metal-cpp download, the SHA check and the unpack of saguaro.py's metal_cpp_step,
   # and the CMake options of its Metal engine build - but runs no
-  # Metal kernel (the hosted runner's GPU is not ours to rely on): build, link, and the CPU-only test
-  # tests/arena_budget_test.cpp ("No GPU: plain arithmetic", its exit code is the result).
+  # Metal kernel (the hosted runner's GPU is not ours to rely on): build, link, and the CPU-only tests
+  # tests/arena_budget_test.cpp and tests/ctx_check_test.cpp ("No GPU: plain arithmetic", their exit code is the
+  # result).
   qfn-metal:
     runs-on: macos-latest
     timeout-minutes: 60
@@ -172,9 +173,11 @@ jobs:
       # device init, so this touches no GPU
       - name: The engine starts
         run: ./build-qfn-metal/saguaro-qfn --help
-      # the engine's no-GPU unit test (tests/*.cpp with no ctest registration; exit 0 = every check passed). The other
-      # programs in that folder run MSL through mtl_rt and are contributor-Mac territory, as is runtime_hello (ctest's
-      # only entry, engines/qfn/metal/CMakeLists.txt:67-70).
+      # the engine's no-GPU unit tests (tests/*.cpp with no ctest registration; exit 0 = every check passed). The
+      # other programs in that folder run MSL through mtl_rt and are contributor-Mac territory, as is runtime_hello
+      # (ctest's only entry, engines/qfn/metal/CMakeLists.txt:67-70).
       - name: CPU tests
         timeout-minutes: 5
-        run: ./build-qfn-metal/arena_budget_test
+        run: |
+          ./build-qfn-metal/arena_budget_test
+          ./build-qfn-metal/ctx_check_test

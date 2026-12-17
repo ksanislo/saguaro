@@ -3,9 +3,11 @@
 #if defined(SAGUARO_GPU_METAL)
 #include <sys/mman.h>
 #include <string>
+#include "../../metal/src/engine/ctx_check.h"   // metal-ctx-check-1311: the load-time context check's pure arithmetic
 namespace strata::metal_engine {
 bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt);
 bool window_kv_room(int64_t want, int64_t* room, std::string& why);
+bool window_ctx_figures(CtxFigures& f);   // metal-ctx-check-1311: the window's unified-memory figures
 }
 #endif
 #include "strata/core/capture_lock.hpp"
@@ -12780,6 +12782,40 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
         }
+#if defined(SAGUARO_GPU_METAL)
+        // metal-ctx-check-1311 (PLAN-metal-ctx-check-1311, SPEC CTX-3): the configured context is guaranteed at
+        // load on Metal too - the same line as the CUDA/HIP builds' guarantee, on unified memory's numbers.  The
+        // Metal engine pins no host K/V copies (the KV-streaming host tier is the CUDA/HIP builds'; the window's
+        // K/V is unified memory that grows with the conversations - window.cpp's kv_resize), so a check that
+        // keys on the pinned copies' reserve has nothing to judge here (1.3.10's Mac load printed no such line).
+        // What the box must hold is the K/V at the configured context for every session the server can hold -
+        // the window's own load line's figure (ctx_check.h) - against the room the memory guard reports: what
+        // macOS can give now less its floor (arena_budget.h's rule, kv_room's own).  A warning, never a refusal
+        // in 1.3.x (the 1.3.10-rc5 rule): the load goes on, and a K/V that grows past the room runs on memory
+        // macOS compresses and swaps for - slower, never refused (window.cpp's kv_room; the K/V never refuses a
+        // request within --max-context).  The figures: window_ctx_figures (false: the window is not up - no
+        // line, as the CUDA/HIP builds' guarantee prints nothing without its facts).
+        {
+            strata::metal_engine::CtxFigures cf;
+            cf.max_context = (uint64_t) std::max<int64_t>(o.max_context, 0);
+            if (strata::metal_engine::window_ctx_figures(cf)) {
+                const strata::metal_engine::CtxCheckVerdict gd = strata::metal_engine::metal_ctx_check(cf);
+                if (gd.checked && !gd.fits)
+                    std::fprintf(stderr,
+                                 "saguaro generate: WARNING: the configured --max-context %lld is not guaranteed at load: %s - "
+                                 "the box may not hold every conversation at the full context at once: it holds %lld or less "
+                                 "for all of them together; the load goes on (a conversation that grows past the room then runs "
+                                 "on memory macOS compresses and swaps for - slower, never refused); lower --max-context or the "
+                                 "conversations at once --batch/--parallel allows to make it guaranteed\n",
+                                 (long long) o.max_context, gd.why.c_str(), (long long) gd.ctx_fits);
+                if (gd.checked && gd.fits)
+                    std::fprintf(stderr, "saguaro generate: the configured --max-context %lld is guaranteed at load: %s - "
+                                         "every conversation within it is answered, never refused for memory (RULE: the "
+                                         "context wins over the caches)\n",
+                                 (long long) o.max_context, gd.why.c_str());
+            }
+        }
+#endif
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
             split_drive.plan[st] = stage_ver(st).plan_sink();
             if (st > 0) {
@@ -17299,7 +17335,49 @@ vs.d_skip_usage = gs.d_skip_usage;
         // HMEM <pinned> <whole> <slots> then <bytes> per slot: the RAM pinned for the KV-streaming host copies, what it would
         // be pinned whole, and each slot's part on every stage (SAGUARO_KV_HOST_ELASTIC)
         std::vector<uint64_t> kmem_last, hmem_last;
+#if defined(SAGUARO_GPU_METAL)
+        // metal-ctx-check-1311 (PLAN-metal-ctx-check-1311 step 3): on Metal the context-memory gauges are the
+        // window's own unified-memory figures, in the same stdout lines the server already reads from the
+        // CUDA/HIP builds (serve/qfn_engine.py's HMEM/KMEM parse -> its engine info): HMEM's whole is the K/V
+        // at the configured context for every session - the figure the load-time check above judges, the
+        // server's context bar's need - and HMEM's pinned is the K/V the window's buffers hold now; KMEM
+        // carries the room: what macOS can give now (free) and what is giveable past the memory guard's floor
+        // (givable, arena_budget.h's keep).  (KMEM's budget is 0: Metal has no slot budget - the window's K/V
+        // grows into what macOS gives, kv_room's rule.)  Re-emitted when the figures change, at the same
+        // cadence as kmem_note (the load, and after each request: the window's K/V grows with the
+        // conversations), so the server's live reads find them move.
+        std::vector<uint64_t> metal_hmem_last, metal_kmem_last;
+        auto metal_kv_note = [&]() {
+            strata::metal_engine::CtxFigures fig;
+            if (!strata::metal_engine::window_ctx_figures(fig)) return;
+            const uint64_t whole = fig.cells * fig.slots * fig.per_cell;
+            std::vector<uint64_t> h = {fig.held, whole};
+            for (const uint64_t n : fig.per_slot) h.push_back(n);
+            if (whole > 0 && h != metal_hmem_last) {
+                metal_hmem_last = h;
+                std::string ln = "HMEM " + std::to_string(h[0]) + " " + std::to_string(h[1]) + " " +
+                                 std::to_string(fig.slots);
+                for (size_t i = 2; i < h.size(); ++i) ln += " " + std::to_string(h[i]);
+                ln += "\n";
+                std::fwrite(ln.data(), 1, ln.size(), stdout);   // one write: other threads print lines too
+                std::fflush(stdout);
+            }
+            if (!fig.known) return;   // (no reading: no room to claim)
+            const std::vector<uint64_t> v = {(uint64_t) fig.available, (uint64_t) strata::metal_engine::ctx_room(fig)};
+            if (v == metal_kmem_last) return;
+            metal_kmem_last = v;
+            // (KMEM <cards> then <device> <budget> <free> <givable>: one unified "card" - device 0, no slot
+            // budget, free is what macOS can give now, givable is the room past the guard's floor)
+            std::string ln = "KMEM 1 0 0 " + std::to_string(v[0]) + " " + std::to_string(v[1]) + "\n";
+            std::fwrite(ln.data(), 1, ln.size(), stdout);
+            std::fflush(stdout);
+        };
+#endif
         auto kmem_note = [&]() {
+#if defined(SAGUARO_GPU_METAL)
+            metal_kv_note();   // (Metal: the window's K/V gauges - the same lines, its own unified-memory figures)
+            return;
+#endif
             if (!eslots_on) return;
             std::vector<uint64_t> v;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {

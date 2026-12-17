@@ -16,6 +16,7 @@
 #include "resource_path.h"
 #include "ref_quant.h"
 #include "arena_budget.h"
+#include "ctx_check.h"   // metal-ctx-check-1311: the load-time context check's pure arithmetic
 #include "stream.h"
 #include "../../tests/coop_probe.h"
 
@@ -232,6 +233,10 @@ public:
     bool kv_room(int64_t want, int64_t* room, std::string& why);
     std::string footprint_parts(double foot) const;   // what the engine's footprint is made of, for kv_room's lines
     ArenaMem kv_mem() const;
+    // metal-ctx-check-1311 (PLAN-metal-ctx-check-1311): the load-time context check's and the HMEM/KMEM
+    // gauges' figures, off the window - the unified-memory numbers the CUDA/HIP builds' pinned-host copies
+    // have no counterpart for (window_ctx_figures, the seam generate.cpp prints from)
+    void ctx_figures(CtxFigures& f) const;
     void arena_regrow(const char* when, bool trimmed);
     void pressure_tick();   // macOS's memory pressure: the streamed arena gives back (warn / critical), grows back once normal
     double press_t_ = 0;    // (the last give-back or the pressure's return to normal, ms)
@@ -3517,6 +3522,35 @@ std::string Window::footprint_parts(double foot) const {
     return b;
 }
 
+// metal-ctx-check-1311 (PLAN-metal-ctx-check-1311): the load-time context check's and the HMEM/KMEM gauges'
+// figures.  The K/V at the configured context is the window's own load line's figure (add_slots: slots x
+// max_cells x kv_cell_bytes); `held`/`per_slot` are the K/V buffer bytes the window holds now - vram_parts'
+// kv, per slot, the drafting slots' drafter sets attributed to the slot that drafts - and `available`/`keep`
+// are the memory guard's own: mac_avail_now (arena_budget.h's arena_avail) less its floor (arena_keep +
+// arena_ple_reserve, kv_room's rule).  known: the reading succeeded (mac_avail_now's 0 is its failure).
+void Window::ctx_figures(CtxFigures& f) const {
+    f.cells = (uint64_t) std::max<int64_t>(max_cells_, 0);
+    f.slots = slots_.size();
+    f.per_cell = kv_cell_bytes();
+    f.held = 0;
+    f.per_slot.assign(slots_.size(), 0);
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        const Slot* x = slots_[i].get();
+        uint64_t n = 0;
+        for (const auto* v : {&x->kq, &x->vq, &x->ksc, &x->vsc, &x->tail, &x->dead, &x->pooled})
+            for (const mtl::Buffer& b : *v) n += b.bytes;
+        if (i < mtp_kv_of_.size() && i < mkq_.size() && mtp_kv_of_[i] != nullptr)
+            for (const mtl::Buffer* b : {&mkq_[i], &mvq_[i], &mksc_[i], &mvsc_[i], &mtail_[i], &mdead_[i], &mpooled_[i]})
+                n += b->bytes;
+        f.per_slot[i] = n;
+        f.held += n;
+    }
+    const ArenaMem am = kv_mem();
+    f.available = mac_avail_now();
+    f.keep = arena_keep(am) + arena_ple_reserve(am);
+    f.known = f.available > 0;
+}
+
 bool Window::kv_room(int64_t want, int64_t* room, std::string& why) {
     const int64_t cap = max_cells_ - 64;
     want = std::min(want, cap);
@@ -3724,6 +3758,14 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why) {   // (a sol
     if (g_the_window == nullptr || !g_the_window->ready()) return false;
     Window::Use u(*g_the_window, nullptr);
     return g_the_window->kv_room(want, room, why);
+}
+// metal-ctx-check-1311 (PLAN-metal-ctx-check-1311): the load-time context check's and the HMEM/KMEM gauges'
+// figures, off the window (Window::ctx_figures).  false: the window is not up - there is nothing to judge yet
+// (the caller prints nothing, as the CUDA/HIP builds' guarantee prints nothing without its facts).
+bool window_ctx_figures(CtxFigures& f) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    g_the_window->ctx_figures(f);
+    return true;
 }
 // (a snapshot restore writes `cells` cells straight into the K/V of the slot `st` belongs to)
 void window_kv_reserve(const strata::core::QsaState* st, int64_t cells) {
