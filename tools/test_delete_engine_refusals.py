@@ -45,6 +45,17 @@ class SlotGrowOrEndTest(unittest.TestCase):
         # N1 (REVIEW-RESULT): the tail the deletion wrote - from its own CTX-1 comment to the copy_to_slot
         # anchor - so the wait's checks below can be tail-specific, not region-wide.
         cls.tail = engine_lines.between(cls.src, CTX1_TAG, GROW_END)
+        # N3 (REVIEW-RESULT): each of the function's two hold sites on its own slice, so the BWAIT check
+        # below counts per site and a failure names the site that moved.  The early-return site's anchors
+        # are unique in the file.  The tail site's slice starts at the foreign-pressure wait (the unique
+        # line between the two sites) and runs to the tail's own return 2 - NOT backwards from the tag:
+        # a backwards rindex would silently fall back to the early guard if the tail's guard were deleted,
+        # and the grown slice would still carry one BWAIT line (the review's mutation (c) would pass).
+        i = cls.src.index(CTX1_TAG)
+        g = cls.src.index('if (fp_active.load(std::memory_order_relaxed) || fp_host_active.load(std::memory_order_relaxed))')
+        k = cls.src.index("return 2;", i)
+        cls.tail_site = cls.src[g:k + len("return 2;")]
+        cls.early_site = engine_lines.between(cls.src, "if (q == 2) {", "if (q == 1) break;")
 
     # ---- the anchors: the extraction is only as good as their uniqueness ------------------------------------------------
     def test_the_anchors_are_unique(self):
@@ -53,9 +64,14 @@ class SlotGrowOrEndTest(unittest.TestCase):
 
     # ---- the wait is present (N1: tail-specific, not region-wide) ---------------------------------------------------------
     def test_the_shortfall_says_bwait_memory_on_the_protocol_lines(self):
-        # The line sits at exactly two hold sites of the function - the q == 2 early return (step 1's nit
-        # 0f8b6d75a0) and the table-exhausted tail - so deleting EITHER one drops the count below 2.
-        self.assertEqual(self.region.count(BWAIT_LINE), 2)
+        # N3 (REVIEW-RESULT): per-site counts, not one region-wide count - each of the function's two hold
+        # sites (the q == 2 early return, step 1's nit 0f8b6d75a0, and the table-exhausted tail) says the
+        # line exactly once, deleting either site fails its own named assertion, and a legitimate future
+        # edit at one site no longer breaks the other site's check.
+        self.assertEqual(self.early_site.count(BWAIT_LINE), 1,
+                         "the q == 2 early-return hold site lost its BWAIT memory line")
+        self.assertEqual(self.tail_site.count(BWAIT_LINE), 1,
+                         "the table-exhausted tail's hold site lost its BWAIT memory line")
 
     def test_the_shortfall_holds_the_slot_with_return_2(self):
         # The tail's own slice (CTX-1 comment -> the copy_to_slot anchor) carries exactly one return 2:
