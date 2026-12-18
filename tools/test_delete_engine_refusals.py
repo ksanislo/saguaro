@@ -27,6 +27,8 @@ GENERATE_CPP = ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp"
 
 GROW_START = "auto slot_grow_or_end = [&]"
 GROW_END = "auto copy_to_slot = [&]"
+CTX1_TAG = "// p3-delete-engine-refusals (CTX-1)"
+BWAIT_LINE = 'strata::platform::protocol_printf("BWAIT %d memory\\n", b)'
 
 
 class SlotGrowOrEndTest(unittest.TestCase):
@@ -36,24 +38,31 @@ class SlotGrowOrEndTest(unittest.TestCase):
     def setUpClass(cls):
         cls.src = GENERATE_CPP.read_text(encoding="utf-8", errors="replace")
         cls.region = engine_lines.between(cls.src, GROW_START, GROW_END)
+        # N1 (REVIEW-RESULT): the tail the deletion wrote - from its own CTX-1 comment to the copy_to_slot
+        # anchor - so the wait's checks below can be tail-specific, not region-wide.
+        cls.tail = engine_lines.between(cls.src, CTX1_TAG, GROW_END)
 
     # ---- the anchors: the extraction is only as good as their uniqueness ------------------------------------------------
     def test_the_anchors_are_unique(self):
         self.assertEqual(self.src.count(GROW_START), 1)
         self.assertEqual(self.src.count(GROW_END), 1)
 
-    # ---- the wait is present ---------------------------------------------------------------------------------------------
+    # ---- the wait is present (N1: tail-specific, not region-wide) ---------------------------------------------------------
     def test_the_shortfall_says_bwait_memory_on_the_protocol_lines(self):
-        self.assertIn('strata::platform::protocol_printf("BWAIT %d memory\\n", b)', self.region)
+        # The line sits at exactly two hold sites of the function - the q == 2 early return (step 1's nit
+        # 0f8b6d75a0) and the table-exhausted tail - so deleting EITHER one drops the count below 2.
+        self.assertEqual(self.region.count(BWAIT_LINE), 2)
 
     def test_the_shortfall_holds_the_slot_with_return_2(self):
-        self.assertIn("return 2;", self.region)
+        # The tail's own slice (CTX-1 comment -> the copy_to_slot anchor) carries exactly one return 2:
+        # delete the tail's hold and the count drops to 0, even if the hold line stays.
+        self.assertEqual(self.tail.count("return 2;"), 1)
 
     def test_the_hold_line_says_waits_not_a_refusal(self):
         self.assertIn('"saguaro batch: elastic slot %d waits at %lld tokens', self.region)
 
     def test_the_deletion_is_tagged(self):
-        self.assertIn("p3-delete-engine-refusals (CTX-1)", self.region)
+        self.assertEqual(self.src.count(CTX1_TAG), 1)   # (the tail's anchor: the extraction cannot drift)
 
     # ---- the refusals are gone -------------------------------------------------------------------------------------------
     def test_no_ram_refusal_word(self):
