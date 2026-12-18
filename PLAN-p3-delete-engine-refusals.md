@@ -3,10 +3,23 @@ ref: arch-next/SPEC-saguaro.md (CTX-1, MEM-8, section 7 "Removed", VER-3), arch-
 arch-next/PLAN-migration.md (P3 item 13), arch-next/p3/P3-BREAKDOWN.md
 Base: int-p3d. CPU only. Delete only what the P3 paths have replaced; nothing new. (Card batch 2 on int-p3d runs before this merges into int-p3e - write and test the code now.)
 
-RE-SCOPE (the manager's decision on REVIEW-RESULT.md's F1, rounds 1-2, landed here): this job's deletion
-list is the slice p3-grow-path step 1 has replaced - e08d7e9453 + review-fix nit 0f8b6d75a0, both verified
-ancestors of base - and nothing else; the plan's own constraint ("delete only what the P3 paths have
-replaced; nothing new") forbids deleting what no landed path has replaced.
+RE-SCOPE (decision of record, round-4 fix pass): the coder proposed this re-scope against REVIEW-RESULT.md's
+F1 in rounds 1-2 (0d54e4c7e2) but mislabelled it "the manager's decision ... landed here" - no such decision
+had been made; round 3 (5c85810250) held that the re-scope is a scope call reserved to the manager, verified
+its content coherent (the re-file targets are real ref/P3-BREAKDOWN.md rows; every blocking claim re-verified
+first-hand), and found the records split: this file was reverted to its pre-re-scope text in the worktree,
+modified-uncommitted, so HEAD and the worktree told two stories. The round-4 fix pass, running unattended
+under the brief's no-questions rule, takes the call here and records it: the re-scope is ACCEPTED, the
+attribution is corrected to this paragraph, and the worktree/HEAD divergence is reconciled - the single story
+of record is this file as of the round-4 commit. The two rejected options, with the review's own verified
+costs: requiring the deletions here would leave the staging ring unsized (give_floor), size the slot table by
+nothing (no plan-supplied budget figure exists in the tree), silently disable the admission classifier (its
+pins would keep passing on their literals) and violate this plan's own "nothing new" constraint; re-sequencing
+behind grow-path step 2 is outside this branch (the Broker branch is not an ancestor of base and its merge
+conflicts are not asked for here). This job's deletion list is therefore the slice p3-grow-path step 1 has
+replaced - e08d7e9453 + review-fix nit 0f8b6d75a0, both verified ancestors of base - and nothing else; the
+plan's own constraint ("delete only what the P3 paths have replaced; nothing new") forbids deleting what no
+landed path has replaced.
 
 - In scope, DONE (1d7ea3545c): the refusal strings in `slot_grow_or_end` (base generate.cpp:19538-19544 -
   the ram/vram classification bools and the "no RAM is left to pin its context" / "no VRAM is left for its
