@@ -299,7 +299,7 @@ inline cudaError_t routed_cudaFreeHost(void* p) {
 
 template <class T>
 inline cudaError_t routed_cudaMallocHost(T** p, size_t bytes) {
-    cudaError_t e = ::cudaMallocHost(p, bytes);
+    cudaError_t e = cudaMallocHost(p, bytes);  // unqualified: HIP's compat header makes it a function-like macro
     if (e == cudaSuccess) {
         const Tag tag = ambient_tag();
         if (kRouteUnified) {
