@@ -31,7 +31,14 @@
 // sees every free.
 #pragma once
 
+// CUDA, and HIP through Saguaro's compat layer (include/maya/hip_compat), give cuda_runtime.h. ggml's own HIP
+// sources (ggml_cuda_host.cu) take ggml's vendors/hip.h instead - it maps the same cuda* names - and must
+// include it (common.cuh) before this header; the compat layer is not on their path (it clashes with hip.h).
+#if __has_include(<cuda_runtime.h>)
 #include <cuda_runtime.h>
+#else
+#include <hip/hip_runtime.h>
+#endif
 
 #include "saguaro/mem/backend.hpp"
 #include "saguaro/mem/ledger.hpp"
