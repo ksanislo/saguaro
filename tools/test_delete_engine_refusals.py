@@ -6,12 +6,15 @@ slot_grow_or_end says "BWAIT <slot> memory" on the protocol lines once per wait 
 the slot and retries it at the next settle), so this job's replaced slice is that function's own shortfall tail:
 the ram/vram classification and its "no RAM is left" / "no VRAM is left" / "slot budget has no room to grow"
 refusal stderr are gone, the slot's memory shortfall never ends the answer here (no `ram`/`vram` finish word),
-and the hold cites no env budget (MEM-8: the budget comes from the plan).  The plan's item 2 allows the
-source-independent check (the behaviour needs the engine RUNNING); the extraction is tools/engine_lines.py's
-between over the function's two unique anchors, with the wait pinned present and the refusals pinned absent.
-The plan's remaining deletions - give_floor (the staging ring's size), the SAGUARO_ELASTIC_SLOTS_MIB reads,
+and the hold cites no env budget (MEM-8: the budget comes from the plan).  The plan's item 2 is kept in both
+its forms (N2): the engine-lines host test - GrowTailFixtureTest extracts the tail's own statements (the
+BWAIT guard the hold runs under, through the tail's return 2), compiles them with the host C++ compiler
+against a stubbed protocol_printf and RUNS them (the pattern of serve/test_batch_admit_fallback.py; the run
+says the slot WAITS and says no refusal) - and the source pin, SlotGrowOrEndTest's extraction over the
+function's unique anchors, the wait present tail-specific (N1) and the refusals pinned absent.  The plan's
+remaining deletions - give_floor (the staging ring's size), the SAGUARO_ELASTIC_SLOTS_MIB reads,
 slot_admit_fit's refusal, the finish words' remaining callers - wait on p3-grow-path step 2's Broker and on
-p3-delete-solo-session / p3-delete-qe-refusals; see REPORT-p3-delete-engine-refusals.md.
+p3-delete-solo-session / p3-delete-qe-refusals; see REPORT-p3-delete-engine-refusals.md and FIX-REPORT.md.
 
     python3 tools/test_delete_engine_refusals.py    (or: python -m unittest tools.test_delete_engine_refusals -v;
     stdlib only)"""
@@ -29,6 +32,7 @@ GROW_START = "auto slot_grow_or_end = [&]"
 GROW_END = "auto copy_to_slot = [&]"
 CTX1_TAG = "// p3-delete-engine-refusals (CTX-1)"
 BWAIT_LINE = 'strata::platform::protocol_printf("BWAIT %d memory\\n", b)'
+HOLD_LINE = '"saguaro batch: elastic slot %d waits at %lld tokens'
 
 
 class SlotGrowOrEndTest(unittest.TestCase):
@@ -80,6 +84,67 @@ class SlotGrowOrEndTest(unittest.TestCase):
     def test_no_ram_or_vram_finish_word(self):
         self.assertNotIn('slot_end(b, "ram"', self.region)
         self.assertNotIn('slot_end(b, "vram"', self.region)
+
+
+# N2 (REVIEW-RESULT): the plan's item 2, its first form - an engine-lines host test (tools/engine_lines.py).
+# The tail's own statements, extracted from generate.cpp (the BWAIT guard the hold runs under, through the
+# tail's own return 2), compiled with the host C++ compiler against a stubbed protocol_printf and RUN: the
+# fixture's inputs are the stubs, the statements are the engine's own - the pattern of
+# serve/test_batch_admit_fallback.py's EngineSpeaksIt.  CPU only: the host compiler, never nvcc/hipcc.
+FIXTURE = r'''
+#include <cstdarg>
+#include <cstdio>
+struct BSlot { bool bwait_mem = false; long long p = 1234; };
+namespace strata { namespace platform {
+void protocol_printf(const char* fmt, ...) {   // (the protocol fd's writer, stood in for by stdout: the format and its args are the engine's own)
+    va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap);
+} } }
+BSlot sl;                    // (the tail's statements name sl and b exactly as the engine's lambda does)
+const int b = 3;
+int run_tail() {
+    STMTS
+}
+int main() {
+    const int rc = run_tail();
+    std::fprintf(stderr, "rc=%d bwait_mem=%d\n", rc, (int) sl.bwait_mem);
+    return 0;
+}
+'''
+
+
+class GrowTailFixtureTest(unittest.TestCase):
+    """the tail's statements run on the host: a wait - the BWAIT protocol line, the neutral hold line on
+    stderr, rc 2 with the wait marked - and no refusal anywhere in what the run says"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.src = GENERATE_CPP.read_text(encoding="utf-8", errors="replace")
+        if CTX1_TAG not in cls.src:
+            raise AssertionError("the CTX-1 tag is gone - the replaced slice's tail is not in the source")
+        i = cls.src.index(CTX1_TAG)
+        j = cls.src.rindex("if (!sl.bwait_mem) {", 0, i)   # the BWAIT guard the tail's hold runs under
+        k = cls.src.index("return 2;", i)                  # the tail's own return 2
+        cls.stmts = cls.src[j:k + len("return 2;")]
+        if HOLD_LINE not in cls.stmts:
+            raise AssertionError("the extracted tail lost the hold line - the anchors drifted")
+
+    def fixture_run(self):
+        if engine_lines.compiler() is None:
+            self.skipTest("a host C++ compiler is needed")
+        return engine_lines.run_fixture(FIXTURE.replace("STMTS", self.stmts))
+
+    def test_the_run_is_a_wait_not_a_refusal(self):
+        run = self.fixture_run()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("BWAIT 3 memory\n", run.stdout)   # (the protocol line: the engine's own format and args)
+        self.assertIn("saguaro batch: elastic slot 3 waits at 1234 tokens\n", run.stderr)   # (the neutral hold line)
+        self.assertIn("rc=2 bwait_mem=1", run.stderr)   # (the hold: return 2, the wait marked once)
+
+    def test_the_run_carries_no_refusal_word(self):
+        run = self.fixture_run()
+        for bad in ("no RAM is left", "no VRAM is left", "the slot budget has no room",
+                    "SAGUARO_ELASTIC_SLOTS_MIB"):
+            self.assertNotIn(bad, run.stdout + run.stderr)
 
 
 if __name__ == "__main__":
