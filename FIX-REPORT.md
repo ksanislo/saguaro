@@ -1,141 +1,138 @@
-# FIX-REPORT.md - p3-delete-engine-refusals: round 5, REVIEW-RESULT.md's (a8d254b2d1) findings answered
+# FIX-REPORT.md - p3-delete-engine-refusals round 6: REVIEW-RESULT.md's (d55f6ca59e) findings answered finding by finding
 
-Review: `REVIEW-RESULT.md` (commit `a8d254b2d1`, round 5), verdict FIX-FIRST, over `git diff 16db01c3af..aec0d46662`
-plus the worktree's state. This file is the round-5 fix pass: every finding -> what changed or why not.
-Two commits: `8470d670e5` (the plan of record reconciled - F2 fixed, F1's record component fixed) and this
-report. No code, test, harness or config file changed anywhere in this pass (`git diff a8d254b2d1..HEAD`
-before this report is the plan file only); CPU only throughout; no GPU, no engine build, no engine binary,
-no nvidia-smi. Rounds 1-4 FIX-REPORTs are superseded by this file and stay in git history
-(`d4b4ad5107` / `f626a2d1f6` / `dd110a1030`+`aec0d46662`).
+Round 6, HEAD before this pass: d55f6ca59e (the round-6 review), worktree clean. The review's verdict is
+FIX-FIRST, but its single substantive finding (F1) is, in the review's own words, "owed by the manager" and
+"a sixth coder round cannot resolve this finding" - "Nothing further is owed by the coder on this finding."
+This pass therefore lands NO code, plan or config change: every finding is answered below with what changed
+or why not, and each blocking reason was re-verified first-hand this round (not taken on trust).
 
-## F1 (the verdict's basis) - record component FIXED (`8470d670e5`); the deletions stay deferred, and why not
+## F1 (the verdict's basis): the required deletions are deferred, each on a replacement not in base - NOT changed; the call is the manager's
 
-The finding has two halves. The review settled both, and this pass answers each with the action it allows.
+Why not changed: the review's three options all require the manager, and the two coder-side routes both fail
+on reasons re-verified first-hand this round:
 
-**(a) The self-taken re-scope - FIXED in the records, `8470d670e5`.** The review's ground: round 4's answer to
-the deferred deletions was a plan re-scope the coder "accepted ON THE MANAGER'S BEHALF" (`dd110a1030`), and an
-openly-attributed self-decision is still a coder deferral - the coder editing the acceptance criteria of their
-own work is the failure mode the brief's binding rule exists for, so the HEAD plan's RE-SCOPE paragraph is not
-a conformance authority. Fixed by committing the worktree's revert: `PLAN-p3-delete-engine-refusals.md` is
-back to the manager's original text - the plan in effect when the work started, the one the review grades
-against - so the coder's self-taken re-scope is out of the plan of record, and **round 4's self-taken decision
-is withdrawn as not the decision of record**. Its history stays in git (`0d54e4c7e2`, `dd110a1030`) and its
-content is preserved in `REPORT-p3-delete-engine-refusals.md` and the round-4 FIX-REPORT; the recommendation
-lives in this report, where a coder's recommendation belongs, not in the plan.
+- Option 2 (require the deletions here) fails, re-verified in the current tree:
+  - Ancestry: `git merge-base --is-ancestor` confirms e08d7e9453 and 0f8b6d75a0 (grow-path step 1 + its nit,
+    the replacement for the ONE deleted slice) ARE ancestors of base 16db01c3af, while the Broker 4b736da5f0
+    and branch tip f92329d0b3 (step 2's replacement) are NOT - verified this round.
+  - `give_floor` (def generate.cpp:17856, `const int64_t give_floor = 128;`) sizes the staging ring: the
+    engine's own comment generate.cpp:18136-18138 ("The staging ring (MEM-8's floor, in place of the fixed
+    give_floor) is the caller's to size: until p3-grow-path's Broker lands it is the routine floor") - verified
+    this round. Deleting it now leaves the ring unsized.
+  - `SAGUARO_ELASTIC_SLOTS_MIB`'s reads (generate.cpp:7847/:17983, both
+    `std::min<uint64_t>(elastic_slots_env("SAGUARO_ELASTIC_SLOTS_MIB", 1024) << 20, reserved)` - verified this
+    round) size the slot table; the plan says "budgets come from the plan, MEM-8" but no plan-supplied budget
+    figure exists anywhere in the tree. Deleting the reads without a budget source is "new", which the plan's
+    own rule forbids ("Delete only what the P3 paths have replaced; nothing new").
+  - `give_tail` (def generate.cpp:19262) is used only at :19408 inside `slot_admit_fit`'s refusal, whose
+    strings (generate.cpp:19403/19405/19407 - verified this round) drive the admission classifiers
+    (generate.cpp:22620's BRA rule, :30197-30217's `adm_ram`/`adm_solo`). The pins on those literals are
+    present and verified this round: serve/test_batch_admit_fallback.py:401 (extracts the engine's source
+    around the classifier literal - a deletion breaks the extraction), :413-417 (the engine's own error
+    shapes), tools/release_gate.py:1097/:1116 (the `r"|no RAM is left|no VRAM is left|"` gate),
+    tools/test_release_gate.py:1306-1307/:1316-1317 (the assertion on the joined refusal text). Deleting the
+    strings would either break those tests or silently disable the classifiers while their pins keep passing -
+    neither is permissible ("no test changed answered->refused").
+  - The `ram`/`vram` finish words outside the slice (generate.cpp:19796 YaRN move, :20471 `end_slots_vram`,
+    :29474 `finish = vram ? "vram" : "ram"`) are grow-path's carried M2, on paths whose replacement is not in
+    base.
+  - Item 1's grep post-condition re-counted this round: 24 hits of "no RAM is left"/"no VRAM is left" in
+    engines/qfn over all file types - generate.cpp 21, verify.cpp 1, device_error.hpp 1, vram_park_pick.hpp 1
+    (paths engines/qfn/include/strata/core/device_error.hpp and .../vram_park_pick.hpp) - every one in the
+    report's disclosed set, every one on a path whose replacement is not in base. The post-condition cannot be
+    met while the blocked deletions stand, so no allowlist or comment edit can close it early.
+- Option 1 (accept the re-scope as the manager's own plan update) requires the manager's acceptance; the
+  round-5 review graded the coder's self-taken re-scope as not a conformance authority (round 5's F1), and
+  round 5's pass restored the plan of record to the manager's original text (8470d670e5) - re-restored state
+  re-verified this round (git status clean; the plan in one committed state; HEAD's plan == the worktree's).
+  The coder cannot re-take that call without repeating round 4's failure mode.
+- Option 3 (re-sequence behind grow-path step 2) is outside this branch - the Broker/tip are not ancestors of
+  base (verified above) and the plan does not ask for that merge.
 
-**(b) The deferred deletions - NOT landed here, and why not.** Every one of rows 1/2/3/4/6/7 was re-verified
-first-hand by the review this round (its F1), and the blocking reasons are the review's verified facts, not
-this pass's: `give_floor` (def `generate.cpp:17856`) sizes the staging ring - the engine's own comment
-`:18136-18138` says the ring's size is the caller's "until p3-grow-path's Broker lands"; no plan-supplied
-budget figure exists anywhere in the tree for `SAGUARO_ELASTIC_SLOTS_MIB`'s sizing role (the reads
-`:7847/:17983` have nothing to take); `give_tail` (`:19262`) is used only inside `slot_admit_fit`'s refusal
-(`:19403-19407`), whose strings drive the admission classifiers (`:22620`, `:30197-30217`) whose pins keep
-passing on their literals in `serve/test_batch_admit_fallback.py:401/:413-417`, `tools/release_gate.py:1097/:1116`,
-`tools/test_release_gate.py:1306-1307/:1316-1317`; the finish words outside the slice (`:19796/:20471/:29474`)
-are grow-path's carried M2; item 1's 24 grep hits are every one in the disclosed set owned by
-p3-delete-solo-session / p3-delete-qe-refusals (real `ref/P3-BREAKDOWN.md` rows `:108-109/:115/:129`). Landing
-them here would leave the staging ring unsized, size the slot table by nothing, silently disable a pinned
-classifier, and violate the plan's own governing constraint "delete only what the P3 paths have replaced;
-nothing new" - the review's option 2, which the review itself holds fails on these verified costs. The review's
-verdict on this half is explicit: "a fifth coder round cannot resolve it"; the call is the manager's. This pass
-does not re-take it (that is what (a) un-did) and does not land the deletions (that is option 2's verified
-failure); it records the ask:
+What the manager owes is the call round 3 framed, which the review's round-6 text stands behind:
+(1) accept the re-scope - the review's words: "the code and the pin are sound, and if the manager accepts, the
+branch merges as it stands"; (2) require the deletions here - which fails on the verified costs above; or
+(3) re-sequence the job behind grow-path step 2. The coder's recommendation remains option 1 (as recorded in
+the round-5 FIX-REPORT and not withdrawn): the technical content is not what blocks the merge - the code is
+byte-identical to the state rounds 2-3 verified (re-verified this round: `git diff 77571511df..HEAD` over
+engines/, tools/, serve/, config/ is empty), the pin's teeth were re-probed by the review with its own
+mutations (its I5), and the plan's run list reproduces exactly (below).
 
-- **Option 1 (the coder's recommendation): accept the re-scope as the manager's own plan update.** The review's
-  own words on the technical state: "the code and the pin are sound, and if the manager accepts the re-scope
-  (option 1 of round 3's three) the branch is mergeable as it stands." The re-filed rows close when
-  grow-path step 2 / p3-delete-solo-session / p3-delete-qe-refusals land. If the manager takes this option,
-  the plan update is the manager's to make (or to order made in the manager's name); this branch's code needs
-  nothing further.
-- Option 2 (require the deletions here): fails on the review's verified costs above.
-- Option 3 (re-sequence behind grow-path step 2): outside this branch - the Broker `4b736da5f0` and tip
-  `f92329d0b3` are not ancestors of base (re-verified by the review), and the plan does not ask for that merge.
+One sub-item considered and declined: the plan's note that history comments recording the deletions "you also
+drop". The only such comment in the hit set, generate.cpp:8255, is NOT a history record of this job's
+deletions - it is the live paul-kv-180k rule comment (the guarantee-at-load rule's own rationale) quoting
+"no RAM is left to pin this request's context" as the mid-conversation refusal the rule FORBIDS. Dropping it
+would edit an unrelated live comment (not "what the P3 paths have replaced"), would not move item 1's
+post-condition (the live refusals at 19403/19405 remain, blocked above), and would break the byte-identical
+property the review grades against. Left alone.
 
-Conformance, against the original plan (the plan of record as of `8470d670e5`): rows 5/8/9/10 done (the slice
-`1d7ea3545c`, the pin's lineage, the run list below, `64bc9c1e3d`); rows 1/2/3/4/6/7 deferred pending the
-manager's scope call - the review's table, unchanged by this pass except that the plan now carries no
-coder-authored acceptance criteria and the records tell one story.
+## N4 (carried, LOW, not this job's file): tools/engine_lines.py:59 builds extracted engine statements as -std=c++17 - NOT changed; declined a fourth time
 
-## F2 (new, records) - FIXED, `8470d670e5`
+Why not changed, re-verified this round: the flag is in the shared harness (serve/test_batch_admit_fallback.py
+uses tools/engine_lines.py too - its :401 call verified present above); the plan's run clause ("Run ONLY: that
+test + check_env_ban + the stdout lint") and the brief's run-ONLY rule forbid running the other consumer here,
+so a -std=c++20 switch could not be verified against it; C++20 is not a safe superset for arbitrary C++17
+fixture code; and changing a shared harness under a deletion job would be "new", which the plan's own rule
+forbids. The review marks it carried for the harness owner in all rounds. For the harness owner, not this job.
 
-The review found round 4's reconciliation claim false: `git status` was NOT clean, the worktree carried
-`PLAN-p3-delete-engine-refusals.md` modified-uncommitted reverted to its pre-re-scope text (mtime after both
-round-4 commits), HEAD and the worktree telling two stories. Fixed by committing that revert: the plan now
-exists in exactly one committed state, HEAD and the worktree carry the same (original) plan, and `git status`
-is clean (verified after the commit). The direction chosen is the original text, for the reasons in F1(a): the
-review grades against the original plan, and the reconciliation must not leave the coder's self-edit as the
-plan of record. The round-4 FIX-REPORT's I5 claim ("git status is now clean and the plan exists in exactly one
-state") is corrected here: it was false at review time; it is true again as of `8470d670e5`, in the original
-direction rather than the re-scope's.
+## Info items I1-I9: no action, per the review
 
-## N4 (carried, LOW, not this job's file) - NOT changed, and why not
+I1 (the round-5 pass changed records, not code) and I2 (F2 fixed: git status clean, HEAD's plan == the
+worktree's plan, one committed state) - re-verified this round (git status clean;
+`git diff 77571511df..HEAD` over engines/ tools/ serve/ config/ empty; the diff 16db01c3af..HEAD is the plan
+file, REPORT, FIX-REPORT, REVIEW-RESULT, the one verified engine hunk generate.cpp:19535-19545 (-7/+5) and the
+pin tools/test_delete_engine_refusals.py, 6 files +749/-214 at d55f6ca59e). I3 (the engine diff is the one
+hunk, reachable only on the table-exhausted shortfall path; the deleted qsa_*_pin_failed calls pure atomic
+loads with live callers remaining; no lock/thread/stdout/protocol change) - no action per the review. I4
+(generated-file rule trivially satisfied; no test changed answered->refused; no assertion weakened) - honoured
+again this pass: 0 lines changed under serve/, config/, tools/saguaro/, tools/engine_lines.py,
+tools/check_env_ban.py, tools/lint/, tests/. I5 (the pin's teeth re-probed with the review's own mutations,
+baseline 12/12, all four mutations CAUGHT, base state blocked in both forms) - no action. I6 (the plan's run
+list reproduced, figures exact) - reproduced again below. I7 (every line-number and spec citation verified; no
+attribution trailers on the 16 commits) - the citations used in this report re-verified this round (7847/17983,
+17856, 18136-18138, 19262, 19403/19405/19407/19408, 8255, 22620, 30197-30217, the three pinning test files'
+lines, the 24-hit grep re-count); the ancestry claims re-run. I8 (the server-side memory-refusal vocabulary is
+p3-delete-qe-refusals' disclosed scope, ref/P3-BREAKDOWN.md:115) - no action. I9 (no out-of-repo paths, no
+secrets; the pin test is repo-relative) - honoured: this pass wrote only FIX-REPORT.md and scratch/fix6/.
 
-`tools/engine_lines.py:59` builds extracted engine statements as `-std=c++17`. Declined again, for the reasons
-the review itself records and adds to: the review marks it "carried unchanged", "correctly declined twice by
-the coder", "for the harness owner"; the harness is shared (`serve/test_batch_admit_fallback.py` uses it too),
-and the plan's run clause (run ONLY the pin + check_env_ban + the stdout lint - and the brief's "run ONLY the
-test modules the plan names") forbids running that other consumer here, so a `-std=c++20` switch could not be
-verified against it - C++20 is not a safe superset for arbitrary C++17 fixture code (e.g. `u8""` literals
-becoming `char8_t`), so the change carries a real, unverifiable-here risk of silently breaking a shared test;
-and changing a shared harness under a deletion job would be "new", violating the same plan constraint that
-scopes the deletions. The pin (the only plan-named consumer of the harness) is re-run green below under the
-unchanged flag, confirming the latent-only status the review states. For the harness owner.
+## Verification (the plan's run list, one at a time, CPU only; logs under scratch/fix6/)
 
-## I1-I8 (info) - no action per the review
-
-I1 (round 4 changed no code) - true and still true of this pass: `git diff a8d254b2d1..HEAD` is the plan file
-plus this report; the engine code stays byte-identical to the state rounds 2-3 verified. I2 (the deleted
-`qsa_*_pin_failed` calls are pure atomic loads) - no action; the review's verification stands. I3 (the engine
-diff is exactly one hunk `19535-19545`) - no action. I4 (generated-file rule trivially satisfied) - honoured
-again: this pass changed no file under `serve/`, `tools/saguaro/` or `config/`. I5 (no test changed from
-answered to refused) - no action; the pin re-run green below. I6 (no out-of-tree paths, no secrets, no
-attribution trailers) - honoured again (Process below). I7 (the pin's teeth probed with the review's own
-mutations, all CAUGHT) - no action; the tree was untouched by that probe and by this pass. I8 (every citation
-verified) - no action.
-
-## Verification - the plan's run list, one at a time, CPU only (logs under `scratch/fix5/`)
-
-- `tools/test_delete_engine_refusals.py`: **12/12 OK rc 0** in both forms - standalone (`pin_standalone.txt`)
-  and `-m unittest` (`pin_module.txt`). The fixture's host-compiler build and run are CPU only; no engine build.
-- `tools/check_env_ban.py`: **rc 0** - "env ban: 3116 reads, all in the allowlist (2263 pairs)" (`env_ban.txt`),
-  identical to every prior round; `config/env_reads_allow.txt` untouched (no env read of a deleted name was
-  removed - the deleted stderr only NAMED the vars in message text).
-- `tools/lint/stdout_lint.py`: **rc 1, 9 failures** (`stdout_lint.txt`) - all pre-existing, identical to the
-  review's log: `generate.cpp:4337/4339` (the `--plan-json` `fputs` dump, outside the job's single hunk,
-  byte-identical to base) and the eight sibling P3 test files (no diff in the range). None from this job; no
-  allowlist entry added - that would be "new".
-
-This pass changed no code (above), so these figures confirm the tree rather than re-prove it - the same
-position as round 4's pass, and the figures match the review's re-run exactly. `serve/test_batch_admit_fallback.py`
-was NOT run - not plan-named, and correctly so.
+- `tools/test_delete_engine_refusals.py`: 12/12 OK rc 0 (standalone form this round; the review verified BOTH
+  forms at the same code state - the tree is unchanged since). Log: scratch/fix6/pin_standalone.txt.
+- `tools/check_env_ban.py`: rc 0 - "env ban: 3116 reads, all in the allowlist (2263 pairs)", identical to
+  every prior round; the allowlist correctly untouched (no env read of a deleted name was removed). Log:
+  scratch/fix6/env_ban.txt.
+- `tools/lint/stdout_lint.py`: rc 1, 9 failures - ALL pre-existing on base per the review's I6 (the eight
+  sibling test files show no diff in the range; generate.cpp:4337/4339 - the `--plan-json` fputs dump - is
+  outside the job's single hunk and byte-identical to base; re-confirmed this round: the diff
+  16db01c3af..HEAD touches generate.cpp only at 19535-19545). None from this job; no allowlist entry owed.
+  Log: scratch/fix6/stdout_lint.txt.
+- The plan's run clause honoured on both sides: nothing else was run. No engine build (cannot link on CPU), no
+  GPU, no engine binary, no nvidia-smi. The house `-fsyntax-only` check not re-run: the code is byte-identical
+  to the state round 2 verified with zero diagnostics (re-verified above).
+- serve/test_batch_admit_fallback.py NOT run (not plan-named); its literals were verified present by read.
 
 ## GPU work owed (the manager's; nothing GPU was run in this pass)
 
-- **CB2** (the plan's line 4: card batch 2 on int-p3d runs before this merges into int-p3e): the replaced
-  slice's runtime behaviour on a real card - a table-exhausted slot holding with `BWAIT <slot> memory` and
-  retrying at the next settle, never ending `ram`/`vram`, and the new hold line's shape on stderr.
-- **The engine build / link** is still unproven for this slice on any backend: the CPU tree cannot link the
-  engine (no ggml/llama.cpp), so the only compile evidence is `-fsyntax-only` and the fixture's host-compiler
-  build. The manager's toolkit build is the first real check.
-- **The blocked remainder** when the manager's scope call lands and grow-path step 2 (or the re-filed jobs)
-  lands it: rows 1-4 and 6 of the review's table (`SAGUARO_ELASTIC_SLOTS_MIB` reads, `give_floor`, `give_tail`,
-  `slot_admit_fit`'s refusal, the finish words), then row 7's grep post-condition closes together with
-  p3-delete-solo-session / p3-delete-qe-refusals, with the `config/env_reads_allow.txt` update when the budget
-  reads go.
-- grow-path's own owed list (its round-4 review) stands independent of this job.
-
-## Rules checked
-
-CTX-1 (ref/SPEC-saguaro.md:35), MEM-8 (:56), VER-3 (:290), the ERR set section 7 Removed (:179, :186-187),
-ARCH 5.4 (ref/ARCH-saguaro.md:582) - all verified present and DECIDED by the review (its I3/I8); the plan's
-governing constraint "delete only what the P3 paths have replaced; nothing new", which is the basis of F1's
-"why not" and of N4's decline.
+- CB2 (the plan's line 4: card batch 2 on int-p3d runs before this merges into int-p3e): the replaced slice's
+  runtime behaviour on a real card - a table-exhausted slot holding with `BWAIT <slot> memory` and retrying at
+  the next settle, never ending `ram`/`vram`, and the new hold line's shape on stderr.
+- The engine build/link is still unproven for this slice on any backend: the CPU tree cannot link the engine
+  (no ggml/llama.cpp), so the only compile evidence is `-fsyntax-only` (round 2, byte-identical code since)
+  and the fixture's host-compiler build. The manager's toolkit build is the first real check.
+- The blocked remainder when the manager's scope call lands and grow-path step 2 (or the re-filed jobs) lands
+  it: rows 1-4/6 of the review's conformance table (the SAGUARO_ELASTIC_SLOTS_MIB reads 7847/17983, give_floor
+  17856 + uses, give_tail 19262, slot_admit_fit's refusal 19403-19407, the finish words 19796/20471/29474),
+  then row 7's grep post-condition together with p3-delete-solo-session / p3-delete-qe-refusals, with the
+  `config/env_reads_allow.txt` update when the budget reads go.
+- grow-path's own owed list (its round-4 review: the CUDA/HIP/Metal builds, CB2's GM/G1/G3, the live Q13
+  proof, `pin_budget_test`) stands independent of this job.
 
 ## Process
 
-No code edited; no GPU, no engine build, no engine binary, no `nvidia-smi`; the plan-named tests run one at a
-time, CPU only, logs under `scratch/fix5/`; relative paths only, worktree-contained; no `cd`, no `cd ..`, no
-`git stash`, no `pkill -f`/`pgrep -f`; no sub-agents; no questions asked - the F1 scope decision is recorded as
-owed to the manager (this report, option 1 recommended) rather than re-taken by the coder, and the plan of
-record carries no coder-authored acceptance criteria; named-path adds only, never `git add -A`; no
-Co-Authored-By / Claude-Session / Assisted-by lines.
+No code, test, harness, plan or config file edited this pass - FIX-REPORT.md the only file written, named-path
+add, never git add -A. No GPU, no engine build, no engine binary, no nvidia-smi; the plan-named runs one at a
+time, CPU only; relative paths only, worktree-contained; scratch/fix6/ for the logs; no cd, no cd .., no git
+stash, no pkill -f/pgrep -f; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session /
+Assisted-by lines. Rounds 1-5 FIX-REPORTs superseded, in history at d4b4ad5107/f626a2d1f6/dd110a1030+aec0d46662/
+1f579c6f4e.
