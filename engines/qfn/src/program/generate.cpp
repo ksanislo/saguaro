@@ -19535,13 +19535,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::platform::protocol_printf("BWAIT %d memory\n", b);
                 sl.bwait_mem = true;
             }
-            const bool ram = strata::core::qsa_host_pin_failed();
-            // P124e (round 6, manager card): which memory ran out - kept for the line below, never an end word now
-            const bool vram = !ram && strata::core::qsa_dev_pin_failed();
-            std::fprintf(stderr, "saguaro batch: elastic slot %d waits at %lld tokens: %s\n", b, (long long) sl.p,
-                         ram ? "no RAM is left to pin its context, and no idle conversation is left to give it (SAGUARO_KV_HOST_ELASTIC)"
-                             : vram ? "no VRAM is left for its context, and the card's expert cache has given all it can (SAGUARO_KV_VRAM_ELASTIC)"
-                                    : "the slot budget has no room to grow (SAGUARO_ELASTIC_SLOTS_MIB)");
+            // p3-delete-engine-refusals (CTX-1): a memory shortfall is a wait, nothing else.  The grow above
+            // already gave to the working minimum and the foreign-pressure / busy-card waits returned 2; this is
+            // the table-exhausted hold - the BWAIT memory line above is its signal, and the caller retries the
+            // slot at the next settle.  The answer is never ended here, and a memory shortfall is never a refusal.
+            std::fprintf(stderr, "saguaro batch: elastic slot %d waits at %lld tokens\n", b, (long long) sl.p);
             return 2;
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
