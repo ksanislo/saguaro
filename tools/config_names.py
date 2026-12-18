@@ -152,8 +152,15 @@ def engine_plan(root, only=None) -> list:
     found = list_configs(root)
     if only is not None:
         want = str(only)
+        try:
+            want_path = Path(want).resolve()
+        except (OSError, RuntimeError):
+            want_path = None
         for p in found:
-            if str(p) == want or p.name == want or p.stem == want or bare(p.stem) == want:
+            # list_configs(root) names them relative to a relative root ("." - the gate's call): an absolute --config
+            # path matches only by the resolved file, never by string
+            if (str(p) == want or p.name == want or p.stem == want or bare(p.stem) == want
+                    or (want_path is not None and p.resolve() == want_path)):
                 fam = engine_of(_read(p)) or "?"
                 return [(fam, p)]
         return []

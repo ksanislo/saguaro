@@ -448,5 +448,24 @@ class Notes(unittest.TestCase):
             self.assertFalse((d / ".maya-switch.json").exists())               # and read once
 
 
+class EnginePlanOnly(unittest.TestCase):
+    """The GM step's call: --engine-plan --config <absolute path> with the default --root "." (CB2 on mortar 12-18:
+    the absolute path matched nothing - list_configs names them relative to a relative root - and long-ctx said
+    "no production engine config")."""
+    def test_absolute_config_under_relative_root(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "saguaro-qwen4-35b-a3b-ud-q4_k_xl-hip.json"
+            cfg.write_text(json.dumps({"exe": "/x/build-hip/qfn/saguaro-qfn", "args": ["--serve"]}))
+            old = os.getcwd()
+            try:
+                os.chdir(d)
+                plan = CN.engine_plan(".", only=str(cfg))
+                self.assertEqual(len(plan), 1)
+                self.assertEqual(Path(plan[0][1]).resolve(), cfg.resolve())
+                self.assertEqual(CN.engine_plan(".", only=str(Path(d) / "missing.json")), [])
+            finally:
+                os.chdir(old)
+
+
 if __name__ == "__main__":
     unittest.main()
