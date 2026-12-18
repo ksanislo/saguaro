@@ -19,7 +19,14 @@ function(strata_ggml_tq_overlay LLAMA OUT)
   set(_inc "${LLAMA}/ggml/include")
   # (this tree's own third_party: CMAKE_SOURCE_DIR is the top project's since PLAN-migration P1.3 added this
   #  tree with add_subdirectory - the function's own directory is this tree's cmake/ in every build shape)
-  set(_tq "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../third_party/ggml-tq")
+  # (ABSOLUTE collapses the ../: the copies below watch their inputs twice over - configure_file() puts its input
+  #  on the rerun list under the collapsed spelling on its own, and the CMAKE_CONFIGURE_DEPENDS entries added for
+  #  them keep the spelling as given - and the two spellings of one file collide at generate time under Ninja: the
+  #  "missing input" edge lists every rerun input as an output of one statement, ninja collapses the pair to a
+  #  single output defined twice and refuses the build ("... ggml-tq/tq.cuh is defined as an output multiple
+  #  times", the Makefiles generator tolerates the pair).  Collapsed here, tq.cuh's two entries are one string,
+  #  CMake keeps a single one, and the file is listed exactly once.)
+  get_filename_component(_tq "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../third_party/ggml-tq" ABSOLUTE)
   foreach(_f "${_inc}/ggml.h" "${_cu}/mmq.cuh" "${_cu}/mmq-load-tiles.cuh" "${_cu}/common.cuh")
     if(NOT EXISTS "${_f}")
       message(STATUS "trellis MMQ overlay: ${_f} is missing: off")
