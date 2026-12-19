@@ -68,7 +68,7 @@ def variants(rel: str) -> list:
 def sources(names) -> list:
     if names:
         return [str(Path(n).resolve().relative_to(REPO)) for n in names]
-    return sorted(str(p.relative_to(REPO)) for p in (REPO / "src").rglob("*.cu")
+    return sorted(str(p.relative_to(REPO)) for d in ("src", "models") for p in (REPO / d).rglob("*.cu")
                   if str(p.relative_to(REPO)) not in CUDA_ONLY)
 
 

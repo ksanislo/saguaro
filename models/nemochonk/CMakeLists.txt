@@ -41,6 +41,22 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_link_libraries(nemochonk_moe PRIVATE ${_maya_gpu_runtime_target})
 endif()
 
+# N0.10: the family's MTP head library - mtp/mtp.hpp the API and the inline core (the attention over the picked
+# rows, the rms norm), mtp/mtp.cpp the host backend the parity tests run, mtp/mtp.cu the CUDA / HIP single
+# source carrying the layer's own device kernels.  It builds on the DSA (kernels/dsa.hpp) and MoE (moe/moe.hpp)
+# libraries, so it links them; third_party/ggml for the block layouts the MoE core reads.
+add_library(nemochonk_mtp STATIC mtp/mtp.cpp)
+target_include_directories(nemochonk_mtp PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/third_party/ggml)
+target_link_libraries(nemochonk_mtp PUBLIC nemochonk_kernels nemochonk_moe maya_warnings)
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  target_sources(nemochonk_mtp PRIVATE mtp/mtp.cu)
+  target_include_directories(nemochonk_mtp PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(nemochonk_mtp PRIVATE ${_maya_gpu_runtime_target})
+  if(MAYA_ENABLE_HIP)   # (the root's HIP GLOB covers src/ bench/ tests/ only)
+    set_source_files_properties(mtp/mtp.cu PROPERTIES LANGUAGE HIP)
+  endif()
+endif()
+
 if(MAYA_BUILD_TESTS)
   # N0.3's kernel tests: the synthetic ones (rollback by update count, the rows dimension, the element
   # ops) need no fixtures; the golden-parity ones read the tiny goldens like nemochonk_ref_test does.
@@ -100,8 +116,18 @@ if(MAYA_BUILD_TESTS)
       add_test(NAME nemochonk_moe_ggml_test COMMAND nemochonk_moe_ggml_test)
       set_tests_properties(nemochonk_moe_ggml_test PROPERTIES LABELS nemochonk)
     endif()
+    # N0.10: the MTP head's whole step against the tiny goldens' MTP seams (the picks by the near-tie rule)
+    add_executable(nemochonk_mtp_parity_test tests/mtp_parity_test.cpp)
+    target_link_libraries(nemochonk_mtp_parity_test PRIVATE nemochonk_mtp nemochonk_ref maya_warnings)
+    add_test(NAME nemochonk_mtp_parity_test COMMAND nemochonk_mtp_parity_test)
+    set_tests_properties(nemochonk_mtp_parity_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # N0.10: the draft chain, the state's grow / rollback and the draft head over a vocabulary subset
+    add_executable(nemochonk_mtp_chain_test tests/mtp_chain_test.cpp)
+    target_link_libraries(nemochonk_mtp_chain_test PRIVATE nemochonk_mtp nemochonk_ref maya_warnings)
+    add_test(NAME nemochonk_mtp_chain_test COMMAND nemochonk_mtp_chain_test)
+    set_tests_properties(nemochonk_mtp_chain_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
   else()
-    message(WARNING "nemochonk: python3 not found - nemochonk_fixtures, nemochonk_ref_test, nemochonk_gdp_fixture_test, nemochonk_dsa_test, nemochonk_moe_parity_test and nemochonk_moe_fake_test are NOT registered")
+    message(WARNING "nemochonk: python3 not found - nemochonk_fixtures, nemochonk_ref_test, nemochonk_gdp_fixture_test, nemochonk_dsa_test, nemochonk_moe_parity_test, nemochonk_moe_fake_test, nemochonk_mtp_parity_test and nemochonk_mtp_chain_test are NOT registered")
   endif()
   # N0.5: the device kernels' bodies on the CPU (their own subdirectory: it compiles kernels/dsa.cu as C++)
   add_subdirectory(tests/device)
