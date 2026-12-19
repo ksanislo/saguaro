@@ -251,6 +251,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #endif
 
 #include "../conv/checkpoint.hpp"   // (P4 item 1's tenth unit: the conversation checkpoint machinery - the map's M7 first slice, R22 - moved to src/conv/, the plan's path, beside the ../ includes above; CUDA-typed, so it sits with the <cuda_runtime.h> include, after the _WIN32 block above - its own <windows.h> include is then a no-op and the Windows order is unchanged)
+#include "../conv/yarn.hpp"   // (P4 item 1's eighteenth unit: the YaRN K/V-row machinery - the map's R59, M17 - moved to src/conv/, beside unit 10's header above; same CUDA-typed seat, same reasoning)
 #include <cuda_runtime.h>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -19334,44 +19335,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             give(k, std::max<int64_t>(strata::core::qsa_rope_yarn_need(st, cells) - fr, 16), 0);
             return strata::core::qsa_rope_yarn_fit(st, cells);
         };
-        // sessions `sess` (every stage) and the drafter's K/V `draft` (null: none), holding `have` cells at plain: to
-        // YaRN.  `cks`: the conversation's checkpoints (those of these cells move with them)
-        auto yarn_move = [&](const std::vector<strata::core::SessionState*>& sess, const strata::core::QsaState* draft,
-                             int64_t have, std::vector<ConvCheckpoint>* cks, const char* who, std::string& e,
-                             const int32_t* thw = nullptr) -> bool {
-            const auto t0 = Clock::now();
-            std::vector<std::pair<const strata::core::QsaState*, int64_t>> sts;
-            for (const auto* u : sess)
-                for (int64_t j = 0; j < u->qsa_alloc; ++j) sts.push_back({&u->qsa_states[u->qsa_ord0 + j], have});
-            if (draft != nullptr) sts.push_back({draft, have});
-            if (!strata::core::qsa_rope_move(strata::core::qsa_shapes(g), sts, nullptr, thw)) {
-                e = "SAGUARO_YARN_ELASTIC: moving the conversation's K/V to YaRN failed";
-                return false;
-            }
-            for (auto* u : sess) u->rope_level = 1;
-            const float k = strata::core::qsa_rope_yarn_spare_scale();
-            const size_t D = (size_t) g.idx_key_dim, R = (size_t) g.n_rot;
-            auto scale = [&](strata::core::ConversationCheckpoint& c) {
-                for (size_t at = 0; at + D * 4 <= c.dead.size(); at += D * 4) {
-                    float* f = reinterpret_cast<float*>(c.dead.data() + at);
-                    for (size_t d = 0; d < R; ++d) f[d] *= k;
-                }
-                c.rope_level = 1;
-            };
-            int moved = 0;
-            if (cks != nullptr)
-                for (ConvCheckpoint& c : *cks)
-                    if (c.rope_level == 0 && (int64_t) c.ids.size() <= have) {
-                        scale(c);
-                        for (auto& p : c.stage_parts) scale(p);
-                        ++moved;
-                    }
-            std::fprintf(stderr, "saguaro serve: SAGUARO_YARN_ELASTIC: %s reaches past %lld tokens: its %lld cells (%zu states) "
-                                 "and %d checkpoints moved to YaRN in %.0f ms\n", who, (long long) yarn_thr,
-                         (long long) have, sts.size(), moved,
-                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-            return true;
-        };
+        // P4 item 1's eighteenth unit (PLAN-p4-unit-18; the map's R59, M17 - its p3-grow-path gate lifted with that
+        // branch's merge): yarn_move moved to src/conv/yarn.hpp - the explicit state struct carries the two main()
+        // locals its [&] captured (the map's section 4), the references binding the same locals the capture had.
+        // The region's other three lambdas stay here: each names a type main() owns (Give / GpuStage / BSlot +
+        // GrowWait), which no header outside this file can name - src/conv/yarn.hpp's header note lists them.
+        const strata::conv::YarnState yarn_state{g, yarn_thr};
         // a conversation went (back) to plain: with no session left at YaRN, the YaRN rows go back to the budget
         auto yarn_trim = [&] {
             if (!yarn_rows || ss.rope_level) return;
@@ -19408,8 +19377,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::core::MtpDrafter* dr = batch_mtp ? slot_mtp[(size_t) b].get() : nullptr;
                 const std::string who = "slot " + std::to_string(b) + "'s reply";
                 std::string e;
-                if (!yarn_move(sx, dr != nullptr ? &dr->kv_state() : nullptr, sl.p, &sl.checks, who.c_str(), e,
-                               thw.empty() ? nullptr : thw.data())) {
+                if (!strata::conv::yarn_move(yarn_state, sx, dr != nullptr ? &dr->kv_state() : nullptr, sl.p,
+                                             &sl.checks, who.c_str(), e, thw.empty() ? nullptr : thw.data())) {
                     std::fprintf(stderr, "saguaro batch: %s\n", e.c_str());
                     why = "its move to YaRN failed";
                     sl.tainted = true;
@@ -23178,8 +23147,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                         for (size_t k = 0; k < n_st; ++k) sx.push_back(bslot_ss[k][(size_t) b].get());
                         if (j.yarn_mv) {
                             const std::string who = "slot " + std::to_string(b);
-                            if (!yarn_move(sx, dr != nullptr ? &dr->kv_state() : nullptr, j.resume, &bs[(size_t) b].checks,
-                                           who.c_str(), err))
+                            if (!strata::conv::yarn_move(yarn_state, sx, dr != nullptr ? &dr->kv_state() : nullptr,
+                                                         j.resume, &bs[(size_t) b].checks, who.c_str(), err))
                                 return false;
                         } else {
                             for (auto* u : sx) u->rope_level = j.yarn_to;
@@ -24003,8 +23972,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                             for (size_t k = 0; k < n_st; ++k) sx.push_back(bslot_ss[k][b].get());
                             if (jr.yarn_mv) {
                                 const std::string who = "slot " + std::to_string(b);
-                                ok = yarn_move(sx, dr != nullptr ? &dr->kv_state() : nullptr, jr.resume, &bs[b].checks,
-                                               who.c_str(), e2);
+                                ok = strata::conv::yarn_move(yarn_state, sx, dr != nullptr ? &dr->kv_state() : nullptr,
+                                                             jr.resume, &bs[b].checks, who.c_str(), e2);
                             } else {
                                 for (auto* u : sx) u->rope_level = jr.yarn_to;
                                 if (jr.yarn_to == 0) yarn_trim();
@@ -28943,8 +28912,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::vector<strata::core::SessionState*> sx{&ss};
                 for (auto& st : stages) sx.push_back(&st->ss);
                 const int32_t* thw = !mrope_identity && (int64_t) mrope_host.size() >= p * 3 ? mrope_host.data() : nullptr;
-                if (!yarn_move(sx, use_mtp ? &mtp.kv_state() : nullptr, p, &checks,
-                               thw != nullptr ? "the solo picture reply" : "the solo reply", e, thw))
+                if (!strata::conv::yarn_move(yarn_state, sx, use_mtp ? &mtp.kv_state() : nullptr, p, &checks,
+                                             thw != nullptr ? "the solo picture reply" : "the solo reply", e, thw))
                     return false;
                 conversations.limit_reuse(0);
                 turn_main.reset();
@@ -28962,8 +28931,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const int32_t* thw = !mrope_identity && (int64_t) mrope_host.size() >= read_from * 3 ? mrope_host.data() : nullptr;
                 if (read_from > 0 && ss.rope_level == 0 && want && (thw != nullptr || (req_imgs.empty() && live_imgs.empty()))) {
                     std::string ye;
-                    if (!yarn_move(sx, use_mtp ? &mtp.kv_state() : nullptr, read_from, &checks,
-                                   thw != nullptr ? "the solo picture conversation" : "the solo conversation", ye, thw)) {
+                    if (!strata::conv::yarn_move(yarn_state, sx, use_mtp ? &mtp.kv_state() : nullptr, read_from,
+                                                 &checks, thw != nullptr ? "the solo picture conversation" :
+                                                 "the solo conversation", ye, thw)) {
                         strata::platform::protocol_printf("ERR %s\n", ye.c_str());
                         return 1;
                     }
