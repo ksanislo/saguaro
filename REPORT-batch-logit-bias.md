@@ -141,3 +141,30 @@ See BLOCKED.md:
 - the CUDA ctest targets;
 - sampler_parity on the GPU;
 - the live list above on a CUDA card.
+
+## Bound raised
+
+The manager decided flag 1: the 1024 cap is gone (Ken: refuse only when nothing else can work). The slot's bias is dense, so it costs the same at any count. The 1024 lines above (decision 1, live test 8) are superseded by this section.
+
+- **New bound: one entry per vocabulary id.** Only a list longer than the vocabulary, or one that fails the existing parse rules (id outside the vocabulary, duplicate, bad value, every id banned), is refused, as "N entries for a vocabulary of V - at most one per token id (the request is refused, not truncated)". Nothing is truncated.
+  - Engine: `parse_slot_logit_bias` counts against `vocab`; `kSlotLogitBiasMax` is removed.
+  - Server: `slot_bias_error(n, vocab)` in serve/logit_bias.py; `SLOT_BIAS_MAX` and `StrataEngine.logit_bias_max` are removed. `Service.check_request` takes the vocabulary from its tokenizer, the same one it checks ids against, so a valid list cannot exceed it; the count check stays for clarity. The QFN driver's `validate_request` gets no vocabulary and does no count check.
+  - `test_the_bound_matches_the_engine` pins the two sides' check and wording.
+- **Length limits on the path for a 100K-entry list (~1.09 MB of BGEN line).** None truncates or refuses, so the list stays on the slot line; no side file or separate frame is needed.
+  - HTTP body: `body_limit()` is 256 MiB by default (`SAGUARO_MAX_BODY_MIB`). A 100K-entry JSON object is about 1.5 MB.
+  - Driver writer: `EngineClient.send` and `legacy_driver.send` write the line whole under the write lock, with no cap.
+  - Engine stdin reader: `getline_fd` in generate.cpp reads 4 KB chunks into an unbounded `std::string`. No fgets or line buffer is involved.
+  - Wire-3 codec: `MAX_FRAME` / `kMaxFrame` is 256 MiB, and that codec does not carry this text line yet anyway.
+- **Parse cost.**
+  - Engine: 2.3–5.4 ms per parse of a 100,000-entry ban over the 248,320 vocabulary (Release, M2 Max, two runs of slot_logit_bias_test).
+  - `adm_parse` now has a `want_bias` flag. The out-of-line scan, which re-parses already-taken lines whenever the queue changes, skips the key. Admission still parses it about 2–3 times, roughly 5–15 ms on the serve thread for each such request.
+  - Server, for the same list: `logit_bias_of` 48 ms, `engine_key` 91 ms (cached for repeats), `validate_request` 0.8 ms.
+- **Tests.**
+  - slot_logit_bias_test: n_vocab entries are taken; n_vocab + 1 and a duplicate are refused; the 100K parse is timed. Metal ctest 3/3.
+  - serve.test_batch_logit_bias: 10/10. This includes a 100,000-entry ban riding the BGEN line whole through the driver's real generate() against the fake engine, and every id once being taken by check_request.
+  - Serve modules re-run: test_lone_in_main 13, test_logprobs 19, test_priority 101, test_hy4_frontend 34 (3 skipped), test_inkling2_frontend 46 (1 skipped), test_vision_elastic 29, test_delete_qe_refusals 13, test_batch_admit_fallback 14, test_wire_codec 11, test_wire_replay 6 — all OK. test_server: 253 run, the same single macOS failure as before (`test_sse_sets_tcp_nodelay`).
+  - Wire tools: the 4 cpp tests are OK, and gen.py and record_replay.py `--check` are in sync (schema hash sha256:d467eb62...).
+  - Checks: gen_region_map rc 0, check_env_ban rc 0.
+  - The Metal build compiles and links.
+- **Live test 8, replaced:** a 100K-entry standing ban is answered, the banned ids never appear, and admission adds only milliseconds.
+- **Commits:** 732243ab9 (engine, test), abad47723 (server, tests, docs, wire).
