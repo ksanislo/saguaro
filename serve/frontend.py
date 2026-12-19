@@ -30,6 +30,7 @@ import jinja2
 import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
+from serve import glimmer_encoding
 from serve.response_schema import json_instruction, with_system_note
 
 
@@ -77,6 +78,12 @@ class ChatTemplate:
         # Inkling 2 (tools/ik2/chat_template.jinja): typed segments in place of tags, which InklingRewriter turns into
         # what OutputParser reads; reasoning_effort by its effort_map's names; tool call arguments must be objects
         self.inkling = "<|content_invoke_tool_json|>" in self.source and "effort_map" in self.source
+        # Muse Glimmer (tools/glimmer/chat_template.jinja, Meta's ATEM template): turns `<|start|>role[ to=..]
+        # <|message|>..<|eom|>|<|eot|>`, the assistant writing to self / commentary / user / a tool; tool calls in
+        # `<atem:function_calls>` blocks (AtemRewriter - serve/glimmer_encoding.py - turns them into what
+        # OutputParser reads); reasoning_effort low / medium / high / xhigh, the default xhigh and "thinking off"
+        # low (Q13, llama.cpp #35191)
+        self.glimmer = "<atem:function_calls>" in self.source and "reasoning_effort_map" in self.source
         # CYBER-FROST-3.8-PS (a Qwen3.8 template that sets enable_thinking = true itself): it opens <think> whatever it
         # is told.  Thinking off (a client's, or a forced tool call's) closes the block the way its Qwen base's template
         # writes thinking off - <think>\n\n</think>\n\n - so the prompt and the server's parser agree
@@ -251,6 +258,16 @@ class ChatTemplate:
                 kwargs["reasoning_effort"] = level
             return self.template.render(messages=inkling_messages(messages), tools=tools,
                                         add_generation_prompt=add_generation_prompt, **kwargs)
+        if self.glimmer:
+            # Q13: the default xhigh, agents may ask high, "thinking off" is low (#35191), medium as given - the
+            # level reaches the template by its own name (serve/glimmer_encoding.effort_for)
+            off = kwargs.pop("enable_thinking", True) is False
+            level = kwargs.pop("reasoning_effort", None)
+            level = name or level
+            kwargs.pop("thinking_mode", None)
+            kwargs["reasoning_effort"] = glimmer_encoding.effort_for(None if off else level)
+            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        **kwargs)
         if self.qwen4:
             kwargs = self._qwen4_kwargs(kwargs, name, add_generation_prompt)
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
@@ -637,9 +654,10 @@ def check_messages(req: dict, key: str = "messages") -> None:
 
 
 def openai_to_messages(req: dict, deepseek: bool = False,
-                       inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+                       inkling: bool = False, glimmer: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  inkling (ChatTemplate.inkling):
-    the tool call ids and a tool message's name do (its template names a tool result by them)."""
+    the tool call ids and a tool message's name do (its template names a tool result by them).  glimmer
+    (ChatTemplate.glimmer): the same - its template looks a result's tool up by the call's id when it has no name."""
     check_messages(req)
     if deepseek:
         from serve.ds41_encoding import _tool_name_for_encoding, tools_from_openai_format
@@ -702,9 +720,9 @@ def openai_to_messages(req: dict, deepseek: bool = False,
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
-        if inkling and role == "tool" and m.get("tool_call_id"):   # (Inkling 2 names a result by it)
+        if (inkling or glimmer) and role == "tool" and m.get("tool_call_id"):   # (the template names a result by it)
             out["tool_call_id"] = m["tool_call_id"]
-        if inkling and role == "tool" and m.get("name"):   # Inkling 2 writes the tool's name in a result's header
+        if (inkling or glimmer) and role == "tool" and m.get("name"):   # a tool message's own name: the header it is written with
             out["name"] = m["name"]
         if m.get("tool_calls"):
             calls = []
@@ -714,7 +732,7 @@ def openai_to_messages(req: dict, deepseek: bool = False,
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
-                if inkling and c.get("id"):
+                if (inkling or glimmer) and c.get("id"):
                     calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
@@ -744,8 +762,9 @@ def openai_to_messages(req: dict, deepseek: bool = False,
 
 
 def anthropic_to_messages(req: dict, deepseek: bool = False,
-                          inkling: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs).  inkling: as openai_to_messages."""
+                          inkling: bool = False, glimmer: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  inkling / glimmer: as
+    openai_to_messages (the ids and the result's name reach the template)."""
     check_messages(req)
     messages = []
     system = req.get("system")
@@ -777,12 +796,12 @@ def anthropic_to_messages(req: dict, deepseek: bool = False,
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
-                elif inkling and block.get("id"):
+                elif (inkling or glimmer) and block.get("id"):
                     call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
-                if inkling and block.get("tool_use_id"):
+                if (inkling or glimmer) and block.get("tool_use_id"):
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning:
             out = {"role": m["role"], "content": ("\n\n" if deepseek else "").join(text)}
@@ -1863,7 +1882,7 @@ class OutputParser:
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, inkling: bool = False, ernie: bool = False,
                  inkling_note: bool = False, quoted_think_end: bool = False, reject_tool_protocol: bool = False,
-                 call_marks: bool = False):
+                 call_marks: bool = False, glimmer: bool = False):
         self.state = "reasoning" if thinking else "content"
         # call_marks (Qwen4): a call opens and closes only at the marks the server writes for the model's call tokens
         # (CALL_MARK) - a <tool_call> written as text, prose about tool calling, stays text
@@ -1883,13 +1902,15 @@ class OutputParser:
         # DeepSeek-V4.1's tool calls, read as GLM's (DsmlRewriter); MiniMax-M3.1's the same way (MinimaxRewriter):
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
-            InklingRewriter(thinking, note=inkling_note) if inkling else ErnieRewriter(tools) if ernie else None
+            InklingRewriter(thinking, note=inkling_note) if inkling else ErnieRewriter(tools) if ernie else \
+            glimmer_encoding.AtemRewriter(tools) if glimmer else None
         # (Inkling 2: its typed segments, InklingRewriter - with its note segment when the template has one;
-        #  ERNIE-5.5: its think tags and invoke blocks, ErnieRewriter)
+        #  ERNIE-5.5: its think tags and invoke blocks, ErnieRewriter;
+        #  Muse Glimmer: its ATEM turns and <atem:function_calls> blocks, AtemRewriter)
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
-        self.schemas = {} if dsml or minimax or inkling or ernie else {t.get("name"): t for t in tools or []}
+        self.schemas = {} if dsml or minimax or inkling or ernie or glimmer else {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees

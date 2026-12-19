@@ -64,6 +64,10 @@ MODEL_DEFAULTS = {
     # top_p 0.95, top_k 20 (no min-p, no penalties); its chat template has one switch, enable_thinking, on unless a
     # request turns it off ("detailed thinking on" / "off" in the system turn) - "high" by name
     "ling": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"),
+    # Muse Glimmer 1.5 30B (saguaro-glimmer): meta-models/Muse-Glimmer-1.5-30B's generation_config.json -
+    # do_sample, temperature 1.0, top_p 0.95, top_k 64; the ATEM template's own default reasoning is xhigh
+    # (Q13: "thinking off" is low, never off)
+    "glimmer": ({"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "xhigh"),
 }
 IK2_MINI = "ik2-mini"
 
@@ -483,6 +487,8 @@ def family_of(cfg: dict) -> str:
         return "ling"
     if inst.get("family") == "minimax" or exe.startswith(("maya-mm3", "saguaro-mm3")):
         return "minimax"
+    if inst.get("family") == "glimmer" or exe.startswith(("maya-glimmer", "saguaro-glimmer")):   # (Muse Glimmer)
+        return "glimmer"
     if inst.get("family") in ("qfn", "qwen"):          # ("qwen": every config of the old path reads as QFN)
         return "qfn"
     args = cfg.get("args") or []
