@@ -67,11 +67,12 @@ while True:
             busy.add(where)
             max_new = int(f[1])
             print(f"BPLACE {where} new none", flush=True)
+            print(f"BQ {where} 1", flush=True)
             note(f"{f[0]} {where} {ids[0]} {len(ids)}")
         else:
             where, max_new = "main", int(f[1])
             note(f"{f[0]} {ids[0]} {len(ids)}")
-        if "main" in jobs or wait or where in jobs or (not b and jobs):
+        if "main" in jobs or any(w[1] == where for w in wait) or where in jobs or (not b and jobs):
             note("BROKEN: the engine is busy")
         j = {"p": len(ids), "n": 0, "max": max_new, "len": len(ids), "end": None}
         wait.append((time.time() + lag, where, j))
@@ -91,10 +92,7 @@ while True:
         _, where, j = w
         jobs[where] = j
         if where != "main":
-            print(f"T {5000 + j['p']}", flush=True)
-            j["p"] += 1; j["n"] += 1
-            print(f"DONE 1 {j['len']} 5.0 1.0 length 0 0 0", flush=True)
-            print(f"BADM {where} 1", flush=True)
+            print(f"BRA {where} 1 prompt={j['len']} reused=0 read_ms=5.0 wait_ms=0.0", flush=True)
     for where, j in list(jobs.items()):
         if j["end"] is None and j["n"] < j["max"]:
             say(where, j)

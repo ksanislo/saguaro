@@ -7,8 +7,8 @@ hash of the tokens: the argmax of hash(tokens) over the vocabulary, so every ans
 every start and on every machine, and no GPU is involved (ARCH 15's L1: the fake model's logits are a hash).
 
 The engine that answers with it is models/fake/saguaro_fake.py - the `saguaro-fake` stand-in that speaks the
-engine protocol (serve/qfn_engine.py's batch lines: BGEN / PP / RDONE / T / BT / DONE / BADM / BYIELD / YIELDED /
-BDONE) with these tokens, so the server tests run with no GPU.  ARCH's models/<family>/ lives in the engine
+engine protocol (serve/qfn_engine.py's batch lines: BGEN / BPLACE / BQ / BRP / BRA / BT / BDONE) with these
+tokens, so the server tests run with no GPU.  ARCH's models/<family>/ lives in the engine
 process next to the runtime; the stand-in is Python (the plan's "engine binary or Python stand-in"), so the
 declaration is too - and it moves with the family when the runtime split lands (P4/P7).
 """

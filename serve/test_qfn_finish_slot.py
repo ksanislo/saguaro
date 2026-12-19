@@ -10,9 +10,9 @@ stop_ids - so the answer ends with finish still "length" while the engine's own 
 set one, so the recorded finish_reason matches the engine's.
 
 The fake engine below speaks the batch protocol behind the real StrataEngine: a BGEN is answered with the
-admission's own token (T, the GEN-1 leg), its DONE (finish "length": the admission hit its 1), BADM 1 (the slot
-writes the rest), then the slot's window tokens (BT) and the BDONE.  --fin sets the slot's BDONE finish.  The
-tokens are ordinary bytes, never a stop, so the server's own checks never fire.  CPU only: no GPU, no real engine.
+placement (BPLACE, BQ 1) and the read's BRA, then the slot's window tokens (BT) and the BDONE - the slot's own
+word for how it ended.  --fin sets the slot's BDONE finish.  The tokens are ordinary bytes, never a stop, so the
+server's own checks never fire.  CPU only: no GPU, no real engine.
 """
 import sys
 import tempfile
@@ -67,13 +67,13 @@ while not quit_.is_set():
         line = ""
     if line and line.startswith("BGEN "):
         f = line.split()
+        ids = [int(x) for x in f[-1].split(",")]
         free = [b for b in range(slots) if b not in active]   # the engine places (PLAN-p5-conv-identity item 5)
         slot = free[0] if free else 0
         print(f"BPLACE {slot} new none", flush=True)
-        print("T 65", flush=True)                                  # the admission's own token (GEN 1): 'A', not a stop
-        print("DONE 1 8 5.0 10.0 length 0 0 0", flush=True)        # the GEN-1 leg hit its 1: finish "length"
-        active[slot] = [[66, 67, 68, 69, 70][:max(0, N - 1)], 1]   # the slot writes the rest (B..E), never a stop
-        print(f"BADM {slot} 1", flush=True)
+        print(f"BQ {slot} 1", flush=True)
+        print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=5.0 wait_ms=0.0", flush=True)
+        active[slot] = [[65, 66, 67, 68, 69, 70][:N], 0]       # the slot writes 'A'.. (N of them), never a stop
         continue
     if not line:
         window()

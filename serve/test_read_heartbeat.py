@@ -78,14 +78,6 @@ class DriverReadLive(unittest.TestCase):
         ctl = [x for x in (eng.lines.get_nowait() for _ in range(eng.lines.qsize())) if x]
         self.assertEqual([x[:4] for x in ctl], ["RHB ", "RHB "])
 
-    def test_rdone_ends_the_solo_heartbeat(self):
-        eng = pump_engine(["RHB rid=1 stage=read done=600 new=1142 reused=142491 pass=0/1 ms=11000",
-                           "RDONE rid=1 new=1142 ms=12000.0"])
-        self.assertIsNotNone(eng.read_live["solo"])
-        line = next(x for x in (eng.lines.get_nowait() for _ in range(eng.lines.qsize())) if x.startswith("RDONE"))
-        eng._rdone(line)                                 # (what the read's own loop does when the line reaches it)
-        self.assertIsNone(eng.read_live["solo"])         # RDONE carries the final figures: the beat is over
-
     def test_the_slot_line_goes_to_its_queue_and_bra_ends_it(self):
         eng = pump_engine([
             "RHB rid=0 stage=stage done=0 new=1142 reused=142491 pass=6/12 ms=6000 slot=7",
@@ -128,10 +120,6 @@ class DriverReadLive(unittest.TestCase):
         s = eng.read_live["solo"]
         self.assertEqual(s["rt"], 0.0)                   # nothing has been read yet
         self.assertIsNone(s["rate"])                     # (and there is no rate to freeze at)
-        # RDONE's finished figures carry it too: the exact read time is the clock minus the staging
-        eng = pump_engine([])
-        eng._rdone("RDONE rid=1 new=800 ms=5500.0 stage_ms=4000.0")
-        self.assertEqual(eng.read_done, (800, 1500.0))
 
     def test_a_split_read_solo_beats_are_a_belt(self):
         # U5b (PLAN-u5b-split-progress), a 4 x T4 layer split (ref/hb-4xT4.txt): every card's host point printed

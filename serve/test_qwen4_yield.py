@@ -1,8 +1,12 @@
-"""Qwen4: a long prompt read gives way to a much shorter request (BYIELD <slot> -> YIELDED <slot> <tokens>),
-so the short one is answered during the long read and the long read goes on from where it stopped.
+"""Qwen4: a long prompt read gives way to a much shorter request: the engine pauses the read at a chunk boundary
+while a shorter admission waits (its shorter-first: a queued prompt at most half the read's left goes first),
+answers the short one on its own slot, and the long read goes on from where it stopped - the same admission,
+nothing resent (PLAN-takeover-dead-code item 2: the give-way is the engine's own now, generate.cpp's
+adm_find_short / AdmEnd::paused; the driver's BYIELD / YIELDED give-way was the main-context word and a BGEN's
+read never takes a BYIELD - the engine drops it, generate.cpp's give_way).
 
-The real QFN driver (serve/qfn_engine.py) runs against a fake engine speaking the compiled engine's lines (PP per chunk with new_read=,
-RDONE, DONE cancel, BADM, BT, BDONE)."""
+The real QFN driver (serve/qfn_engine.py) runs against a fake engine speaking the compiled engine's lines (BPLACE /
+BQ, BRP read progress, BRA, BT / BDONE)."""
 import sys
 import tempfile
 import threading
@@ -20,83 +24,88 @@ slots = int(args[args.index("--batch") + 1])
 log = open(args[args.index("--log") + 1], "a")
 def note(s):
     log.write(s + "\n"); log.flush()
-lines, yield_to = queue.Queue(), [None]
+adm_q, lines = queue.Queue(), queue.Queue()
 def reader():
     for l in sys.stdin:
         l = l.strip()
-        if l.startswith("BYIELD "):
-            yield_to[0] = int(l.split()[1])
+        if l.startswith(("BGEN ", "BGENI ")):
+            adm_q.put(l)                       # an admission waits here: a read in progress looks for a shorter one
         elif l not in ("STOP",) and not l.startswith("BSTOP"):
             lines.put(l)
     lines.put("QUIT")
 threading.Thread(target=reader, daemon=True).start()
-print(f"INFO batch_slots={slots} slot_cache=1 layer_pause=1", flush=True)
+print(f"INFO batch_slots={slots} slot_cache=1 layer_pause=1 slot_admit=1", flush=True)
 print("INFO context=262144 kv=int8 kv_resident=0 kv_bytes_token=15360 mtp=0 turbo=0 engine=0.1.49.2", flush=True)
 print("READY 262144 stop pause keepread", flush=True)
-held = {}                                    # session -> the prompt prefix it holds
+held = {}                                    # slot -> the prompt prefix it holds
 busy = set()                                 # the engine's own view of its occupied slots (BDONE frees them)
 REPLY = [11, 12, 257]
 CH = 128
-while True:
-    line = lines.get()
-    if line == "QUIT":
-        break
+def admit(line):
+    """One admission on the engine's lines: the engine places the request, the read goes in chunks - pausing at a
+    chunk boundary for a shorter queued admission (the engine's shorter-first, adm_find_short), which is answered
+    in full first - and the read then goes on from where it stopped, in this same admission."""
     f = line.split()
     ids = [int(x) for x in f[-1].split(",")]
-    adm = f[0] == "BGEN"
-    s = 0
-    if adm:
-        # the engine places (PLAN-p5-conv-identity item 5, D-003): the slot whose held prefix matches the prompt
-        # wins - its table remembers the conversation - else the first free slot
-        best, best_len = None, -1
-        for b in range(slots):
-            h = held.get(b)
-            if h and h == ids[:len(h)] and len(h) > best_len:
-                best, best_len = b, len(h)
-        if best is not None:
-            s = best
-        else:
-            free = [b for b in range(slots) if b not in busy]
-            s = free[0] if free else 0
-        busy.add(s)
-        print(f"BPLACE {s} new none", flush=True)
+    # the engine places (PLAN-p5-conv-identity item 5, D-003): the slot whose held prefix matches the prompt
+    # wins - its table remembers the conversation - else the first free slot
+    best, best_len = None, -1
+    for b in range(slots):
+        h = held.get(b)
+        if h and h == ids[:len(h)] and len(h) > best_len:
+            best, best_len = b, len(h)
+    if best is not None:
+        s = best
+    else:
+        free = [b for b in range(slots) if b not in busy]
+        s = free[0] if free else 0
+    busy.add(s)
     reuse = max((len(h) for h in held.values() if h == ids[:len(h)]), default=0)
     note(f"{f[0]} {s} {len(ids)} reused={reuse}")
-    print(f"INFO ctx_source={'gpu' if reuse else 'none'} ctx_reused={reuse} ctx_prompt={len(ids)}", flush=True)
-    print(f"RESUME {reuse}", flush=True)
-    fresh, got, t0, yielded = len(ids) - reuse, 0, time.time(), None
-    yield_to[0] = None
+    print(f"BPLACE {s} new none", flush=True)
+    print(f"BQ {s} 1", flush=True)
+    fresh, got, t0 = len(ids) - reuse, 0, time.time()
     while got < fresh:
-        got = min(fresh, got + CH)
         time.sleep(0.03)
+        while True:                          # a queued admission at most half the read's left goes first: this
+            try:                             #  read pauses at the chunk boundary and goes on from its slot after it
+                head = adm_q.queue[0]
+            except IndexError:
+                break
+            hids = [int(x) for x in head.split()[-1].split(",")]
+            if len(hids) * 2 > fresh - got:
+                break
+            adm_q.get_nowait()
+            note(f"PAUSED {s} {got}")
+            admit(head)
+            note(f"RESUMED {s} {got}")       # (nothing re-read: the read goes on from where it stopped)
+            continue
+        got = min(fresh, got + CH)
         ms = (time.time() - t0) * 1000
-        print(f"PP {got} {fresh} {ms:.0f} {got / max(ms, 1e-3) * 1000:.1f} new_read={got} read_ms={ms:.1f} rid=0", flush=True)
-        ys = yield_to[0]
-        yield_to[0] = None
-        if ys is not None and got < fresh and fresh - got > CH:
-            yielded = ys
-            break
-    held[yielded if yielded is not None else s] = ids[:reuse + got]
-    print(f"RDONE rid=0 new={got} ms={(time.time() - t0) * 1000:.1f}", flush=True)
-    if yielded is not None:
-        note(f"YIELDED {yielded} {reuse + got}")
-        print(f"YIELDED {yielded} {reuse + got}", flush=True)
-        print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 {reuse} 0 0 0 0 0.0 {got} 0", flush=True)
-        if adm:
-            print(f"BADM {s} 0", flush=True)
-        continue
-    if not adm:
-        for t in REPLY:
-            print(f"T {t}", flush=True)
-        print(f"DONE {len(REPLY)} {len(ids)} 5.0 1.0 stop 0 0 {reuse} 0 0 0 0 0.0 {got} 0", flush=True)
-        continue
-    print(f"T {REPLY[0]}", flush=True)
-    print(f"DONE 1 {len(ids)} 5.0 1.0 length 0 0 {reuse} 0 0 0 0 0.0 {got} 0", flush=True)
-    print(f"BADM {s} 1", flush=True)
-    for t in REPLY[1:]:
+        print(f"BRP {s} {got} {fresh} {ms:.0f} {got / max(ms, 1e-3) * 1000:.1f}", flush=True)
+    held[s] = ids                            # the slot holds the prompt it read
+    ms = (time.time() - t0) * 1000
+    print(f"BRA {s} 1 prompt={len(ids)} reused={reuse} read_ms={ms:.1f} wait_ms=0.0", flush=True)
+    for t in REPLY:
+        time.sleep(0.01)
         print(f"BT {s} {t}", flush=True)
     print(f"BDONE {s} {len(REPLY)} stop 1.0", flush=True)
     busy.discard(s)
+while True:
+    try:
+        line = adm_q.get_nowait()
+    except queue.Empty:
+        try:
+            line = lines.get(timeout=0.05)
+        except queue.Empty:
+            continue
+    if line == "QUIT":
+        break
+    f = line.split()
+    if f[0] in ("BGEN", "BGENI"):
+        admit(line)
+    # (anything else - a BYIELD above all, which a batched read never takes: the engine drops it - is not
+    #  an admission and stands)
 '''
 
 
@@ -127,7 +136,7 @@ class Qwen4GivesWay(unittest.TestCase):
         a = threading.Thread(target=ask, args=("long", long_ids))
         a.start()
         deadline = time.monotonic() + 10
-        while not (self.log.exists() and "GEN 0 12800" in self.log.read_text()) and time.monotonic() < deadline:
+        while not (self.log.exists() and "BGEN 0 12800" in self.log.read_text()) and time.monotonic() < deadline:
             time.sleep(0.01)
         time.sleep(0.3)                                       # the long read is under way
         b = threading.Thread(target=ask, args=("short", short_ids))
@@ -138,12 +147,17 @@ class Qwen4GivesWay(unittest.TestCase):
         self.assertEqual(done["short"][1], [11, 12, 257])
         self.assertLess(done["short"][0], done["long"][0])    # answered during the long read
         log = self.log.read_text().splitlines()
-        y = [ln for ln in log if ln.startswith("YIELDED")]
-        self.assertEqual(len(y), 1, log)
+        y = [ln for ln in log if ln.startswith("PAUSED")]
+        self.assertEqual(len(y), 1, log)                      # the long read gave way once, mid-read
         slot, at = int(y[0].split()[1]), int(y[0].split()[2])
-        resend = [ln for ln in log if ln.startswith(f"BGEN {slot} 12800")]
-        self.assertTrue(resend, log)
-        self.assertEqual(int(resend[-1].split("reused=")[1]), at)   # it went on where it gave way, nothing re-read
+        self.assertTrue(0 < at < 12800, log)
+        # (PLAN-takeover-dead-code item 2: the give-way is the engine's own now - it pauses the read at the chunk
+        #  boundary, answers the shorter one and goes on from its slot after it, so the driver resends nothing:
+        #  the log holds this prompt's single BGEN (read from 0, the whole read) and the resume stands at the
+        #  pause - it went on where it gave way, nothing re-read)
+        self.assertEqual([ln for ln in log if ln.startswith("RESUMED")], [f"RESUMED {slot} {at}"], log)
+        self.assertEqual([ln for ln in log if ln.startswith(f"BGEN {slot} 12800")],
+                         [f"BGEN {slot} 12800 reused=0"], log)
 
 
     def test_the_engine_speaks_it(self):

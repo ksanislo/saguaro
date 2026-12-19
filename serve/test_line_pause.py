@@ -18,8 +18,8 @@ is pinned:
   * the pause facts reach /metrics (saguaro_pause_seconds_total{cause}, saguaro_paused_bytes{cause}; MEM-9's
     cause/bytes/length, OBS-1 keeping the Monitor page clean).
 
-CPU only, against fake engines speaking the compiled engine's lines (BGEN admission, PP/RDONE, T/DONE/BADM,
-BT/BDONE; the SAGUARO_SLOT_ADMIT shape BQ/BRA where the admission wait is exercised).  No GPU, no engine build.
+CPU only, against fake engines speaking the compiled engine's lines (BGEN admission, BPLACE/BQ, the read's
+BRA, BT/BDONE; the pause lines BPAUSE/BWAIT/BRESUME where the waits are exercised).  No GPU, no engine build.
 The engine half of the protocol - when the engine prints these lines - is p3-pause-engine's.
 
     python -m unittest serve.test_line_pause -v
@@ -47,8 +47,9 @@ MAX_NEW = 8
 REPLY = [11, 12, 300, 301]          # the batch fakes' answer: a pause after its second BT token
 REPLY_CANCEL = [11, 12]             # the cancel fake's: the pause ends it after these
 
-# A batch admission answered in its slot (T + DONE + BADM 1 on the control lines, then the slot's own BT
-# lines), the conversation paused mid-answer: BPAUSE, a BWAIT heartbeat of the still-pending wait, BRESUME.
+# A batch admission queued on its slot (BPLACE + BQ, the read silent, then BRA 1 and the slot's own BT
+# lines - PLAN-takeover-dead-code item 2: no control-line PP/RDONE/T/DONE/BADM), the conversation paused
+# mid-answer: BPAUSE, a BWAIT heartbeat of the still-pending wait, BRESUME.
 FAKE_PAUSE = r'''import sys, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1])
@@ -75,18 +76,14 @@ while True:
         continue
     slot, ids = 0, [int(x) for x in f[-1].split(",")]   # (PLAN-p5-conv-identity: the engine places - BGEN names no slot)
     print(f"BPLACE {slot} new none", flush=True)
-    note(f"BGEN {slot} {ids[0]}")
+    print(f"BQ {slot} 1", flush=True)            # (PLAN-takeover-dead-code item 2: the request is queued - its
+    note(f"BGEN {slot} {ids[0]}")                #  read runs on the slot's own lines)
     got = 0
-    while got < len(ids):                        # the read, in chunks (PP per chunk, RDONE at its end)
+    while got < len(ids):                        # the read, in chunks (silent: the read's own answer is the BRA)
         got = min(len(ids), got + 128)
         time.sleep(0.01)
-        print(f"PP {got} {len(ids)} 40.0 100.0 new_read={got} read_ms=40.0 rid=0", flush=True)
-    print(f"RDONE rid=0 new={got} ms=40.0", flush=True)
-    print(f"T {REPLY[made]}", flush=True)        # the admission's first token, on the control lines
-    made += 1
-    print(f"DONE 1 {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 {got} 0", flush=True)
-    print(f"BADM {slot} 1", flush=True)
-    want = max(min(int(f[1]) - 1, len(REPLY) - made), 0)
+    print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=40.0 wait_ms=0.0", flush=True)
+    want = max(min(int(f[1]), len(REPLY) - made), 0)
     for i in range(want):                        # the slot's own tokens; a pause in the middle of them
         time.sleep(0.02)
         print(f"BT {slot} {REPLY[made]}", flush=True)
@@ -174,17 +171,16 @@ while True:
         continue
     slot, ids = 0, [int(x) for x in f[-1].split(",")]   # (PLAN-p5-conv-identity: the engine places - BGEN names no slot)
     print(f"BPLACE {slot} new none", flush=True)
+    print(f"BQ {slot} 1", flush=True)            # (PLAN-takeover-dead-code item 2: the read runs on the slot's lines)
     note(f"BGEN {slot} {ids[0]}")
     got = 0
-    while got < len(ids):
+    while got < len(ids):                        # the read, in chunks (silent: the read's own answer is the BRA)
         got = min(len(ids), got + 128)
         time.sleep(0.01)
-        print(f"PP {got} {len(ids)} 40.0 100.0 new_read={got} read_ms=40.0 rid=0", flush=True)
-    print(f"RDONE rid=0 new={got} ms=40.0", flush=True)
-    print(f"T {REPLY[0]}", flush=True)
+    print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=40.0 wait_ms=0.0", flush=True)
+    time.sleep(0.02)
+    print(f"BT {slot} {REPLY[0]}", flush=True)
     made += 1
-    print(f"DONE 1 {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 {got} 0", flush=True)
-    print(f"BADM {slot} 1", flush=True)
     time.sleep(0.02)
     print(f"BT {slot} {REPLY[1]}", flush=True)
     made += 1

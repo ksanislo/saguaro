@@ -9,8 +9,9 @@ the setup prices the give-way room at load (step 5: a card configured with 1M co
 configured with - decided at setup, never mid-conversation).
 
 The properties below, CPU-only (a fake engine speaking the compiled engine's lines, plus the two sources pinned):
-  * the solo -> batch hand-over: a request reads on the control lines, makes its first token, and the slot decodes
-    the rest (BADM <slot> 1, then the slot's BT lines and its own BDONE) - the answer completes, every token counted;
+  * the admission in its slot: a request is queued on its slot's lines (BPLACE + BQ, the read silent, BRA 1 -
+    PLAN-takeover-dead-code item 2: no control-line PP/RDONE/T/DONE/BADM), the slot decodes on its own BT lines
+    and its own BDONE - the answer completes, every token counted;
   * the 164K case's shape at driver level (Paul's rig: one card, no "parallel", --batch 1, a 1M-context engine):
     the conversation completes; and a first admission the card refuses while another request runs goes on in the
     slot on the retry once that request's memory is coming back - no permanent refusal while the engine can give;
@@ -78,41 +79,32 @@ while True:
     slot = free[0] if free else 0
     busy.add(slot)
     print(f"BPLACE {slot} new none", flush=True)
-    log.write(f"BGEN {slot} {len(ids)}\n")
+    print(f"BQ {slot} 1", flush=True)            # (PLAN-takeover-dead-code item 2: the request is queued - its
+    log.write(f"BGEN {slot} {len(ids)}\n")       #  read runs on the slot's own lines)
     log.flush()
-    got, t0 = 0, time.time()
-    while got < len(ids):                       # the read, in chunks (the retry's re-read reads nothing new)
-        got = min(len(ids), got + CH)
+    got = 0
+    while got < len(ids):                       # the read, in chunks (silent: the read's own answer is the BRA;
+        got = min(len(ids), got + CH)           #  the retry's re-read reads nothing new)
         time.sleep(0.005)
-        ms = (time.time() - t0) * 1000
-        print(f"PP {got} {len(ids)} {ms:.0f} {got / max(ms, 1e-3) * 1000:.1f} new_read={got} "
-              f"read_ms={ms:.1f} rid=0", flush=True)
-    print(f"RDONE rid=0 new={got} ms={(time.time() - t0) * 1000:.1f}", flush=True)
     tries += 1
     made = 0                                    # the tokens THIS leg makes
     resume = prev is not None and len(ids) >= len(prev) and ids[:len(prev)] == prev
     want = len(REPLY) - sent if resume else len(REPLY)
     if refuse_first and tries == 1 and not resume:
         # the card's first word on this conversation: the budget refused it (the engine's new tail says what the
-        # give-way had done - the driver classifies on the marker alone, field 3 of BADM)
-        print(f"T {REPLY[nt % 3]}", flush=True)
-        nt, made, sent, prev = nt + 1, 1, 1, ids
-        print(f"DONE {made} {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 {got} 0", flush=True)
-        print(f"BADM {slot} 0 solo", flush=True)
-        busy.discard(slot)                 # (the refusal read nothing in: the engine's slot is free again)
+        # give-way had done - the driver classifies on the marker alone, field 3 of BRA)
+        print(f"BRA {slot} 0 solo", flush=True)
+        prev = ids                              # (the refusal read nothing in and made no token: the retry
+        busy.discard(slot)                      #  answers the whole conversation)
         continue
     if want <= 0:                               # (the conversation already has its tokens: nothing more to make)
-        print(f"DONE 0 {len(ids)} 5.0 0.0 stop 0 0 0 0 0 0 0 0.0 {got} 0", flush=True)
-        print(f"BADM {slot} 1", flush=True)
+        print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=1.0 wait_ms=0.0", flush=True)
         print(f"BDONE {slot} 0 stop 1.0", flush=True)
         busy.discard(slot)
         continue
-    # the admission goes on in the slot: its first token on the control lines, then the slot's own BT lines
-    print(f"T {REPLY[nt % 3]}", flush=True)
-    nt, made = nt + 1, 1
-    print(f"DONE {made} {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 {got} 0", flush=True)
-    print(f"BADM {slot} 1", flush=True)
-    for _ in range(want - 1):
+    # the admission goes on in the slot: its tokens ride the slot's own BT lines
+    print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=1.0 wait_ms=0.0", flush=True)
+    for _ in range(want):
         time.sleep(0.01)
         print(f"BT {slot} {REPLY[nt % 3]}", flush=True)
         nt, made = nt + 1, made + 1
@@ -127,7 +119,7 @@ REPLY = [11, 12, 257]
 
 
 class Handover(unittest.TestCase):
-    """The driver against the fake engine: the solo -> batch hand-over and the refusals around it."""
+    """The driver against the fake engine: the admission in the slot and the refusals around it."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -178,10 +170,10 @@ class Handover(unittest.TestCase):
         return out, last, said.getvalue(), raised, busy
 
     def test_the_solo_to_batch_handover_completes_the_answer(self):
-        """Paul's shape's happy path: the request reads on the control lines (the solo session's read), makes its
-        first token there, and the slot takes the conversation (BADM <slot> 1) and decodes the rest on its own
-        lines - the answer COMPLETES (not its first token with finish length, the 1.3.4/1.3.9 bug's shape), its
-        end the slot's own (stop), every token counted, and the slot is free after."""
+        """Paul's shape's happy path: the request is queued on its slot's lines (BPLACE + BQ), its read runs there
+        silently and the slot takes the conversation at BRA 1, decoding the rest on its own lines - the answer
+        COMPLETES (not its first token with finish length, the 1.3.4/1.3.9 bug's shape), its end the slot's own
+        (stop), every token counted, and the slot is free after."""
         out, last, said, raised, busy = self.run_request()
         self.assertIsNone(raised)
         self.assertEqual(out, REPLY)

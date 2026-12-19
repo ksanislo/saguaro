@@ -1,9 +1,11 @@
 """serve/test_qfn_read_beats.py - Qwen4: the live prompt-read rate while a read runs.  A chunk is 4096 tokens on a split (seconds of work):
-the engine reports the read between its PP lines with RHB beats (`RHB rid=0 stage=read done= new= reused= pass=i/n
-ms= stage_ms=0 pos0= chunk=`, QFN's heartbeat format), so the Monitor's row, /metrics' live.prefill_tok_s and the
-server's "reading the prompt" log line carry a rate during the read - not 0 / nothing until the first chunk ends.
+the engine reports the read between its chunks with RHB beats (`RHB rid=0 stage=read done= new= reused= pass=i/n
+ms= stage_ms=0 pos0= chunk= slot=`, QFN's heartbeat format) and BRP lines on the slot's own lines, so the Monitor's
+row, /metrics' live.prefill_tok_s and the server's "reading the prompt" log line carry a rate during the read -
+not 0 / nothing until the first chunk ends.
 
-The real QFN driver + the real Service, against a fake engine speaking the compiled engine's lines (BGEN admission, RHB, PP, RDONE)."""
+The real QFN driver + the real Service, against a fake engine speaking the compiled engine's lines (BGEN admission,
+BPLACE / BQ, RHB, BRP, BRA, BT / BDONE)."""
 import contextlib
 import io
 import json
@@ -36,7 +38,7 @@ def reader():
         lines.put(l)
     lines.put("QUIT")
 threading.Thread(target=reader, daemon=True).start()
-print(f"INFO batch_slots={slots} slot_cache=1 layer_pause=1", flush=True)
+print(f"INFO batch_slots={slots} slot_cache=1 layer_pause=1 slot_admit=1", flush=True)
 print("INFO context=262144 kv=int8 kv_resident=0 kv_bytes_token=15360 mtp=0 turbo=0 engine=0.1.49.2", flush=True)
 print("READY 262144 stop pause keepread", flush=True)
 busy = set()          # the engine's own view of its occupied slots (PLAN-p5-conv-identity: the engine places)
@@ -45,18 +47,19 @@ while True:
     if line == "QUIT":
         break
     f = line.split()
-    if not f or f[0] not in ("BGEN", "GEN"):
+    if not f or f[0] not in ("BGEN", "BGENI"):
         continue
     ids = [int(x) for x in f[-1].split(",")]
-    adm = f[0] == "BGEN"
-    s = 0
-    if adm:                       # (the BGEN names no slot any more: the engine places - PLAN-p5-conv-identity)
-        free = [b for b in range(slots) if b not in busy]
-        s = free[0] if free else 0
-        busy.add(s)
-        print(f"BPLACE {s} new none", flush=True)
+    # the engine places (PLAN-p5-conv-identity item 5, D-003): BPLACE goes out before the read and BQ 1 is the
+    # control line's only normal answer - the read then runs on the slot's own lines (PLAN-takeover-dead-code
+    # item 2: the control-line PP/RDONE read and the BADM hand-off are gone)
+    free = [b for b in range(slots) if b not in busy]
+    s = free[0] if free else 0
+    busy.add(s)
     print(f"INFO ctx_source=none ctx_reused=0 ctx_prompt={len(ids)}", flush=True)
     print("RESUME 0", flush=True)
+    print(f"BPLACE {s} new none", flush=True)
+    print(f"BQ {s} 1", flush=True)
     fresh, got, t0 = len(ids), 0, time.time()
     while got < fresh:
         T = min(CH, fresh - got)
@@ -64,19 +67,15 @@ while True:
             time.sleep(CHUNK_S / 7)
             ms = (time.time() - t0) * 1000
             print(f"RHB rid=0 stage=read done={got} new={fresh} reused=0 pass={i * LAYERS // 7}/{LAYERS} ms={ms:.0f} "
-                  f"stage_ms=0 pos0={got} chunk={T}", flush=True)
+                  f"stage_ms=0 pos0={got} chunk={T} slot={s}", flush=True)
         time.sleep(CHUNK_S / 7)
         got += T
         ms = (time.time() - t0) * 1000
-        print(f"PP {got} {fresh} {ms:.0f} {got / max(ms, 1e-3) * 1000:.1f} new_read={got} read_ms={ms:.1f} rid=0", flush=True)
-    print(f"RDONE rid=0 new={got} ms={(time.time() - t0) * 1000:.1f}", flush=True)
-    if not adm:
-        print("T 11", flush=True)
-        print(f"DONE 1 {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 {got} 0", flush=True)
-        continue
-    print("T 11", flush=True)
-    print(f"DONE 1 {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 {got} 0", flush=True)
-    print(f"BADM {s} 0", flush=True)
+        print(f"BRP {s} {got} {fresh} {ms:.0f} {got / max(ms, 1e-3) * 1000:.1f} new_read={got} read_ms={ms:.1f}", flush=True)
+    ms = (time.time() - t0) * 1000
+    print(f"BRA {s} 1 prompt={len(ids)} reused=0 read_ms={ms:.1f} wait_ms=0.0", flush=True)
+    print(f"BT {s} 11", flush=True)
+    print(f"BDONE {s} 1 stop 1.0", flush=True)
     busy.discard(s)
 '''
 

@@ -7,16 +7,17 @@ What the stand-in owes the server, and what these pin:
     loads like any engine;
   * a request is answered with the fake model's tokens (models/fake: logits = hash(tokens)) - the same tokens the
     model declares, so a test can pin them without a card;
-  * an admission refused once is waited out and ANSWERED on the retry (BADM 0 solo -> the engine's own give
+  * an admission refused once is waited out and ANSWERED on the retry (BRA 0 solo -> the engine's own give
     completes within NO_ROOM_WAIT_S, a slot is tried again - paul-kv-giveway-164k-2's RCA item C: a conversation
     within the context is not failed for one refusal);
   * a card that can NEVER hold the prompt's K/V - the need past everything the card can free (the capacity rule
     itself, not just the knob) - ends the request with the clear error carrying the numbers within seconds, not a
     wait for ever (wait-forever-refusal: the int-14a hang's shape - the 1.3.10 driver retried such a refusal for
     ever, 319 identical retries in ref/fake-requests.log);
-  * a long prompt read gives way to a waiting shorter request (BYIELD -> YIELDED), and the read goes on from where
-    it stopped - the give-way's shape on the fakes (the plan's item 1: what serve/ and the QFN admission/give-way
-    path need).
+  * a long prompt read gives way to a shorter queued admission within its own admission (the engine's give-way:
+    PAUSED/RESUMED in its log - nothing is answered YIELDED and the driver resends nothing, PLAN-takeover-dead-code
+    item 2), and the read goes on from where it stopped - the give-way's shape on the fakes (the plan's item 1:
+    what serve/ and the QFN admission/give-way path need).
 
     python -m unittest serve.test_saguaro_fake -v
 """
@@ -162,13 +163,19 @@ class SaguaroFakeTest(unittest.TestCase):
         self.assertEqual(done["short"][1], MF.answer_tokens(short_ids, 8))
         self.assertLess(done["short"][0], done["long"][0], "the short one was answered during the long read")
         log = self.log.read_text(encoding="utf-8").splitlines()
-        y = [ln for ln in log if ln.startswith("YIELDED")]
+        # the engine's own give-way (PLAN-takeover-dead-code item 2: the read gives way within its own admission -
+        # nothing is answered YIELDED, the driver resends nothing): PAUSED at the chunk boundary, the shorter
+        # admission served within the pause, RESUMED at the same token - and the long read's one BGEN note.
+        y = [ln for ln in log if ln.startswith("PAUSED")]
         self.assertEqual(len(y), 1, log)
         slot, at = int(y[0].split()[1]), int(y[0].split()[2])
-        resend = [ln for ln in log if ln.startswith(f"BGEN {slot} 4000")]
-        self.assertTrue(resend, log)
-        self.assertEqual(int(resend[-1].split("reused=")[1]), at,
-                         "it went on where it gave way, nothing re-read")
+        self.assertGreater(at, 0)
+        self.assertLess(at, 4000)
+        r = [ln for ln in log if ln.startswith("RESUMED")]
+        self.assertEqual(len(r), 1, log)
+        self.assertEqual(int(r[0].split()[2]), at, "it went on where it gave way, nothing re-read")
+        bg = [ln for ln in log if ln.startswith(f"BGEN {slot} 4000")]
+        self.assertEqual(len(bg), 1, log)                   # (the driver resends nothing: one admission)
 
 
 if __name__ == "__main__":

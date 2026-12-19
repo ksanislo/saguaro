@@ -61,16 +61,13 @@ def starts(ids, pre):
 
 def answer(ids, slot):
     global slot_ids
-    print(f"PP {len(ids)} {len(ids)} 5 100.0 new_read={len(ids)} read_ms=5.0 rid=0", flush=True)
-    print(f"RDONE rid=0 new={len(ids)} ms=5.0", flush=True)
-    print(f"T {THINK[0]}", flush=True)
-    print(f"DONE 1 {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 {len(ids)} 0", flush=True)
-    print(f"BADM {slot} 1", flush=True)
-    for t in THINK[1:]:
+    print(f"BQ {slot} 1", flush=True)
+    print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=5.0 wait_ms=0.0", flush=True)
+    for t in THINK:
         time.sleep(0.005)
         print(f"BT {slot} {t}", flush=True)
     print(f"BDONE {slot} {len(THINK)} length 1.0", flush=True)
-    slot_ids = list(ids) + THINK              # the solo window rests at the hand-off: the slot is the only owner
+    slot_ids = list(ids) + THINK              # the read rests in the slot: the slot is the only owner
     log.write("batch: slot %d keeps its %d tokens, trimmed to %d cells on CUDA0: its K/V residency starts over\n"
               % (slot, len(slot_ids), len(slot_ids) + 4))
     log.flush()

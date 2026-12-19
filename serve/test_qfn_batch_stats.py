@@ -16,9 +16,10 @@ from unittest import mock
 
 from serve.qfn_engine import StrataEngine
 
-# The fake batch engine: INFO/READY, a STAT line at the start, BGEN answered with the admission (T, DONE, BADM 1)
-# and three window tokens - a STAT line and a BT each - then BDONE with the slot's stats tail (40 hits / 50 lookups,
-# 3 drafts kept of 6).  --old: BDONE without the tail (an engine before the fields).
+# The fake batch engine: INFO/READY, a STAT line at the start, BGEN answered with the placement (BPLACE, BQ 1) and
+# the read's BRA, then the tokens - the first a bare BT, the next three a STAT line and a BT each - then BDONE with
+# the slot's stats tail (40 hits / 50 lookups, 3 drafts kept of 6).  --old: BDONE without the tail (an engine before
+# the fields).
 FAKE_BATCH_STATS = r'''import queue, sys, threading, time
 old = "--old" in sys.argv
 slots = int(sys.argv[sys.argv.index("--batch") + 1])
@@ -47,12 +48,12 @@ while not quit_.is_set():
         free = [b for b in range(slots) if b not in busy]
         slot = free[0] if free else 0
         busy.add(slot)
-        print(f"BPLACE {slot} new none", flush=True)
         ids = [int(x) for x in f[-1].split(",")]
         toks = [(i + 1000) % 256 for i in ids[:max_new]]
-        print(f"T {toks[0]}", flush=True)
-        print(f"DONE 1 {len(ids)} 2.0 1.0 length 1 2 0 5 9", flush=True)
-        print(f"BADM {slot} 1", flush=True)
+        print(f"BPLACE {slot} new none", flush=True)
+        print(f"BQ {slot} 1", flush=True)
+        print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=2.0 wait_ms=0.0", flush=True)
+        print(f"BT {slot} {toks[0]}", flush=True)
         for k, t in enumerate(toks[1:4]):
             time.sleep(0.05)
             print(f"STAT tok_s=12.00 ms_tok=83.33 vram_hit=0.9100 draft_acc={k + 1} draft_off={2 * (k + 1)} active=1",
@@ -201,9 +202,8 @@ class FakeBatchEngineOld(unittest.TestCase):
         self.assertEqual(toks, [41, 42, 43, 44])
         last = self.engine.last
         self.assertEqual(last["finish"], "stop")
-        self.assertEqual(last["generated"], 4)                      # BDONE's count still replaces the DONE's
-        self.assertEqual((last["hits"], last["lookups"]), (5, 9))   # the admission DONE's, untouched
-        self.assertEqual((last["drafts_accepted"], last["drafts_offered"]), (1, 2))   # the DONE's as well
+        self.assertEqual(last["generated"], 4)                      # BDONE's count replaces the admission's 0
+        self.assertEqual(last["prompt_tokens"], 5)                  # the admission's (BRA's) figures, untouched
 
 
 if __name__ == "__main__":
