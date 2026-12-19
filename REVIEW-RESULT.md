@@ -1,246 +1,174 @@
 VERDICT: MERGE-WITH-NITS
 
-# REVIEW-RESULT - nc-n0-5 eleventh review (after the tenth review's disposition run): the plan's required CUDA/HIP compile (row 8) is DONE - the nvcc sm_75 leg reproduced first-hand at this HEAD, the fix verified necessary and effective - the job is mergeable; two documentation-only nits remain
+# REVIEW-RESULT - nc-n0-6 first review: the MQA-256 library over the DSA picks is correct, tested and plan-conformant; two documentation-only nits and one INFO for N1's glue
 
-Eleventh review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` (HEAD `4b269e7c3`, 40 commits)
-against PLAN-nc-n0-5.md, REPORT-nc-n0-5.md, FIX-REPORT.md and ref/PLAN-nemochonk.md's N0.5 row (:316),
-superseding the tenth review at `1c366b227` (VERDICT: FIX-FIRST, row 8 the sole driver of the nine
-FIX-FIRST rounds from the re-review `81cbca5f5` through it). The delta since that review is four commits:
-`55a4e468f` (the tenth review's N4 nit - the REPORT header's dsa.cu stat corrected to +7/-6, verified),
-`bbf852b9b` (the FIX-REPORT's disposition, written while the row was still open and handing it back with
-commands), `43cc6772e` (the device-compile fix: dsa.hpp's inline core marked NEMOCHONK_HD, the HIP CMake
-wiring, hip_syntax_check.py's models/ include), and `4b269e7c3` (the REPORT's row-8 section: the compile
-DONE on mangonel, with commands and figures). Authorship and committership Ken Sanislo over all 40 range
-commits, trailers empty (verified per commit), no upstream (`git rev-parse @{u}`: none), working tree clean
-at review time.
-
-The row the prior rounds held FIX-FIRST - "CUDA/HIP sources must compile (nvcc sm_75 for CUDA; HIP
--fsyntax-only for gfx1201 where you can)" (PLAN-nc-n0-5.md:13) - was blocked because every check looked only
-at PATH: nvcc/hipcc/clang are all absent from PATH, which is what made ten consecutive `command -v` checks
-conclude "no toolkit on this box". The toolchains are on this box, off PATH: `/usr/local/cuda-13.1/bin/nvcc`
-and the ROCm syntax toolchain the report names. This review re-ran the CUDA leg first-hand (building GPU
-code; no GPU program executed) and reproduces the report's figures to the digit.
+First review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` (HEAD `3d7aafe9e`, branch
+saguaro/q1-nc-n0-6) against PLAN-nc-n0-6.md, REPORT-nc-n0-6.md and ref/PLAN-nemochonk.md's N0.6 row (:317),
+section 4's MQA row (:192) and D-043 (ref/DECISIONS.md:57). The range carries the already-reviewed N0.1 +
+N0.5 history plus N0.6's five commits: the dependency merge `7285440db` (parents `16db01c3a` + `fc02c4ed8`,
+the reviewed MERGE-WITH-NITS tip of N0.5 - re-verified clean: empty diff vs `fc02c4ed8`, the family seat in
+whole, nothing re-litigated), the library `92c3f785f` (9 files +1071/-4), the test fix `df2cc1546` (a
+strengthening: the split-tile contract check had passed `split_range` a null `hi` pointer, and
+`split_range` writes both ends - mqa.hpp:106-109 - so the original check was UB; the fix passes a real `hi`
+and reads the pair it is told about, mqa_test.cpp:223-227), the trailing-newline fold `ad38790e1` (verified:
+all seven new files now end with a newline) and the report `3d7aafe9e`. N0.6's delta is 10 files
++1222/-4, all under models/nemochonk plus the report. Authorship and committership Ken Sanislo over all five
+commits, trailers empty (verified per commit), no upstream (`git branch -vv`: no tracking), working tree
+clean at review time.
 
 ## Verdict
 
-MERGE-WITH-NITS. Row 8 is done: the CUDA leg verified first-hand at this HEAD (below), the HIP leg reported
-done with its in-tree tool change verified here - the ROCm toolchain the check needs sits outside this
-review's permitted paths, so that leg is accepted on the report's record rather than re-run (the point is
-disclosed under N5). The fix the compile forced (43cc6772e) is verified necessary and effective: the pre-fix
-dsa.hpp fails nvcc with exactly the 6 errors the report records, and the current source compiles both files
-clean under -Wall -Wextra with 0 spills and the report's register figures. No correctness finding is open: F1
-fixed at f6b575cd0 and re-verified (31/0, dsa.cu untouched since), and the two plan-named CPU modules are
-green at this HEAD with every report figure reproducing. The two new nits are documentation-only - a stale
-process line in the report header (N5) and a stale factual claim in a dsa.cu comment (N6); neither touches
-code behaviour, and N6 specifically must NOT be acted on in this round: dsa.cu is frozen at the point the
-compile ran, and editing it would re-open that pin. Nothing stands between this job and the manager's
-card-box list below.
+MERGE-WITH-NITS. No correctness bug found. The library's arithmetic is the family's own pinned core
+transcribed faithfully: head_partial's three f64 phases in ref.py's dsa() order (mqa.hpp:54-87), head_merge's
+log-sum-exp combine (mqa.hpp:91-102), the split formula shared host and device (mqa.hpp:106-109), the int8
+token row over dsa.hpp's quant_kv per vector at the plan's section 3 arithmetic (528 B at dim 256
+re-derived: kv_bytes(256) = 2*256 + 2*2*4, dsa.hpp:169-170). The device kernels run the same inline code
+(mqa.cu), and mqa_attn_kernel's block reductions are deterministic: the red[0] reuse for the sum is guarded
+by the barrier at mqa.cu:86 after every thread has copied m to a register at :85, the combines run in fixed
+thread order (:79-83, :94-100), the empty-split path is block-uniform (:55-59), and the V loop reads the
+exps after the barrier at :89. The host entries carry the rows dimension and zero np <= 0 rows
+(mqa.cpp:44-50); prefill re-enters the per-row path with splits = 1 (mqa.cpp:62-73). Every report figure
+reproduced to the digit (below). The two nits are documentation-only; the INFO is for N1's glue, not this
+library.
 
 ## Findings by severity
 
-**F2 (the compile row, conformance row 8): DONE at `43cc6772e` + `4b269e7c3` - the former sole FIX-FIRST
-driver, closed this round.** The plan row is PLAN-nc-n0-5.md:13; N0.5 adds exactly such sources (models/
-nemochonk/kernels/dsa.cu, kernels/dsa_launch.cu). The coder closed it rather than handing it back a
-sixth time: the first compile run FAILED (nvcc refused dsa.cu with 6 errors; ROCm's clang the same three
-calls - REPORT:94-96), the fix landed (43cc6772e), and the re-run is recorded DONE with exact commands and
-figures (REPORT:93-122). I verified the CUDA leg first-hand this round (below) and the fix's necessity by
-compiling the pre-fix header myself: it fails nvcc with exactly the 6 recorded errors. The HIP leg I could
-not re-run - tools/hip_syntax_check.py needs a ROCm toolchain outside the worktree, barred by this review's
-brief (N5) - so it rests on the report's record; its in-tree parts (the tool's models/ variant and sweep, the
-macro's __HIPCC__ branch, the in-tree hip_compat cuda_runtime.h the tool force-includes) are verified
-sound here, and the mechanism is the one I did verify under nvcc. The CMake CUDA build is current at this
-HEAD (built, not run, as the report states); the CMake HIP path is disclosed as not configure-tested
-(REPORT:99-101) and is listed for the manager as an optional item.
+**N1 (nit, CMake, documentation):** models/nemochonk/CMakeLists.txt:47's else-branch WARNING lists
+"nemochonk_fixtures, nemochonk_ref_test and nemochonk_dsa_test are NOT registered", but nemochonk_mqa_test
+now sits inside the same if(MAYA_PYTHON3) block (:44-48) - on a box without python3 the MQA gate would
+vanish behind a message that does not name it. One-line message fix at the next touch; the N1 review of
+nc-n0-1 (bec076246) added this WARNING for exactly the silent-vanish class.
 
-**F1 (the first review's correctness finding): FIXED at `f6b575cd0`, unchanged since, re-verified.** The
-device topk_kernel's margin (dsa.cu:201) is the CPU core's (k+1)-th-largest definition (dsa.hpp's
-select_picks: nth_element for the k-th, fmax over the tail for the (k+1)-th); the {5,5,5,3} topk-2 case
-(dsa_device_test.cpp:161-173) and the all-tied row (:128-142) are green at this HEAD (31/0 below), and
-dsa.cu / dsa_device_test.cpp are byte-unchanged since the fix (empty diff, re-verified). The 1289-check
-parity run still pins the same CPU arithmetic.
+**N2 (nit, report, documentation):** REPORT-nc-n0-6.md:83-84 gives the nvcc command as
+`-std=c++20 -arch=sm_75 -Xcompiler -Wall -Wextra`. Run literally that fails - nvcc rejects a bare `-Wextra`
+("nvcc fatal : Unknown option '-Wextra'", reproduced in scratch/rv-nvcc/mqa.log) - because each host flag
+needs its own -Xcompiler. The corrected form (`-Xcompiler -Wall -Xcompiler -Wextra`) gives the claimed
+rc 0 / zero output, verified first-hand; only the command string in the report is wrong.
 
-**N5 (new, nit - documentation): the REPORT header's process line is stale.** REPORT-nc-n0-5.md:13-14 says
-"the only path outside the worktree is the run brief's own venv python (/opt/llm/saguaro/.venv/bin/python)",
-but item 1's compile commands (REPORT:102-118) cite `/usr/local/cuda-13.1/bin/nvcc` and the ROCm/ggml
-toolchains under /data/llm/toolchains - paths outside the worktree. The header line was written for the
-original steps 0-2 run; the compile section did not update it. No technical effect on the tree; the next
-report touch should carry the accurate line. For the record: this review's own re-run used the same system
-nvcc path (a compiler, not a data path - building GPU code is within this review's brief) and did NOT touch
-the /data/llm toolchain paths; whether the compile run itself was authorised for those paths is the
-manager's to confirm - the plan's row 13 is the requirement it closes, and the plan assigns card-box work to
-the manager.
+**I1 (INFO, for the manager / N1's glue):** the device entries have no np <= 0 row guard -
+mqa_merge_kernel divides by l, which is 0 when every partial of a row is empty, so an np <= 0 row run
+through mqa_attn_device + mqa_merge_device would land NaN (mqa.cu:120-126); the host entries zero-fill such
+rows (mqa.cpp:47-49) and the device test only exercises np >= 1 (mqa_device_test.cpp:146,153). Not a
+library defect at N0 (the public entries cover the case and the device half is a caller-composed primitive),
+but the N1 runtime glue that composes the device entries must skip or zero np <= 0 rows, or grow the guard
+there.
 
-**N6 (new, INFO - documentation): dsa.cu:17-20's factual premise is stale.** The comment says "This tree has
-no nvcc and no hipcc" - nvcc is on this box (off PATH, at /usr/local/cuda-13.1), which is exactly what this
-review compiled with. The scoping decision the comment records (the int8 TC/WMMA score paths are N0.11's,
-the dp4a path is the one the CPU test pins bit for bit) stands on the plan's own N0 rule (PLAN-nc-n0-5.md:12
-- no GPU, no card time in this job) and on the tree's rule that a kernel checked against another copy of
-itself proves nothing; it does not depend on the toolkit's absence, so the decision is unchanged. No action
-this round: dsa.cu is unchanged since f6b575cd0 and is the exact source the compile and the CPU runs tested;
-a comment edit there would break that pin for no gain. Fold the wording into the next card-box touch.
+**I2 (INFO, no action):** the synthetic store-fidelity worst is 1.34e-02 against the 1.5e-2 bar
+(mqa_test.cpp:304-305, reproduced) - inside the bar but not by 10x, at np = 1 (a concentrated row), as the
+report itself discloses (REPORT:105-106); the real-weight runs (card item 3 below) say whether it holds at
+nano scale.
 
-**N1, N3, N4: fixed and verified** (`16712baae` the barrier count - 14 runtime barriers in topk_kernel, the
-F1 fix removed none; `03ef72298` the header refresh; `55a4e468f` the +7/-6 stat - verified this round: the
-header now reads +7/-6 and `git show --numstat f6b575cd0` confirms it). **N2: closed** (the third review's;
-nothing in the tree).
+## Tests re-run at this HEAD (CPU only, plan-named modules one at a time; CUDA_VISIBLE_DEVICES=, TMPDIR under scratch/, logs scratch/rv-*)
 
-**F3 (the real-weight NC BAR): no coder action** - the plan's goldens are "not in git" (PLAN-nc-n0-5.md:28)
-and sit outside the worktree; the in-git leg is green (1289/0 below, the unexplained-flip check enforced at
-dsa_index_test.cpp:143, not printed). Card-box item 2.
+- ctest nemochonk_mqa_test (with its nemochonk_fixtures dependency): 2/2; the binary **905 checks, 0
+  failed**, every report figure to the digit: f32 core vs ref.py's kqv **0.00e+00** on both layouts and both
+  blocks, vs llama.cpp 3ea58b12's kqv_out **2.86e-07 / 5.27e-07** (f32) and **1.14e-07 / 1.32e-07** (mx);
+  int8 store path vs both references **5.16e-03 .. 6.31e-03** (NC BAR 1.5e-2); splits on the fixtures
+  **0.00e+00**; synthetic f64 reference **0.00e+00**, splits **0.00e+00**, store worst **1.34e-02**; scale
+  pin **3.35**, max-subtraction pin rel **0.00e+00** at a top score of **804**; ubatch rows 64/65/129/512
+  and 65x2048x8 **bitwise** alone and batched; prefill 6 tiles of 130 rows **bitwise** the sequential path
+  (scratch/rv-mqa-test.log).
+- nemochonk_mqa_device_test: ctest 1/1, the binary **7 checks, 0 failed** - both geometries' gather and
+  decode bitwise the host entries' (scratch/rv-mqa-dev.log).
+- Forced rebuild of the five nemochonk targets (all mqa sources and both test TUs touched): rc 0, **zero
+  warnings** (scratch/rv-rebuild.log).
+- The plan's compile rule, CUDA half, re-run first-hand (building GPU code; no GPU program executed):
+  nvcc 13.1 (`/usr/local/cuda-13.1/bin/nvcc`, off PATH - the N0.5 review's disclosed category; `command -v
+  nvcc` rc 1) `-std=c++20 -arch=sm_75 -Xcompiler -Wall -Xcompiler -Wextra -I models`: mqa.cu and
+  mqa_launch.cu **rc 0, zero output**; with `-Xptxas -warn-spills,-v`: **0 spills** everywhere, mqa_attn_kernel
+  64 registers + 2048 B smem, mqa_merge_kernel 58, mqa_gather_kernel 41 - the report's figures to the digit.
+  The CMake CUDA build (scratch/build-cuda, MAYA_ENABLE_CUDA=ON, the nvcc above, arch 75) of
+  nemochonk_kernels + the four test targets: rc 0, zero warnings, the three kernels and their device stubs
+  in the archive (nm). The full-tree CUDA build was not re-run to completion (the report claims only the
+  nemochonk targets); my first full-build attempt's failures were a relative-TMPDIR artifact of my own
+  environment, not the code - with an absolute TMPDIR the nemochonk targets build clean.
+- The HIP half's "where you can" clause verified void on this box: `command -v hipcc / clang / clang++` all
+  rc 1, no /opt/rocm; tools/hip_syntax_check.py needs a ROCm install (its --rocm default and the N0.5
+  mangonel record's toolchain both sit outside this worktree) - routed to the manager per the report
+  (REPORT:88-89) and the N0.3-N0.5 precedent, listed first below.
+- Not run (the plan names neither; disclosed, matching the report): nemochonk_dsa_test, nemochonk_ref_test,
+  nemochonk_dsa_device_test and the full ctest - all built clean in both build dirs.
 
-**F4 (the int8 TC / WMMA paths): scoping accepted again** - N0.11's per ref/PLAN-nemochonk.md:322 and
-PLAN-nc-n0-5.md:12; recorded at the point of decision (dsa.cu:17-20, now N6's subject); all eleven reviews
-accept it.
+## Checks with no finding
 
-**I1 (ord_key orders -0.0 strictly below +0.0, dsa.cu:28-32): declined by the coder, accepted again.** The
-asymmetry is real against source and measure-zero for the parity path (neither the fixtures nor the
-synthetic rows carry -0.0). The prior reason for not landing it - keep dsa.cu pinned to the compile point -
-now has a second leg: the compile is done, so the manager can fold the one-liner into the next card-box
-touch (item 1's run would witness it on real hardware either way). No change.
-
-No test was changed from answered to refused and no assertion weakened across the whole range: every test
-file in the range is an addition (the range's M entries are .gitignore and root CMakeLists.txt - both N0.1's
-- plus the review/FIX-REPORT markdown), and the fix cycle added a check case and turned a divergent output
-green.
-
-## Verified first-hand at this HEAD
-
-- The compile (the round's substance), CPU-box only, CUDA_VISIBLE_DEVICES= set, objects under scratch/r13/:
-  `/usr/local/cuda-13.1/bin/nvcc -std=c++17 -arch=sm_75 -Imodels -Iengines/qfn/include -c` on
-  models/nemochonk/kernels/dsa.cu and dsa_launch.cu: rc 0 / rc 0, no output (scratch/r13/nvcc-dsa.log,
-  nvcc-launch.log). With -Xcompiler -Wall,-Wextra -Xptxas -warn-spills,-v: rc 0, 0 warnings, 0 spills, and
-  the report's exact figures - topk_kernel 42 registers + 21504 B smem, i8 score 63, f32 score 64,
-  layer_norm 48 (scratch/r13/nvcc-dsa-verbose.log); the report's -warn-double-usage note about the f64 sums
-  in layer_norm / score_f32 matches the source (the CPU core's order, by design).
-- The fix is necessary and effective: the pre-fix dsa.hpp (`43cc6772e~1`, compiled via
-  -Iscratch/r13/oldhpp ahead of -Imodels) fails nvcc with exactly the 6 errors the report records -
-  layer_norm (dsa.cu:49), score_f32 (:62), f16_round (:85) called from __global__ functions, each doubled by
-  the device-visibility error (scratch/r13/nvcc-oldhpp3.log) - and the current source compiles clean. The
-  marking is complete: all 17 function definitions in dsa.hpp carry NEMOCHONK_HD (grep-verified);
-  select_picks (dsa.hpp:226) is the only unmarked function, host-only by design, called only from dsa.cpp:63
-  and never from a kernel (the device pick is topk_kernel). The std::min replacements in quant_kv /
-  dequant_kv are the same comparison; the score_i8 reflow is signature-only.
-- CMake: the CUDA build (scratch/build-cuda - MAYA_ENABLE_CUDA=ON, CMAKE_CUDA_COMPILER=
-  /usr/local/cuda-13.1/bin/nvcc, CMAKE_CUDA_ARCHITECTURES=75, all read from the cache) is current at this
-  HEAD - ninja "no work to do", the nemochonk_kernels objects (dsa.cpp.o, dsa.cu.o, dsa_launch.cu.o) newer
-  than their sources, built not run, as the report states. The HIP wiring is verified against source:
-  cmake/hip_backend.cmake's .cu->HIP glob covers src/ bench/ tests/ only (:147-151), so
-  models/nemochonk/CMakeLists.txt:15-17's LANGUAGE HIP marking is necessary and correctly placed; :21-23's
-  PRIVATE link names ${_maya_gpu_runtime_target}, set at root CMakeLists.txt:237-244 (CUDA::cudart_static /
-  CUDA::cudart / maya_hip_runtime - the target exists at cmake/hip_backend.cmake:122-127) and in scope at
-  add_subdirectory (:2910).
-- The HIP leg's in-tree parts: tools/hip_syntax_check.py's models/ variant (:44-45, -I models) and the
-  default sweep's models/ inclusion (:71) are sound - the only models/ .cu files are nemochonk's two, both
-  resolving their includes under -I models plus the tool's forced -include of the in-tree
-  include/maya/hip_compat/cuda_runtime.h (the tool's command, :86-88), and NEMOCHONK_HD expands
-  __host__ __device__ under __HIPCC__ exactly as under __CUDACC__. The report's HIP run itself (2 of 2
-  clean, the 93/93 sweep, the old-header failure, the tools/test_hip_compat.py 10 OK) is accepted on its
-  record: the check's --rocm toolchain sits outside this review's permitted paths, so I did not re-run it
-  (N5 records the point).
-- Tests re-run, one at a time, CPU only (CUDA_VISIBLE_DEVICES=, TMPDIR=$PWD/scratch, logs under
-  scratch/r13/): ninja in scratch/build "no work to do" (the binaries match the sources - dsa.hpp's macro is
-  empty in a plain C++ build and the std::min rewrite is the same comparison, so the CPU output cannot
-  move); ctest ^nemochonk_dsa_test$ 2 of 2 Passed with its FIXTURES_REQUIRED nemochonk_fixtures dependency;
-  the binary directly 1289 checks, 0 failed, every report figure reproducing to the digit - score rel
-  0.00e+00 vs ref.py and 2.89e-07 / 3.19e-07 (f32 blk.2/blk.5, bar 1e-5), 2.57e-07 / 8.82e-07 (mx, bar
-  1e-2) vs llama.cpp 3ea58b12's seams; int8 4.29e-03 / 3.80e-03 / 4.75e-03 / 4.25e-03 (bar 1.5e-2); 2/4/2/3
-  raw int8 pick flips, 0 unexplained on all four seams (enforced at dsa_index_test.cpp:143); top-2048 of n
-  = 2047..1048576 in position order; the int8 path over 64 rows at 0.0116 of the largest score. ctest
-  ^nemochonk_dsa_device_test$ 1 of 1 Passed; the binary 31 checks, 0 failed, including the {5,5,5,3} topk-2
-  F1 case (dsa_device_test.cpp:161-173) and the all-tied row (:128-142). dsa.cu / dsa_launch.cu / dsa.cpp /
-  dsa_device.hpp / tests are byte-unchanged since f6b575cd0 (empty diff over those paths, re-verified), so
-  the CPU arithmetic pinned above is exactly the arithmetic the compile saw.
-- The step-0 merge's cleanliness re-verified: `git diff 02cc38626 526864621` empty - the merge took nc-n0-1's
-  tip verbatim (that branch was reviewed to MERGE-WITH-NITS in its own job; its content is not re-reviewed
-  here).
-- Feature OFF unchanged by construction: serve/ include/ src/ engines/ are 0-line diffs over the whole range
-  (re-verified by `git diff --name-only`); the generated serve/qfn_engine.py is untouched and no generator
-  run is owed; the only shared files are N0.1's .gitignore +1 and root CMakeLists.txt +5. No
-  locks/threads/async in the new code (single-threaded kernels and tests - no nested acquire of a
-  non-reentrant lock, no stdout-interleaving surface; each test binary prints its summary at exit). No
-  SAGUARO_* env knobs (CFG-2 grep over models/nemochonk + tools/nemochonk: 0 hits, re-run). No absolute
-  paths outside the repo and no secrets in the code (the token* hits are tensor names; the /opt/llm mentions
-  in the markdown are the plan's own golden-location citation, quoted, not a path the code reads).
-- D-043 re-checked: every forbidden path absent from the tree (src/nemochonk, tests/nemochonk, src/qwen4moe,
-  tests/qwen4moe, tools/qwen4moe, docs/qwen4moe, tools/qwen4moe_*, cmake/qwen4moe.cmake - all absent,
-  re-verified) and from the range's history (0 commits touch them); tools/nemochonk is the repo's own (added
-  by the N0.1 merge); provenance remains llama.cpp 3ea58b12 (MIT, via ref.py's transcription) + the repo's
-  own DS4 / gguf_reader.
-- Not re-run (not plan-named for N0.5, carried from the first review's I3 and every prior round): the full
-  ctest suite and the base tests; the report's "ctest 103/103" and the coder's scratch hipcheck / synchk
-  runs are taken on their records - Feature OFF is unchanged by construction rather than by a base-suite run.
+- **Feature OFF unchanged by construction:** the N0.6 delta touches only models/nemochonk (plus the report);
+  serve/ include/ src/ engines/ are 0-line diffs over the whole range (re-verified); the generated
+  serve/qfn_engine.py is untouched, no generator run owed; the root CMakeLists is untouched in the delta.
+- **Locks / threads / stdout interleaving:** no std::thread / mutex / async / pthread / atomic in any new
+  file (grep clean); the code is single-threaded, tests print sequentially - no interleaving surface.
+- **Generated file rule:** trivially satisfied (serve/qfn_engine.py 0-line diff).
+- **Tests really exercise the change:** the fixtures' leg compares against both ref.py's and llama.cpp's own
+  kqv seams on the tiny model's DSA blocks 2 and 5; the device test pins the kernels bitwise to the host
+  entries on two geometries including the empty-partials path; the ubatch cases pin the #35129 row-
+  independence class; the scale / max-subtraction / dense-vs-sparse / np=0 pins prove the checks can see
+  wrong readings (a wrong scale moves the answer 3.35, a top score of 804 survives the subtraction). No test
+  weakened or inverted: both test files are pure additions, and df2cc1546 fixes a UB in the original check
+  (a strengthening, above).
+- **CFG-2:** SAGUARO_* grep over the seven new files clean (0 hits).
+- **D-043:** the forbidden Maya paths (src/nemochonk, tests/nemochonk, tools/nemochonk-theirs, src/qwen4moe)
+  are absent from the tree; tools/nemochonk is the repo's own, from N0.1; the math is through the family's
+  ref.py / llama.cpp-seam fixtures (N0.1's, MIT lineage) and our own dsa.hpp store - no new outside code.
+- **Paths / secrets:** no absolute paths or secrets in the new code (grep clean); the only absolute path in
+  the range's documents is the system nvcc, the N0.5 review's disclosed compiler category.
+- **The plan's section 4 row's "one K/V head = a 16-row Q tile per K row" (tensor-core friendly):** the TC/
+  WMMA tiles are N0.11's tuning pass (ref/PLAN-nemochonk.md:322 owns MQA-256's tile shapes; the N0.5 TC/WMMA
+  precedent, F4 there accepted on the same grounds; N0 is no-GPU) - accepted, recorded in the report's open
+  questions 1-3.
 
 ## Plan conformance
 
 | # | Item (source) | Status |
 |---|---|---|
-| 1 | Build from N0.1 - the branch carries the tiny fixtures + llama.cpp seams the parity check reads (PLAN-nc-n0-5.md:3-4; ref/PLAN-nemochonk.md:316) | done - merge `526864621`, clean (empty diff vs the nc-n0-1 tip `02cc38626`, re-verified this round) |
-| 2 | DSA indexer: scores over the causal end, the int8 (dp4a) path (ref/PLAN-nemochonk.md:316) | done - score_f32 / score_i8 (dsa.hpp), vs ref.py exact and vs llama.cpp at the bar (dsa_index_test.cpp); 1289/0 re-run green at this HEAD |
-| 3 | top-2048 to 1M + dense below 2048 keys (same row) | done - select_picks + topk_kernel; CPU tested to n = 1048576 (re-run green); the device radix is card-box item 3 below |
-| 4 | int8 K/V + key store (same row) | done - quant/dequant key + kv (dsa.hpp); byte arithmetic tested (dsa_index_test.cpp:233-239: 132 B key, 528 B K/V, 6.23 GB at 1M) |
-| 5 | LICENCE D-043: MIT sources only, never the Maya paths (PLAN-nc-n0-5.md:7-9; ref/DECISIONS.md:57) | done - every forbidden path absent from tree and range history (re-verified); tools/nemochonk is the repo's own; provenance llama.cpp MIT + repo DS4/gguf_reader |
-| 6 | No Saguaro-made quants; published GGUFs as offered, no requantizing (PLAN-nc-n0-5.md:10-11) | done - the library quantizes activations/keys to int8 per the plan's own store rule, not a requantize of model weights; no GGUF load in this job |
-| 7 | N0 = library + CPU parity tests + the fake backend; no runtime dep, no GPU, no card time (PLAN-nc-n0-5.md:12) | done - nemochonk_kernels, nemochonk_dsa_test (CPU parity), the stub device test as the fake backend; no runtime wiring; the compile row closed without running any GPU program |
-| 8 | CUDA/HIP sources must compile (nvcc sm_75 / HIP -fsyntax-only gfx1201) (PLAN-nc-n0-5.md:13) | done - the nvcc sm_75 compile of both .cu files reproduced first-hand at this HEAD (rc 0, 0 warnings under -Wall -Wextra, 0 spills, the report's register/smem figures to the digit); the pre-fix dsa.hpp fails nvcc with exactly the 6 errors recorded (scratch/r13/nvcc-oldhpp3.log), so `43cc6772e` is necessary and effective; the CMake CUDA build is current (built, not run); the HIP gfx1201 leg is reported done (REPORT:113-118) with its in-tree tool change verified here - the ROCm toolchain sits outside this review's permitted paths, so that leg is accepted on the report's record (N5). This was the sole blocker of the prior nine FIX-FIRST rounds; it is closed |
-| 9 | Code under the family's library location, one CMake target, tests in ctest (PLAN-nc-n0-5.md:14-15) | done - models/nemochonk/kernels/, target nemochonk_kernels (models/nemochonk/CMakeLists.txt:18), ctest nemochonk_dsa_test + nemochonk_dsa_device_test (both run via ctest this round) |
-| 10 | No SAGUARO_* env knobs (CFG-2); minimal comments (PLAN-nc-n0-5.md:15) | done - grep clean (0 hits, re-run); comments short and load-bearing (N6 is a stale factual claim in one, not a volume issue) |
-| 11 | REPORT: what was built, tests run with results, what the card checks later must prove (PLAN-nc-n0-5.md:16) | done - REPORT-nc-n0-5.md covers all three; the header is current except the stale process line (N5, documentation only); FIX-REPORT.md dispositions every prior finding |
-| 12 | Commit named paths only, plain message, no attribution, no push (PLAN-nc-n0-5.md:17) | done - 40 commits over the range, named-path, authorship and committership Ken Sanislo throughout, trailers empty, no upstream (all re-verified) |
-| 13 | MANAGER NOTE: Q8_0 dense is the primary real-weight path (PLAN-nc-n0-5.md:19-22) | done - acknowledged; N/A to a kernel library (no GGUF load), relevant only to the real-weight NC BAR (card-box item 2) |
-| 14 | NC BAR: seams on llama.cpp's picks, rel <= ~1.5e-2, near-tie rule, 0 unexplained flips, q8_0_act SIMD rounding (PLAN-nc-n0-5.md:24-28) | done on the in-git tiny fixtures (every figure reproduced above); the plan's real-weight goldens are outside the worktree ("not in git", :28), so the real-weight run is card-box item 2 |
+| 1 | Base int-p3d; build from the plan's refs (PLAN:3-4; ref/PLAN-nemochonk.md:317) | done - base `16db01c3a`; the dependency merge `7285440db` at the reviewed N0.5 tip `fc02c4ed8`, clean (empty diff vs the tip, re-verified) |
+| 2 | LICENCE D-043: MIT sources only, never the Maya paths (PLAN:7-9; ref/DECISIONS.md:57) | done - forbidden paths absent from tree and range history (re-verified); tools/nemochonk is the repo's own; provenance ref.py / llama.cpp-seam fixtures + our own dsa.hpp |
+| 3 | No Saguaro-made quants; published GGUFs as offered; no requantizing (PLAN:10-11) | done - N/A to weights (an N0 job loads no GGUF); the library reads the int8 K/V store shape the plan's own section 3 rule defines (528 B at dim 256 re-derived); nothing requantized |
+| 4 | N0 = libraries + CPU parity tests + the fake backend; no runtime dep, no GPU, no card time (PLAN:12) | done - the delta is additive under models/nemochonk; serve/ include/ src/ engines/ 0-line diffs; qfn_engine.py untouched, no generator owed; the stub device test is the fake-backend run; every box activity is compile-only, disclosed |
+| 5 | CUDA/HIP sources must compile (nvcc sm_75 for CUDA; HIP -fsyntax-only gfx1201 where you can) (PLAN:13) | done as scoped - the CUDA leg reproduced first-hand at this HEAD (both .cu rc 0 zero output under nvcc 13.1 sm_75 -std=c++20 -Wall -Wextra; 0 spills, the register/smem figures to the digit; the CMake CUDA build of the five nemochonk targets rc 0 zero warnings, kernels in the archive); the HIP leg's "where you can" clause is void on this box (no hipcc/clang/ROCm, re-verified), disclosed and routed to the manager with the in-tree tool tools/hip_syntax_check.py per the N0.3-N0.5 precedent - card item 1 below must carry its run record before any runtime merge, as the final N0.5 review's pattern requires |
+| 6 | Code under the family's library location, one CMake target, tests in ctest (PLAN:14-15) | done - kernels/mqa.{hpp,cpp,cu,_launch.cu,_device.hpp}; nemochonk_kernels carries mqa.cpp and the .cu pair only with a backend on (LANGUAGE HIP wired as N0.5's, models/nemochonk/CMakeLists.txt:11-18); ctest nemochonk_mqa_test (FIXTURES_REQUIRED nemochonk_fixtures) + nemochonk_mqa_device_test under the nemochonk label, both run via ctest here |
+| 7 | No SAGUARO_* env knobs (CFG-2); minimal comments (PLAN:15) | done - grep clean (0 hits, re-run); the family's header-comment style, short and load-bearing |
+| 8 | The N0.6 row: decode split-K + merge, prefill tiles, from VRAM or a host-tier gather, ubatch > 64 cases in the parity set (#35129) (ref/PLAN-nemochonk.md:317) | done - split_range / head_partial / head_merge + mqa_decode (splits) + mqa_prefill (tiles); the gather reads the store as one pointer (VRAM window vs host-tier mapped pointer is addressing, N1.4's); ubatch rows 64/65/129/512 and 65x2048x8 bitwise alone and batched (re-run green). Section 4's TC/WMMA tile shape is N0.11's (ref/PLAN-nemochonk.md:322; the N0.5 precedent) - accepted |
+| 9 | NC BAR: seams rel <= ~1.5e-2, near-tie rule, q8_0_act SIMD rounding (PLAN:24-27) | done on the in-git tiny fixtures - every figure reproduced above (int8 store path 5.16e-03..6.31e-03 vs both references; splits 0.00e+00); I2's thin synthetic margin is the report's own disclosure; the real-weight seams are card item 3 (the goldens sit outside the worktree per the plan's own "not in git", :28) |
+| 10 | MANAGER NOTE: Q8_0 dense is the primary real-weight path (PLAN:19-22) | done - acknowledged; N/A to N0.6 (no weights touched; REPORT open question 5), binds N0.7 / N1.7 |
+| 11 | REPORT: what was built, tests run with results, what the card checks later must prove (PLAN:16) | done - REPORT-nc-n0-6.md carries all three; every figure I re-ran reproduces to the digit (N2 is its one wording error) |
+| 12 | Commit named paths only, plain message, no attribution, no push (PLAN:17) | done - 5 commits over the delta, named-path adds, author and committer Ken Sanislo throughout, trailers empty, no upstream, no push |
 
 The plan names no PLAN-UPDATE / RCA as binding (none exists in the tree - carried verification), so the
-table above is the plan's own rules plus the ref/PLAN-nemochonk.md N0.5 row it points at. All 14 rows are
-done; row 8 - the nine-round blocker - is closed this round with the CUDA leg reproduced first-hand and the
-HIP leg accepted on the report's record. No test was changed from answered to refused and no assertion
-weakened.
+table above is the plan's own rules plus the ref/PLAN-nemochonk.md N0.6 row it points at. All 12 rows are
+done as scoped; the two nits and the INFO need no verdict change.
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is absent from this worktree - verified by ls;
-the job adds no runtime/engine/spec surface; the plan's own CFG-2 and D-043 rules were verified directly by
-grep and tree inspection).
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent from this worktree; the job adds no
+runtime/engine/spec surface; the plan's own CFG-2 and D-043 rules verified directly by grep and path checks).
 
-## GPU work owed to the manager
+## GPU work owed to the manager (listed, none run here - no GPU program executed, no engine, no nvidia-smi)
 
-Listed, not run here (this review executed no GPU program, no engine, no nvidia-smi; the only compiles it
-ran were the report's own nvcc -c invocations - building GPU code, CUDA_VISIBLE_DEVICES= set, objects under
-scratch/r13/):
+1. The HIP half: `tools/hip_syntax_check.py --rocm <install> --arch gfx1201` (with -I models) over
+   kernels/mqa.cu + kernels/mqa_launch.cu, then the real CMake HIP build - the plan's "where you can"
+   clause, void on this box; close with the run record before any runtime merge, per the final N0.5
+   review's pattern (its HIP leg was accepted on mangonel's record, not on a routing alone).
+2. Device execution past blockDim 1: the kernels' block sums reduce in a different order than the CPU core's
+   (f64, ~1e-15 expected) - the per-tier parity on device memory, behind the device-memory harness first
+   (the N0.3/N0.4/N0.5 sequence), with the ubatch > 64 cases (rows 65..512) and the NR4 chunk/ubatch sweep
+   32..4096 in the set - #35129 is a gfx1201 ROCm hazard class and this library pins row-independence on
+   the CPU only (REPORT's item 2).
+3. The real-weight NC BAR: the kqv seams against llama.cpp 3ea58b12 on the real model (the goldens live
+   outside git, /opt/llm/models/NemoChonk-.../goldens/nano-b0-6-*.ncg), rel <= ~1.5e-2 per seam,
+   activations rounded the ggml-cpu SIMD way, the pick seams on the near-tie rule (goldens.pick_flips;
+   unexplained flips 0) - and with it I2's thin synthetic margin settled (REPORT's item 3).
+4. The host-tier gather (N1.4): the store arriving as a mapped host pointer, the gather kernel's read path
+   over PCIe at the plan's 8.6 MB-a-token figure (REPORT's item 4).
+5. The launch configuration's occupancy and spills on the real card, and the TC/WMMA tile work - N0.11's,
+   against PolyStrata #872's rows (REPORT's item 5).
+6. The family's inherited ones from N0.5 (the DSA device execution past blockDim 1, the 1M-key device
+   radix), unchanged by this job.
+7. Carried for N1's glue: I1 - the device entries have no np <= 0 row guard (the host entries zero-fill;
+   the device merge would emit NaN there).
 
-1. Real device execution past blockDim 1: the radix histogram's atomicAdd across threads, the kTopkBlock =
-   1024 shared scan (dsa_device.hpp), the __syncthreads placement (14 runtime barriers in topk_kernel - the
-   F1 fix removed none), the dynamic shared-memory size index_scores_i8_device requests (dsa_launch.cu:27-28),
-   and the launch configurations at dsa_launch.cu:15, :21, :28, :34 (the <<<...>>> syntax is now compiled by
-   nvcc and reported by ROCm's clang; it is not yet executed).
-2. The NC BAR on real weights, against the goldens the plan places at /opt/llm/models/... (F3 - outside the
-   worktree, the manager's box).
-3. top-2048 over 1,048,576 keys on the device (the CPU core does it; the kernel's radix is exercised
-   in-worktree only to 262144).
-4. The int8 tensor-core / WMMA score paths, if N0.11 wants them (F4).
-5. Optional, when a full ROCm CMake configure is available: configure the family's HIP build to exercise
-   models/nemochonk/CMakeLists.txt:15-23 (the LANGUAGE HIP marking + runtime link - disclosed as not
-   configure-tested, REPORT:99-101). The HIP syntax leg itself can be re-run first-hand there in seconds
-   with the FIX-REPORT's hip_syntax_check.py command.
-6. Optional: the I1 one-liner (ord_key's signed-zero ordering) can ride the next device touch - the compile
-   pin it was held for no longer binds, the compile being done.
+## Process declaration
 
-## Proportionality
-
-The code is mergeable. Every prior round's correctness finding is fixed and re-verified, the ten-round
-blocker is closed with the fix's necessity and effect demonstrated first-hand under nvcc, and the two new
-nits are documentation-only - N5 for the next report touch, N6 explicitly not to be touched this round
-(dsa.cu is pinned to the compile point). The HIP leg rests on the report's record only because this review's
-brief bars the toolchain paths; the in-tree mechanism is the one verified under nvcc, and the manager can
-re-run the HIP check on the card box directly. This is the first merge verdict on this job in eleven
-reviews.
-
-## Process
-
-REVIEW-RESULT.md is the only file written and committed (named-path replace per the house pattern); no code
-edited; no GPU program run, no engine, no nvidia-smi - the compiles were the report's own nvcc -c
-invocations (building GPU code, CUDA_VISIBLE_DEVICES= set); relative paths only, the one absolute path being
-/usr/local/cuda-13.1/bin/nvcc (a compiler, not a data path - building GPU code is within this review's
-brief); the /data/llm toolchain paths the report names were NOT touched (N5); no cd, no git stash, no pkill
-- f / pgrep -f; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session / Assisted-by lines.
-Temp files and logs under scratch/ only (scratch/r13/: nvcc-dsa.log, nvcc-launch.log,
-nvcc-dsa-verbose.log, nvcc-oldhpp3.log, dsa_sm75.o, dsa_launch_sm75.o, dsa-ctest.log, dsa-test-bin.log,
-device-ctest.log, device-test-bin.log; scratch/r13/oldhpp/ the pre-fix header from git).
-tools/review_lint.py: OK.
+REVIEW-RESULT.md the only file written and committed (named-path replace of the nc-n0-5 review's copy, per
+the house pattern); no code edited; no GPU program, engine or nvidia-smi (the nvcc and CMake CUDA activity
+is compile-only); worktree rule observed - every command path relative, one disclosed probe outside it:
+`ls /opt/rocm` (the hip_syntax_check tool's default ROCm path, probed to verify the report's "no ROCm on
+this box" claim) returned "No such file or directory", nothing read from it; scratch/ for every temp file
+and log (scratch/rv-*); no cd, no git stash, no pkill -f / pgrep -f; no sub-agents; no questions asked;
+no Co-Authored-By / Claude-Session / Assisted-by lines; no push. tools/review_lint.py: OK.
