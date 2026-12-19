@@ -1,10 +1,10 @@
-# FIX-REPORT.md - p4-unit-13: disposition of REVIEW-RESULT.md's findings (the sixth review at HEAD)
+# FIX-REPORT.md - p4-unit-13: disposition of REVIEW-RESULT.md's findings (the seventh review at HEAD)
 
-Scope: `REVIEW-RESULT.md` (the sixth review, `743ba5fb6`, verdict FIX-FIRST) against `PLAN-p4-unit-13.md`. Each finding
-below maps to what I changed or why I did not. This file replaces the fifth fix pass's disposition (`b49a7093d`); this
+Scope: `REVIEW-RESULT.md` (the seventh review, `82ab96b33`, verdict FIX-FIRST) against `PLAN-p4-unit-13.md`. Each finding
+below maps to what I changed or why I did not. This file replaces the sixth fix pass's disposition (`18d259bad`); this
 pass re-verified its load-bearing claims first-hand again and re-ran the house lints and the plan-named CPU checks at
 this tip - the results are one for one with the review's. Every Python invocation ran under
-`/opt/llm/saguaro/.venv/bin/python` (3.13.5).
+`/opt/llm/saguaro/.venv/bin/python` (the house interpreter).
 
 Constraints observed this run: no GPU work at all (no CUDA/HIP test binaries, no engine, no nvidia-smi load - the CUDA
 sm_75 build was run build-only, the binary never run); the only FIX-FIRST ground (B1) has no code fix, in the review's
@@ -12,13 +12,13 @@ own words ("There is no code fix for this ground on this branch"), and the Nits 
 no fix commit to make this pass, and this disposition is the deliverable; stayed inside the worktree (no path outside
 it read, listed or written - `/opt/rocm` was never touched, and the one tool invocation below points `--rocm` at an
 in-worktree path with `TMPDIR` under scratch/); no sub-agents; relative paths in shell; this pass's outputs under
-`scratch/fix6/` (gitignored); named-path `git add` (never `git add -A`); no attribution trailers; no push; the
+`scratch/fix7/` (gitignored); named-path `git add` (never `git add -A`); no attribution trailers; no push; the
 plan-named checks and the house lints run one at a time.
 
 ## Summary
 
 - **B1** - the plan-named HIP syntax check, the verdict's only FIX-FIRST ground: not fixable within this run's
-  constraints, verified first-hand below; left to the manager with its exact command. Sixth round on this ground - the
+  constraints, verified first-hand below; left to the manager with its exact command. Seventh round on this ground - the
   review states plainly that the only path to green is the manager's: "the manager runs the one command named in report
   §5 and, per the map's G1, the on-card split-plan identity; with those green the unit merges."
 - **G1-G4** - the manager-owed GPU/HIP work: listed, not run (none of them is a GPU test I may run: this run's brief
@@ -40,15 +40,15 @@ lines read this pass; every line below re-checked against the tree):
    top-level `src/*.cu` only, hip_syntax_check.py:66-70). The tool drives ROCm's clang - `<rocm>/llvm/bin/clang++`
    (hip_syntax_check.py:94) - and raises `FileNotFoundError` when it is absent (hip_syntax_check.py:96-97); `--rocm`
    defaults to `/opt/rocm` (hip_syntax_check.py:118, or the `SAGUARO_HIP_SYNTAX_ROCM`/`ROCM_PATH` env - neither is set
-   on this host, checked with printenv this pass: both empty). That ROCm install is outside this worktree, and this
-   run may not read, list or write any path outside it, so the command as named cannot be invoked here. The reviewer
-   shares the constraint and did not attempt it either.
+   on this host, checked with printenv this pass: both empty, rc 1). That ROCm install is outside this worktree, and
+   this run may not read, list or write any path outside it, so the command as named cannot be invoked here. The
+   reviewer shares the constraint and did not attempt it either.
 2. No ROCm tree exists inside the worktree either (searched this pass: glob for `**/clang++` and `**/llvm/bin/*` over
    the whole tree - no files found), so there is no in-tree substitute for the compiler.
-3. Demonstration, in-worktree only: `TMPDIR=scratch/fix6 /opt/llm/saguaro/.venv/bin/python tools/hip_syntax_check.py
-   --rocm scratch/fix6/rocm-absent engines/qfn/src/exec/split_search.cpp engines/qfn/src/program/generate.cpp` -> rc 1,
-   `FileNotFoundError: scratch/fix6/rocm-absent/llvm/bin/clang++ not found` raised at hip_syntax_check.py:97 (log:
-   `scratch/fix6/hip_syntax_check_demo.log`). The tool's own first gate is the ROCm compiler; without it nothing else
+3. Demonstration, in-worktree only: `TMPDIR=scratch/fix7 /opt/llm/saguaro/.venv/bin/python tools/hip_syntax_check.py
+   --rocm scratch/fix7/rocm-absent engines/qfn/src/exec/split_search.cpp engines/qfn/src/program/generate.cpp` -> rc 1,
+   `FileNotFoundError: scratch/fix7/rocm-absent/llvm/bin/clang++ not found` raised at hip_syntax_check.py:97 (log:
+   `scratch/fix7/hip_syntax_check_demo.log`). The tool's own first gate is the ROCm compiler; without it nothing else
    runs. The tool's tempdir (hip_syntax_check.py:100, `/tmp` by default) was never reached - the failure is raised
    before it - and `TMPDIR` was pointed under scratch/ anyway. `/opt/rocm` was never touched.
 4. A second prerequisite the named command relies on: `--ggml` defaults to `third_party/llama.cpp`
@@ -88,30 +88,31 @@ at all in this pass.
   (excluded from the CPU build, as for units 5/6/12), so the compile evidence is the CUDA sm_75 build and the
   behavioural evidence is the on-card split-plan identity (G1). Inherent to moving device-coupled code, not a defect;
   the stub syntax gate is the CPU-side compile substitute.
-- **I3.** The branch carries five prior review records (`742c6c5bc`/`3eda7e441`/`5cdb514a3`/`df67c8a23`/`c4b90c3ba`)
-  and five fix dispositions (`5eff5218b`/`d611caace`/`8b40c66b4`/`ee1bd8f1d`/`b49a7093d`), and with this file a sixth;
-  all six reviews reached FIX-FIRST on the same B1 ground. At integration each unit branch carries its own
-  REVIEW-RESULT.md at the same path - an add/add the manager resolves; an integration-process fact, not a unit defect.
+- **I3.** The branch carries six prior review records (`742c6c5bc`/`3eda7e441`/`5cdb514a3`/`df67c8a23`/`c4b90c3ba`/
+  `743ba5fb6`) and six fix dispositions (`5eff5218b`/`d611caace`/`8b40c66b4`/`ee1bd8f1d`/`b49a7093d`/`18d259bad`), and
+  with this file a seventh; all seven reviews reached FIX-FIRST on the same B1 ground. At integration each unit branch
+  carries its own REVIEW-RESULT.md at the same path - an add/add the manager resolves; an integration-process fact, not
+  a unit defect.
 - **I4.** The merge simulations re-run by the review at every active branch's CURRENT tip (unit-8 `9f3ca0bd4`, unit-9
-  `67d6ad059` - the tip moved since the fifth review's `a98d8f161`, unit-10 `529851491`, unit-11 `cffc57256`, unit-12
-  `0056e718e`; all share base `e4bfb933b6`): the report's predicted shapes hold (the include-slot keep-both at
+  `67d6ad059`, unit-10 `529851491`, unit-11 `cffc57256`, unit-12 `0056e718e`; all share base `e4bfb933b6`, all tips
+  unchanged since the sixth review's survey): the report's predicted shapes hold (the include-slot keep-both at
   generate.cpp:44, unit-10 clean apart from the REVIEW-RESULT.md add/add, the ledger SPLIT_* adjacent-drop keep-all at
-  :866-872). Integration-process fact, no unit action.
+  :866). Integration-process fact, no unit action.
 - **I5.** The report §1 wording (three getenv readers of `SAGUARO_PREFILL_LEND_PCT`, fixed in `ad71b53a8`):
   re-verified first-hand this pass - generate.cpp:9685 (the split-probe pre-flight's kPct), generate.cpp:10758 (R35's
   kAutoLendPct) and split_search.cpp:214 (the region's kAutoLendPct), the grep this pass returning exactly those three
-  `std::getenv` lines; the ledger pairs are per file+name, so `(generate.cpp, SAGUARO_PREFILL_LEND_PCT)` stays for both
-  of its readers and the region's gate read adds `(exec/split_search.cpp, SAGUARO_PREFILL_LEND_PCT)` - `check_env_ban`
-  rc 0 re-run this pass (3144 reads, 2289 pairs). No code or ledger consequence.
+  `std::getenv` lines; the ledger pairs are per file+name, so `(generate.cpp, SAGUARO_PREFILL_LEND_PCT)` stays at
+  config/env_reads_allow.txt:788 for both of its readers and the region's gate read is the pair at :298 -
+  `check_env_ban` rc 0 re-run this pass (3144 reads, 2289 pairs). No code or ledger consequence.
 
 ## Nits - none new; the first review's N1-N3 stand as fixed
 
 The review's Nits section: "None new." The first review's N1-N3 (the region's lambda count 25, run_split_search's move
 figure, the header's 121 lines and the region's 6544-7171) were fixed in `f96a4e8d1` and re-verified by the review at
 this tip. Spot-checked again this pass against the tree: the header 121 lines and split_search.cpp 688 lines (`grep -c
-''`), generate.cpp 32,842 lines, the base region's 25 `= [` lambda definitions (my own extract of generate.cpp
-6544-7171 at base `e4bfb933b`) against split_search.cpp's 21 + the four accessor functions, the base anchors (6543
-`}();`, 6544 the gdn_snapshot_bytes lambda, 7171 `};`, 7172 the next line), the include at generate.cpp:44 (after
+''`), generate.cpp 32,842 lines, my own extract of the base region (generate.cpp 6544-7171 at base `e4bfb933b`, 628
+lines) carrying 25 `= [` lambda definitions against split_search.cpp's 21 + the four accessor functions, the base
+anchors (6543 `}();`, 6544 the gdn_snapshot_bytes lambda, 7171 `};`), the include at generate.cpp:44 (after
 `strata/sched/group_policy.hpp` at :43), the entry call at :6585-6586, 13 `strata::exec::` references, 0 `<<<` in
 split_search.cpp.
 
@@ -119,21 +120,23 @@ split_search.cpp.
 
 - The four house lints: `/opt/llm/saguaro/.venv/bin/python tools/check_env_ban.py` rc 0 (3144 reads, 2289 pairs);
   `tools/gen_env_switch_table.py --check` rc 0; `tools/gen_region_map.py --check` rc 0 (R30 resolved in its new home -
-  "R30 carve_bytes def@61 range 61-82 (moved: engines/qfn/src/exec/split_search.cpp)"); `tools/check_hip_compat.py`
-  rc 0. Logs `scratch/fix6/check_env_ban.log`, `scratch/fix6/gen_env_switch_table.log`,
-  `scratch/fix6/gen_region_map.log`, `scratch/fix6/check_hip_compat.log`.
+  "R30 carve_bytes def@61 range 61-82 (moved: engines/qfn/src/exec/split_search.cpp)" - and R17 GpuStage intact at
+  1899-1922); `tools/check_hip_compat.py` rc 0 (the tool's own scan emits one SyntaxWarning line; the check's verdict
+  is its pass message). Logs `scratch/fix7/check_env_ban.log`, `scratch/fix7/gen_env_switch_table.log`,
+  `scratch/fix7/gen_region_map.log`, `scratch/fix7/check_hip_compat.log`.
 - The plan-named CPU checks re-run at this tip: `cmake --build scratch/build-p4u13-base` rc 0 current ("ninja: no work
   to do"; cache verified CPU-only: Release, SAGUARO_BUILD_TESTS=ON, CUDA/HIP OFF); `ctest --test-dir
   scratch/build-p4u13-base -j4` 141/143 (99% passed) - exactly the known host-env pair (#113 pool_tasks_test Timeout,
-  #130 pool_cores_test Failed on the host's topology assertion, "the workers sit on the topology's cores, in its
-  order", re-verified in LastTest.log:12) and the 4 GPU-gated skips (#124/#126/#127/#128); #58 platform_numa_test
-  passed (0.17s) this run; logs `scratch/fix6/base_build.log`, `scratch/fix6/ctest.log`.
+  #130 pool_cores_test Failed on the host's topology assertion, "the pool's threads span 1 NUMA node(s), the NUMA split
+  supports exactly 2", re-verified in LastTest.log:13) and the 4 GPU-gated skips (#124 expert_multi_test, #126
+  native_hadamard_test, #127 tq_cpu_parity, #128 tq_cpu_parity_avx2); #58 platform_numa_test passed (0.16s) this run;
+  logs `scratch/fix7/base_build.log`, `scratch/fix7/ctest.log`.
 - The CUDA sm_75 build, build-only: `cmake --build scratch/build-p4u13-cuda --target strata` rc 0 current ("ninja: no
-  work to do"; cache verified nvcc 13.1 at /usr/local/cuda-13.1/bin/nvcc + arch 75 + SAGUARO_ENABLE_CUDA=ON; log
-  `scratch/fix6/cuda_build.log`); split_search.cpp.o stamped against the source (73,184 bytes, 22:23 vs the source's
-  20:58); saguaro-qfn linked (117,539,040 bytes), never run.
+  work to do"; cache verified nvcc 13.1 at /usr/local/cuda-13.1/bin/nvcc + arch 75 + SAGUARO_ENABLE_CUDA=ON, tests
+  OFF; log `scratch/fix7/cuda_build.log`); split_search.cpp.o stamped against the source (73,184 bytes, Dec 18 22:23
+  vs the source's 20:58 and the header's 22:22); saguaro-qfn linked (117,539,040 bytes), never run.
 - The B1 demonstration above (the tool's own first gate, in-worktree, /opt/rocm never touched; log
-  `scratch/fix6/hip_syntax_check_demo.log`).
+  `scratch/fix7/hip_syntax_check_demo.log`).
 - The I5 and N1-N3 / structural spot-checks above.
 
 ## Why no code changed
@@ -141,18 +144,19 @@ split_search.cpp.
 The review found no bugs ("Correctness review - no bugs found"), no new nits, and no code fix for its only FIX-FIRST
 ground - and this run's brief forbids the GPU work that ground needs. Nothing in the findings was cheaply correctable
 in the tree: the one prose correction the branch ever needed from a review (I5) already landed in `ad71b53a8` and the
-sixth review confirms it ("the fix passes' prose corrections carry no stale figures"). The move itself was verified
-byte-identical by the coder and all six reviews, and this pass re-ran the house lints and the plan-named CPU checks at
-this tip with results one for one with the review's.
+seventh review confirms it ("the record is complete"). The move itself was verified byte-identical by the coder and all
+seven reviews, and this pass re-ran the house lints and the plan-named CPU checks at this tip with results one for one
+with the review's.
 
 ## Commits
 
 This pass's one commit (named-path; no code, no tests - there was no fix commit to make, per "Why no code changed"):
 
-- This FIX-REPORT.md - the sixth review's dispositions.
+- This FIX-REPORT.md - the seventh review's dispositions.
 
 The branch's earlier commits stand: `c876574dc` (the move), `3ffa36ffe` (the report), `f96a4e8d1` (the first review's
 prose fixes), `742c6c5bc` (the first review), `5eff5218b` (the first disposition), `3eda7e441` (the re-review),
 `d611caace` (the second disposition), `5cdb514a3` (the third review), `8b40c66b4` (the third disposition), `df67c8a23`
 (the fourth review), `ee1bd8f1d` (the fourth disposition), `c4b90c3ba` (the fifth review), `ad71b53a8` (the I5 wording
-fix), `b49a7093d` (the fifth disposition), `743ba5fb6` (this review).
+fix), `b49a7093d` (the fifth disposition), `743ba5fb6` (the sixth review), `18d259bad` (the sixth disposition),
+`82ab96b33` (this review).
