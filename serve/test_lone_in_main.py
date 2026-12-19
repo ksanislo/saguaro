@@ -330,7 +330,7 @@ class EveryRequestIsABgen(Case):
     def test_the_engine_refuses_what_its_slots_cannot_take(self):
         """The engine half, host-compiled and run (CPU only): a BGEN/BGENI adm_decide did not take (BQ <slot> 0)
         is answered ERR BGEN: (the driver waits for a slot, #1994) or its logit_bias's own refusal (batch-logit-bias: a
-        bad id or value, or past the slot's 1024 entries - the reason named) - never turned into a
+        bad id or value, a duplicate, or more entries than the vocabulary - the reason named) - never turned into a
         GEN 1; other lines (a GEN 1 measurement line, BSTOP) go on."""
         if engine_lines.compiler() is None:
             self.skipTest("a host C++ compiler is needed")
@@ -350,7 +350,7 @@ struct O { int batch = 2; };
 int main() {
     const O o;
     auto adm_parse = [](const std::string& l, AdmReq& r) {
-        if (l.find("logit_bias=") != std::string::npos) r.bias_err = "1025 entries - a batch slot takes at most 1024";
+        if (l.find("logit_bias=") != std::string::npos) r.bias_err = "248321 entries for a vocabulary of 248320 - at most one per token id";
         return true;
     };
     const char* lines[] = {"BGEN 0 5 1,2", "BGENI 1 5 /emb/f 1,2", "BGEN -1 5 logit_bias=7:1 1,2", "GEN 1 1,2", "BSTOP 0"};
@@ -370,7 +370,7 @@ BLOCK
         self.assertEqual(run.stdout.splitlines(), [
             "ERR BGEN: no such free slot (--batch 2) or a bad max_new",
             "ERR BGEN: no such free slot (--batch 2) or a bad max_new",
-            "ERR logit_bias: 1025 entries - a batch slot takes at most 1024",
+            "ERR logit_bias: 248321 entries for a vocabulary of 248320 - at most one per token id",
             "on: GEN 1 1,2",
             "on: BSTOP 0",
         ], run.stdout)

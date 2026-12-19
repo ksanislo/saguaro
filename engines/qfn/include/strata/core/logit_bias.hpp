@@ -37,21 +37,20 @@ inline bool parse_logit_bias(const std::string& text, int vocab, std::vector<flo
     return true;
 }
 
-// batch-logit-bias: the most entries a batch slot's request may carry (the BGEN line's logit_bias= key).  Past it the
-// request is refused with this bound named - never truncated.  The server checks the same bound before anything is
-// sent (serve/logit_bias.py SLOT_BIAS_MAX); the two move together.
-inline constexpr int kSlotLogitBiasMax = 1024;
-
-// A batch slot's logit_bias key: parse_logit_bias's rules (ids inside the vocabulary, no duplicates, -100..100, -100
-// a ban as -inf, not every id banned) plus the kSlotLogitBiasMax bound, counted before anything is allocated.
-// `out` is dense (vocab floats); false with `error` set (out empty) on any refusal.
+// batch-logit-bias: a batch slot's logit_bias key.  The slot keeps the bias dense (vocab floats), so the count costs
+// nothing at sampling time: a slot takes up to one entry per vocabulary id (a standing ban of a whole script - 100K
+// ids and more - included).  Only a list LONGER than the vocabulary is refused by its count, before anything is
+// allocated (it must repeat an id or name one outside the vocabulary); everything else is parse_logit_bias's rules -
+// ids inside the vocabulary, no duplicates, -100..100, -100 a ban as -inf, not every id banned.  The server refuses
+// the same count against its vocabulary (serve/logit_bias.py slot_bias_error) - the two move together.
+// `out` is dense (vocab floats); false with `error` set (out empty) on any refusal - never truncated.
 inline bool parse_slot_logit_bias(const std::string& text, int vocab, std::vector<float>& out, std::string& error) {
     out.clear();
     size_t entries = text.empty() ? 0 : 1;
     for (char c : text) entries += c == ',';
-    if (entries > (size_t) kSlotLogitBiasMax) {
-        error = std::to_string(entries) + " entries - a batch slot takes at most " + std::to_string(kSlotLogitBiasMax) +
-                " (the request is refused, not truncated)";
+    if (vocab > 0 && entries > (size_t) vocab) {
+        error = std::to_string(entries) + " entries for a vocabulary of " + std::to_string(vocab) +
+                " - at most one per token id (the request is refused, not truncated)";
         return false;
     }
     if (!parse_logit_bias(text, vocab, out, error)) {

@@ -21564,7 +21564,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             bool img = false, ckpt = true;
             // batch-logit-bias: the request's logit_bias= key, dense over the vocabulary (-inf a ban; empty: none) -
             // set on the slot's verifier beside its sampling (set_slot_logit_bias).  bias_err: the key was refused
-            // (a bad id or value, or more than kSlotLogitBiasMax entries): the BGEN is refused with it, never admitted
+            // (a bad id or value, a duplicate, or more entries than the vocabulary): the BGEN is refused with it, never admitted
             std::vector<float> bias;
             std::string bias_err;
             // BGENI: the embeddings file's path (the first token without an '=' after the keys, as GENI takes it)
@@ -21577,7 +21577,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             int rank = strata::spec::kRankDefault;   // P5 item 4 (SCHED-4): the request's rank 0-9 (rank=N key;
                                                      // absent = the default 5, outside 0-9 reads as the default)
         };
-        auto adm_parse = [&](const std::string& l, AdmReq& r) -> bool {
+        // want_bias false: the logit_bias key is skipped, not parsed (r.bias empty, r.bias_err empty) - for a scan over
+        // lines adm_decide already took (marked \x01: their key parsed then), so a 100K-entry ban (~5 ms a parse,
+        // slot_logit_bias_test) is not parsed again at every scan
+        auto adm_parse = [&](const std::string& l, AdmReq& r, bool want_bias = true) -> bool {
             r.img = l.rfind("BGENI ", 0) == 0;
             if (!r.img && l.rfind("BGEN ", 0) != 0) return false;
             char* e1 = nullptr;
@@ -21602,7 +21605,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // (pin= and loop_*= are the main context's - its pinned checkpoint, the Looped adapter, which --serve
                 // never loads: a slot reads past them)
                 if (key == "logit_bias") {
-                    if (!strata::core::parse_slot_logit_bias(val, (int) n_vocab, r.bias, r.bias_err) && r.bias_err.empty())
+                    if (want_bias && !strata::core::parse_slot_logit_bias(val, (int) n_vocab, r.bias, r.bias_err) && r.bias_err.empty())
                         r.bias_err = "invalid logit_bias";
                 }
                 else if (key == "ckpt") r.ckpt = std::atoi(val) != 0;
@@ -24551,7 +24554,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             if (it->empty() || (*it)[0] != '\x01') { ++it; continue; }
                             AdmReq r;
                             std::string l = it->substr(1);
-                            if (!adm_parse(l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || !r.bias_err.empty() ||
+                            if (!adm_parse(l, r, false) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || !r.bias_err.empty() ||
                                 r.ids.empty()) { ++it; continue; }
                             const int64_t n = (int64_t) r.ids.size();
                             const int64_t held = adm_held(r);
@@ -26054,8 +26057,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             req_pcie_hold = false;   // PLAN-solo-loop-removal step 3: each request starts without a held share (the GEN setup may set it)
             // PLAN-p3-delete-solo-session (LIFE-I2): a BGEN its slot cannot take now (adm_decide answered BQ <slot> 0)
             // is refused here - the old way's rewrite to GEN 1 (a read in the main context, copied into the slot) is
-            // gone.  The driver waits for a slot and sends it again (#1994); a refused logit_bias (a bad id or value, or past
-            // kSlotLogitBiasMax entries: batch-logit-bias) is answered with its own reason, which the driver does not retry.
+            // gone.  The driver waits for a slot and sends it again (#1994); a refused logit_bias (a bad id or value, or more
+            // entries than the vocabulary: batch-logit-bias) is answered with its own reason, which the driver does not retry.
             if (!adm_direct && (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0)) {
                 AdmReq r;
                 if (adm_parse(line, r) && !r.bias_err.empty())   // batch-logit-bias: the key's own refusal, named

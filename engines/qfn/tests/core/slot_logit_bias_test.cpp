@@ -1,7 +1,7 @@
 // tests/core/slot_logit_bias_test.cpp - batch-logit-bias: a batch slot's logit_bias, CPU only (header-only).
-//   * the slot's key parse (strata/core/logit_bias.hpp parse_slot_logit_bias): the kSlotLogitBiasMax bound (1024 taken,
-//     1025 refused with the bound named - never truncated), ids validated against the vocabulary, duplicates and bad
-//     values refused, -100 a ban (-inf), a ban of every id refused;
+//   * the slot's key parse (strata/core/logit_bias.hpp parse_slot_logit_bias): the vocabulary is the bound (n_vocab
+//     entries taken, n_vocab + 1 refused with both named - never truncated), ids validated against the vocabulary,
+//     duplicates and bad values refused, -100 a ban (-inf), a ban of every id refused, a 100K-entry ban timed;
 //   * the row decision both backends' batch samplers ask (host_sampler.hpp slot_row_redraw): a greedy slot with no bias
 //     and no penalties keeps the window's pick - today's path, byte for byte - and a biased greedy row is drawn again;
 //   * the bias's application through RowSampler::pick (Metal's batch rows, and CUDA's host fallback; CUDA's kernels
@@ -11,6 +11,7 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/kernels/host_sampler.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -58,15 +59,39 @@ void test_parse() {
     const int nv = 4096;
     std::vector<float> b;
     std::string err;
-    // the bound: 1024 entries taken, 1025 refused naming both counts, out left empty
-    expect(strata::core::kSlotLogitBiasMax == 1024, "the slot bound is 1024");
-    expect(strata::core::parse_slot_logit_bias(key_of(1024, 0, "-100"), nv, b, err), "1024 entries are taken: " + err);
-    expect(b.size() == (size_t) nv && std::isinf(b[1023]) && b[1023] < 0 && b[1024] == 0.0f, "1024 bans land densely");
+    // the bound is the vocabulary: n_vocab entries (one per id, every id but one banned) taken; n_vocab + 1 refused by
+    // the count (before anything is allocated), naming both; a duplicate refused - out left empty (never truncated)
+    std::string all;
+    for (int i = 0; i < nv; ++i) {
+        if (i) all += ',';
+        all += std::to_string(i) + (i == 17 ? ":2.5" : ":-100");
+    }
+    expect(strata::core::parse_slot_logit_bias(all, nv, b, err), "n_vocab entries are taken: " + err);
+    expect(b.size() == (size_t) nv && std::isinf(b[0]) && b[0] < 0 && std::isinf(b[nv - 1]) && b[17] == 2.5f,
+           "n_vocab entries land densely");
     err.clear();
-    expect(!strata::core::parse_slot_logit_bias(key_of(1025, 0, "1.5"), nv, b, err), "1025 entries are refused");
+    expect(!strata::core::parse_slot_logit_bias(all + ",5:1", nv, b, err), "n_vocab + 1 entries are refused");
     expect(b.empty(), "a refused list leaves no bias (never truncated)");
-    expect(err.find("1025") != std::string::npos && err.find("1024") != std::string::npos,
-           "the refusal names the count and the bound: " + err);
+    expect(err.find(std::to_string(nv + 1) + " entries") != std::string::npos &&
+           err.find(std::to_string(nv)) != std::string::npos, "the refusal names the count and the vocabulary: " + err);
+    err.clear();
+    expect(!strata::core::parse_slot_logit_bias(key_of(10, 0, "1") + ",3:2", nv, b, err) && b.empty() && !err.empty(),
+           "a duplicate id is refused");
+    // the engine's vocabulary (248,320) with a 100K-entry standing ban: parsed, and timed (the serve thread parses it
+    // at intake; the report quotes this figure)
+    {
+        const int big = 248320, n = 100000;
+        const std::string ban = key_of(n, 0, "-100");
+        const auto t0 = std::chrono::steady_clock::now();
+        const int reps = 5;
+        bool ok = true;
+        for (int r = 0; r < reps; ++r) ok = ok && strata::core::parse_slot_logit_bias(ban, big, b, err);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+        expect(ok && b.size() == (size_t) big && std::isinf(b[n - 1]) && b[n] == 0.0f, "a 100K-entry ban parses: " + err);
+        expect(ms < 250.0, "a 100K-entry parse stays well under a quarter second");
+        std::printf("slot_logit_bias_test: %d-entry ban (%.2f MB of key) over a %d vocabulary: %.2f ms a parse\n", n,
+                    (double) ban.size() / 1e6, big, ms);
+    }
     // ids against the vocabulary, duplicates, values; -100 a ban, -99.99999 a heavy (finite) suppression
     for (const std::string& bad : std::vector<std::string>{std::to_string(nv) + ":1", "4095:1,4095:2", "-1:1", "x:1", "1:101", "1:-101", "1:nan",
                                   "1:inf", "1:-inf", "1:", "", "1:1,"}) {
@@ -179,6 +204,6 @@ int main() {
         std::fprintf(stderr, "slot_logit_bias_test: %d failure(s)\n", fails);
         return 1;
     }
-    std::puts("slot_logit_bias_test: passed (bound 1024, ids, bans, the redraw table, bias before penalties)");
+    std::puts("slot_logit_bias_test: passed (bound n_vocab, ids, bans, the redraw table, bias before penalties)");
     return 0;
 }
