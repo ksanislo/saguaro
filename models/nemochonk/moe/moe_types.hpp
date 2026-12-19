@@ -1,0 +1,84 @@
+// models/nemochonk/moe/moe_types.hpp - NemoChonk (Mistral 5 Nano) MoE, job N0.7: the layer's geometry, weight
+// pointers and results, shared by the CPU core (moe.hpp), the device kernels (moe_gpu.cu) and the buffer plan
+// (moe_buffers.hpp).  The numerics these feed are held to tools/nemochonk/ref.py's Model.moe against llama.cpp
+// 3ea58b12 (the goldens); IQ2_M is deferred - no storage type or grid for it exists in this tree (REPORT).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace nemochonk::moe {
+
+// the ggml type ids this library reads (the GGUF's tensor types; ggml-common.h's enums)
+enum : uint32_t {
+    kTypeF32 = 0,
+    kTypeF16 = 1,
+    kTypeQ8_0 = 8,
+    kTypeIQ3_S = 21,
+    kTypeBF16 = 30,
+    kTypeMXFP4 = 39,
+};
+
+// ggml's block sizes (cross-checked against sizeof(block_mxfp4 / block_q8_0 / block_iq3_s) by the parity test)
+constexpr size_t kQK_MXFP4 = 32, kQK_Q8_0 = 32, kQK_IQ3_S = 256;
+constexpr size_t kBytesPerBlockMXFP4 = 17, kBytesPerBlockQ8_0 = 34, kBytesPerBlockIQ3_S = 110;
+
+inline bool type_supported(uint32_t t) {
+    return t == kTypeF32 || t == kTypeF16 || t == kTypeBF16 || t == kTypeQ8_0 || t == kTypeMXFP4 || t == kTypeIQ3_S;
+}
+
+// bytes a row of n values takes (n a multiple of the format's block; 0 = unsupported or n 0)
+inline size_t row_bytes(uint32_t type, size_t n) {
+    switch (type) {
+    case kTypeF32: return n * 4;
+    case kTypeF16:
+    case kTypeBF16: return n * 2;
+    case kTypeQ8_0: return n / kQK_Q8_0 * kBytesPerBlockQ8_0;
+    case kTypeMXFP4: return n / kQK_MXFP4 * kBytesPerBlockMXFP4;
+    case kTypeIQ3_S: return n / kQK_IQ3_S * kBytesPerBlockIQ3_S;
+    default: return 0;
+    }
+}
+
+struct LayerParams {
+    uint32_t dim = 0;      // E: the hidden size (3072 nano, 128 tiny)
+    uint32_t latent = 0;   // the routed experts' latent (768 nano, 64 tiny)
+    uint32_t ffn = 0;      // the experts' / shared expert's inner size (4096 / 96; 3072 shared = dim)
+    uint32_t experts = 0;  // n_expert (512 / 16)
+    uint32_t top_k = 0;    // experts per token (10 / 4)
+    float routed_scale = 3.16f;
+    bool renorm = true;    // NORMALIZED_SIGMOID: the picked probs renormalise (clamp 2^-14) before the scale
+    float clamp = 16.0f;   // squared_relu_tanh_clamp_scale (params.json; not a GGUF key - the loader sources it)
+    float eps = 1e-5f;     // attention.layer_norm_rms_epsilon
+    bool bias_in_score_space = true;   // Nano routes in "score" space (probs + bias); Flash's "logit" space adds to the logits
+};
+
+// one MoE layer.  The 2-D weights are (out, in) rows in numpy order; the expert tensors are expert-major 3-D
+// (up: n_expert x ffn rows of latent, down: n_expert x latent rows of ffn), raw GGUF bytes as they are in the
+// file.  bias and routed_norm are 1-D and F32 in every published layout; the caller hands them as float.
+struct Layer {
+    LayerParams p;
+    uint32_t t_gate = kTypeF32, t_lat_down = kTypeF32, t_lat_up = kTypeF32, t_sh_up = kTypeF32,
+        t_sh_down = kTypeF32, t_up = kTypeMXFP4, t_down = kTypeMXFP4;
+    const uint8_t *gate = nullptr, *lat_down = nullptr, *lat_up = nullptr, *sh_up = nullptr, *sh_down = nullptr,
+        *up = nullptr, *down = nullptr;
+    const float *bias = nullptr, *routed_norm = nullptr;
+};
+
+// every seam the goldens carry for one MoE block (T rows; mtp blocks run T-1)
+struct MoeResult {
+    std::vector<float> logits;    // (T, experts): gate_inp . routed
+    std::vector<float> probs;     // (T, experts): sigmoid(logits)
+    std::vector<float> sel;       // (T, experts): the pick scores (probs or logits + bias)
+    std::vector<int32_t> ids;     // (T, top_k): the picks, ascending
+    std::vector<float> weights;   // (T, top_k): the routed weights
+    std::vector<float> margin;    // (T): the k-th vs (k+1)-th pick score gap (the near-tie diagnostic)
+    std::vector<float> latent;    // (T, latent): latent_down . routed
+    std::vector<float> acc;       // (T, latent): the weighted expert slots summed
+    std::vector<float> routed;    // (T, latent): rms_norm(acc, ffn_routed_norm)
+    std::vector<float> shared;    // (T, dim): the shared expert on x
+    std::vector<float> y;         // (T, dim): shared + latent_up . routed
+};
+
+}  // namespace nemochonk::moe
