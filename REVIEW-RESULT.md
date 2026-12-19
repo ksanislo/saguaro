@@ -1,16 +1,16 @@
-# REVIEW-RESULT.md - p3-delete-engine-refusals (round 11): review of the round-10 fix pass
+# REVIEW-RESULT.md - p3-delete-engine-refusals (round 13): review of the round-12 fix pass
 
 VERDICT: FIX-FIRST
 
-Read-only review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` (1a7a4d5b2; 24 commits, 6 files,
-+759/-214) plus the worktree's state, against PLAN-p3-delete-engine-refusals.md (the plan of record - the
-manager's original 16-line text), REPORT-p3-delete-engine-refusals.md and FIX-REPORT.md (round 10, 1a7a4d5b2 -
-the coder's answer to my round-9 REVIEW-RESULT, 65cf11937). Every finding and every blocking reason below was
+Read-only review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` (6e68fb79a; 26 commits, 6 files,
++801/-214) plus the worktree's state, against PLAN-p3-delete-engine-refusals.md (the plan of record - the
+manager's original 16-line text), REPORT-p3-delete-engine-refusals.md and FIX-REPORT.md (round 12, 6e68fb79a -
+the coder's answer to my round-11 REVIEW-RESULT, c83392bbd). Every finding and every blocking reason below was
 re-verified first-hand this round, not carried on trust.
 
 ## The verdict and its basis
 
-The verdict is FIX-FIRST on the brief's binding plan-conformance rule - the same ground as rounds 1-10 and the
+The verdict is FIX-FIRST on the brief's binding plan-conformance rule - the same ground as rounds 1-11 and the
 same convergence: the plan's required deletions are deferred by the coder, the deferral's blocking reasons are
 real (all re-verified first-hand this round), and the scope call is the manager's.
 
@@ -18,13 +18,13 @@ real (all re-verified first-hand this round), and the scope call is the manager'
   post-condition is unmet (row 7 - 24 hits re-counted this round in 4 files, every one in the report's disclosed
   set). The brief is explicit: "Any required item missing or 'deferred' by the coder is FIX-FIRST, never
   MERGE / MERGE-WITH-NITS, whatever the reason given."
-- The round-10 fix pass (1a7a4d5b2) landed NO code, plan, config or test change - `git diff 65cf11937..HEAD` is
+- The round-12 fix pass (6e68fb79a) landed NO code, plan, config or test change - `git diff c83392bbd..HEAD` is
   FIX-REPORT.md only - and answered F1 by re-verifying every blocking reason first-hand and leaving the scope
-  call with the manager, consistent with rounds 6-9's own words ("nothing further is owed by the coder on F1").
-  This review agrees: nothing further is owed by the coder on F1, and a tenth coder round cannot resolve a scope
-  decision. The finding stands because the plan of record - re-verified this round (16 lines, `git status` clean,
-  HEAD == worktree, one committed plan state) - still requires the deletions this branch has not made, and a
-  deferral is FIX-FIRST whatever the reason.
+  call with the manager, consistent with rounds 6-11's own words ("nothing further is owed by the coder on F1").
+  This review agrees: nothing further is owed by the coder on F1, and a thirteenth coder round cannot resolve a
+  scope decision. The finding stands because the plan of record - re-verified this round (16 lines, `git status`
+  clean, HEAD == worktree, one committed plan state) - still requires the deletions this branch has not made, and
+  a deferral is FIX-FIRST whatever the reason.
 - The technical content is NOT what blocks the merge. The code is byte-identical to the state rounds 2-3
   verified (`git diff 77571511df..HEAD` over engines/, tools/, serve/, config/ is empty - re-verified this
   round), the pin's baseline is green first-hand in both forms with no skips, its teeth re-probed with my own
@@ -47,10 +47,10 @@ Missing on this branch (all re-verified in the current tree this round, first-ha
 - `give_floor` remains: def `generate.cpp:17856` (`const int64_t give_floor = 128;`), live uses `:18015`,
   `:18081-18082`, `:18170`, `:18300`, `:18309`, `:18583-18584`, `:19047/:19050`, `:19205-19206`, `:19415` (the
   report's list omits the last four - recorded since round 1). It sizes the staging ring:
-  `engines/qfn/src/program/evict_experts.hpp:12-13` ("MEM-8 removes the fixed 128-slot floor and puts the expert
+  `engines/qfn/src/program/evict_experts.hpp:11-13` ("MEM-8 removes the fixed 128-slot floor and puts the expert
   VRAM floor at the staging ring the expert stream needs, which the caller sizes and passes in (`staging_slots`) -
   never a compiled constant"), `:96` ("slots [0, staging) are the staging ring (never given)"), and the engine's
-  own comment `generate.cpp:18136-18138` ("The staging ring (MEM-8's floor, in place of the fixed give_floor) is
+  own comment `generate.cpp:18135-18137` ("The staging ring (MEM-8's floor, in place of the fixed give_floor) is
   the caller's to size: until p3-grow-path's Broker lands it is the routine floor"). Deleting it now leaves the
   ring unsized.
 - `give_tail` remains: def `generate.cpp:19262`, used only at `:19408` inside `slot_admit_fit`'s refusal.
@@ -76,22 +76,23 @@ The blocking reasons, verified not taken on trust (each re-checked this round):
   `:30197-30217`'s `adm_ram`/`adm_solo`, `:30213` matching the budget literal - both keyed on those exact message
   prefixes, re-read this round) whose pins keep passing on their own literals:
   `serve/test_batch_admit_fallback.py:401/:414-417` (the fixture's errs[] are its own literals - verified this
-  round), `tools/release_gate.py:1097/:1116-1117`, `tools/test_release_gate.py:1306-1307/:1316-1317`.
+  round), `tools/release_gate.py:1112-1118` (LONGCTX_REFUSAL_RE matches the refusal literals),
+  `tools/test_release_gate.py:1304-1318` (the classifier's pins on its literals).
 - The re-file targets are real rows: `ref/P3-BREAKDOWN.md:108` (this job, deps p3-grow-path/p3-pause-engine/
   p3-vision-loan-engine/p3-foreign-pressure), `:109` (p3-delete-solo-session), `:115` (p3-delete-qe-refusals -
   its QE line numbers QE:350-375 match the server vocabulary still present at `serve/qfn_engine.py:350-420`),
   `:129` (the chain p3-grow-path --> p3-pause-engine --> p3-delete-engine-refusals --> p3-delete-qe-refusals).
 
-What the manager owes is the call round 3 framed, which rounds 5-10 record (option 1 recommended by the coder):
+What the manager owes is the call round 3 framed, which rounds 5-12 record (option 1 recommended by the coder):
 (1) accept the re-scope as the manager's own plan update - the code and the pin are sound, and if the manager
 accepts, the branch merges as it stands, the re-filed rows closing when grow-path step 2 /
 p3-delete-solo-session / p3-delete-qe-refusals land; (2) require the deletions here - which fails on the
 verified costs above (the staging ring unsized, the slot table sized by nothing, a pinned classifier silently
 disabled while its pins keep passing, the plan's own "delete only what the P3 paths have replaced; nothing new"
 violated); or (3) re-sequence the job behind grow-path step 2 - outside this branch (the Broker is not an
-ancestor of base and the plan does not ask for that merge). The round-10 pass did what a coder round could do
-and stopped; this review endorses that and adds nothing to the coder's plate on F1. A tenth coder round cannot
-resolve this finding - it is a scope decision, not a code decision.
+ancestor of base and the plan does not ask for that merge). The round-12 pass did what a coder round could do
+and stopped; this review endorses that and adds nothing to the coder's plate on F1. A thirteenth coder round
+cannot resolve this finding - it is a scope decision, not a code decision.
 
 ### N4 (carried, LOW, not this job's file): `tools/engine_lines.py:59` builds extracted engine statements as `-std=c++17`
 
@@ -104,7 +105,7 @@ by this job (0-line diff - re-verified). For the harness owner.
 
 ### Info (no action)
 
-- I1 The round-10 pass changed records, not code: `git diff 65cf11937..HEAD` is FIX-REPORT.md only. The engine
+- I1 The round-12 pass changed records, not code: `git diff c83392bbd..HEAD` is FIX-REPORT.md only. The engine
   code is byte-identical to the state rounds 2-3 verified (`git diff 77571511df..HEAD` over engines/, tools/,
   serve/, config/ is empty - re-verified this round).
 - I2 The plan of record is unambiguous: the manager's original 16-line text, `git status` clean, HEAD ==
@@ -134,22 +135,21 @@ by this job (0-line diff - re-verified). For the harness owner.
   only `M` files are this review and generate.cpp). The pin STRENGTHENS CTX-1 (it pins the refusals' absence; a
   re-added refusal fails it), consistent with VER-3. The brief's escalated clause (a test changed answered->
   refused, or a weakened assertion, goes to the manager) is therefore not engaged.
-- I5 The pin's teeth, re-probed with my own mutation probe this round (`scratch/rev11/mutation_probe.py`, tree
+- I5 The pin's teeth, re-probed with my own mutation probe this round (`scratch/rev13/mutation_probe.py`, tree
   untouched, `GENERATE_CPP` repointed in-process, real path restored): baseline 12/12 PASS; A (refusal re-added
   as a literal) CAUGHT - 6 named checks (the source pin's four absence checks + the fixture's two runtime
   checks); B (the tail's `return 2` deleted, hold line left) CAUGHT - the named return-2 check + the fixture's
   two runtime checks; C (the tail's BWAIT guard deleted) CAUGHT - the tail-site BWAIT assertion + the fixture's
   two runtime checks (the fixture's `rindex` falls back to the early guard and the grown slice's undeclared
-  identifiers fail its build - round 3's I2 mechanism); D (the early site's guard deleted) CAUGHT - exactly one
-  assertion, naming the early site (N3's per-site decoupling verified); E (base `16db01c3af`'s generate.cpp)
-  CAUGHT - both classes error in `setUpClass` (0 CTX-1 tags; the source pin's region extraction fails and the
-  fixture raises explicitly). The source pin asserts each refusal word absent from `slot_grow_or_end`'s region
-  (unique anchors, `count == 1` each) and the wait present per hold site; the fixture
-  (`GrowTailFixtureTest`) extracts the tail's own statements (BWAIT guard through `return 2`), compiles them with
-  the host C++ compiler and RUNS them, asserting a wait (BWAIT line, neutral hold line, rc=2 bwait_mem=1) and no
-  refusal word - assertions re-read this round. The code and the pin are byte-identical to the state rounds 2-6
-  probed, so those results carry unchanged; this round's probe re-confirms them on the current tree.
-- I6 The plan's run list reproduced one at a time, CPU only (logs `scratch/rev11/`): the pin 12/12 rc 0 in both
+  identifiers fail its build - round 3's I2 mechanism); D (base `16db01c3af`'s generate.cpp) CAUGHT - both
+  classes error in `setUpClass` (0 CTX-1 tags; the source pin's region extraction fails and the fixture raises
+  explicitly). The source pin asserts each refusal word absent from `slot_grow_or_end`'s region (unique anchors,
+  `count == 1` each) and the wait present per hold site; the fixture (`GrowTailFixtureTest`) extracts the tail's
+  own statements (BWAIT guard through `return 2`), compiles them with the host C++ compiler and RUNS them,
+  asserting a wait (BWAIT line, neutral hold line, rc=2 bwait_mem=1) and no refusal word - assertions re-read
+  this round. The code and the pin are byte-identical to the state rounds 2-6 probed, so those results carry
+  unchanged; this round's probe re-confirms them on the current tree.
+- I6 The plan's run list reproduced one at a time, CPU only (logs `scratch/rev13/`): the pin 12/12 rc 0 in both
   forms (standalone and `-m unittest`), no skips (the fixture compiled and ran); check_env_ban rc 0 ("3116
   reads, all in the allowlist (2263 pairs)" - identical to every prior round; the allowlist correctly untouched,
   no env read of a deleted name was removed - the deleted stderr only NAMED the vars in message text); stdout
@@ -158,14 +158,14 @@ by this job (0-line diff - re-verified). For the harness owner.
   hunk and byte-identical to base - re-verified via `git show` + diff). None from this job; no allowlist entry
   owed here.
 - I7 Every line-number and spec citation verified this round (base 19538-19544 via `git show`; 7847/17983,
-  17856, 18136-18138, 19262, 19402-19408, 22620/30197-30217, 19796/20471/29474, 9693, 8255, 4337/4339; CTX-1
+  17856, 18135-18137, 19262, 19402-19408, 22620/30197-30217, 19796/20471/29474, 9693, 8255, 4337/4339; CTX-1
   ref/SPEC-saguaro.md:35, MEM-8 :56, VER-3 :290, ERR-8 :179, section 7 Removed :186-187, ARCH 5.4
   ref/ARCH-saguaro.md:582, P3-BREAKDOWN :108/:109/:115/:129; the classifier pins' files; the allowlist :908;
   saguaro.py's mirror :12249; engine_lines.py:59). NB the brief names the spec "plans/arch-next/SPEC-saguaro.md"
   but the tree carries it at `ref/SPEC-saguaro.md` (and ARCH at `ref/ARCH-saguaro.md`) - the report cites the
-  ref/ paths, which is where the files are; the cited lines match. All 24 commits in the range carry no
+  ref/ paths, which is where the files are; the cited lines match. All 26 commits in the range carry no
   attribution trailers (Co-Authored-By / Claude-Session / Assisted-by, in line-start colon form and anywhere in
-  the trailers - re-scanned this round, 0 matches).
+  the trailers - re-scanned this round with git's trailer parser, 0 matches).
 - I8 The server-side memory-refusal vocabulary (EngineOutOfVram/EngineOutOfRam/engine_refusal/GpuBusy) still
   exists in `serve/qfn_engine.py:350-420` - that is p3-delete-qe-refusals' disclosed scope
   (`ref/P3-BREAKDOWN.md:115`, whose QE line numbers match the current file), not a gap against this plan (item
@@ -173,9 +173,9 @@ by this job (0-line diff - re-verified). For the harness owner.
 - I9 No paths outside the repo, no secrets (the diff's added code+test lines scanned this round: the only
   "token"/"secret"/path-pattern hits are prose in the reports and the hold line's word "tokens" - no absolute
   path, no credential; the pin test is repo-relative via `Path(__file__).resolve().parents[1]`). All this
-  review's artefacts are under scratch/rev11/.
+  review's artefacts are under scratch/rev13/.
 
-## Verification (the plan's run list, one at a time, CPU only, logs under scratch/rev11/)
+## Verification (the plan's run list, one at a time, CPU only, logs under scratch/rev13/)
 
 - `tools/test_delete_engine_refusals.py`: 12/12 OK rc 0, BOTH forms (standalone and `-m unittest`), no skips -
   matching the report and FIX-REPORT exactly.
@@ -233,5 +233,5 @@ Rules checked: CTX-1, MEM-8, VER-3 (ref/SPEC-saguaro.md:35/:56/:290), the ERR se
 Read-only review: no code, test, harness, plan or config file edited; REVIEW-RESULT.md the only file written
 and committed (named-path add, never git add -A). No GPU, no engine build, no engine binary, no nvidia-smi, no
 CUDA/HIP test binaries; the plan-named tests run one at a time, CPU only; relative paths only, worktree-
-contained; scratch/rev11/ for the logs and the mutation probe; no cd, no cd .., no git stash, no pkill -f/pgrep
+contained; scratch/rev13/ for the logs and the mutation probe; no cd, no cd .., no git stash, no pkill -f/pgrep
 -f; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session / Assisted-by lines.
