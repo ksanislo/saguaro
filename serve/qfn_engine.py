@@ -2450,6 +2450,9 @@ class StrataEngine:
             self.slot_cv.notify_all()
         self._next_pass.on = False
 
+    # batch-logit-bias: the most logit_bias entries one request's slot takes (Service.check_request refuses more with a
+    # 400 before anything is sent; the engine's BGEN parse refuses the same bound)
+    logit_bias_max = bias_api.SLOT_BIAS_MAX
     BGEN_REFUSALS_MAX = 6    # #1994: how often one request tries another slot after the engine refused a BGEN
     SLOT_PARK_S = 2.0        # ... and how long a refused slot stays out of the picks
 

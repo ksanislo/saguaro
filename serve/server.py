@@ -4839,6 +4839,12 @@ class Service:
             if (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
                 raise ValueError("ignore_eos: this engine does not apply token biases - update Saguaro (./saguaro.sh --setup)")
             bias = {**bias, **{t: -100.0 for t in sorted(self.stop_ids | self.eos_ids)}}
+        # batch-logit-bias: an engine whose batch slots bound the list (the QFN engine's logit_bias_max) refuses a longer
+        # one here, a 400 before anything is sent - the bound counts ignore_eos' bans too, they ride the same key
+        cap = getattr(self.engine, "logit_bias_max", None)
+        if bias and isinstance(cap, int) and not isinstance(cap, bool) and len(bias) > cap:
+            raise ValueError(f"logit_bias: {len(bias)} entries - a batch slot takes at most {cap} (the request is "
+                             "refused, not truncated)")
         if "logit_bias" in req or ignore:
             req["logit_bias"] = bias
         # logprobs need an engine that writes them (INFO logprobs=<n>: the DeepSeek and GLM engines); another would answer

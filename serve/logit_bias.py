@@ -106,13 +106,29 @@ def engine_key(value):
     return entry[1]
 
 
+# batch-logit-bias (Ken 12-19, "support them"): a batch slot applies its request's bias on every backend (the engine's
+# BGEN parse, strata/core/logit_bias.hpp parse_slot_logit_bias; CUDA/HIP sample_rows, Metal metal_sample_rows).  A slot's
+# request carries at most this many entries: past it the request is refused with the bound named, never truncated.
+# The engine refuses the same bound (kSlotLogitBiasMax) - the two move together.
+SLOT_BIAS_MAX = 1024
+
+
+def slot_bias_error(n):
+    """The refusal of a batch slot's logit_bias of `n` entries, or None when the slot takes it."""
+    if n > SLOT_BIAS_MAX:
+        return (f"logit_bias: {n} entries - a batch slot takes at most {SLOT_BIAS_MAX} (the request is refused, "
+                "not truncated)")
+    return None
+
+
 def validate_request(req, engine, vocab_size):
-    """Fail closed for old engines, unsupported backends and continuous batching."""
+    """Fail closed for old engines (INFO without logit_bias=1); a batch slot takes the bias, up to SLOT_BIAS_MAX."""
     normalized = normalize(req.get("logit_bias"), vocab_size)
     if normalized:
         if getattr(engine, "info", {}).get("logit_bias") != 1:
-            raise ValueError("logit_bias: this engine does not support token biases; use a supporting CUDA/HIP build")
+            raise ValueError("logit_bias: this engine does not support token biases; update Saguaro (./saguaro.sh --setup)")
         if getattr(engine, "batch", 0):
-            raise ValueError("logit_bias: continuous batching is not supported; the engine answers in batch slots, "
-                             "which do not take token biases")
+            why = slot_bias_error(len(normalized))
+            if why:
+                raise ValueError(why)
     return normalized
