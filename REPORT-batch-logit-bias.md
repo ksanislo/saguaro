@@ -168,3 +168,35 @@ The manager decided flag 1: the 1024 cap is gone (Ken: refuse only when nothing 
   - The Metal build compiles and links.
 - **Live test 8, replaced:** a 100K-entry standing ban is answered, the banned ids never appear, and admission adds only milliseconds.
 - **Commits:** 732243ab9 (engine, test), abad47723 (server, tests, docs, wire).
+
+## Live test 1
+
+The first live Metal run (Qwen4 UD-Q4_K_XL, 2 slots, server at f78ae0c6f) showed that bias had no effect at all: bans, forces, a 100K-entry ban and ignore_eos were all ignored. The run raised no error.
+
+- **Root cause.**
+  - `Verifier::set_slot_logit_bias` only keeps the bias on the stage where `last_stage()` is true. The solo `set_logit_bias` has the same `le_ < n_layers` early return.
+  - `last_stage()` tests `le_ == g_->n_layers`. The Metal window's verifier never sets `le_`: `Verifier::init` hands off to the Metal window before the CUDA code that turns -1 ("to the last layer") into `n_layers`.
+  - So on Metal the call returned success without storing anything. `metal_sample_rows` never saw a bias, and every slot answered unbiased. ignore_eos sends its bans on the same key, so they were lost the same way.
+  - CUDA was not affected: there `init` sets `le_`.
+- **Fix (fd6fe958e).** Every bias site now asks `sampling_stage()` = `strata::core::slot_bias_stage(le_, n_layers)`, which is true for -1 or the last layer. `last_stage()` is unchanged, so no other caller is affected.
+- **Permanent stderr lines, so the next live run shows what happened:**
+  - At admission the bias is read back from the sampling stage, and stderr says either `saguaro batch: slot N takes a logit_bias of K entries (B bans)` or `... was NOT applied (<why>)`.
+  - The verifier counts the rows each request had picked with its bias, on the CUDA device path, the CUDA host fallback and Metal.
+  - At the slot's end: `slot N: its logit_bias applied to R rows`, or `WARNING its logit_bias applied to none of its P rows - a path that cannot apply it picked them`.
+- **Tests.**
+  - slot_logit_bias_test pins the stage rule: -1 and the last layer keep the bias, an earlier stage of a split passes it on.
+  - test_batch_logit_bias.SamplingStage pins that `set_logit_bias`, `set_slot_logit_bias`, `slot_logit_bias` and `slot_bias_rows` call `sampling_stage()` and never `last_stage()`, and that the admission lines exist.
+- **Duplicate ids (f56d2b3c0).** `{"5": -1, "05": -2}` is now refused with a 400: "logit_bias: token 5 is named twice". This matches the engine's parser and serve/logit_bias.py, which already refused duplicates.
+- **Seeds not reproducing: not fixed, cause not found by reading.**
+  - My code is not the cause. Bias was never stored on Metal, so every row took exactly int-14i's path.
+  - The sampled pick is Philox(seed, position) on the window's logits, with the penalty history taken from the slot's own tokens. Nothing in int-14i's merges (slot-alone-speed-14 is CUDA-only; mu-2-mac-drain is memory pressure) changes that.
+  - The likeliest cause is that the two runs had different logits. The second run reuses the first's prompt K/V from the slot cache, while the first read the prompt fresh, and the windows are shaped differently with MTP. A sampled pick flips at a near-tie even when greedy decoding stays the same.
+  - Re-test 4 below settles it.
+- **Solo greedy speed: not caused by this change.** For an unbiased row the only added work is one pointer test before the unchanged shortcut. There is no logits copy and no row read, and admission adds one vector compare. With the memory-pressure give-backs during that run, re-test 5 is needed.
+
+### Live re-test list
+1. The stderr on each request shows `takes a logit_bias of K entries` and, at its end, `applied to R rows`, with R > 0. No `NOT applied` or `WARNING` lines.
+2. Ban {57590: -100}: the answer is not "Paris". Force {6924: 100}: the answer is " London" repeated. Repeat with 2 concurrent slots, one biased and one not; the unbiased one must be byte-identical to running alone. Then a reused slot with no bias must answer "Paris".
+3. ignore_eos with max_tokens 30 runs to 30 tokens. The 100K-entry ban is answered and avoids every banned id.
+4. Seeds: same prompt, temperature 0.7, seed 42, penalties as before, run 3 times. Note BRA reused= on each run. If runs 2 and 3 (both reused) match each other but not run 1, it is cache reuse, not seeding. Repeat with `"strata_checkpoint": false` and with --mtp removed.
+5. Greedy unbiased tok/s on 1 slot, against beta.8, with no pressure give-backs in the log.
