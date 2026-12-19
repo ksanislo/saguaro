@@ -1,40 +1,42 @@
 VERDICT: FIX-FIRST
 
-# REVIEW-RESULT - nc-n0-7 fifth review (NemoChonk N0.7: the MoE library - router, latent MoE, grouped experts, shared expert)
+# REVIEW-RESULT - nc-n0-7 sixth review (NemoChonk N0.7: the MoE library - router, latent MoE, grouped experts, shared expert)
 
-Read-only review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` at `df43c826e`. This is the
-fifth nc-n0-7 review: the first (af32ea678) passed the work commits `ed209c7a4` / `2e63010e2` /
+Read-only review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` at `75e943637`. This is the
+sixth nc-n0-7 review: the first (af32ea678) passed the work commits `ed209c7a4` / `2e63010e2` /
 `4f57dad55` + the report `dcc98f38d` FIX-FIRST on F1 (the IQ2_M deferral); the second (5e331e9fb) kept
-FIX-FIRST on F1 after `803e99274` (N1) + `743ab25d2` (N2) + `f444f7398` (FIX-REPORT) and added N3; the
-third (01c0949e8) kept FIX-FIRST on F1 after `fe4303858` (N3) + `e2e0424d8` (FIX-REPORT); the fourth
-(74beadef2) kept FIX-FIRST on F1 after `c6c992311` (FIX-REPORT). The delta since the fourth review is
-exactly one commit: `df43c826e` (FIX-REPORT.md only, +108/-133 - documentation, no code; `git diff --stat
-74beadef2..HEAD` verified). The whole range: 30 files +5199/-201; every file except CMakeLists.txt (+5),
-.gitignore (+1) and REVIEW-RESULT.md (this review's copy, replaced per the house pattern) is new; both test
-files are pure additions; no test changed from answered to refused and no assertion weakened anywhere in
-the range. Author Ken Sanislo on all commits; trailers empty; no attribution lines; no upstream tracking
-branch (not pushed); tree clean at review time. Reviewed against PLAN-nc-n0-7.md, REPORT-nc-n0-7.md,
-FIX-REPORT.md (df43c826e's copy) and the refs the plan names: ref/PLAN-nemochonk.md's N0.7 row (:318, "IQ3_S
-/ IQ2_M variants"), :61, :115, :145 and ref/DECISIONS-ken-nemochonk.md Q8/Q12/Q14 - all re-read this pass;
-no amendment to either file has landed (both are untracked reference material, unchanged since the first
+FIX-FIRST on F1 after `803e99274` (N1) + `743ab25d2` (N2) + `f444f7398` and added N3; the third (01c0949e8)
+kept FIX-FIRST after `fe4303858` (N3) + `e2e0424d8`; the fourth (74beadef2) after `c6c992311`; the fifth
+(28942e041) after `df43c826e`. The delta since the fifth review is exactly one commit: `75e943637`
+(FIX-REPORT.md only, +135/-98 - documentation, no code; `git diff --stat 28942e041..HEAD` verified). The
+whole range: 30 files +5227/-201; every file except CMakeLists.txt (+5), .gitignore (+1) and
+REVIEW-RESULT.md (this review's copy, replaced per the house pattern) is new; both test files are pure
+additions (name-status re-run: all A); no test changed from answered to refused and no assertion weakened
+anywhere in the range. Author Ken Sanislo on all commits; trailers empty; no attribution lines; no upstream
+tracking branch (not pushed); tree clean at review time. Reviewed against PLAN-nc-n0-7.md,
+REPORT-nc-n0-7.md, FIX-REPORT.md (75e943637's copy) and the refs the plan names: ref/PLAN-nemochonk.md's
+N0.7 row (:318, "IQ3_S / IQ2_M variants"), :115, :145 and ref/DECISIONS-ken-nemochonk.md Q8/Q12/Q14 - all
+re-read this pass; no amendment has landed (both are untracked reference material, unchanged since the first
 review read them).
 
 ## Verdict
 
 FIX-FIRST on the one binding item that is still open: the IQ2_M expert variant (F1). PLAN-nc-n0-7.md:10
-binds "support the published GGUFs (ggml-org MXFP4+BF16, IQ2_M; community Q8-dense quants) as offered",
-the N0.7 row requires "IQ3_S / IQ2_M variants" (ref/PLAN-nemochonk.md:318), and DECISIONS-ken Q8/Q12/Q14
-keep IQ2_M in the supported set ("setup primary = ggml-org MXFP4, IQ2_M" Q8; "never refused" Q12; "32 GB
-= IQ2_M only, supported with a warning" Q14 - all re-read this pass). The MANAGER NOTE (PLAN:19-22)
-re-labels the dense quant from the published headers but never drops IQ2_M, and the plan's own section 3
-places an IQ2_M layout among the published files (ref/PLAN-nemochonk.md:115). The coder deferred it
-(REPORT:92-109); the FIX-REPORT's F1 section (FIX-REPORT.md:14-75) hands it back as a manager action; per
-the brief's binding clause a required item "deferred" by the coder is FIX-FIRST whatever the reason given,
-so the verdict stays FIX-FIRST until the manager supplies the IQ2_M format facts (a header read of the
-published file) or Ken amends the row. The deferral's evidence is honest, and I re-ran every leg
+binds "support the published GGUFs (ggml-org MXFP4+BF16, IQ2_M; community Q8-dense quants) as offered", the
+N0.7 row requires "IQ3_S / IQ2_M variants" (ref/PLAN-nemochonk.md:318), and DECISIONS-ken Q8/Q12/Q14 keep
+IQ2_M in the supported set ("setup primary = ggml-org MXFP4, IQ2_M" Q8; "never refused" Q12; "32 GB = IQ2_M
+only, supported with a warning" Q14 - all re-read this pass). The MANAGER NOTE (PLAN:19-22) re-labels the
+dense quant from the published headers but never drops IQ2_M, and the plan's own section 3 places an IQ2_M
+layout among the published files (ref/PLAN-nemochonk.md:115, :145 - the ggml-org IQ2_M file, 37.04 GB). The
+coder deferred it (REPORT:92-109); the FIX-REPORT's F1 section (FIX-REPORT.md:17-106) hands it back as a
+manager action; per the brief's binding clause a required item "deferred" by the coder is FIX-FIRST whatever
+the reason given, so the verdict stays FIX-FIRST until the manager supplies the IQ2_M format facts (a header
+read of the published file) or Ken amends the row. The deferral's evidence is honest, and I re-ran every leg
 first-hand at this HEAD (F1 below). N1, N2 and N3 remain FIXED as verified (their sections below; the code
-is unchanged since the fixes - the delta is documentation only). Everything else in the range is
-mergeable - no new correctness finding in this pass.
+is unchanged since the fixes - the delta since the last code change, fe4303858, is documentation only).
+Everything else in the range is mergeable - no new correctness finding in this pass. This is now the sixth
+consecutive review whose sole blocker is F1, a manager action outside the coder's reach; the review records
+that plainly so the manager can disposition it (header read or amendment) without another coder round-trip.
 
 ## Findings by severity
 
@@ -42,53 +44,60 @@ mergeable - no new correctness finding in this pass.
 
 Required by PLAN:10, ref/PLAN-nemochonk.md:318 ("IQ3_S / IQ2_M variants") and DECISIONS-ken Q8/Q12/Q14;
 never dropped by the MANAGER NOTE. Deferred by the coder (REPORT:92-109); handed back by the FIX-REPORT
-as a manager action (FIX-REPORT.md:71-75: a header read of whichever published file actually carries IQ2_M
-- the ggml-org file, 37.04 GB per ref/PLAN-nemochonk.md:145 - or a Ken amendment). Every leg re-verified
-first-hand at this HEAD, all worktree-contained:
+(FIX-REPORT.md:100-106: a header read of whichever published file actually carries IQ2_M - the ggml-org
+file, 37.04 GB per ref/PLAN-nemochonk.md:145 - or a Ken amendment). Every leg re-verified first-hand at
+this HEAD, all worktree-contained:
 
-- No IQ2_M storage type or grid in the tree: `grep -ci "iq2m\|IQ2_M"` = 0 in third_party/ggml/ggml-common.h
-  and 0 in include/maya/artifact/gguf_reader.hpp (re-run this pass); tools/nemochonk/gguf.py's TYPE_IDS
-  table (:15) stops at IQ2_S 22 / IQ1_M 29 with no IQ2_M (re-read).
+- No IQ2_M storage type or grid in the tree: `grep -ci "iq2m"` = 0 in third_party/ggml/ggml-common.h and
+  0 in include/maya/artifact/gguf_reader.hpp (re-run this pass); tools/nemochonk/gguf.py's TYPE_IDS table
+  (:14-15) stops at IQ2_S 22 / IQ1_M 29 with no IQ2_M (re-read).
 - The pinned checkout's full history defines no GGML_TYPE_IQ2_M in any commit (re-run this pass):
   `git log --all -S "GGML_TYPE_IQ2_M"` in scratch/build-n0-7/_deps/maya_llamacpp-src (the FetchContent
-  checkout of the pin CMakeLists.txt:2543 names, its HEAD 3cf03257f verified) returns ZERO commits;
-  `git log --all -G "[iI][qQ]2_[mM]" -- ggml/` returns only 6e9007ae6, the ggml-webgpu i-quant performance
-  commit - I re-checked its diff this pass: its "iq2_m" is the create_iq2_m4 WGSL dequant-helper's name,
-  not a storage type. So the "pinned llama.cpp source defining the type + grid" option cannot be satisfied
-  from anything in the worktree - at the pin or at any commit it has ever held.
+  checkout of the pin CMakeLists.txt:2543 names, its HEAD 3cf03257f verified) returns ZERO commits. The
+  FIX-REPORT's two further checkouts (build-n0-7-s1, build-review-n07) are the same pin; the fifth review
+  re-checked the one -G hit (6e9007ae6, the create_iq2_m4 WGSL dequant-helper name) as not a storage type.
+  So the "pinned llama.cpp source defining the type + grid" option cannot be satisfied from anything in the
+  worktree - at the pin or at any commit it has ever held.
 - The pinned llama.cpp carries LLAMA_FTYPE_MOSTLY_IQ2_M only as a requantize recipe (re-read this pass):
   include/llama.h:147 "= 29, // except 1d tensors"; src/llama-quant.cpp:879
-  `case LLAMA_FTYPE_MOSTLY_IQ2_M: return GGML_TYPE_IQ2_S;`. A ftype recipe, not a storage type. The
-  FIX-REPORT's observation that a file quantized with this toolchain's IQ2_M ftype stores experts as IQ2_S
-  is noted as a hypothesis for the header read only - its own text (FIX-REPORT.md:56-60) correctly refuses
-  to code against it today (asserting the published file's tensor types without the read is the unverified
-  guess the parity mandate forbids), and I agree with that call.
+  `case LLAMA_FTYPE_MOSTLY_IQ2_M:   return GGML_TYPE_IQ2_S;`, with :470/:499/:510-530 routing the special
+  tensors of the IQ2_M/IQ2_S ftypes to IQ3_S/Q2_K. A ftype recipe, not a storage type. The FIX-REPORT's
+  observation that a file quantized with this toolchain's IQ2_M ftype stores experts as IQ2_S is noted as a
+  hypothesis for the header read only - its own text (FIX-REPORT.md:83-88) correctly refuses to code against
+  it today (asserting the published file's tensor types without the read is the unverified guess the parity
+  mandate forbids), and this review agrees with that call: a wrong guess would embed a silent mis-decode of
+  real weights.
 - PRs #35025 / #35052 cannot define the type (the prior reviews' leg, accepted as recorded):
   ref/PLAN-nemochonk.md:61 records #35052 = MTP at merge 3ea58b12 and #35025 = the open GDP recurrent
   replay PR; neither is a quant-type PR.
 - bad7d784f (the strata-llama vendor REPORT:101-103 names) is NOT an ancestor of HEAD (git merge-base
-  --is-ancestor re-run this pass: NOT-ANCESTOR).
+  --is-ancestor re-run this pass: rc=1, NOT-ANCESTOR).
 - `git log --all -S "GGML_TYPE_IQ2_M"` over this repo's full history (re-run this pass) returns only the
-  document commits (df43c826e, 74beadef2, c6c992311, 01c0949e8, e2e0424d8, 5e331e9fb, f444f7398,
-  af32ea678) - no code commit on any branch defines the type.
-- No published GGUF file exists in the worktree (`find models -name "*.gguf"` re-run this pass: none); the
-  plan places the model's files under /opt/llm/models/... - outside this worktree, which this review (and
-  the coder's fix runs) never leaves.
+  document commits (75e943637, df43c826e, 74beadef2, c6c992311, 01c0949e8, e2e0424d8, 5e331e9fb,
+  f444f7398, af32ea678, dcc98f38d) - no code commit on any branch defines the type. (The FIX-REPORT's
+  enumeration at :71-75 says nine and omits its own commit 75e943637, which the review cannot see before it
+  exists - the same self-reference class the fifth review noted for the FIX-REPORT's own list; immaterial.)
+- No published NemoChonk GGUF file exists in the worktree (`find models data -name "*.gguf"` re-run this
+  pass: only the unrelated data/glm5-synth.gguf; the FIX-REPORT's whole-worktree find classifies the rest as
+  the checkouts' own vocab test files, our tiny synthetic fixtures and the ik2 engine synthetics); the
+  plan's files live under /opt/llm/models/... - outside this worktree, which this review (and the coder's
+  fix runs) never leaves.
 - third_party/ggml/ggml-common.h is byte-identical to the pinned copy (diff -q rc=0 re-run this pass, the
   pinned path being ggml/src/ggml-common.h), so the tables the library reads are the goldens'.
 - Tree-wide, the only IQ2_M mentions in the family are its own deferral comments (moe.hpp:12,
-  moe_types.hpp:4 - re-grepped this pass) plus the pre-existing sizing comment glmd_batch.hpp:95.
+  moe_types.hpp:4 - re-grepped this pass) plus the pre-existing sizing comment glmd_batch.hpp:95 and the
+  Qwen4 family's UD-IQ2_M download-manifest names (a different model, no format facts).
 
 The hook stays open and refuses loudly on both paths, all re-read this pass: type_supported rejects IQ2_M
-(moe_types.hpp:27-29), moe_forward's N2 guard throws "nemochonk moe: unsupported weight type" (moe.hpp:391-394),
-moe_gpu_run's up_ok/down_ok refuse it on the device (moe_gpu.cu:423-426), and the N3 guard rejects the
-degenerate k >= ne geometry a corrupt header could present at the loader's backstop (moe.hpp:387); the
-add-path is scoped at REPORT:106-108 (one grid + one decode + one case each in row_bytes / wdot32, CPU and
-device) and needs no further facts once the header read names an in-tree expert type. The plan's own
-tension stands (ref/PLAN-nemochonk.md:115 calls IQ2_M one of the files' "standard GGUF tensor types"; no
-such type exists in this tree's ggml or the pinned llama.cpp's full history - either the type comes from a
-source outside this worktree or the plan's assertion is wrong). Settling it is the manager's call, not the
-coder's. No coder code change is possible in-worktree today; the fix is a manager action.
+(moe_types.hpp:27-29), moe_forward's N2 guard throws "nemochonk moe: unsupported weight type"
+(moe.hpp:391-394), moe_gpu_run's up_ok/down_ok refuse it on the device (moe_gpu.cu:423-426), and the N3
+guard rejects the degenerate k >= ne geometry a corrupt header could present at the loader's backstop
+(moe.hpp:387); the add-path is scoped at REPORT:106-108 (one grid + one decode + one case each in row_bytes
+/ wdot32, CPU and device) and needs no further facts once the header read names an in-tree expert type. The
+plan's own tension stands (ref/PLAN-nemochonk.md:115 calls IQ2_M one of the files' "standard GGUF tensor
+types"; no such type exists in this tree's ggml or the pinned llama.cpp's full history - either the type
+comes from a source outside this worktree or the plan's assertion is wrong). Settling it is the manager's
+call, not the coder's. No coder code change is possible in-worktree today; the fix is a manager action.
 
 ### N1 - FIXED (803e99274), re-verified
 
@@ -99,7 +108,7 @@ review verified both pinned quants.c paths line-for-line. No change since; nothi
 
 ### N2 - FIXED (743ab25d2), re-verified
 
-moe_forward carries moe_gpu_run's geometry guards as throws (moe.hpp:387-396 vs moe_gpu.cu:416-427, both
+moe_forward carries moe_gpu_run's geometry guards as throws (moe.hpp:387-396 vs moe_gpu.cu:416-428, both
 re-read this pass): degenerate geometry, contractions % 32, type_supported over the weight types, IQ3_S
 % 256 - minus the two the CPU core does not share (k <= 16 is the kernel's picks[16] limit; F32/BF16 experts
 are the CPU core's own), with the comment saying so. No change since; nothing further owed.
@@ -110,10 +119,10 @@ The guard rejects `k >= ne` (moe.hpp:387, re-read this pass) with the comment ex
 (moe.hpp:383-386): the margin seam (moe.hpp:418-420) reads an unselected k+1-th expert, so k < ne is
 required; the device computes no margin (zero-filled on download, moe_buffers.cpp:141, INFO I1) and
 deliberately keeps `k > ne` (moe_gpu.cu:416, re-read). With k >= ne rejected, k+1 <= ne keeps both the
-partial_sort range and the srt[k] read in bounds for every admitted geometry. No supported geometry is
-affected (nano top-10 of 512, tiny top-4 of 16). The third and fourth reviews re-ran the k == ne repro
-under ASan/UBSan at this same code (the guard is unchanged since - the delta since fe4303858 is
-documentation only, verified); no re-run owed this pass. The device-side asymmetry remains accepted:
+partial_sort range (moe.hpp:419) and the srt[k] read (moe.hpp:420) in bounds for every admitted geometry.
+No supported geometry is affected (nano top-10 of 512, tiny top-4 of 16). The third review re-ran the
+k == ne repro under ASan/UBSan at this same code (the guard is unchanged since - the delta since fe4303858
+is documentation only, verified); no re-run owed this pass. The device-side asymmetry remains accepted:
 documented, justified, and the plan defines no stand-in margin semantics to mirror.
 
 ### INFO (carried from the prior reviews, no action)
@@ -128,19 +137,21 @@ documented, justified, and the plan defines no stand-in margin semantics to mirr
 - I4: HIP -fsyntax-only gfx1201 impossible on this machine (no ROCm/hipcc/clang); the plan's "where you
   can" qualifier stands; the real hipcc is owed to a ROCm host (REPORT:128-129). The nvcc 13.1 sm_75
   -Wall -Wextra 0/0 record stands: no device source changed since the coder's run (fe4303858 touched
-  moe.hpp, which moe_gpu.cu does not include; df43c826e touches FIX-REPORT.md only - verified), and the
-  658,432 B object is still present (scratch/n0-7/moe_gpu_sm75_w.o).
+  moe.hpp, which moe_gpu.cu does not include - re-verified: moe_gpu.cu includes only moe_gpu.cuh +
+  ggml-common.h; 75e943637 touches FIX-REPORT.md only), and the 658,432 B object is still present
+  (scratch/n0-7/moe_gpu_sm75_w.o, ls re-run this pass).
 - I5: IQ3_S has no golden on this machine; the decode was hand-verified against both authorities in the
   first review (llama.cpp's dequantize_row_iq3_s and DS4's ds4_iq.cu:311-324); the card-validation
   obligation stands (REPORT:124-127).
 
 ## What was re-run and re-verified first-hand at this HEAD
 
-Tests, one at a time, CPU-only (CUDA_VISIBLE_DEVICES=, TMPDIR=scratch/tmp), logs scratch/n0-7-review5/:
+Tests, one at a time, CPU-only (CUDA_VISIBLE_DEVICES=, TMPDIR=scratch/tmp), logs scratch/n0-7-review6/:
 
 - Incremental build of both test targets: "ninja: no work to do" - the binaries are current with this
   HEAD's code (the delta since the last code change is documentation only; build.log, rc=0, 0 warnings).
-- Fixture sha256 check (tools/nemochonk/goldens.py check): rc=0 (fixtures.log).
+- Fixture sha256 check (tools/nemochonk/goldens.py check --out scratch/n0-7-review6/regen): rc=0
+  (fixtures.log).
 - nemochonk_moe_parity_test: 11476 checks, 0 failed (parity.log) - the report's and every prior review's
   exact figure; both layouts, trunk blocks 2/3/5 + MTP block 7 rebuilt from mtp_x + mixer_out-7, every
   seam vs ref.* and llama.*, picks exact vs ref.moe_ids_own + llama.ffn_moe_topk, both bias spaces, the
@@ -158,7 +169,7 @@ Checks:
   no generator run owed.
 - No SAGUARO_* env knobs (CFG-2): grep over models/nemochonk/moe/ + the two test files for SAGUARO_/getenv
   clean (re-run this pass).
-- No locks/threads/async on the host: same grep for mutex/std::thread/async clean; the only concurrency
+- No locks/threads/async on the host: same grep for mutex/std::thread/std::async clean; the only concurrency
   surface is the device kernels' threadIdx/__syncthreads (stream-ordered, the caller's stream); tests
   single-threaded - no stdout-interleaving surface.
 - No absolute paths outside the repo, no secrets: grep over models/nemochonk/moe/ + the test files for
@@ -166,14 +177,16 @@ Checks:
   the goldens/model files live, never executed or read).
 - D-043 clean: src/ carries no nemochonk/qwen4moe path (re-verified this pass); provenance is the tree's
   MIT ggml (ggml-common.h byte-identical to the pinned copy, diff -q re-run) + the repo's own DS4/ref code.
-- No test weakened or inverted: no test file changed in the delta since the fourth review; both test files
+- No test weakened or inverted: no test file changed in the delta since the fifth review; both test files
   are pure additions over the base (name-status re-run); no assertion removed anywhere in the range.
-- Commit hygiene: df43c826e touches FIX-REPORT.md only; 74beadef2 REVIEW-RESULT.md only; named paths,
-  plain messages, author Ken Sanislo (verified on df43c826e), no attribution lines, no trailers, no
-  upstream on any commit in the range.
+- Commit hygiene: 75e943637 touches FIX-REPORT.md only; named paths, plain message, author Ken Sanislo
+  (verified on 75e943637), no attribution lines, no trailers, no upstream on any commit in the range.
 - The FIX-REPORT's claims spot-checked first-hand: every F1 evidence leg (above), the N1/N2/N3 code
-  states (re-read), the test figures (re-run), the "no published GGUF in the worktree" claim (re-run), the
-  moe_gpu.cu guard lines (re-read), and the pinned checkout's HEAD + history searches - all accurate.
+  states (re-read), the test figures (re-run), the "no published NemoChonk GGUF in the worktree" claim
+  (re-run for models/ and data/), the moe_gpu.cu guard lines (re-read), the pinned checkout's HEAD +
+  history search, and the 658,432 B object - all accurate; the one slip found is the FIX-REPORT's
+  nine-vs-ten commit enumeration at :71-75 (its own commit, unseeable before it exists - immaterial, noted
+  under F1 above).
 
 ## Plan conformance
 
@@ -181,7 +194,7 @@ Checks:
 |---|---------------|--------|
 | 1 | Read ref/PLAN-nemochonk.md section 7 row N0.7 + sections 3-6 + DECISIONS-ken (PLAN:3-4) | done - the job row's components (router sigmoid/score-space bias/top-10/x 3.16, latent down/up + norm, MXFP4 up/down with the relu^2 clamp, grouped over rows, shared expert) are all built (`2e63010e2`, `4f57dad55`) |
 | 2 | LICENCE D-043: MIT sources only; never read/copy Maya's nemochonk/qwen4moe (PLAN:7-9) | done - re-verified at this HEAD (no forbidden path in src/; provenance the tree's MIT ggml, byte-identical to the pinned copy + the repo's own DS4/ref code; no PR #35025/#35052 source in the tree) |
-| 3 | Support the published GGUFs as offered, no requantizing (PLAN:10): MXFP4 experts + Q8_0/BF16 dense per the MANAGER NOTE (PLAN:19-22), IQ2_M | missing - IQ2_M deferred (REPORT:92-109; FIX-REPORT.md:14-75), the sole FIX-FIRST driver; MXFP4 + Q8_0 + BF16 + F32/F16 + IQ3_S done, no requantizing anywhere |
+| 3 | Support the published GGUFs as offered, no requantizing (PLAN:10): MXFP4 experts + Q8_0/BF16 dense per the MANAGER NOTE (PLAN:19-22), IQ2_M | missing - IQ2_M deferred (REPORT:92-109; FIX-REPORT.md:17-106), the sole FIX-FIRST driver; MXFP4 + Q8_0 + BF16 + F32/F16 + IQ3_S done, no requantizing anywhere |
 | 4 | N0 = libraries with CPU parity tests + the fake backend; no runtime dependency, no GPU, no card time (PLAN:12) | done - `2e63010e2` (parity) + `4f57dad55` (fake); CPU-only re-verified at this review (CUDA_VISIBLE_DEVICES=, no engine, no nvidia-smi, no GPU binary) |
 | 5 | CUDA sources compile (nvcc sm_75); HIP -fsyntax-only gfx1201 where you can (PLAN:13) | done (CUDA) / disclosed (HIP) - the nvcc 13.1 sm_75 -Wall -Wextra 0/0 record stands (no device source changed since; the 658,432 B object present); HIP impossible here (no ROCm/hipcc/clang), the real hipcc owed to a ROCm host (REPORT:128-129) |
 | 6 | Code under the family's library location; one CMake target; tests in ctest (PLAN:14-15) | done - models/nemochonk/moe/, one STATIC target nemochonk_moe, both tests registered with FIXTURES_REQUIRED nemochonk_fixtures + LABELS nemochonk (models/nemochonk/CMakeLists.txt) |
@@ -189,7 +202,7 @@ Checks:
 | 8 | Minimal comments (PLAN:15) | done - dense but substantive (provenance, numerics policy, guards); house style |
 | 9 | REPORT: what was built, tests run with results, what the card checks must prove (PLAN:16) | done - `dcc98f38d`; all three present; every figure re-verified at this HEAD (11476/0, 73/0, the 110/110 log, the nvcc record) |
 | 10 | Commit named paths only, plain message, no attribution lines, no push (PLAN:17) | done - named paths on all commits incl. the fix-runs'; author Ken Sanislo; trailers empty; no upstream |
-| 11 | Commit after each numbered step (brief) | done - `2e63010e2` (step 1), `4f57dad55` (step 2), `dcc98f38d` (report), one commit per fix (`803e99274`, `743ab25d2`, `f444f7398`, `fe4303858`, `e2e0424d8`, `c6c992311`, `df43c826e`) |
+| 11 | Commit after each numbered step (brief) | done - `2e63010e2` (step 1), `4f57dad55` (step 2), `dcc98f38d` (report), one commit per fix (`803e99274`, `743ab25d2`, `f444f7398`, `fe4303858`, `e2e0424d8`, `c6c992311`, `df43c826e`, `75e943637`) |
 | 12 | MANAGER NOTE: Q8_0 dense is the primary real-weight path, BF16 dense from unsloth (PLAN:19-22) | done - the library's primary path is MXFP4 experts + Q8_0 dense; the card checks name both files (REPORT:113-117) |
 | 13 | NC BAR: the card-check obligations enumerated (PLAN:24-27) | done (as obligations) - REPORT:111-132 lists all six (real-weight parity at the bar with the near-tie rule, device-vs-CPU bit parity, the 16.0 clamp that is not a GGUF key, IQ3_S without a golden, HIP on a ROCm host, router bias space); the card work itself is later, listed below |
 
@@ -226,7 +239,7 @@ tools/review_lint.py: OK (run on this file after writing, rc=0).
 ## Housekeeping
 
 REVIEW-RESULT.md is the only file written and committed (replacing the prior review's copy per the
-house pattern); no code edited; scratch artifacts and logs under scratch/n0-7-review5/ only; no GPU
+house pattern); no code edited; scratch artifacts and logs under scratch/n0-7-review6/ only; no GPU
 test, engine or nvidia-smi run; no path outside the worktree read, listed or written (the pinned
 llama.cpp reads and its history searches went through the existing FetchContent checkout under
 scratch/build-n0-7/_deps, inside the worktree); relative paths only; no cd, no git stash, no pkill -f /
