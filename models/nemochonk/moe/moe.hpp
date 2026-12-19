@@ -91,10 +91,12 @@ inline float f16_at(const uint8_t* p) {
     return f16_to_f32(h);
 }
 
-// quantize_row_q8_0 as ggml-cpu runs it (x86 AVX / ARM NEON: id = 127/amax, ties to even), split into the codes
-// and the f16 scale the exact-int matmuls consume: value j of a 32-block = (float)code[j] * dh[block]; a block
-// whose amax underflows f16 gets dh 0 and zeroed codes, so it contributes nothing.  Idempotent on its own
-// output (the amax element always codes to +-127), which is what lets the experts re-quantise rounded values.
+// quantize_row_q8_0 as llama.cpp's x86 path runs it (id = 127/amax, ties to even - the goldens' path; the
+// ARM NEON path computes id = 1.0f/(amax/127) instead, a 1-ulp difference that can flip a tie on an ARM
+// host), split into the codes and the f16 scale the exact-int matmuls consume: value j of a 32-block =
+// (float)code[j] * dh[block]; a block whose amax underflows f16 gets dh 0 and zeroed codes, so it
+// contributes nothing.  Idempotent on its own output (the amax element always codes to +-127), which is
+// what lets the experts re-quantise rounded values.
 inline void q8_0_quant(const float* x, size_t n, int8_t* codes, float* dh) {
     for (size_t b = 0; b < n; b += 32) {
         float amax = 0;
