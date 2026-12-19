@@ -52,6 +52,35 @@ class Encodings(unittest.TestCase):
         self.assertFalse(np.any(y[32:]))
 
 
+    # the Q2_K file's experts (manager amendment 12-19); bit parity with ggml's own rows is
+    # nemochonk_moe_ggml_test (C++) and scratch/n0-7-fixrun10/py-vs-ggml.log for these two
+    Q2K_BLK = bytes([
+        109, 238, 222, 160, 84, 148, 160, 91, 139, 21, 27, 9, 48, 57, 189, 217, 138, 64, 113, 155, 222, 123, 94,
+        16, 111, 236, 73, 88, 98, 62, 136, 179, 22, 150, 69, 234, 81, 154, 59, 84, 234, 114, 128, 154, 199, 152,
+        147, 104, 61, 235, 160, 68, 29, 135, 132, 6, 152, 242, 76, 40, 153, 48, 111, 110, 181, 59, 50, 131, 234,
+        224, 135, 128, 201, 247, 79, 247, 82, 35, 2, 18, 0, 52, 0, 48])
+
+    def test_q2_k_decode_known_answer(self):
+        v = gguf.decode("Q2_K", self.Q2K_BLK * 2, (512,))
+        pos = [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129, 191, 192, 255]
+        want = [5.75, -0.75, 9.0, 5.25, 5.25, -1.75, 5.375, -1.625, -1.25, -0.625, 2.125, 1.75, 7.25, 0.0,
+                -0.375, -1.625]
+        self.assertEqual([float(v[p]) for p in pos], want)
+        self.assertEqual([float(v[256 + p]) for p in pos], want)
+
+    def test_q8_K_activation_rounding_is_ggml_cpu(self):
+        x = np.zeros(512, np.float32)
+        x[[3, 7, 9, 10]] = [127.0, -127.0, 0.5, 1.5]       # iscale -1: ties to even, the first max sets the sign
+        y = gguf.q8_K_act(x)
+        self.assertEqual(list(y[[3, 7, 9, 10]]), [127.0, -127.0, 0.0, 2.0])
+        self.assertFalse(np.any(y[256:]))                   # an all-zero block stays zero
+        self.assertTrue(np.array_equal(ref.round_act(x, "Q2_K"), y))
+        self.assertTrue(np.array_equal(ref.round_act(x, "IQ3_S"), y))
+        self.assertTrue(np.array_equal(ref.round_act(x, "MXFP4"), gguf.q8_0_act(x)))
+        self.assertTrue(np.array_equal(ref.round_act(x, "IQ4_NL"), gguf.q8_0_act(x)))
+        with self.assertRaises(ValueError):
+            ref.round_act(x, "Q4_1")                        # Q8_1 activations: not implemented, refused
+
 class Writer(unittest.TestCase):
     def test_metadata_and_tensors_round_trip(self):
         with tempfile.TemporaryDirectory() as d:

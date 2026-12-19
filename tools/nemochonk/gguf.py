@@ -234,6 +234,35 @@ def q8_0_act(x: np.ndarray) -> np.ndarray:
     return (q * dh[:, None]).astype(np.float32).reshape(x.shape)
 
 
+def q8_K_act(x: np.ndarray) -> np.ndarray:
+    """quantize_row_q8_K_ref (x86's quantize_row_q8_K) on activations, then dequantized: per 256 values the
+    first largest |x| gives max, iscale = -127/max, code = min(127, round-to-even(iscale * x)), d = 1/iscale."""
+    x = np.asarray(x, dtype=np.float32)
+    b = x.reshape(-1, 256)
+    mx = b[np.arange(b.shape[0]), np.abs(b).argmax(axis=1)]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        iscale = np.float32(-127.0) / mx
+        q = np.nan_to_num(np.minimum(np.rint(b * iscale[:, None]), 127))
+        d = np.float32(1.0) / iscale
+    q = np.where(mx[:, None] != 0, q, 0).astype(np.int32).astype(np.float32)   # int codes: no -0.0
+    d = np.where(mx != 0, d, 0).astype(np.float32)
+    return (d[:, None] * q).astype(np.float32).reshape(x.shape)
+
+
+def q2_k_decode(raw: bytes, n: int) -> np.ndarray:
+    """dequantize_row_q2_K: 84-byte blocks of scales[16], qs[64], f16 d, f16 dmin; value v of a block =
+    d*(sc&15)*code - dmin*(sc>>4), sc = scales[v // 16], code = 2 bits of qs[32*(v//128) + v%32] at 2*((v//32)%4)."""
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 84)
+    d = b[:, 80:82].copy().view(np.float16).astype(np.float32)
+    dmin = b[:, 82:84].copy().view(np.float16).astype(np.float32)
+    v = np.arange(256)
+    sc = b[:, v // 16]
+    q = (b[:, 16 + 32 * (v // 128) + v % 32] >> (2 * ((v // 32) % 4))) & 3
+    dl = d * (sc & 15).astype(np.float32)
+    ml = dmin * (sc >> 4).astype(np.float32)
+    return (dl * q.astype(np.float32) - ml).astype(np.float32).reshape(-1)[:n]
+
+
 def q8_0_decode(raw: bytes, n: int) -> np.ndarray:
     b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34)
     d = b[:, :2].copy().view(np.float16).astype(np.float32)
@@ -254,6 +283,8 @@ def decode(type_name: str, raw: bytes, shape) -> np.ndarray:
         v = mxfp4_decode(raw, n)
     elif type_name == "Q8_0":
         v = q8_0_decode(raw, n)
+    elif type_name == "Q2_K":
+        v = q2_k_decode(raw, n)
     elif type_name == "I32":
         return np.frombuffer(raw, dtype="<i4", count=n).reshape(list(reversed(shape))).copy()
     else:

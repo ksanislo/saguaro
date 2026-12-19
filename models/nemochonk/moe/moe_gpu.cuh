@@ -9,7 +9,8 @@ namespace nemochonk::moe {
 // Run one MoE layer on the device: the plan's buffers hold the weights and the two inputs (moe_buffers_upload);
 // the launches are gate mm -> router -> latent mm -> the experts' work list -> the grouped experts -> acc +
 // rmsnorm -> the shared expert -> latent up + add, and the seams land in the buffers (moe_buffers_download).
-// The arithmetic is moe.hpp's CPU core operation for operation - the exact-int path for the quantised types,
+// The arithmetic is moe.hpp's CPU core operation for operation - the exact-int path for the quantised types
+// (Q8_0 activations for MXFP4 / Q8_0, Q8_K for Q2_K / IQ3_S, ggml-cpu's vec_dot_types),
 // f64 accumulation for F32 / F16 / BF16 - so the device path is the CPU path's bits up to FMA contraction
 // and the device tanhf / exp's last-bit differences from the host's libm (the bars absorb both; REPORT).
 // The experts' types here are MXFP4 / IQ3_S / Q8_0 / Q2_K (IQ3_S and Q2_K need their contraction multiple of

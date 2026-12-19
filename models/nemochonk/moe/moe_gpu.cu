@@ -2,11 +2,12 @@
 // experts with the relu^2 tanh-clamp epilogue, the latent and shared-expert matmuls, for NemoChonk (Mistral 5
 // Nano).  One source for CUDA and HIP (no arch-gated instructions: shfl + scalar int dots; the HIP build goes
 // through include/maya/hip_compat).  The arithmetic mirrors moe.hpp's CPU core operation for operation: the
-// exact-int 32-block dots of the quantised types (activations quantised the golden's ggml-cpu q8_0_act way -
-// id = 127/amax, ties to even, f16 scale - NOT DS4's MMVQ q8_1 rounding), f64 accumulation for F32 / F16 /
+// exact-int dots of the quantised types with the activations quantised to their ggml-cpu vec_dot_type - Q8_0
+// per 32 for Q8_0 / MXFP4 (id = 127/amax, ties to even, f16 scale), Q8_K per 256 for Q2_K / IQ3_S
+// (quantize_row_q8_K_ref: iscale = -127/max) - NOT DS4's MMVQ q8_1 rounding; f64 accumulation for F32 / F16 /
 // BF16.  The E2M1 code table and the IQ3_S sub-block decode are llama.cpp's (ggml-common.h's kvalues_fp4 /
 // iq3s_grid, DS4's ds4_iq.cu decode); the MXFP4 staging is DS4's (byte loads for the unaligned 17-byte
-// blocks); the Q2_K decode is ggml's dequantize_row_q2_K (DS4's ds4_iq.cu decode).
+// blocks); the Q2_K / IQ3_S block dots are ggml-cpu's generic vec_dot rows.
 #include "nemochonk/moe/moe_gpu.cuh"
 
 #define GGML_COMMON_DECL_CUDA
@@ -55,6 +56,44 @@ __device__ __forceinline__ void q8_block_d(const float* __restrict__ x, int8_t* 
     if (lane == 0) *dh = d;
 }
 
+__host__ __device__ constexpr bool act_q8_K_d(uint32_t t) { return t == kTypeQ2_K || t == kTypeIQ3_S; }
+
+// one 256-value block, a warp's lane per 8 values: ggml's quantize_row_q8_K_ref (the first largest |x| gives
+// max, iscale = -127/max, code = min(127, round-to-even(iscale * x)), d = 1/iscale); an all-zero block gets d 0
+__device__ __forceinline__ void q8k_block_d(const float* __restrict__ x, int8_t* __restrict__ codes, float* d,
+                                            int lane) {
+    float am = 0.0f;
+    int ai = 0x7fffffff;
+    for (int i = 0; i < 8; ++i) {
+        const int j = lane + 32 * i;
+        const float ax = fabsf(x[j]);
+        if (ax > am) {
+            am = ax;
+            ai = j;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float oa = __shfl_xor_sync(0xffffffffu, am, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, ai, o);
+        if (oa > am || (oa == am && oi < ai)) {
+            am = oa;
+            ai = oi;
+        }
+    }
+    if (am == 0.0f) {
+        for (int i = 0; i < 8; ++i) codes[lane + 32 * i] = 0;
+        if (lane == 0) *d = 0.0f;
+        return;
+    }
+    const float iscale = -127.f / x[ai];
+    for (int i = 0; i < 8; ++i) {
+        const int v = __float2int_rn(iscale * x[lane + 32 * i]);
+        codes[lane + 32 * i] = (int8_t)(v < 127 ? v : 127);
+    }
+    if (lane == 0) *d = 1.0f / iscale;
+}
+
 // IQ3_S: one 32-value sub-block of a 256-value block as 32 signed grid codes (DS4's ds4_iq.cu decode)
 __device__ __forceinline__ void iq3s_sub_codes_d(const uint8_t* blk, int ib, int8_t* codes) {
     const uint8_t* qs = blk + 2;
@@ -84,69 +123,91 @@ __host__ __device__ constexpr size_t row_bytes_d(size_t n) {
                              : n / 256 * 84;   // Q2_K
 }
 
-// the 32-value block b of a quantised weight row against 32 activation codes: the exact int dot and the
-// block's weight scale (the CPU core's wcode32 + dot, the same order)
+// Q8_0 / MXFP4: the 32-value block b against 32 Q8_0 activation codes, the exact int dot times the two
+// scales (the CPU core's wblock32, the same order)
 template <uint32_t T>
-__device__ __forceinline__ int wdot32(const uint8_t* __restrict__ row, int b, const int8_t* __restrict__ ac,
-                                      float* ws) {
+__device__ __forceinline__ float wblock32_d(const uint8_t* __restrict__ row, int b, const int8_t* __restrict__ ac,
+                                            float ad) {
     int dot = 0;
+    float ws;
     if (T == kTypeMXFP4) {
         const uint8_t* blk = row + (size_t)b * 17;
-        *ws = e8m0_half_d(blk[0]);
+        ws = e8m0_half_d(blk[0]);
         for (int j = 0; j < 16; ++j) {
             const uint8_t cb = blk[1 + j];
             dot += (int)ac[j] * (int)kvalues_fp4[cb & 15];
             dot += (int)ac[j + 16] * (int)kvalues_fp4[cb >> 4];
         }
-    } else if (T == kTypeQ8_0) {
-        const uint8_t* blk = row + (size_t)b * 34;
-        *ws = f16_d((uint16_t)(blk[0] | ((uint16_t)blk[1] << 8)));
-        for (int j = 0; j < 32; ++j) dot += (int)ac[j] * (int)(int8_t)blk[2 + j];
     } else {
-        const uint8_t* blk = row + (size_t)(b / 8) * 110;
-        const int ib = b & 7;
-        int8_t wc[32];
-        iq3s_sub_codes_d(blk, ib, wc);
-        const float s = 1.0f + 2.0f * (float)((blk[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15);
-        *ws = f16_d((uint16_t)(blk[0] | ((uint16_t)blk[1] << 8))) * s;
-        for (int j = 0; j < 32; ++j) dot += (int)ac[j] * (int)wc[j];
+        const uint8_t* blk = row + (size_t)b * 34;
+        ws = f16_d((uint16_t)(blk[0] | ((uint16_t)blk[1] << 8)));
+        for (int j = 0; j < 32; ++j) dot += (int)ac[j] * (int)(int8_t)blk[2 + j];
     }
-    return dot;
+    return (float)dot * (ad * ws);
 }
 
-// the f32 contribution of one 32-value block against 32 activation codes (the CPU core's wblock32, the same
-// op order): Q2_K's values are dl*code - ml per 16-value sub-block (dl = d*(sc&0xF), ml = dmin*(sc>>4); the
-// 84-byte block is scales[16], qs[64], d (f16) at 80, dmin (f16) at 82 - ggml's dequantize_row_q2_K, DS4's
-// ds4_iq.cu decode), so its block dot decomposes into two exact int code dots and two int activation sums,
-// dl*sum(a*code) - ml*sum(a) per sub-block; the other types take wdot32's dot x scale.
+// Q2_K / IQ3_S: the 256-value block b against 256 Q8_K activation codes under scale ad (the CPU core's
+// wblock256 - ggml-cpu's generic vec_dot_q2_K_q8_K / vec_dot_iq3_s_q8_K rows - the same order)
 template <uint32_t T>
-__device__ __forceinline__ float wblock32_d(const uint8_t* __restrict__ row, int b, const int8_t* __restrict__ ac,
-                                            float ad) {
+__device__ __forceinline__ float wblock256_d(const uint8_t* __restrict__ row, int b, const int8_t* __restrict__ ac,
+                                             float ad) {
     if (T == kTypeQ2_K) {
-        const uint8_t* blk = row + (size_t)(b / 8) * 84;
-        const float d = f16_d((uint16_t)(blk[80] | ((uint16_t)blk[81] << 8)));
-        const float dmin = f16_d((uint16_t)(blk[82] | ((uint16_t)blk[83] << 8)));
-        float acc = 0;
-        for (int h = 0; h < 2; ++h) {
-            const int s = 2 * (b & 7) + h;
-            const uint8_t sc = blk[s];
-            const float dl = d * (float)(sc & 0xF), ml = dmin * (float)(sc >> 4);
-            int dot = 0, asum = 0;
-            for (int l = 0; l < 16; ++l) {
-                const int vl = (32 * b + 16 * h + l) & 255;
-                const uint8_t qb = blk[16 + 32 * (vl >> 7) + 16 * ((vl >> 4) & 1) + (vl & 15)];
-                const int a = (int)ac[16 * h + l];
-                dot += a * (int)((qb >> (2 * ((vl >> 5) & 3))) & 3);
-                asum += a;
-            }
-            acc += (float)dot * (ad * dl);
-            acc -= (float)asum * (ad * ml);
+        const uint8_t* blk = row + (size_t)b * 84;
+        int summs = 0;
+        for (int j = 0; j < 16; ++j) {
+            int bs = 0;
+            for (int l = 0; l < 16; ++l) bs += ac[16 * j + l];
+            summs += bs * (blk[j] >> 4);
         }
-        return acc;
+        const float dall = ad * f16_d((uint16_t)(blk[80] | ((uint16_t)blk[81] << 8)));
+        const float dmin = ad * f16_d((uint16_t)(blk[82] | ((uint16_t)blk[83] << 8)));
+        int isum = 0;
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t* q2 = blk + 16 + 32 * n;
+            for (int j = 0; j < 4; ++j)
+                for (int h = 0; h < 2; ++h) {
+                    const int8_t* q8 = ac + 128 * n + 32 * j + 16 * h;
+                    int isuml = 0;
+                    for (int l = 0; l < 16; ++l) isuml += q8[l] * ((q2[16 * h + l] >> (2 * j)) & 3);
+                    isum += (blk[8 * n + 2 * j + h] & 0xF) * isuml;
+                }
+        }
+        return dall * (float)isum - dmin * (float)summs;
     }
-    float ws;
-    const int dot = wdot32<T>(row, b, ac, &ws);
-    return (float)dot * (ad * ws);
+    const uint8_t* blk = row + (size_t)b * 110;
+    const float d = f16_d((uint16_t)(blk[0] | ((uint16_t)blk[1] << 8))) * ad;
+    int bsum = 0;
+    for (int ib = 0; ib < 8; ++ib) {
+        int8_t wc[32];
+        iq3s_sub_codes_d(blk, ib, wc);
+        int sumi = 0;
+        for (int j = 0; j < 32; ++j) sumi += (int)wc[j] * (int)ac[32 * ib + j];
+        bsum += sumi * (2 * ((blk[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15) + 1);
+    }
+    return d * (float)bsum;
+}
+
+// a quantised row of `in` values against its activation codes / scales, the blocks summed in f32 in order
+template <uint32_t T>
+__device__ __forceinline__ float qrow_dot_d(const uint8_t* __restrict__ row, int in, const int8_t* __restrict__ ac,
+                                            const float* __restrict__ ad) {
+    float acc = 0;
+    if (act_q8_K_d(T))
+        for (int b = 0; b < in / 256; ++b) acc += wblock256_d<T>(row, b, ac + (size_t)b * 256, ad[b]);
+    else
+        for (int b = 0; b < in / 32; ++b) acc += wblock32_d<T>(row, b, ac + (size_t)b * 32, ad[b]);
+    return acc;
+}
+
+// a row of n activations quantised to T's vec_dot_type by the block's warps
+template <uint32_t T>
+__device__ __forceinline__ void act_quant_d(const float* __restrict__ x, int n, int8_t* __restrict__ codes,
+                                            float* __restrict__ d) {
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (act_q8_K_d(T))
+        for (int b = w; b < n / 256; b += kWarps) q8k_block_d(x + (size_t)b * 256, codes + (size_t)b * 256, d + b, lane);
+    else
+        for (int b = w; b < n / 32; b += kWarps) q8_block_d(x + (size_t)b * 32, codes + (size_t)b * 32, d + b, lane);
 }
 
 // ---- the dense matmul: y (T, out) = W (out, in) @ x (T, in); EPI 0 none, 1 relu^2 clamp, 2 add
@@ -168,17 +229,14 @@ __global__ void __launch_bounds__(kThreads) dense_kernel(const DenseArgs a) {
     const float* x = a.x + (size_t)t * a.in;
     float* y = a.y + (size_t)t * a.out;
     if (WT == kTypeQ8_0) {
-        const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-        for (int b = w; b < a.in / 32; b += kWarps) q8_block_d(x + (size_t)b * 32, sh8 + (size_t)b * 32, shf + b, lane);
+        act_quant_d<kTypeQ8_0>(x, a.in, sh8, shf);
         __syncthreads();
     }
     for (int o = threadIdx.x; o < a.out; o += kThreads) {
         const uint8_t* row = a.w + (size_t)o * a.w_row;
         float acc;
         if (WT == kTypeQ8_0) {
-            float s = 0;
-            for (int b = 0; b < a.in / 32; ++b) s += wblock32_d<kTypeQ8_0>(row, b, sh8 + (size_t)b * 32, shf[b]);
-            acc = s;
+            acc = qrow_dot_d<kTypeQ8_0>(row, a.in, sh8, shf);
         } else {
             double s = 0;
             for (int k = 0; k < a.in; ++k) {
@@ -343,39 +401,30 @@ template <uint32_t TU, uint32_t TD>
 __global__ void __launch_bounds__(kThreads) expert_kernel(const ExpertArgs a) {
     extern __shared__ int8_t sh[];
     int8_t* lcodes = sh;                                // lat
-    float* lscales = (float*)(sh + a.lat);              // lat / 32
+    float* lscales = (float*)(sh + a.lat);              // lat / 32 (Q8_0) or lat / 256 (Q8_K)
     float* ash = (float*)(sh + a.lat + (size_t)(a.lat / 32) * 4);   // fexp
     int8_t* acodes = (int8_t*)(ash + a.fexp);           // fexp
-    float* ascales = (float*)(acodes + a.fexp);         // fexp / 32
+    float* ascales = (float*)(acodes + a.fexp);         // fexp / 32 or fexp / 256
     const int e = blockIdx.x;
     if (a.counts[e] == 0) return;
-    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int it = a.offsets[e]; it < a.offsets[e + 1]; ++it) {
         const int t = a.items_t[it], j = a.items_j[it];
-        for (int b = w; b < a.lat / 32; b += kWarps)
-            q8_block_d(a.latent + (size_t)t * a.lat + (size_t)b * 32, lcodes + (size_t)b * 32, lscales + b, lane);
+        act_quant_d<TU>(a.latent + (size_t)t * a.lat, a.lat, lcodes, lscales);
         __syncthreads();
         const uint8_t* up_e = a.up + (size_t)e * a.up_e;
         for (int o = threadIdx.x; o < a.fexp; o += kThreads) {
             const uint8_t* row = up_e + (size_t)o * row_bytes_d<TU>((size_t)a.lat);
-            float acc = 0;
-            for (int b = 0; b < a.lat / 32; ++b)
-                acc += wblock32_d<TU>(row, b, lcodes + (size_t)b * 32, lscales[b]);
-            const float av = relu2_d(acc, a.clamp);
+            const float av = relu2_d(qrow_dot_d<TU>(row, a.lat, lcodes, lscales), a.clamp);
             ash[o] = av;
             a.a[((size_t)t * a.k + j) * a.fexp + o] = av;
         }
         __syncthreads();
-        for (int b = w; b < a.fexp / 32; b += kWarps)
-            q8_block_d(ash + (size_t)b * 32, acodes + (size_t)b * 32, ascales + b, lane);
+        act_quant_d<TD>(ash, a.fexp, acodes, ascales);
         __syncthreads();
         const uint8_t* down_e = a.down + (size_t)e * a.down_e;
         for (int l = threadIdx.x; l < a.lat; l += kThreads) {
             const uint8_t* row = down_e + (size_t)l * row_bytes_d<TD>((size_t)a.fexp);
-            float acc = 0;
-            for (int b = 0; b < a.fexp / 32; ++b)
-                acc += wblock32_d<TD>(row, b, acodes + (size_t)b * 32, ascales[b]);
-            a.slots[((size_t)t * a.k + j) * a.lat + l] = acc;
+            a.slots[((size_t)t * a.k + j) * a.lat + l] = qrow_dot_d<TD>(row, a.fexp, acodes, ascales);
         }
         __syncthreads();
     }
