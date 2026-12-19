@@ -1638,6 +1638,8 @@ def logit_bias_of(value, vocab_size: int | None = None) -> dict[int, float]:
         tid = int(token)
         if tid > 2 ** 31 - 1 or (vocab_size and tid >= vocab_size):
             raise ValueError(f"logit_bias: token {tid} is outside the model's vocabulary")
+        if tid in out:   # "5" and "05" name one token: refused, as the engine refuses a duplicate (never a silent merge)
+            raise ValueError(f"logit_bias: token {tid} is named twice")
         if isinstance(bias, str):
             try:
                 bias = float(bias)
