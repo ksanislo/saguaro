@@ -37,6 +37,12 @@ inline bool parse_logit_bias(const std::string& text, int vocab, std::vector<flo
     return true;
 }
 
+// batch-logit-bias: the verifier stage that keeps a slot's bias - the one whose head samples.  `le` is the stage's
+// layer end, -1 meaning "to the last layer": the Metal window's verifier never sets it (its init returns before the
+// CUDA path fills it in), so it is the sampling stage too.  Live test 1 (12-19): Verifier::last_stage() read le -1 as
+// "not the last", set_slot_logit_bias kept nothing on Metal, and every biased slot answered unbiased.
+inline bool slot_bias_stage(long long le, long long n_layers) { return le < 0 || le == n_layers; }
+
 // batch-logit-bias: a batch slot's logit_bias key.  The slot keeps the bias dense (vocab floats), so the count costs
 // nothing at sampling time: a slot takes up to one entry per vocabulary id (a standing ban of a whole script - 100K
 // ids and more - included).  Only a list LONGER than the vocabulary is refused by its count, before anything is

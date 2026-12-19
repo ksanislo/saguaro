@@ -832,7 +832,7 @@ void Verifier::tap_write(int T, const int32_t* tokens, int64_t pos0) {
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
     if (next_ && !next_->set_logit_bias(bias, err)) return false;
-    if (le_ < g_->n_layers) return true;
+    if (!sampling_stage()) return true;   // (live test 1: le_ -1 on Metal is the last stage, not "before" it)
     const OnDevice on_device(device_);
     if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
         err = "logit_bias vocabulary size mismatch"; return false;
@@ -851,7 +851,7 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
 
 bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) {
     if (next_ && !next_->set_slot_logit_bias(slot, bias, err)) return false;
-    if (!last_stage()) return true;   // (the head is the last stage's: only it samples)
+    if (!sampling_stage()) return true;   // (the head is the last stage's: only it samples; Metal's le_ is -1)
     if (slot < 0 || (size_t) slot >= slot_bias_.size()) {
         if (bias.empty()) return true;   // (nothing to clear on a slot init_slots did not make)
         err = "logit_bias: no batch slot " + std::to_string(slot);
@@ -864,12 +864,18 @@ bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std
     std::vector<float>& b = slot_bias_[(size_t) slot];
     if (b.empty() && bias.empty()) return true;   // the common case: no bias before, none now - nothing moves
     b = bias;
-    ++slot_bias_gen_[(size_t) slot];   // (CUDA: sample_rows uploads the new one before the slot's next row is drawn)
+    ++slot_bias_gen_[(size_t) slot];
+    if ((size_t) slot < slot_bias_rows_n_) slot_bias_rows_[(size_t) slot].store(0, std::memory_order_relaxed);   // (CUDA: sample_rows uploads the new one before the slot's next row is drawn)
     return true;
 }
 
+uint64_t Verifier::slot_bias_rows(int slot) const {
+    if (next_ && !sampling_stage()) return next_->slot_bias_rows(slot);
+    return slot >= 0 && (size_t) slot < slot_bias_rows_n_ ? slot_bias_rows_[(size_t) slot].load(std::memory_order_relaxed) : 0;
+}
+
 const std::vector<float>& Verifier::slot_logit_bias(int slot) const {
-    if (next_ && !last_stage()) return next_->slot_logit_bias(slot);
+    if (next_ && !sampling_stage()) return next_->slot_logit_bias(slot);
     static const std::vector<float> none;
     return slot >= 0 && (size_t) slot < slot_bias_.size() ? slot_bias_[(size_t) slot] : none;
 }
@@ -4448,6 +4454,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_bias_gen_.assign(slots.size(), 0);
     slot_bias_dev_gen_.assign(slots.size(), 0);
     slot_bias_dev_.assign(slots.size(), nullptr);
+    slot_bias_rows_.reset(new std::atomic<uint64_t>[slots.size()]);
+    slot_bias_rows_n_ = slots.size();
+    for (size_t i = 0; i < slots.size(); ++i) slot_bias_rows_[i].store(0, std::memory_order_relaxed);
 #if defined(SAGUARO_GPU_METAL)
     // the window keeps a slot per session (its own K/V and running state): no device staging here
     slots_ = slots;
@@ -5034,6 +5043,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
             }
             if (dev == nullptr) { host_rows.push_back(t); continue; }
             sp.logit_bias = dev;
+            slot_bias_rows_[(size_t) b].fetch_add(1, std::memory_order_relaxed);
         }
         strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, nullptr, 0, sp,
                                        m_out_ + t, cs_);
@@ -5059,6 +5069,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
             }
             ((volatile int32_t*) h_out_)[t] = rs.pick(row.data(), (int) n_vocab_, nullptr, 0,
                                                       slot_bias_[(size_t) b].data(), sp, 0);
+            slot_bias_rows_[(size_t) b].fetch_add(1, std::memory_order_relaxed);
         }
     }
     return true;
@@ -5135,6 +5146,7 @@ bool Verifier::metal_sample_rows(int S, const int* rows, const int32_t* tokens, 
         }
         sp.counter = (uint64_t) pos[t];
         b_out_[t] = rs.pick(row, (int) n_vocab_, pen ? hrow.data() : nullptr, pen ? h : 0, bias, sp, 0);
+        if (bias != nullptr) slot_bias_rows_[(size_t) b].fetch_add(1, std::memory_order_relaxed);
     }
     for (auto& x : slot_hist_) x = {nullptr, 0};   // (valid through this call only)
     return true;

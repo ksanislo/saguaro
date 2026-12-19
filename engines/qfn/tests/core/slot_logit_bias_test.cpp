@@ -194,9 +194,18 @@ void test_application() {
     }
 }
 
+// live test 1 (12-19): the stage that keeps the bias.  The Metal window's verifier has le -1 ("to the last layer");
+// last_stage() read that as "not last" and the bias was dropped there - every biased Metal slot answered unbiased.
+void test_sampling_stage() {
+    expect(strata::core::slot_bias_stage(-1, 48), "le -1 (Metal's window, an unsplit stage) keeps the bias");
+    expect(strata::core::slot_bias_stage(48, 48), "the last stage of a split keeps the bias");
+    expect(!strata::core::slot_bias_stage(24, 48), "an earlier stage of a split passes it on");
+}
+
 }  // namespace
 
 int main() {
+    test_sampling_stage();
     test_parse();
     test_redraw_table();
     test_application();

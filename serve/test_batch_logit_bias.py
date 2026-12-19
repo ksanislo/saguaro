@@ -88,6 +88,40 @@ class ValidateRequest(unittest.TestCase):
         self.assertFalse(hasattr(bias_api, "SLOT_BIAS_MAX"))
 
 
+class SamplingStage(unittest.TestCase):
+    """Live test 1 (12-19): on Metal the bias never reached the sampler - Verifier::last_stage() reads the window
+    verifier's le_ -1 ("to the last layer") as "not the last", and set_slot_logit_bias kept nothing there.  Every bias
+    site now asks sampling_stage() (strata/core/logit_bias.hpp slot_bias_stage: -1 or the last layer; the CPU test pins
+    the rule), and the admission reads the bias back and says whether it landed."""
+
+    def test_the_bias_sites_ask_the_sampling_stage(self):
+        src = (ROOT / "engines/qfn/src/core/verify.cpp").read_text(encoding="utf-8")
+        for fn in ("bool Verifier::set_logit_bias(", "bool Verifier::set_slot_logit_bias(",
+                   "const std::vector<float>& Verifier::slot_logit_bias(", "uint64_t Verifier::slot_bias_rows("):
+            body = src[src.index(fn):]
+            body = body[:body.index("\n}\n")]
+            self.assertIn("sampling_stage()", body, fn)
+            self.assertNotIn("last_stage()", body, fn)
+            self.assertNotIn("le_ <", body, fn)
+        hdr = (ROOT / "engines/qfn/include/strata/core/verify.hpp").read_text(encoding="utf-8")
+        self.assertIn("strata::core::slot_bias_stage(le_, g_->n_layers)", hdr)
+
+    def test_the_admission_says_what_it_took(self):
+        src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        self.assertIn('"saguaro batch: slot %d takes a logit_bias of %zu entries (%zu bans)\\n"', src)
+        self.assertIn("was NOT applied", src)
+        self.assertIn("its logit_bias applied to none of its", src)
+
+
+class Duplicates(unittest.TestCase):
+    def test_one_token_named_twice_is_refused(self):
+        from serve.server import logit_bias_of
+        with self.assertRaises(ValueError) as cm:
+            logit_bias_of({"5": -1, "05": -2}, 100)
+        self.assertEqual(str(cm.exception), "logit_bias: token 5 is named twice")
+        self.assertEqual(logit_bias_of({"5": -1, "6": -2}, 100), {5: -1.0, 6: -2.0})
+
+
 class CheckRequest(unittest.TestCase):
     """Service.check_request: a list of one entry per vocabulary id is taken (a 400 only past the vocabulary - an id
     outside it - never a fixed cap); ignore_eos' bans merge into the same key."""

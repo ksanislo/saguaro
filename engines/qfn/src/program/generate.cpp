@@ -19071,6 +19071,17 @@ vs.d_skip_usage = gs.d_skip_usage;
         // `keep`: the slot holds exactly sl.ids (no window of it is in flight) and stays a cache
         auto slot_end = [&](int b, const char* fin, bool keep) {
             BSlot& sl = bs[(size_t) b];
+            // batch-logit-bias (live test 1): a biased request whose rows never met its bias was answered by a path that
+            // cannot apply it - said once, at its end (an answer that ended before its first decoded row has none to pick)
+            if (!ver.slot_logit_bias(b).empty()) {
+                const uint64_t rows = ver.slot_bias_rows(b);
+                if (rows == 0 && sl.produced > 1)
+                    std::fprintf(stderr, "saguaro batch: slot %d: WARNING its logit_bias applied to none of its %lld rows - a "
+                                         "path that cannot apply it picked them\n", b, (long long) sl.produced);
+                else
+                    std::fprintf(stderr, "saguaro batch: slot %d: its logit_bias applied to %llu rows\n", b,
+                                 (unsigned long long) rows);
+            }
             // p3-evict-conversations: the slot's turn ends here - the stamp the recent_s rank split reads (MEM-7's
             // idle_vram_old / idle_vram_recent: a turn that ended more than config::kRecentS ago is the old one).
             // Every ending notes it, kept slot or not: a kept slot's conversation is the cache's next candidate.
@@ -21663,10 +21674,27 @@ vs.d_skip_usage = gs.d_skip_usage;
         // batch-logit-bias: a slot's request's bias onto the verifiers (the last stage's head applies it), beside its
         // sampling.  adm_parse sized it from n_vocab - the verifier's vocabulary (output.weight's rows) - so a refusal
         // here cannot happen; it is said loudly if it ever does
+        // Live test 1 (12-19): the bias was set on a verifier stage that did not keep it (Metal's last_stage() read its
+        // le_ -1 as "not last") and nothing said so - every slot answered unbiased.  Now the admission says the bias it
+        // takes and reads it back from the sampling stage: a bias that did not land is said loudly, every time.
         auto slot_bias_set = [&](int b, const std::vector<float>& bias) {
             std::string berr;
-            if (!ver.set_slot_logit_bias(b, bias, berr))
-                std::fprintf(stderr, "saguaro batch: slot %d: its logit_bias was NOT applied (%s)\n", b, berr.c_str());
+            const bool ok = ver.set_slot_logit_bias(b, bias, berr);
+            if (bias.empty()) {
+                if (!ok) std::fprintf(stderr, "saguaro batch: slot %d: its last request's logit_bias was not cleared (%s)\n", b, berr.c_str());
+                return;
+            }
+            size_t n = 0, bans = 0;
+            for (float v : bias) {
+                n += v != 0.0f;
+                bans += std::isinf(v) && v < 0.0f;
+            }
+            const bool held = ok && ver.slot_logit_bias(b).size() == bias.size();
+            if (held)
+                std::fprintf(stderr, "saguaro batch: slot %d takes a logit_bias of %zu entries (%zu bans)\n", b, n, bans);
+            else
+                std::fprintf(stderr, "saguaro batch: slot %d: its logit_bias of %zu entries was NOT applied (%s)\n", b, n,
+                             ok ? "no sampling stage holds it" : berr.c_str());
         };
         // a BGEN as it comes: read into its slot or refused, answered with BQ; the line is marked with the answer
         // (\x01 read, \x02 refused) for when its turn comes

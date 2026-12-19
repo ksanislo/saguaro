@@ -35,6 +35,8 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <memory>
+#include "strata/core/logit_bias.hpp"   // slot_bias_stage (batch-logit-bias)
 #include <chrono>
 #include <functional>
 #include <map>
@@ -337,8 +339,15 @@ public:
     /// the window (never under a capture).  A slot with no bias samples exactly as before (byte-identical picks).
     /// False: the size is not the vocabulary's (`err`).  Set on the first stage, it reaches the last.
     bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err);
-    /// The slot's bias as the last stage holds it (empty: none) - for the tests and the trace.
+    /// The slot's bias as the sampling stage holds it (empty: none) - for the tests and the trace.
     const std::vector<float>& slot_logit_bias(int slot) const;
+    /// The rows of the slot's current request picked WITH its bias so far (reset by set_slot_logit_bias): a biased
+    /// request that ends with none was answered by a path that cannot apply it - said at the slot's end (generate.cpp).
+    uint64_t slot_bias_rows(int slot) const;
+    /// The stage whose head samples: the last of a layer split, or the only one (le_ -1 = "to the last layer" - the
+    /// Metal window and a single-GPU stage before init fills it in; live test 1: last_stage() read -1 as "not last" on
+    /// Metal, so set_slot_logit_bias kept nothing there and every slot answered unbiased).
+    bool sampling_stage() const { return g_ != nullptr && strata::core::slot_bias_stage(le_, g_->n_layers); }
 #if defined(SAGUARO_GPU_METAL)
     /// Metal: a slot's history for its next batch window's penalties (`ids`: the tokens its sessions hold - the prompt,
     /// then every token a window fed - most recent last; the window's own rows follow it).  Read by the host
@@ -572,6 +581,8 @@ private:
     std::vector<std::vector<float>> slot_bias_;
     std::vector<uint32_t> slot_bias_gen_, slot_bias_dev_gen_;
     std::vector<float*> slot_bias_dev_;
+    std::unique_ptr<std::atomic<uint64_t>[]> slot_bias_rows_;   ///< slot_bias_rows (one per slot, init_slots)
+    size_t slot_bias_rows_n_ = 0;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
