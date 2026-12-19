@@ -44,7 +44,7 @@ outlive the entry call: `carve_bytes` is called again at the old 7207 site after
 
 **Coordinates.** The map's line numbers are its base's - the plan says so ("Line numbers are the
 map's base - find by symbol"). The region was located by symbol at base `e4bfb933b6` (int-14f):
-**generate.cpp lines 6545-7172, 628 lines**, anchored by the region map's own R30 manifest anchor
+**generate.cpp lines 6544-7171, 628 lines**, anchored by the region map's own R30 manifest anchor
 (`("R30", "carve_bytes", "lam")`) and verified byte-identical to the map's 5951-6578 extract at
 the map's base `618d88c56b` (diff clean, re-run for this report).
 
@@ -53,11 +53,13 @@ the map's base `618d88c56b` (diff clean, re-run for this report).
 `slots_est_of`, `fit_one`, `all_fit`, `room_mib`, `parts_of`, `consider`, `proportional`, `search`,
 `range_hold`, `fmt`, `split_diagnosis`, `stage_of`, plus `PartStat` and `kAutoLendPct` ("All 25
 lambdas are defined AND called inside the region ... self-contained") - reconciles against the
-tree: the base region carries 22 `= [` lambda definitions (21 auto-named + `kAutoLendPct`'s
-const-typed immediate lambda; section 7.3 for the map's 25-vs-22 count). The four the engine calls
-from outside the region (`gdn_snapshot_bytes`, `carve_bytes`, `stage_room`, `stage_of`) became the
-header's four accessors; the remaining 19 moved verbatim into `run_split_search` (the 17 nested
-`auto` lambdas + `kAutoLendPct` + the gate's `chunk_bytes`). `PartStat` is the entry's local
+tree: the base region carries 25 `= [` lambda definitions (21 auto-named + the 4 const-typed
+immediates place_with_reserve, link_abs, split_uniform and kAutoLendPct - the map's 25 is exact;
+section 7.3). The four the engine calls from outside the region (`gdn_snapshot_bytes`, `carve_bytes`,
+`stage_room`, `stage_of`) became the header's four accessors; place_with_reserve moved into
+`stage_room`; the other 20 moved verbatim into `run_split_search` (the 17 nested `auto` lambdas -
+the gate's `chunk_bytes` among them - plus the const-typed `link_abs`, `split_uniform` and
+`kAutoLendPct`). `PartStat` is the entry's local
 struct. `mtp_first` (int-14f 6368) is main()-level - the region's cap loop reads it - so it is a
 state reference, not a moved lambda.
 
@@ -76,7 +78,7 @@ region's gate read adds `(exec/split_search.cpp, SAGUARO_PREFILL_LEND_PCT)`.
 
 Seven files:
 
-- `engines/qfn/include/strata/exec/split_search.hpp` (new, 120 lines) - device-free: the forward
+- `engines/qfn/include/strata/exec/split_search.hpp` (new, 121 lines) - device-free: the forward
   declarations (`strata::core::{ModelGeometry, WeightTable, SessionState}`), the 35-member
   `SplitSearchState`, and the five declarations (`run_split_search`, `gdn_snapshot_bytes`,
   `carve_bytes`, `stage_room`, `stage_of`), as `strata/sched/group_policy.hpp` does for the same
@@ -229,10 +231,12 @@ extended by one.
 2. **The `Options& o` member** - the struct carries the nine Options fields individually
    (Options is generate.cpp's file-local type; the unit-3 GroupPolicy precedent, the same answer
    the map's own sketch could not take without a header).
-3. **The map's "25 lambdas" vs the tree's 22** - the base region carries 22 `= [` lambda
-   definitions (21 auto-named + `kAutoLendPct`'s const-typed immediate lambda); the map's
-   21-name contents list matches exactly (plus `PartStat`, a struct, and `kAutoLendPct`). The
-   count difference is the map's, disclosed here as found; the composition is what the map says.
+3. **The map's "25 lambdas" - the tree matches** - the base region carries 25 `= [` lambda
+   definitions (21 auto-named + the 4 const-typed immediates place_with_reserve, link_abs,
+   split_uniform and kAutoLendPct), so the map's 25 is exact and there is no count difference
+   (an earlier draft of this report miscounted the tree at 22 by omitting the three static
+   immediates; corrected per review nit N1). The map's 21-name contents list matches the
+   auto-named set, plus `PartStat`, a struct, and `kAutoLendPct`.
 4. **The state parameter is named `state`, not the house `st`** - the moved code carries two `st`
    locals that would shadow it (section 2).
 5. **The ledger + MOVED updated by this unit** - the unit-10/12 precedent (the house tool, a
@@ -241,7 +245,7 @@ extended by one.
 6. **`place_with_reserve`'s static moved into `stage_room`** - read on the first call; the timing
    shift is unobservable (nothing writes `SAGUARO_SPLIT_OWN_PLACE` after startup - the unit-5/6
    argument).
-7. **The map's coordinates vs int-14f's** - 5951-6578 (the map's base) -> 6545-7172 (int-14f, the
+7. **The map's coordinates vs int-14f's** - 5951-6578 (the map's base) -> 6544-7171 (int-14f, the
    +593 shift); located by symbol per the plan, byte-identity re-verified for this report.
 8. **The CPU build does not compile the moved TUs** (the GPU gate excludes them, as for units
    5/6/12) - the stub syntax gate (both TUs, rc 0) + the CUDA sm_75 build (rc 0) are the compile
