@@ -1,0 +1,19 @@
+// models/nemochonk/moe/moe_gpu.cuh - N0.7's device path declarations; the kernels live in moe_gpu.cu.
+#pragma once
+
+#include "nemochonk/moe/moe_buffers.hpp"
+#include "nemochonk/moe/moe_types.hpp"
+
+namespace nemochonk::moe {
+
+// Run one MoE layer on the device: the plan's buffers hold the weights and the two inputs (moe_buffers_upload);
+// the launches are gate mm -> router -> latent mm -> the experts' work list -> the grouped experts -> acc +
+// rmsnorm -> the shared expert -> latent up + add, and the seams land in the buffers (moe_buffers_download).
+// The arithmetic is moe.hpp's CPU core operation for operation - the exact-int path for the quantised types,
+// f64 accumulation for F32 / F16 / BF16 - so the device path is the CPU path's bits up to FMA contraction
+// and the device tanhf / exp's last-bit differences from the host's libm (the bars absorb both; REPORT).
+// The experts' types here are MXFP4 / IQ3_S / Q8_0 (IQ3_S needs its contraction multiple of 256); F32 /
+// BF16 experts are the CPU core's - no published file carries them - and this refuses them.
+void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s);
+
+}  // namespace nemochonk::moe
