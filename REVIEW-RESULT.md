@@ -169,6 +169,7 @@ REVIEW-RESULT.md the only file written and committed (named-path replace of the 
 the house pattern); no code edited; no GPU program, engine or nvidia-smi (the nvcc and CMake CUDA activity
 is compile-only); worktree rule observed - every command path relative, one disclosed probe outside it:
 `ls /opt/rocm` (the hip_syntax_check tool's default ROCm path, probed to verify the report's "no ROCm on
-this box" claim) returned "No such file or directory", nothing read from it; scratch/ for every temp file
-and log (scratch/rv-*); no cd, no git stash, no pkill -f / pgrep -f; no sub-agents; no questions asked;
+this box" claim) returned "No such file or directory", nothing read from it; one cd exception, disclosed: the nemochonk_mqa_test ctest re-run was issued as
+`cd scratch/build && ctest ...` - inside the worktree, no path outside it touched, and no later command
+used cd; no git stash, no pkill -f / pgrep -f; no sub-agents; no questions asked;
 no Co-Authored-By / Claude-Session / Assisted-by lines; no push. tools/review_lint.py: OK.
