@@ -1,177 +1,213 @@
 VERDICT: FIX-FIRST
 
-# REVIEW-RESULT.md - the tenth review of p4-unit-13 at HEAD (6efa43cea)
+# REVIEW-RESULT.md - the eleventh review of p4-unit-13 at HEAD (1009c2032)
 
 R30's move (the 628-line layer split's search out of generate.cpp's main() into
 engines/qfn/src/exec/split_search.{hpp,cpp} as strata::exec, move commit c876574dc) re-verified
-first-hand this pass - not taken on the report's, the nine fix reports' or the nine prior reviews'
-word. Every figure below is from this pass's own runs and extracts; outputs under scratch/review7/.
+first-hand this pass - not taken on the report's, the ten fix reports' or the ten prior reviews'
+word. Every figure below is from this pass's own runs and extracts; outputs under scratch/review8/.
+No code touched since the move commit (git diff c876574dc..HEAD over engines/ config/ tools/
+serve/ wire/ tuning/ empty, re-verified this pass).
 
 ## Findings by severity
 
-### FIX-FIRST ground (B1 - the tenth round on it)
+### FIX-FIRST ground (B1 - the eleventh round on it)
 
-- **The plan-named HIP syntax check is deferred to the manager.** PLAN-p4-unit-13.md:7 names
-  "the HIP syntax check" among the behaviour-identity checks; the coder deferred it (REPORT §3's
-  row, §5; FIX-REPORTs 1-9's B1, all nine agreeing). Verified unrunnable in this worktree
-  first-hand again this pass:
-  - the tool drives ROCm's clang at `<rocm>/llvm/bin/clang++` (tools/hip_syntax_check.py:94,
-    FileNotFoundError at :96-97 - the file read in full this pass);
+- **The plan-named HIP syntax check is deferred to the manager.** PLAN-p4-unit-13.md:7 names "the
+  HIP syntax check" among the behaviour-identity checks; the coder deferred it (REPORT §3's row
+  "cannot run here", §5's second bullet; FIX-REPORTs 1-10's B1, all ten agreeing). Verified
+  unrunnable in this worktree first-hand again this pass:
+  - the tool drives ROCm's clang at `<rocm>/llvm/bin/clang++` (tools/hip_syntax_check.py:94, read
+    this pass, FileNotFoundError raised at :96-97);
   - `--rocm` defaults to `/opt/rocm` at :118 and `SAGUARO_HIP_SYNTAX_ROCM`/`ROCM_PATH` are both
-    unset (printenv this pass, rc 1);
+    unset (printenv this pass, both rc 1);
   - the default glob is `src/*.cu` only (:66-70), so engines/qfn needs the explicit files;
   - the second prerequisite `--ggml` (third_party/llama.cpp, :95/:98-99) is absent - third_party/
     carries only beellama.cpp, exllamav3, ggml, wheels (listed this pass);
-  - an in-worktree demo (TMPDIR=scratch/review7, `--rocm scratch/review7/rocm-absent`) fails at
-    the tool's own first gate, hip_syntax_check.py:97, rc 1, log scratch/review7/hip_demo.log -
-    `/opt/rocm` never touched, the tool's tempdir (:100) never reached.
+  - an in-worktree demo (TMPDIR=scratch/review8/hipdemo, `--rocm scratch/review8/rocm-absent`, the
+    two named files) fails at the tool's own first gate, hip_syntax_check.py:97, rc 1, log
+    scratch/review8/hip_demo.log - `/opt/rocm` never touched, the tool's tempdir (:100) never
+    reached.
 - The brief's binding rule: a required item missing or "deferred" by the coder is FIX-FIRST, never
   MERGE / MERGE-WITH-NITS, whatever the reason given. There is no code fix for this ground on this
-  branch (the nine fix dispositions agree); the manager runs the report §5's command
+  branch (the ten fix dispositions agree); the manager runs the report §5's command
   (`tools/hip_syntax_check.py --rocm /opt/rocm engines/qfn/src/exec/split_search.cpp
   engines/qfn/src/program/generate.cpp`) and the map's G1 on-card split-plan identity (below).
+
+### GPU work owed to the manager (listed, none run here)
+
+- **G1 - the on-card split-plan identity after R30's move**: the map's G1 for this unit
+  (ref/REPORT-p4-split-map-2.md:377-378 - "stage_room's cudaMemGetInfo read decides placement, so
+  the move is G1, and the plan must come out identical on the card"). The CUDA sm_75 build here is
+  build-only (the binary never run, no GPU, no engine, no nvidia-smi).
+- **G2 - the HIP syntax check** (B1 above, with its exact command).
+- **G3 - the Metal/macOS and Windows builds** with the new sources (engines/qfn/metal/CMakeLists.txt
+  edited; no macOS/clang-cl here) and the `SAGUARO_QFN=ON` parent build.
+- **G4 - G0 on the CUDA/HIP arms** - the engine build/link itself (CB1).
 
 ### Correctness / behaviour checks - all clean, no bugs found
 
 - **The verbatim chain, proven this pass.** The base region (generate.cpp 6544-7171, 628 lines, at
   e4bfb933b6) is byte-identical to the map's 5951-6578 at 618d88c56b (both my own git extracts,
-  cmp clean). The normalized diff (scratch/review7/norm7.diff.txt - wrapper and `state.` stripped)
-  leaves 26 hunks, every one a disclosed rewrite class: the file wrapper (includes/namespace/the
-  five function signatures and closings), the `o.`-Options reads via the state (:26/:30/:32/:53/
-  :237/:239/:251/:259/:291/:299 of the new file), `stages[i-1]->dev` -> `stage_dev(i-1)` (:69/:93/
-  :110/:308/:547), `stages.size()` -> `stage_count` (:60), the internal `carve_bytes(state, ...)`
-  (:64), the fall-through `return 0` and `stage_of` as the fifth function, the namespace closing.
-  The 4 disclosed manual fixes verified at their lines: `state.profile[r].first` at :235/:476,
-  `qsa_shapes(state.g)` at :291, `bytes_needed_no_ring(state.g, ss, c)` at :320.
-- **The 25-lambda accounting exact**: 25 `= [` definitions in my own base extract (21 auto-named +
-  the 4 const-typed immediates) vs the four accessors + `run_split_search` in the new file.
-  Line counts via `grep -c ''`: header 121, split_search.cpp 688, generate.cpp 32,842.
+  cmp clean; scratch/review8/base_u13_*.txt). The raw diff base region -> split_search.cpp
+  (scratch/review8/raw.diff, 24 hunks) leaves every hunk a disclosed rewrite class: the file wrapper
+  (header comment, includes, `namespace strata::exec`), the five function signatures and closings
+  (gdn_snapshot_bytes, carve_bytes, stage_room, run_split_search, stage_of), the `o.`-Options reads
+  via the state, `stages[i-1]->dev` -> `state.stage_dev(i-1)`, `stages.size()` ->
+  `state.stage_count`, the internal `carve_bytes(state, ...)` call, `probe_pcie_h2d_gbps` ->
+  `state.probe_pcie_h2d_gbps`, the fall-through `return 0`, and `place_with_reserve` moved verbatim
+  into `stage_room` as its own static. The 4 disclosed manual fixes verified at their lines:
+  `state.profile[r].first` at :235/:476, `qsa_shapes(state.g)` at :291,
+  `bytes_needed_no_ring(state.g, ss, c)` at :320 of the new file.
+- **The 25-lambda accounting exact**: 25 `= [` definitions and 10 getenv lines in my own base
+  extract (grep -c this pass), matching the report §1/§7.3; the four accessors the engine calls from
+  outside became the header's functions, the other 20 moved into `run_split_search`.
 - **The structure**: the include at generate.cpp:44 after group_policy.hpp at :43; the 33-field
   designated-initializer `SplitSearchState` construction at :6550-6583, every field bound to the
-  same main() local (the nine Options fields individually, geometry/profile/reserve by reference,
-  the `stage_dev` lambda, `add_foreign`, `probe_pcie_h2d_gbps`, `stage_count` by value); the entry
-  call at :6585-6586 carrying the region's two failure returns as main's own; the 11 qualified call
-  sites re-verified line-by-line against the base at the exact -585 shift (7180/7207 -> 6595/6622,
-  9050/9370 -> 8465/8785, 10067 -> 9482, 11084 -> 10499, 13639 -> 13054, 15466/15923/15972/16187
-  -> 14881/15338/15387/15602); 13 `strata::exec::` references; +53/-638 in generate.cpp.
-- **The control flow**: the two failure returns at split_search.cpp:624 (2, no valid split) / :628
-  (1, carve failure) inside the gate; the bounds loop at :669-675 outside the gate with its
-  `return 2` at :674 - verbatim base position, a no-op on the empty split_at; the fall-through
-  `return 0` at :676.
-- **The feature-OFF path unchanged**: the gate `multi_gpu && split_auto` at :110 skips the whole
-  search; `stage_of` returns 0 on the empty split_at; the post-search carve site generate.cpp:6622
-  identical modulo qualification; the carve's memo pair defaulted in the header and living in the
-  state, outliving the entry call (carve_bytes is called again at :6622 after the search); the
-  3-arg `stage_room` call's default kept at split_search.hpp:116.
-- **The callables' safety**: `add_foreign` is generate.cpp:5427's lambda, called only at :5442/
-  :6265, never reassigned; `probe_pcie_h2d_gbps` is :2802's free function - both safe as
-  `std::function` copies. `place_with_reserve`'s static moved into `stage_room` (:89), read on the
-  first call; this pass's tree-wide grep finds no writer of `SAGUARO_SPLIT_OWN_PLACE` anywhere
-  (only the moved getenv reader, the test's name list and serve/env_switches.py's registry) - the
-  timing shift is unobservable.
-- **Locks, threads, stdout**: no mutex/lock_guard/thread in the new files (the one "lock" hit is
-  `cudaDevAttrClockRate` at :126); all 17 output sites are `fprintf(stderr)`, zero stdout - no
-  interleaving surface.
-- **The launch-order arms** (the plan's check; no launch-trace test exists - this pass's grep over
-  tests/ engines/qfn/tests/ serve/ tools/: 0 matches): 0 `<<<` in split_search.cpp; the whole CUDA
-  surface is host-side queries (`cudaMemGetInfo` :95, `cudaDeviceGetAttribute` :125-127); the
-  `cudaMalloc`/`cudaMemcpy` hits are comments verbatim from the base (:13/:233 -> :57/:286); zero
-  kernel-target/flag change (the CMake diff is the two source-list lines).
-- **The ledger**: the 9 `(exec/split_search.cpp, ...)` pairs match the file's 9 getenv names one
-  for one; `SAGUARO_PREFILL_LEND_PCT`'s generate.cpp pair stays - the three getenv readers verified
-  first-hand (generate.cpp:9685, :10758 + split_search.cpp:214), the per-file+name consequence
-  correct.
-- **The MOVED dict**: R30 at tools/gen_region_map.py:260 in numeric position; `--check` rc 0 with
-  R30 resolved in its new home and R17 GpuStage intact at 1899-1922.
-- **No generated file, no test file, no secrets**: the 7-file code diff (c876574dc..HEAD empty -
-  no code touched since the move) carries no serve/qfn_engine.py, no server.py, no engines/qfn/
-  serve/, no wire/, no tuning/, no test file; no absolute paths or secrets in the new files.
-- **The pre-existing warning**: generate.cpp:19654's `-Waddress` is base 20239's exact line (the
-  -585 shift verified), outside all hunks; zero warnings from the new files (the CUDA build's
-  evidence).
-- **Commit hygiene**: no trailers of any kind in the range (`git log --format trailers:only` -
-  none; the 16 body-text hits are the commits describing the rule), no upstream configured (no
-  push), named-path adds.
-- **No test changed answered->refused, no assertion weakened** (no test file in the diff).
+  same main() local (the nine Options fields individually - the unit-3 GroupPolicy precedent, verified
+  at group_policy.hpp:15; geometry/profile/reserve by reference; the `stage_dev` lambda;
+  `add_foreign`, `probe_pcie_h2d_gbps`; `stage_count` by value); the entry call at :6585-6586
+  carrying the region's two failure returns as main's own; the 11 qualified call sites re-verified
+  line-by-line against the base at the exact -585 shift (7180/7207 -> 6595/6622, 9050/9370 ->
+  8465/8785, 10067 -> 9482, 11084 -> 10499, 13639 -> 13054, 15466/15923/15972/16187 ->
+  14881/15338/15387/15602) - qualification and the struct as new first argument only; 13
+  `strata::exec::` references in generate.cpp; +53/-638; 33,427 -> 32,842 lines (wc -l this pass).
+- **The control flow**: the two failure returns at split_search.cpp:624 (return 2, no valid split) /
+  :628 (return 1, carve failure) inside the `state.multi_gpu && state.split_auto` gate at :111; the
+  bounds loop at :670-675 outside the gate with its `return 2` at :674 - the base's own position
+  (4-space indent, after the gate's close); the fall-through `return 0` at :676. main() carries the
+  rc out at the same point the base's `return 2`/`return 1` exited it.
+- **The feature-OFF path unchanged**: the gate false -> the bounds loop a no-op on the empty
+  `split_at` -> return 0; `stage_of` returns 0 on the empty `split_at`; `carve_bytes` returns 0 on
+  `!state.late_weights` (:62); the post-search carve site generate.cpp:6622 identical modulo
+  qualification and reading the state's memo, which outlives the entry call (the state lives to the
+  end of main); `stage_room`'s `search = false` default kept at split_search.hpp:116 with the
+  4-argument site at generate.cpp:9482 passing it explicitly, as the base's 3-argument call did.
+- **The state's reference semantics**: `split_at`/`err`/`wt` mutable references (the search's
+  write-back and the carve's error reporting land on main's own objects, as the [&] capture did);
+  `stage_count` by value read at the same point the base read `stages.size()`; `add_foreign`
+  (generate.cpp:5427 - calls only at :5442/:6265, never reassigned, verified this pass) and
+  `probe_pcie_h2d_gbps` (:2802's free function) safe as std::function copies; the header device-free
+  (forward declarations only, split_search.hpp:37).
+- **`place_with_reserve`'s timing shift unobservable**: the static moved from main()'s region level
+  into `stage_room` as the function's own; no writer of `SAGUARO_SPLIT_OWN_PLACE` anywhere (this
+  pass's tree-wide grep: the only other hits are the name lists in serve/env_switches.py:1826 and
+  tools/test_repeatable_switches.py:699 - readers of the name, not writers of the env).
+- **No locks, no threads, no stdout surface**: zero mutex/lock_guard/thread/atomic in
+  split_search.cpp (the one 'lock' hit is `cudaDevAttrClockRate` at :126); all 17 output sites
+  fprintf-to-stderr, zero stdout/cout hits; no nested-acquire question arises.
+- **The launch-order substitute arms** (the plan's launch-order check p4-unit-1 used: no
+  launch-trace test exists in this tree - `grep -rl 'launch.trace\|launch.order\|kernel.order'` over
+  tests/ engines/qfn/tests/ serve/ tools/ this pass: 0 matches): 0 `<<<` in split_search.cpp; the
+  moved body's whole CUDA surface is host-side queries (`cudaMemGetInfo`, `cudaDeviceGetAttribute`,
+  `cudaGetErrorString`, `cudaGetLastError` - queries cannot reorder a launch, and they are the same
+  reads at the same points per the verbatim chain); the two `cudaMalloc`/`cudaMemcpy` hits are
+  comments verbatim from the base; zero kernel-target/flag change (the CMake diff is the two
+  source-list lines, the `evict_*.cpp` shape).
+- **The ledger and MOVED**: the 9 `(engines/qfn/src/exec/split_search.cpp, ...)` pairs match the
+  file's 9 distinct getenv names one for one (verified this pass); the 8 stale generate.cpp pairs
+  out; `(generate.cpp, SAGUARO_PREFILL_LEND_PCT)` stays at config/env_reads_allow.txt:788 - the
+  three getenv readers verified first-hand (generate.cpp:9685's probe `kPct`, :10758's R35
+  `kAutoLendPct`, split_search.cpp:214's); `SAGUARO_SPLIT_POSTCACHE_MIB` stays in main() (R29, read
+  outside the region, carried by const ref); MOVED's `"R30"` at tools/gen_region_map.py:260 in
+  numeric position; `--check` rc 0 with `R30 carve_bytes def@61 range 61-82 (moved:
+  engines/qfn/src/exec/split_search.cpp)` and R17 `GpuStage` intact at generate.cpp:1899-1922.
+- **The map's assignment, verified against the map this pass**: the table row assigns R30 to exec/
+  alone (ref/REPORT-p4-split-map-2.md:116); the "must split" note is caveat (b)'s about the R17
+  `GpuStage` type (:343-346 - "the GpuStage type (R17@1832-1855) is unmoved, and the first map's
+  4.2 says it 'must split'"); Q1 (:385-389) names the two roads and :388 says "if the split is
+  preferred, unit 13 waits" - moving R17 would touch another unit's region (the plan's "touch ONLY
+  your unit's region"), waiting contradicts the plan's "do it", so the seam (the `stage_dev`
+  callable + `stage_count`, the "one int field" caveat (b) names) is the only road consistent with
+  both, and the report discloses it (§7.1) for the manager to ratify (I1 below).
+- **The pre-existing warning**: generate.cpp's one `-Waddress` (19654) is base 20239 at the exact
+  -585 shift, outside all 13 hunks; zero warnings from the new files (split_search.cpp.o recompiled
+  first-hand this pass - `ninja` of the one object, grep -ci warning over the log: 0 - then relinked,
+  the binary never run).
+- **No generated file, no test touched**: serve/qfn_engine.py, serve/server.py, engines/qfn/serve/,
+  wire/, tuning/ zero diff (the 7-file code diff is the whole of it); no test file in the diff, no
+  test changed answered->refused, no assertion weakened (the 143-test suite is the verification, as
+  units 5/6/12's moves were).
+- **No secrets, no out-of-repo paths in the code diff** (the grep hits are the word "token" in
+  comments about prompt tokens); **no attribution trailers** - zero lines starting
+  Co-Authored-By:/Claude-Session:/Assisted-by: in the range (the 18 in-message hits are the
+  hygiene statements themselves); **no push** - the branch has no upstream (verified this pass).
 
-### The plan-named checks, re-run at this tip, one at a time (CPU-only + build-only)
+### The plan-named checks re-run this pass, one at a time (CPU-only + the plan's CUDA build)
 
 | check | result |
 |---|---|
-| code diff since the move | `git diff c876574dc..HEAD -- engines/ config/ tools/` empty; zero commits touch code since |
-| CPU build | scratch/build-p4u13-base "ninja: no work to do" rc 0 (cache verified CPU-only: Release, SAGUARO_BUILD_TESTS=ON, CUDA/HIP OFF) |
-| ctest | 141/143 (99%) - the known host-env pair #113 pool_tasks_test (Timeout) / #130 pool_cores_test (Failed) one for one with the documented baseline (re-verified in LastTest.log), the 4 GPU skips #124/#126/#127/#128, #58 platform_numa_test passed 0.17s |
-| CUDA sm_75 build | scratch/build-p4u13-cuda (cache verified nvcc 13.1, arch 75, SAGUARO_ENABLE_CUDA=ON, tests OFF) "ninja: no work to do" rc 0, build-only; split_search.cpp.o 73,184 bytes stamped Dec 18 22:23 vs the source's 20:58; saguaro-qfn 117,539,040 bytes never run |
+| stub syntax gate, both TUs (`g++ -std=c++20 -fsyntax-only`, the report §3's include set over scratch/p4/stub) | rc 0, zero output, both split_search.cpp and generate.cpp |
+| CPU build (`scratch/build-p4u13-base`, cache verified CPU-only: Release, SAGUARO_BUILD_TESTS=ON, CUDA/HIP OFF) | rc 0, current ("ninja: no work to do") |
+| ctest (`-j4`) | 141/143 - the known host-env pair #113 pool_tasks_test (Timeout 180.17s) + #130 pool_cores_test (Failed on the topology assertion "the workers sit on the topology's cores, in its order", re-verified in LastTest.log) one for one with the documented baseline; the 4 GPU-gated skips #124/#126/#127/#128; #58 platform_numa_test Passed this run |
+| CUDA sm_75 build (`scratch/build-p4u13-cuda --target strata`, cache verified nvcc 13.1 + arch 75 + SAGUARO_ENABLE_CUDA=ON, tests OFF) | rc 0, build-only; split_search.cpp.o (73,184 bytes) recompiled first-hand this pass with zero warnings, then relinked; saguaro-qfn 117,539,040 bytes, never run |
 | check_env_ban | rc 0 (3144 reads, 2289 pairs) |
 | gen_env_switch_table --check | rc 0 |
-| gen_region_map --check + test_gen_region_map | rc 0 (R30 resolved) + OK |
-| check_hip_compat + test_hip_compat | rc 0 + OK |
-| HIP syntax check | cannot run here - B1 above |
+| gen_region_map --check + test_gen_region_map | rc 0 (R30 resolved in its new home, R17 intact) + 26 tests OK |
+| check_hip_compat + test_hip_compat | rc 0 ("every CUDA name and header the HIP build compiles has a mapping") + OK |
+| HIP syntax check | cannot run here - B1 above, verified unrunnable first-hand (the in-worktree demo, log scratch/review8/hip_demo.log) |
 
-### The merge simulations, re-run at every active branch's CURRENT tip (this pass)
+### Merge simulations at every active branch's CURRENT tip (all share base e4bfb933b6, re-verified)
 
-All five share base e4bfb933b6 (verified merge-base): unit-8 9f3ca0bd4, unit-9 67d6ad059,
-unit-10 529851491, unit-11 cffc57256, unit-12 0056e718e - all unchanged since the prior surveys.
-The report's predicted shapes hold (scratch/review7/mt_*.txt): the include-slot keep-both conflict
-in generate.cpp for units 8/9/11/12 (one region each), unit-10's generate.cpp clean, unit-12's
-ledger SPLIT_* adjacent-drop conflict, all CMakeLists and gen_region_map.py auto-merging - plus
-the REVIEW-RESULT.md add/add at integration (each branch carries a review record - an integration
-fact, not a unit defect).
+`git merge-tree --write-tree` of HEAD (1009c2032) against each: unit-8 @ 9f3ca0bd4 - generate.cpp
+exactly 1 conflict region, the include slot keep-both (my `strata/exec/split_search.hpp` vs their
+`strata/platform/host_telemetry.hpp`, read from the merged blob this pass); unit-9 @ 67d6ad059 -
+the same include slot (the branch now exists, stacked on unit-8 - its tip moved since the report's
+survey, I4); unit-10 @ 529851491 - generate.cpp CLEAN (their include at a different slot), the
+report's prediction holds; unit-11 @ cffc57256 - the same include slot; unit-12 @ 0056e718e -
+generate.cpp 1 (the include slot) + env_reads_allow.txt exactly 1 region, the SPLIT_* adjacent-drop
+overlap (my COVER_B/LINK_ABS/MISS_MS drops vs their CHUNK16K drop, read from the merged blob this
+pass - keep-all: both drops apply, the untouched pairs intact). All five plus the REVIEW-RESULT.md
+add/add (each branch carries its review record on the same file - the known integration fact, I3).
+The report §6's predicted shapes hold at every tip.
 
 ## Plan conformance
 
-| # | Plan item (PLAN-p4-unit-13.md) | Status |
+| # | PLAN-p4-unit-13.md item | status |
 |---|---|---|
-| 1 | Read the map's section 7 "Unit 13"; take the split the map proposes; the 10 split-knob env reads move with the search | done (c876574dc; the 10 getenv lines over 9 names verified moved, ledger and file one for one) |
-| 2 | Move R30 into engines/qfn/src/exec/ (+ model/, experts/ as the map says) | done (c876574dc) - the map's row 116 assigns R30 to exec/ alone (verified this pass); the plan's "must split" phrase is the map's caveat (b) about R17 GpuStage (map :343-346), another unit's region; the seam resolution disclosed (report §7.1), manager to ratify (I1) |
-| 3 | Line numbers are the map's base - find by symbol | done (located by symbol at int-14f 6544-7171; byte-identity re-verified this review, cmp clean) |
-| 4 | Touch ONLY the unit's region and its new files | done (the 7-file diff; the shared ledger + MOVED dict follow the disclosed unit-10/12 precedent; R17 and units 8-12's regions untouched - their sides intact in every merge simulation) |
-| 5 | The unit-5/6/7 way: one verbatim move commit (header + namespace strata::<dir>), call sites unchanged, separate from any cleanup | done (c876574dc; strata::exec; the 11 call sites re-qualified with the struct as first argument as units 8/11/12 delivered "unchanged"; no cleanup) |
-| 6 | CPU build + ctest | done (re-run this review: build current rc 0; ctest 141/143, the known host pair one for one with the baseline) |
-| 7 | The launch-order check p4-unit-1 used | done via the substitute arms (no launch-trace test exists - 0 matches; 0 `<<<`; call sites kept at their positions; zero kernel-target/flag change) |
-| 8 | A CUDA sm_75 build of saguaro-qfn (-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc) | done (build-only, current rc 0; the binary never run; zero warnings from the new files) |
-| 9 | The HIP syntax check | missing - deferred to the manager, unrunnable in this worktree (verified first-hand above); the brief's rule makes this FIX-FIRST whatever the reason |
-| 10 | REPORT-p4-unit-13.md: regions moved, lines, expected conflicts with units 8-13 | done (committed; its contents verified first-hand this review, the merge simulations re-run at the current tips) |
-| 11 | Named paths, plain commit messages, no attribution lines, no push | done (no trailers in the range, no upstream, named-path adds) |
+| 1 | Move the map's R30 (the split search, 628 lines) out of generate.cpp's main() into engines/qfn/src/exec/ (+ model/, experts/ as the map says) | done (c876574dc) - the map's table assigns R30 to exec/ alone (:116); the "must split" note is caveat (b)'s about R17's GpuStage type (:343-346), verified against the map this pass; the seam for the unmoved barrier disclosed in report §7.1, manager to ratify (I1) |
+| 2 | The unit-5/6/7 way: one verbatim move commit (header + namespace strata::exec), call sites unchanged, separate from any cleanup | done (c876574dc) - the header + `namespace strata::exec`; the 11 call sites verified qualification-only at the exact -585 shift; no cleanup in the commit (the pre-existing -Waddress left as found) |
+| 3 | Behaviour identical: CPU build + ctest | done, re-run this pass (build rc 0; ctest 141/143, the known host pair only, 4 GPU skips) |
+| 4 | The launch-order check p4-unit-1 used | done as far as the tree allows - no launch-trace test exists (grep 0 matches, re-verified); the report §4's three substitute arms re-verified first-hand (0 `<<<`, the CUDA surface host-side queries, zero kernel-target/flag change) |
+| 5 | A CUDA sm_75 build of saguaro-qfn (-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc) | done, re-run build-only this pass (rc 0; the moved TU recompiled first-hand, zero warnings; the binary never run) |
+| 6 | The HIP syntax check | missing (deferred by the coder - report §3/§5; verified unrunnable in this worktree first-hand, B1) - the FIX-FIRST ground |
+| 7 | REPORT-p4-unit-13.md: regions moved, lines, expected conflicts with units 8-13 | done (report §2's regions + lines, §6's conflicts; the merge sims re-run at every active branch's current tip hold the predicted shapes; unit-9's branch now exists - I4) |
+| 8 | Named paths, plain commit messages, no attribution lines, no push | done (c876574dc's 7 named files are the whole code diff; zero trailer lines in the range; no upstream) |
 
-## GPU/HIP owed to the manager (listed, none run)
+No PLAN-UPDATE or RCA is named by the plan as binding; ref/REPORT-p4-split-map-2.md section 7/4.2/10
+Q1 are the plan's own references and were checked against this pass (item 1 above).
 
-- G1 - the on-card split-plan identity after R30's move: the map's section 9 G1 for this unit
-  (stage_room's cudaMemGetInfo read decides placement; the CUDA sm_75 build here is build-only).
-- G2 - the HIP syntax check: `tools/hip_syntax_check.py --rocm /opt/rocm
-  engines/qfn/src/exec/split_search.cpp engines/qfn/src/program/generate.cpp` (explicit files -
-  the tool's default glob is src/*.cu only; needs ROCm's clang and third_party/llama.cpp).
-- G3 - the Metal/macOS and Windows builds with the new sources (the Metal executable's list
-  edited; no macOS/clang-cl here) and the SAGUARO_QFN=ON parent build.
-- G4 - G0 on the CUDA/HIP arms: the engine build/link itself (CB1).
+## Informational for the manager (no unit action)
 
-## Informational (manager/integration facts, no unit action)
+- **I1 - the seam vs Q1's roads**: ratify the `stage_dev` + `stage_count` seam (the report §7.1) -
+  the map's text supports the coder's reading (item 1 above), and the alternative roads (move R17
+  wholesale - another unit's region; wait - contradicts the plan) were both unavailable.
+- **I2 - the CPU suite's GPU-gated blind spot**: the moved TUs are not in the CPU-only build (the
+  GPU gate excludes them, as for units 5/6/12 - report §7.8); the compile evidence is the stub
+  syntax gate (both TUs, rc 0, re-run this pass) + the CUDA sm_75 build (re-run this pass) + the
+  relinked binary; the CPU gate proves the CMake edits and the suite.
+- **I3 - the review cycle on the branch**: ten review records + ten fix dispositions; REVIEW-RESULT.md
+  and FIX-REPORT.md are add/add at integration (each branch carries its own records).
+- **I4 - the tips moved since the report's survey**: unit-9's branch now exists (67d6ad059, stacked
+  on unit-8); the report §6's "unit-9 - no branch" was accurate as of its survey. The sims above run
+  at every current tip.
+- **I5 - the report §1's three getenv readers of SAGUARO_PREFILL_LEND_PCT** (fixed in ad71b53a8):
+  re-verified first-hand this pass (generate.cpp:9685/:10758 + split_search.cpp:214); the ledger is
+  correct per file+name either way, check_env_ban rc 0.
 
-- I1 - the seam vs the map's section 10 Q1's two roads for the manager to ratify: the map's row 116
-  assigns R30 to exec/ alone and the "must split" note is caveat (b)'s about R17 (verified against
-  the map this pass); the carried seam is the one int field Q1 names (`stage_dev` + `stage_count`).
-- I2 - the CPU suite's GPU-gated blind spot: the moved TUs are not in the CPU-only build (as for
-  units 5/6/12); the CUDA sm_75 build is their compile evidence.
-- I3 - the branch now carries nine review records + nine fix dispositions; the REVIEW-RESULT.md
-  add/add at integration.
-- I4 - all active branch tips unchanged since the prior surveys; this review's merge simulations
-  re-run at them.
-- I5 - the report §1's three-getenv-readers wording of SAGUARO_PREFILL_LEND_PCT verified
-  first-hand (generate.cpp:9685/:10758 + split_search.cpp:214); the ledger correct either way.
+## Nits
 
-No new nits - the first review's N1-N3 stand as fixed in f96a4e8d1 and were spot-checked again
-against the tree this pass (the lambda counts, the header's 121 lines, the 6544-7171 anchors, the
-include/state/entry anchors, the 13 references, the 0 `<<<`).
+None new. The first review's N1-N3 stand as fixed in f96a4e8d1 and were re-verified against the tree
+this pass (the 25/21+4 lambda counts, the header 121 lines via `grep -c ''`, the 6544-7171 region
+anchors, the include/entry anchors at generate.cpp:44/:6585-6586).
 
 Rules checked: none touched (plans/arch-next/SPEC-saguaro.md not in this worktree - no plans/ dir,
 verified this pass; a pure verbatim move of host-side search code touches no SPEC rule's behaviour,
 no numerics, no kernel, no engine/spec surface, no spec.lock).
 
-tools/review_lint.py on this file: OK before committing.
-
-This review: REVIEW-RESULT.md the only file written and committed (named-path); no code edited, no
-GPU binary run, no engine, no nvidia-smi (the CUDA build build-only); no path outside the worktree
-read, listed or written; relative paths only; no cd, no git stash, no pkill -f/pgrep -f; the
-plan-named checks and the house lints one at a time; scratch/review7/ for this review's outputs;
-no git add -A; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session /
-Assisted-by lines.
+tools/review_lint.py on this file: run before committing. REVIEW-RESULT.md the only file written and
+committed (named-path); no code edited, no GPU binary run, no engine, no nvidia-smi; no path outside
+the worktree read, listed or written (the HIP demo stayed under scratch/, /opt/rocm never touched);
+relative paths only; no cd, no git stash, no pkill -f/pgrep -f; scratch/review8/ for this review's
+outputs; the plan's named checks run one at a time; no git add -A; no sub-agents; no questions asked;
+no Co-Authored-By / Claude-Session / Assisted-by lines.
