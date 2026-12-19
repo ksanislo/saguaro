@@ -1,26 +1,37 @@
-# REVIEW-RESULT.md - p3-delete-engine-refusals (round 26)
+# REVIEW-RESULT.md - p3-delete-engine-refusals (round 27)
 
 FIX-FIRST
 
-Read-only review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` (HEAD = d32271293, 48 commits,
-6 files, +725/-214) plus the worktree's state, against PLAN-p3-delete-engine-refusals.md and
-REPORT-p3-delete-engine-refusals.md. The plan of record is the manager's original 16-line text: the plan file
-is absent at base, was first committed by the round-4 self-taken re-scope (0d54e4c7e), accepted "on the
-manager's behalf" (dd110a103) and reverted to the original in round 5 (8470d670e) - HEAD's plan is
-byte-identical to 8470d670e's (zero diff, re-run) and the worktree is clean. A coder edit of their own
-acceptance criteria is not a conformance authority; this review grades against the original plan, as rounds
-2-25 did. The round-24/25 passes changed no code, plan, config or test: the code tree is byte-identical to
-the state rounds 2-3 verified (`git diff 77571511df..HEAD` over engines/ tools/ serve/ config/ = 0 bytes,
-re-run); rounds 24-25 touched FIX-REPORT.md and REVIEW-RESULT.md only.
+Read-only review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` (HEAD = 709a84430 at review
+start, 48 commits, 6 files, +725/-214) plus the worktree's state, against PLAN-p3-delete-engine-refusals.md
+and REPORT-p3-delete-engine-refusals.md. This review supersedes the REVIEW-RESULT.md of 795ef0453 (which
+self-labelled "round 26" and is referred to as "round 25's review" by the coder's 709a84430 - the round
+numbers in this branch's history are inconsistent between reviewer self-labels and coder references; this
+review is numbered by review order) and corrects the tip mislabel of 5b756edc7 (the first round-27 commit,
+which said "HEAD = d32271293": the session's first `git log` output was truncated at the top and hid the
+two most recent commits; every verification below was run against the actual worktree at 709a84430, so no
+finding changes - only the tip identification and the round narrative did).
+
+The plan of record is the manager's original 16-line text: the plan file is absent at base, was first
+committed by the round-4 self-taken re-scope (0d54e4c7e), accepted "on the manager's behalf" (dd110a103)
+and reverted to the original in round 5 (8470d670e) - HEAD's plan is byte-identical to 8470d670e's (zero
+diff, re-run) and the worktree is clean. A coder edit of their own acceptance criteria is not a conformance
+authority; this review grades against the original plan, as every prior review did. The round-24/25/26
+passes (7e75d18e6, d2a93d22a, d32271293, 795ef0453, 709a84430) changed no code, plan, config or test: the
+code tree is byte-identical to the state rounds 2-3 verified (`git diff 77571511df..HEAD` over engines/
+tools/ serve/ config/ = 0 bytes, re-run); the last two commits touched REVIEW-RESULT.md (795ef0453) and
+FIX-REPORT.md (709a84430) only - `git show --stat` re-run on both. The prior review (795ef0453) reached the
+same verdict on the same ground; the coder's round-26 FIX-REPORT (709a84430) answered it with no code
+change; this round re-verified every one of those claims first-hand (below) and confirms them.
 
 ## Verdict
 
-**FIX-FIRST** - on the brief's binding plan-conformance rule, the same ground as rounds 1-24: the plan's
-required deletions are deferred by the coder (rows 1/2/3/4/6/7 below), and "any required item missing or
-'deferred' by the coder is FIX-FIRST, never MERGE / MERGE-WITH-NITS, whatever the reason given." The
-blocking reasons are technically sound - every one re-verified first-hand this round (F1) - but the rule is
-the rule, and the scope decision is the manager's. The code itself is clean: no correctness findings, no
-nits.
+**FIX-FIRST** - on the brief's binding plan-conformance rule, the same ground as every prior review through
+795ef0453: the plan's required deletions are deferred by the coder (rows 1/2/3/4/6/7 below), and "any
+required item missing or 'deferred' by the coder is FIX-FIRST, never MERGE / MERGE-WITH-NITS, whatever the
+reason given." The blocking reasons are technically sound - every one re-verified first-hand this round
+(F1) - but the rule is the rule, and the scope decision is the manager's. The code itself is clean: no
+correctness findings, no nits.
 
 ## F1 - the plan's required deletions are deferred; item 1's grep post-condition is unmet (the verdict's basis; escalated to the manager)
 
@@ -74,15 +85,15 @@ review's verification agrees: landing the remaining deletions here would leave t
 size the slot table by nothing, silently break admission while its classifier pins passed on their literals,
 and violate the constraint.
 
-**The manager's options** (unchanged from rounds 6-25; the coder's recommendation unchanged):
+**The manager's options** (unchanged from rounds 6-26; the coder's recommendation unchanged):
 1. **Accept the re-scope** - the branch merges as it stands: the one replaced slice is deleted and pinned,
    everything else is disclosed with its owner; the blocked remainder lands with grow-path step 2 and the
-   re-filed deletion jobs.
+   re-filed deletion jobs. If accepted, this branch needs no further work.
 2. Require the deletions here - fails on the verified costs above (this round re-verified first-hand).
 3. Re-sequence this branch behind grow-path step 2 - outside this branch (the merge conflicts the report
    records are real and not asked for here).
 
-The coder's handling is endorsed across rounds 6-26: a twenty-sixth coder round cannot resolve a scope
+The coder's handling is endorsed across rounds 6-26: a twenty-seventh review round cannot resolve a scope
 decision, and the FIX-REPORT passes have added nothing to the coder's plate. The verdict line stays
 FIX-FIRST because the brief makes it so whatever the reason; the FIX-FIRST here names a manager scope call,
 not new coder work.
@@ -123,10 +134,10 @@ Every claim re-verified first-hand this round:
   deleted CAUGHT (3), the tail's BWAIT guard line deleted CAUGHT (2 - the per-site N3 check names the site),
   the neutral hold line deleted CAUGHT (2); the unmutated control green (12/12). The CTX-1 tag occurs
   exactly once in generate.cpp and zero times at base (re-counted), so both pin classes block the base state.
-- **No out-of-tree paths**: added-line scan for /tmp, /opt, /data, /home - the only matches are the prior
-  review's own prose describing the scan; the fixture's tempdir is under the repo's scratch/ via
-  tools/engine_lines.py:53-55 (re-read). **No secrets**: pattern scan - 0 beyond benign review prose.
-  **No attribution trailers**: 48-commit scan - 0.
+- **No out-of-tree paths**: added-line scan for /tmp, /opt, /data, /home - the only matches are review prose
+  describing the scan; the fixture's tempdir is under the repo's scratch/ via tools/engine_lines.py:53-55
+  (re-read). **No secrets**: pattern scan - 0 beyond benign review prose. **No attribution trailers**:
+  48-commit scan - 0.
 - **Compile evidence**: the pin's fixture builds and runs the tail's own statements with the host compiler
   (-std=c++17 -Wall -Wextra -Werror, green in my run); the coder's whole-file `generate.cpp -fsyntax-only`
   logs (scratch/p3er/syntax_base.txt vs syntax_after3.txt) verified identical this round - the 7
@@ -140,8 +151,8 @@ commit reachable from HEAD; "missing" = not landed here (the brief's rule: missi
 
 | # | Plan item | Status |
 |---|---|---|
-| 1 | Delete `SAGUARO_ELASTIC_SLOTS_MIB` (plan's ~G:7259/~17208; tree :7847/:17983) | missing - deferred (row detail F1: the slot table's only sizing; no plan figure in tree; replacement = grow-path step 2's Broker, not an ancestor of base) |
-| 2 | Delete `give_floor` (plan's ~G:17080 + uses; tree def :17856 + 11 live uses) | missing - deferred (sizes the staging ring, evict_experts.hpp:12-13/:96, engine comment :18136; deleting now leaves the ring unsized) |
+| 1 | Delete `SAGUARO_ELASTIC_SLOTS_MIB` (plan's ~G:7259/~17208; tree :7847/:17983) | missing - deferred (F1 row 1: the slot table's only sizing; no plan figure in tree; replacement = grow-path step 2's Broker, not an ancestor of base) |
+| 2 | Delete `give_floor` (plan's ~G:17080 + uses; tree def :17856 + live uses) | missing - deferred (sizes the staging ring, evict_experts.hpp:12-13/:96, engine comment :18136; deleting now leaves the ring unsized) |
 | 3 | Delete `give_tail` (plan's ~G:18446; tree def :19262) | missing - deferred (its only use :19408 is inside row 4's refusal; blocked together) |
 | 4 | Delete `slot_admit_fit`'s refusal strings (plan's ~G:18536-18546; tree :19402-19408) | missing - deferred (feed the classifiers :22620/:30197-30217 whose pins pass on their own literals; replacement = step 2's admission wait) |
 | 5 | Delete `slot_grow_or_end`'s refusal strings (plan's ~G:18607-18624; tree base :19538-19544) | done - 1d7ea3545 (the one slice whose replacement, step 1 e08d7e9453+0f8b6d75a0, is in base; deleted + pinned; my four mutations caught) |
@@ -173,7 +184,9 @@ ARCH 5.4, P3-BREAKDOWN Wave E/F).
 ### F1 (the verdict's basis) - escalated to the manager
 The deferred deletions and the unmet grep post-condition (F1 above). The blocking reasons are verified
 sound; the scope call is the manager's (options 1-3 above; option 1 needs no further coder work). The coder's
-handling across rounds 6-26 is endorsed - no new coder plate.
+handling across rounds 6-26 is endorsed - no new coder plate. This is the same F1 as 795ef0453's, re-verified
+first-hand on the round-26 tree (709a84430), whose only change from the reviewed-then state was the
+FIX-REPORT's own text.
 
 ### Nits - none
 
@@ -188,19 +201,20 @@ handling across rounds 6-26 is endorsed - no new coder plate.
   consumes it too); left to its owner - the new fixture is C++17-clean (the pin ran green under it).
 - **I4**: REPORT:24/:130's "10 checks" is the initial-delivery snapshot - the pin grew to 12 in the
   N1/N2/N3 commits (6d05ac807/3438fb27c/77571511d); the FIX-REPORT rounds record the evolution; item 2 is
-  done either way (12/12 verified this round).
-- **I5 (new)**: REPORT:162's "The server-side vocabulary went in an earlier wave (qfn_engine.py)" overstates
-  what landed: EngineOutOfVram/EngineOutOfRam/RAM_SHORT/VRAM_SHORT/engine_refusal/GpuBusy are all STILL in
-  serve/qfn_engine.py at base and HEAD (:350/:356/:362/:364/:366/:391/:413, the GpuBusy raise at :2665 -
-  re-read). The earlier wave (3c6b36891) removed the request-time refusal PATH and kept the classes as the
-  engine's device-fault end-marker terminators (its own commit message says so); their full removal is
-  p3-delete-qe-refusals's job (ref/P3-BREAKDOWN.md Wave F, deps include this job). The report's own
+  done either way (12/12 verified this round). (The prior review's I5.)
+- **I5 (new this round)**: REPORT:162's "The server-side vocabulary went in an earlier wave (qfn_engine.py)"
+  overstates what landed: EngineOutOfVram/EngineOutOfRam/RAM_SHORT/VRAM_SHORT/engine_refusal/GpuBusy are all
+  STILL in serve/qfn_engine.py at base and HEAD (:350/:356/:362/:364/:366/:391/:413, the GpuBusy raise at
+  :2665 - re-read). The earlier wave (3c6b36891) removed the request-time refusal PATH and kept the classes
+  as the engine's device-fault end-marker terminators (its own commit message says so); their full removal
+  is p3-delete-qe-refusals's job (ref/P3-BREAKDOWN.md Wave F, deps include this job). The report's own
   blocked-remainder section (REPORT:107-109) assigns the QE side correctly, so this is a prose inaccuracy in
   the Rules-checked section, not a scoping error. Recorded for the manager's option-1 decision.
-- **I6 (new)**: REPORT:72's line-number note "(= current tree for everything before 19538; +2 after the
-  deletion)" is ambiguous - after the net -2 hunk, the current tree is base MINUS 2 for lines after :19545
-  (the finish words: base :19798/:20473/:29476 = current :19796/:20471/:29474, as the FIX-REPORT rounds and
-  this review cite them). The numbers themselves are correct under either reading. No action.
+- **I6 (new this round)**: REPORT:72's line-number note "(= current tree for everything before 19538; +2
+  after the deletion)" is ambiguous - after the net -2 hunk, the current tree is base MINUS 2 for lines
+  after :19545 (the finish words: base :19798/:20473/:29476 = current :19796/:20471/:29474, as the
+  FIX-REPORT rounds and this review cite them). The numbers themselves are correct under either reading.
+  No action.
 
 ## Rules checked
 
@@ -208,7 +222,7 @@ CTX-1 (ref/SPEC-saguaro.md:35 - DECIDED, Ken 12-15 binding), MEM-8 (ref/SPEC-sag
 VER-3 (ref/SPEC-saguaro.md:290 - DECIDED), the ERR set section 7 Removed (ref/SPEC-saguaro.md:179/:186-187),
 ARCH 5.4 (ref/ARCH-saguaro.md:582). All five citations re-read this round. Nothing weakened: the admission
 classifiers' pins are untouched and the new pin strengthens CTX-1 on the replaced slice (a re-added refusal
-fails the test - my probe (a) caught it).
+fails the test - my probe caught it).
 
 ## GPU work owed (the manager's)
 
@@ -232,6 +246,12 @@ No GPU, no engine build, no engine binary, no nvidia-smi, no CUDA/HIP test binar
 only, one at a time (plus read-only git/grep verification and the in-process mutation probes); relative
 paths only; worktree-contained; scratch/rev26/ for the logs (base_tail.txt, layer_2501.txt, layer_3031.txt,
 grep_plan_strings.txt, admit_refusal.txt, base_4337.txt, head_4337.txt, base_bwait.txt, head_bwait.txt,
-tail_region.txt, rescope_head.txt, stdout_lint.txt, probe.py); no cd, no cd .., no git stash, no
-pkill -f/pgrep -f; no sub-agents; no questions asked; REVIEW-RESULT.md the only file written and committed
-(named-path add, never git add -A); no code edited; no Co-Authored-By / Claude-Session / Assisted-by lines.
+tail_region.txt, rescope_head.txt, stdout_lint.txt, probe.py, prev_review.txt) - note: the prior review
+(795ef0453) also used scratch/rev26/ for its own logs; this round's re-verification overwrote five of its
+files (base_tail.txt, admit_refusal.txt, base_4337.txt, head_4337.txt, probe.py) with same-purpose
+re-extractions - scratch/ is gitignored working state and both reviews are committed in git history, so no
+evidence is lost, only duplicated. No cd, no cd .., no git stash, no pkill -f/pgrep -f; no sub-agents; no
+questions asked; REVIEW-RESULT.md the only file written and committed (named-path add, never git add -A); no
+code edited; no Co-Authored-By / Claude-Session / Assisted-by lines. This commit corrects 5b756edc7's tip
+mislabel (d32271293 -> 709a84430, see the header); 5b756edc7's verification stands unchanged - it was all
+run against 709a84430's tree.
