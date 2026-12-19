@@ -1,0 +1,143 @@
+# REPORT: batch-logit-bias
+
+Batch slots now accept a request's `logit_bias` on CUDA/HIP and on Metal. Ken asked for this on 12-19 ("support them").
+
+- Branch: saguaro/q1-mac-batch-logit-bias
+- Base: int-14i 7dba61084
+- Testing: Mac, CPU and the Metal build only. Live GPU tests have not run yet (listed below).
+- CUDA/HIP builds: handed back to the manager, see BLOCKED.md.
+
+## Commits
+
+- **3bde78b71, engine**
+  - `adm_parse` reads the `logit_bias=` key through `parse_slot_logit_bias` (`strata/core/logit_bias.hpp`), bounded at 1024 entries.
+  - The slot's bias reaches the Verifier through `set_slot_logit_bias`.
+  - CUDA/HIP `sample_rows` and Metal `metal_sample_rows` apply the bias.
+  - New test: `tests/core/slot_logit_bias_test.cpp`.
+- **5e1fa0b86, server**
+  - The blanket batch refusal in `validate_request` is gone.
+  - An engine without `logit_bias=1` is still refused.
+  - Lists over `SLOT_BIAS_MAX = 1024` are answered 400 before anything is sent; nothing is truncated.
+  - New test: `serve/test_batch_logit_bias.py`.
+  - USING.md and SETTINGS.md now state the bound.
+- **d15ffcc87, protocol doc**
+  - `wire/schema.toml` documents the key on `bgen` / `bgeni`.
+  - The generated files are regenerated with `tools/wire/gen.py`. The schema hash changes to `sha256:aab36e5d...`.
+  - The replay fixture is re-recorded.
+
+## Design
+
+**Slot line.** There is no new wire format. The BGEN line already carried `logit_bias=<id>:<bias>,...`, built by `engine_key`: ids ascending, values `%.9g`, -100 meaning a ban. The server used to refuse before sending it; now it sends it.
+
+**Engine parse.**
+- Entries are counted before anything is allocated. A list longer than 1024 is refused with a message that names both numbers.
+- The existing `parse_logit_bias` rules then apply:
+  - ids must be inside the vocabulary, with no duplicates;
+  - values must be between -100 and 100;
+  - -100 becomes -inf (a ban);
+  - banning every token is refused.
+- A refused key is answered `BQ <slot> 0`, then `ERR logit_bias: <reason>`. The client receives that error; the driver does not retry it as a slot wait.
+- `AdmReq.main_only` is replaced by a dense `bias` vector plus `bias_err`.
+- All three admission sites set the slot's bias next to `set_slot_sampling`. An empty bias clears the previous request's, so a slot never inherits a bias.
+
+**Verifier.**
+- Each slot gets a dense host bias, a generation counter, and on CUDA a device copy allocated on first use.
+- These are sized in `init_slots` and never resized while windows run.
+- Only the last stage keeps the bias, because it is the one that samples.
+
+**CUDA/HIP `sample_rows`.**
+- A biased row, greedy ones included, is drawn again by `sample_tokens` on the device using `p.logit_bias`.
+  - Greedy rows get the biased argmax.
+  - Sampled rows apply the bias, then the penalties, then the filters and the temperature.
+- The bias is uploaded once per request, and only when its generation changed.
+  - It goes up on the window's thread after the window, never under a graph capture.
+  - The device path was chosen over the host path because the host path would copy about 1 MB of logits per token.
+- If the device copy cannot be made, the row is picked on the host by RowSampler. That is slower, but the request is never refused.
+
+**Metal `metal_sample_rows`.**
+- The slot's host bias is passed as `RowSampler::pick`'s bias argument, applied before the penalties.
+- The greedy shortcut no longer skips a biased row.
+- `b_out_`, the MTP verdict's input, holds the biased pick.
+- The solo path `metal_sample` is unchanged.
+
+**Unbiased rows.**
+- Both backends now decide with `host_sampler::slot_row_redraw`, which redraws when `!greedy || penalised || biased`.
+- Without a bias this is exactly the old test, so an unbiased row keeps the window's own pick, byte for byte. The CPU test pins this.
+
+**MTP.**
+- Drafts are still proposed without the bias and are verified against the biased pick.
+- A banned draft is therefore rejected and never emitted.
+- Heavily biased requests accept fewer drafts.
+
+## Decisions to flag
+
+1. **The 1024-entry bound refuses large ban lists.**
+   - The old solo path took about 103K bans; `logit_bias_test` pins 103,215, and there is a 65,929-entry script ban.
+   - Every QFN request is now a batch slot's, so those requests are refused with a clear 400.
+   - The bound is cheap to raise: the bias is stored densely, so the cost per token doesn't grow with entry count.
+   - To raise it, change `SLOT_BIAS_MAX` and `kSlotLogitBiasMax` together; a test pins them equal.
+2. **Device memory.** A slot that has ever taken a bias keeps one n_vocab float buffer on CUDA: about 1 MB per slot.
+3. **CUDA batch windows still apply no penalties.** That is unchanged. On CUDA, bias plus penalty means the bias only; on Metal both apply, bias first.
+4. **Admission failure is logged, not refused.** If `set_slot_logit_bias` fails at admission, stderr says the bias was NOT applied. This should not happen, because the parse is sized from the same vocabulary.
+5. **The solo GEN path still refuses.** Its "continuous batching is not supported" refusal is left alone; under `--serve`, GEN is only the measurement line.
+
+## Tests (Mac, CPU only, no GPU taken)
+
+**Metal build.**
+- Configure and build both return 0, and `saguaro-qfn` links.
+- Its ctest passes 3/3: runtime_hello, host_sampler_test and slot_logit_bias_test.
+- CUDA's `sample_rows` is compiled here against the Metal CUDA-compat shim. That is a syntax check only.
+
+**engines/qfn CPU build on arm64.**
+- 121 of 144 tests passed, including logit_bias_test, slot_logit_bias_test, host_sampler_test and sampler_greedy_temp_test.
+- 19 were not built: they use x86 AVX libraries.
+- 4 failed, all on the Mac: sm75_series_test, arch_kernel_map_test, df2_head_q4_test and pipe_auto_test. Their sources don't include the changed headers.
+
+**Serve modules, run one at a time.**
+
+| module | result |
+|---|---|
+| test_batch_logit_bias | 10/10 |
+| test_lone_in_main | 13 OK |
+| test_logprobs | 19 OK |
+| test_priority | 101 OK |
+| test_hy4_frontend | 34 OK |
+| test_inkling2_frontend | 46 OK |
+| test_vision_elastic | 29 OK |
+| test_delete_qe_refusals | 13 OK |
+| test_batch_admit_fallback | 14 OK |
+| test_dashboard | 109 OK |
+| test_wire_codec | 11 OK |
+| test_wire_replay | 6 OK |
+| test_wire_handshake | 11 OK |
+| test_server | 253 run, 1 failure |
+
+- test_server's failure is `test_sse_sets_tcp_nodelay`: getsockopt returns 4 rather than 1 on macOS. It is unrelated to this change.
+
+**Tools.**
+- The wire `gen.py --check` and `record_replay.py --check` are in sync, and the wire C++ codec, fuzz, handshake and replay tests pass.
+- `gen_region_map --check` and `check_env_ban` both return 0.
+- test_settings_schema: 45 OK.
+- The full tools suite on the Mac had 67 failures and 30 errors. None are in code this branch touches; most are Linux, CUDA or ROCm setup and build tests. The base was not run for comparison.
+
+## Live Metal tests still to run (they need a GPU window)
+
+Run on a spare port with `--batch 2`.
+
+1. Ban: bias Paris -100 on one greedy slot. The answer changes and Paris never appears.
+2. Force: bias " London" +100. London is picked.
+3. Two slots at once, one biased and one not. The unbiased answer is byte-identical to the same request alone. Then a later request on the formerly biased slot comes out unbiased.
+4. Bias plus penalty, with the same seed twice. The banned token never appears and both runs give the same text.
+5. Sampled ban across 20 seeds. The banned token never appears.
+6. With MTP drafts on, tests 1 and 2 still hold.
+7. Greedy unbiased tok/s on 1 and 2 slots is within noise of the int-14i build.
+8. The bound: 1025 entries gets a 400, and 1024 entries is answered.
+
+## Left for the manager on Linux
+
+See BLOCKED.md:
+- the CUDA sm_75 build;
+- the HIP syntax check;
+- the CUDA ctest targets;
+- sampler_parity on the GPU;
+- the live list above on a CUDA card.
