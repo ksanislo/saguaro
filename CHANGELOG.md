@@ -16,6 +16,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answers. Test releases for the gates
 on every host, not release candidates.
 
+**Changed since beta.9**
+- **`spec_pipe` - the window-ahead pipe (issue #17) - is on by default for the two-card layer split.** A conversation decoding alone on a two-card split (`--batch-mtp` alive, two groups, one stage pair, `SAGUARO_PIPED_MTP=1`) runs the next window from the MTP drafts (or copied text) on the first card while the second finishes the current one; a wrong guess is rolled back and the tokens are the same - the tester's 2x P40 A/B (1.3.11, UD-Q6_K) found the text identical on and off in every test, with +26% on code, +62% on a first file edit, +17% on JSON and prompt reads flat. No production config turns the pipe on by the flip alone: it engages only on a two-card split, and mangonel's 4x T4 (three later stages, four groups), mortar's one card, Paul's one card and the Mac all log "spec_pipe is on but not taken" with the reason at start. The two-card card run on a T4 pair is `bench/spec-pipe-ab/run.sh`; this line and the flip stand behind that A/B until its result.
+
 **Fixed since beta.8**
 - An update no longer stops on a config whose full context is larger than the machine's RAM while every card holds its share: it warns with the numbers (what is short and the context the machine holds) and goes on, as the load does.
 

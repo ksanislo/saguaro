@@ -11,7 +11,10 @@
 # Every entry carries:
 #   type      - bool | int | float | string | table | array, or a LIST of scalar types (a union: a value
 #               of any one of them is valid - reasoning_effort's DeepSeek budget or a named effort)
-#   default   - the value an absent key resolves to; every key seeded here keeps 1.3.10 behaviour.
+#   default   - the value an absent key resolves to; every key seeded here keeps 1.3.10 behaviour -
+#               spec_pipe excepted (1.4's default-check, issue #17, moved it to true behind the
+#               bench/spec-pipe-ab two-card A/B; the pipe itself arrived in 1.3.11, so there is no
+#               1.3.10 behaviour the flip breaks - and no production config in the tree engages it).
 #               A table's default is assembled from its fields' defaults (no default of its own).
 #               A top-level key always carries one; a table's FIELD may omit it - an absent field stays
 #               absent (sampling's fields: a request leaves them out and decides; vision's files: the
@@ -739,10 +742,10 @@ doc = "The user's \"no peer tier\" answer (setup-peer-device-mismatch, 1.3.11): 
 
 [settings.spec_pipe]
 type = "bool"
-default = false
+default = true
 env = false
 rule = "DRAFT-1"
-doc = "1.3.11's window-ahead pipe (issue #17; was the SAGUARO_SPEC_PIPE env switch, off by default): false (the default) - off; true - a conversation decoding alone on a two-card layer split (--batch-mtp, two groups, one stage pair) runs the next window from the MTP drafts (or copied text) on the first card while the second finishes the current one; a wrong guess is rolled back (the verdict gates every row, so the tokens are the same).  The start logs one line saying ACTIVE or not taken and why."
+doc = "1.3.11's window-ahead pipe (issue #17; was the SAGUARO_SPEC_PIPE env switch, off by default): true (the default, 1.4's default-check): a conversation decoding alone on a two-card layer split (--batch-mtp, two groups, one stage pair) runs the next window from the MTP drafts (or copied text) on the first card while the second finishes the current one; a wrong guess is rolled back (the verdict gates every row, so the tokens are the same).  false - off.  Only a two-card layer split engages it: the start logs one line saying ACTIVE or not taken and why (a four-card split or a single card: not taken, and the reason named).  The flip's lead is the tester's 2x P40 A/B (ref/issue-17-tester-results.md: text identical on and off, +26% code, +62% first file edit, +17% JSON); the two-card card run is bench/spec-pipe-ab, and the flip stands behind it until its result."
 
 [settings.spec_pipe_rows]
 type = "int"

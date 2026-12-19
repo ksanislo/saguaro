@@ -5,7 +5,9 @@
 // publishes the loaded settings' switches into the store below once at startup (right after
 // --settings-file loads, or the schema's defaults when the config carries none); the P40 kernels' and
 // the spec-pipe's readers consult the store instead of getenv.  Every field's default is the schema's
-// default = the env-unset behaviour, so a config without the keys runs as 1.3.11 ran with the env unset.
+// default = the env-unset behaviour, so a config without the keys runs as 1.3.11 ran with the env
+// unset - spec_pipe excepted since 1.4's default-check (issue #17): the schema's default moved to true
+// and this field moves with it, so a config without the key runs as one setting spec_pipe = true.
 //
 // Header-only and JSON-free on purpose: the kernel headers that consult the store are included inside
 // namespaces (attn_p40.cuh, scores_p40.cuh, topk_p40.cuh, expert_p40.cuh) and the HIP builds need no
@@ -23,7 +25,7 @@ struct KernelSwitches {
     // the spec-pipe family (issue #17's window-ahead pipe; DRAFT-1).  generate.cpp's batch pump reads
     // these from the loaded settings directly (o.settings.switches) - they are here so one parse fills
     // them and the schema's ranges are the engine's clamps' bounds.
-    bool spec_pipe = false;          ///< SAGUARO_SPEC_PIPE: the window ahead on (any non-zero env value was on)
+    bool spec_pipe = true;           ///< spec_pipe: the window ahead on (the schema's default; true since 1.4's default-check - was the SAGUARO_SPEC_PIPE env switch, off by default)
     int64_t spec_pipe_rows = 4;      ///< SAGUARO_SPEC_PIPE_ROWS: the window ahead's rows (generate.cpp clamps to 2..kVerifyMaxT)
     int64_t spec_pipe_chain = 7;     ///< SAGUARO_SPEC_PIPE_CHAIN: the drafts the drafter chains when the key is on (clamps to 1..kVerifyMaxT-1)
     double spec_pipe_gate = 0.69;    ///< SAGUARO_SPEC_PIPE_GATE: the draft probability the window ahead takes

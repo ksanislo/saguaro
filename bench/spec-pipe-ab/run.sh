@@ -13,7 +13,7 @@
 # divisor of --batch up to one per card, so an odd parallel gives one group and no pipe), --mtp and
 # --spec 2+ in the args, and SAGUARO_PIPED_MTP=1 in the env (on a grouped split that is what keeps
 # --batch-mtp alive - generate.cpp's groups gate drops it otherwise, with or without the setting).  No
-# production config in the tree engages it (mangonel 4x T4: three stage pairs and four groups - "not
+# production config in the tree engages it (mangonel 4x T4: three later stages and four groups - "not
 # taken"; mortar / Paul / the Mac: one card, no split); the flip's whole reach is a two-card config like
 # this one.  The helper (spec_pipe_ab.py check) refuses a config that would not log ACTIVE.
 #

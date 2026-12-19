@@ -12,7 +12,8 @@ and counts, and the source-shape pins - is tools/test_spec_pipe_rollback.py).  I
 twice on one port, a test copy of it each time (cardrun: its own log and session folder, no api_key, the
 TEST build's exe when SAGUARO_TEST_EXE names one):
 
-  * off - the config with settings.spec_pipe false (the key unset is the same arm: off by default)
+  * off - the config with settings.spec_pipe false (written explicitly: since 1.4's default-check the
+    key's default is true, so unset would be the on arm)
   * on  - the same with settings.spec_pipe true and spec_pipe_adapt 0.8, the issue's own test setting
     (more tuning rides along with --env KEY=VALUE for the env knobs that are still env)
 
@@ -114,8 +115,9 @@ def load_prompts(path: str | None) -> list:
 
 def arm_overrides(arm: str, extra: list) -> tuple[dict, dict]:
     """The arm's settings-block overrides and its env additions (settings-1311-env-to-toml: the spec-pipe
-    family is the config's "settings" block now - the env switch is gone): off = spec_pipe false (the key
-    unset is the same arm: off by default), on = the issue's test setting (spec_pipe true,
+    family is the config's "settings" block now - the env switch is gone): off = spec_pipe false (written
+    explicitly: since 1.4's default-check the key's default is true, so unset would be the on arm),
+    on = the issue's test setting (spec_pipe true,
     spec_pipe_adapt 0.8); --env KEY=VALUE rides on both arms' env - the converted knobs are settings, the
     passthrough carries the env knobs that are still env."""
     settings = {"spec_pipe": arm == "on"}

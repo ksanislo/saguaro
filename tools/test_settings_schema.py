@@ -4,9 +4,10 @@ PLAN-p6-settings-complete: the complete file).
   * the schema: COMPLETE (1.4 P6 item 1) - every user-facing knob the server and the setup take today
     has its key (COMPLETE_KEYS, the plan's enumeration), the p2a seeds among them; each with its type,
     default, range, the rule id it serves and a one-line doc, and the old flag / config key it replaces
-    (`replaces`); the defaults keep 1.3.10 behaviour (shared, no caps, every conversation guaranteed,
-    Turbo off, profiles honoured); the env marker is false for every key - a new setting goes to the
-    schema, never to env (item 3's ban);
+     (`replaces`); the defaults keep 1.3.10 behaviour (shared, no caps, every conversation guaranteed,
+     Turbo off, profiles honoured) - spec_pipe excepted (1.4's default-check flipped it to true behind
+     the bench/spec-pipe-ab card A/B); the env marker is false for every key - a new setting goes to the
+     schema, never to env (item 3's ban);
   * the validator: unknown keys (at any depth), type errors, range errors and value errors, each
     reported with the key's path and the rule id; no key silently dropped - validate() reports every key
     it cannot accept and resolve() refuses; validate_config reads a model config's "settings" block.
@@ -120,7 +121,8 @@ EXPECTED_DEFAULTS = {
     "scores_p40": True,
     "session_saves": "on",
     "slot_save_path": "",
-    "spec_pipe": False,
+    "spec_pipe": True,   # (1.4's default-check, issue #17: the one keyed default that moved after its
+                         # seeding - behind the bench/spec-pipe-ab two-card A/B, config/settings.toml's entry)
     "spec_pipe_adapt": 0.0,
     "spec_pipe_chain": 7,
     "spec_pipe_copy": 6,
