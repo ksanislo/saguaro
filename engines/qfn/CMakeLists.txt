@@ -600,6 +600,13 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(settings_file_test tests/core/settings_file_test.cpp)
   target_include_directories(settings_file_test PRIVATE include "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
   add_test(NAME settings_file_test COMMAND settings_file_test)
+  # gate-plan-precheck (Ken 12-19): the recorded facts' JSON - --dump-facts writes it from the real probe,
+  # --facts feeds it to --plan in the probe's place (header-only, CPU: the round trip and the planner's
+  # answer over the file - byte-for-byte the hand-built facts' answer, the production fixtures' figures;
+  # the probe's own answer on a card host needs the driver and is the manager's)
+  add_executable(recorded_facts_test tests/core/recorded_facts_test.cpp)
+  target_include_directories(recorded_facts_test PRIVATE include "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+  add_test(NAME recorded_facts_test COMMAND recorded_facts_test)
   # the load-time plan's glue (P3, p3-plan-at-load; CTX-3, CTX-3a, MEM-4, ERR-12): the verdict (valid /
   # over-allocated / physically infeasible - Ken 12-16: an over-allocated context is never refused), the
   # ERR-12 and warning lines, the named-overhead constants and the fact parsers (header-only, CPU; the
