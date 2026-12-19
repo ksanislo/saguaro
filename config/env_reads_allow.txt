@@ -109,6 +109,7 @@ engines/qfn/metal/tests/token_chain.cpp	SAGUARO_HC_Q8
 engines/qfn/src/basinkv/basinkv_opts.hpp	SAGUARO_BASINKV
 engines/qfn/src/conv/checkpoint.hpp	SAGUARO_ADAPT_JOB_CPU
 engines/qfn/src/conv/checkpoint.hpp	SAGUARO_KV_VERIFY
+engines/qfn/src/conv/session_identity.cpp	SAGUARO_KV_ROT
 engines/qfn/src/core/arch_defaults.cpp	SAGUARO_GFX1151_DEFAULTS
 engines/qfn/src/core/arch_defaults.cpp	SAGUARO_GFX12_DEFAULTS
 engines/qfn/src/core/arch_defaults.cpp	SAGUARO_IGPU_DEFAULTS

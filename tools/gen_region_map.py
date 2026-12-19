@@ -269,6 +269,7 @@ MOVED: dict[str, str] = {
                                                                # kVramSafeMib) co-located with stall_report in the same cpp,
                                                                # but its #2065 call sites keep the lit anchor resolving in
                                                                # generate.cpp, so no MOVED entry is needed for R20.
+    "R41": "engines/qfn/src/conv/session_identity.cpp",        # session_identity (P4 conv/ move)
 }
 
 

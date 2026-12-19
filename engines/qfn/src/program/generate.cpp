@@ -51,6 +51,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "strata/obs/batch_stall.hpp"   // (P4 item 1's ninth unit: the batch stall detector + the stall report + the adaptive-tier readers - the map's R08 + R21's obs half - moved to strata/obs/)
 #include "strata/model/control_vectors.hpp"   // (P4 item 1's eleventh unit: the control vector loader - the map's R24 - moved to strata/model/)
 #include "strata/mem/chunk_plan.hpp"   // (P4 item 1's twelfth unit: the chunk plan - the map's R35 - moved to strata/mem/)
+#include "strata/conv/session_identity.hpp"   // (P4 item 1's fourteenth unit: the session identity + the ckpt-usage counters + the park/spill preflight - the map's R41 - moved to strata/conv/)
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/nv_defaults.hpp"
 #include "strata/core/pcie_fast_link.hpp"
@@ -13013,90 +13014,74 @@ vs.d_skip_usage = gs.d_skip_usage;
         // submit_fetch on, so the folder lives as long as the reader can still reach it (shutdown clears the reader's
         // copy first; then this is the only owner and the pool is joined here, on the serve thread)
         std::shared_ptr<strata::core::SessionDir> sdir;
-        // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
-        // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
-        // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
-        // K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert tier are not in it.
-        std::optional<uint64_t> model_fp, config_fp;
-        auto session_identity = [&](strata::core::SessionFileIdentity& id, std::string& e,
-                                    const std::function<void()>& next_file) -> bool {
-            if (!model_fp) {
-                // what the loaders actually resolved: the CLI inputs, the pack's files and - from the expert source
-                // itself - every file its experts were read from (native_experts.txt can name GGUFs per layer/role)
-                strata::core::SessionInputs in;
-                in.native_shards = o.native_shards;
-                in.native_dense = o.native_dense_gguf;
-                in.native_head = o.native_head_shards;
-                in.embedding = o.embd_gguf;
-                in.ple = o.ple_gguf;
-                in.pack = o.pack;
-                std::error_code mtp_ec;   // --mtp <GGUF> (Qwen4 on Metal: its NextN block) is the one file
-                const bool mtp_file = !o.mtp.empty() && std::filesystem::is_regular_file(o.mtp, mtp_ec);
-                in.mtp = o.mtp.empty() ? std::string() : mtp_file ? o.mtp : o.mtp + "/dense.bin";
-                if (srcp != nullptr) in.experts = srcp->model_inputs();
-                std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
-                // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
-                if (!o.pack.empty()) {
-                    for (const char* n : {"index.txt", "dense.bin"}) files.push_back({std::string("pack ") + n, o.pack + "/" + n});
-                    for (const char* n : {"embd.bin", "extra.bin", "manifest.json"})
-                        files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});
-                    if (srcp == nullptr) files.push_back({"pack experts.bin", o.pack + "/experts.bin", true});
-                }
-                if (!o.mtp.empty() && !mtp_file) {
-                    for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
-                    files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
-                }
-                uint64_t fp = 0;
-                // each file is one blocking read of at most 2 MiB (head and tail): announced before it starts
-                if (next_file) next_file();
-                if (!strata::core::session_model_fingerprint(files, fp, e, next_file))
-                    return false;
-                model_fp = fp;
-            }
-            if (!config_fp) {
-                strata::core::SessionConfig c;
-                c.engine_version = STRATA_VERSION;
-#if defined(SAGUARO_USE_HIP)
-                c.backend = "hip";
-#else
-                c.backend = "cuda";
-#endif
-                c.kv = o.kv;
-                c.max_context = o.max_context;
-                c.kv_resident = o.kv_resident;
-                c.mtp_window = o.mtp.empty() ? -1 : o.mtp_window;
-                const char* rot = std::getenv("SAGUARO_KV_ROT");
-                c.kv_rot = rot != nullptr && rot[0] == '1';
-                const strata::kernels::RopeScaling& rc = strata::kernels::rope_scaling();
-                c.rope = {(int64_t) rc.type, rc.freq_base, rc.factor, rc.freq_scale(), rc.orig_ctx, rc.ext_factor,
-                          rc.attn_factor, rc.beta_fast, rc.beta_slow};
-                c.cvec = cvec_digest;
-                c.switches = {
-                    {"no_ple", o.no_ple}, {"native_bf16", o.native_bf16}, {"native_bf16_extra", o.native_bf16_extra},
-                    {"native_ple_key", o.native_ple_key}, {"native_moe_combine", o.native_moe_combine},
-                    {"native_gdn", o.native_gdn}, {"native_flash_attn_short", o.native_flash_attn_short},
-                    {"native_qsa_indexer", o.native_qsa_indexer}, {"native_qsa", o.native_qsa},
-                    {"native_rope", o.native_rope}, {"native_ple_postops", o.native_ple_postops},
-                    {"native_router", o.native_router}, {"cpu_oracle_q8_0", o.cpu_oracle_q8_0},
-                    {"gr_fp32_activations", o.gr_fp32_activations}, {"gr_native_mmvf", o.gr_native_mmvf},
-                    {"native_preset", !o.native_preset.empty()}, {"shared_late", o.shared_late},
-                    {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
-                    {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
-                    {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
-                // only when on, so the default's fingerprint (and its persisted files) stay as they were
-                if (strata::kernels::qsa_idx_fp16()) c.switches.push_back({"idx_fp16", 1});
-                if (strata::kernels::loop_adapter().loaded()) {
-                    const auto& lad = strata::kernels::loop_adapter();
-                    c.switches.push_back({"loop_passes", (int64_t) lad.num_passes});
-                    c.switches.push_back({"loop_core_start", (int64_t) lad.core_start});
-                    c.switches.push_back({"loop_core_end", (int64_t) lad.core_end});
-                }
-                config_fp = strata::core::session_config_fingerprint(c);
-            }
-            id.model = *model_fp;
-            id.config = *config_fp;
-            return true;
+        // P4 item 1's fourteenth unit (PLAN-p4-unit-14; the map's R41 - conv/'s second slice, M7's): the session
+        // identity, the ckpt-usage counters and the park/spill preflight - session_identity, the CkptUsage counters
+        // + ckpt_use, ParkFrom/park_ss/park_draft, disk_checks_of (with its nested state_of and admit lambdas) and
+        // the CK_* kinds - moved to strata/conv/ (engines/qfn/src/conv/session_identity.cpp), with the explicit
+        // SessionIdentityState struct the region's [&] captures became (the unit-5/6/7/12/13 pattern): every
+        // reference binds the same main() local the capture had, seeing every later write, as the capture did; the
+        // GpuStage barrier's two reads ride as the stage_ss callable + the n_stages value (the unit-13 pattern -
+        // stages is built once, before the state, and never resized after); the region's own state - the
+        // model_fp/config_fp cache, the CkptUsage counters and live_since - moved into the struct, and the sites
+        // below reach them through it (REPORT-p4-unit-14.md lists every rewritten line).
+        strata::conv::SessionIdentityState session_identity_state{
+            .native_shards = o.native_shards,
+            .native_dense_gguf = o.native_dense_gguf,
+            .native_head_shards = o.native_head_shards,
+            .embd_gguf = o.embd_gguf,
+            .ple_gguf = o.ple_gguf,
+            .pack = o.pack,
+            .o_mtp = o.mtp,
+            .mtp_window = o.mtp_window,
+            .kv = o.kv,
+            .max_context = o.max_context,
+            .kv_resident = o.kv_resident,
+            .no_ple = o.no_ple,
+            .native_bf16 = o.native_bf16,
+            .native_bf16_extra = o.native_bf16_extra,
+            .native_ple_key = o.native_ple_key,
+            .native_moe_combine = o.native_moe_combine,
+            .native_gdn = o.native_gdn,
+            .native_flash_attn_short = o.native_flash_attn_short,
+            .native_qsa_indexer = o.native_qsa_indexer,
+            .native_qsa = o.native_qsa,
+            .native_rope = o.native_rope,
+            .native_ple_postops = o.native_ple_postops,
+            .native_router = o.native_router,
+            .cpu_oracle_q8_0 = o.cpu_oracle_q8_0,
+            .gr_fp32_activations = o.gr_fp32_activations,
+            .gr_native_mmvf = o.gr_native_mmvf,
+            .native_preset = o.native_preset,
+            .shared_late = o.shared_late,
+            .keep_canonical = o.keep_canonical,
+            .no_fused_gr = o.no_fused_gr,
+            .no_fast_attn = o.no_fast_attn,
+            .no_fused_gdn = o.no_fused_gdn,
+            .no_fast_select = o.no_fast_select,
+            .vision = o.vision,
+            .conversation_cache_min_free_mib = o.conversation_cache_min_free_mib,
+            .srcp = srcp,
+            .cvec_digest = cvec_digest,
+            .bslot_ss = bslot_ss,
+            .ss = ss,
+            .slot_mtp = slot_mtp,
+            .mtp = mtp,
+            .batch_mtp = batch_mtp,
+            .g = g,
+            .stage_ss = [&](size_t i) -> strata::core::SessionState& { return stages[i]->ss; },
+            .n_stages = stages.size(),
         };
+        // The block's names, re-exported here (the unit-10 pattern): ParkFrom, CkptUsage and the ckpt-usage kinds -
+        // the signatures and call sites below that name them are untouched; the moved functions are called qualified
+        // with the state as their first argument (the unit-9/12/13 pattern).
+        using strata::conv::ParkFrom;
+        using strata::conv::CkptUsage;
+        using strata::conv::CK_RAM;
+        using strata::conv::CK_DISK;
+        using strata::conv::CK_SLOT;
+        using strata::conv::CK_BORROW;
+        using strata::conv::CK_PIN;
+        using strata::conv::CK_CHAIN;
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
         // --session-dir when parking is off or refuses (low RAM): the active conversation straight from the device and
@@ -13107,150 +13092,13 @@ vs.d_skip_usage = gs.d_skip_usage;
         // (the client re-rendered the last reply) - parking keeps that old tail in RAM cheaply, a synchronous disk
         // write of the whole conversation for it is not worth it; a real switch resumes far earlier (or not at all)
         bool spill_skip_rewind = false;
-        // ckpt-usage (Ken 12-07): WHEN and WHY the conversation checkpoints are used, from real use - cheap
-        // always-on counters, ONE line per checkpoint use (ckpt_use below) and one summary line per hour (park_tick's
-        // ckpt_summary).  NO behaviour change: the counters ride the serve thread's existing decisions, and the lines
-        // say what those decisions already did.  Serve-thread only (the request path, park_tick and the turn captures
-        // all run on it): plain counters, no atomics, no locks.  Use kinds: ram/disk - a parked conversation or a
-        // session file taken over, whole at its saved end (sub=live, the "(live)" case) or at one of its checkpoints
-        // (sub=first its shallowest - a new conversation sharing its start, the shared-first-prompt case; sub=deep a
-        // deeper one - a fork or a re-rendered tail); slot - a batch slot's state or its checkpoint (SAGUARO_SLOT_GRID
-        // / SAGUARO_SLOT_CKPT_MOVE); borrow - a checkpoint borrowed from a parked conversation that stays parked
-        // (two requests sharing its prefix); pin - the request key pin=N's shared-prefix checkpoint; chain - the
-        // session's own retained checkpoint (SAGUARO_CKPT_SPREAD / SLOT_GRID's) resumed in place; live - the running
-        // session continued (counted only: the ctx_source=gpu line already says it per request).  Each use says the
-        // gap from the conversation's end, the checkpoint's age and its source (RAM/VRAM/disk).  Written: park (a RAM
-        // cache park) and save (a session-file turn save or spill) - the checkpoints that land beyond the session;
-        // the spread checkpoints taken inside a read ride their park/save's bytes when they land.
-        struct CkptUsage {
-            uint64_t use_live = 0;                          // the running session continued (counted, not lined)
-            uint64_t use_ram = 0, use_disk = 0, use_slot = 0, use_borrow = 0, use_pin = 0, use_chain = 0;
-            uint64_t use_ram_live = 0, use_ram_first = 0, use_ram_deep = 0;
-            uint64_t use_disk_live = 0, use_disk_first = 0, use_disk_deep = 0;
-            uint64_t rewind = 0;                            // requests that rewound their own reply (own_rewind)
-            uint64_t w_park = 0, w_park_bytes = 0;          // RAM cache parks: count, bytes
-            uint64_t w_save = 0, w_save_bytes = 0;          // session-file writes (turn save / spill): count, bytes
-            Clock::time_point hour_at{};                    // the summary's hour start (park_tick)
-        } ckpt_usage;
-        Clock::time_point live_since{};                     // when `live` was last written (the chain/pin ages; epoch: unknown)
-        enum { CK_RAM, CK_DISK, CK_SLOT, CK_BORROW, CK_PIN, CK_CHAIN };
-        // one line per checkpoint use (stderr, like the conversation cache's own lines): the kind, the sub, the
-        // resume position, the source conversation's end, the gap, the checkpoint's age, the source, the entry's
-        // serial (the RAM parks) and whether this request rewound its own reply.  The counters ride the line.
-        auto ckpt_use = [&](int kind, const char* sub, int64_t tokens, int64_t end, double age_s, const char* src,
-                            uint64_t serial, bool rewind) {
-            std::fprintf(stderr, "saguaro serve: ckpt_use kind=%s sub=%s tokens=%lld end=%lld gap=%lld age_s=%.1f "
-                                 "src=%s serial=%llu rewind=%d\n",
-                         kind == CK_RAM ? "ram" : kind == CK_DISK ? "disk" : kind == CK_SLOT ? "slot"
-                                                                  : kind == CK_BORROW ? "borrow"
-                                                                  : kind == CK_PIN ? "pin" : "chain",
-                         sub, (long long) tokens, (long long) end, (long long) (end - tokens), age_s, src,
-                         (unsigned long long) serial, (int) rewind);
-            switch (kind) {
-                case CK_RAM:
-                    ckpt_usage.use_ram++;
-                    if (!std::strcmp(sub, "live")) ckpt_usage.use_ram_live++;
-                    else if (!std::strcmp(sub, "first")) ckpt_usage.use_ram_first++;
-                    else ckpt_usage.use_ram_deep++;
-                    break;
-                case CK_DISK:
-                    ckpt_usage.use_disk++;
-                    if (!std::strcmp(sub, "live")) ckpt_usage.use_disk_live++;
-                    else if (!std::strcmp(sub, "first")) ckpt_usage.use_disk_first++;
-                    else ckpt_usage.use_disk_deep++;
-                    break;
-                case CK_SLOT: ckpt_usage.use_slot++; break;
-                case CK_BORROW: ckpt_usage.use_borrow++; break;
-                case CK_PIN: ckpt_usage.use_pin++; break;
-                default: ckpt_usage.use_chain++; break;
-            }
-        };
-        // what a park or a spill images: the main sessions' conversation (slot -1), or a --batch slot's (its sessions
-        // on every stage, bslot_ss; --session-dir saves it before the slot is overwritten)
-        struct ParkFrom {
-            const std::vector<int32_t>& ids;
-            const std::vector<ImgKey>& imgs;
-            std::vector<ConvCheckpoint>& checks;
-            bool cvec;
-            uint64_t loop_key;   // the looped execution mode this conversation was read/run under (0: stock)
-            int slot;
-        };
-        auto park_ss = [&](const ParkFrom& f, size_t k) -> strata::core::SessionState& {   // k 0: stage 0, else stages[k - 1]
-            if (f.slot >= 0) return *bslot_ss[k][(size_t) f.slot];
-            return k == 0 ? ss : stages[k - 1]->ss;
-        };
-        // a slot without its own drafter (no --batch-mtp) saves the main drafter's K/V in its place: drafts only
-        // propose, and it is what that conversation drafts with after copy_from_slot too
-        auto park_draft = [&](const ParkFrom& f) -> const strata::core::QsaState* {
-            return f.slot >= 0 && batch_mtp ? &slot_mtp[(size_t) f.slot]->kv_state() : &mtp.kv_state();
-        };
-        // the checkpoints a session-dir write of `f` carries.  With SAGUARO_CKPT_SPREAD on: the whole SPREAD set
-        // (core::spread_keep's choice through session_checkpoint_indexes) - a conversation that reaches disk and is
-        // restored after a restart then re-reads at most ~the spacing wherever its client diverged, instead of the
-        // whole conversation again (Q11: the default turn-save/spill flow is what a --session-dir box restarts into).
-        // The spill is the low-RAM path and the set is ~T/spacing checkpoints (~118 MB each), so it is asked for
-        // through the same RAM preflight a SAVE runs; when the host cannot hold it the file still gets the knob-off
-        // pair - better than no file at all.  Knob off: the deepest checkpoint and its floor (the next deepest -
-        // in a slot the previous turn's end-of-prompt point, session_floor_checkpoint), with no preflight: a
-        // conversation that comes back from disk with an earlier turn's reasoning dropped from its history resumes
-        // at the floor instead of from 0.  An empty chain (a layer-split park holds its checkpoints in the split
-        // while it runs) writes none, as before.
-        auto disk_checks_of = [&](const ParkFrom& f, const char* who) {
-            std::vector<ConvCheckpoint> out;
-            const auto one = [&] {
-                for (const size_t i : strata::core::session_checkpoint_indexes(f.checks, 0)) out.push_back(f.checks[i]);
-                return out;
-            };
-            if (f.checks.empty() || strata::core::checkpoint_spread_tokens() <= 0) return one();
-            // what the write copies besides the checkpoints, as the SAVE's preflight counts it
-            strata::core::SessionSaveLive sl;
-            {
-                strata::core::ConversationStateSizes z;
-                std::string why;
-                auto state_of = [&](const strata::core::SessionState& s_) -> uint64_t {
-                    if (!strata::core::conversation_session_sizes(g, s_, z, why)) return UINT64_MAX;
-                    const uint64_t q = (uint64_t) std::max<int64_t>(s_.qsa_alloc, 0);
-                    const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos;
-                    if (q != 0 && per > (UINT64_MAX - z.gdn - z.ple) / q) return UINT64_MAX;
-                    return z.gdn + z.ple + q * per;
-                };
-                uint64_t state = state_of(park_ss(f, 0)), kv_layers = (uint64_t) std::max<int64_t>(park_ss(f, 0).qsa_alloc, 0) + 1;
-                for (size_t k = 0; k < stages.size(); ++k) {   // every stage's running state is copied too
-                    const uint64_t b = state_of(park_ss(f, k + 1));
-                    state = b == UINT64_MAX || state > UINT64_MAX - b ? UINT64_MAX : state + b;
-                    kv_layers += (uint64_t) std::max<int64_t>(park_ss(f, k + 1).qsa_alloc, 0);
-                }
-                sl.state_bytes = state;
-                sl.tokens = f.ids.size();
-                sl.images = f.imgs.size();
-                sl.kv_layers = kv_layers;
-            }
-            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
-            auto admit = [&](uint64_t need, std::string& why) {
-                const auto mem = strata::core::sample_host_memory();
-                const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
-                if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
-                why = "not enough RAM for the spread set (" +
-                      (need == UINT64_MAX ? std::string("unknown") : std::to_string(need >> 20)) + " MiB plus a floor of " +
-                      std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + strata::platform::ram_note(mem) + ")";
-                return false;
-            };
-            std::string why;
-            if (!strata::core::session_save_checkpoints(f.checks, sl, admit, out, why)) {
-                std::fprintf(stderr, "saguaro serve: session dir: %s carries the deepest checkpoint and its floor of %zu (%s)\n",
-                             who, f.checks.size(), why.c_str());
-                out.clear();
-                return one();
-            }
-            return out;
-        };
         auto spill_from = [&](const ParkFrom& f) {
             strata::obs::BatchStallPhase _stp(stall_watch, "spill a conversation to disk");   // PLAN-no-hard-stalls: phase marker
             if (!sdir || f.ids.empty()) return;
             std::string e;
             try {
                 const size_t n_st = stages.size();
-                std::vector<ConvCheckpoint> disk_checks = disk_checks_of(f, "spill");
+                std::vector<ConvCheckpoint> disk_checks = strata::conv::disk_checks_of(session_identity_state, f, "spill");
                 strata::core::ConversationCheckpointSplit dcs;
                 if (n_st > 0) dcs = strata::core::conversation_checkpoints_split(std::move(disk_checks), n_st);
                 const strata::core::ConversationView view{f.ids, f.imgs, n_st > 0 ? dcs.stage0 : disk_checks, f.cvec,
@@ -13259,8 +13107,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::vector<strata::core::SessionKvSource> sources;
                 std::vector<std::vector<strata::core::SessionKvSource>> stage_sources;
                 // the draft K/V where a parked image keeps it: the last stage's (or the only one's)
-                if (!strata::core::conversation_snapshot_sources(meta, sources, view, park_ss(f, 0), g,
-                        use_mtp && n_st == 0 ? park_draft(f) : nullptr, e)) {
+                if (!strata::core::conversation_snapshot_sources(meta, sources, view, strata::conv::park_ss(session_identity_state, f, 0), g,
+                        use_mtp && n_st == 0 ? strata::conv::park_draft(session_identity_state, f) : nullptr, e)) {
                     std::fprintf(stderr, "saguaro serve: session dir: spill skipped (%s)\n", e.c_str());
                     return;
                 }
@@ -13270,8 +13118,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const strata::core::ConversationView view_k{f.ids, f.imgs, dcs.parts[k], f.cvec, f.loop_key};
                     strata::core::SavedConversation part;
                     std::vector<strata::core::SessionKvSource> ps;
-                    if (!strata::core::conversation_snapshot_sources(part, ps, view_k, park_ss(f, k + 1), g,
-                            use_mtp && k + 1 == n_st ? park_draft(f) : nullptr, e)) {
+                    if (!strata::core::conversation_snapshot_sources(part, ps, view_k, strata::conv::park_ss(session_identity_state, f, k + 1), g,
+                            use_mtp && k + 1 == n_st ? strata::conv::park_draft(session_identity_state, f) : nullptr, e)) {
                         std::fprintf(stderr, "saguaro serve: session dir: spill skipped (stage CUDA%d: %s)\n", dev,
                                      e.c_str());
                         return;
@@ -13290,8 +13138,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // ckpt-usage: a spill is a whole-conversation session-file write (the low-RAM path); its bytes are
                 // what landed on disk
                 if (sdir->write_now(meta, sources, stage_sources, bytes, e, &f.checks)) {
-                    ckpt_usage.w_save++;
-                    ckpt_usage.w_save_bytes += bytes;
+                    session_identity_state.ckpt_usage.w_save++;
+                    session_identity_state.ckpt_usage.w_save_bytes += bytes;
                 }   // (write_now logs its own result)
             } catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "saguaro serve: session dir: spill skipped (allocation failed)\n");
@@ -13420,7 +13268,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (ck != nullptr) { out.push_back(state_run_print(k == 0 ? *ck : ck->stage_parts[k - 1])); continue; }
                 ConvCheckpoint c;
                 c.ids = ids;
-                out.push_back(strata::core::conversation_checkpoint_save(c, park_ss(f, k), g, e) ? state_run_print(c) : 0);
+                out.push_back(strata::core::conversation_checkpoint_save(c, strata::conv::park_ss(session_identity_state, f, k), g, e) ? state_run_print(c) : 0);
             }
             std::vector<uint8_t> buf(8u << 20);
             auto one = [&](const strata::core::QsaState& st) {
@@ -13445,7 +13293,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             for (size_t k = 0; k < n_st; ++k) {
                 const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-                const strata::core::SessionState& u = park_ss(f, k);
+                const strata::core::SessionState& u = strata::conv::park_ss(session_identity_state, f, k);
                 for (int64_t j = 0; j < u.qsa_alloc; ++j) one(u.qsa_states[u.qsa_ord0 + j]);
             }
             return out;
@@ -13459,7 +13307,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::string e;
             for (size_t k = 0; k < 1 + stages.size(); ++k) {
                 const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-                const strata::core::SessionState& u = park_ss(f, k);
+                const strata::core::SessionState& u = strata::conv::park_ss(session_identity_state, f, k);
                 if (u.resting) continue;   // (none of its pages is in VRAM)
                 for (int64_t j = 0; j < u.qsa_alloc; ++j) {
                     int64_t p = 0, b = 0;
@@ -13502,7 +13350,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::string e;
             try {
                 const size_t n_st = stages.size();
-                std::vector<ConvCheckpoint> disk_checks = disk_checks_of(f, "turn save");
+                std::vector<ConvCheckpoint> disk_checks = strata::conv::disk_checks_of(session_identity_state, f, "turn save");
                 strata::core::ConversationCheckpointSplit dcs;
                 if (n_st > 0) dcs = strata::core::conversation_checkpoints_split(std::move(disk_checks), n_st);
                 const strata::core::ConversationView view{f.ids, f.imgs, n_st > 0 ? dcs.stage0 : disk_checks, f.cvec,
@@ -13512,8 +13360,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::vector<std::vector<strata::core::SessionKvSource>> stage_sources;
                 // the draft K/V where a parked image keeps it: the first stage's with mtp_first, else the last
                 // stage's (or the only one's) - park_body's draft0
-                if (!strata::core::conversation_snapshot_sources(meta, sources, view, park_ss(f, 0), g,
-                        use_mtp && (n_st == 0 || mtp_first) ? park_draft(f) : nullptr, e)) {
+                if (!strata::core::conversation_snapshot_sources(meta, sources, view, strata::conv::park_ss(session_identity_state, f, 0), g,
+                        use_mtp && (n_st == 0 || mtp_first) ? strata::conv::park_draft(session_identity_state, f) : nullptr, e)) {
                     std::fprintf(stderr, "saguaro serve: session dir: turn save skipped (%s)\n", e.c_str());
                     return false;
                 }
@@ -13523,8 +13371,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const strata::core::ConversationView view_k{f.ids, f.imgs, dcs.parts[k], f.cvec, f.loop_key};
                     strata::core::SavedConversation part;
                     std::vector<strata::core::SessionKvSource> ps;
-                    if (!strata::core::conversation_snapshot_sources(part, ps, view_k, park_ss(f, k + 1), g,
-                            use_mtp && !mtp_first && k + 1 == n_st ? park_draft(f) : nullptr, e)) {
+                    if (!strata::core::conversation_snapshot_sources(part, ps, view_k, strata::conv::park_ss(session_identity_state, f, k + 1), g,
+                            use_mtp && !mtp_first && k + 1 == n_st ? strata::conv::park_draft(session_identity_state, f) : nullptr, e)) {
                         std::fprintf(stderr, "saguaro serve: session dir: turn save skipped (stage CUDA%d: %s)\n", dev,
                                      e.c_str());
                         return false;
@@ -13617,8 +13465,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 // ckpt-usage: a turn save handed to the folder's writer - the captured image's bytes (the writer's own
                 // turn_saved line carries what the file actually took, the delta or the whole)
-                ckpt_usage.w_save++;
-                ckpt_usage.w_save_bytes += job.turn->bytes();
+                session_identity_state.ckpt_usage.w_save++;
+                session_identity_state.ckpt_usage.w_save_bytes += job.turn->bytes();
                 sdir->write_turn(std::move(job));
                 return true;
             } catch (const std::bad_alloc&) {
@@ -13696,8 +13544,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             const size_t n_st = stages.size();
             // the draft layer's K/V lives on the last stage's GPU (the drafter is loaded there): with a split it is
             // saved with that stage's image, under its device; stage 0's image holds none
-            const strata::core::QsaState* draft0 = (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : park_draft(f);   // no --mtp: no draft K/V (snapshots accept null)
-            auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return use_mtp && !mtp_first && k + 1 == n_st ? park_draft(f) : nullptr; };
+            const strata::core::QsaState* draft0 = (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : strata::conv::park_draft(session_identity_state, f);   // no --mtp: no draft K/V (snapshots accept null)
+            auto draft_of = [&](size_t k) -> const strata::core::QsaState* { return use_mtp && !mtp_first && k + 1 == n_st ? strata::conv::park_draft(session_identity_state, f) : nullptr; };
             strata::core::ConversationCheckpointSplit cs;
             if (n_st > 0) cs = strata::core::conversation_checkpoints_split(std::move(f.checks), n_st);   // #752: two-phase; a bad_alloc leaves `checks` whole
             struct MergeBack {
@@ -13741,7 +13589,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const strata::core::OnDevice on(st->dev);
                 const strata::core::ConversationView view_k{f.ids, f.imgs, cs.parts[k], f.cvec, f.loop_key};
                 size_t b = 0;
-                if (!strata::core::conversation_snapshot_bytes(view_k, park_ss(f, k + 1), g, draft_of(k), b, err)) {
+                if (!strata::core::conversation_snapshot_bytes(view_k, strata::conv::park_ss(session_identity_state, f, k + 1), g, draft_of(k), b, err)) {
                     std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (stage CUDA%d: %s)\n",
                                  st->dev, err.c_str());
                     err.clear();
@@ -13750,7 +13598,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 if (!stage_reuse[k].kv.empty()) {
                     size_t r = 0;
-                    if (strata::core::conversation_snapshot_capture_bytes(stage_reuse[k], view_k, park_ss(f, k + 1), g, draft_of(k),
+                    if (strata::core::conversation_snapshot_capture_bytes(stage_reuse[k], view_k, strata::conv::park_ss(session_identity_state, f, k + 1), g, draft_of(k),
                                                                           r, err)) {
                         b = r;
                         stage_retained += stage_reuse[k].bytes();
@@ -13762,7 +13610,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 stage_estimate += b;
             }
             size_t estimate = 0;
-            if (!strata::core::conversation_snapshot_bytes(view, park_ss(f, 0), g, draft0, estimate, err)) {
+            if (!strata::core::conversation_snapshot_bytes(view, strata::conv::park_ss(session_identity_state, f, 0), g, draft0, estimate, err)) {
                 std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%s)\n", err.c_str());
                 err.clear(); // A recoverable miss must not poison the batched draft prefill's error channel.
                 if (eidle) return false;   // 1.3.5: KEEP the slot (the capture cannot even be priced)
@@ -13770,7 +13618,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             const size_t fresh_estimate = estimate;
             if (!reuse.kv.empty() && !strata::core::conversation_snapshot_capture_bytes(
-                    reuse, view, park_ss(f, 0), g, draft0, estimate, err)) {
+                    reuse, view, strata::conv::park_ss(session_identity_state, f, 0), g, draft0, estimate, err)) {
                 reuse = {};
                 estimate = fresh_estimate;
                 err.clear();
@@ -13803,7 +13651,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
                 // (an adopted capture holds its K/V in buffers that already exist: only the rest is fresh RAM)
                 const size_t adopt_kv = adopt ? strata::core::conversation_snapshot_kv_bytes(
-                                       park_ss(f, 0), g, draft0, (int64_t) f.ids.size()) : 0;
+                                       strata::conv::park_ss(session_identity_state, f, 0), g, draft0, (int64_t) f.ids.size()) : 0;
                 size_t retained = reuse.bytes() + stage_retained + adopt_kv;
                 size_t additional = estimate > retained ? estimate - retained : 0;
                 // The physical-RAM gate: the incoming snapshot has to fit beside the floor.  make_room()
@@ -13870,7 +13718,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bool from_capture = false;
                 if (adopt) {   // PLAN-p124a2: adopt the turn save's whole host capture; a fresh capture only if it refuses
                     std::string ae;
-                    if (strata::core::conversation_snapshot_from_capture(image, view, park_ss(f, 0), g, draft0,
+                    if (strata::core::conversation_snapshot_from_capture(image, view, strata::conv::park_ss(session_identity_state, f, 0), g, draft0,
                             turn_cap, ae, &reused_bytes))
                         from_capture = true;
                     else {
@@ -13897,7 +13745,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // K/V kept the whole-image adoption off (manager review 2026-11-26): no device copy of it this park
                 const strata::core::ConversationCheckpoint* live_src =
                     !from_capture && state_reuse && turn_cap->meta.stage_images.empty() ? &turn_cap->meta.live : nullptr;
-                if (!from_capture && !strata::core::conversation_snapshot_save(image, view, park_ss(f, 0), g, draft0,
+                if (!from_capture && !strata::core::conversation_snapshot_save(image, view, strata::conv::park_ss(session_identity_state, f, 0), g, draft0,
                         err, std::move(reuse), &reused_bytes, live_src)) return false;
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
@@ -13905,7 +13753,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (strata::core::device_sync() != cudaSuccess) { err = "stage sync failed"; return false; }
                     const strata::core::ConversationView view_k{f.ids, f.imgs, cs.parts[k], f.cvec, f.loop_key};
                     strata::core::SavedConversation part;
-                    if (!strata::core::conversation_snapshot_save(part, view_k, park_ss(f, k + 1), g, draft_of(k), err,
+                    if (!strata::core::conversation_snapshot_save(part, view_k, strata::conv::park_ss(session_identity_state, f, k + 1), g, draft_of(k), err,
                             std::move(stage_reuse[k]), &reused_bytes))
                         return false;
                     image.stage_images.push_back(std::move(part));
@@ -13959,8 +13807,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held, park_clock());
                 if (stored) {   // ckpt-usage: a conversation landing in the RAM cache (its bytes are the snapshot's)
-                    ckpt_usage.w_park++;
-                    ckpt_usage.w_park_bytes += snapshot_bytes;
+                    session_identity_state.ckpt_usage.w_park++;
+                    session_identity_state.ckpt_usage.w_park_bytes += snapshot_bytes;
                 }
                 if (stored && sdir && !parked_paused) sdir->write(conversations.newest());   // written behind, after its delay
                 if (stored) {   // (its file moves on without the track)
@@ -14034,7 +13882,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             live.resize(n);   // (c's tokens: checked above)
             live_imgs = c->imgs;
             live_ok = true;
-            live_since = Clock::now();   // ckpt-usage: the checkpoint's tokens are the live conversation now
+            session_identity_state.live_since = Clock::now();   // ckpt-usage: the checkpoint's tokens are the live conversation now
         };
         auto park_current = [&](size_t held) -> bool {
             try {
@@ -21012,7 +20860,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             else if (o.peer_device >= 1) why = "does not support --peer-device";
             else if (multi_gpu && stages.empty()) why = "does not support this multi-GPU mode";
             strata::core::SessionDir::Options so;
-            if (why.empty() && !session_identity(so.id, why, {})) why = "session identity: " + why;
+            if (why.empty() && !strata::conv::session_identity(session_identity_state, so.id, why, {})) why = "session identity: " + why;
             if (why.empty() && yarn_rows) {   // SAGUARO_YARN_ELASTIC: a YaRN conversation's files under their own identity
                 so.id_yarn = so.id;
                 so.id_yarn.config ^= 0x9e3779b97f4a7c15ull;
@@ -22511,7 +22359,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (state_verify_on)
                 state_check(ParkFrom{sl.ids, no_pics, sl.checks, sl.cvec, 0, b},
                             std::vector<int32_t>(ids.begin(), ids.begin() + sv.tokens), ck, sv.disk ? "its session file" : "RAM");
-            ckpt_use(borrowed ? CK_BORROW : sv.disk ? CK_DISK : CK_RAM,
+            strata::conv::ckpt_use(session_identity_state, borrowed ? CK_BORROW : sv.disk ? CK_DISK : CK_RAM,
                      live_state ? "live" : sv.tokens <= shallow ? "first" : "deep", sv.tokens, end, sv.age_s,
                      sv.disk ? "disk" : "ram", sv.serial, false);
             std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens of this conversation from %s in %.1f ms%s\n", b,
@@ -25078,25 +24926,25 @@ vs.d_skip_usage = gs.d_skip_usage;
             // ckpt-usage (Ken 12-07): the hourly summary - what the checkpoints were WRITTEN as (RAM parks, session-file
             // saves, and their bytes) and what they were USED as (the ckpt_use kinds), then the counters start over.
             // Runs with or without the conversation cache (the turn saves and spills do not need it).
-            if (ckpt_usage.hour_at.time_since_epoch().count() == 0) {
-                ckpt_usage.hour_at = now;
-            } else if (now - ckpt_usage.hour_at >= std::chrono::hours(1)) {
+            if (session_identity_state.ckpt_usage.hour_at.time_since_epoch().count() == 0) {
+                session_identity_state.ckpt_usage.hour_at = now;
+            } else if (now - session_identity_state.ckpt_usage.hour_at >= std::chrono::hours(1)) {
                 std::fprintf(stderr,
                              "saguaro serve: ckpt_summary hour: used live=%llu ram=%llu(live=%llu first=%llu deep=%llu) "
                              "disk=%llu(live=%llu first=%llu deep=%llu) slot=%llu borrow=%llu pin=%llu chain=%llu "
                              "rewind=%llu; written park=%llu/%llu B save=%llu/%llu B\n",
-                             (unsigned long long) ckpt_usage.use_live, (unsigned long long) ckpt_usage.use_ram,
-                             (unsigned long long) ckpt_usage.use_ram_live, (unsigned long long) ckpt_usage.use_ram_first,
-                             (unsigned long long) ckpt_usage.use_ram_deep, (unsigned long long) ckpt_usage.use_disk,
-                             (unsigned long long) ckpt_usage.use_disk_live, (unsigned long long) ckpt_usage.use_disk_first,
-                             (unsigned long long) ckpt_usage.use_disk_deep, (unsigned long long) ckpt_usage.use_slot,
-                             (unsigned long long) ckpt_usage.use_borrow, (unsigned long long) ckpt_usage.use_pin,
-                             (unsigned long long) ckpt_usage.use_chain, (unsigned long long) ckpt_usage.rewind,
-                             (unsigned long long) ckpt_usage.w_park, (unsigned long long) ckpt_usage.w_park_bytes,
-                             (unsigned long long) ckpt_usage.w_save, (unsigned long long) ckpt_usage.w_save_bytes);
+                             (unsigned long long) session_identity_state.ckpt_usage.use_live, (unsigned long long) session_identity_state.ckpt_usage.use_ram,
+                             (unsigned long long) session_identity_state.ckpt_usage.use_ram_live, (unsigned long long) session_identity_state.ckpt_usage.use_ram_first,
+                             (unsigned long long) session_identity_state.ckpt_usage.use_ram_deep, (unsigned long long) session_identity_state.ckpt_usage.use_disk,
+                             (unsigned long long) session_identity_state.ckpt_usage.use_disk_live, (unsigned long long) session_identity_state.ckpt_usage.use_disk_first,
+                             (unsigned long long) session_identity_state.ckpt_usage.use_disk_deep, (unsigned long long) session_identity_state.ckpt_usage.use_slot,
+                             (unsigned long long) session_identity_state.ckpt_usage.use_borrow, (unsigned long long) session_identity_state.ckpt_usage.use_pin,
+                             (unsigned long long) session_identity_state.ckpt_usage.use_chain, (unsigned long long) session_identity_state.ckpt_usage.rewind,
+                             (unsigned long long) session_identity_state.ckpt_usage.w_park, (unsigned long long) session_identity_state.ckpt_usage.w_park_bytes,
+                             (unsigned long long) session_identity_state.ckpt_usage.w_save, (unsigned long long) session_identity_state.ckpt_usage.w_save_bytes);
                 const Clock::time_point at = now;
-                ckpt_usage = CkptUsage{};
-                ckpt_usage.hour_at = at;
+                session_identity_state.ckpt_usage = CkptUsage{};
+                session_identity_state.ckpt_usage.hour_at = at;
             }
             foreign_host_tick();   // p3-foreign-pressure item A: the host-RAM give order runs with or without the conversation cache
 #if defined(SAGUARO_GPU_METAL)
@@ -26146,7 +25994,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 strata::core::SessionFileIdentity id;
                 try {
-                    if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); })) {
+                    if (!strata::conv::session_identity(session_identity_state, id, err, [&] { blocking("fingerprint", 2u << 20); })) {
                         refuse(err, strata::core::SessionError::io);
                         continue;
                     }
@@ -26436,7 +26284,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     cvec_cached = image.cvec;
                     loop_key_cached = image.loop_key;
                     live_ok = true;
-                    live_since = Clock::now();   // ckpt-usage: the restored session is the live conversation now
+                    session_identity_state.live_since = Clock::now();   // ckpt-usage: the restored session is the live conversation now
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
                         const size_t n_parked = conversations.clear();
@@ -27225,7 +27073,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                         !incoming && slot_source < 0 &&
                                         strata::program::conv_cache::own_rewind(resume, (int64_t) live.size(),
                                                                                 prev_prompt_n, 1024);
-            if (own_rewind_hit) ckpt_usage.rewind++;
+            if (own_rewind_hit) session_identity_state.ckpt_usage.rewind++;
             // (turn saves: the same conversation going on in place from `resume`, or another one taking the session)
             // (a switch: the outgoing conversation's queued turn save waits for the park below - a park handed to
             //  the folder supersedes it (park_body: reset_parked); with no park it lands, after the park block)
@@ -27358,11 +27206,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // ckpt-usage (Ken 12-07): a batch slot's state gave this conversation back - its whole
                     // conversation or its turn/message checkpoint (SAGUARO_SLOT_CKPT_MOVE moves the checkpoint into
                     // the chain).  The age is the slot's t0 (when it took the conversation over).
-                    ckpt_use(CK_SLOT, "-", resume, (int64_t) bs[(size_t) slot_source].ids.size(),
+                    strata::conv::ckpt_use(session_identity_state, CK_SLOT, "-", resume, (int64_t) bs[(size_t) slot_source].ids.size(),
                              std::chrono::duration<double>(Clock::now() - bs[(size_t) slot_source].t0).count(),
                              "vram", 0, own_rewind_hit);
                     ckpt_use_counted = true;
-                    live_since = Clock::now();   // (the slot's conversation is this session's now)
+                    session_identity_state.live_since = Clock::now();   // (the slot's conversation is this session's now)
                 }
             }
             if (incoming && (!solo_host_fit_r((int64_t) incoming->live.ids.size() + 256) ||   // SAGUARO_KV_HOST_ELASTIC
@@ -27438,13 +27286,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                     int64_t shallow = INT64_MAX;
                     for (const ConvCheckpoint& c : donor->checkpoints)
                         shallow = std::min<int64_t>(shallow, (int64_t) c.ids.size());
-                    ckpt_use(CK_BORROW, parked.tokens <= shallow ? "first" : "deep", parked.tokens,
+                    strata::conv::ckpt_use(session_identity_state, CK_BORROW, parked.tokens <= shallow ? "first" : "deep", parked.tokens,
                              (int64_t) donor->live.ids.size(),
                              parked.parked_at > 0 ? park_clock() - parked.parked_at : -1.0, "ram", parked.serial,
                              own_rewind_hit);
                     ckpt_use_counted = true;
                 }
-                live_since = Clock::now();   // (the borrowed prefix is this session's conversation now)
+                session_identity_state.live_since = Clock::now();   // (the borrowed prefix is this session's conversation now)
             }
             if (incoming) {
                 // PLAN-p125k: the incoming restore waits on its own bytes - the pre-copy sync for this
@@ -27517,7 +27365,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                       incoming->saved_at;
                     } else if (ckpt_use_serial != 0 && parked.parked_at > 0)
                         use_age = park_clock() - parked.parked_at;
-                    ckpt_use(use_disk ? CK_DISK : CK_RAM, use_sub, incoming_tokens, use_end, use_age,
+                    strata::conv::ckpt_use(session_identity_state, use_disk ? CK_DISK : CK_RAM, use_sub, incoming_tokens, use_end, use_age,
                              use_disk ? "disk" : "ram", ckpt_use_serial, own_rewind_hit);
                     ckpt_use_counted = true;
                 }
@@ -27526,7 +27374,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // before the paused-branch below can truncate `live` (the give keyed the whole conversation)
                 const uint64_t back_key = strata::program::conv_key(live);
                 live_imgs = std::move(incoming->live.imgs);
-                live_since = Clock::now();   // ckpt-usage: the adopted conversation is the session's now
+                session_identity_state.live_since = Clock::now();   // ckpt-usage: the adopted conversation is the session's now
                 if (stages.empty()) {
                     checks = std::move(incoming->checkpoints);
                 } else {   // give each checkpoint back its stage parts (moved, not copied); none if they do not line up
@@ -27721,7 +27569,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // ckpt-usage (Ken 12-07): SAGUARO_SLOT_CKPT_MOVE (opt-in) - a batch slot's turn checkpoint,
                     // moved into the slot at its admission, restored into the session here.  The age is the slot's
                     // t0; the end is the conversation the slot held.
-                    ckpt_use(CK_SLOT, "-", resume, (int64_t) bs[(size_t) lent_slot].ids.size(),
+                    strata::conv::ckpt_use(session_identity_state, CK_SLOT, "-", resume, (int64_t) bs[(size_t) lent_slot].ids.size(),
                              std::chrono::duration<double>(Clock::now() - bs[(size_t) lent_slot].t0).count(),
                              "vram", 0, own_rewind_hit);
                     ckpt_use_counted = true;
@@ -27737,14 +27585,14 @@ vs.d_skip_usage = gs.d_skip_usage;
             // conversation, borrowed, or took a slot's state was counted at its site, so it is not counted twice.
             if (!ckpt_use_counted && resume > 0) {
                 ckpt_use_counted = true;
-                const double use_age = live_since.time_since_epoch().count() > 0
-                                           ? std::chrono::duration<double>(Clock::now() - live_since).count() : -1.0;
+                const double use_age = session_identity_state.live_since.time_since_epoch().count() > 0
+                                           ? std::chrono::duration<double>(Clock::now() - session_identity_state.live_since).count() : -1.0;
                 if (pin_sibling)
-                    ckpt_use(CK_PIN, "-", resume, (int64_t) live.size(), use_age, "ram", 0, own_rewind_hit);
+                    strata::conv::ckpt_use(session_identity_state, CK_PIN, "-", resume, (int64_t) live.size(), use_age, "ram", 0, own_rewind_hit);
                 else if (from_live)
-                    ckpt_usage.use_live++;
+                    session_identity_state.ckpt_usage.use_live++;
                 else
-                    ckpt_use(CK_CHAIN, "-", resume, (int64_t) live.size(), use_age, "ram", 0, own_rewind_hit);
+                    strata::conv::ckpt_use(session_identity_state, CK_CHAIN, "-", resume, (int64_t) live.size(), use_age, "ram", 0, own_rewind_hit);
             }
             // --prefill-pipe: going on from a periodic checkpoint taken inside a planned segment (whatever restored it:
             // a checkpoint of this session, of a slot or of a parked conversation), the rest of that segment is read
@@ -30029,7 +29877,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 live_ok = o.prompt_cache > 0 && (req_ckpt || req_cont);   // ckpt=0: nothing to continue or park (#830)
                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
                 live_prompt_n = live_ok ? n : -1;
-                if (live_ok) live_since = Clock::now();   // ckpt-usage: the conversation's state, written this turn
+                if (live_ok) session_identity_state.live_since = Clock::now();   // ckpt-usage: the conversation's state, written this turn
                 drop_read_pause();   // P125j: the read went on to its end; any paused chunk is complete
             } else if (!nf_hit && !read_vram && lp_pos >= 0 && sp.pause_rows_bytes() > 0 && req_imgs.empty() &&
                        o.prompt_cache > 0 && (req_ckpt || req_cont) && lp_pos + lp_tokens <= (int64_t) cur.size()) {
@@ -30043,7 +29891,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 live_imgs = imgs_below(req_imgs, lp_pos + lp_tokens);
                 live_ok = true;
                 live_prompt_n = n;
-                live_since = Clock::now();   // ckpt-usage: the paused read's conversation is live now
+                session_identity_state.live_since = Clock::now();   // ckpt-usage: the paused read's conversation is live now
                 // The paused chunk counts as READ on this leg (its layers below the pause read it):
                 // pp_reached only advances at COMPLETED chunk ends, and this chunk never completes here,
                 // so without this the DONE `read` figure leaves the chunk in NEITHER leg - the cut leg
@@ -30070,7 +29918,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 live.assign(cur.begin(), cur.begin() + pp_reached);
                 live_imgs = imgs_below(req_imgs, pp_reached);
                 live_ok = true;
-                live_since = Clock::now();   // ckpt-usage: the cut read's conversation is live now
+                session_identity_state.live_since = Clock::now();   // ckpt-usage: the cut read's conversation is live now
                 drop_read_pause();   // P125j: the session sits exactly at a boundary; no paused chunk
                 std::fprintf(stderr, "saguaro serve: cancelled request keeps its conversation: %lld tokens live\n",
                              (long long) pp_reached);
@@ -30113,7 +29961,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         live.assign(c.ids.begin(), c.ids.end());
                         live_imgs = c.imgs;
                         live_ok = true;
-                        live_since = Clock::now();   // ckpt-usage: back on a checkpoint, the conversation is live now
+                        session_identity_state.live_since = Clock::now();   // ckpt-usage: back on a checkpoint, the conversation is live now
                         drop_read_pause();   // P125j: back on a checkpoint of every layer; no paused chunk
                         std::fprintf(stderr, "saguaro serve: cancelled request keeps its conversation: %lld tokens "
                                              "live (its checkpoint: the read stopped inside a part)\n",
