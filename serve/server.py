@@ -83,6 +83,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
+from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
 from serve.families import qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
@@ -4839,12 +4840,12 @@ class Service:
             if (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
                 raise ValueError("ignore_eos: this engine does not apply token biases - update Saguaro (./saguaro.sh --setup)")
             bias = {**bias, **{t: -100.0 for t in sorted(self.stop_ids | self.eos_ids)}}
-        # batch-logit-bias: an engine whose batch slots bound the list (the QFN engine's logit_bias_max) refuses a longer
-        # one here, a 400 before anything is sent - the bound counts ignore_eos' bans too, they ride the same key
-        cap = getattr(self.engine, "logit_bias_max", None)
-        if bias and isinstance(cap, int) and not isinstance(cap, bool) and len(bias) > cap:
-            raise ValueError(f"logit_bias: {len(bias)} entries - a batch slot takes at most {cap} (the request is "
-                             "refused, not truncated)")
+        # batch-logit-bias: a batch slot takes up to one entry per vocabulary id (its bias is dense: the count costs
+        # nothing).  The ids were checked against this vocabulary above, so a longer list cannot get here - the count
+        # is said anyway, as the engine says it (parse_slot_logit_bias), a 400 before anything is sent, never truncated
+        why = bias_api.slot_bias_error(len(bias), len(getattr(self.tok, "tokens", None) or ()) or None)
+        if bias and why:
+            raise ValueError(why)
         if "logit_bias" in req or ignore:
             req["logit_bias"] = bias
         # logprobs need an engine that writes them (INFO logprobs=<n>: the DeepSeek and GLM engines); another would answer

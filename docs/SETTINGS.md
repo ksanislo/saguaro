@@ -640,8 +640,8 @@ A chat completion with `"ignore_eos": true` (vLLM's and llama.cpp's field) runs 
 ends an answer (the end of a turn, and the markers a model would start the next turn with) gets a logit bias of -100,
 as in llama.cpp, so the model goes on with what it would write next instead of stopping - for speed benchmarks at a
 fixed answer length. It needs `max_tokens`, and an engine that applies token biases - GLM's, DeepSeek's and the Qwen
-engine's batch slots on every backend (which take a request's own `logit_bias` as well; a Qwen slot's list is at most
-1024 entries, the bans counted); MiniMax's does not, so there it is refused.
+engine's batch slots on every backend (which take a request's own `logit_bias` as well; a Qwen slot's list may name every
+token id once, the bans included); MiniMax's does not, so there it is refused.
 
 ## Token log-probabilities (`logprobs`, DeepSeek)
 

@@ -102,7 +102,7 @@ list), the thinking level as `reasoning_effort` or `reasoning: {"effort": ...}` 
 `chat_template_kwargs: {"enable_thinking": false, "reasoning_effort": "low"}` - words `none, auto, low, medium,
 high, xhigh or max`, DeepSeek also takes its 1-100 budget as a number -, the sampling fields `temperature`,
 `top_p`, `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` (llama.cpp's
-`repeat_penalty`), `penalty_last_n` (`repeat_last_n`), `logit_bias` (an engine that applies biases; a Qwen batch slot takes up to 1024 entries, more is a 400), `logprobs`
+`repeat_penalty`), `penalty_last_n` (`repeat_last_n`), `logit_bias` (an engine that applies biases; a Qwen batch slot takes up to one entry per token id - a standing ban of a whole script included), `logprobs`
 with `top_logprobs` 0-20 (an engine that reports them: the ones `/health`'s capabilities count), `ignore_eos`
 (runs to `max_tokens`, [SETTINGS.md](SETTINGS.md#writing-to-max_tokens-ignore_eos)), `priority` (and the
 `X-Saguaro-Priority` header, which a body field beats), `max_wait_s` (and the `X-Saguaro-Max-Wait` header, which

@@ -21,7 +21,7 @@ import struct as _struct
 
 PROTO = 3
 SCHEMA_NAME = "saguaro-wire"
-SCHEMA_HASH = "sha256:aab36e5d5617e700f761dbe9fa26962ad624627f3b61ca70dda1c8be0bb5d232"
+SCHEMA_HASH = "sha256:d467eb62efce5e32be820a809d54be68743fe0a5a54efdeb0782e9e4c244cf66"
 
 #: the largest frame the decoder accepts
 MAX_FRAME = 1 << 28
@@ -137,7 +137,7 @@ Message(
 Message(
     'bgen', 22, 'server->engine', 'json',
     "BGEN <max_new> [k=v ...] <id,id,...>  (qfn_engine.py:2574/2584; generate.cpp:20985's BGEN parse, 20932's conv_place: the engine-placed form names no slot - the engine places the row and reports it on BPLACE (20923).  The optional sampling keys, conv=/gt= among them, sit between max_new and the ids.  A line that names the slot is the old form's, and the engine honours it)",
-    "A request admitted into a batch slot: its prompt is read and decoded in that slot.  The engine places it (SCHED-3, D-003 - the server sends the tokens, the rank and the conversation hint and never picks a row): the engine-placed form of the line drops <slot>, the engine chooses the row and reports the placement on BPLACE (kind 74).  A line that names the slot is the old form's, and the engine honours it (tools/qwen4/restore_check.py and tools/test_bench.py send it directly).  conv/gt: the identity fields, as for gen (LIFE-I5).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5.  logit_bias (batch-logit-bias): the request's token biases ride the k=v table as `logit_bias=<id>:<bias>,<id>:<bias>,...` - ids decimal and ascending, each bias -100..100 printed %.9g (serve/logit_bias.py engine_key, server.py sampling_keys' bias_key), -100 a ban (the engine's -inf, strata/core/logit_bias.hpp); absent = no bias.  The slot applies it before the penalties and the temperature, a greedy row taking the biased argmax.  At most 1024 entries (kSlotLogitBiasMax; the server's SLOT_BIAS_MAX): a longer list, an id outside the vocabulary, a duplicate or a bad value refuses the line (BQ <slot> 0, then ERR logit_bias: <reason>) - never truncated.",
+    "A request admitted into a batch slot: its prompt is read and decoded in that slot.  The engine places it (SCHED-3, D-003 - the server sends the tokens, the rank and the conversation hint and never picks a row): the engine-placed form of the line drops <slot>, the engine chooses the row and reports the placement on BPLACE (kind 74).  A line that names the slot is the old form's, and the engine honours it (tools/qwen4/restore_check.py and tools/test_bench.py send it directly).  conv/gt: the identity fields, as for gen (LIFE-I5).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5.  logit_bias (batch-logit-bias): the request's token biases ride the k=v table as `logit_bias=<id>:<bias>,<id>:<bias>,...` - ids decimal and ascending, each bias -100..100 printed %.9g (serve/logit_bias.py engine_key, server.py sampling_keys' bias_key), -100 a ban (the engine's -inf, strata/core/logit_bias.hpp); absent = no bias.  The slot applies it before the penalties and the temperature, a greedy row taking the biased argmax.  Up to one entry per vocabulary id (the slot keeps the bias dense, so the count costs nothing at sampling time; a 100K-entry ban is ~1.1 MB of line, carried whole - no line cap on either side): a list longer than the vocabulary, an id outside it, a duplicate or a bad value refuses the line (BQ <slot> 0, then ERR logit_bias: <reason>; the server refuses the same first, a 400) - never truncated.",
     (
     Field('slot', 'i32', True),
     Field('max_new', 'i64', False),
@@ -151,7 +151,7 @@ Message(
 Message(
     'bgeni', 23, 'server->engine', 'json',
     'BGENI <max_new> [k=v ...] <embeddings file> <id,id,...>  (qfn_engine.py:2574; as for bgen: the engine-placed form names no slot, the engine places it and reports the row on BPLACE)',
-    "A picture request admitted into a batch slot.  As for bgen: the engine places it (the engine-placed form drops <slot>, the placement is reported on BPLACE; the old form's pinned slot is honoured), and conv/gt are the identity fields (LIFE-I5).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5.  logit_bias: as for bgen (`logit_bias=<id>:<bias>,...`, at most 1024 entries).",
+    "A picture request admitted into a batch slot.  As for bgen: the engine places it (the engine-placed form drops <slot>, the placement is reported on BPLACE; the old form's pinned slot is honoured), and conv/gt are the identity fields (LIFE-I5).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5.  logit_bias: as for bgen (`logit_bias=<id>:<bias>,...`, up to one entry per vocabulary id).",
     (
     Field('slot', 'i32', True),
     Field('max_new', 'i64', False),

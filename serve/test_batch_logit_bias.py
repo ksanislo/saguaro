@@ -1,8 +1,9 @@
 """batch-logit-bias (Ken 12-19, "support them"): a request's logit_bias in a batch slot.
 
 The server no longer refuses a bias because the engine answers in batch slots (every QFN request is a slot's,
-PLAN-p3-delete-solo-session); it still refuses an engine whose INFO lacks logit_bias=1, and a slot's list past
-SLOT_BIAS_MAX (1024) entries - a 400 before anything is sent, never truncated.  The request's bias rides its BGEN line
+PLAN-p3-delete-solo-session); it still refuses an engine whose INFO lacks logit_bias=1.  A slot takes up to one entry
+per vocabulary id (the bias is dense: the count costs nothing) - a 100K-entry standing ban rides the slot line whole;
+only a list longer than the vocabulary is refused by its count, never truncated.  The request's bias rides its BGEN line
 as the same ` logit_bias=<id>:<bias>,...` key engine_key builds (ids ascending, %.9g, -100 a ban), and the engine's own
 refusal of the key (ERR logit_bias: <reason>) reaches the client as that reason, not as a slot wait."""
 from __future__ import annotations
@@ -58,60 +59,63 @@ class ValidateRequest(unittest.TestCase):
         self.assertEqual(bias_api.validate_request({}, engine(info={}), None), {})
         self.assertEqual(bias_api.validate_request({"logit_bias": {}}, engine(info={}), None), {})
 
-    def test_the_slot_bound(self):
-        ok = {str(i): -100 for i in range(bias_api.SLOT_BIAS_MAX)}
-        self.assertEqual(len(bias_api.validate_request({"logit_bias": ok}, engine(), None)), 1024)
-        over = {str(i): -100 for i in range(bias_api.SLOT_BIAS_MAX + 1)}
-        with self.assertRaises(ValueError) as cm:
-            bias_api.validate_request({"logit_bias": over}, engine(), None)
-        self.assertIn("1025 entries", str(cm.exception))
-        self.assertIn("at most 1024", str(cm.exception))
-        self.assertIn("not truncated", str(cm.exception))
-        # an engine without batch slots (none today for QFN; the bound is the slots') is not bounded here
-        self.assertEqual(len(bias_api.validate_request({"logit_bias": over}, engine(batch=0), None)), 1025)
+    def test_the_slot_bound_is_the_vocabulary(self):
+        vocab = 5000
+        every = {str(i): (-100 if i else 3) for i in range(vocab)}          # one entry per id (not all banned)
+        self.assertEqual(len(bias_api.validate_request({"logit_bias": every}, engine(), vocab)), vocab)
+        self.assertIsNone(bias_api.slot_bias_error(vocab, vocab))
+        why = bias_api.slot_bias_error(vocab + 1, vocab)
+        self.assertEqual(why, "logit_bias: 5001 entries for a vocabulary of 5000 - at most one per token id (the request "
+                              "is refused, not truncated)")
+        with self.assertRaises(ValueError):                                   # an id past the vocabulary: refused
+            bias_api.validate_request({"logit_bias": {**every, str(vocab): 1}}, engine(), vocab)
+        # the old 1024 cap is gone: a 100K-entry standing ban is taken (the driver passes no vocabulary - the
+        # Service's check already held the ids to the tokenizer's)
+        big = {str(i): -100 for i in range(100000)}
+        self.assertEqual(len(bias_api.validate_request({"logit_bias": big}, engine(), None)), 100000)
+        self.assertIsNone(bias_api.slot_bias_error(100000, None))
 
     def test_the_bound_matches_the_engine(self):
+        """The server and the engine count against the vocabulary alike: one entry per id, a longer list refused by its
+        count with the same words."""
         hdr = (ROOT / "engines/qfn/include/strata/core/logit_bias.hpp").read_text(encoding="utf-8")
-        self.assertIn(f"inline constexpr int kSlotLogitBiasMax = {bias_api.SLOT_BIAS_MAX};", hdr)
-        self.assertEqual(QE.StrataEngine.logit_bias_max, bias_api.SLOT_BIAS_MAX)
+        self.assertIn("if (vocab > 0 && entries > (size_t) vocab) {", hdr)
+        self.assertIn('" entries for a vocabulary of "', hdr)
+        self.assertIn('" - at most one per token id (the request is refused, not truncated)"', hdr)
+        self.assertIn(" entries for a vocabulary of ", bias_api.slot_bias_error(3, 2))
+        self.assertIn(" - at most one per token id (the request is refused, not truncated)", bias_api.slot_bias_error(3, 2))
+        self.assertNotIn("kSlotLogitBiasMax", hdr)                           # no fixed cap left on either side
+        self.assertFalse(hasattr(bias_api, "SLOT_BIAS_MAX"))
 
 
 class CheckRequest(unittest.TestCase):
-    """Service.check_request: an engine with a slot bound (the QFN engine's logit_bias_max) answers a longer list with
-    a 400 before anything is sent - ignore_eos' bans counted; an engine without the attribute is unchanged.  (A small
-    bound on the mock engine: the bound is the engine's attribute, the byte tokenizer's vocabulary is short.)"""
+    """Service.check_request: a list of one entry per vocabulary id is taken (a 400 only past the vocabulary - an id
+    outside it - never a fixed cap); ignore_eos' bans merge into the same key."""
 
-    def svc(self, cap):
+    def svc(self):
         from serve.frontend import ChatTemplate
         from serve.server import ByteTokenizer, MockEngine, Service
         tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=4096), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        if cap is not None:
-            svc.engine.logit_bias_max = cap
-        return svc
+        tok.tokens = [b"t"] * 3000     # (a vocabulary the check reads by its length; the byte tokenizer has none)
+        return Service(MockEngine(tok, "x", max_context=4096), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
 
-    def test_over_the_bound_is_a_400(self):
-        svc = self.svc(4)
-        with self.assertRaises(ValueError) as cm:
-            svc.check_request({"logit_bias": {str(i): 1 for i in range(65, 70)}})
-        self.assertEqual(str(cm.exception), "logit_bias: 5 entries - a batch slot takes at most 4 (the request is "
-                                            "refused, not truncated)")
-        req = {"logit_bias": {str(i): 1 for i in range(65, 69)}}
-        svc.check_request(req)                                     # the bound itself is taken
-        self.assertEqual(len(req["logit_bias"]), 4)
+    def test_every_id_once_is_taken(self):
+        svc = self.svc()
+        vocab = len(svc.tok.tokens)
+        self.assertGreater(vocab, 1024)                                       # (past the old cap)
+        req = {"logit_bias": {str(i): (-100 if i != 65 else 1) for i in range(vocab)}}
+        svc.check_request(req)
+        self.assertEqual(len(req["logit_bias"]), vocab)
+        with self.assertRaises(ValueError) as cm:                             # one more can only be outside it
+            svc.check_request({"logit_bias": {**{str(i): 1 for i in range(vocab)}, str(vocab): 1}})
+        self.assertTrue(str(cm.exception).startswith("logit_bias:"), cm.exception)
 
-    def test_ignore_eos_bans_count(self):
-        svc = self.svc(4)
-        ends = sorted(svc.stop_ids | svc.eos_ids)
-        n = 4 - len(ends) + 1                                      # the client's list fits, with the bans it does not
-        self.assertGreaterEqual(n, 1)
-        with self.assertRaises(ValueError):
-            svc.check_request({"ignore_eos": True, "max_tokens": 8, "logit_bias": {str(65 + i): 1 for i in range(n)}})
-
-    def test_no_bound_no_refusal(self):
-        req = {"logit_bias": {str(i): 1 for i in range(65, 165)}}
-        self.svc(None).check_request(req)
-        self.assertEqual(len(req["logit_bias"]), 100)
+    def test_ignore_eos_with_a_long_list(self):
+        svc = self.svc()
+        vocab = len(svc.tok.tokens)
+        req = {"ignore_eos": True, "max_tokens": 8, "logit_bias": {str(i): 1 for i in range(min(vocab, 2000))}}
+        svc.check_request(req)
+        self.assertTrue(all(req["logit_bias"][t] == -100.0 for t in svc.stop_ids | svc.eos_ids))
 
 
 class SlotLine(unittest.TestCase):
@@ -156,6 +160,23 @@ class SlotLine(unittest.TestCase):
         self.assertFalse([x for x in k[2].split() if x.startswith("logit_bias")], k[2])   # none asked: no key
         # the key is engine_key's, byte for byte
         self.assertIn(bias_api.engine_key({42: 2.5, 7: -100.0}).strip(), k[0].split())
+
+    def test_a_100k_ban_rides_the_slot_line_whole(self):
+        """A standing ban of 100,000 ids (~1.1 MB of key) goes out on the BGEN line whole, through the driver's real
+        generate() and EngineClient.send - no line cap on the way (the engine's stdin reader is an unbounded
+        std::string, getline_fd in generate.cpp)."""
+        eng = self.start()
+        ban = {i: -100.0 for i in range(100000)}
+        self.assertEqual(len(self.run_one(eng, {"temperature": 0, "logit_bias": ban})), 4)
+        k = self.keys()
+        self.assertEqual(len(k), 1)
+        sent = [x for x in k[0].split() if x.startswith("logit_bias=")]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(" " + sent[0], bias_api.engine_key(ban))
+        entries = sent[0][len("logit_bias="):].split(",")
+        self.assertEqual(len(entries), 100000)
+        self.assertEqual((entries[0], entries[-1]), ("0:-100", "99999:-100"))
+        self.assertGreater(len(sent[0]), 1_000_000)
 
     def test_the_engines_refusal_reaches_the_client(self):
         eng = self.start()
