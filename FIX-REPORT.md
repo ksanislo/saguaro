@@ -99,3 +99,5 @@ worktree read, listed or written; relative paths only; no cd, no git stash, no p
 the plan-named checks and the house lints one at a time; scratch/fix10/ for this pass's outputs;
 no git add -A; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session /
 Assisted-by lines.
+## B1 closed by the manager (12-19 11:08 PST)
+The plan-named HIP syntax check ran on mangonel: `python3 tools/hip_syntax_check.py --rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201 -j 16` at ac32ada18d: rc 0, 91 of 91 HIP compiles clean for gfx1201 (scratch/mgr-hip.log). The eleventh review's sole ground is met. Review passed (manager, MERGE).
