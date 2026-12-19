@@ -1,11 +1,12 @@
-// models/nemochonk/moe/moe_gpu.cu - N0.7's device path: the router, the grouped MXFP4 / IQ3_S / Q8_0 experts
-// with the relu^2 tanh-clamp epilogue, the latent and shared-expert matmuls, for NemoChonk (Mistral 5 Nano).
-// One source for CUDA and HIP (no arch-gated instructions: shfl + scalar int dots; the HIP build goes through
-// include/maya/hip_compat).  The arithmetic mirrors moe.hpp's CPU core operation for operation: the exact-int
-// 32-block dots of the quantised types (activations quantised the golden's ggml-cpu q8_0_act way - id =
-// 127/amax, ties to even, f16 scale - NOT DS4's MMVQ q8_1 rounding), f64 accumulation for F32 / F16 / BF16.
-// The E2M1 code table and the IQ3_S sub-block decode are llama.cpp's (ggml-common.h's kvalues_fp4 / iq3s_grid,
-// DS4's ds4_iq.cu decode); the MXFP4 staging is DS4's (byte loads for the unaligned 17-byte blocks).
+// models/nemochonk/moe/moe_gpu.cu - N0.7's device path: the router, the grouped MXFP4 / IQ3_S / Q8_0 / Q2_K
+// experts with the relu^2 tanh-clamp epilogue, the latent and shared-expert matmuls, for NemoChonk (Mistral 5
+// Nano).  One source for CUDA and HIP (no arch-gated instructions: shfl + scalar int dots; the HIP build goes
+// through include/maya/hip_compat).  The arithmetic mirrors moe.hpp's CPU core operation for operation: the
+// exact-int 32-block dots of the quantised types (activations quantised the golden's ggml-cpu q8_0_act way -
+// id = 127/amax, ties to even, f16 scale - NOT DS4's MMVQ q8_1 rounding), f64 accumulation for F32 / F16 /
+// BF16.  The E2M1 code table and the IQ3_S sub-block decode are llama.cpp's (ggml-common.h's kvalues_fp4 /
+// iq3s_grid, DS4's ds4_iq.cu decode); the MXFP4 staging is DS4's (byte loads for the unaligned 17-byte
+// blocks); the Q2_K decode is ggml's dequantize_row_q2_K (DS4's ds4_iq.cu decode).
 #include "nemochonk/moe/moe_gpu.cuh"
 
 #define GGML_COMMON_DECL_CUDA
@@ -77,7 +78,10 @@ __device__ __forceinline__ void iq3s_sub_codes_d(const uint8_t* blk, int ib, int
 
 template <uint32_t T>
 __host__ __device__ constexpr size_t row_bytes_d(size_t n) {
-    return T == kTypeMXFP4 ? n / 32 * 17 : T == kTypeQ8_0 ? n / 32 * 34 : n / 256 * 110;
+    return T == kTypeMXFP4   ? n / 32 * 17
+         : T == kTypeQ8_0    ? n / 32 * 34
+         : T == kTypeIQ3_S   ? n / 256 * 110
+                             : n / 256 * 84;   // Q2_K
 }
 
 // the 32-value block b of a quantised weight row against 32 activation codes: the exact int dot and the
@@ -110,6 +114,41 @@ __device__ __forceinline__ int wdot32(const uint8_t* __restrict__ row, int b, co
     return dot;
 }
 
+// the f32 contribution of one 32-value block against 32 activation codes (the CPU core's wblock32, the same
+// op order): Q2_K's values are dl*code - ml per 16-value sub-block (dl = d*(sc&0xF), ml = dmin*(sc>>4); the
+// 84-byte block is scales[16], qs[64], d (f16) at 80, dmin (f16) at 82 - ggml's dequantize_row_q2_K, DS4's
+// ds4_iq.cu decode), so its block dot decomposes into two exact int code dots and two int activation sums,
+// dl*sum(a*code) - ml*sum(a) per sub-block; the other types take wdot32's dot x scale.
+template <uint32_t T>
+__device__ __forceinline__ float wblock32_d(const uint8_t* __restrict__ row, int b, const int8_t* __restrict__ ac,
+                                            float ad) {
+    if (T == kTypeQ2_K) {
+        const uint8_t* blk = row + (size_t)(b / 8) * 84;
+        const float d = f16_d((uint16_t)(blk[80] | ((uint16_t)blk[81] << 8)));
+        const float dmin = f16_d((uint16_t)(blk[82] | ((uint16_t)blk[83] << 8)));
+        float acc = 0;
+        for (int h = 0; h < 2; ++h) {
+            const int s = 2 * (b & 7) + h;
+            const uint8_t sc = blk[s];
+            const float dl = d * (float)(sc & 0xF), ml = dmin * (float)(sc >> 4);
+            int dot = 0, asum = 0;
+            for (int l = 0; l < 16; ++l) {
+                const int vl = (32 * b + 16 * h + l) & 255;
+                const uint8_t qb = blk[16 + 32 * (vl >> 7) + 16 * ((vl >> 4) & 1) + (vl & 15)];
+                const int a = (int)ac[16 * h + l];
+                dot += a * (int)((qb >> (2 * ((vl >> 5) & 3))) & 3);
+                asum += a;
+            }
+            acc += (float)dot * (ad * dl);
+            acc -= (float)asum * (ad * ml);
+        }
+        return acc;
+    }
+    float ws;
+    const int dot = wdot32<T>(row, b, ac, &ws);
+    return (float)dot * (ad * ws);
+}
+
 // ---- the dense matmul: y (T, out) = W (out, in) @ x (T, in); EPI 0 none, 1 relu^2 clamp, 2 add
 struct DenseArgs {
     const uint8_t* w;
@@ -138,11 +177,7 @@ __global__ void __launch_bounds__(kThreads) dense_kernel(const DenseArgs a) {
         float acc;
         if (WT == kTypeQ8_0) {
             float s = 0;
-            for (int b = 0; b < a.in / 32; ++b) {
-                float ws;
-                const int dot = wdot32<kTypeQ8_0>(row, b, sh8 + (size_t)b * 32, &ws);
-                s += (float)dot * (shf[b] * ws);
-            }
+            for (int b = 0; b < a.in / 32; ++b) s += wblock32_d<kTypeQ8_0>(row, b, sh8 + (size_t)b * 32, shf[b]);
             acc = s;
         } else {
             double s = 0;
@@ -324,11 +359,8 @@ __global__ void __launch_bounds__(kThreads) expert_kernel(const ExpertArgs a) {
         for (int o = threadIdx.x; o < a.fexp; o += kThreads) {
             const uint8_t* row = up_e + (size_t)o * row_bytes_d<TU>((size_t)a.lat);
             float acc = 0;
-            for (int b = 0; b < a.lat / 32; ++b) {
-                float ws;
-                const int dot = wdot32<TU>(row, b, lcodes + (size_t)b * 32, &ws);
-                acc += (float)dot * (lscales[b] * ws);
-            }
+            for (int b = 0; b < a.lat / 32; ++b)
+                acc += wblock32_d<TU>(row, b, lcodes + (size_t)b * 32, lscales[b]);
             const float av = relu2_d(acc, a.clamp);
             ash[o] = av;
             a.a[((size_t)t * a.k + j) * a.fexp + o] = av;
@@ -341,11 +373,8 @@ __global__ void __launch_bounds__(kThreads) expert_kernel(const ExpertArgs a) {
         for (int l = threadIdx.x; l < a.lat; l += kThreads) {
             const uint8_t* row = down_e + (size_t)l * row_bytes_d<TD>((size_t)a.fexp);
             float acc = 0;
-            for (int b = 0; b < a.fexp / 32; ++b) {
-                float ws;
-                const int dot = wdot32<TD>(row, b, acodes + (size_t)b * 32, &ws);
-                acc += (float)dot * (ascales[b] * ws);
-            }
+            for (int b = 0; b < a.fexp / 32; ++b)
+                acc += wblock32_d<TD>(row, b, acodes + (size_t)b * 32, ascales[b]);
             a.slots[((size_t)t * a.k + j) * a.lat + l] = acc;
         }
         __syncthreads();
@@ -409,6 +438,15 @@ void launch_dense(uint32_t wt, int epi, const DenseArgs& a, size_t T, cudaStream
     }
 }
 
+// the grouped experts' 4x4 launch: the up type picks the kernel's TU, the down type its TD
+template <uint32_t TU>
+void launch_expert_down(uint32_t td, const ExpertArgs& ea, unsigned nexp, size_t sh, cudaStream_t s) {
+    if (td == kTypeMXFP4) expert_kernel<TU, kTypeMXFP4><<<nexp, kThreads, sh, s>>>(ea);
+    else if (td == kTypeIQ3_S) expert_kernel<TU, kTypeIQ3_S><<<nexp, kThreads, sh, s>>>(ea);
+    else if (td == kTypeQ2_K) expert_kernel<TU, kTypeQ2_K><<<nexp, kThreads, sh, s>>>(ea);
+    else expert_kernel<TU, kTypeQ8_0><<<nexp, kThreads, sh, s>>>(ea);
+}
+
 }  // namespace
 
 void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
@@ -420,12 +458,14 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     if (!type_supported(L.t_gate) || !type_supported(L.t_lat_down) || !type_supported(L.t_lat_up) ||
         !type_supported(L.t_sh_up) || !type_supported(L.t_sh_down))
         throw std::runtime_error("nemochonk moe: unsupported dense weight type");
-    const bool up_ok = L.t_up == kTypeMXFP4 || L.t_up == kTypeIQ3_S || L.t_up == kTypeQ8_0;
-    const bool down_ok = L.t_down == kTypeMXFP4 || L.t_down == kTypeIQ3_S || L.t_down == kTypeQ8_0;
+    const bool up_ok = L.t_up == kTypeMXFP4 || L.t_up == kTypeIQ3_S || L.t_up == kTypeQ8_0 || L.t_up == kTypeQ2_K;
+    const bool down_ok =
+        L.t_down == kTypeMXFP4 || L.t_down == kTypeIQ3_S || L.t_down == kTypeQ8_0 || L.t_down == kTypeQ2_K;
     if (!up_ok || !down_ok)
         throw std::runtime_error("nemochonk moe: F32 / BF16 experts are the CPU core's (no published file)");
-    if ((L.t_up == kTypeIQ3_S && lat % 256) || (L.t_down == kTypeIQ3_S && fexp % 256))
-        throw std::runtime_error("nemochonk moe: IQ3_S needs its contraction a multiple of 256");
+    if (((L.t_up == kTypeIQ3_S || L.t_up == kTypeQ2_K) && lat % 256) ||
+        ((L.t_down == kTypeIQ3_S || L.t_down == kTypeQ2_K) && fexp % 256))
+        throw std::runtime_error("nemochonk moe: IQ3_S / Q2_K need their contraction a multiple of 256");
 
     // 1. the router's logits: gate_inp (F32 / F16 / BF16 / Q8_0) on the shortcut read
     launch_dense(L.t_gate, 0, {B.gate, row_bytes(L.t_gate, dim), (int)dim, (int)ne, B.routed_in, B.logits, nullptr,
@@ -449,19 +489,10 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
                         (int)k, L.p.clamp};
     const size_t sh_exp = (size_t)lat + (lat / 32) * 4 + (size_t)fexp * 4 + fexp + (fexp / 32) * 4;
     const unsigned nexp = (unsigned)ne;
-    if (L.t_up == kTypeMXFP4) {
-        if (L.t_down == kTypeMXFP4) expert_kernel<kTypeMXFP4, kTypeMXFP4><<<nexp, kThreads, sh_exp, s>>>(ea);
-        else if (L.t_down == kTypeIQ3_S) expert_kernel<kTypeMXFP4, kTypeIQ3_S><<<nexp, kThreads, sh_exp, s>>>(ea);
-        else expert_kernel<kTypeMXFP4, kTypeQ8_0><<<nexp, kThreads, sh_exp, s>>>(ea);
-    } else if (L.t_up == kTypeIQ3_S) {
-        if (L.t_down == kTypeMXFP4) expert_kernel<kTypeIQ3_S, kTypeMXFP4><<<nexp, kThreads, sh_exp, s>>>(ea);
-        else if (L.t_down == kTypeIQ3_S) expert_kernel<kTypeIQ3_S, kTypeIQ3_S><<<nexp, kThreads, sh_exp, s>>>(ea);
-        else expert_kernel<kTypeIQ3_S, kTypeQ8_0><<<nexp, kThreads, sh_exp, s>>>(ea);
-    } else {
-        if (L.t_down == kTypeMXFP4) expert_kernel<kTypeQ8_0, kTypeMXFP4><<<nexp, kThreads, sh_exp, s>>>(ea);
-        else if (L.t_down == kTypeIQ3_S) expert_kernel<kTypeQ8_0, kTypeIQ3_S><<<nexp, kThreads, sh_exp, s>>>(ea);
-        else expert_kernel<kTypeQ8_0, kTypeQ8_0><<<nexp, kThreads, sh_exp, s>>>(ea);
-    }
+    if (L.t_up == kTypeMXFP4) launch_expert_down<kTypeMXFP4>(L.t_down, ea, nexp, sh_exp, s);
+    else if (L.t_up == kTypeIQ3_S) launch_expert_down<kTypeIQ3_S>(L.t_down, ea, nexp, sh_exp, s);
+    else if (L.t_up == kTypeQ2_K) launch_expert_down<kTypeQ2_K>(L.t_down, ea, nexp, sh_exp, s);
+    else launch_expert_down<kTypeQ8_0>(L.t_down, ea, nexp, sh_exp, s);
     // 6. the weighted slots and the routed norm
     const AccNormArgs an{B.slots, B.weights, B.routed_norm, B.acc, B.routed, (int)lat, (int)k, L.p.eps};
     acc_norm_kernel<<<(unsigned)T, kThreads, (size_t)lat * 4, s>>>(an);

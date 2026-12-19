@@ -1,16 +1,19 @@
 // models/nemochonk/moe/moe.hpp - NemoChonk (Mistral 5 Nano) MoE, job N0.7: the CPU core - router (sigmoid,
-// score-space bias, top-k, normalised-sigmoid weights), the latent down/up path, the MXFP4 / IQ3_S / Q8_0
-// experts with the relu^2 tanh-clamp epilogue, and the shared expert.  The arithmetic is ref.py's Model.moe
-// (tools/nemochonk) held to llama.cpp 3ea58b12's seams, op for op:
+// score-space bias, top-k, normalised-sigmoid weights), the latent down/up path, the MXFP4 / IQ3_S / Q8_0 /
+// Q2_K experts with the relu^2 tanh-clamp epilogue, and the shared expert.  The arithmetic is ref.py's
+// Model.moe (tools/nemochonk) held to llama.cpp 3ea58b12's seams, op for op:
 //   - F32 / F16 / BF16 weights: activations rounded per the round_act rule (BF16 -> bf16, else pass), the dot
 //     accumulated in f64 and cast to f32 - ref.py's mm();
-//   - Q8_0 / MXFP4 / IQ3_S weights: activations quantised the ggml-cpu SIMD way (q8_0_quant: id = 127/amax,
-//     ties to even, f16 scale) and every 32-value block's dot taken as an exact int32 of the codes, scaled by
-//     (act_scale * weight_scale) in f32 and accumulated in f32 - the same arithmetic moe_gpu.cu runs, so the
-//     device path is the CPU path's bits up to FMA contraction (the bars absorb that; ref.py's f64 matmul of
-//     the decoded values differs by ~1e-7 relative).
-// Block layouts and codebook grids: llama.cpp MIT (third_party/ggml/ggml-common.h).  IQ2_M: deferred, no
-// storage type or grid in this tree (REPORT-nc-n0-7.md).
+//   - Q8_0 / MXFP4 / IQ3_S / Q2_K weights: activations quantised the ggml-cpu SIMD way (q8_0_quant: id =
+//     127/amax, ties to even, f16 scale) and every 32-value block's dot taken as an exact int32 of the codes,
+//     scaled by (act_scale * weight_scale) in f32 and accumulated in f32 - the same arithmetic moe_gpu.cu
+//     runs, so the device path is the CPU path's bits up to FMA contraction (the bars absorb that; ref.py's
+//     f64 matmul of the decoded values differs by ~1e-7 relative).  Q2_K's values are dl*code - ml per
+//     16-value sub-block, so its block dot decomposes into two exact int code dots and two int activation
+//     sums, dl*sum(a*code) - ml*sum(a) per sub-block (wblock32).
+// Block layouts and codebook grids: llama.cpp MIT (third_party/ggml/ggml-common.h; the Q2_K decode is
+// ggml's dequantize_row_q2_K, DS4's ds4_iq.cu decode).  No IQ2_M: the manager amendment (12-19) - no IQ2_M
+// file is published; Q2_K is ggml-org's small file's expert type.
 #pragma once
 
 #include "nemochonk/moe/moe_types.hpp"
@@ -29,7 +32,7 @@
 
 namespace nemochonk::moe {
 
-inline bool quantized(uint32_t t) { return t == kTypeQ8_0 || t == kTypeMXFP4 || t == kTypeIQ3_S; }
+inline bool quantized(uint32_t t) { return t == kTypeQ8_0 || t == kTypeMXFP4 || t == kTypeIQ3_S || t == kTypeQ2_K; }
 
 // ---- the bit-exact encodings, ggml-cpu's rows (the parity test cross-checks each against nemochonk/ref)
 inline float bf16_to_f32(uint16_t b) {
@@ -242,6 +245,18 @@ inline void decode_row(uint32_t type, const uint8_t* raw, size_t n, float* out) 
             }
         }
         return;
+    case kTypeQ2_K:   // ggml's dequantize_row_q2_K: value = dl*code - ml per 16-value sub-block
+        for (size_t b = 0; b < n / 256; ++b) {
+            const uint8_t* blk = raw + 84 * b;
+            const float d = f16_at(blk + 80), dmin = f16_at(blk + 82);
+            for (size_t v = 0; v < 256; ++v) {
+                const uint8_t sc = blk[v >> 4];
+                const float dl = d * (float)(sc & 0xF), ml = dmin * (float)(sc >> 4);
+                const uint8_t qb = blk[16 + 32 * (v >> 7) + 16 * ((v >> 4) & 1) + (v & 15)];
+                out[256 * b + v] = dl * (float)((qb >> (2 * ((v >> 5) & 3))) & 3) - ml;
+            }
+        }
+        return;
     default:
         break;
     }
@@ -282,6 +297,42 @@ inline void wcode32(uint32_t wt, const uint8_t* row, size_t b, int8_t* codes, fl
     }
 }
 
+// the f32 contribution of one 32-value block of a quantised weight row against 32 activation codes:
+// Q8_0 / MXFP4 / IQ3_S take wcode32's codes x scale; Q2_K's values are dl*code - ml per 16-value sub-block
+// (dl = d*(sc&0xF), ml = dmin*(sc>>4), sc = scales[2*(b&7)+h]; the 84-byte block is scales[16], qs[64],
+// d (f16) at 80, dmin (f16) at 82 - ggml's dequantize_row_q2_K, DS4's ds4_iq.cu decode), so its block dot
+// decomposes into two exact int code dots and two int activation sums, dl*sum(a*code) - ml*sum(a) per
+// sub-block.  The CPU mirror of moe_gpu.cu's wblock32_d, same op order.
+inline float wblock32(uint32_t wt, const uint8_t* row, size_t b, const int8_t* ac, float ad) {
+    if (wt == kTypeQ2_K) {
+        const uint8_t* blk = row + (b / 8) * 84;
+        const float d = f16_at(blk + 80), dmin = f16_at(blk + 82);
+        float acc = 0;
+        for (int h = 0; h < 2; ++h) {
+            const int s = 2 * (int)(b & 7) + h;
+            const uint8_t sc = blk[s];
+            const float dl = d * (float)(sc & 0xF), ml = dmin * (float)(sc >> 4);
+            int dot = 0, asum = 0;
+            for (int l = 0; l < 16; ++l) {
+                const size_t vl = (32 * b + 16 * (size_t)h + l) & 255;
+                const uint8_t qb = blk[16 + 32 * (vl >> 7) + 16 * ((vl >> 4) & 1) + (vl & 15)];
+                const int a = (int)ac[16 * h + l];
+                dot += a * (int)((qb >> (2 * ((vl >> 5) & 3))) & 3);
+                asum += a;
+            }
+            acc += (float)dot * (ad * dl);
+            acc -= (float)asum * (ad * ml);
+        }
+        return acc;
+    }
+    int8_t wc[32];
+    float ws;
+    wcode32(wt, row, b, wc, &ws);
+    int dot = 0;
+    for (int j = 0; j < 32; ++j) dot += (int)ac[j] * (int)wc[j];
+    return (float)dot * (ad * ws);
+}
+
 // ---- the matmuls
 // y (T, out) = W (out, in) @ x (T, in) with W's activation rounding and, for the quantised weights, the
 // exact-int path above.  in a multiple of 32.
@@ -292,17 +343,12 @@ inline void dense_mm(uint32_t wt, const uint8_t* wraw, size_t in, size_t out, co
         std::vector<int8_t> ac(T * in);
         std::vector<float> ad(T * (in / 32));
         for (size_t t = 0; t < T; ++t) q8_0_quant(xr.data() + t * in, in, ac.data() + t * in, ad.data() + t * (in / 32));
-        std::vector<int8_t> wc(32);
         for (size_t t = 0; t < T; ++t)
             for (size_t o = 0; o < out; ++o) {
+                const uint8_t* row = wraw + o * row_bytes(wt, in);
                 float acc = 0;
-                for (size_t b = 0; b < in / 32; ++b) {
-                    float ws;
-                    wcode32(wt, wraw + o * row_bytes(wt, in), b, wc.data(), &ws);
-                    int dot = 0;
-                    for (int j = 0; j < 32; ++j) dot += (int)ac[t * in + 32 * b + j] * (int)wc[j];
-                    acc += (float)dot * (ad[t * (in / 32) + b] * ws);
-                }
+                for (size_t b = 0; b < in / 32; ++b)
+                    acc += wblock32(wt, row, b, ac.data() + t * in + 32 * b, ad[t * (in / 32) + b]);
                 y[t * out + o] = acc;
             }
         return;
@@ -324,18 +370,11 @@ inline void expert_up(uint32_t wt, const uint8_t* wrow, size_t in, size_t out, c
     std::vector<int8_t> ac(in);
     std::vector<float> ad(in / 32);
     if (quantized(wt)) q8_0_quant(vr.data(), in, ac.data(), ad.data());
-    std::vector<int8_t> wc(32);
     for (size_t o = 0; o < out; ++o) {
         const uint8_t* row = wrow + o * row_bytes(wt, in);
         if (quantized(wt)) {
             float acc = 0;
-            for (size_t b = 0; b < in / 32; ++b) {
-                float ws;
-                wcode32(wt, row, b, wc.data(), &ws);
-                int dot = 0;
-                for (int j = 0; j < 32; ++j) dot += (int)ac[32 * b + j] * (int)wc[j];
-                acc += (float)dot * (ad[b] * ws);
-            }
+            for (size_t b = 0; b < in / 32; ++b) acc += wblock32(wt, row, b, ac.data() + 32 * b, ad[b]);
             relu2_one(acc, a + o, clamp);
         } else {
             double s = 0;
@@ -353,18 +392,11 @@ inline void expert_down(uint32_t wt, const uint8_t* wrow, size_t in, size_t out,
     std::vector<int8_t> ac(in);
     std::vector<float> ad(in / 32);
     if (quantized(wt)) q8_0_quant(ar.data(), in, ac.data(), ad.data());
-    std::vector<int8_t> wc(32);
     for (size_t l = 0; l < out; ++l) {
         const uint8_t* row = wrow + l * row_bytes(wt, in);
         if (quantized(wt)) {
             float acc = 0;
-            for (size_t b = 0; b < in / 32; ++b) {
-                float ws;
-                wcode32(wt, row, b, wc.data(), &ws);
-                int dot = 0;
-                for (int j = 0; j < 32; ++j) dot += (int)ac[32 * b + j] * (int)wc[j];
-                acc += (float)dot * (ad[b] * ws);
-            }
+            for (size_t b = 0; b < in / 32; ++b) acc += wblock32(wt, row, b, ac.data() + 32 * b, ad[b]);
             slot[l] = acc;
         } else {
             double s = 0;
@@ -392,8 +424,9 @@ inline void moe_forward(const Layer& L, const float* x, const float* routed, siz
         !type_supported(L.t_sh_up) || !type_supported(L.t_sh_down) || !type_supported(L.t_up) ||
         !type_supported(L.t_down))
         throw std::runtime_error("nemochonk moe: unsupported weight type");
-    if ((L.t_up == kTypeIQ3_S && lat % 256) || (L.t_down == kTypeIQ3_S && fexp % 256))
-        throw std::runtime_error("nemochonk moe: IQ3_S needs its contraction a multiple of 256");
+    if ((L.t_up == kTypeIQ3_S && lat % 256) || (L.t_down == kTypeIQ3_S && fexp % 256) ||
+        (L.t_up == kTypeQ2_K && lat % 256) || (L.t_down == kTypeQ2_K && fexp % 256))
+        throw std::runtime_error("nemochonk moe: IQ3_S / Q2_K need their contraction a multiple of 256");
     R.logits.assign(T * ne, 0);
     R.probs.assign(T * ne, 0);
     R.sel.assign(T * ne, 0);

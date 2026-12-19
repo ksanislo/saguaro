@@ -12,8 +12,8 @@ namespace nemochonk::moe {
 // The arithmetic is moe.hpp's CPU core operation for operation - the exact-int path for the quantised types,
 // f64 accumulation for F32 / F16 / BF16 - so the device path is the CPU path's bits up to FMA contraction
 // and the device tanhf / exp's last-bit differences from the host's libm (the bars absorb both; REPORT).
-// The experts' types here are MXFP4 / IQ3_S / Q8_0 (IQ3_S needs its contraction multiple of 256); F32 /
-// BF16 experts are the CPU core's - no published file carries them - and this refuses them.
+// The experts' types here are MXFP4 / IQ3_S / Q8_0 / Q2_K (IQ3_S and Q2_K need their contraction multiple of
+// 256); F32 / BF16 experts are the CPU core's - no published file carries them - and this refuses them.
 void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s);
 
 }  // namespace nemochonk::moe
