@@ -2606,6 +2606,14 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(conv_identity_test src/program/conv_identity_test.cpp)
   target_include_directories(conv_identity_test PRIVATE include)
   add_test(NAME conv_identity_test COMMAND conv_identity_test)
+  # batch-primary-device: --batch's slot paths select stage 0's card through the one eslot_dev helper, and it
+  # selects the primary (SAGUARO_PRIMARY_DEVICE) - a source test, CPU: reads generate.cpp; the device is not
+  # mockable (the slot copies call the CUDA runtime directly, generate.cpp is one main)
+  add_executable(batch_primary_device_test src/program/batch_primary_device_test.cpp)
+  target_include_directories(batch_primary_device_test PRIVATE include)
+  target_compile_definitions(batch_primary_device_test PRIVATE
+    SAGUARO_GENERATE_CPP="${CMAKE_CURRENT_SOURCE_DIR}/src/program/generate.cpp")
+  add_test(NAME batch_primary_device_test COMMAND batch_primary_device_test)
 endif()
 
 add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp
