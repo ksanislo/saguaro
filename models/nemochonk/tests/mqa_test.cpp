@@ -221,8 +221,8 @@ static void synth_contracts() {
                 CHECK(lo >= 0 && lo <= hi && hi <= np, "np=%d splits=%d s=%d: range [%d,%d)", np, splits, s, lo, hi);
                 covered += hi - lo;
                 if (s + 1 < splits) {
-                    int nlo = 0;
-                    split_range(np, splits, s + 1, &nlo, nullptr);
+                    int nlo = 0, nhi = 0;
+                    split_range(np, splits, s + 1, &nlo, &nhi);
                     CHECK(nlo == hi, "np=%d splits=%d: the ranges do not tile", np, splits);
                 }
             }
