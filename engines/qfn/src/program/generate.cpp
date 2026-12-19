@@ -82,6 +82,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "strata/core/kv_ctx_guarantee.hpp"  // paul-kv-180k (CTX-3): the configured context's K/V guaranteed at load
 #include "strata/core/host_grow_room.hpp"   // paul-oom-140b6: the grow's reserve, the tier registration, the host guarantee
 #include "strata/core/settings_file.hpp"   // P3 (p3-engine-settings; CFG-1, CTX-7): --settings-file's reader
+#include "strata/core/recorded_facts.hpp"  // gate-plan-precheck (Ken 12-19): --facts / --dump-facts's recorded facts
 #include "strata/core/load_plan.hpp"       // p3-plan-at-load (CTX-3, CTX-3a, MEM-4, ERR-12): the plan at load's verdict, lines and constants
 #include "strata/core/memory_modes.hpp"    // p3-memory-modes (1.4 P3 item 8; MEM-11, CTX-7, D-008, D-020, D-041): the memory modes' glue - the mode, the dedicated load's byte plan, the pin's verdict (ok -> dedicated; failed -> pin_failed: the load continues shared, D-041), the lines
 #include "saguaro/mem/host_arena.hpp"      // p3-memory-modes (MEM-11 / ARCH 5.6): the dedicated step's all-at-load ensure_all (the arena itself is layer.cpp's host_arena())
@@ -1077,6 +1078,16 @@ struct Options {
     /// block the plan reads; --json prints saguaro::mem::to_json's form (p3-update-check, p3-setup-validity).
     bool plan_only = false;
     bool plan_json = false;   ///< --plan --json: the machine-readable form
+    /// --facts PATH (gate-plan-precheck, Ken 12-19): --plan's RECORDED facts - the JSON --dump-facts
+    /// writes on the host that has the cards - instead of probing this machine: a candidate's planner
+    /// answers another host's production config from that host's recorded facts (tools/gate_plan_precheck.py
+    /// runs it), no driver call, no GPU.  --plan only (a load probes its own machine, always).
+    std::string facts_file;
+    /// --dump-facts (gate-plan-precheck): probe this machine's device + host facts and print the JSON
+    /// --facts reads, then exit - the host's own engine records its facts for the precheck (driver queries
+    /// and file reads only: no weights, no kernels).  Exit 0; 2 when no facts can be read (the tool then
+    /// falls back to its own probe).
+    bool dump_facts = false;
     /// --vision-loan-mib N (P3 item 10, MEM-13, D-031): the vision tower's planned peak loan, the stored
     /// measurement at the tower's maximum input - the one number the planner counts inside the guarantee
     /// (the server rides it from configs/vision-memory.json; 0 = none measured, the term does not bind)
@@ -1348,6 +1359,13 @@ void usage() {
                  "                       Exit 0 valid, 1 invalid, 2 usage or read error - the printed verdict, never a\n"
                  "                       refusal. At load the same plan warns and flags an over-allocated context and\n"
                  "                       stops only the model that physically cannot run (Ken 12-16)\n"
+                 "  --facts PATH        --plan's RECORDED device + host facts: the JSON --dump-facts writes from the\n"
+                 "                       real probe - a candidate's planner answers another host's plan from that host's\n"
+                 "                       recorded facts (no probe, no driver, no GPU; gate-plan-precheck, Ken 12-19).\n"
+                 "                       Needs --plan (a load probes its own machine, always)\n"
+                 "  --dump-facts        probe this machine's facts and print the JSON --facts reads, then exit: the\n"
+                 "                       host's own engine records its facts for tools/gate_plan_precheck.py. Exit 0,\n"
+                 "                       or 2 when no facts can be read (no cards, no driver)\n"
                  "  --vision-loan-mib N  the vision tower's planned peak loan (MEM-13, D-031): the stored measurement\n"
                  "                       at the tower's maximum input, which the plan counts inside the guarantee\n"
                  "                       (the server rides it from configs/vision-memory.json; 0 = none measured)\n"
@@ -2875,6 +2893,81 @@ bool probe_metal_facts(saguaro::mem::MachineFacts& facts) {
 }
 #endif
 
+// gate-plan-precheck (Ken 12-19): the RECORDED facts - --dump-facts fills this from the real probe (the
+// same probes --plan runs: probe_card_facts / probe_host_facts / probe_metal_facts, so the recorded
+// figures are the probed ones exactly) and --facts reads the JSON back in another engine's place.  The
+// driver's own figures beside the plan's (each card's usable bytes and arch, the host's MemAvailable)
+// ride along for the record: the manager reads the file when a verdict surprises.
+bool probe_recorded_facts(strata::core::RecordedFacts& rf, std::string& err) {
+    saguaro::mem::MachineFacts facts;
+#if defined(SAGUARO_GPU_METAL)
+    if (!probe_metal_facts(facts)) {
+        err = "the Metal device facts cannot be read";
+        return false;
+    }
+#else
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
+        (void) cudaGetLastError();
+        err = "no GPU is visible - the facts need the cards";
+        return false;
+    }
+    std::vector<int> plan_devs;
+    for (int d = 0; d < n_dev; ++d) plan_devs.push_back(d);
+    facts.devices = probe_card_facts(plan_devs);
+    if (facts.devices.empty()) {
+        err = "no GPU's VRAM can be read - the facts need the cards' totals";
+        return false;
+    }
+#endif
+    probe_host_facts(facts);
+    rf = strata::core::RecordedFacts{};
+    for (const saguaro::mem::DeviceFact& df : facts.devices) {
+        strata::core::RecordedCard c;
+        c.vram_bytes = df.vram_bytes;
+        c.numa_node = df.node;
+        rf.cards.push_back(c);
+    }
+    rf.ram_bytes = facts.ram_bytes;
+    rf.cgroup_limit_bytes = facts.cgroup_limit_bytes;
+    rf.node_bytes = facts.node_bytes;
+    rf.ttm_pinned_limit_bytes = facts.ttm_pinned_limit_bytes;
+    rf.ttm_margin_bytes = facts.ttm_margin_bytes;
+    if (facts.metal) {
+        rf.unified = true;
+        rf.metal = *facts.metal;
+    }
+#if !defined(SAGUARO_GPU_METAL)
+    // The driver's own figures for the record, best-effort: a card the driver cannot describe records
+    // without them (the planner reads vram_bytes and the node only, and those came from the probe above).
+    for (size_t i = 0; i < rf.cards.size(); ++i) {
+        strata::core::RecordedCard& c = rf.cards[i];
+        size_t free_b = 0, total_b = 0;
+        if (cudaSetDevice((int) i) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
+            c.usable_bytes = free_b;
+        (void) cudaGetLastError();
+        try {
+            const strata::core::DeviceInfo di = strata::core::device_info((int) i);
+            c.arch = di.arch.empty() ? "sm_" + std::to_string(di.cc_major) + std::to_string(di.cc_minor)
+                                     : di.arch;
+        } catch (const std::exception&) {
+            // a card this binary cannot run: the record keeps the planner's figures only
+        }
+    }
+#endif
+#if defined(__linux__)
+    {   // MemAvailable for the record (the planner reads MemTotal; this is what the box can give NOW)
+        const std::string meminfo = read_small_file("/proc/meminfo");
+        const size_t at = meminfo.find("MemAvailable:");
+        uint64_t kb = 0;
+        if (at != std::string::npos && strata::core::first_uint(meminfo.substr(at + 14), kb) &&
+            kb <= (uint64_t(1) << 36))
+            rf.mem_available_bytes = kb * 1024;
+    }
+#endif
+    return true;
+}
+
 /// The planner's config from the engine's options and the settings block (p3-engine-settings): the context,
 /// the rows, G (full_context_conversations - the sentinel the settings reader resolved against the config's
 /// "parallel") and the user's caps (MEM-10: per-card vram_cap_mib, ram_cap_mib; a negative reads as none,
@@ -3267,6 +3360,8 @@ int main(int argc, char** argv) {
         else if (a == "--settings-file") o.settings_file = next("--settings-file");
         else if (a == "--plan") o.plan_only = true;   // p3-plan-at-load (CTX-8): print the plan, no weights
         else if (a == "--json") o.plan_json = true;   // p3-plan-at-load: --plan's machine-readable form
+        else if (a == "--facts") o.facts_file = next("--facts");           // gate-plan-precheck: --plan's recorded facts
+        else if (a == "--dump-facts") o.dump_facts = true;   // gate-plan-precheck: write that JSON from the real probe
         else if (a == "--vision-loan-mib") {   // p3-plan-at-load (MEM-13, D-031): the planned vision loan
             const std::string value = next("--vision-loan-mib");
             int64_t number = 0;
@@ -3470,6 +3565,26 @@ int main(int argc, char** argv) {
         }
         }
     }
+    // gate-plan-precheck (Ken 12-19): --dump-facts - probe this machine and print the JSON --facts reads
+    // (tools/gate_plan_precheck.py runs it on each host, so the candidate's planner can answer that host's
+    // production configs from the recorded facts).  The probe is driver queries and file reads - no weights,
+    // no kernels; a host without cards (or a failed read) exits 2 and the tool falls back to its own probe.
+    if (o.dump_facts) {
+        strata::core::RecordedFacts rf;
+        std::string ferr;
+        if (!probe_recorded_facts(rf, ferr)) {
+            std::fprintf(stderr, "saguaro generate: --dump-facts: %s\n", ferr.c_str());
+            return 2;
+        }
+        std::fputs((strata::core::recorded_facts_to_json(rf) + "\n").c_str(), stdout);
+        return 0;
+    }
+    if (!o.facts_file.empty() && !o.plan_only) {
+        // the recorded facts price a PLAN; a load probes its own machine, always (a stale file must not
+        // steer the gate at load - PLAT-5)
+        std::fprintf(stderr, "saguaro generate: --facts is --plan's recorded facts: pair it with --plan\n");
+        return 2;
+    }
     // P3 (p3-engine-settings; CFG-1, ERR-12): --settings-file's read - the model config's "settings" block,
     // the server having validated it before it spawned the engine (serve/server.py's qfn_settings_args).  An
     // unknown or invalid key stops the engine here too, so a standalone run refuses what the server refuses.
@@ -3655,28 +3770,41 @@ int main(int argc, char** argv) {
         }
         // The device facts (the plan's "per card total VRAM", CTX-3a's nodes and the Metal figures).
         saguaro::mem::MachineFacts facts;
+        if (!o.facts_file.empty()) {
+            // gate-plan-precheck (Ken 12-19): the RECORDED facts instead of the probe - the JSON
+            // --dump-facts wrote on the host that has the cards (tools/gate_plan_precheck.py reads it
+            // back): no driver call, no GPU, the planner answers another host's plan on this one.
+            strata::core::RecordedFacts rf;
+            std::string ferr;
+            if (!strata::core::recorded_facts_from_file(o.facts_file, rf, ferr) ||
+                !strata::core::machine_from_recorded(rf, facts, ferr)) {
+                std::fprintf(stderr, "saguaro generate: --plan: %s\n", ferr.c_str());
+                return 2;
+            }
+        } else {
 #if defined(SAGUARO_GPU_METAL)
-        if (!probe_metal_facts(facts)) {
-            std::fprintf(stderr, "saguaro generate: --plan: the Metal device facts cannot be read\n");
-            return 2;
-        }
+            if (!probe_metal_facts(facts)) {
+                std::fprintf(stderr, "saguaro generate: --plan: the Metal device facts cannot be read\n");
+                return 2;
+            }
 #else
-        int n_dev = 0;
-        if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
-            (void) cudaGetLastError();
-            std::fprintf(stderr, "saguaro generate: --plan: no GPU is visible - the plan needs the device facts "
+            int n_dev = 0;
+            if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "saguaro generate: --plan: no GPU is visible - the plan needs the device facts "
                                  "(the cards' totals and their NUMA nodes)\n");
-            return 2;
-        }
-        std::vector<int> plan_devs;
-        for (int d = 0; d < n_dev; ++d) plan_devs.push_back(d);
-        facts.devices = probe_card_facts(plan_devs);
-        if (facts.devices.empty()) {
-            std::fprintf(stderr, "saguaro generate: --plan: no GPU's VRAM can be read - the plan needs the device facts\n");
-            return 2;
-        }
+                return 2;
+            }
+            std::vector<int> plan_devs;
+            for (int d = 0; d < n_dev; ++d) plan_devs.push_back(d);
+            facts.devices = probe_card_facts(plan_devs);
+            if (facts.devices.empty()) {
+                std::fprintf(stderr, "saguaro generate: --plan: no GPU's VRAM can be read - the plan needs the device facts\n");
+                return 2;
+            }
 #endif
-        probe_host_facts(facts);
+            probe_host_facts(facts);
+        }
         // The pack manifest's demand (Q16: the real tensor sizes, not qwen4_fit's estimate): the arena's
         // compacted bytes for the tensors it will hold (the skip set the load builds - unless
         // --keep-canonical keeps both forms: the natively served matrices, the native head, the native embed,
