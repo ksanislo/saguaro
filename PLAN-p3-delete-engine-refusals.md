@@ -14,3 +14,9 @@ ring), `give_tail` (~G:18446), the refusal strings in `slot_admit_fit` (~G:18536
    QFN engine emits no memory refusal on the fake paths; tag it CTX-1.
 Run ONLY: that test + check_env_ban + the stdout lint.
 REPORT-p3-delete-engine-refusals.md with the deleted list (file:line on your base), "Rules checked".
+
+MANAGER SCOPE CALL (12-19, closes the reviews' F1 after 27 rounds): this job lands row 5 only (its replacement is in
+base; deleted + pinned). Rows 1/2/3/4/6 and item 1's grep post-condition (row 7) each need the Broker's budget/floor
+(p3-grow-path), which has not landed - deleting them now would leave the slot table, the staging ring and admission
+unsized (the reviews' F1, verified first-hand). They move to a new job, p3-delete-engine-refusals-2, after
+p3-grow-path. The review's other findings: none. -> review passed (manager).
