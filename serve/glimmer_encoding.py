@@ -435,7 +435,11 @@ class AtemRewriter:
         self._closed = False
         out = []
         if self.state == "header" and self.hdr:
-            out += self._to_content(self.hdr)
+            # an unfinished header at the end: text that cannot be a header (no "<" at all - prose the model wrote
+            # instead of one) goes out as the answer; a header prefix, or a required call's prefill fed to the
+            # parser before it generates, is protocol, not the answer, and stays in
+            if "<" not in self.hdr:
+                out += self._to_content(self.hdr)
             self.hdr = ""
         elif self.state == "plain":
             held = self._hold(self.buf, (START,))
@@ -471,14 +475,15 @@ class AtemRewriter:
                     self.hdr, self.state = "", "plain"
                 break
             if self.state == "plain":
-                i = self.buf.find(START)
+                marks = (START, MESSAGE, EOM, EOT)
+                i, m = self._first_mark(marks)
                 if i < 0:
-                    held = self._hold(self.buf, (START,))
+                    held = self._hold(self.buf, marks)
                     out.append(self._text(self.buf[:len(self.buf) - held]))
                     self.buf = self.buf[len(self.buf) - held:]
                     break
                 out.append(self._text(self.buf[:i]))
-                self.buf = self.buf[i + len(START):]
+                self.buf = self.buf[i + len(m):]
                 self.state, self.hdr = "header", ""
                 continue
             if self.state in ("self", "text"):
@@ -543,12 +548,16 @@ class AtemRewriter:
             i, m = self._first_mark(_MARKS)
             if i < 0:
                 held = self._hold(self.buf, _MARKS)
-                if self.buf[:len(self.buf) - held].strip():
-                    out += self._break_call(self.buf[:len(self.buf) - held])
+                head = self.buf[:len(self.buf) - held]
+                if head.strip():
+                    self.buf = self.buf[len(head):]   # (the junk is out; the held tail is re-read in the plain state)
+                    out += self._break_call(head)
                 break
             if self.buf[:i].strip():
-                out += self._break_call(self.buf[:i])
-                break
+                junk = self.buf[:i]
+                self.buf = self.buf[i:]        # (the junk is out; what follows is re-read in the plain state)
+                out += self._break_call(junk)
+                continue
             self.buf = self.buf[i + len(m):]
             turn_marks = (EOM, EOT, START, MESSAGE)
             if self.tstage in ("calls", "invoke_nl", "params", "calls_end", "after") and m in turn_marks:

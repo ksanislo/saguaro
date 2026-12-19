@@ -260,12 +260,16 @@ class ChatTemplate:
                                         add_generation_prompt=add_generation_prompt, **kwargs)
         if self.glimmer:
             # Q13: the default xhigh, agents may ask high, "thinking off" is low (#35191), medium as given - the
-            # level reaches the template by its own name (serve/glimmer_encoding.effort_for)
+            # level reaches the template by its own name (serve/glimmer_encoding.effort_for); nothing named sets
+            # nothing, and the template's own default (xhigh) applies, as it does in the port
             off = kwargs.pop("enable_thinking", True) is False
             level = kwargs.pop("reasoning_effort", None)
             level = name or level
             kwargs.pop("thinking_mode", None)
-            kwargs["reasoning_effort"] = glimmer_encoding.effort_for(None if off else level)
+            if off:
+                kwargs["reasoning_effort"] = glimmer_encoding.OFF_EFFORT
+            elif level is not None:
+                kwargs["reasoning_effort"] = glimmer_encoding.effort_for(level)
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
         if self.qwen4:
