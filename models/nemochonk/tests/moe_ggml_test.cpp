@@ -1,0 +1,220 @@
+// The N0.7 MoE library's quantised rows against llama.cpp's own (ctest `nemochonk_moe_ggml_test`, linked with
+// the pinned ggml-base / ggml-cpu): the Q2_K and IQ3_S decodes vs ggml's to_float, the Q8_K activation codes
+// vs quantize_row_q8_K_ref, and the row dots of Q2_K / IQ3_S (Q8_K) and MXFP4 / Q8_0 (Q8_0) vs ggml-cpu's
+// generic vec_dot rows (bit-exact, x86) and its runtime vec_dot (the SIMD path llama.cpp runs; rel 1e-5), on
+// weights quantised by ggml itself.  The experts' up -> down on the Q2_K file's mixed types, Q2_K up with
+// MXFP4 down and the reverse, against the same rows composed from ggml's.  No GPU.
+#include "nemochonk/moe/moe.hpp"
+
+#include "ggml-cpu.h"
+#include "ggml.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#define NC_GGML_GENERIC 1
+extern "C" {
+void ggml_vec_dot_q2_K_q8_K_generic(int n, float* s, size_t bs, const void* vx, size_t bx, const void* vy, size_t by,
+                                    int nrc);
+void ggml_vec_dot_iq3_s_q8_K_generic(int n, float* s, size_t bs, const void* vx, size_t bx, const void* vy,
+                                     size_t by, int nrc);
+void ggml_vec_dot_mxfp4_q8_0_generic(int n, float* s, size_t bs, const void* vx, size_t bx, const void* vy,
+                                     size_t by, int nrc);
+void ggml_vec_dot_q8_0_q8_0_generic(int n, float* s, size_t bs, const void* vx, size_t bx, const void* vy,
+                                    size_t by, int nrc);
+}
+#endif
+
+using namespace nemochonk::moe;
+
+static int g_fail = 0, g_checks = 0;
+#define CHECK(c, ...)                                                  \
+    do {                                                               \
+        ++g_checks;                                                    \
+        if (!(c)) {                                                    \
+            ++g_fail;                                                  \
+            std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);  \
+            std::fprintf(stderr, __VA_ARGS__);                         \
+            std::fprintf(stderr, "\n");                                \
+        }                                                              \
+    } while (0)
+
+static uint32_t g_st = 20261219;
+static float rndf() {
+    g_st = g_st * 1664525u + 1013904223u;
+    return (float)((int)(g_st >> 8) % 20001) / 10000.0f - 1.0f;
+}
+static std::vector<float> rnd_vec(size_t n, float scale) {
+    std::vector<float> v(n);
+    for (auto& x : v) x = scale * rndf();
+    return v;
+}
+
+static ggml_type gtype(uint32_t t) { return (ggml_type)t; }
+
+// rows of `in` values quantised by ggml itself (ggml_quantize_chunk, no imatrix)
+static std::vector<uint8_t> ggml_rows(uint32_t t, const std::vector<float>& w, size_t rows, size_t in) {
+    std::vector<uint8_t> raw(rows * row_bytes(t, in));
+    const size_t n = ggml_quantize_chunk(gtype(t), w.data(), raw.data(), 0, (int64_t)rows, (int64_t)in, nullptr);
+    CHECK(n == raw.size(), "ggml_quantize_chunk(%u) bytes %zu != %zu", t, n, raw.size());
+    return raw;
+}
+
+// the activation row as ggml-cpu hands it to vec_dot: the vec_dot_type's from_float_ref (Q8_K / Q8_0 _ref;
+// x86's quantize_row_q8_K is the _ref, its quantize_row_q8_0 the SIMD id = 127/amax one - the library's)
+static std::vector<uint8_t> ggml_act(uint32_t wt, const float* x, size_t in) {
+    const ggml_type vt = ggml_get_type_traits_cpu(gtype(wt))->vec_dot_type;
+    std::vector<uint8_t> q(ggml_row_size(vt, (int64_t)in));
+    ggml_get_type_traits_cpu(vt)->from_float(x, q.data(), (int64_t)in);
+    return q;
+}
+
+#if NC_GGML_GENERIC
+static float generic_dot(uint32_t wt, const uint8_t* row, const uint8_t* act, size_t in) {
+    float s = 0;
+    if (wt == kTypeQ2_K) ggml_vec_dot_q2_K_q8_K_generic((int)in, &s, 0, row, 0, act, 0, 1);
+    else if (wt == kTypeIQ3_S) ggml_vec_dot_iq3_s_q8_K_generic((int)in, &s, 0, row, 0, act, 0, 1);
+    else if (wt == kTypeMXFP4) ggml_vec_dot_mxfp4_q8_0_generic((int)in, &s, 0, row, 0, act, 0, 1);
+    else ggml_vec_dot_q8_0_q8_0_generic((int)in, &s, 0, row, 0, act, 0, 1);
+    return s;
+}
+#endif
+static float runtime_dot(uint32_t wt, const uint8_t* row, const uint8_t* act, size_t in) {
+    float s = 0;
+    ggml_get_type_traits_cpu(gtype(wt))->vec_dot((int)in, &s, 0, row, 0, act, 0, 1);
+    return s;
+}
+
+// one weight type: decode, activation codes, and the row dots
+static void rows_vs_ggml(uint32_t wt, const char* name, size_t in, size_t rows) {
+    const auto w = rnd_vec(rows * in, 0.05f);
+    const auto raw = ggml_rows(wt, w, rows, in);
+    const size_t rb = row_bytes(wt, in);
+
+    std::vector<float> mine(in), theirs(in);
+    bool dec_ok = true;
+    for (size_t r = 0; r < rows; ++r) {
+        decode_row(wt, raw.data() + r * rb, in, mine.data());
+        ggml_get_type_traits(gtype(wt))->to_float(raw.data() + r * rb, theirs.data(), (int64_t)in);
+        dec_ok &= std::memcmp(mine.data(), theirs.data(), in * 4) == 0;
+    }
+    CHECK(dec_ok, "%s decode_row == ggml to_float (bit-exact)", name);
+
+    int exact = 0;
+    double worst = 0;
+    for (int trial = 0; trial < 4; ++trial) {
+        auto x = rnd_vec(in, trial == 3 ? 1e-3f : 3.0f);
+        if (trial == 2) x[17] = -40.0f;   // a negative max: d's sign follows it
+        const auto act = ggml_act(wt, x.data(), in);
+        std::vector<int8_t> ac(in);
+        std::vector<float> ad(act_blocks(wt, in));
+        act_quant(wt, x.data(), in, ac.data(), ad.data());
+        bool act_ok = true;
+        if (act_q8_K(wt)) {
+            const block_q8_K* q = (const block_q8_K*)act.data();
+            for (size_t b = 0; b < in / 256; ++b)
+                act_ok &= q[b].d == ad[b] && std::memcmp(q[b].qs, ac.data() + 256 * b, 256) == 0;
+        } else {
+            const block_q8_0* q = (const block_q8_0*)act.data();
+            for (size_t b = 0; b < in / 32; ++b)
+                act_ok &= ggml_fp16_to_fp32(q[b].d) == ad[b] && std::memcmp(q[b].qs, ac.data() + 32 * b, 32) == 0;
+        }
+        CHECK(act_ok, "%s activation codes == ggml's %s (trial %d)", name, act_q8_K(wt) ? "quantize_row_q8_K_ref"
+                                                                                       : "quantize_row_q8_0",
+              trial);
+        for (size_t r = 0; r < rows; ++r) {
+            const float y = qrow_dot(wt, raw.data() + r * rb, in, ac.data(), ad.data());
+#if NC_GGML_GENERIC
+            const float g = generic_dot(wt, raw.data() + r * rb, act.data(), in);
+            exact += std::memcmp(&y, &g, 4) == 0;
+            CHECK(std::memcmp(&y, &g, 4) == 0, "%s row %zu trial %d: %.9g != ggml generic %.9g", name, r, trial,
+                  (double)y, (double)g);
+#endif
+            const float s = runtime_dot(wt, raw.data() + r * rb, act.data(), in);
+            double den = 0;
+            {
+                std::vector<float> wd(in), xd(in);
+                decode_row(wt, raw.data() + r * rb, in, wd.data());
+                round_act(wt, x.data(), xd.data(), in);
+                for (size_t k = 0; k < in; ++k) den += std::fabs((double)wd[k] * xd[k]);
+            }
+            const double rel = den > 0 ? std::fabs((double)y - s) / den : std::fabs((double)y - s);
+            worst = std::fmax(worst, rel);
+        }
+    }
+    CHECK(worst <= 1e-5, "%s rows vs ggml's runtime vec_dot: rel %.3g", name, worst);
+    std::printf("%-6s in %4zu: decode exact, codes exact, %d/%zu rows bit-exact vs the generic row, runtime rel %.3g\n",
+                name, in, exact, 4 * rows, worst);
+}
+
+// one expert's up -> down on (tu, td), the library vs ggml's rows composed (relu^2 clamp between)
+static void expert_vs_ggml(uint32_t tu, uint32_t td, const char* name) {
+    const size_t lat = 768, fexp = 512;   // nano's latent 768 = 3 x 256; an expert inner of 2 x 256
+    const auto up = ggml_rows(tu, rnd_vec(fexp * lat, 0.05f), fexp, lat);
+    const auto dn = ggml_rows(td, rnd_vec(lat * fexp, 0.05f), lat, fexp);
+    const auto v = rnd_vec(lat, 2.0f);
+    std::vector<float> a(fexp), slot(lat);
+    expert_up(tu, up.data(), lat, fexp, v.data(), a.data(), 16.0f);
+    expert_down(td, dn.data(), fexp, lat, a.data(), slot.data());
+
+    const auto va = ggml_act(tu, v.data(), lat);
+    std::vector<float> ga(fexp), gs(lat);
+    for (size_t o = 0; o < fexp; ++o) {
+#if NC_GGML_GENERIC
+        const float d = generic_dot(tu, up.data() + o * row_bytes(tu, lat), va.data(), lat);
+#else
+        const float d = runtime_dot(tu, up.data() + o * row_bytes(tu, lat), va.data(), lat);
+#endif
+        relu2_one(d, ga.data() + o, 16.0f);
+    }
+    const auto aa = ggml_act(td, ga.data(), fexp);
+    for (size_t l = 0; l < lat; ++l)
+#if NC_GGML_GENERIC
+        gs[l] = generic_dot(td, dn.data() + l * row_bytes(td, fexp), aa.data(), fexp);
+#else
+        gs[l] = runtime_dot(td, dn.data() + l * row_bytes(td, fexp), aa.data(), fexp);
+#endif
+#if NC_GGML_GENERIC
+    CHECK(a == ga, "%s expert up == ggml's rows + relu^2 (bit-exact)", name);
+    CHECK(slot == gs, "%s expert slot == ggml's rows (bit-exact)", name);
+#else
+    double worst = 0, mx = 0;
+    for (size_t l = 0; l < lat; ++l) {
+        worst = std::fmax(worst, std::fabs((double)slot[l] - gs[l]));
+        mx = std::fmax(mx, std::fabs((double)gs[l]));
+    }
+    CHECK(worst <= 1e-4 * mx, "%s expert slot vs ggml's rows: %.3g of %.3g", name, worst, mx);
+#endif
+    bool nz = false;
+    for (const float f : slot) nz |= f != 0.0f && std::isfinite(f);
+    CHECK(nz, "%s expert slot finite and non-zero", name);
+}
+
+int main() {
+    ggml_cpu_init();
+    ggml_quantize_init(GGML_TYPE_IQ3_S);
+    CHECK(ggml_get_type_traits_cpu(GGML_TYPE_Q2_K)->vec_dot_type == GGML_TYPE_Q8_K &&
+              ggml_get_type_traits_cpu(GGML_TYPE_IQ3_S)->vec_dot_type == GGML_TYPE_Q8_K,
+          "ggml: Q2_K / IQ3_S take Q8_K activations (act_q8_K)");
+    CHECK(ggml_get_type_traits_cpu(GGML_TYPE_MXFP4)->vec_dot_type == GGML_TYPE_Q8_0 &&
+              ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot_type == GGML_TYPE_Q8_0,
+          "ggml: MXFP4 / Q8_0 take Q8_0 activations");
+    CHECK(row_bytes(kTypeQ2_K, 256) == ggml_row_size(GGML_TYPE_Q2_K, 256) &&
+              row_bytes(kTypeIQ3_S, 256) == ggml_row_size(GGML_TYPE_IQ3_S, 256) &&
+              row_bytes(kTypeMXFP4, 256) == ggml_row_size(GGML_TYPE_MXFP4, 256),
+          "row_bytes == ggml_row_size");
+    rows_vs_ggml(kTypeQ2_K, "Q2_K", 768, 16);
+    rows_vs_ggml(kTypeQ2_K, "Q2_K", 4096, 4);
+    rows_vs_ggml(kTypeIQ3_S, "IQ3_S", 768, 16);
+    rows_vs_ggml(kTypeMXFP4, "MXFP4", 768, 16);
+    rows_vs_ggml(kTypeQ8_0, "Q8_0", 768, 16);
+    expert_vs_ggml(kTypeQ2_K, kTypeMXFP4, "Q2_K up / MXFP4 down");
+    expert_vs_ggml(kTypeMXFP4, kTypeQ2_K, "MXFP4 up / Q2_K down");
+    expert_vs_ggml(kTypeQ2_K, kTypeQ2_K, "Q2_K up / Q2_K down");
+    ggml_quantize_free();
+    std::printf("nemochonk_moe_ggml_test: %d checks, %d failed\n", g_checks, g_fail);
+    return g_fail ? 1 : 0;
+}
