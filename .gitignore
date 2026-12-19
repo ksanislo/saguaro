@@ -35,6 +35,7 @@ td.log
 # the downloaded models stay out; models/fake is source (the fake model of PLAN-p1-gpu-fake), so it is re-included
 /models/*
 !/models/fake/
+!/models/nemochonk/
 !/models/__init__.py
 /packs/
 /mtp/
