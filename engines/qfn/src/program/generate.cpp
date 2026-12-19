@@ -161,7 +161,6 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "strata/program/batch_read.hpp"
 #include "strata/program/batch_gate.hpp"
 #include "strata/program/slot_persist.hpp"
-#include "strata/program/slot_takeover.hpp"   // PLAN-slot-takeover-stall: the takeover's take-in budget + grow target
 #include "strata/program/session_opts.hpp"
 #include "strata/program/stage_cores.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -17718,41 +17717,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             in_lines.pop_front();
             return true;
         };
-        // ---- PLAN-slot-takeover-stall: a BGEN request's handoff into its batch slot, off the serve thread
-        // (SAGUARO_SLOT_TAKEOVER).  The save (the solo sessions -> host images) ran on the serve thread with the
-        // batch windows stopped for it (the 12-07 stall's "slot 4 takes 97054 tokens (copied in 2109.7 ms)");
-        // the restore (the images -> the slot's sessions) rides one worker thread per budget slot while the
-        // windows keep running, and the slot joins the batch - drafted if it drafts, active, its BADM - when
-        // its restore lands.  The queue is the burst's budget (plan item (c)): conversations returning after a
-        // restart take their slots one take-in at a time (SAGUARO_SLOT_TAKEOVER_BUDGET, default 1) instead of
-        // serialising the whole batch.  The job's images are plain host memory the worker reads and the slot's
-        // sessions it writes; the slot is marked reading meanwhile, so no window pads it and no settle, park or
-        // reclaim fits it until it lands.
-        struct TakeoverJob {
-            int slot = -1;
-            std::vector<int32_t> ids;
-            std::vector<ConvCheckpoint> cks;                 // per stage: the running state saved from the solo sessions
-            std::vector<strata::core::ConversationKv> kvs;   // per stage, QSA-state-major: the K/V images
-            size_t qsa_stride = 0;                           // the save side's qsa_alloc (the kvs' per-stage count)
-            strata::core::ConversationKv mtp_kv;             // batch_mtp: the solo drafter's K/V
-            std::string err;
-            std::string note;                                // the landing line's extra (what the fit/pre-grow did)
-            std::atomic<int> state{0};                       // 0 queued, 1 running, 2 landed, 3 failed
-            std::thread th;
-            Clock::time_point t0{};
-        };
-        std::vector<std::unique_ptr<TakeoverJob>> takeover_queue;   // the burst's waiting take-ins (FIFO)
-        std::vector<std::unique_ptr<TakeoverJob>> takeover_busy;    // the ones their worker runs (up to the budget)
-        std::atomic<bool> takeover_wake{false};   // a worker landed or a job was queued: the idle waits wake
-        const int takeover_budget = strata::program::slot_takeover::budget_from_env_text(
-            std::getenv("SAGUARO_SLOT_TAKEOVER_BUDGET"));
-        // a queued job holds its saved images until its restore lands: past the cap a handoff runs the serial
-        // copy instead of queueing (slot_takeover.hpp's rule; the burst's memory stays bounded)
-        // (PLAN-p3-delete-solo-session: the handoff that queued jobs - the old way's admission - is gone; the cap
-        //  is still read so the setting stays known; the takeover machinery left is a follow-up's to delete)
-        [[maybe_unused]] const int takeover_queue_cap = strata::program::slot_takeover::queue_cap_from_env_text(
-            std::getenv("SAGUARO_SLOT_TAKEOVER_QUEUE"));
-        auto takeover_pending = [&] { return !takeover_queue.empty() || !takeover_busy.empty(); };
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
         // the main sessions and the slot sessions of a stage live on the same device and are carved alike, so
         // a slot copy can go device to device (the same bytes into the same places as the checkpoint/K-V image
@@ -17838,19 +17802,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             return r;
         };
-        // ---- PLAN-slot-takeover-stall: SAGUARO_SLOT_TAKEOVER - the handoff of a finished prompt read into its
-        // --batch slot ran whole on the serve thread with the batch windows stopped for it (the 12-07 stall: a
-        // 97K read's slot took ~4 s - the slot's pinned host copy grown in steps while the read ran, the cards'
-        // expert caches giving one card at a time, the solo -> slot copy).  With the switch on the host copies
-        // grow in the background while the read runs (the read knows the final size), the cards give in
-        // parallel, and the copy into the slot rides a worker thread while the windows keep running - the slot
-        // joining the batch when its copy lands.  The same bytes are pinned, given and copied, only earlier and
-        // off the batch thread; the manager's card script (scratch/slot-takeover/run.sh) measures the gap before
-        // and after, and the switch stays OFF until that passes (the plan: default ON only if exact).
-        static const bool slot_takeover_on = [] {
-            const char* v = std::getenv("SAGUARO_SLOT_TAKEOVER");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
         // ---- SAGUARO_ELASTIC_SLOTS_GIVE: per card, the expert cache gives the slot budget whole chunks from the slots
         // just below its prompt loan when the slots need them, and takes them back when the slots let them go (kvg_ensure
         // and kvg_trim, for one stage's cache, its layers and its own residency table).  Only on a quiet card: no window
@@ -17866,7 +17817,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::string gpath;   // (SAGUARO_DEBUG_SLOT_GUARD) this give-way's name: the region's owner tag
         };
         std::vector<Give> gv;
-        // paul-kv-giveway-164k: the ROUTINE give's floor (a settle, a free-to-driver, the takeover's parallel give).
+        // paul-kv-giveway-164k: the ROUTINE give's floor (a settle, a free-to-driver).
         // An admission or a decoding slot's grow gives to the working minimum instead (floor 0: every evicted expert
         // computes from the RAM tier - slower, never refused; RULE-context-wins-over-caches: a refusal or a truncated
         // answer because a cache would not yield is a bug - Paul's P40 12-15: the 128-slot floor is what left a
@@ -18260,25 +18211,19 @@ vs.d_skip_usage = gs.d_skip_usage;
         });
         strata::program::vlen_loan::VisionLoan vloan(vbroker);
         // card k's cache gives its budget at least `need` chunks (fewer when it is at its floor); the card is quiet.
-        // PLAN-slot-takeover-stall (a): the body is split from the apply so several cards' bodies can run at once
-        // (give_parallel, one thread per card, after ONE apply_pending on the serve thread): `deferred` collects the
-        // evicted experts' prefetches instead of issuing them (the expert source recycles the buffers it hands out,
-        // one thread at a time - the serve thread issues them after the join); null: issued here, as every serial
-        // give did.  What the bodies share is per card only: their own cache, VMM range, residency rows and budget;
-        // the pending-swap apply and the prefetches are the two shared pieces, and both stay on the serve thread.
-        auto give_body = [&](size_t k, int64_t need, std::vector<int32_t>* deferred, int64_t floor) -> int64_t {
+        auto give_body = [&](size_t k, int64_t need, int64_t floor) -> int64_t {
             // p3-evict-experts: the body is strata::program::ExpertVramEvictable::give_chunks - this same mechanism
             // moved out of main() (the evictable(k) above wires it to this card's live state); the card's OnDevice
             // and the quiet device_sync stay here, as they were, and the give's lines are the class's, byte for byte.
             const strata::core::OnDevice on(gv[k].dev);
-            return evictable(k).give_chunks(need, deferred, floor);
+            return evictable(k).give_chunks(need, nullptr, floor);
         };
         // card k's cache gives its budget at least `need` chunks (fewer when it is at `floor`: the routine give stops
         // at give_floor, an admission or a decoding slot's grow to the working minimum 0 - paul-kv-giveway-164k).
         // The card is quiet.
         auto give = [&](size_t k, int64_t need, int64_t floor) -> int64_t {
             apply_pending(true);   // a swap still copying could write a slot given up here
-            return give_body(k, need, nullptr, floor);
+            return give_body(k, need, floor);
         };
         // Memory for the slots comes from VRAM nobody uses before an idle conversation rests or an expert leaves: a card
         // that holds all its experts can have gigabytes free.  What stays free: the reserve, 1 GiB for what is allocated
@@ -18340,51 +18285,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             u.resting = false;
             return true;
-        };
-        // PLAN-slot-takeover-stall (a): the cards' elastic gives in parallel (SAGUARO_SLOT_TAKEOVER), one thread
-        // per card - the 12-07 11:40 log ran them card by card on the serve thread (0.3-0.6 s each, ~1.5-2 s for
-        // four).  Called from the admission's fit for the slot it is fitting: each card that is short of budget
-        // chunks for its target gives its own cache's room, the cards' own state only (their cache, VMM range,
-        // residency rows, budget); the two shared pieces stay on this thread - one apply_pending before the
-        // threads (a swap still copying could write a slot given up here) and the evicted experts' prefetches
-        // after the join.  An over-give self-corrects (the settle takes the surplus back); an under-give costs
-        // nothing: the serial slot_fit that follows gives what is still short, as today.  The debug guard's
-        // crossing check is per handout and this runs beside no window: it keeps the serial path.
-        auto give_parallel = [&](int b, int64_t need_cells) {
-            if (!give_on || gv.size() < 2 || strata::core::slot_give_guard_on()) return;
-            const int64_t target = strata::core::slot_grow_target(need_cells, eslot_step, o.max_context);
-            std::vector<std::pair<size_t, int64_t>> needs;
-            for (size_t k = 0; k < gv.size() && k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& u = *bslot_ss[k][(size_t) b];
-                if (u.slot_cells < 0) continue;   // host copies only: no VRAM budget to give
-                const int64_t hc = strata::core::session_host_backed_cells(u);
-                if (need_cells <= u.slot_cells && (hc < 0 || need_cells <= hc)) continue;   // already backed
-                int64_t fr = 0;
-                strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
-                (void) fresh_room(k, strata::core::session_slot_need(u, target) - fr);
-                do {
-                    strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
-                } while (strata::core::session_slot_need(u, target) > fr && rest_one(k, b));
-                const int64_t need = strata::core::session_slot_need(u, target) - fr;
-                if (need > 0 && gv[k].lo > give_floor) needs.push_back({k, need});
-            }
-            if (needs.size() < 2) return;   // none, or one card: the serial slot_fit gives it
-            apply_pending(true);
-            std::vector<std::vector<int32_t>> deferred(needs.size());
-            std::vector<int64_t> given(needs.size(), 0);
-            std::vector<std::thread> th;
-            th.reserve(needs.size());
-            for (size_t t = 0; t < needs.size(); ++t)
-                th.emplace_back([&, t] { given[t] = give_body(needs[t].first, needs[t].second, &deferred[t], give_floor); });
-            for (auto& x : th) x.join();
-            int64_t total = 0;
-            for (size_t t = 0; t < needs.size(); ++t) {
-                total += given[t];
-                for (const int32_t i : deferred[t])
-                    srcp->prefetch((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
-            }
-            std::fprintf(stderr, "saguaro batch: SAGUARO_SLOT_TAKEOVER: slot %d's %zu cards' expert caches gave "
-                                 "%lld chunks in parallel\n", b, needs.size(), (long long) total);
         };
         // card k's cache takes up to `n` free budget chunks back and refills the slots they complete with its layers'
         // hottest experts the card does not hold; the card is quiet and nothing of its cache is lent
@@ -19529,9 +19429,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const strata::core::OnDevice on_k(eslot_dev(k));
                 if (strata::core::device_sync() != cudaSuccess) { e = "elastic slots: device sync failed"; return false; }
             }
-            // PLAN-slot-takeover-stall (a): the cards' gives in parallel before the serial fit (SAGUARO_SLOT_TAKEOVER):
-            // the fit that follows then finds the budget fed and gives nothing (or only what a card still lacks).
-            if (slot_takeover_on) give_parallel(b, upto + 1);
             // p3-grow-path step 2 (PLAN item 2): the admission runs through the claim book and the give-way
             // Broker.  The conversation is claimed (MEM-6: min(max_context, prompt + min(max_new,
             // answer_reserve))), then the Broker is grown for the claim's bytes per card AND host (F2) - it
@@ -21487,216 +21384,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             return ok;
         };
         slot_drop_save = [&](int b, const char* why) { persist_slot(b, false, {}, false, why); };
-        // ---- PLAN-slot-takeover-stall: the two halves of a handoff and the serve loop's beat that lands them.
-        // The save half runs on the serve thread with the device drained stage by stage (the syncs are the ones
-        // copy_to_slot took before each stage's save): the solo sessions' running states and K/V go into the
-        // job's host images.  Nothing else writes the solo sessions until the next request's handler runs (the
-        // loop takes lines in order), and a queued job's save is already done when its request's handler
-        // returned - the images are plain host memory the worker reads at its leisure.
-        [[maybe_unused]] auto takeover_save = [&](int b, const std::vector<int32_t>& ids, TakeoverJob& j, std::string& e) -> bool {
-            j.slot = b;
-            j.ids = ids;
-            j.t0 = Clock::now();
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
-                const strata::core::OnDevice on_k(eslot_dev(k));
-                if (strata::core::device_sync() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-                if (k == 0) j.qsa_stride = (size_t) from.qsa_alloc;   // the sessions are carved alike (as copy_to_slot assumes)
-                ConvCheckpoint ck;
-                ck.ids = ids;
-                if (!strata::core::conversation_checkpoint_save(ck, from, g, e)) return false;
-                j.cks.push_back(std::move(ck));
-                for (int64_t q = 0; q < from.qsa_alloc; ++q) {
-                    strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + q], g,
-                                                            (int64_t) ids.size(), true, e))
-                        return false;
-                    j.kvs.push_back(std::move(img));
-                }
-            }
-            if (batch_mtp) {
-                const strata::core::OnDevice on_mtp(mtp.device());
-                std::string e2;
-                if (!mtp.idle(e2)) { e = e2; return false; }
-                if (!mtp_pass_idle(e2)) { e = e2; return false; }
-                if (!strata::core::conversation_kv_save(j.mtp_kv, mtp.kv_state(), draft_geometry,
-                                                        (int64_t) ids.size(), false, e))
-                    return false;
-            }
-            return true;
-        };
-        // The restore half: the job's images into the slot's sessions - the worker thread's body (under its
-        // ConvSyncScope with the empty list: the syncs inside wait on this thread's copy streams only - the
-        // slot is quiescent for it, reading, and its zero-fill and fit landed before the save ran) and the
-        // loop's end (no scope: the device is idle there, the syncs stay whole).  The same calls copy_to_slot
-        // made, in the same order, minus the syncs the drained device made free.
-        auto takeover_restore = [&](TakeoverJob& j) -> bool {
-            const int64_t upto = (int64_t) j.ids.size();
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& to = *bslot_ss[k][(size_t) j.slot];
-                const strata::core::OnDevice on_k(eslot_dev(k));
-                if (!strata::core::conversation_checkpoint_restore(j.cks[k], to, g, j.err)) return false;
-                for (size_t q = 0; q < j.qsa_stride && q < (size_t) to.qsa_alloc; ++q) {
-                    if (!strata::core::conversation_kv_restore(j.kvs[k * j.qsa_stride + q],
-                            to.qsa_states[to.qsa_ord0 + (int64_t) q], g, upto, true, j.err))
-                        return false;
-                }
-            }
-            if (batch_mtp) {
-                const strata::core::OnDevice on_mtp(slot_mtp[(size_t) j.slot]->device());
-                std::string e;
-                if (!slot_mtp[(size_t) j.slot]->idle(e) || !mtp_pass_idle(e) ||
-                    !strata::core::conversation_kv_restore(j.mtp_kv, slot_mtp[(size_t) j.slot]->kv_state(),
-                                                            draft_geometry, upto, false, j.err))
-                    return false;
-                slot_mtp[(size_t) j.slot]->set_prompt_len(upto);
-            }
-            // The residency refreshes the restores queued ride this thread's private streams (one per device,
-            // stream-ordered after the pool copies they follow): wait for them here, per device, before the
-            // slot can go active and a window read the rings - the serial path's device syncs after each
-            // stage's copy did exactly this wait (whole-device; these are the streams' own).
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                const strata::core::OnDevice on_k(eslot_dev(k));
-                if (strata::core::conversation_detail::copy_stream_done() != cudaSuccess) {
-                    j.err = "the restore's copy stream failed";
-                    return false;
-                }
-            }
-            if (batch_mtp) {
-                const strata::core::OnDevice on_mtp(slot_mtp[(size_t) j.slot]->device());
-                if (strata::core::conversation_detail::copy_stream_done() != cudaSuccess) {
-                    j.err = "the restore's copy stream failed";
-                    return false;
-                }
-            }
-            return true;
-        };
-        // A landed take-in: the slot joins the batch - its drafter's first proposal (the slot's K/V is in place
-        // now), active, its BADM.  A failed restore leaves the slot as it was found (nothing active, nothing
-        // kept) and answers BADM 0, as the serial path's failed copy does - the request's DONE already carried
-        // its first token; the server reads the 0 and the request is done.  false: the drafter's admission
-        // failed, as the serial path's does (the engine ends).
-        auto takeover_land = [&](TakeoverJob& j) -> bool {
-            const int b = j.slot;
-            BSlot& sl = bs[(size_t) b];
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - j.t0).count();
-            if (j.state.load(std::memory_order_acquire) != 2) {
-                std::fprintf(stderr, "saguaro serve: batch admission failed: %s\n", j.err.c_str());
-                sl = BSlot{};
-                sl.cached = false;
-                strata::platform::protocol_printf("BADM %d 0\n", b);
-                return true;
-            }
-            if (batch_mtp) {
-                std::string e;
-                if (!slot_mtp[(size_t) b]->draft_first(1, ver.final_R_all(), sl.x, sl.p - 1, sl.draft.data(), e,
-                                                       nullptr, 0.0f, &sl.n_draft)) {
-                    std::fprintf(stderr, "saguaro batch: MTP admission for slot %d failed: %s\n", b, e.c_str());
-                    return false;
-                }
-                sl.draft_ready = true;
-            }
-            sl.reading = false;
-            // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
-            stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
-            sl.active = true;
-            std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens (copied in %.1f ms, the restore on its "
-                                 "own thread)%s\n", b, (long long) j.ids.size(), ms, j.note.c_str());
-            std::fflush(stderr);
-            strata::platform::protocol_printf("BADM %d 1\n", b);
-            return true;
-        };
-        // The serve loop's takeover beat (every pass, and at the loop's end): land the workers that are done
-        // (join, then the landing above), start the queued take-ins up to the budget (one worker each - the
-        // burst's budget, plan item (c)), and at the end finish whatever is left: join the running, then the
-        // queued ones' restores on this thread - so no handoff rides a thread past the loop.  false: a landing
-        // failed the way the serial path's MTP admission failure does.
-        auto takeover_tick = [&](bool ending) -> bool {
-            // (this pass acts on whatever woke us: a worker landing or a job queued DURING the pass sets the flag
-            // again, and the next wait sees it - clearing here instead of at the end keeps the idle waits from
-            // spinning on a queued job the budget cannot start yet)
-            takeover_wake.store(false, std::memory_order_release);
-            auto launch = [&](std::unique_ptr<TakeoverJob>& j) {
-                j->state.store(1, std::memory_order_release);
-                j->th = std::thread([&, jp = j.get()] {
-                    bool ok = false;
-#if !defined(_WIN32)
-                    // (as the concurrent reader's threads: to the aux set while the pool places threads, else off
-                    // the host thread's core - the restore's host copies do not share the pump's core)
-                    strata::aux_cpus::pin_current_thread();
-                    if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
-#endif
-                    {
-                        // the restore's syncs wait on this thread's copy streams only (the slot is quiescent
-                        // for it): the empty stream list is all there is to wait for
-                        ConvStreams streams;
-                        ConvSyncScope scope(true, &streams);
-                        try {
-                            ok = takeover_restore(*jp);
-                        } catch (const std::exception& x) {
-                            jp->err = std::string("the slot restore failed: ") + x.what();
-                            ok = false;
-                        } catch (...) {
-                            jp->err = "the slot restore failed";
-                            ok = false;
-                        }
-                    }
-                    jp->state.store(ok ? 2 : 3, std::memory_order_release);
-                    takeover_wake.store(true, std::memory_order_release);
-                    { std::lock_guard<std::mutex> lk(in_mu); }   // (the idle waits may be waiting on in_cv)
-                    in_cv.notify_all();
-                });
-            };
-            for (auto it = takeover_busy.begin(); it != takeover_busy.end();) {
-                TakeoverJob& j = **it;
-                if (j.state.load(std::memory_order_acquire) == 1 && !ending) { ++it; continue; }
-                if (j.th.joinable()) j.th.join();
-                const bool ok = takeover_land(j);
-                it = takeover_busy.erase(it);
-                if (!ok) return false;
-            }
-            // the burst's budget (the pure policy, slot_takeover.hpp): as many queued take-ins as the
-            // budget's room start now, the rest wait for a worker to land.  Never at the loop's end
-            // (ending): the block below runs every queued job on this thread and lands it, so no worker
-            // outlives the tick - a launched job would ride past the exit save and teardown, its BADM
-            // never answered (the guard would join it only after VramLive::stop and the exit save ran).
-            if (!ending) {
-                for (int s = strata::program::slot_takeover::take_ins_to_start((int) takeover_queue.size(),
-                                                                               (int) takeover_busy.size(),
-                                                                               takeover_budget);
-                     s > 0; --s) {
-                    takeover_busy.push_back(std::move(takeover_queue.front()));
-                    takeover_queue.erase(takeover_queue.begin());
-                    launch(takeover_busy.back());
-                }
-            }
-            if (ending) {   // the loop's end: the queued ones' restores run here (the device is idle, no worker)
-                while (!takeover_queue.empty()) {
-                    TakeoverJob& j = *takeover_queue.front();
-                    j.state.store(1, std::memory_order_release);
-                    const bool ok = takeover_restore(j);
-                    j.state.store(ok ? 2 : 3, std::memory_order_release);
-                    const bool landed = takeover_land(j);
-                    takeover_queue.erase(takeover_queue.begin());
-                    if (!landed) return false;
-                }
-            }
-            return true;
-        };
-        // The job vectors' destructor guard: a `return 1` on an error path ends the engine with a take-in maybe
-        // still riding a worker - the workers are joined here, before the vectors they point into are destroyed
-        // (the queued jobs' restores are dropped: the engine is ending, their slots never joined).  On the
-        // loop's normal end the teardown's takeover_tick(true) has joined everything and this is a no-op.
-        struct TakeoverGuard {
-            std::vector<std::unique_ptr<TakeoverJob>>* queue;
-            std::vector<std::unique_ptr<TakeoverJob>>* busy;
-            ~TakeoverGuard() {
-                for (auto& j : *busy)
-                    if (j->th.joinable()) j->th.join();
-                busy->clear();
-                queue->clear();
-            }
-        } takeover_guard{&takeover_queue, &takeover_busy};
         if (!o.session_dir.empty() && o.session_dir_gib == 0) {
             // --session-dir-gib 0: off - the folder is not opened, nothing is written at turns, evictions or exit
             std::fprintf(stderr, "saguaro serve: session saves off (--session-dir-gib 0): conversations live in RAM "
@@ -26414,7 +26101,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // mid-flight since paul-kv-giveway-164k; the relief's quiet gate was the last path that refused
                     // while a cache held - Paul's P40: a 180268-token read died here with a second conversation
                     // decoding, the card's expert cache never asked).  Any other thread: the budget's spare, as
-                    // before.  The routine gives (the settles, the takeover, the floor checks) keep the quiet gate
+                    // before.  The routine gives (the settles, the floor checks) keep the quiet gate
                     // and give_floor - they are not a conversation's backing.
                     return (uint64_t) free_to_driver(k, (int64_t) ((bytes + G - 1) / G), quiet, mine) * G;
                 }
@@ -26432,10 +26119,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             line_drain_ms = 0.0;
             vlen_consume();   // review 4: a lend / reclaim the stdin reader took off stdin is pending state from here
             vover_consume();   // (p3-vision-loan-engine step 2: a VOVER the reader took is absorbed here)
-            // PLAN-slot-takeover-stall: the takeover beat - a take-in whose restore is done lands here (its BADM,
-            // the slot active), the queued ones start up to the budget - so a handoff never waits behind this
-            // pass's line handling and the batch keeps decoding through it.
-            if (slot_takeover_on && !takeover_tick(false)) return 1;
             bool adm_direct = false;   // SAGUARO_SLOT_ADMIT: this BGEN is read beside the slots (adm_run)
             park_busy = false;   // (a request that ended early left it set)
             if (xc_verify_on && !in_prompt_read && lazy_fly.empty()) {   // (debug: at most twice a second)
@@ -26521,17 +26204,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bool got = false;    // second while no line comes, and at every line; the parked conversations too
                 for (;;) {
                     if (!eidle_tick()) return 1;
-                    // PLAN-slot-takeover-stall: a take-in riding a worker lands here too (its BADM, the slot
-                    // active) while no slot decodes and no line comes
-                    if (slot_takeover_on && !takeover_tick(false)) return 1;
                     park_tick();
                     turn_tick();
                     kv_verify_tick();
                     {
                         std::unique_lock<std::mutex> lk(in_mu);
                         in_cv.wait_for(lk, std::chrono::seconds(1), [&] {
-                            return !in_lines.empty() || in_eof || in_shared->vlen_cmd.load(std::memory_order_acquire) != 0 ||
-                                   takeover_wake.load(std::memory_order_acquire);   // (a take-in landed or was queued)
+                            return !in_lines.empty() || in_eof || in_shared->vlen_cmd.load(std::memory_order_acquire) != 0;
                         });
                         if (!in_lines.empty()) {
                             line = std::move(in_lines.front());
@@ -26542,26 +26221,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 }
                 if (!got) break;
-                adm_direct = adm_take(line);
-            } else if (slot_takeover_on && takeover_pending()) {
-                // PLAN-slot-takeover-stall: a take-in rides a worker while no slot decodes and nothing else waits
-                // here (no elastic idle, no conversation cache, no give): the wait wakes when it lands (the
-                // worker notifies), the beat above lands it (its BADM), and the loop goes on waiting - an engine
-                // that blocked here with a BADM owed would hold the server's next line forever.
-                bool got = false;
-                {
-                    std::unique_lock<std::mutex> lk(in_mu);
-                    in_cv.wait_for(lk, std::chrono::milliseconds(200), [&] {
-                        return !in_lines.empty() || in_eof || takeover_wake.load(std::memory_order_acquire);
-                    });
-                    if (!in_lines.empty()) {
-                        line = std::move(in_lines.front());
-                        in_lines.pop_front();
-                        got = true;
-                    }
-                }
-                if (!got && in_eof) break;
-                if (!got) continue;
                 adm_direct = adm_take(line);
             } else if (!next_line(line)) {
                 break;
@@ -28700,53 +28359,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the request ends with `YIELDED <slot> <tokens>` + DONE cancel, and the server sends it again later: it
             // continues from the slot with the same chunks.  #656's cooperative preemption, with a slot as the park.
             int64_t req_chunk = 0, req_chunk_len = 0;   // the DONE line's chunk=: the longest batched segment's first chunk
-            // PLAN-slot-takeover-stall: the admit slot's pinned host copies grow in the background while this
-            // request's read runs (slot_takeover_on, started below before the cuts): the handoff's fit finds them
-            // already backed instead of growing them here with the other slots waiting.  The slot is this request's
-            // alone meanwhile (elastic_idle, ram_reclaim and the admissions' drop loops all skip it); the
-            // thread is joined before anything else fits the slot - the handoff, a BYIELD's give-way - and on every
-            // way out of this request (the destructor, at the request's scope end).  A grow is a pin: pieces mode
-            // registers new pieces (no device wait), prefix mode re-registers the prefix (its own device sync, as
-            // the read's own ahead-fits already do beside the windows).  The slice keeps each g_host_mu hold short
-            // so the read's own fits are not kept waiting behind a whole conversation's pinning.
-            struct SlotPregrow {
-                std::atomic<bool> stop{false};
-                std::thread th;
-                int slot = -1;
-                ~SlotPregrow() { finish(); }
-                SlotPregrow() = default;
-                SlotPregrow(const SlotPregrow&) = delete;
-                SlotPregrow& operator=(const SlotPregrow&) = delete;
-                void finish() {
-                    stop.store(true, std::memory_order_release);
-                    if (th.joinable()) th.join();
-                    th = std::thread();
-                }
-            };
-            SlotPregrow slot_pregrow;
-            [[maybe_unused]] auto slot_pregrow_start = [&](int b, int64_t target_cells) {   // (its caller, the admit slot's, is gone)
-                if (slot_pregrow.slot >= 0 || b < 0 || target_cells <= 0) return;
-                slot_pregrow.slot = b;
-                slot_pregrow.stop.store(false, std::memory_order_release);
-                slot_pregrow.th = std::thread([&, b, target_cells] {
-                    const int64_t slice = std::max<int64_t>(eslot_step / 2, 1024);
-                    while (!slot_pregrow.stop.load(std::memory_order_acquire)) {
-                        bool done = true;
-                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                            strata::core::SessionState& u = *bslot_ss[k][(size_t) b];
-                            if (!strata::core::session_host_elastic(u)) continue;
-                            const int64_t hc = strata::core::session_host_backed_cells(u);
-                            if (hc < 0 || hc >= target_cells) continue;   // pinned whole, or far enough already
-                            done = false;
-                            const int64_t next = std::min(target_cells, hc + slice);
-                            const strata::core::OnDevice on_k(eslot_dev(k));
-                            if (!strata::core::session_host_fit(u, next)) { done = true; break; }
-                        }
-                        if (done) break;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    }
-                });
-            };
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
@@ -31158,10 +30770,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                 helper_bytes_before = bytes;
             }
         }
-        // PLAN-slot-takeover-stall: the loop's end - every take-in lands here (the running workers joined, the
-        // queued ones' restores run on this thread), so no slot is left reading, every BADM is answered, and the
-        // exit save below sees the slots as they are.
-        if (slot_takeover_on && !takeover_tick(true)) return 1;
         // 1.2.4-pre: the VramLive beat reads the caches / arena / slot pools the teardown below frees - stop it first.
         strata::program::VramLive::stop();
         // p3-foreign-pressure: the `pressure` thread samples the cards and the Ledger the teardown frees - stop

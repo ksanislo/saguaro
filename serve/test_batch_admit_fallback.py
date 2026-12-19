@@ -42,7 +42,6 @@ if str(ROOT) not in sys.path:
 
 from serve import qfn_engine as QE
 from serve.qfn_engine import EngineOutOfRam, EngineOutOfVram
-from tools import engine_lines
 
 FAKE = r'''import sys, time
 args = sys.argv[1:]
@@ -405,19 +404,22 @@ class SeveralWithoutRoom(unittest.TestCase):
 
 
 class EngineSpeaksIt(unittest.TestCase):
-    """The engine half.  PLAN-p3-delete-solo-session: the old way's admission (a read in the main context, copied
-    into the slot, its refusal marked on a BADM line) is gone - every admission reads into its slot, where a memory
-    shortfall waits or gives way (SCHED-2, D-001) and is never a refusal.  The engine prints no BADM any more; the
-    driver's BADM branch above stays for the protocol, with nothing that speaks it."""
+    """The engine half.  PLAN-takeover-dead-code: the SAGUARO_SLOT_TAKEOVER machinery is gone - its landing
+    (takeover_land) carried the engine's only standalone BADM lines, so the engine answers no request with a
+    BADM any more.  A BGEN the slots cannot take is refused (ERR BGEN:); a memory shortfall waits or gives way
+    in the slot (SCHED-2, D-001), never a BADM."""
 
     def test_the_engine_speaks_no_badm(self):
-        """(the takeover's landing still prints one, but nothing queues a takeover job since the old way's
-        admission went: dead code left for its own follow-up - the only BADM lines are inside it)"""
+        """(PLAN-takeover-dead-code: the takeover - TakeoverJob, its queue/worker, takeover_land and its two
+        BADM prints, slot_pregrow - and the SAGUARO_SLOT_TAKEOVER settings are deleted; the engine carries
+        none of it and prints no standalone BADM line.)"""
         src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
         self.assertNotIn("adm_ram = err.rfind(", src)
-        land = engine_lines.between(src, "auto takeover_land = [&](TakeoverJob& j) -> bool {", "return true;\n        };")
-        self.assertEqual(src.count('protocol_printf("BADM '), land.count('protocol_printf("BADM '))
+        self.assertNotIn("TakeoverJob", src)
         self.assertNotIn("takeover_queue.push_back", src)
+        self.assertNotIn("auto takeover_land", src)
+        self.assertNotIn("SAGUARO_SLOT_TAKEOVER", src)
+        self.assertEqual(src.count('protocol_printf("BADM '), 0)
 
 
 class SetupOneCardCheck(unittest.TestCase):
