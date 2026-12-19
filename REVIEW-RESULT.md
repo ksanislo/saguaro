@@ -1,210 +1,175 @@
 VERDICT: MERGE-WITH-NITS
 
-# REVIEW-RESULT - int-p3d (P3 wave D integration: pause-engine + mem-thread-pregrow onto int-p3c)
+# REVIEW-RESULT - nc-n0-1 third review (NemoChonk N0.1: reference + fixtures; after the real-weight goldens)
 
-Read-only review of `git diff de328141d30e6fe4bd98ced403a13802562dfa59..HEAD` (13 files, +2668/-247)
-against PLAN-int-p3d.md and REPORT-int-p3d.md. First-parent chain verified: base `de328141` (int-p3c)
--> pause merge `7c045390c2` (tip `5b194aeeb2`) -> nit folds `24047fae9f` (M1), `39e262f943` (L1),
-`930f83fa1c` (N1) -> pregrow merge `404edc015d` (tip `be862213df`) -> nit fold `75b8fef0ef` (I7) ->
-report commit `734af32f4f`. Every commit the report cites exists. No attribution trailers
-(Co-Authored-By / Claude-Session / Assisted-by) anywhere in the range (verified over all commits, not
-just the first-parent chain). Working tree clean at review time.
+Read-only review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` (9 commits, 21 files,
++3203/-199) against PLAN-nc-n0-1.md, REPORT-nc-n0-1.md, FIX-REPORT.md and the refs the plan names
+(ref/PLAN-nemochonk.md, ref/DECISIONS-ken-nemochonk.md, ref/DECISIONS.md D-043). Chain: base
+`16db01c3af` (int-p3d) -> work `396c16040b` -> report `2a3216bac1` -> manager-side gguf.py reader fix
+`cd37ab45c0` -> review 1 `401b112c10` -> N1 CMake fix `bec076246d` -> FIX-REPORT `21f659fdae` ->
+review 2 `d3d4be4542` (FIX-FIRST on F1) -> real-weight parity work `4e1a8078cb` -> report update
+`321ac9aacb` (HEAD). Author Ken Sanislo on all nine; no attribution trailers over the range (git
+trailers empty); no upstream (no push); working tree clean at review time. This review re-verified
+the load-bearing claims first-hand at this HEAD; the parts unchanged since review 2 were spot-checked
+rather than re-audited line by line, and that is disclosed below.
 
 ## Verdict
 
-MERGE-WITH-NITS. Both branches merged in the plan's order, one merge each; the nits of both branch
-reviews are folded as separate commits; the re-scope (handler lands, call-site rewiring does not) is
-executed exactly as the plan says and verified at the merge's diff; the build, ctest, serve suite and
-tools suite the plan names were re-run by this review on the final tree and reproduce the report's
-figures exactly; feature-OFF is byte-identical by construction (0-line diffs on every engine TU and
-all of serve/, the new headers included by their tests only, CMake adds test targets under
-MAYA_BUILD_TESTS only); `serve/qfn_engine.py` and `engines/qfn/serve/server.py` are 0-line diffs from
-the base, so the generated-file rule is trivially satisfied and no generator run was owed. The
-findings are nits and one disclosed plan-vs-brief deviation for the manager's call; nothing blocks.
+MERGE-WITH-NITS. The one FIX-FIRST driver of review 2 - F1, the real-weight slice goldens - is
+resolved: the goldens were built and the results are documented (REPORT-nc-n0-1.md:39-117: the
+ggml-org MXFP4 file with Q8_0 dense, blocks 0-6, 512 and 3072 tokens, every seam within the plan's
+NC BAR of rel <= ~1.5e-2, unexplained pick flips 0 everywhere), and the plan's own binding NC BAR
+(PLAN-nc-n0-1.md:24-27, 12-18, "from nc-n0-1's real-weight goldens") now places those goldens
+explicitly OUT of git ("Goldens (not in git): /opt/llm/models/.../nano-b0-6-t{512,3072}-v2*.ncg")
+and defines the pass bar the report meets - so the "commit the goldens" demand of review 2 is
+superseded by the plan itself. The harness code in `4e1a8078cb` is exactly what the F1 narrative
+describes (the Q8_0 activation SIMD rounding, the ggml-cpu op order, the forced picks, the router
+check), the tiny fixtures regenerated with it reproduce byte-identically here, and every named test
+module passes at this HEAD, CPU-only. Two nits remain, both documentation-level: a code comment
+overstates what the NEON quantizer does (N1), and a stale report paragraph keeps the superseded
+publication label and the "Not run" status (N2). No correctness bug found; feature OFF unchanged by
+construction; no test weakened; D-043 and CFG-2 clean.
 
 ## Findings by severity
 
-**MEDIUM: none.** No correctness bug found. The load-bearing mechanisms were read line by line:
+**N1 (nit, code comments + report prose): the Q8_0 activation comments claim x86 AND NEON both use
+`id = 127/amax`; only x86 does.** Verified against the pinned llama.cpp 3ea58b12 checkout in
+scratch/ (clean, at 3ea58b123): x86 computes `d = maxScalar/127`, `id = 127/maxScalar`, rounds with
+`_MM_ROUND_NEAREST` (ties to even) - ggml/src/ggml-cpu/arch/x86/quants.c:331-343, exactly what
+tools/nemochonk/gguf.py:224-234 (`q8_0_act`, `np.rint` = ties-to-even, `dh == 0` zeroes the block)
+and models/nemochonk/ref/fixture.hpp:89-96 (`std::nearbyint`, default FE_TONEAREST) implement. But
+the NEON path computes `d = amax/127` then `id = 1.0f/d` - the reciprocal of the fp32-rounded scale
+(ggml/src/ggml-cpu/arch/arm/quants.c:65-66) - which can differ from `127/amax` by 1 ulp; the
+rounding mode does match (`vcvtnq_s32_f32`, :72). Affected prose: gguf.py:225, fixture.hpp:88,
+REPORT-nc-n0-1.md:47 ("the NEON one too"). No effect on the goldens - this box and mangonel are
+x86 (the report's runs are AVX+F16C x86) and the NC BAR's own wording (PLAN-nc-n0-1.md:27) pins the
+x86 rule - but on an ARM host the ref could disagree with llama.cpp by a 1-ulp id and flip q8_0
+ties (~1e-3 downstream, still inside the mx bar). Comment-only fix; worth doing before any N0 job
+runs on ARM.
 
-- `runtime/mem/include/saguaro/mem/mem_worker.hpp` - one mutex (`mu_`), never nested: the handler runs
-  OUTSIDE it (mem_worker.hpp:274-275), `post()` drops+counts on a full queue instead of blocking
-  (:193-206), `drain()` is non-blocking (:210-219), `stop()` sets the flag under the lock then joins,
-  and `run()`'s wait predicate (`stopping_ || !queue_.empty()`, :266) drains posted jobs before
-  exiting (:267-270) - the documented "stop() drains then joins" contract holds. One worker thread,
-  joined in `stop()`/dtor. No I/O in the worker or the gate, so no stdout interleaving hazard.
-- `runtime/mem/include/saguaro/mem/pregrow_wiring.hpp` - the PREFIX refusal (grain == 0, :100-107) is
-  the ARCH 2.3 safety rule enforced in production and pinned by a test the branch reviews
-  mutation-checked twice; member order (worker_ declared last, :130-132) plus the explicit
-  `~PregrowWiring() { worker_.stop(); }` (:72) guarantee the worker is stopped and joined before the
-  hook and the arena reference die. The handler calls `HostArena::ensure_ahead` while holding NO
-  worker lock, so no cross-lock nesting exists in this merge (the `g_host_mu -> mu_` order belongs to
-  the call-site landing, which is p3-pregrow-wiring's).
-- `engines/qfn/src/program/pause_path.hpp` - the M1 fold is right and matches the review's own
-  prescription: `run_boundary()` re-runs `pick_victim`/`deadlock_break` against the CURRENT table for
-  the grower that triggered the pick (`revalidate_pending()`, :391-409, with `Pending::grower`
-  :380-381) and drops the pending pick when it no longer fires (:258-262); `on_wait()`'s kHold arm
-  clears both `pending_` and `pending_break_` (:230-231), the re-fired break refreshes
-  `pending_break_` so the sched.deadlock_break line carries current sizes (:402-406), and the
-  ended-victim drop clears both (:253-257). The re-validation's semantics match displace.hpp's actual
-  contracts (pick_victim returns nullopt when the grower left the table; deadlock_break requires every
-  grower blocked - verified against runtime/sched/include/saguaro/sched/displace.hpp:87-101, :130+).
-  `resume_next()` picks the oldest paused record, gates on the room hook, restores into the SAME slot
-  (Q8), stamps the grace, and erases exactly the resumed record (:307-328); `rank_order`'s comparator
-  falls through the resumed_at tie to admission order then id - deterministic (:339-348). No locks, no
-  threads, hooks synchronous on the caller's thread.
+**N2 (nit, report): REPORT-nc-n0-1.md:32-37 is stale and contradicts the F1 section below it.**
+It still opens "Not run: real-weight slice goldens - no NemoChonk GGUF on the box" and instructs
+"put the ggml-org MXFP4+BF16 GGUF (59.90 GB) on NVMe; goldens.py slice --blocks 7 --mtp" - while
+REPORT:39-117 records that the run happened, on the ggml-org file whose dense is Q8_0 (REPORT:41,
+matching the plan's MANAGER NOTE, PLAN-nc-n0-1.md:19-22), and the slice actually committed is the
+7-block no-MTP one (REPORT:42, :107), so the `--mtp` flag in the old command line was not used
+either. The "MXFP4+BF16 (59.90 GB)" label is the very one review 2 flagged as load-bearing; the F1
+section resolves it de facto, but a reader going top-down - or a future job reusing the disclosed
+command line - gets the wrong file shape, the wrong size and the wrong status. Report-only: mark
+the paragraph superseded or drop it.
 
-**LOW / NITS (none blocking, no fold demanded of this run):**
+**INFO:**
 
-- **N1 (the manager's call, disclosed by the report as its open question 1): REPORT-int-p3d.md is
-  TRACKED although PLAN-int-p3d.md says "REPORT-int-p3d.md untracked."** The run followed the coder's
-  own run brief (write + commit, the int-p3b/p3c precedent) and committed it `git add -f`
-  (`734af32f4f`; shared exclude line 1787), disclosing the plan-vs-brief tension. The precedent is
-  real: REPORT-int-14b/p3a/p3b/p3c.md are all tracked (they are test_repo_tidy's flagged pre-existing
-  category - the flag list shifted by exactly one name, REPORT-int-p3d.md, as the report says). This
-  review reads the run brief as the manager's more specific, operative instruction for the run, and
-  the report's work as delivered and honest either way - so it is a disclosed deviation for the
-  manager to bless or reverse, not a skipped required item. If the manager wants the plan's letter,
-  dropping the file from the index is one commit.
-- **N2 (finisher's awareness, carried): a benign no-op chunk ensure reads as a refusal in the
-  Completion.** `pregrow_wiring.hpp:109-115`: `added == 0` (already a chunk past the watermark, or
-  dedicated mode) returns `ok=false`, which is indistinguishable from a real refusal to any consumer
-  of the completion. Documented in the code and pinned by mem_worker_test's shape; harmless under the
-  drain contract (the step's growth check reads the arena's state, never this figure) - but
-  p3-pregrow-wiring's wiring must not treat a chunk completion's `ok=false` as "retry". Not a defect
-  in this merge (nothing consumes completions yet; the glue is unwired by the plan's design).
-- **N3 (cosmetic, pre-existing): `engines/qfn/src/program/grow_path.hpp` still ends without a trailing
-  newline** (verified: the base `de328141` lacks it too; the +28 diff inherits it). The branch's I7
-  fold fixed the identical nit in `src/gpu/fake/compat/cuda_runtime.h` but not here; not worth a
-  commit of its own, noted for the finisher's pass.
+- **I1. The golden files themselves sit outside the worktree and could not be re-hashed here.** The
+  plan's NC BAR places them at /opt/llm/models/... ("not in git", PLAN-nc-n0-1.md:27) and this
+  review is barred from any path outside the worktree, so the eight files and their sha256s
+  (REPORT:105-117) are accepted on three legs: the plan's own binding citation of the exact file
+  names; the report's sha256 list + re-make commands; and the fact that the code in `4e1a8078cb`
+  (forced picks goldens.py:198-221, pick_flips :129-141, router_check :181-195, q8_0_act, the
+  ffn_moe_probs records) is precisely what the F1 narrative says produced the numbers - none of it
+  is reachable without those runs. A manager with box access can verify with one sha256sum.
+- **I2. Not re-run (not plan-named):** the full tools suite (REPORT:29-30, "3204: 4F + 2E, within
+  the base's known set") and check_env_ban. The two plan-named modules were re-run (below), plus
+  the byte-identical fixture regeneration, which is the check that subsumes the fixture risk.
+- **I3. tools/qwen4 exists in the base tree** (D-043's forbidden list names it): pre-existing on
+  int-p3d, zero commits touch it in this range, and the new code references nothing under it
+  (grep clean over tools/nemochonk + models/nemochonk). Provenance of everything new: llama.cpp
+  3ea58b12 (MIT; the scratch/ checkout is clean at the pinned commit) + this repo's own
+  maya/artifact/gguf_reader.hpp (pre-existing, 0-line diff) + our own numpy/C++ - D-043 compliant.
 
-**INFO (carried from the report, verified consistent):**
+**Fixed / resolved since review 2:**
 
-- The fake compat surface (`src/gpu/fake/compat/cuda_runtime.h` +157, `src/gpu/fake/gpu_fake.hpp` +3)
-  is kept although it exists to enable the call-site rewiring the plan routed out. Verified inert:
-  purely additive names, the fake's answers documented per name, the CUDA/HIP/Metal builds never see
-  the file, no fake test links the engine's TUs, and p3-pregrow-wiring (cut from the same tip) needs
-  it for its compile checks. The report's open question 2 stands for the manager; this review finds
-  the keep defensible.
-- The pregrow review's M1 (the call-site landing's disposition) is answered by PLAN-int-p3d's own
-  re-scope, executed by the merge's resolution: `git diff 404edc015d^1 404edc015d` is exactly the
-  handler's files (9 files, +1398/-8) - NO layer.cpp/layer.hpp, no engine TU; and the full-range diff
-  shows 0 lines on `engines/qfn/src/core/layer.cpp`, `engines/qfn/include/strata/core/layer.hpp`,
-  `generate.cpp`, `session.cpp`. int-p3c's host_arena() rework and foreign-pressure's set_pin_paused
-  stand untouched.
-- The interrupted predecessor's artifacts (MERGE-STATUS.md, .merge-rc) are gone from disk and the
-  index; their content is recorded in the report. The pause merge's one-line message was not amended -
-  correct (the history stands).
-- REVIEW-RESULT.md's departure from the tree at the pause merge (the int-p3c pattern had kept
-  --ours): the report's open question 3; the shared exclude's line 42 and the house rule support the
-  deletion, the branch review records live in git history (`5b194aeeb2`, `be862213df` - both verified
-  present). Manager's call either way.
+- **F1 (the FIX-FIRST driver) - RESOLVED.** The real-weight slice goldens exist per REPORT:39-117
+  and the plan's NC BAR; the numbers meet the NC BAR (512: worst logits 0.012, every MoE/DSA pick
+  seam 0 with near-tie flips 31/27/41 all explained, router 0; 3072: worst logits 0.012,
+  ffn_moe_probs-5 0.011, indexer_top_k-3 0 with 942 explained flips, unexplained 0 everywhere),
+  and the pass rule review 2 demanded ("compare on llama.cpp's picks, near-tie rule, never exact
+  set equality") is the rule the code now implements and the plan now mandates
+  (PLAN-nc-n0-1.md:24-27). See I1 for the one unverifiable leg.
+- **N1 of review 2 (CMake WARNING) - stands fixed**, models/nemochonk/CMakeLists.txt:19-20, the
+  else+WARNING mirroring the expert-parity pattern; both family tests registered and passing here.
+- **N2 of review 2 (params.json constants) - unchanged**, still out of N0.1's scope as accepted:
+  no params.json in the worktree, the plan's model facts pin 16/3 (ref/PLAN-nemochonk.md:194/:314),
+  and from_params rejects any other value (tools/nemochonk/geometry.py:77-78, re-read here).
 
-## What this review re-ran (CPU only, one at a time, logs under scratch/)
+## What was verified first-hand at this HEAD
 
-Environment: `CUDA_VISIBLE_DEVICES=` and `TMPDIR=$PWD/scratch` for every run;
-`/opt/llm/saguaro/.venv/bin/python`; no GPU, no engine, no `nvidia-smi`, no CUDA/HIP binary.
+**Tests (CPU only, CUDA_VISIBLE_DEVICES=, one at a time, TMPDIR=scratch/tmp, logs under scratch/):**
 
-- **Build:** `ninja -C scratch/build` - rc 0, "no work to do": the coder's Release build is current
-  with HEAD (the report commit is docs-only), so the binaries tested below are the final tree's.
-- **ctest:** 99/99 passed, 0 failed (19.55 s) - reproduces the report's 99 (97 at int-p3c +
-  pause_path_test + mem_worker_test).
-- **Direct runs (the report's check counts, verified):** pause_path_test 86 checks, mem_worker_test
-  85 checks, grow_path_test 49 checks - all match REPORT-int-p3d.md to the digit, all rc 0.
-- **Serve suite:** `python -m unittest discover -s serve -p "test_*.py" -t .` - **Ran 2138 tests, OK
-  (skipped=24), rc 0** (1254 s; scratch/review-serve.log). Matches the report exactly; the two
-  plan-named load flakes (test_load_crash.RealCrash..., test_starting.RealStart...) did NOT fire, so
-  the plan's "re-run them alone" clause was again not exercised.
-- **Tools suite:** `python tools/run_tests.py` - **Ran 3188 tests, 3148 ok, 33 skipped, 5 failures +
-  2 errors, rc 1** (727 s; scratch/review-tools.log) - the documented set exactly: ERROR
-  test_glm_oracle + test_shards (the absent `ref/` importers), FAIL test_rename_upstream x2, FAIL
-  test_api_doc.test_no_unmapped_route_families, FAIL test_repo_tidy.test_no_task_files_tracked (the
-  pre-existing tracked-integration-report category, now six names incl. REPORT-int-p3d.md), FAIL
-  test_setup_ling.test_model_step_checks_the_sha256 (the documented ZFS-mtime flake - re-run in
-  isolation: 1 test, OK).
-- The four cheap checks the report ran (raw_alloc, check_env_ban, gen_tuning --check, gen_env_switch
-  --check) were NOT re-run here: the run brief limits this review to the plan's named test modules
-  (build, ctest, serve, tools), and the diff touches no env-read or generated table.
+- tools/nemochonk/test_fixtures.py: 17/17 OK on system python3 and again on
+  /opt/llm/saguaro/.venv/bin/python - includes the new test_q8_0_activation_rounding_is_ggml_cpu
+  (ties-to-even 14.5/15.5, tiny-amax block zeroed) and test_slice_run_end_to_end (the real-slice
+  harness end-to-end on the tiny model, llama.cpp leg included).
+- ctest --test-dir scratch/build: 101/101 (99 base + nemochonk_fixtures + nemochonk_ref_test),
+  log scratch/ctest-review3.log; the nemochonk pair also run standalone (2/2); nemochonk_ref_test
+  forced to rebuild by touching its TU + header: clean, 0 warnings.
+- goldens.py make --out scratch/nc-make-review3 against the pinned scratch checkout: reproduced
+  tests/fixtures/nemochonk/manifest.json, tiny-f32.llama.ncg and tiny-mx.llama.ncg BYTE-IDENTICAL
+  (sha256), log scratch/make-review3.log; worst rel f32 6.63e-07, mx 4.14e-03 (logits_ub1, the
+  batch-shape floor), mx logits 1.93e-03, l_out-6 1.20e-03 - the report's synthetic-fixtures
+  figures (REPORT:87-89) to the digit.
+
+**Source-level checks against the pinned llama.cpp 3ea58b12 (scratch/llama.cpp-3ea58b12, clean):**
+
+- x86 quantize_row_q8_0 = id 127/maxScalar + ties-to-even (arch/x86/quants.c:331-343) == q8_0_act
+  / round_q8_0 in both languages, including the fp16-scale-0 block zeroing; the C++ ties-to-even
+  CHECK values (14.5 -> 14, 15.5 -> 16, ref_fixture_test.cpp:164-166) are right.
+- F16 activations stay f32 on ggml-cpu's matmul path (ggml-cpu.cpp:471-474, :502) - consistent
+  with ref.py's round_act F16 -> identity (ref.py:62-63).
+- The report's "everything else byte-identical" fixture claim reconciles arithmetically: tiny MoE
+  has 16 experts (geometry.py TINY_PARAMS), so the four new ffn_moe_probs records are
+  4 x (40x16 f32 + header) = 10376 bytes = exactly the .ncg growth 1296776 -> 1307152.
+- nano() recount: 41 blocks (40 trunk + MTP), 32 GDP / 8+1 DSA / 28+1 MoE / 4 dense - the report's
+  figures (REPORT:16-17).
+
+**Diff hygiene:** feature OFF unchanged by construction - serve/ include/ src/ engines/ are 0-line
+diffs, the generated serve/qfn_engine.py untouched (no generator run owed); the only shared files
+are .gitignore (+1) and root CMakeLists.txt (+5: add_subdirectory + the MAYA_BUILD_TESTS gating,
+CMakeLists.txt:2906-2912); the 99 base ctest tests pass. New code has no locks, no threads, no
+async - subprocesses are sequential with capture_output (goldens.py:50-74), so no stdout
+interleaving surface. No SAGUARO_* env knobs (CFG-2 grep clean). No absolute paths outside the repo
+in code (the golden paths in the report are documentation); no secrets. Tests were not weakened:
+the two test files are pure additions over the range (0 deleted lines), and the pick-seam comparison
+change (exact set equality -> near-tie rule with a .flips count) is what the plan's NC BAR itself
+mandates (PLAN-nc-n0-1.md:25-26 names goldens.pick_flips); the tiny fixtures still show flips = 0,
+i.e. exact sets, in the manifest.
 
 ## Plan conformance
 
-PLAN-int-p3d.md names no PLAN-UPDATE / AMENDMENT / RCA as binding (none exists in the tree or the
-history). Every requirement the plan states, item by item:
+| # | Item (source) | Status |
+|---|---|---|
+| 1 | Tiny-GGUF writer for both name maps (ref/PLAN-nemochonk.md:312 via PLAN-nc-n0-1.md:3) | done - tools/nemochonk/tiny.py + names.py, tests test_name_maps_hold_the_same_bytes / test_deterministic_bytes / test_check_passes green (396c16040b) |
+| 2 | Golden logits/intermediates from llama.cpp 3ea58b12 on the tiny model (same row) | done - tests/fixtures/nemochonk committed; fresh make reproduces byte-identically at this HEAD (396c16040b, regenerated 4e1a8078cb) |
+| 3 | Goldens on real-weight slices, layers 0-6 (GDP, dense, first DSA + MoE) (same row) | done - built and documented, REPORT:39-117; per the plan's NC BAR (PLAN-nc-n0-1.md:27) they live on the box, not in git; numbers meet the NC BAR (rel <= ~1.5e-2, unexplained flips 0); file legs per I1 |
+| 4 | Model facts equal plan sections 3-6 (PLAN-nc-n0-1.md:4) | done - test_nano_geometry_is_the_plans green; nano() recount 40+MTP / 32 GDP / 8 DSA / 28 MoE / 4 dense and 95.19/90.19/3.30 B reproduce (REPORT:16-17) |
+| 5 | Code under the family's library location, one CMake target (PLAN-nc-n0-1.md:14) | done - models/nemochonk/ + target nemochonk_ref (models/nemochonk/CMakeLists.txt:2) |
+| 6 | Tests in ctest (PLAN-nc-n0-1.md:14) | done - nemochonk_fixtures + nemochonk_ref_test, 101/101 here; the python3-absent WARNING else-branch stands (models/nemochonk/CMakeLists.txt:19-20) |
+| 7 | No SAGUARO_* env knobs (CFG-2, PLAN-nc-n0-1.md:15) | done - grep clean over the new code |
+| 8 | Minimal comments (PLAN-nc-n0-1.md:15) | done - comments are short and load-bearing (the one prose inaccuracy is N1) |
+| 9 | LICENCE D-043: MIT sources only, never read the Maya paths (PLAN-nc-n0-1.md:7-9, ref/DECISIONS.md:57) | done - provenance llama.cpp 3ea58b12 (MIT) + the repo's own gguf_reader (0-line diff); forbidden paths absent from the tree and this branch's history (I3) |
+| 10 | No Saguaro-made quants; published GGUFs as offered, no requantizing (PLAN-nc-n0-1.md:10-11) | done - slice copies tensor bytes as-is (goldens.py:333-361); ref decodes F32/F16/BF16/MXFP4/Q8_0; IQ2_M/IQ3_S decode is an N0.2/N0.7-line concern, disclosed (REPORT:36) |
+| 11 | N0 = CPU only, no GPU/card time; CUDA/HIP sources compile where added (PLAN-nc-n0-1.md:12-13) | done - this job adds no CUDA/HIP sources (nothing to compile); every test here ran CPU-only with CUDA_VISIBLE_DEVICES= |
+| 12 | REPORT: what was built, tests run with results, what the card checks later must prove (PLAN-nc-n0-1.md:16) | done - REPORT covers all three; the job has no card surface (N0), so the "card checks later" leg is the parity bars the report states (REPORT:26-27, :100-103) and the plan's NC BAR |
+| 13 | Commit named paths only, plain message, no attribution, no push (PLAN-nc-n0-1.md:17) | done - 9 commits, all named-path, trailers empty, no upstream |
+| 14 | MANAGER NOTE: Q8_0 dense is the primary real-weight path (PLAN-nc-n0-1.md:19-22) | done - the real-weight run used the ggml-org file with Q8_0 dense (REPORT:41); the harness decodes Q8_0 and BF16 dense alike |
+| 15 | NC BAR: seams on llama.cpp's picks via forward(force=...), rel <= ~1.5e-2, near-tie pick rule, q8_0_act SIMD rounding (PLAN-nc-n0-1.md:24-27) | done - force plumbing ref.py:328-333/:362/:369 + goldens.py:198-221, pick_flips :129-141, q8_0_act gguf.py:224-234 == the x86 SIMD rule verified against the pinned source; the report's numbers meet the bar |
 
-| # | PLAN requirement | Status |
-|---|------------------|--------|
-| 1 | Merge saguaro/q1-p3-pause-engine onto int-p3c, in order | done - merge `7c045390c2` (tip `5b194aeeb2`), first-parent, verified |
-| 2 | Merge saguaro/q1-p3-mem-thread-pregrow second | done - merge `404edc015d` (tip `be862213df`), verified |
-| 3 | Read each branch's REVIEW-RESULT.md; fold the nits in as separate commits | done - pause M1 `24047fae9f`, L1 `39e262f943`, N1 `930f83fa1c`; pregrow I7 `75b8fef0ef`; pregrow M1 answered by the plan's own re-scope (routed to p3-pregrow-wiring, executed by the merge resolution); I1-I6 + step_overhead are the branch review's own carried/INFO items requiring no action here (verified each disposition against the branch review record) |
-| 4 | Re-scope: the pregrow handler lands here, the call-site rewiring is p3-pregrow-wiring's (not in this merge) | done - verified: the merge vs its first parent carries only the handler's files; 0-line diffs on layer.cpp/layer.hpp/generate.cpp/session.cpp |
-| 5 | Build | done - `scratch/build` (Release) current with HEAD, rc 0; report: 210 steps, zero warnings |
-| 6 | ctest | done - re-run here: 99/99 |
-| 7 | Serve suite | done - re-run here: 2138 tests, 0F/0E/24S, rc 0 |
-| 8 | Tools suite | done - re-run here: 3188 tests, the documented pre-existing set + the setup_ling flake (green in isolation) |
-| 9 | The two named serve load flakes: if only those fail, re-run them alone and record it | done - they did not fire in this review's run or the report's; the clause was not exercised, recorded |
-| 10 | Remove task files from the tree | done - verified: no REVIEW-RESULT.md / FIX-REPORT.md / MERGE-STATUS.md / .merge-rc / REPORT-p3-mem-thread-pregrow.md tracked or on disk; only the REPORT-int-* house records are tracked (the pre-existing category) |
-| 11 | "REPORT-int-p3d.md untracked" | done with a disclosed deviation - the run's brief (write + commit, the int-p3b/p3c precedent) overrode the plan's letter; committed `git add -f` (`734af32f4f`), disclosed as the report's open question 1; nit N1, the manager's call |
+No item is open; nothing was passed over by the coder.
 
-No required item is unkept; nothing was passed over for a reason this review rejects. The one
-deviation (row 11) is a conflict between two manager-issued documents, resolved by the run toward the
-run brief and disclosed; the house precedent (four tracked integration reports) supports it.
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is absent from this worktree; the job
+adds no runtime/engine/spec surface; the plan's own CFG-2 rule was verified directly by grep).
 
-## Checks the brief demands
+## GPU work owed to the manager
 
-- **Correctness:** read line by line (see the verdict section); no bug found; N2's no-op-as-refusal
-  shape is the only semantic oddity and is documented + pinned.
-- **Feature OFF unchanged (byte-identical paths):** yes - 0-line diffs on generate.cpp, session.cpp,
-  layer.cpp, layer.hpp, all of serve/ (incl. qfn_engine.py); the new headers are included by their
-  tests only (grep-verified: grow_path.hpp <- grow_path_test + pause_path_test; mem_worker.hpp /
-  pregrow_wiring.hpp <- mem_worker_test; pause_path.hpp <- its test); CMake adds only test targets
-  under MAYA_BUILD_TESTS; grow_path.hpp's change is additive (one member, two accessors); host_arena.hpp
-  is comments-only; the fake compat header is seen by fake builds only.
-- **Locks / threads / stdout:** see the verdict section - one mutex never nested, handler outside it,
-  one worker thread joined in stop()/dtor with the PregrowWiring dtor ordering correct, no worker I/O,
-  pause-path lines synchronous through the caller's hooks. No interleaving hazard added.
-- **Generated file:** `serve/qfn_engine.py` 0-line diff from the base; `engines/qfn/serve/server.py`
-  0-line diff; no hand-edit, no generator run owed.
-- **Tests really exercise the change:** yes - pause_path_test (86 checks, 11 test functions incl. the
-  M1 re-validation pins and the L1 claim release/re-admit + forget-on-paused), mem_worker_test (85
-  checks: off-thread execution, completions, watermark/stall counting, drop-on-full, stop-drains, both
-  arena shapes on the worker, the VMM hook on the worker's thread, the PREFIX refusal, the INFO-facts
-  parser mirror), grow_path_test's +57-line glue pin (delegation, the one-gate identity, the stall
-  counter). All three ran green here; no existing test was weakened, deleted or flipped to a refusal
-  (the fold diffs are additions plus two strengthened checks in the both-finish test).
-- **No paths outside the repo, no secrets:** the diff's only absolute-path mentions are the report's
-  own environment line (the documented venv python) - verified by grep over the whole range.
-- **House mechanics:** one merge per branch in order; named-path adds; no attribution trailers
-  (verified over the full range); task files out of the tree; PLAN-int-p3d.md untracked/excluded
-  (shared exclude line 1786).
+None from this job: it is CPU-only by design (N0), no GPU tests exist to hand over, and nothing in
+this review ran a GPU binary, the engine, or nvidia-smi. The report's own box/CPU follow-ups stand
+(the community release-named GGUF header read before N0.2 relies on the orig map; N2's params.json
+reads in N0.2), plus the two nits above for the coder's next touch (N1's comment fix, N2's report
+cleanup). If the manager wants the golden files re-hashed, that is a one-command box action (I1).
 
-## Process notes for this review (disclosure)
+## Process
 
-- One deviation: the isolated setup_ling flake re-run used a single `cd tools` (the module is not
-  importable as `tools.test_setup_ling` from the root - tools/ carries no `__init__.py`); the run
-  brief says never cd. No state or result impact, the run green; disclosed. (The report discloses the
-  coder's identical single deviation.)
-- Everything else: relative paths only; worktree-contained (no /tmp, no /opt/llm beyond the venv
-  python, no other /data/llm folder; ref/ and plans/ are absent here and were not sought); logs and
-  any temp output under scratch/ (scratch/review-serve.log, scratch/review-tools.log); the plan's
-  named modules run one at a time; no GPU, no engine, no nvidia-smi; no sub-agents; no questions
-  asked; REVIEW-RESULT.md the only file written (committed named-path with -f, the house way - the
-  file is on the shared exclude line 42); no code edited.
-
-## GPU work owed to the manager (none run here - listed, carried from REPORT-int-p3d.md)
-
-The plan's next step is the manager's card batch 2 (CB2) on the built tree (`scratch/build`, Release,
-current with HEAD; the report commit is docs-only). Carried from the report's GPU section: per branch
-- pause-engine (CB2 G4 pause/resume on cards; the two-equal-rank-growers FORCED-config both-finish on
-  cards; the engine builds with the wiring once it lands; Q8/Q18 on cards; the grow-path rewiring) and
-  pregrow (p3-pregrow-wiring's toolkit build - the first real link check of the call-site landing; the
-  real-backend worker run; CB2 G3 numbers, noting the glue's gate-attachment dependency; step_overhead
-  after the 0ea3c250f8 fold; grow_path_test's first card-box run; the finisher's checklist: the VMM
-  hook, the gate attachment, StepHostClock bracketing + emission, the tail-drain's supersession, the
-  six stale comments, the I4 stop()-from-handler rule, I6) - plus the integration run's full serve
-  suite on a card box, per int-p3a's list. The engine builds with the merged tree are the CB2
-  prerequisite; the engine TUs carry zero delta from int-p3c, so int-p3c's engine-build list stands.
-
-Rules checked: none touched - plans/arch-next/SPEC-saguaro.md and ref/ are absent from this worktree
-(verified), and the diff changes no rule-governed shipped behaviour (feature OFF is byte-identical;
-the wave's mechanism - PERF-9, OBS-3, LIFE-8/9, SCHED-9/9a, MEM-7, ARCH 2.x - lands unwired, its rule
-ids taken at face value from the branch reviews' records as the prior integration reviews did).
-tools/review_lint.py on this file: OK.
+REVIEW-RESULT.md is the only file written and committed (named-path add, replacing review 2's copy
+per the house pattern); no code edited; relative paths only (the one /opt/llm path is the documented
+venv python); no cd, no git stash, no pkill -f/pgrep -f; no sub-agents; no questions asked; no
+Co-Authored-By / Claude-Session / Assisted-by lines. tools/review_lint.py: OK.

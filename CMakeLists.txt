@@ -2905,6 +2905,11 @@ endif()
 
 if(MAYA_BUILD_TESTS)
   enable_testing()
+endif()
+# NemoChonk (Mistral 5 Nano): the family's N0 libraries and their CPU tests
+add_subdirectory(models/nemochonk)
+
+if(MAYA_BUILD_TESTS)
   # Model-level checks may be absent from source distributions.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     add_subdirectory(tests)
