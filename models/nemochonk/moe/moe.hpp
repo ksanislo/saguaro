@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 namespace nemochonk::moe {
@@ -379,6 +380,18 @@ inline void expert_down(uint32_t wt, const uint8_t* wrow, size_t in, size_t out,
 inline void moe_forward(const Layer& L, const float* x, const float* routed, size_t T, MoeResult& R) {
     const LayerParams& p = L.p;
     const size_t ne = p.experts, k = p.top_k, dim = p.dim, lat = p.latent, fexp = p.ffn;
+    // moe_gpu_run's geometry guards, minus the two the CPU core does not share: k <= 16 is the kernel's
+    // picks[16] limit, and F32 / BF16 experts are the CPU core's own
+    if (T == 0 || ne == 0 || k == 0 || k > ne || dim == 0 || lat == 0 || fexp == 0)
+        throw std::runtime_error("nemochonk moe: empty or invalid geometry");
+    if (dim % 32 || lat % 32 || fexp % 32)
+        throw std::runtime_error("nemochonk moe: the contractions must be multiples of 32");
+    if (!type_supported(L.t_gate) || !type_supported(L.t_lat_down) || !type_supported(L.t_lat_up) ||
+        !type_supported(L.t_sh_up) || !type_supported(L.t_sh_down) || !type_supported(L.t_up) ||
+        !type_supported(L.t_down))
+        throw std::runtime_error("nemochonk moe: unsupported weight type");
+    if ((L.t_up == kTypeIQ3_S && lat % 256) || (L.t_down == kTypeIQ3_S && fexp % 256))
+        throw std::runtime_error("nemochonk moe: IQ3_S needs its contraction a multiple of 256");
     R.logits.assign(T * ne, 0);
     R.probs.assign(T * ne, 0);
     R.sel.assign(T * ne, 0);
