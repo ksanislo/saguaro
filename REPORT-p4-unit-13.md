@@ -69,10 +69,13 @@ carries 10 `getenv` lines over 9 distinct names (`SAGUARO_SPLIT_OWN_PLACE`, `_SP
 `SAGUARO_SPLIT_NEAR_TIE_PCT`, `SAGUARO_PREFILL_LEND_PCT`); all moved. `SAGUARO_SPLIT_POSTCACHE_MIB`
 (`kPostCacheMib`, int-14f 6540-6543) stays in main(): its definition is R29's last lines and its
 value is read outside the region (the cache-sizing line) - the state carries it by const ref.
-`SAGUARO_PREFILL_LEND_PCT` has two readers after the move, exactly as the map's Q2 predicts for
-`kAutoLendPct`'s two definitions: R35's `kAutoLendPct` (generate.cpp 10757, stays in main per
-unit-12's commit) keeps the `(generate.cpp, SAGUARO_PREFILL_LEND_PCT)` ledger pair, and the
-region's gate read adds `(exec/split_search.cpp, SAGUARO_PREFILL_LEND_PCT)`.
+`SAGUARO_PREFILL_LEND_PCT` has three getenv readers after the move: the map's Q2's two
+`kAutoLendPct` definitions - R35's (generate.cpp 10757, stays in main per unit-12's commit) and
+the region's gate read (now exec/split_search.cpp 214) - plus the split-probe pre-flight's `kPct`
+lambda (generate.cpp 9685, main()-level, outside the region), a third reader of the same name in
+generate.cpp. The ledger pairs are per file+name: `(generate.cpp, SAGUARO_PREFILL_LEND_PCT)` stays
+for both of its readers, and the region's gate read adds
+`(exec/split_search.cpp, SAGUARO_PREFILL_LEND_PCT)`.
 
 ## 2. The move (c876574dc)
 
