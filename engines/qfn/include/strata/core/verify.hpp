@@ -330,6 +330,15 @@ public:
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
     }
+    /// batch-logit-bias: a slot's request's logit_bias - `bias` dense over the vocabulary (n_vocab floats, -inf a ban:
+    /// strata/core/logit_bias.hpp's parse_logit_bias), empty for none.  Set at every admission beside
+    /// set_slot_sampling (an empty one clears the slot's last request's bias).  Kept on the last stage only (its head
+    /// samples): the host copy, and on CUDA a device copy uploaded by sample_rows on the window's own thread, after
+    /// the window (never under a capture).  A slot with no bias samples exactly as before (byte-identical picks).
+    /// False: the size is not the vocabulary's (`err`).  Set on the first stage, it reaches the last.
+    bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err);
+    /// The slot's bias as the last stage holds it (empty: none) - for the tests and the trace.
+    const std::vector<float>& slot_logit_bias(int slot) const;
 #if defined(SAGUARO_GPU_METAL)
     /// Metal: a slot's history for its next batch window's penalties (`ids`: the tokens its sessions hold - the prompt,
     /// then every token a window fed - most recent last; the window's own rows follow it).  Read by the host
@@ -558,6 +567,11 @@ private:
     int check_external(const std::function<cudaError_t()>& query, std::string& err);
     int32_t b_out_[8] = {};
     std::vector<strata::kernels::SamplerParams> slot_sp_;
+    /// batch-logit-bias (set_slot_logit_bias): per slot, the dense host bias (empty: none), its generation (bumped at
+    /// every set) and, on CUDA, the device copy and the generation it holds (sample_rows uploads when they differ)
+    std::vector<std::vector<float>> slot_bias_;
+    std::vector<uint32_t> slot_bias_gen_, slot_bias_dev_gen_;
+    std::vector<float*> slot_bias_dev_;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;

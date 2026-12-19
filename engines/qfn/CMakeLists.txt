@@ -2483,6 +2483,12 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(host_sampler_test tests/core/host_sampler_test.cpp)
   target_include_directories(host_sampler_test PRIVATE include)
   add_test(NAME host_sampler_test COMMAND host_sampler_test)
+  # batch-logit-bias: a batch slot's logit_bias - the slot key's 1024 bound and id validation, the row decision both
+  # backends' batch samplers ask (an unbiased greedy row keeps the window's pick), the bias before the penalties
+  # (header-only, CPU)
+  add_executable(slot_logit_bias_test tests/core/slot_logit_bias_test.cpp)
+  target_include_directories(slot_logit_bias_test PRIVATE include)
+  add_test(NAME slot_logit_bias_test COMMAND slot_logit_bias_test)
   # the serve watchdog's decision (progress.hpp's WatchdogState: the quiet limit, the file tier's allowance #1407,
   # a blocking step's allowance; header-only, CPU)
   add_executable(watchdog_test tests/core/watchdog_test.cpp)

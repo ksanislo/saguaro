@@ -21561,7 +21561,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         struct AdmReq {
             int slot = -1;
             long long max_new = 0;
-            bool img = false, main_only = false, ckpt = true;   // main_only: a key the slots do not serve (logit_bias)
+            bool img = false, ckpt = true;
+            // batch-logit-bias: the request's logit_bias= key, dense over the vocabulary (-inf a ban; empty: none) -
+            // set on the slot's verifier beside its sampling (set_slot_logit_bias).  bias_err: the key was refused
+            // (a bad id or value, or more than kSlotLogitBiasMax entries): the BGEN is refused with it, never admitted
+            std::vector<float> bias;
+            std::string bias_err;
             // BGENI: the embeddings file's path (the first token without an '=' after the keys, as GENI takes it)
             // and #2228's per-picture keys from the server, in prompt order (a picture is its key and its grid)
             std::string emb;
@@ -21596,7 +21601,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const float fv = std::strtof(val, nullptr);
                 // (pin= and loop_*= are the main context's - its pinned checkpoint, the Looped adapter, which --serve
                 // never loads: a slot reads past them)
-                if (key == "logit_bias") r.main_only = true;
+                if (key == "logit_bias") {
+                    if (!strata::core::parse_slot_logit_bias(val, (int) n_vocab, r.bias, r.bias_err) && r.bias_err.empty())
+                        r.bias_err = "invalid logit_bias";
+                }
                 else if (key == "ckpt") r.ckpt = std::atoi(val) != 0;
                 else if (key == "cont") { if (std::atoi(val) != 0) r.ckpt = false; }   // (no checkpoint: see req_cont)
                 else if (key == "rank") {   // P5 item 4 (SCHED-4): the request's rank 0-9, for the slot's decode
@@ -21648,6 +21656,14 @@ vs.d_skip_usage = gs.d_skip_usage;
             r.sp.penalty_present = pres;
             r.sp.counter = 0;
             return true;
+        };
+        // batch-logit-bias: a slot's request's bias onto the verifiers (the last stage's head applies it), beside its
+        // sampling.  adm_parse sized it from n_vocab - the verifier's vocabulary (output.weight's rows) - so a refusal
+        // here cannot happen; it is said loudly if it ever does
+        auto slot_bias_set = [&](int b, const std::vector<float>& bias) {
+            std::string berr;
+            if (!ver.set_slot_logit_bias(b, bias, berr))
+                std::fprintf(stderr, "saguaro batch: slot %d: its logit_bias was NOT applied (%s)\n", b, berr.c_str());
         };
         // a BGEN as it comes: read into its slot or refused, answered with BQ; the line is marked with the answer
         // (\x01 read, \x02 refused) for when its turn comes
@@ -21771,10 +21787,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             AdmReq r;
             // PLAN-p3-delete-solo-session (LIFE-I2): every admission reads into its slot - the main context's read
             // and copy-in (the old way) are gone.  A line the slots cannot take now (a busy or unknown slot, a bad
-            // line, a logit_bias the slots do not serve) is answered BQ <slot> 0 and refused on the control lines
-            // (ERR BGEN: - the driver waits for a slot and tries again, #1994).  A picture conversation decoding
+            // line, a logit_bias its parse refused - batch-logit-bias) is answered BQ <slot> 0 and refused on the control
+            // lines (ERR BGEN: - the driver waits for a slot and tries again, #1994; ERR logit_bias: <reason> - a 400).  A picture conversation decoding
             // under SAGUARO_PICTURE_SERIAL holds a text read in adm_run (it waits there), not here.
-            const bool direct = adm_parse(l, r) && !r.main_only && r.slot >= 0 && r.slot < (int) bs.size() &&
+            const bool direct = adm_parse(l, r) && r.bias_err.empty() && r.slot >= 0 && r.slot < (int) bs.size() &&
                                 !bs[(size_t) r.slot].active && !adm_queued[(size_t) r.slot] && !adm_paused[(size_t) r.slot] && adm_reading != r.slot && adm_stop_of[(size_t) r.slot] == nullptr &&
                                 r.max_new >= 1 && !r.ids.empty();
             if (trace)
@@ -23493,6 +23509,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.adm_src = j.src_note;   // P125v: idle slot N, when its start was copied from there
             // (no first draft: that needs the last prompt token's row, which the slot's first window computes)
             ver.set_slot_sampling(b, j.r.sp);
+            slot_bias_set(b, j.r.bias);   // batch-logit-bias: its bias (empty clears the last request's)
             if (!sl.lane) strata::platform::protocol_printf("BRA %d 1 prompt=%lld reused=%lld read_ms=%.1f wait_ms=%.1f stage_ms=%.1f\n", b,
                         (long long) n,
                         (long long) j.resume, j.read_ms, j.wait_ms, adm_stage_ms(j));
@@ -23562,7 +23579,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // are only safe when this thread is the only one that captures on the windows' streams)
             if (fast_lane_max <= 0 || (grouped && !stage_serving) || stage_split_only) return false;
             AdmReq r;
-            if (!adm_parse(l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || r.main_only || r.ids.empty()) return false;
+            if (!adm_parse(l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || !r.bias_err.empty() || r.ids.empty()) return false;
             const int b = r.slot;
             BSlot& sl = bs[(size_t) b];
             const int64_t n = (int64_t) r.ids.size();
@@ -23682,6 +23699,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.lane_resume = resume;
             sl.lane_wait_ms = std::chrono::duration<double, std::milli>(sl.t0 - t0).count();
             ver.set_slot_sampling(b, r.sp);
+            slot_bias_set(b, r.bias);   // batch-logit-bias: its bias (empty clears the last request's)
             std::fprintf(stderr, "saguaro batch: slot %d: SAGUARO_FAST_LANE: %lld prompt tokens (%lld held) read through its "
                                  "group's windows; set up in %.0f ms\n", b, (long long) n, (long long) resume, sl.lane_wait_ms);
             return true;
@@ -24375,6 +24393,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     sl.adm_notes = nb;
                 }
                 ver.set_slot_sampling(b, j.r.sp);
+                slot_bias_set(b, j.r.bias);   // batch-logit-bias: its bias (empty clears the last request's)
                 if (!sl.lane) strata::platform::protocol_printf("BRA %d 1 prompt=%lld reused=%lld read_ms=%.1f wait_ms=%.1f stage_ms=%.1f\n", b,
                             (long long) n,
                             (long long) j.resume, j.read_ms, j.wait_ms, adm_stage_ms(j));
@@ -24532,7 +24551,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             if (it->empty() || (*it)[0] != '\x01') { ++it; continue; }
                             AdmReq r;
                             std::string l = it->substr(1);
-                            if (!adm_parse(l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || r.main_only ||
+                            if (!adm_parse(l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || !r.bias_err.empty() ||
                                 r.ids.empty()) { ++it; continue; }
                             const int64_t n = (int64_t) r.ids.size();
                             const int64_t held = adm_held(r);
@@ -26035,11 +26054,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             req_pcie_hold = false;   // PLAN-solo-loop-removal step 3: each request starts without a held share (the GEN setup may set it)
             // PLAN-p3-delete-solo-session (LIFE-I2): a BGEN its slot cannot take now (adm_decide answered BQ <slot> 0)
             // is refused here - the old way's rewrite to GEN 1 (a read in the main context, copied into the slot) is
-            // gone.  The driver waits for a slot and sends it again (#1994); a logit_bias is the slots' own refusal.
+            // gone.  The driver waits for a slot and sends it again (#1994); a refused logit_bias (a bad id or value, or past
+            // kSlotLogitBiasMax entries: batch-logit-bias) is answered with its own reason, which the driver does not retry.
             if (!adm_direct && (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0)) {
                 AdmReq r;
-                if (adm_parse(line, r) && r.main_only)
-                    strata::platform::protocol_printf("ERR logit_bias: continuous batching is not supported\n");
+                if (adm_parse(line, r) && !r.bias_err.empty())   // batch-logit-bias: the key's own refusal, named
+                    strata::platform::protocol_printf("ERR logit_bias: %s\n", r.bias_err.c_str());
                 else
                     strata::platform::protocol_printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
                 continue;
