@@ -381,8 +381,10 @@ inline void moe_forward(const Layer& L, const float* x, const float* routed, siz
     const LayerParams& p = L.p;
     const size_t ne = p.experts, k = p.top_k, dim = p.dim, lat = p.latent, fexp = p.ffn;
     // moe_gpu_run's geometry guards, minus the two the CPU core does not share: k <= 16 is the kernel's
-    // picks[16] limit, and F32 / BF16 experts are the CPU core's own
-    if (T == 0 || ne == 0 || k == 0 || k > ne || dim == 0 || lat == 0 || fexp == 0)
+    // picks[16] limit, and F32 / BF16 experts are the CPU core's own.  One check is stricter here: the
+    // margin seam below reads an unselected k+1-th expert, so k == ne is rejected (the device computes
+    // no margin and admits it)
+    if (T == 0 || ne == 0 || k == 0 || k >= ne || dim == 0 || lat == 0 || fexp == 0)
         throw std::runtime_error("nemochonk moe: empty or invalid geometry");
     if (dim % 32 || lat % 32 || fexp % 32)
         throw std::runtime_error("nemochonk moe: the contractions must be multiples of 32");
