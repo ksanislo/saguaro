@@ -1433,6 +1433,9 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # metal_compat (metal/CMakeLists.txt's host list, the unit-8/9/12 seat).
   add_library(strata_exec STATIC src/exec/stage_serve.cpp)
   target_include_directories(strata_exec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  if(DEFINED _strata_gpu_runtime_target)
+    target_link_libraries(strata_exec PRIVATE ${_strata_gpu_runtime_target})
+  endif()
 
   # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
   # the torch port on a synthetic case (needs the pack and a case file, tools/dflash2/mk_parity_case.py), and the timing of its Q8 GEMM and attention
