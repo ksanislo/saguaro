@@ -219,9 +219,20 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glimmer_head_fixture_test COMMAND glimmer_head_fixture_test)
     set_tests_properties(glimmer_head_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
                      LABELS glimmer)
+
+    # GL1.1: the family's declaration - the describe() bridge (glm_spec.hpp) against the tiny pack's
+    # known numbers (the caps, the must weights re-derived from the tiny geometry, the state parts per
+    # the plan's section 3 table, the scratch estimate, E1 + the compiled answer_reserve), the no-
+    # drafter pack's shape and the empty spec's totality.  The runtime's seats reach the test through
+    # the planner / exec / sample INTERFACE targets (the seat's includes).
+    add_executable(glimmer_spec_test tests/glm_spec_test.cpp)
+    target_link_libraries(glimmer_spec_test PRIVATE glimmer_ref maya_mem_planner maya_exec_choose
+                          maya_sample maya_warnings)
+    add_test(NAME glimmer_spec_test COMMAND glimmer_spec_test)
+    set_tests_properties(glimmer_spec_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer)
   else()
     message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test, glimmer_loader_test, "
-                    "glimmer_loader_py, glm_attn_ref_test, glimmer_linear_fixture_test and "
-                    "glimmer_head_fixture_test are NOT registered")
+                    "glimmer_loader_py, glm_attn_ref_test, glimmer_linear_fixture_test, "
+                    "glimmer_head_fixture_test and glimmer_spec_test are NOT registered")
   endif()
 endif()
