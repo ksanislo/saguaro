@@ -19,6 +19,8 @@ runs.jsonl line under "changes"):
                     value but "0" is on).  This is the plan's second candidate source - the slot budget
                     taking cold experts' VRAM for conversation state.  NOTE: the give path serves the --batch
                     slot sessions; a parallel-1 solo config may make it a no-op - the batch measures that.
+                    With the give path off an elastic picture encoder gets no VRAM (no --vram-elastic), so
+                    the server refuses pictures: B and D skip the picture probe there (arm_skip).
   C  nodraft        args --mtp-max-t 1 --suffix-draft 0.  The plan's "--spec 0" is NOT usable here: a native
                     (IQ) pack refuses --spec < 2 at start (generate.cpp's native-pack check), and Qwen4's
                     config always carries --native.  The engine's own no-draft switch is --mtp-max-t 1 (the
@@ -282,6 +284,24 @@ def apply_arm(cfg: dict, arm: str):
     return c, changes
 
 
+def arm_skip(cfg: dict, arm: str, name: str, text) -> str:
+    """Why this arm cannot ask this probe on this config ('' = it can).  A picture under an arm that turns the
+    slot give path off (B, D) on an elastic picture encoder with no --vram-elastic: the engine then announces no
+    room it can lend (no "INFO vision_lend=1" - generate.cpp's give setup - and its VRAM command needs
+    --vram-elastic's segmented cache), so the server refuses every picture by design (serve/vision/elastic.py,
+    the U6 SIGKILL fix).  Not the engine's fault and not a repeatability result: the probe is skipped and
+    recorded as skipped (beta.10's P3 exit on all three hosts stopped here)."""
+    if isinstance(text, str) or str((cfg.get("env") or {}).get("SAGUARO_ELASTIC_SLOTS_GIVE", "1")) != "0":
+        return ""
+    vis = cfg.get("vision") or (cfg.get("settings") or {}).get("vision") or {}
+    if not (isinstance(vis, dict) and vis.get("elastic")):
+        return ""
+    if cfg.get("vram_elastic") is True or "--vram-elastic" in (cfg.get("args") or []):
+        return ""
+    return (f"arm {arm} turns the slot give path off and the config's picture encoder is elastic with no "
+            "--vram-elastic: the engine has no VRAM to lend it, so the server refuses pictures")
+
+
 def is_install_tree(d: Path) -> bool:
     return (d / "saguaro.py").is_file() and list(d.glob("saguaro-*.json")) != []
 
@@ -328,6 +348,7 @@ def run_one(arm: str, run_i: int, cfg_base: dict, args, gpu_idx: int, gpu_name: 
     _CURRENT = server
     state_before = state_during = state_after = None
     results = []
+    skipped = []
     try:
         server.start()
         server.wait_ready(args.ready_s)
@@ -344,6 +365,11 @@ def run_one(arm: str, run_i: int, cfg_base: dict, args, gpu_idx: int, gpu_name: 
                 token_cache[name] = (count, max_len)
                 print(f"   {name}: {count} tokens (context {max_len})")
         for name, text in ps:
+            why = arm_skip(cfg, arm, name, text)
+            if why:
+                skipped.append({"p": name, "why": why})
+                print(f"   {name}: skipped - {why}")
+                continue
             busy_check(args.swap_url, args.idle_ok)      # the plan: stop at once if Paul's requests arrive
             t0 = time.time()
             try:
@@ -371,7 +397,7 @@ def run_one(arm: str, run_i: int, cfg_base: dict, args, gpu_idx: int, gpu_name: 
     line = {"arm": arm, "run": run_i, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "gpu": f"{gpu_idx}:{gpu_name or '?'}", "exe": Path(str(cfg.get("exe", ""))).name,
             "changes": changes, "gpu_state": {"before": state_before, "during": state_during, "after": state_after},
-            "probes": results, "serve_log": str(run_dir / "serve.log"), "engine_log": str(run_dir / "engine.log")}
+            "probes": results, "skipped": skipped, "serve_log": str(run_dir / "serve.log"), "engine_log": str(run_dir / "engine.log")}
     with open(Path(args.out) / "runs.jsonl", "a", encoding="utf-8") as fh:
         fh.write(json.dumps(line) + "\n")
     return line

@@ -139,5 +139,10 @@ def run(inp: dict, *, runner, out: Path | None = None, cfg_path=None, python=Non
                 {"exit": p.returncode, "stdout": (p.stdout or "")[-2000:], "stderr": (p.stderr or "")[-2000:]})
     runs = _report_module().load_runs(runs_file)
     ok, detail = judge(runs)
+    if ok and p.returncode != 0:
+        # the batch stopped before its arms were done: the cells it left out were never judged (beta.10's P3
+        # exit PASSED mangonel and mortar on arm A alone while arm B had stopped the batch)
+        ok, detail = False, (f"the batch exited {p.returncode} after {len(runs)} run(s): the arms it did not finish "
+                             f"were never judged ({detail}) - its log: {folder}")
     return ok, detail, {"runs_jsonl": str(runs_file), "lines": len(runs), "batch_exit": p.returncode,
                         "stdout": (p.stdout or "")[-1500:], "stderr": (p.stderr or "")[-1500:]}

@@ -841,6 +841,23 @@ class G1HostRule(unittest.TestCase):
         with self.assertRaises(SystemExit):
             B.gpu_guard({"gpu": [0]}, 1, False, False, host="paul")
 
+    def test_a_stopped_batch_fails(self):
+        """beta.10's P3 exit: arm B stopped the batch (exit 1) and G1 PASSED on arm A's cells alone."""
+        import g1 as M1
+        import tempfile
+        from types import SimpleNamespace
+        line = {"arm": "A", "run": 1, "probes": [{"p": p, "sha": "s", "text": "t"} for p in M1.PROMPTS]}
+        for rc, want in ((1, False), (0, True)):
+            with tempfile.TemporaryDirectory() as td:
+                def runner(cmd, env=None):
+                    (Path(td) / "g1" / "runs.jsonl").write_text(json.dumps(line) + "\n")
+                    return SimpleNamespace(returncode=rc, stdout="", stderr="")
+                inp = {"mode": "run", "host": "mangonel", "runs": None, "maxt": None, "arms": ""}
+                ok, detail, _m = M1.run(inp, runner=runner, out=Path(td), cfg_path="c.json")
+                self.assertEqual(ok, want, detail)
+                if not want:
+                    self.assertIn("exited 1", detail)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
