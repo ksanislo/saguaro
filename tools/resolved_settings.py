@@ -273,6 +273,10 @@ def resolve(tree: Path, arch: str, config: dict | None) -> dict[str, dict]:
                 elif shim_name in proc_env:
                     value, source = proc_env[shim_name], "shim env"
             entry(name, value, source)
+            if key not in shim and name in cfg_env:
+                # the config's env block names a store-managed switch: this tree ignores it (the settings
+                # block is the switch's home) - the one config shape a beta answers differently for
+                out[name]["dead_env"] = cfg_env[name]
 
     # the arch rows (both trees): the row's value unless the environment already names it
     for name, (value, source) in sorted(rows.items()):
@@ -336,7 +340,10 @@ def main(argv=None) -> int:
             print(f"# {ROOT} - {args.arch}" + (f" - config {args.config}" if args.config else ""))
             for name in sorted(here):
                 e = here[name]
-                print(f"{name:44s} {e['value']:>12s}  {e['source']}" + ("" if e["read"] else "   (no literal read)"))
+                note = ""
+                if "dead_env" in e:
+                    note = f"   [the config's env sets {name}={e['dead_env']}; this tree ignores it - the settings block is the home]"
+                print(f"{name:44s} {e['value']:>12s}  {e['source']}" + ("" if e["read"] else "   (no literal read)") + note)
         return 0
 
     other_tree = Path(args.other)
@@ -380,7 +387,8 @@ def main(argv=None) -> int:
                 a, b = there.get(name), here.get(name)
                 av = f"{a['value']} ({a['source']})" if a else "-"
                 bv = f"{b['value']} ({b['source']})" if b else "-"
-                print(f"  {name:<{width}s} 1.3-side: {av:<36s} here: {bv}")
+                mark = "   [the config's env name is dead on this side]" if b and "dead_env" in b else ""
+                print(f"  {name:<{width}s} 1.3-side: {av:<36s} here: {bv}{mark}")
         print(f"\n{same} names resolve identically; "
               + ", ".join(f"{k}: {len(v)}" for k, v in kinds.items() if v))
     return 1 if args.strict and kinds["DIFFERS"] else 0
