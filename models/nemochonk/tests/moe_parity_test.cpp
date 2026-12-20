@@ -1,8 +1,9 @@
-// The N0.7 MoE library against the tiny goldens (ctest `nemochonk_moe_parity`): every MoE seam of trunk blocks
+// The N0.7 / N0.7b MoE library against the tiny goldens (ctest `nemochonk_moe_parity`): every MoE seam of trunk blocks
 // 2/3/5 and of the MTP block 7 - router (probs, scores, picks, weights, margin), the latent path, the experts,
-// the shared expert and the block's ffn_out - in both layouts, the Q2_K expert variant's known answers and
-// matmuls, plus the encodings' cross-checks against nemochonk/ref and the router's tie / bias-space / clamp
-// rules and the wiring on a synthetic F32 layer.  No GPU.
+// the shared expert and the block's ffn_out - in both layouts, the Q2_K expert variant's and the unsloth
+// UD-IQ2_XXS / UD-IQ3_XXS expert types' (IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ3_XXS) known answers and matmuls,
+// plus the encodings' cross-checks against nemochonk/ref and the router's tie / bias-space / clamp rules and
+// the wiring on a synthetic F32 layer.  No GPU.
 #include "nemochonk/moe/moe.hpp"
 #include "nemochonk/ref/fixture.hpp"
 
@@ -164,6 +165,11 @@ static void encodings() {
     CHECK(nemochonk::moe::row_bytes(kTypeMXFP4, 256) == 256 / 32 * sizeof(block_mxfp4), "mxfp4 row bytes");
     CHECK(nemochonk::moe::row_bytes(kTypeQ8_0, 256) == 256 / 32 * sizeof(block_q8_0), "q8_0 row bytes");
     CHECK(nemochonk::moe::row_bytes(kTypeIQ3_S, 256) == sizeof(block_iq3_s), "iq3_s row bytes");
+    CHECK(nemochonk::moe::row_bytes(kTypeIQ2_XXS, 256) == sizeof(block_iq2_xxs), "iq2_xxs row bytes");
+    CHECK(nemochonk::moe::row_bytes(kTypeIQ2_XS, 256) == sizeof(block_iq2_xs), "iq2_xs row bytes");
+    CHECK(nemochonk::moe::row_bytes(kTypeIQ2_S, 256) == sizeof(block_iq2_s), "iq2_s row bytes");
+    CHECK(nemochonk::moe::row_bytes(kTypeIQ3_XXS, 256) == sizeof(block_iq3_xxs), "iq3_xxs row bytes");
+    CHECK(nemochonk::moe::row_bytes(kTypeIQ1_S, 256) == sizeof(block_iq1_s), "iq1_s row bytes");
     CHECK(nemochonk::moe::row_bytes(kTypeBF16, 7) == 14 && nemochonk::moe::row_bytes(kTypeF32, 7) == 28,
           "bf16 / f32 row bytes");
 
@@ -597,6 +603,233 @@ static void q2k() {
 
 }
 
+// ---- N0.7b: the unsloth UD-IQ2_XXS / UD-IQ3_XXS expert types (IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ3_XXS,
+// all on ggml's Q8_K activations).  Bit parity with ggml's own rows is nemochonk_moe_ggml_test; here the
+// wiring's known answers (the blocks below set d = 0.25 - exact in f16 - and one grid byte, so every value
+// reads the grids' entry 0 / 1, whose bytes are third_party/ggml/ggml-common.h's first two entries), the
+// matmuls against a naive f64 view of the decoded weights, the guards, and the layers.
+static const uint32_t kIqTypes[5] = {kTypeIQ2_XXS, kTypeIQ2_XS, kTypeIQ2_S, kTypeIQ1_S, kTypeIQ3_XXS};
+
+static void iqxxs() {
+    for (uint32_t t : kIqTypes) {
+        CHECK(type_supported(t) && act_q8_K(t) && quantized(t), "type %u: supported, Q8_K, quantized", t);
+        CHECK(nemochonk::moe::row_bytes(t, 512) == 2 * nemochonk::moe::row_bytes(t, 256), "type %u row bytes", t);
+    }
+    CHECK(!act_q8_K(kTypeMXFP4) && !act_q8_K(kTypeQ8_0) && !act_q8_K(kTypeF32), "the Q8_0 types stay Q8_0");
+
+    // the known answers: d = 0.25 (f16 0x3400), group 0's first grid byte 1 -> the grid's entry 1, the rest
+    // zero; the block repeated twice so the row stride is exercised too
+    struct KA {
+        uint32_t t;
+        size_t bs;
+        size_t npos;
+        int pos[5];
+        float val[5];
+    };
+    const KA kas[5] = {
+        {kTypeIQ2_XXS, 66, 5, {0, 1, 7, 8, 255}, {1.34375f, 0.25f, 0.25f, 0.25f, 0.25f}},
+        {kTypeIQ2_XS, 74, 5, {0, 1, 7, 8, 255}, {1.34375f, 0.25f, 0.25f, 0.25f, 0.25f}},
+        {kTypeIQ2_S, 82, 5, {0, 1, 7, 8, 255}, {1.34375f, 0.25f, 0.25f, 0.25f, 0.25f}},
+        {kTypeIQ3_XXS, 98, 5, {0, 1, 4, 7, 255}, {1.25f, 0.25f, 0.25f, 0.25f, 0.25f}},
+        {kTypeIQ1_S, 50, 5, {0, 1, 7, 8, 255}, {0.28125f, -0.21875f, -0.21875f, -0.21875f, -0.21875f}},
+    };
+    for (const KA& ka : kas) {
+        std::vector<uint8_t> blk(ka.bs, 0);
+        blk[0] = 0x00, blk[1] = 0x34;   // f16 0.25
+        blk[2] = 1;
+        std::vector<uint8_t> row(2 * ka.bs);
+        std::memcpy(row.data(), blk.data(), ka.bs);
+        std::memcpy(row.data() + ka.bs, blk.data(), ka.bs);
+        std::vector<float> dec(512);
+        decode_row(ka.t, row.data(), 512, dec.data());
+        for (size_t i = 0; i < ka.npos; ++i)
+            CHECK(dec[ka.pos[i]] == ka.val[i] && dec[256 + ka.pos[i]] == ka.val[i],
+                  "type %u known answer [%d]: %g != %g", ka.t, ka.pos[i], (double)dec[ka.pos[i]],
+                  (double)ka.val[i]);
+    }
+    // IQ1_S's all-zero block: grid entry 0 is -1 x8 under delta +0.125 -> -0.21875 everywhere
+    {
+        std::vector<uint8_t> z(50, 0);
+        z[0] = 0x00, z[1] = 0x34;
+        std::vector<float> dec(256);
+        decode_row(kTypeIQ1_S, z.data(), 256, dec.data());
+        bool all = true;
+        for (float f : dec) all &= f == -0.21875f;
+        CHECK(all, "iq1_s all-zero block decodes to -0.21875");
+    }
+
+    // random rows: random codes / scales, small finite f16 d; the three matmuls against a naive f64 view of
+    // the decoded weights and the Q8_K-rounded activations (the f32 block steps stay far under the bar)
+    uint32_t st = 90210;
+    auto rb = [&st]() {
+        st = st * 1664525u + 1013904223u;
+        return (uint8_t)(st >> 24);
+    };
+    auto rnd = [&st]() {
+        st = st * 1664525u + 1013904223u;
+        return 0.25f * ((float)((int)(st >> 8) % 2001) / 500.0f - 2.0f);
+    };
+    auto fill_iq = [&](uint8_t* raw, size_t blocks, size_t bs) {
+        for (size_t i = 0; i < blocks * bs; ++i) raw[i] = rb();
+        for (size_t i = 0; i < blocks * bs; i += bs) {
+            const uint16_t d16 = nemochonk::moe::f32_to_f16(rnd());
+            raw[i] = (uint8_t)(d16 & 0xff);
+            raw[i + 1] = (uint8_t)(d16 >> 8);
+        }
+    };
+    const size_t in = 512, R = 4;
+    for (uint32_t t : kIqTypes) {
+        const size_t rb_row = nemochonk::moe::row_bytes(t, in);
+        std::vector<uint8_t> wraw(R * rb_row);
+        fill_iq(wraw.data(), R * in / 256, nemochonk::moe::row_bytes(t, 256));
+        std::vector<float> w(R * in);
+        for (size_t r = 0; r < R; ++r) decode_row(t, wraw.data() + r * rb_row, in, w.data() + r * in);
+        auto naive = [&](const std::vector<float>& xin, bool relu) {
+            std::vector<float> xr(in), out(R);
+            nemochonk::moe::round_q8_K(xin.data(), xr.data(), in);
+            for (size_t o = 0; o < R; ++o) {
+                double s = 0;
+                for (size_t k = 0; k < in; ++k) s += (double)xr[k] * (double)w[o * in + k];
+                if (relu) relu2_one((float)s, out.data() + o, 16.0f);
+                else out[o] = (float)s;
+            }
+            return out;
+        };
+        std::vector<float> x(in), y(R);
+        for (size_t i = 0; i < in; ++i) x[i] = 4.0f * rnd();
+        dense_mm(t, wraw.data(), in, R, x.data(), y.data(), 1);
+        const Diff dm = diff(y.data(), naive(x, false).data(), R);
+        CHECK(dm.rel() <= 1e-5, "type %u dense_mm vs naive f64: rel %.3g", t, dm.rel());
+        std::vector<float> a(R);
+        expert_up(t, wraw.data(), in, R, x.data(), a.data(), 16.0f);
+        const Diff du = diff(a.data(), naive(x, true).data(), R);
+        CHECK(du.rel() <= 1e-5, "type %u expert_up vs naive f64: rel %.3g", t, du.rel());
+        std::vector<float> slot(R);
+        expert_down(t, wraw.data(), in, R, x.data(), slot.data());
+        CHECK(slot == y, "type %u expert_down == dense_mm (one rule for every matmul)", t);
+
+        // the guards: a Q8_K type needs its contraction a multiple of 256
+        LayerParams gp;
+        gp.dim = 32; gp.latent = 64; gp.ffn = 32; gp.experts = 2; gp.top_k = 1; gp.clamp = 16.0f; gp.eps = 1e-5f;
+        Layer gl;
+        gl.p = gp;
+        gl.t_up = t;
+        bool threw = false;
+        try {
+            MoeResult Rg;
+            moe_forward(gl, nullptr, nullptr, 1, Rg);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw, "type %u guard: lat 64 throws", t);
+        Layer gl2;
+        gl2.p = gp;
+        gl2.t_down = t;
+        threw = false;
+        try {
+            MoeResult Rg;
+            moe_forward(gl2, nullptr, nullptr, 1, Rg);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw, "type %u guard: ffn 32 throws", t);
+    }
+
+    // a whole layer with the new types' experts (contractions 256): IQ2_XXS up, IQ1_S down - the guards admit
+    // it and every seam is finite, the picks in range
+    LayerParams p;
+    p.dim = 256; p.latent = 256; p.ffn = 256; p.experts = 4; p.top_k = 2; p.routed_scale = 3.16f; p.renorm = true;
+    p.clamp = 16.0f; p.eps = 1e-5f; p.bias_in_score_space = true;
+    const size_t T = 2, ne = 4, dim = 256, lat = 256, fexp = 256;
+    std::vector<float> gate(ne * dim), lat_down(lat * dim), lat_up(dim * lat), sh_up(fexp * dim),
+        sh_down(dim * fexp), bias(ne), norm(lat, 1.0f), xx(T * dim), routed(T * dim);
+    for (auto& q : gate) q = rnd();
+    for (auto& q : lat_down) q = rnd();
+    for (auto& q : lat_up) q = rnd();
+    for (auto& q : sh_up) q = rnd();
+    for (auto& q : sh_down) q = rnd();
+    for (auto& q : bias) q = 0.1f * rnd();
+    for (auto& q : xx) q = rnd();
+    routed = xx;
+    const size_t up_e = nemochonk::moe::row_bytes(kTypeIQ2_XXS, fexp * lat),
+                 dn_e = nemochonk::moe::row_bytes(kTypeIQ1_S, lat * fexp);
+    std::vector<uint8_t> up(ne * up_e), down(ne * dn_e);
+    fill_iq(up.data(), up.size() / nemochonk::moe::row_bytes(kTypeIQ2_XXS, 256),
+            nemochonk::moe::row_bytes(kTypeIQ2_XXS, 256));
+    fill_iq(down.data(), down.size() / nemochonk::moe::row_bytes(kTypeIQ1_S, 256),
+            nemochonk::moe::row_bytes(kTypeIQ1_S, 256));
+    Layer Lq;
+    Lq.p = p;
+    Lq.t_gate = Lq.t_lat_down = Lq.t_lat_up = Lq.t_sh_up = Lq.t_sh_down = kTypeF32;
+    Lq.t_up = kTypeIQ2_XXS;
+    Lq.t_down = kTypeIQ1_S;
+    Lq.gate = (const uint8_t*)gate.data();
+    Lq.lat_down = (const uint8_t*)lat_down.data();
+    Lq.lat_up = (const uint8_t*)lat_up.data();
+    Lq.sh_up = (const uint8_t*)sh_up.data();
+    Lq.sh_down = (const uint8_t*)sh_down.data();
+    Lq.up = up.data();
+    Lq.down = down.data();
+    Lq.bias = bias.data();
+    Lq.routed_norm = norm.data();
+    MoeResult Rq;
+    moe_forward(Lq, xx.data(), routed.data(), T, Rq);
+    bool finite = true;
+    for (const std::vector<float>* vp : {&Rq.logits, &Rq.probs, &Rq.sel, &Rq.weights, &Rq.margin, &Rq.latent,
+                                         &Rq.acc, &Rq.routed, &Rq.shared, &Rq.y})
+        for (const float f : *vp) finite &= std::isfinite(f);
+    CHECK(finite, "iq layer: every seam finite");
+    bool picks_ok = true;
+    for (size_t t = 0; t < T; ++t)
+        for (size_t j = 0; j < 2; ++j) picks_ok &= Rq.ids[t * 2 + j] >= 0 && Rq.ids[t * 2 + j] < (int32_t)ne;
+    CHECK(picks_ok, "iq layer: picks in range");
+
+    // the published files' mixed layers through the GGUF reader: blk.0 IQ2_XXS up / IQ1_S down, blk.1 the
+    // reverse; per pick, acc must be the weighted sum of expert_up -> expert_down on that layer's own types
+    std::vector<uint8_t> up2(ne * up_e), down2(ne * dn_e);
+    fill_iq(up2.data(), up2.size() / nemochonk::moe::row_bytes(kTypeIQ2_XXS, 256),
+            nemochonk::moe::row_bytes(kTypeIQ2_XXS, 256));
+    fill_iq(down2.data(), down2.size() / nemochonk::moe::row_bytes(kTypeIQ1_S, 256),
+            nemochonk::moe::row_bytes(kTypeIQ1_S, 256));
+    const std::vector<uint64_t> up_shape{lat, fexp, ne}, dn_shape{fexp, lat, ne};
+    const std::string gpath = fixture_dir() + "/moe-iqxxs-mixed.gguf";
+    write_gguf(gpath, {{"blk.0.ffn_up_exps.weight", up_shape, kTypeIQ2_XXS, up},
+                       {"blk.0.ffn_down_exps.weight", dn_shape, kTypeIQ1_S, down},
+                       {"blk.1.ffn_up_exps.weight", up_shape, kTypeIQ1_S, down2},
+                       {"blk.1.ffn_down_exps.weight", dn_shape, kTypeIQ2_XXS, up2}});
+    const Model gm(gpath);
+    for (int il = 0; il < 2; ++il) {
+        const std::string pre = "blk." + std::to_string(il) + ".";
+        Layer Lm = Lq;
+        Lm.t_up = gm.type(pre + "ffn_up_exps.weight");
+        Lm.t_down = gm.type(pre + "ffn_down_exps.weight");
+        Lm.up = gm.raw(pre + "ffn_up_exps.weight");
+        Lm.down = gm.raw(pre + "ffn_down_exps.weight");
+        CHECK(Lm.t_up == (il ? kTypeIQ1_S : kTypeIQ2_XXS) && Lm.t_down == (il ? kTypeIQ2_XXS : kTypeIQ1_S),
+              "mixed iq gguf layer %d: the per-tensor types (%u, %u)", il, Lm.t_up, Lm.t_down);
+        CHECK(gm.raw_bytes(pre + "ffn_up_exps.weight") == nemochonk::moe::row_bytes(Lm.t_up, fexp * lat) * ne &&
+                  gm.raw_bytes(pre + "ffn_down_exps.weight") == nemochonk::moe::row_bytes(Lm.t_down, lat * fexp) * ne,
+              "mixed iq gguf layer %d: tensor bytes", il);
+        MoeResult Rm;
+        moe_forward(Lm, xx.data(), routed.data(), T, Rm);
+        std::vector<float> accw(T * lat, 0.0f), av(fexp), sl(lat);
+        for (size_t t = 0; t < T; ++t)
+            for (size_t j = 0; j < 2; ++j) {
+                const size_t e = (size_t)Rm.ids[t * 2 + j];
+                expert_up(Lm.t_up, Lm.up + e * nemochonk::moe::row_bytes(Lm.t_up, fexp * lat), lat, fexp,
+                          Rm.latent.data() + t * lat, av.data(), p.clamp);
+                expert_down(Lm.t_down, Lm.down + e * nemochonk::moe::row_bytes(Lm.t_down, lat * fexp), fexp, lat,
+                            av.data(), sl.data());
+                for (size_t i = 0; i < lat; ++i) accw[t * lat + i] += sl[i] * Rm.weights[t * 2 + j];
+            }
+        CHECK(Rm.acc == accw, "mixed iq gguf layer %d: acc == the picks' up -> down on the file's types", il);
+        bool nz = false;
+        for (const float f : Rm.acc) nz |= f != 0.0f && std::isfinite(f);
+        CHECK(nz, "mixed iq gguf layer %d: acc finite and non-zero", il);
+    }
+    std::remove(gpath.c_str());
+}
+
 int main() {
     if (fixture_dir().empty()) {
         std::fprintf(stderr, "built without NEMOCHONK_FIXTURE_DIR (link nemochonk_ref)\n");
@@ -606,6 +839,7 @@ int main() {
         encodings();
         router_rules();
         q2k();
+        iqxxs();
         layout_moe("f32", 1e-5);
         layout_moe("mx", 1e-2);
     } catch (const std::exception& e) {

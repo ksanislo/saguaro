@@ -134,7 +134,12 @@ inline size_t row_bytes(uint32_t type, size_t n) {
     case 1: case 30: return n * 2;
     case 8: return n / 32 * 34;
     case 39: return n / 32 * 17;
-    case 10: return n / 256 * 84;   // Q2_K
+    case 10: return n / 256 * 84;    // Q2_K
+    case 16: return n / 256 * 66;    // IQ2_XXS
+    case 17: return n / 256 * 74;    // IQ2_XS
+    case 18: return n / 256 * 98;    // IQ3_XXS
+    case 19: return n / 256 * 50;    // IQ1_S
+    case 22: return n / 256 * 82;    // IQ2_S
     default: throw std::runtime_error("nemochonk::ref::row_bytes: unsupported ggml type " + std::to_string(type));
     }
 }
