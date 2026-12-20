@@ -5,8 +5,9 @@ Base `aceb442c4` (saguaro/q1-gl0-10-act-int8, after the gl0-4 merge). Commits: `
 `331260e93` (slice KL), `0d958c255` (numpy float model), this REPORT — 11 files, +1615 lines. CPU only for
 every numeric result: no GPU runs, no card time, no engine runs. The two toolchain checks the plan binds
 (the CUDA sm_75 build, the HIP syntax check) are compile-only, and the on-card parity is listed below as the
-manager's. I am not blocked; the inherited `BLOCKED.md` / `REVIEW-RESULT.md` are gl0-4's (F1 / F2 / C1),
-which this report references but does not resolve.
+manager's. I am not blocked. The inherited gl0-4 review papers (`BLOCKED.md` / `REVIEW-RESULT.md`; items
+F1 / F2 / C1) were ruled by the manager on 12-20 and removed (commit `4b10dba9c`; the plan's MANAGER NOTE);
+the references to them below are historical.
 
 ## What was built
 
@@ -139,17 +140,22 @@ Toolchain checks the plan binds (compile-only, no GPU run):
   (following gl0-4), but DESIGN-glimmer-shared.md says family-only kernels are not registered until a second
   family needs them. The registry op (`act_mmq_i8`) is added because the plan names it and the 27B (the
   second family) is what triggers promotion; the op is the placement-independent selection table, and the
-  tension is flagged in its note and here. Placement is pending the manager's F2 ruling.
+  tension is flagged in its note and here. The manager ruled on the placement (F2) on 12-20 and removed the
+  review papers; the kernel stays family-only as built.
 - **Per-architecture-class default.** `tuning/*.toml` is pinned to seven files by
   `tools/test_tuning_tomls.py`, and the glimmer rows belong to GL0.9; I did not create `glimmer.toml` or
   edit `tuning/`. The per-class default is the library's compiled ActPath table (`linear.hpp`'s
   `kActPathInt8Classes`, empty until G2) plus the registry's quant mechanism; `act_path_for_class` never
   aborts on an unknown class (it falls back to q8_1). GL0.9's tuning rows carry the per-class values.
-- **gl0-4's C1 (device null deref in `sandwich_kernel`, `linear.cu` ~185/195) is not fixed** — out of scope
-  (gl0-4's kernel, the manager's to fix). `sandwich_i8` delegates to gl0-4's `sandwich` and so inherits
-  C1's behaviour; both require non-null `post_w` / `pre_w`. Noted, not fixed.
+- **gl0-4's C1 (device null deref in `sandwich_kernel`'s unconditional `post_w[i]` / `pre_w[i]` reads) is
+  not fixed here** — it is gl0-4's kernel, outside GL0.10's scope. The manager ruled on the inherited review
+  items on 12-20 (papers removed, commit `4b10dba9c`) without changing the kernel, so C1 stands. This job's
+  `sandwich_i8` delegates to gl0-4's `sandwich` and so inherits C1's behaviour, but its contract requires
+  non-null `post_w` / `pre_w` (documented at the entry), so GL0.10's path does not pass null and GL0.10's
+  card check would not trip C1; gl0-4's own `linear_fixture_test` (which passes `pre_w = nullptr`) would.
+  Noted, not fixed.
 - **gl0-4's F1 (MMQ for reads of the q8_1 / f32 path)** is a separate concern from this job's `mmq_i8`
-  (the per-token INT8 MMQ); F1 remains gl0-4's / the manager's. Noted.
+  (the per-token INT8 MMQ); F1 is gl0-4's, settled at the manager's level on 12-20 (papers removed). Noted.
 
 ## What the card checks must prove later
 
@@ -164,8 +170,7 @@ The manager's, per the plan ("card checks are the manager's"). None of these ran
    [golden.gld]` and runs unchanged on a quantised slice; the integer path (Q4_K / Q5_K / Q6_K / Q8_0) is
    pinned on synthetic blocks here, and the real slice's Q4_K weights are the manager's (GL0.1's F1: the
    real-weight slice fetch under `/opt/llm`, and the Q4_K dequantizer in `gguf.py` the numpy float model
-   needs — both recorded in GL0.1's BLOCKED). Once they exist, run the fixture test and the numpy model
-   against them.
+   needs). Once they exist, run the fixture test and the numpy model against them.
 3. **The tensor-core variants, when they land.** The sm_75 IMMA and HIP iu8 WMMA fragment layouts are
    unvalidated (compile-only here); a card check must prove parity against `mmv_q_i8_kernel` bit for bit (or
    within float rounding) before the engine selects them, and the registry must then declare the `mma_i8` /
