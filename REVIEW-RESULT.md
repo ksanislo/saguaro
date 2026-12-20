@@ -1,190 +1,213 @@
 VERDICT: MERGE-WITH-NITS
 
-# REVIEW-RESULT.md — gl0-2-loader (job GL0.2, Muse Glimmer 1.5 30B GGUF loader + describe() + --describe CLI)
+# REVIEW-RESULT.md — gl0-2-loader, second pass (job GL0.2, Muse Glimmer 1.5 30B GGUF loader + describe() + --describe CLI)
 
-Read-only review of `git diff ba4dc3f9bb7b83bda264738a753e92c64870262a..HEAD` (25 files, +4191/-0, all additive) against
-PLAN-gl0-2-loader.md, REPORT-gl0-2-loader.md, and the binding inputs the plan names (ref/PLAN-glimmer.md §3/§4/§7,
-ref/DECISIONS-ken-glimmer.md). The range carries two jobs: GL0.1 (reviewed at ea836c118, FIX-FIRST on F1/F2 only -
-both resolved: F1 by the manager's own slice, MANAGER-NOTE.md / 232accb06, N2 checked; F2 by this job's CUDA + HIP
-runs, which I re-ran first-hand below) and GL0.2 (this review's binding plan). The GL0.2 commits (b69c3a010, f15c93096,
-bae080ca0) touch only their own files plus the glimmer CMake registration; no gl0-1 file was modified by them
-(verified: `git diff --stat 232accb06..HEAD`).
+Second-pass review of `git diff ba4dc3f9bb7b83bda264738a753e92c64870262a..HEAD` against PLAN-gl0-2-loader.md,
+REPORT-gl0-2-loader.md, and the binding inputs (ref/PLAN-glimmer.md §3/§4/§7, ref/DECISIONS-ken-glimmer.md, and the
+manager's real-header record ref/real-headers-1219.txt that the post-review fix names as binding). The first pass
+(6c61d3c86) returned MERGE-WITH-NITS; since then three commits landed: 251d8df97 (the drafter vocab derivation +
+its 5 test checks), 4f3d2f74b (first-pass nit N1, the CMakeLists EOF newline), 7d83e1515 (the report update; its
+obligation-6 wording fixes first-pass nit N2). Both first-pass nits are addressed (verified below). I re-reviewed
+the full range with emphasis on the post-review delta, and re-ran every plan-named check first-hand, CPU-only.
 
-The delivered code is correct and complete for its scope. I re-ran every plan-named check first-hand, CPU-only: the
-three ctest tests (glimmer_fixtures, glimmer_loader_test 113 checks 0 failures, glimmer_loader_py 12 tests OK), the
-CUDA sm_75 build (nvcc 13.1) and the gfx1201 HIP syntax check - the last two the plan's rules name as "must pass" and
-the task names as reachable here, never a manager action. Both pass (CUDA: the build dir was current except 5 stale
-units, which I rebuilt clean, rc 0, converged; the coder's full-tree log is 722/722; all four glimmer tests green
-under that configuration; HIP: 91 of 91 clean, rc 0). I recomputed every PLAN §3 number the table test pins, by hand,
-from the tree's own ggml block table - they agree byte for byte (below). No correctness bug, no test changed from
-answered to refused, no weakened assertion (every test file is a pure addition), no out-of-repo path or secret in any
-code hunk, CFG-2 clean, D-043 clean, commits named-path with no attribution and nothing pushed. Two nits, no action
-required to merge.
+The post-review fix is correct and well-grounded: the manager's record of the real drafter header carries no
+`dflash.vocab_size` key (ref/real-headers-1219.txt:5-24; the trunk's does, :282), the loader required it, and the
+tree's own dflash loader has never read the key (src/metal/glm_metal_dflash.cpp:114-128 reads the trunk's vocab) -
+so the published 3-file pack would have been refused at load before card obligation 1 could run. `derive_dflash_vocab`
+(models/glimmer/loader/gguf_loader.hpp:487-497) takes the selector_predecessor.weight shape's non-rank dimension,
+handles either dim order, throws one named line when neither the key nor the tensor is there, and map_tensors' shape
+check then verifies the derived value against both selector tensors (dflash_specs gguf_loader.hpp:397-398). I checked
+the derivation against the record: the real selector is [256, 202048] with selector_rank 256 → 202048, the trunk's
+vocab (:282) - equal. The tiny fixture's [64, 256] → 256 (loader_test.cpp:236-239). With the key present the path is
+unchanged and strict (gguf_loader.hpp:248; the non-integer refusal stays, loader_test.cpp:437-439).
 
-## What I re-ran (CPU-only, one at a time; logs under scratch/)
-
-- `ctest -R "^glimmer_fixtures$"`: **Passed** (sha256-pinned tiny GGUFs + the 2-block slice + goldens regenerated).
-- `ctest -R "^glimmer_loader_test$"` + the binary directly (cwd scratch/build-gl02): **Passed - 113 checks, 0
-  failures**, the report's figure exactly. `cmake --build` reported the binaries current with HEAD before the run.
-- `ctest -R "^glimmer_loader_py$"` + the test file directly with `--describe-bin`: **Ran 12 tests, OK** - the CLI
-  really exercised (no skips), end to end through the real `glimmer_describe` binary.
-- `ctest -R "^glimmer_ref_test$"` (gl0-1's, for completeness): **Passed** (2/2 with its fixture setup).
-- CUDA sm_75 full-tree build, `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75`
-  (scratch/build-cuda-sm75, nvcc V13.1.115 confirmed): `ninja` rebuilt the 5 stale units and completed rc 0; the next
-  runs converge (only the deterministic build_id step re-runs, restat holds). The coder's log
-  (scratch/cuda-sm75-build.log) ends `[722/722]` with no `error:`/`FAILED` line. Under this configuration all four
-  glimmer tests pass (fixtures, ref_test, loader_test, loader_py). Compile-only - no GPU touched.
-- HIP syntax check, the plan's exact command (`python3 tools/hip_syntax_check.py --rocm
-  /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201 -j 16`):
-  **91 of 91 HIP compiles clean for gfx1201, rc 0** (scratch/review-hip-check.log). `-fsyntax-only`: no GPU, no link.
-- No engine run, no GPU test binary, no nvidia-smi anywhere in this review.
-
-## The §3 table, recomputed by hand (independent of the tests)
-
-From the tree's block table (include/maya/artifact/gguf_reader.hpp:118-212, Q4_K 256/144 at :161-164) and the real
-geometry (52 layers [T,T,T,F]x13, embd 6656, ffn 19968, 32 Q / 2 K/V heads of 128, vocab 202048):
-
-- per-layer 272,311,296 B = attention 47,923,200 (q/gate/o 15,335,424 each, k/v 958,464 each) + SwiGLU 224,280,576
-  (3 x 74,760,192) + norms 107,520 (4 x 26,624 F32 + 2 x 512 QK) - matches loader_test.cpp:312 and §3's 47.9 + 224.3 MB.
-- on-card 14,916,655,104 B = 52 x 272,311,296 + head 756,467,712 (202048 x 6656 Q4_K); 13.8924 GiB = §3's
-  "14.92 GB (13.89 GiB)" (loader_test.cpp:316-317).
-- file_total 15,673,149,440 B = on-card + embedding 756,467,712 + output_norm 26,624 - §3's "731 tensors,
-  15,673,149,440 B" exactly, and the spec set is exactly 731 (3 globals + 52 x 14, gguf_loader.hpp:335-363).
-- drafter_total 1,870,369,792 B (fc 124,600,320 + 2 norms 53,248 + 5 x 307,082,240 blocks + selector 3,407,872 +
-  2 x 103,448,576) = §3's "1.87 GB (1.74 GiB)" (loader_test.cpp:329-331).
-- kv_global/token: INT4 4,160 = 13 x 2 x 2 x (64 codes + 16 scale/offset) (gguf_loader.hpp:647); INT8 6,760 =
-  13 x 2 x 2 x (128 + 2) (:648); FP16 13,312 (:649) - §3's table and Q3's "INT4 default, INT8 setting".
-- kv_local 39,936 B/token = 39 x 1,024; ring 82,427,904 = 39 x (2048+16) x 1,024 (:653-655) - §3's "39,936 / 82 MB
-  fixed, window+16".
-- drafter_kv 20,480 B/token = 5 x 4 x 8 x 128; ring 41,943,040 = x 2048; taps 66,560 = 5 x 6656 x 2 FP16 (:673-676)
-  - §3's "20,480 / 42 MB fixed" and §7's DRAFT-3 taps.
-
-The two fixes in f15c93096 are exactly as the report describes: `per_layer` was the sum over all layers, now
-`layer_sum / n_layer` with a divisibility guard (gguf_loader.hpp:637-639); a type now maps only when the tree's table
-both names it and has its block geometry (:89-97) - I verified the table's behavior the report claims: id 29 (IQ1_M)
-has geometry 256/56 but no name (gguf_reader.hpp:201-204 vs :111-112 default "?"), Q8_K (15) and IQ1_S (19) are named
-but have no geometry (:79-80, :87-88 vs the geometry switch's gaps) - so each is one named line, never an opaque
-abort. The published range the plan names (Q4_K, Q4_K_M = Q4_K+Q6_K, Q8_0, BF16, UD IQ2_XXS..Q6_K_XL: ids 0, 1, 8,
-10-14, 16-18, 20-23, 30) all have name + geometry and map (loader_test.cpp:352-367, test_loader.py:32-34).
+I re-ran every plan-named check myself (logs under scratch/, one at a time, CPU-only): glimmer_fixtures Passed;
+glimmer_loader_test Passed + the binary directly - **116 checks, 0 failures** (the report's figure: 113 + 3 new);
+glimmer_loader_py Passed + the file directly with --describe-bin - **14 tests, OK, no skips** (12 + 2 new, the real
+CLI driven end to end including both vocab tests); glimmer_ref_test (gl0-1's, for completeness) Passed. The CUDA
+sm_75 build (scratch/build-cuda-sm75, nvcc V13.1.115 at /usr/local/cuda-13.1/bin/nvcc, arch 75, MAYA_GGML_DIR at
+the pinned 3cf03257 checkout): rc 0, converged - the glimmer units were already current with the fix (built 20:08,
+after the 20:00 source change; my run rebuilt only the remaining stale units), 0 `error:`/`FAILED` lines
+(scratch/review2-cuda-build.log); the coder's full-tree log ends [722/722] with 0 error/FAILED lines
+(scratch/cuda-sm75-build.log, re-verified); all four glimmer tests pass under this configuration too. The plan's HIP
+syntax check, the exact command: **91 of 91 clean for gfx1201, rc 0** (scratch/review2-hip-check.log). The first
+pass's hand-recomputation of every §3 number still stands and is unaffected by the delta (the fix touches no
+byte-count path when the key is present; the synthetic no-vocab pack reproduces drafter_total 1,870,369,792
+byte-identically, test_loader.py:405-415). One new finding, N1 below: the test's synthetic drafter type table and
+the manager's record disagree on the conv_base tensors' type, which moves a non-plan-pinned number and could trip
+the report's obligation-1 wording at the manager's card run.
 
 ## Findings by severity
 
 ### FIX-FIRST
 
-None. Every item the plan requires is done and re-verified here (table below); nothing was deferred by the coder.
+None. Every item the plan requires is done and re-verified here (table below); nothing was deferred by the coder;
+no test changed from answered to refused and no assertion weakened (the post-review test edits are pure additions:
+loader_test.cpp +14/-0, test_loader.py +21/-0).
 
-### Nits (no action required to merge)
+### Nits (no code action required to merge; N1 needs the manager's eye before obligation 1)
 
-**N1 - models/glimmer/CMakeLists.txt has no trailing newline at EOF.** Introduced by gl0-1 (637fb7113), carried
-through f15c93096's registration edit (the `\ No newline at end of file` marker shows in that diff). Cosmetic; some
-tools warn on it.
+**N1 - the tests' synthetic drafter type table says conv_base is BF16; the binding real-header record says F32.**
+loader_test.cpp:164-170 (real_types) and test_loader.py:195,197 mark attn_conv_base / ffn_conv_base as BF16
+(the table's comment, loader_test.cpp:162: "the drafter's conv + selector BF16", mirrors PLAN-glimmer §3's
+"BF16 conv/selector" shorthand, ref/PLAN-glimmer.md:175), but the manager's record of the real file has both
+conv_base tensors at F32 (ref/real-headers-1219.txt:256 `blk.0.attn_conv_base F32 [6656, 2, 2]`, :262
+`blk.0.ffn_conv_base F32`; conv_proj stays BF16, :257). The widths differ (4 vs 2 B/element), so the pinned
+drafter_total is a BF16 number: 1,870,369,792 B (loader_test.cpp:335, test_loader.py:412, REPORT:76); with the
+record's F32 conv_base the real pack's drafter_total is 1,870,902,272 B - +532,480 B (2 x 53,248 x 5 layers; I
+recomputed both by hand from the tree's block table). Consequences, bounded: (a) no plan-required number moves -
+the plan's table test names per-layer bytes, 13.89 GiB on the card and 4,160 / 6,760 / 39,936 / 20,480 B per token
+(PLAN-gl0-2-loader.md:22-23), none of which involves drafter bytes, and §3's rounded "1.87 GB (1.74 GiB)" holds
+under either type; (b) the loader itself is unaffected - it reads the real file's types at load (map_tensors,
+gguf_loader.hpp:442-452); (c) but REPORT obligation 1 says the real pack "must print exactly the section-3 table
+above" (REPORT:105-108) and that table carries drafter_total 1,870,369,792 (REPORT:76) - if the record is right,
+the manager's card run prints 1,870,902,272 there and the obligation as worded fails on a cell that was never a
+plan requirement. Resolution is the manager's (the real file is outside any worktree): confirm the drafter's
+conv_base type; if F32 stands, fix real_types()/the two pins/test_loader.py's conv_base id and the report's
+obligation-1 wording (or drop the exact pin - §3's rounded figure is what the plan binds). Until then the tests are
+self-consistent and green, which is why this is a nit and not a merge blocker.
 
-**N2 - REPORT-gl0-2-loader.md:83 (card obligation 6) is stale in its wording.** It says the real slice must be loaded
-"once the manager fetches it", but MANAGER-NOTE.md (232accb06, which predates the report) records the slice as already
-made and verified under /opt/llm/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/slices/ (73 tensors, sha256-equal, block_count
-5, pattern [T,T,T,F,T], N2 checked). The obligation itself stands - loading the real slice through this loader is a
-manager action, the file being outside any agent's worktree - but "fetches" implies work still owed that is not.
+**N2 - the plan's binding cite "D-054" is dangling in this tree.** PLAN-gl0-2-loader.md:11 (and the code/test
+comments at gguf_loader.hpp:7,58,87,403; loader_test.cpp:3,356; test_loader.py:3,35) cite D-054, but no file in
+the worktree defines it (ref/DECISIONS-ken-glimmer.md runs Q1-Q10 with no D-ids; a tree-wide search finds only
+these cites; the D-05x series appears elsewhere only as prose, REPORT-int-14h.md:11). No functional impact - the
+plan's own text fully specifies the behavior ("name the tensor and type in one error line, never an abort") and
+the code implements exactly that (gguf_loader.hpp:89-97, :431-461), tested at loader_test.cpp:356-388 and
+test_loader.py:317-330 - but the cite cannot be checked against its source here. Plan-authoring artifact, for the
+record.
 
 ### Info (for the record; nothing to fix)
 
-**I1 - an absent drafter or mmproj is tolerated, visibly.** load_pack (gguf_loader.hpp:546-556) locates each beside
-the model by name and proceeds without it; the JSON shows `"drafter": null` / `"mmproj": null` and the one-line
-summary prints "none" (describe_main.cpp:68-69). The plan's pack is 3 files and the real pack has all three; the
-tests cover the located-and-checked path plus the refusals (loader_test.cpp:252-292, test_loader.py:396-403). A
-strict pack mode is a GL1 consideration, not a GL0.2 defect.
+**I1 - the first pass's I1-I5 all still stand** (absent drafter/mmproj tolerated visibly, gguf_loader.hpp:565-574;
+split GGUFs refused one-line, :417-418; describe()'s vision part is capabilities not a numeric buffer, :827-828 -
+correct GL0.2 scope; the synthetic key sets match the record's key sets - I re-compared all 17 trunk + 19 drafter
+`muse-glimmer.*` / `dflash.*` keys in ref/real-headers-1219.txt against geometry_from_meta /
+dflash_geometry_from_meta and every key maps or is optional as treated, the drafter's `attention.value_length`
+included, which the tree's own dflash loader also ignores; DFlashGeometry still does not check vocab > 0 - now
+moot for the vocab-less path, since derivation + the selector shape check cover it).
 
-**I2 - split GGUFs are refused with a clear one-line error** (gguf_loader.hpp:415-416, "GL0.2 reads a single shard").
-The plan's type coverage (IQ2_XXS..Q6_K_XL) is about tensor types and is complete; if a published unsloth file ever
-ships as shards, this is where it would first surface - worth knowing for GL1.6/setup. Not a plan item today.
+**I2 - two ordering edges in the new path, both harmless.** `derive_dflash_vocab` runs before
+`validate_dflash_geometry` (gguf_loader.hpp:503-504), so a drafter with both a vocab-less header and an invalid
+selector_rank reports the rank-mismatch line ("carries no selector_rank N") rather than "selector_rank must be
+positive" - still one named line, never an abort. And a header carrying `dflash.vocab_size` with value 0 falls
+through to derivation (`d.geo.vocab <= 0`, :503) - vocab 0 is unusable anyway, and map_tensors verifies whatever
+was derived against every selector tensor, so the outcome is still a named refusal or the real vocab.
 
-**I3 - describe()'s vision part declares capabilities, not a numeric stream buffer** (gguf_loader.hpp:809-810:
-stream_weights, activation_peak_tokens 4096, encode_cpu, reservation "none - activations only"). That is the correct
-GL0.2 scope: §7's "stream buffer" is sized from the mmproj tower, which this plan forbids loading ("not loaded: GL1.5
-streams it", PLAN-gl0-2-loader.md:9), and §6's ~0.2 GiB is an ESTIMATE "measured in GL1.5". The peak (4,096), the
-streaming flag and the CPU fallback the plan's describe() line names are all present and tested
-(test_loader.py:277-279).
+**I3 - the record's mmproj section carries a "type3" placeholder** (ref/real-headers-1219.txt:637-639, 810
+tensors). GL0.2 only size-checks the mmproj (magic + version + bytes, gguf_loader.hpp:530-546) and never parses
+its types - the plan forbids loading it ("not loaded: GL1.5 streams it", PLAN-gl0-2-loader.md:9) - so this touches
+nothing today; it is the first thing GL1.5's streaming path will read.
 
-**I4 - the real-geometry table test's key set is the real header's key set, via gl0-1's record.** The synthetic
-metadata in loader_test.cpp:106-160 and test_loader.py:95-141 uses exactly the keys tools/glimmer/geometry.py:39-54
-and :63-83 recorded from the real headers (read r2, PLAN-glimmer §1), and exactly what
-geometry_from_meta/dflash_geometry_from_meta read (gguf_loader.hpp:195-229, :246-274) - I compared them key by key.
-The real file's byte-level proof is card obligation 1 (REPORT:70-73), the manager's.
+## What I re-ran (CPU-only, one at a time; logs under scratch/)
 
-**I5 - DFlashGeometry validation does not check vocab > 0** (the trunk's does, gguf_loader.hpp:280; :301-317 covers
-embd/heads/head_dim/window/block/conv/selector/taps). A vocab-0 drafter would fail later at the tensor shape check
-against the file. Immaterial for the published pack; noted for completeness.
+- `ctest -R "^glimmer_fixtures$"` (scratch/build-gl02): **Passed** (0.51 s).
+- `ctest -R "^glimmer_loader_test$"`: **Passed**; the binary directly: **116 checks, 0 failures**, rc 0 - the
+  report's figure exactly (113 + the 3 new: the derivation over the tiny fixture's selector, the vocab-less meta
+  parsing to 0, the non-integer vocab refusal).
+- `ctest -R "^glimmer_loader_py$"`: **Passed**; `python3 tools/glimmer/test_loader.py --describe-bin ...` directly:
+  **Ran 14 tests, OK** - no skips, the real `glimmer_describe` binary exercised end to end, including
+  test_drafter_without_the_vocab_key (synthetic no-key drafter → identical section-3 numbers, drafter_total
+  1,870,369,792) and test_drafter_vocab_neither_key_nor_selector (refusal naming `dflash.vocab_size`).
+- `ctest -R "^glimmer_ref_test$"` (gl0-1's, completeness): **Passed** (2/2 with its fixture setup).
+- CUDA sm_75 build, `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75`
+  (scratch/build-cuda-sm75; nvcc V13.1.115 confirmed): **rc 0, converged** - 5 steps (build_id + the two remaining
+  stale units + links), 0 `error:`/`FAILED` (scratch/review2-cuda-build.log; the only warnings are pre-existing
+  #177-D in src/ik2, not this job's). The glimmer binaries there were built 20:08, after the fix's 20:00 source
+  change, so they carry 251d8df97; my run confirmed restat holds. The coder's full-tree log ends `[722/722]`,
+  0 error/FAILED lines (scratch/cuda-sm75-build.log). All four glimmer tests pass under this configuration
+  (4/4). Compile-only - no GPU touched.
+- HIP syntax check, the plan's exact command (`python3 tools/hip_syntax_check.py --rocm
+  /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201 -j 16`):
+  **91 of 91 HIP compiles clean for gfx1201, rc 0** (scratch/review2-hip-check.log). `-fsyntax-only`: no GPU,
+  no link.
+- No engine run, no GPU test binary, no nvidia-smi anywhere in this review.
+
+## The post-review fix, checked against the record key by key
+
+- The record's drafter section (ref/real-headers-1219.txt:1-263) carries no `dflash.vocab_size` (the trunk's does,
+  :282, 202048) - the fix's premise, confirmed. The tree's own dflash loader never read the key
+  (src/metal/glm_metal_dflash.cpp:114-128; its vocab is the trunk's `g.n_vocab`, :130, :323) - the report's claim,
+  confirmed.
+- `derive_dflash_vocab` (gguf_loader.hpp:487-497): real selector [256, 202048] (record :252) with rank 256 →
+  202048 = the trunk's vocab; tiny fixture [64, 256] with rank 64 → 256 (loader_test.cpp:236-239 pins it); either
+  dim order handled; no tensor or a rank-less shape → one named line; neither dim equal to the rank → one named
+  line. `selector_rank` is read strictly before derivation (gguf_loader.hpp:266), so the derivation's input is
+  always the header's.
+- The derived value is verified against every selector tensor by map_tensors' shape check
+  (dflash_specs {rank, V} for predecessor and successor, gguf_loader.hpp:397-398; the check at :435-441) - the
+  report's claim, confirmed. The synthetic no-key pack reproduces drafter_total 1,870,369,792 byte-identically
+  (test_loader.py:405-415) - the derivation changes no number when the key would have said the same thing.
+- All 19 `dflash.*` keys in the record map or are optional exactly as dflash_geometry_from_meta treats them
+  (vocab_size now optional-by-derivation; causal/target_layers/conv/selector keys as before); all 17
+  `muse-glimmer.*` trunk keys likewise (value_length 128 == key_length 128 passes the strict check, record :280-281
+  region). The record's tensor totals match the spec sets: 731 trunk (3 + 52 x 14, main_specs
+  gguf_loader.hpp:344-363) and 81 drafter (3 + 5 x 15 + 3 selectors, :375-398); the enumerated shapes I spot-
+  checked (fc [33280, 6656], token_embd/output [6656, 202048], blk.0 attn_q [6656, 4096], attn_output [4096,
+  6656], ffn_down [19968, 6656], conv_base [6656, 2, 2], conv_proj [6656, 1664], selectors) all agree with
+  main_specs / dflash_specs. The one type disagreement is N1.
+- First-pass nit N1 fixed (4f3d2f74b): models/glimmer/CMakeLists.txt now ends with a newline (the diff's
+  `\ No newline at end of file` marker is gone). First-pass nit N2 fixed (7d83e1515): obligation 6 now records the
+  manager's slice as made (REPORT:119-121, 232accb06), no "once the manager fetches it".
 
 ## Checks the brief asks for, with file:line
 
-- **Correctness bugs:** none found. Every §3 number recomputed by hand above and equal to the tests' pins; the
-  D-054 path collects all offending tensors and throws them together, one named line each, never an abort
-  (gguf_loader.hpp:429-459; describe_main.cpp:72-75 catches to stderr, rc 1); the mmproj size check reads magic +
-  version + file size and never loads the tower (:512-528); taps are validated against the trunk's block_count, not
-  the drafter's block_count (:320-325, called at :550) - per MANAGER-NOTE's N2, `dflash.target_layers` is read as an
-  opaque array and never treated as per-layer (:266-267).
-- **Feature OFF unchanged:** the job is purely additive. The only pre-existing file touched in the whole range is
-  CMakeLists.txt (+2, CMakeLists.txt:3354-3355, `add_subdirectory(models/glimmer)` after nemochonk - additive, no
-  existing target changed); models/glimmer/CMakeLists.txt is this job's own file, extended only with the new target +
-  two test registrations (models/glimmer/CMakeLists.txt:9-10, :28-35). serve/, engines/, runtime/, include/ have
-  empty diffs. No feature flag exists; nothing existing can change behavior.
-- **Locks / threads / stdout interleaving:** none added. The loader and CLI are single-threaded, no locks anywhere in
-  the new code; the CLI writes one block to stdout (describe_main.cpp:62-69) and errors to stderr (:73); the C++ test
-  prints its summary once at the end (loader_test.cpp:438) and CHECK goes to stderr only on failure (:18-22). No
-  nested acquire, no thread, no interleaving surface.
+- **Correctness bugs:** none in the delivered code. The fix is correct for the real pack (above); every §3 number
+  the plan binds re-verified by the first pass's hand-computation and unaffected by the delta; the D-054 path still
+  collects and throws together, one named line each, never an abort (gguf_loader.hpp:431-461; describe_main.cpp:72-75
+  catches to stderr, rc 1). The one cross-input disagreement (N1) is in a test's synthetic type table and the
+  report's obligation-1 wording, not in the loader - the loader reads the real file's types.
+- **Feature OFF unchanged:** the only behavior change is the vocab-less drafter header - previously a refusal,
+  now a derivation; with the key present the path is byte-identical to before (gguf_loader.hpp:248), and the tiny
+  fixture carries the key, so all 113 pre-existing checks run the old path and pass (116 = 113 + 3 new). The whole
+  job is additive: the only pre-existing file touched in the range is CMakeLists.txt (+2, the family
+  subdirectory, CMakeLists.txt:3354-3355); serve/, engines/, runtime/, include/ have empty diffs.
+- **Locks / threads / stdout interleaving:** none added. No locks or threads anywhere in the new code; the CLI
+  writes one block to stdout (describe_main.cpp:62-69), errors to stderr (:73); the C++ test prints its summary
+  once (loader_test.cpp:452). No nested acquire surface.
 - **Generated file:** serve/qfn_engine.py untouched (empty diff across the range) - no generator run owed.
-- **Tests really exercise the change:** yes. The C++ test drives the real loader over the sha256-pinned fixture GGUFs
-  (tiny trunk, tiny drafter, 2-block slice: loader_test.cpp:182-249), the real-geometry table (real_table:295-348),
-  the type lines (:351-382) and the refusals (:384-427); the Python test drives the real CLI binary end to end over
-  synthetic real-geometry 731/81-tensor packs (test_loader.py:41-50, :81-92, :227-287) including the Q4_K+Q6_K mix
-  (:332-342) and all four cannot-run types at 418 named lines each (:317-330). I re-ran all of them: green. No test
-  changed from answered to refused; no assertion weakened (pure additions; the only edit to an existing file is the
-  CMake registration).
-- **No paths outside the repo, no secrets:** grep over the code hunks (models/glimmer, tools/glimmer, CMakeLists.txt)
-  finds no `/data`, `/tmp`, `/opt`, `/usr/local` or `/home` path in any code line; the toolchain and slice paths
-  appear only in REPORT/BLOCKED/MANAGER prose describing the manager's own commands (the plan itself names the HIP
-  command at PLAN-gl0-2-loader.md:30-32). No credential, token or key in the diff (the fixtures are tiny synthetic
-  weights; the synthetic packs are header-only, test_loader.py:53-92).
-- **CFG-2 (no SAGUARO_* env knobs):** the only environment touch in tools/glimmer + models/glimmer is
-  `os.environ.setdefault("OMP_NUM_THREADS", ...)` (tools/glimmer/goldens.py:286 - gl0-1's, reviewed at ea836c118).
-  The new gl0-2 files read no environment at all.
-- **One CMake target per library, tests in ctest:** glimmer_ref INTERFACE (models/glimmer/CMakeLists.txt:2-5),
-  glimmer_describe the family's one executable (:9-10), four ctest registrations with the fixtures setup/required
-  pair (:17-35).
-- **D-043 LICENCE:** the loader is original code. It mirrors llama.cpp's (MIT) hparam key set and tensor layout as
-  recorded by gl0-1 from the real headers (tools/glimmer/geometry.py) - facts and key names, not copied expression;
-  no kernel or function body is lifted, so no LICENSES.md line is owed (none exists in the tree; same ground as the
-  gl0-1 review's I2). Project Maya was not read; `maya_artifact` is this project's own library present at base
-  (include/maya/artifact/gguf_reader.hpp, unchanged in this diff).
-- **Commit hygiene:** b69c3a010 (3 files), f15c93096 (4 files), bae080ca0 (REPORT), plus the manager's housekeeping
-  rename 3669a9fda - named paths only, no `git add -A` strays (no __pycache__, no scratch), no Co-Authored-By /
-  Claude-Session / Assisted-by trailers (checked per commit), no upstream configured (not pushed).
-- **No GPU:** everything I ran is CPU-only - host ctest binaries, nvcc compile-only, HIP `-fsyntax-only`. No engine,
-  no GPU test binary, no nvidia-smi.
+- **Tests really exercise the change:** yes. The new checks drive `derive_dflash_vocab` directly
+  (loader_test.cpp:236-239, :434-439) and through the real CLI end to end (test_loader.py:405-424, both the
+  derive-to-identical-numbers case and the neither-key-nor-selector refusal). I re-ran all of them: green. No test
+  changed from answered to refused; no assertion weakened (pure additions).
+- **No paths outside the repo, no secrets:** the post-review code hunks add no absolute path (the only `/data`,
+  `/usr/local`, `/opt` strings in the range are in REPORT prose describing the plan's and the manager's own
+  commands). The synthetic packs are header-only (test_loader.py:53-92); the fixtures are tiny synthetic weights.
+- **CFG-2 (no SAGUARO_* env knobs):** the new files read no environment; the only env touch in the family's tools
+  remains gl0-1's `OMP_NUM_THREADS` setdefault (tools/glimmer/goldens.py:286, reviewed at ea836c118).
+- **One CMake target per library, tests in ctest:** unchanged from the first pass (models/glimmer/CMakeLists.txt:2-10,
+  :17-35); the EOF-newline fix changes no registration.
+- **D-043 LICENCE:** the fix is original code (a 10-line derivation over the file's own tensor directory); no
+  kernel or function body is lifted from any MIT project; Project Maya not read; `maya_artifact` is this project's
+  own library, unchanged in the range.
+- **Commit hygiene (the three new commits):** 251d8df97 (3 named paths: the loader + the two test files),
+  4f3d2f74b (1 path: models/glimmer/CMakeLists.txt), 7d83e1515 (1 path: the report) - named paths only, no
+  `git add -A` strays, no Co-Authored-By / Claude-Session / Assisted-by trailers (checked per commit), nothing
+  pushed.
 
 ## Plan conformance
 
 | # | PLAN-gl0-2-loader.md required item | Status | Commit | Note |
 |---|---|---|---|---|
-| 1 | models/glimmer/loader/ hparams: swa pattern, window, rope on the local layers only, logit_scale, softcap, the eps pair, head dims (:8-9) | done | b69c3a010 | gguf_loader.hpp:141-232; is_swa semantics :140, :151-162; eps pair :145 + :209 (post 1e-8 fixed, not a GGUF key); pattern length checked against block_count :227-229 |
-| 2 | Tensor map for main + dflash GGUFs (:9) | done | b69c3a010 | main_specs :335-363 (731 specs = the real file's count), dflash_specs :365-398 (81 specs); shape + type checked per tensor :430-451 |
-| 3 | mmproj located and size-checked, not loaded (:9) | done | b69c3a010 | locate_pack_file :499-510, size_check_gguf :512-528 (magic, version, bytes); never parsed further; tests loader_test.cpp:271-292, test_loader.py:396-403 |
-| 4 | Every published type maps; a type we cannot run names tensor + type in one error line, never an abort (D-054) (:10-11) | done | b69c3a010 + f15c93096 | unsupported_type_line :89-97, collected + thrown together :452-459; name-AND-geometry rule matches the tree's table (id 29/Q8_K/IQ1_S verified); range covered: Q4_K, Q4_K_M mix, Q8_0, BF16, IQ2_XXS..IQ4_XS, Q2_K..Q6_K (test_loader.py:32-38, loader_test.cpp:351-382) |
-| 5 | describe() = PLAN §7 ModelSpec: must bytes, state parts INT4 default 4,160 / INT8 6,760 (Q3), local ring, drafter K/V + taps, vision = activation peak + stream + encode_cpu, turbo {}, answer_reserve 32,768, reasoning xhigh (:12-14) | done | b69c3a010 + f15c93096 | describe :602-679, to_json :730-816; every number hand-recomputed above; caps/parallel/drafts :806-808; vision :809-810 (I3); must :779-780; state :781-805; Q3/Q9/Q13/Q14 honored |
-| 6 | `--describe` JSON tool over the 3-file pack (:7) | done | b69c3a010 | describe_main.cpp:21-76 (glimmer_describe, the nemochonk_describe pattern); pack assembly load_pack :540-558; errors to stderr rc 1, usage rc 2 |
-| 7 | ctest: the tiny and slice GGUFs load (:21-22) | done | f15c93096 | loader_test.cpp tiny_trunk :182-218, slice :237-249, pack :252-268; re-run green (113 checks 0 failures). The real 5-layer slice lives outside the worktree (gl0-1 F1, manager-made); the fixture slice is gl0-1's own tool's output - the real slice through the loader is card obligation 6 (N2) |
-| 8 | ctest: describe() numbers equal PLAN §3 - table test: per-layer bytes, 13.89 GiB on the card, 4,160 / 6,760 / 39,936 / 20,480 B per token (:22-23) | done | f15c93096 | loader_test.cpp real_table :295-348 + test_loader.py :227-287; I recomputed every figure by hand (above) - equal byte for byte, including file_total 15,673,149,440 and drafter 1,870,369,792 |
-| 9 | ctest: a synthetic header per published type maps or fails with the one-line error (:23-24) | done | f15c93096 | test_loader.py PublishedTypes :297-342 - 16 mapped types, 4 cannot-run types at 418 named lines each, the Q4_K+Q6_K mix; re-run green (12 tests OK) |
-| 10 | CUDA sm_75 build with -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc must pass (:30-31) | done | b69c3a010 + f15c93096 | coder: 722/722 (scratch/cuda-sm75-build.log, MAYA_GGML_DIR at the pinned 3cf03257 checkout per third_party/ggml/VERSION.txt); I re-ran it: 5 stale units rebuilt rc 0, converged, all four glimmer tests green under that configuration |
-| 11 | HIP syntax check (tools/hip_syntax_check.py --rocm .../rocm-7.1-syntax --ggml .../llama.cpp-3cf03257 --arch gfx1201) must pass (:31-32) | done | b69c3a010 + f15c93096 | coder: 91/91; I re-ran the plan's exact command: 91 of 91 clean for gfx1201, rc 0 (scratch/review-hip-check.log) |
-| 12 | Rules: D-043 LICENCE; no GPU runs / no engine runs; one CMake target per library, tests in ctest; no SAGUARO_* knobs (CFG-2); minimal comments (:26-33) | done | all | verified above: original code (no lifted kernel), CPU-only throughout (my runs and the job's), CMake :2-35, no env reads in the new files, comments are header-docs only |
-| 13 | Commit named paths only, plain message, no attribution lines, no push (:34) | done | b69c3a010, f15c93096, bae080ca0 | verified per commit: named paths, no trailers, no upstream |
-| 14 | REPORT: what was built, tests run with results, what the card checks must prove later (:36) | done | bae080ca0 | REPORT-gl0-2-loader.md carries all three; the six card obligations are listed for the manager below; N2 is the one wording stale bit |
+| 1 | models/glimmer/loader/ hparams: swa pattern, window, rope on the local layers only, logit_scale, softcap, the eps pair, head dims (:8-9) | done | b69c3a010 | gguf_loader.hpp:141-232; pattern length checked against block_count :227-229; eps pair :145, :209 (post 1e-8 fixed, not a GGUF key); untouched by the post-review delta |
+| 2 | Tensor map for main + dflash GGUFs (:9) | done | b69c3a010 + 251d8df97 | main_specs :337-365 (731 specs = the record's total), dflash_specs :367-400 (81 specs = the record's total); the delta only relaxes the drafter's vocab key, the maps themselves are unchanged and re-verified against the record's enumerated shapes |
+| 3 | mmproj located and size-checked, not loaded (:9) | done | b69c3a010 | locate_pack_file :517-528, size_check_gguf :530-546 (magic, version, bytes); never parsed further (I3: the record's "type3" placeholder is out of GL0.2's scope) |
+| 4 | Every published type maps; a type we cannot run names tensor + type in one error line, never an abort (:10-11) | done | b69c3a010 + f15c93096 | unsupported_type_line :89-97, collected + thrown together :431-461; range covered: Q4_K, Q4_K_M mix, Q8_0, BF16, IQ2_XXS..IQ4_XS, Q2_K..Q6_K (test_loader.py:32-38, loader_test.cpp:357-388); D-054's cite is dangling (N2) but the behavior is implemented as the plan's text specifies |
+| 5 | describe() = PLAN §7 ModelSpec: must bytes, state parts INT4 default 4,160 / INT8 6,760 (Q3), local ring, drafter K/V + taps, vision = activation peak + stream + encode_cpu, turbo {}, answer_reserve 32,768, reasoning xhigh (:12-14) | done | b69c3a010 + f15c93096 | describe :620-697, to_json :748-834; every §3 number hand-recomputed (first pass) and unaffected by the delta; the vocab-less drafter now derives to the same §3 numbers (test_loader.py:405-415) |
+| 6 | `--describe` JSON tool over the 3-file pack (:7) | done | b69c3a010 | describe_main.cpp:21-76 (glimmer_describe, the nemochonk_describe pattern); load_pack :558-576; errors to stderr rc 1, usage rc 2 |
+| 7 | ctest: the tiny and slice GGUFs load (:21-22) | done | f15c93096 | loader_test.cpp tiny_trunk :182-218, tiny_drafter :220-240, slice :243-255, pack :258-274; re-run green (116 checks 0 failures). The real 5-layer slice is manager-made (232accb06), outside the worktree - loading it through the loader is card obligation 6 |
+| 8 | ctest: describe() numbers equal PLAN §3 - table test: per-layer bytes, 13.89 GiB on the card, 4,160 / 6,760 / 39,936 / 20,480 B per token (:22-23) | done | f15c93096 | loader_test.cpp real_table :301-354 + test_loader.py :227-287; every figure the plan names hand-recomputed and equal; the drafter_total pin is the coder's addition beyond the plan's list - see N1 for the record's conv_base type question |
+| 9 | ctest: a synthetic header per published type maps or fails with the one-line error (:23-24) | done | f15c93096 | test_loader.py PublishedTypes :297-342 - 16 mapped types, 4 cannot-run types at 418 named lines each, the Q4_K+Q6_K mix; re-run green (14 tests OK) |
+| 10 | CUDA sm_75 build with -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc must pass (:30-31) | done | b69c3a010..7d83e1515 | coder: 722/722 (scratch/cuda-sm75-build.log, re-verified, 0 error/FAILED); I re-ran it at HEAD: rc 0, converged, the glimmer units carry 251d8df97, all four glimmer tests green under the configuration |
+| 11 | HIP syntax check (tools/hip_syntax_check.py --rocm .../rocm-7.1-syntax --ggml .../llama.cpp-3cf03257 --arch gfx1201) must pass (:31-32) | done | b69c3a010..7d83e1515 | I re-ran the plan's exact command at HEAD: 91 of 91 clean for gfx1201, rc 0 (scratch/review2-hip-check.log) |
+| 12 | Rules: D-043 LICENCE; no GPU runs / no engine runs; one CMake target per library, tests in ctest; no SAGUARO_* knobs (CFG-2); minimal comments (:26-33) | done | all | verified above: original code, CPU-only throughout (my runs and the job's), CMake registrations unchanged, no env reads in the new files, comments are header-docs only |
+| 13 | Commit named paths only, plain message, no attribution lines, no push (:34) | done | all nine commits | verified per commit incl. the three post-review ones: named paths, no trailers, nothing pushed |
+| 14 | REPORT: what was built, tests run with results, what the card checks must prove later (:36) | done | bae080ca0 + 7d83e1515 | the updated report carries all three and its figures match what I re-ran (116/0, 14 OK, 91/91, CUDA rc 0); N2's wording fixed; N1 is the one figure to revisit at obligation 1 |
 
-Binding inputs honored: ref/PLAN-glimmer.md §3 (every number the table test pins), §4 row GL0.2 (the loader's build
-sources), §7 (the ModelSpec), ref/DECISIONS-ken-glimmer.md Q3 (INT4 g32 default / INT8 setting), Q9 (streamed tower,
-activations-only loan, CPU fallback), Q13 (xhigh default, 32K answer reserve), Q14 (turbo {}) - all present in
-describe()/to_json and pinned by the tests. The plan's "Read ..." lines are inputs, not deliverables; the code
-reflects them (I4).
+Binding inputs honored: ref/PLAN-glimmer.md §3 (every number the plan's table test names), §4 row GL0.2 (:219),
+§7 (the ModelSpec, :347-355), ref/DECISIONS-ken-glimmer.md Q3 (INT4 g32 default / INT8 setting), Q9 (streamed
+tower, activations-only loan, CPU fallback), Q13 (xhigh default, 32K answer reserve), Q14 (turbo {}); and the
+manager's record ref/real-headers-1219.txt (keys, tensor totals, shapes, and the vocab-less drafter header the fix
+answers). The plan's "Read ..." lines are inputs, not deliverables.
 
 Rules checked: none touched (plans/arch-next/SPEC-saguaro.md and ref/SPEC-saguaro.md are absent from this worktree -
 there is no plans/ directory; the job is an additive CPU-only loader, CLI and tests over a new family directory and
@@ -193,21 +216,23 @@ D-043 LICENCE, CFG-2, no-GPU, named-path commits - were verified directly and ar
 
 ## GPU / out-of-worktree work owed to the manager (none run here)
 
-The report's six card obligations (REPORT-gl0-2-loader.md:68-83), re-confirmed as still owed and all requiring the
-real pack or a card: (1) the real 3-file pack through `glimmer_describe --describe` printing exactly the §3 table;
-(2) on-card Q4_K kernel parity + the G2 KL check, which still needs the Q4_K dequantizer in tools/glimmer/gguf.py
-(gl0-1's BLOCKED item, still open); (3) mmproj streaming - the streamed read matching the size-checked byte count,
-the encode_cpu path agreeing with the reference; (4) runtime KV allocation matching describe()'s numbers under real
-generation; (5) the 13.89 GiB on-card footprint measured on the card; (6) the real 5-layer slice (manager-made,
-/opt/llm/models/.../slices/) loaded through this loader - wording per N2. Also standing from gl0-1: the llama.cpp CPU
-reference logits on the real slice (mangonel, idle).
+The report's six card obligations (REPORT-gl0-2-loader.md:105-121), re-confirmed as still owed and all requiring the
+real pack or a card: (1) the real 3-file pack through `glimmer_describe --describe` printing the §3 table - **resolve
+N1 at this run**: if the record's F32 conv_base stands, the pack prints drafter_total 1,870,902,272, not the report's
+1,870,369,792, and the obligation-1 wording (and the test pins) should be corrected to match the file; (2) on-card
+Q4_K kernel parity + the G2 KL check, which still needs the Q4_K dequantizer in tools/glimmer/gguf.py (gl0-1's
+standing item); (3) mmproj streaming - the streamed read matching the size-checked byte count, the encode_cpu path
+agreeing with the reference (the record's mmproj "type3" placeholder, I3, is the first thing this touches);
+(4) runtime KV allocation matching describe()'s numbers under real generation; (5) the 13.89 GiB on-card footprint
+measured on the card; (6) the real 5-layer slice (manager-made, 232accb06) loaded through this loader. Also
+standing from gl0-1: the llama.cpp CPU reference logits on the real slice (mangonel, idle).
 
 ## Process note
 
-REVIEW-RESULT.md is the only file written by this review (named-path `git add -f` past the shared exclude entry, the
-house pattern). No code, plan, config, test or fixture was edited; the tree was clean before and after (my builds and
-test runs wrote only under the gitignored scratch/: review-hip-check.log, review-cuda-rerun.log, and the two build
-dirs' incremental state). No GPU, engine or nvidia-smi; no CUDA/HIP binary run; the only out-of-worktree paths read
-are the toolchain arguments the plan and the task itself name for the HIP check and the nvcc build; relative paths
+REVIEW-RESULT.md is the only file written by this review (named-path `git add -f`, the house pattern). No code,
+plan, config, test or fixture was edited; the tree was clean before and after (my builds and test runs wrote only
+under the gitignored scratch/: review2-cuda-build.log, review2-hip-check.log, and the two build dirs' incremental
+state). No GPU, engine or nvidia-smi; no CUDA/HIP binary run; the only out-of-worktree paths read are the
+toolchain arguments the plan and the task itself name for the HIP check and the nvcc build; relative paths
 everywhere else; no cd, no git stash, no pkill -f / pgrep -f; no sub-agents; no questions asked; no Co-Authored-By /
 Claude-Session / Assisted-by lines; no git add -A. tools/review_lint.py run on this file before committing.
