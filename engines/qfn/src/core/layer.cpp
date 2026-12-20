@@ -18,6 +18,7 @@
 #include "strata/core/slot_sizing.hpp"
 #include "strata/core/vmm_grow.hpp"
 #include "strata/core/pin_budget.hpp"
+#include "strata/core/progress.hpp"   // hang-2111: a finished host K/V (un)registration step beats
 #include "strata/platform/numa.hpp"
 #include "strata/platform/address_range.hpp"   // the elastic host copies' reserve / commit / give-back (Windows too)
 #include "strata/core/native_dense.hpp"
@@ -1047,6 +1048,7 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
             done(true);
             ok = true;
             host_arena_sync(p);   // (p3-host-arena: the cycle's re-registration is the range's new prefix)
+            strata::core::progress_beat();   // hang-2111: a finished step is progress, not a hang (see the cycle's end)
             if (announce)
                 std::fprintf(stderr, "saguaro: KV streaming: the host copy backs %lld cells now (%.2f GiB pinned for "
                                  "K/V in all, %lld ms)\n", (long long) (pages * p.page_size),
@@ -1239,6 +1241,10 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
     done(true);
     ok = true;
     host_arena_sync(p);   // (p3-host-arena: the cycle's re-registration is the range's new prefix)
+    // hang-2111 (mangonel 12-19 21:11): each step pins its pool's whole prefix and runs on the serve loop; under
+    // CPU load a 258K conversation's 11 steps took 42 s with no window between them, and the watchdog ended the
+    // engine for a hang.  A finished step beats: a slow grow keeps its engine, a step that never ends still fires.
+    strata::core::progress_beat();
     if (announce)
         std::fprintf(stderr, "saguaro: KV streaming: the host copy backs %lld cells now (%.2f GiB pinned for K/V in "
                              "all, %lld ms)\n", (long long) (pages * p.page_size),
@@ -1713,6 +1719,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
             if (host_arena_on())   // (p3-host-arena item 2: the pieces this grow registered - the arena's
                 for (size_t i = 0; i < p.per.size(); ++i)   //  prefix follows (max: the pool's pieces and the
                     host_arena().note_registered(p.base + p.off[i], (uint64_t) p.pinned[i] * kHostPiece);   //  arena's are contiguous from the run's base)
+            strata::core::progress_beat();   // hang-2111: a finished pieces step beats (the prefix cycle's note)
             g_host_failed = false;
             return true;
         }
@@ -1788,6 +1795,7 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
     host_unpin_locked(p, pages);
     p.gate.backed.store(pieces_backed_cells(p), std::memory_order_release);
     strata::core::host_gate_unlock(p.gate, /*bump=*/true);
+    strata::core::progress_beat();   // hang-2111: a finished give-back step beats (the prefix cycle's note)
     return before - g_kv_host_bytes.load();
 }
 uint64_t qsa_host_backed_bytes(const QsaState& st) {
