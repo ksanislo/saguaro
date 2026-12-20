@@ -10,21 +10,27 @@
 // spec - the family's identity with zeros - and bind() names the error.
 //
 // The state parts follow the plan's table (section 3) and DRAFT-3 (the drafter's parts ride with the
-// conversation):
-//   kv_global  the global (NoPE) layers' K/V in the trained INT4-g32 default (Q3; the INT8 figure is the
-//              config setting) - vram, then the host tier (kv_host_tier; the tier machinery is GL1.3's)
-//   kv_local   the local (SWA) layers' FP16 rings - a fixed 82 MB at 30B, vram
-//   drafter_kv the drafter's FP16 rings - fixed, vram (the drafter itself is GL0.7's)
-//   drafter_taps the drafter's tap rows - 5 x 6656 FP16 a pending position (DRAFT-3)
-// The strided layer sets (13 globals at 3, 7, ..., 51; 39 locals) fold into one part each with the sum
-// over the set as its bytes - the DS4 seat's pattern (its kv_source_layers sum the same way,
-// ds4_spec.hpp's kv_bytes_per_cell) - with the per-layer arithmetic in the loader, where the golden
-// tests hold it.
+// conversation).  The runtime allocates them and hands them back to every call as SeqView::kv, in this
+// order (kPart*); the layouts inside a region are below (part_layout), so the runtime moves bytes and the
+// model computes every pointer from the view:
+//   kv_global  per cell: the global (NoPE) layers' K/V - [global layer g][side K, V][cell][n_kv][record]
+//              per region (host [0, split), vram after), the record in the global format (kv_formats)
+//   kv_local   fixed: the local (SWA) layers' rings - [local layer l][side][slot < window + 16][n_kv]
+//              [record], the record in the ring format; 82 MB at 30B in FP16
+//   drafter_kv fixed: the DFlash-2 drafter's ring (glimmer::kernels::Dflash2::ring_bytes(): the library's
+//              f32 form, [layer][side][kv head][slot < window + block][head_dim]); with a drafter only
+// The drafter's taps are NOT a part: the model hands every position's taps to the drafter inside the call
+// that computed them (the drafter's ring reads positions below the block, so a rejected cell's taps are
+// overwritten before they are read), so they live in the step's scratch.
+// The formats follow the activation path (kv_formats): an F32 pack (the tiny goldens' pure-math path)
+// stores F32 rings and F32 global K/V; a quantised pack the production formats - the FP16 rings and the
+// trained INT4-g32 global K/V (Q3's default; INT8 is the config setting GL1.3 exposes).
 #pragma once
 
 #include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/model/model.hpp"
 
+#include "glimmer/kernels/glm_kv_fmt.hpp"
 #include "glimmer/kernels/glm_store.hpp"
 #include "glimmer/loader/gguf_loader.hpp"
 #include "maya/kernels/glimmer_attn.hpp"
@@ -73,30 +79,81 @@ inline ModelSpec empty_spec() {
     return s;
 }
 
+// ---- the state parts' order and layouts (the model and the declaration share these) ----------------------
+
+inline constexpr int kPartGlobal = 0;    // kv_global
+inline constexpr int kPartLocal = 1;     // kv_local
+inline constexpr int kPartDrafter = 2;   // drafter_kv (with a drafter only)
+
+// The K/V formats a pack runs: the f32 path's F32 for an F32 pack, else the FP16 ring and the trained
+// INT4-g32 global store (Q3).  The q projection's type decides, as the activation path does.
+struct KvFormats {
+    int ring = maya::kernels::kGlmKvF32;
+    int global = maya::kernels::kGlmKvF32;
+};
+
+inline bool f32_path(const gl::Pack& p) {
+    const auto it = p.model.tensor_types.find("blk.0.attn_q.weight");
+    return it != p.model.tensor_types.end() && it->second == "F32";
+}
+
+inline KvFormats kv_formats(const gl::Pack& p) {
+    KvFormats f;
+    if (!f32_path(p)) {
+        f.ring = maya::kernels::kGlmKvF16;
+        f.global = gk::kGlmKvInt4G32;
+    }
+    return f;
+}
+
+// One record (one position, one kv head, one side) in a format.
+inline int64_t kv_record_bytes(int fmt, int64_t head_dim) {
+    return fmt == gk::kGlmKvInt4G32 ? gk::glm_int4_record_bytes(head_dim)
+                                    : maya::kernels::glm_kv_record_bytes((maya::kernels::GlmKvFmt) fmt, head_dim);
+}
+
+// kv_global: the bytes of one (global layer, side) block of a region holding `cells` positions, and the
+// bytes a cell costs over every global layer and side (the part's bytes_per_cell).
+inline int64_t global_block_bytes(const gl::Geometry& g, int fmt, int64_t cells) {
+    return cells * g.n_kv * kv_record_bytes(fmt, g.head_dim);
+}
+inline int64_t global_bytes_per_cell(const gl::Geometry& g, int fmt) {
+    return g.n_global() * 2 * global_block_bytes(g, fmt, 1);
+}
+
+// kv_local: one (local layer, side) ring and the part's fixed bytes.
+inline int64_t ring_block_bytes(const gl::Geometry& g, int fmt) {
+    return gk::glm_ring_capacity(g.window) * g.n_kv * kv_record_bytes(fmt, g.head_dim);
+}
+inline int64_t local_fixed_bytes(const gl::Geometry& g, int fmt) { return g.n_local() * 2 * ring_block_bytes(g, fmt); }
+
+// drafter_kv: the DFlash-2 library's ring (Dflash2::ring_bytes()'s arithmetic, from the loader's geometry).
+inline int64_t drafter_ring_bytes(const gl::DFlashGeometry& d) {
+    return d.n_layer * 2 * d.n_kv * (d.window + d.block_size) * d.head_dim * (int64_t) sizeof(float);
+}
+
 // ---- the per-slot scratch estimate (ARCH 3's ScratchFn: bytes for a StepShape per device) -------------------
 
-// One (row, token) slot's forward workspace, the buffers the model's layer walk holds (glm_model.cpp's
-// Impl::Workspace, re-derived here from the geometry): the f32 activations, the q8_1 forms (the quantised
-// path's), the split-K partials at the policy's cap, and the per-row view / append staging.  The model's
-// own sizing stays the model's until the planner sizes it (the seat's note); this is the declaration's
-// honest upper bound - the same figure the DS4 seat carried per slot.
-inline uint64_t per_slot_bytes(const gl::Geometry& g) {
+// One slot's forward workspace (a decode cell or a read position): exactly the buffers glm_model.cpp's
+// Impl::grow() sizes per slot - the f32 activations (x, x2, cur, y, res, pre, down: 7 x E; q, gate,
+// attn_out, gated, qn: 5 x qdim; kn, k, v: 3 x kdim; up, gt, act: 3 x FF), the split-K partials at the
+// policy's cap, the drafter's taps (n_taps x E), the q8_1 forms on the quantised path (xq, preq, hq: E;
+// gatedq: qdim; actq: FF), the host staging (the embedding rows, the views, the append plans, the store
+// descriptors, the position, the row pointer).  The model's own workspace until the planner hands it the
+// step's ScratchView (GL1.2); a read uses 16 slots (its sub-batch).
+inline uint64_t per_slot_bytes(const gl::Geometry& g, int64_t n_taps, bool quant) {
     const int64_t E = g.embd, FF = g.ffn;
     const int64_t qdim = g.n_head * g.head_dim, kdim = g.n_kv * g.head_dim;
-    const int64_t gqa = g.n_head / g.n_kv;
-    // the f32 buffers: x, cur, y, res, pre, down, l_out, h (8 x E); q, gate, attn_out, gated, q_normed
-    // (5 x qdim); k, v, k_normed (3 x kdim); up, gt, act (3 x FF)
-    const int64_t f32_elems = 8 * E + 5 * qdim + 3 * kdim + 3 * FF;
-    uint64_t bytes = (uint64_t) f32_elems * 4;
-    // the q8_1 forms: the pre-norm input (xq), the FFN's pre-norm (preq) and act (actq)
-    bytes += (uint64_t) maya::kernels::q8_1_row_bytes(E) * 2 + (uint64_t) maya::kernels::q8_1_row_bytes(FF);
-    // the split-K partials at the policy's cap (one row's worth; the launch's count rides the longest view)
+    const int64_t gqa = g.n_kv > 0 ? g.n_head / g.n_kv : 0;
+    uint64_t bytes = (uint64_t) (7 * E + 5 * qdim + 3 * kdim + 3 * FF + n_taps * E + E) * 4;
     bytes += (uint64_t) maya::kernels::glimmer_attn_partials_elems(1, g.n_kv, maya::kernels::kGlmMaxSplits, gqa,
                                                                    g.head_dim) *
              4;
-    // the per-row staging: the (row, kv head) views (backend + host) and the append plans
-    bytes += (uint64_t) g.n_kv * sizeof(maya::kernels::GlmKvView) * 2 +
-             2 * sizeof(gk::GlmAppendPlan);
+    if (quant)
+        bytes += (uint64_t) maya::kernels::q8_1_row_bytes(E) * 3 + (uint64_t) maya::kernels::q8_1_row_bytes(qdim) +
+                 (uint64_t) maya::kernels::q8_1_row_bytes(FF);
+    bytes += (uint64_t) g.n_kv * sizeof(maya::kernels::GlmKvView) * 2 + 2 * sizeof(gk::GlmAppendPlan) +
+             sizeof(gk::GlmRingStore) + sizeof(gk::GlmGlobalStore) + sizeof(int64_t) + sizeof(void*);
     return bytes;
 }
 
@@ -165,21 +222,23 @@ inline ModelSpec describe(const gl::Pack& p) {
         // no experts: a dense family (PLAN-glimmer section 7: "experts is empty, so the give-way table
         // has nothing at the expert steps").
 
-        // the conversation's state (PLAN-glimmer section 3's table; DRAFT-3: the drafter's parts with it)
+        // the conversation's state (PLAN-glimmer section 3's table; DRAFT-3: the drafter's part with it), in
+        // the kPart* order, sized from the layouts above in the pack's formats
         {
+            const KvFormats f = kv_formats(p);
             StatePart kv;
             kv.name = "kv_global";
-            kv.tiers = Tier::both;   // vram, then the host tier (Q3's default format is the trained INT4 g32)
-            kv.bytes_per_cell = (uint64_t) std::max<int64_t>(0, ls.kv_global_int4);
+            kv.tiers = Tier::both;   // vram, then the host tier (GL1.3)
+            kv.bytes_per_cell = (uint64_t) global_bytes_per_cell(g, f.global);
             kv.fixed_bytes = 0;
             kv.layers = LayerRange{0, (int) ls.layers};
             kv.numa = NumaAffinity{};   // -1: the runtime places it on the node of its device (CTX-3a)
             s.state.push_back(kv);
             StatePart kl;
             kl.name = "kv_local";
-            kl.tiers = Tier::vram;      // the fixed rings (window + 16 a layer, FP16)
+            kl.tiers = Tier::vram;      // the fixed rings (window + 16 a layer)
             kl.bytes_per_cell = 0;
-            kl.fixed_bytes = (uint64_t) std::max<int64_t>(0, ls.kv_local_fixed);
+            kl.fixed_bytes = (uint64_t) local_fixed_bytes(g, f.ring);
             kl.layers = LayerRange{0, (int) ls.layers};
             s.state.push_back(kl);
             if (ls.has_drafter) {
@@ -187,26 +246,19 @@ inline ModelSpec describe(const gl::Pack& p) {
                 dkv.name = "drafter_kv";
                 dkv.tiers = Tier::vram;
                 dkv.bytes_per_cell = 0;
-                dkv.fixed_bytes = (uint64_t) std::max<int64_t>(0, ls.drafter_kv_fixed);
+                dkv.fixed_bytes = (uint64_t) drafter_ring_bytes(p.dgeo);
                 dkv.layers = LayerRange{0, (int) ls.layers};
                 s.state.push_back(dkv);
-                StatePart dtaps;
-                dtaps.name = "drafter_taps";
-                dtaps.tiers = Tier::vram;
-                // the tap rows a pending position holds (DRAFT-3: claimed, parked, saved, restored with
-                // the conversation) - the loader's per-pending-position figure.
-                dtaps.bytes_per_cell = (uint64_t) std::max<int64_t>(0, ls.drafter_taps_bytes);
-                dtaps.fixed_bytes = 0;
-                dtaps.layers = LayerRange{0, (int) ls.layers};
-                s.state.push_back(dtaps);
             }
         }
 
         // the scratch (ARCH 3's ScratchFn): the per-slot figure times the shape's slots - the model scales
         // its workspace with rows (the width is the bound; a verify window walks it in lockstep calls).
-        const uint64_t per_slot = per_slot_bytes(g);
+        const uint64_t per_slot =
+            per_slot_bytes(g, ls.has_drafter ? (int64_t) p.dgeo.target_layers.size() : 0, !f32_path(p));
         s.scratch = [per_slot](const StepShape& shape) {
-            return (uint64_t) std::max(1, shape.rows) * (uint64_t) std::max(1, shape.width) * per_slot;
+            const uint64_t slots = (uint64_t) std::max(1, shape.rows) * (uint64_t) std::max(1, shape.width);
+            return std::max<uint64_t>(slots, 16) * per_slot;   // a read's sub-batch is 16 slots
         };
 
         // the vision tower (GL1.5 sizes the peak; Q9: only the activations are a loan, counted during an
