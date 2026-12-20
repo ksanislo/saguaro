@@ -21,6 +21,7 @@
 // `inline` (a header-defined constant).  The bodies, the structs and the comments are the moved ones, verbatim.
 #pragma once
 
+#include "strata/core/progress.hpp"         // strata::core::ProgressStage (BatchStallPhase, hang-2111)
 #include "strata/core/vram_policy.hpp"      // strata::core::vram::safe_floor_mib (kVramSafeMib)
 #include "strata/program/stall_watch.hpp"   // strata::program::stall_warn_ms / stall_due / gap_anchor_after_admit (BatchStallWatch)
 
@@ -80,7 +81,8 @@ struct BatchStallWatch {
 struct BatchStallPhase {   // the scope guard: names the operation that holds the loop on its way out
     BatchStallWatch& w;
     const char* phase;
-    explicit BatchStallPhase(BatchStallWatch& watch, const char* name) : w(watch), phase(name) {}
+    strata::core::ProgressStage stage;   // hang-2111: and in the watchdog's stall report while it holds it
+    explicit BatchStallPhase(BatchStallWatch& watch, const char* name) : w(watch), phase(name), stage(name) {}
     ~BatchStallPhase() { w.check(phase); }
 };
 
