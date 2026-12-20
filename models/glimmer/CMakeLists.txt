@@ -65,6 +65,17 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glimmer_linear_fixture_test COMMAND glimmer_linear_fixture_test)
     set_tests_properties(glimmer_linear_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
                      LABELS glimmer)
+
+    # GL0.10's fixture test: the per-token INT8 activation path's GEMV / MMQ variants on the tiny model and
+    # the 2-block slice, against the goldens (format bar) and an independent float model (tight bar)
+    add_executable(glimmer_act_int8_fixture_test tests/act_int8_fixture_test.cpp)
+    target_link_libraries(glimmer_act_int8_fixture_test PRIVATE glimmer_ref glimmer_linear)
+    if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+      target_link_libraries(glimmer_act_int8_fixture_test PRIVATE ${_maya_gpu_runtime_target})
+    endif()
+    add_test(NAME glimmer_act_int8_fixture_test COMMAND glimmer_act_int8_fixture_test)
+    set_tests_properties(glimmer_act_int8_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
+                     LABELS glimmer)
   else()
     message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test and "
                     "glimmer_linear_fixture_test are NOT registered")
