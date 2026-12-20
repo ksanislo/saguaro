@@ -290,13 +290,16 @@ def _clear_around(host: str, ref: str, a, name: str, script: str) -> str:
 def _prod_wrap(host: str, ref: str, a) -> str:
     """The block before a model step: claim the cards (a CLAIM line in the host's /tmp/gpu-status, removed after),
     hold the host's agents, stop production - once its own /metrics says nothing is in flight (plan
-    gate-inflight-check) - and check the cards are clear.  A trap EXIT restores all of it - the script's
+    gate-inflight-check) - wait for the cards to empty (PLAN-gate-wait-cards-empty), and check the cards are
+    clear.  A trap EXIT restores all of it - the script's
     try/finally: however the step ends (pass, fail, or its own AWAY), production is back and the claim is gone."""
+    beta = shlex.quote(a.beta)
     return (_claim_block(ref)
             + _restore_block(host)
             + _hold_block(host)
             + _stop_block(host, a)
-            + (_paul_recheck() if host == "paul" else "")
+            + (_paul_recheck(beta) if host == "paul" else "")
+            + _cards_wait_block(host, beta)
             + _vram_block(host))
 
 
@@ -507,9 +510,46 @@ def _stop_block(host: str, a) -> str:
             'p40_stop || { echo "could not stop the production Qwen4 server process"; exit 1; }\n')
 
 
-def _paul_recheck() -> str:
+def _cards_wait_cmd(host: str, beta: str) -> str:
+    """The wait command itself (PLAN-gate-wait-cards-empty): the shared helper tools/gate/cards.py run with the
+    install's own venv python (the house idiom), Paul's box on GPU 1 only - GPU 0 is his own.  The beta literal
+    is shlex-quoted by the caller: the wrap runs before the step's own BETA= line, so $BETA is not yet set."""
+    return (f"{beta}/.venv/bin/python {beta}/tools/gate/cards.py wait"
+            + (" --gpus 1" if host == "paul" else "")
+            + " --below-mib 1024 --timeout-s 180")
+
+
+def _cards_wait_block(host: str, beta: str) -> str:
+    """Wait for the cards to empty before the step loads (PLAN-gate-wait-cards-empty): the engine the wrap just
+    stopped may still be releasing VRAM, and a load that starts then OOMs at init (mangonel g4-saves,
+    ref/mangonel-6-saves-oom.out).  A timeout fails the step (|| exit 1, the trap restores production).  A beta
+    without the helper (an older ref) is a NOTE, not a failure - the step runs as it did before the plan."""
+    return ("# wait for the cards to empty before the step loads: the engine that just stopped may still be\n"
+            "# releasing VRAM, and a load started then OOMs at init (ref/mangonel-6-saves-oom.out)\n"
+            f'if [ -f {beta}/tools/gate/cards.py ]; then\n'
+            f'  {_cards_wait_cmd(host, beta)} || exit 1\n'
+            'else\n'
+            '  echo "NOTE: no tools/gate/cards.py in the beta install: the cards-empty wait could not run"\n'
+            "fi\n")
+
+
+def _cards_wait_inline(host: str, beta: str, indent: str = "  ") -> str:
+    """The same wait indented for use inside another block, where a timeout falls through to the caller's own
+    verdict (Paul's recheck: wait, then the re-read, then the AWAY - `|| true`).  A beta without the helper is a
+    NOTE, not a failure."""
+    lines = [f'if [ -f {beta}/tools/gate/cards.py ]; then',
+             f'  {_cards_wait_cmd(host, beta)} || true',
+             'else',
+             '  echo "NOTE: no tools/gate/cards.py in the beta install: the cards-empty wait could not run"',
+             'fi']
+    return "".join(indent + line + "\n" for line in lines)
+
+
+def _paul_recheck(beta: str) -> str:
     """Right before the step: GPU 1's VRAM - llama-swap may have reloaded production at once for an in-flight
-    request (the plan).  Loaded: stop once more; still loaded: the host is AWAY with the reason."""
+    request (the plan).  Loaded: stop once more, wait for the cards to empty (a stopped engine's VRAM takes a
+    moment to free - PLAN-gate-wait-cards-empty: an immediate re-read AWAYs on the tail), still loaded: the
+    host is AWAY with the reason."""
     return ("# llama-swap may have reloaded production for an in-flight request: GPU 1's VRAM, right\n"
             "# before the step; back: stop once more; still there: AWAY with the reason\n"
             "p40_gpu1_used() {\n"
@@ -520,7 +560,8 @@ def _paul_recheck() -> str:
             "if [ \"$used\" -gt 1024 ]; then\n"
             '  echo "GPU 1 shows ${used} MiB used - production was likely reloaded (an in-flight request); stopping it once more"\n'
             "  p40_stop || true\n"
-            "  used=$(p40_gpu1_used)\n"
+            + _cards_wait_inline("paul", beta)
+            + "  used=$(p40_gpu1_used)\n"
             "  case \"$used\" in ''|*[!0-9]*) used=0;; esac\n"
             "  if [ \"$used\" -gt 1024 ]; then\n"
             '    echo "AWAY: GPU 1 still shows ${used} MiB after one more stop - production Qwen4 will not stay off the cards"\n'

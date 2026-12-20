@@ -169,6 +169,21 @@ class CardProtocol(unittest.TestCase):
         self.assertIn("p40_gpu1_used", s)                     # the GPU-1 recheck right before the step
         self.assertIn("-i 1", s)                              # the VRAM check on GPU 1 only
 
+    def test_the_cards_empty_wait_runs_before_the_model_checks_load(self):
+        # (PLAN-gate-wait-cards-empty: the wrap that stops production also waits for the cards to empty before
+        # the check loads - the shared helper tools/gate/cards.py with the install's own venv python, a timeout
+        # fails the check, a beta without the helper is a NOTE; Paul waits on GPU 1 only)
+        for host in ("mangonel", "mortar", "paul"):
+            c = [x for x in P.checks_for(host, knobs(**FULL)) if x["name"] == "g3"][0]
+            s = c["script"]
+            self.assertIn(f"{BETA}/.venv/bin/python {BETA}/tools/gate/cards.py wait"
+                          + (" --gpus 1" if host == "paul" else "")
+                          + " --below-mib 1024 --timeout-s 180 || exit 1", s, host)
+            self.assertLess(s.index("tools/gate/cards.py wait"),
+                            s.index("tools/gate/run.py --gate G3"), host)
+        c = [x for x in P.checks_for("mac", knobs(**FULL)) if x["name"] == "g3"][0]
+        self.assertNotIn("tools/gate/cards.py", c["script"])  # (mac is never wrapped with a production stop)
+
     def test_gs_carries_the_claim_but_stops_nothing(self):
         c = [x for x in P.checks_for("mangonel", knobs(**FULL)) if x["name"] == "gs"][0]
         s = c["script"]
