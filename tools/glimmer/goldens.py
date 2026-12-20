@@ -21,7 +21,9 @@ too (gguf.q4_k_decode, bit-equal to llama.cpp's dequantize_row_q4_K).
 
 `real` makes the real slice's goldens (GL0.1b): llama.cpp CPU twice on the slice, the two runs bit-equal, the
 golden + the fixed token ids + the manifest written beside them (NVMe, not in git); `check-real` compares
-ref.py against those goldens at the NC-style bar (REAL_BARS), per seam, rc 1 on any breach.
+ref.py against those goldens, prints the measured floor per seam, judges REAL_BARS (the manager's 12-20
+ruling), rc 1 on any breach. The goldens live at REAL_GOLDENS (read only) with REAL_GOLDENS_FALLBACK as the
+fallback.
 """
 from __future__ import annotations
 
@@ -48,10 +50,15 @@ LLAMA_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
 LLAMA_SRC = ROOT / "scratch" / "build-glimmer" / "_deps" / "maya_llamacpp-src"
 LLAMA_BUILD = ROOT / "scratch" / "llama-build"
 BARS = {"f32": 1e-5}
-# GL0.1b: the real slice's goldens vs ref.py - the NC-style bar (nemochonk's "mx" layout bar, 1.5e-2): the real
-# Q4_K weights dequantise exactly, but llama.cpp computes the Q4_K matmuls in its own accumulation order, so the
-# seams carry that rounding, not the tiny model's f32 slack.
-REAL_BARS = {"real": 1.5e-2}
+# GL0.1b-bar (the manager's 12-20 ruling): the real slice's check bar is 4.5e-2 per seam. ref.py's measured floor
+# on the real Q4_K slice is 2.94e-2 (512) / 3.49e-2 (3072) - inherent to a float64 reference against llama.cpp's
+# Q8_K activation-quantised backend, not a defect (REPORT-gl0-1b-real-goldens.md) - so the bar sits above it and
+# check-real prints the measured floor per seam.
+REAL_BARS = {"real": 4.5e-2}
+# GL0.1b-bar: where the real goldens live - the plan's destination under /opt/llm (read only, the manager's copy),
+# with this worktree's scratch/ copy as the fallback. check-real defaults to real_goldens_dir().
+REAL_GOLDENS = pathlib.Path("/opt/llm/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/goldens")
+REAL_GOLDENS_FALLBACK = ROOT / "scratch" / "glimmer-goldens"
 THREADS = 1
 # every seam llama.cpp's graph names, in the order the golden lists them; "{}" = per layer, the RoPE seams
 # exist only on the local (is_swa) layers
@@ -297,13 +304,24 @@ def real(src: pathlib.Path, build_dir: pathlib.Path, model: pathlib.Path, golden
     return runs[stem]
 
 
-def check_real(model: pathlib.Path, goldens_dir: pathlib.Path, n_tokens: int = 0) -> dict:
-    """GL0.1b's check runner: ref.py (with gguf.q4_k_decode) against the real slice's goldens, per seam. The
+def real_goldens_dir() -> pathlib.Path:
+    """The real goldens dir: REAL_GOLDENS when its manifest is there (the plan's destination, read only), else
+    REAL_GOLDENS_FALLBACK's (this worktree's scratch/ copy)."""
+    for d in (REAL_GOLDENS, REAL_GOLDENS_FALLBACK):
+        if (d / "manifest.json").is_file():
+            return d
+    raise FileNotFoundError(f"no goldens: neither {REAL_GOLDENS} nor {REAL_GOLDENS_FALLBACK} has a manifest.json")
+
+
+def check_real(model: pathlib.Path, goldens_dir=None, n_tokens: int = 0) -> dict:
+    """GL0.1b's check runner: ref.py (with gguf.q4_k_decode) against the real slice's goldens, per seam - the
+    per-seam rel is ref.py's measured floor (what any implementation is judged against; check-real prints it). The
     golden's own token ids drive ref.py, so the comparison is on exactly the prompt llama.cpp saw; the slice and
     the golden are sha256-verified against the manifest first, and the tokens file must match the golden's
     tokens record. -> {stem: {seam: rel}} (rel = max|ref - llama| / max|llama|, a missing seam inf); the caller
-    judges REAL_BARS. n_tokens 0 checks every real-* golden the manifest lists."""
-    goldens_dir = pathlib.Path(goldens_dir)
+    judges REAL_BARS. goldens_dir None -> real_goldens_dir(); n_tokens 0 checks every real-* golden the manifest
+    lists."""
+    goldens_dir = real_goldens_dir() if goldens_dir is None else pathlib.Path(goldens_dir)
     man = json.loads((goldens_dir / "manifest.json").read_text())
     stems = sorted(s for s in man["runs"] if s.startswith("real-"))
     if n_tokens:
@@ -385,7 +403,9 @@ def main(argv=None) -> int:
     s.add_argument("--ubatch", type=int, default=0)
     s = sub.add_parser("check-real")
     s.add_argument("--model", type=pathlib.Path, required=True, help="the real slice GGUF the goldens came from")
-    s.add_argument("--goldens", type=pathlib.Path, required=True, help="the goldens dir (manifest.json inside)")
+    s.add_argument("--goldens", type=pathlib.Path, default=None,
+                   help=f"the goldens dir (manifest.json inside); default: {REAL_GOLDENS}, else "
+                        f"{REAL_GOLDENS_FALLBACK}")
     s.add_argument("--tokens", type=int, default=0, help="check only this golden's size; default: every real-* golden")
     a = ap.parse_args(argv)
     os.environ.setdefault("OMP_NUM_THREADS", str(THREADS))
@@ -412,10 +432,11 @@ def main(argv=None) -> int:
         for stem in sorted(res):
             seams = res[stem]
             bad = sorted(k for k, v in seams.items() if not v <= bar)
+            print(f"{stem}: measured floor per seam (rel = max|ref - llama| / max|llama|), bar {bar:.3g}")
             for k in sorted(seams):
                 print(f"{stem} {k:24s} {seams[k]:.3g}")
             worst = max(seams.values(), default=float("inf"))
-            print(f"{stem}: {len(seams)} seams, worst rel {worst:.3g}, bar {bar:.3g} - "
+            print(f"{stem}: {len(seams)} seams, worst floor {worst:.3g}, bar {bar:.3g} - "
                   + ("FAIL: " + ", ".join(bad) if bad else "PASS"))
             rc |= bool(bad)
         return rc
