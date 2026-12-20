@@ -24,6 +24,7 @@ Every temp file stays under the worktree's git-ignored scratch/ (the house _scra
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import sys
@@ -462,6 +463,131 @@ class CleanRebuildTest(unittest.TestCase):
             self.assertEqual(calls, [{"target": "saguaro-ik2", "clean": True,
                                       "oneapi": "/opt/intel/oneapi"}])
             self.assertFalse((build / "qfn.stamp-prev").exists())
+
+
+class CleanMarkerTest(ScratchDir):
+    """BLD-3 / PERF-8: the stock build writes <BUILD>/<target>.clean (the record's stamp) after a build from a clean
+    build dir - the clean step ran or the dir held nothing - and every build drops it before building, so an
+    incremental build leaves none (what tools/gate/run.py's GS reads)."""
+
+    def setUp(self):
+        super().setUp()
+        self.build = self.dir / "build"
+        self.build.mkdir()
+        self.seen = []                                    # (the marker's presence when each build step ran)
+
+    def steps(self, rc=None):
+        def fake(*a, **k):
+            self.seen.append(BS.clean_marker_path(self.build, self.target).exists())
+            return rc
+        return fake
+
+    def patches(self, rc=None):
+        st = contextlib.ExitStack()
+        for obj, name, kw in ((SG, "BUILD", {"new": self.build}),
+                              (SG, "STAMP", {"new": self.build / "MAYA-BUILD.json"}),
+                              (SG, "ROOT", {"new": self.dir}),
+                              (SG, "pick_cmake", {"return_value": "cmake"}),
+                              (SG, "venv_tool", {"return_value": "/venv/ninja"}),
+                              (SG, "toolkit_root_defs", {"return_value": []}),
+                              (SG, "cuda_lib_dirs", {"return_value": []}),
+                              (SG, "engine_stamp_options", {"return_value": {"backend": "x"}}),
+                              (SG, "drop_stale_kq_libs", {}),
+                              (SG, "hip_toolchain", {"return_value": (Path("/opt/rocm"), Path("/opt/rocm/clang"),
+                                                                     Path("/opt/rocm/bin"), {})}),
+                              (SG.BS, "compute_stamp", {"return_value": "c" * 32}),
+                              (SG, "cmake_steps", {"side_effect": self.steps(rc)}),
+                              (SG, "say", {}), (SG, "ok", {})):
+            st.enter_context(mock.patch.object(obj, name, **kw))
+        return st
+
+    def cuda(self, target, clean, rc=None):
+        self.target = target
+        with self.patches(rc):
+            SG.compile_engine(["75"], [0], "/nvcc", None, self.dir / "llama", "src", soft=True, target=target,
+                              clean=clean)
+
+    def hip(self, target, clean):
+        self.target = target
+        with self.patches():
+            SG.compile_engine_hip({"archs": ["gfx1201"], "gpus": [{"index": 0}], "rocm": "/opt/rocm"},
+                                  self.dir / "llama", "src", soft=True, target=target, clean=clean)
+
+    def marker(self, target):
+        return BS.read_clean_marker(self.build, target)
+
+    def test_a_fresh_build_dir_writes_the_marker_with_the_records_stamp(self):
+        self.cuda("maya-ds4", clean=False)                # (no CMakeCache.txt yet: the dir is fresh)
+        rec = BS.read_stamp(self.build / "maya-ds4.stamp")
+        self.assertEqual(self.marker("maya-ds4"), rec["stamp"])
+
+    def test_an_incremental_build_drops_the_marker_before_it_builds(self):
+        BS.write_clean_marker(self.build, "maya-ds4", "c" * 32)
+        (self.build / "CMakeCache.txt").write_text("# configured\n")
+        self.cuda("maya-ds4", clean=False)
+        self.assertEqual(self.seen, [False])              # (gone before the build step ran)
+        self.assertIsNone(self.marker("maya-ds4"))
+        self.assertIsNotNone(BS.read_stamp(self.build / "maya-ds4.stamp"))   # (the record is still written)
+
+    def test_the_clean_step_writes_the_marker(self):
+        (self.build / "CMakeCache.txt").write_text("# configured\n")
+        self.cuda("maya-ds4", clean=True)
+        self.assertEqual(self.marker("maya-ds4"), "c" * 32)
+
+    def test_a_failed_build_leaves_no_marker(self):
+        BS.write_clean_marker(self.build, "maya-ds4", "c" * 32)
+        with self.assertRaises(SystemExit):
+            with mock.patch.object(SG, "fail", side_effect=SystemExit):
+                self.cuda("maya-ds4", clean=True, rc="compiling")
+        self.assertIsNone(self.marker("maya-ds4"))
+
+    def test_qfn_is_clean_when_its_own_folder_is_fresh(self):
+        (self.build / "CMakeCache.txt").write_text("# configured\n")
+        (self.build / "qfn").mkdir()
+        (self.build / "qfn" / "a.o").write_text("")
+        self.cuda(SG.QFN_TARGET, clean=False)             # (build/qfn holds objects: incremental)
+        self.assertIsNone(self.marker(SG.QFN_TARGET))
+        shutil.rmtree(self.build / "qfn")                 # (moved aside by --update's clean rebuild)
+        self.cuda(SG.QFN_TARGET, clean=False)
+        self.assertEqual(self.marker(SG.QFN_TARGET), "c" * 32)
+
+    def test_hip_writes_and_drops_the_marker(self):
+        (self.build / "CMakeCache.txt").write_text("# configured\n")
+        self.hip(SG.QFN_TARGET, clean=False)              # (build-hip/qfn missing: a fresh folder)
+        self.assertEqual(self.marker(SG.QFN_TARGET), "c" * 32)
+        (self.build / "qfn").mkdir()
+        (self.build / "qfn" / "a.o").write_text("")
+        self.hip(SG.QFN_TARGET, clean=False)
+        self.assertIsNone(self.marker(SG.QFN_TARGET))
+        self.hip("maya", clean=True)
+        self.assertEqual(self.marker("maya"), "c" * 32)
+
+    def test_setup_rebuild_is_a_clean_build(self):
+        got = {}
+        a = SimpleNamespace(rebuild=True, nvcc=None, host_compiler=None, isa_floor=None)
+        pc = {"backend": "cuda", "archs": ["75"], "gpus": [{"index": 0}], "nvcc": "/nvcc"}
+        with mock.patch.object(SG, "BUILD", self.build), \
+                mock.patch.object(SG, "STAMP", self.build / "MAYA-BUILD.json"), \
+                mock.patch.object(SG, "step"), mock.patch.object(SG.S, "source_hash", return_value="src"), \
+                mock.patch.object(SG, "toolchain_for", return_value=("/nvcc", None)), \
+                mock.patch.object(SG, "build_folder_generator", return_value=None), \
+                mock.patch.object(SG, "compile_engine", side_effect=lambda *x, **k: got.update(k) or {}):
+            SG.build_step(a, pc, self.dir / "llama", target="maya-ds4")
+        self.assertIs(got.get("clean"), True)
+
+    def test_gate_reads_what_the_build_writes(self):
+        sys.path.insert(0, str(ROOT / "tools" / "gate"))
+        import run as GATE  # noqa: E402
+        _fake_tree(self.dir)
+        self.target = SG.QFN_TARGET
+        real = BS.compute_stamp
+        with self.patches(), mock.patch.object(SG.BS, "compute_stamp", side_effect=real):
+            SG.compile_engine(["75"], [0], "/nvcc", None, self.dir / "llama", "src", soft=True,
+                              target=SG.QFN_TARGET)
+        cfg = {"exe": str(self.build / "qfn" / "saguaro-qfn")}
+        self.assertEqual(GATE.clean_build_refusal(cfg, self.build / "qfn", root=self.dir), "")
+        (self.dir / "engines/qfn/src/iq_kernels.cu").write_text("// moved\n")     # (the tree moved on)
+        self.assertIn("void", GATE.clean_build_refusal(cfg, self.build / "qfn", root=self.dir))
 
 
 class BenchGuardTest(unittest.TestCase):

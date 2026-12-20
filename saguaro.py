@@ -1740,6 +1740,7 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
         "the kernels happens once more at the first start, about a minute)")
     build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
     tclean = {"clean": target_clean_step(BUILD, target)} if clean else {}
+    from_clean = clean_build_start(target, clean)
     # (-U: oneMKL is looked for anew at every configure - a folder kept from an earlier build may have moved or
     #  gone with an update of oneAPI, and the build would stop at a library that is no longer there)
     conf += ["-UMAYA_MKL_*"]
@@ -1771,7 +1772,7 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
             "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
             "date": time.strftime("%Y-%m-%d %H:%M"), "targets": [target], "onemkl": bool(mkl)}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    BS.write_stamp(BUILD / f"{target}.stamp", target, stamp_opts, stamp)   # (item 1: build/<target>.stamp)
+    clean_build_done(target, stamp_opts, stamp, from_clean)   # (item 1: build/<target>.stamp, + .clean)
     ok(f"engine compiled: {exe_for_target(target)}" + (" (with oneMKL)" if mkl else " (Saguaro's own kernels, no oneMKL)"))
     return meta
 
@@ -3250,6 +3251,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     # stamp mismatch rebuilds it with nothing stale to link - the shared build/ folder's equivalent of a clean build
     # dir (saguaro-qfn's own build/qfn folder is moved aside by the caller instead: a whole folder, nothing stale).
     build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    from_clean = clean_build_start(target, clean)
     say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) + " (a few minutes) ...")
     stopped = cmake_steps(conf, build, env, "build-saguaro.bat", nvcc=nvcc,
                           **({"clean": target_clean_step(BUILD, target)} if clean else {}))
@@ -3262,7 +3264,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
             "llama": str(llama), "lib_dirs": cuda_lib_dirs(nvcc), "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    BS.write_stamp(BUILD / f"{target}.stamp", target, stamp_opts, stamp)   # (item 1: build/<target>.stamp)
+    clean_build_done(target, stamp_opts, stamp, from_clean)   # (item 1: build/<target>.stamp, + .clean)
     ok(f"engine compiled: {exe_for_target(target)}")
     if target == QFN_TARGET:
         drop_stale_kq_libs(exe_for_target(target).parent)   # (an older install's kernel libraries, never loaded again)
@@ -3305,6 +3307,28 @@ def vs_env(env=None) -> dict:
         if '"' in env[k]:
             env[k] = path_unquoted(env[k])
     return env
+
+
+def clean_build_start(target: str, clean: bool) -> bool:
+    """BLD-3 / PERF-8: every build of `target` drops its clean marker (<BUILD>/<target>.clean) before it builds.
+    True when this build is from a clean build dir - the clean step runs (`clean`), or the target's build dir holds
+    nothing yet (saguaro-qfn's <BUILD>/qfn moved aside or never built; the top project's BUILD never configured) -
+    so clean_build_done writes the marker once the build worked.  Called before the configure."""
+    if target == QFN_TARGET:
+        d = BUILD / "qfn"
+        fresh = not d.is_dir() or not any(d.iterdir())
+    else:
+        fresh = not (BUILD / "CMakeCache.txt").exists()
+    BS.drop_clean_marker(BUILD, target)
+    return bool(clean) or fresh
+
+
+def clean_build_done(target: str, stamp_opts: dict, stamp: str, from_clean: bool) -> None:
+    """A build of `target` worked: build/<target>.stamp (PLAN-build-stamp-1310 item 1) and, when it was from a clean
+    build dir (clean_build_start), build/<target>.clean holding the same stamp - what the card gate's GS reads."""
+    BS.write_stamp(BUILD / f"{target}.stamp", target, stamp_opts, stamp)
+    if from_clean:
+        BS.write_clean_marker(BUILD, target, stamp)
 
 
 def target_clean_step(bdir: Path, target: str) -> list:
@@ -3567,6 +3591,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     # clean (PLAN-build-stamp-1310 item 2): this target's outputs are dropped before building (target_clean_step;
     # saguaro-qfn's own build/qfn folder is moved aside by the caller instead - a whole folder, nothing stale).
     hip_build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    from_clean = clean_build_start(target, clean)
     if cmake_steps(conf, hip_build, env,
                    "build-saguaro-hip.bat", vcvars=vcvars,
                    **({"clean": target_clean_step(BUILD, target)} if clean else {})):
@@ -3591,7 +3616,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
             "lib_dirs": [str(bindir if WIN else root / "lib")], "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    BS.write_stamp(BUILD / f"{target}.stamp", target, stamp_opts, stamp)   # (item 1: build/<target>.stamp)
+    clean_build_done(target, stamp_opts, stamp, from_clean)   # (item 1: build/<target>.stamp, + .clean)
     ok(f"engine compiled: {exe_for_target(target)}")
     return meta
 
@@ -3638,6 +3663,7 @@ def compile_engine_metal_qfn(llama: Path, src: str, soft=False) -> dict | None:
     stamp = BS.compute_stamp(ROOT, QFN_TARGET, stamp_opts)
     conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
     fresh_qfn_build(out)                  # (a cache of before the SAGUARO_* rename cannot re-configure)
+    from_clean = clean_build_start(QFN_TARGET, False)
     say(f"  Compiling QFN's engine ({QFN_TARGET}: {QFN}, {QWEN4}) for Apple Silicon (Metal) "
         "... (a few minutes first time)")
     if cmake_steps(conf, [cmake, "--build", str(out), "--target", "strata", "-j", str(os.cpu_count() or 4)],
@@ -3655,7 +3681,7 @@ def compile_engine_metal_qfn(llama: Path, src: str, soft=False) -> dict | None:
             "targets": sorted({QFN_TARGET} |
                               (set(old.get("targets") or []) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    BS.write_stamp(BUILD / f"{QFN_TARGET}.stamp", QFN_TARGET, stamp_opts, stamp)   # (item 1: build/<target>.stamp)
+    clean_build_done(QFN_TARGET, stamp_opts, stamp, from_clean)   # (item 1: build/<target>.stamp, + .clean)
     ok(f"engine compiled: {qfn_exe()}")
     return meta
 
@@ -3680,6 +3706,7 @@ def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya"
     stamp_opts = engine_stamp_options("metal", [])
     stamp = BS.compute_stamp(ROOT, "maya-metal", stamp_opts)
     conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
+    from_clean = clean_build_start("maya-metal", clean)
     say("  Compiling Saguaro for Apple Silicon (Metal) ... (a few minutes first time)")
     if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", "maya-metal", "-j", str(os.cpu_count() or 4)],
                    dict(os.environ), "", **({"clean": target_clean_step(BUILD, "maya-metal")} if clean else {})):
@@ -3696,7 +3723,7 @@ def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya"
             "date": time.strftime("%Y-%m-%d %H:%M"),
             "targets": sorted({"maya-metal"} | (set(old.get("targets") or []) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    BS.write_stamp(BUILD / "maya-metal.stamp", "maya-metal", stamp_opts, stamp)   # (item 1: build/<target>.stamp)
+    clean_build_done("maya-metal", stamp_opts, stamp, from_clean)   # (item 1: build/<target>.stamp, + .clean)
     ok(f"engine compiled: {EXE}")
     return meta
 
@@ -3710,6 +3737,7 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     #  moved aside, configured fresh with Ninja, every target that lived in it rebuilt - before it compiles into it)
     bcfg = {"backend": pc.get("backend"), "gpu": pc.get("gpus")}
     backend = pc.get("backend")
+    clean = bool(getattr(a, "rebuild", False))   # (--rebuild: from a clean build dir - target_clean_step, BLD-3)
     if backend == "metal":
         mt = "maya-metal" if target == "maya" else target
         if (exe.exists() and not a.rebuild and meta.get("backend") == "metal" and meta.get("src") == src
@@ -3717,8 +3745,8 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
             ok(f"Metal engine already compiled: {exe}")
             return meta
         return compile_with_migration(bcfg, meta, backend, src, llama, target,
-                                      lambda: (compile_engine_metal(llama, src) if target == "maya"
-                                               else compile_engine_metal(llama, src, target=target)))
+                                      lambda: (compile_engine_metal(llama, src, clean=clean) if target == "maya"
+                                               else compile_engine_metal(llama, src, target=target, clean=clean)))
     if backend == "intel":   # (the v1.1.90 Intel preview: oneAPI's DPC++ in build-sycl)
         if (exe.exists() and not a.rebuild and meta.get("backend") == "intel" and meta.get("src") == src
                 and target in (meta.get("targets") or [])):
@@ -3729,7 +3757,7 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
                 return meta
             say("  oneMKL is installed now: the engine is compiled once more to use it")
         return compile_with_migration(bcfg, meta, backend, src, llama, target,
-                                      lambda: compile_engine_intel(pc, llama, src, target=target))
+                                      lambda: compile_engine_intel(pc, llama, src, target=target, clean=clean))
     if backend == "hip":
         if (exe.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
                 and meta.get("archs") == pc["archs"] and meta.get("rocm") == pc["rocm"]
@@ -3737,7 +3765,7 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
             ok(f"HIP engine already compiled: {exe}")
             return meta
         return compile_with_migration(bcfg, meta, backend, src, llama, target,
-                                      lambda: compile_engine_hip(pc, llama, src, target=target))
+                                      lambda: compile_engine_hip(pc, llama, src, target=target, clean=clean))
     if (exe.exists() and not a.rebuild and meta.get("src") == src and set(pc["archs"]) <= set(meta.get("archs", []))
             and target in (meta.get("targets") or ["maya"])
             and (not a.nvcc or a.nvcc == meta.get("nvcc"))
@@ -3748,7 +3776,7 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     pc["nvcc"] = nvcc or pc["nvcc"]
     return compile_with_migration(bcfg, meta, backend, src, llama, target,
                                   lambda: compile_engine(pc["archs"], [g["index"] for g in pc["gpus"]], pc["nvcc"],
-                                                         hc, llama, src, target=target,
+                                                         hc, llama, src, target=target, clean=clean,
                                                          isa_floor=getattr(a, "isa_floor", None) or None))
                                        # (#1 item 9: --isa-floor, if given)
 
@@ -4167,6 +4195,7 @@ def install_engine_package(archive, engine_dir=None, *, target: str | None = Non
         for tgt in manifest["targets"]:
             if stamp:
                 BS.write_stamp(engine_dir / f"{tgt}.stamp", tgt, manifest.get("stamp_options") or {}, stamp)
+            BS.drop_clean_marker(engine_dir, tgt)        # (a package is no clean build here: GS's marker goes)
         meta = {"src": "", "archs": manifest["archs"], "gpu_ids": [], "nvcc": "", "host_compiler": "", "llama": "",
                 "lib_dirs": manifest.get("lib_dirs") or [],
                 "date": manifest.get("created") or time.strftime("%Y-%m-%d %H:%M"),

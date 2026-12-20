@@ -8,15 +8,15 @@ P0 lands GS, the stamp gate (ARCH 14.1/15.1): the refusals run BEFORE any measur
 come from a build that is not clean or not of this tree, a config the gate must never run (Turbo), or a box whose
 cards another run claims or whose clocks move under the measurement:
 
-  1. the clean-build marker and the tree stamp (PERF-8, D-028, BLD-2/3): the build is not from a clean build dir
-     when `build/<engine>.clean` - the file the clean build writes after `ninja -t clean` / a fresh dir, holding
-     the tree stamp, that any incremental build deletes - is missing, or its stamp is not the checked-out tree's.
-     The tree stamp is build-stamp-1310's (D-029, D-037) once that plan merges; until then a git-tree hash
-     placeholder stands in (tree_stamp's TODO names it).  The check binds only the gates that report numbers -
-     GS (the stamp gate itself), G2 (the KL numbers) and G3 (the speed/timing numbers); G0/G1's equality and
-     identity verdicts and G4/GM's behaviour steps run with the check listed as "not a timing gate" in the
-     result JSON, because nothing writes the marker/stamp files yet (build-stamp-1310 in review - do not fake a
-     marker; PLAN gate-run-preflight item 2).
+  1. the clean-build marker and the build stamp (PERF-8, D-028, BLD-2/3): the build is not from a clean build
+     dir when `<BUILD>/<target>.clean` - the file the stock build (saguaro.py) writes after a build from a clean
+     build dir (`ninja -t clean <target>` or a fresh dir), holding the stamp of `<BUILD>/<target>.stamp`, that any
+     incremental build deletes - is missing, disagrees with the stamp record, or the record is not the
+     checked-out tree's (tools/build_stamp.verdict - the one decision --update makes; target = the config exe's
+     CMake target, BUILD = the install's build folder holding the record).  The check binds only the gates that
+     report numbers - GS (the stamp gate itself), G2 (the KL numbers) and G3 (the speed/timing numbers); G0/G1's
+     equality and identity verdicts and G4/GM's behaviour steps run with the check listed as "not a timing gate"
+     in the result JSON (PLAN gate-run-preflight item 2).  The result's tree_stamp is the checkout's git tree.
   2. the config (VER-4): a config with Turbo on - the release gate never runs a Turbo config.  (force_config is
      withdrawn - Ken 12-17, p3-force UPDATE 1, D-041: over-allocation is reported, never forced; the gate has no
      force_config handling any more.)  When the caller names the RUNNING engine's /health (gs_checks' health),
@@ -72,6 +72,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))     # the gate modules beside this one (g0 ... g4)
 sys.path.insert(0, str(ROOT / "tools" / "card_tests"))
 import cardrun as CR  # noqa: E402  (the helper every card check shares: family_of, verdict; ARCH 15.1's base)
+sys.path.insert(0, str(ROOT / "tools"))
+import build_stamp as BS  # noqa: E402  (the stamp record, the clean marker and --update's verdict: one source)
 import g0 as G0MOD  # noqa: E402  (P1: the gate modules - inputs, pass rule, measurement call; PLAN item 1)
 import g1 as G1MOD  # noqa: E402
 import g2 as G2MOD  # noqa: E402
@@ -93,14 +95,12 @@ PENDING_WHY = {
 # The clean-build check binds only the gates that report numbers (PERF-8: a number only from a known build):
 # GS - the stamp gate itself, the check being its purpose - G2 (the KL numbers) and G3 (the speed/timing
 # numbers).  G0/G1 judge byte-equality and greedy identity, and G4/GM's steps are behaviour (a step's exit code
-# is its verdict): those run with the check listed as "not a timing gate" in the result JSON, because nothing
-# writes build/<engine>.clean + <engine>.stamp yet (build-stamp-1310 still in review) and a behaviour gate's
-# verdict is not a number - PLAN gate-run-preflight item 2.  Do not fake a marker to pass the bound gates.
+# is its verdict): those run with the check listed as "not a timing gate" in the result JSON - a behaviour gate's
+# verdict is not a number (PLAN gate-run-preflight item 2).  Do not fake a marker to pass the bound gates.
 TIMING_GATES = ("GS", "G2", "G3")
 NOT_A_TIMING_GATE = ("not a timing gate - the clean-build check binds only the gates that report numbers "
-                     "(GS, G2, G3; PERF-8), and nothing writes build/<engine>.clean + <engine>.stamp yet "
-                     "(build-stamp-1310 in review): this gate's verdict is not a number, so it runs "
-                     "without the marker")
+                     "(GS, G2, G3; PERF-8): this gate's verdict is not a number, so it runs without the "
+                     "clean-build marker")
 
 # The known card boxes and what each one's cards are (bench/card-138/ports.py's HOSTS, the same facts): the
 # clock-lock check needs the vendor (NVIDIA only - PERF-6) and, when the config names no cards, the card count.
@@ -224,15 +224,9 @@ def host_entry(host: str) -> dict | None:
 
 # ------------------------------------------------------------------------------------------------ the tree stamp
 def tree_stamp(root: Path = ROOT) -> str:
-    """The stamp of the checked-out tree: which tree the gate's binary must have been built from.
-
-    TODO(build-stamp-1310): this is the git-tree hash PLACEHOLDER (D-028's "until the full stamp" clause).  When
-    build-stamp-1310 (plans/q1/build-stamp-1310, D-029/D-037) merges, tools/stamp.py's tree stamp - a hash of
-    every git-tracked file under the engine's source trees, plus the CMake files, compile options/defines and
-    toolkit version - replaces it, and the build dir's `<engine>.stamp` (which that plan's build step writes)
-    matches it by construction.  Until then the clean build must write the SAME placeholder into its marker and
-    stamp file, or the gate refuses every build (which is the point: PERF-8 - numbers only from known builds).
-    """
+    """The checked-out tree's git-tree hash: the result JSON's tree_stamp (which checkout the gate ran from).
+    Whether the BINARY is this tree's is the build stamp's answer, not this hash's: clean_build_refusal reads the
+    build's record and recomputes the stamp from the tree with tools/build_stamp.verdict (D-029/D-037)."""
     p = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], cwd=str(root),
                        capture_output=True, text=True, timeout=30)
     if p.returncode != 0:
@@ -244,9 +238,9 @@ def tree_stamp(root: Path = ROOT) -> str:
 # Every check answers "" when it passes, or the reason it refuses.  Each refusal names the fix (PLAN item 3).
 
 def engine_of(cfg: dict, override: str | None = None) -> str:
-    """The engine's name for the build-dir files (`build/<engine>.clean`, `<engine>.stamp`): --engine when the
-    caller names one (P1's --gate G0|...|G4 [--engine ...]), else the config's family, the way cardrun.family_of
-    reads a card box's config (its exe is what a test copy keeps)."""
+    """The engine's name in the result JSON and the gate modules: --engine when the caller names one (P1's
+    --gate G0|...|G4 [--engine ...]), else the config's family, the way cardrun.family_of reads a card box's
+    config.  The build-dir files are named by the exe's build-stamp TARGET instead (clean_build_refusal)."""
     return override or CR.family_of(cfg)
 
 
@@ -255,31 +249,60 @@ def config_hash(cfg_path: Path) -> str:
     return hashlib.sha256(Path(cfg_path).read_bytes()).hexdigest()[:16]
 
 
-def clean_build_refusal(cfg: dict, build_dir: Path, tree: str, engine: str | None = None) -> str:
-    """PERF-8 / D-028 / BLD-2-3: the clean-build marker (`build/<engine>.clean`, the file the clean build writes
-    after `ninja -t clean` / a fresh dir and any incremental build deletes, ARCH 14.1) present, and its tree
-    stamp the checked-out tree's.  A missing marker, a missing stamp file, the two disagreeing, or a stamp of a
-    different tree all refuse: the build is not from a clean build dir of this tree."""
-    engine = engine_of(cfg, engine)
-    marker = Path(build_dir) / f"{engine}.clean"
-    stamp_file = Path(build_dir) / f"{engine}.stamp"
-    if not marker.is_file():
+def cfg_target(cfg: dict) -> str | None:
+    """The config engine's build-stamp target (saguaro-qfn, maya-ds4, ...), or None."""
+    exe = str(CR.test_exe(cfg) or cfg.get("exe") or "")
+    return BS.target_for_program(Path(exe).name) if exe else None
+
+
+def stamp_build_dir(build_dir: Path, target: str) -> Path:
+    """The install's BUILD folder for `target`: where the stock build writes <target>.stamp and <target>.clean
+    (saguaro.py's BUILD - build/, build-hip/, build-metal/, build-sycl/).  build_dir is the exe's folder (or
+    --build-dir): BUILD itself for the top project's engines, BUILD/qfn for saguaro-qfn - the folder holding
+    the record wins (tools/build_stamp.stamp_record_for's own two places), else qfn/'s parent, else build_dir."""
+    build_dir = Path(build_dir)
+    for d in (build_dir, build_dir.parent):
+        if (d / f"{target}.stamp").is_file() or BS.clean_marker_path(d, target).is_file():
+            return d
+    return build_dir.parent if build_dir.name == "qfn" else build_dir
+
+
+def clean_build_refusal(cfg: dict, build_dir: Path, engine: str | None = None, root: Path | None = None) -> str:
+    """PERF-8 / D-028 / BLD-2-3: the clean-build marker (`<BUILD>/<target>.clean`, which saguaro.py's build writes
+    after a build from a clean build dir and any incremental build deletes) present, holding the stamp of the
+    build's record (`<BUILD>/<target>.stamp`, tools/build_stamp's JSON record), and that record this tree's - the
+    stamp recomputed from `root` (the checkout) with the record's own options, tools/build_stamp.verdict, the one
+    decision --update makes.  A missing marker, a missing record, the two disagreeing, or a record of a different
+    tree all refuse: the build is not from a clean build dir of this tree.  engine: only for the words."""
+    root = Path(root) if root is not None else ROOT
+    target = cfg_target(cfg)
+    if target is None or target not in BS.ENGINE_STAMP_INPUTS:
+        return (f"the config's engine ({cfg.get('exe') or 'none'}) is not one this version's build stamps - the gate cannot "
+                f"show which tree built it; fix: gate a config whose engine the stock build compiles "
+                f"(tools/build_stamp.py's PROGRAM_TARGETS)")
+    bdir = stamp_build_dir(build_dir, target)
+    marker = BS.clean_marker_path(bdir, target)
+    stamp_file = bdir / f"{target}.stamp"
+    marker_stamp = BS.read_clean_marker(bdir, target)
+    if marker_stamp is None:
         return (f"the build is not from a clean build dir: {marker} is missing - the clean build writes it "
                 f"(after `ninja -t clean` or in a fresh dir) and any incremental build deletes it; fix: rebuild "
-                f"from a clean build dir so the marker is written (BLD-3/PERF-8)")
-    if not stamp_file.is_file():
-        return (f"the clean-build marker {marker} is there but {stamp_file} is not - the build never recorded "
-                f"which tree built it; fix: rebuild from a clean build dir with the stamp step (build-stamp-1310,"
-                f" BLD-2)")
-    marker_stamp = marker.read_text(encoding="utf-8", errors="replace").strip()
-    stamp = stamp_file.read_text(encoding="utf-8", errors="replace").strip()
+                f"from a clean build dir so the marker is written (`saguaro.py --setup --rebuild`, or `--update` "
+                f"on a tree change; BLD-3/PERF-8)")
+    rec = BS.read_stamp(stamp_file)
+    if rec is None:
+        return (f"the clean-build marker {marker} is there but {stamp_file} is not (or is not a stamp record) - "
+                f"the build never recorded which tree built it; fix: rebuild from a clean build dir with the "
+                f"stamp step (BLD-2)")
+    stamp = str(rec.get("stamp"))
     if marker_stamp != stamp:
         return (f"the clean marker's stamp ({marker_stamp[:12]}) is not the build's stamp ({stamp[:12]}) - the "
                 f"marker and the build disagree; fix: rebuild from a clean build dir (BLD-3)")
-    if stamp != tree:
-        return (f"the binary was built from tree {stamp[:12]}, the checked-out tree is {tree[:12]} - a mismatching "
-                f"build's numbers are void (PERF-8); fix: rebuild from this tree (`--update` rebuilds from a clean "
-                f"build dir on any tree change, D-029/D-037)")
+    verdict, expected = BS.verdict(root, target, rec)
+    if verdict != "current":
+        return (f"the binary was built from tree stamp {stamp[:12]}, the checked-out tree's is "
+                f"{(expected or '?')[:12]} - a mismatching build's numbers are void (PERF-8); fix: rebuild from "
+                f"this tree (`--update` rebuilds from a clean build dir on any tree change, D-029/D-037)")
     return ""
 
 
@@ -504,7 +527,7 @@ def gs_checks(cfg: dict, host: str, *, build_dir: Path, status_path: Path | None
         except (RuntimeError, OSError, subprocess.SubprocessError) as e:
             add("tree stamp", False,
                 f"the checked-out tree's stamp cannot be computed: {e} - fix: run the gate from a git checkout "
-                f"(build-stamp-1310's stamp replaces this when it merges)")
+                f"(the result records which tree it ran from)")
             # N6 (REVIEW-RESULT): the remaining checks are listed as skipped (not run - the build's stamp cannot
             # be compared without the tree), so --dry-run still prints every check, PLAN item 3's contract.
             # The skip list keeps the checks' normal order (N6, p3-force review): with a health named,
@@ -518,13 +541,11 @@ def gs_checks(cfg: dict, host: str, *, build_dir: Path, status_path: Path | None
             return checks, refusals, notes, None
     add("tree stamp", True, tree[:12])
     if gate in TIMING_GATES:
-        why = clean_build_refusal(cfg, build_dir, tree, engine)
-        add("clean build", not why, why or
-            f"{Path(build_dir) / (engine_of(cfg, engine) + '.clean')} present, stamp matches the tree")
+        why = clean_build_refusal(cfg, build_dir, engine)
+        add("clean build", not why, why or f"{clean_marker_of(cfg, build_dir)} present, stamp matches the tree")
     else:
         # PLAN gate-run-preflight item 2: the behaviour/identity gates run with the check listed as
-        # "not a timing gate" in the result JSON (nothing writes the marker/stamp files yet - build-stamp-1310
-        # in review; do not fake a marker to pass the bound gates).
+        # "not a timing gate" in the result JSON (do not fake a marker to pass the bound gates).
         add("clean build", True, NOT_A_TIMING_GATE)
     why = config_refusal(cfg)
     add("config", not why, why or "no Turbo")
@@ -703,11 +724,15 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
     return True, lines
 
 
+def clean_marker_of(cfg: dict, bdir: Path) -> Path | str:
+    target = cfg_target(cfg)
+    return BS.clean_marker_path(stamp_build_dir(bdir, target), target) if target else "?"
+
+
 def tree_stamp_short(cfg: dict, bdir: Path, engine: str | None = None) -> str:
-    try:
-        return (Path(bdir) / (engine_of(cfg, engine) + ".stamp")).read_text(encoding="utf-8").strip()[:12]
-    except OSError:
-        return "?"
+    target = cfg_target(cfg)
+    rec = BS.read_stamp(stamp_build_dir(bdir, target) / f"{target}.stamp") if target else None
+    return str(rec["stamp"])[:12] if rec else "?"
 
 
 def main(argv: list) -> int:

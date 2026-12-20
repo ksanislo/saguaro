@@ -118,6 +118,32 @@ def write_stamp(path, target: str, options: dict, stamp: str, date: str | None =
     return rec
 
 
+def clean_marker_path(build_dir, target: str) -> Path:
+    """<build>/<target>.clean: written beside the stamp record after a build of `target` from a clean build dir (the
+    clean step ran, or the dir held nothing yet), holding that record's stamp; any other build drops it first
+    (BLD-3 / PERF-8 - the card gate's GS reads it: a number only from a clean build of this tree)."""
+    return Path(build_dir) / f"{target}.clean"
+
+
+def drop_clean_marker(build_dir, target: str) -> None:
+    """Every build of `target` drops the marker before it builds (only a clean build writes it back, once it worked)."""
+    clean_marker_path(build_dir, target).unlink(missing_ok=True)
+
+
+def write_clean_marker(build_dir, target: str, stamp: str) -> None:
+    p = clean_marker_path(build_dir, target)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(stamp + "\n", encoding="utf-8")
+
+
+def read_clean_marker(build_dir, target: str) -> str | None:
+    """The stamp the clean marker holds, or None when there is no marker."""
+    try:
+        return clean_marker_path(build_dir, target).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
 def read_stamp(path) -> dict | None:
     """The stamp record at `path`, or None when there is none / it cannot be read (a missing or broken record is
     what --update rebuilds on - the engine it names cannot be shown to be this tree's)."""

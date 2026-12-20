@@ -277,7 +277,7 @@ class MetalSetupTests(unittest.TestCase):
                 compile_.assert_not_called()
                 maya.STAMP.write_text(json.dumps({"backend": "metal", "src": "old"}))
                 maya.build_step(a, {"backend": "metal"}, self.root / "llama.cpp")
-                compile_.assert_called_once_with(self.root / "llama.cpp", "abc")
+                compile_.assert_called_once_with(self.root / "llama.cpp", "abc", clean=False)
 
     def test_compile_commands_and_stamp(self):
         maya.select_build_backend("metal")
