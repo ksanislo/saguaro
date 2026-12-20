@@ -8758,6 +8758,10 @@ def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base
     if slot_note:
         say("  " + slot_note)
     res = {k: MB.summarize(v, prompts) for k, v in runs.items()}
+    # (PLAN-g3-compare-parallel, issue #30: the several-at-once rounds' figures - the per-answer tok/s the gate
+    #  judges and the engine total alongside - aggregated per side for the compare table and the G3 rows)
+    par = {k: MB.parallel_summary(v) for k, v in runs.items()}
+    par_size = max((MB.parallel_size(v) for v in runs.values()), default=0)
     verdict, exact = MB.exact_verdict([r["tokens"] for r in runs["this"]], [r["tokens"] for r in runs["other"]])
     again = {k: MB.exactness(v[0]["tokens"], v[-1]["tokens"]) for k, v in runs.items() if len(v) > 1}
     o_ver = installed_version(other) or "?"          # (the other checkout's VERSION line, same single source)
@@ -8774,6 +8778,7 @@ def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base
         lines += [f"{side} build {names[side]}: {root}"] + [
             "  " + x for x in bench_text(ver, cfg_path, cfg, ctx, gpu_text, res[side], drafting, runs[side],
                                          t_quiet, t_all)[2:]]
+    lines += MB.parallel_compare_section(par["other"], par["this"], par_size)
     if slot_note:
         lines.append("engine start: " + slot_note)
     lines.append("exactness (greedy tokens of every bench request, this vs other, every pairing of rounds): " +
@@ -8784,7 +8789,8 @@ def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base
         lines.append("  (a build that differs from itself between starts: this engine is not repeatable start to "
                      "start on this PC, so a difference between the builds is not proof of an answer change)")
     lines.append(f"wall time all: {time.time() - t_all:.0f} s (quiet check {t_quiet:.0f} s)")
-    records.append(MB.compare_line(res["other"], res["this"], names["other"], names["this"], verdict))
+    records.append(MB.compare_line(res["other"], res["this"], names["other"], names["this"], verdict,
+                                   par_a=par["other"], par_b=par["this"]))
     return lines, records, runs
 
 

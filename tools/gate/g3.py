@@ -58,7 +58,10 @@ COVERAGE = {
     "edits": "not-yet",
 }
 
-LINE_RE = re.compile(r"(decode|(\d+)K)\s+([\d.]+)\s+vs\s+([\d.]+)\s+([+-][\d.]+)%")
+LINE_RE = re.compile(
+    r"(?P<arm>decode|(?P<k>\d+)K|(?P<n>\d+) at once)\s+(?P<cand>[\d.]+)\s+vs\s+(?P<base>[\d.]+)\s+"
+    r"(?P<pct>[+-][\d.]+)%"
+    r"(?:\s*\(total\s+(?P<tcand>[\d.]+)\s+vs\s+(?P<tbase>[\d.]+)\s+(?P<tpct>[+-][\d.]+)%\))?")
 
 
 def add_args(ap):
@@ -71,14 +74,28 @@ def add_args(ap):
 
 
 def parse_lines(text: str) -> list:
-    """The measured arms out of compare lines ("decode 55.3 vs 56.0 -1.2%", "8K 900 vs 910 -1.1%"):
-    [{"arm", "cand", "base", "pct"}] in the order they appear.  Pure - recorded sample lines are the tests'."""
+    """The measured arms out of compare lines ("decode 55.3 vs 56.0 -1.2%", "8K 900 vs 910 -1.1%", and, from
+    PLAN-g3-compare-parallel, the several-at-once arms "2 at once 20.8 vs 20.2 +3.0% (total 41.0 vs 40.4
+    +1.5%)"): [{"arm", "cand", "base", "pct"}] in the order they appear.  A "N at once" arm's cand/base/pct is
+    its per-answer tok/s - the figure the rule judges (issue #30's per-row decode) - and it carries the engine
+    total alongside as "total_cand" / "total_base" / "total_pct" (reported, not separately judged).  Pure -
+    recorded sample lines are the tests'."""
     rows = []
     for ln in (text or "").splitlines():
         for m in LINE_RE.finditer(ln):
-            arm = "decode" if m.group(1) == "decode" else f"{m.group(2)}K read"
-            rows.append({"arm": arm, "cand": float(m.group(3)), "base": float(m.group(4)),
-                         "pct": float(m.group(5))})
+            if m.group("k") is not None:
+                arm = f"{m.group('k')}K read"
+            elif m.group("n") is not None:
+                arm = f"{m.group('n')} at once"
+            else:
+                arm = "decode"
+            row = {"arm": arm, "cand": float(m.group("cand")), "base": float(m.group("base")),
+                   "pct": float(m.group("pct"))}
+            if m.group("tcand") is not None:
+                row["total_cand"] = float(m.group("tcand"))
+                row["total_base"] = float(m.group("tbase"))
+                row["total_pct"] = float(m.group("tpct"))
+            rows.append(row)
     return rows
 
 
