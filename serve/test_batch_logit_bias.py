@@ -27,7 +27,7 @@ from serve.test_lone_in_main import FAKE  # noqa: E402
 
 # the lone_in_main fake, noting each BGEN's keys (the tokens between max_new and the ids) and refusing a line whose
 # logit_bias names id 999999 the way the engine refuses a bad key (BQ <slot> 0, then ERR logit_bias: <reason>)
-NOTE = 'note(f"{f[0]} {where} {ids[0]} {len(ids)}")'
+NOTE = 'note(f"{f[0]} {where} {keys + \' \' if keys else \'\'}{ids[0]} {len(ids)}")'   # (int-14l: slot-cvec-honour's note carries the keys)
 assert NOTE in FAKE
 KEYED = FAKE.replace(
     "        if b:\n",

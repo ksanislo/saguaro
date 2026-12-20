@@ -29,8 +29,10 @@ class SlotCvecParse(unittest.TestCase):
         if engine_lines.compiler() is None:
             self.skipTest("a host C++ compiler is needed")
         src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        # (int-14l: p4-unit-15 moved adm_parse / adm_decide to strata/serve/admission_parse.hpp)
+        adm = (ROOT / "engines/qfn/include/strata/serve/admission_parse.hpp").read_text(encoding="utf-8")
         # (the line's own start: engine_lines.line_with extracts from the anchor on)
-        line = engine_lines.line_with(src, 'else if (key == "cvec") r.cvec')
+        line = engine_lines.line_with(adm, 'else if (key == "cvec") r.cvec')
         fixture = r'''
 #include <cstdio>
 #include <cstdlib>
@@ -75,11 +77,13 @@ int main() {
         for a reserved request's read and decode, every other request refused while it runs - needs a loaded
         vector and a card; the REPORT lists the card checks)."""
         src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        # (int-14l: p4-unit-15 moved adm_parse / adm_decide to strata/serve/admission_parse.hpp)
+        adm = (ROOT / "engines/qfn/include/strata/serve/admission_parse.hpp").read_text(encoding="utf-8")
         self.assertNotIn("the control vector stays on for the slots' requests", src)
         self.assertIn("if (b == cvec_off_b) strata::kernels::cvec_set_enabled(false);", src)
         self.assertIn("auto cvec_release = [&](int b) {", src)
         # the reservation: adm_decide takes the engine for a cvec=0 request only while it is quiet
-        self.assertIn("direct = cvec_off_b < 0 && cvec_quiet();", src)
+        self.assertIn("direct = st.cvec_off_b < 0 && st.cvec_quiet();", adm)   # (the moved adm_decide reads the state)
 
 
 if __name__ == "__main__":

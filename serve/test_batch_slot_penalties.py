@@ -45,6 +45,8 @@ class BatchSlotPenalties(unittest.TestCase):
         cls.verify = (ROOT / "engines/qfn/src/core/verify.cpp").read_text(encoding="utf-8")
         cls.hpp = (ROOT / "engines/qfn/include/strata/core/verify.hpp").read_text(encoding="utf-8")
         cls.gen = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        # (int-14l: p4-unit-15 moved the admission parse to strata/serve/admission_parse.hpp)
+        cls.adm = (ROOT / "engines/qfn/include/strata/serve/admission_parse.hpp").read_text(encoding="utf-8")
 
     def test_sample_rows_counts_the_slots_own_window(self):
         """pin: the batch path no longer passes penalty_last_n = 0 - each row counts the slot's window, capped at
@@ -89,14 +91,14 @@ class BatchSlotPenalties(unittest.TestCase):
         """pin: the request's penalty keys build the admission request's sampling (r.sp) and the admission hands it
         to the slot (set_slot_sampling) - the loop guard's escalation on a resumed request (repetition_penalty +
         penalty_last_n keys) reaches the batch slot's sampler through this path."""
-        self.assertIn('else if (key == "penalty_last_n") last_n = std::atoi(val);', self.gen)
-        self.assertIn('else if (key == "penalty_repeat") rep = fv;', self.gen)
-        self.assertIn('else if (key == "penalty_freq") freq = fv;', self.gen)
-        self.assertIn('else if (key == "penalty_present") pres = fv;', self.gen)
-        self.assertIn("r.sp.penalty_last_n = std::max(last_n, 0);", self.gen)
-        self.assertIn("r.sp.penalty_repeat = rep;", self.gen)
-        self.assertIn("r.sp.penalty_freq = freq;", self.gen)
-        self.assertIn("r.sp.penalty_present = pres;", self.gen)
+        self.assertIn('else if (key == "penalty_last_n") last_n = std::atoi(val);', self.adm)
+        self.assertIn('else if (key == "penalty_repeat") rep = fv;', self.adm)
+        self.assertIn('else if (key == "penalty_freq") freq = fv;', self.adm)
+        self.assertIn('else if (key == "penalty_present") pres = fv;', self.adm)
+        self.assertIn("r.sp.penalty_last_n = std::max(last_n, 0);", self.adm)
+        self.assertIn("r.sp.penalty_repeat = rep;", self.adm)
+        self.assertIn("r.sp.penalty_freq = freq;", self.adm)
+        self.assertIn("r.sp.penalty_present = pres;", self.adm)
         self.assertIn("ver.set_slot_sampling(b, j.r.sp);", self.gen)   # the request's own sampling, row by row
 
 

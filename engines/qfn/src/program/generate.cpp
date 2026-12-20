@@ -13127,7 +13127,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // #28 (issue #28): every stage-0 snapshot call below - the bytes estimate, the retained-K/V
             // capture estimate, the adopted capture's K/V count, the capture itself and the save with its
             // sync - runs with stage 0's card current (stage0_dev), not the caller's: this park runs beside
-            // callers that have selected the card that ran short (solo_vram_fit's OnDevice(eslot_dev(k))),
+            // callers that have selected the card that ran short (the slot fit's OnDevice(eslot_dev(k))),
             // and the stage-0 copies failed there with "invalid argument" (ref/issue-28-p40-repro.md).
             // The scope also covers the later stages' loop below, which selects each stage's own device
             // inside it, and the host-only RAM admission between the estimate and the capture, which no
