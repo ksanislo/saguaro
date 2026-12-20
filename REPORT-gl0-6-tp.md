@@ -110,9 +110,11 @@ glimmer_linear_fixture - plus the three new).
   "a family-local Comm behind runtime/exec/comm.hpp's exec::Comm", and the plan's own instruction is "code
   under models/glimmer/". This job landed family-local under models/glimmer/ (as gl0-3a and gl0-4 did),
   behind the runtime's exec::Comm, reusing its DeviceApi and bounce_plan - which is what Q7 prescribes. This
-  is the same unresolved placement question gl0-4's review raised (its BLOCKED F2: the five shared GL0.4 rows
-  landed family-local with no registry entries, "needs a ruling, not a guess"); it is not resolved here and
-  is left for the manager, unchanged.
+  is the same placement question gl0-4's review raised (its BLOCKED F2: the five shared GL0.4 rows landed
+  family-local with no registry entries, "needs a ruling, not a guess"); the manager has since ruled on it
+  for gl0-4 (12-20, commit 793bd7e88, "GL0.4 accepted for GL0 + gl0-4-shared" - GL0.4 accepted as landed,
+  the shared rows deferred to a gl0-4-shared follow-up), so the family-local-behind-exec::Comm pattern this
+  job follows is the ruled one and the question is no longer open here.
 - **docs/TOPOLOGY.md does not exist in this worktree.** The plan cites it for mangonel's 2+2. The plan's own
   description was used instead: mangonel 2+2 = two sockets x two cards, a mixed group. glm_tp_comm_test
   covers that mixed group (PeerComm within a socket pair, HostBounce across it).
@@ -139,9 +141,10 @@ glimmer_linear_fixture - plus the three new).
 5. **The E1 bound on real weights** - the layer test's reference is F32 arithmetic; re-prove 1e-5 on a real
    Q4_K slice once GL0.2's loader and the goldens exist (the TP4 FFN cut's super-block crossing included).
 
-## Carried items (manager-only, unchanged by this job)
+## Carried items - ruled by the manager (12-20)
 
-BLOCKED.md's two FIX-FIRST items from the merged reviews stand, untouched: gl0-3a's real 5-layer Q4_K slice
-parity (slice + goldens + a Q4_K dequantizer all outside this worktree), and gl0-4's two scope rulings (the
-"MMQ for reads" deferral and the shared-kernel placement - the latter the same question as the placement
-note above). This job resolved neither and adds no new BLOCKED item.
+The two FIX-FIRST items this job carried from the merged reviews have since been ruled by the manager, and
+the review papers dropped (12-20, commit 793bd7e88, "drop review papers already ruled by the manager":
+BLOCKED.md and REVIEW-RESULT.md deleted). GL0.3a accepted, its real 5-layer Q4_K slice parity deferred to a
+gl0-3a-slice-parity follow-up; GL0.4 accepted, its shared-kernel placement deferred to a gl0-4-shared
+follow-up. This job resolved neither and added no new BLOCKED item; both follow-ups are the manager's.
