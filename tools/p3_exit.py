@@ -160,8 +160,8 @@ def _measured_dump(gate: str, host: str) -> str:
     record) printed after the marker, so the results file carries the measured numbers.  The newest matching
     file is this run's when the run just wrote it (a stale one from another config only rides along when this
     run wrote none - the gate's own exit code is the verdict either way)."""
-    return (f'if [ -d scratch/p3-exit ]; then\n'
-            f'  f=$(ls -t scratch/p3-exit/gate-{gate}-{host}-*.json 2>/dev/null | head -1)\n'
+    return (f'if [ -d "$GATE_OUT" ]; then\n'
+            f'  f=$(ls -t "$GATE_OUT"/gate-{gate}-{host}-*.json 2>/dev/null | head -1)\n'
             f'  [ -n "$f" ] && {{ echo "{MEASURED_MARK}"; cat "$f"; }}\n'
             f"fi\n")
 
@@ -171,7 +171,9 @@ def _gate_script(host: str, a, gate: str, extra: str, wrap: str) -> str:
     --config when named, else its most recently used - the sidecars never taken for one), the card protocol
     around it, then the gate with THIS run's claim tag."""
     beta = shlex.quote(a.beta)
+    # the gates refuse an --out inside the install (the 12-02 session-folder sweep): theirs goes to the cache
     return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
+            + 'GATE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-p3-exit"; mkdir -p "$GATE_OUT"\n'
             + RG._config_pick(a)
             + _wrap(host, a, wrap)
             # Paul: the wrap has stopped his production Qwen4 and re-checked GPU 1; llama-swap still lists his
@@ -179,7 +181,7 @@ def _gate_script(host: str, a, gate: str, extra: str, wrap: str) -> str:
             + ("export IDLE_OK=1\n" if host in ("paul", "p40") and wrap == "full" else "")
             + f'echo "the {gate} gate: tools/gate/run.py --gate {gate} --host {host} (the install\'s own config)"\n'
             + f'"$BETA/.venv/bin/python" tools/gate/run.py --gate {gate} --host {host} --config "$CFG"'
-            + f" --claim-tag {claim_tag(host)} --out scratch/p3-exit{extra}\n"
+            + f' --claim-tag {claim_tag(host)} --out "$GATE_OUT"{extra}\n'
             + "rc=$?\n"
             + _measured_dump(gate, host)
             + "exit $rc\n")
