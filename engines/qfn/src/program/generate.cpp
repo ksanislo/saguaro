@@ -3420,6 +3420,11 @@ int main(int argc, char** argv) {
                          o.settings.oom_priority.c_str());
 #endif
         }
+    } else {
+        // env-reads-1313-settings: without --settings-file the settings hold the schema defaults; the six
+        // converted switches' 1.3 env names still apply over them (the same old-form shim the reader
+        // applies to a loaded block - settings_file.hpp's legacy_env_settings), with its one notice line.
+        strata::core::legacy_env_settings(o.settings, nullptr);
     }
     // settings-1311-env-to-toml: the kernel switches the loaded settings carry go into the store the P40
     // kernels' and the spec-pipe's readers consult (strata/core/kernel_settings.hpp); without
