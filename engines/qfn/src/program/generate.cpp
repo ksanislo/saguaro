@@ -15,6 +15,8 @@ uint64_t window_unified_used();              // the engine's unified-pool bytes 
 uint64_t window_unified_free();              // the room under the footprint cap (the unified Broker's free bytes, D-046)
 uint64_t window_arena_given();               // MU-2 (the P3 exit): the arena's bytes given back now
 uint64_t window_arena_regrow_room();         // MU-2: the room a regrow may take now (pressure_regrow_fits' bound)
+void window_step_facts(double* decode_s, double* prefill_s, uint64_t* stalls);   // the P3 exit: /metrics' step facts
+bool window_mem_report(std::string& mem, int64_t* gap, std::string& line);       // MU-1: the ledger vs phys_footprint
 }
 namespace strata::core { struct SessionState; }
 namespace strata::metal_engine {   // 1.3.11: an idle conversation's K/V gives way (window.cpp)
@@ -23787,6 +23789,40 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             udrain = std::make_unique<saguaro::mem::UnifiedGiveDrain>(std::move(dop));
         }
+        // The P3 exit (MU-1 reconcile, g3-metrics): the Metal engine's INFO facts for /metrics, every 2 s at the park
+        // tick's quiet point - the step classes' host seconds and grow stalls (window_step_facts), the Ledger per owner
+        // with its named overheads (INFO mem=, serve/mem_ledger.py's report: /metrics' "mem" section) and the
+        // reconcile's gap against phys_footprint (saguaro_reconcile_footprint_gap_bytes).  Printed when the steps
+        // moved, the gap moved 32 MiB, or 30 s passed; the Reconciler's line on stderr when the gap is past its bound.
+        Clock::time_point mfacts_at{}, mfacts_said{}, mrec_said{};
+        std::string mfacts_steps;
+        int64_t mfacts_gap = 0;
+        auto metal_facts_tick = [&](Clock::time_point now) {
+            if (now - mfacts_at < std::chrono::seconds(2)) return;
+            mfacts_at = now;
+            double dec = 0.0, pre = 0.0;
+            uint64_t stalls = 0;
+            strata::metal_engine::window_step_facts(&dec, &pre, &stalls);
+            const std::string steps = saguaro::mem::step_info_facts(dec, pre, stalls);
+            std::string mem, rec_line;
+            int64_t gap = 0;
+            const bool have = strata::metal_engine::window_mem_report(mem, &gap, rec_line);
+            const bool moved = steps != mfacts_steps || (have && std::llabs(gap - mfacts_gap) >= (32ll << 20)) ||
+                               now - mfacts_said >= std::chrono::seconds(30);
+            if (!moved) return;
+            mfacts_steps = steps;
+            mfacts_gap = gap;
+            mfacts_said = now;
+            if (have)
+                strata::platform::protocol_printf("INFO %s mem=%s saguaro_reconcile_footprint_gap_bytes=%lld\n", steps.c_str(),
+                                                  mem.c_str(), (long long) gap);
+            else
+                strata::platform::protocol_printf("INFO %s\n", steps.c_str());
+            if (!rec_line.empty() && now - mrec_said >= std::chrono::seconds(60)) {
+                mrec_said = now;
+                std::fprintf(stderr, "saguaro serve: %s\n", rec_line.c_str());
+            }
+        };
         auto foreign_unified_tick = [&]() {
             if (udrain == nullptr) return;
             std::vector<saguaro::mem::PressureRequest> reqs;
@@ -23840,6 +23876,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             foreign_host_tick();   // p3-foreign-pressure item A: the host-RAM give order runs with or without the conversation cache
 #if defined(SAGUARO_GPU_METAL)
             foreign_unified_tick();   // MU-2: the unified asks (macOS pressure -> the arena's give / regrow) at the same pace
+            metal_facts_tick(now);    // the P3 exit: the ledger's report and the step facts for /metrics
 #endif
             if (!conversations.enabled()) return;
             namespace pk = strata::core::park;

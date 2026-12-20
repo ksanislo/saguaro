@@ -389,6 +389,17 @@ inline const char* step_class_name(StepClass c) {
     return "?";
 }
 
+// The three /metrics facts as one INFO value list, for an engine that counts them without the StepHostClock /
+// PregrowGate pair (the Metal engine: its window brackets kv_fit per class and counts the steps that had to grow -
+// the P3 exit's g3-metrics found them absent on the Mac).  The names and the format are info_facts' below.
+inline std::string step_info_facts(double decode_s, double prefill_s, uint64_t grow_stalls) {
+    char buf[192];
+    std::snprintf(buf, sizeof(buf),
+                  "saguaro_step_host_seconds_decode=%.9f saguaro_step_host_seconds_prefill=%.9f saguaro_grow_stall_total=%llu",
+                  decode_s, prefill_s, static_cast<unsigned long long>(grow_stalls));
+    return buf;
+}
+
 // saguaro_step_host_seconds per step class: the runtime's OWN host seconds, accumulated per class.
 // The engine brackets each step with begin()/end() around its host work (the drain, the boundary
 // checks, the growth check, the pre-grow post - ARCH 2.4's budget table) and the model's time stays
