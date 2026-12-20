@@ -520,6 +520,12 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(mtl_ledger_test PRIVATE engines/qfn/metal/src runtime/mem/include)
   target_link_libraries(mtl_ledger_test PRIVATE maya_warnings)
   add_test(NAME mtl_ledger_test COMMAND mtl_ledger_test)
+  # PERF-9 on the Mac (metal-unify Q7 (a), the P3 exit's g3-metrics): the Metal K/V growth's pure half - the
+  # low-water mark, the growth target, the step's decision and the stall rule (engines/qfn/metal/src/engine/kv_grow.hpp)
+  add_executable(kv_grow_test engines/qfn/metal/tests/kv_grow_test.cpp)
+  target_include_directories(kv_grow_test PRIVATE engines/qfn/metal/src)
+  target_link_libraries(kv_grow_test PRIVATE maya_warnings)
+  add_test(NAME kv_grow_test COMMAND kv_grow_test)
   # p3-memory-modes (1.4 P3 item 8; MEM-11, ARCH 5.7 "Host locking per OS", D-020): the platform
   # lock library's CPU test - lock success, the partial-lock stop's numbers and fix (the plan's fake
   # seams: a fake /proc/self/status file and a fake rlimit reader), the ROCm VmPin rule (a lock
