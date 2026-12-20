@@ -484,7 +484,7 @@ def steps_for(host: str, ref: str, a) -> list:
     steps = [("update", _step_update(ref, beta)),
              ("build-log", _step_build_log(beta)),
              ("report", _step_report(beta)),
-             ("prod-configs", _step_prod_configs(beta)),
+             ("prod-configs", _step_prod_configs(beta, a)),
              ("served-smoke", _step_served_smoke(beta, a)),
              ("monitor", _step_monitor(beta, a)),
              ("page", _step_page(beta, a)),
@@ -500,6 +500,51 @@ def steps_for(host: str, ref: str, a) -> list:
     first = next((i for i, (n, _) in enumerate(steps) if n in MODEL_STEPS), None)
     return [(name, _clear_around(host, ref, a, name, script, scan=(i == first)))
             for i, (name, script) in enumerate(steps)]
+
+
+# ------------------------------------------------------------- the gate's own scratch on the host (tools-tmp-cleanup)
+#
+# The step tools remove their own work folders when they end (tools/qwen4/gate_work.py), so what is left of the
+# gate's scratch on the host after a run is the work base itself (var/gate-work/, under the install being gated -
+# with whatever a hard-killed step left in it), the gate's output scratch (scratch/gate-out/) and the soak step's
+# (scratch/gate-soak/).  The plan tools-tmp-cleanup: they are removed after the run unless --keep-work kept them.
+SCRATCH_CLEANUP_MARK = "# the gate's scratch dirs: removed after the run (--keep-work keeps them)"
+
+
+def _keep_work_arg(a) -> str:
+    """--keep-work's propagation to the step tools: the gate's keep flag keeps the steps' work folders too (the
+    tools' own --keep-work - their paths print then), so a kept gate run keeps everything for debugging.
+    getattr: the step generators are embedded by callers with a partial namespace (tools/p3_exit.py's)."""
+    return " --keep-work" if getattr(a, "keep_work", False) else ""
+
+
+def scratch_cleanup_script(host: str, beta: str) -> str:
+    """The host's gate scratch removal, run after the run (the plan tools-tmp-cleanup).  Best effort: a missing
+    install is no error (the verdict is already made), and each dir removed is named.  The win host's is
+    PowerShell (its steps are)."""
+    if host == "win":
+        b = _psq(beta.rstrip("\\").rstrip("/") or "\\")
+        return (SCRATCH_CLEANUP_MARK + "\n"
+                + f"BETA={b}\n"
+                + "if (Test-Path $BETA) {\n"
+                + "  Set-Location $BETA\n"
+                + "  foreach ($d in @('var\\gate-work', 'scratch\\gate-out', 'scratch\\gate-soak')) {\n"
+                + "    if (Test-Path $d) {\n"
+                + "      Remove-Item -Recurse -Force $d\n"
+                + "      Write-Output \"the gate's scratch: removed $d\"\n"
+                + "    }\n"
+                + "  }\n"
+                + "}\n"
+                + "exit 0\n")
+    return (SCRATCH_CLEANUP_MARK + "\n"
+            + f"BETA={shlex.quote(beta)}\n"
+            + 'cd "$BETA" 2>/dev/null || exit 0\n'
+            + "for d in var/gate-work scratch/gate-out scratch/gate-soak; do\n"
+            + '  if [ -d "$d" ]; then\n'
+            + '    rm -rf "$d"\n'
+            + "    echo \"the gate's scratch: removed $d\"\n"
+            + "  fi\n"
+            + "done\n")
 
 
 # ------------------------------------------------------------------ clearing production off the cards (gate-prod-stop)
@@ -526,7 +571,7 @@ def _prod_wrap(host: str, ref: str, a, name: str = "", scan: bool = False) -> st
             + _stop_block(host, a)
             + (_paul_recheck() if host == "paul" else "")
             + _vram_block(host)
-            + (_save_room_block(name) if name in STEP_SAVE_MIB else ""))
+            + (_save_room_block(name, shlex.quote(a.beta)) if name in STEP_SAVE_MIB else ""))
 
 
 def _claim_block(ref: str) -> str:
@@ -653,9 +698,10 @@ def _tmp_leftover_block() -> str:
             "gate_tmp_leftovers\n")
 
 
-def _save_room_block(name: str) -> str:
+def _save_room_block(name: str, beta: str = "/tmp") -> str:
     """The session folder's room check (plan item 1), before a saving model step loads anything: the
-    filesystem the step's session folder lives on (the tool's temp dir under /tmp) must hold the step's
+    filesystem the step's session folder lives on (1.4: the step tools' work folders are under the gated
+    install's var/gate-work/ - tools/qwen4/gate_work.py - so the install's filesystem) must hold the step's
     largest save (STEP_SAVE_MIB) plus the engine's keep-free reserve (KEEP_FREE_GB; the host's
     SAGUARO_SESSION_KEEP_FREE_GB overrides it, as it overrides the engine's own) - FAIL with the numbers if
     not (12-17: a tmpfs /tmp filled by earlier steps left ~0 free and the session saves were refused).  The
@@ -666,7 +712,7 @@ def _save_room_block(name: str) -> str:
             "# /tmp filled by earlier steps left ~0 free and the session saves were refused\n"
             'GATE_KEEP_FREE_GB="${SAGUARO_SESSION_KEEP_FREE_GB:-16}"\n'
             'case "$GATE_KEEP_FREE_GB" in \'\'|*[!0-9]*) GATE_KEEP_FREE_GB=16;; esac\n'
-            'GATE_SAVE_DIR="${TMPDIR:-/tmp}"\n'
+            f'GATE_SAVE_DIR={beta}\n'
             'GATE_FREE_KB=$(df -Pk "$GATE_SAVE_DIR" 2>/dev/null | awk \'NR==2 {print $4}\')\n'
             'case "$GATE_FREE_KB" in \'\'|*[!0-9]*) GATE_FREE_KB=0;; esac\n'
             f"GATE_NEED_KB=$(( ({save} + GATE_KEEP_FREE_GB * 1024) * 1024 ))\n"
@@ -949,7 +995,7 @@ test -f saguaro-report.txt || {{ echo "saguaro-report.txt was not written"; exit
 """
 
 
-def _step_prod_configs(beta: str) -> str:
+def _step_prod_configs(beta: str, a) -> str:
     """The P6 item 10 gate check (ref/PLAN-migration.md P6: "no overrides in production configs (gate
     check)"): tools/check_production_configs.py --install over the PRODUCTION install's configs - read-only
     (the gate's production access that reads, like the in-flight /metrics wait and Paul's config's port),
@@ -961,7 +1007,7 @@ def _step_prod_configs(beta: str) -> str:
     one surviving the migration FAILS.  The win host has no production install and no step here."""
     return f"""BETA={beta}
 cd "$BETA" || exit 1
-.venv/bin/python tools/check_production_configs.py --install {PRODUCTION} --after-update
+.venv/bin/python tools/check_production_configs.py --install {PRODUCTION} --after-update{_keep_work_arg(a)}
 """
 
 
@@ -1097,7 +1143,7 @@ def _step_served_smoke(beta: str, a) -> str:
     own server.py (--root) on the gate's own port."""
     return f"""BETA={beta}
 cd "$BETA" || exit 1
-{_config_pick(a)}{_out_block(a)}.venv/bin/python tools/qwen4/served_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --out "$GATE_OUT"
+{_config_pick(a)}{_out_block(a)}.venv/bin/python tools/qwen4/served_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --out "$GATE_OUT"{_keep_work_arg(a)}
 """
 
 
@@ -1106,7 +1152,7 @@ def _step_restart_saves(beta: str, a) -> str:
     conversation, the server restarted, the follow-up read back from disk (and the picture items)."""
     return f"""BETA={beta}
 cd "$BETA" || exit 1
-{_config_pick(a)}{_out_block(a)}.venv/bin/python tools/qwen4/vision_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --saves --out "$GATE_OUT"
+{_config_pick(a)}{_out_block(a)}.venv/bin/python tools/qwen4/vision_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --saves --out "$GATE_OUT"{_keep_work_arg(a)}
 """
 
 
@@ -1119,7 +1165,7 @@ def _step_long_answer(beta: str, a) -> str:
     for" line in the engine log."""
     return f"""BETA={beta}
 cd "$BETA" || exit 1
-{_config_pick(a)}{_out_block(a)}.venv/bin/python tools/qwen4/long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens} --out "$GATE_OUT"
+{_config_pick(a)}{_out_block(a)}.venv/bin/python tools/qwen4/long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens} --out "$GATE_OUT"{_keep_work_arg(a)}
 """
 
 
@@ -1619,10 +1665,10 @@ LONGCTXDERIVE
   fi
   SESS="$BETA/longctx-session-$ENGINE"
   if [ -d "$SESS" ]; then
-    "$BETA/.venv/bin/python" tools/qwen4/long_ctx_check.py --config "$LONGCTX_CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout} --prepared-session "$SESS" --out "$GATE_OUT" || RC=1
+    "$BETA/.venv/bin/python" tools/qwen4/long_ctx_check.py --config "$LONGCTX_CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout} --prepared-session "$SESS" --out "$GATE_OUT"{_keep_work_arg(a)} || RC=1
   else
     echo "NOTE long-ctx [$ENGINE]: no prepared session $SESS - the max_context conversation is grown live (the plan p0-gm-per-engine item 2: prepare it once per release per host with tools/qwen4/prepare_long_session.py --config \\"$CFG\\" --out \\"$SESS\\")"
-    "$BETA/.venv/bin/python" tools/qwen4/long_ctx_check.py --config "$LONGCTX_CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout} --out "$GATE_OUT" || RC=1
+    "$BETA/.venv/bin/python" tools/qwen4/long_ctx_check.py --config "$LONGCTX_CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout} --out "$GATE_OUT"{_keep_work_arg(a)} || RC=1
   fi
 done <<< "$PLAN"
 exit $RC
@@ -2024,7 +2070,7 @@ def _step_served_smoke_win(beta: str, a) -> str:
     return (f"BETA={_psq(beta)}\n"
             + "Set-Location $BETA\n"
             + _win_gpu_gate("served-smoke") + _win_config_pick(a) + _win_out()
-            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\served_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --out "$GATE_OUT"\n'
+            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\served_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --out "$GATE_OUT"{_keep_work_arg(a)}\n'
             + "exit $LASTEXITCODE\n")
 
 
@@ -2067,7 +2113,7 @@ def _step_restart_saves_win(beta: str, a) -> str:
     return (f"BETA={_psq(beta)}\n"
             + "Set-Location $BETA\n"
             + _win_gpu_gate("restart-saves") + _win_config_pick(a) + _win_out()
-            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\vision_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --saves --out "$GATE_OUT"\n'
+            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\vision_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --saves --out "$GATE_OUT"{_keep_work_arg(a)}\n'
             + "exit $LASTEXITCODE\n")
 
 
@@ -2078,7 +2124,7 @@ def _step_long_answer_win(beta: str, a) -> str:
     return (f"BETA={_psq(beta)}\n"
             + "Set-Location $BETA\n"
             + _win_gpu_gate("long-answer") + _win_config_pick(a) + _win_out()
-            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens} --out "$GATE_OUT"\n'
+            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_answer_check.py --config "$CFG" --root "$BETA" --port {a.port} --max-tokens {a.long_tokens} --out "$GATE_OUT"{_keep_work_arg(a)}\n'
             + "exit $LASTEXITCODE\n")
 
 
@@ -2089,7 +2135,7 @@ def _step_long_ctx_win(beta: str, a) -> str:
     return (f"BETA={_psq(beta)}\n"
             + "Set-Location $BETA\n"
             + _win_gpu_gate("long-ctx") + _win_config_pick(a) + _win_out()
-            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_ctx_check.py --config "$CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout} --out "$GATE_OUT"\n'
+            + f'& ".venv\\Scripts\\python.exe" tools\\qwen4\\long_ctx_check.py --config "$CFG" --root "$BETA" --port {a.port} --long-tokens {a.longctx_tokens} --timeout {a.longctx_timeout} --out "$GATE_OUT"{_keep_work_arg(a)}\n'
             + "exit $LASTEXITCODE\n")
 
 
@@ -2413,10 +2459,12 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
     """The host's run: each step over ssh until one FAILs (its output's tail is the reason); an unreachable host
     (ssh's own error, 255) is recorded AWAY, not FAIL; a step's own AWAY (its exit 254, the plan's GPU-1 reload
     that will not stay off) is recorded AWAY with the script's reason.  Around Paul's box's model steps the
-    agents are held with /tmp/paul.hold on mangonel (the plan: the agents that manage it run there).  Returns
-    the exit code."""
+    agents are held with /tmp/paul.hold on mangonel (the plan: the agents that manage it run there).  After the
+    run the gate's own scratch dirs on the host are removed (scratch_cleanup_script - the plan tools-tmp-cleanup),
+    unless --keep-work kept them or the host is unreachable (no ssh to clean it).  Returns the exit code."""
     steps = steps_for(host, ref, a)
     results, failed, tail = {}, None, ""
+    away, unreachable = 0, False
     for name, script in steps:
         print(f"--- {name} ({host}: {ref}) ---", flush=True)
         hold = PAUL_HOLD if (host == "paul" and name in MODEL_STEPS) else None
@@ -2434,13 +2482,15 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
             record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "AWAY", "kind": tag_kind(ref),
                           "reason": why, "steps": results})
             print(f"AWAY {host}: {why}")
-            return 2
+            away = 2
+            break
         if rc == 255:
             why = out.strip().splitlines()[-1] if out.strip() else "ssh could not reach the host"
             record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "AWAY", "kind": tag_kind(ref),
                           "reason": f"unreachable: {why}", "steps": results})
             print(f"AWAY {host}: unreachable ({why})")
-            return 2
+            away, unreachable = 2, True
+            break
         results[name] = "PASS" if rc == 0 else "FAIL"
         if rc != 0:
             failed, tail = name, out
@@ -2448,12 +2498,24 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
             print("\n".join(out.strip().splitlines()[-8:]))
             break
         print(f"PASS {name}", flush=True)
+    if not unreachable and not a.keep_work:
+        try:
+            rc_s, out_s = ssh_run(host, scratch_cleanup_script(host, a.beta))
+        except (OSError, subprocess.SubprocessError) as e:
+            rc_s, out_s = 1, str(e)
+        out_s = (out_s or "").strip()
+        if out_s:
+            print(out_s)
+        if rc_s != 0:
+            print(f"NOTE: the gate's scratch dirs on {host} could not be removed (exit {rc_s})")
     if failed:
         lines = tail.strip().splitlines()
         record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "FAIL", "kind": tag_kind(ref),
                       "reason": failed + (f": {lines[-1]}" if lines else ""),
                       "steps": results})
         return 1
+    if away:
+        return away
     record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "PASS", "kind": tag_kind(ref),
                   "reason": "", "steps": results})
     print(f"PASS {host}: the gate's steps all passed")
@@ -2528,6 +2590,10 @@ def main(argv=None) -> int:
                           "tools copy their logs there and remove their temp work dirs - the session saves "
                           "with them - on exit, on SIGINT/SIGTERM and on an exception "
                           "(PLAN-gate-tool-fixes-1311 item 1)")
+    ap.add_argument("--keep-work", action="store_true",
+                    help="keep the gate's own scratch dirs on the host (var/gate-work/, scratch/gate-out/, "
+                         "scratch/gate-soak/) and the steps' work folders after the run, for debugging "
+                         "(default: removed after the run - the plan tools-tmp-cleanup)")
     ap.add_argument("--jsonl", default=None, help=f"the gate's record (default {GATE_JSONL})")
     a = ap.parse_args(argv)
 
@@ -2598,6 +2664,8 @@ def main(argv=None) -> int:
         if a.host == "paul":
             print("Paul's box's agents are held for its model steps: /tmp/paul.hold on mangonel, "
                   "touched and removed around each of them")
+        print("after the run: the gate's own scratch dirs on the host (var/gate-work/, scratch/gate-out/, "
+              "scratch/gate-soak/) are removed (--keep-work keeps them)")
         for name, script in steps:
             print(f"\n--- {name} ---   (ssh {a.host} {' '.join(remote_shell(a.host))})")
             print(_mask_key(script, a).rstrip("\n"))

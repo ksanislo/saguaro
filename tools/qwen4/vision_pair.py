@@ -20,7 +20,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import vision_smoke as VS  # noqa: E402
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # (gate_work beside this file)
-import gate_work as GW  # noqa: E402  (tools/qwen4/gate_work.py: the work folder on disk, its sessions/ removed at the end)
+import gate_work as GW  # noqa: E402  (tools/qwen4/gate_work.py: the work folder on disk, removed when the run ends)
 
 ITEMS = [("digits", lambda: VS.digits_png(), "What number is written in this picture? Answer with the number only.", "42"),
          ("circle", lambda: VS.circle_png(), "Describe this picture in one sentence.", "red")]
@@ -73,8 +73,12 @@ def main() -> int:
     ap.add_argument("--b", type=pathlib.Path, required=True)
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--work", type=pathlib.Path, default=None)
+    ap.add_argument("--keep-work", action="store_true",
+                    help="keep the run's work folder for debugging (its path prints); default: the folder is "
+                         "removed when the run ends, the saved conversations and logs with it")
     ap.add_argument("--load-timeout", type=float, default=900.0)
     a = ap.parse_args()
+    GW.set_keep(a.keep_work)
     work = a.work or GW.default_work(None, "qwen4-vpair-")
     GW.register(work)
     work.mkdir(parents=True, exist_ok=True)
@@ -98,4 +102,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(GW.run_main(main))   # (the work folder's sessions/ removed on every exit path)
+    sys.exit(GW.run_main(main))   # (the run's work folder removed on every exit path; --keep-work keeps it)

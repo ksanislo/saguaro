@@ -209,16 +209,28 @@ class AfterTheUpdate(unittest.TestCase):
         self.assertEqual((rc, n_fails), (0, 0), out.getvalue())
         self.assertIn("NOTE saguaro-qwen3.8-flash-next-iq3_s.json: SAGUARO_DENSE_F32=1", out.getvalue())
 
-    def test_the_default_work_folder_is_on_disk_under_the_tree(self):
+    def test_the_default_work_folder_is_on_disk_under_the_tree_and_goes_at_the_end(self):
         self._prod("saguaro-x.json", {"SAGUARO_MMQ_DIRECT": "1"})
         rc, out = run_main(["--install", str(SCRATCH / "prod"), "--after-update"])
         self.assertEqual(rc, 0, out)
         line = next(l for l in out.splitlines() if l.startswith("# the configs copied to "))
         work = Path(line[len("# the configs copied to "):].split(", migrated")[0])
+        self.assertEqual(work.parent, ROOT / "var" / "gate-work")
+        self.assertTrue(work.name.startswith("prod-configs-"))
+        self.assertFalse(str(work).startswith("/tmp/"))
+        self.assertFalse(work.exists(), "the check's own work folder goes when the check ends "
+                                        "(the plan tools-tmp-cleanup)")
+
+    def test_keep_work_keeps_the_default_work_folder_and_prints_its_path(self):
+        self._prod("saguaro-x.json", {"SAGUARO_MMQ_DIRECT": "1"})
+        rc, out = run_main(["--install", str(SCRATCH / "prod"), "--after-update", "--keep-work"])
+        self.assertEqual(rc, 0, out)
+        line = next(l for l in out.splitlines() if l.startswith("# the configs copied to "))
+        work = Path(line[len("# the configs copied to "):].split(", migrated")[0])
         try:
-            self.assertEqual(work.parent, ROOT / "var" / "gate-work")
-            self.assertTrue(work.name.startswith("prod-configs-"))
-            self.assertFalse(str(work).startswith("/tmp/"))
+            self.assertTrue(work.is_dir(), "--keep-work keeps the check's own folder")
+            self.assertIn("kept for debugging", out)
+            self.assertIn(str(work), out)          # (the kept folder's path prints)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 

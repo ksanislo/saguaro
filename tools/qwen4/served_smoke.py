@@ -32,7 +32,7 @@ import time
 import urllib.error
 import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # (gate_work beside this file)
-import gate_work as GW  # noqa: E402  (tools/qwen4/gate_work.py: the work folder on disk, its sessions/ removed at the end)
+import gate_work as GW  # noqa: E402  (tools/qwen4/gate_work.py: the work folder on disk, removed when the run ends)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from workdir import WorkFolder   # noqa: E402  (the gate's step work folder: removed on exit / signal, logs copied to --out)
@@ -183,14 +183,18 @@ def main() -> int:
                     help="the gate's own out dir: the run's logs are copied there and the tool's own temp "
                          "work dir (the session saves with it) removed on exit, on SIGINT/SIGTERM and on an "
                          "exception (PLAN-gate-tool-fixes-1311 item 1)")
+    ap.add_argument("--keep-work", action="store_true",
+                    help="keep the run's work folder for debugging (its path prints); default: the folder is "
+                         "removed when the run ends, the saved conversations and logs with it")
     ap.add_argument("--load-timeout", type=float, default=900.0)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    GW.set_keep(a.keep_work)
     root = a.root.resolve()
     work = a.work or GW.default_work(root, "qwen4-served-")
     GW.register(work)
     work.mkdir(parents=True, exist_ok=True)
-    keeper = WorkFolder(work, own=a.work is None, out=a.out).install()
+    keeper = WorkFolder(work, own=a.work is None and not a.keep_work, out=a.out).install()   # (--keep-work: kept, logs still copied)
     cfg = json.loads(a.config.read_text(encoding="utf-8"))
     cfg.update(port=a.port, log=str(work / "server.log"))
     cfg.pop("api_key", None)   # (the test server is local, on its own port: no key to send, none to print)
@@ -259,4 +263,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(GW.run_main(main))   # (the work folder's sessions/ removed on every exit path)
+    sys.exit(GW.run_main(main))   # (the run's work folder removed on every exit path; --keep-work keeps it)

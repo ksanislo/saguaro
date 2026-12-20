@@ -29,7 +29,8 @@ release): the configs are COPIED to a work folder on disk (tools/qwen4/gate_work
 tree's var/gate-work/, or --work), the candidate's own live-config migration (migrate_live_config.migrate -
 what the stock --update runs per config, saguaro.py's do_update) runs over the copies, and the check runs on
 the migrated copies: a key the migration removes is a NOTE, one that survives it FAILS.  The production files
-are only read.
+are only read.  The check's own work folder is removed when the check ends - the plan tools-tmp-cleanup;
+--keep-work keeps it for debugging and prints its path then (a --work folder is the caller's and always stays).
 
 Exit 0 when every config is clean (a missing install folder or one without configs is clean too - nothing
 to check, the build-log step's own rule, said), 1 on any FAIL, 2 on a config or table that cannot be read.
@@ -130,6 +131,9 @@ def main(argv=None) -> int:
                          "work folder; the originals only read)")
     ap.add_argument("--work", default=None, metavar="DIR",
                     help="--after-update's work folder (default: var/gate-work/prod-configs-* in this tree)")
+    ap.add_argument("--keep-work", action="store_true",
+                    help="keep --after-update's work folder when it is the check's own (default: removed when "
+                         "the check ends; a kept folder's path prints)")
     ap.add_argument("configs", nargs="*", help="model config JSON files to check")
     a = ap.parse_args(argv)
     paths = [Path(c) for c in a.configs]
@@ -152,15 +156,21 @@ def main(argv=None) -> int:
         print(str(e), file=sys.stderr)
         return 2
     if a.after_update:
+        sys.path.insert(0, str(ROOT / "tools" / "qwen4"))
+        import gate_work
+        gate_work.set_keep(a.keep_work)
         if a.work:
             work = Path(a.work)
         else:
-            sys.path.insert(0, str(ROOT / "tools" / "qwen4"))
-            import gate_work
             work = gate_work.default_work(ROOT, "prod-configs-")
         print(f"# the configs copied to {work}, migrated there as the stock --update would")
-        rc, n_fails, n_notes = check_after_update(paths, defaults, work)
-        print(f"# {len(paths)} config(s) checked after the update's migration: {n_fails} FAIL, {n_notes} NOTE")
+        try:
+            rc, n_fails, n_notes = check_after_update(paths, defaults, work)
+            print(f"# {len(paths)} config(s) checked after the update's migration: {n_fails} FAIL, {n_notes} NOTE")
+        finally:
+            # (the check's own folder goes when the check ends - the saved conversations of a gate run's leftovers
+            # are what filled $TMPDIR; --keep-work keeps it and prints its path)
+            gate_work.remove_owned()
         return rc
     rc, n_fails, n_notes = 0, 0, 0
     for path in paths:

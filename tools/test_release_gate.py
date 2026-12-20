@@ -49,7 +49,8 @@ def knobs(**kw) -> argparse.Namespace:
     d = dict(beta=BETA, gguf=GGUF, exe=None, port=8091, gpu="0", mtp="3", split_gpus=0, engine_args="",
              ctx=16384, config=None, load=False, steady_s=120, saves_items="disk", start_timeout=600,
              metrics_url=None, prod_key="", cuda_arch="86", long_tokens=6000,
-             soak=False, no_soak=False, soak_min=20, longctx_tokens=200000, longctx_timeout=3600)
+             soak=False, no_soak=False, soak_min=20, longctx_tokens=200000, longctx_timeout=3600,
+             keep_work=False)
     d.update(kw)
     return argparse.Namespace(**d)
 
@@ -64,6 +65,12 @@ def win_steps(**kw) -> dict:
     d.setdefault("beta", WIN_BETA)
     a = knobs(**d)
     return dict(RG.steps_for("win", "v1.3.0-rc8", a))
+
+
+def without_cleanup(calls: list) -> list:
+    """run_host's calls without the post-run scratch cleanup (the plan tools-tmp-cleanup): its script carries
+    the mark, so a test that counts the steps' own calls filters it out."""
+    return [c for c in calls if not c[1].startswith(RG.SCRATCH_CLEANUP_MARK)]
 
 
 def row(ref, host, verdict, reason="", steps=None, ts="2026-12-05T01:00:00+00:00"):
@@ -524,6 +531,24 @@ class ProdConfigsStep(unittest.TestCase):
         self.assertNotIn("prod-configs", [name for name, _ in RG.steps_for("win", "v1.3.0-rc8", knobs())])
 
 
+class KeepWorkPropagation(unittest.TestCase):
+    """The plan tools-tmp-cleanup: the gate's --keep-work keeps the run's work folders too - it propagates to
+    the step tools' invocations (the tools' own --keep-work, their paths print then); without it the steps run
+    as before and their folders go when they end."""
+
+    def test_the_step_tools_get_the_keep_flag_only_when_asked(self):
+        for name in ("prod-configs", "served-smoke", "restart-saves", "long-answer", "long-ctx"):
+            with self.subTest(step=name):
+                self.assertNotIn("--keep-work", steps()[name])
+                self.assertIn("--keep-work", steps(keep_work=True)[name])
+
+    def test_the_win_steps_get_the_keep_flag_too(self):
+        for name in ("served-smoke", "restart-saves", "long-answer", "long-ctx"):
+            with self.subTest(step=name):
+                self.assertNotIn("--keep-work", win_steps()[name])
+                self.assertIn("--keep-work", win_steps(keep_work=True)[name])
+
+
 class ProdClear(unittest.TestCase):
     """The plans gate-prod-stop and gate-inflight-check: around the steps that load a model (served-smoke,
     monitor, page, restart-saves, long-answer, load) the gate claims the cards, waits on the server's own
@@ -951,8 +976,10 @@ class OutDir(unittest.TestCase):
 class RunHost(unittest.TestCase):
     """run_host with ssh_run mocked (the plan: the tests mock the ssh/systemctl calls): around Paul's box's
     model steps the agents are held over ssh to mangonel (touch before, rm after - also when the step fails or
-    the host is unreachable), a step's exit 254 is an AWAY with the script's reason, and an unreachable host is
-    still an AWAY.  The restoration itself is the script's own trap (asserted in ProdClear)."""
+    the host is unreachable), a step's exit 254 is an AWAY with the script's reason, an unreachable host is
+    still an AWAY, and after the run the host's own gate scratch dirs are removed (the plan tools-tmp-cleanup),
+    unless --keep-work kept them or the host is unreachable.  The restoration itself is the script's own trap
+    (asserted in ProdClear)."""
 
     def setUp(self):
         self.calls = []
@@ -981,14 +1008,15 @@ class RunHost(unittest.TestCase):
         rc, rows, _ = self.run_host("paul", load=True)
         self.assertEqual(rc, 0)
         self.assertEqual(rows[-1]["verdict"], "PASS")
-        holds = [s for h, s in self.calls if h == "mangonel"]
+        calls = without_cleanup(self.calls)
+        holds = [s for h, s in calls if h == "mangonel"]
         self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 8)   # (8 model steps: smoke, monitor, page, saves, long-answer, long-ctx, load, soak)
         # (the hold pairs around each model step, in order)
         for tool in ("served_smoke.py", "vision_smoke.py", "long_answer_check.py", "long_ctx_check.py",
                      "parity_load.py", "ckpt_reuse_bench.py"):
-            i = next(i for i, (h, s) in enumerate(self.calls) if h == "paul" and tool in s)
-            self.assertEqual(self.calls[i - 1], ("mangonel", "touch /tmp/paul.hold"), tool)
-            self.assertEqual(self.calls[i + 1], ("mangonel", "rm -f /tmp/paul.hold"), tool)
+            i = next(i for i, (h, s) in enumerate(calls) if h == "paul" and tool in s)
+            self.assertEqual(calls[i - 1], ("mangonel", "touch /tmp/paul.hold"), tool)
+            self.assertEqual(calls[i + 1], ("mangonel", "rm -f /tmp/paul.hold"), tool)
 
     def test_the_other_hosts_need_no_hold_over_ssh(self):
         for host in ("mangonel", "mortar", "mac"):
@@ -1028,6 +1056,46 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "FAIL")
         self.assertIn("build-log", rows[-1]["reason"])
         self.assertIn("FAIL build-log", out)
+
+    def test_the_hosts_scratch_dirs_are_removed_after_the_run(self):
+        """The plan tools-tmp-cleanup: the gate's own scratch dirs on the host (var/gate-work/, scratch/gate-out/,
+        scratch/gate-soak/) are removed after the run - the step tools remove their own work folders when they
+        end, so this is the backstop for the base and whatever a hard-killed step left in it."""
+        rc, rows, _ = self.run_host("mangonel")
+        self.assertEqual(rc, 0)
+        cleanups = [s for h, s in self.calls if h == "mangonel" and s.startswith(RG.SCRATCH_CLEANUP_MARK)]
+        self.assertEqual(len(cleanups), 1)
+        for d in ("var/gate-work", "scratch/gate-out", "scratch/gate-soak"):
+            self.assertIn(d, cleanups[0])
+
+    def test_keep_work_leaves_the_hosts_scratch_dirs(self):
+        rc, rows, _ = self.run_host("mangonel", keep_work=True)
+        self.assertEqual(rc, 0)
+        self.assertFalse([s for h, s in self.calls if s.startswith(RG.SCRATCH_CLEANUP_MARK)])
+
+    def test_an_unreachable_host_gets_no_cleanup(self):
+        self.replies["mangonel"] = [(255, "ssh: connect to host mangonel port 22: Connection refused")]
+        rc, rows, _ = self.run_host("mangonel")
+        self.assertEqual(rc, 2)
+        self.assertEqual(rows[-1]["verdict"], "AWAY")
+        self.assertFalse([s for h, s in self.calls if s.startswith(RG.SCRATCH_CLEANUP_MARK)])
+
+    def test_a_failed_run_still_cleans_the_hosts_scratch_dirs(self):
+        """A failed run is where the mess is: the cleanup runs after it too (the verdict is already made)."""
+        self.replies["mangonel"] = [(0, ""), (1, "the compile stopped")]
+        rc, rows, _ = self.run_host("mangonel")
+        self.assertEqual(rc, 1)
+        self.assertEqual(rows[-1]["verdict"], "FAIL")
+        self.assertEqual(len([s for h, s in self.calls if s.startswith(RG.SCRATCH_CLEANUP_MARK)]), 1)
+
+    def test_the_win_hosts_cleanup_is_powershell_and_names_the_same_dirs(self):
+        rc, rows, _ = self.run_host("win")
+        self.assertEqual(rc, 0)
+        cleanups = [s for h, s in self.calls if h == "win" and s.startswith(RG.SCRATCH_CLEANUP_MARK)]
+        self.assertEqual(len(cleanups), 1)
+        self.assertIn("Remove-Item", cleanups[0])
+        for d in (r"var\gate-work", r"scratch\gate-out", r"scratch\gate-soak"):
+            self.assertIn(d, cleanups[0])
 
 
 class WinQuoting(unittest.TestCase):
@@ -1334,6 +1402,9 @@ class SyntaxOfTheGeneratedScripts(unittest.TestCase):
                 for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs(**kw)):
                     p = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
                     self.assertEqual(p.returncode, 0, f"{host}/{name}: {p.stderr}")
+                p = subprocess.run(["bash", "-n"], text=True, capture_output=True,
+                                   input=RG.scratch_cleanup_script(host, "/opt/llm/saguaro-beta"))
+                self.assertEqual(p.returncode, 0, f"{host}/scratch-cleanup: {p.stderr}")
 
 
 class Record(unittest.TestCase):
