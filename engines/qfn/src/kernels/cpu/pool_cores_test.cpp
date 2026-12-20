@@ -40,8 +40,21 @@ int main() {
             cpu::ExpertPool pool(n, true, true);
             expect(!pool.explicit_cores(), "default: not an explicit list");
             expect(pool.workers() == n, "default: the worker count asked for");
-            expect(std::equal(topo.worker_cores.begin(), topo.worker_cores.begin() + n, pool.worker_cores().begin()),
-                   "default: the workers sit on the topology's cores, in its order");
+            if (pool.numa_slices() > 0) {
+                // the automatic NUMA split (0.2.2) takes the worker cores round-robin over the NUMA nodes
+                // (pool.hpp: worker_cores() "SAGUARO_NUMA_SPLIT reorders them"), so on a multi-node host the
+                // order is the topology's reordered, not the topology's: the placement is still the
+                // topology's cores, one per physical core, the host's left out (checked below)
+                bool seated = true;
+                for (int i = 0; i < n; ++i) {
+                    const int c = pool.worker_cores()[(size_t) i];
+                    seated = seated && std::find(topo.worker_cores.begin(), topo.worker_cores.end(), c) != topo.worker_cores.end();
+                }
+                expect(seated, "default: the workers sit on the topology's cores (the NUMA split reorders them)");
+            } else {
+                expect(std::equal(topo.worker_cores.begin(), topo.worker_cores.begin() + n, pool.worker_cores().begin()),
+                       "default: the workers sit on the topology's cores, in its order");
+            }
             const std::string line = pool.placement_line();
             std::printf("  default: %s\n", line.c_str());
             expect(line.rfind("CPU workers on logical processors ", 0) == 0, "the start-up line starts as documented");
