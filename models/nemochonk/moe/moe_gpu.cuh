@@ -14,8 +14,9 @@ namespace nemochonk::moe {
 // ggml-cpu's vec_dot_types), f64 accumulation for F32 / F16 / BF16 - so the device path is the CPU path's bits
 // up to FMA contraction and the device tanhf / exp's last-bit differences from the host's libm (the bars
 // absorb both; REPORT).
-// The experts' types here are MXFP4 / IQ3_S / Q8_0 / Q2_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ3_XXS (the
-// Q8_K types need their contraction multiple of 256); F32 / BF16 experts are the CPU core's - no published
+// The experts' types here are MXFP4 / IQ3_S / Q8_0 / Q2_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ3_XXS and the
+// UD-Q4_K_XL file's Q4_K / Q5_K / Q6_K (N1.1; the Q8_K types need their contraction multiple of 256); the
+// layer's dense matmuls (gate, latent, shared expert) are F32 / F16 / BF16 / Q8_0 here; F32 / BF16 experts are the CPU core's - no published
 // file carries them - and this refuses them.
 void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s);
 

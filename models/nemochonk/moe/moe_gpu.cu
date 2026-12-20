@@ -67,7 +67,10 @@ __device__ __forceinline__ void q8_block_d(const float* __restrict__ x, int8_t* 
 
 __host__ __device__ constexpr bool act_q8_K_d(uint32_t t) {
     return t == kTypeQ2_K || t == kTypeIQ3_S || t == kTypeIQ2_XXS || t == kTypeIQ2_XS || t == kTypeIQ3_XXS ||
-           t == kTypeIQ1_S || t == kTypeIQ2_S;
+           t == kTypeIQ1_S || t == kTypeIQ2_S || t == kTypeQ4_K || t == kTypeQ5_K || t == kTypeQ6_K;
+}
+__host__ __device__ constexpr bool kquant_lanes_d(uint32_t t) {
+    return t == kTypeQ4_K || t == kTypeQ5_K || t == kTypeQ6_K;
 }
 
 // one 256-value block, a warp's lane per 8 values: ggml's quantize_row_q8_K_ref (the first largest |x| gives
@@ -137,6 +140,9 @@ __host__ __device__ constexpr size_t row_bytes_d(size_t n) {
          : T == kTypeIQ2_XS   ? n / 256 * 74
          : T == kTypeIQ3_XXS  ? n / 256 * 98
          : T == kTypeIQ1_S    ? n / 256 * 50
+         : T == kTypeQ4_K     ? n / 256 * 144
+         : T == kTypeQ5_K     ? n / 256 * 176
+         : T == kTypeQ6_K     ? n / 256 * 210
                               : n / 256 * 82;   // IQ2_S
 }
 
@@ -333,11 +339,76 @@ __device__ __forceinline__ float wblock256_d(const uint8_t* __restrict__ row, in
     return d * (float)bsum;
 }
 
+// Q4_K / Q5_K / Q6_K rows (N1.1): the CPU core's kquant_row_dot - ggml-cpu's generic eight-lane rows - the
+// same int lanes, the same f32 order (the codes formed on the fly instead of staged in aux8: the same values)
+__device__ __forceinline__ void kq_scale_min_d(int j, const uint8_t* q, int* d, int* m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+template <uint32_t T>
+__device__ __forceinline__ float kquant_row_dot_d(const uint8_t* __restrict__ row, int in,
+                                                  const int8_t* __restrict__ ac, const float* __restrict__ ad) {
+    float sums[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float sumf = 0;
+    for (int i = 0; i < in / 256; ++i) {
+        const int8_t* q8 = ac + (size_t)i * 256;
+        int32_t aux32[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        if (T == kTypeQ6_K) {
+            const uint8_t* blk = row + (size_t)i * 210;
+            const int8_t* sc = (const int8_t*)(blk + 192);
+            for (int v = 0; v < 256; ++v) {   // value v: half n, quarter g (the shift), lane l of 32
+                const int n = v >> 7, g = (v >> 5) & 3, l = v & 31;
+                const uint8_t* ql = blk + 64 * n;
+                const uint8_t* qh = blk + 128 + 32 * n;
+                const int lo = g == 0 ? (ql[l] & 0xF) : g == 1 ? (ql[l + 32] & 0xF) : g == 2 ? (ql[l] >> 4)
+                                                                                           : (ql[l + 32] >> 4);
+                const int a = (int)(int8_t)(lo | (((qh[l] >> (2 * g)) & 3) << 4)) - 32;
+                aux32[v & 7] += (int)sc[v >> 4] * (int)(int16_t)((int)q8[v] * a);
+            }
+            const float d = f16_d((uint16_t)(blk[208] | ((uint16_t)blk[209] << 8))) * ad[i];
+            for (int l = 0; l < 8; ++l) sums[l] += d * (float)aux32[l];
+            continue;
+        }
+        const bool five = T == kTypeQ5_K;
+        const uint8_t* blk = row + (size_t)i * (five ? 176 : 144);
+        const uint8_t* q4 = blk + (five ? 48 : 16);
+        const uint8_t* hm = blk + 16;
+        int sumi = 0;
+        for (int j = 0; j < 16; ++j) {
+            int bs = 0;
+            for (int l = 0; l < 16; ++l) bs += q8[16 * j + l];
+            int sc, mn;
+            kq_scale_min_d(j / 2, blk + 4, &sc, &mn);
+            sumi += bs * mn;
+        }
+        for (int v = 0; v < 256; ++v) {   // value v: 64-chunk c, nibble half h, lane l of 32
+            const int c = v >> 6, h = (v >> 5) & 1, l = v & 31;
+            int a = h ? (q4[32 * c + l] >> 4) : (q4[32 * c + l] & 0xF);
+            if (five && (hm[l] & (1 << (2 * c + h)))) a += 16;
+            int sc, mn;
+            kq_scale_min_d(v >> 5, blk + 4, &sc, &mn);
+            aux32[v & 7] += sc * (int)(int16_t)((int)q8[v] * a);
+        }
+        const float d = f16_d((uint16_t)(blk[0] | ((uint16_t)blk[1] << 8))) * ad[i];
+        for (int l = 0; l < 8; ++l) sums[l] += d * (float)aux32[l];
+        const float dmin = f16_d((uint16_t)(blk[2] | ((uint16_t)blk[3] << 8))) * ad[i];
+        sumf -= dmin * (float)sumi;
+    }
+    for (int l = 0; l < 8; ++l) sumf += sums[l];
+    return sumf;
+}
+
 // a quantised row of `in` values against its activation codes / scales, the blocks summed in f32 in order
 // (qrow_tail_d's final step once a row)
 template <uint32_t T>
 __device__ __forceinline__ float qrow_dot_d(const uint8_t* __restrict__ row, int in, const int8_t* __restrict__ ac,
                                             const float* __restrict__ ad) {
+    if (kquant_lanes_d(T)) return kquant_row_dot_d<T>(row, in, ac, ad);
     float acc = 0;
     if (act_q8_K_d(T))
         for (int b = 0; b < in / 256; ++b) acc += wblock256_d<T>(row, b, ac + (size_t)b * 256, ad[b]);
@@ -653,6 +724,9 @@ void launch_expert_down(uint32_t td, const ExpertArgs& ea, unsigned nexp, size_t
     else if (td == kTypeIQ3_XXS) expert_kernel<TU, kTypeIQ3_XXS><<<grid, thr, sh, s>>>(ea);
     else if (td == kTypeIQ1_S) expert_kernel<TU, kTypeIQ1_S><<<grid, thr, sh, s>>>(ea);
     else if (td == kTypeIQ2_S) expert_kernel<TU, kTypeIQ2_S><<<grid, thr, sh, s>>>(ea);
+    else if (td == kTypeQ4_K) expert_kernel<TU, kTypeQ4_K><<<grid, thr, sh, s>>>(ea);
+    else if (td == kTypeQ5_K) expert_kernel<TU, kTypeQ5_K><<<grid, thr, sh, s>>>(ea);
+    else if (td == kTypeQ6_K) expert_kernel<TU, kTypeQ6_K><<<grid, thr, sh, s>>>(ea);
     else expert_kernel<TU, kTypeQ8_0><<<grid, thr, sh, s>>>(ea);
 }
 
@@ -669,11 +743,13 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
         throw std::runtime_error("nemochonk moe: unsupported dense weight type");
     const bool up_ok = L.t_up == kTypeMXFP4 || L.t_up == kTypeIQ3_S || L.t_up == kTypeQ8_0 || L.t_up == kTypeQ2_K ||
                        L.t_up == kTypeIQ2_XXS || L.t_up == kTypeIQ2_XS || L.t_up == kTypeIQ3_XXS ||
-                       L.t_up == kTypeIQ1_S || L.t_up == kTypeIQ2_S;
+                       L.t_up == kTypeIQ1_S || L.t_up == kTypeIQ2_S || L.t_up == kTypeQ4_K ||
+                       L.t_up == kTypeQ5_K || L.t_up == kTypeQ6_K;
     const bool down_ok =
         L.t_down == kTypeMXFP4 || L.t_down == kTypeIQ3_S || L.t_down == kTypeQ8_0 || L.t_down == kTypeQ2_K ||
         L.t_down == kTypeIQ2_XXS || L.t_down == kTypeIQ2_XS || L.t_down == kTypeIQ3_XXS ||
-        L.t_down == kTypeIQ1_S || L.t_down == kTypeIQ2_S;
+        L.t_down == kTypeIQ1_S || L.t_down == kTypeIQ2_S || L.t_down == kTypeQ4_K || L.t_down == kTypeQ5_K ||
+        L.t_down == kTypeQ6_K;
     if (!up_ok || !down_ok)
         throw std::runtime_error("nemochonk moe: F32 / BF16 experts are the CPU core's (no published file)");
     if ((act_q8_K_d(L.t_up) && lat % 256) || (act_q8_K_d(L.t_down) && fexp % 256))
@@ -710,6 +786,9 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     else if (L.t_up == kTypeIQ3_XXS) launch_expert_down<kTypeIQ3_XXS>(L.t_down, ea, nexp, sh_exp, s);
     else if (L.t_up == kTypeIQ1_S) launch_expert_down<kTypeIQ1_S>(L.t_down, ea, nexp, sh_exp, s);
     else if (L.t_up == kTypeIQ2_S) launch_expert_down<kTypeIQ2_S>(L.t_down, ea, nexp, sh_exp, s);
+    else if (L.t_up == kTypeQ4_K) launch_expert_down<kTypeQ4_K>(L.t_down, ea, nexp, sh_exp, s);
+    else if (L.t_up == kTypeQ5_K) launch_expert_down<kTypeQ5_K>(L.t_down, ea, nexp, sh_exp, s);
+    else if (L.t_up == kTypeQ6_K) launch_expert_down<kTypeQ6_K>(L.t_down, ea, nexp, sh_exp, s);
     else launch_expert_down<kTypeQ8_0>(L.t_down, ea, nexp, sh_exp, s);
     // 6. the weighted slots and the routed norm
     const AccNormArgs an{B.slots, B.weights, B.routed_norm, B.acc, B.routed, (int)lat, (int)k, L.p.eps};

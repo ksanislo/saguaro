@@ -4,7 +4,8 @@
 // llama.cpp 3ea58b12 (the goldens).  The expert variants are the published files' own: MXFP4 and Q2_K (the
 // manager amendment 12-19: no IQ2_M file is published; Q2_K is ggml-org's small file's expert type) and
 // unsloth's UD-IQ2_XXS / UD-IQ3_XXS expert types IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ3_XXS (job N0.7b; the
-// type mix per layer is ref/ud-iq2xxs-header.txt, and ggml-cpu's dispatch gives all five Q8_K activations).
+// type mix per layer is ref/ud-iq2xxs-header.txt, and ggml-cpu's dispatch gives all five Q8_K activations),
+// and the UD-Q4_K_XL file's K-quants Q4_K / Q5_K / Q6_K (N1.1; Q8_K activations too).
 #pragma once
 
 #include <cstddef>
@@ -19,6 +20,9 @@ enum : uint32_t {
     kTypeF16 = 1,
     kTypeQ8_0 = 8,
     kTypeQ2_K = 10,
+    kTypeQ4_K = 12,
+    kTypeQ5_K = 13,
+    kTypeQ6_K = 14,
     kTypeIQ2_XXS = 16,
     kTypeIQ2_XS = 17,
     kTypeIQ3_XXS = 18,
@@ -32,15 +36,16 @@ enum : uint32_t {
 // ggml's block sizes (cross-checked against sizeof(block_mxfp4 / block_q8_0 / block_iq3_s / block_q2_K /
 // block_iq2_xxs / block_iq2_xs / block_iq2_s / block_iq3_xxs / block_iq1_s) by the parity test)
 constexpr size_t kQK_MXFP4 = 32, kQK_Q8_0 = 32, kQK_IQ3_S = 256, kQK_Q2_K = 256, kQK_IQ2_XXS = 256,
-                kQK_IQ2_XS = 256, kQK_IQ3_XXS = 256, kQK_IQ1_S = 256, kQK_IQ2_S = 256;
+                kQK_IQ2_XS = 256, kQK_IQ3_XXS = 256, kQK_IQ1_S = 256, kQK_IQ2_S = 256, kQK_K = 256;
 constexpr size_t kBytesPerBlockMXFP4 = 17, kBytesPerBlockQ8_0 = 34, kBytesPerBlockIQ3_S = 110,
                 kBytesPerBlockQ2_K = 84, kBytesPerBlockIQ2_XXS = 66, kBytesPerBlockIQ2_XS = 74,
-                kBytesPerBlockIQ3_XXS = 98, kBytesPerBlockIQ1_S = 50, kBytesPerBlockIQ2_S = 82;
+                kBytesPerBlockIQ3_XXS = 98, kBytesPerBlockIQ1_S = 50, kBytesPerBlockIQ2_S = 82,
+                kBytesPerBlockQ4_K = 144, kBytesPerBlockQ5_K = 176, kBytesPerBlockQ6_K = 210;
 
 inline bool type_supported(uint32_t t) {
     return t == kTypeF32 || t == kTypeF16 || t == kTypeBF16 || t == kTypeQ8_0 || t == kTypeMXFP4 ||
            t == kTypeIQ3_S || t == kTypeQ2_K || t == kTypeIQ2_XXS || t == kTypeIQ2_XS || t == kTypeIQ3_XXS ||
-           t == kTypeIQ1_S || t == kTypeIQ2_S;
+           t == kTypeIQ1_S || t == kTypeIQ2_S || t == kTypeQ4_K || t == kTypeQ5_K || t == kTypeQ6_K;
 }
 
 // bytes a row of n values takes (n a multiple of the format's block; 0 = unsupported or n 0)
@@ -58,6 +63,9 @@ inline size_t row_bytes(uint32_t type, size_t n) {
     case kTypeIQ3_XXS: return n / kQK_IQ3_XXS * kBytesPerBlockIQ3_XXS;
     case kTypeIQ1_S: return n / kQK_IQ1_S * kBytesPerBlockIQ1_S;
     case kTypeIQ2_S: return n / kQK_IQ2_S * kBytesPerBlockIQ2_S;
+    case kTypeQ4_K: return n / kQK_K * kBytesPerBlockQ4_K;
+    case kTypeQ5_K: return n / kQK_K * kBytesPerBlockQ5_K;
+    case kTypeQ6_K: return n / kQK_K * kBytesPerBlockQ6_K;
     default: return 0;
     }
 }
