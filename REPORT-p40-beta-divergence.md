@@ -10,7 +10,11 @@ below checks Paul's config), (2) the expert tier/lane split at answer time - the
 (SAGUARO_TSUM, SAGUARO_SM61_EXPERT_GRP) and the lane residency both move bits, and 1.4 changed the memory-pressure
 measurement and give-back pacing, (3) the cvec=0 slot honour, conditional on a control vector the gate config does
 not carry by default.  Nothing needed a fix on the 1.4 line, so the plan's fix clause lands as the pin the plan
-named: tools/test_resolved_settings.py pins the resolved sm_61 / sm_75 / gfx1201 settings to v1.3.13's.
+named: tools/test_resolved_settings.py pins the resolved sm_61 / sm_75 / gfx1201 settings to v1.3.13's.  The plan's
+UPDATE 1 (the P40 prompt-read cost) is answered in its own section below: the four prompt-path areas it names diff
+clean - no changed sm_61 prompt-path default or kernel choice exists - so the cost is ranked as candidates elsewhere,
+led by the 1.4 memory runtime's pressure/give-back path on the 32 GB host and the memory-runtime env names a tuned
+config may set (the tool's READ-DROPPED: 11).
 
 ## What changed (3 commits on saguaro/q1-p40-beta-divergence)
 
@@ -58,6 +62,17 @@ spec-pipe defaults at v1.3.13 :7408-7425 - 0/4/7/0.69/8/6/0.0/2/0.2).  The old e
 (no shim - the conversion's disclosed half), so a config's env block setting one is honoured by 1.3.13 and
 ignored by 1.4: that is the one resolution fact a beta can answer differently for, and the tool flags it
 (53680e9af) when --config names it.
+
+The diff prints two more categories beside DIFFERS, and the 55 names in them are not unexplained: **READ-DROPPED:
+11** - names read by a literal getenv on one side only.  Nine 1.3.13 reads and this base dropped (the removed
+SAGUARO_SPEC_PROB / SAGUARO_SPEC_MIN_TEMP pair above, the removed SAGUARO_SLOT_TAKEOVER* trio, and the
+memory-runtime names the 1.4 rework replaced: SAGUARO_RAM_PRESSURE, SAGUARO_VRAM_GIVEWAY, SAGUARO_SLOT_ADMIT_GAIN,
+SAGUARO_ADMIT_MERGE_FIRST - UPDATE 1's candidate 2 ranks the ones a config can set), and two only this base reads
+(SAGUARO_KV_HOST_ARENA, off by default; SAGUARO_OVERRIDE, the one sanctioned override channel).  **ENV-ONLY: 44** -
+1.4-only settings-store names (SAGUARO_DRAFTING, SAGUARO_HOST, SAGUARO_MTP and the rest) that 1.3.13 has no store,
+no row and no read for, so that side resolves nothing.  Neither category is a value difference for a config that
+sets neither class; a config that sets a READ-DROPPED name is the same dead-name shape as the 18, and step 3's
+command 1 prints all four categories.
 
 Also checked and benign on the greedy path:
 
@@ -140,6 +155,113 @@ settings to 1.3.13's (and the same for sm_75 and gfx1201)"): no unintended chang
 delivered anyway - tools/test_resolved_settings.py (6a5173c86) pins the three named arches' rows to v1.3.13's
 own tables taken from the tag, the eighteen store defaults to the env-unset behaviour, and the dead-name
 contract; a row that later goes missing, changes, or stops applying fails it.
+
+## UPDATE 1 - the P40 prompt-read cost (the plan's UPDATE 1, 12-20 11:45)
+
+On Paul's P40 (par4 131K config, alternated b/p/p/b), beta.12 reads 2K prompts 852 vs 904 tok/s (-5.7 %) and 8K
+987 vs 1042 (-5.3 %), while on 4xT4 beta reads +4..14 % faster.  The numbers: ref/forced-paul.out (force-added past
+the ref/ exclude with a named path, the house pattern).  What it shows: 2K medians beta 854 (852-880) and 850
+(827-881) vs prod 896 (846-903) and 911 (895-912); 8K medians beta 987 (962-988) and 986 (959-988) vs prod 1038
+(979-1048) and 1046 (970-1053) - the medians sit apart in all four rounds, the ranges touch at their edges; beta's
+1/2/4-at-once totals are faster in both rounds (51.9/49.9, 51.3/52.2, 53.3/52.9 vs 45.0/43.9, 46.4/46.8, 43.8/44.2)
+and its decode is level within the overlap (86.2/93.1 vs 94.4/93.7; ranges 80.4-99.3 / 80.8-103.2).  The cost is
+prompt-read-specific and consistent across rounds - not a box effect, not decode.
+
+### The plan's four suspects, diffed v1.3.13 -> this tree (the step-1 static method, no card)
+
+- **Prefill rows**: the sm_61 row is identical (1a; the tool resolves both trees' rows through their own compiled
+  lookups).  Its prompt-path members' read sites: SAGUARO_DENSE_F32 and SAGUARO_HGEMM_SM60 are read in
+  prefill/gemm.cu - whose entire diff is the mem_route allocation wrappers (the normalized diff, wrappers unwrapped,
+  is empty); SAGUARO_PATTN_SM60 in qsa_pattn.cu (unchanged between the trees) and prefill.cpp - and prefill.cpp, all
+  7163 lines, is byte-identical to the tag's except the routed_* wrappers (the normalized diff is empty but one
+  blank line the removed include leaves).
+- **MMQ/Q8 SM60 switches**: both trees read the same set of names on the prompt path (the prefill directory's
+  literal-read scan: identical lists, 149 names each side).  q8_sm60.cuh and dequant_bf16.cu are unchanged;
+  native_mmvq.cu's diff is the mem_route wrappers plus native_mmvq_supported moved verbatim into
+  kernels/native_mmvq_host.cpp (the 18-type list identical, checked); native_dense.cpp's one-copy /
+  SAGUARO_DENSE_MMQ decision is byte-identical (the q8_one_copy_matrix_ok call, same arguments).  The three new P40
+  prompt switches - SAGUARO_SM61_DENSE_MMQ, SAGUARO_SM61_DENSE_MMQ_SKIP, SAGUARO_PREFILL_MMQ_SKIP (PR #24,
+  CHANGELOG's beta section, "Off by default") - are opt-in and still literal env reads on this base (the pin's
+  test_the_six_1313_reads_stay_env_on_this_base), so they cannot move a default config's read.
+- **Chunk size**: the auto chunk scan, its byte-budget ring and set_ring_budget live in prefill.cpp - identical
+  (above).  host_limits.hpp's auto_chunk_cap: the file is identical (diff empty).  generate.cpp's --prefill auto
+  parsing (env_max, else 8192), own_chunk's 2048 default and the auto region: identical (window diffs empty:
+  :3055-3080 vs the tag's :3577-3602, :3980-4010 vs :4172-4202, :4074-4130 vs :4259-4315).  The hand-written Qwen4
+  prompt-kernel wrappers (kernels_qwen4.cu, moe_f16_kq_qwen4.cu, moe_fused_iq_qwen4.cu) are deleted and replaced by
+  the build's generated variants - the same sources under the same SAGUARO_KGEO_QWEN4=1 define
+  (engines/qfn/CMakeLists.txt:1099-1111, :3467-3468, BLD-4).
+- **Prefill pipe**: prefill.cpp's pipe code identical (above); pipe_auto_test.cpp identical (diff empty);
+  generate.cpp's --prefill-pipe parsing, set_pipe/set_pipe_auto and the saved-row logic identical (window diffs
+  empty: :3086-3089 vs :3608-3611, :5876-5894 vs :5989-6007).  The auto fit only runs for a multi-GPU layer split
+  (o.prefill_pipe_auto && multi_gpu, :5884) - a single P40 never takes it.
+
+**The plan's hypothesis is not supported**: no changed sm_61 prompt-path default or kernel choice exists in the four
+areas.  Every prompt-path code difference that does exist is one of: the mem_route wrappers (observe-only -
+routed_cudaMalloc IS the raw call plus a Ledger record, mem_route.hpp:322-329, step 1e); the MU-11 host-half moves
+(checked verbatim: gr_workspace_init in gr_host.cpp, ple_block_scratch_bytes in ple_host.cpp, native_mmvq_supported
+in native_mmvq_host.cpp, plus step 1e's rope/native_rope/shared_expert moves); the settings-1311 conversions
+(defaults pinned to 1.3.13's env-unset behaviour - they bite only a config that sets a dead name, ranking 2 below);
+or one log-path change on the read loop: the per-chunk "PP" progress line went from std::printf + fflush(stdout)
+(the tag's generate.cpp:14760) to strata::platform::protocol_printf - one lock-free write(2) to the dup'd protocol
+fd (this tree's generate.cpp:13873; protocol_out.hpp:109) - cheaper than what it replaced, not a cost.  (The same
+conversion covers the INFO line and every other protocol emission; the server reads the dup'd fd.)
+
+So the cost lives outside the four areas.  Ranked candidates, each with its evidence and the check that decides it:
+
+1. **The 1.4 memory runtime's pressure/give-back path - one structural path replacing 1.3.13's two mechanisms, on
+   exactly this host shape.**  1.3.13: the bl31 staged host-RAM response (SAGUARO_RAM_PRESSURE, default ON,
+   generate.cpp:13174-13183 there) - a 1 Hz monitor whose stage 4 "returns the lent RAM-tier slots (the prompt path
+   reads those experts from the pack again)" - plus the qe4 VRAM give-way experiment (SAGUARO_VRAM_GIVEWAY, default
+   OFF, :18200-18209 there).  This base: "THE ONE PATH for give-back to other programs (MEM-9)" replaces both
+   (generate.cpp:17192-17215): the pressure thread samples foreign use and posts, the serve loop gives through the
+   Broker's table at quiet settles, regrowth is "K/V first, then experts", and conversations pause (BWAIT) when the
+   table is exhausted - shared mode only (:17203).  Between the two builds the behaviour changed on "P40 (32 GB
+   host)" by name: beta.10's fix - "the first memory-pressure reading after a load counted the load's own stalls as
+   host pressure, so the engine emptied its expert RAM tier and took it back seconds later.  Pressure is now
+   measured over the monitor's own interval, not the kernel's 10-second average" (CHANGELOG) - and beta.9's regrow
+   pacing - "It now grows back in the background, in steps that keep the reserve ... On a small machine it may stay
+   trimmed (the experts are then read from the SSD)" (CHANGELOG; Paul's 32 GB host is the small machine).  The
+   mechanism that fits the data: a prompt read streams every expert its chunk's tokens route to and re-reads a
+   returned tier's experts from the pack (1.3.13's own stage-4 words), while a decode step touches few experts and
+   stays compute-bound - a tier given back or staying trimmed mid-read moves prompt-read tok/s and leaves decode
+   alone; on the 4xT4 box the same path does not bind (headroom) and T4 reads gain from the rest of 1.4.  Statically
+   undecidable - whether it fires, and in which memory mode (the load block's own line says dedicated vs shared), is
+   the two builds' full logs through one prompt-read run (the manager's list below).
+2. **A config that sets one of the memory-runtime names 1.3.13 reads and this base does not** - the tool's
+   READ-DROPPED: 11, a second dead-name class beyond the 18 (1b; the diff output prints it).  Nine names 1.3.13
+   reads and this base dropped: SAGUARO_RAM_PRESSURE (candidate 1's switch - a tuned 32 GB host config setting =0 is
+   exactly where prod keeps the tier and beta's MEM-9 path runs regardless: 1.3.13 honours =0 at :13180-13183
+   there, this base has no read and the path is structural), SAGUARO_VRAM_GIVEWAY (1.3.13's default-off gate; here
+   the gate is gone - the _MIB/_BAND_MIB/_STEP_MIB knobs are still read, :17211-17213 - and give-back runs
+   structurally; the direction fits only if the config forced it ON on prod), SAGUARO_SLOT_ADMIT_GAIN (1.3.13
+   :21239; gone), SAGUARO_ADMIT_MERGE_FIRST (1.3.13's batch-admission prompt-tail merge, default off, :381-392
+   there; here "gone with it, PLAN-p3-delete-solo-session", merge_at = -1, :27694-27697), the removed
+   SAGUARO_SPEC_PROB / SAGUARO_SPEC_MIN_TEMP pair (1b) and the removed SAGUARO_SLOT_TAKEOVER* trio (CHANGELOG: "The
+   unused SAGUARO_SLOT_TAKEOVER* settings are removed; no behaviour changes").  Two names only this base reads:
+   SAGUARO_KV_HOST_ARENA (the host arena, off by default) and SAGUARO_OVERRIDE (the one sanctioned override channel,
+   overrides.hpp).  Decides with: step 3's command 1 against Paul's real config - its four categories cover all 11;
+   every READ-DROPPED line whose name the config's env block sets is this class.  (The tool's dead_env mark covers
+   the store-managed 18 only - the READ-DROPPED names are caught by the diff's own line, which is why command 1
+   needs --other.)
+3. **The auto chunk differing through load-time free VRAM**: the scan code is identical (above), but its input -
+   free VRAM when Prefill::init runs - is whatever the load leaves, and 1.4's ledger/planner/reservation work
+   touches the load (vmm.cpp, expert_cache.cpp, layer.cpp's host pool).  A smaller chunk on the VRAM-tight P40 means
+   more per-chunk expert-streaming passes (the chunk-size-from-which-a-chunk-streams-every-expert boundary,
+   stream_all_min) and slower reads; T4 unaffected (headroom).  Decides with: the INFO startup line - identical in
+   both builds - logs prefill_cap=, vram_free_mib=, expert_slots=, expert_cache_mib= (this tree's
+   generate.cpp:15313-15320, the tag's :16147-16155): compare them on Paul's box at load; a different prefill_cap
+   or a materially different free VRAM is the mechanism.
+4. **The server/driver side of the measurement**: the bench times prompt reads end to end; 1.4 split the server into
+   modules, gave the engine its own protocol channel (the PP/INFO conversions above) and re-ordered admission
+   (batch admission's wait-and-retry, "marked solo", beta.10+).  Ranked last: the same server code runs on the 4xT4
+   box and reads gained there, so a flat per-read cost is ruled out; only a concurrency-shape difference (the
+   bench's 2/4-at-once phases) could still bind.
+
+What this adds to the manager's list: command 1 already decides candidate 2 (no card time); item 2's load-log diff
+already carries candidate 3's prefill_cap/vram_free_mib half and candidate 1's expert-cache-size half; the one new
+item is to capture both builds' full logs through one prompt-read bench run - not just the load - and diff the
+pressure / give-back / grow-back / BWAIT / PP lines: candidate 1's discriminator.  No engine rebuild is owed (this
+branch changes no engine source).
 
 ## Tests run (CPU only, one at a time) and their results
 
