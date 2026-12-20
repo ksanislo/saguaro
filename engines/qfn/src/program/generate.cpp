@@ -10102,7 +10102,8 @@ int main(int argc, char** argv) {
     //   from RAM) rather than reading new tokens - a read's TRUE read time is read_ms - stage_ms, and a server
     //   that divides the read's tokens by read_ms alone reads a restored read as a fraction of its real speed.
     //   `RDONE rid=<id> new=<n> ms=<ms> [stage_ms=<ms>]` once per read, at its end - after the last part read, or
-    //   before the DONE of a read that ends early (cancel, BYIELD, no VRAM): the exact new tokens for this
+    //   before the DONE of a read that ends early (cancel, BYIELD - p3-refusals-row6: a read that met memory
+    //   held and retried it, so "no VRAM" is no longer an early end): the exact new tokens for this
     //   request's read (the DONE's prompt - reused, or the clamped count when a cancel stopped it part-way) over
     //   its own read time.  The batch path's equivalent is its `BRA <slot> 1 prompt= reused= read_ms= [stage_ms=]`
     //   line, unchanged otherwise.
@@ -13550,7 +13551,6 @@ vs.d_skip_usage = gs.d_skip_usage;
         // #879: this request met a window whose head logits were not all finite (nonfinite_hit): it ends with
         // DONE ... nonfinite, emitting none of that window's tokens
         bool nf_hit = false;
-        bool read_vram = false;   // this request's prompt read found no VRAM: it ends with DONE ... vram
         auto nonfinite_hit = [&](const strata::core::Verifier& v, const char* what) -> bool {
             const int row = v.nonfinite_row();
             if (row < 0) return false;
@@ -18716,43 +18716,47 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
             if (why == nullptr) return 0;
-            // 1.3.11 (grow-or-wait-1311): a YaRN row's room is memory of the card, and a conversation within
-            // --max-context is never ended for it - the slot waits at the same pace as slot_grow_or_end's wait.
-            // The test hook's refusal (SAGUARO_TEST_YARN_REFUSE) and a failed move (the slot tainted) keep their
-            // end below: a fault is not a wait.
-            if (why == "no VRAM for its YaRN RoPE rows") {
-                GrowWait& w = grow_waits[(size_t) b];
-                // A stopped wait ends at once (as slot_grow_or_end's: running answers finish on stop)
-                if (sl.stop) {
-                    slot_end(b, "cancel", !sl.lane);
-                    return 1;
-                }
-                const auto now = Clock::now();
-                if (w.waiting && now < w.next) return 2;
-                if (!w.waiting) {
-                    w.waiting = true;
-                    w.said = now;
-                    std::fprintf(stderr, "saguaro batch: SAGUARO_YARN_ELASTIC: slot %d waits for VRAM for its YaRN RoPE "
-                                 "rows at %lld tokens: the answer waits - the give-way runs and the window retries "
-                                 "(1.3.11: a conversation within --max-context is never ended for memory)\n",
-                                 b, (long long) sl.p);
-                } else if (now - w.said >= std::chrono::seconds(30)) {
-                    w.said = now;
-                    std::fprintf(stderr, "saguaro batch: SAGUARO_YARN_ELASTIC: slot %d still waits for VRAM for its "
-                                 "YaRN RoPE rows at %lld tokens\n", b, (long long) sl.p);
-                }
-                if (now >= w.next) {
-                    for (size_t k = 0; k < bslot_ss.size(); ++k)
-                        if (quiet(k)) elastic_idle(k, true, b);   // (the settle give-way, at the wait's pace)
-                    strata::core::progress_beat();
-                    w.next = now + std::chrono::milliseconds(strata::program::grow_wait::kRetryMs);
-                }
-                return 2;
+            // 1.3.11 (grow-or-wait-1311) + p3-refusals-row6 (CTX-1, D-053): EVERY shape of `why` is memory - the
+            // rows, the move and the test hook's refusal (SAGUARO_TEST_YARN_REFUSE) all want memory of the card -
+            // and a conversation within --max-context is never ended for it.  The slot WAITS at the same pace as
+            // slot_grow_or_end's wait: `BWAIT <slot> memory` once (the server's heartbeats carry the reason), the
+            // give-way runs at the wait's pace, and the move / fit retries at the next settle - a failed move left
+            // the rows plain (qsa_rope_move answers false without moving them), so the retry is a fresh move, and
+            // room can come back from the Broker's give or from outside the engine.  A fault that is not memory
+            // ends nowhere here: the sticky device says so itself (device_fatal_if_sticky below, before the wait),
+            // and the driver's last resort is D-053's bound (_leave_slot), never this path.  The `ram`/`vram`
+            // finish words are gone from the engine (1.4.0 exit: no refusal path): the hold is their end.
+            strata::core::device_fatal_if_sticky("a slot's YaRN rows' room");
+            GrowWait& w = grow_waits[(size_t) b];
+            // A stopped wait ends at once (as slot_grow_or_end's: running answers finish on stop)
+            if (sl.stop) {
+                slot_end(b, "cancel", !sl.lane);
+                return 1;
             }
-            std::fprintf(stderr, "saguaro batch: SAGUARO_YARN_ELASTIC: slot %d ends at %lld tokens: %s\n", b, (long long) sl.p, why);
-            strata::core::device_fatal_if_sticky("a slot's move to YaRN");
-            slot_end(b, "vram", true);   // (the rows and the move both want memory of the card: never `length`)
-            return 1;
+            const auto now = Clock::now();
+            if (!sl.bwait_mem) {
+                strata::platform::protocol_printf("BWAIT %d memory\n", b);
+                sl.bwait_mem = true;
+            }
+            if (!w.waiting) {
+                w.waiting = true;
+                w.said = now;
+                std::fprintf(stderr, "saguaro batch: SAGUARO_YARN_ELASTIC: slot %d waits at %lld tokens: %s - the "
+                             "answer waits - the give-way runs and the move retries (1.3.11: a conversation within "
+                             "--max-context is never ended for memory)\n",
+                             b, (long long) sl.p, why);
+            } else if (now - w.said >= std::chrono::seconds(30)) {
+                w.said = now;
+                std::fprintf(stderr, "saguaro batch: SAGUARO_YARN_ELASTIC: slot %d still waits at %lld tokens: %s\n",
+                             b, (long long) sl.p, why);
+            }
+            if (now >= w.next) {
+                for (size_t k = 0; k < bslot_ss.size(); ++k)
+                    if (quiet(k)) elastic_idle(k, true, b);   // (the settle give-way, at the wait's pace)
+                strata::core::progress_beat();
+                w.next = now + std::chrono::milliseconds(strata::program::grow_wait::kRetryMs);
+            }
+            return 2;
         };
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
         // SAGUARO_SHORT_READS beside --batch: a read holds the CPU pools (read_share): no slot window starts meanwhile
@@ -19475,19 +19479,38 @@ vs.d_skip_usage = gs.d_skip_usage;
         const std::function<bool(size_t)> stage_quiet = [&](size_t k) {
             return strata::sched::stage_quiet(stage_quiet_state, k);
         };
-        // group gi's window found no VRAM on stage k: each request ends with `BDONE <slot> <n> vram` and the
-        // slot drops its state (the stages before k may have run the window)
-        auto end_slots_vram = [&](int gi, int k, const std::string& why) {
+        // group gi's window found no VRAM on stage k: the group's requests HOLD (p3-refusals-row6, CTX-1: a
+        // memory shortfall is a wait, never an end - the `vram` finish word is gone from the engine, 1.4.0 exit:
+        // no refusal path).  Each slot says `BWAIT <slot> memory` once and stays active with its state whole;
+        // the pump re-stages the group's window when the give-way frees the room (the stages before k may have
+        // run the window: the retry re-runs it - the commit_deferred at the caller already landed what they held
+        // back for this verdict).  The hold's pace: the group sits the window out until the retry is due, so a
+        // card with no room is asked once per pace, not once per pump tick.
+        auto hold_slots_vram = [&](int gi, int k, const std::string& why) {
             const PGroup& G = pg[(size_t) gi];
+            const auto now = Clock::now();
             for (int t = 0; t < strata::kernels::kVerifyMaxT; ++t) {
                 if (G.lay.first[t] < 0) continue;
                 const int b = G.slot[t];
                 BSlot& sl = bs[(size_t) b];
                 if (!sl.active) continue;
-                std::fprintf(stderr, "saguaro batch: slot %d ends at position %lld: no VRAM for its window on stage %d "
-                                     "(%s); the request fails, the engine goes on\n", b, (long long) sl.p, k + 1,
-                             why.c_str());
-                slot_end(b, "vram", false);
+                GrowWait& w = grow_waits[(size_t) b];
+                w.next = now + std::chrono::milliseconds(strata::program::grow_wait::kRetryMs);   // (the retry is due at the hold's pace)
+                if (!sl.bwait_mem) {
+                    strata::platform::protocol_printf("BWAIT %d memory\n", b);
+                    sl.bwait_mem = true;
+                }
+                if (!w.waiting) {
+                    w.waiting = true;
+                    w.said = now;
+                    std::fprintf(stderr, "saguaro batch: slot %d holds at position %lld: no VRAM for its window on "
+                                 "stage %d (%s); the request waits - the window retries when the give-way frees the "
+                                 "room, the engine goes on\n", b, (long long) sl.p, k + 1, why.c_str());
+                } else if (now - w.said >= std::chrono::seconds(30)) {
+                    w.said = now;
+                    std::fprintf(stderr, "saguaro batch: slot %d still holds at position %lld: no VRAM for its "
+                                 "window on stage %d (%s)\n", b, (long long) sl.p, k + 1, why.c_str());
+                }
             }
         };
         std::mutex bell_mu;
@@ -19791,6 +19814,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                         const int t = (G.next + j) % GS, b = gm(pick, t);
                         const BSlot& sl = bs[(size_t) b];
                         if (!sl.active) continue;
+                        // (p3-refusals-row6: a slot HOLDING for memory - a window that found no VRAM on its stage
+                        //  (hold_slots_vram) - sits the window out until the retry is due, at the hold's pace: a
+                        //  card with no room is asked once per pace, not once per pump tick.  A stop rides the
+                        //  checks below, which end a waiting slot at once; the launched window clears the hold)
+                        GrowWait& hw = grow_waits[(size_t) b];
+                        if (hw.waiting && !sl.stop && Clock::now() < hw.next) {
+                            ++held;
+                            continue;
+                        }
                         const int64_t need = sl.p + (sl.lane ? 2 + (int64_t) strata::kernels::kVerifyMaxT
                                                              : strata::program::window_plan::cells_ahead(plan_limits, active_total()));
                         if (slot_yarn(b, need, stage_quiet) == 2 ||
@@ -19858,8 +19890,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                         strata::platform::protocol_printf("ERR %s\n", err.c_str());
                         return false;
                     }
-                    // no VRAM for this window on stage k (nothing of it launched there): the group's requests fail,
-                    // their slots drop what they hold (the stages before k ran the window), the engine goes on
+                    // no VRAM for this window on stage k (nothing of it launched there): the group's requests HOLD
+                    // (p3-refusals-row6, CTX-1: a memory shortfall is a wait, never an end), their slots keep what
+                    // they hold, and the window retries at the hold's pace (the stages before k ran the window: the
+                    // retry re-runs it), the engine goes on
                     if (G.lay.drafts) {   // the commits the stages before k hold back for its verdict
                         std::vector<int> keep(bs.size(), 1);
                         for (int j = 0; j < k; ++j)
@@ -19869,13 +19903,22 @@ vs.d_skip_usage = gs.d_skip_usage;
                             }
                     }
                     if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
-                    end_slots_vram(pick, k, err);
+                    hold_slots_vram(pick, k, err);
                     G.inflight = false;
                     // X2b (the prefetch's solo gate): a window that died after its stage 0 ran - its conversations
                     // stop counting with it (stage 0 failing added nothing yet)
                     if (k > 0 && drive.d.pf != nullptr)
                         drive.d.pf->decoding.fetch_sub(G.lay.active, std::memory_order_relaxed);
                     continue;
+                }
+                // (p3-refusals-row6: the stage's window launched - the group's memory holds are SERVED: the wait
+                //  is over and the slots run; a later shortfall holds anew.  A slot the hold did not touch is a
+                //  no-op here, exactly as slot_end's clear is for a slot that never waited)
+                for (int t = 0; t < strata::kernels::kVerifyMaxT; ++t) {
+                    if (G.lay.first[t] < 0) continue;
+                    const int b = G.slot[t];
+                    grow_waits[(size_t) b].waiting = false;
+                    bs[(size_t) b].bwait_mem = false;
                 }
                 stage_group[(size_t) k] = pick;
                 if (spec_pipe && k < 2) st_t0[k] = Clock::now();
@@ -25525,7 +25568,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
             nf_hit = false;
-            read_vram = false;
             // P125j: where THIS request's prompt read stopped between two layers of a chunk (the leg's
             // chunk index, its absolute token, its layer, its token count) and the DONE suffix saying it.
             int64_t lp_pos = -1, lp_layer = -1, lp_tokens = 0, lp_chunk = -1;
@@ -27953,6 +27995,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return true;
             };
             int64_t cut_i = 0;   // U5 read heartbeat: the piece of the read's plan that just finished
+            // (p3-refusals-row6: the read's memory hold says `BWAIT -1 memory` once per request, however many
+            //  of its segments hold - the state rides the request, not the segment)
+            bool read_hold_said = false;
+            auto read_hold_said_at = Clock::now();
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
@@ -27977,7 +28023,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
-                const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
                 if (sp_ok) pp_exact = true;
                 if (trace) {
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
@@ -27993,6 +28039,54 @@ vs.d_skip_usage = gs.d_skip_usage;
                     cancelled = true;
                     break;
                 }
+                // p3-refusals-row6 (CTX-1, D-053): a memory short in the prompt's read is a WAIT, never an end -
+                // the `vram` finish word is gone from the engine (1.4.0 exit: no refusal path).  While the failure
+                // is memory-shaped - the card's OOM, or the coverage gate's refusal with the device well - the read
+                // HOLDS here: `BWAIT -1 memory` once (no batch slot: the main context's request, and the control
+                // lines carry the heartbeat), the log line at the wait's pace, the give-way runs (park_tick's
+                // parked conversations answer the pressure), and the segment retries - re-lent if it was lent, the
+                // loan sized from the segment's own reach while the conversation's backing grows ahead of the chunk
+                // that needs more - until the room is there.  A stop ends the hold (Ken's rule: running answers
+                // finish on stop); a fault that is not memory (the non-finite logits, the unwell device, the stuck
+                // GPU) keeps its own end below, and the driver's last resort is D-053's bound (_leave_slot), never
+                // this path.  The hold's "said once" state rides the request (every segment of it holds once).
+                while (true) {
+                    if (sp_ok || nf_hit || yielded_at >= 0 || batch_fatal || stop_req.load()) break;
+                    const bool oom = vram_short(err);
+                    const bool refused = !oom && strata::core::read_refusal(err) &&
+                                         !strata::core::read_failure_fatal(true, device_poisoned()) &&
+                                         !strata::core::verify_err_stuck_gpu(err);
+                    if (!oom && !refused) break;
+                    if (!read_hold_said) {
+                        read_hold_said = true;
+                        read_hold_said_at = Clock::now();
+                        strata::platform::protocol_printf("BWAIT -1 memory\n");
+                        std::fprintf(stderr, "saguaro serve: %s: the read holds at %lld of %lld tokens: the request "
+                                     "waits - the give-way runs and the segment retries (a conversation within "
+                                     "--max-context is never ended for memory)\n",
+                                     err.c_str(), (long long) at, (long long) n);
+                    } else if (Clock::now() - read_hold_said_at >= std::chrono::seconds(30)) {
+                        read_hold_said_at = Clock::now();
+                        std::fprintf(stderr, "saguaro serve: %s: the read still holds at %lld of %lld tokens\n",
+                                     err.c_str(), (long long) at, (long long) n);
+                    }
+                    park_tick();   // (the hold's pace: the parked conversations answer memory pressure)
+                    strata::core::progress_beat();
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(strata::program::grow_wait::kRetryMs));
+                    if (stop_req.load()) break;
+                    if (!win && !lend(to - at, err, plan_lend, to)) {
+                        strata::platform::protocol_printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                    err.clear();
+                    sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                }
+                if (sp_ok) pp_exact = true;
+                if (!sp_ok && nf_hit) {   // #879 (a retry's own nonfinite window ends it as before)
+                    cancelled = true;
+                    break;
+                }
                 if (sp_ok && merge_at >= 0) {   // the server's progress reaches the prompt's end, as after its last window
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
                     strata::platform::protocol_printf("PP %lld %lld %.0f %.1f new_read=%lld read_ms=%.1f rid=%lld stage_ms=%.1f\n",
@@ -28003,25 +28097,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                                 pp_stage_ms());
                 }
                 if (!sp_ok) {
-                    if (yielded_at < 0 && !batch_fatal && !stop_req.load() && vram_short(err)) {
-                        std::fprintf(stderr, "saguaro serve: %s: no VRAM for this prompt's read; the request fails, the "
-                                             "engine goes on\n", err.c_str());
-                        read_vram = true;   // (as a cancel: the lent slots are refilled below, then DONE ... vram)
-                        cancelled = true;
-                        break;
-                    }
-                    // 1.2.4 gate (mortar, SAGUARO_TEST_REFUSE_AT): the solo read's refusal (the K/V staging / backed
-                    // context, out of memory) ended the engine with ERR + exit 1 - P124q made only the batch paths
-                    // survivable.  On a healthy device it is this request's failure: the same cancel route as no VRAM.
-                    if (yielded_at < 0 && !batch_fatal && !stop_req.load() && strata::core::read_refusal(err) &&
-                        !strata::core::read_failure_fatal(true, device_poisoned()) &&
-                        !strata::core::verify_err_stuck_gpu(err)) {
-                        std::fprintf(stderr, "saguaro serve: %s: the read is refused; the request fails, the engine "
-                                             "goes on\n", err.c_str());
-                        read_vram = true;
-                        cancelled = true;
-                        break;
-                    }
+                    // (p3-refusals-row6: the two memory-shaped shapes - the card's OOM and the coverage gate's
+                    //  refusal with the device well - are the read's HOLD above, never an end; what reaches here
+                    //  is a fault or a stop.  1.2.4 gate (mortar, SAGUARO_TEST_REFUSE_AT): the solo read's refusal
+                    //  ended the engine with ERR + exit 1 - P124q made only the batch paths survivable; a refusal
+                    //  with the device unwell keeps that end below.)
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
                         std::fprintf(stderr, "saguaro serve: %s\n", err.c_str());
                         strata::platform::protocol_printf("ERR %s\n", err.c_str());
@@ -28188,7 +28268,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::turbo::g_turbo_skip_dirty.store(true, std::memory_order_relaxed);
                 strata::turbo::g_turbo_skip_live.fetch_add(1, std::memory_order_relaxed);
             }
-            if (cancelled) finish = nf_hit ? "nonfinite" : read_vram ? "vram" : "cancel";
+            // (p3-refusals-row6: the `vram` end is gone - a read that met memory held and retried it (the hold
+            //  above the read loop's cuts); a cancelled read ends as a cancel, and #879's nonfinite as itself)
+            if (cancelled) finish = nf_hit ? "nonfinite" : "cancel";
             // PLAN-solo-loop-removal step 4: the solo decode loop is gone - the batch windows decode every
             // reply (the server sends every request to a slot).  What still comes through here is the old
             // way's admission: a BGEN whose read goes the main context's way is rewritten to GEN 1, read,
@@ -28266,13 +28348,43 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const int64_t want = std::min<int64_t>(o.max_context, std::min<int64_t>(n + max_new, p + T + kSoloPinAhead) + 64);
                     if (!solo_host_fit_r(want)) {
                         strata::core::device_fatal_if_sticky("solo_host_fit_r growing the reply");   // P125z
-                        // P124e (round 6, manager card): the grow is both halves - when the card's device state is what
-                        // refused, the reply ends as `vram` (the server's no-VRAM end), not as a RAM shortage.
+                        // p3-refusals-row6 (CTX-1, D-053): a memory short in the reply's grow is a WAIT, never an
+                        // end - the `ram`/`vram` finish words are gone from the engine (1.4.0 exit: no refusal
+                        // path).  The reply HOLDS here: `BWAIT -1 memory` once (no batch slot: the main context's
+                        // request, and the control lines carry the heartbeat), the give-way runs at the wait's pace
+                        // (solo_host_fit_r's ram_reclaim gives the idle conversations' room; park_tick's parked
+                        // conversations answer the pressure), and the grow retries until the room is there - the
+                        // P124e distinction (the card's device state vs the host's pin) stays a DIAGNOSTIC in the
+                        // log line, never a finish word.  A stop ends the hold (Ken's rule: running answers finish
+                        // on stop); a fault that is not memory never reaches here (device_fatal_if_sticky above
+                        // said so), and the driver's last resort is D-053's bound (_leave_slot), never this path.
                         const bool vram = strata::core::qsa_dev_pin_failed();
-                        std::fprintf(stderr, "saguaro serve: no %s is left to pin the reply past %lld tokens: it ends here\n",
+                        std::fprintf(stderr, "saguaro serve: no %s is left to pin the reply past %lld tokens: the reply "
+                                     "waits - the give-way runs and the grow retries (a conversation within "
+                                     "--max-context is never ended for memory)\n",
                                      vram ? "VRAM" : "RAM", (long long) p);
-                        finish = vram ? "vram" : "ram";
-                        break;
+                        bool solo_wait_said = false;
+                        auto solo_wait_said_at = Clock::now();
+                        while (!solo_host_fit_r(want)) {
+                            if (stop_req.load()) break;   // (the stop ends the hold; the cancel end below ends it)
+                            if (!solo_wait_said) {
+                                solo_wait_said = true;
+                                solo_wait_said_at = Clock::now();
+                                strata::platform::protocol_printf("BWAIT -1 memory\n");
+                            } else if (Clock::now() - solo_wait_said_at >= std::chrono::seconds(30)) {
+                                solo_wait_said_at = Clock::now();
+                                std::fprintf(stderr, "saguaro serve: the reply still waits for %s to pin past %lld "
+                                             "tokens\n", vram ? "VRAM" : "RAM", (long long) p);
+                            }
+                            park_tick();   // (the hold's pace: the parked conversations answer memory pressure)
+                            strata::core::progress_beat();
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(strata::program::grow_wait::kRetryMs));
+                        }
+                        if (stop_req.load()) {   // (the hold ended on stop: the reply ends as a cancel, never for memory)
+                            finish = "cancel";
+                            break;
+                        }
                     }
                     solo_pin = want;
                 }
@@ -28683,7 +28795,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 live_prompt_n = live_ok ? n : -1;
                 if (live_ok) session_identity_state.live_since = Clock::now();   // ckpt-usage: the conversation's state, written this turn
                 drop_read_pause();   // P125j: the read went on to its end; any paused chunk is complete
-            } else if (!nf_hit && !read_vram && lp_pos >= 0 && sp.pause_rows_bytes() > 0 && req_imgs.empty() &&
+            } else if (!nf_hit && lp_pos >= 0 && sp.pause_rows_bytes() > 0 && req_imgs.empty() &&
                        o.prompt_cache > 0 && (req_ckpt || req_cont) && lp_pos + lp_tokens <= (int64_t) cur.size()) {
                 // P125j: the read stopped between two LAYERS of the chunk from token lp_pos: the layers
                 // below lp_layer read that chunk (its K/V cells, GDN/conv state and indexer tails hold
@@ -28714,7 +28826,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                      "it, %lld tokens live\n",
                              (long long) lp_chunk, (long long) lp_layer, (long long) lp_pos,
                              sp.pause_rows_bytes() >> 20, (long long) (lp_pos + lp_tokens));
-            } else if (!nf_hit && !read_vram && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && (req_ckpt || req_cont) &&
+            } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && (req_ckpt || req_cont) &&
                        pp_reached <= (int64_t) cur.size()) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.
@@ -28727,7 +28839,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::fprintf(stderr, "saguaro serve: cancelled request keeps its conversation: %lld tokens live\n",
                              (long long) pp_reached);
             }
-            if (cancelled && !live_ok && !nf_hit && !read_vram && yielded_at < 0 && pp_reached > 0 && !pp_exact &&
+            if (cancelled && !live_ok && !nf_hit && yielded_at < 0 && pp_reached > 0 && !pp_exact &&
                 o.prompt_cache > 0 && (req_ckpt || req_cont)) {
                 // P124b: the read was cut INSIDE a window or a batched/pipelined part (pp_exact false: the keep above
                 // needs the session to sit exactly at a reported position), so what it read would be thrown away: the
