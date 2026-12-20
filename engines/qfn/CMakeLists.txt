@@ -1375,6 +1375,21 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_include_directories(strata_mem PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_mem PUBLIC strata_prefill)
 
+  # P4 item 1's fourteenth unit (PLAN-p4-unit-14; the map's R41 - conv/'s second slice, M7's): the session identity +
+  # the ckpt-usage counters + the park/spill preflight moved out of generate.cpp's main() (session_identity / ckpt_use /
+  # park_ss / park_draft / disk_checks_of, with the explicit SessionIdentityState the moved lambdas' captures became;
+  # include/strata/conv/session_identity.hpp).  NOT a CPU-only unit - disk_checks_of's state_of reads SessionState's
+  # qsa_alloc through conversation_snapshot.hpp, which reaches <cuda_runtime.h> via session.hpp (the unit-12 coupling) -
+  # so it joins the GPU gate beside strata_mem, and the Metal build compiles the file under metal_compat
+  # (metal/CMakeLists.txt's host list).  The moved body keeps generate.cpp's `#if defined(SAGUARO_USE_HIP)` backend-name
+  # line verbatim, so the library must see the same SAGUARO_USE_HIP the strata target does: link the same GPU runtime
+  # target strata links - when a GPU build (the strata_platform pattern).
+  add_library(strata_conv STATIC src/conv/session_identity.cpp)
+  target_include_directories(strata_conv PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  if(DEFINED _strata_gpu_runtime_target)
+    target_link_libraries(strata_conv PRIVATE ${_strata_gpu_runtime_target})
+  endif()
+
   # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
   # the torch port on a synthetic case (needs the pack and a case file, tools/dflash2/mk_parity_case.py), and the timing of its Q8 GEMM and attention
   add_executable(dflash2_parity EXCLUDE_FROM_ALL src/core/dflash2_parity.cpp)
@@ -1420,7 +1435,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # (saguaro/conv/claims.hpp; the same crossing the table's runtime libraries make above) - runtime/mem/include
   # is directory-scoped at the top of this file (line 41)
   target_include_directories(strata PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/conv/include")
-  target_link_libraries(strata PRIVATE strata_obs strata_platform strata_engine strata_prefill strata_spec strata_turbo strata_sched strata_model strata_mem ${_strata_gpu_runtime_target})
+  target_link_libraries(strata PRIVATE strata_obs strata_conv strata_platform strata_engine strata_prefill strata_spec strata_turbo strata_sched strata_model strata_mem ${_strata_gpu_runtime_target})
   if(WIN32 AND SAGUARO_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
