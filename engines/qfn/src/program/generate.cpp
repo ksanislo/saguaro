@@ -18839,21 +18839,6 @@ vs.d_skip_usage = gs.d_skip_usage;
         // budget is short, idle slots give their memory back and drop the conversations they keep (parked reads last)
         std::function<void(int, const char*)> kv_check_hook;   // SAGUARO_KV_VERIFY (debug; set below)
         std::function<void(int, const char*)> slot_drop_save;   // --session-dir: a kept conversation saved before it is dropped
-        // paul-kv-giveway-164k: what each card's give-way had done when a memory refusal is about to be said (the
-        // 1.3.4 report's open question 5: the budget branch did not say whether the give path ran).  Appended to the
-        // refusal, after the prefix the server classifies on.
-        auto give_tail = [&]() -> std::string {
-            if (!give_on)
-                return give_off_why.empty() ? std::string() : " (the give path is off: " + give_off_why + ")";
-            std::string s;
-            for (const Give& v : gv) {
-                const int64_t band = v.cache->bytes_of(v.top) - v.cache->bytes_of(v.lo);
-                s += " (CUDA" + std::to_string(v.dev) + ": the expert cache gave " + std::to_string(band >> 20) +
-                     " MiB to the budget and holds " + std::to_string(v.lo + (v.cache->slots() - v.top)) + " of " +
-                     std::to_string(v.cache->slots()) + " slots" + (v.lo <= 0 ? " - at its working minimum" : "") + ")";
-            }
-            return s;
-        };
         // ---- p3-grow-path steps 2-4 (PLAN items 2-4): admission and growth run through the claim book and
         // the give-way Broker (grow_path.hpp's glue; ref/ARCH-saguaro.md 5.3 + 5.4; SPEC MEM-5, MEM-6, MEM-7,
         // SCHED-3, CTX-1, CTX-2; DECISIONS D-001, D-002).  One conversation claim book + the Broker over the
@@ -19166,15 +19151,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // P125z: a poisoned context makes every grow fail - name the fault and exit (the server
                 // restarts) rather than report a memory refusal the card never made.
                 strata::core::device_fatal_if_sticky("elastic slot fit");
-                // P124e (round 6, manager card): the grow is both halves - a device-state (VRAM) refusal is not
-                // "no RAM", and not the --batch budget's message either on a follow rig without one.
-                e = strata::core::qsa_host_pin_failed()
-                        ? "no RAM is left to pin " + std::to_string(upto) + " cells of context in slot " + std::to_string(b)
-                        : strata::core::qsa_dev_pin_failed()
-                                ? "no VRAM is left for " + std::to_string(upto) + " cells of context in slot " +
-                                      std::to_string(b) + " (the card's expert cache gave all it can)"
-                                : "elastic slots: the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room for " +
-                                      std::to_string(upto) + " cells in slot " + std::to_string(b) + give_tail();
+                // p3-delete-engine-refusals-2 row 4 (CTX-1, MEM-8): a memory shortfall is a wait, not a refusal.
+                // The Broker's admission wait is said above (BWAIT, gated by bwait_mem), and the classifiers below
+                // mark the slot solo so the server continues the request in the main context - it is never failed
+                // for memory.  The RAM / VRAM / slot-budget wording is gone (row 7's grep post-condition); the
+                // neutral line names the state, and device_fatal_if_sticky above still names a poisoned card's fault.
+                e = "elastic slots: the slot is not backed for this conversation";
                 // N-claims (REVIEW-RESULT round 3): the admission failed - the slot holds nothing, so the
                 // claim leaves with the failure (charged_cells / free_cells stay true for the next
                 // admission's maths; a retry re-admits and re-claims).
@@ -19331,9 +19313,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // P124e (round 6, manager card): which memory ran out - kept for the line, never an end word now
                 const bool vram0 = !ram0 && strata::core::qsa_dev_pin_failed();
                 std::fprintf(stderr, "saguaro batch: elastic slot %d waits at %lld tokens: %s\n", b, (long long) sl.p,
-                             ram0 ? "no RAM is left to pin its context, and no idle conversation is left to give it (SAGUARO_KV_HOST_ELASTIC)"
-                                  : vram0 ? "no VRAM is left for its context, and the card's expert cache has given all it can (SAGUARO_KV_VRAM_ELASTIC)"
-                                          : "the slot budget has no room to grow (SAGUARO_ELASTIC_SLOTS_MIB)");
+                             ram0 ? "the card's pinned RAM is full and no idle conversation is left to give it (SAGUARO_KV_HOST_ELASTIC)"
+                                  : vram0 ? "the card's VRAM is full for its context and the expert cache has given all it can (SAGUARO_KV_VRAM_ELASTIC)"
+                                          : "the slot budget has no room to grow");
             }
             return 2;
         };
@@ -22482,7 +22464,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the slot cannot be backed for this prompt: the server reads it in the main context when nothing else runs
             auto no_room = [&](const std::string& why) {
                 std::fprintf(stderr, "saguaro batch: slot %d cannot hold this prompt: %s\n", b, why.c_str());
-                strata::platform::protocol_printf("BRA %d 0 %s\n", b, why.rfind("no RAM is left", 0) == 0 ? "ram" : "solo");
+                // p3-delete-engine-refusals-2 row 4 (CTX-1): the slot cannot back this prompt - a memory shortfall,
+                // which is a wait, so the BRA always says solo (the server continues the request in the main
+                // context).  The ram/solo split went with the refusal wording it classified on.
+                strata::platform::protocol_printf("BRA %d 0 solo\n", b);
                 return AdmEnd::done;
             };
             if (sl.active) return refuse("the slot is decoding");
@@ -30018,7 +30003,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // steps, the cards' expert caches giving one by one, the solo -> slot copy - and "copied in" alone
                 // could not say which of them the log's gap was)
                 const auto tc_p = Clock::now();
-                bool adm_ram = false;   // (BADM <slot> 0 ram: the solo session still holds it)
                 // batch-admit-fallback (1.3.4, Paul's P40): a failed admission must never end the answer - a
                 // request that ends here with its one token and finish `length` reads as "max tokens" to the
                 // client.  The solo session still holds the conversation either way (it read the prompt and
@@ -30050,12 +30034,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     auto j = std::make_unique<TakeoverJob>();
                     if (!slot_admit_fit(b, (int64_t) live.size(), se)) {
                         std::fprintf(stderr, "saguaro serve: batch admission failed: %s\n", se.c_str());
-                        adm_ram = se.rfind("no RAM is left", 0) == 0;
+                        adm_solo = se.rfind("elastic slots: the slot is not backed", 0) == 0;
                         bs[(size_t) b].cached = false;   // its sessions may be half written
                         cont = false;
                     } else if (!takeover_save(b, live, *j, se)) {
                         std::fprintf(stderr, "saguaro serve: batch admission failed: %s\n", se.c_str());
-                        adm_ram = se.rfind("no RAM is left", 0) == 0;
+                        adm_solo = se.rfind("elastic slots: the slot is not backed", 0) == 0;
                         bs[(size_t) b].cached = false;   // its sessions may be half written
                         cont = false;
                     } else {
@@ -30064,14 +30048,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 } else if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "saguaro serve: batch admission failed: %s\n", err.c_str());
-                    adm_ram = err.rfind("no RAM is left", 0) == 0;
-                    adm_solo = adm_ram || err.rfind("no VRAM is left", 0) == 0 ||
-                               err.find("the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room") != std::string::npos;
-                    if (adm_solo && !adm_ram)
-                        std::fprintf(stderr, "saguaro serve: slot %d could not hold the conversation (%s): the "
+                    adm_solo = err.rfind("elastic slots: the slot is not backed", 0) == 0;
+                    if (adm_solo)
+                        std::fprintf(stderr, "saguaro serve: slot %d could not hold the conversation: the "
                                              "solo session still holds it (BADM %d 0 solo)\n",
-                                     admit_slot, err.rfind("no VRAM is left", 0) == 0 ? "no VRAM" : "the slot budget",
-                                     admit_slot);
+                                     admit_slot, admit_slot);
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
                     cont = false;
                 }
@@ -30310,13 +30291,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 // (PLAN-slot-takeover-stall: the takeover's BADM rides the landing - takeover_land prints it,
                 // 1 when the slot took the conversation, 0 when its restore failed)
-                // BADM <slot> 0 ram: the solo session still holds it (no RAM for the slot).
-                // BADM <slot> 0 solo: a VRAM / slot-budget refusal - same, the server continues it solo
-                // (batch-admit-fallback).  No marker: the request ends here as the engine said (a device
-                // refusal, nonfinite, ...) - never a memory refusal (that one says solo or ram).
+                // BADM <slot> 0 solo: the slot is not backed for this conversation - a memory shortfall, which is
+                // a wait (the Broker's BWAIT), and the server continues the request in the solo session
+                // (batch-admit-fallback); it is never failed for memory.  No marker: the request ends here as the
+                // engine said (a device refusal, nonfinite, ...) - never a memory refusal (that one says solo).
                 if (!takeover)
                     strata::platform::protocol_printf("BADM %d %d%s\n", admit_slot, cont ? 1 : 0,
-                                adm_ram ? " ram" : adm_solo ? " solo" : "");
+                                adm_solo ? " solo" : "");
                 if (cont) moved_to = admit_slot;
                 if (trace && cont) {
                     rows_wait = "the admission";

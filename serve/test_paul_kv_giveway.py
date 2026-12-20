@@ -280,14 +280,15 @@ class EngineSpeaksTheGiveway(unittest.TestCase):
         # a refusal while the cache can still give is gone: the admission's give reaches floor 0 through the table
         self.assertNotIn("if (!give_on || gv[k].lo <= give_floor) return 1;", self.src)
 
-    def test_the_refusal_says_what_the_give_way_had_done(self):
-        """pin: the budget refusal keeps the prefix the server classifies on and appends give_tail (the 1.3.4
-        report's open question 5: does the message say whether the give path ran)."""
-        self.assertIn('err.find("the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room") != std::string::npos',
-                      self.src)   # (the server's own classification, unchanged)
-        self.assertIn("std::to_string(b) + give_tail()", self.src)
-        self.assertIn("the expert cache gave ", self.src)
-        self.assertIn("at its working minimum", self.src)
+    def test_the_memory_refusal_wording_is_gone(self):
+        """pin (p3-delete-engine-refusals-2 rows 3+4): the budget refusal's RAM / VRAM / slot-budget wording and its
+        give_tail are gone - a memory shortfall is a wait, and the slot is marked solo (the CTX-1 wait the server
+        continues in the main context), never refused with memory wording.  The neutral classification itself is
+        host-compiled in serve/test_batch_admit_fallback.py's test_the_engine_speaks_it; the deletion is also pinned
+        in tools/test_delete_engine_refusals.py."""
+        self.assertNotIn("give_tail", self.src)                                                # row 3: the diagnostic tail is gone
+        self.assertNotIn("the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room", self.src)   # row 4: the budget refusal
+        self.assertIn('e = "elastic slots: the slot is not backed for this conversation";', self.src)   # the neutral line
 
     def test_the_start_states_the_guaranteed_context(self):
         """pin (step 5's engine half, Ken 12-15): the load says what the card can guarantee - the budget made at

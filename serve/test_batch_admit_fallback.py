@@ -388,19 +388,20 @@ class EngineSpeaksIt(unittest.TestCase):
     classification and BADM line so it says what they expect)."""
 
     def test_the_engine_speaks_it(self):
-        """(was a pin over generate.cpp's three classification expressions; P1 item 7: it runs them.)
+        """(was a pin over generate.cpp's three classification expressions; P1 item 7: it runs them.
+        p3-delete-engine-refusals-2 row 4: the memory refusal wording is gone - a memory shortfall is a wait, and
+        the slot is marked solo, so this now runs the single neutral classification.)
 
-        The engine's own batch-admit refusal classification and BADM line, host-compiled and run (CPU only, no
-        engine build): a memory refusal - "no RAM is left" (ram), "no VRAM is left" or the slot budget's
-        "no room" (solo) - is marked on the BADM so the server continues the request in the solo session, and a
-        device refusal (the engine's own word, not a memory one) carries no marker, as the driver-side tests
-        above read them."""
+        The engine's own batch-admit classification and BADM line, host-compiled and run (CPU only, no engine
+        build): a memory shortfall - the slot is not backed for the conversation - is marked solo on the BADM so
+        the server continues the request in the solo session (it is never failed for memory), and a device refusal
+        (the engine's own word, not a memory one) carries no marker, as the driver-side tests above read them."""
         if engine_lines.compiler() is None:
             self.skipTest("a host C++ compiler is needed")
         src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
-        classify = engine_lines.between(src, 'adm_ram = err.rfind("no RAM is left", 0) == 0;', "std::string::npos;")
+        classify = engine_lines.line_with(src, 'adm_solo = err.rfind("elastic slots: the slot is not backed", 0) == 0;')
         badm = engine_lines.between(src, 'strata::platform::protocol_printf("BADM %d %d%s\\n", admit_slot, cont ? 1 : 0,',
-                                    'adm_ram ? " ram" : adm_solo ? " solo" : "");')
+                                    'adm_solo ? " solo" : "");')
         fixture = r'''
 #include <cstdarg>
 #include <cstdio>
@@ -410,16 +411,16 @@ void protocol_printf(const char* fmt, ...) {   // (the protocol fd's writer, sto
     va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap);
 } } }
 int main() {
-    // (the engine's own errors, in the shapes copy_to_slot / the slot budget's fit answer them)
+    // (the engine's own errors, in the shapes copy_to_slot / slot_admit_fit answer them: the neutral memory line,
+    //  and the device's own words)
     const std::string errs[] = {
-        "no RAM is left for the slot's pinned copy",
-        "no VRAM is left for 4096 cells of context in slot 3",
-        "elastic slots: the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room for 2048 cells",
+        "elastic slots: the slot is not backed for this conversation",
+        "elastic slots: device sync failed",
         "the device returned an invalid value",
     };
     const int admit_slot = 2;
     for (const std::string& err : errs) {
-        bool adm_ram = false, adm_solo = false;
+        bool adm_solo = false;
         const bool cont = false;                 // (a refused admission does not continue in the batch windows)
 CLASSIFY
         BADM
@@ -430,9 +431,8 @@ CLASSIFY
         run = engine_lines.run_fixture(fixture)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.splitlines(), [
-            "BADM 2 0 ram",        # (no RAM: the solo session still holds it)
-            "BADM 2 0 solo",       # (no VRAM)
-            "BADM 2 0 solo",       # (the slot budget gave all it can)
+            "BADM 2 0 solo",       # (a memory shortfall: the slot is not backed - the request is continued solo)
+            "BADM 2 0",            # (a device refusal: no memory marker)
             "BADM 2 0",            # (a device refusal: no memory marker)
         ], run.stdout)
 
