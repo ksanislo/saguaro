@@ -1,210 +1,199 @@
 VERDICT: MERGE-WITH-NITS
 
-# REVIEW-RESULT - int-p3d (P3 wave D integration: pause-engine + mem-thread-pregrow onto int-p3c)
+# REVIEW-RESULT - nc-n0-7 (NemoChonk N0.7: the MoE library), ninth review, at 69423aa1a
 
-Read-only review of `git diff de328141d30e6fe4bd98ced403a13802562dfa59..HEAD` (13 files, +2668/-247)
-against PLAN-int-p3d.md and REPORT-int-p3d.md. First-parent chain verified: base `de328141` (int-p3c)
--> pause merge `7c045390c2` (tip `5b194aeeb2`) -> nit folds `24047fae9f` (M1), `39e262f943` (L1),
-`930f83fa1c` (N1) -> pregrow merge `404edc015d` (tip `be862213df`) -> nit fold `75b8fef0ef` (I7) ->
-report commit `734af32f4f`. Every commit the report cites exists. No attribution trailers
-(Co-Authored-By / Claude-Session / Assisted-by) anywhere in the range (verified over all commits, not
-just the first-parent chain). Working tree clean at review time.
+Read-only review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` (38 commits, 34 files
++5734/-201, all by Ken Sanislo, 0 attribution trailers, no upstream, clean tree) against
+PLAN-nc-n0-7.md including the MANAGER AMENDMENT (12-19, 64dab8bca), REPORT-nc-n0-7.md, FIX-REPORT.md and
+the refs the plan names. The delta since the eighth review (ff62cbbd5, FIX-FIRST on the IQ2_M deferral):
+the manager amendment 64dab8bca (+ ref-q2k-header.txt), the coder's Q2_K expert variant d57060b5b, the
+tenth run's two self-found defects and their fix 9f86a67fb (Q2_K/IQ3_S on ggml's Q8_K activations - the
+wrong-activation-rule defect D1 - and the library's CUDA/HIP CMake include path - D2), the two fix reports
+and the coder's self-review 69423aa1a. The self-review (VERDICT: MERGE-WITH-NITS, written by the same agent
+that wrote the fix) does not replace this independent review - and it does not pass the house review lint
+(`python3 tools/review_lint.py` on it: FAIL, no "rules checked" line, rc=1). This review re-verified every
+load-bearing claim first-hand and re-ran the plan-named test modules; the verdict below is my own.
 
-## Verdict
+## The amendment's ask, verified first-hand against the pinned llama.cpp (3cf03257f)
 
-MERGE-WITH-NITS. Both branches merged in the plan's order, one merge each; the nits of both branch
-reviews are folded as separate commits; the re-scope (handler lands, call-site rewiring does not) is
-executed exactly as the plan says and verified at the merge's diff; the build, ctest, serve suite and
-tools suite the plan names were re-run by this review on the final tree and reproduce the report's
-figures exactly; feature-OFF is byte-identical by construction (0-line diffs on every engine TU and
-all of serve/, the new headers included by their tests only, CMake adds test targets under
-MAYA_BUILD_TESTS only); `serve/qfn_engine.py` and `engines/qfn/serve/server.py` are 0-line diffs from
-the base, so the generated-file rule is trivially satisfied and no generator run was owed. The
-findings are nits and one disclosed plan-vs-brief deviation for the manager's call; nothing blocks.
+The amendment (PLAN:30-36) resolves the eight-review FIX-FIRST: no IQ2_M file is published; the Q2_K
+expert variant (ggml-org's 44.22 GB small file, ref-q2k-header.txt: experts 28 MXFP4 + 28 Q2_K mixed per
+layer) is to be implemented in this job; IQ2_XXS/IQ3_XXS are a follow-up. It is implemented
+(d57060b5b + 9f86a67fb) and I verified it against the pinned sources, not against the report:
 
-## Findings by severity
+- The dispatch table (ggml-cpu.c:287-292, 299-302, 356-359): MXFP4 and Q8_0 take Q8_0 activations, Q2_K
+  and IQ3_S take Q8_K (ggml_vec_dot_q2_K_q8_K / ggml_vec_dot_iq3_s_q8_K). The library's act_q8_K set
+  (moe.hpp:38) is exactly {Q2_K, IQ3_S} - right. d57060b5b's original Q8_0 rule for these two was wrong
+  (the tenth run's D1) and 9f86a67fb fixed it on both paths; ref.py's round_act (ref.py:56-69) had the
+  same error and is fixed too - its routing matches the dispatch table type for type (Q4_0/Q5_0/IQ4_NL/
+  MXFP4/Q8_0 -> Q8_0; the *_K and IQ* -> Q8_K; Q4_1/Q5_1 refused because ggml gives them Q8_1, which is
+  not implemented - ggml-cpu.c:245-249/256-260; TQ1_0/TQ2_0/Q1_0/Q2_0 refused as unimplemented).
+- The Q2_K decode (moe.hpp:297-308) is ggml's dequantize_row_q2_K (ggml-quants.c:961-990): 84-byte block,
+  scales[16] at 0, qs[64] at 16, f16 d at 80, f16 dmin at 82 (block_q2_K, ggml-common.h:298-309); I
+  re-derived the index formula (scale v>>4; qs byte 32*(v>>7) + 16*((v>>4)&1) + (v&15); shift 2*((v>>5)&3))
+  against the pinned loops - it matches, including the two-128-pass / 4-scale / 2-half walk. The known-
+  answer block (parity test kQ2kBlk, d = 0.25 / dmin = 0.125, 16 positions spanning the index space) is
+  corroborated non-circularly by the ggml test's memcmp against ggml's own to_float on ggml-quantized
+  weights (64 rows per type, bit-exact).
+- The Q2_K row dot (moe.hpp:360-382) is ggml-cpu's ggml_vec_dot_q2_K_q8_K_generic (quants.c:565-613) step
+  for step: summs over the 16 min-nibbles x the 16-value activation sums, dall = ad*d, dmin = ad*dmin,
+  isum in the (pass, j, half) order with the scale nibble per 16-value group, one f32 step per 256 block
+  (dall*isum - dmin*summs). The int ranges are safe (|isum| <= ~1.5e6, |summs| <= ~4.9e5). The IQ3_S row
+  (moe.hpp:383-394) matches ggml_vec_dot_iq3_s_q8_K_generic (quants.c:1094-1151): d = d_w*d_a, the
+  2*nibble+1 sub-block scales, the signed grid codes, the same term order; integer-exact so order cannot
+  bite.
+- The Q8_K activation rule (moe.hpp:126-154) is quantize_row_q8_K_ref (ggml-quants.c:2768-2805): first
+  largest |x| (strict >) sets the signed max, iscale = -127/max, code = min(127, nearest_int(iscale*x)),
+  d = 1/iscale, all-zero block -> d 0 and zero codes. nearest_int (moe.hpp:126-131) is ggml's magic-number
+  round-to-even, equal to __float2int_rn on the device for the reachable range. The device mirror
+  q8k_block_d (moe_gpu.cu:63-95) reduces the first-max rule correctly across lanes: per-lane first max,
+  then a shfl butterfly that takes the smaller index on equal amax - the global first-max index, which is
+  ggml's rule; the am == 0 branch matches ggml's !amax branch; the MIN(127, v) cap matches.
+- The device path mirrors the CPU core operation for operation (wblock256_d moe_gpu.cu:151-188, same loop
+  order; qrow_dot_d :191-200; the expert kernel's up and down each quantise with their own type's rule,
+  :412/:422, so the Q2_K file's mixed per-layer types work; the 4x4 up x down dispatch :490-497 + :541-544
+  admits all 16 pairs). The Q2_K/IQ3_S contraction guards (% 256) are on moe_forward (moe.hpp:485-488, all
+  seven tensors checked against their own contraction) and moe_gpu_run (moe_gpu.cu:515-517) alike.
+- Q8_0 / MXFP4 (the goldens' types) are untouched: q8_0_quant (moe.hpp:107-115) and wblock32 unchanged,
+  the golden seams dump byte-identical before/after (scratch/n0-7-fixrun10/seams-{old,new}.bin, cmp clean
+  - I re-ran the cmp), and the parity test's 11514 checks include every tiny-golden seam.
+- QFN carries no Q2_K kernel to reuse (engines/qfn/src/kernels/cuda/iq_kernels.cu:896-899: "Q2_K 10 and
+  Q3_K 11 are in no format list - this tree has no expert or dense GEMV kernel for them"), so the
+  amendment's "reuse ... where it exists" condition is honestly absent and the code is the tree's MIT
+  ggml rows + the family's own mirrors (D-043 clean).
+- The type ids and block sizes match the pinned ggml.h (Q2_K = 10, ggml.h:400) and ggml-common.h
+  (static_assert 84 B / 256 values); row_bytes (moe_types.hpp:45), the fixture's row_bytes (fixture.hpp:137)
+  and row_bytes_d (moe_gpu.cu:118-124) all take it.
+- ref.py's Model.moe (ref.py:310-319) routes the expert up input and down input through round_act with
+  each tensor's own type, so a real-weight Q2_K golden generated from it will follow llama.cpp's Q8_K
+  arithmetic - the D1 fix's point, and the reason the card-check goldens must be regenerated with the
+  fixed ref.py (FIX-REPORT:73-75 says exactly this).
+- gguf.py's q8_K_act / q2_k_decode (gguf.py:237-264) are bit-exact against ggml's own on 64 blocks
+  including signed zeros and a negative max (scratch/n0-7-fixrun10/py-vs-ggml.log, pydump.cpp reviewed -
+  it feeds ggml's quantize_row_q8_K and to_float outputs; the int32 code cast kills the -0.0 corner).
 
-**MEDIUM: none.** No correctness bug found. The load-bearing mechanisms were read line by line:
+## Tests I re-ran myself (CPU only, CUDA_VISIBLE_DEVICES=, TMPDIR=scratch/tmp; logs scratch/n0-7-review9/)
 
-- `runtime/mem/include/saguaro/mem/mem_worker.hpp` - one mutex (`mu_`), never nested: the handler runs
-  OUTSIDE it (mem_worker.hpp:274-275), `post()` drops+counts on a full queue instead of blocking
-  (:193-206), `drain()` is non-blocking (:210-219), `stop()` sets the flag under the lock then joins,
-  and `run()`'s wait predicate (`stopping_ || !queue_.empty()`, :266) drains posted jobs before
-  exiting (:267-270) - the documented "stop() drains then joins" contract holds. One worker thread,
-  joined in `stop()`/dtor. No I/O in the worker or the gate, so no stdout interleaving hazard.
-- `runtime/mem/include/saguaro/mem/pregrow_wiring.hpp` - the PREFIX refusal (grain == 0, :100-107) is
-  the ARCH 2.3 safety rule enforced in production and pinned by a test the branch reviews
-  mutation-checked twice; member order (worker_ declared last, :130-132) plus the explicit
-  `~PregrowWiring() { worker_.stop(); }` (:72) guarantee the worker is stopped and joined before the
-  hook and the arena reference die. The handler calls `HostArena::ensure_ahead` while holding NO
-  worker lock, so no cross-lock nesting exists in this merge (the `g_host_mu -> mu_` order belongs to
-  the call-site landing, which is p3-pregrow-wiring's).
-- `engines/qfn/src/program/pause_path.hpp` - the M1 fold is right and matches the review's own
-  prescription: `run_boundary()` re-runs `pick_victim`/`deadlock_break` against the CURRENT table for
-  the grower that triggered the pick (`revalidate_pending()`, :391-409, with `Pending::grower`
-  :380-381) and drops the pending pick when it no longer fires (:258-262); `on_wait()`'s kHold arm
-  clears both `pending_` and `pending_break_` (:230-231), the re-fired break refreshes
-  `pending_break_` so the sched.deadlock_break line carries current sizes (:402-406), and the
-  ended-victim drop clears both (:253-257). The re-validation's semantics match displace.hpp's actual
-  contracts (pick_victim returns nullopt when the grower left the table; deadlock_break requires every
-  grower blocked - verified against runtime/sched/include/saguaro/sched/displace.hpp:87-101, :130+).
-  `resume_next()` picks the oldest paused record, gates on the room hook, restores into the SAME slot
-  (Q8), stamps the grace, and erases exactly the resumed record (:307-328); `rank_order`'s comparator
-  falls through the resumed_at tie to admission order then id - deterministic (:339-348). No locks, no
-  threads, hooks synchronous on the caller's thread.
+- Incremental build of scratch/build-n0-7 at this HEAD: "ninja: no work to do", 0 warnings.
+- nemochonk_fixtures: rc=0. nemochonk_ref_test: rc=0.
+- nemochonk_moe_parity_test: 11514 checks, 0 failed - the FIX-REPORT's exact figure, run one at a time
+  (ctest and directly); every golden seam, the q2k() known answers, the Q8_K rule checks (first max sets
+  d's sign, ties to even, all-zero block), the guards' throws and the mixed-type GGUF round-trip included.
+- nemochonk_moe_fake_test: 73 checks, 0 failed.
+- nemochonk_moe_ggml_test: 325 checks, 0 failed - decode bit-exact vs ggml's to_float, activation codes
+  and scales bit-exact vs quantize_row_q8_K_ref / quantize_row_q8_0, row dots bit-exact vs the four
+  ggml_vec_dot_*_generic rows (272/272) and within rel 9.0e-9 .. 3.0e-8 of the runtime SIMD vec_dot; the
+  three mixed expert pairs (Q2_K/MXFP4, MXFP4/Q2_K, Q2_K/Q2_K) bit-exact. This is the test that really
+  exercises the change: weights quantised by ggml itself, compared against ggml's own rows, not against
+  the library's own view (d57060b5b's original self-comparison was D1's blind spot; this closes it).
+- python3 -m unittest tools/nemochonk: 19 OK, 2 skipped - both skips environmental (they need
+  scratch/llama.cpp-3ea58b12 with a CPU build, absent here; pre-existing skip conditions at
+  test_fixtures.py:128/:238, unchanged by this branch, disclosed identically in the FIX-REPORT).
+- nvcc 13.1 `nvcc -arch=sm_75 -std=c++17 -Xcompiler -Wall,-Wextra -I models -I third_party/ggml -I
+  include -c models/nemochonk/moe/moe_gpu.cu`: rc 0, 0 warnings, 0 errors, object 939,464 B (build only,
+  nothing ran on a card) - the FIX-REPORT's arm re-run independently; the object size matches the tenth
+  run's scratch/n0-7-fixrun10/moe_gpu_sm75.o exactly.
+- The coder's logs I verified by inspection: ctest-all.log 111/111 (whole tree, CPU build), cuda-build.log
+  (the -DMAYA_ENABLE_CUDA=ON sm_75 CMake build, rc 0, which D2's fix was needed for), hip-syntax.log
+  "2 of 2 HIP compiles clean for gfx1201" (tools/hip_syntax_check.py --rocm/--ggml on the disclosed
+  toolchain paths - see INFO below; I cannot re-run it, the toolchain is outside the worktree),
+  qfn-ctest logs (below).
 
-**LOW / NITS (none blocking, no fold demanded of this run):**
+## Findings
 
-- **N1 (the manager's call, disclosed by the report as its open question 1): REPORT-int-p3d.md is
-  TRACKED although PLAN-int-p3d.md says "REPORT-int-p3d.md untracked."** The run followed the coder's
-  own run brief (write + commit, the int-p3b/p3c precedent) and committed it `git add -f`
-  (`734af32f4f`; shared exclude line 1787), disclosing the plan-vs-brief tension. The precedent is
-  real: REPORT-int-14b/p3a/p3b/p3c.md are all tracked (they are test_repo_tidy's flagged pre-existing
-  category - the flag list shifted by exactly one name, REPORT-int-p3d.md, as the report says). This
-  review reads the run brief as the manager's more specific, operative instruction for the run, and
-  the report's work as delivered and honest either way - so it is a disclosed deviation for the
-  manager to bless or reverse, not a skipped required item. If the manager wants the plan's letter,
-  dropping the file from the index is one commit.
-- **N2 (finisher's awareness, carried): a benign no-op chunk ensure reads as a refusal in the
-  Completion.** `pregrow_wiring.hpp:109-115`: `added == 0` (already a chunk past the watermark, or
-  dedicated mode) returns `ok=false`, which is indistinguishable from a real refusal to any consumer
-  of the completion. Documented in the code and pinned by mem_worker_test's shape; harmless under the
-  drain contract (the step's growth check reads the arena's state, never this figure) - but
-  p3-pregrow-wiring's wiring must not treat a chunk completion's `ok=false` as "retry". Not a defect
-  in this merge (nothing consumes completions yet; the glue is unwired by the plan's design).
-- **N3 (cosmetic, pre-existing): `engines/qfn/src/program/grow_path.hpp` still ends without a trailing
-  newline** (verified: the base `de328141` lacks it too; the +28 diff inherits it). The branch's I7
-  fold fixed the identical nit in `src/gpu/fake/compat/cuda_runtime.h` but not here; not worth a
-  commit of its own, noted for the finisher's pass.
+No correctness defect found. The Q2_K / Q8_K arithmetic is right against the pinned authority, the
+unchanged types' seams are byte-identical, and the tests that gate the merge compare against ggml itself.
 
-**INFO (carried from the report, verified consistent):**
+Nits (none blocks the merge):
 
-- The fake compat surface (`src/gpu/fake/compat/cuda_runtime.h` +157, `src/gpu/fake/gpu_fake.hpp` +3)
-  is kept although it exists to enable the call-site rewiring the plan routed out. Verified inert:
-  purely additive names, the fake's answers documented per name, the CUDA/HIP/Metal builds never see
-  the file, no fake test links the engine's TUs, and p3-pregrow-wiring (cut from the same tip) needs
-  it for its compile checks. The report's open question 2 stands for the manager; this review finds
-  the keep defensible.
-- The pregrow review's M1 (the call-site landing's disposition) is answered by PLAN-int-p3d's own
-  re-scope, executed by the merge's resolution: `git diff 404edc015d^1 404edc015d` is exactly the
-  handler's files (9 files, +1398/-8) - NO layer.cpp/layer.hpp, no engine TU; and the full-range diff
-  shows 0 lines on `engines/qfn/src/core/layer.cpp`, `engines/qfn/include/strata/core/layer.hpp`,
-  `generate.cpp`, `session.cpp`. int-p3c's host_arena() rework and foreign-pressure's set_pin_paused
-  stand untouched.
-- The interrupted predecessor's artifacts (MERGE-STATUS.md, .merge-rc) are gone from disk and the
-  index; their content is recorded in the report. The pause merge's one-line message was not amended -
-  correct (the history stands).
-- REVIEW-RESULT.md's departure from the tree at the pause merge (the int-p3c pattern had kept
-  --ours): the report's open question 3; the shared exclude's line 42 and the house rule support the
-  deletion, the branch review records live in git history (`5b194aeeb2`, `be862213df` - both verified
-  present). Manager's call either way.
+- N4 (the tenth run's own nit, confirmed): a new file under models/nemochonk/ref/ is ignored by the
+  shared clone's .git/info/exclude:1839 (`ref/` rule) - `git check-ignore -v` matches it; fixture.hpp is
+  tracked so its edit landed, but a new file there needs `git add -f`. The .gitignore's
+  `!/models/nemochonk/` (line 38) does not reach it. Re-include `!/models/nemochonk/ref/` next to it when
+  convenient.
+- N5 (the tenth run's own nit, confirmed): moe_ggml_test.cpp:17-29 declares ggml-cpu's internal
+  ggml_vec_dot_*_generic symbols under `#if defined(__x86_64__)`. They exist on x86 in the pinned ggml
+  (arch-fallback.h renames none of the four there), a ggml bump could rename them and the test would fail
+  at link time - loudly, which is the right failure mode; on other arches the test falls back to the
+  runtime vec_dot with the rel bar. Accepted as scoped.
+- N8 (new): models/nemochonk/CMakeLists.txt:47-52 registers nemochonk_moe_ggml_test under
+  `if(TARGET ggml-cpu)` with no else, and inside the `if(MAYA_PYTHON3)` branch whose WARNING (:54) names
+  only nemochonk_fixtures and nemochonk_ref_test - on a box without python3 all five family tests vanish
+  while the warning lists two. The root project always FetchContents llama.cpp so ggml-cpu is present in
+  every real configure; same family as n0-1's N1 (tests that vanish silently), cheap to complete: widen
+  the warning's list and add an else-message for the ggml-cpu gate.
 
-## What this review re-ran (CPU only, one at a time, logs under scratch/)
+INFO:
 
-Environment: `CUDA_VISIBLE_DEVICES=` and `TMPDIR=$PWD/scratch` for every run;
-`/opt/llm/saguaro/.venv/bin/python`; no GPU, no engine, no `nvidia-smi`, no CUDA/HIP binary.
-
-- **Build:** `ninja -C scratch/build` - rc 0, "no work to do": the coder's Release build is current
-  with HEAD (the report commit is docs-only), so the binaries tested below are the final tree's.
-- **ctest:** 99/99 passed, 0 failed (19.55 s) - reproduces the report's 99 (97 at int-p3c +
-  pause_path_test + mem_worker_test).
-- **Direct runs (the report's check counts, verified):** pause_path_test 86 checks, mem_worker_test
-  85 checks, grow_path_test 49 checks - all match REPORT-int-p3d.md to the digit, all rc 0.
-- **Serve suite:** `python -m unittest discover -s serve -p "test_*.py" -t .` - **Ran 2138 tests, OK
-  (skipped=24), rc 0** (1254 s; scratch/review-serve.log). Matches the report exactly; the two
-  plan-named load flakes (test_load_crash.RealCrash..., test_starting.RealStart...) did NOT fire, so
-  the plan's "re-run them alone" clause was again not exercised.
-- **Tools suite:** `python tools/run_tests.py` - **Ran 3188 tests, 3148 ok, 33 skipped, 5 failures +
-  2 errors, rc 1** (727 s; scratch/review-tools.log) - the documented set exactly: ERROR
-  test_glm_oracle + test_shards (the absent `ref/` importers), FAIL test_rename_upstream x2, FAIL
-  test_api_doc.test_no_unmapped_route_families, FAIL test_repo_tidy.test_no_task_files_tracked (the
-  pre-existing tracked-integration-report category, now six names incl. REPORT-int-p3d.md), FAIL
-  test_setup_ling.test_model_step_checks_the_sha256 (the documented ZFS-mtime flake - re-run in
-  isolation: 1 test, OK).
-- The four cheap checks the report ran (raw_alloc, check_env_ban, gen_tuning --check, gen_env_switch
-  --check) were NOT re-run here: the run brief limits this review to the plan's named test modules
-  (build, ctest, serve, tools), and the diff touches no env-read or generated table.
+- I1 The coder's self-review at 69423aa1a is not a house review and fails the lint (no "rules checked"
+  line - verified). Its substance (D1/D2 found and fixed) held up under my independent verification, but
+  the headline "VERDICT: MERGE-WITH-NITS" in that commit could mislead a reader into thinking the branch
+  passed review; it had not until this review.
+- I2 The HIP syntax check ran against /data/llm/toolchains/rocm-7.1-syntax and
+  /data/llm/toolchains/llama.cpp-3cf03257 - outside the worktree, disclosed at FIX-REPORT:59-61. The
+  plan's "HIP -fsyntax-only for gfx1201 where you can" needed a toolchain and this box has no ROCm
+  install (the prior reviews verified that); the manager should confirm these toolchain locations are the
+  sanctioned ones for coder runs. The check's substance is sound: the family variant (hip_syntax_check.py:44-45)
+  gives the family's sources -I models and -DNEMOCHONK_MOE_GPU=1, so moe_buffers.cpp is no longer checked
+  as an empty file (D2's gap), and the base command carries the HIP defines + hip_compat (lines 78-90).
+- I3 The qfn ctest the tenth run ran as extra diligence (engines/qfn, 0-line diff under engines/ over the
+  whole range - these are the base tree's binaries): 132/134, pool_tasks_test times out at its own 180 s
+  limit (twice, once alone, host load average 27-48 from other agents cited) and pool_cores_test fails its
+  topology-order check. Not caused by this job; carried for the manager (qfn-ctest.log,
+  qfn-ctest-rerun.log verified).
+- I4 IQ3_S experts changed behaviour in this run (Q8_0 -> Q8_K activations - D1's fix reached them
+  because ggml gives IQ3_S Q8_K too). That is llama.cpp's rule, verified bit-exact against its generic
+  row; no published file carries IQ3_S experts and no golden exists, so the card-validation obligation
+  (REPORT:124-127) stands unchanged.
+- I5 The device's launch_dense refuses dense Q2_K / IQ3_S with a loud throw (moe_gpu.cu:485-487) while
+  the CPU core supports them - the tenth run's N6. No published file carries them dense (the Q2_K header:
+  attention/mixer Q8_0/BF16/F32, other Q8_0/BF16/F32), so the asymmetry is scoped and documented; the
+  CPU/device guard split (k >= ne on the CPU only, k <= 16 on the device only) stays as N3's fix left it.
+- I6 The two skipped python tests (I above) are environmental, pre-existing, disclosed; the C++ ggml test
+  covers the llama.cpp cross-check on this box regardless.
+- I7 The full-tree ctest (111/111) was not re-run by me - only the plan-named family modules, per the
+  run instruction - the coder's ctest-all.log verified by inspection; the diff outside models/ + tools/ is
+  +5 lines of root CMakeLists (add_subdirectory, reviewed since n0-1) and +1 .gitignore line, so the 99
+  base tests' inputs are untouched.
 
 ## Plan conformance
 
-PLAN-int-p3d.md names no PLAN-UPDATE / AMENDMENT / RCA as binding (none exists in the tree or the
-history). Every requirement the plan states, item by item:
+| plan item (PLAN-nc-n0-7.md) | state |
+|---|---|
+| Base int-p3d; build from ref/PLAN-nemochonk.md's N0.7 row, sections 3-6, DECISIONS-ken | done (the work sits on the int-p3d lineage via step 0's merge ed209c7a4; the refs are cited through the report and the amendment) |
+| LICENCE D-043: only MIT sources (llama.cpp 3ea58b12 + PRs, basalt, Strata #10138, PolyStrata #872) + our own DS4/QFN code; Maya's nemochonk/qwen4moe never read/copied | done (provenance this review re-verified: the tree's MIT ggml-common.h rows + the pinned ggml-quants.c/ggml-cpu rows + our own DS4 decode; no forbidden path appears in any code file; src/ carries no nemochonk/qwen4moe dir) |
+| No Saguaro-made quants; the published GGUFs as offered, no requantizing (MANAGER NOTE: Q8_0 dense primary, BF16 dense from unsloth; AMENDMENT: the Q2_K expert variant, no IQ2_M) | done (types read as offered per tensor from the GGUF - the parity test's mixed-type round-trip; dense Q8_0/BF16/F32/F16 paths; Q2_K experts d57060b5b + 9f86a67fb; IQ2_M dropped as unpublished per the amendment; no requantizing anywhere) |
+| N0 = libraries with CPU parity tests and the fake backend; no runtime dependency, no GPU, no card time | done (nemochonk_moe static lib; parity 11514/0 + ggml 325/0 + fake 73/0 re-run by me CPU-only; 0-line diff under serve/ include/ src/ engines/; every run here CPU-only, CUDA/HIP arms build-only) |
+| CUDA/HIP sources must compile (nvcc sm_75; HIP -fsyntax-only gfx1201 where you can) | done (nvcc 13.1 sm_75 -Wall -Wextra 0/0 re-run by me; the -DMAYA_ENABLE_CUDA=ON CMake build rc 0 - needed D2's fix; HIP gfx1201 syntax 2/2 clean on the disclosed toolchain, I2; running on gfx1201 hardware stays with the manager) |
+| Code under models/nemochonk, one CMake target, tests in ctest; no SAGUARO_* knobs (CFG-2); minimal comments | done (models/nemochonk; nemochonk_moe the one target, five ctest registrations; CFG-2 grep clean over models/ + tools/nemochonk; the comments are long but carry facts - accepted per the house precedent of the eight prior reviews) |
+| REPORT-nc-n0-7.md: what was built, tests run with results, what the card checks later must prove | done (REPORT-nc-n0-7.md, its IQ2_M section historical per the amendment, + FIX-REPORT.md current; the card-check obligations REPORT:111-132 + FIX-REPORT:71-79) |
+| Commit named paths only, plain message, no attribution lines, no push | done (38 commits, Ken Sanislo on all, trailers empty, no upstream configured) |
+| MANAGER NOTE (12-18): Q8_0 dense the primary real-weight path; BF16 dense from unsloth UD-Q8_K_XL | done (the library reads the dense types as offered; the card-check obligation names the MXFP4 + Q8_0 file primary, REPORT:113-117) |
+| NC BAR (12-18): real-weight parity vs llama.cpp's seams, near-tie pick rule, Q8_0 act rounding | owed to the manager's card checks - the plan places the run after N0 and the goldens live outside git under /opt/llm (off-limits here); the bar is defined for the card run at REPORT:111-132 and the library side is gated by the tests above |
+| MANAGER AMENDMENT (12-19): implement the Q2_K expert variant in this job; IQ2_XXS / IQ3_XXS are a follow-up | done (d57060b5b + 9f86a67fb, verified above; the follow-up types are not implemented, as the amendment scopes) |
 
-| # | PLAN requirement | Status |
-|---|------------------|--------|
-| 1 | Merge saguaro/q1-p3-pause-engine onto int-p3c, in order | done - merge `7c045390c2` (tip `5b194aeeb2`), first-parent, verified |
-| 2 | Merge saguaro/q1-p3-mem-thread-pregrow second | done - merge `404edc015d` (tip `be862213df`), verified |
-| 3 | Read each branch's REVIEW-RESULT.md; fold the nits in as separate commits | done - pause M1 `24047fae9f`, L1 `39e262f943`, N1 `930f83fa1c`; pregrow I7 `75b8fef0ef`; pregrow M1 answered by the plan's own re-scope (routed to p3-pregrow-wiring, executed by the merge resolution); I1-I6 + step_overhead are the branch review's own carried/INFO items requiring no action here (verified each disposition against the branch review record) |
-| 4 | Re-scope: the pregrow handler lands here, the call-site rewiring is p3-pregrow-wiring's (not in this merge) | done - verified: the merge vs its first parent carries only the handler's files; 0-line diffs on layer.cpp/layer.hpp/generate.cpp/session.cpp |
-| 5 | Build | done - `scratch/build` (Release) current with HEAD, rc 0; report: 210 steps, zero warnings |
-| 6 | ctest | done - re-run here: 99/99 |
-| 7 | Serve suite | done - re-run here: 2138 tests, 0F/0E/24S, rc 0 |
-| 8 | Tools suite | done - re-run here: 3188 tests, the documented pre-existing set + the setup_ling flake (green in isolation) |
-| 9 | The two named serve load flakes: if only those fail, re-run them alone and record it | done - they did not fire in this review's run or the report's; the clause was not exercised, recorded |
-| 10 | Remove task files from the tree | done - verified: no REVIEW-RESULT.md / FIX-REPORT.md / MERGE-STATUS.md / .merge-rc / REPORT-p3-mem-thread-pregrow.md tracked or on disk; only the REPORT-int-* house records are tracked (the pre-existing category) |
-| 11 | "REPORT-int-p3d.md untracked" | done with a disclosed deviation - the run's brief (write + commit, the int-p3b/p3c precedent) overrode the plan's letter; committed `git add -f` (`734af32f4f`), disclosed as the report's open question 1; nit N1, the manager's call |
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent from this worktree - the plans/ dir
+does not exist, re-verified; the job adds no runtime/engine/spec surface; the plan's own D-043, CFG-2 and
+no-requantize rules verified directly above).
 
-No required item is unkept; nothing was passed over for a reason this review rejects. The one
-deviation (row 11) is a conflict between two manager-issued documents, resolved by the run toward the
-run brief and disclosed; the house precedent (four tracked integration reports) supports it.
+## GPU work owed to the manager (none run by this review)
 
-## Checks the brief demands
+1. The six card-check obligations (REPORT:111-132), now including the Q2_K file's real-weight parity from
+   goldens regenerated with the fixed ref.py, and the device-vs-CPU bit parity of q8k_block_d /
+   wblock256_d / the Q2_K expert path on sm_75.
+2. The same parity seams on gfx1201 hardware (the syntax check is clean; the run is not).
+3. The amendment's follow-up job: unsloth UD-IQ2_XXS / UD-IQ3_XXS (both Q8_K types, they slot into
+   act_q8_K / wblock256); UD-Q2_K_XL's scope is the manager's call - its header is not attached.
+4. The community GGUF header read before N0.2 (n0-1's open item).
+5. Confirmation that /data/llm/toolchains/{rocm-7.1-syntax, llama.cpp-3cf03257} are the sanctioned
+   toolchain locations for coder HIP-syntax runs (I2).
+6. The qfn pool_tasks_test / pool_cores_test failures (I3), base-tree binaries on a loaded host.
 
-- **Correctness:** read line by line (see the verdict section); no bug found; N2's no-op-as-refusal
-  shape is the only semantic oddity and is documented + pinned.
-- **Feature OFF unchanged (byte-identical paths):** yes - 0-line diffs on generate.cpp, session.cpp,
-  layer.cpp, layer.hpp, all of serve/ (incl. qfn_engine.py); the new headers are included by their
-  tests only (grep-verified: grow_path.hpp <- grow_path_test + pause_path_test; mem_worker.hpp /
-  pregrow_wiring.hpp <- mem_worker_test; pause_path.hpp <- its test); CMake adds only test targets
-  under MAYA_BUILD_TESTS; grow_path.hpp's change is additive (one member, two accessors); host_arena.hpp
-  is comments-only; the fake compat header is seen by fake builds only.
-- **Locks / threads / stdout:** see the verdict section - one mutex never nested, handler outside it,
-  one worker thread joined in stop()/dtor with the PregrowWiring dtor ordering correct, no worker I/O,
-  pause-path lines synchronous through the caller's hooks. No interleaving hazard added.
-- **Generated file:** `serve/qfn_engine.py` 0-line diff from the base; `engines/qfn/serve/server.py`
-  0-line diff; no hand-edit, no generator run owed.
-- **Tests really exercise the change:** yes - pause_path_test (86 checks, 11 test functions incl. the
-  M1 re-validation pins and the L1 claim release/re-admit + forget-on-paused), mem_worker_test (85
-  checks: off-thread execution, completions, watermark/stall counting, drop-on-full, stop-drains, both
-  arena shapes on the worker, the VMM hook on the worker's thread, the PREFIX refusal, the INFO-facts
-  parser mirror), grow_path_test's +57-line glue pin (delegation, the one-gate identity, the stall
-  counter). All three ran green here; no existing test was weakened, deleted or flipped to a refusal
-  (the fold diffs are additions plus two strengthened checks in the both-finish test).
-- **No paths outside the repo, no secrets:** the diff's only absolute-path mentions are the report's
-  own environment line (the documented venv python) - verified by grep over the whole range.
-- **House mechanics:** one merge per branch in order; named-path adds; no attribution trailers
-  (verified over the full range); task files out of the tree; PLAN-int-p3d.md untracked/excluded
-  (shared exclude line 1786).
+## Run hygiene
 
-## Process notes for this review (disclosure)
-
-- One deviation: the isolated setup_ling flake re-run used a single `cd tools` (the module is not
-  importable as `tools.test_setup_ling` from the root - tools/ carries no `__init__.py`); the run
-  brief says never cd. No state or result impact, the run green; disclosed. (The report discloses the
-  coder's identical single deviation.)
-- Everything else: relative paths only; worktree-contained (no /tmp, no /opt/llm beyond the venv
-  python, no other /data/llm folder; ref/ and plans/ are absent here and were not sought); logs and
-  any temp output under scratch/ (scratch/review-serve.log, scratch/review-tools.log); the plan's
-  named modules run one at a time; no GPU, no engine, no nvidia-smi; no sub-agents; no questions
-  asked; REVIEW-RESULT.md the only file written (committed named-path with -f, the house way - the
-  file is on the shared exclude line 42); no code edited.
-
-## GPU work owed to the manager (none run here - listed, carried from REPORT-int-p3d.md)
-
-The plan's next step is the manager's card batch 2 (CB2) on the built tree (`scratch/build`, Release,
-current with HEAD; the report commit is docs-only). Carried from the report's GPU section: per branch
-- pause-engine (CB2 G4 pause/resume on cards; the two-equal-rank-growers FORCED-config both-finish on
-  cards; the engine builds with the wiring once it lands; Q8/Q18 on cards; the grow-path rewiring) and
-  pregrow (p3-pregrow-wiring's toolkit build - the first real link check of the call-site landing; the
-  real-backend worker run; CB2 G3 numbers, noting the glue's gate-attachment dependency; step_overhead
-  after the 0ea3c250f8 fold; grow_path_test's first card-box run; the finisher's checklist: the VMM
-  hook, the gate attachment, StepHostClock bracketing + emission, the tail-drain's supersession, the
-  six stale comments, the I4 stop()-from-handler rule, I6) - plus the integration run's full serve
-  suite on a card box, per int-p3a's list. The engine builds with the merged tree are the CB2
-  prerequisite; the engine TUs carry zero delta from int-p3c, so int-p3c's engine-build list stands.
-
-Rules checked: none touched - plans/arch-next/SPEC-saguaro.md and ref/ are absent from this worktree
-(verified), and the diff changes no rule-governed shipped behaviour (feature OFF is byte-identical;
-the wave's mechanism - PERF-9, OBS-3, LIFE-8/9, SCHED-9/9a, MEM-7, ARCH 2.x - lands unwired, its rule
-ids taken at face value from the branch reviews' records as the prior integration reviews did).
-tools/review_lint.py on this file: OK.
+REVIEW-RESULT.md the only file written and committed (named-path add, replacing the coder's self-review
+copy per the house pattern); no code edited (git status clean before and after but this file); no GPU
+test/engine/nvidia-smi run (the nvcc arm is a build); no path outside the worktree touched by me (the
+coder's disclosed toolchain use is flagged at I2 for the manager); relative paths only; no cd, no git
+stash, no pkill -f/pgrep -f; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session /
+Assisted-by lines. tests re-run one at a time, CPU only, logs under scratch/n0-7-review9/.
