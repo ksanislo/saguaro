@@ -19,9 +19,11 @@ Every check is BUILT from what exists, called and never copied:
   g1            the greedy-identical gate - tools/gate/run.py --gate G1 (the fixed prompt set, every run's
                 tokens identical).
   g3            the speed gate - tools/gate/run.py --gate G3 (the PERF-3 row's compare against --g3-baseline,
-                interleaved, 2 loads per arm).  This is the TIMING check: the guard below refuses to start it
-                unless the host's rules are met.  The arms today's tools do not measure (decode during a 65K
-                read, a lone chat at solo speed from every origin, TTFT under load, resume, edits - g3.py's
+                interleaved, 2 loads per arm; the compare carries the several-at-once arms too - 1/2/4 at once,
+                PLAN-g3-compare-parallel, issue #30 - so the multi-chat decode is measured by the gate's own run,
+                and g3.py's COVERAGE marks it measured).  This is the TIMING check: the guard below refuses to
+                start it unless the host's rules are met.  The arms today's tools do not measure (decode during a
+                65K read, a lone chat at solo speed from every origin, TTFT under load, resume, edits - g3.py's
                 COVERAGE) are reported by the gate itself, never passed silently; the CB2 rows ref/CARD-TESTS.md
                 names stay with the manager until a tool measures them.
   g3-metrics    the P3 exit's own reads off the RUNNING install's /metrics: saguaro_grow_stall_total MUST be 0

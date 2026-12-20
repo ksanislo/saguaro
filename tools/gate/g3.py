@@ -47,8 +47,8 @@ ROUNDS_DEFAULT = 2               # PERF-1's "two loads per arm"
 # tools cannot measure is reported, never passed silently.
 COVERAGE = {
     "decode 1": "measured",          # maya_bench's standard decode median
-    "decode 2": "measured",          # --bench-parallel's 2-at-once section
-    "decode 4": "measured",          # --bench-parallel's 4-at-once section
+    "decode 2": "measured",          # the gate's A/B 2-at-once arm (PLAN-g3-compare-parallel, issue #30); --bench-parallel's too
+    "decode 4": "measured",          # the gate's A/B 4-at-once arm (PLAN-g3-compare-parallel, issue #30); --bench-parallel's too
     "8K read": "measured",           # the standard's 8K prompt reads
     "32K read": "not-yet",           # needle_bench.py measures it, but beside a server the gate does not own
     "TTFT under load": "not-yet",    # no tool measures it yet (ARCH 15.1's G3 row names it)
