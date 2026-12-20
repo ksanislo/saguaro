@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
         const std::string rest = a.substr(3);
         int mj = 0, mn = 0;
         if (rest.size() == 2) { mj = rest[0] - '0'; mn = rest[1] - '0'; }
-        else if (rest.size() == 3 && rest[0] == '1') { mj = 10; mn = rest[2] - '0'; }
+        else if (rest.size() == 3 && rest[0] == '1') { mj = 10 + (rest[1] - '0'); mn = rest[2] - '0'; }
         else { std::fprintf(stderr, "bad sm target\n"); return 2; }
         for (const auto& kv : strata::core::nv_default_env(mj, mn))
             std::printf("nv\t%s\t%s\n", kv.first.c_str(), kv.second.c_str());
