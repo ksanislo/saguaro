@@ -292,10 +292,27 @@ if(MAYA_BUILD_TESTS)
                           maya_sample maya_warnings)
     add_test(NAME glimmer_spec_test COMMAND glimmer_spec_test)
     set_tests_properties(glimmer_spec_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer)
+
+    # GL1.1: the Model on the tiny goldens - prefill, decode and a 1 + d verify step against the golden
+    # logits, the rows dimension, the drafter's proposals against the dflash golden through the Model,
+    # the state parts' save / restore round trip on gpu::fake (CPU builds: the fake's device memory is
+    # what the CPU kernels read), the refusals, the declaration and the registration.  A GPU build
+    # registers the test too; the device kernels' run of it is the manager's card batch.
+    add_executable(glimmer_model_test tests/glm_model_test.cpp)
+    target_link_libraries(glimmer_model_test PRIVATE glimmer_model glimmer_ref maya_warnings)
+    if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+      target_link_libraries(glimmer_model_test PRIVATE ${_maya_gpu_runtime_target})
+    else()
+      target_link_libraries(glimmer_model_test PRIVATE maya_gpu_fake)
+      target_compile_definitions(glimmer_model_test PRIVATE GLIMMER_MODEL_TEST_FAKE=1)
+    endif()
+    add_test(NAME glimmer_model_test COMMAND glimmer_model_test)
+    set_tests_properties(glimmer_model_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer
+                         TIMEOUT 600)
   else()
     message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test, glimmer_loader_test, "
                     "glimmer_loader_py, glm_attn_ref_test, glimmer_linear_fixture_test, "
-                    "glimmer_head_fixture_test, glimmer_dflash2_fixture_test and glimmer_spec_test "
-                    "are NOT registered")
+                    "glimmer_head_fixture_test, glimmer_dflash2_fixture_test, glimmer_spec_test and "
+                    "glimmer_model_test are NOT registered")
   endif()
 endif()
