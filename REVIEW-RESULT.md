@@ -1,288 +1,325 @@
-VERDICT: MERGE-WITH-NITS
+VERDICT: FIX-FIRST
 
-# REVIEW-RESULT - p3-grow-path, round 4 (read-only review of `git diff 90e6c05592..HEAD`)
+# REVIEW-RESULT - p3-delete-engine-refusals-2 (read-only review of `git diff f92329d0b3..HEAD`)
 
-Reviewed `90e6c055921b4fa4e485f9c1a789ec3f406d2f1b..HEAD` (`da99b0ccd2`) against PLAN-p3-grow-path.md,
-REPORT-p3-grow-path.md and FIX-REPORT.md (round 3).  This round lands the five fix commits that answer the
-round-3 review: **F1** (`4ff2c8e524`, the conversations' ranks (3)/(6) dead on the main admission path),
-**F2** (`ea4d0452b0`, the host target), **F3** (`7f50498a62`, slot_fit thinned to the backing call),
-**N-claims** (`f780e1daa1`, a failed admission releases its claim) and the **spurious-BWAIT nit**
-(`957d87ed2a`).  I read the full diff line by line, re-verified each fix against the round-3 finding, ran the
-plan's named CPU test module (`grow_path_test`), and re-checked the source-pin anchors.  No code was edited;
-this file is the only thing written.  CPU only - no GPU, no engine, no `nvidia-smi`.
+Reviewed `f92329d0b3fcd322346ca24391381a6ae16208e2..HEAD` (`556706e20`; three commits: `76a393482` row 1,
+`3b0c401b8` rows 2/3/4, `556706e20` the REPORT) against PLAN-p3-delete-engine-refusals-2.md,
+REPORT-p3-delete-engine-refusals-2.md, and the binding refs the plan names (ref/PLAN-p3-delete-engine-refusals.md
+and its F1, ref/REVIEW-RESULT.md round 27).  I read the full diff line by line, re-verified every blocking reason
+and every deleted-list line number first-hand, ran the plan's named CPU modules one at a time, and re-checked the
+grep post-conditions, the QE side of the marker change, and the row-6 dependency.  No code was edited; this file
+and ./BLOCKED.md are the only things written.  CPU only - no GPU, no engine build or run, no `nvidia-smi`, no
+CUDA/HIP binaries.
 
-**The verdict is MERGE-WITH-NITS.**  The three round-3 FIX-FIRST grounds are all closed: F1 (the correctness
-bug) is fixed, and the two conformance clauses the round-3 verdict named (item 2's "and host", item 3's
-"slot_fit keeps only the backing call") are now delivered.  Every numbered plan item is done.  What remains
-are carried / low findings that are not FIX-FIRST drivers: M2 (two `vram` ends outside step 1's scope, the
-manager's call), the `needs_pause` "retry" interim (REPORT 9.1 - the plan scopes the hold-and-retry pause to
-p3-pause-engine; see the conformance note and the finding below), a multi-GPU grow observation for CB2, and a
-stale comment.  Details, the fix verification and the conformance table follow.
+**The verdict is FIX-FIRST on the brief's binding plan-conformance rule, alone.**  The plan re-files rows
+1/2/3/4/6/7 and says "Replace each read/use with the Broker's figure, then delete; pin each deletion with a
+test; item 1's grep post-condition must hold."  Rows 1, 3 and 4 are landed and pinned; row 2 is realised-as-a-pin
+and row 7's env-read clause is met.  But **row 2 (give_floor), row 6 (the ram/vram finish words) and row 7's grep
+post-condition are missing or deferred by the coder** - and "any required item missing or 'deferred' by the coder
+is FIX-FIRST, never MERGE / MERGE-WITH-NITS, whatever the reason given."  This is the same ground as ref/REVIEW-
+RESULT.md (round 27), which was FIX-FIRST for the same six rows before the manager re-scoped them here.  The
+coder's handling is sound and every blocking reason re-verified first-hand (F1 below); the scope decisions and the
+one missing dependency are the manager's, not new coder plate - so ./BLOCKED.md names them for the manager at once.
 
----
-
-## The round-3 findings, verified fixed this round
-
-### F1 (round-3 HIGH, the FIX-FIRST driver) - FIXED and correct: the conversations' ranks (3)/(6) are live on the main admission path
-
-The round-3 bug: `conv_park` opened with `vram_reclaim`'s guard
-(`conc_serving || in_prompt_read || adm_active || share_live || cy_held_n > 0`), but `conv_park` runs only
-*inside* the admission - `adm_run` sets `adm_active`/`in_prompt_read` (and `conc_serving`, generate.cpp:24436)
-before `adm_prepare` -> `slot_admit_fit` -> the Broker's walk -> the ranks (3)/(6) release hook -> `conv_park` -
-so the guard returned 0 on its first line every time, on the very path that needs it.  The drop loop was removed
-but not replaced.
-
-The fix (`4ff2c8e524`): the guard now keeps only what is genuinely "other work in flight"
-(generate.cpp:21460-21462): `grow_quiet()` (i.e. `!pipe_inflight()`, assigned generate.cpp:19790) plus
-`share_live || cy_held_n > 0`.  The admission's own `adm_active`/`in_prompt_read`/`conc_serving` no longer
-block.  Verified:
-
-* This is the meaningful quiet check, and it is live on the main path: the admission drains the cards before the
-  fit (`pipe_drain` at generate.cpp:22559, immediately before `slot_admit_fit` at :22562), and `pipe_drain`
-  loops `pump` until `pipe_inflight()` is false (:20612-20617), so `grow_quiet()` is true when the walk runs.
-  The other admission call sites are quiet too: the takeover fit drains first (:30046 before :30051), and the
-  give_way path runs at a piece boundary where "the pipeline [is] drained - nothing runs during a piece"
-  (:28446-28447, :27934).  Where a card is genuinely not quiet, `conv_park` returns 0 and the Broker moves on -
-  the safe direction (a wait, never a wrong park).
-* It matches the codebase's own precedent: `ram_reclaim`'s `adm_self` mode (generate.cpp:25237-25239) already
-  reasons that "the run's own flags ... are set before the fit, and the card is drained there ... so they are
-  not 'another read or window in flight'".  `vram_reclaim` (:25340) keeps the full flag guard - it is not the
-  admission's release path.
-* The admission's own slot is never parked: `conv_cands` marks a candidate busy for `sl.active || sl.reading ||
-  sl.partial || slot_waits(b) || b == admit_slot || b == adm_fill || b in grow_park_skip`
-  (generate.cpp:18941-18944), and `grow_park_skip` carries the admission's slot `b` and the `keep` slot around
-  the walk (:19099-19101, cleared :19104).  So the per-candidate busy set excludes every slot with work of its
-  own - the same exclusions the drop loop it replaces had (base: `j == b || j == admit_slot || j == keep ||
-  sj.active || sj.reading`), and nothing looser.
-* The round-3 releasable/release inconsistency resolves with it: `releasable` reports the bucket's held bytes
-  (a pure figure) while `release` (via `conv_park`) answers 0 only when the cards are genuinely not quiet - the
-  honest "not now"; the Broker handles a holder that gives nothing and moves on.
-
-### F2 (round-3 MEDIUM, conformance item 2's "and host") - FIXED and correct: the host target is wired
-
-The fix (`ea4d0452b0`), three parts in generate.cpp:
-
-* **The free figure** (generate.cpp:18893-18902): the Broker's free-bytes source answers `Where::host_pinned`
-  with `strata::core::available_host_bytes()` (conversation_memory.cpp:372 - `std::optional<uint64_t>`, the
-  engine's host free figure, already used by the conversation-cache paths).  An unknown RAM reading answers
-  `UINT64_MAX`, so the host walk is a no-op (granted, nothing given) rather than reading "zero free" and
-  dropping RAM copies on a box whose RAM cannot be measured - fail-safe, and correct.
-* **The target** (generate.cpp:19088-19098): one host `GrowTarget` (`Where::host_pinned`, `kNoDevice`) for the
-  claim's bytes the slot's host copies do not already pin.  Units check out: `session_host_backed` is BYTES
-  (session.hpp:138, session.cpp:420) and `session_host_backed_cells` is CELLS with -1 = pinned-whole
-  (session.hpp:143, session.cpp:198); a pinned-whole stage asks nothing (`< 0` continue), an elastic one asks
-  the claim's bytes less what it pins now.  The per-stage shortfalls are summed into one aggregate host target -
-  consistent with the claim being the conversation's total cells.
-* **The walk** (generate.cpp:19002-19040): rank 1 (`saved_ram_copies`, a host-RAM holder) is reachable - its
-  hook answers every non-`device` `Where` (:19005, :19015), so `host_pinned` reaches it (coldest-clean order,
-  the unsaved written first - LIFE-11).  The device-only holders answer 0 for the host.  And the Broker checks
-  free bytes before it walks (broker.hpp:99-100: `if (free_now >= bytes) return g`), so a healthy box is
-  granted with nothing given - the happy path is unchanged.
-
-The round-3 "no engine API yet" premise was indeed wrong - the API exists and generate.cpp already calls it.
-
-### F3 (round-3 MEDIUM, conformance item 3's "slot_fit keeps only the backing call") - FIXED and correct
-
-The fix (`7f50498a62`): `slot_fit` loses its give block (the paul-kv-giveway-164k floor give) and the dead
-`floor` parameter (generate.cpp:18146-18196 - a budget short after the fit/rest paths is now `return 1`, the
-return-2 busy-card path survives via the rest-candidate check :18171-18177).  All eight call sites drop the
-floor argument (verified by grep: `slot_fit(b, upto + 1, true, all_quiet)` x2 at :19127/:19143,
-`slot_fit(b, need, false, quiet)` x2 at :19291/:19307, the neighbour step-ahead :19188, the two `adm_prepare`
-pre-fits :22556/:22561, the fast-lane eligibility fit :23381).  The working-minimum give rides the Broker's
-rank-7 seat sized for 0 (`make_vram_evictable(k, 0)`, generate.cpp:18917-18922) - the guarantee stands, moved
-through the table (RULE-context-wins-over-caches, Q7/D-002).  The routine give (`giveway_step` /
-`free_to_driver`) is untouched.
-
-The source pin (`serve/test_paul_kv_giveway.py`) is updated to the new mechanism and **strengthened**: it now
-pins the admission's Broker walk, the rank-7 seat at working minimum 0, the thinned call sites (x2/x2), and
-asserts the fit's floor give is GONE (`assertNotIn("if (!give_on || gv[k].lo <= floor) return 1;")`).  I
-verified every anchor resolves by grep: the `assertIn`s count 1/1/2/2/4/1/1/1 and both `assertNotIn`s are 0.
-No assertion weakened - the old pin asserted the give's presence, the new one its absence plus the table's
-carrier.  (The module is a source-pin test, not an `engine_lines` host test; its re-run is the manager's, as
-the FIX-REPORT says - the anchors resolve, which is what a review can check CPU-only.)
-
-### N-claims (round-3 LOW) - FIXED: a failed admission releases its claim
-
-The fix (`f780e1daa1`): the two post-booking failure returns now call `grow_claims.release(ckey)` - the
-device-sync failure in the start-over loop (generate.cpp:19163) and the no-room refusal (:19181).  `release` is
-idempotent (claims.hpp:153-158: a conversation the book does not hold is a no-op), and a retry re-admits and
-re-claims.  The pre-booking device-sync return at the top (:19046-19049) needs nothing (no claim yet).
-`charged_cells`/`free_cells` stay true for the next admission's maths.
-
-### Spurious-BWAIT nit (round-3) - FIXED: the wait is said only after the fallback has failed
-
-The fix (`957d87ed2a`): the admission's `BWAIT` block moved below the fit fallback and the `ram_reclaim` loop
-and is gated by `!ok` (generate.cpp:19148-19152) - a served-by-fallback admission says nothing; a held one
-says its reason once, gated by `bwait_mem`.  The `bwait_mem` lifecycle is unchanged (set once per wait, cleared
-on a served fit :19128, on `slot_end` :19238, and by the grow path :19310).  A held admission then takes the
-`no_room` -> `BRA` fallback, and QE clears the pause on `BRA`, so the brief wait record self-corrects.
+The code that did land is clean: **no correctness findings.**  Rows 1/3/4 are correct, the happy path and the
+env-unset path are byte-identical, the QE treats the collapsed `ram`->`solo` marker alike (verified), the
+takeover-branch change closes a latent asymmetry in the safe direction, no new locks, no generated file touched,
+no test weakened.  Details, the first-hand verification and the conformance table follow.
 
 ---
 
-## Findings (none is a FIX-FIRST driver)
+## The landed rows, verified correct first-hand
 
-### M2 - LOW (carried from rounds 2-3, unchanged): two paths still end a RUNNING answer `vram` for memory
+### Row 1 - the slot budget is no longer an env read (done, `76a393482`) - correct, with one disclosed deviation
 
-The YaRN-move failure (`slot_end(b, "vram", true)`, generate.cpp:19591 - "the rows and the move both want
-memory of the card: never `length`") and `end_slots_vram` (`slot_end(b, "vram", false)`, generate.cpp:20269,
-"no VRAM for its window on stage ...; the request fails, the engine goes on", called at :20537) still end an
-active slot `vram` for memory.  This is outside plan item 1 / Q13's `slot_grow_or_end` scope, so it is **not a
-conformance miss** against the numbered items - but the plan's title "memory never ends an answer" is not yet
-true engine-wide, and the Q13 503-after-output class can still occur on those two paths.  FIX-REPORT carries it
-accurately as the manager's scope decision (landing it blind would be scope creep with distinct semantics).
-Carried unchanged; the line numbers moved with this round's edits, the paths are as described.
+The two load-time sizing sites (base generate.cpp:7721 and :17718 - both line numbers re-verified byte-exact
+against `f92329d0b`, scratch/review_base_generate.cpp) read
+`std::min<uint64_t>((uint64_t) elastic_slots_env("SAGUARO_ELASTIC_SLOTS_MIB", 1024) << 20, reserved)`.  Both now
+read `std::min<uint64_t>((uint64_t) 1024 << 20, reserved)` (generate.cpp:7721, :17718 - current tree).  The env
+name is gone from `engines/qfn` entirely (grep: 0), the doc comment at :299 is reworded, and the REVIEW catalog
+entry in tools/test_repeatable_switches.py is deleted with it.
 
-### REPORT 9.1 - the `needs_pause` "retry" interim (carried open question; the plan scopes the pause to p3-pause-engine)
+* **The deviation is real but forced, and disclosed.**  The plan says "replace with the Broker's figure", but no
+  plan- or Broker-supplied budget figure exists anywhere in the tree (ref/REVIEW-RESULT.md F1 re-verified this:
+  grow-path's Broker supplies the admission wait / working-minimum give / rank-7 staging seat - not a load-time
+  slot budget).  The coder compiled in the env's own default (1024 MiB), which is behaviour-preserving when the
+  env is unset and is exactly what SPEC MEM-8 names ("budgets come from the plan (today `SAGUARO_ELASTIC_SLOTS_MIB`
+  default 1024", scratch/p3dr2/SPEC-saguaro.md:56).  Deleting the reads outright would size the slots by nothing
+  (F1's blocker).  This is the one judgement call in the landed rows and the report flags it for the manager.
+* **The `elastic_slots_env` helper stays and is not dead** - other envs still use it (generate.cpp:7730
+  `SAGUARO_ELASTIC_IDLE_SPARE_MIB`, :17516 `SAGUARO_ELASTIC_SLOTS_STEP`, :17846).  Verified.
+* **The test_repeatable_switches.py removal is sound** (statically - not a plan-named run module): its READ regex
+  (tools/test_repeatable_switches.py:25) matches the `*env*("SAGUARO_...")` helper form and the test scans
+  `engines/qfn/src` only (docstring :1/:13), so a stale REVIEW entry for an env the engine no longer reads would
+  fail `test_review_has_nothing_stale`; the env is also absent from the NEUTRAL baseline list (tree-wide grep), so
+  no second list goes stale.  saguaro.py's own read is out of this test's scope (see M1).
+* **check_env_ban is unchanged** (my run: 3118 reads / 2265 pairs, rc 0, all allowlisted) - the engine's read was
+  the helper form, which the ban never matched, so no allowlist update is owed; the only allowlisted read of the
+  name is saguaro.py's (config/env_reads_allow.txt:910).  Verified.
 
-Plan item 2: "`needs_pause` -> for now BWAIT and retry (p3-pause-engine adds the pause)".  What the code does
-on `kWaitMemory`/`kWaitVision` (generate.cpp:19116-19183): run the `slot_fit` fallback, then the `ram_reclaim`
-loop, then - only if still not served - say `BWAIT` once, then take the existing `no_room` -> `BRA` fallback
-(the server continues the request in the solo/main context, which `test_batch_admit_fallback` pins).  So the
-`BWAIT` is delivered and the request stays answered (CTX-1 holds via the solo fallback); what is not delivered
-is a true *hold-and-retry of the batch admission*.
+The disclosed consequence of row 1 is M1 below.
 
-I read this as delivered, not a missing item, for three reasons.  (1) The plan's own parenthetical - "p3-pause-
-engine adds the pause" - scopes the hold-and-retry *pause* mechanism to a future job; a pause is exactly the
-hold-and-retry the admission lacks.  (2) REPORT 9.1 notes the true retry "needs a hold mechanism p3-pause-engine
-has not added" - so it is not implementable in this job without inventing that mechanism, and the conservative
-interim (BWAIT + the tested `BRA` fallback) keeps the request alive and is "never worse off than today".  (3)
-With F1 fixed, the `needs_pause` path is now rare - the table serves the bytes first.  The coder flags the
-design choice honestly and the glue's `kWaitMemory`/`kWaitVision` is ready for whichever the manager or
-p3-pause-engine picks.  **The manager should be aware of this reading**; if "retry" is read strictly as a
-required-now hold-and-retry, this row would flip to FIX-FIRST.  I do not read it that way, for the reasons
-above.
+### Row 2 - `give_floor` IS the staging ring; realised as a pin, not a deletion (done-as-pin, `3b0c401b8`) - the plan's premise is false
 
-### Multi-GPU grow observation - LOW (new, for CB2 G3): the grow path's Broker walk covers the first short card only
+The plan lists `give_floor` for deletion ("the floor is the staging ring", and the re-filed header "the Broker
+supplies ... the staging floor").  The coder did not delete it and pinned the invariant instead
+(`Row2StagingRingStaysSized`, tools/test_delete_engine_refusals.py:57-72).  **I re-verified the coder's reason
+first-hand and it holds:**
 
-`slot_grow_or_end` asks the Broker for the **first** short stage only (`grow_glue.grow(..., eslot_dev(k))` then
-`break`, generate.cpp:19277-19287 - "the first short stage asks; the fit that follows is the authority on
-backing"), and F3 removed `slot_fit`'s per-card expert-cache floor give.  The base grow path gave the expert
-cache on **every** short card (`slot_fit(b, need, false, quiet, 0)` with the per-card floor give inside the
-per-stage loop).  So in a layer-split multi-GPU setup where a decoding slot is short on several cards at once,
-the table walk (rank 7 expert cache, ranks 3/6 conversations) now runs on the first short card only; the other
-short cards fall back to `slot_fit`'s rest-candidate path (`rest_one`, :18175) rather than the table.
+* `give_floor = 128` (generate.cpp:17591) is the caller's sizing the routine give seat passes to
+  `ExpertVramEvictable` as `staging_slots`: `gvev[k] = make_vram_evictable(k, give_floor)` (generate.cpp:17915).
+* grow-path's Broker did **not** replace it - it added a SECOND seat alongside: the rank-7 working-minimum seat
+  `grow_gvev[k] = make_vram_evictable(k, 0)` (generate.cpp:18905).  The design comment records exactly this
+  (generate.cpp:17871-17880: "the staging ring (MEM-8's floor, in place of the fixed give_floor) is the caller's
+  to size ... while the routine seat keeps give_floor exactly as it was").
+* evict_experts.hpp requires the caller to size the ring and never hardcodes it internally (:12-13 "the expert
+  VRAM floor at the staging ring ... which the caller sizes and passes in (`staging_slots`) - never a compiled
+  constant"; :88-96 "slots [0, staging) are the staging ring (never given)").  Deleting `give_floor` would leave
+  the routine seat's ring unsized - F1's exact blocker, still true after grow-path.
 
-This is worth a CB2 G3 look ("decode during a 65K read"), but it is not a driver: the worst case is a **wait**
-(`BWAIT`, retried at the next settle) - never a wrong result, CTX-1 holds; single-GPU is unaffected (the first
-short card is the only card); the broker's first-card walk frees conversations *and* the expert cache there
-(more than the base's expert-cache-only give on that card); and plan item 3's "the same broker call" (singular)
-matches the single-call implementation - the plan does not say "per card and host" for growth the way it does
-for admission (item 2).  Recorded for the manager; the on-card G3 arm settles whether the per-card coverage
-matters in practice.
+So row 2 has no "Broker figure" to substitute and no safe deletion to make.  The coder's handling (pin the
+invariant so a future deletion that unsizes the ring fails) is the responsible move, but it is **not the deletion
+the plan names** - which is why row 2 is a conformance miss (F1) and a manager scope call, not a MERGE.
 
-### Stale comment - trivial nit
+### Row 3 - `give_tail` deleted (done, `3b0c401b8`) - correct
 
-generate.cpp:19788-19790 describes `grow_quiet` as "the conversations' evictables park only on quiet cards
-(**exactly vram_reclaim's guard**)".  After F1 that is no longer exact: `vram_reclaim` (:25340) still blocks on
-the admission's own run flags, while `conv_park` (:21460-21462) no longer does.  Comment only - the code is
-right, the gloss is stale.
+`give_tail`'s only use was the suffix of `slot_admit_fit`'s slot-budget refusal (base :19177); row 4 removed that
+refusal, so the lambda (base :18842-18856, re-verified) and its comment are dead and deleted.  Grep: 0 in
+generate.cpp.  **No dead captures:** the lambda's `give_on` / `give_off_why` / `gv` remain heavily used elsewhere
+(31 / 6 / 53 occurrences), so the deletion leaves no unused-variable warning.  Pinned
+(`Row3GiveTailGone`).  One stale comment survives - N1 below.
 
-### Claim-log volume - intended (plan step 4), not a finding
+### Row 4 - the admission memory refusal is a wait marked `solo` (done, `3b0c401b8`) - correct, and it closes a latent asymmetry
 
-The claim-per-admission stderr line (generate.cpp:19109-19115) is emitted on every admission, including one
-fully backed with no wait and no give.  It is required by plan item 4 ("the claim per admission"), so this is
-intended.  (Minor: it prints before the N-claims release on a failed admission, so a failed admission's line
-reports the claim as charged - a harmless diagnostic inaccuracy, the release follows at :19163/:19181.)
+A memory shortfall at batch admission is now a wait (grow-path's Broker `BWAIT <slot> memory`, gated by
+`bwait_mem` at generate.cpp:19132-19136) plus a `solo` marker - never a refusal.  I traced every changed site:
+
+* **The neutral line** (generate.cpp:19159): `slot_admit_fit`'s `!ok` block now sets
+  `e = "elastic slots: the slot is not backed for this conversation"` - the three-way RAM/VRAM/budget refusal
+  (base :19169-19177) is gone.  `device_fatal_if_sticky` (:19157) still names a poisoned card, and the two
+  device-sync paths keep their own words (:19033, :19148 "elastic slots: device sync failed") - so a device fault
+  still rides out unmarked, never as a memory wait.  Verified: the neutral prefix is produced at exactly one site
+  (:19159) and matched by the classifiers below; the device-sync strings do not match it.
+* **The serial classifier** (generate.cpp:30051): `adm_solo = err.rfind("elastic slots: the slot is not backed",
+  0) == 0;` - the three memory matches collapse to the neutral prefix; the stderr detail loses its
+  `no VRAM`/`slot budget` ternary (the diagnostic now fires for every memory shortfall, including RAM - a stderr
+  only change, consistent with the unified marker, no protocol effect).  `err` is `copy_to_slot`'s propagated fit
+  error (copy_to_slot -> slot_admit_fit at :19332), so the prefix matches.  Verified.
+* **The takeover classifiers** (generate.cpp:30037, :30042): `adm_solo` on the neutral prefix (was `adm_ram` on
+  "no RAM is left").  **This closes a latent asymmetry F1 did not name:** a takeover-branch VRAM/budget refusal
+  previously set *neither* marker (`adm_solo` was never assigned in that branch) and so rode out as a device
+  refusal - ending the request; every memory shortfall now marks `solo` and the request continues.  Verified:
+  `takeover_save`'s failures are device/checkpoint/MTP only ("batch admission: device sync failed",
+  `conversation_checkpoint_save`, `mtp.idle`/`mtp_pass_idle`) - none carries the neutral prefix, so the
+  `takeover_save` branch (:30042) never marks solo, matching the report's claim.  `adm_solo` is declared and
+  initialised false at :30015.
+* **`no_room`'s BRA** (generate.cpp:22470): always `solo` now (was `why.rfind("no RAM is left",0)=="ram" ? "ram"
+  : "solo"`).  **Behaviourally equivalent:** its two callers pass `slot_admit_fit`'s error (:22549, which can no
+  longer be a "no RAM is left" string) and "no VRAM for the YaRN RoPE rows" (:22646, which said `solo` before) -
+  so the `ram` branch was already dead.  Verified.
+* **BADM** (generate.cpp:30300): `adm_solo ? " solo" : ""` (was `adm_ram ? " ram" : adm_solo ? " solo" : ""`).
+  On the happy path (`cont=true`, `adm_solo=false`) both old and new emit `BADM <slot> 1` with no marker -
+  **byte-identical**.  Verified.
+* **The QE treats `ram` and `solo` alike** (the report's load-bearing claim): serve/qfn_engine.py:2698 and :2727
+  both branch on `adm.get("why") in ("ram", "solo")` / `adm_why in ("ram", "solo")` - wait for room, retry the
+  slot, never fail the request.  So collapsing `ram` into `solo` preserves driver behaviour.  Verified first-hand.
+* **The wait detail** (generate.cpp:19313-19318, `slot_grow_or_end`): reworded off the refusal wording and the
+  deleted env name; the `return 2` wait is unchanged.  Verified.
+
+The pins: `tools/test_delete_engine_refusals.py` `Row4MemoryRefusalGone` (source pins, ran 6/6 - below) and
+serve/test_batch_admit_fallback.py `test_the_engine_speaks_it` (host-compiles the new single classification + the
+BADM `solo` line with `-std=c++17 -Wall -Wextra -Werror` and runs it: the neutral memory line marks `solo`, the
+two device shapes mark nothing).  I reviewed the host-compile fixture's diff statically (it is not a plan-named
+run module); the report's "14 OK" is taken as reported.
 
 ---
 
-## What is correct (verified this round)
+## Findings
 
-* **Step 1 (Q13 / CTX-1) is right and intact.** `slot_grow_or_end` never ends a decoding slot `ram`/`vram`/
-  `length` for memory: it says `BWAIT <slot> memory|vision` once (gated by `bwait_mem`) and returns 2
-  (generate.cpp:19316-19338); the `length` end stays the verdict's own (`sl.p + 2 > o.max_context`,
-  generate.cpp:19902, :19995 - CTX-2), untouched.  N1 (the `q == 2` hold also says `BWAIT`, :19298-19304) and
-  N4 (the shortfall detail line rides the once-per-wait gate, :19324-19337) are in.  `bwait_mem`'s lifecycle is
-  sound: set once per wait (:19151, :19302, :19326 - each gated by `!bwait_mem`), cleared on a served grow
-  (:19310), on `slot_end` (:19238) and on a served admission fit (:19128).
-* **Step 3's growth wiring is right.** `ClaimBook::grow` at the step boundary (generate.cpp:19282), `kInside` ->
-  `kBacked` with no Broker call (MEM-6), `kNeedsRoom` -> the same Broker call, a granted `kNeedsRoom` booked via
-  `book_grant` (M1: grow_path.hpp:120-128, claims.hpp:137-148 - consistent with the Broker's granted semantics,
-  broker.hpp:104-106, and `grow()`'s increment; `admit`/`grow`/`release` untouched so `claims_test`'s pins
-  stand).  `claim_of`/`grow`/`book_grant` are guarded by `admitted()` (generate.cpp:19277), so none throws on
-  the engine path.
-* **Step 4's log is right.** One `mem.give` line per give (the Broker's, broker.hpp:256 - confirmed in the test
-  run); the claim per admission (generate.cpp:19109); no Monitor change (OBS-1).
-* **`grow_path_test` passes.** Fresh `g++ -std=c++20 -Wall -Wextra -Werror` build rc 0 zero warnings; run rc 0,
-  **37 checks passed** (equal to FIX-REPORT's count).  The `mem.give` lines confirm one per give, the table's
-  1->3->5->7 order, and the rank-internal cost tie-break by bytes (rank 3: 100 then 50).  The test genuinely
-  exercises the change: order, wait-instead-of-end (`kWaitMemory`/`kWaitVision`, the only end `kAtMaxContext`),
-  claim growth (inside/beyond/at-max, book-after-grant), and the `HookEvictable` face - on fake evictables, no
-  GPU/engine.
-* **Generated-file rule upheld.** `serve/qfn_engine.py`, `serve/server.py` and
-  `tools/saguaro/extract_qfn_engine.py` are 0-line in the diff; the BWAIT/heartbeat side is p3-line-protocol's,
-  already present.  No hand-edit of a generated file.
-* **No new locks; threads and line interleaving clean.** The Broker is called from the serve loop's thread only
-  (its own rule); `give_parallel` joins its threads before the Broker's walk; `conv_park` reuses `vram_reclaim`'s
-  existing park calls on the same thread.  No `mutex`/`lock_guard`/`atomic` in the code diff.  Every new line is
-  on stderr (`fprintf`) or the protocol pipe (`protocol_printf`'s lock-free `write(2)`); no stdout writes, single
-  thread, no interleaving.
-* **No test changed from answered to refused; no assertion weakened.** The diff adds `grow_path_test.cpp` and
-  `ClaimBook::book_grant` (a new method); the only existing test touched is `test_paul_kv_giveway.py`'s source
-  pin, updated to F3's mechanism and **strengthened** (it adds an `assertNotIn`).  No test file regressed.
-* **Source-pin anchors over the rewired region resolve** (verified by grep; the full re-runs are the manager's):
-  `test_paul_kv_giveway.py` (1/1/2/2/4/1/1/1 in, 0/0 not-in - above); `test_batch_admit_fallback.py:401-402`
-  (the admission classification `adm_ram = err.rfind("no RAM is left", 0) == 0;` and the `BADM` printf - both
-  present); `test_line_pause.py` is a QE-side fake-line test (imports `serve.qfn_engine`, fakes the engine's
-  `BWAIT` lines), unaffected by the engine change and by `serve/qfn_engine.py` being untouched.
-* **No secrets, no outside-repo paths** in the code diff (the CMake changes use `${CMAKE_CURRENT_SOURCE_DIR}`/
-  `${S}`/`${SAGUARO_ROOT}`, relative).  The engine build sources are registered (`engines/qfn/CMakeLists.txt:
-  1299-1300`, `:1317-1320`; `engines/qfn/metal/CMakeLists.txt:152-153`, `:165-167`) - only the toolkit builds
-  prove these link (the manager's, below).
-* **Behaviour with the feature effectively OFF is unchanged.** There is no flag - the glue is always wired - so
-  the relevant check is the happy path: on a healthy box the Broker grants with nothing given (free >= ask,
-  broker.hpp:99-100; the host walk is a no-op), no `BWAIT`/`BRA` is emitted, and the protocol output is
-  byte-identical; the only addition is the required claim-log stderr line (step 4).  The step-1 wait fires only
-  on the path that used to end.
+### F1 (the verdict's basis) - rows 2, 6 and 7 are required items missing or deferred; escalated to the manager (./BLOCKED.md)
+
+The brief's binding rule makes any missing/deferred required item FIX-FIRST whatever the reason.  All three
+grounds are re-verified first-hand and all three are things the coder cannot fix from this worktree:
+
+* **Row 2 (`give_floor`) - missing (realised as a pin).**  The plan's premise ("the Broker supplies ... the
+  staging floor") is false: grow-path added the rank-7 seat at 0 (generate.cpp:18905) but kept `give_floor`
+  (:17591/:17915) as the routine seat's ring.  Deleting it would unsize the ring (evict_experts.hpp:12-13/:88-96;
+  F1).  The coder pinned the invariant instead.  **The manager's scope call:** accept the pin as row 2's
+  realisation, or supply the replacement the plan assumed.  Coder cannot fix (no figure exists to substitute).
+* **Row 6 (the `ram`/`vram` finish words) - missing (disclosed, not landed).**  Three sites remain live:
+  generate.cpp:19573 (`slot_end(b, "vram", true)`, the YaRN move - the slot is `sl.tainted` there, a retry of a
+  non-retryable state), :20251 (`slot_end(b, "vram", false)`, `end_slots_vram` - ends every slot in a group
+  mid-window, a pipeline-state change), :29315 (`finish = vram ? "vram" : "ram"`, the solo one-shot - no settle in
+  the reply loop to retry a wait at).  (Base line numbers per the report's deleted list: :19591/:20269/:29330 -
+  re-verified.)  None is CPU-testable (serve-loop/pipeline runtime paths, no fake-engine or host-compile
+  coverage), and converting one to a true hold-and-retry needs the hold mechanism **p3-pause-engine has not
+  added** - verified: `5b194aeeb2` / `7c045390c2` are NOT ancestors of HEAD and `pause_path.hpp` is absent from
+  this worktree.  **The manager's sequencing call:** row 6 sits behind p3-pause-engine in the dependency chain
+  (ref/REVIEW-RESULT.md:73-74: grow-path --> pause-engine --> delete-engine-refusals --> delete-qe-refusals) but
+  this job's base is grow-path.  Coder cannot fix (missing dependency + cards).
+* **Row 7 (item 1's grep post-condition) - missing engine-wide (env-read clause met).**  The env-read clause is
+  done (`SAGUARO_ELASTIC_SLOTS_MIB` = 0 in `engines/qfn`; check_env_ban 3118/2265 unchanged; the allowlist
+  correctly untouched).  The grep clause - "no 'no VRAM is left' / 'no RAM is left' text in engines/qfn" - does
+  **not** fully hold: I re-counted **16 hits in 4 files** (scratch/review_grep_plan_strings.txt), and they are
+  exactly the successor-owned set the report tabulates, none of which this job may touch under the governing
+  constraint ("delete only what the P3 paths have replaced; nothing new"):
+  - the 10 solo-session ERR paths (generate.cpp:25987, 26342, 26346, 26366, 26434, 26991, 27855, 27856, 27862,
+    29491) - `p3-delete-solo-session`, not landed;
+  - the expert-cache stderr (generate.cpp:9380, verify.cpp:892) - `p3-delete-qe-refusals`, not landed;
+  - the 4 comment-shaped hits that document still-LIVE refusals (vram_park_pick.hpp:2, device_error.hpp:7,
+    generate.cpp:8129, :26340) - dropped only with their refusals (F1: "dropping them now would be 'new'").
+
+  The report is explicit that the post-condition "cannot fully hold from this job alone without breaking the
+  plan's own governing constraint" and asks the manager to re-scope deliberately if the whole post-condition is
+  meant to close here.  **The manager's scope call.**  Coder cannot fix (the successors have not landed).
+
+The plan's "item 1's grep post-condition must hold" is therefore not met from this job alone, and rows 2/6 are
+not landed.  Per the brief these are FIX-FIRST; per the run instructions, because the grounds are manager scope
+calls and a missing dependency the coder cannot fix, ./BLOCKED.md names them so the manager is told at once.  The
+coder's handling across all three is endorsed - the analysis is sound, the disclosures accurate, and a further
+review round cannot resolve a scope decision.
+
+### M1 (MEDIUM, disclosed - for the manager's awareness) - row 1 leaves a setup/engine budget split
+
+The engine now sizes its slots by the compiled 1024 MiB (generate.cpp:7721, :17718), but saguaro.py's setup-time
+validity check still reads `SAGUARO_ELASTIC_SLOTS_MIB` (saguaro.py:12134, :12293; allowlisted at
+config/env_reads_allow.txt:910).  The report discloses the consequence verbatim: "an operator who sets the env
+changes setup's check but not the engine's budget."  So an operator who raises the env to give the engine more
+slot budget will find setup validating against the raised figure while the engine still uses 1024 - setup can
+pass a `--parallel N` the engine cannot back (the worst case is a wait/solo under CTX-1, never a failed request,
+but the operator's knob silently stops reaching the engine).  The engine deletion is correct per MEM-8; aligning
+saguaro.py's check is a separate scope call (the report puts it out of this job's scope, and the plan's row 1 is
+engine-scoped).  Recorded so the manager sees the operator-facing consequence of the deletion.
+
+### N1 (nit) - stale `give_tail` reference in evict_experts.hpp
+
+engines/qfn/src/program/evict_experts.hpp:128 still describes the give band as "for the caller's gauges (KMEM /
+give_tail)" after row 3 deleted the `give_tail` lambda.  The row-3 pin is scoped to generate.cpp, so it does not
+catch this.  Comment only - the code is right, the gloss dangles.  (evict_experts.hpp is not in the diff; left to
+its owner or a future cleanup - "nothing new".)
+
+### N2 (nit) - the takeover-branch classifier change is not pinned or host-compiled
+
+Row 4's takeover-branch classifiers (generate.cpp:30037, :30042 - the change that closes the latent asymmetry)
+are not covered by the host-compile fixture (which extracts only the serial line :30051) nor by a source pin
+(`Row4MemoryRefusalGone` asserts the serial `err.rfind(...)` line, not the takeover `se.rfind(...)` lines).  The
+takeover switch is off by default ("its switch is off by default until the card run", generate.cpp:30013-30014),
+so the change is latent in production and in the safe direction (solo continues the request).  A pin when the
+switch is exercised would close the gap.
+
+### Info (no action)
+
+* **I1**: tools/release_gate.py's `LONGCTX_REFUSAL_RE` (:1112-1121) still carries now-dead patterns - "the slot
+  budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room" and the `ram` BADM alternative - and its comment (:1098-1100)
+  still states the old "a memory refusal always says solo or ram" rule.  The engine emits neither now.  The
+  gate's behaviour on the lines the engine *does* emit is unchanged (`BADM <slot> 0 solo` still fails the step);
+  the one interaction is that the takeover-branch memory shortfall now marks `solo` where it previously rode out
+  unmarked, so the gate now fails on a case it previously passed - a change in the direction of catching more,
+  and a consequence of the disclosed latent-asymmetry close.  The gate is a GPU/release step, not CPU; release_gate
+  .py is not in the diff.  Recorded for the manager.
+* **I2**: the engine build/link is unproven - the changed generate.cpp region has no whole-build compile evidence
+  beyond the host-compile fixture (grow-path's I2, carried).  This is **not** a deferral of a plan-named check:
+  the plan's run list is "that test + check_env_ban + the stdout lint" (ref/PLAN-p3-delete-engine-refusals.md:15,
+  inherited by "Same checks"), and that plan is explicitly "CPU only" (:4).  Neither plan names a CUDA build or
+  the HIP syntax check; the HIP syntax check's file set (tools/hip_syntax_check.py's `variants()`: src/kernels,
+  src/prefill, src/hy4, src/ds4, src/mm3, src/ik2, src/ling) does not include generate.cpp, and the diff touches
+  no HIP/CUDA source, so the check would add nothing here.  The compile-safety of the changed region is
+  corroborated statically: the give_tail deletion leaves no dead captures (give_on/give_off_why/gv still used),
+  `adm_solo` is declared/initialised (:30015), and the neutral line is produced at one site and matched at three.
+  The toolkit builds (link proof) and CB2 remain owed to the manager's card rig (below).
+* **I3**: the coder's run list exceeded the plan's "Run ONLY" with four CPU serve modules
+  (test_batch_admit_fallback, test_paul_kv_giveway, test_qfn_vram_finish, test_vram_refusal).  All are CPU-only,
+  directly exercise the changed pins, and strengthen coverage; I reviewed their diffs statically (test_qfn_vram_
+  finish / test_vram_refusal are untouched by the diff - verified by `git diff --name-status`).  Not a
+  conformance miss against the coder's work; noted for the record.
+* **I4**: the report's Row 6 line numbers (:19591/:20269/:29330) are base (`f92329d0b`) figures, as its deleted
+  list's "Where (base)" column states; the current tree is :19573/:20251/:29315 (the shift is the deletions
+  above them).  Correct as stated.  I re-verified all 13 base line numbers in the deleted list byte-exact.
 
 ---
 
 ## Plan conformance
 
-| plan item | state | commit / evidence |
-|---|---|---|
-| 1 - `slot_grow_or_end` never ends a decoding slot `ram`/`vram`/`length` for memory; it WAITS (`BWAIT <slot> memory`, retry at the next settle); `length` stays for max_context alone (CTX-1/Q13, CTX-2) | done | `e08d7e9453` + N1 `0f8b6d75a0` + N4 `5b95419a0c`; generate.cpp:19316-19338, length verdicts :19902/:19995 untouched (verified) |
-| 2 - admission: `ClaimBook::admit` -> `Broker::grow` for the claim's bytes **per card and host**; broker walks free -> ranks 1..7 over the registered Evictables; `needs_pause` -> BWAIT (interim); `wait_vision` -> BWAIT vision; the drop loop and the expert-first `slot_fit(...,0)` give **replaced by the broker's order** (D-002; Q7 said in the report) | done | wired `4b736da5f0`; F1 `4ff2c8e524` (ranks (3)/(6) live on the admission path - the drop loop's replacement); F2 `ea4d0452b0` (the host target, rank 1 reachable); F3 `7f50498a62` (the expert-first give is the table's rank-7 seat, not the fit's); Q7's order change said in REPORT + FIX-REPORT.  The `needs_pause` interim (BWAIT + the tested `BRA` fallback) is delivered; the hold-and-retry pause is p3-pause-engine's per the plan's own wording - REPORT 9.1 carried for the manager (see the finding above) |
-| 3 - growth: `ClaimBook::grow` at each step boundary; inside the claim nothing waits; beyond it the same broker call; **`slot_fit` keeps only the backing call** the broker's releases feed | done | growth `4b736da5f0` + M1 `de94731668` (generate.cpp:19277-19287, grow_path.hpp:115-130); the clause landed by F3 `7f50498a62` (slot_fit thinned to the backing call, generate.cpp:18146-18196; the source pin updated + strengthened) |
-| 4 - log: one `mem.give` line per give (broker); the claim per admission; no Monitor change | done | `4b736da5f0`; broker.hpp:256 (pinned by grow_path_test's run), generate.cpp:19109; OBS-1 (no Monitor change) |
-| 5 - a CPU test of the glue with fake evictables (order, wait instead of end, claim growth); update any test that pinned an `ram`/`vram` end of a running answer to pin the wait instead; run ONLY those + the `tools/engine_lines.py` host tests that cover these lines | done | `48007cdf32` + M1 + N2; `grow_path_test` 37 checks (re-run this round, rc 0, zero warnings).  The update clause is vacuous - no test pinned an `ram`/`vram` end of a running answer (REPORT section 6, re-confirmed).  The run clause is kept - `grow_path_test` run one at a time; no `engine_lines` host test covers the changed region (re-verified: the only tests naming BWAIT/grow are `test_line_pause.py` (QE-side fake lines) and `test_paul_kv_giveway.py` (source pin), neither an `engine_lines` host test) |
-| 6 - REPORT-p3-grow-path.md with "Rules checked" + the CB2 steps (GM on every host; G1; G3 incl. resume, lone chat after a neighbour, decode during a 65K read) | done | `8279981fd8` + N3 + N3-residual; REPORT section 10 (Rules checked), section 8 (CB2: GM/G1/G3 with the three arms); FIX-REPORT lists the CB2 GPU work for the manager, updated for this round |
+Graded against PLAN-p3-delete-engine-refusals-2.md and the ref/PLAN-p3-delete-engine-refusals.md items it
+inherits ("Same checks").  "Done" = the item's work is in a commit reachable from HEAD; "missing" = not landed
+here (the brief's rule: missing/deferred => FIX-FIRST).
 
-All six numbered items are done.  The only carried item is the REPORT 9.1 `needs_pause` retry interim, which the
-plan's own wording scopes to p3-pause-engine (the finding above spells out why I read it as delivered and where
-a stricter reading would flip it).  No numbered item is unlanded, so the verdict is not FIX-FIRST.
+| # | Plan item | State |
+|---|---|---|
+| 1 | Row 1 - delete the `SAGUARO_ELASTIC_SLOTS_MIB` reads (budget from the plan, MEM-8); pin | done (`76a393482`) - generate.cpp:7721/:17718 compiled default, name gone from engines/qfn, REVIEW entry deleted; pinned (Row1SlotBudgetNoLongerAnEnvRead).  Disclosed deviation: no Broker/plan figure exists in the tree, so the env's own default 1024 is compiled in (MEM-8's "today ... default 1024"); see M1 for the disclosed setup/engine split |
+| 2 | Row 2 - delete `give_floor` (the floor is the staging ring); pin | missing - disclosed "already realised" + pinned (Row2StagingRingStaysSized), not deleted.  The plan's premise is false: grow-path added the rank-7 seat at 0 (:18905) but kept give_floor (:17591/:17915) as the routine seat's ring; deleting it unsizes the ring (evict_experts.hpp:12-13/:88-96; F1).  Manager scope call (F1) |
+| 3 | Row 3 - delete `give_tail`; pin | done (`3b0c401b8`) - lambda + comment deleted, 0 in generate.cpp, no dead captures; pinned (Row3GiveTailGone).  Nit N1 (stale evict_experts.hpp:128 comment) |
+| 4 | Row 4 - delete `slot_admit_fit`'s memory refusal strings + the classifiers that turn them into a BADM ram/solo marker; pin | done (`3b0c401b8`) - neutral line (:19159) + solo marker; serial (:30051), takeover (:30037/:30042), no_room (:22470), BADM (:30300) rewired; device faults still unmarked; closes the takeover latent asymmetry; QE treats ram/solo alike (qfn_engine.py:2698/:2727).  Pinned (Row4MemoryRefusalGone + the host-compile fixture).  Nit N2 (takeover branch unpinned) |
+| 5 | Row 6 - delete the `ram`/`vram` finish words of a slot; pin | missing - disclosed, not landed.  Three live sites (:19573 YaRN move, :20251 end_slots_vram, :29315 solo one-shot; base :19591/:20269/:29330); none CPU-testable; a true hold-and-retry needs p3-pause-engine's hold (NOT an ancestor of HEAD, pause_path.hpp absent - verified) + cards.  Manager sequencing call (F1) |
+| 6 | Row 7 / item 1 - grep post-condition: no "no VRAM is left"/"no RAM is left" in engines/qfn (history comments dropped); no env read of the deleted names (update config/env_reads_allow.txt) | missing (engine-wide) / partial - env-read clause done (name = 0 in engines/qfn; check_env_ban 3118/2265 unchanged; allowlist correctly untouched - the engine's read was the helper form the ban never saw; saguaro.py's read allowlisted + out of scope).  Grep clause: 16 hits remain in 4 files, all successor-owned (p3-delete-solo-session / p3-delete-qe-refusals, not landed); deleting them here would violate "nothing new".  The post-condition cannot fully hold from this job alone.  Manager scope call (F1) |
+| 7 | Item 2 (ref plan) - a pin test, CTX-1 tagged (engine-lines host test or source-independent check) | done - tools/test_delete_engine_refusals.py (6/6 OK, my run; CTX-1 tagged in the docstring + source comments) AND the engine-lines host-compile pin in serve/test_batch_admit_fallback.py (diff reviewed statically) |
+| 8 | Same checks (ref plan) - run list (that test + check_env_ban + the stdout lint) + REPORT with the deleted list (file:line on base) and "Rules checked" | done - the three named modules reproduced one at a time (below); REPORT-p3-delete-engine-refusals-2.md carries the deleted list at base line numbers (all 13 re-verified byte-exact) and a Rules-checked section.  Info I3: the coder ran 4 extra CPU serve modules beyond "ONLY" (strengthening) |
+
+Rows 2, 5 (row 6) and 6 (row 7) missing/deferred => FIX-FIRST (the brief's binding rule).  No PLAN-UPDATE or RCA
+is named by the plan as binding beyond ref/PLAN-p3-delete-engine-refusals.md (whose F1 and the round-27
+ref/REVIEW-RESULT.md it points to are the re-filed rows' source - both re-read) and the arch-next refs it cites
+(SPEC-saguaro.md CTX-1/MEM-8, ARCH-saguaro.md 5.4, P3-BREAKDOWN.md; the arch-next files are absent from this
+worktree - SPEC verified against the coder's copy at scratch/p3dr2/SPEC-saguaro.md).
 
 ## Rules checked
 
-Rules checked: CTX-1, CTX-2, MEM-5, MEM-6, MEM-7, SCHED-3, OBS-1, VER-6 (ref/SPEC-saguaro.md); D-001, D-002
-(ref/DECISIONS.md); Q7, Q13 (ref/P3-BREAKDOWN.md).  (The plan cites these under `arch-next/`; in this worktree
-they live under `ref/` - all rule ids confirmed present.)
+Rules checked: CTX-1, CTX-2, MEM-8 (ref/SPEC-saguaro.md - DECIDED; verified against the worktree copy
+scratch/p3dr2/SPEC-saguaro.md:35/:36/:56, since ref/SPEC-saguaro.md is absent here), the ERR set section 7
+"Removed" (ref/SPEC-saguaro.md:179/:186-187) and ARCH 5.4 (ref/ARCH-saguaro.md:582) as the report cites them
+(the arch-next files are absent from this worktree).  CTX-1 is the row-4 rule (a conversation that cannot fit is
+not a valid state; the request waits / is continued solo, never failed for memory) - the neutral line + solo
+marker delivers it and the QE's ram/solo equivalence keeps the request answered (verified).  CTX-2 is untouched
+(the length/ContextTooLong path is not a memory path; row 4/6 sites are memory only).  MEM-8 is rows 1/2 (the
+budget comes from the plan - the compiled 1024; the staging ring stays sized by give_floor).  Nothing weakened:
+no test changed from answered to refused, no assertion dropped without a replacement pin (the one obsolete
+giveway pin is repurposed to pin the deletion, grow-path F3's pattern - verified stronger, not weaker: it now
+asserts the refusal's absence AND the neutral line's presence), and the admission host-compile pin is
+strengthened (it runs the single neutral classification and checks the device shapes still carry no marker).
 
-## GPU work owed to the manager (never run here - the cards serve other work; carried from REPORT section 8 + FIX-REPORT)
+## The plan's run list, reproduced one at a time (CPU only; logs scratch/)
 
-* The engine's **CUDA + HIP gfx906 + Mac Metal builds** with steps 2-4 and this round's F1/F2/F3: the in-tree
-  `-fsyntax-only` check is clean (the error set byte-identical to the pre-edit baseline, all pre-existing stub
-  gaps outside the diff), but only the toolkit builds prove it **links** - and the Metal target's new
-  `evict_experts.cpp` / `evict_ple_cache.cpp` seats (engines/qfn/metal/CMakeLists.txt:152-153) are exactly the
-  kind of thing a link proves.
-* **CB2 card batch**: **GM on every host** (mangonel, mortar, Paul, the Mac - the `BWAIT`/heartbeat path end to
-  end); **G1** (a normal load + short conversation, the happy path unchanged); **G3** - **resume**, **lone chat
-  after a neighbour**, **decode during a 65K read** - plus **Q7's order change** (`saguaro_return_after_give_total`,
-  a resume TTFT regression beyond noise to Ken with the numbers).  G3 is the arm that proves F1 (the
-  conversations' ranks live during admission now), measures F2's host walk and F3's moved give, and is where the
-  multi-GPU grow observation above would surface.
-* The live Q13 bug's proof: a conversation that grows into a full card WAITS (`BWAIT memory`) and is answered
-  when memory frees - never ended `ram`/`vram`/`length` with tokens already out.
-* `pin_budget_test` and the engine's own ctest seats that need a GPU toolkit (unchanged from the base).
-* The `test_paul_kv_giveway` / `test_batch_admit_fallback` source-pin modules re-run on the manager's tree
-  (their anchors resolve - verified by grep above - but they guard the regions this round rewired).
+* **tools/test_delete_engine_refusals.py** (`python3 -m unittest tools.test_delete_engine_refusals -v`): **6/6
+  OK**, rc 0, no skips (my run) - row 1's env-read + bare-name pins, row 2's staging-ring invariant, row 3's
+  give_tail, row 4's classifier/BADM/neutral-line pins.  This is item 2's CTX-1 pin.
+* **tools/check_env_ban.py**: **rc 0 - "3118 reads, all in the allowlist (2265 pairs)"** (my run), identical to
+  the report's figure and unchanged by the job (the engine's helper-form read was never visible to it).
+* **tools/lint/stdout_lint.py**: **rc 0, 7 failures** (my run) - ALL pre-existing on base `f92329d0b`: the
+  `--plan` JSON fputs-to-stdout at generate.cpp:4214/4216 (outside the diff's hunks - the nearest are :296 and
+  :7718) and six sibling P3 test files (load_plan_test.cpp:153, conv_chunks_test.cpp:359,
+  evict_conversations_test.cpp:23/219, evict_ple_cache_test.cpp:251, overrides_test.cpp:134,
+  slot_binding_test.cpp:162 - none in the diff).  This job adds none: every new line is `protocol_printf` (the
+  protocol writer) or `fprintf(stderr, ...)`; no allowlist entry added (correct - "nothing new").
+
+The four serve modules the coder additionally ran (test_batch_admit_fallback, test_paul_kv_giveway,
+test_qfn_vram_finish, test_vram_refusal) are not plan-named run modules, so I did not run them (the run
+instruction is "Run ONLY the test modules the plan names"); their diffs were reviewed statically and the report's
+pass counts (14 / 4 / 10 OK) are taken as reported.
+
+## GPU work owed to the manager (never run here - the cards serve other work)
+
+* **The engine build/link** on a card rig (unproven - I2, carried from grow-path), now including row 4's rewired
+  admission path.  The plan does not name a build and the worktree's containment rule forbids the out-of-worktree
+  toolchain paths a CUDA/HIP build or the HIP syntax check would need; the host-compile fixture + the static
+  compile-safety checks are the only CPU evidence for the changed region.
+* **CB2 for row 4**: a table-exhausted slot holding with `BWAIT <slot> memory` and continuing `solo` on a real
+  card - the request answered, never failed for memory - and the takeover-branch VRAM refusal now marking `solo`
+  (the latent asymmetry this row closed; N2 notes it is unpinned).
+* **Row 6**, sequenced behind p3-pause-engine's hold mechanism and verified on cards (the three finish-word
+  sites; F1 names what each needs).
+* **The blocked remainder** (row 7): the solo-ERR paths with `p3-delete-solo-session`, the expert-cache stderr and
+  the comments that document them with `p3-delete-qe-refusals`, at which point item 1's grep post-condition
+  closes engine-wide.
+* **M1**: the manager's call whether to align saguaro.py's setup-time budget check with the engine's compiled
+  default (or document the split as intended).
 
 ## Review conformance (run-brief)
 
-Read-only: no code edited, REVIEW-RESULT.md the only file written (named-path add when committed, never
-`git add -A`).  Relative paths only; no `cd`/`cd ..`, no `git stash`, no `pkill`/`pgrep`; temp files and command
-output under `scratch/review-p3-grow-path-r4/` (gitignored).  Ran only the plan's named CPU test module
-(`grow_path_test`), one at a time, built and run under `scratch/`; no GPU, no CUDA/HIP test binary, no engine
-started, no `nvidia-smi`.  Did not edit `serve/qfn_engine.py` (untouched) or any generated file.  No sub-agents.
-No questions asked.  No Co-Authored-By / Claude-Session / Assisted-by lines.  `tools/review_lint.py` on this
-file: OK (verdict line first, Plan conformance table with every numbered item, Rules checked line present).
+Read-only: no code edited; REVIEW-RESULT.md and BLOCKED.md the only files written (named-path add when committed,
+never `git add -A`).  Relative paths only; no `cd`/`cd ..`, no `git stash`, no `pkill`/`pgrep -f`; temp files and
+command output under `scratch/` (gitignored).  Ran only the plan's named CPU modules, one at a time; no GPU, no
+CUDA/HIP test binary, no engine started, no `nvidia-smi`.  Did not run the HIP syntax check or a CUDA build: no
+plan names them, the diff touches no HIP/CUDA source, and the worktree containment rule forbids the
+out-of-worktree `/data/llm/toolchains/...` paths they would need (I2).  Did not edit serve/qfn_engine.py (untouched)
+or any generated file (0-line in the diff - verified).  No sub-agents.  No questions asked.  No Co-Authored-By /
+Claude-Session / Assisted-by lines (the three commits scanned - none).  `tools/review_lint.py` on this file: OK
+(verdict line first, Plan conformance table with every numbered item, Rules checked line present).
