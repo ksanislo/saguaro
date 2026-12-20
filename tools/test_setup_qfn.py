@@ -1632,7 +1632,8 @@ class NvidiaConfig(unittest.TestCase):
             self.assertNotIn("layer_split", cfg)
             for k in cfg["env"]:
                 self.assertFalse(k.startswith("SAGUARO_SM75") or k in ("SAGUARO_KQL", "SAGUARO_BF16_TC"), k)
-            self.assertNotIn("SAGUARO_SLOT_ADMIT", cfg["env"])         # (no split: the pipelined reads stay out)
+            self.assertNotIn("SAGUARO_SLOT_ADMIT", cfg["env"])         # (item 3: the switch is gone with the main
+                                                                       #  context's admission - no layout writes it)
             self.assertNotIn("SAGUARO_NUMA_PLACE", cfg["env"])         # (one socket: no NUMA keys)
             self.assertNotIn("--pool-workers", cfg["args"])
             self.assertNotIn("--prompt-cache", cfg["args"])            # (the per-quant args come from the T4 box)
@@ -1646,6 +1647,9 @@ class LiveT4Parity(unittest.TestCase):
     shape (4x Tesla T4, 2-socket 10+10-core CPU, 252 GB) is the live UD-Q4 config (./ref/live-ud-q4.json): the
     env and args equal bar the paths and these intended differences:
       - env SAGUARO_BATCH_READS_OVERTAKE, SAGUARO_PARK_STAGING_MIB: read nowhere in engine or server, not written;
+      - env SAGUARO_SLOT_ADMIT: the live box's config predates PLAN-takeover-dead-code item 3 - the switch is
+        gone with the main context's admission (the engine reports a 0 as gone at load, generate.cpp:16708), so
+        a fresh setup writes no key;
       - env SAGUARO_GDN_KEYHEAD: the ref's value is "<removed>" (./ref/live-ud-q4.json:59); the setup writes the
         documented sm_75 opt-in, 1 (prefill/kernels.cu: "SAGUARO_GDN_KEYHEAD=1 also takes it on sm_75");
       - --vram-reserve-mib: the live box was set up before v1.2.1-A and holds 700; a fresh setup writes the
@@ -1720,7 +1724,8 @@ class LiveT4Parity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             cfg = self.written(Path(t))
         want = {k: v for k, v in self.LIVE_ENV.items() if k not in ("SAGUARO_BATCH_READS_OVERTAKE",
-                                                                    "SAGUARO_PARK_STAGING_MIB")}
+                                                                    "SAGUARO_PARK_STAGING_MIB",
+                                                                    "SAGUARO_SLOT_ADMIT")}
         self.assertEqual(cfg["env"], want)
         self.assertEqual(cfg["env"]["SAGUARO_GDN_KEYHEAD"], "1")       # ("<removed>" in the ref: see the class note)
 
@@ -1977,7 +1982,8 @@ class Layouts1To4T4(unittest.TestCase):
                 self.assertEqual({k: v for k, v in cfg["env"].items() if k in maya.QF.GENERIC_ENV},
                                  maya.QF.GENERIC_ENV)
                 self.assertEqual("SAGUARO_SM75_PERF" in cfg["env"], True)
-                self.assertEqual("SAGUARO_SLOT_ADMIT" in cfg["env"], n > 1)
+                self.assertNotIn("SAGUARO_SLOT_ADMIT", cfg["env"])     # (item 3: gone with the main context's
+                                                                       #  admission - no layout writes it)
                 self.assertEqual("SAGUARO_NUMA_PLACE" in cfg["env"], False)
                 self.assertNotIn("--pool-workers", a)
                 self.assertEqual(cfg["env"].get("SAGUARO_BATCH_WRAP_SPILL"), "1" if (n > 1 and quant == "q8_0")
@@ -1999,7 +2005,8 @@ class Layouts1To4T4(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             cfg = self.written(Path(t), 4, "ud-q4_k_xl", 256.0, sockets=2, cores=20, vision=vision)
         want = {k: v for k, v in LiveT4Parity.LIVE_ENV.items() if k not in ("SAGUARO_BATCH_READS_OVERTAKE",
-                                                                            "SAGUARO_PARK_STAGING_MIB")}
+                                                                            "SAGUARO_PARK_STAGING_MIB",
+                                                                            "SAGUARO_SLOT_ADMIT")}
         self.assertEqual(cfg["env"], want)
         machine_free = lambda pairs: {(f, v) for f, v in pairs if f not in LiveT4Parity.PATH_FLAGS
                                       and f not in ("--vram-reserve-mib", "--prefill-pipe")}

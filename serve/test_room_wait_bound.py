@@ -1,6 +1,6 @@
 """PLAN-room-wait-bound under the one-mode contract (PLAN-solo-loop-removal): a request that waits for slot memory
 must not wait for ever - and the main context is no longer the place it ends up.  serve/qfn_engine.py's batch-admit
-refusal (a BADM 0 ram / solo) lets a request no slot has memory for wait until another one ends and tries a slot
+refusal (a BRA 0 ram / solo) lets a request no slot has memory for wait until another one ends and tries a slot
 again, and with nothing running to give memory back it fails honestly (serve/test_batch_admit_fallback.py pins that
 half).  What the room-wait bound adds: after ROOM_ELDER_TRIES refused tries or ROOM_ELDER_WAIT_S seconds (whichever
 is first), the waiting request becomes an elder - new requests that have not started wait behind it, so the running
@@ -45,9 +45,9 @@ REPLY = [11, 12, 257]
 # A server that is never idle: no slot ever has room for the elder's conversation (its prompt starts at 700000+)
 # until it has waited its bound out and tried again - then the engine's admission gives it room (the retry finds
 # room, as it does when the admission rested the parked conversations and shrank the cache).  Every other BGEN
-# decodes in its slot (its first token on the control lines, then BT lines and a BDONE on the slot's).  A GEN is
-# the driver's retired solo leg: the fake says so in the log rather than answer it.  What each request was is
-# noted in the log, in the order the engine ran them.
+# decodes in its slot (its BRA, then its own BT lines and the BDONE).  A GEN is the driver's retired solo leg: the
+# fake says so in the log rather than answer it.  What each request was is noted in the log, in the order the
+# engine ran them.
 ELDER_LOAD = r'''import queue, sys, threading, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1])
@@ -57,7 +57,13 @@ def note(s):
 print(f"INFO batch_slots={slots} slot_cache=1 layer_pause=1 slot_admit=1", flush=True)
 print("INFO context=262144 kv=int8 kv_resident=0 kv_bytes_token=15360 mtp=0 turbo=0 engine=0.1.49.2", flush=True)
 print("READY 262144 stop pause keepread", flush=True)
-busy = set()          # the engine's own view of its occupied slots (PLAN-p5-conv-identity: the engine places)
+DELAY = 0.3            # a slot comes back this long after its last line went out (the reason is NO_ROOM's in
+                       #  serve/test_batch_admit_fallback.py): the driver's consumer reads a slot's terminal line
+                       #  (BRA 0 / BDONE) within milliseconds, and the engine places the next request on the slot
+                       #  only once that read is done - placing onto a slot whose terminal line is still unread
+                       #  would put two conversations' lines on one slot queue, and the driver drops a line it
+                       #  does not handle (the request then waits for a line that is gone)
+free_at = {}           # slot -> the time its last line may be considered read
 q, stop = queue.Queue(), threading.Event()
 def read():
     for line in sys.stdin:
@@ -82,51 +88,49 @@ while True:
     if f[0] == "GEN":
         note("BROKEN: the driver sent GEN - the solo leg is gone (PLAN-solo-loop-removal)")
         continue
-    free = [b for b in range(slots) if b not in busy]   # the engine places (PLAN-p5-conv-identity item 5, D-003)
-    slot = free[0] if free else 0
-    busy.add(slot)
+    while True:                               # the engine places (PLAN-p5-conv-identity item 5, D-003): the BGEN
+        now = time.time()                     #  names no slot, and a BGEN with every slot still held waits here
+        free = [b for b in range(slots) if free_at.get(b, 0) <= now]   #  for one to come back (the request holds
+        if free:                              #  the control lines while it waits, so no other BGEN can arrive)
+            break
+        time.sleep(0.02)
+    slot = free[0]
     print(f"BPLACE {slot} new none", flush=True)
-    time.sleep(0.02)                        # the engine's prompt read: it answers a placed request only after reading
-                                            #  it, so the PREVIOUS request's driver lines are all out and consumed
-                                            #  before this one's slot lines reach the driver's slot queue (the real
-                                            #  engine reads for milliseconds; without this the two consumers of a
-                                            #  reused slot's queue would race and split the lines between them)
+    print(f"BQ {slot} 1", flush=True)
+    time.sleep(0.02)                        # the engine's prompt read: it answers a placed request only after
+                                            #  reading it (the slot's last line is read by the driver's consumer
+                                            #  before the next placement - DELAY above)
     if ids[0] >= 700000:                       # the elder's conversation: no slot has room for it while it first
         now = time.time()                      #  waits; once it has waited its bound out the admission gives room
         if not elder_first:
             elder_first = now
         if now - elder_first < 1.0:
             note(f"REJECT {ids[0]}")
-            print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 0 0 0 0 0 0.0 0 0", flush=True)
-            print(f"BADM {slot} 0 solo", flush=True)
-            busy.discard(slot)                 # (nothing was read into it: the engine's slot is free again)
+            print(f"BRA {slot} 0 solo", flush=True)
+            free_at[slot] = time.time() + DELAY   # (nothing was read into it: its last line is this BRA)
             continue
         note(f"ADMIT {ids[0]}")
         time.sleep(0.2)                        # (the answer takes a moment: the arrivals wait behind it meanwhile)
-        print(f"T {REPLY[0]}", flush=True)
-        print(f"DONE 1 {len(ids)} 5.0 0.1 stop 0 0 0 0 0 0 0 0.0 0 0", flush=True)
-        print(f"BADM {slot} 1", flush=True)
-        for i in (1, 2):
+        print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=200.0 wait_ms=0.0", flush=True)
+        for i in range(3):
             time.sleep(0.03)
             print(f"BT {slot} {REPLY[i]}", flush=True)
         print(f"BDONE {slot} 3 stop 180.0", flush=True)
-        busy.discard(slot)
+        free_at[slot] = time.time() + DELAY
         continue
-    if f[0] == "BGEN":                         # it fits: it decodes in its slot - its first token on the control
-        n = 6                                  # lines, the rest on the slot's, then the BDONE
-        note(f"BGEN {ids[0]}")
-        print(f"T {REPLY[0]}", flush=True)
-        print(f"DONE 1 {len(ids)} 5.0 0.1 length 0 0 0 0 0 0 0 0.0 0 0", flush=True)
-        print(f"BADM {slot} 1", flush=True)
-        for i in range(1, n):
-            time.sleep(0.03)
-            print(f"BT {slot} {REPLY[i % len(REPLY)]}", flush=True)
-        print(f"BDONE {slot} {n} stop 180.0", flush=True)
-        busy.discard(slot)
-        continue
+    # it fits: it decodes in its slot - its BRA, then its own BT lines and the BDONE
+    n = 6
+    note(f"BGEN {ids[0]}")
+    print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=20.0 wait_ms=0.0", flush=True)
+    for i in range(n):
+        time.sleep(0.03)
+        print(f"BT {slot} {REPLY[i % len(REPLY)]}", flush=True)
+    print(f"BDONE {slot} {n} stop 180.0", flush=True)
+    free_at[slot] = time.time() + DELAY
+    continue
 '''
 
-# The engine gives room on the retry: a conversation's first admission is refused (nothing read, BADM 0 solo) and
+# The engine gives room on the retry: a conversation's first admission is refused (nothing read, BRA 0 solo) and
 # its second is answered in the slot - the shape the production retry rides on (the engine's own admission rested
 # the parked conversations and shrank the cache before it refused, PLAN-solo-loop-removal step 1).  `--always <id>`
 # names a conversation the engine answers at once: it arrives when the slots that were busy have ended, so its
@@ -143,7 +147,9 @@ print("INFO context=262144 kv=int8 kv_resident=0 kv_bytes_token=15360 mtp=0 turb
 print("READY 262144 stop pause keepread", flush=True)
 REPLY = [11, 12, 257]
 tried = {}
-busy = set()          # the engine's own view of its occupied slots (PLAN-p5-conv-identity: the engine places)
+DELAY = 0.3            # a slot comes back this long after its last line went out (the reason is NO_ROOM's in
+                       #  serve/test_batch_admit_fallback.py)
+free_at = {}           # slot -> the time its last line may be considered read
 while True:
     line = sys.stdin.readline()
     if not line:
@@ -157,28 +163,29 @@ while True:
         continue
     ids = f[-1].split(",")
     first = int(ids[0])
-    free = [b for b in range(slots) if b not in busy]   # the engine places (PLAN-p5-conv-identity item 5, D-003)
-    slot = free[0] if free else 0
-    busy.add(slot)
+    while True:                               # the engine places (PLAN-p5-conv-identity item 5, D-003): the BGEN
+        now = time.time()                     #  names no slot, and a BGEN with every slot still held waits here
+        free = [b for b in range(slots) if free_at.get(b, 0) <= now]   #  for one to come back (the request holds
+        if free:                              #  the control lines while it waits; a QUIT is read next loop round)
+            break
+        time.sleep(0.02)
+    slot = free[0]
     print(f"BPLACE {slot} new none", flush=True)
-    time.sleep(0.02)                        # the engine's prompt read (see ELDER_LOAD): the previous request's slot
-                                            #  lines are out and consumed before this one's reach the driver's queue
+    print(f"BQ {slot} 1", flush=True)
+    time.sleep(0.02)                        # the engine's prompt read (see ELDER_LOAD)
     tried[first] = tried.get(first, 0) + 1
     if tried[first] > 1 or first == always:
         note(f"ADMIT {first}")
-        print(f"T {REPLY[0]}", flush=True)
-        print(f"DONE 1 {len(ids)} 5.0 1.0 stop 0 0 0 0 0 0 0 0.0 0", flush=True)
-        print(f"BADM {slot} 1", flush=True)
-        for i in (1, 2):
+        print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=20.0 wait_ms=0.0", flush=True)
+        for i in range(3):
             time.sleep(0.01)
             print(f"BT {slot} {REPLY[i]}", flush=True)
         print(f"BDONE {slot} 3 stop 1.0", flush=True)
-        busy.discard(slot)
+        free_at[slot] = time.time() + DELAY
     else:
         note(f"REJECT {first}")
-        print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 0 0 0 0 0 0.0 0", flush=True)
-        print(f"BADM {slot} 0 solo", flush=True)
-        busy.discard(slot)                 # (nothing was read into it: the engine's slot is free again)
+        print(f"BRA {slot} 0 solo", flush=True)
+        free_at[slot] = time.time() + DELAY   # (nothing was read into it: its last line is this BRA)
 '''
 
 
@@ -337,8 +344,14 @@ class SeveralWaiting(RoomWaitBound):
             reqs = [Request(eng, [1000 * k] + PROMPT, 40) for k in (2, 3, 4)]
             for r in reqs:                            # (all at once: each is refused, waits for room, none of them
                 r.start()                             #  an elder until it has waited its bound out)
-            self.assertTrue(wait_for(lambda: eng.no_room >= 3, timeout=10.0),
-                            "the refused requests do not wait for room at once")
+            # (PLAN-takeover-dead-code item 2: the refusal is the slot's own BRA now, and the fake places each
+            #  request on its own slot - reusing a slot whose BRA is still unread would put two conversations'
+            #  lines on one slot queue, and the driver drops a line it does not handle.  Each wait ends when the
+            #  next request gives its slot back, so the three waits stagger rather than overlap as they did when
+            #  the control-line BADM refused all three onto one shared slot: what is pinned here is that the wait
+            #  begins - each request is refused once on the way (below), becomes an elder, and is answered.)
+            self.assertTrue(wait_for(lambda: eng.no_room >= 1, timeout=10.0),
+                            "the refused requests do not wait for room")
             self.assertTrue(wait_for(lambda: len(eng.room_elders) >= 1, timeout=10.0),
                             "the waiting requests never become elders")
             late = Request(eng, [5000] + PROMPT, 40)  # (it arrives while they wait)

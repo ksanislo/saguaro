@@ -1,13 +1,13 @@
-"""PLAN-qfn-per-request-read-stats: the driver reads the engine's PER-REQUEST read figures.
+"""PLAN-qfn-per-request-read-stats: the driver reads the engine's PER-REQUEST figures.
 
-The engine counts every read itself: `PP <pos> <total> <ms> <tok/s> new_read=<n> read_ms=<ms> rid=<id>`
-while a prompt is read, `RDONE rid=<id> new=<n> ms=<ms>` once when it ends, and the slot lines' BRP
-progress carries `new_read=` / `read_ms=` for ITS request (BATCHING.md's protocol table).  The fake
-engine below speaks that protocol behind the real StrataEngine: the new fields land on the driver's
-own attributes (progress_new / progress_read_ms / read_done) for the shared server to take, never in
-a request's token stream, and a restored conversation reads exactly like any other one.  An engine
-before the fields keeps working: the old positional lines parse as they always did and the new
-attributes stay None."""
+Every request is a BGEN into a batch slot: the engine places it (BPLACE), queues its read beside the
+decoding slots (BQ 1), and answers on the slot's own lines - BRP progress and BRA's reused= / read_ms= /
+wait_ms= for the read, the BT tokens and BDONE's figures for the decode (BATCHING.md's protocol table).
+The fake engine below speaks that protocol behind the real StrataEngine: the request's tokens come
+through, a restored conversation reads exactly like any other one, and the periodic STAT line carries
+the tier layout for the shared server.  (The old GEN path's PP / RDONE - and the driver's parsers for
+them - went with that path, PLAN-p3-delete-solo-session + PLAN-takeover-dead-code: no request is a GEN,
+so the driver reads none and the per-request figures ride the slot's lines.)"""
 import sys
 import tempfile
 import threading
@@ -69,7 +69,8 @@ def start_engine():
 
 
 # (SoloReadStats - the GEN path's PP / RDONE on the driver's own attributes - went with that path,
-#  PLAN-p3-delete-solo-session: every request is a slot's; ParseHelpers below keeps the two parsers' own cases)
+#  PLAN-p3-delete-solo-session: every request is a slot's.  The drivers' _pp_new / _rdone parsers went
+#  too, PLAN-takeover-dead-code item 2: the driver sends no GEN, so no PP / RDONE ever reaches it.)
 
 
 class ParityStats(unittest.TestCase):
@@ -101,33 +102,6 @@ class ParityStats(unittest.TestCase):
         toks = [t for t in engine.generate(list(range(508)), 3, {}, threading.Event()) if t is not None]
         self.assertEqual(toks, [500, 501, 502])                      # the STAT line is no request's line
         engine.proc.kill()
-
-
-class ParseHelpers(unittest.TestCase):
-    """The two parsers on their own (the shared server's view needs a whole engine; these do not)."""
-
-    def engine(self):
-        e = StrataEngine.__new__(StrataEngine)
-        return e
-
-    def test_pp_new_fields(self):
-        e = self.engine()
-        e._pp_new("PP 208 508 40 6000.0 new_read=200 read_ms=38.0 rid=1".split())
-        self.assertEqual((e.progress_new, e.progress_read_ms), (200, 38.0))
-        e._pp_new("PP 208 508 40 6000.0".split())              # an old line: nothing to take
-        self.assertIsNone(e.progress_new)
-        self.assertIsNone(e.progress_read_ms)
-        e._pp_new("PP 208 508 40 6000.0 new_read=x rid=1".split())   # junk values: not a crash, no fields
-        self.assertIsNone(e.progress_new)
-        e._pp_new("PP 208 508 40 6000.0 new_read=200".split())       # no read_ms: counts as 0 (P124v)
-        self.assertEqual((e.progress_new, e.progress_read_ms), (200, 0.0))
-
-    def test_rdone(self):
-        e = self.engine()
-        e._rdone("RDONE rid=1 new=500 ms=158.0")
-        self.assertEqual(e.read_done, (500, 158.0))
-        e._rdone("RDONE rid=2 new=x ms=1")                     # malformed: no figures, never a raise
-        self.assertEqual(e.read_done, (500, 158.0))            # (left as the last good one)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 // mechanism (ref/ARCH-saguaro.md 5.3; SPEC MEM-5, MEM-7, MEM-8; DECISIONS D-002).
 //
 // THE MECHANISM, NOT THE CALL SITES.  Today the give is a set of lambdas in generate.cpp's main()
-// (give_body / give / give_parallel / take_back / elastic_idle) with the floor hardcoded as
+// (give_body / give / take_back / elastic_idle) with the floor hardcoded as
 // `give_floor = 128`.  These two classes move that mechanism out of main() and behind the Evictable
 // interface; the lambdas become thin calls into them (p3-grow-path is what hands them to the Broker and
 // rewires the call sites - this task does neither).  The give ORDER (the MEM-7 table) is NOT changed

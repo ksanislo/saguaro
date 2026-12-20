@@ -71,16 +71,9 @@ for line in sys.stdin:
     direct = own * 2 >= len(ids)             # the engine's admission rule: the slot's own conversation
     print(f"BPLACE {slot} {'continue' if own else 'new'} {'slot' if held.get(slot) else 'none'}", flush=True)
     note(f"BGEN {slot} {len(ids)} direct={int(direct)}")
-    print(f"BQ {slot} {int(direct)}", flush=True)
-    if direct:
-        print(f"BRA {slot} 1 prompt={len(ids)} reused={own} read_ms=5.0 wait_ms=1.0", flush=True)
-        rest = REPLY
-    else:
-        print(f"T {REPLY[0]}", flush=True)
-        print(f"DONE 1 {len(ids)} 5.0 1.0 length 0 0 0", flush=True)
-        print(f"BADM {slot} 1", flush=True)
-        rest = REPLY[1:]
-    for t in rest:
+    print(f"BQ {slot} 1", flush=True)
+    print(f"BRA {slot} 1 prompt={len(ids)} reused={own} read_ms=5.0 wait_ms=1.0", flush=True)
+    for t in REPLY:
         print(f"BT {slot} {t}", flush=True)
     print(f"BDONE {slot} {len(REPLY)} stop 1.0", flush=True)
     busy.discard(slot)
@@ -119,11 +112,9 @@ for line in sys.stdin:
         time.sleep(1.0)          # the window: the BPLACE answer is late (see above)
     note(f"BGEN {slot} {len(ids)} late={int(n == 1)}")
     print(f"BPLACE {slot} new none", flush=True)
-    print(f"BQ {slot} 0", flush=True)
-    print(f"T {reply[0]}", flush=True)
-    print(f"DONE {len(reply)} {len(ids)} 5.0 1.0 length 0 0 0", flush=True)
-    print(f"BADM {slot} 1", flush=True)
-    for t in reply[1:]:
+    print(f"BQ {slot} 1", flush=True)
+    print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=5.0 wait_ms=1.0", flush=True)
+    for t in reply:
         print(f"BT {slot} {t}", flush=True)
     print(f"BDONE {slot} {len(reply)} stop 1.0", flush=True)
     busy.discard(slot)
@@ -208,7 +199,7 @@ class LateBplace(unittest.TestCase):
     consumer has left - the driver suspended on a heartbeat yield in _control, phase "admit", the row still
     unknown.  The finally's _drain_control consumes the BPLACE line, so the booking rides the line whatever
     reads it: the drain books the placement (live["slot"], the claim), the recovery hands the row to the
-    finally, the BADM-1 path rides _release_slot_when_done, whose wait collects the orphan's slot lines to
+    finally, the queued phase rides _release_slot_when_done, whose wait collects the orphan's slot lines to
     its BDONE - and the next request the engine places on that slot answers with its own tokens, never the
     orphan's (the silent-corruption cascade the base's pre-send drain never allowed)."""
 

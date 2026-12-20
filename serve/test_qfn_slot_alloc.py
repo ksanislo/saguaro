@@ -47,7 +47,7 @@ def driver(batch=4):
 
 
 def run_control(e, lines, conv=None, live=None):
-    """Feed `lines` through _control to its return (the tail BQ <s> 1 / BADM <s> 1) and hand back
+    """Feed `lines` through _control to its return (the tail BQ <s> 1) and hand back
     (ctl_result, _bplace, tokens).  Every `lines` must end on a line that returns - without one _control keeps
     reading and the bounded drain below gives up rather than spin."""
     for ln in lines:
@@ -64,7 +64,7 @@ def run_control(e, lines, conv=None, live=None):
         except StopIteration:
             break
     else:
-        raise AssertionError("_control never returned: `lines` needs a BQ <s> 1 / BADM <s> 1 tail")
+        raise AssertionError("_control never returned: `lines` needs a BQ <s> 1 tail")
     return e._ctl_result, e._bplace, tokens
 
 
@@ -152,10 +152,10 @@ class TheDrainBooksWhatControlReads(unittest.TestCase):
         live = {"slot": None, "state": "reading"}
         e._adm_conv, e._adm_live = 7, live
         e._bplace = None
-        for ln in ["BPLACE 2 continue slot conv=7", "BQ 2 1", "BADM 2 1"]:
+        for ln in ["BPLACE 2 continue slot conv=7", "BQ 2 1"]:
             e.lines.put(ln)
-        line = e._drain_control("BADM")
-        self.assertTrue(line and line.startswith("BADM "), line)
+        line = e._drain_control("BQ")
+        self.assertTrue(line and line.startswith("BQ "), line)
         self.assertEqual(e._bplace, {"slot": 2, "mode": "continue", "tier": "slot", "conv": 7})
         self.assertEqual(live["slot"], 2)                      # the finally's recovery finds the row here
         self.assertEqual((live["mode"], live["tier"]), ("continue", "slot"))   # ...and the turn record's mode/tier
@@ -170,10 +170,10 @@ class TheDrainBooksWhatControlReads(unittest.TestCase):
         live = {"slot": None, "state": "reading"}
         e._adm_conv, e._adm_live = 7, live
         e._bplace = None
-        for ln in ["BPLACE oops", "BADM 0 1"]:
+        for ln in ["BPLACE oops", "BQ 0 1"]:
             e.lines.put(ln)
-        line = e._drain_control("BADM")
-        self.assertTrue(line and line.startswith("BADM "), line)
+        line = e._drain_control("BQ")
+        self.assertTrue(line and line.startswith("BQ "), line)
         self.assertIsNone(e._bplace)                           # not a placement: nothing is booked
         self.assertIsNone(live["slot"])
         self.assertFalse(any(e.slot_busy))

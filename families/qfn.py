@@ -191,9 +191,11 @@ PASCAL_ENV_QUANT = {"gsq-iq3_s": {"SAGUARO_DENSE_F32": "1"}}
 # and none of it fires without stages (batch_read.hpp:97: SLOT_ADMIT "not on the pipelined slot groups ... on a
 # layer split"; piped_mtp needs !stages.empty(), generate.cpp:5977; SHORT_READS only where multi_gpu,
 # generate.cpp:9148).  Values are the live configs' own; BATCH_READS_OVERTAKE and PARK_STAGING_MIB are read
-# nowhere and stay out.
+# nowhere and stay out; SAGUARO_SLOT_ADMIT stays out too (PLAN-takeover-dead-code item 3: the switch is gone
+# with the main context's admission - the engine reports a 0 as gone at load, generate.cpp:16708 - and the
+# reads run into their slots whatever it says).
 SPLIT_ENV = {"SAGUARO_STAGE_SERVE": "1", "SAGUARO_PARALLEL_LOAD": "1", "SAGUARO_P2P_HANDOFF": "1",
-             "SAGUARO_SLOT_ADMIT": "1", "SAGUARO_SLOT_ADMIT_CHUNK": "4096", "SAGUARO_SLOT_ADMIT_MULTI": "1",
+             "SAGUARO_SLOT_ADMIT_CHUNK": "4096", "SAGUARO_SLOT_ADMIT_MULTI": "1",
              "SAGUARO_READ_YIELD": "1", "SAGUARO_READ_YIELD_CHUNK": "4096", "SAGUARO_BATCH_READS": "1",
              "SAGUARO_BATCH_READS_MAX": "8", "SAGUARO_BATCH_READS_FAST": "512",
              "SAGUARO_BATCH_READS_FAST_SHRINK": "512", "SAGUARO_BATCH_READS_DECODE_WINDOWS": "0",

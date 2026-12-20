@@ -179,7 +179,6 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "strata/program/read_stop.hpp"   // layer-pause-reuse-zero: a stopped slot read keeps every token it read
 #include "strata/program/batch_gate.hpp"
 #include "strata/program/slot_persist.hpp"
-#include "strata/program/slot_takeover.hpp"   // PLAN-slot-takeover-stall: the takeover's take-in budget + grow target
 #include "strata/program/session_opts.hpp"
 #include "strata/program/stage_cores.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -15243,9 +15242,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (const char* v = std::getenv("SAGUARO_SLOT_ADMIT"); v != nullptr && std::atoi(v) == 0)
                 std::fprintf(stderr, "saguaro batch: SAGUARO_SLOT_ADMIT=0 is gone with the main context's admission: "
                                      "prompts are read into their slots\n");
-            if (strata::kernels::cvec().loaded())
-                std::fprintf(stderr, "saguaro batch: the control vector stays on for the slots' requests (a request's "
-                                     "cvec=0 is read on a GEN 1 measurement line only)\n");
             strata::program::ConcurrentReadSetup cs;
             auto env_on = [](const char* k) {
                 const char* x = std::getenv(k);
@@ -15968,6 +15964,18 @@ vs.d_skip_usage = gs.d_skip_usage;
             int rank = strata::spec::kRankDefault;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        // PLAN-slot-cvec-honour (review F1): the slot running a request that asked for the exact answer
+        // (cvec=0) on a vector-loaded engine.  The control vector is one device flag every forward reads,
+        // so that request's read and decode run with the flag off and no other request's forward beside it:
+        // adm_decide reserves it on a quiet engine, adm_read turns the flag off for its read, and every
+        // ending of the request (slot_end, a cancelled or failed read, a refused admission) turns it back
+        // on through cvec_release.  -1: no such request runs.
+        int cvec_off_b = -1;
+        auto cvec_release = [&](int b) {
+            if (b != cvec_off_b) return;
+            cvec_off_b = -1;
+            strata::kernels::cvec_set_enabled(true);   // (a no-op without a loaded vector or with it already on)
+        };
         // p3-evict-conversations (MEM-7's ranks (1)/(3)/(6), D-002's recency split, D-027): the conversations'
         // evictables the three reclamation paths decide through - the ranks and the recent_s split read from the
         // compiled give-way table (evict_conversations.hpp), never retyped.  The release actions stay where they
@@ -16284,41 +16292,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             in_lines.pop_front();
             return true;
         };
-        // ---- PLAN-slot-takeover-stall: a BGEN request's handoff into its batch slot, off the serve thread
-        // (SAGUARO_SLOT_TAKEOVER).  The save (the solo sessions -> host images) ran on the serve thread with the
-        // batch windows stopped for it (the 12-07 stall's "slot 4 takes 97054 tokens (copied in 2109.7 ms)");
-        // the restore (the images -> the slot's sessions) rides one worker thread per budget slot while the
-        // windows keep running, and the slot joins the batch - drafted if it drafts, active, its BADM - when
-        // its restore lands.  The queue is the burst's budget (plan item (c)): conversations returning after a
-        // restart take their slots one take-in at a time (SAGUARO_SLOT_TAKEOVER_BUDGET, default 1) instead of
-        // serialising the whole batch.  The job's images are plain host memory the worker reads and the slot's
-        // sessions it writes; the slot is marked reading meanwhile, so no window pads it and no settle, park or
-        // reclaim fits it until it lands.
-        struct TakeoverJob {
-            int slot = -1;
-            std::vector<int32_t> ids;
-            std::vector<ConvCheckpoint> cks;                 // per stage: the running state saved from the solo sessions
-            std::vector<strata::core::ConversationKv> kvs;   // per stage, QSA-state-major: the K/V images
-            size_t qsa_stride = 0;                           // the save side's qsa_alloc (the kvs' per-stage count)
-            strata::core::ConversationKv mtp_kv;             // batch_mtp: the solo drafter's K/V
-            std::string err;
-            std::string note;                                // the landing line's extra (what the fit/pre-grow did)
-            std::atomic<int> state{0};                       // 0 queued, 1 running, 2 landed, 3 failed
-            std::thread th;
-            Clock::time_point t0{};
-        };
-        std::vector<std::unique_ptr<TakeoverJob>> takeover_queue;   // the burst's waiting take-ins (FIFO)
-        std::vector<std::unique_ptr<TakeoverJob>> takeover_busy;    // the ones their worker runs (up to the budget)
-        std::atomic<bool> takeover_wake{false};   // a worker landed or a job was queued: the idle waits wake
-        const int takeover_budget = strata::program::slot_takeover::budget_from_env_text(
-            std::getenv("SAGUARO_SLOT_TAKEOVER_BUDGET"));
-        // a queued job holds its saved images until its restore lands: past the cap a handoff runs the serial
-        // copy instead of queueing (slot_takeover.hpp's rule; the burst's memory stays bounded)
-        // (PLAN-p3-delete-solo-session: the handoff that queued jobs - the old way's admission - is gone; the cap
-        //  is still read so the setting stays known; the takeover machinery left is a follow-up's to delete)
-        [[maybe_unused]] const int takeover_queue_cap = strata::program::slot_takeover::queue_cap_from_env_text(
-            std::getenv("SAGUARO_SLOT_TAKEOVER_QUEUE"));
-        auto takeover_pending = [&] { return !takeover_queue.empty() || !takeover_busy.empty(); };
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
         // the main sessions and the slot sessions of a stage live on the same device and are carved alike, so
         // a slot copy can go device to device (the same bytes into the same places as the checkpoint/K-V image
@@ -16405,19 +16378,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             return r;
         };
-        // ---- PLAN-slot-takeover-stall: SAGUARO_SLOT_TAKEOVER - the handoff of a finished prompt read into its
-        // --batch slot ran whole on the serve thread with the batch windows stopped for it (the 12-07 stall: a
-        // 97K read's slot took ~4 s - the slot's pinned host copy grown in steps while the read ran, the cards'
-        // expert caches giving one card at a time, the solo -> slot copy).  With the switch on the host copies
-        // grow in the background while the read runs (the read knows the final size), the cards give in
-        // parallel, and the copy into the slot rides a worker thread while the windows keep running - the slot
-        // joining the batch when its copy lands.  The same bytes are pinned, given and copied, only earlier and
-        // off the batch thread; the manager's card script (scratch/slot-takeover/run.sh) measures the gap before
-        // and after, and the switch stays OFF until that passes (the plan: default ON only if exact).
-        static const bool slot_takeover_on = [] {
-            const char* v = std::getenv("SAGUARO_SLOT_TAKEOVER");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
         // ---- SAGUARO_ELASTIC_SLOTS_GIVE: per card, the expert cache gives the slot budget whole chunks from the slots
         // just below its prompt loan when the slots need them, and takes them back when the slots let them go (kvg_ensure
         // and kvg_trim, for one stage's cache, its layers and its own residency table).  Only on a quiet card: no window
@@ -16433,7 +16393,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::string gpath;   // (SAGUARO_DEBUG_SLOT_GUARD) this give-way's name: the region's owner tag
         };
         std::vector<Give> gv;
-        // paul-kv-giveway-164k: the ROUTINE give's floor (a settle, a free-to-driver, the takeover's parallel give).
+        // paul-kv-giveway-164k: the ROUTINE give's floor (a settle, a free-to-driver).
         // An admission or a decoding slot's grow gives to the working minimum instead (floor 0: every evicted expert
         // computes from the RAM tier - slower, never refused; RULE-context-wins-over-caches: a refusal or a truncated
         // answer because a cache would not yield is a bug - Paul's P40 12-15: the 128-slot floor is what left a
@@ -16917,25 +16877,19 @@ vs.d_skip_usage = gs.d_skip_usage;
         });
         strata::program::vlen_loan::VisionLoan vloan(vbroker);
         // card k's cache gives its budget at least `need` chunks (fewer when it is at its floor); the card is quiet.
-        // PLAN-slot-takeover-stall (a): the body is split from the apply so several cards' bodies can run at once
-        // (give_parallel, one thread per card, after ONE apply_pending on the serve thread): `deferred` collects the
-        // evicted experts' prefetches instead of issuing them (the expert source recycles the buffers it hands out,
-        // one thread at a time - the serve thread issues them after the join); null: issued here, as every serial
-        // give did.  What the bodies share is per card only: their own cache, VMM range, residency rows and budget;
-        // the pending-swap apply and the prefetches are the two shared pieces, and both stay on the serve thread.
-        auto give_body = [&](size_t k, int64_t need, std::vector<int32_t>* deferred, int64_t floor) -> int64_t {
+        auto give_body = [&](size_t k, int64_t need, int64_t floor) -> int64_t {
             // p3-evict-experts: the body is strata::program::ExpertVramEvictable::give_chunks - this same mechanism
             // moved out of main() (the evictable(k) above wires it to this card's live state); the card's OnDevice
             // and the quiet device_sync stay here, as they were, and the give's lines are the class's, byte for byte.
             const strata::core::OnDevice on(gv[k].dev);
-            return evictable(k).give_chunks(need, deferred, floor);
+            return evictable(k).give_chunks(need, nullptr, floor);
         };
         // card k's cache gives its budget at least `need` chunks (fewer when it is at `floor`: the routine give stops
         // at give_floor, an admission or a decoding slot's grow to the working minimum 0 - paul-kv-giveway-164k).
         // The card is quiet.
         auto give = [&](size_t k, int64_t need, int64_t floor) -> int64_t {
             apply_pending(true);   // a swap still copying could write a slot given up here
-            return give_body(k, need, nullptr, floor);
+            return give_body(k, need, floor);
         };
         // Memory for the slots comes from VRAM nobody uses before an idle conversation rests or an expert leaves: a card
         // that holds all its experts can have gigabytes free.  What stays free: the reserve, 1 GiB for what is allocated
@@ -16997,51 +16951,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             u.resting = false;
             return true;
-        };
-        // PLAN-slot-takeover-stall (a): the cards' elastic gives in parallel (SAGUARO_SLOT_TAKEOVER), one thread
-        // per card - the 12-07 11:40 log ran them card by card on the serve thread (0.3-0.6 s each, ~1.5-2 s for
-        // four).  Called from the admission's fit for the slot it is fitting: each card that is short of budget
-        // chunks for its target gives its own cache's room, the cards' own state only (their cache, VMM range,
-        // residency rows, budget); the two shared pieces stay on this thread - one apply_pending before the
-        // threads (a swap still copying could write a slot given up here) and the evicted experts' prefetches
-        // after the join.  An over-give self-corrects (the settle takes the surplus back); an under-give costs
-        // nothing: the serial slot_fit that follows gives what is still short, as today.  The debug guard's
-        // crossing check is per handout and this runs beside no window: it keeps the serial path.
-        auto give_parallel = [&](int b, int64_t need_cells) {
-            if (!give_on || gv.size() < 2 || strata::core::slot_give_guard_on()) return;
-            const int64_t target = strata::core::slot_grow_target(need_cells, eslot_step, o.max_context);
-            std::vector<std::pair<size_t, int64_t>> needs;
-            for (size_t k = 0; k < gv.size() && k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& u = *bslot_ss[k][(size_t) b];
-                if (u.slot_cells < 0) continue;   // host copies only: no VRAM budget to give
-                const int64_t hc = strata::core::session_host_backed_cells(u);
-                if (need_cells <= u.slot_cells && (hc < 0 || need_cells <= hc)) continue;   // already backed
-                int64_t fr = 0;
-                strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
-                (void) fresh_room(k, strata::core::session_slot_need(u, target) - fr);
-                do {
-                    strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
-                } while (strata::core::session_slot_need(u, target) > fr && rest_one(k, b));
-                const int64_t need = strata::core::session_slot_need(u, target) - fr;
-                if (need > 0 && gv[k].lo > give_floor) needs.push_back({k, need});
-            }
-            if (needs.size() < 2) return;   // none, or one card: the serial slot_fit gives it
-            apply_pending(true);
-            std::vector<std::vector<int32_t>> deferred(needs.size());
-            std::vector<int64_t> given(needs.size(), 0);
-            std::vector<std::thread> th;
-            th.reserve(needs.size());
-            for (size_t t = 0; t < needs.size(); ++t)
-                th.emplace_back([&, t] { given[t] = give_body(needs[t].first, needs[t].second, &deferred[t], give_floor); });
-            for (auto& x : th) x.join();
-            int64_t total = 0;
-            for (size_t t = 0; t < needs.size(); ++t) {
-                total += given[t];
-                for (const int32_t i : deferred[t])
-                    srcp->prefetch((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
-            }
-            std::fprintf(stderr, "saguaro batch: SAGUARO_SLOT_TAKEOVER: slot %d's %zu cards' expert caches gave "
-                                 "%lld chunks in parallel\n", b, needs.size(), (long long) total);
         };
         // card k's cache takes up to `n` free budget chunks back and refills the slots they complete with its layers'
         // hottest experts the card does not hold; the card is quiet and nothing of its cache is lent
@@ -18254,9 +18163,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const strata::core::OnDevice on_k(eslot_dev(k));
                 if (strata::core::device_sync() != cudaSuccess) { e = "elastic slots: device sync failed"; return false; }
             }
-            // PLAN-slot-takeover-stall (a): the cards' gives in parallel before the serial fit (SAGUARO_SLOT_TAKEOVER):
-            // the fit that follows then finds the budget fed and gives nothing (or only what a card still lacks).
-            if (slot_takeover_on) give_parallel(b, upto + 1);
             // p3-grow-path step 2 (PLAN item 2): the admission runs through the claim book and the give-way
             // Broker.  The conversation is claimed (MEM-6: min(max_context, prompt + min(max_new,
             // answer_reserve))), then the Broker is grown for the claim's bytes per card AND host (F2) - it
@@ -18511,6 +18417,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::fprintf(stderr, "saguaro batch: slot %d: its logit_bias applied to %llu rows\n", b,
                                  (unsigned long long) rows);
             }
+            // PLAN-slot-cvec-honour: every ending of a slot (the BDONE and the refusals' lines below) is also the
+            // reserved request's last forward - the vector goes back on for the next request (cvec_set_enabled
+            // syncs the cards first, so a window still landing is waited for).
+            cvec_release(b);
             // p3-evict-conversations: the slot's turn ends here - the stamp the recent_s rank split reads (MEM-7's
             // idle_vram_old / idle_vram_recent: a turn that ended more than config::kRecentS ago is the old one).
             // Every ending notes it, kept slot or not: a kept slot's conversation is the cache's next candidate.
@@ -20197,216 +20107,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             return ok;
         };
         slot_drop_save = [&](int b, const char* why) { persist_slot(b, false, {}, false, why); };
-        // ---- PLAN-slot-takeover-stall: the two halves of a handoff and the serve loop's beat that lands them.
-        // The save half runs on the serve thread with the device drained stage by stage (the syncs are the ones
-        // copy_to_slot took before each stage's save): the solo sessions' running states and K/V go into the
-        // job's host images.  Nothing else writes the solo sessions until the next request's handler runs (the
-        // loop takes lines in order), and a queued job's save is already done when its request's handler
-        // returned - the images are plain host memory the worker reads at its leisure.
-        [[maybe_unused]] auto takeover_save = [&](int b, const std::vector<int32_t>& ids, TakeoverJob& j, std::string& e) -> bool {
-            j.slot = b;
-            j.ids = ids;
-            j.t0 = Clock::now();
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
-                const strata::core::OnDevice on_k(eslot_dev(k));
-                if (strata::core::device_sync() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
-                if (k == 0) j.qsa_stride = (size_t) from.qsa_alloc;   // the sessions are carved alike (as copy_to_slot assumes)
-                ConvCheckpoint ck;
-                ck.ids = ids;
-                if (!strata::core::conversation_checkpoint_save(ck, from, g, e)) return false;
-                j.cks.push_back(std::move(ck));
-                for (int64_t q = 0; q < from.qsa_alloc; ++q) {
-                    strata::core::ConversationKv img;
-                    if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + q], g,
-                                                            (int64_t) ids.size(), true, e))
-                        return false;
-                    j.kvs.push_back(std::move(img));
-                }
-            }
-            if (batch_mtp) {
-                const strata::core::OnDevice on_mtp(mtp.device());
-                std::string e2;
-                if (!mtp.idle(e2)) { e = e2; return false; }
-                if (!mtp_pass_idle(e2)) { e = e2; return false; }
-                if (!strata::core::conversation_kv_save(j.mtp_kv, mtp.kv_state(), draft_geometry,
-                                                        (int64_t) ids.size(), false, e))
-                    return false;
-            }
-            return true;
-        };
-        // The restore half: the job's images into the slot's sessions - the worker thread's body (under its
-        // ConvSyncScope with the empty list: the syncs inside wait on this thread's copy streams only - the
-        // slot is quiescent for it, reading, and its zero-fill and fit landed before the save ran) and the
-        // loop's end (no scope: the device is idle there, the syncs stay whole).  The same calls copy_to_slot
-        // made, in the same order, minus the syncs the drained device made free.
-        auto takeover_restore = [&](TakeoverJob& j) -> bool {
-            const int64_t upto = (int64_t) j.ids.size();
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                strata::core::SessionState& to = *bslot_ss[k][(size_t) j.slot];
-                const strata::core::OnDevice on_k(eslot_dev(k));
-                if (!strata::core::conversation_checkpoint_restore(j.cks[k], to, g, j.err)) return false;
-                for (size_t q = 0; q < j.qsa_stride && q < (size_t) to.qsa_alloc; ++q) {
-                    if (!strata::core::conversation_kv_restore(j.kvs[k * j.qsa_stride + q],
-                            to.qsa_states[to.qsa_ord0 + (int64_t) q], g, upto, true, j.err))
-                        return false;
-                }
-            }
-            if (batch_mtp) {
-                const strata::core::OnDevice on_mtp(slot_mtp[(size_t) j.slot]->device());
-                std::string e;
-                if (!slot_mtp[(size_t) j.slot]->idle(e) || !mtp_pass_idle(e) ||
-                    !strata::core::conversation_kv_restore(j.mtp_kv, slot_mtp[(size_t) j.slot]->kv_state(),
-                                                            draft_geometry, upto, false, j.err))
-                    return false;
-                slot_mtp[(size_t) j.slot]->set_prompt_len(upto);
-            }
-            // The residency refreshes the restores queued ride this thread's private streams (one per device,
-            // stream-ordered after the pool copies they follow): wait for them here, per device, before the
-            // slot can go active and a window read the rings - the serial path's device syncs after each
-            // stage's copy did exactly this wait (whole-device; these are the streams' own).
-            for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                const strata::core::OnDevice on_k(eslot_dev(k));
-                if (strata::core::conversation_detail::copy_stream_done() != cudaSuccess) {
-                    j.err = "the restore's copy stream failed";
-                    return false;
-                }
-            }
-            if (batch_mtp) {
-                const strata::core::OnDevice on_mtp(slot_mtp[(size_t) j.slot]->device());
-                if (strata::core::conversation_detail::copy_stream_done() != cudaSuccess) {
-                    j.err = "the restore's copy stream failed";
-                    return false;
-                }
-            }
-            return true;
-        };
-        // A landed take-in: the slot joins the batch - its drafter's first proposal (the slot's K/V is in place
-        // now), active, its BADM.  A failed restore leaves the slot as it was found (nothing active, nothing
-        // kept) and answers BADM 0, as the serial path's failed copy does - the request's DONE already carried
-        // its first token; the server reads the 0 and the request is done.  false: the drafter's admission
-        // failed, as the serial path's does (the engine ends).
-        auto takeover_land = [&](TakeoverJob& j) -> bool {
-            const int b = j.slot;
-            BSlot& sl = bs[(size_t) b];
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - j.t0).count();
-            if (j.state.load(std::memory_order_acquire) != 2) {
-                std::fprintf(stderr, "saguaro serve: batch admission failed: %s\n", j.err.c_str());
-                sl = BSlot{};
-                sl.cached = false;
-                strata::platform::protocol_printf("BADM %d 0\n", b);
-                return true;
-            }
-            if (batch_mtp) {
-                std::string e;
-                if (!slot_mtp[(size_t) b]->draft_first(1, ver.final_R_all(), sl.x, sl.p - 1, sl.draft.data(), e,
-                                                       nullptr, 0.0f, &sl.n_draft)) {
-                    std::fprintf(stderr, "saguaro batch: MTP admission for slot %d failed: %s\n", b, e.c_str());
-                    return false;
-                }
-                sl.draft_ready = true;
-            }
-            sl.reading = false;
-            // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
-            stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
-            sl.active = true;
-            std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens (copied in %.1f ms, the restore on its "
-                                 "own thread)%s\n", b, (long long) j.ids.size(), ms, j.note.c_str());
-            std::fflush(stderr);
-            strata::platform::protocol_printf("BADM %d 1\n", b);
-            return true;
-        };
-        // The serve loop's takeover beat (every pass, and at the loop's end): land the workers that are done
-        // (join, then the landing above), start the queued take-ins up to the budget (one worker each - the
-        // burst's budget, plan item (c)), and at the end finish whatever is left: join the running, then the
-        // queued ones' restores on this thread - so no handoff rides a thread past the loop.  false: a landing
-        // failed the way the serial path's MTP admission failure does.
-        auto takeover_tick = [&](bool ending) -> bool {
-            // (this pass acts on whatever woke us: a worker landing or a job queued DURING the pass sets the flag
-            // again, and the next wait sees it - clearing here instead of at the end keeps the idle waits from
-            // spinning on a queued job the budget cannot start yet)
-            takeover_wake.store(false, std::memory_order_release);
-            auto launch = [&](std::unique_ptr<TakeoverJob>& j) {
-                j->state.store(1, std::memory_order_release);
-                j->th = std::thread([&, jp = j.get()] {
-                    bool ok = false;
-#if !defined(_WIN32)
-                    // (as the concurrent reader's threads: to the aux set while the pool places threads, else off
-                    // the host thread's core - the restore's host copies do not share the pump's core)
-                    strata::aux_cpus::pin_current_thread();
-                    if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
-#endif
-                    {
-                        // the restore's syncs wait on this thread's copy streams only (the slot is quiescent
-                        // for it): the empty stream list is all there is to wait for
-                        ConvStreams streams;
-                        ConvSyncScope scope(true, &streams);
-                        try {
-                            ok = takeover_restore(*jp);
-                        } catch (const std::exception& x) {
-                            jp->err = std::string("the slot restore failed: ") + x.what();
-                            ok = false;
-                        } catch (...) {
-                            jp->err = "the slot restore failed";
-                            ok = false;
-                        }
-                    }
-                    jp->state.store(ok ? 2 : 3, std::memory_order_release);
-                    takeover_wake.store(true, std::memory_order_release);
-                    { std::lock_guard<std::mutex> lk(in_mu); }   // (the idle waits may be waiting on in_cv)
-                    in_cv.notify_all();
-                });
-            };
-            for (auto it = takeover_busy.begin(); it != takeover_busy.end();) {
-                TakeoverJob& j = **it;
-                if (j.state.load(std::memory_order_acquire) == 1 && !ending) { ++it; continue; }
-                if (j.th.joinable()) j.th.join();
-                const bool ok = takeover_land(j);
-                it = takeover_busy.erase(it);
-                if (!ok) return false;
-            }
-            // the burst's budget (the pure policy, slot_takeover.hpp): as many queued take-ins as the
-            // budget's room start now, the rest wait for a worker to land.  Never at the loop's end
-            // (ending): the block below runs every queued job on this thread and lands it, so no worker
-            // outlives the tick - a launched job would ride past the exit save and teardown, its BADM
-            // never answered (the guard would join it only after VramLive::stop and the exit save ran).
-            if (!ending) {
-                for (int s = strata::program::slot_takeover::take_ins_to_start((int) takeover_queue.size(),
-                                                                               (int) takeover_busy.size(),
-                                                                               takeover_budget);
-                     s > 0; --s) {
-                    takeover_busy.push_back(std::move(takeover_queue.front()));
-                    takeover_queue.erase(takeover_queue.begin());
-                    launch(takeover_busy.back());
-                }
-            }
-            if (ending) {   // the loop's end: the queued ones' restores run here (the device is idle, no worker)
-                while (!takeover_queue.empty()) {
-                    TakeoverJob& j = *takeover_queue.front();
-                    j.state.store(1, std::memory_order_release);
-                    const bool ok = takeover_restore(j);
-                    j.state.store(ok ? 2 : 3, std::memory_order_release);
-                    const bool landed = takeover_land(j);
-                    takeover_queue.erase(takeover_queue.begin());
-                    if (!landed) return false;
-                }
-            }
-            return true;
-        };
-        // The job vectors' destructor guard: a `return 1` on an error path ends the engine with a take-in maybe
-        // still riding a worker - the workers are joined here, before the vectors they point into are destroyed
-        // (the queued jobs' restores are dropped: the engine is ending, their slots never joined).  On the
-        // loop's normal end the teardown's takeover_tick(true) has joined everything and this is a no-op.
-        struct TakeoverGuard {
-            std::vector<std::unique_ptr<TakeoverJob>>* queue;
-            std::vector<std::unique_ptr<TakeoverJob>>* busy;
-            ~TakeoverGuard() {
-                for (auto& j : *busy)
-                    if (j->th.joinable()) j->th.join();
-                busy->clear();
-                queue->clear();
-            }
-        } takeover_guard{&takeover_queue, &takeover_busy};
         if (!o.session_dir.empty() && o.session_dir_gib == 0) {
             // --session-dir-gib 0: off - the folder is not opened, nothing is written at turns, evictions or exit
             std::fprintf(stderr, "saguaro serve: session saves off (--session-dir-gib 0): conversations live in RAM "
@@ -20885,6 +20585,16 @@ vs.d_skip_usage = gs.d_skip_usage;
         size_t cy_held_n = 0;                // reads held at a piece boundary (cy_held, below)
         bool cy_yielded = false;             // the last run of reads ended by yielding
         int cy_served = 0;                   // old-way lines served since the held reads last went on
+        // PLAN-slot-cvec-honour (review F1): what a cvec=0 request's reservation needs - the engine with no
+        // forward to corrupt and none queued to start: no slot decoding, reading, queued or paused, no
+        // admission run or held read under way, no window, group or adaptive thread in flight.
+        auto cvec_quiet = [&] {
+            if (cvec_off_b >= 0 || adm_active || in_prompt_read || cy_held_n > 0 || pipe_inflight()) return false;
+            for (size_t i = 0; i < bs.size(); ++i)
+                if (bs[i].active || bs[i].reading || adm_queued[i] || adm_paused[i] ||
+                    adm_reading == (int) i || adm_stop_of[i] != nullptr) return false;
+            return true;
+        };
         // p3-grow-path: conv_park - the Broker's release action for the conversations' ranks (3) idle_vram_old
         // and (6) idle_vram_recent: park the coldest releasable conversation of ONE bucket of ONE card through
         // the park path vram_reclaim already runs (the write-before-drop rule, LIFE-11 - persist_slot first;
@@ -20974,6 +20684,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             // (a bad id or value, a duplicate, or more entries than the vocabulary): the BGEN is refused with it, never admitted
             std::vector<float> bias;
             std::string bias_err;
+            // PLAN-slot-cvec-honour (review F1): the request's control vector state (the cvec=0|1 key),
+            // normalized at the parse: an engine without a loaded vector reads every request as on (the
+            // state its conversations were all read with), as the main path's want_cvec does; a loaded
+            // one keeps the request's 0, which adm_decide reserves the engine for.
+            bool cvec = true;
             // BGENI: the embeddings file's path (the first token without an '=' after the keys, as GENI takes it)
             // and #2228's per-picture keys from the server, in prompt order (a picture is its key and its grid)
             std::string emb;
@@ -21015,6 +20730,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (want_bias && !strata::core::parse_slot_logit_bias(val, (int) n_vocab, r.bias, r.bias_err) && r.bias_err.empty())
                         r.bias_err = "invalid logit_bias";
                 }
+                // PLAN-slot-cvec-honour (review F1): cvec=0|1 - the request's control vector state, normalized
+                // here (an engine without a loaded vector reads every request as on, as the main path's
+                // want_cvec does); a 0 on a loaded one reserves the engine at adm_decide.
+                else if (key == "cvec") r.cvec = !strata::kernels::cvec().loaded() || std::atoi(val) != 0;
                 else if (key == "ckpt") r.ckpt = std::atoi(val) != 0;
                 else if (key == "cont") { if (std::atoi(val) != 0) r.ckpt = false; }   // (no checkpoint: see req_cont)
                 else if (key == "rank") {   // P5 item 4 (SCHED-4): the request's rank 0-9, for the slot's decode
@@ -21217,9 +20936,23 @@ vs.d_skip_usage = gs.d_skip_usage;
             // line, a logit_bias its parse refused - batch-logit-bias) is answered BQ <slot> 0 and refused on the control
             // lines (ERR BGEN: - the driver waits for a slot and tries again, #1994; ERR logit_bias: <reason> - a 400).  A picture conversation decoding
             // under SAGUARO_PICTURE_SERIAL holds a text read in adm_run (it waits there), not here.
-            const bool direct = adm_parse(l, r) && r.bias_err.empty() && r.slot >= 0 && r.slot < (int) bs.size() &&
+            const bool direct0 = adm_parse(l, r) && r.bias_err.empty() && r.slot >= 0 && r.slot < (int) bs.size() &&
                                 !bs[(size_t) r.slot].active && !adm_queued[(size_t) r.slot] && !adm_paused[(size_t) r.slot] && adm_reading != r.slot && adm_stop_of[(size_t) r.slot] == nullptr &&
                                 r.max_new >= 1 && !r.ids.empty();
+            // PLAN-slot-cvec-honour (review F1): a request that asked for the exact answer (cvec=0) on a
+            // vector-loaded engine runs alone - the control vector is one device flag every forward reads,
+            // so its read and its decode need the flag off and no other request's forward beside it.  The
+            // reservation takes the engine only while it is quiet; otherwise the BGEN is refused (BQ 0 -
+            // the driver waits for a slot and tries again, #1994), and while one runs every BGEN is refused.
+            bool direct = direct0;
+            if (direct0 && strata::kernels::cvec().loaded() && (cvec_off_b >= 0 || !r.cvec)) {
+                direct = cvec_off_b < 0 && cvec_quiet();
+                if (direct) {
+                    cvec_off_b = r.slot;
+                    std::fprintf(stderr, "saguaro batch: slot %d: the request asked for the exact answer (cvec=0): the "
+                                         "control vector goes off for it alone - no other request runs beside it\n", r.slot);
+                }
+            }
             if (trace)
                 std::fprintf(stderr, "saguaro trace: BGEN %d: %s\n", r.slot, direct ? "read into its slot" : "refused (no such free slot)");
             if (direct) {
@@ -21605,7 +21338,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                               //  before this read - adm_prepare never cleared the slot's own flag, and a slot marked
                               //  for pictures is never matched by a text prompt again)
             sl.imgs.clear();
-            sl.cvec = cvec_cached;
+            sl.cvec = r.cvec;   // (PLAN-slot-cvec-honour: what the stopped read ran with - the request's own state, honest in the slot's cache)
             turn_slot[(size_t) b].reset();          // PLAN-p124a2: what the slot holds now is its file's next whole write
             turn_slot[(size_t) b].adopt_clear();
             if (ckpt_pool.on()) {                   // (a root/message/turn checkpoint above `kept` was not taken along)
@@ -21710,9 +21443,11 @@ vs.d_skip_usage = gs.d_skip_usage;
         // checkpoints), as the decision of admit_reuse.hpp - which OTHER slot holds the deepest start of this prompt.
         // `req` is never a candidate: what it holds is already its read's `resume`.  The guards are the request
         // path's: text only (a picture conversation's cells sit at other positions than their index), a kept state
-        // (#879: not one that ran when the poison dropped), read with this control vector, and never a slot that is
-        // decoding, being read, or holding a read that gave way there (that one goes on in place).
-        auto adm_deepest_slot = [&](const std::vector<int64_t>& ids, bool images, bool yarn_plain, int req) {
+        // (#879: not one that ran when the poison dropped), read with this request's control vector state
+        // (PLAN-slot-cvec-honour: `cvec` - a steered conversation is no source for an exact request, nor the
+        // reverse), and never a slot that is decoding, being read, or holding a read that gave way there (that
+        // one goes on in place).
+        auto adm_deepest_slot = [&](const std::vector<int64_t>& ids, bool images, bool yarn_plain, int req, bool cvec) {
             std::vector<strata::program::admit_reuse::Slot> vs;
             vs.reserve(bs.size());
             for (size_t i = 0; i < bs.size(); ++i) {
@@ -21720,7 +21455,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::program::admit_reuse::Slot v;
                 v.slot = (int) i;
                 v.usable = o.prompt_cache > 0 && !nan_flush && (int) i != req && s.cached && !s.active &&
-                           !s.reading && !s.partial && !s.tainted && !s.img && s.cvec == cvec_cached &&
+                           !s.reading && !s.partial && !s.tainted && !s.img && s.cvec == cvec &&
                            !adm_queued[i] && !adm_paused[i];
                 v.ids = &s.ids;
                 if (v.usable)
@@ -21752,18 +21487,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (p[(size_t) i] != (int32_t) r.ids[(size_t) i]) return 0;
                 return L;
             };
-            if (o.prompt_cache > 0 && !nan_flush && !sl.tainted && !sl.img && sl.cvec == cvec_cached) {
+            if (o.prompt_cache > 0 && !nan_flush && !sl.tainted && !sl.img && sl.cvec == r.cvec) {   // (PLAN-slot-cvec-honour: the request's own state)
                 if (sl.cached) held = std::max(held, pre(sl.ids));
                 for (const ConvCheckpoint& c : sl.checks)
                     if (c.imgs.empty()) held = std::max(held, pre(c.ids));
             }
             const int64_t n = (int64_t) r.ids.size();
             const bool yarn_adm = yarn_rows && n <= yarn_thr;
-            held = std::max(held, adm_deepest_slot(r.ids, false, yarn_adm, r.slot).tokens);
+            held = std::max(held, adm_deepest_slot(r.ids, false, yarn_adm, r.slot, r.cvec).tokens);
             if (o.prompt_cache > 0 && !nan_flush) {
                 const std::vector<int32_t> ids32(r.ids.begin(), r.ids.end());
-                held = std::max(held, conversations.best(ids32, {}, cvec_cached, yarn_adm, 0).tokens);
-                if (sdir) held = std::max(held, sdir->best_tokens(ids32, {}, cvec_cached));
+                held = std::max(held, conversations.best(ids32, {}, r.cvec, yarn_adm, 0).tokens);
+                if (sdir) held = std::max(held, sdir->best_tokens(ids32, {}, r.cvec));
             }
             return held;
         };
@@ -21805,19 +21540,21 @@ vs.d_skip_usage = gs.d_skip_usage;
         // the deepest saved copy that holds more than `held` tokens of `ids`.  The slots go on decoding while a session
         // file is read.  `imgs`: the request's pictures' keys - a picture conversation's copy matches by tokens AND
         // picture hashes (the main context's restore's own match), so a saved picture conversation comes back only
-        // for the same picture, and a text request's lookup is unchanged (its keys are empty).  false: a window failed
-        auto adm_saved = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, bool plain, int64_t held,
-                             SavedStart& out) -> bool {
+        // for the same picture, and a text request's lookup is unchanged (its keys are empty).  `cvec`: the
+        // request's control vector state (PLAN-slot-cvec-honour) - the saved copies are matched by it as the
+        // conversations are.  false: a window failed
+        auto adm_saved = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, bool plain, bool cvec,
+                             int64_t held, SavedStart& out) -> bool {
             if (o.prompt_cache <= 0 || nan_flush) return true;
             const std::vector<int64_t> ids64(ids.begin(), ids.end());
             if (sdir) {
                 for (auto& im : sdir->take_preloaded()) conversations.put(std::move(im), 0, park_clock(), true);
-                const int64_t beat = std::max(held, conversations.best(ids64, imgs, cvec_cached, plain, 0).tokens);
-                strata::core::FetchJobPtr job = sdir->take_fetch_job(ids, cvec_cached);
+                const int64_t beat = std::max(held, conversations.best(ids64, imgs, cvec, plain, 0).tokens);
+                strata::core::FetchJobPtr job = sdir->take_fetch_job(ids, cvec);
                 // (the reader pool's pre-read is a text request's - a picture request's file is found by the inline
                 //  fetch below, which matches its pictures' keys)
-                if (!job && sdir->best_tokens(ids, {}, cvec_cached) > beat && sdir->submit_fetch(ids, cvec_cached, beat))
-                    job = sdir->take_fetch_job(ids, cvec_cached);
+                if (!job && sdir->best_tokens(ids, {}, cvec) > beat && sdir->submit_fetch(ids, cvec, beat))
+                    job = sdir->take_fetch_job(ids, cvec);
                 bool in_ram = false;
                 if (job) {
                     while (!job->ready()) {
@@ -21829,7 +21566,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     out.tokens = job->tokens;
                     in_ram = job->in_ram;
                 }
-                if (!out.image) out.image = sdir->fetch(ids, imgs, cvec_cached, beat, out.tokens, &in_ram);
+                if (!out.image) out.image = sdir->fetch(ids, imgs, cvec, beat, out.tokens, &in_ram);
                 if (out.image && (out.tokens <= beat || out.image->paused())) {
                     if (in_ram) conversations.put(std::move(*out.image), 0, park_clock());   // (it has no file)
                     out.image.reset();
@@ -21843,7 +21580,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 out.tokens = 0;
             }
-            const auto m = conversations.best(ids64, imgs, cvec_cached, plain, 0);
+            const auto m = conversations.best(ids64, imgs, cvec, plain, 0);
             if (m.tokens <= held) return true;
             const strata::core::SavedConversation* p = conversations.find(m.serial);
             if (p == nullptr || (p->paused() && m.tokens > p->pause_pos)) return true;   // (cells past a pause are half written)
@@ -21982,7 +21719,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.turbo = j.r.turbo;
             sl.rank = j.r.rank;   // P5 item 4 (SCHED-4): the request's rank rides into its decode windows
             sl.t0 = Clock::now();
-            sl.cvec = cvec_cached;
+            sl.cvec = j.r.cvec;   // (PLAN-slot-cvec-honour: the state its read ran with - the request's own, not the global's)
             if (sl.lane) {
                 sl.lane_tail = true;
                 sl.lane_ids.assign(ids.begin(), ids.end());
@@ -22113,18 +21850,18 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             // P125v: which OTHER slot holds the deepest start of this prompt (adm_deepest_slot, admit_reuse.hpp)
             const bool yarn_adm = yarn_rows && n <= yarn_thr;   // SAGUARO_YARN_ELASTIC: it stays at plain RoPE
-            auto adm_source = [&](int req) { return adm_deepest_slot(j.r.ids, j.r.img, yarn_adm, req); };
+            auto adm_source = [&](int req) { return adm_deepest_slot(j.r.ids, j.r.img, yarn_adm, req, j.r.cvec); };
             const std::vector<int32_t> next(j.r.ids.begin(), j.r.ids.end());
             SavedStart saved;
             {
                 const auto t_sv = Clock::now();
                 int64_t held = adm_source(b).tokens;
-                if (!sl.tainted && !sl.img && sl.cvec == cvec_cached) {
+                if (!sl.tainted && !sl.img && sl.cvec == j.r.cvec) {   // (PLAN-slot-cvec-honour: the request's own state)
                     if (sl.cached && pre(sl.ids)) held = std::max(held, (int64_t) sl.ids.size());
                     for (const ConvCheckpoint& c : sl.checks)
                         if (c.imgs.empty() && pre(c.ids)) held = std::max(held, (int64_t) c.ids.size());
                 }
-                if (!adm_saved(next, j.imgs, yarn_adm, held, saved)) return AdmEnd::fatal;
+                if (!adm_saved(next, j.imgs, yarn_adm, j.r.cvec, held, saved)) return AdmEnd::fatal;
                 note("its saved conversation looked for", t_sv);
             }
             if (sdir || conversations.enabled()) {
@@ -22168,7 +21905,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
             }
-            if (o.prompt_cache > 0 && !nan_flush && !sl.tainted && !sl.img && sl.cvec == cvec_cached) {
+            if (o.prompt_cache > 0 && !nan_flush && !sl.tainted && !sl.img && sl.cvec == j.r.cvec) {   // (PLAN-slot-cvec-honour: the request's own state)
                 if (sl.cached && !fresh && pre(sl.ids)) j.resume = (int64_t) sl.ids.size();
                 // (SAGUARO_YARN_ELASTIC: one that stays plain skips a YaRN checkpoint below the slot's deepest)
                 const bool plain = yarn_adm;
@@ -22239,7 +21976,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // re-reads from 0 while its own slot holds its history is the signature of a rewritten history
             // (ref/diag-1529-1533.log, slot 4 at 15:32: 208,407 vs the slot's 208,038, resume 0, no line said why)
             if (n >= 50000 && o.prompt_cache > 0 && !j.src_copy && sl.cached && !sl.tainted && !sl.img &&
-                sl.cvec == cvec_cached)
+                sl.cvec == j.r.cvec)
                 strata::program::conv_cache::history_rewrite_note(
                     ("batch slot " + std::to_string(b)).c_str(), j.r.ids, sl.ids, j.resume);
             j.at = j.resume;
@@ -22376,6 +22113,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                              j.have_ck && (int64_t) j.turn_ck.ids.size() <= j.at ? &j.turn_ck : nullptr);
                 }
                 if (kept == 0) end_slot();
+                cvec_release(b);   // (PLAN-slot-cvec-honour: the reservation ends with the read - a no-op unless it was the reserved one)
                 std::fprintf(stderr, "saguaro batch: slot %d: %s at %lld of %lld tokens (%.0f ms read)%s\n", b, how,
                              (long long) j.at, (long long) j.n, j.read_ms,
                              kept > 0 ? (" (keeps " + std::to_string(kept) + " read: G10)").c_str() : "");
@@ -22749,6 +22487,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 return run(j.read_end);
             };
+            // PLAN-slot-cvec-honour: the reserved request's own read runs without the control vector - the flag
+            // every forward reads goes off here; cvec_release puts it back at every ending of the request.
+            if (b == cvec_off_b) strata::kernels::cvec_set_enabled(false);
             std::thread reader([&] {
                 adm_thread_cpus();
                 try {
@@ -22849,6 +22590,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                                  j.have_ck && (int64_t) j.turn_ck.ids.size() <= kept ? &j.turn_ck : nullptr);
                     }
                     if (kept == 0) end_slot();
+                    cvec_release(b);   // (PLAN-slot-cvec-honour: the stopped read's forwards have landed above; the vector goes back on)
                     std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)%s\n",
                                  b, j.read_ms,
                                  kept > 0 ? (" (keeps " + std::to_string(kept) + " read: G10)").c_str() : "");
@@ -22878,6 +22620,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         return AdmEnd::fatal;
                     }
                 }
+                cvec_release(b);   // (PLAN-slot-cvec-honour: the failed read's request is done; cvec_set_enabled's sync lands anything still in flight before the flag goes back on)
                 strata::platform::protocol_printf("BRE %d %s\n", b, read_err.c_str());
                 if (strata::core::read_failure_fatal(refusal, sick)) {
                     strata::platform::protocol_printf("ERR %s\n", read_err.c_str());
@@ -23007,6 +22750,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (fast_lane_max <= 0 || (grouped && !stage_serving) || stage_split_only) return false;
             AdmReq r;
             if (!adm_parse(l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || !r.bias_err.empty() || r.ids.empty()) return false;
+            // PLAN-slot-cvec-honour: a vector-off request (or any request while one runs) never takes the lane -
+            // its read must go through the admission's own toggle, alone on the engine.
+            if (strata::kernels::cvec().loaded() && (cvec_off_b >= 0 || !r.cvec)) return false;
             const int b = r.slot;
             BSlot& sl = bs[(size_t) b];
             const int64_t n = (int64_t) r.ids.size();
@@ -23026,7 +22772,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             int64_t resume = 0;
             bool from_this = false;
-            const bool same_conv = o.prompt_cache > 0 && !nan_flush && !sl.tainted && !sl.img && sl.cvec == cvec_cached;
+            const bool same_conv = o.prompt_cache > 0 && !nan_flush && !sl.tainted && !sl.img && sl.cvec == r.cvec;   // (PLAN-slot-cvec-honour: the request's own state)
             if (same_conv) {
                 if (sl.cached && pre(sl.ids)) resume = (int64_t) sl.ids.size();
                 for (const ConvCheckpoint& c : sl.checks) {
@@ -23038,7 +22784,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // P125v: another idle slot holds more of this prompt than the slot itself does: the queued way, which
             // copies it over into this slot before its read (the lane reads straight through the windows from what
             // this slot holds and would read those tokens again).
-            if (adm_deepest_slot(r.ids, false, yarn_rows && n <= yarn_thr, b).tokens > resume) return false;
+            if (adm_deepest_slot(r.ids, false, yarn_rows && n <= yarn_thr, b, r.cvec).tokens > resume) return false;
             if (!strata::program::fast_lane::eligible_len(n, resume, fast_lane_max)) {
                 // context-aware fast-lane limit (read-stall fallback): past SAGUARO_FAST_LANE_MAX, this read still
                 // goes by lane while its rows on the lane's measured row cost stay under the prompt path's measured
@@ -23115,7 +22861,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl.rank = r.rank;   // P5 item 4 (SCHED-4): the request's rank rides into its decode windows
             slot_turbo(b, 0, 0);   // (its prompt is read through the windows: exact; the drop starts with its reply)
             sl.t0 = Clock::now();
-            sl.cvec = cvec_cached;
+            sl.cvec = r.cvec;   // (PLAN-slot-cvec-honour: the lane reads through the windows with the flag as it stands - the request's own state)
             sl.adm_log = true;
             sl.adm_t0 = ctl ? t0 : adm_queued_at[(size_t) b];
             sl.adm_wait_ms = std::chrono::duration<double, std::milli>(t0 - sl.adm_t0).count();
@@ -24251,6 +23997,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 ++n_adm;
                 if (adm_cancel[b]) {
                     adm_cancel[b] = 0;
+                    cvec_release(j->r.slot);   // (PLAN-slot-cvec-honour: the reservation ends with the request it was made for)
                     strata::platform::protocol_printf("BRA %d 0 cancel\n", j->r.slot);
                     return nullptr;
                 }
@@ -24258,14 +24005,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                 j->wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - j->t_bgen).count();
                 const AdmEnd e = adm_prepare(*j);
                 if (e == AdmEnd::fatal) { j.reset(); fatal = true; }
-                else if (e == AdmEnd::done) j.reset();
+                else if (e == AdmEnd::done) { cvec_release(j->r.slot); j.reset(); }   // (a refused admission: its reservation ends too - the flag never went off for it)
                 return j;
             };
             // a read with nothing beside it takes whole chunks and the CPU share; the queue is for reads beside the slots
             std::string next_queued;
             // PLAN-solo-loop-removal step 2: a picture's read is one at a time (the position table is the read's
-            // while it runs), so a BGENI never goes through the queued pieces (SAGUARO_SLOT_ADMIT_MULTI's queue)
-            bool queued = adm_multi && adm_serial == nullptr && first.rfind("BGENI ", 0) != 0 &&
+            // while it runs), so a BGENI never goes through the queued pieces (SAGUARO_SLOT_ADMIT_MULTI's queue);
+            // PLAN-slot-cvec-honour: nor does a vector-off request's - the queued pieces run beside the windows,
+            // which a reserved engine has none of but the request's own.
+            bool queued = adm_multi && adm_serial == nullptr && cvec_off_b < 0 && first.rfind("BGENI ", 0) != 0 &&
                           (batch_on() || pipe_inflight() || cy_held_n > 0);
             std::unique_ptr<AdmJob> cur = queued ? nullptr : take(first);
             if (queued && !adm_multi_run(first, n_adm)) return false;
@@ -24298,7 +24047,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (in_lines.empty() || in_lines.front().empty() || in_lines.front()[0] != '\x01') break;
                 const std::string l = in_lines.front().substr(1);
                 in_lines.pop_front();
-                queued = adm_multi && adm_serial == nullptr && batch_on() && l.rfind("BGENI ", 0) != 0;   // (a picture reads one at a time)
+                queued = adm_multi && adm_serial == nullptr && cvec_off_b < 0 && batch_on() && l.rfind("BGENI ", 0) != 0;   // (a picture reads one at a time)
                 if (queued) next_queued = l;
                 else cur = take(l);
             }
@@ -25286,7 +25035,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // mid-flight since paul-kv-giveway-164k; the relief's quiet gate was the last path that refused
                     // while a cache held - Paul's P40: a 180268-token read died here with a second conversation
                     // decoding, the card's expert cache never asked).  Any other thread: the budget's spare, as
-                    // before.  The routine gives (the settles, the takeover, the floor checks) keep the quiet gate
+                    // before.  The routine gives (the settles, the floor checks) keep the quiet gate
                     // and give_floor - they are not a conversation's backing.
                     return (uint64_t) free_to_driver(k, (int64_t) ((bytes + G - 1) / G), quiet, mine) * G;
                 }
@@ -25304,10 +25053,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             line_drain_ms = 0.0;
             vlen_consume();   // review 4: a lend / reclaim the stdin reader took off stdin is pending state from here
             vover_consume();   // (p3-vision-loan-engine step 2: a VOVER the reader took is absorbed here)
-            // PLAN-slot-takeover-stall: the takeover beat - a take-in whose restore is done lands here (its BADM,
-            // the slot active), the queued ones start up to the budget - so a handoff never waits behind this
-            // pass's line handling and the batch keeps decoding through it.
-            if (slot_takeover_on && !takeover_tick(false)) return 1;
             bool adm_direct = false;   // SAGUARO_SLOT_ADMIT: this BGEN is read beside the slots (adm_run)
             park_busy = false;   // (a request that ended early left it set)
             if (xc_verify_on && !in_prompt_read && lazy_fly.empty()) {   // (debug: at most twice a second)
@@ -25393,17 +25138,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bool got = false;    // second while no line comes, and at every line; the parked conversations too
                 for (;;) {
                     if (!eidle_tick()) return 1;
-                    // PLAN-slot-takeover-stall: a take-in riding a worker lands here too (its BADM, the slot
-                    // active) while no slot decodes and no line comes
-                    if (slot_takeover_on && !takeover_tick(false)) return 1;
                     park_tick();
                     turn_tick();
                     kv_verify_tick();
                     {
                         std::unique_lock<std::mutex> lk(in_mu);
                         in_cv.wait_for(lk, std::chrono::seconds(1), [&] {
-                            return !in_lines.empty() || in_eof || in_shared->vlen_cmd.load(std::memory_order_acquire) != 0 ||
-                                   takeover_wake.load(std::memory_order_acquire);   // (a take-in landed or was queued)
+                            return !in_lines.empty() || in_eof || in_shared->vlen_cmd.load(std::memory_order_acquire) != 0;
                         });
                         if (!in_lines.empty()) {
                             line = std::move(in_lines.front());
@@ -25414,26 +25155,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 }
                 if (!got) break;
-                adm_direct = adm_take(line);
-            } else if (slot_takeover_on && takeover_pending()) {
-                // PLAN-slot-takeover-stall: a take-in rides a worker while no slot decodes and nothing else waits
-                // here (no elastic idle, no conversation cache, no give): the wait wakes when it lands (the
-                // worker notifies), the beat above lands it (its BADM), and the loop goes on waiting - an engine
-                // that blocked here with a BADM owed would hold the server's next line forever.
-                bool got = false;
-                {
-                    std::unique_lock<std::mutex> lk(in_mu);
-                    in_cv.wait_for(lk, std::chrono::milliseconds(200), [&] {
-                        return !in_lines.empty() || in_eof || takeover_wake.load(std::memory_order_acquire);
-                    });
-                    if (!in_lines.empty()) {
-                        line = std::move(in_lines.front());
-                        in_lines.pop_front();
-                        got = true;
-                    }
-                }
-                if (!got && in_eof) break;
-                if (!got) continue;
                 adm_direct = adm_take(line);
             } else if (!next_line(line)) {
                 break;
@@ -25515,8 +25236,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                 AdmReq r;
                 if (adm_parse(line, r) && !r.bias_err.empty())   // batch-logit-bias: the key's own refusal, named
                     strata::platform::protocol_printf("ERR logit_bias: %s\n", r.bias_err.c_str());
+                else if (cvec_off_b >= 0)
+                    strata::platform::protocol_printf("ERR BGEN: the engine is running a request without its control "
+                                                      "vector; a slot frees when it ends\n");
                 else
                     strata::platform::protocol_printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
+                continue;
+            }
+            // PLAN-slot-cvec-honour: a GEN 1 measurement line switches the vector itself (want_cvec); while a
+            // vector-off request runs the flag is that request's alone - the measurement is refused, not run
+            // beside it (the driver sends no GEN; the tools that do read this ERR).
+            if (cvec_off_b >= 0 && (line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0)) {
+                strata::platform::protocol_printf("ERR GEN: the engine is running a request without its control vector\n");
                 continue;
             }
             // #477: every --expert-profile-save-every minutes, before the next request (at QUIT: after the loop)
@@ -27605,53 +27336,6 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the request ends with `YIELDED <slot> <tokens>` + DONE cancel, and the server sends it again later: it
             // continues from the slot with the same chunks.  #656's cooperative preemption, with a slot as the park.
             int64_t req_chunk = 0, req_chunk_len = 0;   // the DONE line's chunk=: the longest batched segment's first chunk
-            // PLAN-slot-takeover-stall: the admit slot's pinned host copies grow in the background while this
-            // request's read runs (slot_takeover_on, started below before the cuts): the handoff's fit finds them
-            // already backed instead of growing them here with the other slots waiting.  The slot is this request's
-            // alone meanwhile (elastic_idle, ram_reclaim and the admissions' drop loops all skip it); the
-            // thread is joined before anything else fits the slot - the handoff, a BYIELD's give-way - and on every
-            // way out of this request (the destructor, at the request's scope end).  A grow is a pin: pieces mode
-            // registers new pieces (no device wait), prefix mode re-registers the prefix (its own device sync, as
-            // the read's own ahead-fits already do beside the windows).  The slice keeps each g_host_mu hold short
-            // so the read's own fits are not kept waiting behind a whole conversation's pinning.
-            struct SlotPregrow {
-                std::atomic<bool> stop{false};
-                std::thread th;
-                int slot = -1;
-                ~SlotPregrow() { finish(); }
-                SlotPregrow() = default;
-                SlotPregrow(const SlotPregrow&) = delete;
-                SlotPregrow& operator=(const SlotPregrow&) = delete;
-                void finish() {
-                    stop.store(true, std::memory_order_release);
-                    if (th.joinable()) th.join();
-                    th = std::thread();
-                }
-            };
-            SlotPregrow slot_pregrow;
-            [[maybe_unused]] auto slot_pregrow_start = [&](int b, int64_t target_cells) {   // (its caller, the admit slot's, is gone)
-                if (slot_pregrow.slot >= 0 || b < 0 || target_cells <= 0) return;
-                slot_pregrow.slot = b;
-                slot_pregrow.stop.store(false, std::memory_order_release);
-                slot_pregrow.th = std::thread([&, b, target_cells] {
-                    const int64_t slice = std::max<int64_t>(eslot_step / 2, 1024);
-                    while (!slot_pregrow.stop.load(std::memory_order_acquire)) {
-                        bool done = true;
-                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                            strata::core::SessionState& u = *bslot_ss[k][(size_t) b];
-                            if (!strata::core::session_host_elastic(u)) continue;
-                            const int64_t hc = strata::core::session_host_backed_cells(u);
-                            if (hc < 0 || hc >= target_cells) continue;   // pinned whole, or far enough already
-                            done = false;
-                            const int64_t next = std::min(target_cells, hc + slice);
-                            const strata::core::OnDevice on_k(eslot_dev(k));
-                            if (!strata::core::session_host_fit(u, next)) { done = true; break; }
-                        }
-                        if (done) break;
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    }
-                });
-            };
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
@@ -30069,10 +29753,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                 helper_bytes_before = bytes;
             }
         }
-        // PLAN-slot-takeover-stall: the loop's end - every take-in lands here (the running workers joined, the
-        // queued ones' restores run on this thread), so no slot is left reading, every BADM is answered, and the
-        // exit save below sees the slots as they are.
-        if (slot_takeover_on && !takeover_tick(true)) return 1;
         // 1.2.4-pre: the VramLive beat reads the caches / arena / slot pools the teardown below frees - stop it first.
         strata::program::VramLive::stop();
         // p3-foreign-pressure: the `pressure` thread samples the cards and the Ledger the teardown frees - stop

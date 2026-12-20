@@ -835,9 +835,6 @@ engines/qfn/src/program/generate.cpp	SAGUARO_SLOT_COPY_BATCHSYNC
 engines/qfn/src/program/generate.cpp	SAGUARO_SLOT_COPY_DIRECT
 engines/qfn/src/program/generate.cpp	SAGUARO_SLOT_GRID
 engines/qfn/src/program/generate.cpp	SAGUARO_SLOT_SOLO
-engines/qfn/src/program/generate.cpp	SAGUARO_SLOT_TAKEOVER
-engines/qfn/src/program/generate.cpp	SAGUARO_SLOT_TAKEOVER_BUDGET
-engines/qfn/src/program/generate.cpp	SAGUARO_SLOT_TAKEOVER_QUEUE
 engines/qfn/src/program/generate.cpp	SAGUARO_SNAPSHOT_FULL_CAPTURE
 engines/qfn/src/program/generate.cpp	SAGUARO_SNAPSHOT_VERIFY
 engines/qfn/src/program/generate.cpp	SAGUARO_SPEC_ADAPT_EVERY

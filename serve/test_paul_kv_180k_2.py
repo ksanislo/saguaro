@@ -72,28 +72,19 @@ print("INFO context=1048576 kv=int8 kv_resident=32768 kv_bytes_token=10560 mtp=0
 print("READY 1048576 stop pause keepread", flush=True)
 REPLY = [11, 12, 257]
 CH = 512
-nt = 0
 held = None        # the conversation slot 0 keeps (its ring, follow pools and backing on CUDA0)
 parked = None      # the parked conversation (saved first: the host tier / disk)
 
 def answer(ids):
-    global nt
     got, t0 = 0, time.time()
-    while got < len(ids):                       # the read, in chunks
-        got = min(len(ids), got + CH)
-        time.sleep(0.002)
-        ms = (time.time() - t0) * 1000
-        print(f"PP {got} {len(ids)} {ms:.0f} {got / max(ms, 1e-3) * 1000:.1f} new_read={got} "
-              f"read_ms={ms:.1f} rid=0", flush=True)
-    print(f"RDONE rid=0 new={got} ms={(time.time() - t0) * 1000:.1f}", flush=True)
-    print(f"T {REPLY[nt % 3]}", flush=True)     # the first token on the control lines
-    nt += 1
-    print(f"DONE 1 {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 {got} 0", flush=True)
-    print("BADM 0 1", flush=True)               # the slot takes the conversation over
-    for _ in range(len(REPLY) - 1):
+    while got < len(ids):                       # the read, in chunks (the read runs on the slot's own lines:
+        got = min(len(ids), got + CH)           #  PLAN-takeover-dead-code item 2 - the control-line PP/RDONE
+        time.sleep(0.002)                       #  read and the BADM hand-off are gone)
+    ms = (time.time() - t0) * 1000
+    print(f"BRA 0 1 prompt={len(ids)} reused=0 read_ms={ms:.1f} wait_ms=0.0", flush=True)
+    for t in REPLY:
         time.sleep(0.005)
-        print(f"BT 0 {REPLY[nt % 3]}", flush=True)
-        nt += 1
+        print(f"BT 0 {t}", flush=True)
     print(f"BDONE 0 {len(REPLY)} stop 1.0", flush=True)
 
 while True:
@@ -142,6 +133,7 @@ while True:
         parked = None
     print("BPLACE 0 new none", flush=True)      # the engine places (PLAN-p5-conv-identity item 5): one slot, row 0,
                                                 #  after any give-way parked the idle conversation (BIDLE rides first)
+    print("BQ 0 1", flush=True)                 # the request is queued - its read answers on the slot's own lines
     answer(ids)
     held = "A" if conv == 1000 else "B"         # the slot keeps the answered conversation (the rc2 line follows)
     log.write("batch: slot 0 keeps its %d tokens, trimmed to %d cells on CUDA0: its K/V residency starts over\n"

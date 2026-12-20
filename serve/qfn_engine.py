@@ -1824,43 +1824,6 @@ class StrataEngine:
             hist = self.stat_history = collections.deque(maxlen=120)
         hist.append(st)
 
-    def _pp_new(self, f):
-        """PLAN-qfn-per-request-read-stats: `PP <pos> <total> <ms> <tok/s> new_read=<n> read_ms=<ms> rid=<id>
-        [stage_ms=<ms>]` - this request's own counted tokens (from where its read started, never a reused /
-        restored / parked position) over the time its read has actually been running; P124v: the reported
-        read_ms MINUS its stage_ms (the read's K/V staging, floored at 0) is what the server's rate divides by.
-        Both None for an engine before the fields, so the shared server keeps its old RESUME-based counting."""
-        self.progress_new = self.progress_read_ms = None
-        read_ms = stage_ms = 0.0
-        for kv in f[5:]:
-            k, _, v = kv.partition("=")
-            try:
-                if k == "new_read":
-                    self.progress_new = int(float(v))
-                elif k == "read_ms":
-                    read_ms = float(v)
-                elif k == "stage_ms":
-                    stage_ms = float(v)
-            except ValueError:
-                pass
-        if self.progress_new is not None:
-            self.progress_read_ms = max(0.0, read_ms - stage_ms)
-
-    def _rdone(self, line):
-        """`RDONE rid=<id> new=<n> ms=<ms> [stage_ms=<ms>]` (PLAN-qfn-per-request-read-stats + P124v): one solo
-        read has ended - the exact new tokens for this request's read and its own running time, the staging part
-        (stage_ms) left out: a restored read's rate must not be diluted by the time its K/V spent coming in from
-        RAM (the batch path says the same on its BRA line).  The request's consumer takes it from here; a line
-        nobody consumed must not reach the next request."""
-        kv = dict(x.partition("=")[::2] for x in line.split()[1:] if "=" in x)
-        try:
-            self.read_done = (int(float(kv["new"])),
-                              max(0.0, float(kv["ms"]) - float(kv.get("stage_ms") or 0.0)))
-        except (KeyError, ValueError):
-            pass
-        if getattr(self, "read_live", None) is not None:   # (U5: heartbeats over - RDONE carries the final figures)
-            self.read_live["solo"] = None
-
     def _rhb(self, line):
         """`RHB rid=<rid|0> stage=<stage|read> done=<n> new=<n> reused=<n> pass=<i>/<n> ms=<ms> [stage_ms=<ms>]
         [slot=<b>]` (PLAN-u5-read-heartbeat + PLAN-p124v-read-rate): a reading request reports itself about four
@@ -2153,11 +2116,9 @@ class StrataEngine:
 
     def _control(self, cancel, on_token, stop_when=None, on_quiet=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
-        for each `T`; at DONE it records the figures and goes on, returning ("badm", continues, why) at BADM (the
-        admission's verdict, the line after the DONE) or ("queued", True) at BQ 1 (SAGUARO_SLOT_ADMIT: the read goes
-        on beside the slots).  `stop_when()` true sends STOP once (the request is then read to its DONE).  `on_quiet()`
-        runs whenever the engine has been quiet for half a second: between two PP lines of a read whose chunks take
-        longer than that."""
+        for each `T`; at DONE it records the figures and goes on, returning ("queued", True) at BQ 1
+        (SAGUARO_SLOT_ADMIT: the read goes on beside the slots).  `stop_when()` true sends STOP once (the request is
+        then read to its DONE).  `on_quiet()` runs whenever the engine has been quiet for half a second."""
         stopped = False
         beat = time.monotonic()
         while True:
@@ -2187,19 +2148,6 @@ class StrataEngine:
                     self._send("STOP")
                     stopped = True
                 yield False                              # a token is pending (not a heartbeat)
-            elif line.startswith("PP "):
-                f = line.split()
-                if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                    self.progress = (int(f[1]), int(f[2]))
-                    self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
-                    self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
-                    self._pp_new(f)
-                if not stopped and cancel.is_set():
-                    # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
-                    # silence, which a stream of PP lines never allows): the engine read the whole prompt first
-                    self._send("STOP")
-                    stopped = True
-                yield None
             elif line.startswith("RESUME "):          # P125x: the reused tokens of the read on these lines (the
                 #  same figure the solo generator parses at its RESUME branch, and the one the engine's DONE
                 #  carries): the engine prints it before its first PP line, so when the shared server's cut read
@@ -2215,15 +2163,9 @@ class StrataEngine:
                 yield None                               #  per-second heartbeat for whoever watches the read
             elif line.startswith(PAUSE_LINES):          # P3's interim pause/wait lines (ARCH 1.2): a heartbeat
                 yield None                               #  carrying the reason (the pump recorded it)
-            elif line.startswith("RDONE "):               # the read on the control lines ended (per-request stats)
-                self._rdone(line)
             elif line.startswith("DONE"):
                 self._parse_done(line)
                 self._last_done = line
-            elif line.startswith("BADM "):
-                f = line.split()
-                self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1", f[3] if len(f) >= 4 else None)
-                return
             elif line.startswith("BQ "):                 # SAGUARO_SLOT_ADMIT: 1 = read beside the slots, on its own lines
                 if line.split()[2:3] == ["1"]:
                     self._ctl_result = ("queued", True)
@@ -2255,7 +2197,7 @@ class StrataEngine:
         _drain_control (the consumer left early and the finally's drain reads the line this request's BGEN
         earned): the booking must not depend on who read the line - a BPLACE the drain consumes still stamps
         live["slot"] and claims the row, so generate_batched's finally recovers the slot from the live record,
-        rides the BADM-1 path, and _release_slot_when_done collects the placed slot's queue to its BDONE (the
+        rides the queued phase, and _release_slot_when_done collects the placed slot's queue to its BDONE (the
         orphan's lines never answer to the next request the engine places on that slot)."""
         f = line.split()
         try:
@@ -2299,7 +2241,7 @@ class StrataEngine:
             logctx.set_slot(sl)
 
     def _drain_control(self, until: str, timeout: float = 300.0, born: int | None = None, collect: list | None = None):
-        """After a consumer left early: read the control lines up to the next `until` line (DONE or BADM) so the next
+        """After a consumer left early: read the control lines up to the next `until` line (BQ) so the next
         request does not read this one's leftovers.  Returns that line (None: the engine ended or never answered).
         `born`: the engine process (self.gen) the request started on; once that one is gone there is nothing to
         drain - its end line was read already (by the request's own EngineDied), and waiting for another one held
@@ -2320,7 +2262,7 @@ class StrataEngine:
                 #  _control would book it: the consumer that left before reading it (suspended on a heartbeat
                 #  yield; the window is wide with slot admission off - the BGEN waits behind the in-flight
                 #  old-way request) would otherwise leave the placed slot's queue stale - live["slot"] and the
-                #  claim ride the line here, the finally's recovery hands the row back, and the BADM-1 path's
+                #  claim ride the line here, the finally's recovery hands the row back, and the queued phase's
                 #  _release_slot_when_done collects the orphan's lines to its BDONE
                 self._book_bplace_line(line)
             if line.startswith("DONE"):
@@ -2668,14 +2610,14 @@ class StrataEngine:
         capacity, never a refusal), then the slot's own BT lines until
         BDONE.  A slot left alone decodes at solo speed in place, on its own sessions, so there is no solo-vs-slot split and no copy between the two homes
         either way.  PLAN-solo-loop-removal step 4: the main context's solo leg is gone with the engine's decode
-        loop - an admission a slot could not hold (BADM 0 ram / solo) waits for a running request to end, or for
+        loop - an admission a slot could not hold (BRA 0 ram / solo) waits for a running request to end, or for
         the engine's own give to complete (paul-kv-giveway-164k-2, RCA item C: it is never failed for memory -
         ContextTooLong and device faults are the only request-time refusals left), and tries a slot again.  Several
         requests run at once; the
         control lines (prompt reading, admission) are taken one request at a time - and a long prompt read gives way
         at a chunk boundary to a waiting request with a much shorter prompt (#656: `BYIELD <slot>`; the part read
         waits in a slot and the read goes on after).  A consumer that stops early leaves the engine in step: an
-        admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
+        admission to its BQ, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         if BATCH_WRAP_SPILL:
@@ -2898,7 +2840,7 @@ class StrataEngine:
                         #  0 <= sl < len(slot_busy)); the use side taking the row as given would IndexError the
                         #  request thread instead of a clean EngineDied - the two guards agree (REVIEW-RESULT
                         #  F4).  The engine cannot emit one (it places only its own rows); the finally's drain
-                        #  still reads this admission's control lines to its BADM, leaving the channel clean
+                        #  still reads this admission's control lines to its BQ, leaving the channel clean
                         raise EngineDied(f"the engine placed this request on slot {slot}, which this engine "
                                          f"does not have (it has {len(self.slot_busy)})")
                     if self._ctl_result and self._ctl_result[0] == "queued":
@@ -2937,38 +2879,6 @@ class StrataEngine:
                             # what the slot holds, so this prompt's next BGEN is routed back and continues the read.
                             self.slot_held[slot] = list(prompt[:adm["kept"]])
                         break
-                    cont = bool(self._ctl_result and self._ctl_result[1])
-                    phase = "slot" if cont else "none"
-                    if cont:
-                        self._room_elder_leave(cancel)       # PLAN-room-wait-bound: answered in a slot now - the
-                        #                                    requests waiting behind it go on
-                    while pending:
-                        t = pending.pop(0)
-                        out.append(t)
-                        yield t
-                    if not cont:
-                        raise_bad_finish(self._done_finish())   # #879
-                    # batch-admit-fallback (PLAN-solo-loop-removal step 4): the slot could not hold the
-                    # conversation the main-context read left there.  The engine's marker says which refusal:
-                    # 'ram' (no RAM to pin the slot's context) or 'solo' (no VRAM / no slot budget - the card's
-                    # expert cache gave all it can).  The main context's solo leg is gone with the decode loop:
-                    # the request waits for a running one to end - or, with nothing running, for the engine's own
-                    # give to complete (paul-kv-giveway-164k-2, RCA item C) - and tries a slot again (its prompt
-                    # is read again into it); it is never failed for memory.
-                    adm_why = self._ctl_result[2] if self._ctl_result and len(self._ctl_result) >= 3 else None
-                    if not cont and adm_why in ("ram", "solo"):
-                        self.ctl.release()
-                        holding = False
-                        prompt, left = list(ids) + out, int(max_new) - len(out)
-                        gone, slot, gen0, again = slot, None, None, True
-                        room_tries += 1
-                        room_since = room_since or time.monotonic()
-                        yield from self._leave_slot(gone, adm_why, cancel, left,
-                                                              room_tries, room_since, len(prompt), room_idle)
-                        break
-                    if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
-                        continue                            # gave way: again once the shorter request is in
-                    break
                 if again:
                     again = False
                     if cancel.is_set():
@@ -3067,9 +2977,9 @@ class StrataEngine:
                 if phase == "admit" and self._ctl_erred:
                     phase = "none"                      # #1059: it ended on the engine's ERR: no DONE to wait 300 s for
                 if phase == "admit":
-                    line = self._drain_control("BADM", born=born)
-                    if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
-                        phase = "slot"
+                    line = self._drain_control("BQ", born=born)
+                    if line and line.startswith("BQ ") and line.split()[2:3] == ["1"]:
+                        phase = "queued"
             except EngineDied:
                 pass
             if slot is None and live is not None and live.get("slot") is not None:
@@ -3152,7 +3062,7 @@ class StrataEngine:
     ROOM_IDLE_REFUSALS_MAX = 2  # wait-forever-refusal (D-053's last resort - the one site a memory refusal is
                               # allowed, and only where the engine's own state says no give-way can run): the room
                               # refusals IN A ROW with nothing running to give
-                              # memory back (the engine's synchronous give ran inside each admission before its BADM)
+                              # memory back (the engine's synchronous give ran inside each admission before its BRA)
                               # past which waiting for a slot cannot answer the request: it ends with a clear error
                               # carrying the numbers, the way ContextTooLong ends one that cannot fit even alone.
                               # The int-14a hang is the shape this bounds: a need past everything the card can ever
@@ -3190,7 +3100,7 @@ class StrataEngine:
         carrying the numbers (wait-forever-refusal; D-053's last resort - the one site a memory refusal is allowed,
         and only where the engine's own state says no give-way can run): past that the need is past everything this
         engine can ever free and waiting for a slot cannot answer it - the int-14a hang's shape (the engine's
-        synchronous give ran inside each admission before its BADM, so an idle refusal is the card's own "all it
+        synchronous give ran inside each admission before its BRA, so an idle refusal is the card's own "all it
         can", twice over).  Always
         returns False otherwise: a slot is tried again - the main context is no longer a home (PLAN-solo-loop-
         removal step 4).  `tries`: how many times a slot has refused this request's memory, `since`: when it first
@@ -3222,7 +3132,7 @@ class StrataEngine:
             # wait-forever-refusal (D-053, Ken 12-18): a memory refusal is allowed ONLY when nothing could make the
             # request viable - every give-way exhausted and the only other outcome an OOM kill.  The engine's own
             # state says that here: its admission's synchronous give ran inside every refusal that led here (it
-            # parks the idle conversations and shrinks the expert cache to its working minimum before each BADM),
+            # parks the idle conversations and shrinks the expert cache to its working minimum before each BRA),
             # `before` is empty - nothing is running that will finish and give memory back - and the refusals in a
             # row are past what that give can ever do.  While any of those could still run the request waits (the
             # count never starts while something runs, and a running request ending resets it); past them the need

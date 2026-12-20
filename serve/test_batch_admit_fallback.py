@@ -1,5 +1,5 @@
 """batch-admit-fallback (1.3.4, Paul's P40 at --parallel 2; rewritten for PLAN-solo-loop-removal step 4 and for
-paul-kv-giveway-164k-2's RCA item C): a batch admission the slot's memory refuses - BADM <slot> 0 with 'ram' (no
+paul-kv-giveway-164k-2's RCA item C): a batch admission the slot's memory refuses - BRA <slot> 0 with 'ram' (no
 RAM to pin the slot's context) or 'solo' (no VRAM / no slot budget) - never ends the answer silently, and the main
 context's solo leg to fall back to is gone with the decode loop: the driver frees the slot and the request WAITS -
 for a running request to end (its memory is coming back) or, with nothing running, for the engine's own give to
@@ -11,13 +11,13 @@ ContextTooLong, device faults and that last resort are the request-time refusals
 which the client read as max tokens - must never come back, and neither may the retired solo leg: no GEN/GENI is
 ever sent for these requests.
 
-The properties below, CPU-only against a fake engine speaking the compiled engine's lines (PP per chunk, RDONE,
-DONE, BADM with the refusal marker, T / BT / BDONE):
+The properties below, CPU-only against a fake engine speaking the compiled engine's lines (BPLACE / BQ, BRA with
+the refusal marker, BT / BDONE):
   * a refusal with nothing running is ANSWERED: the request waits the engine's own give out (heartbeats), tries a
     slot again, and the answer completes across both admissions (ram and solo alike);
   * a refusal with another request running waits for its end, retries the slot, and the answer completes across
     both admissions;
-  * an unmarked BADM 0 (a device refusal - the engine's own word, not a memory one) ends the request as before;
+  * an unmarked BRA 0 (a device refusal - the engine's own word, not a memory one) ends the request as before;
   * several requests no slot has room for each wait, retry and are answered, and leave the engine clean for the
     next one;
   * ContextTooLong (prompt + answer > --max-context) is still refused at once, and _leave_slot's wait path raises
@@ -43,14 +43,13 @@ if str(ROOT) not in sys.path:
 
 from serve import qfn_engine as QE
 from serve.qfn_engine import EngineOutOfRam, EngineOutOfVram
-from tools import engine_lines
 
 FAKE = r'''import sys, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1])
 why = None
 if "--fail-why" in args:
-    why = args[args.index("--fail-why") + 1]      # "" : the unmarked BADM (a device refusal, not a memory one)
+    why = args[args.index("--fail-why") + 1]      # "" : the unmarked BRA (a device refusal, not a memory one)
 once = "--fail-once" in args
 log = open(args[args.index("--log") + 1], "a")
 def note(s):
@@ -58,8 +57,7 @@ def note(s):
 print(f"INFO batch_slots={slots} slot_cache=1 layer_pause=1 slot_admit=1", flush=True)
 print("INFO context=262144 kv=int8 kv_resident=0 kv_bytes_token=15360 mtp=0 turbo=0 engine=0.1.49.2", flush=True)
 print("READY 262144 stop pause keepread", flush=True)
-held = []            # what the slot holds: the prompt it read, and every token it fed
-made = 0             # the REPLY tokens this conversation has made
+held = []            # what the slot holds: the prompt it read
 REPLY = [11, 12, 257]
 CH = 128
 tries = 0
@@ -81,53 +79,40 @@ while True:
     slot, max_new = None, 0
     if f[0] in ("BGEN", "BGENI"):
         # the engine places (PLAN-p5-conv-identity item 5, D-003): the BGEN names no slot.  BPLACE goes out before
-        #  the read so the driver knows the row it owns before any of this request's slot lines are emitted.
+        #  the read so the driver knows the row it owns; BQ 1 is the control line's only normal answer - the request
+        #  is queued - and the read's word, a start or a memory refusal, is the slot's own BRA.  (PLAN-takeover-
+        #  dead-code item 2: the control-line PP/RDONE read and the BADM hand-off are gone; the slot admits or
+        #  refuses on its own lines.)
         free = [b for b in range(slots) if b not in busy]
         slot = free[0] if free else 0
         busy.add(slot)
         max_new = int(f[1])
         print(f"BPLACE {slot} new none", flush=True)
+        print(f"BQ {slot} 1", flush=True)
     reuse = 0
     while reuse < min(len(held), len(ids)) and held[reuse] == ids[reuse]:
         reuse += 1
-    fresh, got, t0 = len(ids) - reuse, 0, time.time()
-    while got < fresh:                       # the read, in chunks (the retry's re-read reads nothing new)
-        got = min(fresh, got + CH)
+    fresh, t0 = len(ids) - reuse, time.time()
+    while fresh > 0:                         # the read, in chunks (the retry's re-read reads nothing new)
         time.sleep(0.01)
-        ms = (time.time() - t0) * 1000
-        print(f"PP {reuse + got} {len(ids)} {ms:.0f} {got / max(ms, 1e-3) * 1000:.1f} new_read={got} "
-              f"read_ms={ms:.1f} rid=0", flush=True)
-    held[:] = ids
-    print(f"RDONE rid=0 new={got} ms={(time.time() - t0) * 1000:.1f}", flush=True)
+        fresh -= CH
+    ms = (time.time() - t0) * 1000
     if f[0] in ("BGEN", "BGENI"):
         note(f"BGEN {slot} {len(ids)}")
         tries += 1
         if why is not None and (not once or tries == 1):
-            if why.startswith("read0:"):                # its read, through the slot's windows, ended for memory
-                held[:] = []
-                print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 {reuse} 0 0 0 0 0.0 {got}", flush=True)
-                print(f"BADM {slot} 0 {why[6:]}", flush=True)
-                busy.discard(slot)                 # (nothing read into it: the engine's slot is free again)
-                continue
-            print(f"T {REPLY[made]}", flush=True)        # the first token, made before the refusal
-            made += 1
-            held[:] = ids + REPLY[:made]
-            print(f"DONE {made} {len(ids)} 5.0 1.0 length 0 0 {reuse} 0 0 0 0 0.0 {got} 0", flush=True)
-            print(f"BADM {slot} 0" + (f" {why}" if why else ""), flush=True)   # the slot could not hold it
-            busy.discard(slot)
+            marker = why[6:] if why.startswith("read0:") else why   # the memory marker (read0: marks a read that
+            held[:] = []                     #  ended for memory; it read nothing into the slot, so it is free)
+            print(f"BRA {slot} 0" + (f" {marker}" if marker else ""), flush=True)
+            busy.discard(slot)                 # (nothing read into it: the engine's slot is free again)
             continue
-        # the admission goes on in the slot: its first token on the control lines, then the slot's own BT lines
-        print(f"T {REPLY[made]}", flush=True)
-        made += 1
-        held[:] = ids + REPLY[:made]
-        print(f"DONE {made} {len(ids)} 5.0 1.0 length 0 0 {reuse} 0 0 0 0 0.0 {got} 0", flush=True)
-        print(f"BADM {slot} 1", flush=True)
-        want = max(min(max_new - 1, len(REPLY) - made), 0)   # the tokens the slot still makes for this request
-        for _ in range(want):
+        held[:] = ids                          # the slot holds the prompt it read
+        n = min(max_new, len(REPLY))
+        print(f"BRA {slot} 1 prompt={len(ids)} reused={reuse} read_ms={ms:.1f} wait_ms=0.0", flush=True)
+        for i in range(n):
             time.sleep(0.01)
-            print(f"BT {slot} {REPLY[made]}", flush=True)
-            made += 1
-        print(f"BDONE {slot} {made} {'length' if want == max_new - 1 else 'stop'} 1.0", flush=True)
+            print(f"BT {slot} {REPLY[i]}", flush=True)
+        print(f"BDONE {slot} {n} {'length' if n >= max_new else 'stop'} 1.0", flush=True)
         busy.discard(slot)
         continue
 '''
@@ -138,7 +123,7 @@ REPLY = [11, 12, 257]
 
 
 class BatchAdmitFallback(unittest.TestCase):
-    """The driver against the fake engine: what the BADM marker makes of a refused admission now that the main
+    """The driver against the fake engine: what the BRA marker makes of a refused admission now that the main
     context's solo leg is gone - wait for room (or the engine's own give), try a slot again, be answered."""
 
     def setUp(self):
@@ -155,7 +140,7 @@ class BatchAdmitFallback(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_request(self, why, ids=None, max_new=MAX_NEW, busy_other=False, fail_once=True):
-        """One request against the fake engine whose admission refuses as `why` ("" : the unmarked BADM; None would
+        """One request against the fake engine whose admission refuses as `why` ("" : the unmarked BRA; None would
         mean no refusal at all, which --fail-why is not given for).  With `fail_once` the retry goes on; without it
         every admission refuses.  `busy_other`: another slot is busy for a moment, so the wait has something to wait
         for (the request waits for it to end and says why).  Returns (tokens, the engine's last figures snapshotted
@@ -295,17 +280,17 @@ class BatchAdmitFallback(unittest.TestCase):
         self.assertEqual((eng.slot_busy, eng.slot_claims, eng.no_room), ([False, True], {1}, 0))
 
     def test_an_unmarked_refusal_ends_the_request_as_before(self):
-        """The scope pin: a BADM 0 without a marker is the engine's own word for a failure that is not a
-        memory refusal (a device sync, ...) - the request ends as it always did.  Only the memory refusals
-        ('ram', 'solo') wait and try again."""
+        """The scope pin: a BRA 0 without a memory marker is the engine's own word for a failure that is not a
+        memory refusal (a device sync, ...) - the request ends at once.  Only the memory refusals ('ram', 'solo')
+        wait for room and try a slot again.  (PLAN-takeover-dead-code item 2: the refusal is the slot's own BRA
+        now, not a BADM; the admission read nothing into the slot, so the request ends without a token.)"""
         out, last, said, raised, _ = self.run_request("")
         self.assertIsNone(raised)
-        self.assertEqual(out, [REPLY[0]])                       # its one token, as 1.3.4 ended it
-        self.assertEqual(last["finish"], "length")
+        self.assertEqual(out, [])                               # the admission refused before any token
         self.assertNotIn("could not hold this conversation", said)
 
 
-NO_ROOM = r'''import sys, time
+NO_ROOM = r'''import select, sys, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 3
 log = open(args[args.index("--log") + 1], "a")
@@ -313,9 +298,15 @@ print(f"INFO batch_slots={slots} slot_cache=1 layer_pause=1 slot_admit=1", flush
 print("INFO context=262144 kv=int8 kv_resident=0 kv_bytes_token=15360 mtp=0 turbo=0 engine=0.1.49.2", flush=True)
 print("READY 262144 stop pause keepread", flush=True)
 REPLY = [11, 12, 257]
-made = 0
 seen = {}
-busy = set()          # the engine's own view of its occupied slots (PLAN-p5-conv-identity: the engine places)
+DELAY = 0.3            # a slot comes back this long after its last line went out.  The driver's consumer reads a
+                       #  slot's terminal line (BRA 0 / BDONE) within milliseconds, and the engine places the next
+                       #  request on the slot only once that read is done: placing onto a slot whose terminal line
+                       #  is still unread puts two conversations' lines on one slot queue, and the driver drops a
+                       #  line it does not handle - the request then waits for a line that is gone (the hang this
+                       #  test must not have).  The real engine's window is this narrow in production (a placement
+                       #  rides a new BGEN's intake, far behind the consumer's wake); the fake waits it out.
+free_at = {}           # slot -> the time its last line may be considered read
 while True:
     line = sys.stdin.readline()
     if not line:
@@ -328,33 +319,39 @@ while True:
         log.write(f"BROKEN: the driver sent {f[0]} - the solo leg is gone\n"); log.flush()
         continue
     ids = [int(x) for x in f[-1].split(",")]
-    free = [b for b in range(slots) if b not in busy]   # the engine places (PLAN-p5-conv-identity item 5, D-003)
-    slot = free[0] if free else 0
-    busy.add(slot)
+    # the engine places (PLAN-p5-conv-identity item 5, D-003): the BGEN names no slot.  A BGEN with every slot
+    #  still held waits here for one to come back - the request holds the control lines while it waits (its
+    #  _control polls, heartbeats out), so no other BGEN can reach the engine meanwhile.
+    while True:
+        free = [b for b in range(slots) if free_at.get(b, 0) <= time.time()]
+        if free:
+            break
+        r, _, _ = select.select([sys.stdin], [], [], 0.05)
+        if r:                                  # (only STOP/QUIT can reach the engine while a BGEN waits here;
+            q = sys.stdin.readline().strip()   #  a QUIT ends the fake)
+            if not q or q == "QUIT":
+                sys.exit(0)
+    slot = free[0]
     print(f"BPLACE {slot} new none", flush=True)
-    time.sleep(0.02)                        # the engine's prompt read (see ELDER_LOAD): the previous request's slot
-                                            #  lines are out and consumed before this one's reach the driver's queue
+    print(f"BQ {slot} 1", flush=True)
+    time.sleep(0.02)                        # the engine's prompt read
     log.write(f"BGEN {ids[0]}\n"); log.flush()
     conv = ids[0]
     seen[conv] = seen.get(conv, 0) + 1
     if seen[conv] <= 2:
         # the engine's own give is still completing: the admission refuses with the marker (RCA item C - the
-        # request waits the give out and tries a slot again; it is never failed for memory)
-        print(f"DONE 0 {len(ids)} 5.0 0.0 length 0 0 0 0 0 0 0 0.0 0", flush=True)
-        print(f"BADM {slot} 0 solo", flush=True)
-        busy.discard(slot)                 # (nothing was read into it: the engine's slot is free again)
+        #  request waits the give out and tries a slot again; it is never failed for memory).  Nothing was read
+        #  into the slot: its last line is this BRA, and the slot comes back DELAY after it.
+        print(f"BRA {slot} 0 solo", flush=True)
+        free_at[slot] = time.time() + DELAY
         continue
-    # the give completed: the admission goes on in the slot
-    print(f"T {REPLY[made % 3]}", flush=True)
-    made += 1
-    print(f"DONE 1 {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 0 0", flush=True)
-    print(f"BADM {slot} 1", flush=True)
-    for _ in range(len(REPLY) - 1):
+    # the give completed: the admission goes on in the slot - its BRA, then its own BT lines and BDONE
+    print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=20.0 wait_ms=0.0", flush=True)
+    for i in range(len(REPLY)):
         time.sleep(0.01)
-        print(f"BT {slot} {REPLY[made % 3]}", flush=True)
-        made += 1
-    print(f"BDONE {slot} {made} stop 1.0", flush=True)
-    busy.discard(slot)
+        print(f"BT {slot} {REPLY[i]}", flush=True)
+    print(f"BDONE {slot} {len(REPLY)} stop 1.0", flush=True)
+    free_at[slot] = time.time() + DELAY
 '''
 
 
@@ -417,19 +414,22 @@ class SeveralWithoutRoom(unittest.TestCase):
 
 
 class EngineSpeaksIt(unittest.TestCase):
-    """The engine half.  PLAN-p3-delete-solo-session: the old way's admission (a read in the main context, copied
-    into the slot, its refusal marked on a BADM line) is gone - every admission reads into its slot, where a memory
-    shortfall waits or gives way (SCHED-2, D-001) and is never a refusal.  The engine prints no BADM any more; the
-    driver's BADM branch above stays for the protocol, with nothing that speaks it."""
+    """The engine half.  PLAN-takeover-dead-code: the SAGUARO_SLOT_TAKEOVER machinery is gone - its landing
+    (takeover_land) carried the engine's only standalone BADM lines, so the engine answers no request with a
+    BADM any more.  A BGEN the slots cannot take is refused (ERR BGEN:); a memory shortfall waits or gives way
+    in the slot (SCHED-2, D-001), never a BADM."""
 
     def test_the_engine_speaks_no_badm(self):
-        """(the takeover's landing still prints one, but nothing queues a takeover job since the old way's
-        admission went: dead code left for its own follow-up - the only BADM lines are inside it)"""
+        """(PLAN-takeover-dead-code: the takeover - TakeoverJob, its queue/worker, takeover_land and its two
+        BADM prints, slot_pregrow - and the SAGUARO_SLOT_TAKEOVER settings are deleted; the engine carries
+        none of it and prints no standalone BADM line.)"""
         src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
         self.assertNotIn("adm_ram = err.rfind(", src)
-        land = engine_lines.between(src, "auto takeover_land = [&](TakeoverJob& j) -> bool {", "return true;\n        };")
-        self.assertEqual(src.count('protocol_printf("BADM '), land.count('protocol_printf("BADM '))
+        self.assertNotIn("TakeoverJob", src)
         self.assertNotIn("takeover_queue.push_back", src)
+        self.assertNotIn("auto takeover_land", src)
+        self.assertNotIn("SAGUARO_SLOT_TAKEOVER", src)
+        self.assertEqual(src.count('protocol_printf("BADM '), 0)
 
 
 class SetupOneCardCheck(unittest.TestCase):

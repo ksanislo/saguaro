@@ -33,8 +33,8 @@ from serve.frontend import ChatTemplate, openai_to_messages  # noqa: E402
 from serve.qfn_engine import TurnReuse, reply_words  # noqa: E402
 from serve.server import ByteTokenizer, Service, openai_chunks, openai_collect  # noqa: E402
 
-# A batch slot that answers, then stops: the admission's own token (T) and the window's (BT), then the BDONE that
-# ends the turn.  --fin sets the slot's BDONE finish.  As in test_qfn_finish_slot.py: CPU only.
+# A batch slot that answers, then stops: the placement (BPLACE, BQ 1, the read's BRA), the window's tokens (BT),
+# then the BDONE that ends the turn.  As in test_qfn_finish_slot.py: CPU only.
 FAKE = r'''import queue, sys, threading, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
@@ -72,13 +72,13 @@ while not quit_.is_set():
         line = ""
     if line and line.startswith("BGEN "):
         f = line.split()
+        ids = [int(x) for x in f[-1].split(",")]
         free = [b for b in range(slots) if b not in active]      # the engine places (PLAN-p5-conv-identity item 5)
         slot = free[0] if free else 0
         print(f"BPLACE {slot} new none", flush=True)
-        print("T 65", flush=True)                                # the admission's own token: 'A'
-        print("DONE 1 8 5.0 10.0 length 0 0 0", flush=True)
-        active[slot] = [[66, 67, 68, 69], 1]                     # the slot writes 'B'..'E', never a stop
-        print(f"BADM {slot} 1", flush=True)
+        print(f"BQ {slot} 1", flush=True)
+        print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=5.0 wait_ms=0.0", flush=True)
+        active[slot] = [[65, 66, 67, 68, 69], 0]                 # the slot writes 'A'..'E', never a stop
         continue
     if not line:
         window()
@@ -369,7 +369,7 @@ class EngineRemembers(unittest.TestCase):
             body = {**body, "_turn": kw.get("_turn"), "_gen_tail": kw.get("_gen_tail")}
             out = openai_collect(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
             said = out["choices"][0]["message"]
-            self.assertEqual(said.get("content") or said.get("reasoning_content"), "ABCDE")   # T 65 then BT 66..69
+            self.assertEqual(said.get("content") or said.get("reasoning_content"), "ABCDE")   # the slot's BT 65..69
             self.assertTrue(engine.turn_reuse.ready())                # ... and the turn is remembered
             self.assertEqual(engine.turn_reuse.figures()["kept"], 1)
             rec = engine.turn_reuse.ring[-1]

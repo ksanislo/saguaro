@@ -82,10 +82,6 @@ REVIEW: dict[str, str] = {
     "SAGUARO_SFX_SKIP": 'inert: --repeatable pins batch 0, so no batch slots exist and the pump that reads it never '
                         'runs (the skip lives in the batch pump alone)',
     "SAGUARO_SLOT_ADMIT_MULTI": 'inert: no slots for admitted reads to go beside',
-    "SAGUARO_SLOT_TAKEOVER": 'inert: --repeatable pins batch 0, so no batch slots exist and no read ever hands one '
-                             'over (the takeover, its parallel gives and its worker never run)',
-    "SAGUARO_SLOT_TAKEOVER_BUDGET": 'inert: the takeover it sizes never runs (no batch slots under --repeatable)',
-    "SAGUARO_SLOT_TAKEOVER_QUEUE": 'inert: the takeover it caps never runs (no batch slots under --repeatable)',
     "SAGUARO_SPEC_ADAPT_EVERY": 'inert: the dflash2 warm-up block is gated on adapt_every > 0, pinned 0',
     "SAGUARO_SPEC_ADAPT_SM86": 'inert: sm_86 only sets the two above, whose block is skipped',
     "SAGUARO_SPEC_ADAPT_WARM": 'inert: the warm-up block is gated on adapt_every > 0',

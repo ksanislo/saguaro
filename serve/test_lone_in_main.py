@@ -67,11 +67,15 @@ while True:
             busy.add(where)
             max_new = int(f[1])
             print(f"BPLACE {where} new none", flush=True)
-            note(f"{f[0]} {where} {ids[0]} {len(ids)}")
+            print(f"BQ {where} 1", flush=True)
+            # the request's k=v keys ride the note (PLAN-slot-cvec-honour's pin reads cvec=0|1 from it; a
+            #  request without keys notes exactly what it noted before)
+            keys = " ".join(x for x in f[2:-1] if "=" in x)
+            note(f"{f[0]} {where} {keys + ' ' if keys else ''}{ids[0]} {len(ids)}")
         else:
             where, max_new = "main", int(f[1])
             note(f"{f[0]} {ids[0]} {len(ids)}")
-        if "main" in jobs or wait or where in jobs or (not b and jobs):
+        if "main" in jobs or any(w[1] == where for w in wait) or where in jobs or (not b and jobs):
             note("BROKEN: the engine is busy")
         j = {"p": len(ids), "n": 0, "max": max_new, "len": len(ids), "end": None}
         wait.append((time.time() + lag, where, j))
@@ -91,10 +95,7 @@ while True:
         _, where, j = w
         jobs[where] = j
         if where != "main":
-            print(f"T {5000 + j['p']}", flush=True)
-            j["p"] += 1; j["n"] += 1
-            print(f"DONE 1 {j['len']} 5.0 1.0 length 0 0 0", flush=True)
-            print(f"BADM {where} 1", flush=True)
+            print(f"BRA {where} 1 prompt={j['len']} reused=0 read_ms=5.0 wait_ms=0.0", flush=True)
     for where, j in list(jobs.items()):
         if j["end"] is None and j["n"] < j["max"]:
             say(where, j)
@@ -327,10 +328,33 @@ class EveryRequestIsABgen(Case):
         self.assertNotIn('f"GENI ', src)
         self.assertNotIn("main_conv", src)
 
+    def test_the_projection_key_rides_the_bgen(self):
+        """PLAN-slot-cvec-honour (review F1): the request's experimental_speed_projection rides the BGEN line
+        as cvec=0|1 (sampling_keys' projection_key) - the engine's adm_parse reads it, and a slot honours a 0
+        by reserving the engine and running the request without the control vector.  Absent: no key (the
+        engine reads the request as on, as before)."""
+        eng = self.start(slots=1)
+
+        def run_with(sampling, first):
+            n0 = len(self.sent())
+            out = [t for t in eng.generate([first] + [7] * 9, 30, sampling, threading.Event()) if t is not None]
+            self.assertEqual(out, [5010 + i for i in range(30)])
+            self.idle()
+            return self.sent()[n0:]
+
+        off = run_with({"experimental_speed_projection": False}, 1)
+        self.assertTrue(any("cvec=0" in ln for ln in off), off)
+        on = run_with({"experimental_speed_projection": True}, 2)
+        self.assertTrue(any("cvec=1" in ln for ln in on), on)
+        plain = run_with({}, 3)
+        self.assertFalse(any("cvec=" in ln for ln in plain), plain)
+        self.no_main_context()
+
     def test_the_engine_refuses_what_its_slots_cannot_take(self):
         """The engine half, host-compiled and run (CPU only): a BGEN/BGENI adm_decide did not take (BQ <slot> 0)
-        is answered ERR BGEN: (the driver waits for a slot, #1994) or its logit_bias's own refusal (batch-logit-bias: a
-        bad id or value, a duplicate, or more entries than the vocabulary - the reason named) - never turned into a
+        is answered ERR BGEN: (the driver waits for a slot, #1994), its logit_bias's own refusal (batch-logit-bias: a
+        bad id or value, a duplicate, or more entries than the vocabulary - the reason named), or - while a cvec=0
+        request runs the engine alone (PLAN-slot-cvec-honour) - the vector-off refusal; never turned into a
         GEN 1; other lines (a GEN 1 measurement line, BSTOP) go on."""
         if engine_lines.compiler() is None:
             self.skipTest("a host C++ compiler is needed")
@@ -349,13 +373,18 @@ struct AdmReq { std::string bias_err; };
 struct O { int batch = 2; };
 int main() {
     const O o;
+    int cvec_off_b = -1;   // (the engine's reservation: the slot running a cvec=0 request, -1 when none)
     auto adm_parse = [](const std::string& l, AdmReq& r) {
         if (l.find("logit_bias=") != std::string::npos) r.bias_err = "248321 entries for a vocabulary of 248320 - at most one per token id";
         return true;
     };
-    const char* lines[] = {"BGEN 0 5 1,2", "BGENI 1 5 /emb/f 1,2", "BGEN -1 5 logit_bias=7:1 1,2", "GEN 1 1,2", "BSTOP 0"};
-    for (const char* c : lines) {
-        std::string line = c;
+    const struct { const char* text; int off; } lines[] = {
+        {"BGEN 0 5 1,2", -1}, {"BGENI 1 5 /emb/f 1,2", -1}, {"BGEN -1 5 logit_bias=7:1 1,2", -1},
+        {"BGEN 0 5 1,2", 0}, {"GEN 1 1,2", -1}, {"BSTOP 0", -1},
+    };
+    for (const auto& c : lines) {
+        std::string line = c.text;
+        cvec_off_b = c.off;
         const bool adm_direct = false;
         do {
 BLOCK
@@ -371,6 +400,7 @@ BLOCK
             "ERR BGEN: no such free slot (--batch 2) or a bad max_new",
             "ERR BGEN: no such free slot (--batch 2) or a bad max_new",
             "ERR logit_bias: 248321 entries for a vocabulary of 248320 - at most one per token id",
+            "ERR BGEN: the engine is running a request without its control vector; a slot frees when it ends",
             "on: GEN 1 1,2",
             "on: BSTOP 0",
         ], run.stdout)
