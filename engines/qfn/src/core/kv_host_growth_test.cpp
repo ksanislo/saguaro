@@ -76,6 +76,53 @@ int main() {
     check(kv_host_trim_pages(3 * UNIT, UNIT, UNIT, UNIT) == UNIT, "back to one step");
     check(kv_host_trim_pages(0, 1, UNIT, UNIT) == 0, "nothing backed stays nothing");
 
+    // hang-2111 follow-up 2: the bounded pin/release step.  A grow caps the NEW pages one call pins
+    // to `step_pages`; a trim caps the pages one call gives back.  Unbounded (step <= 0) is exactly
+    // the pre-fix answer; a capped grow/trim still makes a whole step's progress and converges.
+    check(kv_host_bounded_grow_pages(UNIT, 3 * UNIT + 1, max1m, UNIT, 0) ==
+              kv_host_grow_pages(UNIT, 3 * UNIT + 1, max1m, UNIT) &&
+              kv_host_bounded_grow_pages(0, max1m, max1m, UNIT, -1) == kv_host_grow_pages(0, max1m, max1m, UNIT),
+          "a bounded grow with step_pages <= 0 is kv_host_grow_pages, byte for byte");
+    check(kv_host_bounded_grow_pages(UNIT, UNIT + 1, max1m, UNIT, 2 * UNIT) == 2 * UNIT,
+          "a grow inside one bounded step is not capped");
+    check(kv_host_bounded_grow_pages(0, max1m, max1m, UNIT, 2 * UNIT) == 2 * UNIT,
+          "a whole-conversation ask is capped to one bounded step (the first grow)");
+    check(kv_host_bounded_grow_pages(4 * UNIT, 8 * UNIT, max1m, UNIT, 2 * UNIT) == 6 * UNIT,
+          "a capped grow pins exactly one bounded step's worth of new pages");
+    check(kv_host_bounded_grow_pages(0, max1m, max1m, UNIT, UNIT / 2) == UNIT,
+          "a step below the growth unit still makes one step's progress");
+    {   // it converges, and every call moves forward (a grow that pins nothing would stall)
+        int64_t b = 0;
+        int steps = 0;
+        bool progressed = true;
+        while (b < max1m && steps < 1000) {
+            const int64_t prev = b;
+            b = kv_host_bounded_grow_pages(b, b + 1, max1m, UNIT, 2 * UNIT);
+            if (b <= prev) progressed = false;
+            ++steps;
+        }
+        check(b == max1m && progressed && steps < 20, "bounded growth fills the context, stepping forward");
+    }
+    check(kv_host_bounded_trim_pages(max1m, 1, UNIT, UNIT, 0) == kv_host_trim_pages(max1m, 1, UNIT, UNIT),
+          "a bounded trim with step_pages <= 0 is kv_host_trim_pages, byte for byte");
+    check(kv_host_bounded_trim_pages(3 * UNIT, UNIT, UNIT, UNIT, 3 * UNIT) == UNIT,
+          "a give-back inside one bounded step is not capped");
+    check(kv_host_bounded_trim_pages(max1m, 1, UNIT, UNIT, 2 * UNIT) == max1m - 2 * UNIT,
+          "a capped trim gives back exactly one bounded step's worth");
+    check(kv_host_bounded_trim_pages(max1m, 1, UNIT, UNIT, UNIT / 2) == max1m - UNIT,
+          "a step below the growth unit still gives back one step");
+    check(kv_host_bounded_trim_pages(max1m, 1, UNIT, UNIT, 2 * UNIT) >= kv_host_trim_pages(max1m, 1, UNIT, UNIT),
+          "a bounded trim never gives back MORE than the ask (the keep only grows)");
+    {   // it converges downward, a whole step at a time
+        int64_t b = max1m;
+        int steps = 0;
+        while (b > UNIT && steps < 1000) {
+            b = kv_host_bounded_trim_pages(b, 1, UNIT, UNIT, 2 * UNIT);
+            ++steps;
+        }
+        check(b == UNIT && steps < 20, "bounded trims give the context back in bounded steps");
+    }
+
     // the prefix mode's registration size: the pages' bytes, page-aligned
     check(kv_host_prefix_bytes(0, PER, 4096) == 0 && kv_host_prefix_bytes(1, PER, 4096) == 4096,
           "a prefix registers whole pages");

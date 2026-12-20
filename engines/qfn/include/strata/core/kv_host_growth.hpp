@@ -57,6 +57,47 @@ inline int64_t kv_host_trim_pages(int64_t backed_pages, int64_t need_pages, int6
     return std::min(backed_pages, keep);
 }
 
+/// hang-2111 follow-up 2: a grow that pins at most `step_pages` NEW pages in one call.  The decision
+/// is kv_host_grow_pages's, capped so one long call never pins a whole conversation's worth of pages
+/// at once (the 12-19 21:10 re-pin registered ~2.5 GiB in one call and stopped the card for 42 s):
+/// the target is a whole number of growth steps, never below one step's progress (`backed + unit` -
+/// a call that pins nothing would stall the conversation it serves), and never above `max_pages`.
+/// The remainder is backed by the next call - the scheduler's own refit (the read's per-chunk fit,
+/// the slot fit's coverage check) - so running answers keep streaming between the steps.
+/// `step_pages <= 0` means unbounded: kv_host_grow_pages's answer, byte for byte (the pre-fix path).
+inline int64_t kv_host_bounded_grow_pages(int64_t backed_pages, int64_t need_pages, int64_t max_pages,
+                                          int64_t unit, int64_t step_pages) {
+    const int64_t u = std::max<int64_t>(unit, 1);
+    const int64_t t = kv_host_grow_pages(backed_pages, need_pages, max_pages, u);
+    if (step_pages <= 0 || t - backed_pages <= step_pages) return t;   // the cap does not bind
+    // the cap binds: the largest whole-step target at most `backed + step_pages`, never below one
+    // step's progress, never above max_pages.
+    const int64_t cap = backed_pages + step_pages;
+    int64_t bounded = cap / u * u;                                   // round down to a whole step
+    const int64_t floor = std::min(max_pages, backed_pages + u);     // one step of progress
+    if (bounded < floor) bounded = floor;
+    return std::min(bounded, max_pages);
+}
+
+/// hang-2111 follow-up 2: a trim that gives back at most `step_pages` pages in one call - the
+/// release half of the same bounded step (the give-back re-registers the prefix / unpins the pieces,
+/// and a whole conversation's worth at once stopped the card just the same).  The decision is
+/// kv_host_trim_pages's, capped so the pages given back are a whole number of growth steps and at
+/// most one step's worth per call - a step's worth even when the step is smaller than `step_pages`
+/// (progress: a trim that gives nothing back re-does the same re-registration for nothing).  The
+/// keep is never below the ask's keep and never above `backed_pages`; the remainder goes at the
+/// next trim.  `step_pages <= 0` means unbounded.
+inline int64_t kv_host_bounded_trim_pages(int64_t backed_pages, int64_t need_pages, int64_t min_pages,
+                                          int64_t unit, int64_t step_pages) {
+    const int64_t u = std::max<int64_t>(unit, 1);
+    const int64_t keep = kv_host_trim_pages(backed_pages, need_pages, min_pages, u);
+    const int64_t ask = backed_pages - keep;                         // the pages the ask gives back
+    if (step_pages <= 0 || ask <= step_pages) return keep;           // the cap does not bind
+    int64_t give = std::min(ask, std::max(step_pages, u));
+    give = give / u * u;                                             // whole steps (give back less)
+    return backed_pages - give;
+}
+
 /// Bytes one array's registered prefix / pinned run covers for `pages` pages (page-aligned for a
 /// registration; `piece_bytes` rounding is left to the caller's pieces).
 inline uint64_t kv_host_prefix_bytes(int64_t pages, uint64_t bytes_per_page, uint64_t page_align) {
