@@ -70,6 +70,26 @@ if(MAYA_ENABLE_HIP)
   target_link_libraries(glimmer_head PRIVATE maya_hip_runtime)
 endif()
 
+# GL0.6: the family's tensor-parallel library (Q7: a family-local Comm behind the runtime's exec::Comm) -
+# the split geometry + the group sums + the group Comm (kernels/glm_tp.hpp, kernels/glm_tp_comm.hpp),
+# one implementation per build: the CUDA / HIP single source (kernels/glm_tp.cu) or the CPU twin
+# (kernels/glm_tp_cpu.cpp), both running the one body (kernels/glm_tp_sum.inc) with the reduction order
+# fixed in member order.  The Comm header is host code over the runtime's device layer (maya_exec_comm);
+# the device layer is a vtable, so the CPU tests run the Comm with a fake device layer and no toolkit.
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  set(GLIMMER_TP_SRC kernels/glm_tp.cu)
+else()
+  set(GLIMMER_TP_SRC kernels/glm_tp_cpu.cpp)
+endif()
+add_library(glimmer_tp ${GLIMMER_TP_SRC})
+target_include_directories(glimmer_tp PUBLIC ${PROJECT_SOURCE_DIR}/models)
+target_link_libraries(glimmer_tp PUBLIC maya_exec_comm maya_artifact)
+target_link_libraries(glimmer_tp PRIVATE maya_warnings)
+if(MAYA_ENABLE_HIP)
+  set_source_files_properties(kernels/glm_tp.cu PROPERTIES LANGUAGE HIP)
+  target_link_libraries(glimmer_tp PRIVATE maya_hip_runtime)
+endif()
+
 if(MAYA_BUILD_TESTS)
   # GL0.3a's kernel tests.  The CPU backend is compiled into each test's TU unmodified (the
   # artifact_qfn_source_test pattern), so they run in every build - including a GPU build, where
@@ -123,6 +143,26 @@ if(MAYA_BUILD_TESTS)
   endif()
   add_test(NAME glimmer_head_test COMMAND glimmer_head_test)
   set_tests_properties(glimmer_head_test PROPERTIES LABELS glimmer)
+
+  # GL0.6's tests: the split geometry (the plan's cut, the head / K/V mapping, the vocab ranges, the
+  # refusals), the group Comm over a fake device layer (2 and 4 members, Peer / HostBounce / mangonel's
+  # mixed links, the member-order sums bitwise, a stalled member refused and logged per D-054), and the
+  # CPU reference of the split (the TP2 / TP4 layer sums against the unsplit layer at the 1e-5 bar,
+  # bitwise where the reduction order is fixed)
+  add_executable(glm_tp_split_test tests/glm_tp_split_test.cpp)
+  target_link_libraries(glm_tp_split_test PRIVATE glimmer_tp maya_warnings)
+  add_test(NAME glm_tp_split_test COMMAND glm_tp_split_test)
+  set_tests_properties(glm_tp_split_test PROPERTIES LABELS glimmer)
+
+  add_executable(glm_tp_comm_test tests/glm_tp_comm_test.cpp)
+  target_link_libraries(glm_tp_comm_test PRIVATE glimmer_tp maya_warnings)
+  add_test(NAME glm_tp_comm_test COMMAND glm_tp_comm_test)
+  set_tests_properties(glm_tp_comm_test PROPERTIES LABELS glimmer TIMEOUT 120)
+
+  add_executable(glm_tp_layer_test tests/glm_tp_layer_test.cpp)
+  target_link_libraries(glm_tp_layer_test PRIVATE glimmer_tp glimmer_linear maya_warnings)
+  add_test(NAME glm_tp_layer_test COMMAND glm_tp_layer_test)
+  set_tests_properties(glm_tp_layer_test PROPERTIES LABELS glimmer TIMEOUT 300)
 
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)

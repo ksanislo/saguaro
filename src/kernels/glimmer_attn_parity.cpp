@@ -47,7 +47,7 @@ static void write_record_int8(std::vector<uint8_t>& buf, int64_t stride, int64_t
     float amax = 0.0f;
     for (int64_t d = 0; d < hd; ++d) amax = std::fmax(amax, std::fabs(v[d]));
     float s = amax / 127.0f;
-    if (s < 1.6219910336711967e-07f) s = 1.6219910336711967e-07f;
+    if (s < std::ldexp(1.0f, -24)) s = std::ldexp(1.0f, -24);   // the 2^-24 floor, derived here (not transcribed)
     s = f32_from_f16(f16_from_f32(s));
     int8_t* codes = (int8_t*) (buf.data() + (size_t) pos * stride);
     for (int64_t d = 0; d < hd; ++d) {
