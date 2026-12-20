@@ -1,129 +1,166 @@
-# REVIEW-RESULT.md - p40-beta-divergence (review of git diff 0bc232cfc..HEAD, 7e443c63d)
+# REVIEW-RESULT.md - p40-beta-divergence (re-review of git diff 0bc232cfc..HEAD, 7cf2fef20)
 
-VERDICT: FIX-FIRST
+VERDICT: MERGE-WITH-NITS
 
-One required plan item is missing: the plan's UPDATE 1 (PLAN-p40-beta-divergence.md:15-18, added 12-20 11:45,
-before the report commit 7e443c63d at 12:22) - explain the P40 prompt-read cost - is not addressed anywhere in
-REPORT-p40-beta-divergence.md.  Per the brief, a missing required item is FIX-FIRST whatever the reason.  The
-diff that IS here passes every check I ran (evidence below); the two nits are worth folding into the fix.
+Re-review after the FIX-FIRST (the previous review, committed as 27f433033, is superseded and stays in the git
+history).  The fix round (27f433033..7cf2fef20) answers the one plan item the previous review found absent - the
+plan's UPDATE 1, the P40 prompt-read cost - and folds in both nits (N1, N2).  Every plan item is now done (table
+below), every claim I re-checked reproduces (evidence below), and nothing is owed to a manager before the merge.
+Two prose-accuracy nits remain (N3, N4); both are in report text, neither changes a claim's substance, and
+neither changes the verdict.  Nothing blocked: no BLOCKED.md owed.
 
-## Findings
+## The previous review's findings - all fixed, re-verified here
 
-### FIX-FIRST
+### F1 (was the FIX-FIRST): the plan's UPDATE 1 was absent from the report - FIXED
 
-F1. PLAN UPDATE 1 missing from the report (REPORT-p40-beta-divergence.md, whole file; PLAN-p40-beta-divergence.md:15-18).
-    UPDATE 1: "also explain a P40 prompt-read cost: on Paul's P40 (par4 131K config, alternated b/p/p/b), beta.12
-    reads 2K prompts 852 vs 904 tok/s (-5.7 %) and 8K 987 vs 1042 (-5.3 %), both rounds, while on 4xT4 beta reads
-    +4..14 % faster.  Look for an sm_61 prompt-path default or kernel choice that changed (prefill rows, MMQ/Q8 SM60
-    switches, chunk size, prefill pipe).  Numbers: /data/llm/bench/p40-issue30/forced-paul.out (copy in ref/)."
-    - The report never mentions prompt-read throughput, prefill-path defaults, chunk size, or the MMQ/Q8 SM60
-      switches as a performance question: grep for tok/s, prompt-read, regression, chunk, UPDATE over the report
-      returns nothing on point (the only prefill.cpp mention, REPORT:101, is the step-1e kernel-source diff list,
-      not an explanation of -5.3 %).
-    - The numbers file IS copied: ref/forced-paul.out exists and corroborates the plan's figures (beta-1 2K median
-      854 (852-880), beta-2 850 (827-881) vs prod-1 896 (846-903), prod-2 911 (895-912); 8K beta 987/986 vs prod
-      1038/1046; beta's decode and 1-at-once totals are FASTER, so the regression is prompt-read-specific).  But it
-      is untracked - the shared info/exclude ref/ rule (check-ignore:1839) covers it - so it does not ride the
-      branch; the house pattern is a named-path force-add (4928e72ec, dda06010e).
-    - Why this is the coder's, not a block: the same static method as step 1 answers it without a card - diff the
-      sm_61 prompt-path defaults and kernel choices v1.3.13 -> this tree (prefill rows in the nv/arch defaults,
-      the MMQ/Q8 SM60 switch reads, the prefill chunk-size defaults, the prefill pipe), the way 1a-1e were diffed;
-      scratch/tree-1.3.13 (git archive of the tag) is already in the worktree for exactly that.  No BLOCKED.md:
-      nothing here needs a manager action, a missing tool, or a scope decision.
-    - What "done" looks like: a report section explaining the -5.7 %/-5.3 % (or a ranked list of candidate
-      prompt-path differences with the evidence for each, the way step 2 ranks the token ones), plus
-      ref/forced-paul.out force-added past the exclude with a named path, committed.
+- The report now carries the section "UPDATE 1 - the P40 prompt-read cost" (REPORT-p40-beta-divergence.md:159-264,
+  commit 95fe807e0; the top summary at :13-17 points at it), and the numbers file is tracked: ref/forced-paul.out
+  (commit 3ae2ce148, force-added past the shared ref/ exclude - the rule is at info/exclude:1839, confirmed via
+  git check-ignore on ref/g3-paul.json - with a named path, the house pattern 4928e72ec/dda06010e).
+- The section's numbers match ref/forced-paul.out exactly: 2K medians beta 854 (852-880) and 850 (827-881) vs prod
+  896 (846-903) and 911 (895-912); 8K 987 (962-988) and 986 (959-988) vs 1038 (979-1048) and 1046 (970-1053);
+  beta's 1/2/4-at-once totals faster in all six cells (51.9/51.3/53.3 and 49.9/52.2/52.9 vs 45.0/46.4/43.8 and
+  43.9/46.8/44.2); decode level within the overlap (86.2/93.1 vs 94.4/93.7, ranges 80.4-99.3 / 80.8-103.2).
+- Every code claim in the section, checked by me against this tree and the v1.3.13 tag (the plan's four suspects):
+  - Prefill rows: prefill.cpp's whole diff vs the tag is the mem_route include plus the routed_cudaMalloc /
+    routed_cudaHostAlloc wrappers (61 changed lines, all wrapper or include); with the wrappers unwrapped and the
+    include dropped the normalized diff is empty (rc 0).  The 149-name literal-read set of the prefill directory:
+    regenerated by me on both sides, identical (scratch/rev_names_new.txt == scratch/rev_names_tag.txt, 149 each).
+  - MMQ/Q8 SM60 switches: q8_sm60.cuh and dequant_bf16.cu identical; native_mmvq_supported moved verbatim into
+    engines/qfn/src/kernels/native_mmvq_host.cpp:11-16 (the type list is identical between the trees - but see nit
+    N3 on its count); native_dense.cpp's one-copy / SAGUARO_DENSE_MMQ decision byte-identical (the window around
+    the q8_one_copy_matrix_ok call, this tree :441-471 vs the tag's :410-440, differs only by the mem_route
+    wrapper line above it); the three new P40 prompt switches still literal env reads on this base
+    (prefill/gemm.cu:1634 SAGUARO_PREFILL_MMQ_SKIP, :1722 SAGUARO_SM61_DENSE_MMQ, :1722/:1727
+    SAGUARO_SM61_DENSE_MMQ_SKIP - the pin's test_the_six_1313_reads_stay_env_on_this_base covers them, and it
+    passes).
+  - Chunk size: host_limits.hpp (engines/qfn/include/strata/platform/) file-identical, auto_chunk_cap at :24; the
+    generate.cpp windows the report cites are all empty diffs - :3055-3080 == tag :3577-3602 (--prefill auto
+    parsing), :3980-4010 == tag :4172-4202, :4074-4130 == tag :4259-4315 (own_chunk / auto region); the deleted
+    Qwen4 wrappers were `#define SAGUARO_KGEO_QWEN4 1` + `#include <base>.cu` (checked in the tag), and this tree
+    compiles the same base sources under the same define via saguaro_kernel_variants (engines/qfn/CMakeLists.txt:
+    :1099-1111, :3467-3468, plus :3240 and :3429 for the moe wrappers, BLD-4).
+  - Prefill pipe: pipe_auto_test.cpp identical; the generate.cpp wiring windows :3086-3089 == tag :3608-3611 and
+    :5876-5894 == tag :5989-6007 are empty diffs; the multi-GPU gate is real (this tree's generate.cpp:5884,
+    `if (o.prefill_pipe_auto && multi_gpu)`).
+  - The candidates' evidence: the MEM-9 block at this tree's generate.cpp:17192-17215 ("THE ONE PATH for give-back
+    to other programs", shared-mode-only, the _MIB/_BAND_MIB/_STEP_MIB knobs still read at :17211-17213); the tag's
+    RAM_PRESSURE stage machine at :13174-13183 (default ON; stage 4 "returns the lent RAM-tier slots" at :13179,
+    the pack-read parenthetical at :13195), the VRAM_GIVEWAY gate at :18200-18209 (default OFF), SLOT_ADMIT_GAIN
+    at :21239, ADMIT_MERGE_FIRST at :381-391 (default OFF); this tree's merge_at = -1 at :27694-27697 ("gone with
+    it, PLAN-p3-delete-solo-session").  The PP log-line change is as described: the tag's std::printf at
+    :14760 + fflush at :14767 became strata::platform::protocol_printf at this tree's :13873 (protocol_out.hpp:109
+    - a direct write(2) to the protocol fd, no stdio, no lock), and the INFO line keeps its format
+    (this tree's :15313-15320 vs the tag's :16147-16155, prefill_cap=/vram_free_mib=/expert_slots=/
+    expert_cache_mib= all present).  The CHANGELOG quotes are verbatim (:30 beta.10's P40 32 GB-host pressure fix,
+    :60 beta.9's regrow pacing, :43 the SLOT_TAKEOVER* removal, :45 PR #24 "Off by default", :1014 RAM_PRESSURE
+    on).
+  - The step-3 confirm steps the report leaves the manager are grounded: the engine carries the dump flags the
+    section's candidate 2 and step 3 rely on - --dump-logits (generate.cpp:1274, parsed :2944), --dump-layers
+    (:1277, :2954), --dump-routing (:1279, :2956) - a layer dump takes the non-graph path (:9956's gate excludes
+    layer_dump from graph_hits), and the server passes cfg["args"] whole (serve/qfn_engine.py:4249), so adding the
+    flags to the config's args works as the report says.
+- The verdict the section reaches (the plan's hypothesis not supported: no changed sm_61 prompt-path default or
+  kernel choice in the four areas; the cost ranked as four candidates, led by the MEM-9 give-back path on the 32 GB
+  host) is what the verified diffs support, and the one new manager item (both builds' full logs through one
+  prompt-read run, diffing the pressure/give-back/grow-back/BWAIT/PP lines) is the right discriminator for
+  candidate 1, which is statically undecidable as the report says.
 
-### Nits (fold into the fix; not verdict-changing)
+### N1: the dump driver's 3-digit sm parse - FIXED (509269c60)
 
-N1. tools/resolved_settings.py:74 - the dump driver parses any 3-digit "sm_1XX" as major=10
-    (`mj = 10; mn = rest[2] - '0'`), so --arch sm_120 resolves as (10, 0) -> target "sm_100"
-    (nv_defaults.cpp:27-28 formats "sm_%d%d").  Latent today: neither tree carries an sm_100 or sm_120 row
-    (kQfnNvRows is sm_86/75/60/61, arch_rows_generated.hpp:97-102; v1.3.13's nv_defaults.cpp has no mj==10/12
-    case), so both sides return empty either way - but when a 3-digit row lands, the sm_120 arm would silently
-    read the wrong row.  Two digits (sm_60/61/75/86 - every arch the plan and the pin use) parse correctly.
-N2. REPORT:51-52 states the tool's diff as "1791 names resolve identically; 18 differ" without the other two
-    categories the tool prints.  Re-running it (scratch/tree-1.3.13) gives "1791 identical; DIFFERS: 18,
-    READ-DROPPED: 11, ENV-ONLY: 44".  The extra categories are benign - they are 1.4-only settings-store names
-    (SAGUARO_DRAFTING, SAGUARO_HOST, SAGUARO_MTP, ...) that 1.3.13 has no store, no row and no read for, so one
-    side resolves nothing - but the report should name them so a reader of the diff output alone is not left
-    wondering whether 55 names went unexplained.
+- tools/resolved_settings.py:74 now reads `mj = 10 + (rest[1] - '0')`, so sm_120 -> (12,0), sm_130 -> (13,0),
+  sm_100 -> (10,0); the two-digit parse (every arch the plan and the pin use) is unchanged.  The driver is cached
+  by content hash (resolved_settings.py:134-137), so the pin recompiled it from the new source - the 6 OK below are
+  with the fixed driver.
 
-### Checks that passed (the brief's list, with evidence)
+### N2: the report omitted the diff's other two categories - FIXED (folded into 95fe807e0)
 
-- Diff scope: `git diff 0bc232cfc..HEAD --stat` = 3 files, +779/-0: REPORT-p40-beta-divergence.md,
-  tools/resolved_settings.py (new, 398 lines), tools/test_resolved_settings.py (new, 173 lines).  No engine,
-  config, kernel or doc source changed; serve/qfn_engine.py (generated) untouched - no generator run owed.
-- Correctness: the goldens were verified against the tag, not against this tree - v1.3.13's nv_defaults.cpp sm_61
-  row (7 members: PATTN_SM60/DENSE_F32/KQ_SPLIT/EXPERT_V2K/SM61_EXPERT_GRP/TSUM=1, SIDE_MIXER=2, off switch
-  SAGUARO_SM61_DEFAULTS) and sm_75 row (9 members) match GOLDEN_NV name-for-name and value-for-value; arch_defaults.cpp's
-  gfx12 row (6 members, gfx_arch_is_gfx12 = gfx1200||gfx1201) matches GOLDEN_ARCH; this tree's generated rows
-  (arch_rows_generated.hpp:59-102, from runtime/tuning/qfn.toml) carry the same values in the same order - the P6
-  move is value for value, as claimed.  All 18 store defaults in config/settings.toml match GOLDEN_STORE
-  (hc_p40/qkv_packed "auto"; p40_shgate/attn_p40/p40_expert/router_p40_dry/scores_p40/topk_p40 true; router_p40
-  16; spec_pipe false, rows 4, chain 7, gate 0.69, copy_rows 8, copy 6, adapt 0.0, rows_lo 2, gate_lo 0.2), and
-  the v1.3.13 read site they replaced (generate.cpp:7408-7425 at the tag) confirms the env-unset defaults
-  (0/4/7/0.69/8/6/0.0/2/0.2 for the spec-pipe nine).
-- The conversion's dead-name half: grep over src/ + engines/ (third_party out) finds 0 literal getenv or
-  saguaro_env reads for all eighteen names on this base; the six 1.3.12/1.3.13 names (DIRTY_CAP_MB, QSA_BESIDE,
-  GDN_P40, PREFILL_MMQ_SKIP, SM61_DENSE_MMQ, SM61_DENSE_MMQ_SKIP) each keep exactly one literal read, and
-  263eedac8 (env-reads-1313-settings) is NOT an ancestor of HEAD (merge-base checked) - the pin test's premise
-  holds.
-- Tests run (plan-named, one at a time, CPU only): `/opt/llm/saguaro/.venv/bin/python -m unittest
-  tools.test_resolved_settings -v` - 6 tests OK.  The test exercises the change for real: it resolves through
-  tools/resolved_settings.py's compiled dump driver (the tree's OWN nv_defaults.cpp + arch_defaults.cpp,
-  SAGUARO_* stripped) against goldens taken from the v1.3.13 tag, and checks the row-source and dead-name
-  contracts too - a lost, changed, or un-applied row fails it.
-- HIP syntax check (never deferred; the report cites it, I re-ran it): `python tools/hip_syntax_check.py --rocm
-  /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201 -j 16` -
-  rc 0, "src/ 101 of 101, engines/qfn 82 of 82 HIP compiles clean for gfx1201" (log:
-  scratch/review-hip_syntax_check.out).  Compile-only, no GPU touched.  No CUDA build owed: this branch changes
-  no engine source, so no rebuild is required to stand the report's claims.
-- The tool's diff re-run against scratch/tree-1.3.13 (git archive of the tag): 1791 identical, DIFFERS: 18 - and
-  the 18 DIFFERS are exactly the settings-1311 conversions (the nine P40 names + the nine spec-pipe names), each
-  "(unset) (site default)" on the 1.3-side vs the store default here.  The report's central resolution claim
-  reproduces.  The dead_env smoke (scratch/sample_cfg.json) also reproduces: SAGUARO_ROUTER_P40=8 in a config env
-  resolves 16 from the store and carries the dead-name mark; SAGUARO_TSUM=0 stays "config env" (still a literal
-  read on this base); settings.topk_p40=false is honoured - all three as 53680e9af describes.
-- Behaviour with the feature OFF / unchanged paths: this branch adds no feature and changes no engine source, so
+- REPORT:66-75 now names READ-DROPPED: 11 and ENV-ONLY: 44.  I reproduced the whole diff by re-running the tool
+  against scratch/tree-1.3.13 (git archive of the tag): "1791 names resolve identically; DIFFERS: 18, READ-DROPPED:
+  11, ENV-ONLY: 44" (scratch/review2-diff.out).  The 18 DIFFERS are exactly the settings-1311 conversions (the
+  nine P40 names + the nine spec-pipe names, each 1.3-side "(unset) (site default)" vs the store default here);
+  the 11 READ-DROPPED match the report's list exactly (nine 1.3.13 reads dropped here: ADMIT_MERGE_FIRST,
+  RAM_PRESSURE, SLOT_ADMIT_GAIN, SLOT_TAKEOVER, SLOT_TAKEOVER_BUDGET, SLOT_TAKEOVER_QUEUE, SPEC_MIN_TEMP,
+  SPEC_PROB, VRAM_GIVEWAY; two only this base reads: KV_HOST_ARENA, OVERRIDE).  The dead_env smoke still reproduces
+  (scratch/sample_cfg.json: SAGUARO_ROUTER_P40=8 in the config's env is flagged dead and resolves 16 from
+  settings.router_p40).
+
+## Checks I ran for this review (CPU only, one at a time, no GPU)
+
+- The plan's named test: `/opt/llm/saguaro/.venv/bin/python -m unittest tools.test_resolved_settings -v` - 6 tests
+  OK (the sm_61/sm_75/gfx1201 row pins against the v1.3.13 tag's own tables, the 18 store defaults, the dead-name
+  contract, and the six 1.3.13 reads that stay env on this base).  The test exercises the change for real: it
+  resolves through the tool's compiled dump driver - the tree's OWN nv_defaults.cpp + arch_defaults.cpp with
+  SAGUARO_* stripped from the driver's environment - against goldens taken from the tag, so a lost, changed or
+  unapplied row fails it.
+- The HIP syntax check, never deferred: `python3 tools/hip_syntax_check.py --rocm /data/llm/toolchains/rocm-7.1-
+  syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201 -j 16` - rc 0, "src/ 101 of 101, engines/qfn
+  82 of 82 HIP compiles clean for gfx1201" (log: scratch/review2-hip_syntax_check.out).  Compile-only.
+- No CUDA build is owed: the plan names none, and the branch changes no engine source (the whole diff is docs, a
+  ref data file and two host-side Python tools), so there is nothing to rebuild - the report says the same
+  (REPORT:314-315) and the HIP check above stands the tree's compile state.
+- The tool's diff re-run (above): 1791 / 18 / 11 / 44, the 18 exactly the conversions, the dead_env smoke
+  reproducing.
+
+## The brief's checks over the full diff (0bc232cfc..HEAD)
+
+- Diff scope: 6 files, +1160/-0 - FIX-REPORT.md (the coder's fix report, new), REPORT-p40-beta-divergence.md (the
+  report + its UPDATE 1 section), REVIEW-RESULT.md (the previous review), ref/forced-paul.out (the plan's UPDATE 1
+  numbers), tools/resolved_settings.py (new, 398 lines), tools/test_resolved_settings.py (new, 173 lines).  No
+  engine, kernel, config or doc source changed; serve/qfn_engine.py (the generated file) is not in the diff and no
+  source+generator change exists to audit.
+- Behaviour with the feature OFF / unchanged paths: the branch adds no feature and changes no engine source, so
   every runtime path is byte-identical to the base by construction; the pin test is what guards the resolved
   settings against future drift.
-- Locks / threads / stdout interleaving: not applicable - both tools are single-threaded host scripts; the dump
-  driver is compiled and run as a subprocess with a clean environment (SAGUARO_* stripped, resolved_settings.py:115-120),
-  so no host env leaks into a row resolution.
-- Generated file: serve/qfn_engine.py not in the diff; no source+generator change to audit.
-- No paths outside the repo: the tools write only under ROOT/scratch/ (the driver cache and tempfiles,
-  resolved_settings.py:135-141); --other and --config are caller-supplied.  The report's manager commands name
-  /opt/llm paths on Paul's box - instructions for the manager's own machine, not run here.
-- No secrets: none in either tool or the report (the report quotes a config path and a sha256 reference only).
-- No test flipped or weakened: the diff changes no existing test; the new module only adds assertions.
-- Report claims spot-verified beyond the above: apply site generate.cpp:3739 (this tree) vs v1.3.13
-  generate.cpp:3931 - same same-cc-across-visible-cards gate, same call (apply_nv_defaults +
-  apply_spec_adapt_default), same position before engine reads; sampler.cu v1.3.13 -> this tree differs only by
-  the mem_route include, the (apply_penalties) ADL parenthesisation (semantics identical; the comment at
-  engines/qfn/src/kernels/cuda/sampler.cu:93-95 says "byte-for-byte the code before"), a comment update, and
-  cudaMalloc -> routed_cudaMalloc - the report's 1d claim holds; host_sampler.hpp:271 slot_row_redraw as cited;
-  maya_bench.py:79 sends `GEN {n} temperature=0` as the report's 1c bench-shape claim says.
-- Open question 4 of the report is honest and confirmed: ref/PLAN-migration.md is not in this worktree (no
-  plans/ directory, nothing in ref/); the report says so rather than pretending.
+- Locks / threads / stdout interleaving: both tools are single-threaded host scripts; the dump driver runs as a
+  subprocess with SAGUARO_* stripped from its environment (resolved_settings.py:115-120, :157), so no host env
+  leaks into a row resolution.  The engine-side stdout story (protocol_printf) is base code, not this branch's.
+- No paths outside the repo written by code: the tools write only under ROOT/scratch/ (the driver cache and
+  tempfiles, resolved_settings.py:135-141; the test module writes nothing itself).  The report's manager commands
+  name /opt/llm paths on Paul's box - instructions for the manager's own machine, not run here - and
+  ref/forced-paul.out quotes /tmp/paul-bench paths as bench data.  None of it was touched by anything I ran.
+- No secrets: none in the diff (grep over the new files; the report quotes a config path and a sha256 reference
+  only; ref/forced-paul.out is benchmark output).
+- No test flipped or weakened: the diff changes no existing test; the new module only adds assertions.  Nothing
+  went from "answered" to "refused/fails".
+- The fix round's one code change (resolved_settings.py:74, the N1 fix) is correct as cited above; the rest of the
+  fix round is report prose and the ref data file.
+
+## Nits (this round; not verdict-changing)
+
+N3. REPORT-p40-beta-divergence.md:181 calls the moved native_mmvq_supported list "the 18-type list" - it carries
+    17 ggml_type entries (engines/qfn/src/kernels/native_mmvq_host.cpp:12-15: 2, 6, 7, 8, 11, 12, 13, 14, 20, 23,
+    42, 16, 17, 18, 21, 22, 29 - counted twice).  The claim the sentence makes (moved verbatim, list identical
+    between the trees) is verified true - the tag's native_mmvq.cu list is the same 17 - only the count is off by
+    one.  (FYI for no one in particular: the separate src/kernels/cuda/native_mmvq.cu list is 16 entries, no
+    type 7 - a different tree's list the report does not claim about.)
+N4. REPORT-p40-beta-divergence.md:175-177: "the normalized diff is empty but one blank line the removed include
+    leaves" - the actual delta is an ADDED `#include "strata/core/mem_route.hpp"` (engines/qfn/src/prefill/
+    prefill.cpp:2; the tag's file is 7162 lines, this tree's 7163), and my normalized diff (wrappers unwrapped,
+    that line dropped) is empty with no blank-line residue.  The substance (prefill.cpp semantically unchanged,
+    wrappers only) is verified; the parenthetical describes the wrong mechanism.
 
 ## Plan conformance
 
 | # | Plan item (PLAN-p40-beta-divergence.md) | Status |
 |---|------------------------------------------|--------|
-| 1 | Diff every sm_61 default and kernel choice v1.3.13 -> q1-int-14n across the five areas (arch rows / tuning tomls vs nv_defaults/arch_defaults, resolved SAGUARO_* for sm_61 + this config via a new print-and-diff tool, decode op order / P4 units, sampling / penalties, expert dispatch on sm_61) | done - e3ce80f5a (tools/resolved_settings.py); report sections 1a-1e; re-verified above (rows value-for-value, 18-name diff reproduced, sampler and apply site checked) |
-| 2 | For each difference: would it change tokens? Rank them. If one is an unintended change, fix it on the 1.4 line with a test pinning the resolved sm_61 settings to 1.3.13's (and the same for sm_75 and gfx1201) | done - 6a5173c86 (the pin: sm_61, sm_75, gfx1201 rows + the 18 store defaults + the dead-name contract, goldens from the tag, 6 OK), 53680e9af (dead_env flag); ranking in the report's Step 2; no unintended change found, so the conditional fix clause is satisfied and the pin was delivered anyway |
-| 3 | Say exactly what the manager should run on Paul's P40 to confirm (first-diverging layer dump if the engine has one; else the smallest A/B). Commits on the local branch (the manager pushes) | done - 7e443c63d: the report's three confirm steps (no-card config diff, the engine's --dump-logits / --dump-layers / --dump-routing bisection + load-log diff, the one-variable A/B); commits e3ce80f5a, 6a5173c86, 53680e9af, 7e443c63d are on the local branch; pushing is the manager's job per the brief - not a finding |
-| U1 | UPDATE 1 (12-20 11:45): also explain the P40 prompt-read cost (2K 852 vs 904, 8K 987 vs 1042 tok/s; look for changed sm_61 prompt-path defaults or kernel choices - prefill rows, MMQ/Q8 SM60 switches, chunk size, prefill pipe); numbers copied into ref/ | missing - F1: the report does not address it; ref/forced-paul.out is copied but untracked |
+| 1 | Diff every sm_61 default and kernel choice v1.3.13 -> q1-int-14n across the five areas (arch rows / tuning tomls vs nv_defaults/arch_defaults, resolved SAGUARO_* for sm_61 + this config via a new print-and-diff tool, decode op order / P4 units, sampling / penalties, expert dispatch on sm_61) | done - e3ce80f5a (tools/resolved_settings.py, the plan's tool); report sections 1a-1e (REPORT:30-125); re-verified here (rows value-for-value, the 18-name diff reproduced at 1791/18/11/44, the dead_env smoke, the sampler and apply site in the previous round) |
+| 2 | For each difference: would it change tokens? Rank them. If one is an unintended change, fix it on the 1.4 line with a test pinning the resolved sm_61 settings to 1.3.13's (and the same for sm_75 and gfx1201) | done - the ranking in the report's Step 2 (REPORT:127-157); the pin delivered anyway: 6a5173c86 (sm_61/sm_75/gfx1201 rows + the 18 store defaults + the dead-name contract, goldens from the tag), 53680e9af (dead_env flag); 6 OK re-run here; no unintended change found, so the conditional fix clause is satisfied |
+| 3 | Say exactly what the manager should run on Paul's P40 to confirm (first-diverging layer dump if the engine has one; else the smallest A/B). Commits on the local branch (the manager pushes) | done - 7e443c63d: the three confirm steps (the no-card config diff, the engine's --dump-logits/--dump-layers/--dump-routing bisection + load-log diff, the one-variable A/B), the dump flags verified present here; commits e3ce80f5a..7cf2fef20 are on the local branch; pushing is the manager's job per the brief - not a finding |
+| U1 | UPDATE 1 (12-20 11:45): also explain the P40 prompt-read cost (2K 852 vs 904, 8K 987 vs 1042 tok/s; look for changed sm_61 prompt-path defaults or kernel choices - prefill rows, MMQ/Q8 SM60 switches, chunk size, prefill pipe); numbers copied into ref/ | done - the fix round: 95fe807e0 (the report's UPDATE 1 section, REPORT:159-264, all four areas diffed clean and the cost ranked as four candidates with the evidence and the deciding check for each), 3ae2ce148 (ref/forced-paul.out tracked past the exclude), N2 folded in (REPORT:66-75); every code and numbers claim verified here, listed above |
 
-## GPU / card work (nothing run here beyond compile-only checks)
+## GPU / card work (nothing run here; listed for the manager)
 
-- Nothing in this review used a GPU: the pin test and the tool are host-side Python over compiled host lookups;
-  the HIP syntax check compiles only.
-- The manager's card-time list stands as the report leaves it: the three Paul's-P40 confirm steps (config diff -
-  no card time; the dump bisection; the TSUM / SM61_EXPERT_GRP / SM61_DEFAULTS A/B), and any re-proof of the pin's
-  rows on a card box via the engine's startup line.  No engine rebuild is owed for this branch (no engine source
-  changed).
+- This review used no GPU: the pin test and the tool are host-side Python over compiled host lookups; the HIP
+  syntax check compiles only.  No CUDA build was owed (the plan names none; the branch changes no engine source).
+- The manager's card-time list stands as the report leaves it (REPORT:280-317 plus the UPDATE 1 addition at
+  REPORT:260-264): (1) the no-card config diff on Paul's box (resolved_settings.py --config against the 1.3.13
+  install - its four categories now cover both dead-name classes, the 18 and the READ-DROPPED: 11); (2) the
+  first-diverging dump A/B (--dump-logits / --dump-layers / --dump-routing on one bench prompt, both builds, plus
+  the load-log diff carrying prefill_cap/vram_free_mib); (3) the one-variable A/B (SAGUARO_TSUM=0, then
+  SAGUARO_SM61_EXPERT_GRP=0, then SAGUARO_SM61_DEFAULTS=0); and the UPDATE 1's one new item - both builds' full
+  logs through one prompt-read bench run, diffing the pressure/give-back/grow-back/BWAIT/PP lines (candidate 1's
+  discriminator).  No engine rebuild is owed for this branch (no engine source changed on it).
 
-Rules checked: none touched - the branch adds two host-side tools and a report; no engine behaviour and no SPEC
-rule is affected (plans/arch-next/SPEC-saguaro.md is not present in this worktree).
+Rules checked: none touched - the branch adds two host-side tools, report prose and a ref data file; no engine
+behaviour and no SPEC rule is affected (plans/arch-next/SPEC-saguaro.md is not present in this worktree).
