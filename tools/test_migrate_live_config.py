@@ -3,8 +3,9 @@ ref/PLAN-migration.md P6: "Live configs migrated by the stock update; no overrid
 configs"; ARCH 4's layer 4).
 
   * the tuning table's loader: every name of every tuning/*.toml [[row]] value, one default each (today's
-    42 names of qfn.toml - the other six families' rows are empty as of today), no ambiguous name; the
-    off switches are NOT row values (a config carrying SAGUARO_SM75_STACK is unknown to the table);
+    42 names of qfn.toml plus GL0.9's 9 kernel-tuning names of glimmer.toml - the other six families'
+    rows are empty as of today), no ambiguous name; the off switches are NOT row values (a config
+    carrying SAGUARO_SM75_STACK is unknown to the table);
   * the value comparison: a config's string against the TOML int/float, word for word or as numbers;
   * the rules, one test per fate, over a synthetic defaults dict: a tuning-equal switch drops (the env key
     goes, the rest of the config is untouched), a tuning override stays and is reported, an ambiguous name
@@ -59,20 +60,27 @@ class TheTuningTable(unittest.TestCase):
         self.defaults = MC.tuning_defaults()
 
     def test_every_row_value_is_a_name_with_one_default_today(self):
-        # (today's state, pinned: qfn.toml's 42 names, one value each across all seven family files -
-        #  the ambiguity guard below is for the day a family file grows a second value for a name)
-        self.assertEqual(len(self.defaults), 42)
+        # (today's state, pinned: qfn.toml's 42 names + glimmer.toml's 9 kernel-tuning names
+        #  (GL0.9's tuning pass - PLAN-gl0-9-tuning.md), one value each across all eight family
+        #  files - the ambiguity guard below is for the day a family file grows a second value
+        #  for a name)
+        self.assertEqual(len(self.defaults), 51)
         for name, default in self.defaults.items():
             self.assertIsNotNone(default.value, f"{name}: the rows disagree - ambiguous on purpose?")
             self.assertTrue(default.where, name)
         self.assertEqual(self.defaults["SAGUARO_MMQ_DIRECT"].value, "1")
         self.assertEqual(self.defaults["SAGUARO_TOPK_REG_MIN_BLOCKS"].value, "4096")
         self.assertIn("tuning/qfn.toml sm_75 row", self.defaults["SAGUARO_MMQ_DIRECT"].where[0])
+        self.assertEqual(self.defaults["cpu_slice_share"].value, "0.1")
+        self.assertIn("tuning/glimmer.toml x86_64 row", self.defaults["cpu_slice_share"].where[0])
 
     def test_the_six_empty_families_contribute_nothing(self):
-        # (ds4/glm/hy4/ik2/ling/mm3's rows are empty as of today - their names are qfn's alone)
+        # (ds4/glm/hy4/ik2/ling/mm3's rows are empty as of today - qfn's and glimmer's names are
+        #  each alone in their own file)
         for name in self.defaults:
-            self.assertTrue(all("tuning/qfn.toml" in w for w in self.defaults[name].where), name)
+            homes = {w.split()[0] for w in self.defaults[name].where}
+            self.assertEqual(len(homes), 1, name)
+            self.assertIn(next(iter(homes)), ("tuning/qfn.toml", "tuning/glimmer.toml"), name)
 
     def test_the_off_switches_are_not_row_values(self):
         # (a row's off_switch turns the table off; it is not a value the table gives - a config carrying
