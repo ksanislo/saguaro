@@ -34,6 +34,16 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME glimmer_linear_test COMMAND glimmer_linear_test)
   set_tests_properties(glimmer_linear_test PROPERTIES LABELS glimmer)
 
+  # GL0.10's synthetic kernel test: the per-token INT8 activation entries (act_i8 format, the integer
+  # and dequant gemv / mmq paths, the fused entries), no fixtures needed
+  add_executable(glimmer_act_int8_test tests/act_int8_test.cpp)
+  target_link_libraries(glimmer_act_int8_test PRIVATE glimmer_linear)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    target_link_libraries(glimmer_act_int8_test PRIVATE ${_maya_gpu_runtime_target})
+  endif()
+  add_test(NAME glimmer_act_int8_test COMMAND glimmer_act_int8_test)
+  set_tests_properties(glimmer_act_int8_test PROPERTIES LABELS glimmer)
+
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
     # the tiny GGUFs (sha256-checked) + the 2-block slice + the goldens = committed llama.cpp seams +

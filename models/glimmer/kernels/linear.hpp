@@ -33,6 +33,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace glimmer::kernels {
 
@@ -167,5 +168,89 @@ void silu_mul(const float* gate, const float* up, float* act, std::int64_t n, vo
 ///   out    (n_tokens, n_embd)
 void embd_norm(int type, const void* w, const std::int32_t* tokens, float eps, std::int64_t n_embd,
               std::int64_t n_tokens, float* out, void* stream);
+
+// ---- per-token INT8 activations (GL0.10, Q4 step 2: the trained W4A8 numerics).  One scale per row
+// (the token): f32, amax / 127 over the row's fabsf in index order; the codes are the row's values
+// divided by that f32 scale IN DOUBLE, rounded half to even and clamped to [-128, 127] - the tree's
+// int8 activation rule (engines/qfn's quantize_act, as dp4a_mmq.hpp pins it), applied per token
+// instead of per 32-value block, and Meta's "dynamic per-token symmetric INT8" (PLAN-glimmer Q4:
+// the rounding differs from llama.cpp's q8_1 - half to even, not half away from zero).  An all-zero
+// row stores scale 0 and zero codes.  Layout: per row the n_in int8 codes, then the f32 scale -
+// column j of a (rows, n_in) activation starts at (const int8_t *) xq + j * act_i8_row_bytes(n_in),
+// the row's scale at (const uint8_t *) xq + (size_t) r * act_i8_row_bytes(n_in) + n_in.
+
+/// The weight types the integer-dot entries walk (the K-quants and Q8_0 - the block walks of
+/// engines/qfn's dp4a_mmq.hpp, with the per-token scale in place of the q8_1 block's).  The other
+/// supported types run gemv_q_i8 / mmq_i8's dequant path (the weight dequantised, the activation
+/// expanded code * scale, the products accumulated in double - gl0-4's gemv_q arithmetic on the
+/// per-token form).
+inline bool act_int8_types(int type) noexcept { return type == 8 || type == 12 || type == 13 || type == 14; }
+
+inline std::size_t act_i8_row_bytes(std::int64_t n_in) { return (std::size_t) n_in + 4; }
+inline std::size_t act_i8_bytes(std::int64_t n_in, std::int64_t rows) {
+    return (std::size_t) rows * act_i8_row_bytes(n_in);
+}
+
+/// x (rows, n_in) -> xq, one per-token INT8 quantisation per row.  n_in must be a positive multiple
+/// of 32.  The CPU backend is the reference; the GPU's per-row kernel reproduces its bits (the amax
+/// is exact under any add order, the codes' rule is per element).
+void quantize_act_i8(const float* x, void* xq, int64_t n_in, std::int64_t rows, void* stream);
+
+/// The GEMV / MMVQ variant: the quantised activation against the weights, rows 1..16 (decode,
+/// verify) - the reads' tiled form is mmq_i8.  Integer types (act_int8_types) walk the blocks with
+/// the exact int32 code products and the f32 per-sub-block combine (dp4a_mmq.hpp's expression and
+/// order, the per-token scale in the activation's place); the other supported types run the dequant
+/// path above.  A type outside the library's table throws, as gemv_q's does.
+void gemv_q_i8(int type, const void* w, const void* xq, float* y, std::int64_t n_in, std::int64_t n_out,
+               std::int64_t rows, void* stream);
+
+/// The MMQ variant: the same arithmetic over more rows (the reads).  The values are gemv_q_i8's bit
+/// for bit (the CPU backend walks one (row, output) at a time); the GPU launches the tiled kernel -
+/// a block's weight rows read once against the token tile, the dot4 backend's sums in the same
+/// order as the per-thread kernel's - and the tensor-core tiles (sm_75+ IMMA, gfx11/12 iu8 WMMA)
+/// whose sums are the same value to float rounding, as glm_fast.cu's Q4_K mma kernel's note says.
+void mmq_i8(int type, const void* w, const void* xq, float* y, std::int64_t n_in, std::int64_t n_out,
+            std::int64_t rows, void* stream);
+
+/// The fused [q, gate, k, v] projection on the per-token form: the activation quantised ONCE into
+/// xq (act_i8_bytes(n_in, rows)) and all four reading that one buffer - qkv_gate's fusion with the
+/// trained activation format.
+void qkv_gate_i8(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
+                 const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v,
+                 std::int64_t n_in, std::int64_t n_q, std::int64_t n_gate, std::int64_t n_k,
+                 std::int64_t n_v, std::int64_t rows, void* stream);
+
+/// SwiGLU on the per-token form: act = silu(gate) * up, and actq (optional, act_i8_bytes(n, rows))
+/// gets the per-token INT8 form of act - what ffn_down's gemv_q_i8 reads.
+void swiglu_i8(const float* gate, const float* up, float* act, void* actq, std::int64_t n,
+               std::int64_t rows, void* stream);
+
+/// The sandwich on the per-token form: the post-norm, the residual add, the next block's pre-norm
+/// and preq's per-token INT8 quantisation (optional) in one pass - sandwich's fusion with the
+/// trained activation format.
+void sandwich_i8(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                 float eps, float* res_out, float* pre, void* preq, std::int64_t n, std::int64_t rows,
+                 void* stream);
+
+// ---- the per-arch-class activation-path setting (Q4 step 2).  The default is q8_1 on every class
+// until G2 decides per arch (the G2 bar is the manager's; PLAN-glimmer Q4 / GR7: per-token INT8
+// becomes a class's default where its KL holds, q8_1 stays where it does not and on the arches
+// without an int8 dot - sm_60 and Metal).  The registry's "act_mmq_i8" variants (quant "int8") are
+// what a class moves to when its G2 holds; the engine asks for the class's act_path_for_class()
+// and pick() answers - q8_1 (the portable variant) until then.  GL0.9's tuning rows will carry the
+// per-class value (DESIGN-glimmer-shared.md: "per-family rows in the registry's tuning/*.toml
+// class tree"); this table is the compiled default the library and its tests hold.
+enum ActPath : int { kActPathQ8_1 = 0, kActPathInt8 = 1 };
+
+/// The CFG-5 classes whose G2 has decided per-token INT8.  Empty until G2 runs.
+inline constexpr const char* const kActPathInt8Classes[] = {nullptr};
+
+/// A class's compiled default.  A null or unknown class reads q8_1 - never an abort (D-005).
+inline ActPath act_path_for_class(const char* class_id) {
+    if (class_id == nullptr) return kActPathQ8_1;
+    for (int i = 0; kActPathInt8Classes[i] != nullptr; ++i)
+        if (std::strcmp(class_id, kActPathInt8Classes[i]) == 0) return kActPathInt8;
+    return kActPathQ8_1;
+}
 
 }  // namespace glimmer::kernels
