@@ -843,10 +843,10 @@ doc = "The int8 decode attention's Pascal pass on a Pascal card (was SAGUARO_ATT
 
 [settings.p40_expert]
 type = "bool"
-default = true
+default = false
 env = false
 rule = "PLAT-1"
-doc = "The grouped expert kernel's Qwen4 Q5_K / Q6_K gate / up and Q6_K down on the fewer-waits register kernels where the sm_61 and shape guards allow (was SAGUARO_P40_EXPERT): true (the default); false - sm61_grp_kernel takes them."
+doc = "The grouped expert kernel's Qwen4 Q5_K / Q6_K gate / up and Q6_K down on the fewer-waits register kernels where the sm_61 and shape guards allow (was SAGUARO_P40_EXPERT): false (the default since 1.4) - sm61_grp_kernel takes them, token-identical to the switch off; true - the register kernels with the pre-1.4 grouped kernel's values (the reporter's summation order, not token-identical), the faster of the two."
 
 [settings.router_p40]
 type = "int"
