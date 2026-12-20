@@ -284,7 +284,7 @@ class ArchRowsTomlTests(unittest.TestCase):
         ("qfn", "nv", "sm_86", "nv.c80", "SAGUARO_SM86_PERF", 9),
         ("qfn", "nv", "sm_75", "nv.c75", "SAGUARO_SM75_STACK", 9),
         ("qfn", "nv", "sm_60", "nv.c60", "SAGUARO_SM60_PERF", 8),
-        ("qfn", "nv", "sm_61", "nv.c61", "SAGUARO_SM61_DEFAULTS", 6),
+        ("qfn", "nv", "sm_61", "nv.c61", "SAGUARO_SM61_DEFAULTS", 7),   # (PR #22: SIDE_MIXER=2 joined the P40 row)
         ("qfn", "arch", "gfx1200", "amd.rdna4", "SAGUARO_GFX12_DEFAULTS", 6),
         ("qfn", "arch", "gfx1201", "amd.rdna4", "SAGUARO_GFX12_DEFAULTS", 6),
         ("qfn", "arch", "gfx1151", "amd.rdna35", "SAGUARO_GFX1151_DEFAULTS", 19),

@@ -676,6 +676,7 @@ SAGUARO_KQ_SPLIT = 1
 SAGUARO_EXPERT_V2K = 1
 SAGUARO_SM61_EXPERT_GRP = 1
 SAGUARO_TSUM = 1   # (1.3.11: Q8ROWS1 left the P40 row, TSUM joined it - issue #16)
+SAGUARO_SIDE_MIXER = 2   # (PR #22, 1.3.13: the side mixer in a lone window - runtime/tuning/qfn.toml carries the numbers)
 
 [[row]]
 arch = "gfx1200/gfx1201"

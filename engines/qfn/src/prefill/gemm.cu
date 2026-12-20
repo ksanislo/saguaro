@@ -1746,7 +1746,7 @@ bool Gemm::native_mmq_sm61(const uint16_t* X, int type, const void* W, float* Y,
     if (R < kMinT) return false;
     if (!mmq_buf_) {
         const size_t ids_bytes = up((size_t) (kRows + mmq::ids_pad()) * 4);
-        if (cudaMalloc(&mmq_buf_, ids_bytes + 256) != cudaSuccess) {
+        if (strata::mem_route::routed_cudaMalloc(&mmq_buf_, ids_bytes + 256) != cudaSuccess) {
             cudaGetLastError();
             mmq_buf_ = nullptr;
             mmq_failed_ = true;

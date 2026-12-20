@@ -29,6 +29,7 @@
 // Exit 0: every output identical; 1: a difference; 77: not a Pascal (compute capability 6.x) card - the kernel PR
 // #23 adds never runs there; 2: error.
 #include "strata/core/geometry_table.hpp"   // select_geometry_for_file, the geometry; gguf_reader.hpp behind it
+#include "strata/core/mem_route.hpp"   // MEM-1: the ledger makes the allocations
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -182,14 +183,14 @@ int run_arm(const std::string& gguf, bool on, bool perturb, int fd) {
     float *d_state = nullptr, *d_h = nullptr, *d_gate = nullptr, *d_beta = nullptr, *d_z = nullptr, *d_gamma = nullptr,
           *d_y = nullptr;
     int32_t* d_nk = nullptr;
-    ck(cudaMalloc(&d_state, n_st * 4), "state");
-    ck(cudaMalloc(&d_h, n_h * 4), "h");
-    ck(cudaMalloc(&d_gate, n_gb * 4), "gate");
-    ck(cudaMalloc(&d_beta, n_gb * 4), "beta");
-    ck(cudaMalloc(&d_z, n_vd * 4), "z");
-    ck(cudaMalloc(&d_y, n_vd * 4), "y");
-    ck(cudaMalloc(&d_gamma, S * 4), "gamma");
-    ck(cudaMalloc(&d_nk, 4), "n_keep");
+    ck(strata::mem_route::routed_cudaMalloc(&d_state, n_st * 4), "state");
+    ck(strata::mem_route::routed_cudaMalloc(&d_h, n_h * 4), "h");
+    ck(strata::mem_route::routed_cudaMalloc(&d_gate, n_gb * 4), "gate");
+    ck(strata::mem_route::routed_cudaMalloc(&d_beta, n_gb * 4), "beta");
+    ck(strata::mem_route::routed_cudaMalloc(&d_z, n_vd * 4), "z");
+    ck(strata::mem_route::routed_cudaMalloc(&d_y, n_vd * 4), "y");
+    ck(strata::mem_route::routed_cudaMalloc(&d_gamma, S * 4), "gamma");
+    ck(strata::mem_route::routed_cudaMalloc(&d_nk, 4), "n_keep");
     ck(cudaMemcpy(d_gamma, gamma.data(), S * 4, cudaMemcpyHostToDevice), "gamma");
 
     std::vector<float> st0(n_st), h((size_t) TMAX * geo.C), gate(n_gb), beta(n_gb), z(n_vd);
@@ -287,8 +288,9 @@ int run_arm(const std::string& gguf, bool on, bool perturb, int fd) {
     }
     const Rec done{2, 0, 0, 0, 0, {0, 0, 0}};
     if (!write_all(fd, &done, sizeof done)) return 2;
-    cudaFree(d_state); cudaFree(d_h); cudaFree(d_gate); cudaFree(d_beta); cudaFree(d_z); cudaFree(d_y);
-    cudaFree(d_gamma); cudaFree(d_nk);
+    for (void* d : {(void*) d_state, (void*) d_h, (void*) d_gate, (void*) d_beta, (void*) d_z, (void*) d_y,
+                    (void*) d_gamma, (void*) d_nk})
+        strata::mem_route::routed_cudaFree(d);
     cudaStreamDestroy(st);
     return 0;
 }
