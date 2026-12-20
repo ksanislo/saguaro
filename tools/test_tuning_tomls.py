@@ -397,7 +397,7 @@ class GlimmerRowTests(unittest.TestCase):
     def test_the_plans_three_areas_are_covered(self):
         # gfx1201: the GEMV's rows / tile + the WMMA chunk; sm_61: the dp4a MMVQ's rows / header
         # load + the FP32 attention tiles; the 9800X3D: the CPU slice's share.
-        self.assertTrue({"gemv_il_rows", "gemv_rows_per_block", "gemm_wmma_tile", "wmma_chunk"}
+        self.assertTrue({"gemv_il_rows", "gemv_rows_per_block", "gemv_tile", "wmma_chunk"}
                         <= set(self.rows["gfx1201"]["values"]))
         self.assertTrue({"mmvq_rows_per_block", "mmvq_header_coalesce", "attn_fp32_splits",
                          "attn_fp32_chunk"} <= set(self.rows["sm_61"]["values"]))
