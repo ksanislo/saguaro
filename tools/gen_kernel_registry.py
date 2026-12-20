@@ -21,11 +21,13 @@ Emits include/saguaro/config/kernel_registry_generated.hpp:
 The variant table is this file's data (the house pattern of tools/gen_tuning_table.py holding the
 class metadata): one entry per kernel family today's selection answers - the interleaved decode
 kernels (mmvq_il_table.hpp / arch_kernel_map_test), the AMD matrix-core prompt kernels
-(gfx_arch.hpp's WMMA lists), the FP16 / int8 tensor-core prompt kernels (DESIGN's per-arch map) and
-the Metal simdgroup kernels (engines/qfn/metal/kernels/mma.metal) - each with the portable variant
-its class falls back to.  The engines do not read the header yet (wiring the launch paths is card
-work); the pick table is pinned by tools/test_kernel_registry.py and the engine's own
-kernel_registry_test, CPU only.
+(gfx_arch.hpp's WMMA lists), the FP16 / int8 tensor-core prompt kernels (DESIGN's per-arch map),
+the Metal simdgroup kernels (engines/qfn/metal/kernels/mma.metal) and the GL0.4 shared linear rows
+(glimmer_linear - the embedding read, the fused [q, gate, k, v] projection, the sandwich, SwiGLU,
+the q8_1 activation quantise; portable-only today, the reads' MMQ being QFN's kernels as they are) -
+each with the portable variant its class falls back to.  The engines do not read the header yet
+(wiring the launch paths is card work); the pick table is pinned by tools/test_kernel_registry.py
+and the engine's own kernel_registry_test, CPU only.
 
     python3 tools/gen_kernel_registry.py           (writes the header)
     python3 tools/gen_kernel_registry.py --check   (exit 1 while it is not what this file gives)
@@ -149,6 +151,35 @@ KERNEL_VARIANTS = (
          note="the Metal simdgroup matrix kernels (engines/qfn/metal/kernels/mma.metal)"),
     dict(op="decode_simdgroup", quant="", needs=(), exact_class="", backend="", portable=True,
          note="the scalar decode path - a Metal part that declares no simdgroup matrix"),
+    # GL0.4-shared's five shared rows (DESIGN-glimmer-shared.md :27-28,34-36; Q15 "what both need goes
+    # in the shared registry, not the family"): the kernels live in include/maya/kernels/
+    # glimmer_linear.hpp + src/kernels/{cpu,cuda}/glimmer_linear.*, and models/glimmer links them
+    # through its own target.  Portable-only today - the capability-specific variants of the reads'
+    # products are QFN's kernels as they are (prompt_mma_i8's dp4a tile and the sm_75+ int8
+    # tensor-core path above), registered once there and not re-registered here; the per-shape fit
+    # assessment is REPORT-gl0-4-shared.md.
+    dict(op="embd_norm", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="GL0.4's embedding rows + weightless RMS-norm (maya::kernels::embd_norm) - the row is "
+              "dequantized on the host by design on every backend and no kernel runs, so there is no "
+              "capability-specific variant: the portable path is the only form"),
+    dict(op="qkv_gate", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="GL0.4's fused [q, gate, k, v] GEMV/GEMM (maya::kernels::qkv_gate over gemv_q - one "
+              "quantise, four projections) - the portable row-wise path on every backend; the prompt "
+              "reads' MMQ is QFN's registry kernels as they are where the shape fits (prompt_mma_i8's "
+              "variants; the per-shape assessment is REPORT-gl0-4-shared.md)"),
+    dict(op="sandwich", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="GL0.4's fused norm + residual + quantise (maya::kernels::sandwich - the post-norm, the "
+              "residual, the next pre-norm and the q8_1 quantise in one pass, the weights nullable) - "
+              "the portable path on every backend; no capability a card must declare"),
+    dict(op="swiglu", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="GL0.4's SwiGLU FFN (maya::kernels::swiglu / silu_mul - silu(gate) * up with the "
+              "optional q8_1 of the act) - the portable path on every backend; the MMQ SWIGLU_Q8 "
+              "epilogue is the engine's prompt path's, not this kernel's"),
+    dict(op="quantize_q8_1", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="GL0.4's q8_1 activation quantise (maya::kernels::quantize_q8_1 - llama.cpp's "
+              "quantize_q8_1: one 36-byte block per 32 values, the warp butterfly's add order "
+              "reproduced) - the portable path on every backend; the trained per-token INT8 "
+              "activation path is GL0.10's"),
 )
 
 # The ops the registry carries, in the table's order (the test pins every one answers a pick).

@@ -373,6 +373,16 @@ constexpr KernelVariant kKernelVariants[] = {
      "the Metal simdgroup matrix kernels (engines/qfn/metal/kernels/mma.metal)"},   // needs simdgroup_mm
     {"decode_simdgroup", "", 0u, "", "", true,
      "the scalar decode path - a Metal part that declares no simdgroup matrix"},   // portable
+    {"embd_norm", "", 0u, "", "", true,
+     "GL0.4's embedding rows + weightless RMS-norm (maya::kernels::embd_norm) - the row is dequantized on the host by design on every backend and no kernel runs, so there is no capability-specific variant: the portable path is the only form"},   // portable
+    {"qkv_gate", "", 0u, "", "", true,
+     "GL0.4's fused [q, gate, k, v] GEMV/GEMM (maya::kernels::qkv_gate over gemv_q - one quantise, four projections) - the portable row-wise path on every backend; the prompt reads' MMQ is QFN's registry kernels as they are where the shape fits (prompt_mma_i8's variants; the per-shape assessment is REPORT-gl0-4-shared.md)"},   // portable
+    {"sandwich", "", 0u, "", "", true,
+     "GL0.4's fused norm + residual + quantise (maya::kernels::sandwich - the post-norm, the residual, the next pre-norm and the q8_1 quantise in one pass, the weights nullable) - the portable path on every backend; no capability a card must declare"},   // portable
+    {"swiglu", "", 0u, "", "", true,
+     "GL0.4's SwiGLU FFN (maya::kernels::swiglu / silu_mul - silu(gate) * up with the optional q8_1 of the act) - the portable path on every backend; the MMQ SWIGLU_Q8 epilogue is the engine's prompt path's, not this kernel's"},   // portable
+    {"quantize_q8_1", "", 0u, "", "", true,
+     "GL0.4's q8_1 activation quantise (maya::kernels::quantize_q8_1 - llama.cpp's quantize_q8_1: one 36-byte block per 32 values, the warp butterfly's add order reproduced) - the portable path on every backend; the trained per-token INT8 activation path is GL0.10's"},   // portable
 };
 
 // ---- the fat-binary target list (PLAN item 2: "the build's CUDA/HIP target list comes
