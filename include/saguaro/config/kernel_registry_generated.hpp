@@ -373,6 +373,10 @@ constexpr KernelVariant kKernelVariants[] = {
      "the Metal simdgroup matrix kernels (engines/qfn/metal/kernels/mma.metal)"},   // needs simdgroup_mm
     {"decode_simdgroup", "", 0u, "", "", true,
      "the scalar decode path - a Metal part that declares no simdgroup matrix"},   // portable
+    {"act_mmq_i8", "", 1u, "", "cuda", false,
+     "the per-token INT8 activation MMQ's int8 dp4a path (models/glimmer/kernels/linear.cu's mmv_q_i8_kernel, __dp4a on sm_61+); the kernel is family-only under models/glimmer pending the gl0-4 review's F2 placement ruling, and this entry is the selection table the GL0.10 plan names for the 27B (the second family the design promotes a path for); the sm_75 IMMA and the iu8 WMMA accelerated variants land with their kernels after a card check"},   // needs dp4a
+    {"act_mmq_i8", "", 0u, "", "", true,
+     "the q8_1 activation path (gl0-4's linear kernels) - the fallback a class declaring no int8 dot gets (sm_60, Metal, and the HIP classes until the iu8 WMMA / dot4 variants land), per the plan's sm_60 and Metal keep q8_1"},   // portable
 };
 
 // ---- the fat-binary target list (PLAN item 2: "the build's CUDA/HIP target list comes
