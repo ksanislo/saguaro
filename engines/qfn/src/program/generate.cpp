@@ -17295,10 +17295,26 @@ vs.d_skip_usage = gs.d_skip_usage;
         // available share is high (the level lags its own count - the arena wore 16.1 -> 9.3 GB on
         // warns at 46% available) and stops after a give that freed nothing until the pressure clears
         // (hysteresis). The stopgap pressure_tick (beta.8's restore) is deleted with this wiring.
+        // A/B (PLAN-metal-decode-slowdown step 2): SAGUARO_METAL_UNIFIED_DRAIN=0 takes the MU-2 unified
+        // drain OFF - the Mac sampler below is not set (the monitor posts no Where::unified asks) and the
+        // drain is not created (foreign_unified_tick returns at its null check), so the expert arena keeps
+        // its fill under macOS's pressure and the 1.4 give/regrow churn is gone. Default ON (unset or
+        // nonzero): 1.4's behaviour, unchanged. The switch is the cheapest decisive A/B for the decode
+        // slowdown's top suspect - the arena worn down by the pressure drain (the Mac's 12-20 soak: the
+        // arena gave back 18 slots and grew back 4, decode noisy at the expert-miss rate; the mu-fixes
+        // branch's live bisection ties the same wear-down to 31.6 vs the base's 46.6-47.0 tok/s). ONE Mac
+        // run with the switch 0 vs 1 tells the arena's give/regrow apart from every other decode-step
+        // change: if decode recovers to the 1.3.13 figure with it 0, the drain is the cause. Off is the
+        // pre-MU-2 state (the monitor's Samplers::mac unset, the tested feature-OFF shape), not 1.3.13's
+        // pressure_tick - restoring that stopgap is not this switch's job (mu-fixes is the real fix).
+        const bool unified_drain_on = [] {
+            const char* e = std::getenv("SAGUARO_METAL_UNIFIED_DRAIN");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
         std::unique_ptr<saguaro::mem::UnifiedArenaEvictable> uarena_ev;
         std::unique_ptr<saguaro::mem::Broker> ubroker;
         std::unique_ptr<saguaro::mem::UnifiedGiveDrain> udrain;
-        {
+        if (unified_drain_on) {
             saguaro::mem::UnifiedArenaEvictable::Ops aops;
             aops.give = [](size_t want) { return strata::metal_engine::window_arena_give((uint64_t) want); };
             aops.grow = [](size_t room) { strata::metal_engine::window_arena_grow((uint64_t) room); };
@@ -17429,9 +17445,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         // pressure level is the unified pool's foreign-pressure signal (there is no second process's card
         // use to read); pool_used is the arena's bytes in use - the critical give's basis, the Metal
         // side's figure (the stopgap pressure_tick read the same one, window.cpp's st_->arena_used_bytes).
-        fps.mac = [](void) -> saguaro::mem::MacUseFigures {
-            return saguaro::mem::mac_sample_pressure((uint64_t) strata::metal_engine::window_unified_used());
-        };
+        // (PLAN-metal-decode-slowdown step 2: not set when SAGUARO_METAL_UNIFIED_DRAIN=0 - the A/B's off
+        // side: the monitor posts no unified asks, so the arena is never worn down.)
+        if (unified_drain_on)
+            fps.mac = [](void) -> saguaro::mem::MacUseFigures {
+                return saguaro::mem::mac_sample_pressure((uint64_t) strata::metal_engine::window_unified_used());
+            };
 #endif
         saguaro::mem::PressureMonitor fmonitor(fpc, fps, [&](const saguaro::mem::PressureRequest& r) {
             std::lock_guard<std::mutex> lk(fp_mu);
