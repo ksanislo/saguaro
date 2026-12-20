@@ -406,7 +406,8 @@ def main(argv=None) -> int:
                     "other host runs on the config's own gpu list)")
     ap.add_argument("--prompt-set", choices=("rp1", "g1"), default="rp1",
                     help="rp1's p0-p4 (default) or G1's fixed set: short, 32k, 120k, picture")
-    ap.add_argument("--idle-ok", action="store_true", help="a model merely LOADED does not stop the batch")
+    ap.add_argument("--idle-ok", action="store_true", default=os.environ.get("IDLE_OK") == "1",
+                    help="a model merely LOADED does not stop the batch (also IDLE_OK=1)")
     ap.add_argument("--allow-other-gpu", action="store_true", help="a card that is not a P40 may run")
     ap.add_argument("--python", default=os.environ.get("PYTHON") or sys.executable,
                     help="the python that runs serve.server (default $PYTHON or this one)")
