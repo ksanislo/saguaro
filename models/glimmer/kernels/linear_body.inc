@@ -17,8 +17,9 @@
 // float16, rather than cuda_fp16.h - so one source serves nvcc and hipcc alike, and a q8_1 block's bits are
 // the registry kernel's bits.
 //
-// The op order mirrors tools/glimmer/ref.py: a GEMV row accumulates f32 products in double and rounds
-// once to f32, and a norm is a double sum of f32 squares with an f32 mean and scale.
+// The op order mirrors tools/glimmer/ref.py: a GEMV row accumulates f32 products in the head chain's
+// accumulator (GL_ACC, double by default) and rounds once to f32, and a norm is a double sum of f32
+// squares with an f32 mean and scale.
 
 #include "maya/kernels/f16_bits.hpp"
 
@@ -31,8 +32,22 @@
 #define GL_DEVICE static inline
 #endif
 
+// The head chain's accumulator - a GEMV row's dot (dot_f32_act / dot_q81_act) and the epilogue's
+// tanh (gl_tanh, via head_epilogue).  double on every build this tree ships: the CPU backend's
+// arithmetic is the reference the goldens are held to, and the default instantiation below is
+// today's bits bit for bit.  A build without a usable double (Metal / MSL) picks its own - float
+// today, Kahan later - by defining GLIMMER_ACC before this include; a float build is held to the
+// goldens' 1e-5 bar by head_fixture_test's float case.  Nothing in the head chain hard-codes
+// double: the dots and the epilogue are parameterised on GL_ACC.
+#ifndef GLIMMER_ACC
+#define GLIMMER_ACC double
+#endif
+
 namespace glimmer::kernels {
 namespace detail {
+
+/// The head chain's accumulator type (the file note's GLIMMER_ACC - double unless the build says otherwise).
+using GL_ACC = GLIMMER_ACC;
 
 // ---- q8_1.  Layout is llama.cpp's and maya::kernels::native_mmvq's Q81Block: the fp16 scale, then the
 // fp16 warp sum of the original floats, then the int8 codes - 36 bytes.
@@ -355,13 +370,14 @@ GL_DEVICE void dequant_row(int type, const uint8_t* w, float* out, int64_t n) {
 
 // ---- the dots (GL0.5 moved them here from linear.cu, so the head's kernel runs the very same one):
 // one weight row against one activation row, the CPU backend's accumulation order - the f32 products
-// added in double in element order, rounded once to f32.  The weight dequantises block by block into
-// a 256-element stack scratch (the largest GGUF block); the element types run through the same
-// scratch in 256-element chunks.  A block's decode is the body's, so the products are the CPU's
-// products.
+// added in the accumulator (GL_ACC, double by default) in element order, rounded once to f32.  The
+// weight dequantises block by block into a 256-element stack scratch (the largest GGUF block); the
+// element types run through the same scratch in 256-element chunks.  A block's decode is the body's,
+// so the products are the CPU's products.
 
-GL_DEVICE double dot_f32_act(int type, const uint8_t* w, int64_t n_in, const float* xr) {
-    double s = 0.0;
+template <class Acc = GL_ACC>
+GL_DEVICE Acc dot_f32_act(int type, const uint8_t* w, int64_t n_in, const float* xr) {
+    Acc s = (Acc) 0;
     float sc[256];
     if (type == 0 || type == 1) {
         for (int64_t k = 0; k < n_in; k += 256) {
@@ -370,20 +386,21 @@ GL_DEVICE double dot_f32_act(int type, const uint8_t* w, int64_t n_in, const flo
                 dequant_f32(w + 4 * k, sc, m);
             else
                 dequant_f16(w + 2 * k, sc, m);
-            for (int64_t j = 0; j < m; ++j) s += (double) sc[j] * (double) xr[k + j];
+            for (int64_t j = 0; j < m; ++j) s += (Acc) sc[j] * (Acc) xr[k + j];
         }
         return s;
     }
     const int64_t be = block_elems(type), bb = block_bytes(type);
     for (int64_t k = 0; k < n_in; k += be) {
         dequant_block(type, w + (k / be) * (size_t) bb, sc);
-        for (int64_t j = 0; j < be; ++j) s += (double) sc[j] * (double) xr[k + j];
+        for (int64_t j = 0; j < be; ++j) s += (Acc) sc[j] * (Acc) xr[k + j];
     }
     return s;
 }
 
-GL_DEVICE double dot_q81_act(int type, const uint8_t* w, int64_t n_in, const uint8_t* xq_row) {
-    double s = 0.0;
+template <class Acc = GL_ACC>
+GL_DEVICE Acc dot_q81_act(int type, const uint8_t* w, int64_t n_in, const uint8_t* xq_row) {
+    Acc s = (Acc) 0;
     float sc[256], xa[32];
     const Q81Block* col = (const Q81Block*) xq_row;
     if (type == 0 || type == 1) {
@@ -393,7 +410,7 @@ GL_DEVICE double dot_q81_act(int type, const uint8_t* w, int64_t n_in, const uin
                 dequant_f32(w + 128 * b, sc, 32);
             else
                 dequant_f16(w + 64 * b, sc, 32);
-            for (int j = 0; j < 32; ++j) s += (double) sc[j] * (double) xa[j];
+            for (int j = 0; j < 32; ++j) s += (Acc) sc[j] * (Acc) xa[j];
         }
         return s;
     }
@@ -402,7 +419,7 @@ GL_DEVICE double dot_q81_act(int type, const uint8_t* w, int64_t n_in, const uin
         dequant_block(type, w + (k / be) * (size_t) bb, sc);
         for (int64_t j = 0; j < be; j += 32) {
             q81_expand(col + (k + j) / 32, xa);
-            for (int l = 0; l < 32; ++l) s += (double) sc[j + l] * (double) xa[l];
+            for (int l = 0; l < 32; ++l) s += (Acc) sc[j + l] * (Acc) xa[l];
         }
     }
     return s;
@@ -424,14 +441,22 @@ GL_DEVICE float rms_scale(float mean, float eps) { return 1.0f / sqrtf(mean + ep
 
 GL_DEVICE float rms_elem(float x, float scale, float w) { return (x * scale) * w; }
 
+// The epilogue's accumulator hooks: the tanh at the accumulator's precision.  double takes
+// std::tanh in double - today's arithmetic, bit for bit; float takes std::tanhf, the MSL-shaped
+// path a Metal build runs.  A Kahan build replaces the pair with its own compensation.
+GL_DEVICE double gl_tanh(double v) { return std::tanh(v); }
+GL_DEVICE float gl_tanh(float v) { return std::tanhf(v); }
+
 // ---- the head's epilogue (GL0.5), ref.py's head chain in its op order: the raw head output scaled
-// by logit_scale (f32), then - when the cap is on - the cap's reciprocal applied in f32, tanh in
-// double rounded once to f32, and the cap multiplied back in f32.  inv_cap is head_inv_cap's
-// (1 / softcap in f32 when on, 0 when off); softcap <= 0 leaves the scaled value (the 27B's head).
+// by logit_scale (f32), then - when the cap is on - the cap's reciprocal applied in f32, the tanh in
+// the accumulator (GL_ACC, via gl_tanh) rounded once to f32, and the cap multiplied back in f32.
+// inv_cap is head_inv_cap's (1 / softcap in f32 when on, 0 when off); softcap <= 0 leaves the
+// scaled value (the 27B's head).
+template <class Acc = GL_ACC>
 GL_DEVICE float head_epilogue(float raw, float logit_scale, float softcap, float inv_cap) {
     const float scaled = raw * logit_scale;
     if (softcap > 0.0f) {
-        const float t = (float) std::tanh((double) (scaled * inv_cap));
+        const float t = (float) gl_tanh((Acc) (scaled * inv_cap));
         return t * softcap;
     }
     return scaled;

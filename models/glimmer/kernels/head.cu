@@ -74,8 +74,8 @@ __global__ void head_kernel(int type, const uint8_t* w, const float* x, float* w
     const int64_t gid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= rows * vocab_len) return;
     const int64_t r = gid / vocab_len, o = gid % vocab_len;
-    const double s = detail::dot_f32_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
-                                         x + (size_t) r * (size_t) n_in);
+    const detail::GL_ACC s = detail::dot_f32_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
+                                                 x + (size_t) r * (size_t) n_in);
     win[((size_t) r * (size_t) width) * (size_t) vocab + (size_t) vocab_off + (size_t) o] =
         detail::head_epilogue((float) s, logit_scale, softcap, inv_cap);
 }
@@ -87,8 +87,8 @@ __global__ void head_q_kernel(int type, const uint8_t* w, const uint8_t* xq, flo
     const int64_t gid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= rows * vocab_len) return;
     const int64_t r = gid / vocab_len, o = gid % vocab_len;
-    const double s = detail::dot_q81_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
-                                         xq + (size_t) r * (size_t) xq_row_bytes);
+    const detail::GL_ACC s = detail::dot_q81_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
+                                                 xq + (size_t) r * (size_t) xq_row_bytes);
     win[((size_t) r * (size_t) width) * (size_t) vocab + (size_t) vocab_off + (size_t) o] =
         detail::head_epilogue((float) s, logit_scale, softcap, inv_cap);
 }

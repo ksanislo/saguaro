@@ -8,7 +8,8 @@
 //     scaled = raw * logit_scale                          f32
 //     capped = softcap > 0 ? tanh(scaled / softcap) * softcap : scaled
 //
-// the tanh running in double and rounding once to f32 (ref.py's head chain; llama.cpp's
+// the tanh running in the body's accumulator (GL_ACC - double by default) and rounding once to f32
+// (ref.py's head chain; llama.cpp's
 // gemma3-style softcap: scale(logit_scale) -> scale(1/cap) -> tanh -> scale(cap)).
 //
 // THE EPILOGUE IS PARAMETERS, NOT CONSTANTS (DESIGN-glimmer-shared.md's head row - the entry is
@@ -31,7 +32,8 @@
 // BACKENDS and NUMERICS are linear.hpp's: one API over the CPU backend (head_cpu.cpp, the
 // reference) and the CUDA / HIP single source (head.cu), both running the same body
 // (linear_body.inc - the GEMV dot and the epilogue included).  A head row accumulates f32
-// products in double and rounds once to f32 (ref.py's mm), then the epilogue above.  Weight
+// products in the body's accumulator (GL_ACC - double by default) and rounds once to f32 (ref.py's
+// mm), then the epilogue above.  Weight
 // types, q8_1 activations and the rows dimension (1 decode, 1..16 verify, more are the reads)
 // are the linear layers'.
 #pragma once
