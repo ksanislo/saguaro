@@ -3311,6 +3311,12 @@ if(MAYA_BUILD_TESTS)
     message(STATUS "maya: pack/full/experts.bin absent - the expert parity test is NOT registered")
   endif()
 
+  # GL0.4-shared: the five shared rows' CPU backend against the frozen family-local version (GL0.4 as
+  # delivered), bitwise entry for entry - the move's pin (no GPU)
+  add_executable(glimmer_linear_parity src/kernels/glimmer_linear_parity.cpp)
+  target_link_libraries(glimmer_linear_parity PRIVATE maya_kernels_cpu maya_warnings)
+  add_test(NAME glimmer_linear_parity COMMAND glimmer_linear_parity)
+
   add_executable(pool_test src/kernels/cpu/pool_test.cpp)
   target_link_libraries(pool_test PRIVATE maya_kernels_cpu)
   add_test(NAME pool_test COMMAND pool_test --selftest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
