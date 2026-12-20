@@ -547,6 +547,8 @@ def main(argv=None) -> int:
     ap.add_argument("--build-dir", default=None, help="the install's build dir for the step-overhead check "
                                                       "(default: build/)")
     ap.add_argument("--out", default=OUT_DEFAULT, help=f"where the results files land (default {OUT_DEFAULT})")
+    ap.add_argument("--only", default=None, metavar="A,B",
+                    help="run only these checks (a re-run after a fix; the earlier run's file keeps the rest)")
     ap.add_argument("--dry-run", action="store_true", help="print the host's check scripts, run nothing")
     a = ap.parse_args(argv)
 
@@ -575,6 +577,13 @@ def main(argv=None) -> int:
             return 2
 
     checks = checks_for(a.host, a)
+    if a.only:
+        want = {x.strip() for x in a.only.split(",") if x.strip()}
+        unknown = want - {c["name"] for c in checks}
+        if unknown:
+            print(f"--only names checks this host does not have: {', '.join(sorted(unknown))}")
+            return 2
+        checks = [c for c in checks if c["name"] in want]
     if a.dry_run:
         print(f"the P3 exit on {a.host} ({RG.HOSTS[a.host]['desc']}): beta {a.beta}, "
               f"config {a.config or '(the most recently used)'}")

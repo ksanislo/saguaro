@@ -136,7 +136,7 @@ def run(inp: dict, *, runner, out: Path | None = None, cfg_path=None, python=Non
     runs_file = folder / "runs.jsonl"
     if not runs_file.is_file():
         return (False, f"the batch produced no {runs_file} (exit {p.returncode}) - its log: {folder}",
-                {"exit": p.returncode, "stdout": (p.stdout or "")[-2000:]})
+                {"exit": p.returncode, "stdout": (p.stdout or "")[-2000:], "stderr": (p.stderr or "")[-2000:]})
     runs = _report_module().load_runs(runs_file)
     ok, detail = judge(runs)
     return ok, detail, {"runs_jsonl": str(runs_file), "lines": len(runs), "batch_exit": p.returncode}
