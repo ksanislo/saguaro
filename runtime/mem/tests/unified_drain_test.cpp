@@ -23,12 +23,32 @@
 //     D-019's reserve counted once - refuses past it; the regrow afterwards is bounded by what is
 //     free under that cap.
 //
+// Plus DESIGN-metal-unify 4's two L1 cases this suite did not yet carry (the P3 exit names them;
+// ref/PLAN-migration.md's P3 exit "the Mac: DESIGN-metal-unify 4's L1 cases green on Linux and
+// macOS CI"), on gpu::fake's unified pool with the REAL Ledger over it (the mem:: backend -
+// runtime/mem/src/backend_cuda.cpp - compiled against the fake's compat shim, gpu_fake_unified_test's
+// seat):
+//   * case 1 - two conversations; one grows to 100K and ends: the arena is back at its target after
+//     ONE regrow, with the bytes checked in the fake Ledger (MEM-14: the arena gives way to K/V and
+//     regrows when the bytes return; MEM-6: the K/V is charged once, to the conversation; MEM-9's
+//     regrow clause - D-008's K/V-first order is broker_test's / scenario 9's);
+//   * case 2 - an idle conversation's 262K K/V parks BEFORE the arena gives (MEM-7's unified wording,
+//     D-045: on one pool "move to RAM" frees nothing, so ranks 3/6 park to disk - the parts freed from
+//     the one pool - and the order is unchanged: the idle conversation gives before the arena's rank
+//     7; the save-if-not-clean half is LIFE-11's, park_policy_test's).
+//
 // The seams' definitions (window.cpp) and the Apple adapter are the Mac build's checks (the plan:
 // "Metal build cannot run here"); REPORT-mu-2-mac-drain.md lists them.
 
+// @rule MEM-7
+// @rule MEM-9
+// @rule MEM-14
+
 #include "gpu_fake.hpp"
 
+#include "saguaro/mem/backend.hpp"
 #include "saguaro/mem/broker.hpp"
+#include "saguaro/mem/ledger.hpp"
 #include "saguaro/mem/mac_pressure.hpp"
 #include "saguaro/mem/pressure.hpp"
 #include "saguaro/mem/unified_drain.hpp"
@@ -36,6 +56,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -123,6 +144,67 @@ public:
 private:
     std::vector<void*> live_;
     std::vector<void*> retired_;
+};
+
+// The compiled table's rank of a step's id (D-002: read, never retyped - unified_arena_rank()'s is
+// the arena's read, this is the idle conversations' step's).  0 when the id is not in the table.
+GiveRank table_rank(const char* id) {
+    for (size_t i = 0; i < kGiveWaySteps; ++i)
+        if (std::strcmp(saguaro::config::kGiveWayOrder[i].id, id) == 0)
+            return static_cast<GiveRank>(saguaro::config::kGiveWayOrder[i].rank);
+    return 0;
+}
+
+// The shared give-order log: release() appends the holder's owner, so a scenario's "who gave before
+// whom" is visible (p3_scenarios_test's offer_order pattern, on the give side).
+std::vector<Owner>& give_order() {
+    static std::vector<Owner> order;
+    return order;
+}
+void give_order_reset() { give_order().clear(); }
+
+// The idle conversation's K/V as the table's rank-3 holder on the unified pool (MEM-7 (3): "VRAM of
+// conversations idle longer than recent_s"; DESIGN-metal-unify 4's evictables table: on unified the
+// release IS the park to disk - D-045: moving to RAM frees nothing on one pool, so the parts are
+// freed from the pool here; the save-if-not-clean half is LIFE-11's, park_policy_test's).  The parts
+// are whole pool allocations (the conversation's K/V parts at the test's scale; the case's 262K
+// cells stand in as the pool bytes they held).
+class IdleConvEvictable : public Evictable {
+public:
+    IdleConvEvictable(std::vector<void*> parts) : parts_(std::move(parts)) {}
+
+    Owner owner() const override { return Owner::kv; }
+    GiveRank rank() const override { return table_rank("idle_vram_old"); }
+    double cost_per_byte() const override { return 1.0; }
+
+    size_t releasable(Where where, int) const override {
+        if (where != Where::unified) return 0;
+        return parts_.size() * SLOT;
+    }
+
+    // The park: the parts freed from the one pool, up to `want` (the bytes the give needs come back).
+    size_t release(Where where, int, size_t want, QuietPoint) override {
+        if (where != Where::unified || want == 0) return 0;
+        size_t freed = 0;
+        while (freed < want && !parts_.empty()) {
+            void* p = parts_.back();
+            parts_.pop_back();
+            gf::free_device(p);
+            freed += SLOT;
+        }
+        if (freed > 0) {
+            ++releases_;
+            give_order().push_back(Owner::kv);
+        }
+        return freed;
+    }
+
+    size_t releases() const { return releases_; }
+    size_t parts() const { return parts_.size(); }
+
+private:
+    std::vector<void*> parts_;
+    size_t releases_ = 0;
 };
 
 // The recorded Mac-like sample (mac_pressure_test's shape)
@@ -415,6 +497,154 @@ int main() {
         PressureMonitor mon(cfg, sam, [&](const PressureRequest& r) { posted.push_back(r); });
         mon.beat_at(std::chrono::steady_clock::now());
         check(posted.empty(), "dedicated mode posts nothing - the unified give-back is off (MEM-11)");
+    }
+
+    // ---- DESIGN-metal-unify 4's case 1: two conversations; one grows to 100K and ends - the arena ----
+    // is back at its target after ONE regrow, the bytes checked in the fake Ledger (MEM-14: the
+    // arena gives way to K/V and regrows when the bytes return; MEM-6: the K/V is charged once, to
+    // the conversation; the regrow's K/V-first-then-experts order is D-008's, broker_test's and
+    // scenario 9's).  The case's 100K tokens stand in as the pool bytes they hold at the test's
+    // scale; the real Ledger (the mem:: backend over the fake's one pool, gpu_fake_unified_test's
+    // seat) is where the conversation K/V is charged and checked.
+    {
+        gf::configure(mac_shape());
+        give_order_reset();
+        std::unique_ptr<Backend> backend(make_cuda_backend());
+        Ledger led(*backend);
+
+        // conv 2 (the runner) holds its K/V in the Ledger; the arena stands at its 8-slot target:
+        // 8 + 8 = 16 of the 20 MiB cap, 4 free
+        Tag t2;
+        t2.owner = Owner::kv;
+        t2.conv = 2;
+        t2.dev = 0;
+        Block kv2;
+        check(led.alloc(Where::unified, 0, 8 * M, t2, &kv2), "the runner's K/V commits to the Ledger");
+        FakeArena arena;
+        arena.fill(8);
+        check(arena.mapped() == 8 * M && pool_free() == 4 * M, "the arena at its target, 4 MiB free");
+
+        UnifiedArenaEvictable::Ops aops;
+        aops.give = [&arena](size_t want) {
+            const size_t got = arena.give(want);
+            if (got > 0) give_order().push_back(Owner::experts);
+            return got;
+        };
+        aops.grow = [&arena](size_t room) { arena.grow(room); };
+        aops.mapped = [&arena] { return arena.mapped(); };
+        UnifiedArenaEvictable evict(std::move(aops));
+        Broker broker([](Where w, int) -> uint64_t { return w == Where::unified ? pool_free() : 0; });
+        std::vector<std::string> broker_lines;
+        broker.set_log_sink([&](std::string_view line) { broker_lines.emplace_back(line); });
+        broker.add(&evict);
+
+        // conv 1 (the grower) arrives: its first 4 MiB commit from the pool's free (0 left)
+        Tag t1;
+        t1.owner = Owner::kv;
+        t1.conv = 1;
+        t1.dev = 0;
+        Block kv1;
+        Block kv1b;
+        check(led.alloc(Where::unified, 0, 4 * M, t1, &kv1), "the grower's first 4 commit from the free");
+        check(pool_free() == 0, "the pool is whole at the cap");
+
+        // its growth to 8 MiB: the claim asks the broker, free is 0, the table walks to the arena's
+        // rank 7 - the arena gives way to K/V (MEM-14, MEM-7 (7)), one log line for the give
+        const GrowResult g = broker.grow(1, Where::unified, 0, 4 * M);
+        check(g.outcome == GrowOutcome::granted && g.granted == 4 * M && g.short_by == 0,
+              "the growth is granted through the table (never refused, MEM-5)");
+        check(arena.retired() == 4 && arena.mapped() == 4 * M, "the arena gave 4 slots back at rank 7");
+        bool rank7_line = false;
+        for (const std::string& l : broker_lines)
+            if (l.rfind("mem.give{from_owner=experts,", 0) == 0 && l.find("rank=7") != std::string::npos)
+                rank7_line = true;
+        check(rank7_line, "the give is logged with the arena's rank (MEM-7: one line per give)");
+        check(led.alloc(Where::unified, 0, 4 * M, t1, &kv1b), "the grown 4 commit into the arena's give-back");
+        check(pool_free() == 0, "the pool is whole again at the cap (20 = 8 + 8 + 4)");
+
+        // the grower ENDS: the claim leaves with the row and the K/V is freed - the bytes return to
+        // the pool (MEM-6: charged once, to the conversation; the Ledger's figure follows)
+        led.free_block(kv1);
+        led.free_block(kv1b);
+        check(led.bytes(Owner::kv, Where::unified, 0) == 8 * M, "the Ledger holds the runner's K/V only");
+        check(led.backed(Where::unified, 0) == 8 * M, "the backed figure follows");
+        check(pool_free() == 8 * M, "the grower's 8 MiB are back in the pool");
+
+        // ONE regrow (the bytes-returning event the step loop runs - DESIGN 4's "regrow, which fixes
+        // the live bug"): the arena is back at its target, the bytes checked in the fake Ledger
+        broker.regrow();
+        check(arena.mapped() == 8 * M && arena.retired() == 0,
+              "the arena is back at its target after ONE regrow (MEM-14's regrow)");
+        check(pool_free() == 4 * M && gf::unified_used_bytes() == 16 * M,
+              "the pool is back to its shape before the grower (the one pool counted once, CTX-3)");
+        check(led.bytes(Owner::kv, Where::unified, 0) == 8 * M,
+              "and the Ledger's conversation rows are unchanged by the regrow (the arena's bytes are the experts')");
+
+        led.free_block(kv2);
+    }
+
+    // ---- DESIGN-metal-unify 4's case 2: an idle conversation's 262K K/V parks BEFORE the arena ----
+    // gives (MEM-7's unified wording, D-045: on one pool "move to RAM" frees nothing, so ranks 3/6
+    // park to disk - save if not clean, then free the parts, LIFE-11's half - and the order is
+    // unchanged: the idle conversation (3) gives before the arena (7)).  The case's 262K cells stand
+    // in as the 6 pool MiB their K/V held at the test's scale.
+    {
+        gf::configure(mac_shape());
+        give_order_reset();
+
+        // the idle conversation's K/V: 6 parts in the one pool (its VRAM share; on unified the park
+        // frees them from the pool - moving to RAM would free nothing, D-045)
+        std::vector<void*> parts;
+        for (int i = 0; i < 6; ++i) {
+            void* p = nullptr;
+            check(gf::malloc_device(&p, SLOT) == gf::kSuccess, "the idle conversation's K/V parts commit");
+            parts.push_back(p);
+        }
+        IdleConvEvictable idle(std::move(parts));
+        check(idle.rank() == 3 && table_rank("idle_vram_old") == 3,
+              "the idle holder stands at the compiled table's rank 3 (D-002: read, never retyped)");
+
+        FakeArena arena;
+        arena.fill(8);
+        UnifiedArenaEvictable::Ops aops;
+        aops.give = [&arena](size_t want) {
+            const size_t got = arena.give(want);
+            if (got > 0) give_order().push_back(Owner::experts);
+            return got;
+        };
+        aops.grow = [&arena](size_t room) { arena.grow(room); };
+        aops.mapped = [&arena] { return arena.mapped(); };
+        UnifiedArenaEvictable evict(std::move(aops));
+        check(unified_arena_rank() == 7, "the arena stands at the compiled table's rank 7");
+
+        // 6 + 8 = 14 of the 20 MiB cap, 6 free; the foreign ask is 10 MiB
+        check(pool_free() == 6 * M, "the pool holds both holders' bytes");
+        Broker broker([](Where w, int) -> uint64_t { return w == Where::unified ? pool_free() : 0; });
+        std::vector<std::string> broker_lines;
+        broker.set_log_sink([&](std::string_view line) { broker_lines.emplace_back(line); });
+        broker.add(&idle);
+        broker.add(&evict);
+
+        const size_t given = broker.external_pressure(Where::unified, 0, 10 * M);
+        check(given == 10 * M, "the whole ask is answered - never refused (MEM-9, one mechanism)");
+        check(idle.releases() == 1 && idle.parts() == 0,
+              "the idle conversation's K/V parked first (its parts all freed, MEM-7 (3))");
+        check(arena.retired() == 4 && arena.mapped() == 4 * M,
+              "and the arena gave only what the park left wanting (rank 7, after rank 3)");
+        check(give_order().size() == 2 && give_order()[0] == Owner::kv && give_order()[1] == Owner::experts,
+              "the order: the idle conversation parks BEFORE the arena gives (D-045, the table's order unchanged)");
+        check(pool_free() == 16 * M, "the parked K/V and the given slots are both back in the one pool");
+        int kv_line = -1, experts_line = -1;
+        for (size_t i = 0; i < broker_lines.size(); ++i) {
+            if (broker_lines[i].rfind("mem.give{from_owner=kv,", 0) == 0 &&
+                broker_lines[i].find("rank=3") != std::string::npos)
+                kv_line = static_cast<int>(i);
+            if (broker_lines[i].rfind("mem.give{from_owner=experts,", 0) == 0 &&
+                broker_lines[i].find("rank=7") != std::string::npos)
+                experts_line = static_cast<int>(i);
+        }
+        check(kv_line >= 0 && experts_line > kv_line,
+              "the give log carries it too: the rank-3 line before the rank-7 line (MEM-7)");
     }
 
     std::printf("unified_drain_test: %d checks OK\n", checks);

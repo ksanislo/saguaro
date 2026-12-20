@@ -2778,7 +2778,13 @@ if(MAYA_BUILD_TESTS)
   # (the capacity - the OS working set counted once - refusing past it).  gpu::fake's unified mode is
   # the "as a Mac" pool (the gpu_fake_unified_test pattern); no Apple API, no Mac, no GPU.  The top
   # `include` matches mac_pressure_test's (evictable.hpp reads the compiled give-way table).
-  add_executable(unified_drain_test runtime/mem/tests/unified_drain_test.cpp)
+  # The P3 exit's two further DESIGN-metal-unify 4 cases run here on the REAL Ledger over the fake's
+  # one pool (runtime/mem/src/backend_cuda.cpp against the fake's compat shim, gpu_fake_unified_test's
+  # seat): two conversations with one growing to its end and the arena back at its target after one
+  # regrow (the bytes checked in the Ledger), and an idle conversation's K/V parking before the arena
+  # gives (MEM-7's unified wording, D-045).
+  add_executable(unified_drain_test
+    runtime/mem/tests/unified_drain_test.cpp runtime/mem/src/backend_cuda.cpp)
   target_include_directories(unified_drain_test PRIVATE
     src/gpu/fake/compat src/gpu/fake runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(unified_drain_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
