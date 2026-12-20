@@ -1398,6 +1398,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
 
   add_executable(strata src/program/generate.cpp src/program/evict_experts.cpp src/program/evict_conversations.cpp
     src/program/evict_ple_cache.cpp   # p3-grow-path: the glue's Broker walks evict_registry()'s two evictables (the PLE rows + the page cache)
+    src/exec/split_search.cpp   # P4 item 1's thirteenth unit: the layer split's search moved out of generate.cpp (strata/exec/split_search.hpp)
     ${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/platform/src/lock.cpp)   # p3-memory-modes (MEM-11): the platform lock library's one source, compiled into the engine (the backend_cuda.cpp shape - one source per tree's link)
   set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # the program's name (the target keeps its old one)
   strata_utf8_manifest(strata)

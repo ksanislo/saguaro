@@ -206,6 +206,7 @@ target_link_libraries(strata_metal_kernels PUBLIC strata_metal_host mtl_rt mtl_a
 
 add_executable(strata ${S}/program/generate.cpp ${S}/program/evict_conversations.cpp
   ${S}/program/evict_experts.cpp ${S}/program/evict_ple_cache.cpp   # p3-grow-path: the glue's Broker walks evict_registry()'s two evictables; the expert give-way's class was a pre-existing gap here (the CUDA / HIP build has always compiled it)
+  ${S}/exec/split_search.cpp   # P4 item 1's thirteenth unit: the layer split's search moved out of generate.cpp (strata/exec/split_search.hpp)
   # p3-memory-modes (MEM-11, ARCH 5.7): the platform lock library's one source, compiled into the
   # engine (the CUDA / HIP tree seats it in the strata target the same way).  On macOS its mlock path
   # is empty (ARCH 17.1: the wired-limit check is the whole of dedicated there) and the load line says
