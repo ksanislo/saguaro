@@ -16,14 +16,16 @@ target_link_libraries(nemochonk_describe PRIVATE nemochonk_ref)
 # that read it) which tiers this build has - PUBLIC so a test reads the library's own answer.
 # DSA keeps its arithmetic inline in kernels/dsa.hpp (host and device alike) and its host side in
 # kernels/dsa.cpp on every build; kernels/dsa.cu (the kernels over that core) and kernels/dsa_launch.cu (the
-# one file that spells the launch syntax) join only with a backend on.
+# one file that spells the launch syntax) join only with a backend on.  N0.6 adds the MQA library the same
+# way (kernels/mqa.hpp's core, kernels/mqa.cpp the host side, kernels/mqa.cu + kernels/mqa_launch.cu the
+# device half).
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   set(NEMOCHONK_KERNELS_GPU_SRC kernels/gdp.cu kernels/gdp_chunk.cu kernels/mm.cu kernels/hc.cu
-                                kernels/dsa.cu kernels/dsa_launch.cu)
-  set(NEMOCHONK_KERNELS_SRC ${NEMOCHONK_KERNELS_GPU_SRC} kernels/dsa.cpp)
+                                kernels/dsa.cu kernels/dsa_launch.cu kernels/mqa.cu kernels/mqa_launch.cu)
+  set(NEMOCHONK_KERNELS_SRC ${NEMOCHONK_KERNELS_GPU_SRC} kernels/dsa.cpp kernels/mqa.cpp)
 else()
   set(NEMOCHONK_KERNELS_SRC kernels/gdp_cpu.cpp kernels/gdp_chunk_cpu.cpp kernels/mm_cpu.cpp kernels/hc_cpu.cpp
-                            kernels/dsa.cpp)
+                            kernels/dsa.cpp kernels/mqa.cpp)
 endif()
 add_library(nemochonk_kernels STATIC ${NEMOCHONK_KERNELS_SRC})
 target_include_directories(nemochonk_kernels PUBLIC ${PROJECT_SOURCE_DIR}/models)
@@ -133,11 +135,17 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(nemochonk_dsa_test PRIVATE nemochonk_kernels nemochonk_ref maya_warnings)
     add_test(NAME nemochonk_dsa_test COMMAND nemochonk_dsa_test)
     set_tests_properties(nemochonk_dsa_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # N0.6: the MQA test reads the same fixtures (the DSA blocks' q / K / V / picks / kqv seams) and the
+    # synthetic half - the nano geometry, the split-K merges, the ubatch > 64 rows - needs none
+    add_executable(nemochonk_mqa_test tests/mqa_test.cpp)
+    target_link_libraries(nemochonk_mqa_test PRIVATE nemochonk_kernels nemochonk_ref)
+    add_test(NAME nemochonk_mqa_test COMMAND nemochonk_mqa_test)
+    set_tests_properties(nemochonk_mqa_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
   else()
     message(WARNING "nemochonk: python3 not found - nemochonk_fixtures, nemochonk_ref_test, "
                     "nemochonk_loader_test, nemochonk_loader_py, nemochonk_gdp_fixture_test, "
-                    "nemochonk_dense_fixture_test, nemochonk_gdp_chunk_fixture_test and nemochonk_dsa_test "
-                    "are NOT registered")
+                    "nemochonk_dense_fixture_test, nemochonk_gdp_chunk_fixture_test, nemochonk_dsa_test "
+                    "and nemochonk_mqa_test are NOT registered")
   endif()
   # N0.5: the device kernels' bodies on the CPU (their own subdirectory: it compiles kernels/dsa.cu as C++)
   add_subdirectory(tests/device)
