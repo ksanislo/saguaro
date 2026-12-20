@@ -619,7 +619,7 @@ inline float wblock256(uint32_t wt, const uint8_t* row, size_t b, const int8_t* 
     return d * (float)bsum;
 }
 
-// ggml's generic rows take the row's sum once and scale it at the end: 0.125f for the iq2 formats (their
+// ggml-cpu's generic rows take the row's sum once and scale it at the end: 0.125f for the iq2 formats (their
 // decode's (0.5 + s) * 0.25 against the dot's (2s + 1)), 0.25f for IQ3_XXS, 1 for the rest - the library sums
 // the same per-block terms and applies the same final step (x * 1.0f is the identity, so the existing types'
 // bits do not move)
@@ -630,7 +630,7 @@ inline float qrow_tail(uint32_t wt) {
 }
 
 // a quantised weight row of `in` values against its activation codes / scales (act_quant's): the per-block
-// contributions summed in f32 in block order - ggml's vec_dot rows
+// contributions summed in f32 in block order - ggml's vec_dot rows (qrow_tail's final step once a row)
 inline float qrow_dot(uint32_t wt, const uint8_t* row, size_t in, const int8_t* ac, const float* ad) {
     float acc = 0;
     if (act_q8_K(wt))
