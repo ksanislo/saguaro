@@ -39,8 +39,11 @@ Every check is BUILT from what exists, called and never copied:
   g4-smoke      answer / stream / thinking / tool / parallel / drafting - tools/release_gate.py's served-smoke
                 step (tools/qwen4/served_smoke.py).
   step-overhead the PERF-9 hot-path budget's CI micro-benchmark - ctest -R '^step_overhead$' in the install's
-                build dir (CPU only, gpu::fake; Release-only target, so a build without it fails the check
-                naming --build-dir - a budget the tree cannot show is not a pass).
+                OWN engine build, picked the way saguaro.sh's setup builds it (the config's backend: CUDA
+                build/qfn, HIP build-hip/qfn, Metal build-metal; --build-dir still overrides - 12-19/20: the
+                default build/ was wrong on mortar, whose install builds into build-hip).  CPU only, gpu::fake;
+                Release-only target, so a build without it fails the check naming --build-dir - a budget the
+                tree cannot show is not a pass.
   mu1-reconcile, arena-regrow   (the Mac only) the MU-1 reconcile (GM reconcile + Ledger vs phys_footprint
                 within 256 MiB at load / after a 100K conversation / after a give-way / after a drop) and the
                 MU-2 arena-regrow scenario (PLAN-migration P3 items 15/18; DESIGN-metal-unify 4; the reference
@@ -116,6 +119,13 @@ PAUL_GPU1_MIB = 1024                    # Paul's box: GPU 1 above this is "not i
 METRIC_REQUIRED = ("saguaro_grow_stall_total", "saguaro_step_host_seconds_decode",
                    "saguaro_step_host_seconds_prefill")
 METRIC_RECORDED = ("saguaro_quiet_wait_seconds", "saguaro_return_after_give_total")
+# The step-overhead check's build-dir pick (12-19/20: the default build/ was wrong on mortar, whose install is
+# HIP and builds into build-hip): the install's OWN engine build, the way saguaro.sh's setup builds it -
+# saguaro.py's BUILD per the config's backend ({"hip": "build-hip", "metal": "build-metal"}, else "build")
+# with the QFN engine in its own <BUILD>/qfn folder (CUDA build/qfn, HIP build-hip/qfn); the plan names
+# Metal's build-metal.  --build-dir still overrides.
+BUILD_DIR_BY_BACKEND = {"hip": "build-hip/qfn", "metal": "build-metal"}
+BUILD_DIR_DEFAULT = "build/qfn"
 # The Mac's two scenario checks (PLAN-migration P3 items 15/18; DESIGN-metal-unify 4; the reference scenario is
 # saguaro/q1-mac-arena-fill's, not merged code).  (name, timing) - arena-regrow's lone-chat >= 38 tok/s line is
 # a speed figure, so the guard runs before it.
@@ -225,14 +235,32 @@ def _metrics_script(host: str, a) -> str:
 
 
 def _step_overhead_script(a) -> str:
-    """The step_overhead check: ctest -R '^step_overhead$' in the install's build dir (the PERF-9 budget's CI
-    micro-benchmark - CPU only, gpu::fake, fails at 2x the ARCH 2.4 bar).  A Release-only target: a build
-    without it (ctest's rc 8, no tests run) fails the check naming --build-dir - a budget the tree cannot show
-    is not a pass."""
-    bdir = shlex.quote(a.build_dir) if a.build_dir else "build"
+    """The step_overhead check: ctest -R '^step_overhead$' in the install's OWN engine build (the PERF-9
+    budget's CI micro-benchmark - CPU only, gpu::fake, fails at 2x the ARCH 2.4 bar).  The build dir is
+    picked the way saguaro.sh's setup builds it: the install's config's backend maps to the engine's build
+    folder (BUILD_DIR_BY_BACKEND - CUDA build/qfn, HIP build-hip/qfn, Metal build-metal); --build-dir still
+    overrides.  A Release-only target: a build without it (ctest's rc 8, no tests run) fails the check naming
+    --build-dir - a budget the tree cannot show is not a pass."""
+    if a.build_dir:
+        bdir = shlex.quote(a.build_dir)
+        said = f'echo "no CTest build at $BETA/{a.build_dir} - name the install\'s build dir with --build-dir"\n'
+        pick = ""
+        echo = f'echo "the step_overhead build dir: {a.build_dir} (--build-dir)"\n'
+    else:
+        bdir = '"$BDIR"'
+        pick = (RG._config_pick(a)
+                + 'BDIR=$("$BETA/.venv/bin/python" -c '
+                + shlex.quote(f'import json,sys; print({json.dumps(BUILD_DIR_BY_BACKEND)}.get('
+                              f'json.load(open(sys.argv[1])).get("backend") or "cuda", '
+                              f'{json.dumps(BUILD_DIR_DEFAULT)}))')
+                + ' "$CFG" 2>/dev/null)\n'
+                + f'[ -n "$BDIR" ] || BDIR={BUILD_DIR_DEFAULT}\n')
+        echo = 'echo "the step_overhead build dir: $BDIR (the install\'s config\'s backend)"\n'
+        said = 'echo "no CTest build at $BETA/$BDIR - name the install\'s build dir with --build-dir"\n'
     return (f"BETA={shlex.quote(a.beta)}\ncd \"$BETA\" || exit 1\n"
+            + pick + echo
             + f"if [ ! -f {bdir}/CTestTestfile.cmake ]; then\n"
-            + f'  echo "no CTest build at $BETA/{bdir} - name the install\'s build dir with --build-dir"\n'
+            + "  " + said
             + "  exit 1\n"
             + "fi\n"
             + f"ctest --test-dir {bdir} -R '^step_overhead$' --output-on-failure\n"
@@ -553,7 +581,9 @@ def main(argv=None) -> int:
                                                                        "(release_gate's long-ctx default)")
     ap.add_argument("--longctx-timeout", type=int, default=3600, help="the gm step's one-request timeout")
     ap.add_argument("--build-dir", default=None, help="the install's build dir for the step-overhead check "
-                                                      "(default: build/)")
+                                                       "(default: the install's own engine build, picked from "
+                                                       "the config's backend - CUDA build/qfn, HIP "
+                                                       "build-hip/qfn, Metal build-metal)")
     ap.add_argument("--out", default=OUT_DEFAULT, help=f"where the results files land (default {OUT_DEFAULT})")
     ap.add_argument("--only", default=None, metavar="A,B",
                     help="run only these checks (a re-run after a fix; the earlier run's file keeps the rest)")

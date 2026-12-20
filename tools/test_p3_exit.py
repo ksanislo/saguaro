@@ -23,6 +23,10 @@ What is pinned, per the plan's asks:
   * run_host's own logic with a fake ssh: the results file per host with the measured numbers, Paul's hold
     touched and removed around its model checks, the g3-metrics verdict applied to the body (a 200 curl is
     not a pass when the stall counter says otherwise);
+  * the step-overhead build-dir pick on a fake tree (the plan's ask - "test both picks with a fake tree"):
+    the install's own engine build per the config's backend (CUDA build/qfn, HIP build-hip/qfn, Metal
+    build-metal), --build-dir overriding, a missing build or a build without the target failing and naming
+    --build-dir;
   * the table and the CLI's refusals (unknown host, the production install as --beta).
 
     /opt/llm/saguaro/.venv/bin/python -m unittest tools.test_p3_exit -v   (stdlib only)
@@ -33,6 +37,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -179,12 +184,108 @@ class CardProtocol(unittest.TestCase):
     def test_step_overhead_is_the_ctest_seat_and_never_wrapped(self):
         c = [x for x in P.checks_for("mangonel", knobs(**FULL)) if x["name"] == "step-overhead"][0]
         s = c["script"]
-        self.assertIn("ctest --test-dir build -R '^step_overhead$'", s)
         self.assertNotIn("CLAIM", s)
         self.assertIn("--build-dir", s)                       # a build without it names the fix
+        # the default picks the install's OWN engine build (the config's backend), not build/ - 12-19/20:
+        # the default was wrong on mortar, whose HIP install builds into build-hip
+        self.assertIn('"hip": "build-hip/qfn"', s)
+        self.assertIn('"build/qfn"', s)
         c2 = [x for x in P.checks_for("mortar", knobs(build_dir="build-hip"))
               if x["name"] == "step-overhead"][0]
-        self.assertIn("ctest --test-dir build-hip", c2["script"])
+        self.assertIn("ctest --test-dir build-hip -R '^step_overhead$'", c2["script"])
+
+
+class StepOverheadBuildDir(unittest.TestCase):
+    """The step-overhead check's build-dir pick on a FAKE TREE (the plan: "test both picks with a fake
+    tree"): the generated script runs locally (bash) against a fake install - a config, the engine build
+    folders it may pick, a .venv/bin/python that is this test's python, and a fake `ctest` on PATH that
+    records the dir it was called with.  No card, no ctest, nothing written outside scratch/."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=str(ROOT / "scratch"))
+        self.root = Path(self.tmp.name)
+        self.beta = self.root / "beta"
+        (self.beta / ".venv" / "bin").mkdir(parents=True)
+        py = self.beta / ".venv" / "bin" / "python"
+        py.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')     # the install's python stand-in
+        py.chmod(0o755)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        ctest = self.bin / "ctest"
+        ctest.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" >> "$FAKE_CTEST_LOG"\n'
+                         'exit "${FAKE_CTEST_RC:-0}"\n')
+        ctest.chmod(0o755)
+        self.log = self.root / "ctest-args.txt"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def tree(self, config: dict | None = None, build_dirs=()):
+        if config is not None:
+            (self.beta / "saguaro-test.json").write_text(json.dumps(config))
+        for d in build_dirs:
+            p = self.beta / d
+            p.mkdir(parents=True, exist_ok=True)
+            (p / "CTestTestfile.cmake").write_text("")
+
+    def run_script(self, ctest_rc=0, **kw):
+        a = knobs(beta=str(self.beta), config="saguaro-test.json", **kw)
+        script = P._step_overhead_script(a)
+        env = dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                   FAKE_CTEST_LOG=str(self.log), FAKE_CTEST_RC=str(ctest_rc))
+        p = subprocess.run(["bash", "-c", script], text=True, capture_output=True, env=env,
+                           cwd=str(self.root), timeout=60)
+        args = self.log.read_text().split() if self.log.exists() else []
+        return p, args
+
+    def test_a_hip_install_picks_build_hip_qfn(self):
+        # mortar's shape (12-19/20): the HIP install's engine build is build-hip/qfn, not build/
+        self.tree({"backend": "hip", "exe": "build-hip/saguaro-qfn"}, build_dirs=["build-hip/qfn"])
+        p, args = self.run_script()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(args, ["--test-dir", "build-hip/qfn", "-R", "^step_overhead$",
+                                "--output-on-failure"])
+        self.assertIn("build-hip/qfn", p.stdout)             # the pick is named in the log
+
+    def test_a_cuda_install_picks_build_qfn(self):
+        # no backend key: CUDA is the default (saguaro.py's own pick)
+        self.tree({"exe": "build/saguaro-qfn"}, build_dirs=["build/qfn"])
+        p, args = self.run_script()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(args, ["--test-dir", "build/qfn", "-R", "^step_overhead$",
+                                "--output-on-failure"])
+
+    def test_a_metal_install_picks_build_metal(self):
+        self.tree({"backend": "metal", "exe": "build-metal/qfn/saguaro-qfn"}, build_dirs=["build-metal"])
+        p, args = self.run_script()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(args, ["--test-dir", "build-metal", "-R", "^step_overhead$",
+                                "--output-on-failure"])
+
+    def test_build_dir_overrides_the_pick(self):
+        # --build-dir names the dir: no config pick runs (no config on the tree at all)
+        self.tree(config=None, build_dirs=["custom"])
+        p, args = self.run_script(build_dir="custom")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(args, ["--test-dir", "custom", "-R", "^step_overhead$",
+                                "--output-on-failure"])
+        self.assertIn("--build-dir", p.stdout)
+
+    def test_a_missing_build_fails_naming_build_dir(self):
+        self.tree({"backend": "hip"})                        # the pick is build-hip/qfn: not there
+        p, args = self.run_script()
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(args, [])                           # ctest never called
+        self.assertIn("--build-dir", p.stdout)
+        self.assertIn("build-hip/qfn", p.stdout)             # the missing dir is named
+
+    def test_a_build_without_the_target_fails_rc_8_naming_the_fix(self):
+        self.tree({"backend": "hip"}, build_dirs=["build-hip/qfn"])
+        p, args = self.run_script(ctest_rc=8)
+        self.assertEqual(p.returncode, 8)
+        self.assertEqual(args, ["--test-dir", "build-hip/qfn", "-R", "^step_overhead$",
+                                "--output-on-failure"])
+        self.assertIn("Release", p.stdout)                   # the fix is named, not a silent pass
 
 
 class TimingGuard(unittest.TestCase):
