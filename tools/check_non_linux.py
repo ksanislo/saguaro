@@ -778,6 +778,14 @@ def engine_includes(path: Path, base: dict, ggml: Path | None) -> list:
     ]
 
 
+# macOS's own constants (<sys/fcntl.h>, <sys/mman.h> Darwin values) this box's libc lacks: the stub world defines
+# them so stream.cpp's Mac-only fcntl / mincore calls are checked, not failed.
+MAC_SDK_CONSTS = ["-DF_RDAHEAD=45", "-DF_NOCACHE=48", "-DMINCORE_INCORE=1"]
+# Darwin's libc spells mincore's vector char* (glibc: unsigned char*): an error line that is only that is this
+# box's libc, not the tree - a source whose every error is one of these is checked otherwise and SKIPs.
+DARWIN_LIBC = re.compile(r"invalid conversion from .char\*. to .unsigned char\*.")
+
+
 def check_engine_stub_one(args) -> tuple:
     """(path, status, detail): status ok / fail / skip as check_one's.  A failure of the check's own machinery
     is this source's fail, never the run's."""
@@ -795,7 +803,7 @@ def _check_engine_stub_one(args) -> tuple:
         return path, "skip", "includes ggml.h and no llama.cpp checkout was found (--ggml-dir, " \
                              "$SAGUARO_GGML_DIR, third_party/llama.cpp)"
     inc = engine_includes(path, base, ggml)
-    defines = ["-DSAGUARO_NATIVE_EXPERTS=1", "-DSAGUARO_GPU_METAL=1", "-DSTRATA_VERSION=\"0-check\""]
+    defines = ["-DSAGUARO_NATIVE_EXPERTS=1", "-DSAGUARO_GPU_METAL=1", "-DSTRATA_VERSION=\"0-check\"", *MAC_SDK_CONSTS]
     cmd = [base["cc"], "-std=c++20", "-fsyntax-only", *defines, *inc, "-U__linux__", str(path)]
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode == 0:
@@ -815,6 +823,11 @@ def _check_engine_stub_one(args) -> tuple:
         return path, "skip", ("compiles as it lands but not in this box's Mac-approximation world: a platform "
                               "header declares nothing for it there; its Mac-world syntax is not checked here - "
                               "the qfn-metal CI job compiles it with the real SDK:\n  " + first)
+    errs = [ln for ln in (p.stdout + p.stderr).splitlines() if " error: " in ln]
+    if errs and all(DARWIN_LIBC.search(ln) and "mincore" in (p.stdout + p.stderr) for ln in errs):
+        return path, "skip", ("compiles in the Mac's world except Darwin libc spellings this box's libc does not "
+                              "share (mincore's char* vector) - the rest of it is checked; the qfn-metal CI job "
+                              "compiles it with the real SDK:\n  " + first)
     detail = ("the Mac's world does not compile it, nor the as-landed world under the check's headers - a "
               "declaration/definition mismatch (beta.11's Gemm::native shape) breaks the Mac's build at the "
               "compile where this check caught it:\n  " + first)
