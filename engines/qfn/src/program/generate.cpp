@@ -51,6 +51,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "strata/obs/batch_stall.hpp"   // (P4 item 1's ninth unit: the batch stall detector + the stall report + the adaptive-tier readers - the map's R08 + R21's obs half - moved to strata/obs/)
 #include "strata/model/control_vectors.hpp"   // (P4 item 1's eleventh unit: the control vector loader - the map's R24 - moved to strata/model/)
 #include "strata/mem/chunk_plan.hpp"   // (P4 item 1's twelfth unit: the chunk plan - the map's R35 - moved to strata/mem/)
+#include "strata/serve/admission_parse.hpp"   // (P4 item 1's fifteenth unit: the admission line parse - the map's R67 - moved to strata/serve/)
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/nv_defaults.hpp"
 #include "strata/core/pcie_fast_link.hpp"
@@ -21550,324 +21551,26 @@ vs.d_skip_usage = gs.d_skip_usage;
         // review 4b: a pending lend / reclaim pre-empts a piece of held read too - the reads stop at their next piece
         // boundary and the step runs there, exactly like a text request the old way waiting first (VLEND / VRECLAIM are
         // no longer in in_lines: the stdin reader took them; their pending state is what interrupts here)
-        auto cy_yield_line = [&]() -> bool {
-            if (strata::program::vlen_preempt::interrupts(vlen_pending || vlen_reclaim_pending ||
-                                                          in_shared->vlen_cmd.load(std::memory_order_acquire) != 0))
-                return true;
-            if (in_lines.empty()) return false;
-            const std::string& l = in_lines.front();
-            return l.rfind("\x02" "BGEN ", 0) == 0 || l.rfind("GEN ", 0) == 0;
-        };
-        struct AdmReq {
-            int slot = -1;
-            long long max_new = 0;
-            bool img = false, main_only = false, ckpt = true;   // main_only: a key the slots do not serve (logit_bias)
-            // BGENI: the embeddings file's path (the first token without an '=' after the keys, as GENI takes it)
-            // and #2228's per-picture keys from the server, in prompt order (a picture is its key and its grid)
-            std::string emb;
-            std::vector<uint64_t> img_keys;
-            strata::kernels::SamplerParams sp;
-            std::vector<int64_t> ids;
-            strata::turbo::Turbo turbo;
-            int rank = strata::spec::kRankDefault;   // P5 item 4 (SCHED-4): the request's rank 0-9 (rank=N key;
-                                                     // absent = the default 5, outside 0-9 reads as the default)
-        };
-        auto adm_parse = [&](const std::string& l, AdmReq& r) -> bool {
-            r.img = l.rfind("BGENI ", 0) == 0;
-            if (!r.img && l.rfind("BGEN ", 0) != 0) return false;
-            char* e1 = nullptr;
-            r.slot = (int) std::strtol(l.c_str() + (r.img ? 6 : 5), &e1, 10);
-            char* e = nullptr;
-            r.max_new = std::strtoll(e1, &e, 10);
-            if (e == e1) return false;
-            float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f, rep = 1.0f, freq = 0.0f, pres = 0.0f;
-            int top_k = 20, last_n = 0;
-            unsigned long long seed = 0;
-            for (;;) {   // the request path's keys (the sampling ones; the rest are its own)
-                while (*e == ' ') ++e;
-                const char* start = e;
-                while (*e != '\0' && *e != ' ') ++e;
-                if (e == start) break;
-                const std::string tok(start, (size_t) (e - start));
-                const size_t eq = tok.find('=');
-                if (eq == std::string::npos) { e = const_cast<char*>(start); break; }
-                const std::string key = tok.substr(0, eq);
-                const char* val = tok.c_str() + eq + 1;
-                const float fv = std::strtof(val, nullptr);
-                // (pin= and loop_*= are the main context's - its pinned checkpoint, the Looped adapter, which --serve
-                // never loads: a slot reads past them)
-                if (key == "logit_bias") r.main_only = true;
-                else if (key == "ckpt") r.ckpt = std::atoi(val) != 0;
-                else if (key == "cont") { if (std::atoi(val) != 0) r.ckpt = false; }   // (no checkpoint: see req_cont)
-                else if (key == "rank") {   // P5 item 4 (SCHED-4): the request's rank 0-9, for the slot's decode
-                    const int v = std::atoi(val);   // windows' plan (window_plan: the SCHED-6 share, the SCHED-8 pause)
-                    r.rank = (v >= strata::spec::kRankMin && v <= strata::spec::kRankMax) ? v
-                                                                                          : strata::spec::kRankDefault;
-                }
-                else if (key == "turbo_drop" || key == "turbo_skip") strata::turbo::turbo_key(r.turbo, key, val);
-                else if (key == "temperature") temperature = fv;
-                else if (key == "top_p") top_p = fv;
-                else if (key == "top_k") top_k = std::atoi(val);
-                else if (key == "min_p") min_p = fv;
-                else if (key == "penalty_last_n") last_n = std::atoi(val);
-                else if (key == "penalty_repeat") rep = fv;
-                else if (key == "penalty_freq") freq = fv;
-                else if (key == "penalty_present") pres = fv;
-                else if (key == "seed") seed = std::strtoull(val, nullptr, 10);
-                else if (key == "img_keys") {
-                    r.img_keys.clear();
-                    const char* q = val;
-                    while (*q != '\0') {
-                        char* qe = nullptr;
-                        const unsigned long long v = std::strtoull(q, &qe, 16);
-                        if (qe == q) { r.img_keys.clear(); break; }
-                        r.img_keys.push_back((uint64_t) v);
-                        q = *qe == ',' ? qe + 1 : qe;
-                        if (*qe != ',' && *qe != '\0') { r.img_keys.clear(); break; }
-                    }
-                }
-            }
-            if (r.img) {   // the embeddings file: the first token without an '=' (as GENI takes it)
-                while (*e == ' ') ++e;
-                const char* start = e;
-                while (*e != '\0' && *e != ' ') ++e;
-                if (e == start || std::string(start, (size_t) (e - start)).find('=') != std::string::npos) return false;
-                r.emb.assign(start, (size_t) (e - start));
-            }
-            std::string pe;
-            if (!parse_i64_list(e, r.ids, pe)) return false;
-            r.sp.greedy = !(temperature > strata::kernels::kSampleTempFloor);   // #9485: NaN or subnormal is greedy
-            r.sp.temperature = temperature;
-            r.sp.top_p = top_p;
-            r.sp.top_k = top_k;
-            r.sp.seed = seed ? seed : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
-            r.sp.min_p = std::clamp(min_p, 0.0f, 1.0f);
-            r.sp.penalty_last_n = std::max(last_n, 0);
-            r.sp.penalty_repeat = rep;
-            r.sp.penalty_freq = freq;
-            r.sp.penalty_present = pres;
-            r.sp.counter = 0;
-            return true;
-        };
-        // a BGEN as it comes: read into its slot or refused, answered with BQ; the line is marked with the answer
-        // (\x01 read, \x02 refused) for when its turn comes
-        // a slot decoding a conversation with pictures reads its positions from the vision table (mrope)
-        auto img_decoding = [&] {
-            for (const BSlot& x : bs)
-                if (x.active && x.img) return true;
-            return false;
-        };
-        // PLAN-p5-conv-identity item 5 (LIFE-I5, LIFE-I6, SCHED-3; D-003): a BGEN/BGENI that names no slot - the
-        // engine places it.  The server sends the tokens, the rank and the conversation hint and never picks a row:
-        // the placement is conv_identity.hpp's decide() - pick_slot's order over the engine's own state, the driver
-        // half deleted with this - run here, at intake, and the line is rewritten into the old slot-named form so
-        // every consumer downstream (adm_decide's BQ answer, the fast lane, adm_run, the old way's GEN rewrite) is
-        // unchanged.  The placement is reported on BPLACE and said here (LIFE-I6), and the conversation's key is
-        // noted so the turn that continues it matches (the server's _conv_idle records the same key at the turn's
-        // end: the prompt minus the open reply's generation tail, the gt= the wire carries).  A line that names the
-        // slot is the old form's (tools/qwen4/restore_check.py and tools/test_bench.py send it): it is honoured as
-        // it is.  The disambiguation is the token after max_new's place: a plain integer is the old form's slot
-        // (BGEN <slot> <max_new> ...); a key (with '=') or the ids (commas within one token) is the engine-placed
-        // form's.  When every slot is busy the line goes on as BGEN -1, answered as today's busy slot is - BQ -1 0
-        // and the old way's ERR BGEN: - so the request waits, never a refusal (SCHED-3), and qfn_engine.py's #1994
-        // retry takes it.  A line this cannot parse is left as it is: the old way's own checks answer it, as they
-        // answer any malformed line today.
-        namespace ci = strata::program::conv_identity;
-        auto conv_place = [&](std::string& l) -> void {
-            const bool bimg = l.rfind("BGENI ", 0) == 0;
-            if (!bimg && l.rfind("BGEN ", 0) != 0) return;
-            const size_t pre = bimg ? 6 : 5;
-            char* e1 = nullptr;
-            const long long max_new = std::strtoll(l.c_str() + pre, &e1, 10);
-            if (e1 == l.c_str() + pre || max_new < 1) return;   // no usable max_new: not ours (the old way's checks answer)
-            const char* p = e1;
-            while (*p == ' ') ++p;
-            const char* q = p;
-            while (*q != '\0' && *q != ' ') ++q;
-            if (q > p) {   // the old form: a plain integer here is the slot the line names
-                char* e2 = nullptr;
-                std::strtoll(p, &e2, 10);
-                if (e2 == q) return;
-            }
-            // the engine-placed form: BGEN[B I] <max_new> [keys] [embeddings] <ids>
-            std::vector<int64_t> ids;
-            std::string pe;
-            int64_t hint = 0, gt = 0;
-            strata::turbo::Turbo tb;
-            const char* e = e1;
-            for (;;) {   // the keys (the request path's sampling keys; conv= and gt= are this plan's, the turbo
-                         // ones the mode's - its caches never cross, D-034; the rest ride the line unchanged)
-                while (*e == ' ') ++e;
-                const char* start = e;
-                while (*e != '\0' && *e != ' ') ++e;
-                if (e == start) break;
-                const std::string tok(start, (size_t) (e - start));
-                const size_t eq = tok.find('=');
-                if (eq == std::string::npos) { e = const_cast<char*>(start); break; }
-                const std::string key = tok.substr(0, eq);
-                const char* val = tok.c_str() + eq + 1;
-                if (key == "conv") hint = std::strtoll(val, nullptr, 10);
-                else if (key == "gt") gt = std::strtoll(val, nullptr, 10);
-                else if (key == "turbo_drop" || key == "turbo_skip") strata::turbo::turbo_key(tb, key, val);
-            }
-            if (bimg) {   // the embeddings file: the first token without an '=' (as adm_parse takes it)
-                while (*e == ' ') ++e;
-                const char* start = e;
-                while (*e != '\0' && *e != ' ') ++e;
-                if (e == start || std::string(start, (size_t) (e - start)).find('=') != std::string::npos) return;
-            }
-            if (!parse_i64_list(e, ids, pe)) return;
-            std::vector<int32_t> prompt(ids.size());
-            for (size_t i = 0; i < ids.size(); ++i) prompt[i] = (int32_t) ids[i];
-            // the placement: the slots as they are (busy: a request is in it or reserved for it; held: the tokens
-            // its sessions hold), the groups as the driver computes them from INFO's batch_groups (validated the
-            // same way), keep as INFO says (slot_keep=1 is emitted unconditionally), admit as this engine runs
-            int groups = o.batch_groups;
-            if (groups < 1 || bs.empty() || (int) bs.size() % groups != 0) groups = 1;
-            const int gsv = groups > 1 ? (int) bs.size() / groups : 0;
-            std::vector<ci::SlotView> sv(bs.size());
-            for (size_t i = 0; i < bs.size(); ++i) {
-                sv[i].slot = (int) i;
-                sv[i].busy = bs[i].active || bs[i].reading || (slot_waits && slot_waits((int) i));
-                // what the slot's state can serve: the tokens its sessions hold (cached) - a picture conversation
-                // never comes back from its slot by tokens alone (BSlot.img), so its stream attracts nothing
-                sv[i].held = (bs[i].cached && !bs[i].img) ? &bs[i].ids : nullptr;
-                {   // (paul-oom-140b6: the stdin reader's pre-read skip reads this)
-                    std::lock_guard<std::mutex> lk(in_shared->live_mu);
-                    if (in_shared->live.size() < bs.size()) in_shared->live.resize(bs.size());
-                    if (sv[i].held != nullptr) {
-                        if (in_shared->live[i] != bs[i].ids) in_shared->live[i] = bs[i].ids;
-                    } else {
-                        in_shared->live[i].clear();
-                    }
-                }
-                sv[i].group = gsv > 0 ? (int) (i / (size_t) gsv) : 0;
-                sv[i].used = slot_used[i];
-            }
-            const bool turbo = !tb.off();
-            const ci::Decision d = ci::decide(prompt, hint, turbo, conv_table, sv, groups, gsv, true, true);
-            if (d.slot < 0) {   // every slot busy: the request waits (SCHED-3) - the line goes on as BGEN -1
-                std::fprintf(stderr, "saguaro conv: every slot busy - the request waits for one (SCHED-3; hint %lld, %zu prompt tokens)\n",
-                             (long long) hint, ids.size());
-                l.insert(pre, "-1 ");
-                return;
-            }
-            l.insert(pre, std::to_string(d.slot) + " ");   // the line goes on as the old form's: BGEN[B I] <slot> <max_new> ...
-            const int64_t hist_len = std::max<int64_t>(0, std::min<int64_t>((int64_t) prompt.size(), (int64_t) prompt.size() - gt));
-            conv_table.note(hint, hist_len, ci::hist_hash(prompt.data(), hist_len), d.slot, turbo, ++conv_stamp);
-            const char* const tier = d.reused > 0 ? "slot" : "none";
-            std::string conv_part;
-            if (hint != 0) conv_part = " conv=" + std::to_string(hint);
-            strata::platform::protocol_printf("BPLACE %d %s %s%s\n", d.slot, ci::mode_name(d.mode), tier, conv_part.c_str());
-            std::string branch_part;
-            if (d.mode == ci::kBranch)
-                branch_part = ", diverges within the held stream at token " + std::to_string(d.branch_at);
-            std::fprintf(stderr, "saguaro conv: slot %d takes the request: %s (hint %lld), %lld of %lld prompt tokens "
-                                 "served by the slot's state, tier %s%s\n", d.slot, ci::mode_name(d.mode),
-                         (long long) hint, (long long) d.reused, (long long) prompt.size(), tier, branch_part.c_str());
-        };
-        auto adm_decide = [&](std::string& l) -> bool {
-            conv_place(l);   // PLAN-p5-conv-identity item 5: a BGEN that names no slot is placed here; the line goes on as the old form's
-            AdmReq r;
-            // PLAN-p3-delete-solo-session (LIFE-I2): every admission reads into its slot - the main context's read
-            // and copy-in (the old way) are gone.  A line the slots cannot take now (a busy or unknown slot, a bad
-            // line, a logit_bias the slots do not serve) is answered BQ <slot> 0 and refused on the control lines
-            // (ERR BGEN: - the driver waits for a slot and tries again, #1994).  A picture conversation decoding
-            // under SAGUARO_PICTURE_SERIAL holds a text read in adm_run (it waits there), not here.
-            const bool direct = adm_parse(l, r) && !r.main_only && r.slot >= 0 && r.slot < (int) bs.size() &&
-                                !bs[(size_t) r.slot].active && !adm_queued[(size_t) r.slot] && !adm_paused[(size_t) r.slot] && adm_reading != r.slot && adm_stop_of[(size_t) r.slot] == nullptr &&
-                                r.max_new >= 1 && !r.ids.empty();
-            if (trace)
-                std::fprintf(stderr, "saguaro trace: BGEN %d: %s\n", r.slot, direct ? "read into its slot" : "refused (no such free slot)");
-            if (direct) {
-                adm_queued[(size_t) r.slot] = 1;
-                adm_cancel[(size_t) r.slot] = 0;
-                adm_queued_len[(size_t) r.slot] = (int64_t) r.ids.size();
-                adm_queued_at[(size_t) r.slot] = Clock::now();
-            }
-            strata::platform::protocol_printf("BQ %d %d\n", r.slot, direct ? 1 : 0);
-            l.insert(l.begin(), direct ? '\x01' : '\x02');
-            return direct;
-        };
-        // the line in hand: a BGEN decided now or when it came (its mark taken off); true = read into its slot
-        auto adm_take = [&](std::string& l) -> bool {
-            if (!l.empty() && (l[0] == '\x01' || l[0] == '\x02')) {
-                const bool d = l[0] == '\x01';
-                l.erase(0, 1);
-                return d;
-            }
-            if (l.rfind("BGEN", 0) != 0) return false;
-            const bool d = adm_decide(l);
-            l.erase(0, 1);
-            return d;
-        };
-        // BSTOP <slot>: ends a decoding slot at its next window, a read beside the slots at its next chunk, a queued
-        // admission before it starts.  G10: a read beside the slots that had read something keeps its part in its slot
-        // (keep_stopped_read, like the solo read's #1620) and its BRA 0 cancel line carries kept=<tokens kept>; a read
-        // that stopped before reading anything, and the fast lane, keep nothing
-        auto adm_bstop = [&](int b) {
-            if (b < 0 || b >= (int) bs.size()) return;
-            if (adm_stop_of[(size_t) b] != nullptr) adm_stop_of[(size_t) b]->store(true);
-            else if (adm_reading == b) adm_stop.store(true);
-            else if (adm_queued[(size_t) b] || adm_paused[(size_t) b]) adm_cancel[(size_t) b] = 1;
-            else bs[(size_t) b].stop = true;
-        };
-        // the lines that came during a read (in_mu held): BSTOPs taken, a BYIELD dropped (no read gives way here), a
-        // BGEN answered at once; the rest wait their turn
-        auto adm_lines = [&]() {
-            for (auto it = in_lines.begin(); it != in_lines.end();) {
-                if (it->rfind("BSTOP ", 0) == 0) {
-                    adm_bstop(std::atoi(it->c_str() + 6));
-                    it = in_lines.erase(it);
-                } else if (it->rfind("BYIELD", 0) == 0) {
-                    it = in_lines.erase(it);
-                } else {
-                    if (it->rfind("BGEN", 0) == 0) adm_decide(*it);
-                    ++it;
-                }
-            }
-        };
-        // SAGUARO_SHORT_READS beside --batch: the CPU share is a read's only while no slot decodes and no window is in
-        // flight (the pools serve the slots' windows otherwise; none can start before such a read ends or pauses).
-        // Each stage's own pool with SAGUARO_STAGE_SERVE (prompt_pool_of).  Called on the main thread before a read.
-        // The pools go back when the read ends (ShareScope), and while a read holds them no slot window starts
-        // (share_live: the pump's group start waits), so a slot that begins decoding meanwhile never runs
-        // its windows on a pool a prompt chunk is using.  Queued reads (SAGUARO_SLOT_ADMIT_MULTI) run beside the windows
-        // by design: never with the share.
-        auto read_share_set = [&](bool on) {
-            if (!rt_share) return;
-            sp.set_cpu_pool(on ? strata::sched::prompt_pool_of(prompt_pool_state, 0) : nullptr);
-            for (size_t i = 0; i < stages.size(); ++i) stages[i]->sp.set_cpu_pool(on ? strata::sched::prompt_pool_of(prompt_pool_state, i + 1) : nullptr);
-            share_live = on;
-        };
-        struct ShareScope {
-            std::function<void(bool)> set;
-            ShareScope(std::function<void(bool)> f, bool on) : set(std::move(f)) { set(on); }
-            ~ShareScope() { set(false); }
-        };
         bool share_block = false;   // a run of queued reads (SAGUARO_SLOT_ADMIT_MULTI) is under way
-        auto read_share_now = [&] { return rt_share && !share_block && !batch_on() && !pipe_inflight(); };
-        // `rses` (P124q): the read's session per participant - beside the slots, the slot's own states; the coverage
-        // of a growing conversation's next turn is asked of the conversation it reads, not of the main context
-        auto adm_lend_covers = [&](int64_t tokens, int64_t reach = 0,
-                                   const std::vector<const strata::core::SessionState*>* rses = nullptr) {
-            const int64_t want = lend_want(tokens);
-            for (size_t ki = 0; ki < pf_parts.size(); ++ki) {
-                const PfPart& p = pf_parts[ki];
-                const strata::core::SessionState* s = rses != nullptr && ki < rses->size() ? (*rses)[ki] : nullptr;
-                if (p.first >= 0 && (p.lent.empty() || want > p.lent_chunk ||
-                                     (!o.prefill_head_alias && !stage_covers(p, reach, s))))
-                    return false;
-            }
-            return true;
-        };
-        auto lent_reaches = [&](int64_t reach, const std::vector<const strata::core::SessionState*>* rses = nullptr) {
-            for (size_t ki = 0; ki < pf_parts.size(); ++ki) {
-                const PfPart& p = pf_parts[ki];
-                const strata::core::SessionState* s = rses != nullptr && ki < rses->size() ? (*rses)[ki] : nullptr;
-                if (p.first >= 0 && !o.prefill_head_alias && !stage_covers(p, reach, s)) return false;
-            }
-            return true;
+        // P4 item 1's fifteenth unit (PLAN-p4-unit-15; the map's R67 - serve/'s line parse): the admission parse
+        // moved out of main() (strata/serve/admission_parse.hpp - cy_yield_line through lent_reaches).  The state
+        // struct is what the region's [&] captures became (the unit-5/6/7/12 pattern): every reference binds the
+        // same main() local the capture had, seeing every later write, as the capture did.  BSlot and PfPart are
+        // main()-local types (R51 / R37 - the map's later units), so the state is templated on the element types
+        // and the unit's twelve functions instantiate here, in this TU - the one that can name them
+        // (REPORT-p4-unit-15.md lists every rewritten line).
+        const strata::serve::AdmissionParseState<BSlot, PfPart> admission_parse_state{
+            in_lines, in_shared->vlen_cmd, in_shared->live_mu, in_shared->live,
+            vlen_pending, vlen_reclaim_pending,
+            bs, slot_used, slot_waits,
+            o.batch_groups, o.prefill_head_alias,
+            conv_table, conv_stamp, trace,
+            adm_queued, adm_cancel, adm_paused, adm_queued_len, adm_queued_at, adm_reading, adm_stop_of, adm_stop,
+            rt_share, share_live, share_block, prompt_pool_state, sp,
+            [&](size_t i) -> strata::prefill::Prefill& { return stages[i]->sp; }, (int) stages.size(),
+            batch_on, pipe_inflight,
+            pf_parts, stage_covers, lend_want,
+            parse_i64_list,
         };
         auto stage_prefill = [&](size_t k) -> strata::prefill::Prefill& { return k == 0 ? sp : stages[k - 1]->sp; };
         auto stage_ss = [&](size_t k) -> strata::core::SessionState& { return k == 0 ? ss : stages[k - 1]->ss; };
@@ -21910,7 +21613,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // one admission's read, which a shorter admission can pause at a chunk boundary (it lives in its own slot, so
         // it goes on from there later): its request, where it stands, its turn checkpoint once taken
         struct AdmJob {
-            AdmReq r;
+            strata::serve::AdmReq r;
             int64_t n = 0, resume = 0, at = 0, turn_at = -1;
             int64_t read_end = 0;                 // the prompt path reads up to here, the slot's windows the rest
             // BGENI: the picture's rows, this read's (t, h, w) per cell and its pictures' keys - built at the
@@ -22133,7 +21836,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // the solo path's P124b - its committed chunks left the sessions past the last completed position), and
         // hands the read's grid checkpoints at or below `kept` in `grid`, plus its root / message / turn checkpoint
         // when it holds one.  0: nothing kept (the caller drops the read as before).
-        auto keep_stopped_read = [&](int b, const AdmReq& r, int64_t resume, int64_t kept,
+        auto keep_stopped_read = [&](int b, const strata::serve::AdmReq& r, int64_t resume, int64_t kept,
                                      std::vector<ConvCheckpoint>& grid, ConvCheckpoint* root, ConvCheckpoint* msg,
                                      ConvCheckpoint* turn) -> int64_t {
             BSlot& sl = bs[(size_t) b];
@@ -22298,7 +22001,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // checkpoints, the deepest idle slot's (P125v's copy-in), a saved copy's (the RAM cache, then the folder's
         // index without reading it).  0: none.  The candidates are the few lines behind a line the run cannot
         // take; the lookups are the ones adm_prepare runs for the admission itself.
-        auto adm_held = [&](const AdmReq& r) -> int64_t {
+        auto adm_held = [&](const strata::serve::AdmReq& r) -> int64_t {
             int64_t held = 0;
             const size_t b = (size_t) r.slot;
             const BSlot& sl = bs[b];
@@ -22902,7 +22605,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const int b = j.r.slot;
             BSlot& sl = bs[(size_t) b];
             const int64_t n = j.n;
-            const ShareScope share_scope(read_share_set, read_share_now());
+            const strata::serve::ShareScope share_scope([&](bool on) { strata::serve::read_share_set(admission_parse_state, on); }, strata::serve::read_share_now(admission_parse_state));
             auto end_slot = [&] {   // nothing of it is kept
                 sl.reading = false;
                 sl.ids.clear();
@@ -22951,7 +22654,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // this read reaches instead of leaving a loan laid out for a shorter read behind.
             std::vector<const strata::core::SessionState*> rses;
             for (size_t k = 0; k < bslot_ss.size(); ++k) rses.push_back(bslot_ss[k][(size_t) b].get());
-            if (read_n > 0 && !adm_lend_covers(read_n, n, &rses)) {   // the loan changes only with no window in flight
+            if (read_n > 0 && !strata::serve::adm_lend_covers(admission_parse_state, read_n, n, &rses)) {   // the loan changes only with no window in flight
                 const auto tf = Clock::now();
                 if (!pipe_drain()) return AdmEnd::fatal;
                 xcache_verify("admission: before the adaptive drain");
@@ -23331,14 +23034,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                     in_cv.wait_for(lk, std::chrono::milliseconds(2), [&] {
                         return done.load(std::memory_order_acquire) || in_lines.size() != seen;
                     });
-                adm_lines();
+                strata::serve::adm_lines(admission_parse_state);
                 if (!give_way.load() && adm_find_short(n - 1 - adm_at.load())) give_way.store(true);
                 seen = in_lines.size();
             }
             reader.join();
             {   // a BSTOP that came in while the read's last chunk ran is this read's stop too (read_stop::end_of)
                 std::lock_guard<std::mutex> lk(in_mu);
-                adm_lines();
+                strata::serve::adm_lines(admission_parse_state);
             }
             adm_reading = -1;
             swap.undo();
@@ -23561,8 +23264,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             // (SAGUARO_STAGE_SERVE=split: the stages' threads capture windows themselves; the narrowed syncs of the save
             // are only safe when this thread is the only one that captures on the windows' streams)
             if (fast_lane_max <= 0 || (grouped && !stage_serving) || stage_split_only) return false;
-            AdmReq r;
-            if (!adm_parse(l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || r.main_only || r.ids.empty()) return false;
+            strata::serve::AdmReq r;
+            if (!strata::serve::adm_parse(admission_parse_state, l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || r.main_only || r.ids.empty()) return false;
             const int b = r.slot;
             BSlot& sl = bs[(size_t) b];
             const int64_t n = (int64_t) r.ids.size();
@@ -23687,7 +23390,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             return true;
         };
         auto adm_multi_run = [&](const std::string& first, int& n_adm) -> bool {
-            read_share_set(false);
+            strata::serve::read_share_set(admission_parse_state, false);
             struct Block {
                 bool& b;
                 ~Block() { b = false; }
@@ -23884,7 +23587,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (size_t k = 0; k < bslot_ss.size(); ++k) run_ses.push_back(bslot_ss[k][(size_t) run_far->r.slot].get());
             }
             const std::vector<const strata::core::SessionState*>* run_rses = run_far != nullptr ? &run_ses : nullptr;
-            if (!pf_parts.empty() && !adm_lend_covers(br_lend > 0 ? br_lend : piece, run_reach, run_rses)) {
+            if (!pf_parts.empty() && !strata::serve::adm_lend_covers(admission_parse_state, br_lend > 0 ? br_lend : piece, run_reach, run_rses)) {
                 const auto tf = Clock::now();
                 std::string e;
                 if (!pipe_drain()) return false;
@@ -23940,7 +23643,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (batch_on()) P = strata::program::beside_chunk(P, 0.0);
             auto take = [&](const std::string& l) -> bool {
                 auto j = std::make_unique<AdmJob>();
-                if (!adm_parse(l, j->r) || j->r.slot < 0 || j->r.slot >= (int) bs.size()) {
+                if (!strata::serve::adm_parse(admission_parse_state, l, j->r) || j->r.slot < 0 || j->r.slot >= (int) bs.size()) {
                     strata::platform::protocol_printf("ERR BGEN: a bad line\n");
                     return true;
                 }
@@ -24414,7 +24117,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (auto& jj : live) {
                         AdmJob& j = *jj;
                         if (!j.queued || cy_done(j) ||
-                            !lent_reaches(j.n, &adm_slot_ses[(size_t) j.r.slot]) ||   // (P124q: its own conversation)
+                            !strata::serve::lent_reaches(admission_parse_state, j.n, &adm_slot_ses[(size_t) j.r.slot]) ||   // (P124q: its own conversation)
                             std::find(fed.begin(), fed.end(), j.r.slot) != fed.end())
                             continue;
                         if (sp.jobs_queued_for(bslot_ss[0][(size_t) j.r.slot].get()) > 0) { ++waiting; continue; }
@@ -24452,7 +24155,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (auto& jj : live) {
                         AdmJob& j = *jj;
                         if (!j.queued || cy_done(j) ||
-                            !lent_reaches(j.n, &adm_slot_ses[(size_t) j.r.slot]))   // (past the staging: the run yields)
+                            !strata::serve::lent_reaches(admission_parse_state, j.n, &adm_slot_ses[(size_t) j.r.slot]))   // (past the staging: the run yields)
                             continue;
                         if (cy_starve_s > 0.0 && std::chrono::duration<double>(now - j.t_fed).count() >= cy_starve_s &&
                             (starved == nullptr || j.t_fed < starved->t_fed))
@@ -24505,7 +24208,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::unique_lock<std::mutex> lk(in_mu);
                     if (!(batch_on() || pipe_inflight()))
                         in_cv.wait_for(lk, std::chrono::milliseconds(1), [&] { return in_lines.size() != seen; });
-                    adm_lines();
+                    strata::serve::adm_lines(admission_parse_state);
                     while (!yielding && !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] == '\x01') {
                         // PLAN-solo-loop-removal step 2: a picture reads one at a time after the queue (the position
                         // table is the read's while it runs); it stays in in_lines for adm_run's own step
@@ -24530,9 +24233,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                         out_scan_at = in_lines.size();
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
                             if (it->empty() || (*it)[0] != '\x01') { ++it; continue; }
-                            AdmReq r;
+                            strata::serve::AdmReq r;
                             std::string l = it->substr(1);
-                            if (!adm_parse(l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || r.main_only ||
+                            if (!strata::serve::adm_parse(admission_parse_state, l, r) || r.slot < 0 || r.slot >= (int) bs.size() || r.img || r.main_only ||
                                 r.ids.empty()) { ++it; continue; }
                             const int64_t n = (int64_t) r.ids.size();
                             const int64_t held = adm_held(r);
@@ -24548,7 +24251,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             it = in_lines.erase(it);
                         }
                     }
-                    other = cy_on && cy_yield_line();
+                    other = cy_on && strata::serve::cy_yield_line(admission_parse_state);
                     seen = in_lines.size();
                     adm_line_wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
                 }
@@ -24560,7 +24263,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bool far = false;
                 for (const auto& j : live)
                     far = far || (cy_on && j->set_up.load(std::memory_order_acquire) && j->setup_ok && !cy_done(*j) &&
-                                  !lent_reaches(j->n, &adm_slot_ses[(size_t) j->r.slot]));
+                                  !strata::serve::lent_reaches(admission_parse_state, j->n, &adm_slot_ses[(size_t) j->r.slot]));
                 if (far && !yielding)
                     std::fprintf(stderr, "saguaro batch: a read reaches past the loan's K/V staging: the reads stop at their "
                                          "next piece boundary and the loan is lent again for it\n");
@@ -24658,7 +24361,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 if (live.empty()) {
                     std::lock_guard<std::mutex> lk(in_mu);
-                    adm_lines();
+                    strata::serve::adm_lines(admission_parse_state);
                     // (a picture's line waits for adm_run's own step: it must not keep this loop going)
                     more = !in_lines.empty() && !in_lines.front().empty() && in_lines.front()[0] == '\x01' &&
                            in_lines.front().rfind("\x01BGENI ", 0) != 0;
@@ -24679,10 +24382,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             // (SAGUARO_PICTURE_SERIAL: the table is the picture's until it ends; PLAN-p3-delete-solo-session: a
             //  picture request, which the old way held until no slot decoded, waits for that here)
             const bool first_img = first.find("BGENI ") != std::string::npos;
-            while (picture_serial && (img_decoding() || (first_img && batch_on()))) {
+            while (picture_serial && (strata::serve::img_decoding(admission_parse_state) || (first_img && batch_on()))) {
                 {
                     std::lock_guard<std::mutex> lk(in_mu);
-                    adm_lines();
+                    strata::serve::adm_lines(admission_parse_state);
                 }
                 if (!pump(true)) return false;
             }
@@ -24796,7 +24499,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the job of a line taken out of in_lines: nullptr when it ends at once (a bad line, cancelled, refused)
             auto take = [&](const std::string& l) -> std::unique_ptr<AdmJob> {
                 auto j = std::make_unique<AdmJob>();
-                if (!adm_parse(l, j->r) || j->r.slot < 0 || j->r.slot >= (int) bs.size()) {   // (adm_decide parsed it)
+                if (!strata::serve::adm_parse(admission_parse_state, l, j->r) || j->r.slot < 0 || j->r.slot >= (int) bs.size()) {   // (adm_decide parsed it)
                     strata::platform::protocol_printf("ERR BGEN: a bad line\n");
                     return nullptr;
                 }
@@ -24848,7 +24551,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     continue;
                 }
                 std::lock_guard<std::mutex> lk(in_mu);
-                adm_lines();
+                strata::serve::adm_lines(admission_parse_state);
                 if (in_lines.empty() || in_lines.front().empty() || in_lines.front()[0] != '\x01') break;
                 const std::string l = in_lines.front().substr(1);
                 in_lines.pop_front();
@@ -25846,8 +25549,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bool yield_line = false;
                 {
                     std::lock_guard<std::mutex> lk(in_mu);
-                    adm_lines();
-                    yield_line = cy_yield_line();
+                    strata::serve::adm_lines(admission_parse_state);
+                    yield_line = strata::serve::cy_yield_line(admission_parse_state);
                 }
                 cy_drop_stopped();
                 if (!cy_held.empty()) {
@@ -25895,7 +25598,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     continue;
                 }
-                adm_direct = adm_take(line);
+                adm_direct = strata::serve::adm_take(admission_parse_state, line);
                 // a line read on the main loop (a GEN 1 measurement line, a command): the groups in flight finish
                 // first (SAGUARO_PIPE_BYIELD_NODRAIN: not for a BYIELD, which is dropped below; not for a prompt read
                 // into its slot beside the others - unless the reads cannot go beside them, adm_serial)
@@ -25940,7 +25643,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 }
                 if (!got) break;
-                adm_direct = adm_take(line);
+                adm_direct = strata::serve::adm_take(admission_parse_state, line);
             } else if (slot_takeover_on && takeover_pending()) {
                 // PLAN-slot-takeover-stall: a take-in rides a worker while no slot decodes and nothing else waits
                 // here (no elastic idle, no conversation cache, no give): the wait wakes when it lands (the
@@ -25960,16 +25663,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 if (!got && in_eof) break;
                 if (!got) continue;
-                adm_direct = adm_take(line);
+                adm_direct = strata::serve::adm_take(admission_parse_state, line);
             } else if (!next_line(line)) {
                 break;
             } else {
-                adm_direct = adm_take(line);
+                adm_direct = strata::serve::adm_take(admission_parse_state, line);
             }
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
-                adm_bstop(std::atoi(line.c_str() + 6));
+                strata::serve::adm_bstop(admission_parse_state, std::atoi(line.c_str() + 6));
                 continue;
             }
             // VLEND <mib> / VRECLAIM (PLAN-qfn-vision-lend, reviews 1-4): CUDA0 lends the picture encoder's process
@@ -25998,14 +25701,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const bool img_line = line.rfind("BGENI ", 0) == 0 || line.rfind("GENI ", 0) == 0;
                 const bool req = img_line || line.rfind("BGEN ", 0) == 0 || line.rfind("GEN ", 0) == 0;
                 bool waited = false;
-                while (req && (img_line ? batch_on() : img_decoding())) {
+                while (req && (img_line ? batch_on() : strata::serve::img_decoding(admission_parse_state))) {
                     if (!waited)
                         std::fprintf(stderr, "saguaro batch: a %s request waits for the %s\n", img_line ? "picture" : "text",
                                      img_line ? "decoding slots" : "picture conversation decoding");
                     waited = true;
                     {
                         std::lock_guard<std::mutex> lk(in_mu);
-                        adm_lines();
+                        strata::serve::adm_lines(admission_parse_state);
                     }
                     if (!pump(true)) return 1;
                 }
@@ -26037,8 +25740,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             // is refused here - the old way's rewrite to GEN 1 (a read in the main context, copied into the slot) is
             // gone.  The driver waits for a slot and sends it again (#1994); a logit_bias is the slots' own refusal.
             if (!adm_direct && (line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0)) {
-                AdmReq r;
-                if (adm_parse(line, r) && r.main_only)
+                strata::serve::AdmReq r;
+                if (strata::serve::adm_parse(admission_parse_state, line, r) && r.main_only)
                     strata::platform::protocol_printf("ERR logit_bias: continuous batching is not supported\n");
                 else
                     strata::platform::protocol_printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", o.batch);
@@ -28245,7 +27948,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (req_la.loaded())
                             sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
                                                 think_before(q));
-                        const ShareScope share_scope(read_share_set, read_share_now());
+                        const strata::serve::ShareScope share_scope([&](bool on) { strata::serve::read_share_set(admission_parse_state, on); }, strata::serve::read_share_now(admission_parse_state));
                         pp_run_begin();   // (this request's own read clock: the pieces between two runs - the slots'
                         // P125j round 4 (carried on P125k): arm the layer-boundary STOP for THIS run only - its
                         // caller captures it (paused_chunk / take_pause_rows); the guard disarms on every way out
@@ -28487,7 +28190,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             return want_yield.load(std::memory_order_acquire) >= 0 ||
                                    strata::program::vlen_preempt::interrupts(lend_yield.load(std::memory_order_acquire));
                         };
-                        const ShareScope share_scope(read_share_set, read_share_now());   // (after the reader's join)
+                        const strata::serve::ShareScope share_scope([&](bool on) { strata::serve::read_share_set(admission_parse_state, on); }, strata::serve::read_share_now(admission_parse_state));   // (after the reader's join)
                         std::thread reader([&] {
                             conc_thread_cpus();
                              try {   // (an exception leaving a std::thread ends the process: a failed read instead)
@@ -28559,7 +28262,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             // its next chunk
                             for (auto it = in_lines.begin(); it != in_lines.end();) {
                                 if (it->rfind("BSTOP ", 0) == 0) {
-                                    adm_bstop(std::atoi(it->c_str() + 6));
+                                    strata::serve::adm_bstop(admission_parse_state, std::atoi(it->c_str() + 6));
                                     it = in_lines.erase(it);
                                 } else if (it->rfind("BYIELD ", 0) == 0 && want_yield.load() < 0) {
                                     want_yield.store(std::atoi(it->c_str() + 7), std::memory_order_release);
@@ -28753,7 +28456,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::lock_guard<std::mutex> lk(in_mu);
                         for (auto it = in_lines.begin(); it != in_lines.end();) {
                             if (it->rfind("BSTOP ", 0) == 0) {
-                                adm_bstop(std::atoi(it->c_str() + 6));
+                                strata::serve::adm_bstop(admission_parse_state, std::atoi(it->c_str() + 6));
                                 it = in_lines.erase(it);
                             } else if (it->rfind("BYIELD ", 0) == 0) {
                                 ys = std::atoi(it->c_str() + 7);

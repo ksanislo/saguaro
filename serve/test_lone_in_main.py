@@ -344,11 +344,17 @@ class EveryRequestIsABgen(Case):
 namespace strata { namespace platform {
 void protocol_printf(const char* fmt, ...) { va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap); }
 } }
-struct AdmReq { bool main_only = false; };
 struct O { int batch = 2; };
+namespace strata { namespace serve {   // the parse's seat moved to include/strata/serve/admission_parse.hpp; the
+struct AdmReq { bool main_only = false; };   // fixture stubs it there, as the base fixture's local lambda stubbed it here
+struct AdmissionParseState {};
+bool adm_parse(const AdmissionParseState&, const std::string& l, AdmReq& r) {
+    r.main_only = l.find("logit_bias=") != std::string::npos; return true;
+}
+} }
 int main() {
     const O o;
-    auto adm_parse = [](const std::string& l, AdmReq& r) { r.main_only = l.find("logit_bias=") != std::string::npos; return true; };
+    const strata::serve::AdmissionParseState admission_parse_state;
     const char* lines[] = {"BGEN 0 5 1,2", "BGENI 1 5 /emb/f 1,2", "BGEN -1 5 logit_bias=7:1 1,2", "GEN 1 1,2", "BSTOP 0"};
     for (const char* c : lines) {
         std::string line = c;
