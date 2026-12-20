@@ -4,6 +4,11 @@ target_include_directories(glimmer_ref INTERFACE ${PROJECT_SOURCE_DIR}/models)
 target_link_libraries(glimmer_ref INTERFACE maya_artifact)
 target_compile_definitions(glimmer_ref INTERFACE GLIMMER_FIXTURE_DIR="${PROJECT_BINARY_DIR}/glimmer-fixtures")
 
+# GL0.2: the loader + describe() + --describe CLI. The library is the header under loader/ (reachable through
+# glimmer_ref's include path, like ref/fixture.hpp); this is the family's one executable.
+add_executable(glimmer_describe loader/describe_main.cpp)
+target_link_libraries(glimmer_describe PRIVATE glimmer_ref)
+
 if(MAYA_BUILD_TESTS)
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
