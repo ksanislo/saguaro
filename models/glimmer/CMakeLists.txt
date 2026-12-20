@@ -34,6 +34,28 @@ if(MAYA_ENABLE_HIP)
   target_link_libraries(glimmer_kernels PRIVATE maya_hip_runtime)
 endif()
 
+# GL0.4: the dense linear layers and norms - one API (kernels/linear.hpp), one implementation per build: the
+# CPU backend (kernels/linear_cpu.cpp, the backend every test in this job runs) or the CUDA / HIP single
+# source (kernels/linear.cu).  Both run the same per-element body (kernels/linear_body.inc).
+# The source variable is GLIMMER_LINEAR_SRC, not GLIMMER_KERNELS_SRC - the gl0-6-tp 49059a080 resolution's
+# pattern, so it no longer collides with gl0-3a's glimmer_kernels.
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  set(GLIMMER_LINEAR_SRC kernels/linear.cu)
+else()
+  set(GLIMMER_LINEAR_SRC kernels/linear_cpu.cpp)
+endif()
+add_library(glimmer_linear ${GLIMMER_LINEAR_SRC})
+target_include_directories(glimmer_linear PUBLIC ${PROJECT_SOURCE_DIR}/models)
+# maya_artifact is the INTERFACE target that carries include/, which linear_body.inc reaches for the fp16
+# conversions; maya_warnings is the family library's only other link, as nemochonk's is.
+target_link_libraries(glimmer_linear PUBLIC maya_artifact)
+target_link_libraries(glimmer_linear PRIVATE maya_warnings)
+if(MAYA_ENABLE_HIP)
+  # the root's HIP GLOB covers src/ bench/ tests/ only; the family's source names its own language
+  set_source_files_properties(kernels/linear.cu PROPERTIES LANGUAGE HIP)
+  target_link_libraries(glimmer_linear PRIVATE maya_hip_runtime)
+endif()
+
 if(MAYA_BUILD_TESTS)
   # GL0.3a's kernel tests.  The CPU backend is compiled into each test's TU unmodified (the
   # artifact_qfn_source_test pattern), so they run in every build - including a GPU build, where
@@ -69,6 +91,15 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME glm_fake_host_test COMMAND glm_fake_host_test)
   set_tests_properties(glm_fake_host_test PROPERTIES LABELS glimmer TIMEOUT 300)
 
+  # GL0.4's kernel tests: the synthetic ones need no fixtures, the golden-parity one reads the tiny goldens
+  add_executable(glimmer_linear_test tests/linear_test.cpp)
+  target_link_libraries(glimmer_linear_test PRIVATE glimmer_linear)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    target_link_libraries(glimmer_linear_test PRIVATE ${_maya_gpu_runtime_target})
+  endif()
+  add_test(NAME glimmer_linear_test COMMAND glimmer_linear_test)
+  set_tests_properties(glimmer_linear_test PROPERTIES LABELS glimmer)
+
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
     # the tiny GGUFs (sha256-checked) + the 2-block slice + the goldens = committed llama.cpp seams +
@@ -81,6 +112,7 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(glimmer_ref_test PRIVATE glimmer_ref)
     add_test(NAME glimmer_ref_test COMMAND glimmer_ref_test)
     set_tests_properties(glimmer_ref_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer)
+
     # GL0.2: the loader's C++ test (the tiny + slice fixtures, the real geometry at the plan's section 3
     # numbers, the mmproj, the unsupported-type lines, the refusals) and the CLI's Python test (synthetic
     # real-geometry headers: every published type maps or is refused with one line naming tensor and type)
@@ -102,8 +134,18 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glm_attn_ref_test COMMAND glm_attn_ref_test)
     set_tests_properties(glm_attn_ref_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer
                              TIMEOUT 600)
+
+    # GL0.4's golden parity: the linear layers' seams on the tiny model and the 2-block slice
+    add_executable(glimmer_linear_fixture_test tests/linear_fixture_test.cpp)
+    target_link_libraries(glimmer_linear_fixture_test PRIVATE glimmer_ref glimmer_linear)
+    if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+      target_link_libraries(glimmer_linear_fixture_test PRIVATE ${_maya_gpu_runtime_target})
+    endif()
+    add_test(NAME glimmer_linear_fixture_test COMMAND glimmer_linear_fixture_test)
+    set_tests_properties(glimmer_linear_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
+                     LABELS glimmer)
   else()
     message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test, glimmer_loader_test, "
-                    "glimmer_loader_py and glm_attn_ref_test are NOT registered")
+                    "glimmer_loader_py, glm_attn_ref_test and glimmer_linear_fixture_test are NOT registered")
   endif()
 endif()
