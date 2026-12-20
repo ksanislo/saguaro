@@ -7,8 +7,14 @@ results files land in a temp dir under scratch/ - nothing is written outside it.
 What is pinned, per the plan's asks:
   * the per-host check list (the plan's P3 Exit: GM, G1, G3, G4, step_overhead, the grow-stall read; the Mac's
     MU-1 reconcile + arena-regrow scenarios), in run order, gs first;
-  * the missing inputs are NOT-RUN with their pointer, never passed silently (g3 without --g3-baseline, the
-    Mac scenarios without --mac-scenario);
+  * the missing inputs are NOT-RUN with their pointer, never passed silently (g3 without --g3-baseline,
+    arena-regrow without --mac-scenario - mu1-reconcile needs no script on the host any more: its quiet-point
+    method is the tool's own, PLAN-p3-mu1-quiet-point);
+  * the MU-1 quiet-point sampler (tools/mu1_quiet.py) on fake metrics/footprint feeds: a quiet point passes
+    (the ledger within 256 MiB of the external footprint, the engine's same-instant gap agreeing with the
+    external one within 64 MiB), a point under movement never reaches quiet and FAILs, a disagreeing or a
+    missing engine gap FAILs, the movement window's samples are every one within the bar with at least one,
+    and the bars and the timing are the manager's ruling's (256 / 64 / 8 s / 240 s / 5 s);
   * the card protocol: the CLAIM line is THIS run's tag (p3-exit-<host>), the trap removes exactly it; the Mac
     is never wrapped with a production stop; mangonel holds its agents and unloads through llama-swap; mortar
     stops the service only if it was active; Paul's box stops ONLY its production Qwen4 server process, with
@@ -23,6 +29,14 @@ What is pinned, per the plan's asks:
   * run_host's own logic with a fake ssh: the results file per host with the measured numbers, Paul's hold
     touched and removed around its model checks, the g3-metrics verdict applied to the body (a 200 curl is
     not a pass when the stall counter says otherwise);
+  * the step-overhead build-dir pick on a fake tree (the plan's ask - "test both picks with a fake tree"):
+    the install's own engine build per the config's backend (CUDA build/qfn, HIP build-hip/qfn, Metal
+    build-metal), --build-dir overriding, a missing build or a build without the target failing and naming
+    --build-dir;
+  * the g3-metrics check against a fake metrics endpoint (the plan's ask - "test with a fake metrics
+    endpoint"): it reads the BETA's server on the kit's own port - used when it answers, started by the
+    check when it does not and stopped again when the check started it - never the config's port (8080,
+    production's on the card boxes); --metrics-url still points elsewhere;
   * the table and the CLI's refusals (unknown host, the production install as --beta).
 
     /opt/llm/saguaro/.venv/bin/python -m unittest tools.test_p3_exit -v   (stdlib only)
@@ -31,12 +45,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -44,6 +61,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 import p3_exit as P  # noqa: E402
 import release_gate as RG  # noqa: E402
+import mu1_quiet as MQ  # noqa: E402  (the MU-1 quiet-point sampler the mu1-reconcile check is built on)
 
 BETA = "/opt/llm/saguaro-beta"
 HAS_BASH = shutil.which("bash") is not None
@@ -52,7 +70,7 @@ HAS_BASH = shutil.which("bash") is not None
 def knobs(**kw) -> argparse.Namespace:
     d = dict(beta=BETA, config=None, note="P3 exit (1.4.0)", g3_baseline=None, mac_scenario=None,
              metrics_url=None, prod_key="", port=8091, longctx_tokens=200000, longctx_timeout=3600,
-             build_dir=None, out="scratch/p3-exit")
+             build_dir=None, start_timeout=600, out="scratch/p3-exit")
     d.update(kw)
     return argparse.Namespace(**d)
 
@@ -92,17 +110,36 @@ class CheckTable(unittest.TestCase):
         self.assertIn("--g3-baseline v1.3.10", g3["script"])
         self.assertIn("--claim-tag p3-exit-mangonel", g3["script"])
 
-    def test_mac_scenarios_without_a_script_are_not_run_with_their_pointers(self):
-        for name, why in (("mu1-reconcile", "phys_footprint"), ("arena-regrow", "arena-regrow")):
-            c = [x for x in P.checks_for("mac", knobs()) if x["name"] == name][0]
-            self.assertIsNone(c["script"])
-            self.assertIn("--mac-scenario", c["notrun"])
-            self.assertIn(why, c["notrun"])
+    def test_mu1_reconcile_is_the_tools_own_and_needs_no_script_on_the_host(self):
+        # PLAN-p3-mu1-quiet-point: the quiet-point method is the tool's own now - mu1-reconcile runs with no
+        # --mac-scenario (the generated scenario needs nothing on the host but the install itself)
+        c = [x for x in P.checks_for("mac", knobs()) if x["name"] == "mu1-reconcile"][0]
+        self.assertIsNone(c["notrun"])
+        s = c["script"]
+        self.assertIn("tools/mu1_quiet.py", s)          # the sampler the scenario is built on
+        self.assertIn("CLAIM p3-exit-mac:", s)          # the claim line rides (the gate's claim check)
+        for name in ("at-load", "after-100K", "after-give-way", "after-drop"):
+            self.assertIn("point " + name, s)           # the four quiet points
+        self.assertIn("--tol-mib 256", s)               # the bars, as before
+        self.assertIn("--agree-mib 64", s)
+        self.assertIn("--quiet-s 8", s)
+        self.assertIn("--maxwait 240", s)
+        self.assertIn("sleep 5", s)                     # the engine gap watched every 5 s during movement
+        self.assertNotIn("p3-scenarios.sh", s)          # ... and no script on the host is run for it
 
-    def test_mac_scenarios_with_a_script_run_it_with_their_name(self):
+    def test_arena_regrow_without_a_script_is_not_run_with_its_pointer(self):
+        c = [x for x in P.checks_for("mac", knobs()) if x["name"] == "arena-regrow"][0]
+        self.assertIsNone(c["script"])
+        self.assertIn("--mac-scenario", c["notrun"])
+        self.assertIn("arena-regrow", c["notrun"])
+
+    def test_arena_regrow_with_a_script_runs_it_with_its_name(self):
         for name, _t in P.MAC_SCENARIOS:
             c = [x for x in P.checks_for("mac", knobs(**FULL)) if x["name"] == name][0]
             self.assertIn("bash /tmp/p3-scenarios.sh " + name, c["script"])
+        # mu1-reconcile runs the tool's own scenario even when --mac-scenario is named (the method is the tool's)
+        c = [x for x in P.checks_for("mac", knobs(**FULL)) if x["name"] == "mu1-reconcile"][0]
+        self.assertNotIn("p3-scenarios.sh", c["script"])
 
     def test_every_script_is_valid_bash(self):
         if not HAS_BASH:
@@ -191,15 +228,137 @@ class CardProtocol(unittest.TestCase):
         self.assertNotIn(RG.MANGONEL_UNLOAD, s)
         self.assertNotIn("systemctl", s)
 
+    def test_g3_metrics_reads_the_betas_own_server_and_carries_the_model_protocol(self):
+        # 12-19/20: the check read the config's port (8080 - production's on the card boxes) and measured the
+        # production install; it reads the beta server on the kit's own port (--port), starting it when it is
+        # not up - a model load, so the model steps' protocol rides - unless --metrics-url names a server
+        # elsewhere (then nothing is loaded: no wrap, as before)
+        for host in ("mangonel", "mortar", "paul", "mac"):
+            c = [x for x in P.checks_for(host, knobs(**FULL)) if x["name"] == "g3-metrics"][0]
+            self.assertEqual(c["wrap"], "full", host)
+            s = c["script"]
+            self.assertIn("PORT=8091", s)                            # the kit's own port, never production's
+            self.assertIn('URL="http://127.0.0.1:$PORT/metrics"', s)
+            self.assertIn("serve/server.py", s)                      # the beta server the check starts
+            self.assertIn("kill -- -", s)                            # ... and stops only what it started
+            self.assertIn(f"CLAIM p3-exit-{host}:", s)
+            if host != "paul":
+                # the config's port is never read for the URL (Paul's wrap reads the PRODUCTION config's port
+                # for the in-flight wait - production's, by design)
+                self.assertNotIn('get("port"', s)
+        c = [x for x in P.checks_for("mangonel", knobs(**FULL, metrics_url="http://127.0.0.1:9999/metrics"))
+             if x["name"] == "g3-metrics"][0]
+        self.assertEqual(c["wrap"], "none")
+        s = c["script"]
+        self.assertNotIn("CLAIM", s)
+        self.assertNotIn("serve/server.py", s)
+        self.assertIn("URL=http://127.0.0.1:9999/metrics", s)
+
     def test_step_overhead_is_the_ctest_seat_and_never_wrapped(self):
         c = [x for x in P.checks_for("mangonel", knobs(**FULL)) if x["name"] == "step-overhead"][0]
         s = c["script"]
-        self.assertIn("ctest --test-dir build -R '^step_overhead$'", s)
         self.assertNotIn("CLAIM", s)
         self.assertIn("--build-dir", s)                       # a build without it names the fix
+        # the default picks the install's OWN engine build (the config's backend), not build/ - 12-19/20:
+        # the default was wrong on mortar, whose HIP install builds into build-hip
+        self.assertIn('"hip": "build-hip/qfn"', s)
+        self.assertIn('"build/qfn"', s)
         c2 = [x for x in P.checks_for("mortar", knobs(build_dir="build-hip"))
               if x["name"] == "step-overhead"][0]
-        self.assertIn("ctest --test-dir build-hip", c2["script"])
+        self.assertIn("ctest --test-dir build-hip -R '^step_overhead$'", c2["script"])
+
+
+class StepOverheadBuildDir(unittest.TestCase):
+    """The step-overhead check's build-dir pick on a FAKE TREE (the plan: "test both picks with a fake
+    tree"): the generated script runs locally (bash) against a fake install - a config, the engine build
+    folders it may pick, a .venv/bin/python that is this test's python, and a fake `ctest` on PATH that
+    records the dir it was called with.  No card, no ctest, nothing written outside scratch/."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=str(ROOT / "scratch"))
+        self.root = Path(self.tmp.name)
+        self.beta = self.root / "beta"
+        (self.beta / ".venv" / "bin").mkdir(parents=True)
+        py = self.beta / ".venv" / "bin" / "python"
+        py.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')     # the install's python stand-in
+        py.chmod(0o755)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        ctest = self.bin / "ctest"
+        ctest.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" >> "$FAKE_CTEST_LOG"\n'
+                         'exit "${FAKE_CTEST_RC:-0}"\n')
+        ctest.chmod(0o755)
+        self.log = self.root / "ctest-args.txt"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def tree(self, config: dict | None = None, build_dirs=()):
+        if config is not None:
+            (self.beta / "saguaro-test.json").write_text(json.dumps(config))
+        for d in build_dirs:
+            p = self.beta / d
+            p.mkdir(parents=True, exist_ok=True)
+            (p / "CTestTestfile.cmake").write_text("")
+
+    def run_script(self, ctest_rc=0, **kw):
+        a = knobs(beta=str(self.beta), config="saguaro-test.json", **kw)
+        script = P._step_overhead_script(a)
+        env = dict(os.environ, PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                   FAKE_CTEST_LOG=str(self.log), FAKE_CTEST_RC=str(ctest_rc))
+        p = subprocess.run(["bash", "-c", script], text=True, capture_output=True, env=env,
+                           cwd=str(self.root), timeout=60)
+        args = self.log.read_text().split() if self.log.exists() else []
+        return p, args
+
+    def test_a_hip_install_picks_build_hip_qfn(self):
+        # mortar's shape (12-19/20): the HIP install's engine build is build-hip/qfn, not build/
+        self.tree({"backend": "hip", "exe": "build-hip/saguaro-qfn"}, build_dirs=["build-hip/qfn"])
+        p, args = self.run_script()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(args, ["--test-dir", "build-hip/qfn", "-R", "^step_overhead$",
+                                "--output-on-failure"])
+        self.assertIn("build-hip/qfn", p.stdout)             # the pick is named in the log
+
+    def test_a_cuda_install_picks_build_qfn(self):
+        # no backend key: CUDA is the default (saguaro.py's own pick)
+        self.tree({"exe": "build/saguaro-qfn"}, build_dirs=["build/qfn"])
+        p, args = self.run_script()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(args, ["--test-dir", "build/qfn", "-R", "^step_overhead$",
+                                "--output-on-failure"])
+
+    def test_a_metal_install_picks_build_metal(self):
+        self.tree({"backend": "metal", "exe": "build-metal/qfn/saguaro-qfn"}, build_dirs=["build-metal"])
+        p, args = self.run_script()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(args, ["--test-dir", "build-metal", "-R", "^step_overhead$",
+                                "--output-on-failure"])
+
+    def test_build_dir_overrides_the_pick(self):
+        # --build-dir names the dir: no config pick runs (no config on the tree at all)
+        self.tree(config=None, build_dirs=["custom"])
+        p, args = self.run_script(build_dir="custom")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(args, ["--test-dir", "custom", "-R", "^step_overhead$",
+                                "--output-on-failure"])
+        self.assertIn("--build-dir", p.stdout)
+
+    def test_a_missing_build_fails_naming_build_dir(self):
+        self.tree({"backend": "hip"})                        # the pick is build-hip/qfn: not there
+        p, args = self.run_script()
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(args, [])                           # ctest never called
+        self.assertIn("--build-dir", p.stdout)
+        self.assertIn("build-hip/qfn", p.stdout)             # the missing dir is named
+
+    def test_a_build_without_the_target_fails_rc_8_naming_the_fix(self):
+        self.tree({"backend": "hip"}, build_dirs=["build-hip/qfn"])
+        p, args = self.run_script(ctest_rc=8)
+        self.assertEqual(p.returncode, 8)
+        self.assertEqual(args, ["--test-dir", "build-hip/qfn", "-R", "^step_overhead$",
+                                "--output-on-failure"])
+        self.assertIn("Release", p.stdout)                   # the fix is named, not a silent pass
 
 
 class TimingGuard(unittest.TestCase):
@@ -313,6 +472,194 @@ class MetricsVerdict(unittest.TestCase):
             self.assertFalse(ok, body)
 
 
+class Mu1Quiet(unittest.TestCase):
+    """The MU-1 quiet-point sampler (tools/mu1_quiet.py) on fake metrics/footprint feeds: quiet, moving,
+    disagreeing engine gap.  No server, no card, no ssh - the kit's own rule - every feed a value the test
+    scripts, the clock the test advances."""
+
+    @staticmethod
+    def log_text(pairs):
+        """-> the engine log's text from (clock time, line) pairs: the movement regex reads the line's head
+        timestamp (the engine log's own shape, p3lib's quiet parses it the same way)."""
+        return "".join(datetime.datetime.fromtimestamp(t).strftime(MQ.TS_FMT) + " " + ln + "\n"
+                       for t, ln in pairs)
+
+    class Clock:
+        def __init__(self, t):
+            self.t = t
+
+        def now(self):
+            return self.t
+
+        def sleep(self, s):
+            self.t += s
+
+    def feeds(self, log, footprint=20585.0, ledger=(20566.0, {"experts@unified": 13351.4}), gap=19.7):
+        return dict(read_log=lambda: log, read_footprint=lambda: footprint, read_ledger=lambda: ledger,
+                    read_gap=lambda: gap)
+
+    def take(self, clock, log, **kw):
+        return MQ.take_point("at-load", sleep=clock.sleep, now=clock.now, **self.feeds(log, **kw))
+
+    LM = datetime.datetime(2026, 12, 20, 4, 0, 5).timestamp()   # (the last movement line's instant)
+
+    def test_a_quiet_point_passes_with_the_engine_gap_agreeing(self):
+        # 30 s past the last movement, the footprint steady: the point is read, the ledger is within the bar
+        # of the external footprint and the engine's gap agrees with the external diff
+        log = self.log_text([(self.LM, "mem.unified_coalesce{asks=9,needs=1,want=1500000000}")])
+        s = self.take(self.Clock(self.LM + 30), log)
+        self.assertTrue(s["ok"], s["detail"])
+        self.assertTrue(s["quiet"]["quiet"])
+        self.assertAlmostEqual(s["diff_mib"], -19.0, delta=0.2)
+        self.assertAlmostEqual(s["agree_mib"], 0.0, delta=1.0)
+
+    def test_a_point_under_movement_never_reaches_quiet_and_fails(self):
+        # the movement never stops (a line posted at the clock's every step): the bounded wait ends with no
+        # quiet moment and the point FAILs - a point read under movement is void
+        clock = self.Clock(self.LM)
+
+        def moving_log():
+            return self.log_text([(clock.t, "mem.unified_regrow_done regrown=4504289280")])
+
+        s = MQ.take_point("moving", read_log=moving_log, read_footprint=lambda: 20585.0,
+                          read_ledger=lambda: (20566.0, {}), read_gap=lambda: 19.7,
+                          sleep=clock.sleep, now=clock.now, quiet_s=8, maxwait_s=60)
+        self.assertFalse(s["ok"])
+        self.assertIn("quiet moment", s["detail"])
+        self.assertFalse(s["quiet"]["quiet"])
+
+    def test_a_warn_storm_of_posted_asks_still_reaches_the_quiet_point(self):
+        # the MAC NOTE (PLAN-p3-mu1-quiet-point): macOS can sit in warn for 10 min posting asks every 2 s that
+        # the drain declines - a posted ask (mem.pressure_mac_give) is not movement, so the storm never voids
+        # the point: the wait stays bounded and the point passes on the steady footprint (counting posted asks
+        # would burn the bound and FAIL every point - a timing failure the method exists to eliminate)
+        clock = self.Clock(self.LM)
+
+        def storm_log():
+            # the monitor posts an ask at every read (the same-level window is 2 s): the storm never stops
+            return self.log_text([(clock.t, "mem.pressure_mac_give{level=warn,bytes=1500000000,"
+                                             "pool_used=14000000000,given_total=1500000000}")])
+
+        s = MQ.take_point("at-load", read_log=storm_log, read_footprint=lambda: 20585.0,
+                          read_ledger=lambda: (20566.0, {}), read_gap=lambda: 19.7,
+                          sleep=clock.sleep, now=clock.now, quiet_s=8, maxwait_s=60)
+        self.assertTrue(s["ok"], s["detail"])
+        self.assertTrue(s["quiet"]["quiet"])
+
+    def test_a_disagreeing_engine_gap_fails_the_point(self):
+        # the engine's gap stands far from the external diff: the in-engine figure is not verified -> FAIL
+        log = self.log_text([(self.LM, "gave way: 7.20 GB")])
+        s = self.take(self.Clock(self.LM + 30), log, gap=-500.0)
+        self.assertFalse(s["ok"])
+        self.assertIn("disagrees", s["detail"])
+
+    def test_a_missing_engine_gap_fails_the_point(self):
+        # a build that reports no saguaro_reconcile_footprint_gap_bytes cannot record the agreement -> FAIL
+        log = self.log_text([(self.LM, "gave way: 7.20 GB")])
+        s = self.take(self.Clock(self.LM + 30), log, gap=None)
+        self.assertFalse(s["ok"])
+        self.assertIn("saguaro_reconcile_footprint_gap_bytes", s["detail"])
+
+    def test_a_point_past_the_bar_fails(self):
+        log = self.log_text([(self.LM, "gave way: 7.20 GB")])
+        s = self.take(self.Clock(self.LM + 30), log, ledger=(24000.0, {}), gap=19.7)
+        self.assertFalse(s["ok"])
+        self.assertIn("past the 256 MiB bound", s["detail"])
+
+    def test_an_unreadable_footprint_fails_the_point(self):
+        # quiet is reached (the footprint reads steady over the window) but the point's own read then fails:
+        # the point FAILs on the unreadable external footprint
+        log = self.log_text([(self.LM, "gave way: 7.20 GB")])
+        clock = self.Clock(self.LM + 30)
+        reads = {"n": 0}
+
+        def fp():
+            reads["n"] += 1
+            return 20585.0 if reads["n"] <= 2 else None     # steady over the window, then the read fails
+
+        s = MQ.take_point("at-load", read_log=lambda: log, read_footprint=fp,
+                          read_ledger=lambda: (20566.0, {}), read_gap=lambda: 19.7,
+                          sleep=clock.sleep, now=clock.now)
+        self.assertFalse(s["ok"])
+        self.assertIn("external footprint could not be read", s["detail"])
+
+    def test_the_moving_verdict_every_sample_within_the_bar_and_at_least_one(self):
+        ok, detail = MQ.moving_verdict([-67.7, 53.4, -20.0], 256)
+        self.assertTrue(ok)
+        self.assertIn("worst -67.7 MiB", detail)
+        ok, detail = MQ.moving_verdict([-67.7, 300.0], 256)     # one sample past the bar -> FAIL
+        self.assertFalse(ok)
+        self.assertIn("1 of 2", detail)
+        ok, _ = MQ.moving_verdict([], 256)                       # no samples -> the movement was not driven
+        self.assertFalse(ok)
+
+    def test_the_bars_and_the_timing_are_the_rulings(self):
+        self.assertEqual(MQ.MU1_TOL_MIB, 256)        # the ledger vs footprint bar at the points and during movement
+        self.assertEqual(MQ.MU1_AGREE_MIB, 64)       # the engine's gap agrees with the external one within this
+        self.assertEqual(MQ.MU1_QUIET_S, 8)          # quiet: two whole report cycles after the last movement
+        self.assertEqual(MQ.MU1_MAXWAIT_S, 240)      # the bounded wait
+        self.assertEqual(MQ.MU1_MOVE_EVERY_S, 5)     # the engine gap sampled every 5 s during movement
+        self.assertEqual(MQ.MU1_STEADY_MIB, 64)      # the footprint steady within this over the window
+        self.assertEqual(MQ.MU1_SETTLE_S, 3)         # ... over 3 s, then one more report
+
+    def test_the_movement_regex_is_the_scenarios_own(self):
+        # the Mac report's own movement lines match; an ordinary INFO line does not
+        for ln in ("mem.unified_give{want=1500000000,freed=1500000000}",
+                   "mem.unified_coalesce{asks=9,needs=1,want=1500000000}",
+                   "gave back 1520 slots (1.50 GB with the tables)",
+                   "the expert arena grew back 2.89 GB (1520 slots)",
+                   "the expert arena refills its 1520 revived slots",
+                   "gave way: 7.20 GB",
+                   "K/V grew to 163840 cells",
+                   "mem.unified_regrow_done regrown=4504289280",
+                   "mem.unified_kv_yield{freed=1325564960}",
+                   "hold a prompt's buffers"):
+            self.assertTrue(MQ.MOVE_RE.search(ln), ln)
+        for ln in ("INFO saguaro_step_host_seconds_decode=0.0001",
+                   "the ledger books 12.0 GB before the arena",
+                   "some ordinary line",
+                   # the MAC NOTE (PLAN-p3-mu1-quiet-point): the quiet detector counts only gives that RAN,
+                   # not asks posted - the drain's ran give is mem.unified_give (above); the monitor's
+                   # posted-ask line is NOT movement (a warn storm posts it every 2 s while the drain declines)
+                   "mem.pressure_mac_give{level=warn,bytes=1500000000,pool_used=14000000000,"
+                   "given_total=1500000000}"):
+            self.assertFalse(MQ.MOVE_RE.search(ln), ln)
+
+    def test_parse_gap_walks_the_metrics_body(self):
+        body = {"engine": {"saguaro_reconcile_footprint_gap_bytes": 20631347,
+                           "saguaro_reconcile_gap_bytes{dev=0}": 123}}
+        self.assertEqual(MQ.parse_gap(body), 19.7)
+        self.assertIsNone(MQ.parse_gap({"engine": {}}))     # no gap: None (the point FAILs on it)
+        self.assertIsNone(MQ.parse_gap(None))
+
+    def test_parse_ledger_takes_the_mem_section_then_the_gpu_map_fallback(self):
+        body = {"mem": {"unified": {"experts": 14000000000, "kv": 6000000000}}}
+        total, rows = MQ.parse_ledger(body)
+        # (the total is the sum of the rows as p3lib's ledger prints it: each row rounded to a MiB first)
+        self.assertAlmostEqual(total, round(14000000000 / 2**20, 1) + round(6000000000 / 2**20, 1), places=1)
+        self.assertEqual(rows["experts@unified"], round(14000000000 / 2**20, 1))
+        # the older ride: the gpu_map's engine parts with vision_own
+        body = {"gpu_map": [{"dev": 0, "parts": {"weights": 10000000000, "kv": 4000000000}, "vision_own": 500000000}]}
+        total, rows = MQ.parse_ledger(body)
+        self.assertAlmostEqual(total, round(14500000000 / 2**20, 1))
+        self.assertEqual(rows["vision_own@0"], 500000000)
+        self.assertEqual(MQ.parse_ledger({}), (None, {}))
+
+    def test_parse_step_facts_reads_the_p3_metrics(self):
+        body = {"engine": {"saguaro_grow_stall_total": 0, "saguaro_step_host_seconds_decode": 0.0001,
+                           "saguaro_step_host_seconds_prefill": 0.02, "model": "x"}}
+        facts = MQ.parse_step_facts(body)
+        self.assertEqual(facts[".engine.saguaro_grow_stall_total"], 0)
+        self.assertEqual(facts[".engine.saguaro_step_host_seconds_decode"], 0.0001)
+        self.assertNotIn(".engine.model", facts)
+
+    def test_arena_now_reads_the_latest_arena_line(self):
+        log = self.log_text([(self.LM, "the expert arena 14.40 GB is now"),
+                             (self.LM + 1, "expert arena 12.90 GB")])
+        self.assertEqual(MQ.arena_now(log), 12.9)
+        self.assertIsNone(MQ.arena_now("no arena line here"))
+
+
 class VerdictsAndRecord(unittest.TestCase):
     def test_the_host_verdict(self):
         self.assertEqual(P.host_verdict([{"verdict": "PASS"}] * 3), "PASS")
@@ -397,7 +744,9 @@ class RunHost(unittest.TestCase):
         ssh, calls = self.ssh_factory()
 
         def busy_ssh(host, script):
-            if "llm-gpu-clocks" in script:
+            # the fact read is the status read exactly (a wrapped check script carries the clock RE-lock line
+            # too - g3-metrics' wrap now does - which must not answer as the fact)
+            if script.startswith("sudo -n llm-gpu-clocks status"):
                 return 0, "clocks: unlocked"
             return ssh(host, script)
 
@@ -415,7 +764,14 @@ class RunHost(unittest.TestCase):
         holds = [s for h, s in calls if h == "mangonel" and "paul.hold" in s]
         self.assertTrue(any("touch /tmp/paul.hold" in s for s in holds))
         self.assertTrue(any("rm -f /tmp/paul.hold" in s for s in holds))
-        # the checks that load nothing (gs, g3-metrics, step-overhead) carry no hold: 6 model checks x touch+rm
+        # g3-metrics reads the BETA's server on the kit's own port, started by the check when it is not up -
+        # a model check's protocol (12-19/20): the checks that load nothing (gs, step-overhead) carry no
+        # hold: 7 model checks x touch+rm
+        self.assertEqual(len(holds), 14)
+        # --metrics-url naming a server elsewhere loads nothing: g3-metrics carries no hold again (6 x touch+rm)
+        ssh, calls = self.ssh_factory()
+        P.run_host("paul", knobs(**FULL, metrics_url="http://127.0.0.1:9999/metrics"), self.out, ssh=ssh)
+        holds = [s for h, s in calls if h == "mangonel" and "paul.hold" in s]
         self.assertEqual(len(holds), 12)
 
     def test_the_g3_metrics_verdict_is_applied_to_the_body_not_the_exit_code(self):
@@ -425,6 +781,211 @@ class RunHost(unittest.TestCase):
         self.assertEqual(met["verdict"], "FAIL")
         self.assertIn("saguaro_grow_stall_total is 7", met["detail"])
         self.assertEqual(doc["verdict"], "FAIL")
+
+    def test_mac_mu1_reconcile_is_the_tools_own_and_its_samples_ride_along(self):
+        # (mu1-reconcile needs no --mac-scenario: the generated scenario is the check; its samples - the points
+        # and the movement windows - ride after the marker into the results file, and its exit code the verdict)
+        def ssh(host, script):
+            if script.startswith("cat " + RG.STATUS_FILE):
+                return 0, ""
+            if "tools/mu1_quiet.py" in script:      # (the mu1-reconcile scenario: the tool's own)
+                return 0, ('POINT at-load: ledger 20566 MiB, phys_footprint 20585 MiB, diff -19 MiB '
+                           '(bound 256) -> PASS\n'
+                           'SAMPLE {"kind": "point", "name": "at-load", "ok": true, "diff_mib": -19.0}\n'
+                           + P.MEASURED_MARK + "\n"
+                           + json.dumps({"points": [{"kind": "point", "name": "at-load", "ok": True,
+                                                     "diff_mib": -19.0}], "moving": []})
+                           + "\nmu1-reconcile PASS\n")
+            if "p3-scenarios.sh" in script:         # (arena-regrow: the manager's script on the Mac)
+                return 0, "arena-regrow PASS\n"
+            if "curl" in script:
+                body = {"engine": {"saguaro_grow_stall_total": 0, "saguaro_step_host_seconds_decode": 0.001,
+                                   "saguaro_step_host_seconds_prefill": 0.02}}
+                return 0, json.dumps(body) + "\n" + P.MEASURED_MARK + "\n" + json.dumps(body)
+            return 0, "the check passed"
+
+        rc, doc = P.run_host("mac", knobs(**FULL), self.out, ssh=ssh)
+        self.assertEqual(rc, 0)
+        by = {r["name"]: r for r in doc["checks"]}
+        self.assertEqual(by["mu1-reconcile"]["verdict"], "PASS")
+        self.assertEqual(by["mu1-reconcile"]["measured"]["points"][0]["name"], "at-load")
+        self.assertEqual(by["arena-regrow"]["verdict"], "PASS")
+
+
+class MetricsEndpoint(unittest.TestCase):
+    """The g3-metrics check against a FAKE metrics endpoint (the plan: "test with a fake metrics endpoint"):
+    the generated script runs locally (bash) against a beta install the test builds in scratch/ - a config on
+    production's port (8080, to prove the config's port is never read any more: 12-19/20 the check read it
+    and measured the production install), a .venv/bin/python that is this test's python, and (for the start
+    path) a serve/server.py stand-in that binds the kit's port and serves /health + /metrics.  The check runs
+    through run_host with a local bash ssh, so the verdict is applied to the body the fake endpoint serves.
+    No card, no real server, nothing written outside scratch/ - and the claim's card log is this test's own
+    file (RG.STATUS_FILE, patched for the script's generation, restored after)."""
+
+    BODY = {"engine": {"saguaro_grow_stall_total": 0, "saguaro_step_host_seconds_decode": 0.001,
+                       "saguaro_step_host_seconds_prefill": 0.02},
+            "live": {}}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=str(ROOT / "scratch"))
+        self.root = Path(self.tmp.name)
+        self.beta = self.root / "beta"
+        (self.beta / ".venv" / "bin").mkdir(parents=True)
+        (self.beta / "serve").mkdir()
+        py = self.beta / ".venv" / "bin" / "python"
+        py.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')     # the install's python stand-in
+        py.chmod(0o755)
+        # the config: production's port (8080) - the check must never read it (12-19/20's bug)
+        (self.beta / "saguaro-test.json").write_text(
+            json.dumps({"port": 8080, "exe": "build-hip/saguaro-qfn", "args": ["--max-context", "8192"]}))
+        self.port = self._free_port()
+        self._status = RG.STATUS_FILE
+        RG.STATUS_FILE = str(self.root / "gpu-status")       # the claim stays inside scratch
+
+    def tearDown(self):
+        RG.STATUS_FILE = self._status
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _free_port():
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    def local_ssh(self, host, script):
+        p = subprocess.run(["bash", "-c", script], text=True, capture_output=True,
+                           cwd=str(self.root), timeout=300)
+        return p.returncode, p.stdout + p.stderr
+
+    def knobs_for(self, **kw):
+        return knobs(beta=str(self.beta), config="saguaro-test.json", port=self.port,
+                     only="g3-metrics", **kw)
+
+    def serve(self, body=None):
+        """The fake beta server already up on the kit's port: /health answers 200, /metrics the body."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        body = body or self.BODY
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/health":
+                    out, code = json.dumps({"status": "ok"}).encode(), 200
+                elif self.path == "/metrics":
+                    out, code = json.dumps(body).encode(), 200
+                else:
+                    out, code = b"{}", 404
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", self.port), H)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+
+    def write_fake_server(self, body=None):
+        """The stand-in the check starts: $BETA/serve/server.py, binding --port and serving /health + /metrics
+        (the install's own server's shape the check starts it with)."""
+        body = json.dumps(body or self.BODY)
+        (self.beta / "serve" / "server.py").write_text(
+            "import argparse, json\n"
+            "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--config')\n"
+            "ap.add_argument('--port', type=int, required=True)\n"
+            "ap.add_argument('--host', default='127.0.0.1')\n"
+            "a = ap.parse_args()\n"
+            f"BODY = {body!r}\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        if self.path == '/health':\n"
+            "            out, code = json.dumps({'status': 'ok'}).encode(), 200\n"
+            "        elif self.path == '/metrics':\n"
+            "            out, code = BODY.encode(), 200\n"
+            "        else:\n"
+            "            out, code = b'{}', 404\n"
+            "        self.send_response(code)\n"
+            "        self.send_header('Content-Type', 'application/json')\n"
+            "        self.send_header('Content-Length', str(len(out)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(out)\n"
+            "    def log_message(self, *args):\n"
+            "        pass\n"
+            "ThreadingHTTPServer((a.host, a.port), H).serve_forever()\n")
+
+    def cleanup_port(self):
+        # best effort: nothing of the check's server may outlive the test
+        try:
+            out = subprocess.run(["lsof", "-ti", f":{self.port}"], capture_output=True,
+                                 text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError):
+            return
+        for pid in out.split():
+            subprocess.run(["kill", "-9", pid], capture_output=True)
+
+    def port_answers(self, port=None):
+        import urllib.request
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port or self.port}/health", timeout=3):
+                return True
+        except Exception:
+            return False
+
+    def test_the_check_reads_the_betas_metrics_off_its_own_port(self):
+        # the endpoint already up on the kit's port: the check USES it (starts nothing), reads /metrics and
+        # the verdict applies to the body - the config's port (8080) is never read
+        self.serve()
+        rc, doc = P.run_host("mac", self.knobs_for(), self.root, ssh=self.local_ssh)
+        met = [r for r in doc["checks"] if r["name"] == "g3-metrics"][0]
+        self.assertEqual(met["verdict"], "PASS", met.get("detail"))
+        self.assertEqual(met["measured"]["saguaro_grow_stall_total"], 0)
+        self.assertEqual(rc, 0)
+        # the claim's card log is this test's own file, and the trap took the line out again
+        self.assertNotIn("CLAIM", Path(RG.STATUS_FILE).read_text(encoding="utf-8"))
+
+    def test_a_counted_stall_off_the_fake_endpoint_fails_the_check(self):
+        # a 200 curl is not a pass when the stall counter says otherwise (the plan's hard rule)
+        body = json.loads(json.dumps(self.BODY))
+        body["engine"]["saguaro_grow_stall_total"] = 7
+        self.serve(body)
+        rc, doc = P.run_host("mac", self.knobs_for(), self.root, ssh=self.local_ssh)
+        met = [r for r in doc["checks"] if r["name"] == "g3-metrics"][0]
+        self.assertEqual(met["verdict"], "FAIL")
+        self.assertIn("saguaro_grow_stall_total is 7", met["detail"])
+        self.assertEqual(doc["verdict"], "FAIL")
+        self.assertEqual(rc, 1)
+
+    def test_the_check_starts_the_beta_server_when_it_is_not_up(self):
+        # nothing on the kit's port: the script starts the install's serve/server.py on it, reads /metrics
+        # and stops what it started - the port answers nothing after the check
+        self.write_fake_server()
+        self.addCleanup(self.cleanup_port)
+        rc, doc = P.run_host("mac", self.knobs_for(), self.root, ssh=self.local_ssh)
+        met = [r for r in doc["checks"] if r["name"] == "g3-metrics"][0]
+        self.assertEqual(met["verdict"], "PASS", met.get("detail"))
+        self.assertEqual(met["measured"]["saguaro_grow_stall_total"], 0)
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.port_answers(), "the server the check started outlived it")
+
+    def test_metrics_url_still_points_elsewhere(self):
+        # --metrics-url: the check reads that URL and nothing else - no start, no config pick, no card log
+        self.serve()
+        other = self._free_port()
+        a = knobs(beta=str(self.beta), config="saguaro-test.json", port=other, only="g3-metrics",
+                  metrics_url=f"http://127.0.0.1:{self.port}/metrics")
+        rc, doc = P.run_host("mac", a, self.root, ssh=self.local_ssh)
+        met = [r for r in doc["checks"] if r["name"] == "g3-metrics"][0]
+        self.assertEqual(met["verdict"], "PASS", met.get("detail"))   # the body came off the named URL
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.port_answers(other))    # (the kit's own port was never touched)
+        self.assertFalse(Path(RG.STATUS_FILE).exists())   # no claim: the --metrics-url path loads nothing
 
 
 class TableAndCli(unittest.TestCase):

@@ -16,8 +16,16 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answers. Test releases for the gates
 on every host, not release candidates.
 
-**Changed since beta.13**
+**Changed since beta.14**
 - P40: the grouped expert kernel (`SAGUARO_SM61_EXPERT_GRP`, on by default on sm_61) answers in `row_dot`'s bits now. The Q4_K / Q5_K / Q6_K / Q8_0 gate/up and down products it computes for Qwen4's experts sum the same terms the per-entry kernels do, in the per-entry kernels' own order (`Fmt<T>::dot` over `row_dot_subw`'s streams, on the rows staged to shared memory), so greedy answers are token-identical to the switch off - before, the same terms in the reporter's order, covered by a 3e-2 parity bound. The kernel keeps the port's staging (16 gate/up or 32 down rows per group, the entry's q8_1 activations once per token) and uses less shared memory than before (768 B less per gate/up block, 192 B less per down block). The parity test now holds the device bitwise; the new host test `sm61_grp_exact_test` gates the arithmetic per type, bit for bit against `row_dot`'s tree plus an fp64 oracle. The `p40_expert` setting (the Q5_K / Q6_K register kernels, PR #25) defaults to off now: those kernels carry the old grouped kernel's values - faster on a P40, but not token-identical - and `p40_expert = true` restores them; with the setting off, `sm61_grp_kernel` takes those calls with `row_dot`'s bits.
+
+**Fixed since beta.13**
+- Mac: decoding is back to full speed after macOS memory pressure. On beta.12 the expert arena stayed short after a pressure warning at load (35-43 tok/s against 46.6-47.0 before): queued gives now run as one give of their sum, a warning that outlasts macOS's lag gives again, and the arena's grow-back retries every 5 s until it is back.
+- Mac: the memory ledger's report runs on its own thread (it took 570-680 ms on the serve thread every 2 s), and a decoding conversation's K/V grows on the memory thread instead of stalling the step.
+- Mac: the memory accounting matches macOS's own footprint figure (pages the GPU alone touched, lazy K/V capacity and the weights file's clean pages are no longer counted), and /metrics reports step host time and K/V grow stalls.
+- Mac: one memory sampler per fact, shared by the engine and the probe (no change in behaviour).
+- Release tools: the P3 exit kit measures the beta install's own engine build and its own /metrics (it read production's), and the Mac memory reconcile check reads only at a quiet moment.
+- Internal: the read-beat code moved out of the engine's main loop into its own unit (same tokens).
 
 **Fixed since beta.12**
 - AMD: the Qwen engine builds again (beta.11 and beta.12 stopped at `hip/hip_runtime.h: No such file or directory`).

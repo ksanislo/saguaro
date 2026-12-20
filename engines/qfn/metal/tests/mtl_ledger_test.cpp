@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <sys/mman.h>
+#include <cstring>
 #include <cstdlib>
 
 using namespace saguaro::mem;
@@ -41,9 +43,10 @@ public:
     mtl::Buffer alloc_lazy(size_t bytes, Owner owner) {
         // (the page-rounded wrap, recorded, then the record replaced at the logical bytes - mtl_rt.mm's order)
         const size_t pg = 16384, sz = (bytes + pg - 1) / pg * pg;
-        mtl::Buffer r = alloc(sz, owner);
+        mtl::Buffer r = wrap(handle(), sz, owner);
         r.bytes = bytes;
-        lr::note_replace(r.handle, bytes, owner);
+        lr::note_free(r.handle);
+        lr::note_alloc_resident(r.handle, r.ptr, bytes, owner);
         return r;
     }
     mtl::Buffer wrap(void* p, size_t bytes, Owner owner) {
@@ -52,7 +55,7 @@ public:
         r.ptr = p;
         r.bytes = bytes;
         r.owner = owner;
-        lr::note_alloc(r.handle, bytes, owner);
+        lr::note_alloc_resident(r.handle, p, bytes, owner);   // (the P3 exit's booking rule: the footprint's pages)
         return r;
     }
     mtl::Buffer wrap_view(void* p, size_t bytes) {
@@ -74,7 +77,6 @@ public:
     }
     void free_lazy(mtl::Buffer& b) { free(b); }   // (the munmap is the context's; the record is the route's)
 
-private:
     static void* handle() {
         static std::atomic<uint64_t> n{0};
         return (void*) (uintptr_t) (0x1000 + n.fetch_add(1) * 16);
@@ -197,15 +199,159 @@ void test_header() {
     check(b.handle == nullptr && b.bytes == 0, "header: a default Buffer is empty");
 }
 
+// The existing shapes book every byte (a probe that says all of it is charged): the rows they pin are the sizes.
+uint64_t all_charged(const void*, size_t bytes) { return bytes; }
+
+// The P3 exit's MU-1 booking rule, on a fake page table: a wrap is booked at its charged pages, settle() follows
+// them as they are touched and given back, a committed alloc stays at its size.
+std::atomic<uint64_t> g_charged{0};
+uint64_t fake_charged(const void*, size_t bytes) {
+    const uint64_t c = g_charged.load();
+    return c < bytes ? c : bytes;
+}
+void test_resident_booking() {
+    lr::use(nullptr);
+    lr::use_probe(fake_charged);
+    FakeContext cx;
+    const uint64_t kv0 = lr::owner_bytes(Owner::kv), ex0 = lr::owner_bytes(Owner::experts), w0 = lr::owner_bytes(Owner::weights);
+    g_charged = 0;
+    mtl::Buffer kv = cx.alloc_lazy(1u << 30, Owner::kv);
+    check(lr::owner_bytes(Owner::kv) == kv0, "resident: a lazy K/V nobody wrote books nothing (its capacity is no memory yet)");
+    mtl::Buffer w = cx.wrap(cx.handle(), 512u << 20, Owner::weights);
+    check(lr::owner_bytes(Owner::weights) == w0, "resident: a file map's clean pages are not the footprint's");
+    g_charged = 64u << 20;
+    check(lr::settle() >= 2 * (64ull << 20), "resident: settle re-measures every resident record");
+    check(lr::owner_bytes(Owner::weights) == w0 + (64u << 20), "resident: the map's written pages are booked");
+    check(lr::owner_bytes(Owner::kv) == kv0 + (64u << 20), "resident: the K/V's touched pages are booked");
+    mtl::Buffer ex = cx.wrap(cx.handle(), 256u << 20, Owner::experts);
+    check(lr::owner_bytes(Owner::experts) == ex0 + (64u << 20), "resident: a new wrap is booked at its pages now");
+    g_charged = 300u << 20;
+    (void) lr::settle();
+    check(lr::owner_bytes(Owner::experts) == ex0 + (256u << 20), "resident: never past the buffer's own length");
+    cx.rewrap(ex, 128u << 20);
+    check(lr::owner_bytes(Owner::experts) == ex0 + (128u << 20), "resident: a rewrap (the arena giving way) books the kept part");
+    g_charged = 16u << 20;
+    (void) lr::settle();
+    check(lr::owner_bytes(Owner::experts) == ex0 + (16u << 20) && lr::owner_bytes(Owner::kv) == kv0 + (16u << 20),
+          "resident: pages given back leave the booking (the regrow's empty slots, a K/V trimmed)");
+    mtl::Buffer sc = cx.alloc(1u << 20, Owner::scratch);
+    g_charged = 0;
+    (void) lr::settle();
+    check(lr::owner_bytes(Owner::scratch) >= (1u << 20), "resident: a committed alloc stays at its size (settle skips it)");
+    cx.free(kv);
+    cx.free(w);
+    cx.free(ex);
+    cx.free(sc);
+    check(lr::owner_bytes(Owner::kv) == kv0 && lr::owner_bytes(Owner::experts) == ex0 && lr::owner_bytes(Owner::weights) == w0,
+          "resident: the frees take exactly what is booked");
+    lr::use_probe(all_charged);
+}
+
+void test_region_check() {
+    lr::use(nullptr);
+    lr::use_probe(all_charged);
+    FakeContext cx;
+    const uintptr_t A = 0x7000000000ull, M = 1ull << 20;
+    mtl::Buffer kv = cx.wrap((void*) A, 256 * M, Owner::kv);
+    using R = lr::Region;
+    auto bad = lr::check_regions({R{A, A + 256 * M, 256 * M, 256 * M}}, 64 * M, &saguaro::mem::owner_name);
+    check(bad.empty(), "region check: a region its record books exactly is no mismatch");
+    bad = lr::check_regions({R{A, A + 256 * M, 100 * M, 120 * M}}, 64 * M, &saguaro::mem::owner_name);
+    check(bad.size() == 1 && bad[0].booked == 256 * M && bad[0].records == 1 &&
+              bad[0].biggest.rfind("kv 256 MiB", 0) == 0,
+          "region check: booked over what the kernel charges by > 64 MiB names the record");
+    bad = lr::check_regions({R{A, A + 128 * M, 128 * M, 128 * M}, R{A + 128 * M, A + 256 * M, 128 * M, 128 * M}}, 64 * M,
+                            &saguaro::mem::owner_name);
+    check(bad.empty(), "region check: a record two regions cut is re-probed over each overlap");
+    uint64_t unrec = 0;
+    bad = lr::check_regions({R{A + 512 * M, A + 768 * M, 200 * M, 200 * M}, R{A, A + 256 * M, 256 * M, 256 * M}}, 64 * M,
+                            &saguaro::mem::owner_name, &unrec);
+    check(unrec == 200 * M, "region check: the unrecorded regions' charged bytes are summed (host_untagged)");
+    check(bad.size() == 1 && bad[0].biggest == "unrecorded" && bad[0].booked == 0,
+          "region check: an untagged region no record knows is named unrecorded");
+    bad = lr::check_regions({R{A, A + 256 * M, 200 * M, 200 * M}}, 64 * M, &saguaro::mem::owner_name);
+    check(bad.empty(), "region check: within the bound is no mismatch");
+    cx.free(kv);
+}
+
+// The real probe in footprint mode (macOS only): CPU-written pages count, untouched ones do not.  (The GPU-only case -
+// a no-copy wrap the GPU wrote, 0 by phys_footprint - needs Metal; measured in the REPORT, round 3.)
+void test_real_probe() {
+#if defined(__APPLE__)
+    const size_t n = 16u << 20;
+    void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    check(p != MAP_FAILED, "real probe: a 16 MiB anonymous map");
+    check(lr::mincore_charged(p, n) == 0, "real probe: untouched pages are not the footprint's");
+    std::memset(p, 7, n / 2);
+    check(lr::mincore_charged(p, n) == n / 2, "real probe: the CPU-written half is");
+    check(saguaro::mem::mac_region_footprint_mode(), "real probe: footprint mode is on (vm.self_region_footprint)");
+    munmap(p, n);
+#endif
+}
+
+// A free between settle's probe and its booking (the reporter thread's settle against the serve thread's frees):
+// the freed record's bytes leave the owner exactly once and the row never drifts.
+FakeContext* g_cx_mid = nullptr;
+mtl::Buffer* g_buf_mid = nullptr;
+uint64_t probe_freeing(const void*, size_t bytes) {
+    if (g_buf_mid != nullptr) {   // the first probe frees the other record (another thread, in the engine)
+        mtl::Buffer* b = g_buf_mid;
+        g_buf_mid = nullptr;
+        g_cx_mid->free(*b);
+    }
+    return bytes;
+}
+void test_settle_race() {
+    lr::use(nullptr);
+    lr::use_probe(fake_charged);
+    FakeContext cx;
+    const uint64_t ex0 = lr::owner_bytes(Owner::experts);
+    g_charged = 1u << 20;
+    mtl::Buffer a = cx.wrap(cx.handle(), 64u << 20, Owner::experts);
+    mtl::Buffer b = cx.wrap(cx.handle(), 64u << 20, Owner::experts);
+    check(lr::owner_bytes(Owner::experts) == ex0 + (2u << 20), "race: two records at 1 MiB each");
+    g_cx_mid = &cx;
+    g_buf_mid = &b;
+    lr::use_probe(probe_freeing);   // the records grow to 64 MiB; one is freed mid-settle
+    (void) lr::settle();
+    check(lr::owner_bytes(Owner::experts) == ex0 + (64u << 20),
+          "race: the survivor books its growth, the freed one leaves exactly what it had booked");
+    cx.free(a);
+    check(lr::owner_bytes(Owner::experts) == ex0, "race: back to the start - no drift");
+    lr::use_probe(all_charged);
+}
+
+void test_set_overhead() {
+    Ledger& L = lr::fallback();
+    L.set_overhead(Where::unified, 0, "host_heap", 100);
+    L.set_overhead(Where::unified, 0, "host_heap", 250);
+    L.set_overhead(Where::unified, 0, "metal_driver", 7);
+    uint64_t heap = 0, driver = 0;
+    int heap_rows = 0;
+    for (const auto& v : L.table().views)
+        for (const auto& [name, bytes] : v.overhead_rows) {
+            if (name == "host_heap") { heap = bytes; ++heap_rows; }
+            if (name == "metal_driver") driver = bytes;
+        }
+    check(heap_rows == 1 && heap == 250, "set_overhead: a refreshed overhead replaces its row");
+    check(driver == 7, "set_overhead: another name is its own row");
+}
+
 }  // namespace
 
 int main() {
+    lr::use_probe(all_charged);
     test_alloc_free_fallback();
     test_header();
     test_owner_and_bytes();
     test_rewrap();
     test_wrap_view();
     test_degenerate();
+    test_resident_booking();
+    test_set_overhead();
+    test_region_check();
+    test_real_probe();
+    test_settle_race();
     std::printf("mtl_ledger_test: %d checks OK\n", checks);
     return 0;
 }

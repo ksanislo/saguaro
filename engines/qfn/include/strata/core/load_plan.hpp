@@ -195,12 +195,4 @@ inline uint64_t parse_ttm_pages_limit(const std::string& text) {
     return pages;
 }
 
-/// iogpu.wired_limit_mb's value (MiB; CTX-3a: the raised wired limit, 0 = not raised) -> bytes; 0 when
-/// absent, malformed or zero (the term does not bind).
-inline uint64_t parse_wired_limit_mib(const std::string& text) {
-    uint64_t mib = 0;
-    if (!first_uint(text, mib) || mib > (uint64_t(1) << 30)) return 0;  // > 1 PiB: not a limit
-    return mib * saguaro::mem::kMiB;
-}
-
 }  // namespace strata::core

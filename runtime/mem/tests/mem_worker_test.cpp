@@ -421,6 +421,20 @@ int main() {
                       std::fabs(p2 - clock.seconds(StepClass::prefill)) <= 1e-9 &&
                       d2 > 0.0 && p2 > 0.0,
               "facts: the emitted values are the clock's accumulated seconds (both classes)");
+        // the Metal engine's form (the P3 exit's g3-metrics): the same three facts, the same names and order, from
+        // the window's own counters - the server's parse keeps all three
+        const ParsedFacts metal = parse_info_facts(step_info_facts(1.5, 0.25, 7));
+        double md = 0.0, mp = 0.0;
+        check(metal.dropped == 0 && metal.kv.size() == 3 && metal.kv[0].first == "saguaro_step_host_seconds_decode" &&
+                  metal.kv[1].first == "saguaro_step_host_seconds_prefill" && metal.kv[2].first == "saguaro_grow_stall_total",
+              "facts: step_info_facts carries the contract's three names in the clock's order");
+        check(metal.kv.size() == 3 && parses_as_double(metal.kv[0].second, &md) && parses_as_double(metal.kv[1].second, &mp) &&
+                  md == 1.5 && mp == 0.25 && metal.kv[2].second == "7" && all_digits(metal.kv[2].second),
+              "facts: step_info_facts' values are the counters (the stall total an int for the parser)");
+        const ParsedFacts same = parse_info_facts(clock.info_facts(&gate));
+        const ParsedFacts mirror = parse_info_facts(step_info_facts(clock.seconds(StepClass::decode),
+                                                                    clock.seconds(StepClass::prefill), gate.grow_stall_total()));
+        check(same.kv == mirror.kv, "facts: the clock's facts and step_info_facts' are one format");
     }
 
     // ---- the engine's wiring: ONE handler over the arena and the VMM maps, all off the caller -------

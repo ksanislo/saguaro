@@ -46,10 +46,12 @@ set(GGML_COMMON "${SAGUARO_ROOT}/third_party/ggml/ggml-common.h")
 # gguf_lite.cpp is gone from this list: PLAN-p8 item 5 moved the Metal tree's GGUF parsing onto the shared
 # artifact reader (mtl_artifact below); the engine's model container is src/engine/model_file.hpp.
 add_library(mtl_rt STATIC src/mtl_rt.mm src/ref_quant.cpp)
-# MU-1: src/mtl_ledger.hpp (the recording route) reads the Ledger's headers from runtime/mem/include; PUBLIC so
-# the engine and the kernel-tree tests that include mtl_rt.h see them too
+# MU-1: src/mtl_ledger.hpp (the recording route) reads the Ledger's headers from runtime/mem/include and (MU-5) the
+# footprint-mode switch from runtime/mem/platform/mac/mac_memory.hpp; PUBLIC so the engine and the kernel-tree tests
+# that include mtl_rt.h see them too
 target_include_directories(mtl_rt PUBLIC src ${SAGUARO_ROOT}/third_party/ggml ${SAGUARO_ROOT}/include
-                           ${CMAKE_CURRENT_SOURCE_DIR}/../../../runtime/mem/include)
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../../runtime/mem/include
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../../runtime/mem)
 target_compile_options(mtl_rt PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
 target_compile_definitions(mtl_rt PRIVATE
   SAGUARO_GGML_COMMON_DEFAULT="${GGML_COMMON}"
@@ -93,7 +95,8 @@ add_library(strata_gpu_metal STATIC src/gpu/runtime.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../runtime/mem/src/backend_cuda.cpp)
 target_include_directories(strata_gpu_metal BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include/metal_compat
                            ${CMAKE_CURRENT_SOURCE_DIR}/include ${SAGUARO_ROOT}/include
-                           ${CMAKE_CURRENT_SOURCE_DIR}/../../../runtime/mem/include)
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../../runtime/mem/include
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../../runtime/mem)   # MU-5: platform/mac/mac_memory.hpp
 target_include_directories(strata_gpu_metal SYSTEM PUBLIC ${METAL_CPP_DIR})
 target_compile_definitions(strata_gpu_metal PUBLIC SAGUARO_GPU_METAL=1)
 target_link_libraries(strata_gpu_metal PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore")
@@ -163,6 +166,7 @@ set(SAGUARO_METAL_HOST_SOURCES
   ${S}/exec/stage_serve.cpp   # P4 item 1's seventeenth unit: the stage serve threads moved out of generate.cpp (strata/exec/stage_serve.hpp); not CPU-only - the moved types' serve loop needs strata::core::Verifier whole, and verify.hpp reaches <cuda_runtime.h> - it compiles under metal_compat like the host sources above
   ${S}/serve/admission_parse.cpp   # P4 item 1's fifteenth unit: the admission line parse moved out of generate.cpp (strata/serve/admission_parse.hpp); the unit's functions are header-inline templates the Metal strata target's generate.cpp instantiates, and this seat compiles the header under metal_compat like the sources above
   ${S}/sched/read_run.cpp   # P4 item 1's nineteenth unit: the ReadPipeline's read/run moved out of generate.cpp (src/sched/read_run.hpp); not CPU-only - it compiles under metal_compat like the chunk_plan / batch_stall sources above
+  ${S}/serve/read_beat.cpp   # P4 item 1's sixteenth unit: the fast-lane read + the decode-turn gate's figures moved out of generate.cpp (strata/serve/read_beat.hpp); the unit's fl_take is a header-inline template the Metal strata target's generate.cpp instantiates, and this seat holds the unit's env reads (the map's C5) + the gate's definition, compiled under metal_compat like the sources above
   ${S}/kernels/cpu/pool.cpp ${S}/kernels/cpu/expert_layout.cpp ${S}/kernels/cpu/native_expert.cpp
   ${S}/kernels/cpu/hadamard.cpp ${S}/kernels/cpu/tq_cpu.cpp)   # Gyro: the Hadamard rotation, the scalar trellis rows
 list(APPEND SAGUARO_METAL_HOST_SOURCES   # PLAN-p3-conv-owned-kv (REVIEW-RESULT B2): generate.cpp's start block calls

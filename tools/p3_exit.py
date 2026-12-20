@@ -26,12 +26,19 @@ Every check is BUILT from what exists, called and never copied:
                 65K read, a lone chat at solo speed from every origin, TTFT under load, resume, edits - g3.py's
                 COVERAGE) are reported by the gate itself, never passed silently; the CB2 rows ref/CARD-TESTS.md
                 names stay with the manager until a tool measures them.
-  g3-metrics    the P3 exit's own reads off the RUNNING install's /metrics: saguaro_grow_stall_total MUST be 0
-                (the plan's words), saguaro_step_host_seconds_decode / _prefill are recorded (PERF-9's budget is
-                enforced by the step_overhead CI check - the per-step mean needs the engine's step count, which
-                /metrics does not carry), and saguaro_quiet_wait_seconds / saguaro_return_after_give_total are
-                recorded when the build reports them (this tree folds the engine's INFO facts into /metrics'
-                engine section verbatim - serve/metrics.py).
+  g3-metrics    the P3 exit's own reads off the BETA's /metrics - never production's (12-19/20: the check read
+                the config's port, 8080, which is production's on the card boxes, and measured the production
+                install - 401 without a key).  The beta server is the kit's own, on the kit's own port
+                (--port, 8091 by default): USED when it already answers on it, STARTED by the check when it
+                does not (the install's own serve/server.py, its config, its own process group - release_gate's
+                _server_up pattern - and stopped again only when the check started it), so the check carries
+                the model steps' card protocol unless --metrics-url names a server elsewhere (then: no pick,
+                no start, no key).  saguaro_grow_stall_total MUST be 0 (the plan's words),
+                saguaro_step_host_seconds_decode / _prefill are recorded (PERF-9's budget is enforced by the
+                step_overhead CI check - the per-step mean needs the engine's step count, which /metrics does
+                not carry), and saguaro_quiet_wait_seconds / saguaro_return_after_give_total are recorded when
+                the build reports them (this tree folds the engine's INFO facts into /metrics' engine section
+                verbatim - serve/metrics.py).
   g4            the feature gate - tools/gate/run.py --gate G4 (the behaviour steps, each with its rule tag;
                 mortar-pressure rides on mortar).  ARCH 15.1's G4 row's pictures and drafting are the two steps
                 below (the release gate's own tools); 1M smoke is gm's max_context conversation; exit-within-
@@ -41,14 +48,23 @@ Every check is BUILT from what exists, called and never copied:
   g4-smoke      answer / stream / thinking / tool / parallel / drafting - tools/release_gate.py's served-smoke
                 step (tools/qwen4/served_smoke.py).
   step-overhead the PERF-9 hot-path budget's CI micro-benchmark - ctest -R '^step_overhead$' in the install's
-                build dir (CPU only, gpu::fake; Release-only target, so a build without it fails the check
-                naming --build-dir - a budget the tree cannot show is not a pass).
-  mu1-reconcile, arena-regrow   (the Mac only) the MU-1 reconcile (GM reconcile + Ledger vs phys_footprint
-                within 256 MiB at load / after a 100K conversation / after a give-way / after a drop) and the
-                MU-2 arena-regrow scenario (PLAN-migration P3 items 15/18; DESIGN-metal-unify 4; the reference
-                is saguaro/q1-mac-arena-fill, not merged code - no tool in this tree runs them).  --mac-scenario
-                names a script on the Mac; it is run as `bash <script> <name>` and its exit code is the verdict.
-                Without it both are NOT-RUN with that pointer, and the Mac's verdict is INCOMPLETE, not PASS.
+                OWN engine build, picked the way saguaro.sh's setup builds it (the config's backend: CUDA
+                build/qfn, HIP build-hip/qfn, Metal build-metal; --build-dir still overrides - 12-19/20: the
+                default build/ was wrong on mortar, whose install builds into build-hip).  CPU only, gpu::fake;
+                Release-only target, so a build without it fails the check naming --build-dir - a budget the
+                tree cannot show is not a pass.
+  mu1-reconcile, arena-regrow   (the Mac only) the MU-1 reconcile at quiet points (PLAN-p3-mu1-quiet-point;
+                the manager's ruling 12-20: the external phys_footprint is taken at quiet points - the arena
+                stable for QUIET_S with no give/regrow in flight and the footprint steady within 64 MiB over
+                3 s - the engine's same-instant saguaro_reconcile_footprint_gap_bytes is checked every 5 s
+                during movement, and at each quiet point the engine's gap is recorded as agreeing with the
+                external one within 64 MiB; the same 256 MiB bars at the quiet points) and the MU-2
+                arena-regrow scenario (PLAN-migration P3 items 15/18; DESIGN-metal-unify 4).  mu1-reconcile is
+                the tool's own: this tool generates the scenario (the server on the gate's own port from the
+                install's own config, the conversations, tools/mu1_quiet.py's quiet-point sampler at each
+                phase) - no script on the host is needed for it.  arena-regrow's --mac-scenario names a script
+                on the Mac; it is run as `bash <script> <name>` and its exit code is the verdict; without it
+                arena-regrow is NOT-RUN with that pointer, and the Mac's verdict is INCOMPLETE, not PASS.
 
 The card protocol (the plan: copy how release_gate does it) - around every check that loads a model the script
 claims the cards (a "CLAIM p3-exit-<host>: ..." line in the host's /tmp/gpu-status, removed by the script's own
@@ -76,11 +92,14 @@ does, and the result file records which checks ran under it.
 
 Nothing here runs a GPU in the tool itself: the tool generates the scripts and judges their exit codes and
 output; the card work is the install's server's and engine's, on the box the manager runs this on.  The pure
-parts (the checks' tables, the guard, the /metrics verdict, the host verdict, the table) are pinned by
-tools/test_p3_exit.py against fakes - no ssh, no card, no server.
+parts (the checks' tables, the guard, the /metrics verdict, the MU-1 quiet-point sampler and its two verdicts
+- tools/mu1_quiet.py - the host verdict, the table) are pinned by tools/test_p3_exit.py against fakes - no ssh,
+no card, no server; the MU-1 sampler's feeds (the metrics body, the footprint figure, the engine log) are faked
+too, so the quiet / moving / disagreeing-engine-gap verdicts are pinned without a server or a card.
 
     python tools/p3_exit.py mangonel --g3-baseline v1.3.10          # the P3 exit on mangonel, over ssh
-    python tools/p3_exit.py mac --mac-scenario ~/p3-scenarios.sh    # the Mac, with its MU scenarios
+    python tools/p3_exit.py mac --mac-scenario ~/p3-scenarios.sh    # the Mac (mu1-reconcile is the tool's
+                                                                    # own; --mac-scenario is arena-regrow's)
     python tools/p3_exit.py mortar --dry-run                        # the plan, nothing run
     python tools/p3_exit.py --table                                 # the recorded per-host table
 
@@ -102,6 +121,8 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tools" / "gate"))
 import release_gate as RG          # noqa: E402  (the steps, the protocol and the ssh - called, never copied)
 import run as GATERUN              # noqa: E402  (tools/gate/run.py: the clock-state reader and the host facts)
+import mu1_quiet as MQ             # noqa: E402  (the MU-1 quiet-point sampler: the bars and the timing the
+                                   #             generated mu1-reconcile scenario names - one source)
 
 # The P3 exit's hosts (PLAN-migration's P3 Exit: "GM on all hosts incl. the Mac"): the four card boxes, the
 # release gate's own names.  (win is not in P3's exit - the VM has no GPU passthrough yet.)
@@ -118,10 +139,19 @@ PAUL_GPU1_MIB = 1024                    # Paul's box: GPU 1 above this is "not i
 METRIC_REQUIRED = ("saguaro_grow_stall_total", "saguaro_step_host_seconds_decode",
                    "saguaro_step_host_seconds_prefill")
 METRIC_RECORDED = ("saguaro_quiet_wait_seconds", "saguaro_return_after_give_total")
-# The Mac's two scenario checks (PLAN-migration P3 items 15/18; DESIGN-metal-unify 4; the reference scenario is
-# saguaro/q1-mac-arena-fill's, not merged code).  (name, timing) - arena-regrow's lone-chat >= 38 tok/s line is
-# a speed figure, so the guard runs before it.
-MAC_SCENARIOS = (("mu1-reconcile", False), ("arena-regrow", True))
+# The step-overhead check's build-dir pick (12-19/20: the default build/ was wrong on mortar, whose install is
+# HIP and builds into build-hip): the install's OWN engine build, the way saguaro.sh's setup builds it -
+# saguaro.py's BUILD per the config's backend ({"hip": "build-hip", "metal": "build-metal"}, else "build")
+# with the QFN engine in its own <BUILD>/qfn folder (CUDA build/qfn, HIP build-hip/qfn); the plan names
+# Metal's build-metal.  --build-dir still overrides.
+BUILD_DIR_BY_BACKEND = {"hip": "build-hip/qfn", "metal": "build-metal"}
+BUILD_DIR_DEFAULT = "build/qfn"
+# The Mac scenarios the manager's --mac-scenario script runs.  mu1-reconcile is NOT one of them any more: its
+# quiet-point method is the tool's own now (PLAN-p3-mu1-quiet-point - _mu1_scenario_script generates it), and
+# it does not share the sampler with arena-regrow (whose verdict is the arena growing back off the engine log,
+# not the reconcile).  (name, timing) - arena-regrow's lone-chat >= 38 tok/s line is a speed figure, so the
+# guard runs before it.
+MAC_SCENARIOS = (("arena-regrow", True),)
 
 
 def claim_tag(host: str) -> str:
@@ -196,48 +226,104 @@ def _gate_script(host: str, a, gate: str, extra: str, wrap: str) -> str:
 
 
 def _metrics_script(host: str, a) -> str:
-    """The g3-metrics check: the RUNNING install's /metrics body after the marker - the port from the config
-    (8080 when it does not say), the config's own api_key sent as x-api-key and never printed (the soak step's
-    key handling), --metrics-url naming one when the default is not it.  The verdict is metrics_verdict's, off
-    the body this script prints."""
+    """The g3-metrics check: the BETA's own /metrics body after the marker - never production's (12-19/20: the
+    check read the config's port, 8080, which is production's on the card boxes, and measured the production
+    install - 401 without a key).  The beta server is the kit's own, on the kit's own port (--port, 8091 by
+    default): USED when it already answers on it, STARTED by the check when it does not (the install's own
+    serve/server.py, its config, its own process group - release_gate's _server_up pattern - and stopped again
+    only when the check started it, _server_down).  The config's own api_key is sent as x-api-key and never
+    printed (the soak step's key handling).  --metrics-url names another server's URL: no config pick, no
+    start, no key.  The verdict is metrics_verdict's, off the body this script prints."""
     beta = shlex.quote(a.beta)
     if a.metrics_url:
-        url = shlex.quote(a.metrics_url)
-        pick = ""
-    else:
-        url = ""
-        pick = (RG._config_pick(a)
-                + 'PORT=$("$BETA/.venv/bin/python" -c \'import json,sys; print(json.load(open(sys.argv[1])).get("port", 8080))\' "$CFG" 2>/dev/null)\n'
-                + '[ -n "$PORT" ] || PORT=8080\n'
-                + 'URL="http://127.0.0.1:$PORT/metrics"\n')
+        return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
+                + f"URL={shlex.quote(a.metrics_url)}\n"
+                + "# --metrics-url names the URL: a server elsewhere - no config pick, no key, no start\n"
+                + 'BODY=$(curl -fsS --max-time 10 "$URL") && { echo "' + MEASURED_MARK + '"; printf \'%s\\n\' "$BODY"; }\n'
+                + "rc=$?\n"
+                + "exit $rc\n")
+    waits = max(1, int(a.start_timeout) // 2)
     return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
-            + pick + (f"URL={url}\n" if a.metrics_url else "")
-            + "# the install's own API key (read from its own config here, sent as x-api-key, never printed;\n"
-              "# no config pick - --metrics-url names the URL - sends no key)\n"
+            + RG._config_pick(a)
+            + _wrap(host, a, "full")
+            + f"PORT={int(a.port)}\n"
+            + 'URL="http://127.0.0.1:$PORT/metrics"\n'
+            + "# the beta's own server on the kit's own port (never production's): used when it answers,\n"
+            + "# started when it does not - and stopped again only when the check started it\n"
+            + "started=''\n"
+            + f'if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/null; then\n'
+            + '  echo "the beta server is not answering on the kit\'s own port $PORT: starting it (the install\'s own serve/server.py, its config)"\n'
+            + '  if command -v setsid >/dev/null 2>&1; then\n'
+            + f'    setsid nohup "$BETA/.venv/bin/python" serve/server.py --config "$CFG" --port "$PORT" --host 127.0.0.1 > saguaro-p3-metrics-server.log 2>&1 &\n'
+            + "  else\n"
+            + "    # macOS has no setsid(1): the install's own python makes the child its own session and group leader\n"
+            + f'    "$BETA/.venv/bin/python" -c \'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])\' nohup "$BETA/.venv/bin/python" serve/server.py --config "$CFG" --port "$PORT" --host 127.0.0.1 > saguaro-p3-metrics-server.log 2>&1 &\n'
+            + "  fi\n"
+            + "  started=$!\n"
+            + "  up=''\n"
+            + f"  for _ in $(seq 1 {waits}); do\n"
+            + '    if curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/null; then up=1; break; fi\n'
+            + '    if ! kill -0 "$started" 2>/dev/null; then\n'
+            + '      echo "the start ended; saguaro-p3-metrics-server.log:"\n'
+            + "      tail -5 saguaro-p3-metrics-server.log\n"
+            + "      exit 1\n"
+            + "    fi\n"
+            + "    sleep 2\n"
+            + "  done\n"
+            + '  if [ -z "$up" ]; then\n'
+            + f'    echo "the beta server did not come up in {int(a.start_timeout)} s; saguaro-p3-metrics-server.log:"\n'
+            + "    tail -5 saguaro-p3-metrics-server.log\n"
+            + '    kill -- -"$started" 2>/dev/null; sleep 5; kill -9 -- -"$started" 2>/dev/null\n'
+            + RG._port_free()
+            + "    exit 1\n"
+            + "  fi\n"
+            + "fi\n"
+            + "# the install's own API key (read from its own config here, sent as x-api-key, never printed)\n"
             + 'KEY=""\n'
             + 'if [ -n "${CFG:-}" ]; then\n'
             + '  KEY=$("$BETA/.venv/bin/python" -c \'import json,sys; v=json.load(open(sys.argv[1])).get("api_key"); print(v if isinstance(v, str) else (v[0] if isinstance(v, list) and v else ""))\' "$CFG" 2>/dev/null)\n'
             + "fi\n"
+            + "# the body AFTER the marker (the shape parse_measured reads - the gate's result file's shape)\n"
             + 'if [ -n "$KEY" ]; then\n'
-            + '  curl -fsS --max-time 10 -H "x-api-key: $KEY" "$URL" && { echo; echo "' + MEASURED_MARK + '"; }\n'
+            + '  BODY=$(curl -fsS --max-time 10 -H "x-api-key: $KEY" "$URL") && { echo "' + MEASURED_MARK + '"; printf \'%s\\n\' "$BODY"; }\n'
             + "  rc=$?\n"
             + "else\n"
-            + '  curl -fsS --max-time 10 "$URL" && { echo; echo "' + MEASURED_MARK + '"; }\n'
+            + '  BODY=$(curl -fsS --max-time 10 "$URL") && { echo "' + MEASURED_MARK + '"; printf \'%s\\n\' "$BODY"; }\n'
             + "  rc=$?\n"
             + "fi\n"
-            + 'unset KEY\n'
+            + "unset KEY BODY\n"
+            + "# stop only what the check started (a server that was already up is never touched)\n"
+            + RG._server_down()
             + "exit $rc\n")
 
 
 def _step_overhead_script(a) -> str:
-    """The step_overhead check: ctest -R '^step_overhead$' in the install's build dir (the PERF-9 budget's CI
-    micro-benchmark - CPU only, gpu::fake, fails at 2x the ARCH 2.4 bar).  A Release-only target: a build
-    without it (ctest's rc 8, no tests run) fails the check naming --build-dir - a budget the tree cannot show
-    is not a pass."""
-    bdir = shlex.quote(a.build_dir) if a.build_dir else "build"
+    """The step_overhead check: ctest -R '^step_overhead$' in the install's OWN engine build (the PERF-9
+    budget's CI micro-benchmark - CPU only, gpu::fake, fails at 2x the ARCH 2.4 bar).  The build dir is
+    picked the way saguaro.sh's setup builds it: the install's config's backend maps to the engine's build
+    folder (BUILD_DIR_BY_BACKEND - CUDA build/qfn, HIP build-hip/qfn, Metal build-metal); --build-dir still
+    overrides.  A Release-only target: a build without it (ctest's rc 8, no tests run) fails the check naming
+    --build-dir - a budget the tree cannot show is not a pass."""
+    if a.build_dir:
+        bdir = shlex.quote(a.build_dir)
+        said = f'echo "no CTest build at $BETA/{a.build_dir} - name the install\'s build dir with --build-dir"\n'
+        pick = ""
+        echo = f'echo "the step_overhead build dir: {a.build_dir} (--build-dir)"\n'
+    else:
+        bdir = '"$BDIR"'
+        pick = (RG._config_pick(a)
+                + 'BDIR=$("$BETA/.venv/bin/python" -c '
+                + shlex.quote(f'import json,sys; print({json.dumps(BUILD_DIR_BY_BACKEND)}.get('
+                              f'json.load(open(sys.argv[1])).get("backend") or "cuda", '
+                              f'{json.dumps(BUILD_DIR_DEFAULT)}))')
+                + ' "$CFG" 2>/dev/null)\n'
+                + f'[ -n "$BDIR" ] || BDIR={BUILD_DIR_DEFAULT}\n')
+        echo = 'echo "the step_overhead build dir: $BDIR (the install\'s config\'s backend)"\n'
+        said = 'echo "no CTest build at $BETA/$BDIR - name the install\'s build dir with --build-dir"\n'
     return (f"BETA={shlex.quote(a.beta)}\ncd \"$BETA\" || exit 1\n"
+            + pick + echo
             + f"if [ ! -f {bdir}/CTestTestfile.cmake ]; then\n"
-            + f'  echo "no CTest build at $BETA/{bdir} - name the install\'s build dir with --build-dir"\n'
+            + "  " + said
             + "  exit 1\n"
             + "fi\n"
             + f"ctest --test-dir {bdir} -R '^step_overhead$' --output-on-failure\n"
@@ -250,12 +336,191 @@ def _step_overhead_script(a) -> str:
 
 def _mac_scenario_script(a, name: str) -> str:
     """One Mac scenario check: the manager's script on the Mac, run as `bash <script> <name>`, its exit code
-    the verdict (the MU-1 reconcile / arena-regrow scenarios - PLAN-migration P3 items 15/18)."""
+    the verdict (the arena-regrow scenario - PLAN-migration P3 items 15/18)."""
     return (f"if [ ! -f {shlex.quote(a.mac_scenario)} ]; then\n"
             + f'  echo "the Mac scenario script {a.mac_scenario} is not on the host"\n'
             + "  exit 1\n"
             + "fi\n"
             + f'bash {shlex.quote(a.mac_scenario)} {name}\n')
+
+
+# The mu1-reconcile scenario's body (PLAN-p3-mu1-quiet-point), generated around its tokens.  A plain template
+# with @TOKENS@ rather than an f-string: the body carries awk/python heredoc braces and bash's own ${VAR}s,
+# which an f-string would have to double every one of - the tokens keep the bash readable as bash.
+MU1_SCENARIO_TEMPLATE = r"""BETA=@BETA@
+cd "$BETA" || exit 1
+PY="$BETA/.venv/bin/python"
+MQ="$BETA/tools/mu1_quiet.py"
+if [ ! -f "$MQ" ]; then
+  echo "the install carries no tools/mu1_quiet.py - the MU-1 quiet-point sampler is not in this build; the mu1-reconcile check is the tool's own (PLAN-p3-mu1-quiet-point) and needs it"
+  exit 1
+fi
+GATE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-p3-exit"; mkdir -p "$GATE_OUT"
+@PICK@SRC_CFG="$CFG"
+RUN="$GATE_OUT/run-mu1-reconcile-$(date +%m%d-%H%M%S)"; mkdir -p "$RUN/sessions"
+CFG="$RUN/cfg.json"
+LOG="$RUN/engine.log"
+PORT=@PORT@
+ts() { date '+%H:%M:%S'; }
+say() { echo "$(ts) $*" | tee -a "$RUN/steps.txt"; }
+# the config copy: the run's own port, host, log and session folder (nothing written in the tree) and the
+# Metal profile save under the run's folder - the scenario's server and engine are this run's alone
+"$PY" - "$SRC_CFG" "$CFG" "$RUN" <<'PYEOF'
+import json, sys
+src, dst, run = sys.argv[1:4]
+d = json.load(open(src))
+a = d["args"]
+if "--session-dir" in a:
+    a[a.index("--session-dir") + 1] = run + "/sessions"
+else:
+    a += ["--session-dir", run + "/sessions"]
+d["port"] = @PORT@; d["host"] = "127.0.0.1"; d["log"] = run + "/engine.log"
+d.setdefault("env", {})["SAGUARO_METAL_EXPERT_PROFILE_SAVE"] = run + "/profile-save.bin"
+json.dump(d, open(dst, "w"), indent=1)
+PYEOF
+@WRAP@# the scenario's own server on the gate's port: the port must be free before the start - whatever holds
+# it is not this run's (the run has started nothing on it), so it is named and the check fails, never killed
+holders=$(command -v lsof >/dev/null 2>&1 && lsof -ti ":$PORT" 2>/dev/null)
+if [ -n "$holders" ]; then
+  say "FAIL: port $PORT is already held - the scenario starts its own server there:"
+  for hpid in $holders; do ps -p "$hpid" -o pid=,command= 2>/dev/null || echo "  pid $hpid (already gone)"; done
+  say "fix: free the port and re-run (the holder is not this run's - the run has started nothing on it)"
+  exit 1
+fi
+SAGUARO_NO_BROWSER=1 SAGUARO_CACHE_CLEAR_API=1 "$PY" -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+  "$PY" serve/server.py --config "$CFG" --port "$PORT" --host 127.0.0.1 > "$RUN/server.out" 2>&1 < /dev/null &
+SPID=$!
+stop_srv() {
+  [ -n "$SPID" ] || return 0
+  kill -- -"$SPID" 2>/dev/null
+  sleep 5
+  kill -9 -- -"$SPID" 2>/dev/null
+  SPID=""
+@PORTFREE@}
+trap 'stop_srv; [ -n "$WP" ] && kill $WP 2>/dev/null; gate_restore' EXIT
+say "server pid $SPID (config copy $CFG)"
+"$PY" "$MQ" up --config "$CFG" --port "$PORT" --timeout 900 || { say "FAIL: the server did not come up in 900 s"; tail -20 "$RUN/server.out"; exit 1; }
+# the engine's pid (the config's exe - the only engine of this run; the beta's build-metal path when the
+# config does not name one)
+EXE=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("exe", ""))' "$SRC_CFG" 2>/dev/null)
+[ -n "$EXE" ] || EXE="$BETA/build-metal/qfn/saguaro-qfn"
+EPID=""
+for i in $(seq 1 30); do
+  EPID=$(ps -axo pid=,command= | awk -v exe="$EXE" '$2==exe {print $1; exit}')
+  [ -n "$EPID" ] && break; sleep 1
+done
+[ -n "$EPID" ] || { say "FAIL: no engine process ($EXE) - the server is up but no engine of this run is"; exit 1; }
+say "up; engine pid $EPID"
+# the load finishes at the first request (the arena is set up and filled then): one short chat, the arena's
+# line, a settle
+FR0=$("$PY" "$MQ" fresh --config "$CFG" --port "$PORT")
+say "loaded (first short chat: $FR0)"
+for i in $(seq 1 120); do grep -qE 'expert arena [0-9.]+ GB' "$LOG" 2>/dev/null && break; sleep 2; done
+sleep 20
+arena_now() { grep -oE '(expert arena|the arena is) [0-9.]+ GB' "$LOG" 2>/dev/null | tail -1 | grep -oE '[0-9.]+'; }
+trace() { grep -nE 'arena|gave back|grew back|gave way|K/V .*grew|mem\.|memory pressure' "$LOG" 2>/dev/null | cut -c1-260; }
+mark() { wc -l < "$LOG" 2>/dev/null | tr -d ' '; }
+say "loaded; arena $(arena_now) GB"
+say "METRICS after-first-chat: $("$PY" "$MQ" metrics --config "$CFG" --port "$PORT")"
+
+POINT_FAIL=0; MOVE_FAIL=0; WP=""
+point() {   # point NAME - at a quiet moment (tools/mu1_quiet.py's quiet: no arena or K/V movement in the
+            # engine log for QUIET_S and the external footprint steady within 64 MiB over 3 s): the ledger
+            # total vs the engine's phys_footprint, and the engine's same-instant gap agreeing with the
+            # external one - the manager's ruling of 12-20, the same bars as before
+  local OUT RC=0
+  OUT=$("$PY" "$MQ" point --config "$CFG" --port "$PORT" --log "$LOG" --pid "$EPID" --name "$1" \
+        --tol-mib @TOL@ --agree-mib @AGREE@ --quiet-s @QUIET@ --maxwait @MAXWAIT@) || RC=$?
+  printf '%s\n' "$OUT" | tee -a "$RUN/steps.txt"
+  [ "$RC" = 0 ] || POINT_FAIL=1
+}
+watch_gap() {   # watch_gap TAG &: the engine's same-instant gap every MOVEEVERY s while a long chat runs
+  while :; do
+    echo "$(ts) $("$PY" "$MQ" gap --config "$CFG" --port "$PORT" --raw 2>/dev/null)" >> "$RUN/gap-$1.txt"
+    sleep @MOVEEVERY@
+  done
+}
+moving_verdict() {   # moving_verdict TAG: every engine gap sample within the bound
+  local OUT RC=0
+  OUT=$("$PY" "$MQ" moving-verdict --out "$RUN/gap-$1.txt" --tag "$1" --tol-mib @TOL@) || RC=$?
+  printf '%s\n' "$OUT" | tee -a "$RUN/steps.txt"
+  [ "$RC" = 0 ] || MOVE_FAIL=1
+}
+
+point at-load
+say "conversation A (~100K tokens) ..."
+watch_gap A &
+WP=$!
+say "  A: $("$PY" "$MQ" chat --config "$CFG" --port "$PORT" --tag convA --tokens 100000)"
+kill $WP 2>/dev/null; WP=""
+moving_verdict A
+point after-100K
+M1=$(mark)
+say "conversation B (~100K tokens, the second slot: the K/V grows past the room, the arena gives way) ..."
+watch_gap B &
+WP=$!
+say "  B: $("$PY" "$MQ" chat --config "$CFG" --port "$PORT" --tag convB --tokens 100000)"
+kill $WP 2>/dev/null; WP=""
+moving_verdict B
+say "METRICS after-100K: $("$PY" "$MQ" metrics --config "$CFG" --port "$PORT")"
+GW=$(sed -n "${M1},\$p" "$LOG" 2>/dev/null | grep -cE 'gave way|gave back|memory pressure')
+say "give-way lines since B started: $GW"
+[ "$GW" -gt 0 ] || say "NOTE: no give-way line during B - the after-give-way point is after B without one"
+point after-give-way
+say "drop: POST /v1/cache/clear (SAGUARO_CACHE_CLEAR_API=1): $("$PY" "$MQ" clear --config "$CFG" --port "$PORT")"
+sleep 90
+point after-drop
+echo "--- arena / memory trace ---" | tee -a "$RUN/steps.txt"
+trace | tee -a "$RUN/steps.txt"
+stop_srv
+# the run's samples (the points and the movement windows) ride after the marker for the results file
+"$PY" - "$RUN/steps.txt" <<'PYEOF'
+import json, sys
+doc = {"points": [], "moving": []}
+for ln in open(sys.argv[1], errors="replace"):
+    if ln.startswith("SAMPLE "):
+        try:
+            s = json.loads(ln[len("SAMPLE "):])
+        except ValueError:
+            continue
+        doc["moving" if s.get("kind") == "moving" else "points"].append(s)
+print("@MARK@")
+print(json.dumps(doc))
+PYEOF
+if [ "$POINT_FAIL" = 0 ] && [ "$MOVE_FAIL" = 0 ]; then
+  say "mu1-reconcile PASS"; exit 0
+fi
+say "mu1-reconcile FAIL (points $([ "$POINT_FAIL" = 0 ] && echo pass || echo FAIL), the engine gap during movement $([ "$MOVE_FAIL" = 0 ] && echo pass || echo FAIL))"; exit 1
+# NOTE: the scenario never cleans up its run folder ($GATE_OUT/run-mu1-reconcile-*): it is kept for inspection
+# (the engine log, the steps, the gap samples) and its cfg.json is a copy of the install's config, carrying the
+# api_key at rest under the user's cache (the reference's run folders do the same - the key never leaves the box
+# and is never printed).  Remove the folder by hand once the run's results are read.
+"""
+
+
+def _mu1_scenario_script(a) -> str:
+    """The mu1-reconcile scenario (PLAN-p3-mu1-quiet-point, the manager's ruling 12-20): the tool's own - no
+    script on the host.  The Mac's method in the tree: the server starts on the gate's own port from a copy of
+    the install's own config (the run's folder carries the log, the sessions and the profile save - nothing
+    written in the tree), the engine's pid comes from the config's exe, the load is one short chat + the
+    arena's line + a settle, then four quiet points (at-load / after-100K / after-give-way / after-drop) -
+    each taken by tools/mu1_quiet.py's point at a quiet moment (the external footprint against the ledger's
+    total within the bar, the engine's same-instant gap agreeing with the external one) - and the engine's
+    gap watched every 5 s during each ~100K conversation (every sample within the bar).  The bars and the
+    timing are mu1_quiet's own (the one source).  Its exit code is the verdict; its samples ride after the
+    marker for the results file."""
+    return (MU1_SCENARIO_TEMPLATE
+            .replace("@BETA@", shlex.quote(a.beta))
+            .replace("@PICK@", RG._config_pick(a))
+            .replace("@WRAP@", _wrap("mac", a, "claim"))
+            .replace("@PORTFREE@", RG._port_free())
+            .replace("@PORT@", str(a.port))
+            .replace("@TOL@", str(MQ.MU1_TOL_MIB))
+            .replace("@AGREE@", str(MQ.MU1_AGREE_MIB))
+            .replace("@QUIET@", str(MQ.MU1_QUIET_S))
+            .replace("@MAXWAIT@", str(MQ.MU1_MAXWAIT_S))
+            .replace("@MOVEEVERY@", str(MQ.MU1_MOVE_EVERY_S))
+            .replace("@MARK@", MEASURED_MARK))
 
 
 def checks_for(host: str, a) -> list:
@@ -280,7 +545,11 @@ def checks_for(host: str, a) -> list:
         add("g3", timing=True, wrap="full",
             notrun=("no --g3-baseline named - PERF-1 is always against the previous release (fix: name the "
                     "tag or folder, e.g. --g3-baseline v1.3.10)"))
-    add("g3-metrics", wrap="none", script=_metrics_script(host, a))
+    # g3-metrics reads the BETA's own /metrics: the beta server on the kit's own port, started by the check
+    # when it is not up - a model step's card protocol (12-19/20: reading the config's port measured the
+    # production install).  --metrics-url naming a server elsewhere loads nothing: no wrap, as before.
+    add("g3-metrics", wrap=("none" if a.metrics_url else "full"),
+        script=_metrics_script(host, a))
     add("g4", wrap="full",
         script=_gate_script(host, a, "G4", "", "full"))
     add("g4-saves", wrap="full",
@@ -289,12 +558,18 @@ def checks_for(host: str, a) -> list:
         script=_wrap(host, a, "full") + RG._step_served_smoke(a.beta, a))
     add("step-overhead", wrap="none", script=_step_overhead_script(a))
     if host == "mac":
+        # mu1-reconcile is the tool's own (PLAN-p3-mu1-quiet-point): the generated quiet-point scenario, no
+        # script on the host needed - --mac-scenario stays arena-regrow's
+        add("mu1-reconcile", timing=False, wrap="claim", script=_mu1_scenario_script(a))
         for name, timing in MAC_SCENARIOS:
             if a.mac_scenario:
                 add(name, timing=timing, wrap="claim", script=_mac_scenario_script(a, name))
             else:
                 add(name, timing=timing, wrap="claim",
-                    notrun=(f"no --mac-scenario named - the {name} scenario ({'MU-1: the Ledger vs phys_footprint within 256 MiB at load / after a 100K conversation / after a give-way / after a drop' if name == 'mu1-reconcile' else 'MU-2: the arena-regrow scenario, DESIGN-metal-unify 4; the reference is saguaro/q1-mac-arena-fill, not merged code'}) has no tool in this tree; fix: --mac-scenario <the script on the Mac, run as `bash <script> {name}>"))
+                    notrun=(f"no --mac-scenario named - the {name} scenario (MU-2: the arena-regrow scenario, "
+                            f"DESIGN-metal-unify 4; the reference is saguaro/q1-mac-arena-fill, not merged "
+                            f"code) has no tool in this tree; fix: --mac-scenario <the script on the Mac, run "
+                            f"as `bash <script> {name}>"))
     if getattr(a, "only", None):
         want = {x.strip() for x in a.only.split(",") if x.strip()}
         checks = [c for c in checks if c["name"] in want]
@@ -545,20 +820,27 @@ def main(argv=None) -> int:
                     help="the G3 baseline: a git ref or a Saguaro folder (PERF-1 is always against the "
                          "previous release, e.g. v1.3.10); without it g3 is recorded NOT-RUN")
     ap.add_argument("--mac-scenario", default=None, metavar="SCRIPT",
-                    help="the Mac's scenario script (run as `bash <script> <name>`): the MU-1 reconcile and "
-                         "the arena-regrow scenario; without it both are recorded NOT-RUN")
+                    help="the Mac's scenario script (run as `bash <script> <name>`): the arena-regrow scenario "
+                         "(MU-2); without it arena-regrow is recorded NOT-RUN.  mu1-reconcile is the tool's own "
+                         "(PLAN-p3-mu1-quiet-point) and needs no script on the host")
     ap.add_argument("--metrics-url", default=None, metavar="URL",
-                    help="the g3-metrics check's /metrics URL (default: the install's own config's port)")
+                    help="the g3-metrics check's /metrics URL: a server elsewhere - no config pick, no start, "
+                         "no key (default: the beta server on the kit's own --port, started by the check when "
+                         "it is not up)")
     ap.add_argument("--key-file", default=None, metavar="F",
                     help="a file holding the production server's API key for the prod-clear's in-flight wait "
                          "(release_gate's key handling: sent as x-api-key, never printed)")
-    ap.add_argument("--port", type=int, default=8091, help="the gate's own port for the model steps (never "
-                                                            "production's)")
+    ap.add_argument("--port", type=int, default=8091, help="the gate's own port for the model steps and the "
+                                                             "g3-metrics check's beta server (never production's)")
+    ap.add_argument("--start-timeout", type=int, default=600, help="the g3-metrics check's wait for the beta "
+                                                                    "server it starts (release_gate's default)")
     ap.add_argument("--longctx-tokens", type=int, default=200000, help="the gm step's grown conversation "
                                                                        "(release_gate's long-ctx default)")
     ap.add_argument("--longctx-timeout", type=int, default=3600, help="the gm step's one-request timeout")
     ap.add_argument("--build-dir", default=None, help="the install's build dir for the step-overhead check "
-                                                      "(default: build/)")
+                                                       "(default: the install's own engine build, picked from "
+                                                       "the config's backend - CUDA build/qfn, HIP "
+                                                       "build-hip/qfn, Metal build-metal)")
     ap.add_argument("--out", default=OUT_DEFAULT, help=f"where the results files land (default {OUT_DEFAULT})")
     ap.add_argument("--only", default=None, metavar="A,B",
                     help="run only these checks (a re-run after a fix; the earlier run's file keeps the rest)")

@@ -12,7 +12,7 @@
 #include <windows.h>
 #include <psapi.h>   // GetProcessMemoryInfo (the working set); the Windows target links psapi
 #elif defined(__APPLE__)
-#include <mach/mach.h>
+#include "platform/mac/mac_memory.hpp"   // MU-5: the one TASK_VM_INFO reader (mac_task_memory)
 #endif
 
 namespace saguaro::mem {
@@ -99,10 +99,9 @@ HostUse read_host_use() {
         u.source = "working-set";
     }
 #elif defined(__APPLE__)
-    task_vm_info_data_t vmi{};
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &count) == KERN_SUCCESS) {
-        u.footprint = vmi.phys_footprint;   // the one figure (MEM-3: never RSS + Metal)
+    MacProcessMemory pm;
+    if (mac_task_memory(pm)) {
+        u.footprint = pm.footprint;   // the one figure (MEM-3: never RSS + Metal)
         u.footprint_valid = true;
         u.valid = true;
         u.source = "task_info";

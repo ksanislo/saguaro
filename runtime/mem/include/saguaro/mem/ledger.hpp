@@ -120,6 +120,21 @@ public:
         overheads_[slot].emplace_back(name, bytes);
     }
 
+    // A named overhead measured again and again (the P3 exit's MU-1: the Mac's host heap, refreshed with the
+    // engine's report): the row of that name takes the new figure, or is added the first time.
+    void set_overhead(Where where, int dev, std::string_view name, uint64_t bytes) {
+        int slot = slot_of(where, dev, kNoNode);
+        if (slot < 0) return;
+        std::lock_guard lock(mu_);
+        registered_[slot] = true;
+        for (auto& o : overheads_[slot])
+            if (o.first == name) {
+                o.second = bytes;
+                return;
+            }
+        overheads_[slot].emplace_back(name, bytes);
+    }
+
     // ---- reserve / commit / release (ARCH 5.1) --------------------------------------------------------
 
     // Reserve `bytes` of a slot's room for one owner: accounting only, nothing is allocated yet. The host
