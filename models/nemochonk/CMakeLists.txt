@@ -93,7 +93,7 @@ add_library(nemochonk_model STATIC ${NEMOCHONK_MODEL_SRC})
 target_include_directories(nemochonk_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                                   ${PROJECT_SOURCE_DIR}/third_party/ggml)
 target_link_libraries(nemochonk_model PUBLIC nemochonk_mtp nemochonk_kernels nemochonk_moe maya_artifact maya_sample
-                                             maya_mem_planner maya_exec_choose maya_warnings)
+                                             maya_mem_planner maya_exec_comm maya_warnings)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_compile_definitions(nemochonk_model PUBLIC NEMOCHONK_MODEL_GPU=1)
   target_include_directories(nemochonk_model PRIVATE ${_maya_gpu_include_directories})
@@ -248,6 +248,13 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(nemochonk_model_test PRIVATE nemochonk_model nemochonk_ref maya_warnings)
     add_test(NAME nemochonk_model_test COMMAND nemochonk_model_test)
     set_tests_properties(nemochonk_model_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # N1.2: the placement, pure - the pack's prices, exec::choose's rows mapped to the family's stages, the cut
+    add_executable(nemochonk_place_test tests/place_test.cpp)
+    target_link_libraries(nemochonk_place_test PRIVATE nemochonk_ref maya_artifact maya_exec_comm maya_warnings)
+    target_include_directories(nemochonk_place_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                                                            ${PROJECT_SOURCE_DIR}/third_party/ggml)
+    add_test(NAME nemochonk_place_test COMMAND nemochonk_place_test)
+    set_tests_properties(nemochonk_place_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
   else()
     message(WARNING "nemochonk: python3 not found - nemochonk_fixtures, nemochonk_ref_test, "
                     "nemochonk_loader_test, nemochonk_loader_py, nemochonk_gdp_fixture_test, "

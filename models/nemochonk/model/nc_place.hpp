@@ -1,0 +1,378 @@
+// models/nemochonk/model/nc_place.hpp - the NemoChonk family's placement (PLAN-nemochonk N1.2; ARCH 6).
+//
+// Pure: the pack's priced blocks + an exec::Plan (exec::choose's answer, or a layout row) in, the family's
+// placement out - which card runs which trunk blocks, where the head and the MTP block sit, which card each
+// state part lives on, the CPU-lane workers per NUMA node, and the per-card memory arithmetic the fit, the
+// expert residency (N1.3) and the run tool read.  No allocation, no device: nc_model.cpp binds a placement.
+//
+// The design is QFN's layer split (engines/qfn src/exec/split_search.cpp: the stage per card, the candidate
+// ranges priced from the pack's own bytes before load, the last stage holding the head) on the runtime's
+// exec::choose (runtime/exec/choose.hpp): the card SET, its order and every hand-off's link (exec::pick_comm:
+// NVLink, P2P within a socket pair, the host bounce across sockets or without P2P) are exec's; the cut is
+// priced by bytes because NemoChonk's blocks are not alike (a shortcut-MoE block is ~13x a GDP-only block at
+// Nano) - exec's split_layers counts layers.  NemoChonk declares layer_split + cpu_lane only (no TP / EP until
+// P9), so an exec stage of several cards with tp = ep = 1 (exec's socket-pairs answer for mangonel with TP and
+// EP off) is cut further, one card a stage, in exec's order.  A peer-tier plan (Paul: P40 + GTX 1080) runs on
+// the main card alone (PLAN-nemochonk section 6: "GTX 1080 never"); the note says so.
+//
+// The CPU lane (N1.3's RAM-tier experts) gets one worker group per NUMA node that holds a card (QFN / DS4: the
+// lane's threads on the node of the card they serve - CTX-3a puts the RAM tier's rows on the same node); a card
+// with no NUMA figure is served by node 0's group.
+//
+// The state parts are one per block (nc_state.hpp), so each lives on its block's card: kv.<b> / index_keys.<b>
+// / index_scales.<b> / gdp.<b> / gdp_window.<b> on stage_of_block(b)'s card, mtp_h and the MTP block's parts on
+// the last stage's (the MTP head shares the head), nc_meta in host memory.
+#pragma once
+
+#include "nemochonk/loader/gguf_loader.hpp"
+#include "nemochonk/moe/moe_types.hpp"
+#include "saguaro/exec/choose.hpp"
+#include "saguaro/exec/comm.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace nemochonk::model {
+
+namespace ex = saguaro::exec;
+
+enum class NcLayout { single, layer_split };
+
+inline const char* layout_name(NcLayout l) { return l == NcLayout::single ? "single" : "layer-split"; }
+
+// ---- the pack's prices (the exact tensor bytes; QFN's carve prices a range the same way) ----------------
+
+struct NcBlockCost {
+    int block = -1;
+    bool mtp = false;
+    char mixer = 'g', ffn = 'n';
+    uint64_t dense = 0;          // every tensor of the block but the routed experts
+    uint64_t experts = 0;        // the routed experts (both projections, all of them)
+    int n_experts = 0;           // 0: no routed MoE in the block
+    uint64_t expert_bytes = 0;   // one expert: its up rows + its down rows
+};
+
+struct NcCosts {
+    std::vector<NcBlockCost> blocks;   // GGUF block order; the MTP block (if any) last
+    uint64_t head = 0;                 // output.weight + output_norm + hc_head_read (the last stage's)
+    uint64_t embedding = 0;            // token_embd (host RAM - never a card's, section 4)
+    int n_trunk = 0;
+    uint64_t trunk_bytes() const {
+        uint64_t s = 0;
+        for (const NcBlockCost& b : blocks)
+            if (!b.mtp) s += b.dense + b.experts;
+        return s;
+    }
+};
+
+inline uint64_t tensor_bytes(const maya::TensorInfo& t) {
+    const uint64_t n0 = t.shape.empty() ? 1 : t.shape[0];
+    const uint64_t rows = n0 ? t.elements() / n0 : 0;
+    const size_t rb = moe::row_bytes(t.type, (size_t) n0);
+    return rb ? (uint64_t) rb * rows : t.elements() * 4;
+}
+
+inline NcCosts price(const loader::Loaded& L) {
+    NcCosts c;
+    const loader::Geometry& g = L.geo;
+    c.n_trunk = g.n_trunk();
+    for (const loader::Block& b : g.blocks) {
+        NcBlockCost bc;
+        bc.block = b.index;
+        bc.mtp = b.mtp;
+        bc.mixer = b.mixer;
+        bc.ffn = b.ffn;
+        c.blocks.push_back(bc);
+    }
+    std::sort(c.blocks.begin(), c.blocks.end(), [](const NcBlockCost& a, const NcBlockCost& b) {
+        return a.mtp != b.mtp ? !a.mtp : a.block < b.block;
+    });
+    auto find = [&](int idx) -> NcBlockCost* {
+        for (NcBlockCost& bc : c.blocks)
+            if (bc.block == idx) return &bc;
+        return nullptr;
+    };
+    for (const auto& [name, ti] : L.tensors) {
+        if (!ti) continue;
+        const uint64_t bytes = tensor_bytes(*ti);
+        if (name.rfind("blk.", 0) == 0) {
+            const size_t dot = name.find('.', 4);
+            NcBlockCost* bc = dot == std::string::npos ? nullptr : find(std::stoi(name.substr(4, dot - 4)));
+            if (!bc) continue;
+            if (name.find("_exps.weight") != std::string::npos) {
+                bc->experts += bytes;
+                bc->n_experts = (int) g.n_experts;
+            } else {
+                bc->dense += bytes;
+            }
+        } else if (name == "token_embd.weight") {
+            c.embedding += bytes;
+        } else {
+            c.head += bytes;
+        }
+    }
+    for (NcBlockCost& bc : c.blocks)
+        if (bc.n_experts > 0) bc.expert_bytes = bc.experts / (uint64_t) bc.n_experts;
+    return c;
+}
+
+// ---- the placement -------------------------------------------------------------------------------------
+
+struct NcStage {
+    int dev = 0;                              // the engine's device index (exec's)
+    int numa = -1;                            // the card's NUMA node (-1: not placed)
+    int b0 = 0, b1 = 0;                       // the trunk blocks [b0, b1) in block order
+    ex::CommKind handoff = ex::CommKind::None;   // to the next stage
+};
+
+struct NcLaneNode {
+    int node = 0;
+    int threads = 1;
+    std::vector<int> stages;   // the stages whose RAM-tier experts this group computes
+};
+
+struct NcPlacement {
+    NcLayout layout = NcLayout::single;
+    std::string row;              // "single", "layer-split", or "exec:<rule>"
+    std::vector<NcStage> stages;
+    std::vector<NcLaneNode> lane;
+    int n_trunk = 0;
+    std::vector<std::string> notes;
+
+    int n() const { return (int) stages.size(); }
+    // the stage of a block: trunk blocks by range, the MTP block (index >= n_trunk) on the last stage
+    int stage_of_block(int b) const {
+        for (int s = 0; s < n(); ++s)
+            if (b >= stages[(size_t) s].b0 && b < stages[(size_t) s].b1) return s;
+        return n() - 1;
+    }
+    int dev_of_block(int b) const { return stages[(size_t) stage_of_block(b)].dev; }
+    int head_dev() const { return stages.back().dev; }
+    int lane_node_of_stage(int s) const {
+        for (const NcLaneNode& ln : lane)
+            for (int x : ln.stages)
+                if (x == s) return ln.node;
+        return 0;
+    }
+};
+
+// One card's room for the cut (bytes it may hold of weights), in the stage order the cut fills.
+struct NcCard {
+    int dev = 0;
+    int numa = -1;
+    uint64_t room = 0;
+};
+
+// The cut by priced bytes (QFN's split search prices each candidate range from the pack): card i takes trunk
+// blocks while its running total stays within its room-weighted share of (trunk + head), the last card starts
+// with the head and the MTP block counted; every card at least one block, the cut monotone.  Returns the n - 1
+// interior cut points (block indices).
+inline std::vector<int> cut_by_bytes(const NcCosts& c, const std::vector<uint64_t>& rooms) {
+    std::vector<int> cuts;
+    const int n = (int) rooms.size(), nb = c.n_trunk;
+    if (n <= 1 || nb <= 0) return cuts;
+    uint64_t mtp = 0;
+    for (const NcBlockCost& b : c.blocks)
+        if (b.mtp) mtp += b.dense + b.experts;
+    const double total = (double) (c.trunk_bytes() + c.head + mtp);
+    double room_sum = 0;
+    for (uint64_t r : rooms) room_sum += (double) std::max<uint64_t>(r, 1);
+    std::vector<uint64_t> bb((size_t) nb, 0);
+    for (const NcBlockCost& b : c.blocks)
+        if (!b.mtp && b.block >= 0 && b.block < nb) bb[(size_t) b.block] = b.dense + b.experts;
+    int at = 0;
+    double acc_share = 0;
+    double acc_bytes = 0;
+    for (int i = 0; i + 1 < n; ++i) {
+        acc_share += total * (double) std::max<uint64_t>(rooms[(size_t) i], 1) / room_sum;
+        int take = 0;
+        while (at < nb - (n - 1 - i)) {   // leave one block for every later card
+            const double next = acc_bytes + (double) bb[(size_t) at];
+            // the block that crosses the share goes to whichever side leaves the smaller miss
+            if (take > 0 && next > acc_share && next - acc_share >= acc_share - acc_bytes) break;
+            acc_bytes = next;
+            ++at;
+            ++take;
+            if (acc_bytes >= acc_share) break;
+        }
+        cuts.push_back(at);
+    }
+    return cuts;
+}
+
+inline void lane_plan(NcPlacement& p, const std::vector<int>& cpus_per_node) {
+    p.lane.clear();
+    const int nodes = std::max<int>(1, (int) cpus_per_node.size());
+    for (int s = 0; s < p.n(); ++s) {
+        const int node = p.stages[(size_t) s].numa >= 0 && p.stages[(size_t) s].numa < nodes ? p.stages[(size_t) s].numa : 0;
+        NcLaneNode* ln = nullptr;
+        for (NcLaneNode& x : p.lane)
+            if (x.node == node) ln = &x;
+        if (!ln) {
+            p.lane.push_back(NcLaneNode{});
+            ln = &p.lane.back();
+            ln->node = node;
+            const int cpus = cpus_per_node.empty() ? 1 : cpus_per_node[(size_t) node];
+            // one thread of the node stays the step's (the host side of its stages' launches)
+            ln->threads = std::max(1, cpus - 1);
+        }
+        ln->stages.push_back(s);
+    }
+}
+
+struct NcPlaceOpts {
+    std::vector<uint64_t> rooms;       // per card of the plan (exec's order), the bytes it may hold; empty: VRAM
+    std::vector<int> cpus_per_node;    // the host's CPUs per NUMA node (empty: one node, one thread)
+    std::vector<int> cuts;             // explicit interior cuts (the run tool's --split); empty: by bytes
+};
+
+// The placement from an exec::Plan over the topology's facts.  Empty string on success, else the refusal's
+// words (PLAT-5: the caller names it).
+inline std::string place(const NcCosts& c, const ex::Plan& plan, const ex::TopologyFacts& topo,
+                         const NcPlaceOpts& o, NcPlacement* out) {
+    NcPlacement p;
+    p.n_trunk = c.n_trunk;
+    p.row = std::string("exec:") + plan.rule;
+    if (plan.stages.empty()) return "the exec plan has no stage";
+    if (c.n_trunk <= 0) return "the pack has no trunk blocks";
+    std::vector<NcCard> cards;
+    auto fact = [&](int id) -> const ex::DeviceFact* {
+        for (const ex::DeviceFact& d : topo.devices)
+            if (d.id == id) return &d;
+        return nullptr;
+    };
+    const bool peer_tier = std::string(plan.rule) == "peer-tier";
+    for (const ex::StagePlan& st : plan.stages) {
+        for (int d : st.devs) {
+            const ex::DeviceFact* f = fact(d);
+            cards.push_back(NcCard{d, f ? f->numa_node : -1, f ? f->vram_bytes : 0});
+            if (peer_tier) break;
+        }
+    }
+    if (peer_tier) {
+        // exec's main card is its stage's; the peer expert tier is not NemoChonk's (section 6: the 1080 never)
+        for (const ex::ExpertHome& h : plan.experts)
+            if (h.dev != cards[0].dev) {
+                p.notes.push_back("peer-tier plan: NemoChonk runs on the main card alone; card " +
+                                  std::to_string(h.dev) + " is not used (PLAN-nemochonk section 6)");
+                break;
+            }
+    }
+    if (!o.rooms.empty()) {
+        if (o.rooms.size() != cards.size())
+            return "rooms for " + std::to_string(o.rooms.size()) + " cards, the plan has " + std::to_string(cards.size());
+        for (size_t i = 0; i < cards.size(); ++i) cards[i].room = o.rooms[i];
+    }
+    const int n = (int) cards.size();
+    if (n > c.n_trunk) return std::to_string(n) + " cards for " + std::to_string(c.n_trunk) + " trunk blocks";
+    std::vector<int> cuts = o.cuts;
+    if (cuts.empty()) {
+        std::vector<uint64_t> rooms;
+        for (const NcCard& cd : cards) rooms.push_back(cd.room);
+        cuts = cut_by_bytes(c, rooms);
+    }
+    if ((int) cuts.size() != n - 1) return "the cut has " + std::to_string(cuts.size()) + " points for " + std::to_string(n) + " cards";
+    int prev = 0;
+    for (int i = 0; i < n; ++i) {
+        const int end = i + 1 < n ? cuts[(size_t) i] : c.n_trunk;
+        if (end <= prev || end > c.n_trunk)
+            return "the cut point " + std::to_string(end) + " does not leave card " + std::to_string(cards[(size_t) i].dev) +
+                   " a block";
+        NcStage s;
+        s.dev = cards[(size_t) i].dev;
+        s.numa = cards[(size_t) i].numa;
+        s.b0 = prev;
+        s.b1 = end;
+        p.stages.push_back(s);
+        prev = end;
+    }
+    for (int i = 0; i + 1 < n; ++i)
+        p.stages[(size_t) i].handoff = ex::pick_comm(topo, p.stages[(size_t) i].dev, p.stages[(size_t) i + 1].dev);
+    p.layout = n == 1 ? NcLayout::single : NcLayout::layer_split;
+    lane_plan(p, o.cpus_per_node);
+    for (const std::string& s : plan.notes) p.notes.push_back(s);
+    if (n > 1) p.notes.push_back("the cut priced by bytes (QFN's split search), the cards and links exec's");
+    *out = std::move(p);
+    return {};
+}
+
+// exec::choose for the family's shape: no TP, no EP (the family declares layer_split + cpu_lane), the MoE's
+// layer count and bytes from the pack.
+inline ex::Plan choose_plan(const NcCosts& c, const loader::Geometry& g, const ex::TopologyFacts& topo) {
+    ex::ModelShape m;
+    m.n_layers = c.n_trunk;
+    m.n_experts = (int) g.n_experts;
+    m.weights_bytes = c.trunk_bytes() + c.head;
+    for (const NcBlockCost& b : c.blocks) m.expert_bytes += b.mtp ? 0 : b.experts;
+    m.hidden = (uint64_t) (g.dim * g.n_stream);   // the hand-off carries the three residual streams
+    m.act_bytes = 4;                              // f32 streams
+    ex::ChooseConfig cfg;
+    cfg.allow_tp = false;
+    cfg.allow_ep = false;
+    return ex::choose(m, topo, cfg);
+}
+
+// A layout row's plan over the given cards (the run tool's --layout / --devices): one card, or a layer split in
+// the listed order (links from the facts).
+inline ex::Plan row_plan(NcLayout l, const std::vector<int>& devs) {
+    ex::Plan p;
+    p.rule = l == NcLayout::single ? "single" : "layer-split";
+    if (devs.empty()) return p;
+    if (l == NcLayout::single) {
+        ex::StagePlan st;
+        st.devs = {devs[0]};
+        p.stages.push_back(st);
+        return p;
+    }
+    for (int d : devs) {
+        ex::StagePlan st;
+        st.devs = {d};
+        p.stages.push_back(st);
+    }
+    return p;
+}
+
+// ---- the per-card memory -------------------------------------------------------------------------------
+
+struct NcStageNeed {
+    uint64_t dense = 0;     // the stage's blocks' dense weights (+ the head and MTP dense on the last)
+    uint64_t experts = 0;   // all of the stage's routed experts
+    int moe_layers = 0;
+    uint64_t expert_bytes = 0;   // one expert (the largest of the stage's layers)
+};
+
+inline NcStageNeed stage_need(const NcPlacement& p, const NcCosts& c, int s) {
+    NcStageNeed n;
+    for (const NcBlockCost& b : c.blocks) {
+        if (p.stage_of_block(b.mtp ? p.n_trunk : b.block) != s) continue;
+        n.dense += b.dense;
+        n.experts += b.experts;
+        if (b.n_experts > 0) {
+            ++n.moe_layers;
+            n.expert_bytes = std::max(n.expert_bytes, b.expert_bytes);
+        }
+    }
+    if (s == p.n() - 1) n.dense += c.head;
+    return n;
+}
+
+inline std::string to_string(const NcPlacement& p) {
+    std::string s = std::string("nemochonk placement ") + layout_name(p.layout) + " (" + p.row + "):";
+    for (size_t i = 0; i < p.stages.size(); ++i) {
+        const NcStage& st = p.stages[i];
+        s += " [card " + std::to_string(st.dev) + " blocks " + std::to_string(st.b0) + "-" + std::to_string(st.b1);
+        if (i + 1 < p.stages.size()) s += " -> " + std::string(ex::comm_name(st.handoff));
+        s += "]";
+    }
+    s += " lane:";
+    for (const NcLaneNode& ln : p.lane) {
+        s += " node" + std::to_string(ln.node) + "x" + std::to_string(ln.threads) + "{";
+        for (size_t i = 0; i < ln.stages.size(); ++i) s += (i ? "," : "") + std::to_string(ln.stages[i]);
+        s += "}";
+    }
+    return s;
+}
+
+}  // namespace nemochonk::model
