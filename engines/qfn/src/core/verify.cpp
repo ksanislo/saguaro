@@ -108,8 +108,10 @@ bool window_commit_rows(void* w, const int* keep, std::string& err);
 const float* window_logits_row(void* w, int t);
 }  // namespace strata::metal_engine
 #include "strata/gpu/runtime.hpp"            // host_view: the penalty rows' CPU address (unified memory)
-#include "strata/kernels/host_sampler.hpp"   // the sampled / penalised / biased picks (Verifier::metal_sample)
 #endif
+// the sampled / penalised / biased picks on the host: Metal's metal_sample / metal_sample_rows, and CUDA's sample_rows
+// when a batch slot's logit_bias cannot be put on the device (batch-logit-bias: degrade, never refuse)
+#include "strata/kernels/host_sampler.hpp"
 
 namespace strata::core {
 namespace {
@@ -788,6 +790,9 @@ Verifier::~Verifier() {
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (b_hist_d_) strata::mem_route::routed_cudaFree(b_hist_d_);
+    for (float* p : slot_bias_dev_)
+        if (p) cudaFree(p);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
     if (sh_cs_) cudaStreamDestroy(sh_cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
@@ -828,7 +833,7 @@ void Verifier::tap_write(int T, const int32_t* tokens, int64_t pos0) {
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
     if (next_ && !next_->set_logit_bias(bias, err)) return false;
-    if (le_ < g_->n_layers) return true;
+    if (!sampling_stage()) return true;   // (live test 1: le_ -1 on Metal is the last stage, not "before" it)
     const OnDevice on_device(device_);
     if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
         err = "logit_bias vocabulary size mismatch"; return false;
@@ -843,6 +848,37 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     logit_bias_host_ = bias;
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
     return true;
+}
+
+bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) {
+    if (next_ && !next_->set_slot_logit_bias(slot, bias, err)) return false;
+    if (!sampling_stage()) return true;   // (the head is the last stage's: only it samples; Metal's le_ is -1)
+    if (slot < 0 || (size_t) slot >= slot_bias_.size()) {
+        if (bias.empty()) return true;   // (nothing to clear on a slot init_slots did not make)
+        err = "logit_bias: no batch slot " + std::to_string(slot);
+        return false;
+    }
+    if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
+        err = "logit_bias: " + std::to_string(bias.size()) + " entries for a vocabulary of " + std::to_string(n_vocab_);
+        return false;
+    }
+    std::vector<float>& b = slot_bias_[(size_t) slot];
+    if (b.empty() && bias.empty()) return true;   // the common case: no bias before, none now - nothing moves
+    b = bias;
+    ++slot_bias_gen_[(size_t) slot];
+    if ((size_t) slot < slot_bias_rows_n_) slot_bias_rows_[(size_t) slot].store(0, std::memory_order_relaxed);   // (CUDA: sample_rows uploads the new one before the slot's next row is drawn)
+    return true;
+}
+
+uint64_t Verifier::slot_bias_rows(int slot) const {
+    if (next_ && !sampling_stage()) return next_->slot_bias_rows(slot);
+    return slot >= 0 && (size_t) slot < slot_bias_rows_n_ ? slot_bias_rows_[(size_t) slot].load(std::memory_order_relaxed) : 0;
+}
+
+const std::vector<float>& Verifier::slot_logit_bias(int slot) const {
+    if (next_ && !sampling_stage()) return next_->slot_logit_bias(slot);
+    static const std::vector<float> none;
+    return slot >= 0 && (size_t) slot < slot_bias_.size() ? slot_bias_[(size_t) slot] : none;
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -4412,6 +4448,16 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return false;
         }
     }
+    // batch-logit-bias: one bias per slot, none until set_slot_logit_bias (sized here, never resized while windows run)
+    for (float* p : slot_bias_dev_)
+        if (p) cudaFree(p);
+    slot_bias_.assign(slots.size(), {});
+    slot_bias_gen_.assign(slots.size(), 0);
+    slot_bias_dev_gen_.assign(slots.size(), 0);
+    slot_bias_dev_.assign(slots.size(), nullptr);
+    slot_bias_rows_.reset(new std::atomic<uint64_t>[slots.size()]);
+    slot_bias_rows_n_ = slots.size();
+    for (size_t i = 0; i < slots.size(); ++i) slot_bias_rows_[i].store(0, std::memory_order_relaxed);
 #if defined(SAGUARO_GPU_METAL)
     // the window keeps a slot per session (its own K/V and running state): no device staging here
     slots_ = slots;
@@ -4960,18 +5006,117 @@ void Verifier::note_never_rang(int64_t layer, cudaError_t q) const {
                  q == cudaSuccess ? "graph finished" : cudaGetErrorString(q));
 }
 
+// batch-logit-bias: a biased slot's rows are drawn here too, greedy ones included - the graph's argmax is the unbiased
+// row's, so a biased greedy row takes sample_tokens' greedy kernel with the bias (the argmax of logits + bias, the
+// solo path's pick: sampler_greedy_kernel adds p.logit_bias before the penalties).  On the DEVICE, not the host: the
+// logits are already there, and the bias goes up once per request (n_vocab floats, uploaded here on the window's
+// thread after the window - never under a capture - when set_slot_logit_bias changed it), so a row costs one argmax
+// kernel; the host would copy the whole row down for every token (~1 MB at 248K) and scan it on one core.  When the
+// device copy cannot be made (no memory) the row is picked on the host from that copy instead - slower, never refused.
+// A row whose slot has no bias takes exactly the path it took before (byte-identical: tests/core/slot_bias_test).
+//
+// cuda-batch-penalties: a slot's row also counts the window the Mac fix gave Metal's batch slots (metal_sample_rows):
+// the slot's tokens (set_slot_history), then its rows of this window up to t (penalty_rows' rule), capped at 4096
+// (kPenaltyWindowCap, the solo window's cap) - the same window the solo sample_tokens counts.  The row is uploaded to
+// a lazily allocated 16 KiB device buffer (b_hist_d_, freed in ~Verifier) and handed to sample_tokens as its history,
+// so the greedy+penalty row takes sampler_greedy_kernel's penalised argmax and the sampled row the split/one-block
+// sampler with the window.  A greedy request without penalties keeps the graph's pick and runs nothing extra
+// (byte-identical, as before); a sampled request without a window keeps penalty_last_n = 0 and the same nullptr
+// history it had.  Allocation or copy failure returns false with the engine's err (D-054: no crash from a sampling
+// failure).
 bool Verifier::sample_rows(int S, std::string& err) {
+    constexpr int kPenaltyWindowCap = 4096;
     bool any = false;
+    std::vector<int32_t> hrow;
+    std::vector<int> host_rows;   // rows whose bias could not go to the device: picked on the host after the sync
+    std::vector<std::pair<int, std::vector<int32_t>>> host_win;   // ... with their penalty windows (empty: no window)
     for (int t = 0; t < S; ++t) {
-        strata::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
-        if (strata::kernels::sampler_greedy_request(sp)) continue;   // #9485: NaN/tiny temperature too - the greedy pick is the graph's
+        const int b = last_rows_[t];
+        strata::kernels::SamplerParams sp = slot_sp_[(size_t) b];
+        const bool biased = (size_t) b < slot_bias_.size() && !slot_bias_[(size_t) b].empty();
+        sp.logit_bias = nullptr;
+        const auto hs = (size_t) b < slot_hist_.size() ? slot_hist_[(size_t) b]
+                                                       : std::pair<const int32_t*, int64_t>{nullptr, 0};
+        const int h = std::min(sp.penalty_last_n, kPenaltyWindowCap);
+        const bool pen = h > 0 && hs.first != nullptr;
+        // #9485: NaN/tiny temperature is greedy too - a greedy row without penalties or bias keeps the graph's pick
+        if (!strata::kernels::host_sampler::slot_row_redraw(sp, pen, biased)) continue;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
-        sp.penalty_last_n = 0;
-        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, nullptr, 0, sp,
-                                       m_out_ + t, cs_);
+        if (pen) {
+            int first = t;
+            while (first > 0 && last_rows_[first - 1] == b) --first;
+            const int n_win = t - first + 1;   // the slot's rows of this window up to t
+            hrow.resize((size_t) h);
+            std::vector<int32_t> all((size_t) n_win * (size_t) h);
+            strata::kernels::penalty_rows(hs.first, hs.second, last_tokens_ + first, n_win, h, all.data());
+            std::copy(all.end() - h, all.end(), hrow.begin());
+            if (b_hist_d_ == nullptr &&
+                strata::mem_route::routed_cudaMalloc((int32_t**) &b_hist_d_,
+                                                     (size_t) kPenaltyWindowCap * sizeof(int32_t)) != cudaSuccess) {
+                err = "verify batch: the penalty window allocation failed";
+                return false;
+            }
+            if (cudaMemcpyAsync(b_hist_d_, hrow.data(), (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) !=
+                cudaSuccess) {
+                err = "verify batch: the penalty window copy failed";
+                return false;
+            }
+            sp.penalty_last_n = h;
+        } else {
+            sp.penalty_last_n = 0;
+        }
+        if (biased) {
+            float*& dev = slot_bias_dev_[(size_t) b];
+            if (slot_bias_dev_gen_[(size_t) b] != slot_bias_gen_[(size_t) b] || dev == nullptr) {
+                const size_t bytes = slot_bias_[(size_t) b].size() * sizeof(float);
+                if ((dev != nullptr || strata::mem_route::routed_cudaMalloc((void**) &dev, bytes) == cudaSuccess) &&
+                    cudaMemcpyAsync(dev, slot_bias_[(size_t) b].data(), bytes, cudaMemcpyHostToDevice, cs_) == cudaSuccess) {
+                    slot_bias_dev_gen_[(size_t) b] = slot_bias_gen_[(size_t) b];
+                } else {
+                    (void) cudaGetLastError();   // (the failed call's error is not the next kernel's)
+                    if (dev != nullptr && slot_bias_dev_gen_[(size_t) b] != slot_bias_gen_[(size_t) b]) {
+                        cudaFree(dev);   // a stale copy is never read
+                        dev = nullptr;
+                    }
+                }
+            }
+            if (dev == nullptr) {
+                host_rows.push_back(t);
+                host_win.emplace_back(t, pen ? hrow : std::vector<int32_t>{});
+                continue;
+            }
+            sp.logit_bias = dev;
+            slot_bias_rows_[(size_t) b].fetch_add(1, std::memory_order_relaxed);
+        }
+        strata::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+                                       pen ? b_hist_d_ : nullptr, pen ? h : 0, sp, m_out_ + t, cs_);
         any = true;
     }
-    if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+    if ((any || !host_rows.empty()) && cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "verify batch: the row sampling failed";
+        return false;
+    }
+    if (!host_rows.empty()) {
+        static thread_local strata::kernels::host_sampler::RowSampler rs;
+        std::vector<float> row((size_t) n_vocab_);
+        for (size_t i = 0; i < host_rows.size(); ++i) {
+            const int t = host_rows[i];
+            const int b = last_rows_[t];
+            strata::kernels::SamplerParams sp = slot_sp_[(size_t) b];
+            sp.logit_bias = nullptr;
+            sp.counter = (uint64_t) last_pos_b_[t];
+            const std::vector<int32_t>& win = host_win[i].second;
+            sp.penalty_last_n = (int) win.size();
+            if (cudaMemcpy(row.data(), head_logits_ + (size_t) t * (size_t) n_vocab_, row.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = "verify batch: a biased row's logits could not be read";
+                return false;
+            }
+            ((volatile int32_t*) h_out_)[t] = rs.pick(row.data(), (int) n_vocab_, win.empty() ? nullptr : win.data(),
+                                                      (int) win.size(), slot_bias_[(size_t) b].data(), sp, 0);
+            slot_bias_rows_[(size_t) b].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     return true;
 }
 
@@ -5009,10 +5154,11 @@ bool Verifier::metal_sample(int T, int64_t pos0, int32_t* out, std::string& err)
 }
 
 // sample_rows on Metal, run inside batch_launch_rows (the window has run): a sampled slot's row draws Philox(seed,
-// its position), as on CUDA.  Unlike CUDA's sample_rows (penalty_last_n = 0), a slot's penalties apply here when the
-// engine handed over its history (set_slot_history): row t's window is the slot's tokens, then its rows of this
+// its position), as on CUDA.  A slot's penalties apply here when the engine handed over its history
+// (set_slot_history), as on CUDA's sample_rows: row t's window is the slot's tokens, then its rows of this
 // window up to t (penalty_rows' rule), so the loop guard's short repetition penalty takes effect on a batch slot.
-// A greedy slot without penalties keeps the window's pick.
+// A slot's logit_bias (set_slot_logit_bias, batch-logit-bias) is RowSampler::pick's bias argument: added before the
+// penalties, as CUDA's kernels add it.  A greedy slot without penalties or bias keeps the window's pick.
 bool Verifier::metal_sample_rows(int S, const int* rows, const int32_t* tokens, const int64_t* pos, std::string& err) {
     constexpr int kPenaltyWindowCap = 4096;   // (generate.cpp's: the most a solo window counts)
     auto& rs = metal_row_sampler();
@@ -5023,12 +5169,17 @@ bool Verifier::metal_sample_rows(int S, const int* rows, const int32_t* tokens, 
         if (t == 0 || rows[t - 1] != b) first = t;
         if (b < 0 || (size_t) b >= slot_sp_.size()) continue;
         strata::kernels::SamplerParams sp = slot_sp_[(size_t) b];
-        sp.logit_bias = nullptr;   // (a batch slot takes no logit_bias: the engine refuses it there)
+        sp.logit_bias = nullptr;   // (RowSampler::pick takes the bias as its own argument, the host copy)
+        // batch-logit-bias: the slot's request's bias (dense, -inf a ban), added before the penalties as on CUDA
+        const float* bias = (size_t) b < slot_bias_.size() && !slot_bias_[(size_t) b].empty() ? slot_bias_[(size_t) b].data()
+                                                                                             : nullptr;
         const auto hs = (size_t) b < slot_hist_.size() ? slot_hist_[(size_t) b] : std::pair<const int32_t*, int64_t>{nullptr, 0};
         const int h = std::min(sp.penalty_last_n, kPenaltyWindowCap);
         const bool pen = h > 0 && hs.first != nullptr;
         if (!pen) sp.penalty_last_n = 0;
-        if (strata::kernels::sampler_greedy_request(sp) && !pen) continue;   // the window's argmax is the pick
+        // the window's argmax is the pick - an unbiased one's only: a bias moves the argmax, so a biased greedy row is
+        // picked again here (and b_out_, which the MTP verdict reads, holds the biased pick)
+        if (!strata::kernels::host_sampler::slot_row_redraw(sp, pen, bias != nullptr)) continue;
         const float* row = strata::metal_engine::window_logits_row(metal_, t);
         if (row == nullptr) { err = "verify batch: the Metal window has no head logits for row " + std::to_string(t); return false; }
         if (pen) {
@@ -5039,7 +5190,8 @@ bool Verifier::metal_sample_rows(int S, const int* rows, const int32_t* tokens, 
             std::copy(all.end() - h, all.end(), hrow.begin());
         }
         sp.counter = (uint64_t) pos[t];
-        b_out_[t] = rs.pick(row, (int) n_vocab_, pen ? hrow.data() : nullptr, pen ? h : 0, nullptr, sp, 0);
+        b_out_[t] = rs.pick(row, (int) n_vocab_, pen ? hrow.data() : nullptr, pen ? h : 0, bias, sp, 0);
+        if (bias != nullptr) slot_bias_rows_[(size_t) b].fetch_add(1, std::memory_order_relaxed);
     }
     for (auto& x : slot_hist_) x = {nullptr, 0};   // (valid through this call only)
     return true;

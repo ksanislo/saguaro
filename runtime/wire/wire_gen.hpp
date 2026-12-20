@@ -24,7 +24,7 @@ namespace saguaro::wire {
 /// The schema's protocol version and content hash (sha256 of wire/schema.toml): both sides check them
 /// at the handshake; a mismatch stops the load with both values (ERR-12).
 inline constexpr int proto = 3;
-inline constexpr const char* schema_hash = "sha256:9085e654479d773e7901acf3ee0ddccbfaa0d6f924d730b13f577efc23c11c6d";
+inline constexpr const char* schema_hash = "sha256:d467eb62efce5e32be820a809d54be68743fe0a5a54efdeb0782e9e4c244cf66";
 inline constexpr const char* schema_name = "saguaro-wire";
 
 /// The largest frame the decoders accept (a length over it, or a frame shorter than its length, fails).
@@ -131,7 +131,7 @@ struct Geni {
     static constexpr const char* msg_name = "geni";
 };
 
-/// A request admitted into a batch slot: its prompt is read and decoded in that slot.  The engine places it (SCHED-3, D-003 - the server sends the tokens, the rank and the conversation hint and never picks a row): the engine-placed form of the line drops <slot>, the engine chooses the row and reports the placement on BPLACE (kind 74).  A line that names the slot is the old form's, and the engine honours it (tools/qwen4/restore_check.py and tools/test_bench.py send it directly).  conv/gt: the identity fields, as for gen (LIFE-I5).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5.
+/// A request admitted into a batch slot: its prompt is read and decoded in that slot.  The engine places it (SCHED-3, D-003 - the server sends the tokens, the rank and the conversation hint and never picks a row): the engine-placed form of the line drops <slot>, the engine chooses the row and reports the placement on BPLACE (kind 74).  A line that names the slot is the old form's, and the engine honours it (tools/qwen4/restore_check.py and tools/test_bench.py send it directly).  conv/gt: the identity fields, as for gen (LIFE-I5).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5.  logit_bias (batch-logit-bias): the request's token biases ride the k=v table as `logit_bias=<id>:<bias>,<id>:<bias>,...` - ids decimal and ascending, each bias -100..100 printed %.9g (serve/logit_bias.py engine_key, server.py sampling_keys' bias_key), -100 a ban (the engine's -inf, strata/core/logit_bias.hpp); absent = no bias.  The slot applies it before the penalties and the temperature, a greedy row taking the biased argmax.  Up to one entry per vocabulary id (the slot keeps the bias dense, so the count costs nothing at sampling time; a 100K-entry ban is ~1.1 MB of line, carried whole - no line cap on either side): a list longer than the vocabulary, an id outside it, a duplicate or a bad value refuses the line (BQ <slot> 0, then ERR logit_bias: <reason>; the server refuses the same first, a 400) - never truncated.
 /// Today's line:  BGEN <max_new> [k=v ...] <id,id,...>  (qfn_engine.py:2574/2584; generate.cpp:20985's BGEN parse, 20932's conv_place: the engine-placed form names no slot - the engine places the row and reports it on BPLACE (20923).  The optional sampling keys, conv=/gt= among them, sit between max_new and the ids.  A line that names the slot is the old form's, and the engine honours it)
 struct Bgen {
     std::optional<int32_t> slot;
@@ -145,7 +145,7 @@ struct Bgen {
     static constexpr const char* msg_name = "bgen";
 };
 
-/// A picture request admitted into a batch slot.  As for bgen: the engine places it (the engine-placed form drops <slot>, the placement is reported on BPLACE; the old form's pinned slot is honoured), and conv/gt are the identity fields (LIFE-I5).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5.
+/// A picture request admitted into a batch slot.  As for bgen: the engine places it (the engine-placed form drops <slot>, the placement is reported on BPLACE; the old form's pinned slot is honoured), and conv/gt are the identity fields (LIFE-I5).  rank = the request's rank 0-9 (P5 item 4, SCHED-4): in the text line it rides the k=v table as `rank=N`; absent = the default 5.  logit_bias: as for bgen (`logit_bias=<id>:<bias>,...`, up to one entry per vocabulary id).
 /// Today's line:  BGENI <max_new> [k=v ...] <embeddings file> <id,id,...>  (qfn_engine.py:2574; as for bgen: the engine-placed form names no slot, the engine places it and reports the row on BPLACE)
 struct Bgeni {
     std::optional<int32_t> slot;

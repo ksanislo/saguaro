@@ -35,6 +35,8 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <memory>
+#include "strata/core/logit_bias.hpp"   // slot_bias_stage (batch-logit-bias)
 #include <chrono>
 #include <functional>
 #include <map>
@@ -322,25 +324,40 @@ public:
     /// Serves the layers of the external window in flight that have rung, with no CUDA call: 1 when none is in flight
     /// or every layer is served, 0 while one is still to ring, -1 on a failure (the launching thread reports it).
     int serve_external(PoolMultiFn pool, void* user);
-    /// A slot's sampling (temperature / top_p / top_k / min_p / seed; penalties are not applied in CUDA batch windows -
-    /// Metal applies them from set_slot_history):
+    /// A slot's sampling (temperature / top_p / top_k / min_p / seed; the penalties count over set_slot_history's
+    /// window on every backend):
     /// its row is drawn again on the last stage with Philox(seed, position), as a solo window draws it.  Greedy by
     /// default.  Set on the first stage, it reaches the last.
     void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
     }
-#if defined(SAGUARO_GPU_METAL)
-    /// Metal: a slot's history for its next batch window's penalties (`ids`: the tokens its sessions hold - the prompt,
-    /// then every token a window fed - most recent last; the window's own rows follow it).  Read by the host
-    /// sampler during batch_launch_rows only (the pointer must stay valid through that call; it is dropped there).
-    /// On CUDA a batch slot's penalties are not applied (sample_rows), so there is no CUDA side.
+    /// batch-logit-bias: a slot's request's logit_bias - `bias` dense over the vocabulary (n_vocab floats, -inf a ban:
+    /// strata/core/logit_bias.hpp's parse_logit_bias), empty for none.  Set at every admission beside
+    /// set_slot_sampling (an empty one clears the slot's last request's bias).  Kept on the last stage only (its head
+    /// samples): the host copy, and on CUDA a device copy uploaded by sample_rows on the window's own thread, after
+    /// the window (never under a capture).  A slot with no bias samples exactly as before (byte-identical picks).
+    /// False: the size is not the vocabulary's (`err`).  Set on the first stage, it reaches the last.
+    bool set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err);
+    /// The slot's bias as the sampling stage holds it (empty: none) - for the tests and the trace.
+    const std::vector<float>& slot_logit_bias(int slot) const;
+    /// The rows of the slot's current request picked WITH its bias so far (reset by set_slot_logit_bias): a biased
+    /// request that ends with none was answered by a path that cannot apply it - said at the slot's end (generate.cpp).
+    uint64_t slot_bias_rows(int slot) const;
+    /// The stage whose head samples: the last of a layer split, or the only one (le_ -1 = "to the last layer" - the
+    /// Metal window and a single-GPU stage before init fills it in; live test 1: last_stage() read -1 as "not last" on
+    /// Metal, so set_slot_logit_bias kept nothing there and every slot answered unbiased).
+    bool sampling_stage() const { return g_ != nullptr && strata::core::slot_bias_stage(le_, g_->n_layers); }
+    /// A slot's history for its next batch window's penalties (`ids`: the tokens its sessions hold - the prompt,
+    /// then every token a window fed - most recent last; the window's own rows follow it).  Metal reads it in
+    /// batch_launch_rows' host sampling (the pointer must stay valid through that call; it is dropped there);
+    /// CUDA/HIP reads it in sample_rows once the window's last stage is served (the pointer must stay valid until
+    /// then - the slot's ids change only once its window's verdict is processed).
     void set_slot_history(int slot, const int32_t* ids, int64_t n) {
         if (slot < 0) return;
         if ((size_t) slot >= slot_hist_.size()) slot_hist_.resize((size_t) slot + 1, {nullptr, 0});
         slot_hist_[(size_t) slot] = {ids, n};
     }
-#endif
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
@@ -558,6 +575,13 @@ private:
     int check_external(const std::function<cudaError_t()>& query, std::string& err);
     int32_t b_out_[8] = {};
     std::vector<strata::kernels::SamplerParams> slot_sp_;
+    /// batch-logit-bias (set_slot_logit_bias): per slot, the dense host bias (empty: none), its generation (bumped at
+    /// every set) and, on CUDA, the device copy and the generation it holds (sample_rows uploads when they differ)
+    std::vector<std::vector<float>> slot_bias_;
+    std::vector<uint32_t> slot_bias_gen_, slot_bias_dev_gen_;
+    std::vector<float*> slot_bias_dev_;
+    std::unique_ptr<std::atomic<uint64_t>[]> slot_bias_rows_;   ///< slot_bias_rows (one per slot, init_slots)
+    size_t slot_bias_rows_n_ = 0;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
@@ -653,13 +677,14 @@ private:
     bool head_sampling_ = true;          ///< set_head_sampling
 #if defined(SAGUARO_GPU_METAL)
     void* metal_ = nullptr;              ///< the Metal decode window (metal/src/engine/window.cpp): init/run/commit go there
-    std::vector<std::pair<const int32_t*, int64_t>> slot_hist_;   ///< set_slot_history (batch_launch_rows' penalties)
     /// The Metal window picks greedily on the GPU; a sampled, penalised or biased request's rows are picked again
     /// here on the host from the window's head logits (include/strata/kernels/host_sampler.hpp: sample_tokens'
     /// semantics) - solo: run(), batch: batch_launch_rows()
     bool metal_sample(int T, int64_t pos0, int32_t* out, std::string& err);
     bool metal_sample_rows(int S, const int* rows, const int32_t* tokens, const int64_t* pos, std::string& err);
 #endif
+    std::vector<std::pair<const int32_t*, int64_t>> slot_hist_;   ///< set_slot_history (batch windows' penalties)
+    int32_t* b_hist_d_ = nullptr;        ///< device: one batch slot's penalty window row (sample_rows)
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)

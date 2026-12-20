@@ -106,13 +106,32 @@ def engine_key(value):
     return entry[1]
 
 
+# batch-logit-bias (Ken 12-19, "support them"): a batch slot applies its request's bias on every backend (the engine's
+# BGEN parse, strata/core/logit_bias.hpp parse_slot_logit_bias; CUDA/HIP sample_rows, Metal metal_sample_rows).  The
+# slot keeps the bias dense (one float per vocabulary id), so its cost does not grow with the count: a slot takes up to
+# one entry per id of the vocabulary - a standing ban of a whole script (100K ids and more) included.  Only a list
+# longer than the vocabulary is refused by its count (it must repeat an id or name one outside the vocabulary - the
+# normalization refuses those first anyway), never truncated.  The engine counts against its vocabulary the same way;
+# the two move together (serve/test_batch_logit_bias.py pins them).
+
+
+def slot_bias_error(n, vocab_size):
+    """The refusal of a batch slot's logit_bias of `n` entries over a vocabulary of `vocab_size` (None: unknown - no
+    count bound), or None when the slot takes it."""
+    if vocab_size and n > vocab_size:
+        return (f"logit_bias: {n} entries for a vocabulary of {vocab_size} - at most one per token id (the request is "
+                "refused, not truncated)")
+    return None
+
+
 def validate_request(req, engine, vocab_size):
-    """Fail closed for old engines, unsupported backends and continuous batching."""
+    """Fail closed for old engines (INFO without logit_bias=1); a batch slot takes the bias, up to one entry per id."""
     normalized = normalize(req.get("logit_bias"), vocab_size)
     if normalized:
         if getattr(engine, "info", {}).get("logit_bias") != 1:
-            raise ValueError("logit_bias: this engine does not support token biases; use a supporting CUDA/HIP build")
+            raise ValueError("logit_bias: this engine does not support token biases; update Saguaro (./saguaro.sh --setup)")
         if getattr(engine, "batch", 0):
-            raise ValueError("logit_bias: continuous batching is not supported; the engine answers in batch slots, "
-                             "which do not take token biases")
+            why = slot_bias_error(len(normalized), vocab_size)
+            if why:
+                raise ValueError(why)
     return normalized

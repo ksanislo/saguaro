@@ -111,6 +111,12 @@ add_executable(host_sampler_test ${SAGUARO_ROOT}/tests/core/host_sampler_test.cp
 target_include_directories(host_sampler_test PRIVATE ${SAGUARO_ROOT}/include
                            ${SAGUARO_ROOT}/../../runtime/sample/include)
 add_test(NAME host_sampler_test COMMAND host_sampler_test)
+# batch-logit-bias: a batch slot's logit_bias (the slot key's bound and ids, the redraw decision, the bias's order;
+# CPU, header-only) - metal_sample_rows applies it through the same RowSampler
+add_executable(slot_logit_bias_test ${SAGUARO_ROOT}/tests/core/slot_logit_bias_test.cpp)
+target_include_directories(slot_logit_bias_test PRIVATE ${SAGUARO_ROOT}/include
+                           ${SAGUARO_ROOT}/../../runtime/sample/include)
+add_test(NAME slot_logit_bias_test COMMAND slot_logit_bias_test)
 
 # The engine: ggml (the native expert formats' type traits and ggml-cpu) from a llama.cpp checkout at the commit the
 # PC build pins (CMakeLists.txt: 3cf03257).
