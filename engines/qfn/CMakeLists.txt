@@ -1396,7 +1396,16 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # twelve functions are header-inline templates (the state carries generate.cpp's main()-local BSlot/PfPart by
   # template parameter - REPORT-p4-unit-15.md section 2), so the .cpp is the library's seat: it includes the
   # header and the strata target instantiates the templates.
-  add_library(strata_serve STATIC src/serve/admission_parse.cpp)
+  # P4 item 1's sixteenth unit (PLAN-p4-unit-16; the map's R72 - serve/'s read-beat): the fast lane (fl_take +
+  # its nested pre), the three SAGUARO_BATCH_READS_DECODE_* figures and the decode-turn gate moved out of
+  # generate.cpp's main() (strata/serve/read_beat.hpp, with the explicit ReadBeatState the moved lambdas'
+  # captures became) - the map's C7: the second file on unit 15's seat, keep-both.  Same gate and same reason
+  # (the header reaches <cuda_runtime.h> through admission_parse.hpp's prefill.hpp -> session.hpp chain, and
+  # through ../conv/checkpoint.hpp); fl_take is a header-inline template too (the state carries generate.cpp's
+  # main()-local BSlot/PfPart/TurnHold by template parameter), so read_beat.cpp is the library's second seat:
+  # it holds the unit's env reads (the map's C5 - the .cpp under src/, never the include/ header) + the gate's
+  # definition, and the strata target instantiates the templates.
+  add_library(strata_serve STATIC src/serve/admission_parse.cpp src/serve/read_beat.cpp)
   target_include_directories(strata_serve PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_serve PUBLIC strata_prefill)
 
