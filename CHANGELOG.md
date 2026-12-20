@@ -28,6 +28,7 @@ on every host, not release candidates.
 - Mac: the load report says "GPU" and "unified memory" instead of "CUDA0" and "VRAM". The plan's "guaranteed at load" sentence gives way to the Metal engine's own context check, so the two no longer contradict each other.
 - Mac setup: a wired-memory limit that reads 0 (macOS's default) is treated as unset, so `--setup --model ik2` is no longer refused without `--ram-budget-gib`. Setup also finds a model already in the models folder under its own name (for example `Inkling-2-Mini-UD-Q4_K_XL`, or a Qwen4 quant laid out flat) and reads it there instead of offering the download again.
 - The release gate's restart-saves step reads 1.4's prompt-reuse line, so it no longer prints "?".
+- A batch slot whose context grows no longer prints the memory-shortfall refusal wording ("no RAM is left to pin its context", "no VRAM is left for its context", "the slot budget has no room to grow") when the cards' tables are exhausted: the slot waits - one BWAIT line, once per wait - and is retried at the next settle. A memory shortfall is a wait or a pause, nothing else; the request path's bounded refusal is unchanged.
 
 **Fixed since beta.8**
 - An update no longer stops on a config whose full context is larger than the machine's RAM while every card holds its share: it warns with the numbers (what is short and the context the machine holds) and goes on, as the load does.
