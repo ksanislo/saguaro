@@ -152,7 +152,10 @@ def _wrap(host: str, a, kind: str) -> str:
     if kind == "claim" or host == "mac":
         return claim + restore
     return (claim + restore + RG._hold_block(host, a) + RG._stop_block(host, a)
-            + (RG._paul_recheck() if host == "paul" else "") + RG._vram_block(host))
+            + (RG._paul_recheck() if host == "paul" else "")
+            # mangonel: llama-swap's cmdStop unlocks the clocks when production unloads - lock them again
+            + ('sudo -n llm-gpu-clocks lock >/dev/null 2>&1 || true\n' if host == "mangonel" else "")
+            + RG._vram_block(host))
 
 
 def _measured_dump(gate: str, host: str) -> str:
