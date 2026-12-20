@@ -8452,7 +8452,9 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     default: --bench-parallel off skips it) rounds of 1, 2 and 4 different 2K prompts sent together within the
     config's places, ref/parallel.py's method; medians with min-max, what drafting chose, the wall time of each phase
     and one result line (saguaro-bench-results.txt).  --compare: the same on this build and another, alternated,
-    exactness first (several-at-once rounds are not part of an A/B).  Writes saguaro-bench.txt (--report includes it).
+    exactness first (the several-at-once rounds ride along too when the config has >= 2 places and
+    --bench-parallel is on - PLAN-g3-compare-parallel, issue #30 - and are skipped otherwise, as before).
+    Writes saguaro-bench.txt (--report includes it).
     smoke (--bench-smoke): two short answers and no 2K / 8K prompts - does the model load and answer (the saved
     answers and the nightly check use it for a model too large for its box); no result line, never a speed number.
     anyway (--bench-anyway): the run goes on whatever the machine holds - the quiet check's findings are said and
@@ -8522,6 +8524,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
         ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else 32768
         fmt = bench_chat(setup_family(cfg), tp)    # (each family's own chat format, thinking off - #416, #549)
         chats = [tok.encode(fmt(q), parse_special=True) for q in BENCH_TOPICS]
+        cfg_places = MB.parallel_places(cfg)     # (the config's places: the several-at-once rounds' ceiling)
         par_plan = None
         if smoke:                                # (the last topic warms up, the first ones are the answers)
             prompts, warm, chats = {}, chats[-1], chats[:MB.SMOKE_ANSWERS]
@@ -8529,6 +8532,11 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             doc = tok.encode(bench_prompt_text(text_ref))
             prompts, warm = MB.plan_prompts(doc, ctx)
             if parallel and not compare:         # (the several-at-once rounds: same session, the engine still warm)
+                par_plan = MB.plan_parallel(doc, ctx)
+            elif parallel and compare and cfg_places >= 2:
+                # (PLAN-g3-compare-parallel, issue #30: the A/B measures the several-at-once rounds too - the
+                #  per-row decode slowdown it reports grows with the rows, and the gate's --compare ran none of
+                #  them.  The config's places decide: under 2 there is no second conversation to measure.)
                 par_plan = MB.plan_parallel(doc, ctx)
             elif not compare:                    # (off: said on the console only - the bench file keeps its old bytes)
                 say("  several at once: skipped (--bench-parallel off)")
@@ -8584,7 +8592,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                 records = []
         else:
             lines, records, runs = bench_compare(cfg, cfg_path, compare, rounds, start, chats, prompts, warm,
-                                                 base, version, ctx, args, gpu_text, t_quiet, t_all, SV, tok=tok)
+                                                 base, version, ctx, args, gpu_text, t_quiet, t_all, SV, tok=tok,
+                                                 par_plan=par_plan, cfg_places=cfg_places)
         if tokens_file:                          # (--bench-tokens: every request's greedy tokens, for saved answers)
             first = runs["this"][0]["tokens"]
             for k, v in MB.choice_files(ROOT, cfg).items():   # (a first start's measurements: part of the state too)
@@ -8675,10 +8684,13 @@ def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_qui
 
 
 def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base, version, ctx, args, gpu_text,
-                  t_quiet, t_all, SV, tok=None):
+                  t_quiet, t_all, SV, tok=None, par_plan=None, cfg_places=1):
     """--bench --compare: this build and another on the same model files, config and learned files, alternated
     (this, other | other, this | ...: MB.round_order), each round one engine session per build, every session from
-    empty kept conversations (side_start's throwaway folders); exactness first, then the medians."""
+    empty kept conversations (side_start's throwaway folders); exactness first, then the medians.  `par_plan`
+    (plan_parallel's plan) and `cfg_places`: the several-at-once rounds ride along in each session when a plan is
+    given (PLAN-g3-compare-parallel, issue #30) - the same round order, the same throwaway conversations - and are
+    skipped when it is None (--bench-parallel off, or the config has fewer than 2 places)."""
     other = MB.other_root(spec, ROOT, Path(cfg["exe"]), say, family_target(config_family(cfg)),
                           build_dir=bench_build_dir(cfg))
     ocfg = MB.map_cfg(cfg, ROOT, other)
@@ -8725,7 +8737,7 @@ def bench_compare(cfg, cfg_path, spec, rounds, start, chats, prompts, warm, base
                 learned.restore(other if side == "other" else None)
                 say(f"  round {r + 1} of {rounds}: {side} build")
                 runs[side].append(MB.run_session(side_start(side, f"r{r + 1}"), chats, prompts, warm,
-                                                 f"[{side}] ", say))
+                                                 f"[{side}] ", say, par=par_plan, cfg_places=cfg_places))
                 if r == 0 and side == "this":
                     learned = learned.adopt(cfg)  # (learned at a first start: kept, so no later round learns again)
     finally:
