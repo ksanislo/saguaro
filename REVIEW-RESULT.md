@@ -1,98 +1,97 @@
 MERGE-WITH-NITS
 
-# REVIEW-RESULT.md - int-gl0a: Muse Glimmer GL0 integration, first part, onto the 1.4 line
+# REVIEW-RESULT.md - gl0-q4k-dequant: the Q6_K dequantizer tools/glimmer/gguf.py's `run --ref` lacked
 
-Read-only review of `git diff 15f9eb396..HEAD` (50 files, +10157/-18; the +202 line report included) against
-PLAN-int-gl0a.md and REPORT-int-gl0a.md. The integration merges the nine GL0 job branches onto the q1-int-14n tip,
-drops the task papers per the plan's rule, and keeps the Q15 layout. Every plan-named check was re-run first-hand by
-this reviewer (CUDA sm_75 ninja build, all 18 glimmer ctest modules one at a time, the plan's exact HIP syntax check
-command, check_non_linux, check_env_ban, the five gen_* --check, the tools/glimmer suite) - all green, CPU-only or
-compile-only; no GPU binary, engine or nvidia-smi run. Verdict MERGE-WITH-NITS: no correctness bug, no required item
-unmet, the nits below are informational / pre-existing / manager-flagged follow-ups.
+Read-only review of `git diff b8ef817d3e6511416a8c0dd64de1d6773b633be3..HEAD` (3 commits: 79114ee6c q6_k_decode +
+decode wiring, c7909c973 the test module + the committed fixture blob, 0338a9c69 the report; 5 files, +461/-3)
+against PLAN-gl0-q4k-dequant.md and REPORT-gl0-q4k-dequant.md. Verdict MERGE-WITH-NITS: no correctness bug, every
+plan requirement clause done (table below), the nits are a report miscount and a pre-existing newline. The plan's
+premise was stale in the coder's favour - Q4_K (gl0-1b, 48373fcae) and Q8_0 were already in and wired into
+decode(); the one named K-quant sibling missing was Q6_K, and that is what this branch adds and proves.
 
-## Checks re-run first-hand (this reviewer, this worktree)
+## Checks re-run first-hand (this reviewer, this worktree, CPU only)
 
-- **CUDA sm_75 ninja** - fresh configure scratch/review-build-cuda (cmake 3.31, Ninja, -DMAYA_ENABLE_CUDA=ON
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75 -DMAYA_BUILD_TESTS=ON):
-  817/817 targets, rc 0, zero errors. All five glimmer .cu sources compiled (maya_kernels' glimmer_attn.cu +
-  glimmer_linear.cu objects present; glimmer_kernels' glm_attn.cu.o, glimmer_head's head.cu.o, glimmer_tp's
-  glm_tp.cu.o linked), every glimmer test and both parity tests linked. Compile + link only; no binary run.
-  (The report's "123/123" is the coder's pre-existing build dir's count; a fresh full build is a superset - green.)
-- **CPU ctest, all glimmer modules, one at a time** (fresh scratch/review-build-cpu, 417/417 rc 0): 18/18 pass -
-  glimmer_fixtures, glimmer_ref_test (246 checks 0 failed; head 1.18e-07 / embd 7.05e-08 / q 1.34e-07 - the report's
-  figures exactly), glimmer_loader_test, glimmer_loader_py, glm_attn_ref_test, glm_kv_fmt_test, glm_ring_test,
-  glm_rows_test, glm_fake_host_test, glimmer_linear_test, glimmer_linear_fixture_test, glimmer_linear_parity,
-  glimmer_head_test, glimmer_head_fixture_test (102 checks 0 failed; worst rel 1.51e-07 at the 1e-5 bar, q8_1
-  5.4e-03 at 0.1 - exact), glimmer_attn_parity, glm_tp_split_test, glm_tp_comm_test, glm_tp_layer_test.
-- **HIP syntax check, the plan's exact command** (tools/hip_syntax_check.py --rocm rocm-7.1-syntax --ggml
-  llama.cpp-3cf03257 --arch gfx1201 -j 16): rc 0 - src/ 106 of 106 and engines/qfn 82 of 82 clean for gfx1201, the
-  report's figures exactly. (The tool's glob covers src/ + engines/qfn, not models/glimmer - the known lineage gap;
-  the family .cu files are nvcc-verified in the CUDA build above, and the diff's -I models addition lets a named
-  family file be checked.)
-- **check_non_linux** (--ggml-dir the in-worktree build's ggml checkout): rc 0 - 642 kernel entry points declared,
-  564 called, all defined in every backend (CUDA, HIP, Metal); the designed pool.cpp skip stands.
-- **check_env_ban**: rc 0 - 3132 SAGUARO_* reads, all in the allowlist. The merges add no env read.
-- **gen_* --check, all five** (gen_env_switch_table, gen_kernel_registry, gen_region_map, gen_settings_doc,
-  gen_tuning_table): rc 0 - the generated files, including include/saguaro/config/kernel_registry_generated.hpp,
-  are generator-consistent after the merges; tools/test_kernel_registry.py OK.
-- **tools/glimmer suite, one module at a time**: test_grade OK (both arms of the 12-20 ruling); test_fixtures OK
-  (2 skipped by design - the two-run reproducibility checks need a CPU llama.cpp build under scratch/, the manager's
-  batch; the equality is enforced in code at goldens.py's real()); test_loader OK with --describe-bin (no skips, the
-  ctest condition); test_q4k_dequant skipped by design (the real slice + CPU llama.cpp build live outside this
-  worktree - the manager's real-slice batch; q4_k_decode's bit-equality to llama.cpp 3cf03257 was verified
-  first-hand by the gl0-1b job and re-verified by that job's reviewer 0662fe03b with a C ground truth on 4096
-  synthetic blocks).
+- **tools/glimmer/test_kquants_decode.py - 12/12 OK** (venv python 3.13.5 / numpy 2.5.3, TMPDIR=scratch so the
+  round-trip's temp GGUF stays in-worktree): the report's 12/12 reproduced - HandMade 6 + Differential 3 +
+  GgufRoundTrip 1 + FixtureBlob 2.
+- **Independent cross-check probe (scratch/rv_q6k_crosscheck.py, this reviewer)** - gguf.q6_k_decode vs the ds4
+  lineage's own requant_q6k.dequant_q6_k on the same bytes, bit for bit (uint32 views): (a) requant_q6k.
+  quantize_q6_k output of a 2048-value row (random, an all-zero block, a x100-amax block, 1e-30 tinies) -
+  round-trip max |x - dequant| 7.051, under the half-step (~7.1) of the x100 block's quantisation scale; (b) the
+  committed fixture's t_Q6_K random bytes (fp16 d may be Inf/NaN); (c) a hand 0xF0/0xFF block. ALL BIT-EQUAL.
+  The ds4 lineage is independent of the glimmer tools: its Q6_K bytes are "ggml's block_q6_K to the byte"
+  (tools/ds4/requant_q6k.py:11), pinned by tests/ds4_q6k_mmv_test and decoded on-card by src/ds4/ds4_q6k.cuh.
+- **Fixture determinism** - the test module's documented regeneration command reproduces
+  tests/fixtures/glimmer/tiny-kquants.gguf byte-identically (cmp against a scratch/ copy).
+- **The report's environment claims** - venv: python 3.13.5, numpy 2.5.3, `import gguf` -> ModuleNotFoundError:
+  the gguf-py deviation is real, and the plan's "or a fixture blob in tests/" branch is the only runnable one.
+- **HIP syntax check / CUDA build: N/A for this job, recorded so it is not silently dropped** - the plan names no
+  GPU work ("CPU only, no /opt/llm access") and the diff adds no HIP/CUDA source (5 files: gguf.py, goldens.py
+  docstring, one new test .py, one binary fixture, one .md); the job's worktree rule puts the toolchain paths
+  outside reach. Same ground 0662fe03b recorded for the gl0-1b dequant job; the plans that did name the check
+  (gl0-8, int-gl0a) had it run there.
+- Not re-run (not plan-named; the base's int-gl0a review ran the tools/glimmer suite green on this branch's
+  parent): test_fixtures (decodes F32/I32 only - test_fixtures.py:43-49), test_loader (Q6_K at the
+  loader/type-map level only, never via gguf.decode - test_loader.py:333-342), test_q4k_dequant (skips by
+  design; the real slice is the manager's). Grep confirms no other module decodes Q6_K, and nothing expects the
+  pre-branch raise.
+
+## Correctness - none found
+
+- **Block geometry** (tools/glimmer/gguf.py:283-288): ql[0:128] + qh[128:192] + 16 SIGNED int8 scales[192:208] +
+  fp16 d[208:210], 210 B/block - exactly third_party/ggml/ggml-common.h:362-368's block_q6_K (static_assert :368).
+- **The permutation** - the four quads of a 64-byte ql run at strides of 32 (low nibbles of ql[0:32] and
+  ql[32:64], then their high nibbles), one qh byte feeding bits 0-1/2-3/4-5/6-7 to the four quads, group p//16 on
+  scale p//16 (gguf.py:290-301): corroborated by five independent in-tree lineages, all agreeing:
+  1. tools/canonical_xcheck.py:422-467 to_s8_q6_K/from_s8_q6_K - the transcription quoting dequantize_row_q6_K
+     (L1939) (docstring :425-446); its vector code is identical to the new decoder's (same quads list, shifts,
+     landings, scales = d*sc leftmost, (code-32) as an integer). The tool's runtime reference for Q6_K is gguf-py
+     (canonical_xcheck.py:580-604), so agreement is not self-consistency.
+  2. tools/ds4/requant_q6k.py:133-150 _pack_q6_k - the quantizer side: element h*128+qt*32+l packs its low nibble
+     at ql[h*64+(qt&1)*32+l] bit 4*(qt>>1) and its top 2 bits at qh[h*32+l] bits 2*qt - the exact inverse of the
+     decoder's unpack (hand-verified; the probe's quantize->decode round-trip exercises it end to end).
+  3. src/ds4/ds4_q6k.cuh:135-147 q6k_values - the host dequant "as ggml's dequantize_row_q6_K computes them ...
+     d * scale first" (:133-134): same two 128-halves, same four quads landing at y[n+l]/[+32]/[+64]/[+96] on
+     sc[is+0/2/4/6], same (code-32), same multiply order.
+  4. engines/qfn/src/kernels/cpu/kq_avx2.cpp:84-95 + :180-194 - the ggml-cpu AVX2 port: k_shuffle_q6k repeats
+     each of the 16 scales 8 times ("one scale per 16 of the 256 values" = group p//16 -> scales[p//16]); the
+     q4h_0..3 masks are qh bits 0-1/2-3/4-5/6-7 OR-ed into the four 32-code quads of each 128-half.
+  5. tools/glimmer/test_kquants_decode.py:92-118 ref_q6_k - the scalar transcription the differential tests hold
+     the decoder against; bit-equal on 40 random + 20 structured blocks per type, tail truncation, and the
+     fixture (the test run above).
+- **Arithmetic** - v = fl32(code-32) is exact (codes 0..63 -> -32..31; gguf.py:300); scales = fl32(d)*fl32(sc) is
+  the leftmost multiply (gguf.py:286) with one final f32 multiply (gguf.py:301) - the C's left-associated
+  d * sc * (code-32) (canonical_xcheck.py:444-446; ds4_q6k.cuh:133-134); int8 scales read signed so a negative
+  scale is a sign flip (gguf.py:285; the probe's -128 scale and the hand test's -1 case); fp16 d via the same
+  native-LE view as the pre-existing q4_k_decode/q8_0_decode (gguf.py:256-257, 244).
+- **Tail** - reshape(-1)[:n] (gguf.py:301); test_truncation covers n=200 (below one 256-element block) and the
+  other types' sub-block tails.
 
 ## Brief checks
 
-- **Correctness bugs: none found.** The merge resolutions hold: head.hpp's bridge carries all seven public linear
-  names including the e01a04f81 gemv_q fix (models/glimmer/kernels/head.hpp:46-52); head_cpu.cpp:19-21 and
-  head.cu:26-28 bridge the detail names (dot_f32_act, dot_q81_act, head_epilogue) into glimmer::kernels::detail;
-  glm_tp_layer_test.cpp:37-39 bridges gemv / kF32 / swiglu; glimmer_linear_body.inc is the single body under
-  GLM_LINEAR_DEVICE (its :36-38 macro split, dots at :370/:392, epilogue at :438) and src/kernels/cuda/
-  glimmer_linear.cu:86,97 calls the body's dots. The two carried manager-ruled fixes verified: the 2^-24 scale
-  floor exactly at include/maya/kernels/glimmer_attn.hpp:97 and models/glimmer/kernels/glm_kv_fmt.hpp:64,105, with
-  the tests deriving it via std::ldexp (src/kernels/glimmer_attn_parity.cpp:50,
-  models/glimmer/tests/glm_kv_fmt_test.cpp:56,104) so a wrong literal fails them; C1's null-weight guard at
-  src/kernels/cuda/glimmer_linear.cu:144,155 matches rms_norm_kernel's. gguf.q4_k_decode's get_scale_min_k4
-  transcription is the collision-free 96-bit packing of the K-quant format (bytes 0-3 low-6 scales + high-2 of
-  scales 4-7, bytes 4-7 same for mins, bytes 8-11 split low-4 scales 4-7 / low-4 mins 4-7), matching the two
-  recorded bit-equality verifications.
-- **Feature OFF unchanged (byte-identical paths):** the diff is additive on every existing surface - root
-  CMakeLists.txt appends the two glimmer CUDA sources to maya_kernels' list and the two CPU sources to
-  _maya_cpu_sources (CMakeLists.txt:1095-1110, :2879-2883); the registry diff is pure appends (the existing five
-  ops' picks untouched, the fat-binary lists unchanged); ref.py's mm() routes only Q4_K weights (the tiny model is
-  F32, so GL0.1's path is untouched - glimmer_ref_test reproduces); gguf.py adds one decode branch; goldens.py adds
-  subcommands and a run_llama `read` parameter defaulting to True (existing callers unchanged); hip_syntax_check.py
-  adds -I models after include/ so it never shadows. serve/qfn_engine.py, serve/, engines/, runtime/ are untouched.
-- **Locks / threads / stdout:** no new concurrency surface beyond the already-reviewed gl0-6 Comm (bounded poll
-  budget, D-054 one-line-per-member stderr log, caller-serialized single-threaded driver - reviewed at e8b8496d7).
-- **Generated files:** serve/qfn_engine.py not in the diff; the one generated file touched,
-  include/saguaro/config/kernel_registry_generated.hpp, changed only via tools/gen_kernel_registry.py (--check rc 0).
-- **Tests really exercise the change:** the golden-driven fixture tests run the merged bridge call sites (head over
-  the bridged linear, the TP layer over maya::kernels), glimmer_linear_parity pins the shared-lane move bitwise
-  against the frozen family-local version, and the 18-module ctest run above is the merge resolution's proof.
-- **Out-of-repo paths / secrets:** none in any code path the integration's checks run. Two informational defaults
-  name the manager's real-slice batch paths - goldens.py's REAL_GOLDENS (/opt/llm/models/.../goldens) and
-  test_q4k_dequant.py's slice - both plan-named destinations, read-only, with the in-worktree scratch/ fallback
-  (real_goldens_dir()); the suite passes without them. No secrets.
-- **Commit hygiene:** zero attribution trailers in the range (Co-Authored-By / Claude-Session / Assisted-by /
-  Signed-off grep count 0); named-path commits; the branch is local (pushing is the manager's job per the brief).
-
-## Task papers and layout
-
-- Every merge commit git rm --cached'd the root papers it carried (verified per merge against the second parent:
-  BLOCKED.md, REPORT-gl0-1b-real-goldens.md, REPORT-gl0-1b-bar.md, REPORT-gl0-3a-attn-decode.md,
-  REPORT-gl0-4-linear.md, REPORT-gl0-4-shared.md, REPORT-gl0-5-head.md, REPORT-gl0-6-tp.md, REVIEW-RESULT.md,
-  plus the base's int-14l drops standing - MANAGER-NOTE.md, REPORT-gl0-1-fixtures.md, REPORT-int-14*.md). No
-  REPORT-*/REVIEW-*/PLAN-*/BLOCKED* file is tracked at HEAD; the only root papers tracked are the base's
-  MANAGER-COMPILE-CHECK.md (the manager's own record, predates this branch) and REPORT-int-gl0a.md (committed with
-  add -f as the harness names, the report's own disclosed exception).
-- Q15 layout verified against ref/DECISIONS-ken-glimmer.md:39 ("what both need goes in the shared registry, not the
-  family" - on disk, untracked): the five shared linear rows + the attn shared pieces live in include/maya/kernels/
-  + src/kernels/{cpu,cuda}/ + the registry (10 ops, 16 variants); the family code (INT4-g32 KV format, ring/store,
-  RoPE, TP, head) stays under models/glimmer/. The head and TP are family-local per the manager's accepted gl0-4
-  pattern (the 5-head review flagged the head for the shared-lane follow-up).
+- **Feature OFF byte-identical:** the only behaviour change is the new decode() branch - `elif type_name ==
+  "Q6_K"` (gguf.py:319-320) where Q6_K previously raised ValueError (gguf.py:324). Every other branch is
+  untouched (the diff adds lines only); grep shows no other module decodes Q6_K and nothing expects the raise.
+  goldens.py's change is docstring-only (:19-22). ref.py's mm() (ref.py:92-101) routes every tensor through
+  gguf.decode, so a slice's Q6_K tensors now decode - the feature itself, and the plan's point.
+- **Locks / threads / stdout:** none - single-threaded numpy, no locks, no stdout writing; the only I/O is the
+  round-trip test's tempfile dir (kept under scratch/ here).
+- **Generated files:** serve/qfn_engine.py and every generated file untouched (diff stat: 5 files).
+- **Tests really exercise the change:** the hand-made blocks pin the layout independently of any reference - the
+  -32 bias, the signed scale, the quad-to-stride-32 landing, and each qh byte's four bit pairs (this reviewer
+  re-worked test_kquants_decode.py:225-237 by hand: 0b01_11_10_00 -> codes 0/32/48/16 -> -32/0/16/-16 at d=1,
+  sc=1, matching the decoder's offsets); the differential comparisons are bit-for-bit through uint32 views
+  (:144-150), never value-equal; the fixture test pins the committed blob's tensor bytes to make_blocks output
+  (:306-312). The transcriptions share authorship with the decoder, so the independence rests on the five
+  lineages above - which agree - and on this reviewer's ds4 probe, which shares no authorship at all.
+- **No test changed answered->refused, no assertion weakened:** the diff adds one test file; no existing test
+  touched (diff stat).
+- **Out-of-repo paths / secrets:** none in code. /opt/llm appears only in prose (the report's manager-batch
+  naming, the test module's "no /opt/llm" docstring) and in goldens.py's pre-existing REAL_GOLDENS (:62, not in
+  the diff). No secrets.
+- **Commit hygiene:** 3 commits, zero attribution trailers (grep over the range: 0), named-path adds (the report
+  committed with add -f past the exclude that hides REPORT-*.md, as the harness names), branch local - pushing
+  is the manager's (brief, 12-20), never a FIX-FIRST ground.
 
 ## Plan conformance
 
@@ -100,50 +99,51 @@ The plan is prose, not numbered rows; each requirement clause it names, with the
 
 | # | Plan requirement | Status | Where |
 |---|------------------|--------|-------|
-| 1 | Base saguaro/q1-int-14n, fetched, newest tip | done | 15f9eb396 is the branch point; the local tip is the newest (the remote-tracking ref is its ancestor - REPORT §Base) |
-| 2 | Merge the nine branches with --no-ff, in the plan's order | done | 1d38ceb9e, 12c6cbd2a, 89eeb675f, af92f6114, 1d20d8af9, f8909c523, 7835ce0b3 in order; fixtures + loader are ancestors of the base so git creates no commit for an ancestor tip - their content (tools/glimmer, models/glimmer loader/ref, the tiny goldens, the describe CLI) is in the tree from the base, verified present |
-| 3 | Conflicts resolve to the later job's version unless the later job only inherited | done | each of the 7 conflict calls documented in REPORT §Each conflict call; the tree builds and all 18 ctest modules pass on it (above) |
-| 4 | Task papers git rm --cached in the merge commit | done | verified per merge (diff against the second parent); none tracked at HEAD |
-| 5 | Glimmer code under models/glimmer/, shared kernels in src/kernels + the registry (Q15) | done | layout verified above; the registry regenerated via its generator |
-| 6 | GL0 is CPU/correctness: no card time | done | every check above is CPU-only or compile-only; no GPU binary run |
-| 7 | Checks: CUDA sm_75 ninja + CPU ctest (all glimmer tests), HIP syntax check, check_non_linux, env_ban + gen_* --check (incl. gen_kernel_registry), tools suite (tools/glimmer tests) | done | all re-run first-hand by this reviewer, all green (above); test_q4k_dequant skips by design here - its real-slice input is the manager's batch, outside the worktree, and its substance was verified in the gl0-1b lineage |
-| 8 | REPORT-int-gl0a.md: each conflict call | done | REPORT §Each conflict call (7 entries) |
-| 9 | Commits on the local branch; plain messages, no attribution lines | done | 0 attribution trailers in the range; the branch is local (the manager pushes) |
+| 1 | Q4_K dequantizer in numpy, bit-equal to ggml's dequantize_row_q4_K (block layout, scales/mins packing, fp16 d/dmin) | done (pre-branch: gl0-1b 48373fcae) | gguf.py:249-271 + decode wiring :317-318; bit-equality to the C verified first-hand by that job's reviewer 0662fe03b (4096 synthetic blocks vs q4k_dequant_ref.c); the plan's "lacks" premise was stale - REPORT §The premise was half stale names it, and re-checking the base before coding was the right call |
+| 2 | Q6_K dequantizer in numpy, bit-equal to dequantize_row_q6_K | done (79114ee6c) | gguf.py:274-301, wired :319-320; five-lineage corroboration + this review's independent ds4-lineage probe (above) |
+| 3 | Q8_0 (the plan's other named sibling, "if the file uses them for some tensors") | done (pre-branch) | gguf.py:242-246, wired :315-316; ref_q8_0 differential in the 12/12 run |
+| 4 | Tests: round-trip vs hand-made blocks | done (c7909c973) | test_kquants_decode.py:154-237 (6 tests, values worked out from the block layout by hand), re-run 12/12 green here |
+| 5 | Byte-for-byte check against a tiny GGUF written by gguf-py or a fixture blob in tests/ | done via the plan's fixture-blob branch (c7909c973) | tests/fixtures/glimmer/tiny-kquants.gguf committed (1440 B, git-tracked, regeneration byte-identical); FixtureBlob pins tensor bytes + decodes (:302-321); GgufRoundTrip write/read byte-identity (:282-299); gguf-py confirmed absent from the venv, so the "or" branch was the only runnable one - REPORT §Plan deviation names it |
+| 6 | CPU only, no /opt/llm access (the manager runs the real slice) | done | pure numpy; this review re-ran everything CPU-only with temp files under scratch/; no /opt/llm path in any code hunk |
+| 7 | Report which tensor types Meta's file uses from a header-only read of a fixture, else list what the manager must check | done via the plan's "else" branch | REPORT §Which tensor types: a header read is impossible here (the GGUF is under /opt/llm - outside the worktree by the job's rules; no Meta header fixture in-tree), so it lists the tree's D-054 expectation (test_loader.py:25-38, verified present) + three enumerated manager checks |
+| 8 | Commits on the local branch (the manager pushes) | done | 79114ee6c, c7909c973, 0338a9c69 on saguaro/q1-gl0-q4k-dequant; branch local; the push is the manager's per the brief (12-20) |
 
-The plan names no PLAN-UPDATE or RCA as binding beyond ref/DECISIONS-ken-glimmer.md Q15 (verified above); the
-12-20 rulings the lineage carries are implemented in the merged branches themselves and verified in the tree
-(REAL_BARS 4.5e-2 + grade_pass at tools/glimmer/goldens.py, the 2^-24 floor, C1's guard).
+The plan names no PLAN-UPDATE or RCA as binding. The REPORT's three manager checks are the plan's own scoping
+("the manager runs the real slice", "else list what the manager must check"), not work the coder left undone -
+the same pattern gl0-1b's test_q4k_dequant.py established (skips by design without the slice).
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md and ref/SPEC-saguaro.md absent - no plans/ dir; this
-integration merges already-reviewed branches and adds only CMake source lists, registry appends and additive tool
-code, no runtime/engine/spec surface; the plan's own binding rules - Q15 layout, the task-papers rule, --no-ff
-order, no card time, the CUDA sm_75 + gfx1201 checks, named-path commits, no attribution, no push - verified
-directly).
+Rules checked: none touched (no plans/ dir; plans/arch-next/SPEC-saguaro.md and ref/SPEC-saguaro.md absent;
+additive numpy tool + one test module + one fixture, no runtime/engine/spec surface; the plan's own binding
+rules - CPU-only, no /opt/llm, local-branch commits, no attribution lines - verified directly).
 
 ## Nits / observations (do not turn the verdict)
 
-1. goldens.py lacks a trailing newline (pre-existing; recorded at 0662fe03b).
-2. The HIP tool's default glob still misses models/glimmer - the lineage's standing follow-up (REPORT §GPU item 3);
-   the family .cu files are nvcc-verified by this review's CUDA build, and the diff's -I models addition covers
-   naming them.
-3. The head stays family-local although DESIGN-glimmer-shared.md:37 marks it shared - the manager's accepted gl0-4
-   pattern; the shared-lane follow-up (head + its registry variants) remains open (REPORT open question 3).
-4. .gitignore:36 (/models/*) does not re-include models/glimmer - new family files need add -f; left as the base
-   has it (REPORT open question 2).
-5. MANAGER-NOTE.md's drop stands (the base's int-14l drop; not in the plan's drop list; the merges kept it out) -
-   REPORT open question 1, the manager's call.
-6. The two vacuous merges produced no commits (git refuses to merge an ancestor tip even with --no-ff); if empty
-   merge commits are wanted as landmarks they can be added - REPORT open question 5.
+1. REPORT §Tests and results labels HandMade "(5 tests)"; the class carries 6 (test_kquants_decode.py:157-237:
+   q8_0, q4_k, q4_k_with_dmin, q6_k_hand, q6_k_hand_quads, q6_k_qh_bit_offsets). The 12/12 total is correct
+   (6+3+1+2). Prose miscount only.
+2. goldens.py still lacks a trailing newline (pre-existing, recorded at 0662fe03b; the diff edits :16-22, not
+   EOF).
+3. The report's open question is accurate and belongs to the manager, not the coder: ref.py:98-99 routes
+   q8k_quant only for Q4_K weights; if 3cf03257's CPU repack also repacks Q6_K weights to Q8_K, a Q4_K_M slice's
+   Q6_K tensors take a plain f32 matmul in ref.py while llama.cpp takes the Q8_K path - a reference-model numeric
+   divergence, not a dequantizer one (the dequantizer is bit-equal). Confirm against the repack source before
+   trusting --ref parity on Q4_K_M (listed below).
 
-## GPU / card work owed to the manager (not run here - none is a review item)
+## Manager batch (plan-scoped; none of it a review item, none run here)
 
-The report's batch stands: on-card parity for the attn / linear (incl. C1) / head (incl. q8_1 bit-exactness) / TP
-kernels from the CUDA test binaries built here; the real-slice end-to-end (check-real + grade() at 4.5e-2 + 1.2x,
-test_q4k_dequant on the real slice, the two-run reproducibility); the family .cu HIP glob follow-up; the engine
-build's registry test + the read/MMQ benchmark batch.
+1. Header-only type read of Meta's real GGUF (glimmer_describe --describe or gguf.Reader) - confirm the D-054
+   table (Meta Q4_K = matmuls Q4_K + norms F32; Q4_K_M adds Q6_K on attn_v/ffn_down; Q8_0/BF16 variants; UD
+   mixes IQ2_XXS..Q6_K_XL) is the real file, not a substitute for it.
+2. Real-slice Q6_K bit-equality: a q6k_dequant_ref.c beside gl0-1b's q4k_dequant_ref.c (libggml-base's
+   GGML_API dequantize_row_q6_K, llama.cpp 3cf03257) + a test_q6k_dequant.py mirroring test_q4k_dequant.py, over
+   the real slice's Q6_K tensors (the slice and the CPU llama.cpp build live outside this worktree).
+3. goldens.py run --ref end-to-end on the real Q4_K / Q4_K_M slice - the original blocker of gl0-7-dflash2 and
+   gl0-3a (ref/gl0-7-BLOCKED.md).
+4. The ref.py:98-99 Q6_K repack-routing question (nit 3) before trusting --ref parity numbers on a Q4_K_M slice.
+5. HIP/CUDA: N/A recorded above (no GPU source in the diff; the plan names no GPU work) - nothing owed here.
 
-REVIEW-RESULT.md the only file written and committed (named-path add -f past the shared exclude, the house
-pattern); no code/plan/config/test/fixture/generated file edited; builds, logs and the fresh configure/build dirs
-under the gitignored scratch/; no GPU/engine/nvidia-smi run, no CUDA/HIP test binary executed; relative paths only;
-no cd, no git stash, no pkill -f / pgrep -f; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session
-/ Assisted-by lines; no git add -A; tools/review_lint.py OK (rc 0).
+REVIEW-RESULT.md the only file written and committed (named-path add -f, the house pattern); no
+code/plan/config/test/fixture/generated file edited; the probe and its output under the gitignored scratch/
+(scratch/rv_q6k_crosscheck.py, scratch/tiny-kquants-regen.gguf); no GPU/engine/nvidia-smi run, no CUDA/HIP test
+binary executed; relative paths only; no cd, no git stash, no pkill -f / pgrep -f; no sub-agents; no questions
+asked; no Co-Authored-By / Claude-Session / Assisted-by lines; no git add -A; tools/review_lint.py OK (rc 0).
