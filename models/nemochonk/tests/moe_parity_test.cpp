@@ -276,6 +276,8 @@ static void router_rules() {
     const float tp[4] = {1e-6f, 1e-6f, 0, 0};
     route_weights(tp, pids, w, 2, 1.0f, true);
     CHECK(w[0] == 1e-6f / 6.103515625e-5f, "renorm clamp: %g", w[0]);
+    route_weights(probs, pids, w, 2, 3.16f, false);
+    CHECK(w[0] == 0.4f * 3.16f && w[1] == 0.2f * 3.16f, "route weights renorm off: %g %g", w[0], w[1]);
 
     // a whole layer on hand-built F32 weights: the two bias spaces, the sigmoid, the weights, and the wiring
     // (logits / latent / shared / y) against the test's own naive matmuls
