@@ -171,6 +171,9 @@ __global__ void rms_norm_kernel(const float* x, const float* w, float eps, int64
 /// One warp per row, the whole sandwich: the post-norm of y into the dynamic shared pa (n floats), the
 /// residual into res_out, the pre-norm of the residual into pre, and - when quant - the q8_1 of pre.  The
 /// quantise reads the body's block quantise, so its bits are the CPU backend's given the same pre.
+/// post_w / pre_w null is a weightless norm - the element is (x * scale) * 1.0, the CPU backend's
+/// tolerated semantics - guarded here as rms_norm_kernel guards w (the review's C1: the golden-parity
+/// test passes pre_w null at l_out, and a device null deref would crash the first card check).
 __global__ void sandwich_kernel(const float* y, const float* xin, const float* post_w, const float* pre_w,
                                 float eps_post, float eps, float* res_out, float* pre, uint8_t* preq,
                                 int64_t n, int quant) {
@@ -188,7 +191,8 @@ __global__ void sandwich_kernel(const float* y, const float* xin, const float* p
     if (threadIdx.x == 0) ss[0] = acc;
     __syncthreads();
     const float sc1 = detail::rms_scale(detail::rms_mean(ss[0], n), eps_post);
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) pa[i] = detail::rms_elem(yr[i], sc1, post_w[i]);
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x)
+        pa[i] = detail::rms_elem(yr[i], sc1, post_w ? post_w[i] : 1.0f);
     __syncthreads();
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) rr[i] = pa[i] + xr[i];
 
@@ -198,7 +202,8 @@ __global__ void sandwich_kernel(const float* y, const float* xin, const float* p
     if (threadIdx.x == 0) ss[1] = acc;
     __syncthreads();
     const float sc2 = detail::rms_scale(detail::rms_mean(ss[1], n), eps);
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) pr[i] = detail::rms_elem(rr[i], sc2, pre_w[i]);
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x)
+        pr[i] = detail::rms_elem(rr[i], sc2, pre_w ? pre_w[i] : 1.0f);
     __syncthreads();
 
     if (quant) {

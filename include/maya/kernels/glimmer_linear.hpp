@@ -153,7 +153,9 @@ void swiglu(const float* gate, const float* up, float* act, void* actq, std::int
 // in one pass, so the residual and the pre-norm input never round-trip through memory.
 ///
 ///   y, xin (rows, n)   the block's output and its input (the tensor the residual adds to)
-///   post_w (n), pre_w (n)
+///   post_w (n), pre_w (n) - either null is a weightless norm: the element is (x * scale) * 1.0, the
+///       CPU backend's tolerated semantics (rms_norm's w null likewise), and the GPU kernel guards the
+///       same way (the review's C1: the golden-parity test passes pre_w null at l_out)
 ///   res_out (rows, n)  pa + xin;  pre (rows, n)  the pre-norm;  preq (optional) q8_1 of pre
 void sandwich(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
               float eps, float* res_out, float* pre, void* preq, std::int64_t n, std::int64_t rows,
