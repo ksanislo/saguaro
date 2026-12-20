@@ -85,8 +85,10 @@ INT4-g32 format / RoPE / stores stay family):**
    GL1's engine wiring.
 4. The large-L parity cases (L=2,100 > W=2,048) use a small head geometry (head_dim 32, n_kv 1, gqa 2) to bound
    the O(L*W) cost; the window logic is W-parameterised, so the real 2,048 path is pinned there and at small W.
-5. The real 5-layer Q4_K slice parity stays the manager's item (gl0-3a's BLOCKED.md); the golden test is the
-   tiny-model half. The TC paths are compile-only here — the FP32 warp path is the CPU-verified fallback.
+5. The real 5-layer Q4_K slice parity stays the manager's item (MANAGER-NOTE.md's "still owed": the llama.cpp CPU
+   reference logits on the real slice, G2 needing a Q4_K dequantizer in gguf.py first; gl0-3a's BLOCKED.md that
+   carried it was ruled by the manager and dropped in b9598ce3a); the golden test is the tiny-model half. The TC
+   paths are compile-only here — the FP32 warp path is the CPU-verified fallback.
 
 ## What the card checks must prove later (the manager's)
 
