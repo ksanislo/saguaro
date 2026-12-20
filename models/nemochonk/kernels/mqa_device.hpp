@@ -12,8 +12,7 @@
 
 namespace nemochonk::mqa {
 
-// The kernels' block: the merge's shared reductions are sized by it, so no launcher passes more threads.
-inline constexpr int kMqaBlock = 256;
+// The kernels' block is mqa.hpp's kMqaBlock (the shared header: the shape table and the tests read it too).
 
 // The kernels themselves (kernels/mqa.cu defines them; the launchers below are their only callers in a device
 // build, and the family's CPU test drives them one thread at a time through tests/device/cuda_runtime.h).
