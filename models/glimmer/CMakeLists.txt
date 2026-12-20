@@ -164,6 +164,15 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME glm_tp_layer_test COMMAND glm_tp_layer_test)
   set_tests_properties(glm_tp_layer_test PROPERTIES LABELS glimmer TIMEOUT 300)
 
+  # GL0.3b's prefill-decode consistency: prefill-then-decode equals decode-only on the CPU reference in
+  # both K/V formats the plan names (the trained INT4-g32 through the routing entry, the INT8 setting),
+  # the K/V appended through the global store's append (the decode's quantise) - synthetic, no fixtures,
+  # no GPU; the CPU backend TU-compiles so it runs in every build (the glm_ring_test pattern)
+  add_executable(glm_prefill_decode_test tests/glm_prefill_decode_test.cpp kernels/glm_attn_cpu.cpp)
+  target_link_libraries(glm_prefill_decode_test PRIVATE glimmer_ref maya_kernels_cpu maya_warnings)
+  add_test(NAME glm_prefill_decode_test COMMAND glm_prefill_decode_test)
+  set_tests_properties(glm_prefill_decode_test PROPERTIES LABELS glimmer TIMEOUT 300)
+
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
     # the tiny GGUFs (sha256-checked) + the 2-block slice + the goldens = committed llama.cpp seams +
@@ -198,7 +207,6 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glm_attn_ref_test COMMAND glm_attn_ref_test)
     set_tests_properties(glm_attn_ref_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer
                              TIMEOUT 600)
-
     # GL0.4's golden parity: the linear layers' seams on the tiny model and the 2-block slice
     add_executable(glimmer_linear_fixture_test tests/linear_fixture_test.cpp)
     target_link_libraries(glimmer_linear_fixture_test PRIVATE glimmer_ref glimmer_linear)
@@ -219,9 +227,19 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glimmer_head_fixture_test COMMAND glimmer_head_fixture_test)
     set_tests_properties(glimmer_head_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
                      LABELS glimmer)
+    # GL0.3b's golden parity: the CPU prefill reference against gl0-1's goldens on the tiny model - the
+    # whole prompt prefilled in chunks (and chunked with a partial last chunk) through the ring (local) /
+    # the host-tier + VRAM-window global store, held to the golden attn_out at the manifest's 1e-5 bar.
+    # (The window edge and the plan's large chunk numbers are glimmer_prefill_parity's, synthetic; the
+    # real 5-layer slice's goldens are the manager's check - the slice lives outside this worktree.)
+    add_executable(glm_prefill_ref_test tests/glm_prefill_ref_test.cpp kernels/glm_attn_cpu.cpp)
+    target_link_libraries(glm_prefill_ref_test PRIVATE glimmer_ref maya_kernels_cpu maya_warnings)
+    add_test(NAME glm_prefill_ref_test COMMAND glm_prefill_ref_test)
+    set_tests_properties(glm_prefill_ref_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer
+                             TIMEOUT 600)
   else()
     message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test, glimmer_loader_test, "
-                    "glimmer_loader_py, glm_attn_ref_test, glimmer_linear_fixture_test and "
-                    "glimmer_head_fixture_test are NOT registered")
+                    "glimmer_loader_py, glm_attn_ref_test, glm_prefill_ref_test, "
+                    "glimmer_linear_fixture_test and glimmer_head_fixture_test are NOT registered")
   endif()
 endif()

@@ -24,6 +24,7 @@
 
 #include "maya/kernels/glimmer_attn.hpp"
 #include "maya/kernels/glimmer_decode_body.cuh"
+#include "maya/kernels/glimmer_prefill_body.cuh"
 
 #include <cuda_runtime.h>
 
@@ -91,6 +92,37 @@ void need_views(const GlmKvView* views, int64_t units, int fmt, int64_t head_dim
                 if (s.count > 0 && (!s.base || s.stride < rec))
                     throw std::invalid_argument(
                         "glimmer attention: a view span is null or its stride is under one record");
+            }
+    }
+}
+
+void need_prefill_dims(const maya::kernels::GlmPrefillShapes& s) {
+    if (s.rows < 1 || s.n_kv < 1 || s.n_heads < s.n_kv || s.n_heads % s.n_kv != 0 || s.head_dim < 32 ||
+        s.head_dim > 256 || s.head_dim % 32 != 0 || s.chunk < 1)
+        throw std::invalid_argument(
+            "glimmer prefill: needs rows >= 1, n_kv >= 1, n_heads a multiple of n_kv, head_dim a multiple "
+            "of 32 in [32, 256] and chunk >= 1");
+}
+
+void need_prefill_views_int4(const GlmKvView* views, int64_t units, int64_t head_dim, int64_t base,
+                             int64_t chunk) {
+    if (!views) throw std::invalid_argument("glimmer prefill: null views");
+    const int64_t rec = glm_int4_record_bytes(head_dim);
+    const int64_t need = base + chunk;
+    for (int64_t u = 0; u < units; ++u) {
+        const GlmKvView& v = views[u];
+        if (v.len < need)
+            throw std::invalid_argument(
+                "glimmer prefill: a view does not cover the chunk (len < base + chunk: the chunk's K/V "
+                "must be appended before the call)");
+        if (v.k[0].count + v.k[1].count != v.len || v.v[0].count + v.v[1].count != v.len)
+            throw std::invalid_argument("glimmer prefill: a view's spans do not tile its len");
+        for (int side = 0; side < 2; ++side)
+            for (int i = 0; i < 2; ++i) {
+                const GlmKvSpan& s = side == 0 ? v.k[i] : v.v[i];
+                if (s.count > 0 && (!s.base || s.stride < rec))
+                    throw std::invalid_argument(
+                        "glimmer prefill: a view span is null or its stride is under one record");
             }
     }
 }
@@ -319,7 +351,7 @@ void glm_int4_decode_splitk(const GlmKvView* views, const float* q, float* out, 
     if (units > 2147483647LL || splits > 65535)
         throw std::invalid_argument("glm_int4_decode_splitk: grid too large");
     if (tc_device_ok()) {
-        maya::kernels::glm_decode_tc_kernel<Int4Loader><<<(unsigned) units, (unsigned) splits, 0,
+        maya::kernels::glm_decode_tc_kernel<Int4Loader><<<dim3((unsigned) units, (unsigned) splits), 32, 0,
             (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, shapes.head_dim,
                                      shapes.gqa(), splits, scale, (maya::kernels::GlmKvFmt) kGlmKvInt4G32);
     } else {
@@ -347,6 +379,52 @@ void glm_kv_decode_splitk(const GlmKvView* views, const float* q, float* out, co
     }
     maya::kernels::glimmer_attn_decode_splitk(views, q, out, shapes, (maya::kernels::GlmKvFmt) fmt, splits,
                                               partials, stream);
+}
+
+void glm_int4_prefill(const GlmKvView* views, const float* q, float* out,
+                      const maya::kernels::GlmPrefillShapes& shapes, int64_t base, int64_t window,
+                      void* stream) {
+    need_prefill_dims(shapes);
+    if (!q || !out) throw std::invalid_argument("glm_int4_prefill: null q or out");
+    if (base < 0) throw std::invalid_argument("glm_int4_prefill: a negative base position");
+    if (window < 0) throw std::invalid_argument("glm_int4_prefill: a negative window (0 is causal-only)");
+    const int64_t units = shapes.rows * shapes.n_kv;
+    need_prefill_views_int4(views, units, shapes.head_dim, base, shapes.chunk);
+    const float scale = (float) (1.0 / std::sqrt((double) shapes.head_dim));
+    const int64_t gqa = shapes.gqa();
+    // the TC path needs the FP16 matrix cores and a GQA group that fits the 16-row tile; Meta's codes
+    // dequantise to FP16-staged operands like any other format (the decode's INT4 routing's shape)
+    const bool tc = gqa <= 16 && tc_device_ok();
+    if (tc) {
+        if (units > 2147483647LL || shapes.chunk > 65535)
+            throw std::invalid_argument("glm_int4_prefill: grid too large");
+        maya::kernels::glm_prefill_tc_kernel<Int4Loader>
+            <<<dim3((unsigned) units, (unsigned) shapes.chunk), 32, 0, (cudaStream_t) stream>>>(
+                views, q, out, shapes.n_heads, shapes.n_kv, shapes.head_dim, gqa, shapes.chunk, base, window,
+                scale, (maya::kernels::GlmKvFmt) kGlmKvInt4G32);
+    } else {
+        const int64_t qrows = units * shapes.chunk * gqa;
+        if (qrows > 2147483647LL)
+            throw std::invalid_argument("glm_int4_prefill: grid too large");
+        maya::kernels::glm_prefill_warp_kernel<Int4Loader>
+            <<<dim3((unsigned) qrows), 32, 0, (cudaStream_t) stream>>>(
+                views, q, out, shapes.n_heads, shapes.n_kv, shapes.head_dim, gqa, shapes.chunk, base, window,
+                scale, (maya::kernels::GlmKvFmt) kGlmKvInt4G32);
+    }
+    check("glm_int4_prefill");
+    sync("glm_int4_prefill", stream);
+}
+
+void glm_kv_prefill(const GlmKvView* views, const float* q, float* out,
+                    const maya::kernels::GlmPrefillShapes& shapes, int fmt, int64_t base, int64_t window,
+                    void* stream) {
+    need_fmt(fmt);
+    if (fmt == kGlmKvInt4G32) {
+        glm_int4_prefill(views, q, out, shapes, base, window, stream);
+        return;
+    }
+    maya::kernels::glimmer_attn_prefill(views, q, out, shapes, (maya::kernels::GlmKvFmt) fmt, base, window,
+                                        stream);
 }
 
 void glm_attn_decode_step(const float* q, const float* k, const float* v, const float* gate,
