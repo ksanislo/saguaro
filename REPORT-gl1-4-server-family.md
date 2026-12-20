@@ -73,10 +73,13 @@ identical template (checked at pin time; the README says so). `generation_config
   `serve/glimmer_encoding.py` — the same split `qwen4` / `ds41` use.
 - **llama.cpp's test-chat cases (PR #35191) are not in this tree.** The plan's first test says "equals Meta's
   jinja for llama.cpp's test-chat cases"; the parser and its cases live in the llama.cpp tree
-  (`common/parsers/muse-glimmer.cpp`, not vendored here — `.ref/` carries none). The parity cases in
-  `serve/test_glimmer_encoding.py` are this tree's own, over the same ground the plan names (tools,
-  multi-message, deferred tools, every effort level, plus namespaces, media, timestamps, control sequences and
-  the template's refusals). If the manager pulls #35191's cases, they drop into the `PARITY` table as-is.
+  (`common/parsers/muse-glimmer.cpp`, not vendored here — `ref/` carries only the patch of its test-chat cases).
+  The parity cases in `serve/test_glimmer_encoding.py` are this tree's own, over the same ground the plan names
+  (tools, multi-message, deferred tools, every effort level, plus namespaces, media, timestamps, control
+  sequences and the template's refusals). If the manager pulls #35191's cases, the four in
+  `ref/llamacpp-pr35191-test-chat.patch` are parser test-chat cases (thinking disabled, tool_choice none) - they
+  drop into the test module's `PARSER` table (the Parser suite), not the render-parity `PARITY` table: the
+  template never sees `enable_thinking` or `tool_choice`, the frontend translates them before rendering.
 - **The CUDA sm_75 build rule has no target here.** This job is Python only — zero C++ diff — so there is
   nothing for nvcc to compile; the rule is the C++ jobs' (p4 units, nc-n0). The HIP syntax check was run
   anyway: 91/91 clean for gfx1201.
