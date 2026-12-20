@@ -2,7 +2,15 @@
  "bars": {
   "f32": 1e-05
  },
- "dflash": "loader + context round-trip only (llama_ref --check-dflash)",
+ "dflash": "injection + noise block + walk (llama_ref --dflash-golden)",
+ "dflash_golden": "tiny-dflash.llama.gld",
+ "dflash_mask": 255,
+ "dflash_rel": {
+  "dflash.lattice": 7.568843781001984e-09,
+  "dflash.result_norm": 1.092536863874613e-06,
+  "dflash.result_output": 9.524028585024058e-07
+ },
+ "dflash_worst_rel": 1.092536863874613e-06,
  "gguf_sha256": {
   "tiny-dflash.gguf": "d127b8f1b99ff8a2298e4b25bc31e22de1d7cadc617402d03e87dd085780b69c",
   "tiny-glimmer.gguf": "24737f1c9697c42a3eef5533e93fe211f582a4c1494a3b977fcfd7989dc45988"
