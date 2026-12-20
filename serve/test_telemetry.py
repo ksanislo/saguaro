@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import threading
 import unittest
 from unittest import mock
 
@@ -527,6 +528,41 @@ sys.exit(S.main())
             self.assertIsNotNone(r.proc.poll())                   # (ended and reaped, not left running)
         finally:
             T._READER = saved
+            T._ENDING = False
+
+    def test_a_call_open_when_the_exit_kills_the_reader_is_no_crash(self):
+        # int-14n loop: the atexit kill ended the reader under a sampler's open call, the daemon thread reported
+        # "crashed their reader (exit code -9)" while the interpreter finalized and the process aborted
+        # (_enter_buffered_busy: could not acquire lock for stdout at interpreter shutdown)
+        import contextlib
+        import io
+        import time
+        r = T._Reader(argv=[sys.executable, "-I", "-u", "-c",
+                            "import sys, time; sys.stdout.write('@nvmlDeviceGetPcieThroughput\\n'); "
+                            "sys.stdout.flush(); sys.stdin.readline(); time.sleep(3600)"])
+        saved = T._READER
+        T._READER = r
+        got, log = [], io.StringIO()
+        try:
+            with contextlib.redirect_stdout(log):
+                th = threading.Thread(target=lambda: got.append(r.call({"op": "pids"})), daemon=True)
+                th.start()
+                end = time.monotonic() + 10
+                while r.proc is None and time.monotonic() < end:
+                    time.sleep(0.01)
+                time.sleep(0.2)                                   # (the request is written, the call is open)
+                T.end_readers(grace=2.0)
+                th.join(10)
+            self.assertFalse(th.is_alive())
+            self.assertEqual(got, [None])
+            self.assertEqual(r.crashes, 0)
+            self.assertEqual(r.skip, set())
+            self.assertNotIn("crashed", log.getvalue())
+        finally:
+            T._READER = saved
+            T._ENDING = False
+            if r.proc is not None:
+                r._stop()
 
     @unittest.skipIf(os.name == "nt", "POSIX: the stop signal and the process facts this test names")
     def test_a_server_with_a_stuck_reader_ends_promptly_and_leaves_no_child(self):
