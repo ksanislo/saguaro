@@ -13,6 +13,7 @@ bench/card-1310/test_card1310.py	SAGUARO_SFX_SKIP
 bench/card-1310/test_card1310.py	SAGUARO_X
 bench/card-138/run_batch.py	SAGUARO_TEST_EXE
 bench/hy4/run.py	SAGUARO_CLOCK_CMD
+bench/spec-pipe-ab/spec_pipe_ab.py	SAGUARO_PIPED_MTP
 engines/qfn/include/strata/core/async_log.hpp	SAGUARO_LOG_ASYNC
 engines/qfn/include/strata/core/conversation_buffer.hpp	SAGUARO_PARK_POOL_MIB
 engines/qfn/include/strata/core/conversation_cache.hpp	SAGUARO_CKPT_SPREAD
