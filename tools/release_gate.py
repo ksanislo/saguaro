@@ -289,8 +289,9 @@ SCRATCH_CLEANUP_MARK = "# the gate's scratch dirs: removed after the run (--keep
 
 def _keep_work_arg(a) -> str:
     """--keep-work's propagation to the step tools: the gate's keep flag keeps the steps' work folders too (the
-    tools' own --keep-work - their paths print then), so a kept gate run keeps everything for debugging."""
-    return " --keep-work" if a.keep_work else ""
+    tools' own --keep-work - their paths print then), so a kept gate run keeps everything for debugging.
+    getattr: the step generators are embedded by callers with a partial namespace (tools/p3_exit.py's)."""
+    return " --keep-work" if getattr(a, "keep_work", False) else ""
 
 
 def scratch_cleanup_script(host: str, beta: str) -> str:
