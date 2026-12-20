@@ -6463,6 +6463,15 @@ int main(int argc, char** argv) {
         }
     }
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
+    // batch-primary-device: which card stage k's slot session lives on - the one helper every slot path asks.
+    // Stage 0's slots back the main session's conversation (the serve answers in slots, PLAN-solo-loop-removal),
+    // and the main session is carved on the primary card - SAGUARO_PRIMARY_DEVICE, the engine's own device (the
+    // OnDevice on0 at the session's carve above) - so stage 0's slots are carved there too, not on the literal 0
+    // every slot path used: with a primary that is not 0 the carve, the per-card budgets, the syncs, the slot
+    // copies and init_slots all move to the primary together.  A layer split requires primary 0 (checked above),
+    // and every run without SAGUARO_PRIMARY_DEVICE keeps 0, so both are byte-identical to before.  The later
+    // stages' slots stay on their stage's card.
+    auto eslot_dev = [&](size_t k) { return k == 0 ? primary_device : stages[k - 1]->dev; };
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
         // the Mac build runs its slots on the decode window's (metal/src/engine/window.cpp), at most kMetalMaxSlots
@@ -6546,7 +6555,7 @@ int main(int argc, char** argv) {
         size_t reclaim_n = 0;
         auto slot_drop = [&](size_t k, size_t keep) {   // stage k keeps its first `keep` sessions; the rest's carves go
             if (!batch_slot_reclaim) return;
-            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+            const strata::core::OnDevice on_k(eslot_dev(k));
             for (size_t b = keep; b < slot_buf[k].size(); ++b) {
                 reclaim_bytes += slot_buf_bytes[k];
                 ++reclaim_n;
@@ -6595,7 +6604,7 @@ int main(int argc, char** argv) {
         }
         int fit = o.batch;   // the slots every stage could carve
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
-            const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+            const int dev = eslot_dev(k);   // batch-primary-device: stage 0's slots carve on the primary's card
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
@@ -7068,7 +7077,7 @@ int main(int argc, char** argv) {
     // tier sizes itself from the free RAM.  A slot with a pinned-whole host copy (no --serve) says false here:
     // it pinned everything at session_init already, as today.
     for (size_t k = 0; k < bslot_ss.size(); ++k) {
-        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+        const strata::core::OnDevice on_k(eslot_dev(k));
         for (auto& u : bslot_ss[k])
             if (strata::core::session_host_elastic(*u) && !strata::core::session_host_fit(*u, 1)) {
                 std::fprintf(stderr, "saguaro generate: no RAM to pin the first cells of a batch slot's K/V copy\n");
@@ -12212,7 +12221,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::vector<strata::core::SessionState*> ptrs;
                 for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
                 strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(eslot_dev(k));
                 if (!vk.init_slots(ptrs, err)) {
                     std::fprintf(stderr, "saguaro serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
@@ -13002,7 +13011,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const int64_t n = (int64_t) ids.size(), idx_block = strata::kernels::qsa_real_shapes().idx_block;
             std::string e;
             for (size_t k = 0; k < n_st; ++k) {
-                const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on(eslot_dev(k));
                 (void) strata::core::device_sync();
                 if (ck != nullptr) { out.push_back(state_run_print(k == 0 ? *ck : ck->stage_parts[k - 1])); continue; }
                 ConvCheckpoint c;
@@ -13031,7 +13040,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             };
             for (size_t k = 0; k < n_st; ++k) {
-                const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on(eslot_dev(k));
                 const strata::core::SessionState& u = park_ss(f, k);
                 for (int64_t j = 0; j < u.qsa_alloc; ++j) one(u.qsa_states[u.qsa_ord0 + j]);
             }
@@ -13045,7 +13054,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             int64_t pages = 0, bad = 0;
             std::string e;
             for (size_t k = 0; k < 1 + stages.size(); ++k) {
-                const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on(eslot_dev(k));
                 const strata::core::SessionState& u = park_ss(f, k);
                 if (u.resting) continue;   // (none of its pages is in VRAM)
                 for (int64_t j = 0; j < u.qsa_alloc; ++j) {
@@ -16546,7 +16555,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             auto sync_all = [&]() {
                 bool ok = true;
                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    const strata::core::OnDevice on_k(eslot_dev(k));
                     ok = strata::core::device_sync() == cudaSuccess && ok;
                 }
                 return ok;
@@ -16562,7 +16571,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::core::SessionState& slot_ss = *bslot_ss[k][(size_t) b];
                 strata::core::SessionState& from = into_slot ? main_ss : slot_ss;
                 strata::core::SessionState& to = into_slot ? slot_ss : main_ss;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(eslot_dev(k));
                 if (!strata::core::conversation_checkpoint_copy(from, to, ids, g, e, queued)) return failed();
                 for (int64_t j = 0; j < from.qsa_alloc; ++j)
                     if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j],
@@ -16593,7 +16602,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         // when the give path can feed them - decided with the cache at 7057 (backed whole if not).  This is the same
         // fact re-read: pools still marked follow.
         const bool efollow_on = strata::core::qsa_vram_follow_active();
-        auto eslot_dev = [&](size_t k) { return k == 0 ? 0 : stages[k - 1]->dev; };
+        // (eslot_dev - which card stage k's slot session lives on - is defined once beside bslot_ss's
+        // declaration: batch-primary-device, the one helper every slot path asks)
         // per card: MiB the slot's elastic arrays hold, and the budget's free MiB
         auto slot_mem_note = [&](int b) {
             std::string r;
@@ -18879,7 +18889,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
                 strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(eslot_dev(k));
                 if (strata::core::device_sync() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
                 if (at != nullptr) {
                     if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
@@ -20407,7 +20417,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (batch_mtp) ls.streams.emplace_back(slot_mtp[(size_t) b]->device(), slot_mtp[(size_t) b]->stream());
             }
             for (size_t k = 0; e.empty() && !light && k < bslot_ss.size(); ++k) {
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(eslot_dev(k));
                 if (strata::core::device_sync() != cudaSuccess) e = "device sync failed";
             }
             if (e.empty() && use_mtp) {
@@ -25093,7 +25103,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::vector<uint8_t> buf(8u << 20);
             for (size_t k = 0; k < 1 + stages.size(); ++k) {
                 strata::core::SessionState& u = slot >= 0 ? *bslot_ss[k][(size_t) slot] : k == 0 ? ss : stages[k - 1]->ss;
-                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                const strata::core::OnDevice on_k(eslot_dev(k));
                 (void) strata::core::device_sync();
                 for (int64_t j = 0; j < u.qsa_alloc; ++j) {
                     strata::core::SessionKvSource src;
@@ -28764,7 +28774,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 static float* pfm_ple_scratch = nullptr;
                 static float* pfm_ple_emb = nullptr;
                 if (ss.ple.ready() && pfm_ple_scratch == nullptr) {
-                    const strata::core::OnDevice on0(0);
+                    const strata::core::OnDevice on0(eslot_dev(0));   // batch-primary-device: the slots' PLE runs on stage 0's card
                     if (strata::mem_route::routed_cudaMalloc((void**) &pfm_ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess ||
                         strata::mem_route::routed_cudaMalloc((void**) &pfm_ple_emb, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess) {
                         cudaGetLastError();
@@ -28789,10 +28799,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 const auto toks = std::make_shared<std::vector<int64_t>>(ids.begin(), ids.begin() + len);
                 const std::vector<int32_t> ids32(ids.begin(), ids.begin() + len);
-                auto dev_of = [&](size_t k) { return k == 0 ? 0 : stages[k - 1]->dev; };
+                // (the slots' device comes from eslot_dev - batch-primary-device, the one helper)
                 auto zero_slot = [&](int b) -> bool {
                     for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                        const strata::core::OnDevice on_k(dev_of(k));
+                        const strata::core::OnDevice on_k(eslot_dev(k));
                         strata::core::session_zero(*bslot_ss[k][(size_t) b], g, nullptr, nullptr);
                         if (strata::core::device_sync() != cudaSuccess) return false;
                     }
@@ -28812,7 +28822,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         v.visit(0, v.size(), [&](const uint8_t* p, size_t n, size_t) { mix(p, n); return true; });
                     };
                     for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                        const strata::core::OnDevice on_k(dev_of(k));
+                        const strata::core::OnDevice on_k(eslot_dev(k));
                         strata::core::SessionState& s = *bslot_ss[k][(size_t) b];
                         if (strata::core::device_sync() != cudaSuccess) { e = "device sync"; return false; }
                         strata::core::ConversationCheckpoint ck;
@@ -28844,7 +28854,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::memcpy(o.q.data() + k, p, n);
                     };
                     for (size_t k = 0; k < bslot_ss.size(); ++k) {
-                        const strata::core::OnDevice on_k(dev_of(k));
+                        const strata::core::OnDevice on_k(eslot_dev(k));
                         strata::core::SessionState& x = *bslot_ss[k][(size_t) b];
                         if (strata::core::device_sync() != cudaSuccess) { e = "device sync"; return false; }
                         strata::core::ConversationCheckpoint ck;
