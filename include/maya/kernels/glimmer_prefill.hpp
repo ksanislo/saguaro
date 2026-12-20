@@ -47,6 +47,16 @@ struct GlmPrefillShapes {
     int64_t gqa() const { return n_heads / n_kv; }
 };
 
+/// The first valid key for a query at absolute position p under the sliding window:
+/// window > 0 ? max(0, p - window + 1) : 0 (the global layers' causal-only case).  The query's valid
+/// range is [k_lo, p], which always contains p - a prefill query is never empty.  MAYA_HD: the CPU
+/// twin, the family's INT4 twin and the device bodies all compute the same range.
+MAYA_HD inline int64_t glm_prefill_klo(int64_t p, int64_t window) {
+    if (window <= 0) return 0;
+    const int64_t lo = p - window + 1;
+    return lo > 0 ? lo : 0;
+}
+
 /// The prefill tile: for every (row, kv head) unit - views[row * n_kv + kv] - and every query position
 /// t in [0, chunk) (absolute position base + t), every q head of the unit's GQA group attends causally
 /// over the view's positions through the sliding-window mask, and out[row][t][kv * gqa + r] is the

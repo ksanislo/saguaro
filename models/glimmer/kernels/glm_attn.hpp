@@ -25,6 +25,7 @@
 #include "glimmer/kernels/glm_rope.hpp"
 #include "glimmer/kernels/glm_store.hpp"
 #include "maya/kernels/glimmer_attn.hpp"
+#include "maya/kernels/glimmer_prefill.hpp"
 
 #include <cstdint>
 
@@ -63,6 +64,20 @@ void glm_int4_decode_splitk(const maya::kernels::GlmKvView* views, const float* 
 void glm_kv_decode_splitk(const maya::kernels::GlmKvView* views, const float* q, float* out,
                           const maya::kernels::GlmAttnShapes& shapes, int fmt, int64_t splits, float* partials,
                           void* stream);
+
+/// The INT4-g32 prefill tile: the shared prefill's contract (maya::kernels::glimmer_attn_prefill) over
+/// views in Meta's trained format - the family's loader into glimmer_prefill_body.cuh's bodies.  The
+/// mask is ref.py's (causal + is_masked_swa): `window` is the local layers' sliding window (> 0) and 0
+/// for the global layers (causal only).
+void glm_int4_prefill(const maya::kernels::GlmKvView* views, const float* q, float* out,
+                      const maya::kernels::GlmPrefillShapes& shapes, int64_t base, int64_t window,
+                      void* stream);
+
+/// The routing prefill: fmt == kGlmKvInt4G32 -> glm_int4_prefill; otherwise the shared kernel (F32 /
+/// FP16 / INT8-g32).  One entry for the engine and the tests, mirroring glm_kv_decode_splitk.
+void glm_kv_prefill(const maya::kernels::GlmKvView* views, const float* q, float* out,
+                    const maya::kernels::GlmPrefillShapes& shapes, int fmt, int64_t base, int64_t window,
+                    void* stream);
 
 /// The fused step's scratch (the caller's buffers - no allocation in the entries, the house's rule):
 ///

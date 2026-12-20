@@ -259,6 +259,98 @@ void glm_kv_decode_splitk(const GlmKvView* views, const float* q, float* out, co
                                               partials, stream);
 }
 
+namespace {
+
+void need_prefill_dims(const maya::kernels::GlmPrefillShapes& s) {
+    if (s.rows < 1 || s.n_kv < 1 || s.n_heads < s.n_kv || s.n_heads % s.n_kv != 0 || s.head_dim < 32 ||
+        s.head_dim > 256 || s.head_dim % 32 != 0 || s.chunk < 1)
+        throw std::invalid_argument(
+            "glimmer prefill: needs rows >= 1, n_kv >= 1, n_heads a multiple of n_kv, head_dim a multiple "
+            "of 32 in [32, 256] and chunk >= 1");
+}
+
+void need_prefill_views_int4(const GlmKvView* views, int64_t units, int64_t head_dim, int64_t base,
+                             int64_t chunk) {
+    if (!views) throw std::invalid_argument("glimmer prefill: null views");
+    const int64_t rec = glm_int4_record_bytes(head_dim);
+    const int64_t need = base + chunk;
+    for (int64_t u = 0; u < units; ++u) {
+        const GlmKvView& v = views[u];
+        if (v.len < need)
+            throw std::invalid_argument(
+                "glimmer prefill: a view does not cover the chunk (len < base + chunk: the chunk's K/V "
+                "must be appended before the call)");
+        if (v.k[0].count + v.k[1].count != v.len || v.v[0].count + v.v[1].count != v.len)
+            throw std::invalid_argument("glimmer prefill: a view's spans do not tile its len");
+        for (int side = 0; side < 2; ++side)
+            for (int i = 0; i < 2; ++i) {
+                const GlmKvSpan& s = side == 0 ? v.k[i] : v.v[i];
+                if (s.count > 0 && (!s.base || s.stride < rec))
+                    throw std::invalid_argument(
+                        "glimmer prefill: a view span is null or its stride is under one record");
+            }
+    }
+}
+
+}  // namespace
+
+void glm_int4_prefill(const GlmKvView* views, const float* q, float* out, const maya::kernels::GlmPrefillShapes& shapes,
+                      int64_t base, int64_t window, void* stream) {
+    (void) stream;
+    need_prefill_dims(shapes);
+    if (!q || !out) throw std::invalid_argument("glm_int4_prefill: null q or out");
+    if (base < 0) throw std::invalid_argument("glm_int4_prefill: a negative base position");
+    if (window < 0) throw std::invalid_argument("glm_int4_prefill: a negative window (0 is causal-only)");
+    const int64_t units = shapes.rows * shapes.n_kv;
+    need_prefill_views_int4(views, units, shapes.head_dim, base, shapes.chunk);
+    const int64_t hd = shapes.head_dim, gqa = shapes.gqa(), chunk = shapes.chunk;
+    const float scale = (float) (1.0 / std::sqrt((double) hd));
+    for (int64_t unit = 0; unit < units; ++unit) {
+        const GlmKvView& view = views[unit];
+        const int64_t row = unit / shapes.n_kv, kv = unit % shapes.n_kv;
+        for (int64_t t = 0; t < chunk; ++t) {
+            const int64_t p = base + t;
+            const int64_t k_lo = maya::kernels::glm_prefill_klo(p, window);
+            for (int64_t r = 0; r < gqa; ++r) {
+                const int64_t h = kv * gqa + r;
+                const float* qrow = q + ((row * chunk + t) * shapes.n_heads + h) * hd;
+                float* orow = out + ((row * chunk + t) * shapes.n_heads + h) * hd;
+                double m = -INFINITY, l = 0.0;
+                double o[256];
+                for (int64_t d = 0; d < hd; ++d) o[d] = 0.0;
+                for (int64_t k = k_lo; k <= p; ++k) {
+                    const void* krec = maya::kernels::glm_view_kptr(view, k);
+                    double dot = 0.0;
+                    for (int64_t d = 0; d < hd; ++d)
+                        dot += (double) qrow[d] * (double) glm_int4_g32_load(krec, hd, d);
+                    const double s = dot * (double) scale;
+                    const double m_new = m > s ? m : s;
+                    const double rescale = exp(m - m_new);
+                    const double pw = exp(s - m_new);
+                    m = m_new;
+                    l = l * rescale + pw;
+                    const void* vrec = maya::kernels::glm_view_vptr(view, k);
+                    for (int64_t d = 0; d < hd; ++d)
+                        o[d] = o[d] * rescale + pw * (double) glm_int4_g32_load(vrec, hd, d);
+                }
+                const double inv = l > 0.0 ? 1.0 / l : 0.0;
+                for (int64_t d = 0; d < hd; ++d) orow[d] = (float) (o[d] * inv);
+            }
+        }
+    }
+}
+
+void glm_kv_prefill(const GlmKvView* views, const float* q, float* out, const maya::kernels::GlmPrefillShapes& shapes,
+                    int fmt, int64_t base, int64_t window, void* stream) {
+    need_fmt(fmt);
+    if (fmt == kGlmKvInt4G32) {
+        glm_int4_prefill(views, q, out, shapes, base, window, stream);
+        return;
+    }
+    maya::kernels::glimmer_attn_prefill(views, q, out, shapes, (maya::kernels::GlmKvFmt) fmt, base, window,
+                                        stream);
+}
+
 void glm_attn_decode_step(const float* q, const float* k, const float* v, const float* gate,
                           const float* q_norm_w, const float* k_norm_w, const int64_t* pos, bool is_local,
                           float rope_base, float eps, const GlmRingStore* rings, GlmGlobalStore* globals,

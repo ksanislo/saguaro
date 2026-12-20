@@ -38,17 +38,6 @@
 #include <limits>
 
 namespace maya::kernels {
-namespace glm_prefill_detail {
-
-/// The valid key range for a query at absolute position p under the sliding window: [k_lo, p].
-/// window <= 0 is the global layers' causal-only case (k_lo = 0).  MAYA_HD: host and device agree.
-MAYA_HD inline int64_t glm_prefill_klo(int64_t p, int64_t window) {
-    if (window <= 0) return 0;
-    const int64_t lo = p - window + 1;
-    return lo > 0 ? lo : 0;
-}
-
-}  // namespace glm_prefill_detail
 
 // ---- the warp path: one (unit, query row) per warp, the valid range streamed in registers ----
 // grid.x = units * chunk * gqa; each block one warp: unit = bx / (chunk * gqa), then t, r.
@@ -63,7 +52,7 @@ __global__ void glm_prefill_warp_kernel(const GlmKvView* views, const float* q, 
     const int64_t row = unit / n_kv, kv = unit % n_kv;
     const GlmKvView& view = views[unit];
     const int64_t p = base + t;
-    const int64_t k_lo = glm_prefill_detail::glm_prefill_klo(p, window);
+    const int64_t k_lo = glm_prefill_klo(p, window);
     const int64_t lane = threadIdx.x;
     const int64_t h = kv * gqa + r;
     const float* qrow = q + ((row * chunk + t) * n_heads + h) * hd;
@@ -121,7 +110,7 @@ __global__ void glm_prefill_tc_kernel(const GlmKvView* views, const float* q, fl
     const int64_t row = unit / n_kv, kv = unit % n_kv;
     const GlmKvView& view = views[unit];
     const int64_t p = base + t;
-    const int64_t k_lo = glm_prefill_detail::glm_prefill_klo(p, window);
+    const int64_t k_lo = glm_prefill_klo(p, window);
     __shared__ uint16_t sQ[16 * glm_decode_detail::kTileStride];
     __shared__ uint16_t sKV[16 * glm_decode_detail::kTileStride];   // the K tile, then the V tile
     __shared__ float sS[16 * 16];                                   // the score tile (raw dots)
