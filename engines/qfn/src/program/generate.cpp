@@ -17396,6 +17396,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::ifstream psi("/proc/pressure/memory");
                 if (psi) f.psi_some10 = strata::core::park::psi_some10(psi);
             }
+            f.psi_some_total_us = saguaro::mem::read_psi_some_total_us();   // p40-g1: stalls since our first beat
             for (const auto& v : strata::mem_route::ledger().table().views)
                 if (v.where == saguaro::mem::Where::host_pinned) { f.own_pinned = v.backed; break; }
 #if defined(__linux__)

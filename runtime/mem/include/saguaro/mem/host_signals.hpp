@@ -77,6 +77,38 @@ inline std::optional<uint64_t> read_swap_out_bytes(const std::string& vmstat_pat
     return *pages * page;
 }
 
+// p40-g1: /proc/pressure/memory's "some ... total=N" - microseconds some task stalled on memory since boot.
+// The `pressure` thread measures its PSI share from this counter over its own beats, so the stalls of the
+// engine's own load (which "avg10" still averages for tens of seconds after it) never read as pressure.
+inline std::optional<uint64_t> parse_psi_some_total_us(std::string_view text) {
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string_view::npos) end = text.size();
+        const std::string_view line = text.substr(at, end - at);
+        at = end + 1;
+        if (line.substr(0, 5) != "some ") continue;
+        const size_t k = line.find(" total=");
+        if (k == std::string_view::npos) return std::nullopt;
+        uint64_t v = 0;
+        size_t i = k + 7;
+        if (i == line.size()) return std::nullopt;
+        for (; i < line.size() && line[i] != ' '; ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(line[i]))) return std::nullopt;
+            if (v > (UINT64_MAX - 9) / 10) return std::nullopt;
+            v = v * 10 + static_cast<uint64_t>(line[i] - '0');
+        }
+        return v;
+    }
+    return std::nullopt;
+}
+
+inline std::optional<uint64_t> read_psi_some_total_us(const std::string& path = "/proc/pressure/memory") {
+    const auto text = read_text_file(path);
+    if (!text) return std::nullopt;
+    return parse_psi_some_total_us(*text);
+}
+
 // A sysfs number file ("123\n"). nullopt when absent or malformed.
 inline std::optional<uint64_t> parse_sysfs_uint(const std::string& text) {
     uint64_t v = 0;

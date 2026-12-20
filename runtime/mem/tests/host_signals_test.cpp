@@ -38,6 +38,16 @@ int main() {
         check(!parse_vmstat_counter("pswpout\n", "pswpout"), "a key without a value is unknown");
         check(parse_vmstat_counter("pswpout 5", "pswpout") == 5u, "the last line without a newline");
     }
+    {   // p40-g1: the PSI "some total=" parser
+        const std::string psi = "some avg10=12.50 avg60=3.10 avg300=0.45 total=13579270682\n"
+                                "full avg10=9.00 avg60=0.07 avg300=0.42 total=11535825817\n";
+        check(parse_psi_some_total_us(psi) == 13579270682ull, "the some line's total, not the full line's");
+        check(parse_psi_some_total_us("some avg10=0.00 avg60=0.00 avg300=0.00 total=7") == 7u, "no newline");
+        check(!parse_psi_some_total_us("full avg10=0.00 total=5\n"), "no some line: unknown");
+        check(!parse_psi_some_total_us("some avg10=0.00 avg60=0.00 avg300=0.00\n"), "no total: unknown");
+        check(!parse_psi_some_total_us("some avg10=0.00 total=12x\n"), "a malformed total: unknown");
+        check(!read_psi_some_total_us("/nonexistent/pressure/memory"), "an unreadable file: unknown");
+    }
     const char* tmp = std::getenv("TMPDIR");
     const fs::path root = fs::path(tmp && *tmp ? tmp : "/tmp") / ("host_signals_test." + std::to_string(::getpid()));
     fs::remove_all(root);

@@ -156,6 +156,10 @@ inline constexpr int kUnansweredRoundsToStop = 2;
 struct HostUseFigures {
     std::optional<uint64_t> available;   // MemAvailable under the cgroup limits (Linux); the memory guard's available (Mac)
     std::optional<double> psi_some10;    // /proc/pressure/memory "some avg10"; nullopt: the kernel has no PSI
+    // p40-g1: the same file's "some total=" (stalled microseconds since boot). Given, the monitor's PSI
+    // share is this counter's rise over its own beats (PsiWindow) instead of avg10, which still carries the
+    // engine's own load for tens of seconds after it. nullopt: avg10 decides, as before.
+    std::optional<uint64_t> psi_some_total_us;
     uint64_t own_pinned = 0;             // this process's pinned host bytes (the floor check counts them)
     // rocm-pressure-swap: the kernel's pswpout since boot, in bytes (/proc/vmstat x the page size). A
     // cumulative counter - the monitor turns it into "bytes swapped out in the last window". nullopt: no
@@ -240,6 +244,34 @@ public:
 private:
     double window_s_;
     uint64_t delta_ = 0;
+    std::vector<std::pair<double, uint64_t>> samples_;
+};
+
+// p40-g1: the PSI share ("some", percent of wall time) over the last `window_s` seconds of the monitor's
+// OWN beats, from the cumulative "total=" counter. avg10 is a decaying average with no start: on Paul's
+// 32 GB P40 box the first beat after the load read it over the bar from the load's own reclaim stalls
+// (available 16 GB, nothing foreign running), the host give order emptied the expert RAM tier and took it
+// back seconds later - 2 of 5 fresh loads, each answering greedy prompts differently (G1, beta.10).
+// The first sample, and a counter that went backwards, give nullopt (unknown: no PSI term this beat).
+inline constexpr double kHostPsiWindowS = 10.0;
+
+class PsiWindow {
+public:
+    explicit PsiWindow(double window_s = kHostPsiWindowS) : window_s_(window_s) {}
+
+    std::optional<double> push(double t_s, uint64_t total_us) {
+        if (!samples_.empty() && (total_us < samples_.back().second || t_s <= samples_.back().first))
+            samples_.clear();
+        samples_.emplace_back(t_s, total_us);
+        while (samples_.size() > 2 && samples_[1].first <= t_s - window_s_) samples_.erase(samples_.begin());
+        if (samples_.size() < 2) return std::nullopt;
+        const double span_us = (samples_.back().first - samples_.front().first) * 1e6;
+        const double stalled = static_cast<double>(samples_.back().second - samples_.front().second);
+        return std::min(100.0, 100.0 * stalled / span_us);
+    }
+
+private:
+    double window_s_;
     std::vector<std::pair<double, uint64_t>> samples_;
 };
 
@@ -409,6 +441,7 @@ public:
         uint64_t swap_out_bar_bytes = kHostSwapOutBarBytes;
         double swap_out_window_s = kHostSwapOutWindowS;
         uint64_t ttm_margin_bytes = 0;
+        double psi_window_s = kHostPsiWindowS;   // p40-g1: the PSI share's window over the monitor's beats
     };
 
     // The injected samplers - the monitor never touches the device itself (the plan's rule): the
@@ -425,7 +458,8 @@ public:
     };
 
     PressureMonitor(Config cfg, Samplers samplers, std::function<void(const PressureRequest&)> post)
-        : cfg_(cfg), samplers_(std::move(samplers)), post_(std::move(post)), swap_out_(cfg.swap_out_window_s) {}
+        : cfg_(cfg), samplers_(std::move(samplers)), post_(std::move(post)), swap_out_(cfg.swap_out_window_s),
+          psi_(cfg.psi_window_s) {}
 
     PressureMonitor(const PressureMonitor&) = delete;
     PressureMonitor& operator=(const PressureMonitor&) = delete;
@@ -572,8 +606,10 @@ private:
         if (post_) post_(PressureRequest{Where::device, dev, static_cast<size_t>(want), false});
     }
 
-    void beat_host(const HostUseFigures& f, const std::chrono::steady_clock::time_point& now) {
+    void beat_host(const HostUseFigures& sample, const std::chrono::steady_clock::time_point& now) {
         const double t_s = std::chrono::duration<double>(now.time_since_epoch()).count();
+        HostUseFigures f = sample;
+        if (f.psi_some_total_us) f.psi_some10 = psi_.push(t_s, *f.psi_some_total_us);   // p40-g1: our beats only
         swapped_out_ = f.swap_out_total ? swap_out_.push(t_s, *f.swap_out_total) : 0;
         HostBars bars;
         bars.floor = cfg_.host_floor;
@@ -698,6 +734,7 @@ private:
     bool host_pressed_ = false;
     HostCause host_cause_ = HostCause::none;
     SwapOutWindow swap_out_;
+    PsiWindow psi_;
     uint64_t swapped_out_ = 0;
     std::chrono::steady_clock::time_point host_since_{};
     std::chrono::steady_clock::time_point host_calm_since_{};
