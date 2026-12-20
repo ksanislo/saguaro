@@ -180,13 +180,13 @@ else changes. A config's `"env"` or the shell still carrying a deleted name gets
 |---|---|
 | `SAGUARO_GLM_KDA_GRAPH` | GLM-5.3-Flash's decode graphs, the compiled default: on in NVIDIA builds unless `SAGUARO_GLM_DEFER_CPU` is set, off in AMD/HIP builds. The live GLM profile's `=0` is not read any more, so its graphs turn ON: measured flat on T4 (14.8-16.5 tok/s both arms, the same logits bit for bit) |
 | `SAGUARO_GLM_CPU_PIN` | the CPU lane's pinning, the auto behaviour only: on Linux hosts with two NUMA nodes or more, left to the OS otherwise; the fewer-than-4-free-cores guard stays |
-| `SAGUARO_GLM_MULTI_BOUNDARY` | the multi-conversation tier-boundary cadence, the literal 32 (the only value it ever took) |
+| `SAGUARO_GLM_MULTI_BOUNDARY` | the multi-conversation tier-boundary cadence, pinned to the literal 32 - identical to today's default; users who set it lose the knob |
 | `SAGUARO_SM75_Q8G_ROWS` | the Turing Q8G kernel's rows per warp, the literal 2 (the tests' and benchmarks' force path stays) |
 | `SAGUARO_ALLOWED_HOSTS` | read nowhere; the server reads no `"allowed_hosts"` key either |
 | `SAGUARO_DROP_CACHE_ON_EXIT` | read nowhere; the start's cache hint names the `drop_caches` command |
 | `SAGUARO_KEEP_EMPTY_TURNS` | read nowhere; an empty completed assistant turn is dropped from the next prompt |
 | `SAGUARO_NO_PRESET` | read nowhere; the start applies the active saved tuning |
-| `SAGUARO_OFFLINE` | read nowhere; the offline policy is the environment's offline group and the URL check, not this name - its two writes into the engine's env are gone with it |
+| `SAGUARO_OFFLINE` | read nowhere; the offline policy is the env's offline group and the URL check, not this name |
 | `SAGUARO_OWNER_ATTEST_KEY` | read nowhere; no launch-attestation key env surface exists |
 | `SAGUARO_REPLICA_START` | read nowhere; the config's `"replicas"` engines start together |
 | `SAGUARO_REPLY_REUSE` | read nowhere; no reply-reuse env surface exists |
