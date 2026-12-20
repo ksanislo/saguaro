@@ -110,6 +110,26 @@ if(MAYA_ENABLE_HIP)
   target_link_libraries(glimmer_dflash2 PRIVATE maya_hip_runtime)
 endif()
 
+# GL1.1: the family's Model (ARCH 3's seat, include/saguaro/model/model.hpp) - glm_model.cpp (bind /
+# prefill / decode over the GL0 libraries, the state parts through the SeqView, drafter() over GL0.7's
+# Dflash2), register.cpp (describe / factory / the registration) and the Model's backend memory
+# (glm_mem.hpp: glm_mem.cu on CUDA / HIP, glm_mem_cpu.cpp on the CPU backend).  Nothing outside
+# models/glimmer links it yet - the engine binary is GL1.2's.
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  set(GLIMMER_MEM_SRC glm_mem.cu)
+else()
+  set(GLIMMER_MEM_SRC glm_mem_cpu.cpp)
+endif()
+add_library(glimmer_model glm_model.cpp register.cpp ${GLIMMER_MEM_SRC})
+target_include_directories(glimmer_model PUBLIC ${PROJECT_SOURCE_DIR}/models)
+target_link_libraries(glimmer_model PUBLIC glimmer_kernels glimmer_head glimmer_linear glimmer_dflash2
+                      maya_artifact maya_mem_planner maya_exec_choose maya_sample)
+target_link_libraries(glimmer_model PRIVATE maya_warnings)
+if(MAYA_ENABLE_HIP)
+  set_source_files_properties(glm_mem.cu PROPERTIES LANGUAGE HIP)
+  target_link_libraries(glimmer_model PRIVATE maya_hip_runtime)
+endif()
+
 if(MAYA_BUILD_TESTS)
   # GL0.3a's kernel tests.  The CPU backend is compiled into each test's TU unmodified (the
   # artifact_qfn_source_test pattern), so they run in every build - including a GPU build, where

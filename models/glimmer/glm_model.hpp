@@ -1,0 +1,63 @@
+// models/glimmer/glm_model.hpp - the Muse Glimmer family's Model (ref/ARCH-saguaro.md 3; PLAN-glimmer
+// GL1.1): bind / prefill / decode over the GL0 kernel libraries, the state parts the declaration names
+// (glm_spec.hpp), and drafter() for the DFlash-2 drafter (GL0.7's library).
+//
+// The contract (include/saguaro/model/model.hpp):
+//   * bind() loads the pack (GL0.2's loader: the model, the drafter beside it, the mmproj's size check),
+//     uploads the weights the kernels read into the backend's pointer space (device memory on CUDA / HIP,
+//     the mapping itself on the CPU backend; the embedding stays in host RAM, dequantised per token) and
+//     binds the drafter.  The planner-sized bind (weights into buffers the planner allocated, GL1.2) and
+//     the placement (layer split / TP) replace the upload; this bind is single-device.
+//   * The model holds NO conversation state.  Every call reads and writes the conversation's parts
+//     through SeqView::kv - kv_global, kv_local and (with a drafter) drafter_kv, at the layouts
+//     glm_spec.hpp names - and every position is the call's (SeqView::pos), so the runtime saves, parks
+//     and restores a conversation by copying the parts' bytes.
+//   * prefill() reads a chunk in sub-batches of at most 16 positions (the ring's slack: a sub-batch's
+//     appends never overwrite a position its own rows still read) as rows of the same shared step decode
+//     runs, so a read and a decode are one code path; the chunk's last position's logits land in
+//     ReadCtx::logits.  GL0.3b's prefill tiles replace the sub-batches for long reads.
+//   * decode() is THE shared step (SCHED-1): N rows x (1 + d) cells, every cell one slot of one layer
+//     walk, cell c of row r at rows[r].pos + c; the head writes every cell into StepOut::logits.
+//   * drafter(): the DFlash-2 drafter when the pack carries one and the config wants it.  The trunk's
+//     calls hand every position's taps (the residual entering each target layer) to the drafter's ring
+//     in the same call, so propose() reads only the conversation's drafter_kv part.
+//   * The activation path follows the weights, as ref.py's mm() does: an F32 pack runs the f32 path with
+//     F32 K/V (the tiny goldens' pure-math path), a quantised pack the q8_1 path (Q4 step 1) with the
+//     FP16 rings and the trained INT4-g32 global K/V (Q3).
+#pragma once
+
+#include "saguaro/model/model.hpp"
+
+#include <memory>
+#include <span>
+
+namespace saguaro::model::glimmer {
+
+class GlimmerModel final : public saguaro::model::Model {
+public:
+    explicit GlimmerModel(const saguaro::model::ModelConfig& cfg);
+    ~GlimmerModel() override;
+    GlimmerModel(const GlimmerModel&) = delete;
+    GlimmerModel& operator=(const GlimmerModel&) = delete;
+
+    saguaro::model::Status bind(const saguaro::model::Model::BindInput& in) override;
+    saguaro::model::Status prefill(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
+                                   saguaro::model::ReadCtx& ctx) override;
+    saguaro::model::Status decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
+    saguaro::model::spec::ModelDrafter* drafter() override;
+
+    // The family's declaration over the bound pack (the empty spec before a successful bind).
+    const saguaro::model::ModelSpec& spec() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+// register.cpp: the family's describe() over a config (total), its factory, and the registration
+// ("glimmer" in saguaro::model's family registry) - called once by the binary that serves the family.
+saguaro::model::ModelSpec describe_config(const saguaro::model::ModelConfig& cfg);
+std::unique_ptr<saguaro::model::Model> make_model(const saguaro::model::ModelConfig& cfg);
+void register_glimmer();
+
+}  // namespace saguaro::model::glimmer
