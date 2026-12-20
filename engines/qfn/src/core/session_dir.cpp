@@ -165,11 +165,10 @@ SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits)
         o_.write_budget_bytes = g > 0.0 ? (uint64_t) (g * double(1ull << 30)) : 0;
     }
     // PLAN-disk-stall-writes (issue #16) item 3: the save writes' dirty cap - the pile of unwritten bytes the
-    // folder's writer lets stand before it blocks on a full sync of what it wrote (0: pacing off)
-    if (const char* v = std::getenv("SAGUARO_DIRTY_CAP_MB")) {
-        const long long mb = std::atoll(v);
-        o_.dirty_cap_bytes = mb > 0 ? (uint64_t) mb * (1ull << 20) : 0;
-    }
+    // folder's writer lets stand before it blocks on a full sync of what it wrote (0: pacing off).
+    // env-reads-1313-settings: the cap is the setting dirty_cap_mb now (was SAGUARO_DIRTY_CAP_MB; the old
+    // env name still applies through the settings reader's legacy_env_settings shim) - the options carry
+    // it (generate.cpp: o.settings.switches.dirty_cap_mb), so nothing is read here.
     pacer_.configure(WritePacer::Options{o_.dirty_cap_bytes, 0.0, o_.pace_now, o_.pace_sync});
 }
 

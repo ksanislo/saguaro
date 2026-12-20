@@ -5,9 +5,11 @@
 //
 //     p40_gdn_step_test [<first shard .gguf>] [--perturb]
 //
-// SAGUARO_GDN_P40 is read once per process, so the binary runs itself twice on the same device (one arm each, the
+// The gdn_p40 setting (env-reads-1313-settings; was SAGUARO_GDN_P40's env) is read once per process from
+// the kernel switches' store, so the binary runs itself twice on the same device (one arm each, the
 // same seeds) and compares the two output streams word for word: the window's outputs y and the state the call
-// leaves.  The arms: SAGUARO_GDN_P40=0 (the old kernel) / =1 (PR #23's); SAGUARO_GDN_SPLIT=0 (the split path
+// leaves.  The arms: the gdn_p40 switch published false (the old kernel) / true (PR #23's), one publish per
+// arm; SAGUARO_GDN_SPLIT=0 (the split path
 // returns before the dispatch under test); SAGUARO_GDN_COMMIT_SPLIT stays at the engine's default - no case below
 // takes the state-only commit shape (t_out_begin >= n_tok) that it intercepts, so the two arms differ only in the
 // kernel PR #23 switches.
@@ -29,6 +31,7 @@
 // Exit 0: every output identical; 1: a difference; 77: not a Pascal (compute capability 6.x) card - the kernel PR
 // #23 adds never runs there; 2: error.
 #include "strata/core/geometry_table.hpp"   // select_geometry_for_file, the geometry; gguf_reader.hpp behind it
+#include "strata/core/kernel_settings.hpp"   // env-reads-1313-settings: the arm publishes the gdn_p40 switch
 #include "strata/core/mem_route.hpp"   // MEM-1: the ledger makes the allocations
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -155,7 +158,11 @@ bool read_all(int fd, void* p, size_t n) {
 
 // ---- one arm: every case, the records to `fd`
 int run_arm(const std::string& gguf, bool on, bool perturb, int fd) {
-    setenv("SAGUARO_GDN_P40", on ? "1" : "0", 1);
+    // env-reads-1313-settings: the arm is the gdn_p40 setting now (was SAGUARO_GDN_P40's env; the switch is
+    // read once per process from the store, so the binary still runs itself twice - one publish per arm)
+    auto sw = strata::core::kernel_switches();
+    sw.gdn_p40 = on;
+    strata::core::publish_kernel_switches(sw);
     setenv("SAGUARO_GDN_SPLIT", "0", 1);
     cudaDeviceProp prop;
     int ndev = 0;

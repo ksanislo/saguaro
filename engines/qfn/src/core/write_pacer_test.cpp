@@ -272,11 +272,9 @@ int main() {
 #else
     setenv("SAGUARO_CKPT_SPREAD", "0", 1);
 #endif
-#ifdef _WIN32
-    _putenv_s("SAGUARO_DIRTY_CAP_MB", "");
-#else
-    unsetenv("SAGUARO_DIRTY_CAP_MB");   // (the options name the cap; no ambient value may override it)
-#endif
+    // env-reads-1313-settings: the dirty cap is the setting dirty_cap_mb now - the options name it and the
+    // SessionDir constructor reads no env, so no ambient value can override it (the unsetenv this replaced
+    // guarded the constructor's SAGUARO_DIRTY_CAP_MB read, which is gone)
     test_decisions();
     const fs::path dir = fs::temp_directory_path() / ("saguaro-write-pacer-" + std::to_string(
         std::chrono::steady_clock::now().time_since_epoch().count()));

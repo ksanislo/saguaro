@@ -1,8 +1,10 @@
-// include/strata/prefill/mmq_dense_skip.hpp - the SAGUARO_*_MMQ_SKIP class exclusion (host only, no GPU, no engine).
+// include/strata/prefill/mmq_dense_skip.hpp - the *_MMQ_SKIP class exclusion (host only, no GPU, no engine).
 //
-// SAGUARO_SM61_DENSE_MMQ_SKIP (the sm_61 int8 MMQ, gemm.cu's native_mmq_sm61) and SAGUARO_PREFILL_MMQ_SKIP (the HIP
-// native_mmq) name the tensor classes that stay on the FP16 dequantize + cuBLAS route instead of the prompt's int8
-// MMQ - the review's KL arms: leaving one sensitive class out shows whether it is what moves the answers.  The value
+// sm61_dense_mmq_skip (the sm_61 int8 MMQ, gemm.cu's native_mmq_sm61) and prefill_mmq_skip (the HIP
+// native_mmq) - settings.toml keys, were SAGUARO_SM61_DENSE_MMQ_SKIP / SAGUARO_PREFILL_MMQ_SKIP (the old
+// env names still apply through the settings reader's shim) - name the tensor classes that stay on the FP16
+// dequantize + cuBLAS route instead of the prompt's int8 MMQ - the review's KL arms: leaving one sensitive
+// class out shows whether it is what moves the answers.  The value
 // is a comma-separated list of class names; empty (the default) skips nothing, so every eligible Q8_0 dense
 // projection takes the MMQ exactly as before.
 //

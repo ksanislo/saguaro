@@ -20155,6 +20155,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // SAGUARO_SESSION_APPEND=0: whole v1/v2 files, as before (both kinds are always read)
                 so.append = [] { const char* v = std::getenv("SAGUARO_SESSION_APPEND"); return v == nullptr || std::atoi(v) != 0; }() &&
                             strata::core::session_log_supported();
+                // env-reads-1313-settings: the writer's dirty cap is the setting dirty_cap_mb now (was
+                // SAGUARO_DIRTY_CAP_MB; the old env name still applies through the reader's shim): 0 - pacing off
+                so.dirty_cap_bytes = (uint64_t) o.settings.switches.dirty_cap_mb << 20;
                 // a save that appends is small: it starts soon, so a parked conversation is releasable almost at once
                 const double delay_s = o.session_dir_delay_s >= 0.0 ? o.session_dir_delay_s : so.append ? 2.0 : 30.0;
                 so.write_delay = std::chrono::milliseconds((int64_t) (delay_s * 1000.0));
