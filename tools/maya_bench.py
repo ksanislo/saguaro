@@ -619,6 +619,16 @@ def anyway_asked(flag: bool = False) -> bool:
     return bool(flag) or os.environ.get("SAGUARO_BENCH_ANYWAY", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def bench_out_dir(flag=None):
+    """--bench-out DIR, or SAGUARO_BENCH_DIR=DIR (defect 2, found 12-20 - a bench of a production install from
+    outside overwrote the install's own saguaro-bench.txt / .log / -results.txt): where --bench and --compare write
+    their files (saguaro-bench.txt, saguaro-bench.log, saguaro-bench-other.log, saguaro-bench.json,
+    saguaro-bench-results.txt) and the plain run's throwaway conversations folder.  The flag wins over the env;
+    None (the default): the Saguaro folder (ROOT), as before."""
+    p = str(flag or os.environ.get("SAGUARO_BENCH_DIR") or "").strip()
+    return Path(p).expanduser() if p else None
+
+
 def machine_quiet(backend: str, gpus, lock_note="", lock_ok: bool = False, notes=None) -> list:
     """Why this machine is not quiet enough for a speed number ([] = quiet).  `notes` (a list the caller keeps):
     the small holders the check noted instead of refusing (issue #4), one line each - set to the last check's notes,

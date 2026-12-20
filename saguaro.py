@@ -8489,7 +8489,7 @@ def bench_port_health(port) -> tuple:
 
 def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int = 2, wait_min: float = 10.0,
           lock_ok: bool = False, tokens_file: Path | None = None, text_ref: str | None = None,
-          smoke: bool = False, parallel: bool = True, anyway: bool = False) -> int:
+          smoke: bool = False, parallel: bool = True, anyway: bool = False, out_dir: Path | None = None) -> int:
     """--bench: the speed-test standard (tools/maya_bench.py) on the installed model - a quiet-machine check, one engine
     session with a warm-up answer, 3 answers of 256 tokens and the 2K / 8K prompts 3 times each and (parallel, the
     default: --bench-parallel off skips it) rounds of 1, 2 and 4 different 2K prompts sent together within the
@@ -8498,6 +8498,11 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     exactness first (the several-at-once rounds ride along too when the config has >= 2 places and
     --bench-parallel is on - PLAN-g3-compare-parallel, issue #30 - and are skipped otherwise, as before).
     Writes saguaro-bench.txt (--report includes it).
+    out_dir (--bench-out DIR / SAGUARO_BENCH_DIR, defect 2 found 12-20 - a bench of a production install from
+    outside overwrote the install's own files): every file the run writes - saguaro-bench.txt, saguaro-bench.log,
+    --compare's saguaro-bench-other.log, saguaro-bench.json, the saguaro-bench-results.txt line - and the session's
+    throwaway conversations folder go here instead of the Saguaro folder; None (the default): the Saguaro folder,
+    as before.
     smoke (--bench-smoke): two short answers and no 2K / 8K prompts - does the model load and answer (the saved
     answers and the nightly check use it for a model too large for its box); no result line, never a speed number.
     anyway (--bench-anyway): the run goes on whatever the machine holds - the quiet check's findings are said and
@@ -8509,6 +8514,11 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     import socket
     if smoke and compare:
         fail("--bench-smoke runs this build alone", "leave --compare out")
+    out_dir = MB.bench_out_dir(out_dir)            # (defect 2: --bench-out / SAGUARO_BENCH_DIR - the run's files
+    if out_dir is not None:                        #  and the throwaway conversations go beside each other,
+        out_dir.mkdir(parents=True, exist_ok=True)  #  not into the Saguaro folder being benchmarked
+    else:
+        out_dir = ROOT
     cfg = read_json(cfg_path)
     select_build_backend(cfg.get("backend", "cuda"))
     if cfg.get("backend") == "hip":
@@ -8601,7 +8611,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                 par_plan = MB.plan_parallel(doc, ctx)
             elif not compare:                    # (off: said on the console only - the bench file keeps its old bytes)
                 say("  several at once: skipped (--bench-parallel off)")
-        start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"saguaro-bench{tag}.log")  # noqa
+        start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), out_dir / f"saguaro-bench{tag}.log")  # noqa
         found = S.amd_gpus() if backend == "hip" else S.intel_gpus() if backend == "intel" else S.gpus()
         if gpus:
             by_index = {g["index"]: g for g in found}
@@ -8617,8 +8627,9 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             #  --bench on the same pack saved them and the engine keeps conversations by default, so this run
             #  "read" a handful of new tokens per prompt and printed 9 / 8 tok/s with "prompt reuse seen".
             #  The session starts with empty kept conversations in a throwaway folder, as --compare's do;
-            #  the user's own folder is neither read nor written by the bench.)
-            bcfg = MB.bench_session_conversations(cfg, config_family(cfg), ROOT)
+            #  the user's own folder is neither read nor written by the bench.  defect 2: with --bench-out the
+            #  folder sits under that DIR, not under the Saguaro folder being benchmarked.)
+            bcfg = MB.bench_session_conversations(cfg, config_family(cfg), out_dir)
             cmd, env = bench_start_command(bcfg, tok)  # (QFN's batch driver as its server starts it; the rest: SV's)
             here = start(bcfg, cmd, env, "")
             before = MB.learned_listing(ROOT, cfg)
@@ -8645,7 +8656,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             records = [MB.record_line(rec)]
             if smoke and any(a["produced"] == 0 for a in run["answers"]):
                 fail("the model answered nothing (0 tokens) in the smoke run",
-                     f"its log: {ROOT / 'saguaro-bench.log'}")
+                     f"its log: {out_dir / 'saguaro-bench.log'}")
             if smoke:                            # (not the standard: no result line, the answers are what it is for)
                 lines = [lines[0].replace(" benchmark, ", " smoke run, ")] + lines[1:3] + [
                     f"{len(run['answers'])} answers of up to {MB.SMOKE_TOKENS} tokens (greedy, thinking off): " +
@@ -8670,23 +8681,23 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
         fail(str(e), "fix that, then run --bench again")
     finally:
         MB.release_locks(locks, note)
-        shutil.rmtree(ROOT / MB.BENCH_CONV_DIR, ignore_errors=True)   # (the session's throwaway conversations go with the run)
-    out = ROOT / "saguaro-bench.txt"
+        shutil.rmtree(out_dir / MB.BENCH_CONV_DIR, ignore_errors=True)   # (the session's throwaway conversations go with the run)
+    out = out_dir / "saguaro-bench.txt"
     # (issue #4: the report says what the machine held - the small holders noted instead of refused, and, with
     #  --bench-anyway, what the check found that would have refused)
     lines = lines + quiet_report
     # the engine's own lines: the log (stderr) and, this side alone, what its session read off its stdout too
     # (QFN prints its STAT speed lines there - the only place its own decode figures appear)
     engine_out = run["engine_lines"] if not compare else \
-        ((ROOT / "saguaro-bench.log").read_text(encoding="utf-8", errors="replace").splitlines()
-         if (ROOT / "saguaro-bench.log").exists() else [])
+        ((out_dir / "saguaro-bench.log").read_text(encoding="utf-8", errors="replace").splitlines()
+         if (out_dir / "saguaro-bench.log").exists() else [])
     stats = speed_lines(engine_out)
     out.write_text("\n".join(lines + records + ["", "engine lines:"] +
                              [x.replace(str(Path.home()), "~") for x in stats[-40:]]) + "\n", encoding="utf-8")
     if records:
-        with open(ROOT / MB.RESULTS_FILE, "a", encoding="utf-8") as f:
+        with open(out_dir / MB.RESULTS_FILE, "a", encoding="utf-8") as f:
             f.write("\n".join(records) + "\n")
-    bench_json(ROOT / "saguaro-bench.json", cfg_path, cfg, base, version, runs, None if compare else res,
+    bench_json(out_dir / "saguaro-bench.json", cfg_path, cfg, base, version, runs, None if compare else res,
                compare=compare, smoke=smoke)
     say()
     for x in lines + [""] + records:
@@ -16313,6 +16324,11 @@ def main() -> int:
                                                                "(not a speed number, no result line)")
     ap.add_argument("--bench-wait", type=float, default=10.0, help="--bench: minutes to wait for a quiet machine "
                                                                    "before refusing (default 10; 0 = refuse at once)")
+    ap.add_argument("--bench-out", type=Path, metavar="DIR", default=None,
+                    help="--bench: write the run's files - saguaro-bench.txt, saguaro-bench.log, --compare's "
+                         "saguaro-bench-other.log, saguaro-bench.json and the saguaro-bench-results.txt line - and "
+                         "the session's throwaway conversations here instead of the Saguaro folder: a bench of a "
+                         "production install from outside no longer overwrites its files (also SAGUARO_BENCH_DIR)")
     ap.add_argument("--bench-parallel", choices=("on", "off"), default="on",
                      help="--bench: also measure several answers at once - 1, 2 and 4 different 2K prompts sent "
                           "together within the config's places (\"parallel\" / the engine's batch slots), each "
@@ -16412,7 +16428,7 @@ def main() -> int:
             fail("Saguaro is not set up here yet", f"run {ME} first")
         more = {k: v for k, v in (("lock_ok", a.bench_lock_ok), ("anyway", a.bench_anyway),
                                   ("tokens_file", a.bench_tokens), ("text_ref", a.bench_text_ref),
-                                  ("smoke", a.bench_smoke)) if v}
+                                  ("smoke", a.bench_smoke), ("out_dir", a.bench_out)) if v}
         return bench(have[0], version, a.compare, max(1, a.bench_rounds), max(0.0, a.bench_wait),
                      parallel=a.bench_parallel == "on", **more)
 
