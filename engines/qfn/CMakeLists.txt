@@ -2815,7 +2815,16 @@ if(SAGUARO_NATIVE_EXPERTS)
     add_executable(pool_tasks_test src/kernels/cpu/pool_tasks_test.cpp)
     target_link_libraries(pool_tasks_test PRIVATE strata_kernels_cpu)
     add_test(NAME pool_tasks_test COMMAND pool_tasks_test)
-    set_tests_properties(pool_tasks_test PROPERTIES TIMEOUT 180)
+    # 1800 s, not 180 (the house pattern of dc7ed6c39, a timeout sized for the hardware it runs on): the test is
+    # compute-bound and ~94% of its work is the n = kMaxSplitMulti+1 section (513 experts x up to MAXT tokens, run
+    # ~120 times across the pool configurations).  On a CPU without AVX-2 the Q4_0 rows fall through to ggml-cpu's
+    # generic dot (~2 GMAC/s a core), so the test measures 12-16 min on the 2-socket E5-2660 v2 (load 25-64) and
+    # fits 180 s only where the Q4_0 kernels vectorise.  Not a hang: the test runs to completion, the pool's own
+    # 60 s no-progress stall detector (pool.cpp kStall, issue #29) never fires across those ~120 heavy runs, and
+    # sampled stacks show the workers computing (ggml_vec_dot_q4_0_q8_0 under native_gu_rows/native_down_rows)
+    # while the host waits in wait_done.  Measured: 731 s at load ~25, 955 s at load ~50-64.  See
+    # REPORT-pool-tests-under-load.md.
+    set_tests_properties(pool_tasks_test PROPERTIES TIMEOUT 1800)
     add_test(NAME router_dot_parity COMMAND router_dot_parity)
     add_test(NAME router_dot_parity_avx COMMAND ${CMAKE_COMMAND} -E env SAGUARO_FORCE_ISA=avx $<TARGET_FILE:router_dot_parity>)
   endif()
