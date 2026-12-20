@@ -324,7 +324,7 @@ void* host_view(const void* p) {
 // the CUDA-shaped kernels (the pack's dense pool, the native head, ...) are never read on Metal.  On a small Mac their
 // memory is worth more as expert arena: every device (not host) allocation of min_bytes or more is made purgeable-empty
 // and dropped from the residency set.  Returns the bytes given back.
-uint64_t purge_device_allocations(size_t min_bytes) {
+uint64_t purge_device_allocations(size_t min_bytes, std::vector<void*>* purged) {
     Runtime& r = rt();
     device_synchronize();
     std::lock_guard<std::mutex> lk(r.mu);
@@ -335,6 +335,7 @@ uint64_t purge_device_allocations(size_t min_bytes) {
         a.buf->setPurgeableState(MTL::PurgeableStateEmpty);
         a.purged = true;
         n += a.bytes;
+        if (purged) purged->push_back((void*) (uintptr_t) gpu);   // (the pointer malloc returned: the Ledger's key)
     }
     r.rs->commit();
     return n;

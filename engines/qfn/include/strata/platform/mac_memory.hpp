@@ -5,6 +5,7 @@
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #endif
@@ -149,6 +150,37 @@ inline bool mac_process_memory(MacProcessMemory& p) {
 #else
     (void) p;
     return false;
+#endif
+}
+
+/// The P3 exit's MU-1: the bytes this process's malloc heap charges to phys_footprint - every region the
+/// allocator tagged (VM_MEMORY_MALLOC .. VM_MEMORY_MALLOC_NANO), its dirty pages plus the ones in the compressor or
+/// swap.  The host side the Ledger has no record for (a conversation's captured turns, the conversation cache's
+/// blocks on macOS, the tokenizer, the session buffers); malloc's own size_in_use misses the free pages the heap
+/// still holds, which phys_footprint counts.  0 off macOS.
+inline uint64_t mac_heap_footprint() {
+#if defined(__APPLE__)
+    uint64_t heap = 0;
+    mach_vm_address_t a = 0;
+    natural_t depth = 0;
+    for (;;) {
+        mach_vm_size_t sz = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t) &info, &cnt) !=
+            KERN_SUCCESS)
+            break;
+        if (info.is_submap) {
+            ++depth;
+            continue;
+        }
+        if (info.user_tag >= VM_MEMORY_MALLOC && info.user_tag <= VM_MEMORY_MALLOC_NANO && info.user_tag != VM_MEMORY_ANALYSIS_TOOL)
+            heap += ((uint64_t) info.pages_dirtied + (uint64_t) info.pages_swapped_out) * (uint64_t) vm_page_size;
+        a += sz;
+    }
+    return heap;
+#else
+    return 0;
 #endif
 }
 

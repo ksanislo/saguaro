@@ -34,8 +34,8 @@
 //   * THE ONE-SHOT REGROW: the CLEAR ran Broker::regrow once; with no room under the footprint cap at that
 //     instant (two idle slots' K/V held 3.9 GB) nothing tried again - the monitor posts a CLEAR only after a
 //     give.  The CLEAR now ARMS the regrow with its room (PressureRequest::room, the hysteresis's allowance)
-//     and tick() retries it every cfg.retry_ms at the quiet point until the arena is back, the allowance is
-//     spent, or a new give disarms it - while macOS's level is normal.
+//     and tick() retries it every cfg.retry_ms at the quiet point until the arena is back or a new give disarms
+//     it - while macOS's level is normal; past the allowance only while the available share is at gate 1's bar.
 //   * THE IDLE K/V: the room under the cap that the arena needs back is held by conversations nobody is
 //     using.  MEM-7's table gives idle conversations (ranks 3/6) BEFORE the expert store (rank 7): when the
 //     arena is short of its room, an idle conversation's K/V (no turn for cfg.kv_idle_s, saved first - it
@@ -299,7 +299,12 @@ private:
         const uint64_t given0 = ops_.arena_given();
         const int level = ops_.level ? ops_.level() : 0;
         const bool idle = ops_.idle_kv && ops_.idle_kv();
-        UnifiedRegrowStep st = unified_regrow_step(given0, ops_.cap_room(), allow_, level, idle);
+        // the CLEAR's room spent, the arena still short: macOS's available share at gate 1's bar or above (the
+        // share at which a give is skipped as needless) lets the regrow go on - the cap and the arena's own
+        // pressure_regrow_fits still bound it.  Below the bar it waits, armed (no new CLEAR comes without a give).
+        const bool roomy = ops_.pct && ops_.pct() >= cfg_.skip_pct;
+        const uint64_t allow = roomy ? UINT64_MAX : allow_;
+        UnifiedRegrowStep st = unified_regrow_step(given0, ops_.cap_room(), allow, level, idle);
         if (given0 == 0) {
             armed_ = false;
             log("mem.unified_regrow_done{regrown=" + std::to_string(regrown_) + ",note=the arena is back at its size}");
@@ -312,7 +317,7 @@ private:
             log("mem.unified_kv_yield{freed=" + std::to_string(freed) + ",arena_given=" + std::to_string(given0) +
                 ",note=an idle conversation's K/V gave back (saved first; it resumes from the cache or the session "
                 "folder) so the arena regrows}");
-            st = unified_regrow_step(given0, ops_.cap_room(), allow_, level, false);
+            st = unified_regrow_step(given0, ops_.cap_room(), allow, level, false);
         }
         if (st.grow_limit == 0) return 0;
         ops_.regrow(static_cast<size_t>(st.grow_limit));
@@ -323,10 +328,16 @@ private:
         if (grew > 0)
             log("mem.unified_regrow{grew=" + std::to_string(grew) + ",given_left=" + std::to_string(given1) +
                 ",allow_left=" + (allow_ == UINT64_MAX ? std::string("cap") : std::to_string(allow_)) + "}");
-        if (given1 == 0 || allow_ == 0) {
+        if (given1 == 0) {
             armed_ = false;
-            log("mem.unified_regrow_done{regrown=" + std::to_string(regrown_) + ",given_left=" + std::to_string(given1) +
-                ",note=" + std::string(given1 == 0 ? "the arena is back at its size" : "the CLEAR's room is spent") + "}");
+            spent_said_ = false;
+            log("mem.unified_regrow_done{regrown=" + std::to_string(regrown_) + ",given_left=0,note=the arena is back at "
+                "its size}");
+        } else if (allow_ == 0 && !roomy && !spent_said_) {
+            spent_said_ = true;
+            log("mem.unified_regrow_wait{regrown=" + std::to_string(regrown_) + ",given_left=" + std::to_string(given1) +
+                ",note=the CLEAR's room is spent: the regrow waits, armed, for macOS's available share to reach " +
+                fmt(cfg_.skip_pct) + "%}");
         }
         return grew;
     }
@@ -352,6 +363,7 @@ private:
     bool high_said_ = false;    // gate 1's skip said once per stand (the log's one-line-per-event shape)
     bool armed_ = false;        // the CLEAR armed the regrow; a give disarms it
     uint64_t allow_ = 0;        // the CLEAR's room left (UINT64_MAX: the cap alone)
+    bool spent_said_ = false;   // the wait line said once per armed regrow
     double retry_at_ms_ = -1.0;
     uint64_t given_ = 0;
     uint64_t asks_ = 0;

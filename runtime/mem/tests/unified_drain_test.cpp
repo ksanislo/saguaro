@@ -597,11 +597,16 @@ int main() {
         seat.pct_now = 15;
         check(seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false}) == 6 * M, "6 slots given");
         seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 2 * M});
-        check(seat.arena.retired() == 4 && !seat.drain->armed(), "the regrow took the 2 MiB the CLEAR allowed, then stopped");
+        check(seat.arena.retired() == 4 && seat.drain->armed(), "the regrow took the 2 MiB the CLEAR allowed, then waits armed");
         bool spent = false;
         for (const std::string& l : seat.logs)
             if (l.find("the CLEAR's room is spent") != std::string::npos) spent = true;
-        check(spent, "and says the room is spent (the next CLEAR brings more)");
+        check(spent, "and says the room is spent");
+        seat.tick(5100);
+        check(seat.arena.retired() == 4, "the share below gate 1's bar: still waiting");
+        seat.pct_now = 45;   // the drop: macOS has plenty again
+        seat.tick(10200);
+        check(seat.arena.retired() == 0 && !seat.drain->armed(), "the share at the bar: the regrow goes on to the arena's size");
         gf::free_device(base);
     }
 
