@@ -1097,6 +1097,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/native_rope.cu
                           src/kernels/cuda/native_flash_attn.cu
                           src/kernels/cuda/glimmer_attn.cu
+                          src/kernels/cuda/glimmer_prefill.cu
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu

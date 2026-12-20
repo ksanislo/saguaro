@@ -165,6 +165,21 @@ KERNEL_VARIANTS = (
     dict(op="attn_decode_splitk", quant="", needs=(), exact_class="", backend="", portable=True,
          note="the FP32 warp-shuffle path - sm_60/61 (FP16 is 1/64 rate there), RDNA2 and every class "
               "declaring no matrix cores (D-005: the portable kernel, one log line, never an abort)"),
+    dict(op="attn_prefill", quant="", needs=("mma_f16",), exact_class="", backend="cuda",
+         portable=False,
+         note="the FP16 tensor-core prefill tile (sm_70+: nvcuda::wmma, the GQA group as the M = 16 tile, "
+              "two passes over the causal + window key range - glimmer_prefill_body.cuh)"),
+    dict(op="attn_prefill", quant="", needs=("wmma_gfx11",), exact_class="", backend="hip",
+         portable=False,
+         note="the gfx11 WMMA path of the same prefill tile (rdna_wmma.hpp's builtins, the hy4 operand "
+              "conventions)"),
+    dict(op="attn_prefill", quant="", needs=("wmma_gfx12",), exact_class="", backend="hip",
+         portable=False,
+         note="the gfx12 (RDNA4) WMMA path of the same prefill tile (the #35129 chunk / ubatch > 64 "
+              "hazard class: the per-tile loop is the on-card gfx1201 batch's to confirm)"),
+    dict(op="attn_prefill", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="the FP32 warp-shuffle prefill path - sm_60/61 (FP16 is 1/64 rate there), RDNA2 and every "
+              "class declaring no matrix cores (D-005: the portable kernel, one log line, never an abort)"),
     dict(op="decode_simdgroup", quant="", needs=("simdgroup_mm",), exact_class="", backend="metal",
          portable=False,
          note="the Metal simdgroup matrix kernels (engines/qfn/metal/kernels/mma.metal)"),
