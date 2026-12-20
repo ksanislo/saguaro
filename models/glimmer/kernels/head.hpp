@@ -36,7 +36,7 @@
 // are the linear layers'.
 #pragma once
 
-#include "glimmer/kernels/linear.hpp"
+#include "linear.hpp"
 
 namespace glimmer::kernels {
 

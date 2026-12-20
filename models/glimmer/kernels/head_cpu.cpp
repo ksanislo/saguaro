@@ -7,7 +7,7 @@
 // then ref.py's epilogue - the scale in f32, the cap's reciprocal in f32, tanh in double rounded
 // once to f32, the cap back in f32.  That is what the goldens' logits_head / logits_scaled /
 // result_output seams are held to at 1e-5.
-#include "glimmer/kernels/head.hpp"
+#include "head.hpp"
 
 #include "linear_body.inc"
 
