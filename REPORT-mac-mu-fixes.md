@@ -13,6 +13,10 @@ This is the design and the CPU/build side. No live run was done here: the GPU an
 | 574ae3749 | Metal /metrics: step host seconds and grow stalls. Its synchronous pre-grow at commit was reverted in c0275675b. |
 | c0275675b | Honest stall count, as the manager decided: any step that waits on K/V growth counts a stall. The whole-prompt sizing before the first chunk stays. |
 | b599b6377 | PERF-9 on the Mac (metal-unify Q7 (a)): a decoding slot's copy growth runs on the mem thread and lands between windows. `kv_grow.hpp` plus `kv_grow_test`. |
+| c0cdd93fd | REPORT update for the two above. |
+| f7d35f5eb | Decode speed: the queued gives run as one give of their SUM (was: the largest ask). |
+| 02c47b34f | MU-1 and speed: the ledger report on its own thread; every report printed; host_heap/host_other by region tag; the metal_driver residual removed. |
+| b842bf3ca | Mac pressure: a warn that outlasts macOS's lag (6 s) gives again (`insist`, gate 1 does not veto it); the CLEAR comes after the hold even with no hysteresis room. |
 
 ## 1. MU-2: the arena regrow
 
@@ -168,3 +172,68 @@ Then the g3-metrics read: `curl -s -H "Authorization: Bearer <key>" http://127.0
 - **A POINT is past 256 MiB:** the rows show which owner. Compare `metal_driver` (fixed at load) with the gap; the stderr reconcile line names the top owners.
 - **The stall total is above 0:** look for "the step waited for it" (the copy was too slow for the mark: report the ms/GB figure in the "grows ... on the mem thread" line), or a synchronous "grew to" line during decode (no growth was posted: a trim followed by a regrow in `kv_fit`, or a jump past the mark, such as a restore or a long drafter range).
 - **Wrong text after a growth:** that would mean a missed write path in the delta tracking. Report the turn and the "landed ... (D MB written meanwhile)" line.
+
+## 5. Live follow-up 12-20: the decode speed and MU-1
+
+Measured on :8091 (GPU holds via mac-gpu.sh, Option B config copies), the beta expert profile, four fresh greedy
+400-token stories per build; the first one pays the load and the arena's fill, so the steady figure is runs 3-4.
+
+| build | tok/s (runs 1/2/3/4) |
+|---|---|
+| int-14l base (30ea9f9c3 = d9b0d8a21 + the link stub) | 23.0 / 43.6 / 46.6 / 47.0 |
+| branch before the fix (c0cdd93fd) | 31.8 / 31.6 / 31.3 / 32.8 |
+| MU-2 alone (7e4a622d4, bisect) | 39.7 / 41.3 / 42.6 / 42.9 |
+| + the report off the serve thread | 39.2 / 42.0 / 43.0 / 43.0 |
+| + the sum give (f7d35f5eb + 02c47b34f) | 19.1 / 36.0 / 46.7 / 46.8 (one run; another came out 43.0: below) |
+| final (b842bf3ca) | 33.3 / 43.3 / 46.9 / 47.9 |
+
+### Causes
+1. **The ledger report ran on the serve thread.** settle()'s mincore over ~35 GB of wraps and the region walk took
+   570-680 ms every 2 s. Now a detached reporter thread makes the report; the park tick only prints the latest one.
+2. **The arena stayed short after the warn at load.** Every build sees a warn while the arena fills (share 26-35%).
+   - Base ran all the queued 1.5 GB gives (7 asks), macOS cleared, and the arena regrew to 14.4 GB.
+   - MU-2's coalesce-to-the-largest-ask gave 1.5 GB once; the share rose, the counted rule went quiet, macOS kept its
+     warn for minutes, no CLEAR came, and the arena sat at 12.9 GB (decode at the miss rate: 42-43).
+   - The sum alone was not enough: when the warn outlasted the first give, or the CLEAR's hysteresis room was 0
+     (share back to normal but within a step of the warn floor), nothing more happened (43.0 and 35 tok/s runs).
+   - b842bf3ca: a warn lasting past `kMacPressureLagMs` (6 s) after a give gives again, marked `insist` (gate 1's
+     "the level lags" no longer holds); the CLEAR comes after the hold whatever the room (room 0 leaves the arena's
+     own bound, `pressure_regrow_fits`, as the guard). The log shows `pressure_mac_clear{...,room=0}` then
+     `unified_regrow_done` within 1 s.
+   - Cost: in the 100K read (no quiet point for ~3 min) 21 asks queue and run as one 31.5 GB ask (11.3 GB freed,
+     arena to 3.07 GB) - the same as base, which ran all its queued gives too; the CLEAR regrew it 11 s later.
+
+### MU-1 (still FAIL; the numbers from the live rerun of `p3-scenarios-mufix.sh mu1-reconcile`, b842bf3ca)
+
+| point | ledger MiB | phys_footprint MiB | diff | |
+|---|---|---|---|---|
+| at-load | 21502 | 19863 | +1638 | FAIL |
+| after-100K | 23452 | 24878 | -1425 | FAIL |
+| after-give-way | 16538 | 19604 | -3066 | FAIL |
+| after-drop | 25196 | 25019 | +177 | PASS |
+
+(run-mu1-reconcile-1220-033738.) What the footprint tool says per category (`footprint -w`, mu1diag runs):
+- IOAccelerator (graphics) equals the weights + other records within ~15 MiB at every point, swapped pages included.
+- Malloc Large + Small equals host_heap within ~10 MiB.
+- The remaining errors are all in Untagged (the arena, lazy K/V, drafter, scratch), and are of two kinds:
+  1. **Timing.** The arena moves GBs in a second (a 31.5 GB coalesced give, then a 14.3 GB regrow 11 s later); the
+     ledger is a report up to ~2.7 s old (2 s pace + ~0.7 s to make it) while the script's footprint is instant.
+     after-give-way's -3066 is a report from before the regrow (experts 2924 MiB) against a refilled arena; the
+     after-100K -1425 has the footprint rising 4.4 GB in the 8 s between the report and the point (critical warn).
+     Booking fixes cannot close this; the point would have to be read at a quiet time or against the report's own
+     footprint sample (`saguaro_reconcile_footprint_gap_bytes` takes both at the same instant).
+  2. **A steady over-booking of Untagged** (the second run, run-mu1-reconcile-1220-034739 in the scratchpad, same
+     build: +476 / +1034 / +841 / +436 MiB). Per category with `footprint -w -f bytes`:
+
+     | point | arena+K/V+drafter+scratch rows | footprint Untagged | over | Untagged swapped |
+     |---|---|---|---|---|
+     | at-load | 14140 | 13649 | +491 | 8882 |
+     | after-100K | 14607 | 13569 | +1038 | 6777 |
+     | after-give-way | 6452 | 5611 | +841 | 1465 |
+     | after-drop | 15381 | 14941 | +440 | 10883 |
+
+     It does not follow the swapped share (so it is not compressed-size accounting). Suspects, not yet checked: the
+     kv and drafter rows are exact multiples of one slot's capacity (370.1 / 37.0 MiB), which reads as booked at size
+     rather than at touched pages; and scratch's 272 MiB while the prompt region sits inside the arena. Next step: an
+     in-engine self-check that walks the tag-0 regions (mach_vm_region_recurse, dirtied + swapped pages) against the
+     resident records overlapping each one and logs the records that disagree.
