@@ -328,7 +328,7 @@ EXE=$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("exe", "
 [ -n "$EXE" ] || EXE="$BETA/build-metal/qfn/saguaro-qfn"
 EPID=""
 for i in $(seq 1 30); do
-  EPID=$(ps -axo pid=,command= | awk -v exe="$EXE" '$1==exe || $2==exe {print $1; exit}')
+  EPID=$(ps -axo pid=,command= | awk -v exe="$EXE" '$2==exe {print $1; exit}')
   [ -n "$EPID" ] && break; sleep 1
 done
 [ -n "$EPID" ] || { say "FAIL: no engine process ($EXE) - the server is up but no engine of this run is"; exit 1; }
