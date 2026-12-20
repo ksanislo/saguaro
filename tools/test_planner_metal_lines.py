@@ -83,7 +83,11 @@ class PlannerMetalLinesPins(unittest.TestCase):
         probe = self.src.split("bool probe_metal_facts(saguaro::mem::MachineFacts& facts) {")[1] \
                         .split("facts.metal = m;")[0]
         self.assertIn("am.working_set = (double) total_b;", probe)
-        self.assertIn("vm.vm_page_filecache_min", probe)
+        # the file-cache floor through MU-5's one sampler (mac_memory.hpp), the reader window.cpp calls too
+        self.assertIn("am.filecache_min = (double) saguaro::mem::mac_filecache_min_bytes();", probe)
+        sampler = (ROOT / "runtime/mem/platform/mac/mac_memory.hpp").read_text(encoding="utf-8") \
+            .split("inline uint64_t mac_filecache_min_bytes() {")[1].split("\n}")[0]
+        self.assertIn('sysctlbyname("vm.vm_page_filecache_min"', sampler)
         self.assertIn("SAGUARO_METAL_LEAVE_SHARE", probe)
         self.assertIn("m.footprint_cap_bytes = (uint64_t) saguaro::mem::footprint_cap(am);", probe)
 
