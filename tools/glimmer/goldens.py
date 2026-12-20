@@ -23,7 +23,7 @@ too (gguf.q4_k_decode, bit-equal to llama.cpp's dequantize_row_q4_K).
 golden + the fixed token ids + the manifest written beside them (NVMe, not in git); `check-real` compares
 ref.py against those goldens, prints the measured floor per seam, judges REAL_BARS (the manager's 12-20
 ruling), rc 1 on any breach. The goldens live at REAL_GOLDENS (read only) with REAL_GOLDENS_FALLBACK as the
-fallback.
+fallback; `grade` is the helper later GL0 kernels grade a kernel output against them.
 """
 from __future__ import annotations
 
@@ -59,6 +59,10 @@ REAL_BARS = {"real": 4.5e-2}
 # with this worktree's scratch/ copy as the fallback. check-real defaults to real_goldens_dir().
 REAL_GOLDENS = pathlib.Path("/opt/llm/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/goldens")
 REAL_GOLDENS_FALLBACK = ROOT / "scratch" / "glimmer-goldens"
+# GL0.1b-bar: the manager's 12-20 ruling's second condition for kernels - a GL0 kernel is never held to a tighter
+# bar than the float64 reference itself, so its rel on a seam must be within GRADE_REF_SLACK x ref.py's rel (the
+# measured floor) on that seam, as well as within REAL_BARS["real"]. grade() applies it; grade_pass is the rule.
+GRADE_REF_SLACK = 1.2
 THREADS = 1
 # every seam llama.cpp's graph names, in the order the golden lists them; "{}" = per layer, the RoPE seams
 # exist only on the local (is_swa) layers
@@ -347,6 +351,71 @@ def check_real(model: pathlib.Path, goldens_dir=None, n_tokens: int = 0) -> dict
         res[stem] = compare(L, R, m.p["pattern"])
         del G, R
     return res
+
+
+# ref.py's measured floor per (goldens_dir, stem), computed once per process and reused by grade()
+_REAL_FLOORS = {}
+
+
+def grade_pass(rel: float, ref_rel: float) -> bool:
+    """The manager's 12-20 ruling for one seam: PASS iff rel <= REAL_BARS["real"] AND rel <= GRADE_REF_SLACK x
+    ref.py's rel on that seam (both inclusive, <=). rel is the kernel's max|kernel - golden| / max|golden|;
+    ref_rel is ref.py's own rel on that seam - the measured floor check-real prints. A kernel is never held to a
+    tighter bar than the float64 reference itself."""
+    return rel <= REAL_BARS["real"] and rel <= GRADE_REF_SLACK * ref_rel
+
+
+def _ref_floor(goldens_dir: pathlib.Path, man: dict, stem: str, G: dict) -> dict:
+    """ref.py's rel on every seam of this stem's golden G - the measured floor grade() judges against - computed
+    from the manifest's slice (sha256-verified) and the golden's own tokens, as check-real does. Cached per
+    (goldens_dir, stem): a kernel job grading many seams runs ref.py once, not once per seam."""
+    key = (str(goldens_dir), stem)
+    if key in _REAL_FLOORS:
+        return _REAL_FLOORS[key]
+    model = pathlib.Path(man["slice"])
+    if tiny.sha256(model) != man["slice_sha256"]:
+        raise RuntimeError(f"{model}: sha256 != the manifest's slice_sha256 - not the slice the goldens came from")
+    toks = [int(t) for t in G["tokens"]]
+    L = {k[len("llama."):]: v for k, v in G.items() if k.startswith("llama.")}
+    m = ref.Model(model)
+    floors = compare(L, m.forward(toks), m.p["pattern"])
+    _REAL_FLOORS[key] = floors
+    del m
+    return floors
+
+
+def grade(seam: str, kernel_out, goldens_dir=None, stem: str = None, ref_rels: dict = None) -> bool:
+    """grade(seam, kernel_out): the bar later GL0 kernels grade against (the manager's 12-20 ruling). PASS iff
+    grade_pass(rel(kernel_out, golden[seam]), ref.py's rel on that seam) - rel <= REAL_BARS["real"] (4.5e-2) AND
+    rel <= GRADE_REF_SLACK (1.2) x ref.py's rel on that seam. The golden is the stem's llama.<seam> record
+    (sha256-verified against the manifest); ref.py's rel is the measured floor check-real prints - pass ref_rels
+    (seam -> rel, e.g. from one check-real run) to supply it, else it is computed from the manifest's slice (once
+    per stem, cached). goldens_dir defaults to real_goldens_dir(); stem picks the golden when the manifest lists
+    more than one real-* run (optional when there is exactly one). Reads only - never writes the goldens dir.
+    CPU only."""
+    goldens_dir = real_goldens_dir() if goldens_dir is None else pathlib.Path(goldens_dir)
+    man = json.loads((goldens_dir / "manifest.json").read_text())
+    stems = sorted(s for s in man["runs"] if s.startswith("real-"))
+    if not stems:
+        raise RuntimeError(f"{goldens_dir / 'manifest.json'}: no real-* runs")
+    if stem is None:
+        if len(stems) != 1:
+            raise RuntimeError(f"stem required: {goldens_dir} lists {', '.join(stems)} - pass stem=...")
+        stem = stems[0]
+    elif stem not in stems:
+        raise RuntimeError(f"{goldens_dir / 'manifest.json'}: no real-* run {stem} (it lists {', '.join(stems)})")
+    rec = man["runs"][stem]
+    gp = goldens_dir / rec["golden"]
+    if tiny.sha256(gp) != rec["golden_sha256"]:
+        raise RuntimeError(f"{gp}: sha256 != the manifest's - the golden is not the one recorded")
+    G = gld.read(gp)
+    if "llama." + seam not in G:
+        raise RuntimeError(f"{gp}: the golden has no seam {seam}")
+    if ref_rels is None:
+        ref_rels = _ref_floor(goldens_dir, man, stem, G)
+    if seam not in ref_rels:
+        raise RuntimeError(f"{stem}: ref_rels has no entry for {seam}")
+    return grade_pass(rel(kernel_out, G["llama." + seam]), ref_rels[seam])
 
 
 def run(src: pathlib.Path, build_dir: pathlib.Path, model: pathlib.Path, out: pathlib.Path, n_tokens: int,
