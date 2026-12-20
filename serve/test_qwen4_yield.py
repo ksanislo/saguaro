@@ -185,10 +185,14 @@ class Qwen4GivesWay(unittest.TestCase):
 #include <strata/platform/protocol_out.hpp>   // (the engine's own writer: before protocol_init() it writes fd 1, the captured stdout)
 std::atomic<int> want_yield{-1};
 static int stopped = -1;
-static int adm_bstop(int slot) { stopped = slot; return 0; }
+namespace strata { namespace serve {   // bstop's seat moved to include/strata/serve/admission_parse.hpp; the
+struct AdmissionParseState {};         // fixture stubs it there, as the base fixture's local stub stubbed it here
+inline void adm_bstop(const AdmissionParseState&, int b) { stopped = b; }
+} }
 int main() {
     std::deque<std::string> in_lines{"BSTOP 3", "BYIELD 1234", "GEN 1", "BYIELD 7"};
     int seen = 0;
+    const strata::serve::AdmissionParseState admission_parse_state;
 LOOP
     if (stopped != 3 || want_yield.load() != 1234 || seen != 2) return 1;
     if (in_lines[0] != "GEN 1" || in_lines[1] != "BYIELD 7") return 2;
