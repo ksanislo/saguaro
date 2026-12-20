@@ -144,17 +144,20 @@ def _wrap(host: str, a, kind: str) -> str:
     """The block before a check that loads a model.  kind "claim": the claim line + its removal trap only (the
     Mac's scripts and the checks that load nothing but read the card log - no production is stopped for them).
   kind "full": release_gate's protocol around a model step - the claim, the always-restore trap, the agents'
-    hold, production stopped once its own /metrics says nothing is in flight, Paul's GPU-1 recheck and the
+    hold, production stopped once its own /metrics says nothing is in flight, Paul's GPU-1 recheck, the
+    cards-empty wait (PLAN-gate-wait-cards-empty) and the
     VRAM check (GPU 1 only on Paul's box).  The Mac is never wrapped with a production stop: it runs its own
     gate locally (ref/CARD-TESTS.md)."""
     claim = _p3_claim_block(host, a)
     restore = RG._restore_block(host)
     if kind == "claim" or host == "mac":
         return claim + restore
+    beta = shlex.quote(a.beta)
     return (claim + restore + RG._hold_block(host, a) + RG._stop_block(host, a)
-            + (RG._paul_recheck() if host == "paul" else "")
+            + (RG._paul_recheck(beta) if host == "paul" else "")
             # mangonel: llama-swap's cmdStop unlocks the clocks when production unloads - lock them again
             + ('sudo -n llm-gpu-clocks lock >/dev/null 2>&1 || true\n' if host == "mangonel" else "")
+            + RG._cards_wait_block(host, beta)
             + RG._vram_block(host))
 
 

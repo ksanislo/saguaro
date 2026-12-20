@@ -627,6 +627,30 @@ class ProdClear(unittest.TestCase):
         self.assertIn("AWAY: GPU 1 still shows", s)
         self.assertLess(s.index("p40_gpu1_used"), s.index("tools/qwen4/served_smoke.py"))
         self.assertLess(s.index("p40_gpu1_used"), s.index("gate_vram_held"))
+        # (PLAN-gate-wait-cards-empty: the recheck waits for the cards to empty between the stop and the
+        # re-read - an immediate re-read AWAYs on the tail of the VRAM the stop is still freeing)
+        self.assertIn(f"{BETA}/.venv/bin/python {BETA}/tools/gate/cards.py wait --gpus 1"
+                      " --below-mib 1024 --timeout-s 180 || true", s)
+        self.assertLess(s.index("p40_stop || true"),
+                        s.index("tools/gate/cards.py wait --gpus 1"))
+        self.assertLess(s.index("tools/gate/cards.py wait --gpus 1"),
+                        s.index("AWAY: GPU 1 still shows"))
+
+    def test_the_cards_empty_wait_runs_before_the_step_loads(self):
+        # (PLAN-gate-wait-cards-empty: the engine the wrap just stopped may still be releasing VRAM, and a load
+        # started then OOMs at init - mangonel g4-saves, ref/mangonel-6-saves-oom.out.  The wait is the shared
+        # helper tools/gate/cards.py, run with the install's own venv python, before the step's command and
+        # before the VRAM fail-fast; a timeout fails the step; a beta without the helper is a NOTE, not a fail)
+        for host in ("mangonel", "mortar", "paul"):
+            s = steps(host=host)["served-smoke"]
+            self.assertIn(f"{BETA}/.venv/bin/python {BETA}/tools/gate/cards.py wait"
+                          + (" --gpus 1" if host == "paul" else "")
+                          + " --below-mib 1024 --timeout-s 180 || exit 1", s, host)
+            self.assertIn("NOTE: no tools/gate/cards.py in the beta install", s, host)
+            self.assertLess(s.index("tools/gate/cards.py wait"),
+                            s.index("tools/qwen4/served_smoke.py"), host)
+            self.assertLess(s.index("tools/gate/cards.py wait"),
+                            s.index("held=$(gate_vram_held)"), host)
 
     def test_the_vram_check_fails_fast_naming_the_holder(self):
         for host in ("mangonel", "mortar", "paul"):
