@@ -46,11 +46,20 @@ NS = {"type": "namespace", "name": "home", "description": "The home tools.",
 NS_DEFERRED = {"type": "namespace", "name": "shop", "description": "Shop tools.", "defer_loading": True,
                "tools": [{"function": {"name": "buy", "description": "Buy a thing.",
                                        "parameters": {"type": "object", "properties": {"sku": {"type": "string"}}}}},
-                         {"function": {"name": "ship", "description": "Ship it.",
-                                       "parameters": {"type": "object", "properties": {"to": {"type": "string"}},
-                                                      "defer_loading": False}}}]}
+                          {"function": {"name": "ship", "description": "Ship it.",
+                                        "parameters": {"type": "object", "properties": {"to": {"type": "string"}}},
+                                        "defer_loading": False}}]}
+NS_EAGER = {"type": "namespace", "name": "depot", "description": "Depot tools.", "defer_loading": True,
+            "tools": [{"function": {"name": "haul", "description": "Haul a load.",
+                                    "parameters": {"type": "object", "properties": {"kg": {"type": "integer"}}}}},
+                      {"function": {"name": "track", "description": "Track a parcel.",
+                                    "parameters": {"type": "object", "properties": {"id": {"type": "string"}}},
+                                    "defer_loading": False}},
+                      {"name": "scan", "description": "Scan a badge.",
+                       "parameters": {"type": "object", "properties": {"slot": {"type": "string"}}},
+                       "defer_loading": False}]}
 DEFERRED = [{"type": "function", "function": {"name": "tool_search", "description": "Search deferred tools.",
-    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "defer_loading": True}}}]
+    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}, "defer_loading": True}}]
 ASK = [{"role": "user", "content": "Weather in Paris?"}]
 
 
@@ -121,6 +130,9 @@ PARITY = {
     "deferred namespace, name only": ([{"role": "user", "content": "Home?"}], [NS_DEFERRED],
                                       {"deferred_render_mode": "tool_name_only"}),
     "deferred flat": ([{"role": "user", "content": "x"}], DEFERRED, {}),
+    "deferred namespace eager member": ([{"role": "user", "content": "Depot?"}], [NS_EAGER], {}),
+    "deferred namespace eager member, name only": ([{"role": "user", "content": "Depot?"}], [NS_EAGER],
+                                                   {"deferred_render_mode": "tool_name_only"}),
     "tool round": ([{"role": "user", "content": "Weather?"},
                     {"role": "assistant", "content": "", "reasoning_content": "look it up", "tool_calls": [
                         {"id": "c1", "type": "function", "function": {
