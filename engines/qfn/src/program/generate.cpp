@@ -337,7 +337,7 @@ std::string backend_device_name(int dev) { return "CUDA" + std::to_string(dev); 
 
 // SAGUARO_ELASTIC_SLOTS (read once; off by default): the --batch slot sessions keep only their sequence state and borrow
 // the stage's RoPE table ("lean"), and with "1" their K/V and indexer arrays are also reserved, not backed, and grow with
-// the conversation from a per-card budget of SAGUARO_ELASTIC_SLOTS_MIB (default 1024), in steps of
+// the conversation from a per-card budget (1024 MiB a card by default), in steps of
 // SAGUARO_ELASTIC_SLOTS_STEP cells (default 4096), where the card has VMM; 0 = off, 1 = lean, 2 = elastic
 // SAGUARO_KV_VRAM_ELASTIC (default on; =0: off): the solo session's VRAM pools and pooled keys grow with its context
 // (session_vram_fit) instead of being carved for --max-context
@@ -6544,7 +6544,7 @@ int main(int argc, char** argv) {
                 // the budget the slots grow into, made now: the expert cache is sized around it
                 for (auto& u : bslot_ss[k]) reserved += strata::core::session_slot_reserved(*u);
                 const uint64_t full =
-                    std::min<uint64_t>((uint64_t) elastic_slots_env("SAGUARO_ELASTIC_SLOTS_MIB", 1024) << 20, reserved);
+                    std::min<uint64_t>((uint64_t) 1024 << 20, reserved);
                 uint64_t want = full;
                 if (elastic_idle_env()) {   // SAGUARO_ELASTIC_IDLE: the first cells and a spare; the expert cache holds the rest
                     // PLAN-p40-slot-budget-order step 1: only when the give path will run (decided above, from the
@@ -16617,7 +16617,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 uint64_t reserved = 0, bt = 0, bf = 0;
                 for (auto& u : bslot_ss[k]) reserved += strata::core::session_slot_reserved(*u);
                 const uint64_t full =
-                    std::min<uint64_t>((uint64_t) elastic_slots_env("SAGUARO_ELASTIC_SLOTS_MIB", 1024) << 20, reserved);
+                    std::min<uint64_t>((uint64_t) 1024 << 20, reserved);
                 strata::core::qsa_slot_budget(eslot_dev(k), bt, bf);
                 // PLAN-p40-slot-budget-order step 1: the load kept the budget whole (no give path to fill it back),
                 // so there is nothing to make up - and no WARNING saying the top-up ate the windows' room
@@ -17913,21 +17913,6 @@ vs.d_skip_usage = gs.d_skip_usage;
         // budget is short, idle slots give their memory back and drop the conversations they keep (parked reads last)
         std::function<void(int, const char*)> kv_check_hook;   // SAGUARO_KV_VERIFY (debug; set below)
         std::function<void(int, const char*)> slot_drop_save;   // --session-dir: a kept conversation saved before it is dropped
-        // paul-kv-giveway-164k: what each card's give-way had done when a memory refusal is about to be said (the
-        // 1.3.4 report's open question 5: the budget branch did not say whether the give path ran).  Appended to the
-        // refusal, after the prefix the server classifies on.
-        auto give_tail = [&]() -> std::string {
-            if (!give_on)
-                return give_off_why.empty() ? std::string() : " (the give path is off: " + give_off_why + ")";
-            std::string s;
-            for (const Give& v : gv) {
-                const int64_t band = v.cache->bytes_of(v.top) - v.cache->bytes_of(v.lo);
-                s += " (CUDA" + std::to_string(v.dev) + ": the expert cache gave " + std::to_string(band >> 20) +
-                     " MiB to the budget and holds " + std::to_string(v.lo + (v.cache->slots() - v.top)) + " of " +
-                     std::to_string(v.cache->slots()) + " slots" + (v.lo <= 0 ? " - at its working minimum" : "") + ")";
-            }
-            return s;
-        };
         // the fewest cells slot b's sessions back across the cards (a card whose session backs none
         // counts as none).  p3-vision-loan-engine: the vision-loan wait prices the slot's K/V
         // shortfall with it (the growth's ask against the Broker).
@@ -18327,15 +18312,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // P125z: a poisoned context makes every grow fail - name the fault and exit (the server
                 // restarts) rather than report a memory refusal the card never made.
                 strata::core::device_fatal_if_sticky("elastic slot fit");
-                // P124e (round 6, manager card): the grow is both halves - a device-state (VRAM) refusal is not
-                // "no RAM", and not the --batch budget's message either on a follow rig without one.
-                e = strata::core::qsa_host_pin_failed()
-                        ? "no RAM is left to pin " + std::to_string(upto) + " cells of context in slot " + std::to_string(b)
-                        : strata::core::qsa_dev_pin_failed()
-                                ? "no VRAM is left for " + std::to_string(upto) + " cells of context in slot " +
-                                      std::to_string(b) + " (the card's expert cache gave all it can)"
-                                : "elastic slots: the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room for " +
-                                      std::to_string(upto) + " cells in slot " + std::to_string(b) + give_tail();
+                // p3-delete-engine-refusals-2 row 4 (CTX-1, MEM-8): a memory shortfall is a wait, not a refusal.
+                // The Broker's admission wait is said above (BWAIT, gated by bwait_mem), and the classifiers below
+                // mark the slot solo so the server continues the request in the main context - it is never failed
+                // for memory.  The RAM / VRAM / slot-budget wording is gone (row 7's grep post-condition); the
+                // neutral line names the state, and device_fatal_if_sticky above still names a poisoned card's fault.
+                e = "elastic slots: the slot is not backed for this conversation";
                 // N-claims (REVIEW-RESULT round 3): the admission failed - the slot holds nothing, so the
                 // claim leaves with the failure (charged_cells / free_cells stay true for the next
                 // admission's maths; a retry re-admits and re-claims).
@@ -21488,7 +21470,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the slot cannot be backed for this prompt: the server reads it in the main context when nothing else runs
             auto no_room = [&](const std::string& why) {
                 std::fprintf(stderr, "saguaro batch: slot %d cannot hold this prompt: %s\n", b, why.c_str());
-                strata::platform::protocol_printf("BRA %d 0 %s\n", b, why.rfind("no RAM is left", 0) == 0 ? "ram" : "solo");
+                // p3-delete-engine-refusals-2 row 4 (CTX-1): the slot cannot back this prompt - a memory shortfall,
+                // which is a wait, so the BRA always says solo (the server continues the request in the main
+                // context).  The ram/solo split went with the refusal wording it classified on.
+                strata::platform::protocol_printf("BRA %d 0 solo\n", b);
                 return AdmEnd::done;
             };
             if (sl.active) return refuse("the slot is decoding");
