@@ -27,6 +27,10 @@ What is pinned, per the plan's asks:
     the install's own engine build per the config's backend (CUDA build/qfn, HIP build-hip/qfn, Metal
     build-metal), --build-dir overriding, a missing build or a build without the target failing and naming
     --build-dir;
+  * the g3-metrics check against a fake metrics endpoint (the plan's ask - "test with a fake metrics
+    endpoint"): it reads the BETA's server on the kit's own port - used when it answers, started by the
+    check when it does not and stopped again when the check started it - never the config's port (8080,
+    production's on the card boxes); --metrics-url still points elsewhere;
   * the table and the CLI's refusals (unknown host, the production install as --beta).
 
     /opt/llm/saguaro/.venv/bin/python -m unittest tools.test_p3_exit -v   (stdlib only)
@@ -42,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -57,7 +62,7 @@ HAS_BASH = shutil.which("bash") is not None
 def knobs(**kw) -> argparse.Namespace:
     d = dict(beta=BETA, config=None, note="P3 exit (1.4.0)", g3_baseline=None, mac_scenario=None,
              metrics_url=None, prod_key="", port=8091, longctx_tokens=200000, longctx_timeout=3600,
-             build_dir=None, out="scratch/p3-exit")
+             build_dir=None, start_timeout=600, out="scratch/p3-exit")
     d.update(kw)
     return argparse.Namespace(**d)
 
@@ -180,6 +185,32 @@ class CardProtocol(unittest.TestCase):
         self.assertIn("CLAIM p3-exit-mangonel:", s)
         self.assertNotIn(RG.MANGONEL_UNLOAD, s)
         self.assertNotIn("systemctl", s)
+
+    def test_g3_metrics_reads_the_betas_own_server_and_carries_the_model_protocol(self):
+        # 12-19/20: the check read the config's port (8080 - production's on the card boxes) and measured the
+        # production install; it reads the beta server on the kit's own port (--port), starting it when it is
+        # not up - a model load, so the model steps' protocol rides - unless --metrics-url names a server
+        # elsewhere (then nothing is loaded: no wrap, as before)
+        for host in ("mangonel", "mortar", "paul", "mac"):
+            c = [x for x in P.checks_for(host, knobs(**FULL)) if x["name"] == "g3-metrics"][0]
+            self.assertEqual(c["wrap"], "full", host)
+            s = c["script"]
+            self.assertIn("PORT=8091", s)                            # the kit's own port, never production's
+            self.assertIn('URL="http://127.0.0.1:$PORT/metrics"', s)
+            self.assertIn("serve/server.py", s)                      # the beta server the check starts
+            self.assertIn("kill -- -", s)                            # ... and stops only what it started
+            self.assertIn(f"CLAIM p3-exit-{host}:", s)
+            if host != "paul":
+                # the config's port is never read for the URL (Paul's wrap reads the PRODUCTION config's port
+                # for the in-flight wait - production's, by design)
+                self.assertNotIn('get("port"', s)
+        c = [x for x in P.checks_for("mangonel", knobs(**FULL, metrics_url="http://127.0.0.1:9999/metrics"))
+             if x["name"] == "g3-metrics"][0]
+        self.assertEqual(c["wrap"], "none")
+        s = c["script"]
+        self.assertNotIn("CLAIM", s)
+        self.assertNotIn("serve/server.py", s)
+        self.assertIn("URL=http://127.0.0.1:9999/metrics", s)
 
     def test_step_overhead_is_the_ctest_seat_and_never_wrapped(self):
         c = [x for x in P.checks_for("mangonel", knobs(**FULL)) if x["name"] == "step-overhead"][0]
@@ -483,7 +514,9 @@ class RunHost(unittest.TestCase):
         ssh, calls = self.ssh_factory()
 
         def busy_ssh(host, script):
-            if "llm-gpu-clocks" in script:
+            # the fact read is the status read exactly (a wrapped check script carries the clock RE-lock line
+            # too - g3-metrics' wrap now does - which must not answer as the fact)
+            if script.startswith("sudo -n llm-gpu-clocks status"):
                 return 0, "clocks: unlocked"
             return ssh(host, script)
 
@@ -501,7 +534,14 @@ class RunHost(unittest.TestCase):
         holds = [s for h, s in calls if h == "mangonel" and "paul.hold" in s]
         self.assertTrue(any("touch /tmp/paul.hold" in s for s in holds))
         self.assertTrue(any("rm -f /tmp/paul.hold" in s for s in holds))
-        # the checks that load nothing (gs, g3-metrics, step-overhead) carry no hold: 6 model checks x touch+rm
+        # g3-metrics reads the BETA's server on the kit's own port, started by the check when it is not up -
+        # a model check's protocol (12-19/20): the checks that load nothing (gs, step-overhead) carry no
+        # hold: 7 model checks x touch+rm
+        self.assertEqual(len(holds), 14)
+        # --metrics-url naming a server elsewhere loads nothing: g3-metrics carries no hold again (6 x touch+rm)
+        ssh, calls = self.ssh_factory()
+        P.run_host("paul", knobs(**FULL, metrics_url="http://127.0.0.1:9999/metrics"), self.out, ssh=ssh)
+        holds = [s for h, s in calls if h == "mangonel" and "paul.hold" in s]
         self.assertEqual(len(holds), 12)
 
     def test_the_g3_metrics_verdict_is_applied_to_the_body_not_the_exit_code(self):
@@ -511,6 +551,182 @@ class RunHost(unittest.TestCase):
         self.assertEqual(met["verdict"], "FAIL")
         self.assertIn("saguaro_grow_stall_total is 7", met["detail"])
         self.assertEqual(doc["verdict"], "FAIL")
+
+
+class MetricsEndpoint(unittest.TestCase):
+    """The g3-metrics check against a FAKE metrics endpoint (the plan: "test with a fake metrics endpoint"):
+    the generated script runs locally (bash) against a beta install the test builds in scratch/ - a config on
+    production's port (8080, to prove the config's port is never read any more: 12-19/20 the check read it
+    and measured the production install), a .venv/bin/python that is this test's python, and (for the start
+    path) a serve/server.py stand-in that binds the kit's port and serves /health + /metrics.  The check runs
+    through run_host with a local bash ssh, so the verdict is applied to the body the fake endpoint serves.
+    No card, no real server, nothing written outside scratch/ - and the claim's card log is this test's own
+    file (RG.STATUS_FILE, patched for the script's generation, restored after)."""
+
+    BODY = {"engine": {"saguaro_grow_stall_total": 0, "saguaro_step_host_seconds_decode": 0.001,
+                       "saguaro_step_host_seconds_prefill": 0.02},
+            "live": {}}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=str(ROOT / "scratch"))
+        self.root = Path(self.tmp.name)
+        self.beta = self.root / "beta"
+        (self.beta / ".venv" / "bin").mkdir(parents=True)
+        (self.beta / "serve").mkdir()
+        py = self.beta / ".venv" / "bin" / "python"
+        py.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')     # the install's python stand-in
+        py.chmod(0o755)
+        # the config: production's port (8080) - the check must never read it (12-19/20's bug)
+        (self.beta / "saguaro-test.json").write_text(
+            json.dumps({"port": 8080, "exe": "build-hip/saguaro-qfn", "args": ["--max-context", "8192"]}))
+        self.port = self._free_port()
+        self._status = RG.STATUS_FILE
+        RG.STATUS_FILE = str(self.root / "gpu-status")       # the claim stays inside scratch
+
+    def tearDown(self):
+        RG.STATUS_FILE = self._status
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _free_port():
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    def local_ssh(self, host, script):
+        p = subprocess.run(["bash", "-c", script], text=True, capture_output=True,
+                           cwd=str(self.root), timeout=300)
+        return p.returncode, p.stdout + p.stderr
+
+    def knobs_for(self, **kw):
+        return knobs(beta=str(self.beta), config="saguaro-test.json", port=self.port,
+                     only="g3-metrics", **kw)
+
+    def serve(self, body=None):
+        """The fake beta server already up on the kit's port: /health answers 200, /metrics the body."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        body = body or self.BODY
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/health":
+                    out, code = json.dumps({"status": "ok"}).encode(), 200
+                elif self.path == "/metrics":
+                    out, code = json.dumps(body).encode(), 200
+                else:
+                    out, code = b"{}", 404
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", self.port), H)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (httpd.shutdown(), httpd.server_close()))
+
+    def write_fake_server(self, body=None):
+        """The stand-in the check starts: $BETA/serve/server.py, binding --port and serving /health + /metrics
+        (the install's own server's shape the check starts it with)."""
+        body = json.dumps(body or self.BODY)
+        (self.beta / "serve" / "server.py").write_text(
+            "import argparse, json\n"
+            "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--config')\n"
+            "ap.add_argument('--port', type=int, required=True)\n"
+            "ap.add_argument('--host', default='127.0.0.1')\n"
+            "a = ap.parse_args()\n"
+            f"BODY = {body!r}\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        if self.path == '/health':\n"
+            "            out, code = json.dumps({'status': 'ok'}).encode(), 200\n"
+            "        elif self.path == '/metrics':\n"
+            "            out, code = BODY.encode(), 200\n"
+            "        else:\n"
+            "            out, code = b'{}', 404\n"
+            "        self.send_response(code)\n"
+            "        self.send_header('Content-Type', 'application/json')\n"
+            "        self.send_header('Content-Length', str(len(out)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(out)\n"
+            "    def log_message(self, *args):\n"
+            "        pass\n"
+            "ThreadingHTTPServer((a.host, a.port), H).serve_forever()\n")
+
+    def cleanup_port(self):
+        # best effort: nothing of the check's server may outlive the test
+        try:
+            out = subprocess.run(["lsof", "-ti", f":{self.port}"], capture_output=True,
+                                 text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError):
+            return
+        for pid in out.split():
+            subprocess.run(["kill", "-9", pid], capture_output=True)
+
+    def port_answers(self, port=None):
+        import urllib.request
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port or self.port}/health", timeout=3):
+                return True
+        except Exception:
+            return False
+
+    def test_the_check_reads_the_betas_metrics_off_its_own_port(self):
+        # the endpoint already up on the kit's port: the check USES it (starts nothing), reads /metrics and
+        # the verdict applies to the body - the config's port (8080) is never read
+        self.serve()
+        rc, doc = P.run_host("mac", self.knobs_for(), self.root, ssh=self.local_ssh)
+        met = [r for r in doc["checks"] if r["name"] == "g3-metrics"][0]
+        self.assertEqual(met["verdict"], "PASS", met.get("detail"))
+        self.assertEqual(met["measured"]["saguaro_grow_stall_total"], 0)
+        self.assertEqual(rc, 0)
+        # the claim's card log is this test's own file, and the trap took the line out again
+        self.assertNotIn("CLAIM", Path(RG.STATUS_FILE).read_text(encoding="utf-8"))
+
+    def test_a_counted_stall_off_the_fake_endpoint_fails_the_check(self):
+        # a 200 curl is not a pass when the stall counter says otherwise (the plan's hard rule)
+        body = json.loads(json.dumps(self.BODY))
+        body["engine"]["saguaro_grow_stall_total"] = 7
+        self.serve(body)
+        rc, doc = P.run_host("mac", self.knobs_for(), self.root, ssh=self.local_ssh)
+        met = [r for r in doc["checks"] if r["name"] == "g3-metrics"][0]
+        self.assertEqual(met["verdict"], "FAIL")
+        self.assertIn("saguaro_grow_stall_total is 7", met["detail"])
+        self.assertEqual(doc["verdict"], "FAIL")
+        self.assertEqual(rc, 1)
+
+    def test_the_check_starts_the_beta_server_when_it_is_not_up(self):
+        # nothing on the kit's port: the script starts the install's serve/server.py on it, reads /metrics
+        # and stops what it started - the port answers nothing after the check
+        self.write_fake_server()
+        self.addCleanup(self.cleanup_port)
+        rc, doc = P.run_host("mac", self.knobs_for(), self.root, ssh=self.local_ssh)
+        met = [r for r in doc["checks"] if r["name"] == "g3-metrics"][0]
+        self.assertEqual(met["verdict"], "PASS", met.get("detail"))
+        self.assertEqual(met["measured"]["saguaro_grow_stall_total"], 0)
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.port_answers(), "the server the check started outlived it")
+
+    def test_metrics_url_still_points_elsewhere(self):
+        # --metrics-url: the check reads that URL and nothing else - no start, no config pick, no card log
+        self.serve()
+        other = self._free_port()
+        a = knobs(beta=str(self.beta), config="saguaro-test.json", port=other, only="g3-metrics",
+                  metrics_url=f"http://127.0.0.1:{self.port}/metrics")
+        rc, doc = P.run_host("mac", a, self.root, ssh=self.local_ssh)
+        met = [r for r in doc["checks"] if r["name"] == "g3-metrics"][0]
+        self.assertEqual(met["verdict"], "PASS", met.get("detail"))   # the body came off the named URL
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.port_answers(other))    # (the kit's own port was never touched)
+        self.assertFalse(Path(RG.STATUS_FILE).exists())   # no claim: the --metrics-url path loads nothing
 
 
 class TableAndCli(unittest.TestCase):
