@@ -103,6 +103,8 @@ def variants(rel: str) -> list:
     LING = MIN_FORMS + ["-DMAYA_LING_SWIGLU"] + inc("src/ling", "src/hy4", "src/ds4", "src/mm3", "src/kernels/cuda")
     if rel.startswith("models/nemochonk/"):   # (the family's library target: models/ on the path, the GPU half on)
         return [["-DNEMOCHONK_MOE_GPU=1"] + inc("models")]
+    if rel.startswith("models/glimmer/"):   # (glimmer_model's glm_mem.cu: exec's DeviceApi for the family's TP Comm)
+        return [inc("models", "runtime/exec/include")]
     if rel.startswith("models/"):   # (the model families' kernels, e.g. models/nemochonk's nemochonk_kernels: -I models)
         return [inc("models")]
     if rel.startswith("engines/qfn/"):
