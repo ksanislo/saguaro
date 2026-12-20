@@ -7,8 +7,14 @@ results files land in a temp dir under scratch/ - nothing is written outside it.
 What is pinned, per the plan's asks:
   * the per-host check list (the plan's P3 Exit: GM, G1, G3, G4, step_overhead, the grow-stall read; the Mac's
     MU-1 reconcile + arena-regrow scenarios), in run order, gs first;
-  * the missing inputs are NOT-RUN with their pointer, never passed silently (g3 without --g3-baseline, the
-    Mac scenarios without --mac-scenario);
+  * the missing inputs are NOT-RUN with their pointer, never passed silently (g3 without --g3-baseline,
+    arena-regrow without --mac-scenario - mu1-reconcile needs no script on the host any more: its quiet-point
+    method is the tool's own, PLAN-p3-mu1-quiet-point);
+  * the MU-1 quiet-point sampler (tools/mu1_quiet.py) on fake metrics/footprint feeds: a quiet point passes
+    (the ledger within 256 MiB of the external footprint, the engine's same-instant gap agreeing with the
+    external one within 64 MiB), a point under movement never reaches quiet and FAILs, a disagreeing or a
+    missing engine gap FAILs, the movement window's samples are every one within the bar with at least one,
+    and the bars and the timing are the manager's ruling's (256 / 64 / 8 s / 240 s / 5 s);
   * the card protocol: the CLAIM line is THIS run's tag (p3-exit-<host>), the trap removes exactly it; the Mac
     is never wrapped with a production stop; mangonel holds its agents and unloads through llama-swap; mortar
     stops the service only if it was active; Paul's box stops ONLY its production Qwen4 server process, with
@@ -31,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import io
 import json
 import shutil
@@ -44,6 +51,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 import p3_exit as P  # noqa: E402
 import release_gate as RG  # noqa: E402
+import mu1_quiet as MQ  # noqa: E402  (the MU-1 quiet-point sampler the mu1-reconcile check is built on)
 
 BETA = "/opt/llm/saguaro-beta"
 HAS_BASH = shutil.which("bash") is not None
@@ -92,17 +100,36 @@ class CheckTable(unittest.TestCase):
         self.assertIn("--g3-baseline v1.3.10", g3["script"])
         self.assertIn("--claim-tag p3-exit-mangonel", g3["script"])
 
-    def test_mac_scenarios_without_a_script_are_not_run_with_their_pointers(self):
-        for name, why in (("mu1-reconcile", "phys_footprint"), ("arena-regrow", "arena-regrow")):
-            c = [x for x in P.checks_for("mac", knobs()) if x["name"] == name][0]
-            self.assertIsNone(c["script"])
-            self.assertIn("--mac-scenario", c["notrun"])
-            self.assertIn(why, c["notrun"])
+    def test_mu1_reconcile_is_the_tools_own_and_needs_no_script_on_the_host(self):
+        # PLAN-p3-mu1-quiet-point: the quiet-point method is the tool's own now - mu1-reconcile runs with no
+        # --mac-scenario (the generated scenario needs nothing on the host but the install itself)
+        c = [x for x in P.checks_for("mac", knobs()) if x["name"] == "mu1-reconcile"][0]
+        self.assertIsNone(c["notrun"])
+        s = c["script"]
+        self.assertIn("tools/mu1_quiet.py", s)          # the sampler the scenario is built on
+        self.assertIn("CLAIM p3-exit-mac:", s)          # the claim line rides (the gate's claim check)
+        for name in ("at-load", "after-100K", "after-give-way", "after-drop"):
+            self.assertIn("point " + name, s)           # the four quiet points
+        self.assertIn("--tol-mib 256", s)               # the bars, as before
+        self.assertIn("--agree-mib 64", s)
+        self.assertIn("--quiet-s 8", s)
+        self.assertIn("--maxwait 240", s)
+        self.assertIn("sleep 5", s)                     # the engine gap watched every 5 s during movement
+        self.assertNotIn("p3-scenarios.sh", s)          # ... and no script on the host is run for it
 
-    def test_mac_scenarios_with_a_script_run_it_with_their_name(self):
+    def test_arena_regrow_without_a_script_is_not_run_with_its_pointer(self):
+        c = [x for x in P.checks_for("mac", knobs()) if x["name"] == "arena-regrow"][0]
+        self.assertIsNone(c["script"])
+        self.assertIn("--mac-scenario", c["notrun"])
+        self.assertIn("arena-regrow", c["notrun"])
+
+    def test_arena_regrow_with_a_script_runs_it_with_its_name(self):
         for name, _t in P.MAC_SCENARIOS:
             c = [x for x in P.checks_for("mac", knobs(**FULL)) if x["name"] == name][0]
             self.assertIn("bash /tmp/p3-scenarios.sh " + name, c["script"])
+        # mu1-reconcile runs the tool's own scenario even when --mac-scenario is named (the method is the tool's)
+        c = [x for x in P.checks_for("mac", knobs(**FULL)) if x["name"] == "mu1-reconcile"][0]
+        self.assertNotIn("p3-scenarios.sh", c["script"])
 
     def test_every_script_is_valid_bash(self):
         if not HAS_BASH:
@@ -298,6 +325,171 @@ class MetricsVerdict(unittest.TestCase):
             self.assertFalse(ok, body)
 
 
+class Mu1Quiet(unittest.TestCase):
+    """The MU-1 quiet-point sampler (tools/mu1_quiet.py) on fake metrics/footprint feeds: quiet, moving,
+    disagreeing engine gap.  No server, no card, no ssh - the kit's own rule - every feed a value the test
+    scripts, the clock the test advances."""
+
+    @staticmethod
+    def log_text(pairs):
+        """-> the engine log's text from (clock time, line) pairs: the movement regex reads the line's head
+        timestamp (the engine log's own shape, p3lib's quiet parses it the same way)."""
+        return "".join(datetime.datetime.fromtimestamp(t).strftime(MQ.TS_FMT) + " " + ln + "\n"
+                       for t, ln in pairs)
+
+    class Clock:
+        def __init__(self, t):
+            self.t = t
+
+        def now(self):
+            return self.t
+
+        def sleep(self, s):
+            self.t += s
+
+    def feeds(self, log, footprint=20585.0, ledger=(20566.0, {"experts@unified": 13351.4}), gap=19.7):
+        return dict(read_log=lambda: log, read_footprint=lambda: footprint, read_ledger=lambda: ledger,
+                    read_gap=lambda: gap)
+
+    def take(self, clock, log, **kw):
+        return MQ.take_point("at-load", sleep=clock.sleep, now=clock.now, **self.feeds(log, **kw))
+
+    LM = datetime.datetime(2026, 12, 20, 4, 0, 5).timestamp()   # (the last movement line's instant)
+
+    def test_a_quiet_point_passes_with_the_engine_gap_agreeing(self):
+        # 30 s past the last movement, the footprint steady: the point is read, the ledger is within the bar
+        # of the external footprint and the engine's gap agrees with the external diff
+        log = self.log_text([(self.LM, "mem.unified_coalesce{asks=9,needs=1,want=1500000000}")])
+        s = self.take(self.Clock(self.LM + 30), log)
+        self.assertTrue(s["ok"], s["detail"])
+        self.assertTrue(s["quiet"]["quiet"])
+        self.assertAlmostEqual(s["diff_mib"], -19.0, delta=0.2)
+        self.assertAlmostEqual(s["agree_mib"], 0.0, delta=1.0)
+
+    def test_a_point_under_movement_never_reaches_quiet_and_fails(self):
+        # the movement never stops (a line posted at the clock's every step): the bounded wait ends with no
+        # quiet moment and the point FAILs - a point read under movement is void
+        clock = self.Clock(self.LM)
+
+        def moving_log():
+            return self.log_text([(clock.t, "mem.unified_regrow_done regrown=4504289280")])
+
+        s = MQ.take_point("moving", read_log=moving_log, read_footprint=lambda: 20585.0,
+                          read_ledger=lambda: (20566.0, {}), read_gap=lambda: 19.7,
+                          sleep=clock.sleep, now=clock.now, quiet_s=8, maxwait_s=60)
+        self.assertFalse(s["ok"])
+        self.assertIn("quiet moment", s["detail"])
+        self.assertFalse(s["quiet"]["quiet"])
+
+    def test_a_disagreeing_engine_gap_fails_the_point(self):
+        # the engine's gap stands far from the external diff: the in-engine figure is not verified -> FAIL
+        log = self.log_text([(self.LM, "gave way: 7.20 GB")])
+        s = self.take(self.Clock(self.LM + 30), log, gap=-500.0)
+        self.assertFalse(s["ok"])
+        self.assertIn("disagrees", s["detail"])
+
+    def test_a_missing_engine_gap_fails_the_point(self):
+        # a build that reports no saguaro_reconcile_footprint_gap_bytes cannot record the agreement -> FAIL
+        log = self.log_text([(self.LM, "gave way: 7.20 GB")])
+        s = self.take(self.Clock(self.LM + 30), log, gap=None)
+        self.assertFalse(s["ok"])
+        self.assertIn("saguaro_reconcile_footprint_gap_bytes", s["detail"])
+
+    def test_a_point_past_the_bar_fails(self):
+        log = self.log_text([(self.LM, "gave way: 7.20 GB")])
+        s = self.take(self.Clock(self.LM + 30), log, ledger=(24000.0, {}), gap=19.7)
+        self.assertFalse(s["ok"])
+        self.assertIn("past the 256 MiB bound", s["detail"])
+
+    def test_an_unreadable_footprint_fails_the_point(self):
+        # quiet is reached (the footprint reads steady over the window) but the point's own read then fails:
+        # the point FAILs on the unreadable external footprint
+        log = self.log_text([(self.LM, "gave way: 7.20 GB")])
+        clock = self.Clock(self.LM + 30)
+        reads = {"n": 0}
+
+        def fp():
+            reads["n"] += 1
+            return 20585.0 if reads["n"] <= 2 else None     # steady over the window, then the read fails
+
+        s = MQ.take_point("at-load", read_log=lambda: log, read_footprint=fp,
+                          read_ledger=lambda: (20566.0, {}), read_gap=lambda: 19.7,
+                          sleep=clock.sleep, now=clock.now)
+        self.assertFalse(s["ok"])
+        self.assertIn("external footprint could not be read", s["detail"])
+
+    def test_the_moving_verdict_every_sample_within_the_bar_and_at_least_one(self):
+        ok, detail = MQ.moving_verdict([-67.7, 53.4, -20.0], 256)
+        self.assertTrue(ok)
+        self.assertIn("worst -67.7 MiB", detail)
+        ok, detail = MQ.moving_verdict([-67.7, 300.0], 256)     # one sample past the bar -> FAIL
+        self.assertFalse(ok)
+        self.assertIn("1 of 2", detail)
+        ok, _ = MQ.moving_verdict([], 256)                       # no samples -> the movement was not driven
+        self.assertFalse(ok)
+
+    def test_the_bars_and_the_timing_are_the_rulings(self):
+        self.assertEqual(MQ.MU1_TOL_MIB, 256)        # the ledger vs footprint bar at the points and during movement
+        self.assertEqual(MQ.MU1_AGREE_MIB, 64)       # the engine's gap agrees with the external one within this
+        self.assertEqual(MQ.MU1_QUIET_S, 8)          # quiet: two whole report cycles after the last movement
+        self.assertEqual(MQ.MU1_MAXWAIT_S, 240)      # the bounded wait
+        self.assertEqual(MQ.MU1_MOVE_EVERY_S, 5)     # the engine gap sampled every 5 s during movement
+        self.assertEqual(MQ.MU1_STEADY_MIB, 64)      # the footprint steady within this over the window
+        self.assertEqual(MQ.MU1_SETTLE_S, 3)         # ... over 3 s, then one more report
+
+    def test_the_movement_regex_is_the_scenarios_own(self):
+        # the Mac report's own movement lines match; an ordinary INFO line does not
+        for ln in ("mem.unified_coalesce{asks=9,needs=1,want=1500000000}",
+                   "gave back 1520 slots (1.50 GB with the tables)",
+                   "the expert arena grew back 2.89 GB (1520 slots)",
+                   "the expert arena refills its 1520 revived slots",
+                   "gave way: 7.20 GB",
+                   "K/V grew to 163840 cells",
+                   "mem.pressure_mac_give{...",
+                   "mem.unified_regrow_done regrown=4504289280",
+                   "mem.unified_kv_yield{freed=1325564960}",
+                   "hold a prompt's buffers"):
+            self.assertTrue(MQ.MOVE_RE.search(ln), ln)
+        for ln in ("INFO saguaro_step_host_seconds_decode=0.0001",
+                   "the ledger books 12.0 GB before the arena",
+                   "some ordinary line"):
+            self.assertFalse(MQ.MOVE_RE.search(ln), ln)
+
+    def test_parse_gap_walks_the_metrics_body(self):
+        body = {"engine": {"saguaro_reconcile_footprint_gap_bytes": 20631347,
+                           "saguaro_reconcile_gap_bytes{dev=0}": 123}}
+        self.assertEqual(MQ.parse_gap(body), 19.7)
+        self.assertIsNone(MQ.parse_gap({"engine": {}}))     # no gap: None (the point FAILs on it)
+        self.assertIsNone(MQ.parse_gap(None))
+
+    def test_parse_ledger_takes_the_mem_section_then_the_gpu_map_fallback(self):
+        body = {"mem": {"unified": {"experts": 14000000000, "kv": 6000000000}}}
+        total, rows = MQ.parse_ledger(body)
+        # (the total is the sum of the rows as p3lib's ledger prints it: each row rounded to a MiB first)
+        self.assertAlmostEqual(total, round(14000000000 / 2**20, 1) + round(6000000000 / 2**20, 1), places=1)
+        self.assertEqual(rows["experts@unified"], round(14000000000 / 2**20, 1))
+        # the older ride: the gpu_map's engine parts with vision_own
+        body = {"gpu_map": [{"dev": 0, "parts": {"weights": 10000000000, "kv": 4000000000}, "vision_own": 500000000}]}
+        total, rows = MQ.parse_ledger(body)
+        self.assertAlmostEqual(total, round(14500000000 / 2**20, 1))
+        self.assertEqual(rows["vision_own@0"], 500000000)
+        self.assertEqual(MQ.parse_ledger({}), (None, {}))
+
+    def test_parse_step_facts_reads_the_p3_metrics(self):
+        body = {"engine": {"saguaro_grow_stall_total": 0, "saguaro_step_host_seconds_decode": 0.0001,
+                           "saguaro_step_host_seconds_prefill": 0.02, "model": "x"}}
+        facts = MQ.parse_step_facts(body)
+        self.assertEqual(facts[".engine.saguaro_grow_stall_total"], 0)
+        self.assertEqual(facts[".engine.saguaro_step_host_seconds_decode"], 0.0001)
+        self.assertNotIn(".engine.model", facts)
+
+    def test_arena_now_reads_the_latest_arena_line(self):
+        log = self.log_text([(self.LM, "the expert arena 14.40 GB is now"),
+                             (self.LM + 1, "expert arena 12.90 GB")])
+        self.assertEqual(MQ.arena_now(log), 12.9)
+        self.assertIsNone(MQ.arena_now("no arena line here"))
+
+
 class VerdictsAndRecord(unittest.TestCase):
     def test_the_host_verdict(self):
         self.assertEqual(P.host_verdict([{"verdict": "PASS"}] * 3), "PASS")
@@ -410,6 +602,35 @@ class RunHost(unittest.TestCase):
         self.assertEqual(met["verdict"], "FAIL")
         self.assertIn("saguaro_grow_stall_total is 7", met["detail"])
         self.assertEqual(doc["verdict"], "FAIL")
+
+    def test_mac_mu1_reconcile_is_the_tools_own_and_its_samples_ride_along(self):
+        # (mu1-reconcile needs no --mac-scenario: the generated scenario is the check; its samples - the points
+        # and the movement windows - ride after the marker into the results file, and its exit code the verdict)
+        def ssh(host, script):
+            if script.startswith("cat " + RG.STATUS_FILE):
+                return 0, ""
+            if "tools/mu1_quiet.py" in script:      # (the mu1-reconcile scenario: the tool's own)
+                return 0, ('POINT at-load: ledger 20566 MiB, phys_footprint 20585 MiB, diff -19 MiB '
+                           '(bound 256) -> PASS\n'
+                           'SAMPLE {"kind": "point", "name": "at-load", "ok": true, "diff_mib": -19.0}\n'
+                           + P.MEASURED_MARK + "\n"
+                           + json.dumps({"points": [{"kind": "point", "name": "at-load", "ok": True,
+                                                     "diff_mib": -19.0}], "moving": []})
+                           + "\nmu1-reconcile PASS\n")
+            if "p3-scenarios.sh" in script:         # (arena-regrow: the manager's script on the Mac)
+                return 0, "arena-regrow PASS\n"
+            if "curl" in script:
+                body = {"engine": {"saguaro_grow_stall_total": 0, "saguaro_step_host_seconds_decode": 0.001,
+                                   "saguaro_step_host_seconds_prefill": 0.02}}
+                return 0, json.dumps(body) + "\n" + P.MEASURED_MARK + "\n" + json.dumps(body)
+            return 0, "the check passed"
+
+        rc, doc = P.run_host("mac", knobs(**FULL), self.out, ssh=ssh)
+        self.assertEqual(rc, 0)
+        by = {r["name"]: r for r in doc["checks"]}
+        self.assertEqual(by["mu1-reconcile"]["verdict"], "PASS")
+        self.assertEqual(by["mu1-reconcile"]["measured"]["points"][0]["name"], "at-load")
+        self.assertEqual(by["arena-regrow"]["verdict"], "PASS")
 
 
 class TableAndCli(unittest.TestCase):
