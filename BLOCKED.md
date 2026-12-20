@@ -1,32 +1,47 @@
-BLOCKED: both gl0-1-fixtures FIX-FIRST grounds are manager actions the coder cannot perform inside this worktree - (1) the real-weight slice fetch and (2) the CUDA sm_75 / gfx1201 HIP toolchain checks - because their destinations and toolchains live outside the worktree.
+# BLOCKED.md — gl0-4-linear: the manager must settle GL0.4's scope on "MMQ for reads" and the shared-kernel placement
 
-# BLOCKED.md — gl0-1-fixtures (job GL0.1): items the manager must action
+GL0.4's FIX-FIRST rests on two scope decisions only the manager can make: whether the plan-named "MMQ for
+reads" (PLAN-gl0-4-linear.md:9) is owed by this job or deferred, and whether DESIGN-glimmer-shared.md's five
+shared GL0.4 entries belong in src/kernels/ + the registry or family-local under models/glimmer/ (PLAN:12;
+ref/PLAN-glimmer.md:371 "shared entries per the note"; Q15 binding: "what both need goes in the shared
+registry, not the family").
 
-The review (REVIEW-RESULT.md) is FIX-FIRST on the brief's binding rule: two PLAN-required items are deferred by the
-coder. Neither is a defect in the delivered code, and neither can be fixed by the coder here - both need access or a
-decision outside this worktree. One sentence each:
+## Why blocked
 
-1. **Real-weight slice (PLAN-gl0-1-fixtures.md:12-15; REPORT:70-75).** The plan requires fetching only the needed
-   tensors' byte ranges of Meta's Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf + drafter and writing a truncated 5-layer GGUF
-   under `/opt/llm/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/slices/` (NVMe). The destination is outside this worktree and
-   the fetch needs HTTP-Range access to Meta's repo, which this job may not touch. **The slice tool is built and
-   exercised on the tiny model** (`tools/glimmer/goldens.py:212-237 slice_model`; sha256-per-tensor in
-   `tools/glimmer/test_fixtures.py:142-144`, memcmp in `models/glimmer/tests/ref_fixture_test.cpp:136-143`).
-   Manager: sanction the out-of-worktree fetch or run it. Before the real run, note N2 in REVIEW-RESULT.md (the
-   per-layer-array subsetting in `slice_model` is a length-equals-block_count heuristic - confirm the real 52-layer
-   header has no non-per-layer metadata array of length 52). The G2 KL check that follows also needs a Q4_K dequantizer
-   in gguf.py (a real Q4_K slice is llama-only until then; REPORT:74-75, 90-94).
+1. **MMQ for reads (F1).** The plan lists it in the job and names QFN's mmq_kq_lib.cu / dp4a_mmq.cu /
+   q8_sm60.cuh as its inputs (PLAN:15-16; ref/PLAN-glimmer.md:221), with "take QFN's registry kernels as
+   they are where the shape fits" (PLAN:12). The coder delivered the <=8-row chunked GEMV read path instead
+   (models/glimmer/kernels/linear.cu:211-213) and deferred MMQ to "a later job" (REPORT:104-110), citing
+   DESIGN-glimmer-shared's shared/registry lane - but the note binds GL0.3-GL0.10 (DESIGN-glimmer-shared.md:5)
+   and marks the GL0.4 GEMV/GEMM row (MMQ included) shared (:28), i.e. in scope here. Whether GL0.4 owes MMQ
+   now (family-local, in src/kernels/, or ported from QFN under D-043) or the deferral is ratified is a scope
+   call, and the "where the shape fits" assessment was never made either way.
+2. **Shared placement (F2).** The note marks five GL0.4 rows shared - embedding+weightless norm (:27), fused
+   [q, gate, k, v] GEMV/GEMM (:28), fused norm+residual+quantise (:34), SwiGLU (:35), activation quantise
+   (:36) - and its registry mechanics place shared kernels in src/kernels/{cpu,cuda}/ with parity tests and a
+   tools/gen_kernel_registry.py variant entry. GL0.4 delivered all five family-local (models/glimmer/kernels/);
+   nothing in src/kernels/, no registry entries; the report flags only MMQ, not the placement. Counter-considerations
+   are real (the plan says "Code under models/glimmer/" and names N0's shape, whose kernel library is family-local;
+   GL0 is "no runtime dependency" while the registry serves the engine's pick), so this needs a ruling, not a guess.
 
-2. **CUDA sm_75 build + gfx1201 HIP syntax check (PLAN-gl0-1-fixtures.md:38-40; REPORT:76-78).** The plan lists both
-   under "Rules that bind this job" ("must pass"). The toolchain paths (`/usr/local/cuda-13.1/bin/nvcc`,
-   `/data/llm/toolchains/rocm-7.1-syntax`, `/data/llm/toolchains/llama.cpp-3cf03257`) are outside this worktree, and
-   GL0.1 ships no GPU sources (the 17 changed files are Python/C++ host code, CMake, fixtures and two markdown notes -
-   verified), so there is nothing for either check to compile in this job; they bind the GL0.3+ kernel jobs. Per the
-   brief a deferred required item is FIX-FIRST whatever the reason (p4-unit-13 precedent, same ground). Manager:
-   confirm both are N/A for GL0.1, or run them for a baseline.
+## What the reviewer tried / verified
 
-Everything else in the job is done and verified: the tools/glimmer fixtures + 68-seam CPU goldens (3bcad4756), the
-models/glimmer reader + ctest (637fb7113, 246 checks 0 failed), the Q15 design note (f51dc266c), and the report
-(f4656fae8). All plan-named tests re-run green CPU-only by the reviewer. The remaining card-check obligations
-(kernel parity on the card, the mangonel CPU reference logits for the real slice) are the manager's per the plan's own
-rule ("card checks are the manager's", PLAN:37) and are listed in REVIEW-RESULT.md.
+- Re-ran everything the plan names, CPU-only + compile-only: ctest glimmer 4/4 (glimmer_linear_test 1247/0,
+  glimmer_fixtures, glimmer_ref_test 246/0, glimmer_linear_fixture_test 94/0 - worst rel 4.55e-07 / 3.29e-07 at
+  the 1e-5 bar, q8_1 2.96e-02 at the 0.1 bar); the CUDA sm_75 build with nvcc 13.1 (fresh recompile of
+  linear.cu, sm_75 SASS + PTX, links clean); the HIP syntax check (91/91 as the plan names it, 1/1 with
+  linear.cu named). All green - the delivered code itself is not the blocker.
+- Confirmed the gap is scope, not code: the five shared rows' APIs match the note's entry parameters
+  (linear.hpp:127-130 vs DESIGN-glimmer-shared.md:28), the fused entries are bitwise against their compositions,
+  and the chunked read path is correct and exercised - moving or adding pieces is placement/scope work, not a fix
+  to what is there.
+- Also found one coder-fixable bug that must land before any card run (C1 in REVIEW-RESULT.md): the GPU
+  sandwich_kernel dereferences a null post_w/pre_w (linear.cu:185,195) while the CPU backend tolerates null
+  (linear_cpu.cpp:36) and the golden-parity test passes pre_w=nullptr (linear_fixture_test.cpp:138) - the
+  manager's card check #1 would crash on it.
+
+## What would unblock it
+
+A manager ruling on the two scope questions above (ratify the coder's family-local + transcription resolution
+and the MMQ deferral, or direct MMQ / the shared entries into this job), plus the C1 fix. Everything else in
+the job is done and verified; nothing else is owed by the coder before that ruling.
