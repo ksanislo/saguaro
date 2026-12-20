@@ -22,7 +22,9 @@ get_filename_component(SAGUARO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOL
 set(QFN_METAL "${SAGUARO_ROOT}/engines/qfn/metal")
 
 add_library(ik2_mtl_rt STATIC ${QFN_METAL}/src/mtl_rt.mm)
-target_include_directories(ik2_mtl_rt PUBLIC ${QFN_METAL}/src)
+# MU-1: QFN's mtl_rt.mm includes mtl_ledger.hpp, which reads the Ledger's headers from runtime/mem/include
+# (engines/qfn/metal/CMakeLists.txt adds the same for mtl_rt); PUBLIC so saguaro-ik2-metal sees them too
+target_include_directories(ik2_mtl_rt PUBLIC ${QFN_METAL}/src ${SAGUARO_ROOT}/runtime/mem/include)
 target_compile_options(ik2_mtl_rt PRIVATE -fobjc-arc)
 target_compile_definitions(ik2_mtl_rt PRIVATE SAGUARO_GGML_COMMON_DEFAULT="" SAGUARO_METAL_KERNELS_DEFAULT="")
 target_link_libraries(ik2_mtl_rt PUBLIC "-framework Metal" "-framework Foundation")
