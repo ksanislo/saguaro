@@ -1,6 +1,9 @@
 // The linear layers against the committed goldens: every seam this job owns, on the tiny model and on the
 // 2-block slice, at the 1e-5 bar the goldens are held to.
 //
+// GL0.4-shared: this runs the SHARED library (maya::kernels, include/maya/kernels/glimmer_linear.hpp) -
+// the five shared rows moved to src/kernels/ + include/maya/kernels/ and the family links them.
+//
 // The tiny GGUFs are F32, so this runs the f32-activation path (gemv) - the path ref.py's matmul is the
 // reference for, and the one a golden can actually pin.  The attention core between attn_norm and
 // attn_o_proj is GL0.3a's, so attn_o_proj is fed the golden's own attn_gated and everything after it is
@@ -11,7 +14,7 @@
 // library dequantises them, so no fixture change is needed for that.
 #include "glimmer/ref/fixture.hpp"
 
-#include "glimmer/kernels/linear.hpp"
+#include "maya/kernels/glimmer_linear.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -19,7 +22,7 @@
 #include <vector>
 
 using namespace glimmer::ref;
-using namespace glimmer::kernels;
+using namespace maya::kernels;
 
 static int g_fail = 0, g_checks = 0;
 static double g_worst = 0.0;

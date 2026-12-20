@@ -1,29 +1,32 @@
-// models/glimmer/kernels/linear_cpu.cpp - the linear layers' CPU backend: the same per-element body as
-// linear.cu (linear_body.inc) run as plain host loops.  This is the backend every test in GL0.4 runs and
-// the one a build without CUDA / HIP gets; the API's contracts live in linear.hpp.
+// src/kernels/cpu/glimmer_linear.cpp - the linear layers' CPU backend: the same per-element body as
+// src/kernels/cuda/glimmer_linear.cu (glimmer_linear_body.inc) run as plain host loops.  This is the
+// backend every CPU test runs and the one a build without CUDA / HIP gets; the API's contracts live in
+// glimmer_linear.hpp.  It moved here from models/glimmer/kernels/linear_cpu.cpp (GL0.4 as delivered) with
+// the five shared rows; src/kernels/glimmer_linear_parity.cpp holds it bitwise against the frozen
+// family-local version it moved from.
 //
 // Numerics: a GEMV row accumulates f32 products in double and rounds once to f32, and a norm follows
 // ggml-cpu's order - a double sum of f32 squares, an f32 mean and scale, then f32 (x * scale) * w.  That
 // is ref.py's mm and rms_norm, and it is what the goldens are held to at 1e-5.
-#include "glimmer/kernels/linear.hpp"
+#include "maya/kernels/glimmer_linear.hpp"
 
-#include "linear_body.inc"
+#include "maya/kernels/glimmer_linear_body.inc"
 
 #include <cmath>
 #include <stdexcept>
 #include <vector>
 
-namespace glimmer::kernels {
+namespace maya::kernels {
 namespace {
 
 void require(int type, int64_t n_in) {
     if (!supported(type))
-        throw std::runtime_error("glimmer::kernels: unsupported ggml type " + std::to_string(type));
+        throw std::runtime_error("maya::kernels: unsupported ggml type " + std::to_string(type));
     if (n_in < min_n_in(type))
-        throw std::runtime_error("glimmer::kernels: n_in " + std::to_string(n_in) + " below type " +
+        throw std::runtime_error("maya::kernels: n_in " + std::to_string(n_in) + " below type " +
                                  std::to_string(type) + "'s minimum " + std::to_string(min_n_in(type)));
     if (n_in % 32 != 0)
-        throw std::runtime_error("glimmer::kernels: n_in " + std::to_string(n_in) + " is not a multiple of 32");
+        throw std::runtime_error("maya::kernels: n_in " + std::to_string(n_in) + " is not a multiple of 32");
 }
 
 // One norm row: the double sum of f32 squares, then f32 (x * scale) * w.  Returned is the scale, so a
@@ -154,4 +157,4 @@ void embd_norm(int type, const void* w, const std::int32_t* tokens, float eps, i
     }
 }
 
-}  // namespace glimmer::kernels
+}  // namespace maya::kernels

@@ -1,19 +1,25 @@
-// models/glimmer/kernels/linear.cu - the linear layers' CUDA / HIP backend: ONE source for nvcc (sm_75+)
-// and hipcc (wave32), running the same per-element body as the CPU backend (linear_body.inc): the block
-// decodes, the q8_1 quantise (its butterfly sum included) and the element ops are the body's GL_DEVICE
-// functions, so a block's bits and an element's op order are the same on every backend.  What is per
-// backend is the launch shape and the reductions: a norm's sum of squares reduces by a warp shuffle tree
-// (nemochonk's gdp kernels' pattern - 32-thread blocks, wave32 on every target), and a GEMV output is one
-// thread that accumulates its dot in double in element order like the CPU reference, dequantising its
-// weight row block by block into a 256-element stack scratch.  That is the correctness-first shape (N0's
-// precedent); the MMQ / registry pass for the reads and any shared-memory weight staging is a later job.
+// src/kernels/cuda/glimmer_linear.cu - the linear layers' CUDA / HIP backend: ONE source for nvcc (sm_75+)
+// and hipcc (wave32), running the same per-element body as the CPU backend (glimmer_linear_body.inc): the
+// block decodes, the q8_1 quantise (its butterfly sum included) and the element ops are the body's
+// GLM_LINEAR_DEVICE functions, so a block's bits and an element's op order are the same on every backend.
+// What is per backend is the launch shape and the reductions: a norm's sum of squares reduces by a warp
+// shuffle tree (nemochonk's gdp kernels' pattern - 32-thread blocks, wave32 on every target), and a GEMV
+// output is one thread that accumulates its dot in double in element order like the CPU reference,
+// dequantising its weight row block by block into a 256-element stack scratch.  That is the
+// correctness-first shape (N0's precedent), and it is the shared entries' portable variant: the reads'
+// MMQ pass is QFN's registry kernels as they are where the shape fits (the per-shape assessment is in
+// REPORT-gl0-4-shared.md), and any shared-memory weight staging is a later job.
+//
+// It moved here from models/glimmer/kernels/linear.cu (GL0.4 as delivered) with the five shared rows;
+// src/kernels/glimmer_linear_parity.cpp holds the CPU backends bitwise against the frozen family-local
+// version, and the GPU's parity against the same is a card check (REPORT-gl0-4-shared.md).
 //
 // Pointer space: device pointers for every entry, EXCEPT embd_norm, which dequantises the embedding row
-// on the HOST by design (linear.hpp's note, the plan's "Q4_K row dequant on the host") and so takes host
-// pointers here exactly as on the CPU backend - and runs no kernel at all.
-#include "linear.hpp"
+// on the HOST by design (glimmer_linear.hpp's note, the plan's "Q4_K row dequant on the host") and so
+// takes host pointers here exactly as on the CPU backend - and runs no kernel at all.
+#include "maya/kernels/glimmer_linear.hpp"
 
-#include "linear_body.inc"
+#include "maya/kernels/glimmer_linear_body.inc"
 
 #include <cuda_runtime.h>
 
@@ -23,7 +29,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace glimmer::kernels {
+namespace maya::kernels {
 namespace {
 
 constexpr int64_t kThreads = 256;   ///< one thread per output element of the elementwise / GEMV kernels
@@ -48,12 +54,12 @@ void sync(const char* what, void* stream) {
 
 void require(int type, int64_t n_in) {
     if (!supported(type))
-        throw std::runtime_error("glimmer::kernels: unsupported ggml type " + std::to_string(type));
+        throw std::runtime_error("maya::kernels: unsupported ggml type " + std::to_string(type));
     if (n_in < min_n_in(type))
-        throw std::runtime_error("glimmer::kernels: n_in " + std::to_string(n_in) + " below type " +
+        throw std::runtime_error("maya::kernels: n_in " + std::to_string(n_in) + " below type " +
                                  std::to_string(type) + "'s minimum " + std::to_string(min_n_in(type)));
     if (n_in % 32 != 0)
-        throw std::runtime_error("glimmer::kernels: n_in " + std::to_string(n_in) + " is not a multiple of 32");
+        throw std::runtime_error("maya::kernels: n_in " + std::to_string(n_in) + " is not a multiple of 32");
 }
 
 // ---- the dots.  One weight row against one activation row, the CPU backend's accumulation order: the
@@ -145,8 +151,8 @@ __global__ void gemv_q_kernel(int type, const uint8_t* w, const uint8_t* xq, flo
 }
 
 /// One warp per row: the double sum of f32 squares by a shuffle tree, then the scale and (x * scale) * w -
-/// ggml-cpu's per-element op order, the reduction's add order per this backend (linear.hpp's numerics
-/// note).  w null is the weightless norm.
+/// ggml-cpu's per-element op order, the reduction's add order per this backend (glimmer_linear.hpp's
+/// numerics note).  w null is the weightless norm.
 __global__ void rms_norm_kernel(const float* x, const float* w, float eps, int64_t n, float* y) {
     const int64_t row = blockIdx.x;
     const float* p = x + (size_t) row * (size_t) n;
@@ -165,6 +171,9 @@ __global__ void rms_norm_kernel(const float* x, const float* w, float eps, int64
 /// One warp per row, the whole sandwich: the post-norm of y into the dynamic shared pa (n floats), the
 /// residual into res_out, the pre-norm of the residual into pre, and - when quant - the q8_1 of pre.  The
 /// quantise reads the body's block quantise, so its bits are the CPU backend's given the same pre.
+/// post_w / pre_w null is a weightless norm - the element is (x * scale) * 1.0, the CPU backend's
+/// tolerated semantics - guarded here as rms_norm_kernel guards w (the review's C1: the golden-parity
+/// test passes pre_w null at l_out, and a device null deref would crash the first card check).
 __global__ void sandwich_kernel(const float* y, const float* xin, const float* post_w, const float* pre_w,
                                 float eps_post, float eps, float* res_out, float* pre, uint8_t* preq,
                                 int64_t n, int quant) {
@@ -182,7 +191,8 @@ __global__ void sandwich_kernel(const float* y, const float* xin, const float* p
     if (threadIdx.x == 0) ss[0] = acc;
     __syncthreads();
     const float sc1 = detail::rms_scale(detail::rms_mean(ss[0], n), eps_post);
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) pa[i] = detail::rms_elem(yr[i], sc1, post_w[i]);
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x)
+        pa[i] = detail::rms_elem(yr[i], sc1, post_w ? post_w[i] : 1.0f);
     __syncthreads();
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) rr[i] = pa[i] + xr[i];
 
@@ -192,7 +202,8 @@ __global__ void sandwich_kernel(const float* y, const float* xin, const float* p
     if (threadIdx.x == 0) ss[1] = acc;
     __syncthreads();
     const float sc2 = detail::rms_scale(detail::rms_mean(ss[1], n), eps);
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) pr[i] = detail::rms_elem(rr[i], sc2, pre_w[i]);
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x)
+        pr[i] = detail::rms_elem(rr[i], sc2, pre_w ? pre_w[i] : 1.0f);
     __syncthreads();
 
     if (quant) {
@@ -209,7 +220,7 @@ __global__ void silu_mul_kernel(const float* gate, const float* up, float* act, 
 }
 
 /// rows 1..16 (decode, verify) go in one launch; the reads (more rows) chunk into launches of at most 8
-/// rows, linear.hpp's note.
+/// rows, glimmer_linear.hpp's note.
 int64_t row_chunk(int64_t rows) { return rows <= 16 ? rows : 8; }
 
 }  // namespace
@@ -220,8 +231,8 @@ void quantize_q8_1(const float* x, void* xq, int64_t n_in, int64_t rows, void* s
     const int blocks = (int) ((n + kThreads - 1) / kThreads);
     quantize_q81_kernel<<<blocks, (int) kThreads, 0, (cudaStream_t) stream>>>(x, (uint8_t*) xq, n_in,
                                                                               rows);
-    check("glimmer::kernels::quantize_q8_1");
-    sync("glimmer::kernels::quantize_q8_1", stream);
+    check("maya::kernels::quantize_q8_1");
+    sync("maya::kernels::quantize_q8_1", stream);
 }
 
 void gemv(int type, const void* w, const float* x, float* y, int64_t n_in, int64_t n_out, int64_t rows,
@@ -236,8 +247,8 @@ void gemv(int type, const void* w, const float* x, float* y, int64_t n_in, int64
         gemv_kernel<<<blocks, (int) kThreads, 0, (cudaStream_t) stream>>>(
             type, (const uint8_t*) w, x + (size_t) r0 * (size_t) n_in, y + (size_t) r0 * (size_t) n_out,
             n_in, n_out, rc, wr);
-        check("glimmer::kernels::gemv");
-        sync("glimmer::kernels::gemv", stream);
+        check("maya::kernels::gemv");
+        sync("maya::kernels::gemv", stream);
     }
 }
 
@@ -254,14 +265,14 @@ void gemv_q(int type, const void* w, const void* xq, float* y, int64_t n_in, int
         gemv_q_kernel<<<blocks, (int) kThreads, 0, (cudaStream_t) stream>>>(
             type, (const uint8_t*) w, (const uint8_t*) xq + (size_t) r0 * (size_t) xr,
             y + (size_t) r0 * (size_t) n_out, n_in, n_out, rc, wr, xr);
-        check("glimmer::kernels::gemv_q");
-        sync("glimmer::kernels::gemv_q", stream);
+        check("maya::kernels::gemv_q");
+        sync("maya::kernels::gemv_q", stream);
     }
 }
 
 // The fusion is the composition, as on the CPU backend: the activation quantised once, all four reading
-// that one buffer.  (The bitwise fused-vs-unfused check in tests/linear_test.cpp holds here too, the
-// entries being the same launches in the same order.)
+// that one buffer.  (The bitwise fused-vs-unfused check in models/glimmer's tests/linear_test.cpp holds
+// here too, the entries being the same launches in the same order.)
 void qkv_gate(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
               const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v, int64_t n_in,
               int64_t n_q, int64_t n_gate, int64_t n_k, int64_t n_v, int64_t rows, void* stream) {
@@ -277,8 +288,8 @@ void silu_mul(const float* gate, const float* up, float* act, int64_t n, void* s
     if (n <= 0) return;
     const int blocks = (int) ((n + kThreads - 1) / kThreads);
     silu_mul_kernel<<<blocks, (int) kThreads, 0, (cudaStream_t) stream>>>(gate, up, act, n);
-    check("glimmer::kernels::silu_mul");
-    sync("glimmer::kernels::silu_mul", stream);
+    check("maya::kernels::silu_mul");
+    sync("maya::kernels::silu_mul", stream);
 }
 
 void swiglu(const float* gate, const float* up, float* act, void* actq, int64_t n, int64_t rows,
@@ -291,8 +302,8 @@ void rms_norm(const float* x, const float* w, float eps, int64_t n, int64_t rows
               void* stream) {
     if (rows <= 0 || n <= 0) return;
     rms_norm_kernel<<<(unsigned) rows, 32, 0, (cudaStream_t) stream>>>(x, w, eps, n, y);
-    check("glimmer::kernels::rms_norm");
-    sync("glimmer::kernels::rms_norm", stream);
+    check("maya::kernels::rms_norm");
+    sync("maya::kernels::rms_norm", stream);
 }
 
 void sandwich(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
@@ -302,12 +313,12 @@ void sandwich(const float* y, const float* xin, const float* post_w, const float
     const int quant = preq != nullptr && n % 32 == 0 ? 1 : 0;
     sandwich_kernel<<<(unsigned) rows, 32, (size_t) n * sizeof(float), (cudaStream_t) stream>>>(
         y, xin, post_w, pre_w, eps_post, eps, res_out, pre, (uint8_t*) preq, n, quant);
-    check("glimmer::kernels::sandwich");
-    sync("glimmer::kernels::sandwich", stream);
+    check("maya::kernels::sandwich");
+    sync("maya::kernels::sandwich", stream);
 }
 
 // The embedding read is the CPU backend's, verbatim: the row dequantised on the host, then the weightless
-// RMS-norm fused into it - no kernel, host pointers on every backend (linear.hpp's note).
+// RMS-norm fused into it - no kernel, host pointers on every backend (glimmer_linear.hpp's note).
 void embd_norm(int type, const void* w, const std::int32_t* tokens, float eps, int64_t n_embd,
                int64_t n_tokens, float* out, void* stream) {
     (void) stream;
@@ -326,4 +337,4 @@ void embd_norm(int type, const void* w, const std::int32_t* tokens, float eps, i
     }
 }
 
-}  // namespace glimmer::kernels
+}  // namespace maya::kernels

@@ -1,20 +1,27 @@
-// models/glimmer/kernels/linear_body.inc - the linear layers' computation in ONE body, shared by the CPU
-// backend (linear_cpu.cpp) and the CUDA / HIP kernels (linear.cu): every function here is portable C++,
-// and GL_DEVICE makes it host + device under nvcc / hipcc (linear.cu's embd_norm runs the same dequant and
-// norm on the HOST, which is why the host half is here) and a plain inline under g++.  A block's
-// decode and an element's op order are therefore the same on every backend; only the loop and reduction
-// structure around them is per backend.
+// include/maya/kernels/glimmer_linear_body.inc - the linear layers' computation in ONE body, shared by the
+// CPU backend (src/kernels/cpu/glimmer_linear.cpp) and the CUDA / HIP kernels
+// (src/kernels/cuda/glimmer_linear.cu): every function here is portable C++, and GLM_LINEAR_DEVICE makes
+// it host + device under nvcc / hipcc (the CUDA / HIP backend's embd_norm runs the same dequant and norm
+// on the HOST, which is why the host half is here) and a plain inline under g++.  A block's decode and an
+// element's op order are therefore the same on every backend; only the loop and reduction structure around
+// them is per backend.  (The macro is named apart from the frozen family-local copy's own GL_DEVICE, so
+// the two bodies can never collide in one translation unit.)
 //
-// Included exactly once per translation unit, after linear.hpp.  Not a header on its own.
+// Included exactly once per translation unit, after glimmer_linear.hpp.  Not a header on its own.
+//
+// The body moved here from models/glimmer/kernels/linear_body.inc (GL0.4 as delivered) with the five
+// shared rows; the family-local version it moved from is frozen verbatim at
+// src/kernels/glimmer_linear_local_ref.hpp, and src/kernels/glimmer_linear_parity.cpp holds the two to
+// each other bitwise.
 //
 // The block decodes and the q8_1 quantise's warp butterfly are transcribed from ggml/src/ggml-quants.c at
 // the pinned llama.cpp 3cf03257 (MIT License, Copyright (c) 2023-2026 The ggml authors) - the same source
 // include/maya/artifact/dequant.hpp transcribes and src/kernels/cuda/dequant_bf16.cu carries this notice
-// for; that header is host-only (std::vector), so a kernel cannot reuse it. tests/linear_test.cpp checks
-// this body's decodes against maya's on random blocks of every accepted type rather than trusting the copy.
-// The fp16 conversions come from maya/kernels/f16_bits.hpp, whose bits are checked against numpy's
-// float16, rather than cuda_fp16.h - so one source serves nvcc and hipcc alike, and a q8_1 block's bits are
-// the registry kernel's bits.
+// for; that header is host-only (std::vector), so a kernel cannot reuse it. models/glimmer's
+// tests/linear_test.cpp checks this body's decodes against maya's on random blocks of every accepted type
+// rather than trusting the copy.  The fp16 conversions come from maya/kernels/f16_bits.hpp, whose bits are
+// checked against numpy's float16, rather than cuda_fp16.h - so one source serves nvcc and hipcc alike,
+// and a q8_1 block's bits are the registry kernel's bits.
 //
 // The op order mirrors tools/glimmer/ref.py: a GEMV row accumulates f32 products in double and rounds
 // once to f32, and a norm is a double sum of f32 squares with an f32 mean and scale.
@@ -25,12 +32,12 @@
 #include <cstddef>
 
 #if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
-#define GL_DEVICE __host__ __device__ __forceinline__
+#define GLM_LINEAR_DEVICE __host__ __device__ __forceinline__
 #else
-#define GL_DEVICE static inline
+#define GLM_LINEAR_DEVICE static inline
 #endif
 
-namespace glimmer::kernels {
+namespace maya::kernels {
 namespace detail {
 
 // ---- q8_1.  Layout is llama.cpp's and maya::kernels::native_mmvq's Q81Block: the fp16 scale, then the
@@ -41,16 +48,16 @@ struct Q81Block {
     int8_t qs[32];
 };
 
-GL_DEVICE float q81_d(const Q81Block* b) { return maya::kernels::f32_from_f16(b->d); }
+GLM_LINEAR_DEVICE float q81_d(const Q81Block* b) { return maya::kernels::f32_from_f16(b->d); }
 
-GL_DEVICE float q81_sum(const Q81Block* b) { return maya::kernels::f32_from_f16(b->sum); }
+GLM_LINEAR_DEVICE float q81_sum(const Q81Block* b) { return maya::kernels::f32_from_f16(b->sum); }
 
-GL_DEVICE float clamp_fp16(float v) { return fmaxf(-65504.0f, fminf(65504.0f, v)); }
+GLM_LINEAR_DEVICE float clamp_fp16(float v) { return fmaxf(-65504.0f, fminf(65504.0f, v)); }
 
 // The warp butterfly's add order, exactly: __shfl_xor_sync at 16, 8, 4, 2, 1 over 32 lanes, every lane
 // reading the previous round's values.  Every lane lands on the same bits, so lane 0's is the block's
 // sum - and reproducing the order here is what makes a block's sum identical on both backends.
-GL_DEVICE float butterfly_sum(const float* v) {
+GLM_LINEAR_DEVICE float butterfly_sum(const float* v) {
     float lane[32], next[32];
     for (int i = 0; i < 32; ++i) lane[i] = v[i];
     for (int off = 16; off > 0; off >>= 1) {
@@ -63,7 +70,7 @@ GL_DEVICE float butterfly_sum(const float* v) {
 // One 32-value block of an activation, in llama.cpp's quantize_q8_1: the scale is min(amax / 127,
 // 65504), the codes are round(x / d) clamped to +-127, and the stored sum is the butterfly sum of the
 // ORIGINAL floats - not of the codes times the scale, which is not the same number.
-GL_DEVICE void quantize_q81_block(const float* x, Q81Block* out) {
+GLM_LINEAR_DEVICE void quantize_q81_block(const float* x, Q81Block* out) {
     float amax = 0.0f;
     for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(x[i]));
     const float d = fminf(amax / 127.0f, 65504.0f);
@@ -79,18 +86,18 @@ GL_DEVICE void quantize_q81_block(const float* x, Q81Block* out) {
 }
 
 // The activation a q8_1 block stands for: the codes times the block's own scale.
-GL_DEVICE void q81_expand(const Q81Block* b, float* out) {
+GLM_LINEAR_DEVICE void q81_expand(const Q81Block* b, float* out) {
     const float d = q81_d(b);
     for (int i = 0; i < 32; ++i) out[i] = (float) b->qs[i] * d;
 }
 
-GL_DEVICE uint16_t rd16(const uint8_t* p) { return (uint16_t) ((uint16_t) p[0] | ((uint16_t) p[1] << 8)); }
+GLM_LINEAR_DEVICE uint16_t rd16(const uint8_t* p) { return (uint16_t) ((uint16_t) p[0] | ((uint16_t) p[1] << 8)); }
 
 // ---- weight blocks.  Each takes one GGUF block of its type and writes its elements in element order.
 // Sizes are the pinned commit's: 18 B / 32 (Q4_0, IQ4_NL), 22 / 32 (Q5_0), 34 / 32 (Q8_0), 18 / 64
 // (Q2_0), 110 / 256 (Q3_K), 136 / 256 (IQ4_XS), 144 / 256 (Q4_K), 176 / 256 (Q5_K), 210 / 256 (Q6_K).
 
-GL_DEVICE void dequant_f32(const uint8_t* p, float* out, int64_t n) {
+GLM_LINEAR_DEVICE void dequant_f32(const uint8_t* p, float* out, int64_t n) {
     for (int64_t i = 0; i < n; ++i) {
         const uint8_t* q = p + i * 4;
         const uint32_t bits = (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) |
@@ -101,13 +108,13 @@ GL_DEVICE void dequant_f32(const uint8_t* p, float* out, int64_t n) {
     }
 }
 
-GL_DEVICE void dequant_q8_0(const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_q8_0(const uint8_t* block, float* out) {
     const float d = maya::kernels::f32_from_f16(rd16(block));
     const int8_t* qs = (const int8_t*) (block + 2);
     for (int j = 0; j < 32; ++j) out[j] = (float) qs[j] * d;
 }
 
-GL_DEVICE void dequant_q4_0(const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_q4_0(const uint8_t* block, float* out) {
     const float d = maya::kernels::f32_from_f16(rd16(block));
     const uint8_t* qs = block + 2;
     for (int j = 0; j < 16; ++j) {
@@ -116,7 +123,7 @@ GL_DEVICE void dequant_q4_0(const uint8_t* block, float* out) {
     }
 }
 
-GL_DEVICE void dequant_q5_0(const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_q5_0(const uint8_t* block, float* out) {
     const float d = maya::kernels::f32_from_f16(rd16(block));
     const uint8_t* qh = block + 2;
     const uint8_t* qs = block + 6;
@@ -132,13 +139,13 @@ GL_DEVICE void dequant_q5_0(const uint8_t* block, float* out) {
 
 // IQ4_NL's codebook, verbatim from ggml-common.h at 3cf03257.  Not a linear grid, so it has to be exact
 // rather than derived.
-GL_DEVICE float iq4_nl_value(int code) {
+GLM_LINEAR_DEVICE float iq4_nl_value(int code) {
     static const int8_t kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                       1,     13,   25,   38,   53,   69,   89,   113};
     return (float) kIQ4NL[code];
 }
 
-GL_DEVICE void dequant_iq4_nl(const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_iq4_nl(const uint8_t* block, float* out) {
     const float d = maya::kernels::f32_from_f16(rd16(block));
     const uint8_t* qs = block + 2;
     for (int j = 0; j < 16; ++j) {
@@ -147,7 +154,7 @@ GL_DEVICE void dequant_iq4_nl(const uint8_t* block, float* out) {
     }
 }
 
-GL_DEVICE void dequant_q2_0(const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_q2_0(const uint8_t* block, float* out) {
     const float d = maya::kernels::f32_from_f16(rd16(block));
     const uint8_t* qs = block + 2;
     for (int j = 0; j < 64; ++j) {
@@ -158,7 +165,7 @@ GL_DEVICE void dequant_q2_0(const uint8_t* block, float* out) {
 
 // The 6-bit scale / min unpack the K-formats share: the low 4 bits of the second half come from q[j + 4]
 // and the high 2 from the low halves' top bits.  It cannot be recalled reliably, so it is written out.
-GL_DEVICE void scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+GLM_LINEAR_DEVICE void scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     if (j < 4) {
         d = (uint8_t) (q[j] & 63);
         m = (uint8_t) (q[j + 4] & 63);
@@ -168,7 +175,7 @@ GL_DEVICE void scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     }
 }
 
-GL_DEVICE void dequant_q4_K(const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_q4_K(const uint8_t* block, float* out) {
     const float d = maya::kernels::f32_from_f16(rd16(block));
     const float mn = maya::kernels::f32_from_f16(rd16(block + 2));
     const uint8_t* scales = block + 4;
@@ -188,7 +195,7 @@ GL_DEVICE void dequant_q4_K(const uint8_t* block, float* out) {
     }
 }
 
-GL_DEVICE void dequant_q5_K(const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_q5_K(const uint8_t* block, float* out) {
     const float d = maya::kernels::f32_from_f16(rd16(block));
     const float mn = maya::kernels::f32_from_f16(rd16(block + 2));
     const uint8_t* scales = block + 4;
@@ -214,7 +221,7 @@ GL_DEVICE void dequant_q5_K(const uint8_t* block, float* out) {
     }
 }
 
-GL_DEVICE void dequant_q6_K(const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_q6_K(const uint8_t* block, float* out) {
     const uint8_t* ql = block;
     const uint8_t* qh = block + 128;
     const int8_t* sc = (const int8_t*) (block + 192);
@@ -239,7 +246,7 @@ GL_DEVICE void dequant_q6_K(const uint8_t* block, float* out) {
     }
 }
 
-GL_DEVICE void dequant_iq4_xs(const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_iq4_xs(const uint8_t* block, float* out) {
     const float d = maya::kernels::f32_from_f16(rd16(block));
     const uint16_t sh = rd16(block + 2);
     const uint8_t* sl = block + 4;
@@ -257,7 +264,7 @@ GL_DEVICE void dequant_iq4_xs(const uint8_t* block, float* out) {
     }
 }
 
-GL_DEVICE uint32_t rd32(const uint8_t* p) {
+GLM_LINEAR_DEVICE uint32_t rd32(const uint8_t* p) {
     return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
 }
 
@@ -265,7 +272,7 @@ GL_DEVICE uint32_t rd32(const uint8_t* p) {
 // linearly, so ggml bit-repacks them through three 32-bit masks before use.  The low 2 bits are offset
 // by -4 when the high bit is CLEAR, i.e. the correction is negative.  Both details are easy to get
 // backwards, which is why this is transcribed rather than recalled.
-GL_DEVICE void dequant_q3_K(const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_q3_K(const uint8_t* block, float* out) {
     const uint8_t* hm = block;
     const uint8_t* q = block + 32;
     const float d_all = maya::kernels::f32_from_f16(rd16(block + 108));
@@ -296,13 +303,13 @@ GL_DEVICE void dequant_q3_K(const uint8_t* block, float* out) {
     }
 }
 
-GL_DEVICE void dequant_f16(const uint8_t* p, float* out, int64_t n) {
+GLM_LINEAR_DEVICE void dequant_f16(const uint8_t* p, float* out, int64_t n) {
     for (int64_t i = 0; i < n; ++i) out[i] = maya::kernels::f32_from_f16(rd16(p + 2 * i));
 }
 
 // Elements and bytes per GGUF block.  The element types are not block-structured, so they report the
 // whole row and dequant_row treats them as one pass.
-GL_DEVICE int64_t block_elems(int type) {
+GLM_LINEAR_DEVICE int64_t block_elems(int type) {
     switch (type) {
         case 2: case 20: case 8: return 32;   // Q4_0, IQ4_NL, Q8_0
         case 6: return 32;                    // Q5_0
@@ -312,7 +319,7 @@ GL_DEVICE int64_t block_elems(int type) {
     }
 }
 
-GL_DEVICE int64_t block_bytes(int type) {
+GLM_LINEAR_DEVICE int64_t block_bytes(int type) {
     switch (type) {
         case 2: case 20: return 18;   // Q4_0, IQ4_NL
         case 6: return 22;            // Q5_0
@@ -327,7 +334,7 @@ GL_DEVICE int64_t block_bytes(int type) {
     }
 }
 
-GL_DEVICE void dequant_block(int type, const uint8_t* block, float* out) {
+GLM_LINEAR_DEVICE void dequant_block(int type, const uint8_t* block, float* out) {
     switch (type) {
         case 2: dequant_q4_0(block, out); break;
         case 6: dequant_q5_0(block, out); break;
@@ -345,7 +352,7 @@ GL_DEVICE void dequant_block(int type, const uint8_t* block, float* out) {
 
 // One weight row, n elements -> out.  Element types are one pass; the quantised types walk their blocks.
 // This is the only place a weight block is interpreted, on either backend.
-GL_DEVICE void dequant_row(int type, const uint8_t* w, float* out, int64_t n) {
+GLM_LINEAR_DEVICE void dequant_row(int type, const uint8_t* w, float* out, int64_t n) {
     if (type == 0) { dequant_f32(w, out, n); return; }
     if (type == 1) { dequant_f16(w, out, n); return; }
     const int64_t be = block_elems(type), bb = block_bytes(type);
@@ -354,19 +361,19 @@ GL_DEVICE void dequant_row(int type, const uint8_t* w, float* out, int64_t n) {
 
 // ---- the element ops the fused entries share with their unfused compositions, so the two cannot drift.
 
-GL_DEVICE float silu_f(float x) { return (float) ((double) x / (1.0 + std::exp(-(double) x))); }
+GLM_LINEAR_DEVICE float silu_f(float x) { return (float) ((double) x / (1.0 + std::exp(-(double) x))); }
 
-GL_DEVICE float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-(double) x)); }
+GLM_LINEAR_DEVICE float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-(double) x)); }
 
 // ref.py's rms_norm in ggml-cpu's order: the mean is the double sum of f32 squares over n rounded to
 // f32, the scale is 1 / sqrt(mean + eps), and an element is (x * scale) * w.  The weight is applied
 // last, which is what makes the weightless post-norm (`rms_norm(y, null, eps) * w`) the same expression
 // as the weighted pre-norm.
-GL_DEVICE float rms_mean(double ss, int64_t n) { return (float) (ss / (double) n); }
+GLM_LINEAR_DEVICE float rms_mean(double ss, int64_t n) { return (float) (ss / (double) n); }
 
-GL_DEVICE float rms_scale(float mean, float eps) { return 1.0f / sqrtf(mean + eps); }
+GLM_LINEAR_DEVICE float rms_scale(float mean, float eps) { return 1.0f / sqrtf(mean + eps); }
 
-GL_DEVICE float rms_elem(float x, float scale, float w) { return (x * scale) * w; }
+GLM_LINEAR_DEVICE float rms_elem(float x, float scale, float w) { return (x * scale) * w; }
 
 }  // namespace detail
-}  // namespace glimmer::kernels
+}  // namespace maya::kernels
