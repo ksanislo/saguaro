@@ -504,6 +504,74 @@ int main() {
         check(!monitor.host_pressed(), "the host's press is over");
     }
 
+    // ---- p40-g1: the PSI share over the monitor's own beats ------------------------------------------
+    {   // the window over the cumulative counter
+        PsiWindow w(10.0);
+        check(!w.push(100.0, 5000000), "the first sample is unknown");
+        const auto a = w.push(101.0, 5000000 + 200000);
+        check(a && *a > 19.9 && *a < 20.1, "200 ms stalled in one second: 20 %");
+        const auto b = w.push(102.0, 5200000);
+        check(b && *b > 9.9 && *b < 10.1, "the window averages its beats: 200 ms over two seconds");
+        for (int i = 3; i <= 14; ++i) (void) w.push(100.0 + i, 5200000);
+        const auto c = w.push(115.0, 5200000);
+        check(c && *c == 0.0, "the old stall falls out of the window");
+        check(!w.push(116.0, 1000), "a counter that went backwards starts over");
+    }
+    {   // Paul's beta.10 G1: avg10 over the bar on the first beat (the load's own stalls), the counter flat
+        // from then on - with the total the monitor sees no pressure at all; without it avg10 decides as before
+        std::vector<PressureRequest> posted;
+        std::vector<std::string> lines;
+        PressureMonitor::Config cfg;
+        cfg.shared_mode = true;
+        cfg.devices = 0;
+        cfg.host_step_bytes = 8 * G;
+        cfg.host_clear_after_s = 0.0;
+        PressureMonitor::Samplers samplers;
+        bool with_total = true;
+        double avg10 = 10.6;
+        samplers.host = [&] {
+            HostUseFigures f;
+            f.available = 16483930112ull;   // mem.pressure_host_enter{cause=psi,available=16483930112,...}
+            f.own_pinned = 7568100264ull;
+            f.psi_some10 = avg10;
+            if (with_total) f.psi_some_total_us = 13579270682ull;
+            return f;
+        };
+        PressureMonitor monitor(cfg, samplers, [&](const PressureRequest& r) { posted.push_back(r); });
+        monitor.set_log_sink([&](std::string_view l) { lines.emplace_back(l); });
+        const auto t0 = std::chrono::steady_clock::now();
+        monitor.beat_at(t0);
+        monitor.beat_at(t0 + std::chrono::seconds(1));
+        monitor.beat_at(t0 + std::chrono::seconds(2));
+        check(posted.empty() && !monitor.host_pressed() && lines.empty(),
+              "the load's avg10 residue is not pressure: no enter line, no give (the tier stays)");
+        PressureMonitor old(cfg, samplers, [&](const PressureRequest& r) { posted.push_back(r); });
+        old.set_log_sink([](std::string_view) {});
+        with_total = false;
+        old.beat_at(t0);
+        check(old.host_pressed() && old.host_cause() == HostCause::psi && posted.size() == 1,
+              "no counter (a kernel without it): avg10 decides, as before");
+        posted.clear();
+        // stalls that begin after the monitor's start are pressure again from the second beat
+        with_total = true;
+        uint64_t total = 1000000000ull;
+        samplers.host = [&] {
+            HostUseFigures f;
+            f.available = 16 * G;
+            f.psi_some10 = 0.0;
+            f.psi_some_total_us = total;
+            return f;
+        };
+        PressureMonitor live(cfg, samplers, [&](const PressureRequest& r) { posted.push_back(r); });
+        live.set_log_sink([](std::string_view) {});
+        live.beat_at(t0);
+        total += 300000;   // 300 ms stalled in the next second
+        live.beat_at(t0 + std::chrono::seconds(1));
+        check(live.host_pressed() && live.host_cause() == HostCause::psi && posted.size() == 1 &&
+                  posted[0].want == 8 * G,
+              "a stall measured over our own beats presses the host (avg10 read 0)");
+    }
+
     // ---- rocm-pressure-swap: swap-out and TTM as host pressure ---------------------------------------
     {   // the window over a cumulative counter
         SwapOutWindow w(10.0);
