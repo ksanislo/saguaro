@@ -291,7 +291,6 @@ void test_real_probe() {
 
 // A free between settle's probe and its booking (the reporter thread's settle against the serve thread's frees):
 // the freed record's bytes leave the owner exactly once and the row never drifts.
-void* g_free_mid = nullptr;
 FakeContext* g_cx_mid = nullptr;
 mtl::Buffer* g_buf_mid = nullptr;
 uint64_t probe_freeing(const void*, size_t bytes) {

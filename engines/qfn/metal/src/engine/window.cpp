@@ -4180,8 +4180,8 @@ void window_step_facts(double* decode_s, double* prefill_s, uint64_t* stalls) {
 // The first cut ran it at the park tick: the resident records' mincore (the weights map and the arena, ~35 GB) and
 // the heap's region walk cost the serve loop ~20 ms a decode window (31.6 tok/s against the base's 46 - the live
 // acceptance of c0cdd93fd).  The reporter refreshes every 2 s on its own thread (settle and the walk are read-only:
-// a record's free takes the route's mutex before its munmap, so settle never probes freed memory); the park tick
-// prints the newest.  `mem`: the INFO mem= value (owner@unified:bytes, the overheads beside the owners), `gap`: the
+// settle CAN probe a range being munmap'd between its snapshot and its probe - safe: mincore never faults and the
+// identity re-check discards the stale move, test_settle_race pins it); the park tick prints the newest.  `mem`: the INFO mem= value (owner@unified:bytes, the overheads beside the owners), `gap`: the
 // footprint less the ledger, `line`: the Reconciler's log line when the gap is past its bound (empty otherwise).
 namespace {
 struct MemReport {

@@ -301,6 +301,7 @@ public:
     uint64_t skipped_high() const { return skipped_high_; }
     uint64_t skipped_dry() const { return skipped_dry_; }
     uint64_t clears() const { return clears_; }
+    uint64_t stale_clears() const { return stale_clears_; }
     uint64_t coalesced() const { return coalesced_; }
     uint64_t regrown() const { return regrown_; }
     uint64_t kv_yields() const { return kv_yields_; }
@@ -388,7 +389,7 @@ private:
     uint64_t skipped_dry_ = 0;
     uint64_t clears_ = 0;
     uint64_t coalesced_ = 0;
-    uint64_t stale_clears_ = 0;
+    uint64_t stale_clears_ = 0;   // CLEARs whose gives followed in the same batch: no log line (the gives are the news), counted here
     uint64_t regrown_ = 0;
     uint64_t kv_yields_ = 0;
 };
