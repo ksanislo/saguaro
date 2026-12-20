@@ -19998,6 +19998,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (int k = 0; k < n_pipe; ++k) {
                     const std::string pr = stage_verifier(k).profile_report();
                     if (!pr.empty()) std::fprintf(stderr, "saguaro batch GPU stages, stage %d (ms/window):%s\n", k + 1, pr.c_str());
+                    const std::string pt = stage_verifier(k).profile_by_t_report();
+                    if (!pt.empty()) std::fprintf(stderr, "saguaro batch GPU stages per window width, stage %d (ms):\n%s\n", k + 1, pt.c_str());
                 }
                 bt_windows = bt_rows = 0;
                 // (not while a prompt is read in a request: its windows ran beside it, and the watchdog stays on for
@@ -28796,6 +28798,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (pr.empty()) continue;
                     if (st == 0) std::fprintf(stderr, "saguaro decode GPU stages (ms/window):%s\n", pr.c_str());   // text as before
                     else std::fprintf(stderr, "saguaro decode GPU stages, stage %d (ms/window):%s\n", st, pr.c_str());
+                    const std::string pt = stage_ver(st).profile_by_t_report();
+                    if (!pt.empty()) {
+                        if (st == 0) std::fprintf(stderr, "saguaro decode GPU stages per window width (ms):\n%s\n", pt.c_str());
+                        else std::fprintf(stderr, "saguaro decode GPU stages per window width (ms), stage %d:\n%s\n", st, pt.c_str());
+                    }
                 }
             }
             if (drive.d.fs) std::fprintf(stderr, "saguaro serve: %s\n", drive.d.fs->report().c_str());
