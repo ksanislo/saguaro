@@ -2,7 +2,9 @@
 // and hipcc (wave32), running the same body as the CPU backend (linear_body.inc): the GEMV dot
 // (dot_f32_act / dot_q81_act - the very functions linear.cu's gemv runs) and the epilogue
 // (head_epilogue) are the body's GL_DEVICE functions, so a row's bits and an element's op order
-// are the same on every backend.  What is per backend is the launch shape: one thread per
+// are one body's on every backend - held to the goldens' 1e-5 bar, not to the bit: the compilers'
+// FMA contraction and the host / device tanh can differ in the last bit, and the on-card parity
+// check against the goldens is what decides.  What is per backend is the launch shape: one thread per
 // (row, shard output) with the whole weight row's dot in that thread's order (the
 // correctness-first shape, linear.cu's precedent; the MMQ / registry pass for the reads is a
 // later job), rows 1..16 launch at once and the reads chunk into <=8-row launches, as gemv's do.
