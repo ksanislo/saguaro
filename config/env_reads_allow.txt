@@ -187,6 +187,7 @@ engines/qfn/src/core/layer.cpp	SAGUARO_HOST_GROW_RESERVE_MIB
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_ARENA
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_ELASTIC
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_MIB
+engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_PIN_STEP_MIB
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_REGISTER
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_STEP
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_MAIN_OFF
@@ -2252,8 +2253,8 @@ tools/maya_bench.py	SAGUARO_BENCH_ANYWAY
 tools/maya_bench.py	SAGUARO_BENCH_LOCK_OK
 tools/maya_bench.py	SAGUARO_GPU_LOCKS
 tools/maya_bench.py	SAGUARO_HOT_FLAG
-tools/p3_exit.py	SAGUARO_CLOCK_CMD
 tools/names_scan.py	SAGUARO_X
+tools/p3_exit.py	SAGUARO_CLOCK_CMD
 tools/qwen4_dayone.py	SAGUARO_MODELS_DIR
 tools/saguaro_top/fetch.py	SAGUARO_API_KEY
 tools/saguaro_top/test_view.py	SAGUARO_TOP_GOLDENS_UPDATE
