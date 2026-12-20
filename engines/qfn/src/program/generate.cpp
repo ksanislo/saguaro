@@ -23793,12 +23793,11 @@ vs.d_skip_usage = gs.d_skip_usage;
         // quiet point - the step classes' host seconds and grow stalls (window_step_facts), the Ledger per owner with
         // its named overheads (INFO mem=, serve/mem_ledger.py's report: /metrics' "mem" section) and the reconcile's
         // gap against phys_footprint (saguaro_reconcile_footprint_gap_bytes).  The ledger's report is made on the
-        // window's reporter thread every 2 s; each new one is printed (the first cut printed when the gap moved: rows
-        // that moved together with the footprint - a refill - stayed 30 s stale in /metrics).  The Reconciler's line
+        // window's reporter thread every 2 s and printed from there (the first cut printed when the gap moved: rows that
+        // moved together with the footprint stayed 30 s stale; the park tick then had none in a 100K read).  The Reconciler's line
         // on stderr when the gap is past its bound, once a minute at most.
         Clock::time_point mfacts_at{}, mrec_said{};
         std::string mfacts_steps;
-        uint64_t mfacts_seq = 0;
         auto metal_facts_tick = [&](Clock::time_point now) {
             if (now - mfacts_at < std::chrono::seconds(2)) return;
             mfacts_at = now;
@@ -23810,14 +23809,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             int64_t gap = 0;
             uint64_t seq = 0;
             const bool have = strata::metal_engine::window_mem_report(mem, &gap, rec_line, &seq);
-            if (steps == mfacts_steps && (!have || seq == mfacts_seq)) return;
-            mfacts_steps = steps;
-            mfacts_seq = seq;
-            if (have)
-                strata::platform::protocol_printf("INFO %s mem=%s saguaro_reconcile_footprint_gap_bytes=%lld\n", steps.c_str(),
-                                                  mem.c_str(), (long long) gap);
-            else
+            (void) gap;
+            (void) seq;   // (the report prints itself from the reporter thread: window.cpp's mem_report_once)
+            if (steps != mfacts_steps) {
+                mfacts_steps = steps;
                 strata::platform::protocol_printf("INFO %s\n", steps.c_str());
+            }
+            (void) have;
             if (!rec_line.empty() && now - mrec_said >= std::chrono::seconds(60)) {
                 mrec_said = now;
                 std::fprintf(stderr, "saguaro serve: %s\n", rec_line.c_str());

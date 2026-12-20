@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <sys/mman.h>
+#include <cstring>
 #include <cstdlib>
 
 using namespace saguaro::mem;
@@ -245,6 +247,81 @@ void test_resident_booking() {
     lr::use_probe(all_charged);
 }
 
+void test_region_check() {
+    lr::use(nullptr);
+    lr::use_probe(all_charged);
+    FakeContext cx;
+    const uintptr_t A = 0x7000000000ull, M = 1ull << 20;
+    mtl::Buffer kv = cx.wrap((void*) A, 256 * M, Owner::kv);
+    using R = lr::Region;
+    auto bad = lr::check_regions({R{A, A + 256 * M, 256 * M, 256 * M}}, 64 * M, &saguaro::mem::owner_name);
+    check(bad.empty(), "region check: a region its record books exactly is no mismatch");
+    bad = lr::check_regions({R{A, A + 256 * M, 100 * M, 120 * M}}, 64 * M, &saguaro::mem::owner_name);
+    check(bad.size() == 1 && bad[0].booked == 256 * M && bad[0].records == 1 &&
+              bad[0].biggest.rfind("kv 256 MiB", 0) == 0,
+          "region check: booked over what the kernel charges by > 64 MiB names the record");
+    bad = lr::check_regions({R{A, A + 128 * M, 128 * M, 128 * M}, R{A + 128 * M, A + 256 * M, 128 * M, 128 * M}}, 64 * M,
+                            &saguaro::mem::owner_name);
+    check(bad.empty(), "region check: a record two regions cut is re-probed over each overlap");
+    uint64_t unrec = 0;
+    bad = lr::check_regions({R{A + 512 * M, A + 768 * M, 200 * M, 200 * M}, R{A, A + 256 * M, 256 * M, 256 * M}}, 64 * M,
+                            &saguaro::mem::owner_name, &unrec);
+    check(unrec == 200 * M, "region check: the unrecorded regions' charged bytes are summed (host_untagged)");
+    check(bad.size() == 1 && bad[0].biggest == "unrecorded" && bad[0].booked == 0,
+          "region check: an untagged region no record knows is named unrecorded");
+    bad = lr::check_regions({R{A, A + 256 * M, 200 * M, 200 * M}}, 64 * M, &saguaro::mem::owner_name);
+    check(bad.empty(), "region check: within the bound is no mismatch");
+    cx.free(kv);
+}
+
+// The real probe in footprint mode (macOS only): CPU-written pages count, untouched ones do not.  (The GPU-only case -
+// a no-copy wrap the GPU wrote, 0 by phys_footprint - needs Metal; measured in the REPORT, round 3.)
+void test_real_probe() {
+#if defined(__APPLE__)
+    const size_t n = 16u << 20;
+    void* p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    check(p != MAP_FAILED, "real probe: a 16 MiB anonymous map");
+    check(lr::mincore_charged(p, n) == 0, "real probe: untouched pages are not the footprint's");
+    std::memset(p, 7, n / 2);
+    check(lr::mincore_charged(p, n) == n / 2, "real probe: the CPU-written half is");
+    check(strata::platform::mac_region_footprint_mode(), "real probe: footprint mode is on (vm.self_region_footprint)");
+    munmap(p, n);
+#endif
+}
+
+// A free between settle's probe and its booking (the reporter thread's settle against the serve thread's frees):
+// the freed record's bytes leave the owner exactly once and the row never drifts.
+void* g_free_mid = nullptr;
+FakeContext* g_cx_mid = nullptr;
+mtl::Buffer* g_buf_mid = nullptr;
+uint64_t probe_freeing(const void*, size_t bytes) {
+    if (g_buf_mid != nullptr) {   // the first probe frees the other record (another thread, in the engine)
+        mtl::Buffer* b = g_buf_mid;
+        g_buf_mid = nullptr;
+        g_cx_mid->free(*b);
+    }
+    return bytes;
+}
+void test_settle_race() {
+    lr::use(nullptr);
+    lr::use_probe(fake_charged);
+    FakeContext cx;
+    const uint64_t ex0 = lr::owner_bytes(Owner::experts);
+    g_charged = 1u << 20;
+    mtl::Buffer a = cx.wrap(cx.handle(), 64u << 20, Owner::experts);
+    mtl::Buffer b = cx.wrap(cx.handle(), 64u << 20, Owner::experts);
+    check(lr::owner_bytes(Owner::experts) == ex0 + (2u << 20), "race: two records at 1 MiB each");
+    g_cx_mid = &cx;
+    g_buf_mid = &b;
+    lr::use_probe(probe_freeing);   // the records grow to 64 MiB; one is freed mid-settle
+    (void) lr::settle();
+    check(lr::owner_bytes(Owner::experts) == ex0 + (64u << 20),
+          "race: the survivor books its growth, the freed one leaves exactly what it had booked");
+    cx.free(a);
+    check(lr::owner_bytes(Owner::experts) == ex0, "race: back to the start - no drift");
+    lr::use_probe(all_charged);
+}
+
 void test_set_overhead() {
     Ledger& L = lr::fallback();
     L.set_overhead(Where::unified, 0, "host_heap", 100);
@@ -273,6 +350,9 @@ int main() {
     test_degenerate();
     test_resident_booking();
     test_set_overhead();
+    test_region_check();
+    test_real_probe();
+    test_settle_race();
     std::printf("mtl_ledger_test: %d checks OK\n", checks);
     return 0;
 }

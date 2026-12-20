@@ -2,6 +2,7 @@
 // macOS readings of what Linux takes from /proc (meminfo, self/status, self/stat, self/io): the host's RAM and swap,
 // and this process's footprint and I/O.  Header-only; every function answers false / 0 off macOS.
 #include <cstdint>
+#include <vector>
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -153,6 +154,36 @@ inline bool mac_process_memory(MacProcessMemory& p) {
 #endif
 }
 
+// The page queries in footprint terms (MU-1 round 3).  By default mincore / mach_vm_region report a page of an
+// anonymous mapping as present when it is in the VM object - including the pages the GPU faulted in or wrote through
+// a no-copy MTLBuffer (newBufferWithBytesNoCopy), which never enter the task's CPU page tables and which
+// phys_footprint does NOT charge.  Measured on this Mac (a 256 MiB lazy wrap): a GPU fill or a GPU read of it, 0 MiB of
+// phys_footprint and 256 MiB INCORE by mincore; a CPU memset, 256 and 256.  The arena's slot tails, the lazy K/V's
+// capacity and the prompt buffers are such pages: the ledger over-booked 0.4-2.2 GB.  vm.self_region_footprint=1 (a
+// per-task switch, the one footprint(1) itself uses) makes this task's own mincore and region queries count exactly
+// what phys_footprint charges (the same wrap then reads 0 pages; the memset one 256 MiB).  Set once, first use.
+inline bool mac_region_footprint_mode() {
+#if defined(__APPLE__)
+    static const bool on = [] {
+        int one = 1;
+        return sysctlbyname("vm.self_region_footprint", nullptr, nullptr, &one, sizeof one) == 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+// The GPU's memory by region tag: IOKit, IOSurface, IOAccelerator - and, in footprint mode, the owned memory's own
+// pseudo-regions (tag 0xFFFFFFFF: the graphics ledger's pages, "Owned physical footprint" in footprint(1); measured: a
+// 256 MiB newBuffer reads as tag 100 normally and as tag 0xFFFFFFFF in footprint mode).  The ledger books these as
+// its committed records (weights, other), never as host memory.
+#if defined(__APPLE__)
+inline bool mac_gpu_tag(unsigned tag) {
+    return tag == VM_MEMORY_IOKIT || tag == VM_MEMORY_IOSURFACE || tag == VM_MEMORY_IOACCELERATOR || tag == 0xFFFFFFFFu;
+}
+#endif
+
 /// The P3 exit's MU-1: what this process's host side charges to phys_footprint, by the kernel's region tags - the
 /// regions the Ledger's records do not own.  `heap`: every region the allocator tagged (VM_MEMORY_MALLOC ..
 /// VM_MEMORY_MALLOC_NANO: a conversation's captured turns, the conversation cache's blocks on macOS, the tokenizer,
@@ -166,6 +197,7 @@ inline bool mac_process_memory(MacProcessMemory& p) {
 inline bool mac_host_footprint(uint64_t* heap, uint64_t* other) {
     uint64_t h = 0, o = 0;
 #if defined(__APPLE__)
+    (void) mac_region_footprint_mode();
     mach_vm_address_t a = 0;
     natural_t depth = 0;
     for (;;) {
@@ -185,7 +217,7 @@ inline bool mac_host_footprint(uint64_t* heap, uint64_t* other) {
         const uint64_t bytes = (held > back ? held - back : 0) * (uint64_t) vm_page_size;
         if (tag >= VM_MEMORY_MALLOC && tag <= VM_MEMORY_MALLOC_NANO && tag != VM_MEMORY_ANALYSIS_TOOL)
             h += bytes;
-        else if (tag != 0 && tag != VM_MEMORY_IOKIT && tag != VM_MEMORY_IOSURFACE && tag != VM_MEMORY_IOACCELERATOR)
+        else if (tag != 0 && !mac_gpu_tag(tag))
             o += bytes;
         a += sz;
     }
@@ -195,6 +227,59 @@ inline bool mac_host_footprint(uint64_t* heap, uint64_t* other) {
 #else
     if (heap) *heap = h;
     if (other) *other = o;
+    return false;
+#endif
+}
+
+// The untagged (tag 0) private regions of this process, for the ledger's region self-check (MU-1 round 3): each
+// one's range, what phys_footprint holds for it (dirtied + swapped, less reusable) and its resident pages.
+struct MacRegion {
+    uintptr_t lo = 0, hi = 0;
+    uint64_t charged = 0, resident = 0;
+};
+struct MacRegionTotals {
+    uint64_t untagged = 0, malloc = 0, gpu = 0, other = 0;   // charged bytes by tag class (gpu: IOKit/IOSurface/IOAccelerator)
+};
+inline bool mac_untagged_regions(std::vector<MacRegion>* out, MacRegionTotals* tot = nullptr) {
+    out->clear();
+    if (tot) *tot = MacRegionTotals{};
+#if defined(__APPLE__)
+    (void) mac_region_footprint_mode();
+    mach_vm_address_t a = 0;
+    natural_t depth = 0;
+    for (;;) {
+        mach_vm_size_t sz = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t) &info, &cnt) !=
+            KERN_SUCCESS)
+            break;
+        if (info.is_submap) {
+            ++depth;
+            continue;
+        }
+        const uint64_t held = (uint64_t) info.pages_dirtied + (uint64_t) info.pages_swapped_out;
+        const uint64_t back = (uint64_t) info.pages_reusable;
+        const uint64_t charged = (held > back ? held - back : 0) * (uint64_t) vm_page_size;
+        const unsigned tag = info.user_tag;
+        if (tag == 0) {
+            MacRegion r;
+            r.lo = (uintptr_t) a;
+            r.hi = (uintptr_t) (a + sz);
+            r.charged = charged;
+            r.resident = (uint64_t) info.pages_resident * (uint64_t) vm_page_size;
+            out->push_back(r);
+        }
+        if (tot) {
+            if (tag == 0) tot->untagged += charged;
+            else if (tag >= VM_MEMORY_MALLOC && tag <= VM_MEMORY_MALLOC_NANO && tag != VM_MEMORY_ANALYSIS_TOOL) tot->malloc += charged;
+            else if (mac_gpu_tag(tag)) tot->gpu += charged;
+            else tot->other += charged;
+        }
+        a += sz;
+    }
+    return true;
+#else
     return false;
 #endif
 }

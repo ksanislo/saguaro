@@ -53,6 +53,7 @@
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
+#include "strata/platform/protocol_out.hpp"
 #include <thread>
 #include <vector>
 #include <mutex>
@@ -4210,6 +4211,50 @@ MemReport& mem_report_slot() {
     static MemReport* r = new MemReport;   // (leaked: the detached reporter may outlive every static's destructor)
     return *r;
 }
+// MU-1 round 3: the region self-check - the kernel's untagged regions (the arena, the lazy K/V and the drafter's, the
+// prompt region) against the resident records in each, on the reporter thread after the settle.  A region the two
+// disagree on by over 64 MiB is logged, named by its biggest record; the walk is ~450 regions and re-probes only the
+// records a region boundary cuts.  The summary line comes at most every 30 s, and at once when the mismatches change.
+void region_self_check(uint64_t footprint) {   // (also books the unrecorded untagged regions: host_untagged)
+    static std::vector<strata::platform::MacRegion> walk;
+    static std::vector<mtl::ledger_route::Region> regions;
+    static std::chrono::steady_clock::time_point said{};
+    static std::string last;
+    strata::platform::MacRegionTotals tot;
+    if (!strata::platform::mac_untagged_regions(&walk, &tot)) return;
+    regions.clear();
+    uint64_t charged = 0;
+    for (const auto& w : walk) {
+        regions.push_back(mtl::ledger_route::Region{w.lo, w.hi, w.charged, w.resident});
+        charged += w.charged;
+    }
+    uint64_t unrecorded = 0;
+    const auto bad = mtl::ledger_route::check_regions(regions, 64ull << 20, &saguaro::mem::owner_name, &unrecorded);
+    strata::mem_route::ledger().set_overhead(saguaro::mem::Where::unified, 0, "host_untagged", unrecorded);
+    std::string key;
+    for (const auto& m : bad) key += m.biggest + ";";
+    const auto now = std::chrono::steady_clock::now();
+    if (key == last && now - said < std::chrono::seconds(30)) return;
+    said = now;
+    last = key;
+    uint64_t res = 0, com = 0;
+    mtl::ledger_route::booked_split(&res, &com);
+    const double Mi = 1048576.0;
+    std::fprintf(stderr, "mem.region_check{untagged_regions=%zu,charged_mib=%.0f,mismatches=%zu,kernel_untagged_mib=%.0f,"
+                         "kernel_malloc_mib=%.0f,kernel_gpu_mapped_mib=%.0f,kernel_other_mib=%.0f,footprint_mib=%.0f,"
+                         "booked_resident_mib=%.0f,booked_committed_mib=%.0f}\n",
+                 regions.size(), charged / Mi, bad.size(), tot.untagged / Mi, tot.malloc / Mi, tot.gpu / Mi, tot.other / Mi,
+                 footprint / Mi, res / Mi, com / Mi);
+    int n = 0;
+    for (const auto& m : bad) {
+        if (++n > 8) break;
+        std::fprintf(stderr, "mem.region_mismatch{range=0x%lx-0x%lx,charged_mib=%.0f,resident_mib=%.0f,booked_mib=%.0f,"
+                             "records=%d,biggest=%s}\n",
+                     (unsigned long) m.region.lo, (unsigned long) m.region.hi, m.region.charged / 1048576.0,
+                     m.region.resident / 1048576.0, m.booked / 1048576.0, m.records, m.biggest.c_str());
+    }
+}
+
 void mem_report_once() {
     const auto t0 = std::chrono::steady_clock::now();
     (void) mtl::ledger_route::settle();
@@ -4218,6 +4263,10 @@ void mem_report_once() {
     (void) strata::platform::mac_host_footprint(&heap, &other);
     L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", heap);
     L.set_overhead(saguaro::mem::Where::unified, 0, "host_other", other);
+    {
+        strata::platform::MacProcessMemory pm;
+        region_self_check(strata::platform::mac_process_memory(pm) ? pm.footprint : 0);   // (sets host_untagged)
+    }
     std::map<std::string, uint64_t> rows;
     for (const auto& v : L.table().views) {
         for (const auto& o : v.owners)
@@ -4245,6 +4294,14 @@ void mem_report_once() {
     out.have = r.footprint_checked;
     out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++out.seq;
+    // the report goes out from here, not at the serve loop's park tick: a 100K prompt read has no park tick for
+    // minutes, and /metrics' gap then stood still at its pre-read value (round 3's live run: 35 samples, one figure).
+    // An INFO after READY is the engine's fact whatever the thread (protocol_write: one write, the line whole).
+    if (r.footprint_checked)
+        strata::platform::protocol_printf("INFO mem=%s saguaro_reconcile_footprint_gap_bytes=%lld\n", mem.c_str(),
+                                          (long long) r.footprint_gap);
+    else
+        strata::platform::protocol_printf("INFO mem=%s\n", mem.c_str());
 }
 }  // namespace
 bool window_mem_report(std::string& mem, int64_t* gap, std::string& line, uint64_t* seq) {

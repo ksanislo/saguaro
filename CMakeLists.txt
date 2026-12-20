@@ -517,7 +517,7 @@ if(MAYA_BUILD_TESTS)
   # a fake context drives the route (alloc -> a Ledger entry with the owner and the bytes, free -> the entry
   # gone) on CPU (engines/qfn/metal/tests/mtl_ledger_test.cpp; no GPU, no Metal, no macOS)
   add_executable(mtl_ledger_test engines/qfn/metal/tests/mtl_ledger_test.cpp)
-  target_include_directories(mtl_ledger_test PRIVATE engines/qfn/metal/src runtime/mem/include)
+  target_include_directories(mtl_ledger_test PRIVATE engines/qfn/metal/src runtime/mem/include engines/qfn/include)
   target_link_libraries(mtl_ledger_test PRIVATE maya_warnings)
   add_test(NAME mtl_ledger_test COMMAND mtl_ledger_test)
   # PERF-9 on the Mac (metal-unify Q7 (a), the P3 exit's g3-metrics): the Metal K/V growth's pure half - the

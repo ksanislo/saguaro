@@ -28,10 +28,14 @@
 #pragma once
 
 #include "saguaro/mem/ledger.hpp"
+#include "strata/platform/mac_memory.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <algorithm>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #if defined(__APPLE__)
@@ -117,7 +121,9 @@ struct Record {
 // THE BOOKING RULE.  A buffer mtl::Context made (alloc: newBuffer + memset) is committed whole: booked at its size.
 // A no-copy wrap of memory the engine mapped itself (alloc_lazy's K/V and scratch, the expert arena's chunks, the
 // weights file's map) is booked at what the process footprint is charged for it - its ANONYMOUS pages in RAM or in
-// the compressor/swap (mincore: MINCORE_ANONYMOUS with MINCORE_INCORE or MINCORE_PAGED_OUT).  Untouched pages are
+// the compressor/swap (mincore: MINCORE_ANONYMOUS with MINCORE_INCORE or MINCORE_PAGED_OUT), read in footprint mode
+// (vm.self_region_footprint: a page the GPU alone faulted in or wrote through the no-copy wrap is not the footprint's
+// and mincore then says so - round 3's measured over-booking of the arena's tails, the K/V and the prompt buffers).  Untouched pages are
 // nothing yet (a lazy K/V's capacity, a revived arena slot no read has filled), and a file's clean pages are
 // macOS's file cache, not phys_footprint.  The P3 exit measured the old rule (every record at its size) against
 // phys_footprint at +3.4 GB at load.  settle() re-measures the resident records (the engine's 2 s report) so
@@ -125,6 +131,7 @@ struct Record {
 using ResidentProbe = uint64_t (*)(const void* p, size_t bytes);
 inline uint64_t mincore_charged(const void* p, size_t bytes) {
 #if defined(__APPLE__)
+    (void) strata::platform::mac_region_footprint_mode();   // round 3: mincore in phys_footprint's terms (mac_memory.hpp)
     const size_t pg = (size_t) getpagesize();
     const uintptr_t a = (uintptr_t) p, a0 = a / pg * pg;
     const size_t len = (size_t) (a + bytes - a0), n = (len + pg - 1) / pg;
@@ -164,12 +171,14 @@ inline Tag tag_of(Owner owner) {
 // Record one allocation the caller already made (Context::alloc / alloc_lazy / wrap, after the MTLBuffer
 // exists): the buffer's handle keys the record (its free finds it), the bytes go into the Ledger under the
 // owner.  A null handle or zero bytes records nothing (an empty Buffer has nothing to count).
+// (Every Ledger move below is made under tracked_mu, with its record's change: the reporter thread's settle and the
+// serve thread's frees used to interleave between the two - a free subtracted the record's new size before settle
+// added the growth, the Ledger clamped at 0, and the owner row drifted low for good (round 3's live run: experts
+// 7997 MiB booked against 14804 MiB in the records).)
 inline void note_alloc(void* handle, size_t bytes, Owner owner) {
     if (handle == nullptr || bytes == 0) return;
-    {
-        std::lock_guard lock(tracked_mu());
-        tracked()[handle] = Record{bytes, owner};
-    }
+    std::lock_guard lock(tracked_mu());
+    tracked()[handle] = Record{bytes, owner};
     (void) ledger().note_alloc(Where::unified, kDev, kNoNode, bytes, tag_of(owner));
 }
 
@@ -179,19 +188,13 @@ inline void note_alloc(void* handle, size_t bytes, Owner owner) {
 // mem_route's routed frees are (F2): the handle cannot be re-taken under this record.
 inline bool note_free(void* handle) {
     if (handle == nullptr) return false;
-    Record r;
-    bool found = false;
-    {
-        std::lock_guard lock(tracked_mu());
-        auto it = tracked().find(handle);
-        if (it != tracked().end()) {
-            r = it->second;
-            tracked().erase(it);
-            found = true;
-        }
-    }
-    if (found) (void) ledger().note_free(Where::unified, kDev, kNoNode, r.bytes, tag_of(r.owner));
-    return found;
+    std::lock_guard lock(tracked_mu());
+    auto it = tracked().find(handle);
+    if (it == tracked().end()) return false;
+    const Record r = it->second;
+    tracked().erase(it);
+    if (r.bytes > 0) (void) ledger().note_free(Where::unified, kDev, kNoNode, r.bytes, tag_of(r.owner));
+    return true;
 }
 
 // The rewrap's pair (mtl::Context::rewrap): the old buffer's bytes out, the new buffer's in, under the
@@ -205,33 +208,35 @@ inline void note_replace(void* handle, size_t bytes, Owner owner) {
 inline void note_alloc_resident(void* handle, const void* ptr, size_t bytes, Owner owner) {
     if (handle == nullptr || bytes == 0) return;
     const size_t booked = (size_t) probe()(ptr, bytes);
-    {
-        std::lock_guard lock(tracked_mu());
-        tracked()[handle] = Record{booked, owner, ptr, bytes};
-    }
+    std::lock_guard lock(tracked_mu());
+    tracked()[handle] = Record{booked, owner, ptr, bytes};
     if (booked > 0) (void) ledger().note_alloc(Where::unified, kDev, kNoNode, booked, tag_of(owner));
 }
 
 // Re-measure every resident-booked record and move the Ledger by the difference (the pages touched since, the
 // pages given back).  Returns the bytes the resident records book after it.
 inline uint64_t settle() {
-    struct Move { Owner owner; size_t add, sub; };
-    std::vector<Move> moves;
-    uint64_t total = 0;
+    // the probes run outside the lock (mincore over ~35 GB takes ~0.5 s: the serve thread's allocations must not
+    // wait on it); each record's move is then applied under the lock, and only if the record is still the one
+    // measured (a record freed or replaced meanwhile is left as its free/alloc booked it)
+    struct Probe { void* h; const void* ptr; size_t span; size_t now; };
+    std::vector<Probe> ps;
     {
         std::lock_guard lock(tracked_mu());
-        for (auto& [h, r] : tracked()) {
-            if (r.ptr == nullptr) continue;
-            const size_t now = (size_t) probe()(r.ptr, r.span);
-            if (now > r.bytes) moves.push_back(Move{r.owner, now - r.bytes, 0});
-            if (now < r.bytes) moves.push_back(Move{r.owner, 0, r.bytes - now});
-            r.bytes = now;
-            total += now;
-        }
+        for (const auto& [h, r] : tracked())
+            if (r.ptr != nullptr) ps.push_back(Probe{h, r.ptr, r.span, 0});
     }
-    for (const Move& m : moves) {
-        if (m.add) (void) ledger().note_alloc(Where::unified, kDev, kNoNode, m.add, tag_of(m.owner));
-        if (m.sub) ledger().note_free(Where::unified, kDev, kNoNode, m.sub, tag_of(m.owner));
+    for (Probe& p : ps) p.now = (size_t) probe()(p.ptr, p.span);
+    uint64_t total = 0;
+    std::lock_guard lock(tracked_mu());
+    for (const Probe& p : ps) {
+        auto it = tracked().find(p.h);
+        if (it == tracked().end() || it->second.ptr != p.ptr || it->second.span != p.span) continue;
+        Record& r = it->second;
+        if (p.now > r.bytes) (void) ledger().note_alloc(Where::unified, kDev, kNoNode, p.now - r.bytes, tag_of(r.owner));
+        if (p.now < r.bytes) ledger().note_free(Where::unified, kDev, kNoNode, r.bytes - p.now, tag_of(r.owner));
+        r.bytes = p.now;
+        total += p.now;
     }
     return total;
 }
@@ -247,6 +252,76 @@ inline bool live(void* handle) {
     return tracked().find(handle) != tracked().end();
 }
 inline uint64_t owner_bytes(Owner owner) { return ledger().bytes(owner, Where::unified, kDev); }
+
+// ---- the region self-check (MU-1 round 3) ----------------------------------------------------------------------
+//
+// The kernel's view of the engine's untagged (tag 0) regions - the arena chunks, the lazy K/V, the drafter's, the
+// prompt region - against the resident records inside each one.  `charged` is what phys_footprint holds for the
+// region (its dirtied plus swapped pages, less malloc-style reusable ones); `booked` is what the records lying in it
+// book now (a record the region cuts is re-probed over the overlap).  A region the two disagree on by more than
+// `bound` is a Mismatch, named by its biggest record (or "unrecorded": an untagged mapping no record knows).
+struct Region {
+    uintptr_t lo = 0, hi = 0;
+    uint64_t charged = 0;    // the kernel's figure for the region (bytes)
+    uint64_t resident = 0;   // its resident pages (bytes), for the line
+};
+struct Mismatch {
+    Region region;
+    uint64_t booked = 0;
+    int records = 0;
+    std::string biggest;     // "<owner> <MiB> MiB at 0x..." or "unrecorded"
+};
+
+// The bytes the resident (no-copy) records book now, and the committed (newBuffer) ones - the two halves the region
+// check's summary sets against the kernel's untagged and IOAccelerator figures.
+inline void booked_split(uint64_t* resident, uint64_t* committed) {
+    uint64_t r = 0, c = 0;
+    std::lock_guard lock(tracked_mu());
+    for (const auto& [h, rec] : tracked()) (rec.ptr != nullptr ? r : c) += rec.bytes;
+    *resident = r;
+    *committed = c;
+}
+
+// `unrecorded` (optional): the charged bytes of the regions no record lies in - untagged memory the engine did not
+// map itself (Metal's and the libraries' own anonymous mappings), the ledger's host_untagged row.
+inline std::vector<Mismatch> check_regions(const std::vector<Region>& regions, uint64_t bound,
+                                           const char* (*name)(Owner), uint64_t* unrecorded = nullptr) {
+    if (unrecorded) *unrecorded = 0;
+    struct Snap { uintptr_t lo, hi; size_t bytes; Owner owner; };
+    std::vector<Snap> recs;
+    {
+        std::lock_guard lock(tracked_mu());
+        for (const auto& [h, r] : tracked())
+            if (r.ptr != nullptr) recs.push_back(Snap{(uintptr_t) r.ptr, (uintptr_t) r.ptr + r.span, r.bytes, r.owner});
+    }
+    std::sort(recs.begin(), recs.end(), [](const Snap& a, const Snap& b) { return a.lo < b.lo; });
+    std::vector<Mismatch> out;
+    for (const Region& g : regions) {
+        uint64_t booked = 0, top = 0;
+        int n = 0;
+        const Snap* big = nullptr;
+        for (auto it = recs.begin(); it != recs.end() && it->lo < g.hi; ++it) {
+            if (it->hi <= g.lo) continue;
+            const uintptr_t lo = std::max(it->lo, g.lo), hi = std::min(it->hi, g.hi);
+            const uint64_t b = (lo == it->lo && hi == it->hi) ? it->bytes : probe()((const void*) lo, hi - lo);
+            booked += b;
+            ++n;
+            if (b >= top) { top = b; big = &*it; }
+        }
+        if (n == 0 && unrecorded) *unrecorded += g.charged;
+        const uint64_t d = booked > g.charged ? booked - g.charged : g.charged - booked;
+        if (d <= bound) continue;
+        Mismatch m{g, booked, n, "unrecorded"};
+        if (big != nullptr) {
+            char buf[96];
+            std::snprintf(buf, sizeof buf, "%s %.0f MiB at 0x%lx", name ? name(big->owner) : "?", big->bytes / 1048576.0,
+                          (unsigned long) big->lo);
+            m.biggest = buf;
+        }
+        out.push_back(m);
+    }
+    return out;
+}
 
 }  // namespace ledger_route
 }  // namespace mtl
