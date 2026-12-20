@@ -163,6 +163,9 @@ def qfn_command(clang: Path, rocm: Path, arch: str, ggml: Path, rel: str, extra:
                        *inc, *extra, str(REPO / rel)]
     wmma = ("" if not arch.startswith(("gfx11", "gfx12")) else
             "-DSAGUARO_WMMA_GFX11=1" if arch.startswith("gfx11") else "-DSAGUARO_WMMA_GFX12=1")
+    # strata_prefill's PRIVATE defines: a full ROCm install (mortar's build) finds hipBLASLt and rocBLAS, and the
+    # solution-table paths they open compile here too (the syntax toolchain carries their headers)
+    blas = ["-DSAGUARO_HIPBLASLT_AVAILABLE=1", "-DSAGUARO_ROCBLAS_AVAILABLE=1"] if rel in QFN_PREFILL else []
     return base + ["-DSAGUARO_USE_HIP=1", f'-DSAGUARO_HIP_ARCHS="{arch}"', wmma, "-DSAGUARO_HAVE_DFLASH2=1",
                    "-DSAGUARO_Q6K_EXPERTS=1", ver,
                    f"-I{REPO / 'include' / 'maya' / 'hip_compat'}", f"-I{REPO / QFN / 'include'}", *dirs,
@@ -171,7 +174,7 @@ def qfn_command(clang: Path, rocm: Path, arch: str, ggml: Path, rel: str, extra:
                    "-include", str(REPO / "include" / "maya" / "hip_compat" / "cuda_runtime.h"),
                    "-include", str(REPO / QFN / "include" / "strata" / "hip_qfn_post.h"),
                    *(["-DSAGUARO_PREFILL_MMQ=1", "-DSAGUARO_PREFILL_FUSED=1"] if rel in QFN_PREFILL else []),
-                   *extra, str(REPO / rel)]
+                   *blas, *extra, str(REPO / rel)]
 
 
 def command(clang: Path, rocm: Path, arch: str, ggml: Path, gen: Path, rel: str, extra: list) -> list:
