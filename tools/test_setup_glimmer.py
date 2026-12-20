@@ -31,12 +31,22 @@ CATALOG_TEXT = (ROOT / "tools" / "glimmer" / "models.json").read_text(encoding="
 README = (ROOT / "tools" / "glimmer" / "README.md").read_text(encoding="utf-8")
 
 
-def filled(**pins) -> dict:
-    """The catalog with the given default-pack roles pinned (role -> (name, size, sha256)): the synthetic
-    pinned pack the gate's other half is checked on."""
+def unfilled() -> dict:
+    """The catalog with the default pack's pins nulled (the synthetic unpinned catalog the gate's holding side
+    and the entry's refusal are checked on): no name, size or sha256 on any of the three roles."""
     cat = GL.catalog()
-    for role, (name, size, sha) in pins.items():
-        cat["default"]["files"][role].update({"name": name, "size": size, "sha256": sha})
+    for role in GL.PACK_ROLES:
+        cat["default"]["files"][role].update({"name": None, "size": None, "sha256": None})
+    return cat
+
+
+def partly() -> dict:
+    """The catalog with only the model pinned (a stand-in digest) and the drafter + mmproj not: the synthetic
+    half-pinned pack the gate's letting-through side is checked on."""
+    cat = GL.catalog()
+    cat["default"]["files"]["model"].update({"name": "m.gguf", "size": 15690000000, "sha256": "a" * 64})
+    for role in ("drafter", "mmproj"):
+        cat["default"]["files"][role].update({"name": None, "size": None, "sha256": None})
     return cat
 
 
@@ -55,8 +65,10 @@ class TestCatalogEntries(unittest.TestCase):
     def test_the_catalog_pins_the_repo_and_the_trees_revision(self):
         cat = GL.catalog()
         self.assertEqual(cat["repo"], "meta-models/Muse-Glimmer-1.5-30B-GGUF")
-        self.assertEqual(cat["revision"], "916bf4e6737f")
-        # (the tree's own pin: the GGUF rev the pinned template carries - tools/glimmer/README.md)
+        self.assertEqual(cat["revision"], "916bf4e6737f6e99751310a7d4c569f21da516aa")
+        # (the tree's own short pin is the revision's prefix: the GGUF rev the pinned template carries -
+        #  tools/glimmer/README.md, GL0.1's fetch note)
+        self.assertTrue(cat["revision"].startswith("916bf4e6737f"))
         self.assertIn("916bf4e6737f", README)
         self.assertIn(cat["revision"], CATALOG_TEXT)
         self.assertEqual(cat["name"], "Muse-Glimmer-1.5-30B")
@@ -67,10 +79,16 @@ class TestCatalogEntries(unittest.TestCase):
         self.assertEqual([e["role"] for e in pack], ["model", "drafter", "mmproj"])
         model = pack[0]
         self.assertEqual(model["name"], "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")   # (the tree's name, GL0.1's fetch note)
-        self.assertEqual((model["repo"], model["revision"]),
-                         ("meta-models/Muse-Glimmer-1.5-30B-GGUF", "916bf4e6737f"))
+        self.assertEqual(model["repo"], "meta-models/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(model["revision"], GL.catalog()["revision"])
+        self.assertTrue(model["revision"].startswith("916bf4e6737f"))
         # (ref/PLAN-glimmer.md §0: the model 15.69 GB, the DFlash-2 drafter Q4_K 1.88 GB, the mmproj 1.66 GB)
         self.assertEqual([e["gb"] for e in pack], [15.69, 1.88, 1.66])
+        # (the pack is pinned - the manager's pins: name, exact size and sha256 all there, so it downloads)
+        for e in pack:
+            self.assertTrue(GL.pinned(e), f"{e['role']} is not pinned")
+            self.assertIsInstance(e["size"], int)
+            self.assertRegex(e["sha256"], r"^[0-9a-f]{64}$")
         for e in pack:   # (the pack is the default on every host: every host's offer carries all three)
             for host in GL.hosts():
                 roles = [x["role"] for x in GL.offered_for(host)]
@@ -94,13 +112,35 @@ class TestCatalogEntries(unittest.TestCase):
                 for v in node:
                     walk(v)
         walk(GL.catalog())
-        # (every \"others\" set is an external repo's, by its repo field - null until its pin fills)
-        for key, o in GL.catalog()["others"].items():
-            if key.startswith("_"):
-                continue
+        # (every \"others\" repo is an external one - by its repo + revision - and its files are the manager's
+        #  [size, sha256] pins: Saguaro made none of them, re-quantized none)
+        self.assertEqual(sorted(GL.others()), ["ggml-org", "unsloth"])
+        for key, o in GL.others().items():
             self.assertIn("repo", o, f"{key} names no repo")
-            for role, f in o["files"].items():
-                self.assertEqual(set(f), {"name", "size", "sha256"}, f"{key}/{role} is not a published file entry")
+            self.assertRegex(o["revision"], r"^[0-9a-f]{40}$", f"{key} names no full revision")
+            self.assertTrue(o["files"], f"{key} lists no files")
+            for path, pin in o["files"].items():
+                self.assertIsInstance(pin, list, f"{key}/{path} is not a [size, sha256] pin")
+                self.assertEqual(len(pin), 2, f"{key}/{path} is not a [size, sha256] pin")
+                size, sha = pin
+                self.assertIsInstance(size, int)
+                self.assertGreater(size, 0)
+                self.assertRegex(sha, r"^[0-9a-f]{64}$", f"{key}/{path} is not a sha256 digest")
+
+    def test_the_importable_files_are_the_published_ones_q5(self):
+        # (Q5: importable as published - --import-model matches a local copy by size and sha256 against every
+        #  published GGUF: the default pack's three and the ggml-org / unsloth files, each pinned)
+        imp = GL.importable()
+        self.assertEqual(len(imp), 3 + len(GL.others()["ggml-org"]["files"]) + len(GL.others()["unsloth"]["files"]))
+        for e in imp:
+            self.assertEqual(set(e), {"name", "size", "sha256", "repo", "revision"})
+            self.assertIsInstance(e["size"], int)
+            self.assertGreater(e["size"], 0)
+            self.assertRegex(e["sha256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(e["revision"], r"^[0-9a-f]{40}$")
+        named = {(e["repo"], e["name"]) for e in imp}
+        self.assertIn(("meta-models/Muse-Glimmer-1.5-30B-GGUF", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"), named)
+        self.assertIn(("ggml-org/Muse-Glimmer-1.5-30B-GGUF", "Muse-Glimmer-1.5-30B-Q8_0.gguf"), named)
 
     def test_the_license_files_and_the_notice_q16(self):
         self.assertEqual(GL.license_files(), ["LICENSE", "USAGE_POLICY.md"])
@@ -127,10 +167,19 @@ class TestPerHostOffer(unittest.TestCase):
         self.assertEqual((h["mac"]["cards"], h["mac"]["backend"], h["mac"]["arch"]), ([24.0], "metal", "apple"))
 
     def test_the_q8_0_option_is_offered_on_mangonel_only_q5(self):
+        # (Q5: the high-accuracy option is ggml-org's whole Q8_0 pack - model + drafter + mmproj - and mangonel
+        #  alone is offered it; every other host gets the Meta Q4_K pack and nothing else)
+        pack = {"Muse-Glimmer-1.5-30B-Q8_0.gguf", "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"}
         for host in GL.hosts():
-            extras = [e["role"] for e in GL.offered_for(host) if e["repo"] != GL.catalog()["repo"]]
+            extras = [e for e in GL.offered_for(host) if e["repo"] != GL.catalog()["repo"]]
             if host == "mangonel":
-                self.assertIn("Q8_0", extras, "mangonel is offered ggml-org's Q8_0 (the high-accuracy option, Q5)")
+                self.assertEqual({e["name"] for e in extras}, pack,
+                                 "mangonel is offered ggml-org's Q8_0 pack (the high-accuracy option, Q5)")
+                for e in extras:
+                    self.assertEqual(e["repo"], "ggml-org/Muse-Glimmer-1.5-30B-GGUF")
+                    self.assertEqual(e["revision"], GL.others()["ggml-org"]["revision"])
+                    self.assertTrue(GL.pinned(e), f"{e['name']} is pinned (the Q8_0 pack downloads)")
             else:
                 self.assertEqual(extras, [], f"{host} is not offered the Q8_0 option (mangonel only, Q5)")
 
@@ -150,24 +199,22 @@ class TestPerHostOffer(unittest.TestCase):
 
 
 class TestShaPinning(PinnedCatalogCase):
-    def test_the_gate_holds_everything_the_tree_has_not_pinned(self):
-        # (the real catalog: no file's size or sha256 is filled yet - the gate holds the whole pack, and the
-        #  license files come down by name from the pinned revision)
-        for host in GL.hosts():
+    def test_the_gate_holds_a_pack_that_is_not_pinned(self):
+        # (synthetic: the tree has not pinned the pack - the gate holds all three and only the license files come
+        #  down by name from the pinned revision.  Checked on a host with no extras, so the pack alone is what
+        #  the gate holds; the real catalog's pins are checked in the entry-builds test below.)
+        self.use(unfilled())
+        for host in ("mortar", "paul", "mac"):
             off = GL.offered_for(host)
             self.assertEqual(GL.downloadable(host), [e for e in off if e["role"] == "license"])
             self.assertEqual(GL.download_gb(host), 0.0)
-            held = GL.unpinned(off)
-            self.assertIn("model", held)
-            self.assertIn("drafter", held)
-            self.assertIn("mmproj", held)
-            if host == "mangonel":
-                self.assertIn("Q8_0", held)
+            self.assertEqual(GL.unpinned(off), ["model", "drafter", "mmproj"])
 
-    def test_entry_refuses_while_the_pins_are_unfilled(self):
+    def test_entry_refuses_while_the_pack_is_unpinned(self):
+        self.use(unfilled())
         with self.assertRaises(ValueError) as cm:
-            GL.entry("mangonel")
-        self.assertIn("meta-models/Muse-Glimmer-1.5-30B-GGUF@916bf4e6737f", str(cm.exception))
+            GL.entry("mortar")
+        self.assertIn("meta-models/Muse-Glimmer-1.5-30B-GGUF@", str(cm.exception))
 
     def test_pinned_needs_the_name_the_size_and_the_sha(self):
         good = {"role": "model", "name": "m.gguf", "size": 15690000000, "sha256": "a" * 64}
@@ -182,29 +229,46 @@ class TestShaPinning(PinnedCatalogCase):
         # (the license files are exempt: they come down by name, the house's LICENSE handling)
         self.assertTrue(GL.pinned({"role": "license", "name": "LICENSE", "size": None, "sha256": None}))
 
-    def test_a_pinned_pack_downloads_and_the_entry_builds(self):
-        self.use(filled(model=("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", 15690000000, "a" * 64),
-                        drafter=("dflash-gguf.gguf", 1880000000, "b" * 64)))
-        off = GL.offered_for("mangonel")
-        self.assertEqual(GL.unpinned(off), ["mmproj", "Q8_0"])   # (the rest of the pack and the option stay held)
-        got = [(e["role"], e["name"]) for e in GL.downloadable("mangonel")]
-        self.assertEqual(got, [("model", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"), ("drafter", "dflash-gguf.gguf"),
-                               ("license", "LICENSE"), ("license", "USAGE_POLICY.md")])
-        self.assertAlmostEqual(GL.download_gb("mangonel"), 17.57, places=2)
+    def test_a_pinned_file_downloads_and_an_unpinned_one_is_held(self):
+        # (synthetic: the model pinned with a stand-in digest, the drafter + mmproj not - the gate lets the model
+        #  through, holds the rest, and the licenses come down by name)
+        self.use(partly())
+        off = GL.offered_for("mortar")
+        self.assertEqual(GL.unpinned(off), ["drafter", "mmproj"])
+        got = [(e["role"], e["name"]) for e in GL.downloadable("mortar")]
+        self.assertEqual(got, [("model", "m.gguf"), ("license", "LICENSE"), ("license", "USAGE_POLICY.md")])
+        self.assertAlmostEqual(GL.download_gb("mortar"), 15.69, places=2)
+
+    def test_the_real_pack_is_pinned_and_the_entry_builds(self):
+        # (the real catalog: the Q5 pack is pinned - the manager's pins - so it downloads, and the entry the
+        #  setup's offer_download reads builds from it; mangonel's ggml-org Q8_0 pack (model + drafter + mmproj)
+        #  rides along from that repo's own revision, its source recorded per file)
         m = GL.entry("mangonel")
-        self.assertEqual(m["files"], {"Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": 15690000000,
-                                      "dflash-gguf.gguf": 1880000000})
-        self.assertEqual(m["sha256"]["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"], "a" * 64)
-        self.assertEqual(m["sources"]["dflash-gguf.gguf"],
-                         ("meta-models/Muse-Glimmer-1.5-30B-GGUF", "916bf4e6737f"))
-        self.assertAlmostEqual(m["download_gb"], 17.57, places=2)
+        self.assertEqual(m["repo"], "meta-models/Muse-Glimmer-1.5-30B-GGUF")
+        self.assertEqual(m["revision"], GL.catalog()["revision"])
+        self.assertEqual(set(m["files"]), {"Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                                           "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                                           "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+                                           "Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                                           "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                                           "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"})
+        self.assertEqual(m["sha256"]["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
+                         "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91")
+        self.assertEqual(m["sources"]["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
+                         ("meta-models/Muse-Glimmer-1.5-30B-GGUF", GL.catalog()["revision"]))
+        for q8 in ("Muse-Glimmer-1.5-30B-Q8_0.gguf", "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                   "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"):
+            self.assertEqual(m["sources"][q8],
+                             ("ggml-org/Muse-Glimmer-1.5-30B-GGUF", "4d7120d7c9272fb8b6a99856c30d1a551dcbc2aa"))
+        self.assertAlmostEqual(m["download_gb"], 53.86, places=2)
         self.assertEqual(m["license_files"], ["LICENSE", "USAGE_POLICY.md"])
         self.assertEqual(m["notice"], GL.notice())
 
     def test_the_url_is_the_pinned_revision(self):
         e = GL.default_pack()[0]
         self.assertEqual(GL.url(e), "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF"
-                                    "/resolve/916bf4e6737f/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+                                    f"/resolve/{GL.catalog()['revision']}/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+        self.assertTrue(GL.catalog()["revision"].startswith("916bf4e6737f"))   # (the tree's short pin)
 
 
 class TestNoticeAndLicenses(unittest.TestCase):
@@ -253,7 +317,10 @@ class TestFit(unittest.TestCase):
         for h, x in f.items():
             self.assertTrue(x["planner"], f"{h}: the fit is the engine's --plan once it ships (GL1.1)")
             self.assertIn("said", x)
-            self.assertEqual(x["extra"], ["ggml-org-q8_0"] if h == "mangonel" else [])
+            self.assertEqual(x["extra"], ["ggml-org/Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                                          "ggml-org/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                                          "ggml-org/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"]
+                             if h == "mangonel" else [])
 
     def test_the_engine_is_named_and_is_the_planner(self):
         self.assertEqual(GL.ENGINE, {"target": "saguaro-glimmer", "exe": "saguaro-glimmer", "planner": True})

@@ -9,10 +9,11 @@ Qwen4's and QFN's are - ENGINE below), the figures here are the plan's pre-engin
 served only once GL1 ships.
 
 The gate (Q5): every file offered for download is a published one, pinned by Hugging Face revision and sha256
-- Saguaro makes no quant of its own, nothing here is re-quantized.  A file the catalog has not pinned yet (its
-name, exact size or sha256 null - the pins fill from the repo's tree at revision 916bf4e6737f) is never
-offered (pinned() below, the house's published gate as tools/hy4/download.json's); the license files come down
-by name from the pinned revision (the house's LICENSE handling: nothing to match on).
+- Saguaro makes no quant of its own, nothing here is re-quantized.  The catalog's pins are the manager's
+(ref/hf-pins-20261220.txt - the Hugging Face trees at each repo's pinned revision); pinned() below still holds
+any file whose name, exact size or sha256 is missing or malformed (the house's published gate as
+tools/hy4/download.json's), so nothing unpinned is ever offered.  The license files come down by name from the
+pinned revision (the house's LICENSE handling: nothing to match on).
 
 Q16: the download shows notice()'s two lines and install_licenses() puts the repo's LICENSE (Apache-2.0) and
 USAGE_POLICY.md next to the model.  Q17: never_default - Glimmer stays an extra model whatever the tests say.
@@ -74,14 +75,42 @@ def default_pack() -> list:
     return [_entry(role, cat["default"]["files"][role], cat["repo"], cat["revision"]) for role in PACK_ROLES]
 
 
-def extra_files(extra_id: str) -> list:
-    """The published files a host is offered beside the default pack (\"extra\" in its profile): one entry per
-    file of the catalog's \"others\" entry, from that entry's own repo + revision (null until pinned)."""
-    o = catalog()["others"].get(extra_id)
+def others() -> dict:
+    """The catalog's \"others\" - the published files importable as published (Q5), per repo:
+    {repo-id: {\"repo\", \"revision\", \"license\", \"files\": {path: [size, sha256]}}}.  Saguaro makes none of
+    them and re-quantizes none; --import-model matches a local copy by size and sha256 (importable below)."""
+    return {k: v for k, v in catalog()["others"].items() if not k.startswith("_")}
+
+
+def extra_files(ref: str) -> list:
+    """The published file a host is offered beside the default pack (\"extra\" in its profile, Q5): one entry for
+    the \"repo-id/repo-path\" the reference names, from that repo's own revision and pin in \"others\" (the
+    house's per-file pins, as tools/hy4/download.json's)."""
+    repo_id, _, path = ref.partition("/")
+    o = others().get(repo_id)
     if o is None:
-        raise KeyError(f"no published file set {extra_id!r} in {CATALOG.name} (known: "
-                       + ", ".join(k for k in catalog()["others"] if not k.startswith("_")) + ")")
-    return [_entry(role, spec, o.get("repo"), o.get("revision")) for role, spec in o["files"].items()]
+        raise KeyError(f"no published repo {repo_id!r} in {CATALOG.name}'s \"others\" (known: "
+                       + ", ".join(others()) + ")")
+    files = o.get("files") or {}
+    if path not in files:
+        raise KeyError(f"{repo_id} has no file {path!r} in {CATALOG.name} (known: " + ", ".join(files) + ")")
+    size, sha = files[path]
+    return [_entry(path, {"name": path, "size": size, "sha256": sha}, o.get("repo"), o.get("revision"))]
+
+
+def importable() -> list:
+    """Every published GGUF file --import-model can match a local copy against (Q5: importable as published,
+    never re-quantized): the default pack's three files and every ggml-org / unsloth file, each
+    {\"name\", \"size\", \"sha256\", \"repo\", \"revision\"}.  The gate holds any file not pinned() - an unpinned
+    one is never matched or offered."""
+    keys = ("name", "size", "sha256", "repo", "revision")
+    out = [{k: e[k] for k in keys} for e in default_pack() if pinned(e)]
+    for o in others().values():
+        for path, (size, sha) in (o.get("files") or {}).items():
+            e = _entry(path, {"name": path, "size": size, "sha256": sha}, o.get("repo"), o.get("revision"))
+            if pinned(e):
+                out.append({k: e[k] for k in keys})
+    return out
 
 
 def license_entries() -> list:
@@ -128,7 +157,7 @@ def downloadable(host: str) -> list:
 
 def download_gb(host: str) -> float:
     """What `host`'s downloadable files weigh in GB (1e9) - the offer's size for the download's free-disk check,
-    as the other models' (saguaro.py offer_download: m[\"download_gb\"]).  0 while the pins are unfilled."""
+    as the other models' (saguaro.py offer_download: m[\"download_gb\"]).  (0 if the gate holds the whole offer - nothing pinned, nothing to weigh.)"""
     return sum(e["size"] for e in downloadable(host) if e.get("size")) / 1e9
 
 
@@ -235,3 +264,6 @@ if __name__ == "__main__":
             off = offered_for(h)
             print(f"{h}: offered {len(off)} files, {len(downloadable(h))} downloadable, "
                   f"{download_gb(h):.1f} GB; gate holds: {', '.join(unpinned(off)) or 'none'}")
+        for repo_id, o in others().items():
+            print(f"{repo_id}: {len(o.get('files') or {})} importable files @ {o['revision']}")
+        print(f"importable: {len(importable())} published files (--import-model matches them by size and sha256)")
