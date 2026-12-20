@@ -1,68 +1,162 @@
-VERDICT: MERGE-WITH-NITS
+# REVIEW-RESULT.md - p4-unit-17 local agent review
 
-# REVIEW-RESULT - int-14i integration (local agent review)
+VERDICT: FIX-FIRST
 
-Read-only review of `git diff ba4dc3f9bb7b83bda264738a753e92c64870262a..HEAD` (43 files, +3437/-423) in saguaro/q1-int-14i against PLAN-int-14i.md and REPORT-int-14i.md. The range is the 1.4 integration onto v1.4.0-beta.9: six --no-ff branch merges in the plan's order (slot-alone-speed-14 dee744ce3, p3-qe-refusals-reland 6d8564a32, crash-paths-audit 6b50917e6, p4-unit-9 3889e3cf4, mu-2-mac-drain 3166569d6, nc-n0-9 e2cff5ad8) + three integration fixes (3fb394dc5 the Metal host-source seat, a11be26d4 the env_reads_allow regeneration, 664148e76 the stale NEUTRAL entry) + the report (add7138bd). Every load-bearing claim was re-verified at the source and by re-running the plan's checks and suites CPU-only; nothing was taken on the report's word. No code edited; REVIEW-RESULT.md is the only file written.
+Read-only review of `git diff 7dba61084..HEAD` (two commits: db4c0bf8e the move, 29b78b727 the report) against
+PLAN-p4-unit-17.md, REPORT-p4-unit-17.md, ref/unit-17-section.md and ref/REPORT-p4-split-map-3.md (sections 7, 7.1).
+Nothing taken on the report's word: the verbatim chain re-run against the base commit, the qfn ctest re-run twice,
+the serve and tools suites re-run, the CUDA sm_75 log/cache/artifacts inspected, the CMake/Metal/region-map seats and
+every generate.cpp hunk read at the source. CPU only: no GPU binary, no engine, no nvidia-smi, no card time; the CUDA
+build was not re-run (its nvcc path is outside the worktree - this run's rule); this review's logs and script are
+under scratch/review_u17/.
 
-**No blocking finding. No FIX-FIRST trigger.** The integration is sound: all six branches merged in the plan's order, the two conflicted resolutions keep both sides' intent, the three integration fixes are correct and necessary, every plan item is done, and every plan-named suite re-runs to the report's figures with the known base failures one for one. The findings below are nits and observations for the manager.
+The move itself is clean - no correctness finding, no behaviour change, the feature-OFF path source-identical, every
+plan-named suite re-running to the report's figures - but the review cannot pass: the plan's required HIP syntax check
+was deferred by the coder (REPORT sections 4, 6.6), and a required item deferred by the coder is FIX-FIRST whatever
+the reason (REVIEW-BRIEF's binding plan-conformance rule; the plan's MANAGER 12-19 note says the check is "required,
+not the manager's"). The ground is one the coder cannot fix on this branch - the check's --rocm/--ggml trees live
+outside the worktree and this run's worktree-only rule refuses such paths, so the check was not run here either - so
+./BLOCKED.md is written: the manager must run the check (the report names the exact files) or amend the plan item in
+writing.
 
-## Findings (by severity - none blocking)
+## FIX-FIRST
 
-**F1 (nit, the one judgement call - a plan clause).** The plan's conflict clause reads "fold their review nits where small." The coder folded none of the branch-review nits, routing each per its own review's disposition (REPORT-int-14i.md:97-106): p4-unit-9 O1 the two new files' missing trailing newline (confirmed: engines/qfn/include/strata/obs/batch_stall.hpp and engines/qfn/src/obs/batch_stall.cpp both end without one; that review routed it "tree pattern, next-cleanup"), O2 the MOVED-dict append-after-R19 placement (tools/gen_region_map.py:256-271), O3 the map's SwapHome description omitting the cudaStream_t member, O4 strata_obs links into no CPU test (on-card owed); nc-n0-9 N1 trailing newline, N2 mm_round_act never check()/sync()es its launches (card harness), N3 comment density ("no action"). I read this as conformant rather than a skipped required item: the clause is qualified "where small," and each branch's own review - the authority on its nits - routed them to later cleanup/card work rather than onto the integration. The two trivially foldable items (O1/N1 trailing newlines, O3 map description) are cosmetic and carry no correctness weight; the rest are card-owed or organizational. Flagged prominently so the manager can overrule if Ken reads the clause as requiring the fold; on my analysis it does not block.
+**B1. The plan's required HIP syntax check is deferred - manager action, ./BLOCKED.md written.**
 
-**F2 (observation, process).** mu-2-mac-drain shipped with no REVIEW-RESULT on its branch (REPORT-int-14i.md:105-106 discloses this; the integration read the merged code directly). As the integration reviewer I gave it the focused pass a branch review would have. The drain core runtime/mem/include/saguaro/mem/unified_drain.hpp is header-only and pure (ARCH 0's library rule), the arena's rank is read from the compiled table and never retyped (unified_arena_rank :50-56, D-002), both gates are implemented with one-line-per-event logging (UnifiedGiveDrain::run :131-169; gate 1's skip said once per stand :151-155), and the drain runs on the serve thread at the quiet point and never on the pressure thread (ARCH 2.1: the pressure thread posts, it never acts) - so there is no internal lock and no nested acquire of a non-reentrant one. The CPU test runtime/mem/tests/unified_drain_test.cpp (63 checks) passed in my re-run. The Metal wiring is in place and gated: generate.cpp's foreign_unified_tick (:25050, called at park_tick's pace :25103), the card-0 drain excludes Where::unified (:18255-18259), window.cpp's beta.8 stopgap pressure_tick is deleted (0 definitions; only comment mentions) with arena_give/arena_grow/unified_free and the four C seams at engines/qfn/metal/src/engine/window.cpp:3377/:3392/:3409/:3875-3889. The Metal runtime itself (the seams' definitions, the arena's give_way/grow_back under SAGUARO_GPU_METAL) is not buildable here and is owed to the manager (REPORT-int-14i.md:116-118). Not a blocker; the gap is disclosed and the CPU-testable half is clean.
+- The plan requires it: PLAN-p4-unit-17.md:11-12 names the check ("the HIP syntax check (python3
+  tools/hip_syntax_check.py --rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257
+  --arch gfx1201 -j 16)"), and the MANAGER note (PLAN-p4-unit-17.md:15) makes it binding for the agent: "Run both in
+  the next stage - they are required, not the manager's."
+- The coder's disposition: REPORT-p4-unit-17.md:158-166 (section 4) and :229-231 (section 6, open question 6) defer
+  it to the manager - the tool would read the two toolchain trees outside the worktree, which the agent run rule
+  ("never read, list or write any path outside it ... such a command is refused AND ends your run") forbids.
+- This review's verification: the same rule binds this review, so the check was not run here either. The code-side
+  risk is nil on inspection - the moved region is a pure host-thread move with zero device names (the report's house
+  grep at the base; stage_serve.hpp:50-172 carries no <<<, no device call, and the diff touches no .cu) - but the item
+  is procedural, and the brief is explicit: "Any required item missing or 'deferred' by the coder is FIX-FIRST, never
+  MERGE / MERGE-WITH-NITS, whatever the reason given."
+- What the manager must do (either): run the check over the two touched translation units - the tool's default glob
+  covers REPO/src/*.cu only (tools/hip_syntax_check.py:66-70), so the files must be named explicitly:
+  `python3 tools/hip_syntax_check.py <the plan's --rocm/--ggml tree paths> --arch gfx1201 -j 16
+  engines/qfn/src/exec/stage_serve.cpp engines/qfn/src/program/generate.cpp` - or amend/waive the plan's HIP item in
+  writing, noting the conflict between the plan's MANAGER note (the sandbox allows the trees now) and the agent run
+  rule (one of the two is stale). See ./BLOCKED.md.
 
-**F3 (context, owed work).** No GPU was touched in this run (CPU only, per the brief). The manager's owed list (REPORT-int-14i.md:108-123) stands: the CUDA sm_75 saguaro-qfn build of the merged generate.cpp + strata_obs link, the HIP builds (n0-9's three .cu + the merged generate.cpp through hipcc), the Metal build + gate + soak for mu-2's unified drain and a verification of 3fb394dc5's seat, the Windows clang-cl arm of stall_report (engines/qfn/src/obs/batch_stall.cpp:64-83), on-card execution (unit 9's stall line/report/env reads, mu-2's drain on a Mac, n0-9's dense kernels, slot-alone's slot-session changes, p3's refusal paths, crash-paths' crash paths), and the SAGUARO_QFN=ON parent build + G0 on CUDA/HIP. I re-ran none of these.
+## Nits and observations (non-blocking)
 
-**F4 (minor, environment).** My tools re-run shows skipped=40 where REPORT-int-14i.md:64 records 51 (both Ran 3758, both exactly the known 3 failures). The difference is environment-dependent skips, not a failures-or-assertions concern: the three failures are the known set one for one and every other test passed.
+**N1. turn_save_test is a load flake on this host - seen once in two full passes, passed on re-run.** This review's
+first ctest pass (-j 40, GPU hidden) failed ctest #33 turn_save_test; the second pass and the test run alone both
+passed. It is the same load-flake class as the documented session_dir_test flake (REPORT-int-14i.md:127), and the
+same source set - turn_save_test builds from session_dir.cpp + session_log.cpp (engines/qfn/CMakeLists.txt:407-408),
+none of which this unit touches. Recorded so the manager is not surprised when a third known-failure name appears
+under load; no action on this branch.
 
-**F5 (known base failure, expected).** tools test_repo_tidy.test_no_task_files_tracked fails on tracked agent task files. It was already failing at the base (24 tracked REPORT-*/task files at ba4dc3f9b; the plan lists test_repo_tidy a known base failure); this merge adds exactly one, its own required report REPORT-int-14i.md (git diff name-status: `A REPORT-int-14i.md`), consistent with the tracked REPORT-int-14d..h precedent. No branch task file survives: git ls-files shows none of the six branches' REPORT-<branch>, REVIEW-RESULT, FIX-REPORT, PLAN- or CARD- files tracked (the merges dropped them, as the plan requires). The 25 flagged files are all pre-existing integration/unit reports.
+**N2. The coder's verbatim-chain script is pinned to HEAD and cannot re-run as written.** scratch/u17/verify_move.py:11
+reads `git show HEAD:engines/qfn/src/program/generate.cpp` and asserts the region's first line - at HEAD (29b78b727)
+the region is gone, so the script now fails its own assertion. It worked when written (HEAD was then the base). This
+review re-verified the chain against the base commit instead: scratch/review_u17/verify_move_review.py (same 7
+disclosed pairs, base pinned to 7dba61084) prints "OK: the header region is the base region (120 lines) through the
+7 asserted rewrite pairs, nothing else". Nit: pin the base commit in the script so the chain stays re-runnable.
 
-**F6 (disclosed, owed).** p4-unit-9's strata_obs and slot-alone's verify.cpp copy_used_ gate have no CPU test executable that exercises them (p4-unit-9's own review nit O4, the unit-8 strata_platform pattern; verify.cpp is GPU-only). Both are covered by compile plus the on-card checks owed to the manager. Not new.
+**N3. The cu75 build log ends at [439/440] with no rc line.** scratch/u17/cu75_build.log's last line is the
+saguaro-qfn link; there is no [440/440] line and no recorded rc. The artifacts exist at exactly the report's sizes
+(scratch/build-cu75/libstrata_exec.a 1,020 bytes; saguaro-qfn 117,566,040 bytes) and the log carries no FAILED/error
+line, so the build completed - log truncation only. Everything else the report claims about the build checks out at
+the source: cache verified (CMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc, CMAKE_CUDA_ARCHITECTURES=75,
+SAGUARO_ENABLE_CUDA=ON, SAGUARO_BUILD_TESTS=OFF); stage_serve.cpp compiled at [167/440] with zero warnings; the one
+generate.cpp warning is the pre-existing -Waddress at generate.cpp:19306, byte-identical to base 19423
+(`if (why == "no VRAM for its YaRN RoPE rows") {` - re-verified against git show), outside every hunk; the remaining
+300 warning lines are in files the unit does not touch (split_lend_complement_test, layer.cpp, conversation_file.cpp,
+the parity kernels).
 
-**F7 (flake, not merge-caused).** session_dir_test (the LRU-cap mtime ordering under load) failed once in the coder's two full engines/qfn passes and passed alone and on the second pass (REPORT-int-14i.md:84-87, open question 1). It passed in my re-run. No branch touches session_dir's code or its test; load-timing, as the report says.
+**N4. serve_fn's binding invariant is held by the call site, not by the type.** The member is nullable
+(stage_serve.hpp:69, `serve_fn = nullptr`) and the loop calls it unconditionally once serving
+(stage_serve.hpp:124,128). With the current single call site a null call is unreachable - main binds it at
+generate.cpp:19412 and calls start() at :19427, same loop iteration, both inside the SAGUARO_STAGE_SERVE gate
+(generate.cpp:19364) - but the base's direct `&drive_pool_stage` reference made the invariant structural, and the
+move replaces it with a convention. A one-line assert in start() (or taking the fn in the constructor, the unit-13
+shape) would make it mechanical. The report discloses the choice (REPORT sections 2, 6, open question 4) - flagged
+for the manager, not a defect.
 
-## Checks the brief names - results
+**N5. The dropped `struct StageServe;` fwd decl (base 1539) sits in R14's claimed contents.** REPORT section 6, open
+question 2, discloses it: ref/unit-17-section.md:2 lists "the StageServe fwd decl" among unit 17's contents, while
+the map's R14 row (ref/REPORT-p4-split-map-3.md:103) also lists it. The decl is dead once Drive::stage names the
+header's type - grep confirms no unqualified StageServe/StagePools reference survives in generate.cpp (only comments
+at :1697-1698, :1701, :19350) - so dropping it is behaviour-free; the manager may want it restored for R14's
+bookkeeping. Observation only.
 
-- **Correctness bugs:** none found. The p4-unit-9 generate.cpp resolution is coherent (the obs include at engines/qfn/src/program/generate.cpp:51, 42 qualified strata::obs:: call sites, the moved symbols no longer defined in generate.cpp, copy_to_slot surviving only in comments - the base's p3-delete-solo-session deleted the lambda the branch's 43rd site sat in; all 9 strata::obs symbols used are declared in batch_stall.hpp). The nc-n0-9 nemochonk CMake convergence is one target with all three components' sources, the HIP LANGUAGE property for all three .cu, both sides' tests, and the python3-absent WARNING naming all six gated tests (models/nemochonk/CMakeLists.txt:16-94). No conflict markers anywhere in the tree.
-- **Feature-OFF unchanged:** mu-2's unified drain is entirely under `#if defined(SAGUARO_GPU_METAL)` (generate.cpp), so non-Metal builds are untouched; p4-unit-9 is a verbatim move (no behaviour change); nc-n0-9 is a new, not-yet-wired library; p3/crash-paths/slot-alone are design changes reviewed on their branches, not flag-gated. No feature-OFF byte-identical regression found.
-- **Locks / threads / stdout:** no nested acquire of a non-reentrant lock in anything the integration adds or changes (mu-2's drain is lock-free on the serve thread, F2; the Python serve changes were reviewed on their branches - crash-paths' close_quietly at serve/server.py:11761 called at :12990/:12994/:12996 with the end_spawned atexit at :11829, p3's slot_cv/ctl holds verified on the branch). mu-2's log is one line per event.
-- **Generated file:** serve/qfn_engine.py self-declares as the source ("This file is the source: edit it directly.", serve/qfn_engine.py:3); the generator the brief names (tools/saguaro/extract_qfn_engine.py) and engines/qfn/serve/ have no referent in this tree (verified by find + ls). The generated-file rule therefore does not engage; the qfn_engine.py diff is p3-qe-refusals-reland's direct source edit (the D-053 last-resort bound, room_idle/_leave_slot), as in the p3 branch review.
-- **Tests really exercise the change:** mu-2 (unified_drain_test 63 checks), nc-n0-9 (dense_test 345 + dense_fixture_test 195), p3 (test_delete_qe_refusals.py, the CTX-1 pin) and crash-paths (test_shutdown_inflight.py) all have tests and all passed in my re-runs. p4-unit-9/slot-alone have no CPU test (F6, disclosed). No test changed from answered to refused/fails and no assertion was weakened: the p3 branch review verified the test updates ("equal or stronger," REVIEW-RESULT 47cb8b61c), the serve suite is 2458 OK, and the only tools test change (664148e76 dropping the stale SAGUARO_STALL_WARN_MS from test_repeatable_switches' NEUTRAL) is a correction to where the read moved (engines/qfn/include/strata/obs/batch_stall.hpp:51), with the switch still allowlisted at its new file and the module passing.
-- **No paths outside the repo, no secrets:** the only absolute path in the diff is the sanctioned venv interpreter /opt/llm/saguaro/.venv/bin/python (REPORT-int-14i.md:60); a secret-token scan of the added lines found none.
-- **Commits:** no attribution trailers on the six merges, three fixes or report; the tree was clean at the start of this review.
+**N6. The plan's "the same 3 known base failures only" vs the per-suite counts.** qfn: 2 failures (the host-NUMA
+pair - pool_tasks_test Timeout, pool_cores_test Failed); tools: 3 (test_rename_upstream RealTree x2 +
+test_repo_tidy); serve: 0. The coder's per-suite figures match REPORT-int-14i.md:79-82 one for one, and neither of
+this review's two full ctest passes nor the two suite re-runs produced any failure beyond the known set. The plan's
+"3" reads as the tools suite's known set (or an approximation spanning suites); no action.
+
+**N7. C3's seat: the map's line-range approximation put the add_library block with the CPU-block libraries; the GPU
+gate is the correct seat and the report says so.** ref/REPORT-p4-split-map-3.md:333-334 places C3's block
+"~:2218-2260, where strata_spec/.../strata_mem sit", but strata_mem is in fact inside the GPU gate
+(engines/qfn/CMakeLists.txt:1367) and its header dependency is device-typed the same way this unit's is
+(verify.hpp:33 includes <cuda_runtime.h> unconditionally; the strata executable that compiles generate.cpp is
+likewise in the gate, :1402). strata_exec at :1378 follows the strata_mem precedent exactly (REPORT section 6, open
+question 3, the unit-12 shape), and the CPU build's 466-target parity (re-verified: ninja no-work; cache tests ON,
+CUDA/HIP OFF) confirms no CPU target gained a device-typed dependency. Observation only.
+
+## Re-verification summary (this review, CPU only)
+
+- Verbatim chain: re-run against the base commit - OK, 120 lines through the 7 disclosed pairs, nothing else
+  (scratch/review_u17/verify_move_review.py; N2 covers the coder script's HEAD pinning).
+- qfn ctest (scratch/build-qfn - cache verified Release/tests ON/conversation ON/CUDA OFF/HIP OFF; CUDA hidden,
+  TMPDIR in-worktree, -j 40): pass 1 - 173 passed / 4 skipped / 3 failed (the N1 turn_save_test load flake);
+  pass 2 - 174 passed / 4 skipped / 2 failed = the known NUMA pair one for one with the report; the 4 skips are the
+  same four as the base (expert_multi_test, native_hadamard_test, tq_cpu_parity, tq_cpu_parity_avx2 - no AVX-512 on
+  this host).
+- serve suite (venv python, `unittest discover -s serve -t .`, GPU hidden): Ran 2458, OK (skipped=24) - one for one
+  with the report (scratch/review_u17/serve_suite_review.log).
+- tools suite (venv python, `tools/run_tests.py`): Ran 3758 - 3715 ok / 40 skipped / 3 failed = the known base set
+  one for one (test_rename_upstream RealTree x2 + test_repo_tidy; the FAIL headers re-checked at
+  scratch/review_u17/tools_suite_review.log). The 40-vs-51 skip count is the documented environment difference
+  (REVIEW-RESULT F4 at the base).
+- CUDA sm_75 build: not re-run here (nvcc's path is outside the worktree - this run's rule); log + cache + artifacts
+  inspected and consistent with the report (N3); the artifacts were never run, by the coder or by this review.
+- HIP syntax check: not run - see B1 and ./BLOCKED.md.
+- House lints (the coder's logs, spot-checked): check_env_ban rc 0 (3125 reads / 2272 pairs - unchanged, no env
+  reads moved, config/env_reads_allow.txt untouched); gen_region_map --check rc 0 (R16 resolves in its new home);
+  check_hip_compat rc 0; check_non_linux rc 0 with the two documented SKIPs (kernels/cpu/pool.cpp,
+  program/generate.cpp - the same two as the base); gen_env_switch_table --check rc 0.
+- Source reads: serve_fn binding order (generate.cpp:19412 before :19427, same iteration, both inside the gate at
+  :19364 - the feature-OFF path skips the whole block as at base); PoolMultiFn's signature matches
+  drive_pool_stage's (verify.hpp:72-73); no unqualified StageServe/StagePools left in generate.cpp; the member-order
+  change (serve_fn after drives) is inert (no aggregate initialisation anywhere - make_unique + field assignment);
+  the lock/thread logic is verbatim (mu/cv unchanged, no nested acquire of a non-reentrant lock, no stdout in the
+  moved code); the header's Clock alias is the same steady_clock generate.cpp uses; serve/qfn_engine.py untouched
+  (the generated-file rule does not engage - no serve/ code was edited); no test file changed or weakened; no paths
+  outside the repo in the diff (third_party/llama.cpp is gitignored and inside the worktree); no secrets; commits
+  carry no attribution trailers (re-verified with %(trailers)); the branch has no upstream (not pushed).
 
 ## Plan conformance
 
-| # | PLAN-int-14i.md item | Status |
-|---|----------------------|--------|
-| 1 | Base rel-140b9 = v1.4.0-beta.9 | done - ba4dc3f9b carries the tag v1.4.0-beta.9 |
-| 2 | Scripted merge of the six branches in the plan's order | done - dee744ce3, 6d8564a32, 6b50917e6, 3889e3cf4, 3166569d6, e2cff5ad8, in order |
-| 3 | Resolve conflicts keeping both sides' intent | done - p4-unit-9 (CMakeLists/gen_region_map/generate.cpp) and nc-n0-9 (nemochonk CMakeLists) keep both sides; the review-nit clause is F1 |
-| 4 | Drop branch task files at each merge | done - none of the six branches' REPORT/REVIEW-RESULT/FIX-REPORT tracked (F5) |
-| 5 | gen_region_map --check | done - rc 0 (R08/R21 resolve to obs/) |
-| 6 | check_env_ban (+ --write if a moved region needs it) | done - rc 0 after a11be26d4 regenerated config/env_reads_allow.txt (3125 reads, 2272 pairs) |
-| 7 | gen_env_switch_table --check | done - rc 0 |
-| 8 | Host suite: serve | done - Ran 2458, OK (skipped=24), rc 0 |
-| 9 | Host suite: tools | done - Ran 3758, the known 3 failures one for one (F4, F5) |
-| 10 | Host suite: engine CPU build + ctest (Ninja) | done - engines/qfn 174 passed + 4 skipped (the known NUMA pair excluded), top-level ctest 134/134 |
-| 11 | Host suite: check_non_linux.py | done - rc 0, 33/33, the two documented SKIPs, phase-2 backend defs OK |
-| 12 | Known base failures accounted (not this merge's) | done - tools test_rename_upstream x2 + test_repo_tidy; engines/qfn pool_tasks/pool_cores (NUMA) |
-| 13 | REPORT-int-14i.md (what merged, conflicts, tests vs beta.9) | done - add7138bd |
-| 14 | No card time, no tags, no VERSION change | done - no GPU touched, no tag on any new commit, no VERSION file in the diff |
+| # | Plan item | Status |
+|---|-----------|--------|
+| 1 | The unit verbatim from the map (ref/unit-17-section.md: R16), the region re-found at this base by its first/last statements | done - db4c0bf8e; region 1697-1816 (120 lines) re-found and re-verified against the base by this review (N2) |
+| 2 | One unit per commit | done - db4c0bf8e is the only unit commit; 29b78b727 is the report |
+| 3 | The move separate from any change | done - db4c0bf8e carries the 6 move files only (stat re-verified); no behaviour/test/ledger change |
+| 4 | State structs hold main()'s locals by reference | n/a - the map: "State struct: none beyond the types"; no new state struct added |
+| 5 | The namespace the map names | done - strata::exec (stage_serve.hpp:44) |
+| 6 | The region's env reads land in the unit's .cpp under src/ (C5) | done/n-a - no env reads moved (the map's "Env: none"); config/env_reads_allow.txt untouched; check_env_ban rc 0 |
+| 7 | qfn ctest as at base (the same known base failures only) | done - re-run twice by this review: 174/4/2 = the known NUMA pair (N1's load flake aside) |
+| 8 | serve suite as at base | done - 2458 OK skipped=24, re-run by this review |
+| 9 | tools suite as at base (the same 3 known base failures) | done - 3758: 3715/40/3 = the known set, re-run by this review |
+| 10 | CUDA sm_75 build of the touched files (-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc) | done by the coder - build-only (log/cache/artifacts inspected, N3); not re-run by this review: the nvcc path is outside the worktree |
+| 11 | HIP syntax check (plan line 12; MANAGER note line 15: required, not the manager's) | missing - deferred by the coder (REPORT sections 4, 6.6); the agent cannot run it under the worktree-only rule; FIX-FIRST, ./BLOCKED.md |
+| 12 | REPORT-p4-unit-17.md (git add -f) | done - 29b78b727 |
+| 13 | Named paths, plain messages, no attribution, no push | done - the commit file lists match the named files; no trailers (re-verified); no upstream on the branch |
 
-Every item is done with a commit; none is absent or pushed to a later job, so there is no FIX-FIRST trigger. (The plan names no PLAN-UPDATE or RCA as binding.)
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent; spec.lock's pins name test files, and this diff -
+engines/qfn C++/CMake + tools/gen_region_map.py + the report - touches none of them).
 
-Rules checked: CTX-1 - the integration's only spec.lock change is p3's CTX-1 line extended to pin serve/test_delete_qe_refusals.py (spec.lock:39); I verified that file's @rule CTX-1 tag is intact (serve/test_delete_qe_refusals.py:192, :320) and the extension adds a pin rather than weakening the existing one. plans/arch-next/SPEC-saguaro.md is absent from this worktree (as in the p3 and crash-paths branch reviews), so rule ids are as spec.lock pins them; the merged branches' rule ids (D-053/D-054/CTX-1/ERR-8 on p3/crash-paths; MEM-9/D-002/D-008/D-046 referenced by mu-2's unified_drain.hpp:3) were verified on their own branches or in the code I read; the integration's own six merges and three build/config fixes alter no SPEC rule's behaviour.
-
-## Verification re-runs (CPU only, one at a time, GPU hidden, temp under scratch/)
-
-- tools/check_env_ban.py rc 0 (3125 reads, all allowlisted, 2272 pairs); tools/gen_region_map.py --check rc 0; tools/gen_env_switch_table.py --check rc 0.
-- tools/check_non_linux.py --ggml-dir third_party/llama.cpp rc 0 (33/33 sources, the two documented SKIPs pool.cpp/generate.cpp, phase-2 640 declared / 562 called backend defs all defined).
-- Top-level ctest (scratch/build-cpu; incremental build "no work to do"; CPU-only cache GGML_CUDA=OFF/GGML_HIP=OFF): 134/134 passed, 0 failed - including nemochonk_dense_test (#128) and nemochonk_dense_fixture_test (#134), the nemochonk label 8/8, and mu-2's unified_drain_test (#105, seated after mac_pressure_test #104).
-- engines/qfn ctest (scratch/build-qfn; the known host-NUMA pair pool_tasks_test/pool_cores_test excluded): 174 passed, 4 skipped (expert_multi_test, native_hadamard_test, tq_cpu_parity, tq_cpu_parity_avx2 - no AVX-512 on this host), 0 failed of 178; session_dir_test passed this run (F7).
-- serve (python -m unittest discover -s serve -t ., house venv): Ran 2458, OK (skipped=24), rc 0 (scratch/review-serve.log).
-- tools (tools/run_tests.py, house venv): Ran 3758, the known 3 failures (test_rename_upstream RealTree x2, test_repo_tidy), rc 1 (scratch/review-tools.log).
-- The three integration fixes verified at the source: 3fb394dc5 adds engines/qfn/src/obs/batch_stall.cpp to SAGUARO_METAL_HOST_SOURCES, which strata_metal_host compiles with STRATA_VERSION and the include path that resolves strata/obs/batch_stall.hpp (engines/qfn/metal/CMakeLists.txt:152, :173, :180, :186), and generate.cpp calls the strata::obs symbols so the seat is necessary; a11be26d4's regeneration is what check_env_ban rc 0 confirms; 664148e76's NEUTRAL drop is confirmed by the moved read (engines/qfn/include/strata/obs/batch_stall.hpp:51) and the module passing.
-
-No GPU, no engine run, no nvidia-smi; GPU code was built and syntax-checked only. REVIEW-RESULT.md is the only file written and committed (named-path add -f past the shared .git/info/exclude entry that names it, the house pattern every prior review followed); no code edited; no path outside the worktree read, listed or written (relative paths only); no cd, no cd .., no git stash, no pkill -f/pgrep -f; scratch/ for this review's logs; no git add -A; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session / Assisted-by lines; no push.
+Review hygiene: REVIEW-RESULT.md and ./BLOCKED.md are the only files written; named-path `git add -f` past the shared
+exclude that names REVIEW-RESULT.md (the house pattern - the base commit 7dba61084 is exactly that); no code edited;
+no GPU/engine/nvidia-smi/card time; no project path outside the worktree read, listed or written (the git common
+dir's info/exclude was grepped once, via git rev-parse --git-common-dir, to confirm the house add -f pattern the
+coder's report names - the repo's own plumbing, which every git command reads; relative paths only otherwise); no
+cd / cd .., no git stash, no pkill -f / pgrep -f; scratch/review_u17/ for this review's logs and script; no
+git add -A; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session / Assisted-by lines; no push.
