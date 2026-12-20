@@ -12536,13 +12536,12 @@ def _qfn_engine_class():
                             pass                                       # (a line this view cannot read is none of its business)
                     return line
 
-            q0 = self.slot_q[slot]
-            self.slot_q[slot] = _ReadCounted(q0)
+            q0 = live.get("q") or self.slot_q[slot]       # (the placement's own queue, as the base reads it)
+            live["q"] = _ReadCounted(q0)
             try:
                 return (yield from super()._admission_wait(slot, cancel, live))
             finally:
-                if isinstance(self.slot_q[slot], _ReadCounted):
-                    self.slot_q[slot] = q0
+                live["q"] = q0
 
         @property
         def multi(self) -> int:

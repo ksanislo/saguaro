@@ -259,6 +259,38 @@ class SaguaroFakeTest(unittest.TestCase):
         self.assertEqual([ln for ln in self.log_lines() if ln.startswith("YIELDED")], [],
                          "off, nothing gives way for a high request")
 
+    def test_a_slot_placed_again_never_hands_its_old_answer_s_tokens_to_the_new_one(self):
+        # The engine frees a slot at its BDONE and may place the next BGEN there before the old request's consumer
+        # has read its last tokens (a slow client).  Each placement reads its own slot lines: A's tail stays A's,
+        # B's lines are B's - never A ending on B's tokens, never B eating A's BDONE.
+        self.start()
+        a_ids = [1000 + i % 90 for i in range(64)]
+        b_ids = [2000 + i % 90 for i in range(64)]
+        a = self.eng.generate_batched(list(a_ids), 8, {}, threading.Event())
+        a_out = [next(t for t in a if t is not None)]         # A answered on slot 0, its consumer pauses here
+        deadline = time.monotonic() + 15
+        while not any(str(x).startswith("BDONE 0 ") for x in list(self.eng.slot_q[0].queue)):
+            self.assertLess(time.monotonic(), deadline, "A's BDONE never came")
+            time.sleep(0.01)
+        b = self.eng.generate_batched(list(b_ids), 8, {}, threading.Event())
+        b_out = [next(t for t in b if t is not None)]         # B placed on slot 0 too (the fake's first free row)
+        self.assertEqual([ln for ln in self.log_lines() if ln.startswith("BGEN ")], ["BGEN 0 64 reused=0"] * 2,
+                         "B was placed on A's slot")
+        got = {}
+
+        def drain(name, gen, out):
+            out.extend(t for t in gen if t is not None)
+            got[name] = out
+
+        ta = threading.Thread(target=drain, args=("a", a, a_out), daemon=True)
+        tb = threading.Thread(target=drain, args=("b", b, b_out), daemon=True)
+        ta.start()
+        ta.join(20)
+        tb.start()
+        tb.join(20)
+        self.assertEqual(got.get("a"), MF.answer_tokens(a_ids, 8), "A's consumer read only A's tokens")
+        self.assertEqual(got.get("b"), MF.answer_tokens(b_ids, 8), "B's consumer read only B's tokens")
+
     def test_off_engine_lines_match_the_recorded_transcript(self):
         # P4-wire step 3: with the flag off, the engine's own lines are byte-identical to the base's.  The
         # transcript was recorded from the pre-wiring base (a 4000-token normal read under way, a 3000-token high
