@@ -19,8 +19,8 @@
 // admission for the slot is a request that will need host room right after - the slot's re-admission
 // would re-pin what the give-back releases.  (A request queued for the conversation while it sits
 // in ANOTHER slot is not visible here yet - the queued admission carries no conversation identity
-// before its read; REPORT-hang-2111-stall-followups names it; steps 2-3 make the re-pin it causes
-// cheap in the meantime.)
+// before its read; BLOCKED.md names it - the incident's re-pin is cross-slot; steps 2-3 make the
+// re-pin it causes cheap in the meantime.)
 //
 // Pure (the idle_reclaim.hpp / vram_park_pick.hpp pattern): no device, no clock, no environment -
 // the serve loop passes in what it knows and applies what comes back.  host_give_wait_test.cpp.
