@@ -22,7 +22,20 @@
 // Qwen4 packs' drafter, generalised to this geometry); the graph itself is llama.cpp's dflash.cpp
 // (MIT, the pinned 3cf03257), which the parity test runs against.
 
-#include "linear_body.inc"
+#include "maya/kernels/glimmer_linear_body.inc"
+
+// gl0-4-shared moved the linear body to the shared lane (maya::kernels::detail, GLM_LINEAR_DEVICE); the
+// drafter's body keeps its GL_DEVICE marker and its detail:: calls through this bridge.
+#ifndef GL_DEVICE
+#define GL_DEVICE GLM_LINEAR_DEVICE
+#endif
+namespace glimmer::kernels::detail {
+using maya::kernels::detail::clamp_fp16;
+using maya::kernels::detail::dequant_row;
+using maya::kernels::detail::rms_elem;
+using maya::kernels::detail::rms_mean;
+using maya::kernels::detail::rms_scale;
+}  // namespace glimmer::kernels::detail
 
 #include <cmath>
 #include <cstddef>

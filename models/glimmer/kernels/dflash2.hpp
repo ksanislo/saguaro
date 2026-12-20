@@ -69,13 +69,23 @@
 // pointers for the GPU's (the embedding gather runs on the HOST on both, as embd_norm's does).
 #pragma once
 
-#include "linear.hpp"
+#include "head.hpp"
+
+#include "maya/kernels/glimmer_linear.hpp"
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace glimmer::kernels {
+
+// The linear rows the drafter's backends call unqualified live in the shared lane since gl0-4-shared
+// (head.hpp brings the head's; these are the rest).
+using maya::kernels::embd_norm;
+using maya::kernels::gemv;
+using maya::kernels::kF32;
+using maya::kernels::rms_norm;
+using maya::kernels::swiglu;
 
 /// The drafter's geometry, read from the dflash GGUF's metadata (the 30B's numbers in the file
 /// note).  The gate (dflash2_gate_ok) holds the shapes the entries run; Dflash2's constructor
@@ -269,6 +279,12 @@ public:
     /// A new request: the ring is empty again and the positions restart.
     void reset();
 
+    /// Points the class at a caller-owned ring - one conversation's drafter K/V state part (GL1.1:
+    /// ring_bytes() bytes, the layout below, the backend's pointer space); null returns to the class's
+    /// own ring.  context() and block() write and read at the positions they are given, so a ring that
+    /// holds a conversation's positions [0, n) serves block() at any s <= n with n_new 0.
+    void use_ring(float* ring);
+
     /// Context rows without a draft: `n` rows of taps ([n][taps * n_embd], f32 - the runtime stages
     /// them as 5 x 6656 FP16 a pending position and converts) for positions pos0 ... pos0 + n - 1
     /// into the ring.  Chunked internally (the scratch prices one chunk).
@@ -298,6 +314,7 @@ private:
     int embd_type_ = -1;
     const void* embd_ = nullptr;
     float* ring_ = nullptr;   ///< [n_layer][2][kv_heads][ring_slots()][head_dim]: K then V, head-major
+    float* own_ring_ = nullptr;   ///< the class's own ring (ring_ points here unless use_ring())
     float* scr_ = nullptr;    ///< the scratch pool; the pointers below are offsets into it
     float *ctx_a_ = nullptr, *ctx_k_ = nullptr, *ctx_v_ = nullptr, *ctx_tab_ = nullptr;
     float *inpL_ = nullptr, *xn_ = nullptr, *xn2_ = nullptr, *dyn_ = nullptr, *q_ = nullptr;

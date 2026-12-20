@@ -338,7 +338,7 @@ __global__ void topk_kernel(const float* logits, int64_t lstride, int64_t n, int
         const float v = row[i];
         if (cnt == top_k && !df2::topk_better(v, i, lval[cnt - 1], lidx[cnt - 1])) continue;
         int64_t p = cnt < top_k ? cnt : top_k - 1;
-        while (p > 0 && df2::topk_better(lval[p - 1], lidx[p - 1], v, i)) {
+        while (p > 0 && df2::topk_better(v, i, lval[p - 1], lidx[p - 1])) {
             lval[p] = lval[p - 1];
             lidx[p] = lidx[p - 1];
             --p;
@@ -513,14 +513,14 @@ Dflash2::Dflash2(const DFlash2Geometry& geom) : g_(geom) {
     std::string why;
     if (!dflash2_gate_ok(g_, why)) throw std::invalid_argument("glimmer::kernels::Dflash2: " + why);
     const int64_t L = g_.n_layer, NKV = g_.kv_heads, HD = g_.head_dim, slots = ring_slots();
-    ring_ = (float*) xcuda_malloc((size_t) L * 2 * (size_t) NKV * (size_t) slots * (size_t) HD *
+    own_ring_ = ring_ = (float*) xcuda_malloc((size_t) L * 2 * (size_t) NKV * (size_t) slots * (size_t) HD *
                                   sizeof(float));
     xcuda_memset(ring_, 0, ring_bytes());
     alloc_scratch();
 }
 
 Dflash2::~Dflash2() {
-    xcuda_free(ring_);
+    xcuda_free(own_ring_);
     xcuda_free(scr_);
     xcuda_free(toptok_);
     xcuda_free(pos_);
@@ -561,6 +561,8 @@ void Dflash2::alloc_scratch() {
 }
 
 void Dflash2::reset() { have_ctx_ = 0; }
+
+void Dflash2::use_ring(float* ring) { ring_ = ring != nullptr ? ring : own_ring_; }
 
 void Dflash2::bind_weights(const DFlash2Weights& w) {
     const int64_t L = g_.n_layer;

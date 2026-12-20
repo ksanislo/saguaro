@@ -305,13 +305,13 @@ Dflash2::Dflash2(const DFlash2Geometry& geom) : g_(geom) {
     std::string why;
     if (!dflash2_gate_ok(g_, why)) throw std::invalid_argument("glimmer::kernels::Dflash2: " + why);
     const int64_t L = g_.n_layer, NKV = g_.kv_heads, HD = g_.head_dim, slots = ring_slots();
-    ring_ = new float[(size_t) L * 2 * (size_t) NKV * (size_t) slots * (size_t) HD];
+    own_ring_ = ring_ = new float[(size_t) L * 2 * (size_t) NKV * (size_t) slots * (size_t) HD];
     std::memset(ring_, 0, ring_bytes());
     alloc_scratch();
 }
 
 Dflash2::~Dflash2() {
-    delete[] ring_;
+    delete[] own_ring_;
     delete[] scr_;
     delete[] toptok_;
     delete[] pos_;
@@ -351,6 +351,8 @@ void Dflash2::alloc_scratch() {
 }
 
 void Dflash2::reset() { have_ctx_ = 0; }
+
+void Dflash2::use_ring(float* ring) { ring_ = ring != nullptr ? ring : own_ring_; }
 
 void Dflash2::bind_weights(const DFlash2Weights& w) {
     const int64_t L = g_.n_layer;
