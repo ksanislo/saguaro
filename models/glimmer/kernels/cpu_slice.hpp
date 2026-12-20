@@ -78,6 +78,9 @@ void ffn_share(int type, const void* gate_w, const void* up_w, const void* down_
 /// The same share through q8_1 activations - the form the real run carries (linear.hpp's quantize_q8_1
 /// and swiglu's actq).  xq is q8_1 (rows, n_embd); actq (optional) gets the q8_1 form of act, which is
 /// what the card's down reads of the CPU's act would be; down_partial is this share's partial down.
+/// When actq is asked for, the share (j1 - j0) must be a multiple of 32 - a q8_1 block is 32 values -
+/// or the call throws; the planner picks shares in rows, so it picks multiples of 32.  Without actq the
+/// down reads the f32 act and any share in [0, n_ff) works, as in ffn_share.
 void ffn_share_q(int type, const void* gate_w, const void* up_w, const void* down_w, const void* xq,
                  void* actq, float* down_partial, int64_t n_embd, int64_t n_ff, int64_t j0, int64_t j1,
                  int64_t rows, int64_t threads, CpuSliceStats* stats, int tier = kCpuSliceAuto);

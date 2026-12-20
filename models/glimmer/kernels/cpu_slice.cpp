@@ -379,6 +379,13 @@ void ffn_share_q(int type, const void* gate_w, const void* up_w, const void* dow
                  void* actq, float* down_partial, int64_t n_embd, int64_t n_ff, int64_t j0, int64_t j1,
                  int64_t rows, int64_t threads, CpuSliceStats* stats, int tier) {
     require_slice(type, n_embd, n_ff, j0, j1, rows);
+    // actq's q8_1 blocks are 32 values, so a share that is not a multiple of 32 cannot be quantised into
+    // it (quantize_q81_rows would skip it and the down would read untouched memory).  The share is the
+    // planner's, so the constraint is refused here rather than handled silently; without actq the down
+    // reads the f32 act and any share works (the dequant clamps its block bounds).
+    if (actq != nullptr && (j1 - j0) % 32 != 0)
+        throw std::runtime_error("glimmer::kernels: cpu_slice_q actq needs a share that is a multiple of 32, got " +
+                                 std::to_string(j1 - j0));
     const int t = resolve_tier(tier);
     const uint8_t* gw = (const uint8_t*) gate_w;
     const uint8_t* uw = (const uint8_t*) up_w;
