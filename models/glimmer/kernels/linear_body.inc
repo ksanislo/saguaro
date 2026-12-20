@@ -1,9 +1,10 @@
-// models/glimmer/kernels/linear_body.inc - the linear layers' computation in ONE body, shared by the CPU
-// backend (linear_cpu.cpp) and the CUDA / HIP kernels (linear.cu): every function here is portable C++,
-// and GL_DEVICE makes it host + device under nvcc / hipcc (linear.cu's embd_norm runs the same dequant and
-// norm on the HOST, which is why the host half is here) and a plain inline under g++.  A block's
-// decode and an element's op order are therefore the same on every backend; only the loop and reduction
-// structure around them is per backend.
+// models/glimmer/kernels/linear_body.inc - the family's computation in ONE body, shared by the CPU
+// backends (linear_cpu.cpp, head_cpu.cpp) and the CUDA / HIP kernels (linear.cu, head.cu): every
+// function here is portable C++, and GL_DEVICE makes it host + device under nvcc / hipcc (linear.cu's
+// embd_norm runs the same dequant and norm on the HOST, which is why the host half is here) and a
+// plain inline under g++.  A block's decode, a GEMV row's dot, the head's epilogue and an element's
+// op order are therefore the same on every backend; only the loop and reduction structure around
+// them is per backend.
 //
 // Included exactly once per translation unit, after linear.hpp.  Not a header on its own.
 //
@@ -352,6 +353,61 @@ GL_DEVICE void dequant_row(int type, const uint8_t* w, float* out, int64_t n) {
     for (int64_t k = 0; k < n; k += be) dequant_block(type, w + (k / be) * bb, out + k);
 }
 
+// ---- the dots (GL0.5 moved them here from linear.cu, so the head's kernel runs the very same one):
+// one weight row against one activation row, the CPU backend's accumulation order - the f32 products
+// added in double in element order, rounded once to f32.  The weight dequantises block by block into
+// a 256-element stack scratch (the largest GGUF block); the element types run through the same
+// scratch in 256-element chunks.  A block's decode is the body's, so the products are the CPU's
+// products.
+
+GL_DEVICE double dot_f32_act(int type, const uint8_t* w, int64_t n_in, const float* xr) {
+    double s = 0.0;
+    float sc[256];
+    if (type == 0 || type == 1) {
+        for (int64_t k = 0; k < n_in; k += 256) {
+            const int64_t m = n_in - k < 256 ? n_in - k : 256;
+            if (type == 0)
+                dequant_f32(w + 4 * k, sc, m);
+            else
+                dequant_f16(w + 2 * k, sc, m);
+            for (int64_t j = 0; j < m; ++j) s += (double) sc[j] * (double) xr[k + j];
+        }
+        return s;
+    }
+    const int64_t be = block_elems(type), bb = block_bytes(type);
+    for (int64_t k = 0; k < n_in; k += be) {
+        dequant_block(type, w + (k / be) * (size_t) bb, sc);
+        for (int64_t j = 0; j < be; ++j) s += (double) sc[j] * (double) xr[k + j];
+    }
+    return s;
+}
+
+GL_DEVICE double dot_q81_act(int type, const uint8_t* w, int64_t n_in, const uint8_t* xq_row) {
+    double s = 0.0;
+    float sc[256], xa[32];
+    const Q81Block* col = (const Q81Block*) xq_row;
+    if (type == 0 || type == 1) {
+        for (int64_t b = 0; b < n_in / 32; ++b) {
+            q81_expand(col + b, xa);
+            if (type == 0)
+                dequant_f32(w + 128 * b, sc, 32);
+            else
+                dequant_f16(w + 64 * b, sc, 32);
+            for (int j = 0; j < 32; ++j) s += (double) sc[j] * (double) xa[j];
+        }
+        return s;
+    }
+    const int64_t be = block_elems(type), bb = block_bytes(type);
+    for (int64_t k = 0; k < n_in; k += be) {
+        dequant_block(type, w + (k / be) * (size_t) bb, sc);
+        for (int64_t j = 0; j < be; j += 32) {
+            q81_expand(col + (k + j) / 32, xa);
+            for (int l = 0; l < 32; ++l) s += (double) sc[j + l] * (double) xa[l];
+        }
+    }
+    return s;
+}
+
 // ---- the element ops the fused entries share with their unfused compositions, so the two cannot drift.
 
 GL_DEVICE float silu_f(float x) { return (float) ((double) x / (1.0 + std::exp(-(double) x))); }
@@ -367,6 +423,19 @@ GL_DEVICE float rms_mean(double ss, int64_t n) { return (float) (ss / (double) n
 GL_DEVICE float rms_scale(float mean, float eps) { return 1.0f / sqrtf(mean + eps); }
 
 GL_DEVICE float rms_elem(float x, float scale, float w) { return (x * scale) * w; }
+
+// ---- the head's epilogue (GL0.5), ref.py's head chain in its op order: the raw head output scaled
+// by logit_scale (f32), then - when the cap is on - the cap's reciprocal applied in f32, tanh in
+// double rounded once to f32, and the cap multiplied back in f32.  inv_cap is head_inv_cap's
+// (1 / softcap in f32 when on, 0 when off); softcap <= 0 leaves the scaled value (the 27B's head).
+GL_DEVICE float head_epilogue(float raw, float logit_scale, float softcap, float inv_cap) {
+    const float scaled = raw * logit_scale;
+    if (softcap > 0.0f) {
+        const float t = (float) std::tanh((double) (scaled * inv_cap));
+        return t * softcap;
+    }
+    return scaled;
+}
 
 }  // namespace detail
 }  // namespace glimmer::kernels

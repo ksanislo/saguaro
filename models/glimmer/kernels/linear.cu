@@ -56,60 +56,9 @@ void require(int type, int64_t n_in) {
         throw std::runtime_error("glimmer::kernels: n_in " + std::to_string(n_in) + " is not a multiple of 32");
 }
 
-// ---- the dots.  One weight row against one activation row, the CPU backend's accumulation order: the
-// f32 products added in double in element order, rounded once to f32.  The weight dequantises block by
-// block into a 256-element stack scratch (the largest GGUF block); the element types run through the same
-// scratch in 256-element chunks.  A block's decode is the body's, so the products are the CPU's products.
-
-__device__ double dot_f32_act(int type, const uint8_t* w, int64_t n_in, const float* xr) {
-    double s = 0.0;
-    float sc[256];
-    if (type == 0 || type == 1) {
-        for (int64_t k = 0; k < n_in; k += 256) {
-            const int64_t m = n_in - k < 256 ? n_in - k : 256;
-            if (type == 0)
-                detail::dequant_f32(w + 4 * k, sc, m);
-            else
-                detail::dequant_f16(w + 2 * k, sc, m);
-            for (int64_t j = 0; j < m; ++j) s += (double) sc[j] * (double) xr[k + j];
-        }
-        return s;
-    }
-    const int64_t be = detail::block_elems(type), bb = detail::block_bytes(type);
-    for (int64_t k = 0; k < n_in; k += be) {
-        detail::dequant_block(type, w + (k / be) * (size_t) bb, sc);
-        for (int64_t j = 0; j < be; ++j) s += (double) sc[j] * (double) xr[k + j];
-    }
-    return s;
-}
-
-__device__ double dot_q81_act(int type, const uint8_t* w, int64_t n_in, const uint8_t* xq_row) {
-    double s = 0.0;
-    float sc[256], xa[32];
-    const detail::Q81Block* col = (const detail::Q81Block*) xq_row;
-    if (type == 0 || type == 1) {
-        for (int64_t b = 0; b < n_in / 32; ++b) {
-            detail::q81_expand(col + b, xa);
-            if (type == 0)
-                detail::dequant_f32(w + 128 * b, sc, 32);
-            else
-                detail::dequant_f16(w + 64 * b, sc, 32);
-            for (int j = 0; j < 32; ++j) s += (double) sc[j] * (double) xa[j];
-        }
-        return s;
-    }
-    const int64_t be = detail::block_elems(type), bb = detail::block_bytes(type);
-    for (int64_t k = 0; k < n_in; k += be) {
-        detail::dequant_block(type, w + (k / be) * (size_t) bb, sc);
-        for (int64_t j = 0; j < be; j += 32) {
-            detail::q81_expand(col + (k + j) / 32, xa);
-            for (int l = 0; l < 32; ++l) s += (double) sc[j + l] * (double) xa[l];
-        }
-    }
-    return s;
-}
-
-// ---- the kernels.
+// ---- the kernels.  The dots are the body's (linear_body.inc's dot_f32_act / dot_q81_act, moved
+// there in GL0.5 so the head's kernel runs the very same one): one weight row against one
+// activation row, the CPU backend's accumulation order.
 
 /// One thread per (row, 32-value block): the body's quantise, so a block's scale, codes and butterfly
 /// sum are the CPU backend's bits.
@@ -128,8 +77,8 @@ __global__ void gemv_kernel(int type, const uint8_t* w, const float* x, float* y
     const int64_t gid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= rows * n_out) return;
     const int64_t r = gid / n_out, o = gid % n_out;
-    const double s = dot_f32_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
-                                 x + (size_t) r * (size_t) n_in);
+    const double s = detail::dot_f32_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
+                                         x + (size_t) r * (size_t) n_in);
     y[(size_t) r * (size_t) n_out + (size_t) o] = (float) s;
 }
 
@@ -139,8 +88,8 @@ __global__ void gemv_q_kernel(int type, const uint8_t* w, const uint8_t* xq, flo
     const int64_t gid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= rows * n_out) return;
     const int64_t r = gid / n_out, o = gid % n_out;
-    const double s = dot_q81_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
-                                 xq + (size_t) r * (size_t) xq_row_bytes);
+    const double s = detail::dot_q81_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
+                                         xq + (size_t) r * (size_t) xq_row_bytes);
     y[(size_t) r * (size_t) n_out + (size_t) o] = (float) s;
 }
 
