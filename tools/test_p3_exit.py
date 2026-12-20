@@ -381,6 +381,24 @@ class Mu1Quiet(unittest.TestCase):
         self.assertIn("quiet moment", s["detail"])
         self.assertFalse(s["quiet"]["quiet"])
 
+    def test_a_warn_storm_of_posted_asks_still_reaches_the_quiet_point(self):
+        # the MAC NOTE (PLAN-p3-mu1-quiet-point): macOS can sit in warn for 10 min posting asks every 2 s that
+        # the drain declines - a posted ask (mem.pressure_mac_give) is not movement, so the storm never voids
+        # the point: the wait stays bounded and the point passes on the steady footprint (counting posted asks
+        # would burn the bound and FAIL every point - a timing failure the method exists to eliminate)
+        clock = self.Clock(self.LM)
+
+        def storm_log():
+            # the monitor posts an ask at every read (the same-level window is 2 s): the storm never stops
+            return self.log_text([(clock.t, "mem.pressure_mac_give{level=warn,bytes=1500000000,"
+                                             "pool_used=14000000000,given_total=1500000000}")])
+
+        s = MQ.take_point("at-load", read_log=storm_log, read_footprint=lambda: 20585.0,
+                          read_ledger=lambda: (20566.0, {}), read_gap=lambda: 19.7,
+                          sleep=clock.sleep, now=clock.now, quiet_s=8, maxwait_s=60)
+        self.assertTrue(s["ok"], s["detail"])
+        self.assertTrue(s["quiet"]["quiet"])
+
     def test_a_disagreeing_engine_gap_fails_the_point(self):
         # the engine's gap stands far from the external diff: the in-engine figure is not verified -> FAIL
         log = self.log_text([(self.LM, "gave way: 7.20 GB")])
@@ -439,20 +457,25 @@ class Mu1Quiet(unittest.TestCase):
 
     def test_the_movement_regex_is_the_scenarios_own(self):
         # the Mac report's own movement lines match; an ordinary INFO line does not
-        for ln in ("mem.unified_coalesce{asks=9,needs=1,want=1500000000}",
+        for ln in ("mem.unified_give{want=1500000000,freed=1500000000}",
+                   "mem.unified_coalesce{asks=9,needs=1,want=1500000000}",
                    "gave back 1520 slots (1.50 GB with the tables)",
                    "the expert arena grew back 2.89 GB (1520 slots)",
                    "the expert arena refills its 1520 revived slots",
                    "gave way: 7.20 GB",
                    "K/V grew to 163840 cells",
-                   "mem.pressure_mac_give{...",
                    "mem.unified_regrow_done regrown=4504289280",
                    "mem.unified_kv_yield{freed=1325564960}",
                    "hold a prompt's buffers"):
             self.assertTrue(MQ.MOVE_RE.search(ln), ln)
         for ln in ("INFO saguaro_step_host_seconds_decode=0.0001",
                    "the ledger books 12.0 GB before the arena",
-                   "some ordinary line"):
+                   "some ordinary line",
+                   # the MAC NOTE (PLAN-p3-mu1-quiet-point): the quiet detector counts only gives that RAN,
+                   # not asks posted - the drain's ran give is mem.unified_give (above); the monitor's
+                   # posted-ask line is NOT movement (a warn storm posts it every 2 s while the drain declines)
+                   "mem.pressure_mac_give{level=warn,bytes=1500000000,pool_used=14000000000,"
+                   "given_total=1500000000}"):
             self.assertFalse(MQ.MOVE_RE.search(ln), ln)
 
     def test_parse_gap_walks_the_metrics_body(self):

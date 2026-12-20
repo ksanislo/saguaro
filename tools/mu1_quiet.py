@@ -5,10 +5,12 @@ tree, as the stock P3 exit tool's own (tools/p3_exit.py generates the mu1-reconc
 The method (the manager's ruling 12-20, recorded in the Mac's REPORT-mac-mu-fixes section 6 as the deviation
 from the first method - the one that read the ledger and the footprint whenever the step came):
   * a point is read only at a QUIET moment: QUIET_S (8) seconds with no arena or K/V movement in the engine log
-    (a give posted or run, a regrow, a refill, a give-way, a K/V growth or give-back) AND the external footprint
-    steady within 64 MiB over 3 s - the footprint check catches a refill still reading past its log line.  8 s is
-    two whole report cycles (2 x 2.75 s) after the last movement plus margin.  The wait is bounded (240 s); a
-    point with no quiet moment FAILs.
+    (a give that RAN, a regrow, a refill, a give-way, a K/V growth or give-back - gives that ran, never asks
+    posted: the MAC NOTE's warn storm posts mem.pressure_mac_give every 2 s while the drain declines, and
+    counting a posted ask as movement would void every point) AND the external footprint steady within 64 MiB
+    over 3 s - the footprint check catches a refill still reading past its log line.  8 s is two whole report
+    cycles (2 x 2.75 s) after the last movement plus margin.  The wait is bounded (240 s); a point with no
+    quiet moment FAILs.
   * at each quiet point the external phys_footprint is taken against the ledger's total, the same 256 MiB bar as
     before, AND the engine's same-instant gap (saguaro_reconcile_footprint_gap_bytes - footprint - ledger, taken
     at one instant in the engine's own report) is recorded as agreeing with the external one within 64 MiB, so
@@ -58,9 +60,14 @@ MU1_MAXWAIT_S = 240      # a point waits at most this long for a quiet moment; n
 MU1_MOVE_EVERY_S = 5     # the engine's gap sample period during movement (the scenario's watcher)
 MU1_NEVER = 1e9          # (the sentinel for "no movement line ever": p3lib's quiet's own)
 
-# A movement line (p3lib-mufix.py's quiet, verbatim): a give posted or run, a regrow, a refill, a give-way, a
-# K/V growth or give-back, a coalesce, a clear, a kv_yield, a held prompt's buffers.
-MOVE_RE = re.compile(r"mem\.pressure_mac_give|mem\.unified_(give|coalesce|clear|regrow|kv_yield)|gave back|"
+# A movement line: a give that RAN (mem.unified_give - the drain's), a regrow, a refill, a give-way, a K/V
+# growth or give-back, a coalesce, a clear, a kv_yield, a held prompt's buffers.  A POSTED ASK is not movement:
+# mem.pressure_mac_give is the line the monitor posts when it asks (pressure.hpp), which the drain may decline
+# (unified_drain.hpp's gates) - the MAC NOTE (PLAN-p3-mu1-quiet-point): macOS can sit in warn posting asks
+# every 2 s that the drain declines, and counting posted asks would void every quiet point.  (p3lib-mufix.py's
+# quiet counted the posted ask too - the pre-note method the note corrects; the ran give's mem.unified_give
+# line covers the give that actually moved the arena.)
+MOVE_RE = re.compile(r"mem\.unified_(give|coalesce|clear|regrow|kv_yield)|gave back|"
                      r"grew back|refills its|gave way|K/V .*(grew|gave back)|hold a prompt's buffers")
 ARENA_RE = re.compile(r"(?:expert arena|the arena is) ([0-9.]+) GB")
 TS_FMT = "%Y-%m-%d %H:%M:%S.%f"        # the engine log's line head (p3lib's quiet parses ln[:23] with it)
