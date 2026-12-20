@@ -24,6 +24,22 @@ if(MAYA_ENABLE_HIP)
   target_link_libraries(glimmer_linear PRIVATE maya_hip_runtime)
 endif()
 
+# GL0.8: the dense CPU slice - the host's share of a dense FFN, computed beside the card's.  One body
+# (kernels/cpu_slice_body.inc) compiled once an x86 tier (scalar / AVX1 / AVX2 / AVX-512) in
+# kernels/cpu_slice.cpp; the weight dequant, the q8_1 form and silu are linear_body.inc's (the CPU
+# reference's), so a block's decode is the same bits here as in glimmer_linear.  CPU-only: there is no
+# GPU counterpart (the card computes its own share with its own kernels).
+add_library(glimmer_cpu_slice kernels/cpu_slice.cpp)
+target_include_directories(glimmer_cpu_slice PUBLIC ${PROJECT_SOURCE_DIR}/models)
+target_link_libraries(glimmer_cpu_slice PUBLIC maya_artifact)
+target_link_libraries(glimmer_cpu_slice PRIVATE maya_warnings Threads::Threads)
+# The tiers' dot is a multiply then an add; the scalar tier's `acc += w * x` must stay those two
+# roundings too, or a tier would differ from the others by an FMA.  -ffp-contract=off keeps every tier
+# (and the CPU reference's order) on the same bits.  MSVC / clang-cl are already precise (no contraction).
+if(NOT MSVC AND NOT _maya_clang_cl)
+  target_compile_options(glimmer_cpu_slice PRIVATE -ffp-contract=off)
+endif()
+
 if(MAYA_BUILD_TESTS)
   # GL0.4's kernel tests: the synthetic ones need no fixtures, the golden-parity one reads the tiny goldens
   add_executable(glimmer_linear_test tests/linear_test.cpp)
@@ -55,8 +71,31 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glimmer_linear_fixture_test COMMAND glimmer_linear_fixture_test)
     set_tests_properties(glimmer_linear_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
                      LABELS glimmer)
+    # GL0.8's CPU slice: the tiers' bit-identity and the card+cpu split on synthetic weights (no fixtures
+    # needed for those), and the FFN share against the tiny goldens.  Registered with the fixture so the
+    # golden half has its files; the synthetic half runs regardless.
+    add_executable(glimmer_cpu_slice_test tests/cpu_slice_test.cpp)
+    target_link_libraries(glimmer_cpu_slice_test PRIVATE glimmer_cpu_slice glimmer_ref)
+    if(NOT MSVC AND NOT _maya_clang_cl)
+      target_compile_options(glimmer_cpu_slice_test PRIVATE -ffp-contract=off)
+    endif()
+    add_test(NAME glimmer_cpu_slice_test COMMAND glimmer_cpu_slice_test)
+    set_tests_properties(glimmer_cpu_slice_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
+                     LABELS glimmer)
   else()
-    message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test and "
-                    "glimmer_linear_fixture_test are NOT registered")
+    message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test, "
+                    "glimmer_linear_fixture_test and glimmer_cpu_slice_test are NOT registered")
+  endif()
+  # The synthetic half of the CPU slice's tests (tiers bit-identical, the split) needs no fixtures, so it
+  # is also registered on its own for a build without python3.
+  if(NOT MAYA_PYTHON3)
+    add_executable(glimmer_cpu_slice_synth_test tests/cpu_slice_test.cpp)
+    target_link_libraries(glimmer_cpu_slice_synth_test PRIVATE glimmer_cpu_slice)
+    if(NOT MSVC AND NOT _maya_clang_cl)
+      target_compile_options(glimmer_cpu_slice_synth_test PRIVATE -ffp-contract=off)
+    endif()
+    target_compile_definitions(glimmer_cpu_slice_synth_test PRIVATE GLIMMER_CPU_SLICE_NO_FIXTURES=1)
+    add_test(NAME glimmer_cpu_slice_synth_test COMMAND glimmer_cpu_slice_synth_test)
+    set_tests_properties(glimmer_cpu_slice_synth_test PROPERTIES LABELS glimmer)
   endif()
 endif()
