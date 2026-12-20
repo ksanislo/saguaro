@@ -2,8 +2,10 @@
 
 Base: saguaro/q1-int-14n's newest tip 5d6c5fccc (the test-race fix; the saguaro remote's int-14n was one
 commit behind at b782e8616 - the fix commit is on the remote's q1-gate-longctx-capacity-14 line). Branch
-saguaro/q1-int-14o started there; six --no-ff merges in the plan's order; the plan's checks run CPU-only;
-the branch pushed to saguaro/q1-int-14o at the end.
+saguaro/q1-int-14o started there; six --no-ff merges in the plan's order; the plan's checks run CPU-only.
+The plan's final step - the branch's push to saguaro/q1-int-14o - is the one thing this run could not
+complete: the run environment denies every git push command (BLOCKED.md records it). The branch is
+complete and ready locally; the manager pushes it.
 
 ## The six merges
 
