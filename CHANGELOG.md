@@ -16,6 +16,40 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answers. Test releases for the gates
 on every host, not release candidates.
 
+**Fixed/changed since beta.10**
+
+*Fixes*
+- A request could be answered with another request's tokens (since beta.4): when the engine placed a new request on a slot the moment the previous one finished, both read the same line queue, so a normal request's answer started with a high request's tokens and the other request hung. Each placement now reads its own slot lines; both requests get their own tokens (a test that failed this way now passes).
+- A pause (a low or normal answer cut for a higher request, or a fair-share slice) no longer changes the answer: the resumed answer used to re-read 37 of its own tokens as prompt and went on differently (117 tokens against 113 for the uncut control); the cut now resumes past every token the engine had written. The "prompt read continued" line under --batch now shows the real reuse (45,312 tokens, where it said 0 of 59,903). Qwen4 under --batch, seen on a Linux/HIP host and a Mac.
+- P40 (32 GB host): a fresh load could answer the same greedy prompt differently - 2 of 5 fresh loads did. The first memory-pressure reading after a load counted the load's own stalls as host pressure, so the engine emptied its expert RAM tier and took it back seconds later. Pressure is now measured over the monitor's own interval, not the kernel's 10-second average.
+- The engine no longer aborts when the server shuts down after a failed conversation save (2-card layer split with elastic slots, NVIDIA; "free(): invalid pointer" on exit). A failed save is logged and skipped - the conversation is read again from the start next time - and the engine keeps running instead of exiting with "kv_stream: reset: invalid argument". On a 2-card split the first card's part of a save now runs on the first card, so the save works when the second card is the one short of VRAM (issue #28; from 1.3.12).
+- A long conversation coming back after giving its memory up is no longer killed as hung (from 1.3.13): on a busy host pinning a ~258K-token conversation's K/V took 41.9 s with no heartbeat, the engine ran no window for 62 s, and the 60 s watchdog stopped it, cutting every running answer. Each finished pin or release step now counts as progress, and the stall report names the stage.
+- A slow disk no longer stalls every chat while conversations are saved (issue #16, from 1.3.12): on a SATA SSD, 8 chats at once had gaps of up to about 30 s in which none got a token. The log, the token count (written at most every 5 s) and the save writes (the disk is waited for every 512 MiB, `SAGUARO_DIRTY_CAP_MB`, 0 off) are off the request path. The before/after on a slow disk is not measured yet.
+- NVIDIA and AMD: repetition, presence and frequency penalties apply to every request (from 1.3.12). Batch slots ignored them before, so the loop guard's escalation did nothing. A greedy request without penalties is unchanged.
+- Batch slots accept a request's `logit_bias` on NVIDIA, AMD and Mac (up to 1024 entries; a longer list is answered 400, never cut). The blanket refusal is gone.
+- A request with `experimental_speed_projection: false` gets the exact (unprojected) answer on an engine with a control vector loaded. Before, it silently got the projected one. The request runs alone while it reads and decodes; other requests wait and are retried.
+- With `SAGUARO_PRIMARY_DEVICE` other than 0 and no layer split, --batch slots were carved and copied on card 0 while the session was on the primary card. They now use the primary card.
+- The server no longer aborts at exit with a crash report from its GPU-telemetry reader: the reader killed at shutdown is now marked as ending, not crashed.
+- Mac IK2: the engine builds again on 1.4. beta.10's stock update stopped with `mtl_ledger.hpp:30:10: fatal error: saguaro/mem/ledger.hpp file not found`.
+
+*Memory runtime*
+- A request that cannot get memory when it is admitted waits, marked "solo", and is retried; it is no longer refused with the RAM / VRAM / slot-budget wording. The per-card slot budget (`SAGUARO_ELASTIC_SLOTS_MIB`) is no longer a setting: it stays at its former default, 1024 MiB.
+- The unused `SAGUARO_SLOT_TAKEOVER*` settings are removed; no behaviour changes.
+- Faster decode with one conversation (from 1.3.13, PR #22): the side branches of a batch window run beside the main one. 2 x T4: +2-4 % one chat, +1.5-2.7 % two chats. P40 (sm_61): on by default (`SAGUARO_SIDE_MIXER=2`), measured +1-3 % one chat, +1-7 % two chats, reads equal, same output.
+- P40 (Pascal): a GDN decode step with fewer waits on memory (from 1.3.13, PR #23). An opt-in int8 path for the prompt's Q8_0 dense projections: `SAGUARO_SM61_DENSE_MMQ=1`, with `SAGUARO_SM61_DENSE_MMQ_SKIP` / `SAGUARO_PREFILL_MMQ_SKIP` to keep chosen tensors on FP16 (PR #24). Off by default.
+
+*Gate / tools*
+- The release gate's G1 (repeatability) runs on every host, not only the P40 test box: the card rule is host-neutral and uses one fixed prompt set (short, 32K, 120K, picture). A batch that exits non-zero now fails the gate (arms B/D failed on all three hosts in beta.10's exit run, which passed on arm A alone), and its stdout/stderr tails are recorded. Arms B/D skip the picture probe where a picture encoder has no VRAM.
+- Gate G4: a step that does not apply to an engine is SKIP (exit 77), and the gate passes on the steps that ran, at least one. Save-restore asks with thinking off (Qwen4's default thinking spent all 48 tokens). Layer-pause handles engines that read prompts into their slots. The Mac's stock config no longer refuses every step.
+- Gate GS accepts a stock install: `saguaro.py` writes a `<target>.clean` marker with the build stamp, and `--setup --rebuild` is now a clean build.
+- `tools/gate_plan_precheck.py` checks every host's production configs against a candidate engine's planner before a tag. The engine gains `--plan --facts FILE` and `--dump-facts`.
+- The gate's tools remove their temp folders when the run ends (`--keep-work` keeps them). The Mac's gate had left about 44 GB behind since 12-13, and a long-context item failed on "the session folder's cap would be crossed".
+- `tools/hip_syntax_check.py` covers the Qwen engine too: src/ 97 of 97 and engines/qfn 81 of 81 compile clean for gfx1201.
+- `p3_exit`: `--only` re-runs named checks, gate output goes to the user cache instead of inside the install, and a production stop sets `IDLE_OK=1` and relocks the clocks on a host whose model swapper unlocks them.
+- BF16-reference KL harness (`tools/qfn/bf16_ref.py`, `kl.py` p99.9, 8K/32K/128K depth set), the 1.3.11 gate-tool fixes (step temp dirs, agents stopped for the hold) and a checker for non-Linux links come with the 1.3.x forward.
+
+
+
 **Fixed/changed since beta.9**
 - On a machine with little RAM, the end of a memory-pressure episode no longer pushes the engine back under its RAM floor. On beta.8 the Paul test host's engine ended this way during a long conversation: the expert RAM cache grew back all at once, with no reserve. It now grows back in the background, in steps that keep the reserve and the room the guaranteed context needs. On a small machine it may stay trimmed (the experts are then read from the SSD).
 - The load's guaranteed host context now counts the second conversation image a turn save keeps, and a `SAGUARO_KV_HOST_MIB` cap: when the cap is what limits the context, a line says so. When the host RAM, not the card, is the limit, the card's warning now says the host RAM is the limit.
