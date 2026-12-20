@@ -2,10 +2,12 @@
 // and hipcc (wave32), running the same body as the CPU backend (glimmer_linear_body.inc): the GEMV
 // dot (dot_f32_act / dot_q81_act - the very functions glimmer_linear.cu's gemv runs) and the
 // epilogue (head_epilogue) are the body's GLM_LINEAR_DEVICE functions, so a row's bits and an
-// element's op order are the same on every backend.  What is per backend is the launch shape: one
-// thread per (row, shard output) with the whole weight row's dot in that thread's order (the
-// correctness-first shape, glimmer_linear.cu's precedent; the MMQ / registry pass for the reads is a
-// later job), rows 1..16 launch at once and the reads chunk into <=8-row launches, as gemv's do.
+// element's op order are one body's on every backend - held to the goldens' 1e-5 bar, not to the
+// bit: the compilers' FMA contraction and the host / device tanh can differ in the last bit, and
+// the on-card parity check against the goldens is what decides.  What is per backend is the launch
+// shape: one thread per (row, shard output) with the whole weight row's dot in that thread's order
+// (the correctness-first shape, glimmer_linear.cu's precedent; the MMQ / registry pass for the reads
+// is a later job), rows 1..16 launch at once and the reads chunk into <=8-row launches, as gemv's do.
 //
 // Pointer space: device pointers throughout (the window included - the head writes the runtime's
 // LogitsWindow where it lives), as glimmer_linear.cu's gemv.
@@ -16,9 +18,8 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 // gl0-4-shared moved the linear body's detail to maya::kernels::detail; the head's detail:: calls
 // stay as the job wrote them.
@@ -33,21 +34,19 @@ namespace {
 
 constexpr int64_t kThreads = 256;   ///< one thread per output element of the GEMV kernels
 
+// A launch or sync failure throws, naming the entry and carrying the CUDA error string: what to do
+// about a failed launch is the caller's call, not the library's (the review's nit 8).
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 void sync(const char* what, void* stream) {
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-            std::exit(1);
-        }
+        if (e != cudaSuccess)
+            throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
     }
 }
 
@@ -81,8 +80,8 @@ __global__ void head_kernel(int type, const uint8_t* w, const float* x, float* w
     const int64_t gid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= rows * vocab_len) return;
     const int64_t r = gid / vocab_len, o = gid % vocab_len;
-    const double s = detail::dot_f32_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
-                                         x + (size_t) r * (size_t) n_in);
+    const detail::GL_ACC s = detail::dot_f32_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
+                                                 x + (size_t) r * (size_t) n_in);
     win[((size_t) r * (size_t) width) * (size_t) vocab + (size_t) vocab_off + (size_t) o] =
         detail::head_epilogue((float) s, logit_scale, softcap, inv_cap);
 }
@@ -94,8 +93,8 @@ __global__ void head_q_kernel(int type, const uint8_t* w, const uint8_t* xq, flo
     const int64_t gid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= rows * vocab_len) return;
     const int64_t r = gid / vocab_len, o = gid % vocab_len;
-    const double s = detail::dot_q81_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
-                                         xq + (size_t) r * (size_t) xq_row_bytes);
+    const detail::GL_ACC s = detail::dot_q81_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
+                                                 xq + (size_t) r * (size_t) xq_row_bytes);
     win[((size_t) r * (size_t) width) * (size_t) vocab + (size_t) vocab_off + (size_t) o] =
         detail::head_epilogue((float) s, logit_scale, softcap, inv_cap);
 }

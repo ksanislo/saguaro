@@ -3,15 +3,16 @@
 // backend every test in GL0.5 runs and the one a build without CUDA / HIP gets; the API's contracts
 // live in head.hpp.
 //
-// Numerics: a head row accumulates f32 products in double and rounds once to f32 (ref.py's mm),
-// then ref.py's epilogue - the scale in f32, the cap's reciprocal in f32, tanh in double rounded
-// once to f32, the cap back in f32.  That is what the goldens' logits_head / logits_scaled /
-// result_output seams are held to at 1e-5.
+// Numerics: a head row accumulates f32 products in the body's accumulator (GL_ACC - double by
+// default) and rounds once to f32 (ref.py's mm), then ref.py's epilogue - the scale in f32, the cap's
+// reciprocal in f32, the tanh in the accumulator rounded once to f32, the cap back in f32.  That is
+// what the goldens' logits_head / logits_scaled / result_output seams are held to at 1e-5.
 #include "head.hpp"
 
 #include "maya/kernels/glimmer_linear_body.inc"
 
 #include <stdexcept>
+#include <string>
 
 // gl0-4-shared moved the linear body's detail to maya::kernels::detail; the head's detail:: calls
 // stay as the job wrote them.
@@ -56,9 +57,9 @@ void head_rows(int type, const uint8_t* w, const float* x, const uint8_t* xq, fl
     for (int64_t o = 0; o < vocab_len; ++o) {
         const uint8_t* wrow = w + (std::size_t) o * wr;
         for (int64_t r = 0; r < rows; ++r) {
-            const double s = quant
-                                 ? detail::dot_q81_act(type, wrow, n_in, xq + (std::size_t) r * xr)
-                                 : detail::dot_f32_act(type, wrow, n_in, x + (std::size_t) r * n_in);
+            const detail::GL_ACC s = quant
+                                         ? detail::dot_q81_act(type, wrow, n_in, xq + (std::size_t) r * xr)
+                                         : detail::dot_f32_act(type, wrow, n_in, x + (std::size_t) r * n_in);
             win[((std::size_t) r * (std::size_t) width) * (std::size_t) vocab + (std::size_t) vocab_off +
                 (std::size_t) o] = detail::head_epilogue((float) s, logit_scale, softcap, inv_cap);
         }

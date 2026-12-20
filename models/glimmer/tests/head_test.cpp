@@ -1,6 +1,7 @@
 // The head on synthetic tensors: every accepted quant type through a synthetic head, the epilogue's
-// op order, the rows dimension, the vocab TP split concatenated bitwise to the unsplit head, and
-// the sampler seeing identical logits either way.
+// op order (the cap saturating through the entry as well as at the synthetic edges), the rows
+// dimension, the vocab TP split concatenated bitwise to the unsplit head, the padded-vocab and
+// rows-past-vocab addressing, and the sampler seeing identical logits either way.
 //
 // No fixtures: the weights are random blocks and the activations random floats, so this runs wherever
 // the library does.  Two references, neither of them this library's own: the dots against maya's
@@ -325,6 +326,41 @@ static void test_epilogue() {
           edge[0], edge[1], edge[2]);
     CHECK(std::fabs(edge[3]) < 20.0f, "a finite logit past the cap: %.9g", edge[3]);
 
+    // the cap saturates through the library's own entry, not only the synthetic edges above: a
+    // weight row (a vocab entry) with one huge element, against an activation row with a huge
+    // element at the same position, lands that output at exactly +/- cap (the dot stays finite in
+    // f32: 1e19 * 1e19 = 1e38), a moderate output stays strictly inside, and nothing the head
+    // writes passes the cap
+    {
+        const int64_t n_in = 256, vocab = 4, rows = 3;
+        std::vector<uint8_t> w;
+        ref_weights(0, n_in, vocab, w);
+        float* wf = (float*) w.data();
+        // weight rows 0 and 1 sparse: row 0's huge element at 0, row 1's mirror at 1; rows 2, 3
+        // stay the random moderate weights ref_weights made
+        for (int64_t k = 0; k < n_in; ++k) {
+            wf[(size_t) k] = 0.0f;
+            wf[(size_t) n_in + k] = 0.0f;
+        }
+        wf[0] = 1e19f;
+        wf[(size_t) n_in + 1] = -1e19f;
+        std::vector<float> x((size_t) rows * n_in, 0.0f);
+        for (int64_t k = 0; k < n_in; ++k) x[(size_t) 2 * n_in + k] = urand();   // row 2 moderate
+        x[0] = 1e19f;                  // row 0: the huge activation at position 0 ...
+        x[(size_t) n_in + 1] = 1e19f;  // row 1: ... row 1's at position 1
+        std::vector<float> got((size_t) rows * vocab);
+        head(0, w.data(), x.data(), got.data(), n_in, vocab, rows, 1, 0, vocab, scale, 20.0f, nullptr);
+        CHECK(got[0] == 20.0f, "head() does not saturate at +cap: %.9g", got[0]);
+        CHECK(got[(size_t) vocab + 1] == -20.0f, "head() does not saturate at -cap: %.9g",
+              got[(size_t) vocab + 1]);
+        CHECK(std::fabs(got[(size_t) 2 * vocab + 2]) < 20.0f, "the moderate output saturates too: %.9g",
+              got[(size_t) 2 * vocab + 2]);
+        bool within = true;
+        for (size_t i = 0; i < got.size(); ++i)
+            if (!(std::fabs(got[i]) <= 20.0f)) within = false;
+        CHECK(within, "the head wrote a logit past the cap");
+    }
+
     // head_inv_cap: the f32 reciprocal the epilogue runs with, 0 when the cap is off
     CHECK(head_inv_cap(0.0f) == 0.0f && head_inv_cap(-1.0f) == 0.0f, "head_inv_cap off");
     CHECK(head_inv_cap(20.0f) == 1.0f / 20.0f, "head_inv_cap(20) = %.9g", head_inv_cap(20.0f));
@@ -372,7 +408,56 @@ static void test_split() {
     }
 }
 
-// ---- 5. the rows dimension: a multi-row call must agree with one row at a time, row for row
+// ---- 5. the padded vocab: a window whose vocab span is padded past the logits the head writes,
+// and a rows dimension past the vocab - the addressing writes rows * vocab_len values at
+// (r * width) * vocab + vocab_off + o, the padding and the shard's outside untouched
+static void test_padded_vocab() {
+    const int64_t n_in = 256, vocab = 5, stride = 8, rows = 10;   // rows > vocab; the span padded
+    const float scale = 0.1961161345243454f, cap = 20.0f;
+    std::vector<uint8_t> w;
+    ref_weights(0, n_in, vocab, w);
+    std::vector<float> x((size_t) rows * n_in);
+    for (auto& v : x) v = urand();
+
+    // the tight run: stride == vocab, the reference for the values
+    std::vector<float> tight((size_t) rows * (size_t) vocab);
+    head(0, w.data(), x.data(), tight.data(), n_in, vocab, rows, 1, 0, vocab, scale, cap, nullptr);
+
+    // the padded window: the head's 5 logits at [0, 5) of each row's 8-float span
+    std::vector<float> win((size_t) rows * (size_t) stride, -7.0f);
+    head(0, w.data(), x.data(), win.data(), n_in, stride, rows, 1, 0, vocab, scale, cap, nullptr);
+    bool pad_ok = true, same = true;
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t o = 0; o < vocab; ++o)
+            if (win[(size_t) r * (size_t) stride + (size_t) o] !=
+                tight[(size_t) r * (size_t) vocab + (size_t) o])
+                same = false;
+        for (int64_t o = vocab; o < stride; ++o)
+            if (win[(size_t) r * (size_t) stride + (size_t) o] != -7.0f) pad_ok = false;
+    }
+    CHECK(same, "the padded window's logits differ from the tight run's");
+    CHECK(pad_ok, "the head wrote the padded span past vocab_len");
+
+    // a shard of the padded vocab: weight rows [2, 5) into the span's [2, 5), the rest untouched
+    const std::size_t wr = weight_bytes(0, n_in, 1);
+    std::vector<float> shard((size_t) rows * (size_t) stride, -7.0f);
+    head(0, w.data() + (size_t) 2 * wr, x.data(), shard.data(), n_in, stride, rows, 1, 2, 3, scale, cap,
+         nullptr);
+    bool shard_ok = true;
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t o = 0; o < 3; ++o)
+            if (shard[(size_t) r * (size_t) stride + (size_t) (2 + o)] !=
+                tight[(size_t) r * (size_t) vocab + (size_t) (2 + o)])
+                shard_ok = false;
+        for (int64_t o = 0; o < 2; ++o)
+            if (shard[(size_t) r * (size_t) stride + (size_t) o] != -7.0f) shard_ok = false;
+        for (int64_t o = 5; o < stride; ++o)
+            if (shard[(size_t) r * (size_t) stride + (size_t) o] != -7.0f) shard_ok = false;
+    }
+    CHECK(shard_ok, "the padded shard's addressing differs");
+}
+
+// ---- 6. the rows dimension: a multi-row call must agree with one row at a time, row for row
 static void test_rows() {
     const int64_t n_in = 256, vocab = 9, maxr = 16;
     const float scale = 0.5f, cap = 7.0f;
@@ -408,7 +493,7 @@ static void test_rows() {
     }
 }
 
-// ---- 6. head_q against the composition it composes with, bitwise, and against the f32 path
+// ---- 7. head_q against the composition it composes with, bitwise, and against the f32 path
 static void test_q81() {
     const int64_t n_in = 512, vocab = 7, rows = 2;
     const float scale = 0.1961161345243454f, cap = 20.0f;
@@ -447,7 +532,7 @@ static void test_q81() {
     }
 }
 
-// ---- 7. the sampler sees identical logits: the runtime's own sampler over a real LogitsWindow,
+// ---- 8. the sampler sees identical logits: the runtime's own sampler over a real LogitsWindow,
 // unsplit against split-concatenated, greedy and sampled
 static void test_sampler() {
     const int64_t n_in = 256, vocab = 256, rows = 5;
@@ -506,6 +591,7 @@ int main() {
     test_types();
     test_epilogue();
     test_split();
+    test_padded_vocab();
     test_rows();
     test_q81();
     test_sampler();
