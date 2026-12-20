@@ -231,6 +231,12 @@ static void tiny_drafter() {
     CHECK(d.L.dominant == "F32", "dominant %s", d.L.dominant.c_str());
     validate_taps(g, 4);
     CHECK_THROWS(validate_taps(g, 2), "past the trunk's", "tap past a 2-layer trunk");
+    // the derivation the published drafter's header needs (it carries no dflash.vocab_size): the tiny
+    // fixture's selector_predecessor.weight [64, 256] carries rank 64, so the vocab derives to 256
+    {
+        const LoadedFile f = open_file(fixture("tiny-dflash.gguf"));
+        CHECK(derive_dflash_vocab(*f.file, d.geo) == 256, "derive vocab from the selector tensor");
+    }
 }
 
 // ---- the 2-block slice of the tiny trunk: block_count 2, the pattern subset, 31 tensors
@@ -423,6 +429,14 @@ static void refusals() {
     auto bad_dflash = real_dflash_meta();
     bad_dflash["general.architecture"] = str("muse-glimmer");
     CHECK_THROWS(dflash_geometry_from_meta(bad_dflash), "requires 'dflash'", "drafter arch");
+    // the published drafter's header has no vocab key: it parses to 0 and load_drafter derives it; a key
+    // that is there but not an integer stays a refusal
+    auto no_vocab = real_dflash_meta();
+    no_vocab.erase("dflash.vocab_size");
+    CHECK(dflash_geometry_from_meta(no_vocab).vocab == 0, "drafter without a vocab key parses to 0");
+    auto str_vocab = real_dflash_meta();
+    str_vocab["dflash.vocab_size"] = str("lots");
+    CHECK_THROWS(dflash_geometry_from_meta(str_vocab), "dflash.vocab_size", "non-integer vocab");
     CHECK_THROWS(load_model(fixture("missing-no-such-file.gguf")), "cannot open", "missing file");
 }
 

@@ -243,7 +243,9 @@ inline DFlashGeometry dflash_geometry_from_meta(const std::map<std::string, maya
                                  "', the drafter loader requires 'dflash'");
     DFlashGeometry g;
     g.name = meta_str(m, "general.name");
-    g.vocab = need("vocab_size");
+    // the published drafter's header carries no dflash.vocab_size (ref/real-headers-1219.txt); when the key
+    // is absent load_drafter derives the vocab from the selector tensors. Present means strict, as before.
+    if (m.count(p + "vocab_size")) g.vocab = need("vocab_size");
     g.context = need("context_length");
     g.embd = need("embedding_length");
     g.n_layer = need("block_count");
@@ -479,10 +481,26 @@ inline ModelFile load_model(const std::string& path) {
     return m;
 }
 
+// the vocab the drafter's selector tensors are sized for, when the header carries no dflash.vocab_size:
+// the selector_predecessor.weight shape's non-rank dimension (the published pack's header has no vocab
+// key; map_tensors' shape check then verifies the derived value against every selector tensor)
+inline int64_t derive_dflash_vocab(const maya::GgufFile& f, const DFlashGeometry& g) {
+    const maya::TensorInfo* t = f.find("selector_predecessor.weight");
+    if (!t || t->shape.size() < 2)
+        throw std::runtime_error("the drafter has no dflash.vocab_size and no selector_predecessor.weight "
+                                 "to derive the vocab from");
+    const uint64_t a = t->shape[0], b = t->shape[1];
+    if (a == (uint64_t)g.selector_rank) return (int64_t)b;
+    if (b == (uint64_t)g.selector_rank) return (int64_t)a;
+    throw std::runtime_error("selector_predecessor.weight is " + std::to_string(a) + "x" + std::to_string(b) +
+                             ", which carries no selector_rank " + std::to_string(g.selector_rank));
+}
+
 inline DrafterFile load_drafter(const std::string& path) {
     DrafterFile d;
     d.L = open_file(path);
     d.geo = dflash_geometry_from_meta(d.L.file->metadata());
+    if (d.geo.vocab <= 0) d.geo.vocab = derive_dflash_vocab(*d.L.file, d.geo);
     validate_dflash_geometry(d.geo);
     map_tensors(d.L, dflash_specs(d.geo));
     return d;

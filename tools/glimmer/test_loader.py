@@ -402,6 +402,27 @@ class Refusals(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("not a GGUF", r.stderr)
 
+    def test_drafter_without_the_vocab_key(self):
+        # the published drafter's header carries no dflash.vocab_size (ref/real-headers-1219.txt): the
+        # loader derives the vocab from the selector tensors and the numbers are the key's numbers
+        meta = [x for x in real_dflash_meta() if x[0] != "dflash.vocab_size"]
+        p = self.d / "dflash-novocab.gguf"
+        write_synth_gguf(p, meta, real_dflash_tensors())
+        s = describe(self.model, ("--drafter", str(p)))
+        self.assertEqual(s["bytes"]["drafter_total"], 1870369792)
+        self.assertEqual(s["drafter"]["target_layers"], [2, 14, 26, 38, 50])
+        self.assertEqual(s["state"]["drafter_kv"]["bytes_per_token"], 20480)
+        self.assertEqual(s["state"]["drafter_taps"]["bytes_per_pending_position"], 66560)
+
+    def test_drafter_vocab_neither_key_nor_selector(self):
+        meta = [x for x in real_dflash_meta() if x[0] != "dflash.vocab_size"]
+        tensors = [x for x in real_dflash_tensors() if not x[0].startswith("selector_")]
+        p = self.d / "dflash-noselector.gguf"
+        write_synth_gguf(p, meta, tensors)
+        r = self._run(self.model, ("--drafter", str(p)))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("dflash.vocab_size", r.stderr)
+
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
