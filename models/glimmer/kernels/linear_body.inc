@@ -30,8 +30,6 @@
 namespace glimmer::kernels {
 namespace detail {
 
-GL_DEVICE float gl_round(float v) { return std::round(v); }
-
 // ---- q8_1.  Layout is llama.cpp's and maya::kernels::native_mmvq's Q81Block: the fp16 scale, then the
 // fp16 warp sum of the original floats, then the int8 codes - 36 bytes.
 struct Q81Block {
