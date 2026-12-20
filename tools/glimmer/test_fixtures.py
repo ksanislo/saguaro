@@ -1,6 +1,8 @@
 """GL0.1: the Muse Glimmer fixture tools - the tiny GGUFs round-trip through llama.cpp's loader, the goldens
 reproduce bit-equal twice, ref.py holds the committed llama.cpp seams at every seam, and the slice keeps the
-source's bytes (sha256 per tensor). CPU only; the llama.cpp tests skip unless scratch/ has the build."""
+source's bytes (sha256 per tensor).  GL0.7 adds DRAFT-1: greedy draft-on = draft-off on the CPU reference - the
+speculative loop commits exactly the tokens plain greedy decoding would, whatever the drafter proposes.
+CPU only; the llama.cpp tests skip unless scratch/ has the build."""
 from __future__ import annotations
 
 import hashlib
@@ -204,6 +206,67 @@ class Goldens(unittest.TestCase):
         # logits_head is the raw head output: logits_scaled == logits_head * logit_scale
         ls = goldens.rel(G["llama.logits_head"] * np.float32(m.p["logit_scale"]), G["llama.logits_scaled"])
         self.assertLessEqual(ls, 1e-6)
+
+
+class DflashGreedy(unittest.TestCase):
+    """DRAFT-1 (PLAN-glimmer's GR4 mitigation): greedy draft-on = draft-off on the CPU reference.  The
+    speculative loop over ref.py's trunk + drafter - the drafter proposes a block from the committed
+    prefix's taps, the trunk verifies it at every block position (its argmax over the verifying
+    forward's logits), the accepted prefix is the drafter's proposals the target agrees with and the
+    first mismatch commits the target's own token - commits exactly the tokens plain greedy decoding
+    commits, whatever the drafter proposes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.d = pathlib.Path(cls.tmp.name)
+        tiny.write_glimmer(cls.d / "tiny-glimmer.gguf")
+        tiny.write_dflash(cls.d / "tiny-dflash.gguf")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_draft_on_equals_draft_off(self):
+        p = geometry.DFLASH_PARAMS
+        vocab = geometry.GLIMMER_PARAMS["vocab_size"]
+        trunk = ref.Model(self.d / "tiny-glimmer.gguf")
+        draf = ref.DFlashModel(self.d / "tiny-dflash.gguf", self.d / "tiny-glimmer.gguf")
+        prompt = MANIFEST["tokens"][:8]
+        n, mask = 40, MANIFEST["dflash_mask"]
+
+        # draft-off: plain greedy, one token per trunk forward
+        off = list(prompt)
+        while len(off) < n:
+            off.append(int(np.argmax(trunk.forward(off)["result_output"][-1])))
+
+        # draft-on: the drafter proposes from the committed prefix's taps (the trunk's residual stream
+        # entering each target layer), the verifying forward covers the prefix + the block, and the
+        # position len(on) - 1 + k's logits predict the block's k-th token
+        on, accepted, rounds = list(prompt), 0, 0
+        while len(on) < n:
+            r = trunk.forward(on)
+            taps = goldens.taps_from(r, p["target_layers"])
+            rd = draf.forward(on, taps, on[-1], mask)
+            props = [int(t) for t in rd["proposals"]]
+            self.assertTrue(all(0 <= t < vocab for t in props), "the drafter proposed out of range")
+            rv = trunk.forward(on + props)
+            k = 0
+            while k < len(props) and int(np.argmax(rv["result_output"][len(on) - 1 + k])) == props[k]:
+                k += 1
+            accepted += k
+            rounds += 1
+            emit = props[:k]
+            if k < len(props):
+                emit.append(int(np.argmax(rv["result_output"][len(on) - 1 + k])))
+            on.extend(emit)
+
+        self.assertEqual(len(off), n)
+        self.assertGreaterEqual(len(on), n)
+        self.assertEqual(on[:n], off)
+        # 32 generated tokens at <= 15 a round: the drafter was consulted repeatedly, and whatever it
+        # proposed, the committed sequence is plain greedy's
+        self.assertGreaterEqual(rounds, 2)
 
 
 if __name__ == "__main__":
