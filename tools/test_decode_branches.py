@@ -176,13 +176,32 @@ class Analyze(unittest.TestCase):
         self.assertIsNone(res["mtp"])
         self.assertIsNone(res["conv_cache"])
         self.assertTrue(res["notes"])
-        self.assertIn("no GPU stage profile found", db.render("x.log", res))
+        self.assertIn("no GPU stage profile found", db.render(["x.log"], res))
 
     def test_render_has_every_branch(self):
         rec = db.parse_text(BY_T_BLOCK + "\n" + DEC_TIMING + "\n" + PARK_LINE + "\n" + PP_LINE + "\n" + BY_ROWS)
-        text = db.render("run.err", db.analyze(rec, [1, 2, 4]))
+        text = db.render(["run.err"], db.analyze(rec, [1, 2, 4]))
         for token in ("gates", "indexer", "MTP head", "conversation-cache copies", "by rows", "T=1", "ab 0.030"):
             self.assertIn(token, text)
+
+    def test_trace_recognition_and_parse(self):
+        trace = "1 0 0 12.345 0.9000 0.1000\n1 1 0 11.000\n2 0 0 14.500 0.8000\n2 0 0 15.500\n"
+        self.assertTrue(db.is_trace(trace))
+        self.assertFalse(db.is_trace(BY_T_BLOCK))
+        self.assertFalse(db.is_trace(""))
+        tw = db.parse_trace(trace)
+        self.assertEqual(tw[1], (12.345 + 11.000, 2))
+        self.assertEqual(tw[2], (14.500 + 15.500, 2))
+        db.merge_trace(tw, {1: (1.0, 1)})
+        self.assertEqual(tw[1], (24.345, 3))
+
+    def test_trace_wall_is_the_step_wall(self):
+        rec = db.parse_text(BY_T_BLOCK)
+        res = db.analyze(rec, [1, 2], {1: (24.69, 2), 2: (30.0, 2)})
+        self.assertAlmostEqual(res["rows"][1]["wall_ms"], 12.345)
+        self.assertAlmostEqual(res["rows"][2]["wall_ms"], 15.0)
+        self.assertAlmostEqual(res["rows"][1]["indep_pct_step"], 100.0 * 0.185 / 12.345, places=6)
+        self.assertAlmostEqual(res["rows"][1]["gates_pct_step"], 100.0 * 0.085 / 12.345, places=6)
 
 
 class MainEndToEnd(unittest.TestCase):
@@ -194,9 +213,28 @@ class MainEndToEnd(unittest.TestCase):
             rc = db.main([str(log), "--rows", "1,2,4", "--json", str(out)])
             self.assertEqual(rc, 0)
             data = json.loads(out.read_text())
-            self.assertIn(str(log), data)
-            self.assertIn("1", data[str(log)]["rows"])
-            self.assertAlmostEqual(data[str(log)]["rows"]["1"]["indep_ms"], 0.185)
+            self.assertEqual(data["files"], [str(log)])
+            self.assertEqual(data["trace_files"], [])
+            self.assertIn("1", data["rows"])
+            self.assertAlmostEqual(data["rows"]["1"]["indep_ms"], 0.185)
+
+    def test_main_merges_stderr_stdout_and_trace(self):
+        with tempfile.TemporaryDirectory() as td:
+            err = Path(td) / "run.err"
+            err.write_text(BY_T_BLOCK + "\n" + DEC_TIMING + "\n")
+            out = Path(td) / "run.out"
+            out.write_text(MTP_LINE + "\n" + SPECULATION + "\n")
+            trace = Path(td) / "run.trace"
+            trace.write_text("1 0 0 12.345\n2 0 0 14.500\n4 0 0 16.500\n")
+            res_json = Path(td) / "out.json"
+            rc = db.main([str(err), str(out), str(trace), "--json", str(res_json)])
+            self.assertEqual(rc, 0)
+            data = json.loads(res_json.read_text())
+            self.assertEqual(data["trace_files"], [str(trace)])
+            self.assertAlmostEqual(data["rows"]["1"]["wall_ms"], 12.345)
+            self.assertAlmostEqual(data["rows"]["4"]["wall_ms"], 16.5)
+            self.assertIsNotNone(data["mtp"])
+            self.assertIsNotNone(data["speculation"])
 
     def test_main_missing_file(self):
         rc = db.main([str(Path(tempfile.gettempdir()) / "no_such_log_xyz.log")])

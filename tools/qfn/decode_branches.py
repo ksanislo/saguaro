@@ -21,10 +21,13 @@ width stage split on the serve path is the one this plan added, behind SAGUARO_V
 
     tools/qfn/decode_branches.py LOG [LOG ...] [--rows 1,2,4] [--json OUT]
 
-LOG files are the engine's stderr log and (optionally) its stdout protocol log - the lines are told apart by their
-text, so a merged 2>&1 capture works too.  Each file is reported on its own (no merging across files: a T4 pair run
-and a P40 run are different configs).  Per window width the table gives the branches' ms and their share of the GPU
-stage time, and - when the log carries a per-window wall time (SAGUARO_DECODE_TIMING's decode-timing line, or
+One invocation is one run: every file given is merged into the one table (a T4 pair run and a P40 run are
+different configs, so they are separate invocations).  The files are the engine's stderr log, its stdout protocol
+log (the lines are told apart by their text, so a merged 2>&1 capture works too) and, optionally, a
+SAGUARO_SPEC_TRACE step-trace file - recognised by its shape (every line "T accepted from_sfx round_ms
+draft-probs..."), it gives the per-window-width wall time (the step's own ms at each width) the %-of-the-step
+columns divide by.  Per window width the table gives the branches' ms and their share of the GPU stage time, and -
+when a per-window wall time exists (the step trace, SAGUARO_DECODE_TIMING's decode-timing line, or
 SAGUARO_SPEC_T_CYCLE's "window cost (ms/round)") - their share of the whole step.  The MTP head and the
 conversation-cache copies are per-round / per-event figures and are reported beside the table.  Pure stdlib, CPU
 only, no engine run: point it at the logs the manager's runs wrote.
@@ -70,6 +73,7 @@ RE_BATCH_MTP = re.compile(r"MTP proposals accepted (\d+) of (\d+) \((\d+\.\d+)%\
                           r"avg, (\d+\.\d+) ms launch to picks, drafts (\d+\.\d+) ms after; (\d+\.\d+) tokens per window")
 RE_BATCH_MS_WINDOW = re.compile(r"saguaro batch: ms/window: launch to picks (\d+\.\d+) \(.*?\), drafts (\d+\.\d+), "
                                 r"to the next launch (\d+\.\d+)")
+RE_TRACE_LINE = re.compile(r"^(\d+) (\d+) (\d+) (\d+\.\d+)(?: \d+\.\d+)*$")
 
 
 def _pairs(text: str) -> dict:
@@ -242,6 +246,74 @@ def parse_text(text: str) -> dict:
     return rec
 
 
+def is_trace(text: str) -> bool:
+    """A SAGUARO_SPEC_TRACE step-trace file: at least one line, and every non-empty line the engine's per-round
+    shape "T accepted from_sfx round_ms draft-probs..." (generate.cpp's spec_trace)."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return bool(lines) and all(RE_TRACE_LINE.match(ln) for ln in lines)
+
+
+def parse_trace(text: str) -> dict:
+    """The step trace's per-window-width wall: rows -> (sum of round ms, rounds)."""
+    out = {}
+    for ln in text.splitlines():
+        m = RE_TRACE_LINE.match(ln)
+        if not m:
+            continue
+        t = int(m.group(1))
+        ms, n = out.get(t, (0.0, 0))
+        out[t] = (ms + float(m.group(4)), n + 1)
+    return out
+
+
+def merge_trace(dst: dict, src: dict) -> dict:
+    for t, (ms, n) in src.items():
+        d_ms, d_n = dst.get(t, (0.0, 0))
+        dst[t] = (d_ms + ms, d_n + n)
+    return dst
+
+
+def _merge_slot(dst: dict, src: dict) -> dict:
+    dst["n"] += src["n"]
+    dst["total"] += src["total"]
+    for kind in ("GDN", "QSA"):
+        for stage, ms_n in src[kind].items():
+            dst[kind].setdefault(stage, 0.0)
+            dst[kind][stage] += ms_n
+    return dst
+
+
+def merge_rec(dst: dict, src: dict) -> dict:
+    """Fold one log's parse into another's: the profile slots hold sum-of-ms*n and window counts, so they add;
+    the event lists concatenate; the last-wins scalars take the later file's."""
+    for rows, slot in src["by_t"].items():
+        _merge_slot(dst["by_t"].setdefault(rows, {"n": 0, "total": 0.0, "GDN": {}, "QSA": {}}), slot)
+    for key, slot in src["stage_ms"].items():
+        _merge_slot(dst["stage_ms"].setdefault(key, {"n": 0, "total": 0.0, "GDN": {}, "QSA": {}}), slot)
+    for stage, rows in src["by_rows"].items():
+        dslot = dst["by_rows"].setdefault(stage, {})
+        for r, (ms, n) in rows.items():
+            p_ms, p_n = dslot.get(r, (0.0, 0))
+            dslot[r] = (p_ms + ms, p_n + n)
+    dst["dec_timings"].extend(src["dec_timings"])
+    dst["mtp"].extend(src["mtp"])
+    for rows, (ms, n) in src["window_cost"].items():
+        p_ms, p_n = dst["window_cost"].get(rows, (0.0, 0))
+        dst["window_cost"][rows] = ((p_ms * p_n + ms * n) / (p_n + n), p_n + n)
+    if src["speculation"] is not None:
+        dst["speculation"] = src["speculation"]
+    dst["parks"].extend(src["parks"])
+    dst["parks_sess"].extend(src["parks_sess"])
+    dst["elastic_parks"].extend(src["elastic_parks"])
+    dst["elastic_givebacks"] += src["elastic_givebacks"]
+    dst["stage_ms_pp"].extend(src["stage_ms_pp"])
+    for key in ("batch_summary", "batch_mtp", "batch_ms_window"):
+        if src[key] is not None:
+            dst[key] = src[key]
+    dst["headers"].extend(src["headers"])
+    return dst
+
+
 def _pooled(slot: dict) -> dict:
     """One merged profile slot back into ms/window figures: every stage's sum-of-ms*n over the window count."""
     n = max(slot["n"], 1)
@@ -256,9 +328,10 @@ def _sum_stages(pooled: dict, stages) -> float:
     return sum(pooled["GDN"].get(s, 0.0) + pooled["QSA"].get(s, 0.0) for s in stages)
 
 
-def analyze(rec: dict, rows_asked) -> dict:
+def analyze(rec: dict, rows_asked, trace_wall=None) -> dict:
     """The table's figures: per asked window width the branches' ms and shares, the MTP head's and the
-    conversation-cache copies' shares, and the notes on what the log did not carry."""
+    conversation-cache copies' shares, and the notes on what the log did not carry.  trace_wall (rows -> ms,
+    from a SAGUARO_SPEC_TRACE file) is the per-width step wall when one is given; else the window-cost line's."""
     notes = []
     out = {"rows": {}, "mtp": None, "conv_cache": None, "by_rows": rec["by_rows"], "notes": notes}
 
@@ -288,7 +361,8 @@ def analyze(rec: dict, rows_asked) -> dict:
         total = b["launch"] + b["draft"] + b["gap"]
         if total > 0:
             wall = {"ms_per_window": total, "draft": b["draft"], "source": "batch ms/window"}
-    wall_by_rows = {r: v[0] for r, v in rec["window_cost"].items()}
+    wall_by_rows = {r: ms / n for r, (ms, n) in trace_wall.items()} if trace_wall \
+        else {r: v[0] for r, v in rec["window_cost"].items()}
 
     for rows in rows_asked:
         if rows not in per_t:
@@ -321,7 +395,7 @@ def analyze(rec: dict, rows_asked) -> dict:
     elif rec["mtp"]:
         kind, ms_round, rounds = rec["mtp"][-1]
         mtp = {"ms_per_round": ms_round, "source": f"the {kind} line", "rounds": rounds, "pct_step": None}
-        for rows, (cost_ms, _n) in rec["window_cost"].items():
+        for rows, cost_ms in wall_by_rows.items():
             if cost_ms > 0:
                 mtp.setdefault("pct_by_rows", {})[rows] = 100.0 * ms_round / cost_ms
     elif rec["batch_mtp"]:
@@ -378,8 +452,8 @@ def _fmt(x, nd=2):
     return "     -  " if x is None else f"{x:.{nd}f}"
 
 
-def render(path: str, res: dict) -> str:
-    lines = [f"=== {path} ==="]
+def render(paths, res: dict) -> str:
+    lines = [f"=== {', '.join(paths)} ==="]
     rows = sorted(res["rows"])
     if rows:
         lines.append("")
@@ -409,7 +483,7 @@ def render(path: str, res: dict) -> str:
             pct += " (per rows: " + ", ".join(f"T{r} {p:.1f}%" for r, p in sorted(by_rows.items())) + ")"
         lines.append(f"MTP head: {_fmt(m['ms_per_round'], 3)} ms/round{extra} ({m['source']}){pct}")
     else:
-        lines.append("MTP head: not in this log")
+        lines.append("MTP head: not in these logs")
     c = res["conv_cache"]
     if c:
         lines.append(f"conversation-cache copies ({c['source'] or 'none'}): {c['parks']} parks, "
@@ -418,7 +492,7 @@ def render(path: str, res: dict) -> str:
                      + (f"; of {_fmt(c['decode_ms'], 0)} ms decode: parks {_fmt(c['park_pct_step'])} %, "
                         f"restores {_fmt(c['restore_pct_step'])} %" if c["decode_ms"] else ""))
     else:
-        lines.append("conversation-cache copies: not in this log")
+        lines.append("conversation-cache copies: not in these logs")
     if res["by_rows"]:
         parts = []
         for stage in sorted(res["by_rows"]):
@@ -438,8 +512,9 @@ def render(path: str, res: dict) -> str:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("logs", nargs="+", help="the engine's log file(s): stderr log, stdout protocol log, or a "
-                                            "merged capture - the lines are told apart by their text")
+    ap.add_argument("logs", nargs="+", help="one run's files: the engine's stderr log, its stdout protocol log "
+                                            "(or a merged capture - the lines are told apart by their text), and "
+                                            "optionally a SAGUARO_SPEC_TRACE step-trace file")
     ap.add_argument("--rows", default="1,2,4", help="the window widths (rows) to report (default 1,2,4)")
     ap.add_argument("--json", help="write the parsed figures and the table's numbers here as JSON")
     a = ap.parse_args(argv)
@@ -448,7 +523,11 @@ def main(argv=None) -> int:
     except ValueError:
         print("decode_branches: --rows wants comma-separated integers (1,2,4)", file=sys.stderr)
         return 2
-    results = {}
+    rec = {"by_t": {}, "stage_ms": {}, "by_rows": {}, "dec_timings": [], "mtp": [], "window_cost": {},
+           "speculation": None, "parks": [], "parks_sess": [], "elastic_parks": [], "elastic_givebacks": 0,
+           "stage_ms_pp": [], "batch_summary": None, "batch_mtp": None, "batch_ms_window": None, "headers": []}
+    trace_wall = {}
+    trace_files = []
     for name in a.logs:
         p = Path(name)
         try:
@@ -456,12 +535,17 @@ def main(argv=None) -> int:
         except OSError as e:
             print(f"decode_branches: cannot read {name}: {e}", file=sys.stderr)
             return 2
-        results[name] = analyze(parse_text(text), rows_asked)
-    for name in a.logs:
-        print(render(name, results[name]))
-        print()
+        if is_trace(text):
+            trace_files.append(name)
+            merge_trace(trace_wall, parse_trace(text))
+        else:
+            merge_rec(rec, parse_text(text))
+    res = analyze(rec, rows_asked, trace_wall or None)
+    res["files"] = a.logs
+    res["trace_files"] = trace_files
+    print(render(a.logs, res))
     if a.json:
-        Path(a.json).write_text(json.dumps(results, indent=1, sort_keys=True) + "\n")
+        Path(a.json).write_text(json.dumps(res, indent=1, sort_keys=True) + "\n")
     return 0
 
 
