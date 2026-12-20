@@ -248,6 +248,21 @@ static void router_rules() {
     topk_row(scores, 6, 3, ids);
     CHECK(ids[0] == 1 && ids[1] == 3 && ids[2] == 5, "topk ties: %d %d %d", ids[0], ids[1], ids[2]);
 
+    {
+        const float nn[4] = {NAN, NAN, NAN, NAN};
+        int32_t nid[3];
+        topk_row(nn, 4, 3, nid);
+        CHECK(nid[0] == 0 && nid[1] == 1 && nid[2] == 2, "all-NaN topk: %d %d %d", nid[0], nid[1], nid[2]);
+        const float ni[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+        int32_t iid[3];
+        topk_row(ni, 4, 3, iid);
+        CHECK(iid[0] == 0 && iid[1] == 1 && iid[2] == 2, "all--inf topk: %d %d %d", iid[0], iid[1], iid[2]);
+        const float mix[4] = {NAN, 2.0f, -INFINITY, 1.0f};
+        int32_t mid[2];
+        topk_row(mix, 4, 2, mid);
+        CHECK(mid[0] == 1 && mid[1] == 3, "mixed topk: %d %d", mid[0], mid[1]);
+    }
+
     // the route weights: the f64 sum divided in f32, scaled; a zero row clamps at 2^-14
     const float probs[4] = {0.4f, 0.2f, 0.0f, 0.0f};
     const int32_t pids[2] = {0, 1}, zids[2] = {2, 3};

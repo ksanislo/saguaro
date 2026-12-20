@@ -463,6 +463,12 @@ __global__ void __launch_bounds__(kThreads) router_kernel(const RouterArgs a) {
                     wv = red_v[i];
                     wi = red_i[i];
                 }
+            if (wi < 0)
+                for (int e = 0; e < a.ne; ++e)
+                    if (!taken[e]) {
+                        wi = e;
+                        break;
+                    }
             taken[wi] = 1;
             picks[j] = wi;
         }

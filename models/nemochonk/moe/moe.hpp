@@ -212,12 +212,18 @@ inline void topk_row(const float* scores, size_t ne, size_t k, int32_t* ids) {
     std::vector<uint8_t> taken(ne, 0);
     for (size_t j = 0; j < k; ++j) {
         float best = -INFINITY;
-        size_t bi = 0;
+        size_t bi = ne;
         for (size_t i = 0; i < ne; ++i)
             if (!taken[i] && scores[i] > best) {
                 best = scores[i];
                 bi = i;
             }
+        if (bi == ne)
+            for (size_t i = 0; i < ne; ++i)
+                if (!taken[i]) {
+                    bi = i;
+                    break;
+                }
         taken[bi] = 1;
         ids[j] = (int32_t)bi;
     }
