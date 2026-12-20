@@ -2676,6 +2676,11 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(vram_park_pick_test src/program/vram_park_pick_test.cpp)
   target_include_directories(vram_park_pick_test PRIVATE include)
   add_test(NAME vram_park_pick_test COMMAND vram_park_pick_test)
+  # hang-2111 follow-up 1: the host K/V give-way picks another victim or waits while a request that will
+  # need host room right after is queued for the conversation (header-only, CPU)
+  add_executable(host_give_wait_test src/program/host_give_wait_test.cpp)
+  target_include_directories(host_give_wait_test PRIVATE include)
+  add_test(NAME host_give_wait_test COMMAND host_give_wait_test)
   # p3-evict-conversations: the conversations' evictables - MEM-7's ranks (1)/(3)/(6) as the adapter the three
   # reclaim lambdas decide through (the ranks read from the compiled table, never retyped): the recent_s rank
   # split, write-before-drop, never an active or reading slot, and the return-after-give counter (one .cpp, CPU)

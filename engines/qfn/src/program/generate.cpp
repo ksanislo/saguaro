@@ -188,6 +188,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "strata/program/slot_budget_order.hpp"   // PLAN-p40-slot-budget-order: the give decision the load-time budget shrink waits on
 #include "strata/program/idle_reclaim.hpp"
 #include "strata/program/vram_park_pick.hpp"   // q1-rc3-fixes: the admission's own slot gives way (one owner)
+#include "strata/program/host_give_wait.hpp"   // hang-2111 follow-up 1: the host K/V give-way waits for a queued request
 #include "evict_conversations.hpp"   // p3-evict-conversations: MEM-7's ranks (1)/(3)/(6) for the conversations' evictables
 #include "evict_ple_cache.hpp"   // p3-evict-ple-pagecache: the PLE rows (rank 4) + the weight page cache (rank 2) as Evictables; evict_registry() hands them to the Broker
 #include "slot_fit_card.hpp"   // q1-fix-140b4-pair: one card's slot fit (the floor give) + the admission's device ask
@@ -24224,6 +24225,20 @@ vs.d_skip_usage = gs.d_skip_usage;
             const double drain_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d).count();
             for (const int b : due) {
                 BSlot& sl = bs[(size_t) b];
+                // hang-2111 follow-up 1: while a request that will need host room right after is queued for the
+                // conversation, its host K/V does not give way - the give-back then the re-pin was pure waste (the
+                // 12-19 21:10 hang: slot 2's idle 258K conversation gave way and was re-pinned from zero seconds
+                // later).  This loop takes seconds per victim, and a request can queue while an earlier victim's
+                // give-back runs: the victim picked at the tick's start is re-checked here, and a slot that gained
+                // a queued request since is kept (the give-way waits; the next tick re-picks).
+                if (adm_queued[(size_t) b] || adm_paused[(size_t) b] || adm_reading == b ||
+                    adm_stop_of[(size_t) b] != nullptr) {
+                    eidle_seen[(size_t) b].since = now;   // kept; tried again after another idle stretch
+                    std::fprintf(stderr, "saguaro batch: elastic idle: slot %d keeps its host K/V - a request queued "
+                                         "for its conversation will need the room right after (the give-back then "
+                                         "the re-pin was pure waste)\n", b);
+                    continue;
+                }
                 const auto t_p = Clock::now();
                 // 1.3.5 (eidle-nonblocking): eidle=true - a refusal keeps the slot (no direct-to-disk write on
                 // this thread), the capture's host image goes to the session folder's background writer, and the
@@ -24298,29 +24313,32 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the idle conversation used longest ago that holds more than its first cells
             // (adm_self: none looked for - the drop loop above rested the idle slots, and the one a park could still
             //  take is the conversation the fit keeps)
-            // p3-evict-conversations: the same pick through the evictables' face - the busy set and the keep /
-            // admission exclusions are vram_park_pick's (AdmitGive::Never: the admission's slot keeps its place
-            // here, as before), `holds` is P124e's "big" (VRAM-ring cells or host-copy cells past the start step -
-            // parking gives both back), and the order is D-002's coldest t0 first.  Identical result to the loop
-            // it replaces.
+            // p3-evict-conversations: the candidates are the conversations' evictables' face (ConvCand ->
+            // HostGiveCand), `holds_host` is P124e's "big" (VRAM-ring cells or host-copy cells past the start step -
+            // parking gives both back), and the order is D-002's coldest t0 first.
+            // hang-2111 follow-up 1: the pick is host_give_pick's (host_give_wait.hpp) - while a request that will
+            // need host room right after is queued for a conversation, that conversation's host K/V does not give
+            // way (the give-back then the re-pin was pure waste: the 12-19 21:10 hang's 258K conversation gave way
+            // and was re-pinned from zero seconds later).  `queued` is the slot's admission state - the same flags
+            // the old busy set carried, now the pick's own exclusion: the pick takes another victim (the coldest
+            // whose re-admission is not queued) or waits (-1: every holder's re-admission is queued).
             int j = -1;
             if (!adm_self) {
-                std::vector<strata::program::ConvCand> cc(bs.size());
+                std::vector<strata::program::HostGiveCand> cc(bs.size());
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
                     cc[(size_t) b].slot = b;
-                    cc[(size_t) b].busy = sl.active || sl.reading || sl.partial || adm_queued[(size_t) b] ||
-                                          adm_paused[(size_t) b] || adm_reading == b || adm_stop_of[(size_t) b] != nullptr;
+                    cc[(size_t) b].busy = sl.active || sl.reading || sl.partial;
+                    cc[(size_t) b].queued = adm_queued[(size_t) b] || adm_paused[(size_t) b] ||
+                                            adm_reading == b || adm_stop_of[(size_t) b] != nullptr;
                     bool big = false;   // (P124e: VRAM-ring cells or host-copy cells past the start step - parking gives both back)
                     for (const auto& v : bslot_ss)
                         big = big || v[(size_t) b]->slot_cells > 1 ||
                               strata::core::session_host_backed_cells(*v[(size_t) b]) > ehost_step;
-                    cc[(size_t) b].holds = big;
+                    cc[(size_t) b].holds_host = big;
                     cc[(size_t) b].t0 = std::chrono::duration<double>(sl.t0.time_since_epoch()).count();
-                    cc[(size_t) b].turn_end = idle_vram.turn_end(b);   // (0.0: never ended a turn this run - fall back to t0)
-                    if (cc[(size_t) b].turn_end == 0.0) cc[(size_t) b].turn_end = cc[(size_t) b].t0;
                 }
-                j = strata::program::idle_vram_pick(cc, keep, -1, strata::program::AdmitGive::Never);
+                j = strata::program::host_give_pick(cc, keep);
             }
             const double pinned0 = (double) strata::core::qsa_kv_host_bytes() / 1073741824.0;
             if (j >= 0) {
