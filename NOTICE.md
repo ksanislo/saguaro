@@ -405,15 +405,21 @@ empties the engine's RAM and disk tiers in one call; ours empties what this serv
 not, since this tree splits the cache across the server and the engine the way the Context panel already does.
 
 The sm_61 grouped expert kernel for Qwen4 (engines/qfn) - SAGUARO_SM61_EXPERT_GRP, on by default on sm_61 since
-1.3.10 (the sm_61 defaults table; =0 drops it): the issue #16 reporter's patch, ported as proposed.
+1.3.10 (the sm_61 defaults table; =0 drops it): the issue #16 reporter's patch, ported as proposed, and reworked in
+1.4 (PLAN-sm61-q5k-q6k-experts) to answer in row_dot's own bits.
 engines/qfn/src/kernels/cuda/sm61_expert_grp.cuh's sm61_grp_kernel stages 16 (gate/up) or 32 (down) rows of an
-expert into shared memory with 16-byte loads and dp4a's 16 weights of one scale group at a time against the staged
-q8_1 activations, for the Q4_K / Q5_K / Q6_K / Q8_0 gate/up and downs at Qwen4's 2048x512, the activation sums
-Q6_K's -32 offset and Q4_K / Q5_K's mins need computed once per token at staging (Q8_0 needs neither: one scale per
-32 weights, no activation sums).  The same terms as row_dot's in another summation order - not token-identical - so
-the switch is sm_61-gated and, since 1.3.10, on by default there (the sm_61 defaults table; =0 drops it), and the
-reporter's measured effect (2x P40, UD-Q6_K: +14..+27 % decode, +2..+5 % reads, a tie on 932 checkable questions)
-is theirs until our P40 re-measurement.  The port adds what the plan names and the proposal flagged as unchecked: the
+expert into shared memory with 16-byte loads, and the entry's q8_1 activation blocks once per token, for the Q4_K /
+Q5_K / Q6_K / Q8_0 gate/up and downs at Qwen4's 2048x512.  The port ran the reporter's summation order - a lane
+taking 16 weights of one scale group at a time, four dp4a into one int32, the activation sums Q6_K's -32 offset and
+Q4_K / Q5_K's mins need staged per token - the same terms as row_dot's in another order, not token-identical.  1.4
+replaced that order with row_dot's own tree (Fmt<T>::dot, the per-entry kernels' own dots, over row_dot_subw's
+streams, combine and xor tail, on the staged bytes): every output equals the per-entry kernel's to the bit, so the
+answers are token-identical to the switch off - src/kernels/cpu/sm61_grp_exact_test.cpp gates the arithmetic per
+type on the host, and sm61_expert_grp_parity holds the device bitwise.  The staging, the tiling, the launch gates
+and the alignment check are the port's / the proposal's; the reporter's measured effect (2x P40, UD-Q6_K:
++14..+27 % decode, +2..+5 % reads, a tie on 932 checkable questions) was measured on the old order and is theirs
+until our P40 re-measurement of the exact kernel.  The port adds what the plan names and the proposal flagged as
+unchecked: the
 alignment check (down_off declines at launch - the current kernel takes the fall-through - and each group's base is
 checked in the kernel with a byte-at-a-time copy, the bases arriving in device-side plan arrays no caller keeps a
 host copy of; every placement this tree has rounds expert slots to 256 bytes, so that copy is insurance, never the
