@@ -613,6 +613,38 @@ class IdleRule(Env):
         lock.release(priority=PRIORITY_LOW)
 
 
+class TailEngine(ResumingEngine):
+    """QFN under --batch (G4 pause, mortar 12-19): no PAUSE - a cut closes the stream, and the engine has already
+    written LATE tokens past the consumer's last; its slot holds every written token but the last.  collect_tail /
+    take_spill are the driver's (serve/qfn_engine.py): the closing request gets those tokens back."""
+    LATE = 2
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.collect, self.spill, self.cuts = False, None, []
+
+    def collect_tail(self, on=True):
+        self.collect = on
+
+    def take_spill(self):
+        spill, self.spill = self.spill, None
+        return spill
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        self.collect, self.spill = False, None
+        inner = super().generate(ids, max_new, sampling, cancel, embeddings)
+        n = 0
+        try:
+            for t in inner:
+                n += 1
+                yield t
+        finally:
+            if self.collect:
+                self.spill = [t for _, t in zip(range(self.LATE), inner)]
+                self.cuts.append((n, len(self.spill)))
+            self.collect = False
+
+
 class ServicePreempts(Env):
     def setUp(self):
         super().setUp()
@@ -658,6 +690,27 @@ class ServicePreempts(Env):
         self.assertEqual(self.svc.fifo.waiting(), 0)
         self.assertEqual(self.svc.fifo._yields, 0)
         self.assertEqual(self.svc.status["queued"], 0)
+
+    def test_a_cut_qfn_answer_resumes_past_the_tokens_the_engine_wrote(self):
+        # G4 pause (mortar 12-19, b10): the resumed prompt dropped the tokens QFN wrote past the cut, so it equalled
+        # the slot's held stream and the engine re-read from its turn checkpoint - the answer then differed
+        self.engine = TailEngine(self.tok, {"long": LONG, "short": SHORT}, delay_s=0.004)
+        self.svc.engine = self.engine
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            out = self.race()
+        self.assertEqual(out["long one"][0], LONG)                 # the tail is sent once, nothing repeated
+        self.assertEqual(out["short one"][0], SHORT)
+        calls = self.long_calls()
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertTrue(self.engine.cuts)
+        seen, late = self.engine.cuts[0]
+        self.assertGreater(late, 0)
+        written = len(calls[1][0]) - len(calls[0][0])
+        self.assertEqual(written, seen + late)                     # prompt + every token the engine wrote
+        self.assertIn(f"a low answer paused at {written} tokens", log.getvalue())
+        self.assertFalse(self.svc.fifo.locked())
+        self.assertEqual(self.svc.fifo._yields, 0)
 
     def test_a_low_ik2_answer_steps_aside_and_resumes_from_its_token(self):
         # P125l: saguaro-ik2's answer loop honours the STOP between tokens (solo ik2_main.cu:10968, the
