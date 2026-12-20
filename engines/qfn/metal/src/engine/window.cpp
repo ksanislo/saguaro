@@ -1613,22 +1613,18 @@ bool Window::stream_arena(std::string& err) {
     am.phys = (double) phys;
     am.working_set = (double) cx_->recommended_working_set();
     am.allocated = used;
-    {   // MU-1 (the P3 exit): the named overheads the records cannot carry - the malloc heap (refreshed with every report)
-        // and the Metal driver's own (the device, its queues, the compiled pipelines, the residency sets): measured
-        // once here, the footprint the records and the heap do not explain before the arena exists (D-007's driver
-        // delta at load; MEM-3 names it)
-        strata::mem_route::ledger();   // (the process Ledger exists)
+    {   // MU-1 (the P3 exit): the ledger against the footprint before the arena exists - a line for the reconcile's reader
         (void) mtl::ledger_route::settle();
         auto& L = strata::mem_route::ledger();
-        L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", strata::platform::mac_heap_footprint());
-        const saguaro::mem::Table t = L.table();
+        uint64_t heap = 0, other = 0;
+        (void) strata::platform::mac_host_footprint(&heap, &other);
+        L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", heap);
+        L.set_overhead(saguaro::mem::Where::unified, 0, "host_other", other);
         uint64_t booked = 0;
-        for (const auto& v : t.views) booked += v.backed + v.overheads;
-        const double foot = proc_mem().footprint;
-        const uint64_t driver = foot > (double) booked ? (uint64_t) (foot - (double) booked) : 0;
-        L.set_overhead(saguaro::mem::Where::unified, 0, "metal_driver", driver);
-        std::fprintf(stderr, "strata metal stream: the ledger books %.2f GB before the arena, the footprint is %.2f GB: "
-                             "%.2f GB named the Metal driver's\n", booked / 1e9, foot / 1e9, driver / 1e9);
+        for (const auto& v : L.table().views) booked += v.backed + v.overheads;
+        std::fprintf(stderr, "strata metal stream: the ledger books %.2f GB before the arena (host heap %.2f GB, other host "
+                             "regions %.2f GB), the footprint is %.2f GB\n", booked / 1e9, heap / 1e9, other / 1e9,
+                     proc_mem().footprint / 1e9);
     }
     const ProcMem pm0 = proc_mem();   // everything the process holds, not only the Metal buffers (the old 67% rule missed it)
     am.proc_footprint = pm0.footprint;
@@ -4194,21 +4190,41 @@ void window_step_facts(double* decode_s, double* prefill_s, uint64_t* stalls) {
     if (prefill_s) *prefill_s = (double) g_step_ns[1].load(std::memory_order_relaxed) / 1e9;
     if (stalls) *stalls = g_grow_stalls.load(std::memory_order_relaxed);
 }
-// MU-1 (the P3 exit): the ledger reconciled against phys_footprint now - the resident records settled, the heap's
-// overhead refreshed; `mem`: the INFO mem= value (owner@unified:bytes, the overheads beside the owners), `gap`: the
+// MU-1 (the P3 exit): the ledger reconciled against phys_footprint - on the reporter thread, never the serve thread.
+// The first cut ran it at the park tick: the resident records' mincore (the weights map and the arena, ~35 GB) and
+// the heap's region walk cost the serve loop ~20 ms a decode window (31.6 tok/s against the base's 46 - the live
+// acceptance of c0cdd93fd).  The reporter refreshes every 2 s on its own thread (settle and the walk are read-only:
+// a record's free takes the route's mutex before its munmap, so settle never probes freed memory); the park tick
+// prints the newest.  `mem`: the INFO mem= value (owner@unified:bytes, the overheads beside the owners), `gap`: the
 // footprint less the ledger, `line`: the Reconciler's log line when the gap is past its bound (empty otherwise).
-bool window_mem_report(std::string& mem, int64_t* gap, std::string& line) {
-    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+namespace {
+struct MemReport {
+    std::mutex mu;
+    std::string mem, line;
+    int64_t gap = 0;
+    bool have = false;
+    double ms = 0.0;
+    uint64_t seq = 0;   // the reports made so far (the park tick prints each new one)
+};
+MemReport& mem_report_slot() {
+    static MemReport* r = new MemReport;   // (leaked: the detached reporter may outlive every static's destructor)
+    return *r;
+}
+void mem_report_once() {
+    const auto t0 = std::chrono::steady_clock::now();
     (void) mtl::ledger_route::settle();
     auto& L = strata::mem_route::ledger();
-    L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", strata::platform::mac_heap_footprint());
+    uint64_t heap = 0, other = 0;
+    (void) strata::platform::mac_host_footprint(&heap, &other);
+    L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", heap);
+    L.set_overhead(saguaro::mem::Where::unified, 0, "host_other", other);
     std::map<std::string, uint64_t> rows;
     for (const auto& v : L.table().views) {
         for (const auto& o : v.owners)
             if (o.conv == saguaro::mem::kNoConv) rows[saguaro::mem::owner_name(o.owner)] += o.current;
         for (const auto& [name, bytes] : v.overhead_rows) rows[name] += bytes;
     }
-    mem.clear();
+    std::string mem;
     for (const auto& [name, bytes] : rows) {
         if (!mem.empty()) mem += ",";
         mem += name + "@unified:" + std::to_string(bytes);
@@ -4221,9 +4237,40 @@ bool window_mem_report(std::string& mem, int64_t* gap, std::string& line) {
     }
     const saguaro::mem::Reconciler rec(L);
     const saguaro::mem::ReconcileResult r = rec.reconcile(use);
-    if (gap) *gap = r.footprint_gap;
-    line = r.footprint_over_bound ? r.log_line : std::string();
-    return r.footprint_checked;
+    MemReport& out = mem_report_slot();
+    std::lock_guard<std::mutex> lk(out.mu);
+    out.mem = mem;
+    out.gap = r.footprint_gap;
+    out.line = r.footprint_over_bound ? r.log_line : std::string();
+    out.have = r.footprint_checked;
+    out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++out.seq;
+}
+}  // namespace
+bool window_mem_report(std::string& mem, int64_t* gap, std::string& line, uint64_t* seq) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    static std::once_flag started;
+    std::call_once(started, [] {
+        std::thread([] {
+            for (;;) {
+                mem_report_once();
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
+        }).detach();
+    });
+    MemReport& r = mem_report_slot();
+    std::lock_guard<std::mutex> lk(r.mu);
+    if (!r.have) return false;
+    mem = r.mem;
+    if (gap) *gap = r.gap;
+    if (seq) *seq = r.seq;
+    line = r.line;
+    if (!line.empty()) {
+        char b[64];
+        std::snprintf(b, sizeof b, " (the report took %.0f ms)", r.ms);
+        line += b;
+    }
+    return true;
 }
 // MU-2 (the P3 exit): the armed regrow's figures - the arena's given bytes and the room a regrow may take now
 uint64_t window_arena_given() {

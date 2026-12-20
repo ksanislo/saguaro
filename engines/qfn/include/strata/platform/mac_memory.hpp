@@ -153,14 +153,19 @@ inline bool mac_process_memory(MacProcessMemory& p) {
 #endif
 }
 
-/// The P3 exit's MU-1: the bytes this process's malloc heap charges to phys_footprint - every region the
-/// allocator tagged (VM_MEMORY_MALLOC .. VM_MEMORY_MALLOC_NANO), its dirty pages plus the ones in the compressor or
-/// swap.  The host side the Ledger has no record for (a conversation's captured turns, the conversation cache's
-/// blocks on macOS, the tokenizer, the session buffers); malloc's own size_in_use misses the free pages the heap
-/// still holds, which phys_footprint counts.  0 off macOS.
-inline uint64_t mac_heap_footprint() {
+/// The P3 exit's MU-1: what this process's host side charges to phys_footprint, by the kernel's region tags - the
+/// regions the Ledger's records do not own.  `heap`: every region the allocator tagged (VM_MEMORY_MALLOC ..
+/// VM_MEMORY_MALLOC_NANO: a conversation's captured turns, the conversation cache's blocks on macOS, the tokenizer,
+/// the session buffers); `other`: the rest of the tagged host regions (stacks, the images' __DATA, the dyld and
+/// libdispatch regions).  Each region: its dirty pages plus the ones in the compressor or swap, less the ones handed
+/// back as reusable (MADV_FREE_REUSABLE: phys_footprint drops them).  Not here: the untagged anonymous mappings and
+/// the IOAccelerator / IOKit / IOSurface regions - the Metal buffers and the engine's own mappings, which the
+/// Ledger's records book (the footprint tool's categories: the live reconcile of 12-20 matched IOAccelerator to the
+/// records within 4 MiB).  A region walk: hundreds of ms on a big process - never on the serve thread (window.cpp's
+/// reporter thread runs it).  false off macOS.
+inline bool mac_host_footprint(uint64_t* heap, uint64_t* other) {
+    uint64_t h = 0, o = 0;
 #if defined(__APPLE__)
-    uint64_t heap = 0;
     mach_vm_address_t a = 0;
     natural_t depth = 0;
     for (;;) {
@@ -174,13 +179,23 @@ inline uint64_t mac_heap_footprint() {
             ++depth;
             continue;
         }
-        if (info.user_tag >= VM_MEMORY_MALLOC && info.user_tag <= VM_MEMORY_MALLOC_NANO && info.user_tag != VM_MEMORY_ANALYSIS_TOOL)
-            heap += ((uint64_t) info.pages_dirtied + (uint64_t) info.pages_swapped_out) * (uint64_t) vm_page_size;
+        const unsigned tag = info.user_tag;
+        const uint64_t held = (uint64_t) info.pages_dirtied + (uint64_t) info.pages_swapped_out;
+        const uint64_t back = (uint64_t) info.pages_reusable;
+        const uint64_t bytes = (held > back ? held - back : 0) * (uint64_t) vm_page_size;
+        if (tag >= VM_MEMORY_MALLOC && tag <= VM_MEMORY_MALLOC_NANO && tag != VM_MEMORY_ANALYSIS_TOOL)
+            h += bytes;
+        else if (tag != 0 && tag != VM_MEMORY_IOKIT && tag != VM_MEMORY_IOSURFACE && tag != VM_MEMORY_IOACCELERATOR)
+            o += bytes;
         a += sz;
     }
-    return heap;
+    if (heap) *heap = h;
+    if (other) *other = o;
+    return true;
 #else
-    return 0;
+    if (heap) *heap = h;
+    if (other) *other = o;
+    return false;
 #endif
 }
 
