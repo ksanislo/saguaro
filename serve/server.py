@@ -7270,7 +7270,12 @@ class Service:
                             kept = None                               #  RESUME, but its PP line carries a reuse
                         if kept is None:                              #  field (progress_reuse) - and its 0 means
                             kept = getattr(self.engine, "progress_reuse", None)   #  the read was LOST, said as one
-                        if isinstance(kept, int) and 0 <= kept <= resume_note:
+                        if kept == 0 and t is None and getattr(self.engine, "batch", 0) and \
+                                not isinstance(getattr(self.engine, "progress_reuse", None), int):
+                            pass    # (G4 b10: a QFN slot read's figure lands with its BRA; until then the per-request
+                            #        0 stands - the line said "0 of 59,903 reused" for a read that reused 45,312:
+                            #        under --batch a 0 waits for the first token)
+                        elif isinstance(kept, int) and 0 <= kept <= resume_note:
                             print(f"[saguaro] priority: the {PRIORITY_NAMES[prio]} prompt read continued: "
                                   f"{kept:,} of {resume_note:,} tokens reused", flush=True)
                             resume_note = None
@@ -7379,6 +7384,8 @@ class Service:
                             pausing = True
                         else:
                             cut = True
+                            if hasattr(self.engine, "collect_tail"):
+                                self.engine.collect_tail()   # (QFN: the tokens it wrote past this one, below)
                             break
                     if slice_s > 0 and not pausing and not emb and not self.stopping and len(produced) < max_new \
                             and self.fifo.waiting() and time.monotonic() - t0 >= slice_s \
@@ -7391,6 +7398,8 @@ class Service:
                             pausing = True
                         else:
                             cut = True
+                            if hasattr(self.engine, "collect_tail"):
+                                self.engine.collect_tail()
                             break
                 if pausing:
                     done = getattr(self.engine, "last", None)
@@ -7402,6 +7411,33 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
+            tail = self.engine.take_spill() if cut and produced and hasattr(self.engine, "collect_tail") else None
+            if tail and not closed and act is None:
+                # G4 pause: a cut QFN answer's slot holds the prompt and every token but the last the engine WROTE -
+                # it wrote past the one this loop stopped at.  Those tokens are the answer's (sent as usual): with
+                # them the resumed prompt runs one token past the held stream and continues it; without them it
+                # equals the held stream, which the engine can only serve from its turn checkpoint, re-reading the
+                # written tokens - the resumed answer then differed from an uncut one (mortar 12-19, b10).
+                for t in tail:
+                    if len(produced) >= max_new:
+                        break
+                    produced.append(t)
+                    if soft_text is not None and (t == think_end or t in leaves):
+                        soft_text = None                # (closed by the model: no budget close after it)
+                    if guard is None:
+                        yield t
+                        continue
+                    got += 1
+                    act = guard.push(t, len(produced))
+                    if act is not None:
+                        break
+                    while sent < len(produced) - guard.hold:
+                        sent += 1
+                        yield produced[sent - 1]
+                if act is not None or len(produced) >= max_new or produced[-1] in self.stop_ids:
+                    cut = False                         # (it ended, or the guard acts: no resume from the cut)
+                    if claimed:
+                        self.fifo.unclaim_yield()
             if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
                 later = len(produced) - soft
                 canon = self._closed_as_rendered(ids, produced, think_end) if close == [think_end] else None

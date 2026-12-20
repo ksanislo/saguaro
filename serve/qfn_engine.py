@@ -2406,6 +2406,12 @@ class StrataEngine:
             tl.spill = None
         return spill
 
+    def collect_tail(self, on: bool = True) -> None:
+        """A cut answer resumes from what the slot holds: the request closing on this thread collects the tokens the
+        engine wrote past the consumer's last one (its BDONE wait, take_spill), so the next pass's prompt runs one
+        token past the slot's held stream and continues it, rather than equal it and re-read from a checkpoint."""
+        self._next_pass.collect = on
+
     def keep_slot_for_next(self, on: bool = True) -> None:
         """The pass this thread is closing has a next one: its slot waits for it (see slot_kept)."""
         self._next_pass.on = on
@@ -2647,8 +2653,8 @@ class StrataEngine:
         admission to its BQ, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
-        if BATCH_WRAP_SPILL:
-            self._next_pass.spill = None                # (a pass's spill is read right after it, never by a later one)
+        self._next_pass.spill = None                    # (a pass's spill is read right after it, never by a later one)
+        self._next_pass.collect = False
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.progress_new = self.progress_read_ms = self.read_done = None   # (per-request read stats, per request)
         born = self.gen                                 # the engine process this request is sent to
@@ -3027,7 +3033,10 @@ class StrataEngine:
             if rank != ranks.RANK_MIN:
                 self._last_rank_end = time.monotonic()
             # SAGUARO_BATCH_WRAP_SPILL: a next pass follows (a budget's wrap-up): collect what the engine ran past the stop
-            spill = [] if BATCH_WRAP_SPILL and getattr(self._next_pass, "on", False) else None
+            #  - or a cut answer's tail (collect_tail): the tokens past the consumer's last, for its resume
+            wrap = BATCH_WRAP_SPILL and getattr(self._next_pass, "on", False)
+            spill = [] if wrap or getattr(self._next_pass, "collect", False) else None
+            self._next_pass.collect = False
             try:
                 if phase == "admit" and (self.gen != born or not self.alive()):
                     phase = "none"                      # #1012: its engine is gone: nothing to stop or drain
@@ -3099,7 +3108,7 @@ class StrataEngine:
                         sync_s=10.0 if spill is not None and stream
                         else 2.0 if self.slot_keepread and phase == "queued" and cancel.is_set() else 0.0)
                     #  freed at its BDONE (or, queued: at its BRA 0)
-                    if spill is not None and stream:
+                    if wrap and stream:
                         print(f"[saguaro] wrap spill: waited {(time.monotonic() - t_wait) * 1000:.0f} ms for slot {slot}'s "
                               f"BDONE ({'none: background wait' if after is None else f'{len(after)} tokens'})", flush=True)
                         with self.slot_cv:              # the keep runs from the wait's end, not from before it
