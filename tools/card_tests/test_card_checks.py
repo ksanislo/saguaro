@@ -121,6 +121,16 @@ class Arguments(unittest.TestCase):
         self.assertEqual(tc["env"]["SAGUARO_IK2_LT_STORE"], A("scratch/out/lt-picks.txt"))
         self.assertEqual(tc["env"]["SAGUARO_HY4_SLOT_DIR"], A("scratch/out/sessions"))
 
+    def test_the_metal_expert_profile_save_moves_and_its_read_stays(self):
+        # the Mac's stock config (b10 G4): SAGUARO_METAL_EXPERT_PROFILE_SAVE refused every step; the profile it
+        # only READS stays where it is
+        cfg = {"exe": "build/qfn/saguaro-qfn",
+               "env": {"SAGUARO_METAL_EXPERT_PROFILE_SAVE": "var/models/Qwen4-35B-A3B/expert-profile.bin",
+                       "SAGUARO_METAL_EXPERT_PROFILE": "var/models/Qwen4-35B-A3B/expert-profile.bin"}}
+        tc = cardrun.test_config(cfg, Path("scratch/out"), 8091)
+        self.assertEqual(tc["env"]["SAGUARO_METAL_EXPERT_PROFILE_SAVE"], A("scratch/out/expert-profile.bin"))
+        self.assertEqual(tc["env"]["SAGUARO_METAL_EXPERT_PROFILE"], "var/models/Qwen4-35B-A3B/expert-profile.bin")
+
     def test_a_state_path_left_under_the_install_refuses_the_start(self):
         # the backstop (PLAN gate-read-stall item 5): a state path the rewrite set does not know, still
         # pointing under the install's var/ -> the copy refuses to start rather than let the engine write
@@ -334,6 +344,16 @@ class SaveRestoreParsing(unittest.TestCase):
         ev = save_restore.readback_evidence("", self.SERVE_QFN)
         self.assertIn("from disk", ev["read_line"])       # "reading ... back from disk" / "switched to ... from disk"
         self.assertIn("saved a 3,012-token conversation to disk", ev["save_line"])
+
+    def test_qfn_turn_save_line(self):
+        # the b10 G4 run's wording (mortar 12-19): a turn save, not the shutdown's "to disk"
+        ev = save_restore.readback_evidence("", "[saguaro] sessions: saved a 3,052-token conversation after its "
+                                                "turn (slot0): 238 MB appended (0.1 s, in the background)\n")
+        self.assertIn("saved a 3,052-token conversation after its turn", ev["save_line"])
+
+    def test_the_turns_ask_with_the_thinking_off(self):
+        # 48-token answers: with thinking on (Qwen4's default high) the reasoning took all 48, content ''
+        self.assertEqual(save_restore.NO_THINK, {"chat_template_kwargs": {"enable_thinking": False}})
 
     def test_no_read_back_line_fails(self):
         ev = save_restore.readback_evidence("mm3 sessions: folder /out/sessions: 0 saved conversation(s)\n", "")

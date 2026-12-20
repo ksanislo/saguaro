@@ -33,7 +33,13 @@
 # REQUIRE_LAYER=0 drops the "between layers" requirement (the rest stands): a --batch engine that reads prompts
 # INTO their slots (SAGUARO_SLOT_ADMIT, on by default since v1.3.6: "prompts are read into their slots") stops a
 # cut read at its next CHUNK end and keeps it there (SPEC LIFE-5) - that path has no layer pause, so with it the
-# between-layers check cannot pass (the script says so when it sees that line).
+# between-layers check cannot pass (the script says so when it sees that line).  SLOT READS (G4 on mortar's
+# Qwen4, b10): when the engine says that line at load and REQUIRE_LAYER / CUTS / CHUNK are not set, the run takes
+# that path's own shape - no between-layers requirement, one cut (a resumed slot read's progress lines are not the
+# read's position, so a second cut has nothing to wait on), the engine's own chunk ("prompt chunk auto: N") for the
+# cut window, and the engine's own figures for the keep: "its read was stopped at X of N tokens (keeps X read: G10)"
+# and the resumed request's "X of N prompt tokens served by the slot's state" / "N prompt tokens (X reused)" - the
+# legs of the old-school reader ("prompt N tokens = R reused + K read") are not printed there.
 # PASS: every cut resumed with M > 0, at least one cut landed between layers, the TTFT of a cut's normal
 # request was within FIRST_TOKEN_S, the reads summed to the prompt, and phase L's answer equals phase C's
 # (64 tokens, temperature 0 - an uninterrupted read's answer to the same prompt).  No benchmarks, nothing
@@ -50,10 +56,14 @@ while [ $# -gt 0 ]; do
 done
 case "$OUT" in ""|.|..) echo "--out wants a dedicated folder, not '$OUT'"; exit 1 ;; esac
 
-PYTHON=${PYTHON:-/opt/llm/saguaro/.venv/bin/python}
+# the tree's own .venv first (the Mac's install is not /opt/llm/saguaro), then the standard install's, then python3
+_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+PYTHON=${PYTHON:-$(for p in "$_ROOT/.venv/bin/python" /opt/llm/saguaro/.venv/bin/python; do [ -x "$p" ] && { echo "$p"; break; }; done)}
+PYTHON=${PYTHON:-python3}
 PORT=${PORT:-8092}
 CFG=${CFG:?the card model config JSON (the one the live server uses; it is only read)}
 TOKENS=${TOKENS:-60000}
+CUTS_SET=${CUTS:+1}; CHUNK_SET=${CHUNK:+1}; REQUIRE_LAYER_SET=${REQUIRE_LAYER:+1}
 CUTS=${CUTS:-2}                       # random cut moments; each is one short normal request
 FIRST_TOKEN_S=${FIRST_TOKEN_S:-1.0}   # the plan's bound: the cut normal request's first token within 1 s
 READ_TOL=${READ_TOL:-1024}            # tokens of slack in the "sum of reads = the prompt" check
@@ -137,6 +147,17 @@ print(json.load(urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/v1/model
 PY
 ) || fail "no model id on :$PORT"
 echo "model: $MODEL"
+SLOT_READS=0
+if grep -qF 'prompts are read into their slots' "$ELOG"; then   # (the engine's load line)
+    SLOT_READS=1
+    [ -n "$REQUIRE_LAYER_SET" ] || REQUIRE_LAYER=0
+    [ -n "$CUTS_SET" ] || CUTS=1
+    if [ -z "$CHUNK_SET" ]; then
+        c=$(grep -oE "prompt chunk auto: [0-9]+ tokens" "$ELOG" | tail -1 | grep -oE "[0-9]+")
+        [ -n "$c" ] && CHUNK=$c
+    fi
+    echo "slot reads (SAGUARO_SLOT_ADMIT): REQUIRE_LAYER=$REQUIRE_LAYER CUTS=$CUTS CHUNK=$CHUNK - a cut stops the read at its next chunk end"
+fi
 
 # ---- prompts: fresh random words, ~4 chars a token -----------------------------------------------------------
 prompt() { "$PYTHON" - "$1" "$2" <<'PY'
@@ -265,6 +286,26 @@ if [ "$(ecount "$MARK_EL" 'on a thread of its own')" -gt 0 ]; then
     echo "   batch lane: the read ran on its own thread (SAGUARO_PIPED_CONCURRENT) and the cuts paused it"
     echo "   there - the leg that silently ran reads to their end until P125m captured the pause on it"
 fi
+if [ "$SLOT_READS" = 1 ]; then
+    # the engine's own figures (the server's continue line can name a figure before the slot's BRA: see the header)
+    mapfile -t STOPS < <(engine_lines "$MARK_EL" | grep -oE "its read was stopped at [0-9]+ of $NTOK tokens" \
+        | awk '{print $6}')
+    mapfile -t SERVED < <(engine_lines "$MARK_EL" \
+        | grep -oE "takes the request: continue \(hint [0-9]+\), [0-9]+ of $NTOK prompt tokens served" | awk '{print $7}')
+    ADM=$(engine_lines "$MARK_EL" | grep -oE "admitted beside the decoding slots: $NTOK prompt tokens \([0-9]+ reused\)" \
+        | tail -1 | grep -oE "\([0-9]+" | tr -d '(')
+    echo "   engine: read stopped at ${STOPS[*]:-none}; resumes served ${SERVED[*]:-none}; the answering read reused ${ADM:-none}"
+    serve_lines "$MARK_L" | grep -oE "prompt read continued: [0-9,]+ of [0-9,]+ tokens reused" | sed 's/^/   server: /'
+    [ "${#STOPS[@]}" -ge "$CUTS" ] || fail "the engine said no 'its read was stopped at X of $NTOK' line per cut (${STOPS[*]:-none})"
+    [ "${#SERVED[@]}" -ge "${#STOPS[@]}" ] || fail "a stopped read had no resume served by its slot (${SERVED[*]:-none})"
+    for k in "${!STOPS[@]}"; do
+        [ "${STOPS[$k]}" -gt 0 ] || fail "a stopped read kept nothing (${STOPS[*]})"
+        [ "${SERVED[$k]}" = "${STOPS[$k]}" ] || fail "resume $((k + 1)) was served ${SERVED[$k]} tokens by its slot, the stop kept ${STOPS[$k]}: something was read twice or lost"
+    done
+    [ "${ADM:-0}" = "${STOPS[-1]}" ] || fail "the answering read reused ${ADM:-none}, the last stop kept ${STOPS[-1]}"
+    SUM_K=$NTOK; LAST_N=$NTOK
+    echo "   every stop kept what it read and its resume reused exactly that"
+else
 mapfile -t REUSED < <(serve_lines "$MARK_L" \
     | grep -oE "prompt read continued: [0-9,]+ of [0-9,]+ tokens reused" \
     | sed -E 's/^prompt read continued: ([0-9,]+) of .*$/\1/' | tr -d ',')
@@ -285,6 +326,7 @@ echo "   legs' reads sum: $SUM_K vs prompt $LAST_N; last leg: $LAST_R reused + $
 [ "$over" -le "$READ_TOL" ] || fail "the legs read $SUM_K tokens against a $LAST_N-token prompt: something was read twice"
 [ $(( LAST_R + LAST_K )) -eq "$LAST_N" ] || fail "the last leg does not end at reused + read = the prompt ($LAST_R + $LAST_K != $LAST_N)"
 echo "   reused per resume: ${REUSED[*]}"
+fi
 
 # ---- phase C: the SAME prompt, uninterrupted, on a fresh engine ----------------------------------------------
 # (an uninterrupted read's answer is the check: temperature 0, so the tokens must come out identical. The
@@ -309,7 +351,9 @@ grep -qE 'finish' "$DIR/resp_C.json" 2>/dev/null || fail "the control did not an
 cleanup
 "$PYTHON" - "$DIR/resp_L.json" "$DIR/resp_C.json" <<'PY' || fail "the interrupted read did not answer like the uninterrupted one"
 import json, sys
-ans = lambda f: json.load(open(f, encoding="utf-8"))["choices"][0]["message"]["content"]
+def ans(f):   # the reasoning too: a thinking model's 64 tokens are all reasoning (content null on both sides)
+    m = json.load(open(f, encoding="utf-8"))["choices"][0]["message"]
+    return (m.get("reasoning_content") or "") + "\x00" + (m.get("content") or "")
 a, b = ans(sys.argv[1]), ans(sys.argv[2])
 if a == b:
     print(f"answers identical ({len(a)} chars)")

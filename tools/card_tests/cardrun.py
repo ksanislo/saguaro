@@ -66,7 +66,10 @@ SLOT_ENV = {"hy4": "SAGUARO_HY4_SLOT_DIR", "minimax": "SAGUARO_MM3_SLOT_DIR", "i
 # "log".  What is left is the backstop: install_state_refusal refuses a copy that still points under the
 # install.
 STATE_ENV = ("SAGUARO_GLM_USAGE", "SAGUARO_GLM_CPU_CAL", "SAGUARO_HY4_Q4X_FILE", "SAGUARO_HY4_ROUTE_FILE",
-             "SAGUARO_HY4_DRAFT_FILE", "SAGUARO_HY4_HOT_FILE", "SAGUARO_IK2_DRAFT_FILE", "SAGUARO_IK2_LT_STORE")
+             "SAGUARO_HY4_DRAFT_FILE", "SAGUARO_HY4_HOT_FILE", "SAGUARO_IK2_DRAFT_FILE", "SAGUARO_IK2_LT_STORE",
+             "SAGUARO_METAL_EXPERT_PROFILE_SAVE")   # (the Mac's stock config: every G4 step refused on it, b10)
+# paths the engine only READS (the Metal expert profile it starts from): the backstop leaves them be
+READ_ENV = ("SAGUARO_METAL_EXPERT_PROFILE",)
 
 # the turn-end marker each family answers with (serve/server.py's stop lists): the text that must NOT
 # appear in an answer that ended naturally (end_marker.py).  hy4's carries the pack's tag (<｜hy_end:..｜>),
@@ -197,6 +200,8 @@ def install_state_refusal(tc: dict, live: dict, out_dir: Path) -> str:
             if why:
                 return why
     for k, v in (tc.get("env") or {}).items():
+        if k in READ_ENV:
+            continue
         why = check(f'the environment\'s {k}', v)
         if why:
             return why

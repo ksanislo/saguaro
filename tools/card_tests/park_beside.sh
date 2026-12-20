@@ -88,7 +88,8 @@ case "$ENGINE" in
     *)   echo "This test watches the off-thread conversation park (S8 for DeepSeek, S7 for MiniMax).";
          echo "The config $CFG_SRC runs a different engine, and that engine has no such path to measure yet";
          echo "- declining politely. Run it against a ds4 or mm3 config (park.sh is the test for the others).";
-         exit 1 ;;
+         echo "SKIP: not applicable to this engine (exit 77: a runner records SKIP, not FAIL)";
+         exit 77 ;;
 esac
 
 rm -rf "$WORK"; mkdir -p "$WORK"

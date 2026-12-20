@@ -204,7 +204,7 @@ HOSTS = {
                   "(tools/gate/g3.py's tolerance); against the previous release on the same box, clean stamped "
                   "builds only (PERF-8); reference row: docs/SPEEDS.md's M2 Max UD-IQ3_XXS figures (62.0 tok/s "
                   "lone, 64.5 total two at once, 619/635 tok/s 2K/8K read - v1.3.2, re-measure clean)",
-            "G4": "every step's exit code 0 (tools/gate/g4.py's rule)",
+            "G4": "every step's exit code 0, or 77 = SKIP for a step that does not apply (tools/gate/g4.py's rule)",
             "GM": "no refusal, no truncation, the impossible config rejected (VER-4); reconcile within 64 MiB "
                   "per card and 256 MiB host - the gate FAILS above on the Mac (P2's exit: Linux and the Mac "
                   "fail, only Windows warns)",
