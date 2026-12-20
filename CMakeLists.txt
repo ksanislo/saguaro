@@ -3351,6 +3351,8 @@ if(MAYA_BUILD_TESTS)
 endif()
 # NemoChonk (Mistral 5 Nano): the family's N0 libraries and their CPU tests
 add_subdirectory(models/nemochonk)
+# Muse Glimmer: the family's GL0.1 reference fixtures and their ctest
+add_subdirectory(models/glimmer)
 
 if(MAYA_BUILD_TESTS)
   # Model-level checks may be absent from source distributions.

@@ -1,0 +1,300 @@
+"""Muse Glimmer goldens: llama.cpp 3cf03257 on the CPU against our numpy reference (ref.py).
+
+  python3 tools/glimmer/goldens.py build [--src DIR] [--build DIR]   CPU-only llama.cpp + the driver
+  python3 tools/glimmer/goldens.py make  [--out DIR] [--tokens N]    tiny trunk + drafter -> tests/fixtures/glimmer
+  python3 tools/glimmer/goldens.py check --out DIR                   regenerate the tiny GGUFs, verify sha256,
+                                                                     re-check ref.py against the committed goldens,
+                                                                     write the 2-block slice + the full golden
+  python3 tools/glimmer/goldens.py slice --src A.gguf [B.gguf ...] --out S.gguf [--blocks N]
+  python3 tools/glimmer/goldens.py run --src DIR --build DIR --model S.gguf --out G.gld [--tokens N] [--ref]
+
+Golden records (GLD1, gld.py): "tokens"; "llama.<seam>" from llama.cpp's graph (logits (T, V) from the API,
+logits_head / logits_scaled / result_output from the head chain, every cb-named seam as (1, T, ...)); "ref.<name>"
+= ref.py's intermediates under the same seam names. The manifest pins the llama.cpp commit, the seeds, the tiny
+GGUF sha256s and the per-seam rel errors (rel = max|ref - llama| / max|llama|; bar 1e-5: every tiny weight is
+F32, so the only slack is llama.cpp's f32 accumulation order).
+
+The dflash drafter gets no golden math here: GL0.1 checks its GGUF loads and its context builds against the
+trunk (llama_ref --check-dflash); the drafter's forward reference comes with the spec-decode job. `run --ref`
+needs weights gguf.decode can read (F32/F16/BF16/Q8_0/MXFP4/I32) - a real Q4_K slice is llama-only until a
+Q4_K dequantizer lands.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+    from glimmer.goldens import main as _main
+    sys.exit(_main())
+
+import numpy as np
+
+from . import gld, gguf, ref, tiny
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "tests" / "fixtures" / "glimmer"
+LLAMA_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
+LLAMA_SRC = ROOT / "scratch" / "build-glimmer" / "_deps" / "maya_llamacpp-src"
+LLAMA_BUILD = ROOT / "scratch" / "llama-build"
+BARS = {"f32": 1e-5}
+THREADS = 1
+# every seam llama.cpp's graph names, in the order the golden lists them; "{}" = per layer, the RoPE seams
+# exist only on the local (is_swa) layers
+SEAMS = ["embd_norm", "attn_norm-{}", "attn_gate_proj-{}", "Qcur_normed-{}", "Kcur_normed-{}",
+         "Qcur_rope-{}", "Kcur_rope-{}", "attn_out-{}", "attn_gate_sig-{}", "attn_gated-{}",
+         "attn_o_proj-{}", "attn_post_norm-{}", "ffn_inp-{}", "ffn_norm-{}", "ffn_out-{}",
+         "ffn_post_norm-{}", "l_out-{}", "result_norm", "logits_head", "logits_scaled",
+         "result_output", "logits"]
+
+
+def llama_bin(build: pathlib.Path) -> pathlib.Path:
+    return build / "bin" / "llama_ref"
+
+
+def build(src: pathlib.Path, out: pathlib.Path) -> pathlib.Path:
+    """CPU-only llama.cpp (no GPU backends) and the driver; out/bin holds the libs and llama_ref."""
+    bin_ = out / "bin"
+    if not (bin_ / "libllama.so").exists():
+        subprocess.run(["cmake", "-S", str(src), "-B", str(out), "-G", "Ninja", "-DGGML_CUDA=OFF", "-DGGML_HIP=OFF",
+                        "-DGGML_VULKAN=OFF", "-DGGML_METAL=OFF", "-DLLAMA_CURL=OFF", "-DCMAKE_BUILD_TYPE=Release",
+                        "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_SERVER=OFF", "-DGGML_NATIVE=ON"], check=True)
+        subprocess.run(["ninja", "-C", str(out), "-j", "20", "llama"], check=True)
+    exe = llama_bin(out)
+    drv = pathlib.Path(__file__).with_name("llama_ref.cpp")
+    if not exe.exists() or exe.stat().st_mtime < drv.stat().st_mtime:
+        subprocess.run(["g++", "-O2", "-std=c++17", "-I", str(src / "include"), "-I", str(src / "ggml" / "include"),
+                        str(drv), "-o", str(exe), "-L", str(bin_), "-lllama", "-lggml", "-lggml-base",
+                        f"-Wl,-rpath,{bin_}"], check=True)
+    return exe
+
+
+def run_llama(exe, model, toks, out, ubatch=0, threads=THREADS) -> dict:
+    cmd = [str(exe), str(model), str(out), "--tokens", ",".join(map(str, toks)), "--threads", str(threads)]
+    if ubatch:
+        cmd += ["--ubatch", str(ubatch)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"llama_ref failed ({r.returncode}):\n{r.stderr[-4000:]}")
+    return gld.read(out)
+
+
+def check_dflash(exe, target, drafter, threads=THREADS) -> None:
+    """The drafter GGUF loads and its context builds against the trunk's (llama-context.cpp's ctx_other)."""
+    r = subprocess.run([str(exe), "--check-dflash", str(target), str(drafter), "--threads", str(threads)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"llama_ref --check-dflash failed ({r.returncode}):\n{r.stderr[-4000:]}")
+
+
+def canon_llama(raw: dict) -> dict:
+    """llama_ref's dump -> the golden seams: drop the (view)/(permuted) records, strip the leading sequence dim."""
+    out = {}
+    for name, a in raw.items():
+        if "(" in name:
+            continue
+        if a.ndim > 1 and a.shape[0] == 1:
+            a = a[0]
+        out[name] = a
+    return out
+
+
+def rel(a, b) -> float:
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    fin = np.isfinite(b)
+    if not np.array_equal(fin, np.isfinite(a)):
+        return float("inf")
+    if not fin.any():
+        return 0.0
+    return float(np.abs(a[fin] - b[fin]).max() / max(np.abs(b[fin]).max(), 1e-30))
+
+
+def compare(L: dict, R: dict, pattern: list) -> dict:
+    """seam -> rel error (max|ref - llama| / max|llama|); a missing seam is inf, the global layers have no RoPE."""
+    res = {}
+    for s in SEAMS:
+        names = [s.format(il) for il in range(len(pattern))] if "{}" in s else [s]
+        for name in names:
+            if "{}" in s and s.startswith(("Qcur_rope", "Kcur_rope")) \
+                    and not pattern[int(name.rsplit("-", 1)[1])]:
+                continue      # the NoPE (global) layers have no RoPE seam
+            if name not in L or name not in R:
+                res[name] = float("inf")
+                continue
+            a, b = L[name], R[name]
+            if a.shape != b.shape:
+                b = b.reshape(a.shape)          # the K seams collapse n_head_kv = 1 into head_dim
+            res[name] = rel(b, a)
+    return res
+
+
+def make(src: pathlib.Path, build_dir: pathlib.Path, out: pathlib.Path, n_tokens: int = 40) -> dict:
+    """llama.cpp twice on the tiny trunk (bit-equal), the drafter's context checked, the seams committed
+    (tiny-glimmer.llama.gld) and the manifest written to out."""
+    exe = build(src, build_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    work = ROOT / "scratch" / "glimmer"
+    work.mkdir(parents=True, exist_ok=True)
+    gg, df = work / "tiny-glimmer.gguf", work / "tiny-dflash.gguf"
+    tiny.write_glimmer(gg)
+    tiny.write_dflash(df)
+    toks = tiny.tokens(n_tokens)
+    raw1 = run_llama(exe, gg, toks, work / "llama-tiny-1.gld")
+    raw2 = run_llama(exe, gg, toks, work / "llama-tiny-2.gld")
+    if set(raw1) != set(raw2) or any(not np.array_equal(raw1[k], raw2[k]) for k in raw1):
+        raise RuntimeError("llama.cpp is not bit-reproducible on the tiny trunk")
+    check_dflash(exe, gg, df)
+    L = canon_llama(raw1)
+    m = ref.Model(gg)
+    res = compare(L, m.forward(toks), m.p["pattern"])
+    bad = {k: v for k, v in res.items() if v > BARS["f32"]}
+    if bad:
+        raise RuntimeError(f"llama.cpp and ref.py disagree past {BARS['f32']}: {bad}")
+    recs = {"tokens": np.asarray(toks, np.int32)}
+    recs.update({f"llama.{k}": v for k, v in L.items()})
+    gld.write(out / "tiny-glimmer.llama.gld", recs)
+    manifest = {"llama_cpp": LLAMA_COMMIT, "weight_seed": tiny.SEED, "token_seed": tiny.SEED + 1,
+                "tokens": toks, "gguf_sha256": {gg.name: tiny.sha256(gg), df.name: tiny.sha256(df)},
+                "bars": BARS, "dflash": "loader + context round-trip only (llama_ref --check-dflash)",
+                "golden": "tiny-glimmer.llama.gld", "model": gg.name,
+                "rel": res, "worst_rel": max(res.values())}
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
+    return manifest
+
+
+def check(out: pathlib.Path, fixtures: pathlib.Path = FIXTURES) -> int:
+    """The fixture dir the tests read: the tiny GGUFs (sha256 = the manifest's), a 2-block slice of the trunk,
+    and tiny-glimmer.full.gld = the committed llama.cpp seams + ref.py's intermediates, each seam within the bar."""
+    man = json.loads((fixtures / "manifest.json").read_text())
+    out.mkdir(parents=True, exist_ok=True)
+    bad = 0
+    for fn in man["gguf_sha256"]:
+        (tiny.write_glimmer if fn.startswith("tiny-glimmer") else tiny.write_dflash)(out / fn)
+        got = tiny.sha256(out / fn)
+        if got != man["gguf_sha256"][fn]:
+            print(f"{fn}: sha256 {got} != manifest {man['gguf_sha256'][fn]}", file=sys.stderr)
+            bad += 1
+    if bad:
+        return 1
+    slice_model([out / "tiny-glimmer.gguf"], out / "tiny-glimmer.slice.gguf", n_blocks=2)
+    G = gld.read(fixtures / man["golden"])
+    toks = [int(t) for t in G["tokens"]]
+    L = {k[6:]: v for k, v in G.items() if k.startswith("llama.")}
+    m = ref.Model(out / man["model"])
+    R = m.forward(toks)
+    worse = {k: v for k, v in compare(L, R, m.p["pattern"]).items() if v > BARS["f32"]}
+    if worse:
+        print(f"ref.py vs llama.cpp past {BARS['f32']}: {worse}", file=sys.stderr)
+        bad += 1
+    recs = {"tokens": G["tokens"]}
+    recs.update({f"llama.{k}": v for k, v in L.items()})
+    recs.update({f"ref.{k}": v for k, v in R.items()})
+    gld.write(out / "tiny-glimmer.full.gld", recs)
+    (out / "manifest.json").write_text((fixtures / "manifest.json").read_text())
+    return 1 if bad else 0
+
+
+# ---- real-weight slices
+def _open_shards(paths) -> tuple:
+    readers = [gguf.Reader(p) for p in paths]
+    where = {}
+    for r in readers:
+        for n in r.tensors:
+            where[n] = r
+    return readers[0], where
+
+
+def slice_model(src, out, n_blocks: int = 5) -> pathlib.Path:
+    """Blocks 0..n_blocks-1 (+ the embedding, head and norms) of a llama.cpp-named GGUF, shards allowed,
+    tensor bytes copied as they are."""
+    head, where = _open_shards(src)
+    a = "muse-glimmer"
+    n_all = head.value(f"{a}.block_count")
+    keep = list(range(n_blocks))
+    w = gguf.Writer(head.value("general.alignment", 32))
+    for k, (tn, v) in head.meta.items():
+        if k.startswith("split.") or k == "general.alignment":
+            continue
+        if k == f"{a}.block_count":
+            v = len(keep)
+        elif tn.startswith("array:") and isinstance(v, list) and len(v) == n_all:
+            v = [v[i] for i in keep]
+        w.add(k, v, tn)
+    remap = {old: new for new, old in enumerate(keep)}
+    for name, r in where.items():
+        t = r.tensors[name]
+        if name.startswith("blk."):
+            bid, rest = name[4:].split(".", 1)
+            if int(bid) not in remap:
+                continue
+            name = f"blk.{remap[int(bid)]}.{rest}"
+        w.add_tensor(name, t.shape, t.type_name, r.loader(t.name))
+    return w.write(out)
+
+
+def run(src: pathlib.Path, build_dir: pathlib.Path, model: pathlib.Path, out: pathlib.Path, n_tokens: int,
+        with_ref: bool, seed: int = 1) -> dict:
+    """One slice (or the tiny trunk) through llama.cpp; with with_ref, ref.py's seams and the per-seam rel
+    errors (--ref needs decodable weights: see the module docstring)."""
+    exe = build(src, build_dir)
+    r = gguf.Reader(model)
+    V = r.value("muse-glimmer.vocab_size") or len(r.value("tokenizer.ggml.tokens"))
+    toks = [int(t) for t in np.random.default_rng(seed).integers(0, V, n_tokens)]
+    L = canon_llama(run_llama(exe, model, toks, out.with_suffix(".llama.gld")))
+    del r
+    recs = {"tokens": np.asarray(toks, np.int32)}
+    recs.update({f"llama.{k}": v for k, v in L.items()})
+    res = {}
+    if with_ref:
+        m = ref.Model(model)
+        R = m.forward(toks)
+        res = compare(L, R, m.p["pattern"])
+        recs.update({f"ref.{k}": v for k, v in R.items()})
+    gld.write(out, recs)
+    return res
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for c in ("build", "make", "run"):
+        s = sub.add_parser(c)
+        s.add_argument("--src", type=pathlib.Path, default=LLAMA_SRC)
+        s.add_argument("--build", type=pathlib.Path, default=LLAMA_BUILD)
+    s = sub.choices["make"]
+    s.add_argument("--out", type=pathlib.Path, default=FIXTURES)
+    s.add_argument("--tokens", type=int, default=40)
+    s = sub.add_parser("check")
+    s.add_argument("--out", type=pathlib.Path, required=True)
+    s.add_argument("--fixtures", type=pathlib.Path, default=FIXTURES)
+    s = sub.add_parser("slice")
+    s.add_argument("--src", type=pathlib.Path, nargs="+", required=True)
+    s.add_argument("--out", type=pathlib.Path, required=True)
+    s.add_argument("--blocks", type=int, default=5)
+    s = sub.choices["run"]
+    s.add_argument("--model", type=pathlib.Path, required=True)
+    s.add_argument("--out", type=pathlib.Path, required=True)
+    s.add_argument("--tokens", type=int, default=512)
+    s.add_argument("--seed", type=int, default=1)
+    s.add_argument("--ref", action="store_true", help="also run ref.py and report llama.cpp vs ref per seam")
+    a = ap.parse_args(argv)
+    os.environ.setdefault("OMP_NUM_THREADS", str(THREADS))
+    if a.cmd == "build":
+        print(build(a.src, a.build))
+    elif a.cmd == "make":
+        man = make(a.src, a.build, a.out, a.tokens)
+        print(f"worst rel {man['worst_rel']:.3g} (bar {BARS['f32']})")
+    elif a.cmd == "check":
+        return check(a.out, a.fixtures)
+    elif a.cmd == "slice":
+        print(slice_model(a.src, a.out, a.blocks))
+    elif a.cmd == "run":
+        res = run(a.src, a.build, a.model, a.out, a.tokens, a.ref, a.seed)
+        for k, v in sorted(res.items()):
+            print(f"{k:28s} {v:.3g}")
+    return 0
