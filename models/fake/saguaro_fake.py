@@ -55,6 +55,18 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _prio_of(f: list[str]) -> int:
+    """A BGEN line's prio= key (P4, SAGUARO_PRIORITY_READS): 0-2, else -1 (none sent - the switch off)."""
+    for x in f[2:-1]:
+        if x.startswith("prio="):
+            try:
+                v = int(x[5:])
+            except ValueError:
+                return -1
+            return v if 0 <= v <= 2 else -1
+    return -1
+
+
 def _env_float(name: str, default: float) -> float:
     try:
         return float(os.environ.get(name, "") or default)
@@ -142,12 +154,13 @@ class SaguaroFake:
             return   # an unknown line is nothing the stand-in owes an answer (the driver sends none of these)
         max_new = int(f[1])
         ids = [int(x) for x in f[-1].split(",")]
+        prio = _prio_of(f)
         slot = self.place(ids)
         self.busy.add(slot)
         reuse = self.held_prefix(slot, ids)
         self.say(f"BPLACE {slot} {'continue' if reuse else 'new'} "
                  f"{'slot' if self.held.get(slot) else 'none'}")
-        self.request(slot, max_new, ids)
+        self.request(slot, max_new, ids, prio)
 
     def place(self, ids: list[int]) -> int:
         """The row this prompt is placed into (PLAN-p5-conv-identity item 5, D-003): the slot whose held prefix it
@@ -179,6 +192,18 @@ class SaguaroFake:
             n += 1
         return n
 
+    def take_high(self) -> str | None:
+        """P4 (SAGUARO_PRIORITY_READS): the queued high admission (prio=2) a low or normal read is cut for - the
+        engine's adm_find_cut.  Only the queue's head is looked at, as take_shorter."""
+        try:
+            head = self.lines.queue[0]
+        except IndexError:
+            return None
+        f = head.split()
+        if not f or f[0] != "BGEN" or _prio_of(f) != 2:
+            return None
+        return self.lines.get_nowait()
+
     def take_shorter(self, remaining: int) -> str | None:
         """The queued admission the engine's give-way would pull out (adm_find_short's rule: a shorter one, at
         most half of what this read has left) - None when nothing shorter waits.  Only the queue's head is looked
@@ -196,7 +221,7 @@ class SaguaroFake:
             return None
         return self.lines.get_nowait() if n * 2 <= remaining else None
 
-    def request(self, slot: int, max_new: int, ids: list[int]) -> None:
+    def request(self, slot: int, max_new: int, ids: list[int], prio: int = -1) -> None:
         reuse = self.held_prefix(slot, ids)
         fresh = len(ids) - reuse
         # a different conversation taking the slot lets the old one's hold go first (the slot keeps one
@@ -242,7 +267,21 @@ class SaguaroFake:
             ms = (time.time() - t0) * 1000.0
             self.say(f"BRP {slot} {reuse + got} {len(ids)} {ms:.0f} "
                      f"{got / max(ms, 1e-3) * 1000.0:.1f} new_read={got} read_ms={ms:.1f}")
-            shorter = self.take_shorter(fresh - got)
+            # (P4: a high read - prio=2 - never gives way; no prio= sent, the switch off: as before)
+            shorter = self.take_shorter(fresh - got) if prio != 2 else None
+            if shorter is None and 0 <= prio < 2 and got < fresh:
+                high = self.take_high()
+                if high is not None:
+                    # the engine's priority cut (adm_find_cut): the read stops at this chunk boundary keeping what it
+                    # read (G10) and answers BRA 0 yield kept=<n>; the high admission is placed and read while this
+                    # slot is still the read's, then the driver sends this prompt again and it goes on here
+                    at = reuse + got
+                    self.held[slot] = ids[:at]
+                    self.note(f"YIELDED {slot} {at}")
+                    self.say(f"BRA {slot} 0 yield kept={at}")
+                    self.serve(high)
+                    self.busy.discard(slot)
+                    return
             if shorter is not None:
                 self.note(f"PAUSED {slot} {reuse + got}")
                 self.serve(shorter)        # (the shorter admission, in full, within this one's pause)

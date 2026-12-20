@@ -133,6 +133,9 @@ struct AdmissionParseState {
     const int64_t& n_vocab;                               ///< the verifier's vocabulary (output.weight's rows): logit_bias's bound
     int& cvec_off_b;                                      ///< the slot running a cvec=0 request alone (-1: none) - adm_decide reserves it
     std::function<bool()> cvec_quiet;                     ///< the engine is quiet enough for a cvec=0 reservation (main()'s own closure)
+
+    // ---- P4 (SAGUARO_PRIORITY_READS): the queued admission's prio= level (adm_decide sets it; -1: none sent)
+    std::vector<int>& adm_queued_prio;
 };
 
 /// Whether the line waiting first yields the step: a pending lend / reclaim pre-empts, else a waiting BGEN/GEN
@@ -175,6 +178,9 @@ struct AdmReq {
     strata::turbo::Turbo turbo;
     int rank = strata::spec::kRankDefault;   // P5 item 4 (SCHED-4): the request's rank 0-9 (rank=N key;
                                              // absent = the default 5, outside 0-9 reads as the default)
+    // P4 (SAGUARO_PRIORITY_READS): the request's queue level, prio=0|1|2 (low, normal, high); -1 = none sent
+    // (the switch off: the read schedules exactly as before)
+    int prio = -1;
 };
 
 /// One BGEN/BGENI line parsed into its AdmReq (the moved adm_parse, verbatim modulo the state reads): the
@@ -222,6 +228,10 @@ bool adm_parse(const AdmissionParseState<Slot, Part>& st, const std::string& l, 
             const int v = std::atoi(val);   // windows' plan (window_plan: the SCHED-6 share, the SCHED-8 pause)
             r.rank = (v >= strata::spec::kRankMin && v <= strata::spec::kRankMax) ? v
                                                                                   : strata::spec::kRankDefault;
+        }
+        else if (key == "prio") {   // P4: the queue level for the read scheduling (adm_find_short / the cut)
+            const int v = std::atoi(val);
+            r.prio = (v >= 0 && v <= 2) ? v : -1;
         }
         else if (key == "turbo_drop" || key == "turbo_skip") strata::turbo::turbo_key(r.turbo, key, val);
         else if (key == "temperature") temperature = fv;
@@ -429,6 +439,7 @@ bool adm_decide(const AdmissionParseState<Slot, Part>& st, std::string& l) {
         st.adm_queued[(size_t) r.slot] = 1;
         st.adm_cancel[(size_t) r.slot] = 0;
         st.adm_queued_len[(size_t) r.slot] = (int64_t) r.ids.size();
+        st.adm_queued_prio[(size_t) r.slot] = r.prio;
         st.adm_queued_at[(size_t) r.slot] = std::chrono::steady_clock::now();
     }
     strata::platform::protocol_printf("BQ %d %d\n", r.slot, direct ? 1 : 0);

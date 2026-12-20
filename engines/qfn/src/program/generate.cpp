@@ -20533,6 +20533,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // wait before the read starts stays in BRA's wait_ms).  The slot is the first field: that is its rid.
         std::vector<char> adm_queued(bs.size(), 0), adm_cancel(bs.size(), 0), adm_paused(bs.size(), 0);
         std::vector<int64_t> adm_queued_len(bs.size(), 0);   // its prompt's length (the shorter-first test)
+        std::vector<int> adm_queued_prio(bs.size(), -1);     // P4: its prio= level (-1: none sent - the switch off)
         std::vector<Clock::time_point> adm_queued_at(bs.size());
         int adm_reading = -1;               // the slot whose prompt is being read
         std::vector<std::atomic<bool>*> adm_stop_of(bs.size(), nullptr);   // SAGUARO_SLOT_ADMIT_MULTI: a slot's queued read
@@ -20697,6 +20698,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             pf_parts, stage_covers, lend_want,
             parse_i64_list,
             n_vocab, cvec_off_b, cvec_quiet,
+            adm_queued_prio,
         };
         auto stage_prefill = [&](size_t k) -> strata::prefill::Prefill& { return k == 0 ? sp : stages[k - 1]->sp; };
         auto stage_ss = [&](size_t k) -> strata::core::SessionState& { return k == 0 ? ss : stages[k - 1]->ss; };
@@ -21077,9 +21079,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::vector<char> adm_mtp_ready(bs.size(), 0);   // --batch-mtp: the slot drafter's prompt pass reserved
         std::atomic<int64_t> adm_at{0};                  // where the read in flight stands (its shorter-first test)
         std::string adm_short;                           // a shorter admission taken out of line to go first
-        // (in_mu held) a queued admission at most half as long as what the read in flight has left: it goes first
-        auto adm_find_short = [&](int64_t left) -> bool {
-            if (!adm_short.empty()) return false;
+        // (in_mu held) a queued admission at most half as long as what the read in flight has left: it goes first.
+        // P4 (SAGUARO_PRIORITY_READS): a high read (prio=2) never gives way.
+        auto adm_find_short = [&](int64_t left, int prio) -> bool {
+            if (!adm_short.empty() || prio == 2) return false;
             for (auto it = in_lines.begin(); it != in_lines.end() && !it->empty() && (*it)[0] == '\x01'; ++it) {
                 const int s = (int) std::strtol(it->c_str() + 6, nullptr, 10);   // "\x01BGEN <slot>"
                 if (s < 0 || s >= (int) bs.size() || adm_cancel[(size_t) s]) continue;
@@ -21088,6 +21091,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                     in_lines.erase(it);
                     return true;
                 }
+            }
+            return false;
+        };
+        // (in_mu held) P4 (SAGUARO_PRIORITY_READS): a high admission (prio=2) queued while a low or normal read is in
+        // flight - that read is cut at its next chunk boundary and keeps what it read (G10), BRA 0 yield kept=<n>,
+        // the driver sends it again and the placement routes it back to its slot; the high one is read meanwhile.
+        // A read that carries no prio= (the switch off) is never cut.
+        auto adm_find_cut = [&](int prio) -> bool {
+            if (prio < 0 || prio >= 2) return false;
+            for (auto it = in_lines.begin(); it != in_lines.end() && !it->empty() && (*it)[0] == '\x01'; ++it) {
+                const int s = (int) std::strtol(it->c_str() + 6, nullptr, 10);   // "\x01BGEN <slot>"
+                if (s >= 0 && s < (int) bs.size() && !adm_cancel[(size_t) s] && adm_queued_prio[(size_t) s] == 2) return true;
             }
             return false;
         };
@@ -21738,6 +21753,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const int b = j.r.slot;
             BSlot& sl = bs[(size_t) b];
             const int64_t n = j.n;
+            bool prio_cut = false;   // P4: this read's stop is adm_find_cut's (its BRA 0 says yield, not cancel)
             const strata::serve::ShareScope share_scope([&](bool on) { strata::serve::read_share_set(admission_parse_state, on); }, strata::serve::read_share_now(admission_parse_state));
             auto end_slot = [&] {   // nothing of it is kept
                 sl.reading = false;
@@ -21773,7 +21789,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::fprintf(stderr, "saguaro batch: slot %d: %s at %lld of %lld tokens (%.0f ms read)%s\n", b, how,
                              (long long) j.at, (long long) j.n, j.read_ms,
                              kept > 0 ? (" (keeps " + std::to_string(kept) + " read: G10)").c_str() : "");
-                strata::platform::protocol_printf("BRA %d 0 cancel%s\n", b, bra_kept(kept).c_str());
+                strata::platform::protocol_printf("BRA %d 0 %s%s\n", b, prio_cut ? "yield" : "cancel", bra_kept(kept).c_str());
                 return AdmEnd::done;
             };
             if (adm_cancel[(size_t) b]) {   // BSTOP while it waited paused
@@ -22030,7 +22046,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                         return done.load(std::memory_order_acquire) || in_lines.size() != seen;
                     });
                 strata::serve::adm_lines(admission_parse_state);
-                if (!give_way.load() && adm_find_short(n - 1 - adm_at.load())) give_way.store(true);
+                if (!give_way.load() && adm_find_short(n - 1 - adm_at.load(), j.r.prio)) give_way.store(true);
+                if (!give_way.load() && !adm_stop.load() && n - 1 - adm_at.load() > 0 && adm_find_cut(j.r.prio)) {
+                    prio_cut = true;
+                    adm_stop.store(true, std::memory_order_release);
+                }
                 seen = in_lines.size();
             }
             reader.join();
@@ -22099,7 +22119,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::fprintf(stderr, "saguaro batch: slot %d: its admission was cancelled during the read (%.0f ms)%s\n",
                                  b, j.read_ms,
                                  kept > 0 ? (" (keeps " + std::to_string(kept) + " read: G10)").c_str() : "");
-                    strata::platform::protocol_printf("BRA %d 0 cancel%s\n", b, bra_kept(kept).c_str());
+                    strata::platform::protocol_printf("BRA %d 0 %s%s\n", b, prio_cut ? "yield" : "cancel", bra_kept(kept).c_str());
                     return AdmEnd::done;
                 }
                 end_slot();

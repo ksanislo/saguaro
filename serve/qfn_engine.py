@@ -2659,12 +2659,15 @@ class StrataEngine:
                             # ROOM_IDLE_REFUSALS_MAX the need is past everything this engine can ever free: the
                             # request ends with the numbers instead of waiting for ever - the int-14a hang)
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        cut_epoch = None    # P4: the engine cut this read for a high one (BRA 0 yield): the waiters then go first
         try:
             while True:   # every request goes to a slot (BGEN) from its first token (PLAN-solo-mode-flag): an
                           # admission a slot could not hold waits for room and tries a slot again (PLAN-solo-loop-removal
                           # step 4: the main context's solo leg is gone with the engine's decode loop)
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt), rank=rank, prio=prio)
+                    ok = yield from self._take_control(cancel, len(prompt), after_epoch=cut_epoch, rank=rank,
+                                                       prio=prio)
+                    cut_epoch = None
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -2742,7 +2745,13 @@ class StrataEngine:
                     # in _control's BPLACE branch over what this request stashes below; the reused figure rides the
                     # lines that report the read (RESUME, BRA's reused=, BDONE) - the driver's G10 booking of it is
                     # gone with the routing that needed it.
-                    head = f"BGENI {left}{keys} {embeddings}" if embeddings else f"BGEN {left}{keys}"
+                    # P4 (SAGUARO_PRIORITY_READS): the request's queue level rides the line as prio=<0|1|2> - the
+                    # engine's read scheduling cuts a low or normal read for a queued high one (BRA 0 yield, below)
+                    # and never gives a high read's turn away.  Off: no key, the line exactly as before.  Past
+                    # YIELDS_MAX cuts the level is not sent again (the read is not cut once more).
+                    pk = (f" prio={prio if prio is not None else PRIO_NORMAL}"
+                          if priority_reads_on() and yields < self.YIELDS_MAX else "")
+                    head = f"BGENI {left}{keys}{pk} {embeddings}" if embeddings else f"BGEN {left}{keys}{pk}"
                     live = {"slot": None, "request_id": getattr(cancel, "_strata_request_id", None),
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": time.time(), "first_token": None}
@@ -2874,6 +2883,19 @@ class StrataEngine:
                             room_since = room_since or time.monotonic()
                             yield from self._leave_slot(gone, adm["why"], cancel, left,
                                                               room_tries, room_since, len(prompt), room_idle)
+                        elif adm.get("why") == "yield" and not cancel.is_set():
+                            # P4: the engine cut this read at a chunk boundary for a queued high request (prio=); it
+                            # kept its part in the slot (kept=<n>).  It goes again: the placement routes the same
+                            # prompt back to that slot and the read goes on there, nothing re-read.
+                            gone, slot, gen0, again = slot, None, None, True
+                            self.slot_held[gone] = list(prompt[:adm.get("kept", 0)])
+                            self.slot_live[gone] = None
+                            yields += 1
+                            with self.slot_cv:
+                                self.slot_busy[gone] = False
+                                self.slot_claims.discard(gone)
+                                cut_epoch = self.ctl_epoch
+                                self.slot_cv.notify_all()
                         elif adm.get("kept"):
                             # G10: the stopped read kept its part in this slot (`BRA 0 cancel kept=<n>`): book it as
                             # what the slot holds, so this prompt's next BGEN is routed back and continues the read.
