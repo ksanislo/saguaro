@@ -1,183 +1,132 @@
 VERDICT: MERGE-WITH-NITS
 
-# REVIEW-RESULT - p3-delete-solo-session
+# REVIEW-RESULT - slot-cvec-honour
 
-Reviewed `git diff e4bfb933b6ebcb28fc51a88721599975aa987e8b..HEAD` (commits a1e5c040e6 code, 18e4b1c78b report)
-against PLAN-p3-delete-solo-session.md and REPORT-p3-delete-solo-session.md. Read-only review; this file is the
-only write. CPU only: the two test modules the plan names were run (below); no GPU, no engine, no card.
+Reviewed `git diff d3b29a37757aabd352f3055632df4944c77fadc3..HEAD` (dd0a1d38c the code: engines/qfn/src/program/generate.cpp
++109/-37, serve/test_lone_in_main.py +37/-5, serve/test_slot_cvec.py +86 new; 88a4a97fa the report) against
+PLAN-slot-cvec-honour.md and REPORT-slot-cvec-honour.md, and against the binding ground the plan names: ref/takeover-review.md
+F1 (a request's cvec=0 silently ignored in batch slots). Read-only review; this file is the only write.
 
-Rules checked: LIFE-I2, SCHED-1, SCHED-2 (the plan's rules; arch-next/SPEC-saguaro.md is not in this worktree, so
-the ids are taken as the PLAN and REPORT name them). The change also touches D-001 and CTX-1 (the solo path's
-memory refusals), which the REPORT checks under "Rules checked".
-
-## Verdict reasoning
-
-No correctness bug found on a live path. Every numbered plan item is done. The plan-named tests pass. What keeps
-this from a bare MERGE is a set of nits and one disclosed behaviour change (F1 below) that the manager should see
-before the pre-merge card batch. The GPU speed checks the plan names are card runs the plan itself schedules for
-"Card batch 2 ... before this merges into int-p3e" (the plan header: "CPU only"); the REPORT lists them under
-"Card checks owed" with exact commands. They are the manager's, not this branch's.
+I ran, CPU only (CUDA_VISIBLE_DEVICES empty, one at a time, logs under scratch/): serve.test_slot_cvec 2/2 OK
+(scratch/ not needed - direct run); serve.test_lone_in_main 14/14 OK; the two documented suite load flakes standalone
+(test_load_crash 18/18 OK, test_starting 24/24 OK); qfn ctest twice on the CPU build (run 1: the base pair + a
+turn_save_test flake that passes standalone in 4 re-runs and in run 2; run 2: exactly the base pair - 174 registered,
+168 passed, 4 skips; logs scratch/review-qfn-ctest.log, scratch/review-qfn-ctest2.log); the plan's CUDA sm_75 build
+(tools/build.py scratch/build-t4 --nvcc /usr/local/cuda-13.1/bin/nvcc, generate.cpp touched first so it recompiled:
+rc 0, the one generate.cpp warning the pre-existing -Waddress at :20035 outside every hunk, the rest in .cu files the
+diff does not touch; scratch/review-build-t4.log, build-engine.log); and the plan's HIP syntax check with its exact
+command (rc 0, 91/91 clean for gfx1201; scratch/review-hip-check.log). The serve suite's 135-module run I verified
+from the coder's results (scratch/suite-results.txt: 135 modules, 2417 tests, the 2 fails are the documented
+post-SIGINT shutdown-timeout pair, both green standalone in my re-run) rather than re-running all 135.
 
 ## Findings by severity
 
-### F1 (minor, behaviour change - disclosed; no live config exercises it): a request's `cvec=0` is now ignored
-With a control vector loaded (`--control-vector-scaled`), the old engine sent every request the old way (main
-context), where `want_cvec` (engines/qfn/src/program/generate.cpp:27417) honoured a request's `cvec=0`. Now every
-request is a slot's, and the slot parse (adm_parse, engines/qfn/src/program/generate.cpp:22283-22326) has no `cvec`
-key - the slot always reads with the loaded vector (sl.cvec = cvec_cached, e.g. generate.cpp:22853, 23230, 24335).
-So a client asking for the exact answer (`experimental_speed_projection: false`, serve/qfn_engine.py:2136-2140)
-gets the projected one, silently, per request. The engine says so once at start (generate.cpp:16712-16714: "the
-control vector stays on for the slots' requests (a request's cvec=0 is read on a GEN 1 measurement line only)") and
-the REPORT discloses it. No config under configs/ loads a control vector (grep: no `control-vector` hit), and the
-key rides only an explicit client sampling flag, so this is experimental and unreachable on the live set today. The
-plan's item 1 ("delete ... the non-direct admission") forces the change; it is not a required-item gap. Suggestion
-for the manager: answer a `cvec=0` BGEN with the slots' refusal the way `logit_bias` is (generate.cpp:26643-26644),
-or leave the start-up warning as the only signal.
+### No major finding. The fix is correct on every path I could check on CPU.
 
-### F2 (minor, dead code left, recorded): the SAGUARO_SLOT_TAKEOVER machinery is inert
-The old way's admission was the only one that queued a takeover job; that caller is gone, so the machinery is dead
-but kept: takeover_queue_cap (generate.cpp:17753, `[[maybe_unused]]`), takeover_save (generate.cpp:21496,
-`[[maybe_unused]]`), slot_pregrow_start (generate.cpp:28727, `[[maybe_unused]]`), and takeover_tick still runs on
-the loop's quiet paths (generate.cpp:26438, 26526, 31164). Nothing enqueues (no `takeover_queue.push_back` remains)
-and the only BADM lines are inside takeover_land (2 in the file, both inside it - verified), so it cannot fire. The
-REPORT defers it to "its own unit" (~100 lines). It is not in the plan's item-1 deletion list ("the rewrite, the
-non-direct admission, solo_vram_fit and the solo request path's memory ERRs"), so this is not a required-item gap -
-flagged so the manager decides whether that unit must land before the merge into int-p3e.
+- **Feature OFF is byte-identical.** The parse normalizes at the key (engines/qfn/src/program/generate.cpp:22015: no
+  loaded vector -> every request reads as on, as the main path's want_cvec does at :27148), the reservation branch
+  requires `cvec().loaded()` (:22193), the fast-lane exclusion requires it too (:23972), and `cvec_off_b` is only ever
+  set inside that branch - so without a vector it stays -1 forever, `cvec_release` is a no-op (:17440-17444: returns
+  unless `b == cvec_off_b`), and the `cvec_off_b < 0` terms added to the queued flags (:25232, :25265) are always
+  true. `sl.cvec = r.cvec` (:22586, :22967, :24081) equals the old `cvec_cached` without a vector: cvec_cached is
+  init-true (:13778) and cannot go false without a vector (its main-path writers take want_cvec, normalized at
+  :27148; the save-side writers :26769/:27758/:27907 carry copies of slot states that were all true). The deleted
+  start-up note only printed under a loaded vector, so its removal changes nothing feature-off.
+- **The exclusivity holds.** The reservation arms only on a quiet engine (cvec_quiet :21881-21889: no slot decoding,
+  reading, queued or paused, no admission run, held read, prompt read, or window in flight) and while armed every
+  other request is refused, never run: BGEN/BGENI at adm_decide (BQ 0, :22193-22200) and on the control lines
+  (:26365-26370), GEN/GENI (:26375-26379), the fast lane (:23972), the queued multi-read pieces (:25232, :25265).
+  I checked the paths that could run a forward beside it and none does: the adaptive tier is expert-cache memcpy
+  (adapt_tick :16305, xcache_verify :18320), the kv-verify tick only fingerprints K/V arrays (:25766-25791), park and
+  turn saves are copies (persist_slot :21322-21394), and a lane read or any decoding slot sets `active`, which
+  cvec_quiet excludes. The flag goes off at the reserved read (:23722, before the reader thread, after a device
+  sync - cvec.cu:148-153) and back on at every ending: slot_end (:19683, whose callers are all pump/line-loop code -
+  :19744, :20039, :20066, :20324, :20334, :20385, :20494, :20511, :20801), the read's early-cancel (:23361),
+  cancel-during-read after drain+sync (:23817), the read failure before the BRE (:23847), and take()'s cancelled and
+  refused admissions (:25215, :25223). The only endings that skip the release are the fatal ones, and every fatal
+  return ends the engine (adm_run's callers `return 1` at :26228, :26418).
+- **Locks and threads.** cvec_set_enabled takes no lock (src/kernels/cuda/cvec.cu:143-156: device sync + memcpy
+  only), so the take() releases that run under in_mu (the lock_guard at :25258-25268 scopes the take(l) calls at
+  :25267 and :25215/:25223 inside adm_run) hold no lock they do not already hold - no nested acquire. Every
+  `cvec_off_b` read and write is on the line-loop thread (adm_decide, take, adm_read, slot_end - all reached from
+  the one control loop); the reader thread only reads the device-side flag through cvec_enabled()/the kernels. The
+  reader-thread notify idiom ({lock_guard on in_mu; empty} then notify) is untouched.
+- **The refusals fit the driver.** "ERR BGEN: ..." rides the existing #1994 path (serve/qfn_engine.py:2746-2766:
+  wait for a slot, resend, GpuBusy after BGEN_REFUSALS_MAX) - the report's decision 4 discloses the --batch>1
+  GpuBusy window, and the --batch 1 room wait (qfn_engine.py:2649-2668, slot_busy via BPLACE) is as described.
+  GEN is never sent by the driver (pinned: serve/test_lone_in_main.py:363 assertNotIn '"GEN 1"'), the tools that
+  send it read the ERR.
+- **The cache is keyed on the request's own state.** sl.cvec records what the read ran with (:22586, :22967,
+  :24081), the saves carry it (persist_slot's ParkFrom uses sl.cvec, :21344, :21388-21390), and every lookup
+  compares against the request's r.cvec, not the global (:22703, :22735, :22742-22746, :23104, :23153, :23224,
+  :23992) - a steered conversation is no source for an exact request, nor the reverse. The main path's own
+  want_cvec/cvec_cached comparisons (:27242-27968) are untouched.
+- **The generated-file rule does not engage.** serve/qfn_engine.py is not in the diff and is this tree's source per
+  its own docstring (serve/qfn_engine.py:4 "This file is the source: edit it directly"); engines/qfn/serve/ and
+  tools/saguaro/extract_qfn_engine.py do not exist (ls checked). The server key the fix rides has always been
+  there: projection_key at serve/qfn_engine.py:2099-2103, verified in the source and now pinned end to end
+  (serve/test_lone_in_main.py:331-349).
+- **No test weakened.** The refusal fixture gains a row and an expected ERR, keeping every prior expectation
+  (serve/test_lone_in_main.py:375-401); the fake's key logging emits the identical note for keyless requests
+  (:71-74, `sent()` normalizes whitespace); the parse test host-compiles and runs the actual adm_parse line
+  extracted from the source (serve/test_slot_cvec.py:34-38), and the source pin asserts the note is gone and the
+  toggle/reservation/release are in (:76-84). No refused-turned-failing test, no loosened assertion.
+- **No paths outside the repo, no secrets** in the diff; plain commit messages, no attribution lines (git log
+  checked on both commits).
 
-### F3 (nit, stale comments describing deleted machinery)
-- generate.cpp:22361 - conv_place's comment still names "the old way's GEN rewrite".
-- generate.cpp:26571-26572 - "BGEN <slot> <max_new> ... reads the request's prompt and first token as a GEN 1, then
-  continues it in that slot" describes the deleted rewrite.
-- generate.cpp:16826-16829 - the layer_pause INFO comment still says "an old-school batch admission".
-- generate.cpp:19619, 21492, 21504, 21531, 23349 - comments still cite copy_to_slot (the deleted lambda).
-- serve/test_line_pause.py:18-21 - the module docstring still promises "the solo path's #481 silence allowance waits
-  for the BRESUME" and "the #481 watchdog still ends an engine that goes quiet WITHOUT paused"; those two tests went
-  with the GEN path (the client-deadline test remains).
-None changes behaviour; they read as if deleted paths still exist.
+### Nits
 
-### F4 (nit, log wording under the serial setup)
-adm_run's summary prints "read beside the slots" (generate.cpp:25542, and 25524 for the queued case) even when
-adm_serial != nullptr - where no window runs beside the read and the decoding slots wait for it (the report's own
-description). Cosmetic; the load line (generate.cpp:16744-16746) names the serial reason correctly.
-
-### F5 (nit, vestigial parse)
-serve/qfn_engine.py:1310 still sets self.slot_admit from INFO, but nothing reads it any more (the driver keys off
-the BQ line, qfn_engine.py:2841). Harmless; a candidate for the same clean-up as F2.
-
-### F6 (nit, report precision)
-- The REPORT's kept-GEN list names tools/qfn/speed.py's GEN n>1 as "already refused before this branch" but not
-  tools/qfn/kl.py's `--greedy N` arm (tools/qfn/kl.py:330 sends `GEN N`, refused the same pre-existing way for N>1;
-  default 0, arm off). Same pre-existing breakage, untouched by this branch; worth a line in the list.
-- "main_vram_fit ... backs only a GEN 1 measurement read" is true under --serve, but main_vram_fit also backs the
-  SAVE/RESTORE fit (generate.cpp:26979) and the parked-conversation restore fit (generate.cpp:27971) - both dead
-  under serve (SAVE/RESTORE refused with --batch, generate.cpp:26743; the parked restore is on the GEN-only main
-  path). Substantively correct; noted for completeness.
-
-### F7 (nit, style)
-adm_run's picture wait tests the line with `first.find("BGENI ") != npos` (generate.cpp:25342) where the queued
-test beside it uses the prefix form `first.rfind("BGENI ", 0) != 0` (generate.cpp:25483, 25516). Functionally
-equivalent for a BGEN/BGENI line (a text line cannot contain "BGENI " in its keys/ids), but the prefix form is the
-stricter, consistent one.
-
-## The two engines/qfn CPU ctest failures are not this branch's
-
-The REPORT flags pool_tasks_test (timeout) and pool_cores_test as failing and asks the review to check the base.
-Both depend only on strata_kernels_cpu (engines/qfn/CMakeLists.txt:2731-2734, 3464-3466), built from
-src/kernels/cpu/{expert,pool,expert_layout,q2_avx2,hadamard}.cpp (CMakeLists.txt:2527-2528). This diff touches none
-of those files - its only engines/qfn changes are include/strata/program/batch_read.hpp, src/program/generate.cpp
-and tests/program/batch_read_test.cpp (git diff --stat over engines/qfn/src/kernels/ and the kernels include dir is
-empty). There is no build-input overlap, so these failures cannot have been introduced here; they are pre-existing /
-environmental (pool timing and core-pinning tests on a shared host). A base-tree run is not possible inside this
-worktree's constraints; the non-overlap is decisive.
-
-## Checks that passed (with file:line)
-
-- Generated file: serve/qfn_engine.py is the source in this tree - its own docstring (serve/qfn_engine.py:1-3) says
-  "This file is the source: edit it directly". engines/qfn/serve/ and tools/saguaro/extract_qfn_engine.py do not
-  exist here (git ls-files; the earlier REPORT-int-14d.md:164-165, REPORT-int-p3a.md:149 records confirm the
-  generator rule never engages on this tree). No generated file was hand-edited outside its source.
-- No paths outside the repo, no secrets in the diff (scan of added lines for /data, /tmp, /opt, /home, C:\,
-  password/secret/token/key: none; the test harness's temp files go under scratch/ via tools/engine_lines.py:53-55;
-  the "/tmp/pictures" argument in serve/test_lone_in_main.py is pre-existing fake-engine code, not written by the
-  diff and not a filesystem path the diff creates).
-- Locks (no nested acquire of a non-reentrant lock): the new serial drain (generate.cpp:23661, pipe_drain) runs
-  without in_mu held; the picture_serial wait (generate.cpp:25343-25349) uses the established lock_guard(in_mu) +
-  adm_lines() then pump() outside the lock; the reader-thread completion notify (generate.cpp:23993-23995) uses the
-  file's existing empty-lock idiom. in_mu is std::mutex (non-reentrant) and is never taken twice on one path.
-- Threads / stdout interleaving: the new warnings go to stderr (generate.cpp:16709-16711, 16712-16714, 4661-4665);
-  protocol stdout lines are extended consistently (the INFO batch word now always carries " slot_admit=1
-  slot_keepread=1" when batch > 0, generate.cpp:16822); the driver parses both words (serve/qfn_engine.py:1310,
-  1314) and uses slot_keepread (qfn_engine.py:3048, 3057; serve/server.py:12125). The serial read waits on in_cv
-  with a 2 ms poll and services BSTOP/BGEN through adm_lines (generate.cpp:23999-24010), so no line is lost.
-- Feature-off behaviour: there is no feature flag - the plan deletes the old path on purpose. SAGUARO_SLOT_ADMIT=0
-  is reported and ignored (generate.cpp:16709-16711); --batch 0 under --serve exits 2 (generate.cpp:7554-7558,
-  pre-existing) and the server raises EngineDied before sending (serve/qfn_engine.py:3331-3332, new). No silent
-  fallback to a main-context path.
-- Tests really exercise the change: serve/test_lone_in_main.py EveryRequestIsABgen drives the real driver against a
-  fake that speaks BGEN (generate -> BGEN 0 1; an engine with batch_slots=0 is sent nothing) and host-compiles and
-  runs the engine's own refusal block (generate.cpp:26641-26648) asserting the exact ERR words; batch_read_test
-  covers slot_read_serial incl. the staged-source serial case (batch_read_test.cpp:100-112). I ran both (below).
-- Deleted tests covered only deleted paths: the solo GEN driver path (test_read_rate.py RestoredConversationIsNotARead
-  and the solo_* cases, test_qfn_perreq_stats.py SoloReadStats, test_line_pause.py FAKE_SOLO + its two pause/#481
-  tests) and the old admission's BADM classification (test_batch_admit_fallback.py test_the_engine_speaks_it). The
-  GEN-path #481 allowance code they tested is gone with the path; the slot-path pause tests (7 remain) and the
-  client-deadline test stay. No assertion over surviving behaviour was weakened. The fakes now speak BGEN
-  (test_restart_recovery.py, test_engine_stopped.py, test_shutdown_inflight.py, test_qfn_perreq_stats.py,
-  test_priority.py StopReachesTheEngine now expects BSTOP 0).
-- Rewritten pins are consistent with the source (verified by grep): idle_vram_pick(cc, keep, -1,
-  AdmitGive::Never) (generate.cpp:26221, 26325 - the "const int j =" form at 26325, 1 match), the vram_reclaim
-  retry loop (1 match), the give inside main_vram_fit (1 match), "main_vram_fit before the measurement read" (1),
-  "ERR no VRAM is left for this request's context" (0 - gone), admit_slot (0), solo_vram_fit (0),
-  "elastic slots: the slot budget ... has no room for " (1), takeover_land present with both BADM printfs inside it
-  (2 == 2), takeover_queue.push_back (0), adm_ram = err.rfind( (0). slot_settles/idle_vram_pick with -1 /
-  AdmitGive::Never mean "no admission slot" (slot_idle.hpp:31-33, vram_park_pick.hpp:37-46); the slot being read is
-  busy in every pick/park set (adm_queued via slot_waits, generate.cpp:19391-19394, 26210, 26313; slot_waits at
-  22146-22148), so removing admit_slot from those sets does not expose a reading slot to a park.
-- Driver wait-and-resend (#1994) intact (serve/qfn_engine.py:2804-2828, BGEN_REFUSALS_MAX at 2450); logit_bias is
-  refused server-side (serve/logit_bias.py:116) and engine-side (generate.cpp:26643-26644).
-- --batch >= 1 always: parallel_args (serve/qfn_engine.py:4329-4356, pre-existing, unchanged) gives --batch 1 for
-  parallel absent/false/0/1/unreadable and --batch N for N; the repeatable mode passes no --batch (qfn_engine.py:4335)
-  and the engine pins one slot under --serve (apply_repeatable, generate.cpp:1154-1190, runs before the batch gate
-  at 7525). Setup never writes --batch (no "--batch" literal in saguaro.py); it writes "parallel" (saguaro.py:12917)
-  - Mac default 2 (parallel_qwen4_mac, saguaro.py:13261-13271), 2-card RAM-tier / P40 default 2
-  (families/qwen4.py:699-708). The REPORT's "Mac parallel 2, P40 2x512K parallel 2" matches the setup code.
-- Kept GEN uses verified present: tools/qfn/kl.py:298 (GEN 1, logpos), tools/maya_bench.py:770/965 (gen(ids, 1),
-  prompt-speed arms; routes >1-token to gen_batch on a batch engine), tools/qfn/speed.py:95 (GEN n, pre-existing
-  refusal), SAVE/RESTORE refused with --batch (generate.cpp:26743).
-- main_vram_fit call sites are all GEN-1 / dead-under-serve (generate.cpp:26979 RESTORE, 27373 measurement read,
-  27971 parked restore, 28835 read callback, 29535 yarn rows); the solo request path's pre-request refusal is gone
-  (the word now says "measurement read", generate.cpp:27360-27362, 27375).
-
-## Tests run (the plan's, CPU only, one at a time)
-
-- engines/qfn batch_read_test (the engine-lines host test for the admission path): ctest -R "^batch_read_test$" in
-  scratch/build-qfn-cpu (rebuilt first: ninja "no work to do", so the binary matches the committed source) - 1/1
-  Passed.
-- serve/test_lone_in_main.py (the server test that every request is a BGEN, incl. the host-compiled engine refusal):
-  CUDA_VISIBLE_DEVICES= python -m unittest serve.test_lone_in_main - 13/13 OK; EveryRequestIsABgen alone 5/5 OK
-  (an engine without a slot is sent nothing; generate -> BGEN; the server always asks for a slot; the driver writes
-  no GEN line; the engine refuses what its slots cannot take, host-compiled).
-Not run (beyond the plan's named set, per the brief's "run ONLY the test modules the plan names"): the full serve
-suite, the tools modules, the engines/qfn ctest, and every GPU/card check. The REPORT's claims about those suites
-are taken as the coder's record; the pin strings they assert were verified against the source by grep (above).
+1. **The vector-off ERR BGEN wording covers every refusal while reserved** (generate.cpp:26366-26368): a BGEN
+   refused because its own slot is busy for an unrelated reason, while a reservation runs, gets the
+   "running a request without its control vector" line instead of the "no such free slot" one. The driver treats
+   every "ERR BGEN:" identically (wait + resend, qfn_engine.py:2746-2766), so there is no behaviour difference -
+   wording only, and the report's open question 1 already puts the wording to the manager.
+2. **The GEN/GENI refusal branch has no test pin** (generate.cpp:26375-26379): the host-compiled fixture anchors on
+   the BGEN block only (serve/test_lone_in_main.py:360-362) and test_slot_cvec's source pin (:76-84) does not name
+   it. It is a four-line branch on a path the driver never takes (the tools do), so the gap is small - a one-line
+   `assertIn` in test_slot_cvec would close it.
+3. **Recorded, not this branch's:** turn_save_test failed once in my first parallel ctest run ("handover: the
+   reset's second land_turn") and passed in 4 standalone re-runs and the second full run. It is built from
+   src/core/turn_save_test.cpp + session_dir.cpp + session_log.cpp (engines/qfn/CMakeLists.txt:399-402), none of
+   which the diff touches (the diff's only engines/qfn file is src/program/generate.cpp) - a load flake of the
+   documented class, listed not fixed.
 
 ## Plan conformance
 
-| PLAN item | Status |
-| --- | --- |
-| 1. Direct admission the only path; delete the rewrite, the non-direct admission, solo_vram_fit and the solo path's memory ERRs; --batch >= 1 always; server sends BGEN for every request; kept GEN uses listed with why | done (a1e5c040e6). The rewrite and the ~320-line BADM admission are gone (generate.cpp:26641-26648 is now the refusal); solo_vram_fit -> main_vram_fit, GEN-1-measurement-only; the solo ERRs say "measurement read"; generate() always goes through generate_batched (serve/qfn_engine.py:3326-3333); parallel_args gives --batch 1 (serve/qfn_engine.py:4329); the REPORT's "Kept GEN uses" lists kl.py, maya_bench, speed.py and SAVE/RESTORE with reasons. |
-| 2. Configs without --batch get batch = parallel; check the Mac and P40 setup configs | done (a1e5c040e6; mechanism pre-existing at the base). parallel_args (serve/qfn_engine.py:4329, called by engine_args at 4228, reached from serve/server.py:12037) turns "parallel": N into --batch N and --batch 1 when absent; the REPORT checks the Mac (parallel 2) and P40 2x512K (parallel 2) configs, which matches saguaro.py:13261-13271 and families/qwen4.py:699-708. Note: the plan points at "serve/server.py engine_args"; the conversion lives in serve/qfn_engine.py's parallel_args (serve/server.py's own engine_args at 3913 is the non-QFN path) - the behaviour the item requires is implemented and tested (serve/test_lone_in_main.py:311-322). |
-| 3. Tests: the engine-lines host tests for the admission path; the server test that every request is a BGEN; run only those; REPORT with "Rules checked" (LIFE-I2, SCHED-1, SCHED-2) and the kept-GEN list | done (a1e5c040e6, 18e4b1c78b). batch_read_test (slot_read_serial) + serve/test_lone_in_main.py EveryRequestIsABgen (server side + the host-compiled engine refusal) - both run and passing here. The REPORT carries "Rules checked" (LIFE-I2, SCHED-1, SCHED-2, plus D-001/CTX-1) and the kept-GEN list. |
-| 3 (speed): CB3 G3 lone chat at batch 1 vs 1.3.10 solo (SCHED-2), G1 greedy-identical | owed to the manager - a GPU card run the plan itself schedules for "Card batch 2 on int-p3d ... before this merges into int-p3e" (plan header: "CPU only"); this branch is CPU-only and the REPORT lists it under "Card checks owed" with exact commands (REPORT items 1-2). Not something the coder could run here. |
+| Item the PLAN requires | Status |
+|---|---|
+| Carry the request's cvec flag through the slot line (adm_parse + the server's slot key) | done (dd0a1d38c: adm_parse's key at generate.cpp:22009-22015; the server's slot key has always carried it - serve/qfn_engine.py:2099-2103, verified in the source, untouched, pinned end to end by serve/test_lone_in_main.py:331-349) |
+| Apply it per slot (sl.cvec) | done (dd0a1d38c: sl.cvec records the request's own state at generate.cpp:22586, :22967, :24081; the resume/cache gates key on it at :22703, :22735, :22742-22746, :23104, :23153, :23224, :23992; the flag itself toggles at :23722 with cvec_release at every ending - :19683, :23361, :23817, :23847, :25215, :25223) |
+| Test it (a parse test + the serve side) | done (dd0a1d38c: serve/test_slot_cvec.py new - the parse host-compiled and run plus the source pin; serve/test_lone_in_main.py - the projection-key pin end to end and the updated refusal fixture; both re-run by me: 2/2 OK, 14/14 OK) |
+| Drop the start-up note that says cvec=0 is ignored | done (dd0a1d38c: the note deleted from generate.cpp; its absence pinned at serve/test_slot_cvec.py:78) |
+| Check: qfn ctest | done (coder: 174 registered / 168 passed / the 2 base-pair fails / 4 skips, scratch/qfn-ctest.log; re-run by me: run 2 = exactly the base pair, the turn_save_test flake of run 1 passes standalone and in run 2, scratch/review-qfn-ctest2.log) |
+| Check: serve suite | done (coder: 135 modules one at a time, 2417 tests, 24 skipped, the 2 load flakes green standalone; results verified by me at scratch/suite-results.txt and both flakes re-run green standalone by me) |
+| Check: CUDA sm_75 build of generate.cpp (-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc) | done (coder: rc 0, zero new warnings; re-run by me with generate.cpp forced to recompile: rc 0, the one generate.cpp warning the pre-existing -Waddress at :20035 outside every hunk, scratch/review-build-t4.log) |
+| Check: the HIP syntax check (the plan's exact command) | done (coder: 91/91; re-run by me with the exact command: rc 0, 91/91 clean for gfx1201, scratch/review-hip-check.log) |
+| REPORT-slot-cvec-honour.md committed (git add -f) | done (88a4a97fa, past the shared exclude per the house pattern; named paths, plain message, no attribution lines) |
 
-No numbered plan item is absent, and none is marked "done" by the coder while skipped: the only work left is the
-card batch the plan places after this branch. The two engines/qfn ctest failures are unrelated to the diff (above).
-No test over surviving behaviour was weakened; the removed tests covered only the deleted solo/BADM paths.
+Every item the plan requires is done and committed; none is deferred. The design departure from the takeover
+review's F1 tiebreaker (honour the request via an exclusivity reservation, instead of refusing the BGEN as logit_bias
+is) is the plan's own choice - the plan says "Carry the request's cvec flag through ... apply it per slot ... test
+it", which is what the branch does - and the exclusivity is forced by the kernel's one-device-flag read
+(engines/qfn/include/strata/kernels/cvec.hpp:28-29, :50-53), which the report states and I verified.
 
-## For the manager
+## GPU checks owed to the manager (listed, none run here)
 
-- Run the card batch (REPORT "Card checks owed" 1-5) before merging into int-p3e: the G3/G1 speed and
-  greedy-identical checks, Paul's P40 serial-read load line, the Mac load-line and low-memory checks, and one kl.py
-  G2 run confirming main_vram_fit still backs the GEN 1 reads.
-- Decide F1 (cvec=0 on a control-vector-loaded engine: refuse the BGEN as logit_bias is, or keep the start-up
-  warning) and whether F2's takeover dead-code unit must land before the merge.
+The report's "Card checks owed" 1-5, which I concur are card runs and not CPU-checkable: (1) end to end with a real
+vector loaded - exact answer differs from the projected one, cvec=1 batching unchanged; (2) exclusivity on a card -
+concurrent BGEN refused ERR BGEN and the #1994 wait recovers it, --batch 1 vs >1 as disclosed (report decision 4),
+GEN 1 gets ERR GEN while reserved; (3) the flag's return after BDONE / BSTOP / read failure, across a park/resume
+cycle; (4) the cache keying on a card - exact not resumed from projected and the reverse; (5) the paused/queued
+interplay with cvec_quiet.
+
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is not in this worktree, as in the prior reviews; the
+plan names no spec ids - its binding ground is ref/takeover-review.md F1, checked above).
+
+Review-run rules: CPU only for every run (no GPU binary, no engine run, no nvidia-smi, no card time; the CUDA build
+build-only, its artifact scratch/build-t4/qfn/saguaro-qfn never run); stayed in the worktree (the absolute paths
+typed are the sanctioned venv's python, the plan's own nvcc flag and the prompt's own HIP toolchain paths; every log
+under scratch/); relative paths otherwise; no cd / cd .., no git stash, no pkill -f / pgrep -f, no sub-agents, no
+questions asked; the plan's named suites run one at a time; no code edited; REVIEW-RESULT.md the only file written
+and committed (named-path add -f past the shared exclude, the house pattern every prior review followed); no
+Co-Authored-By / Claude-Session / Assisted-by lines.
