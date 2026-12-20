@@ -161,7 +161,7 @@ __global__ void glm_prefill_tc_kernel(const GlmKvView* views, const float* q, fl
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
             wmma::load_matrix_sync(a, (const __half*) sQ + kk * 16, (unsigned) glm_decode_detail::kTileStride);
-            wmma::load_matrix_sync(b, (const __half*) sKV, (unsigned) glm_decode_detail::kTileStride);
+            wmma::load_matrix_sync(b, (const __half*) sKV + kk * 16, (unsigned) glm_decode_detail::kTileStride);
             wmma::mma_sync(s, a, b, s);
         }
         wmma::store_matrix_sync(sS, s, 16, wmma::mem_row_major);
@@ -198,7 +198,7 @@ __global__ void glm_prefill_tc_kernel(const GlmKvView* views, const float* q, fl
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
             wmma::load_matrix_sync(a, (const __half*) sQ + kk * 16, (unsigned) glm_decode_detail::kTileStride);
-            wmma::load_matrix_sync(b, (const __half*) sKV, (unsigned) glm_decode_detail::kTileStride);
+            wmma::load_matrix_sync(b, (const __half*) sKV + kk * 16, (unsigned) glm_decode_detail::kTileStride);
             wmma::mma_sync(s, a, b, s);
         }
         wmma::store_matrix_sync(sS, s, 16, wmma::mem_row_major);
@@ -226,7 +226,7 @@ __global__ void glm_prefill_tc_kernel(const GlmKvView* views, const float* q, fl
 #else
         for (int64_t tt = 0; tt < ntile; ++tt) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b;
             wmma::load_matrix_sync(a, (const __half*) sP, 16);
             wmma::load_matrix_sync(b, (const __half*) sKV + tt * 16, (unsigned) glm_decode_detail::kTileStride);
             wmma::mma_sync(acc[tt], a, b, acc[tt]);
