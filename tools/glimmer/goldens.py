@@ -16,8 +16,10 @@ F32, so the only slack is llama.cpp's f32 accumulation order).
 
 The dflash drafter gets no golden math here: GL0.1 checks its GGUF loads and its context builds against the
 trunk (llama_ref --check-dflash); the drafter's forward reference comes with the spec-decode job. `run --ref`
-needs weights gguf.decode can read (F32/F16/BF16/Q8_0/Q4_K/MXFP4/I32) - since GL0.1b a real Q4_K slice decodes
-too (gguf.q4_k_decode, bit-equal to llama.cpp's dequantize_row_q4_K).
+needs weights gguf.decode can read (F32/F16/BF16/Q8_0/Q4_K/Q6_K/MXFP4/I32) - since GL0.1b a real Q4_K slice decodes
+too (gguf.q4_k_decode, bit-equal to llama.cpp's dequantize_row_q4_K), and since gl0-q4k-dequant a Q4_K_M-style
+slice that keeps the sensitive tensors at Q6_K decodes too (gguf.q6_k_decode, the same port of
+dequantize_row_q6_K).
 
 `real` makes the real slice's goldens (GL0.1b): llama.cpp CPU twice on the slice, the two runs bit-equal, the
 golden + the fixed token ids + the manifest written beside them (NVMe, not in git); `check-real` compares
