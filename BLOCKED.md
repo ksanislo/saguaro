@@ -1,32 +1,38 @@
-BLOCKED: both gl0-1-fixtures FIX-FIRST grounds are manager actions the coder cannot perform inside this worktree - (1) the real-weight slice fetch and (2) the CUDA sm_75 / gfx1201 HIP toolchain checks - because their destinations and toolchains live outside the worktree.
+BLOCKED: the gl0-3a plan's slice-parity test is a required item that cannot be completed in this worktree — the real
+5-layer Q4_K slice and its goldens live outside it, and reading a Q4_K slice needs a dequantizer that has not landed.
 
-# BLOCKED.md — gl0-1-fixtures (job GL0.1): items the manager must action
+# BLOCKED.md — gl0-3a-attn-decode (job GL0.3a): the item the manager must action
 
-The review (REVIEW-RESULT.md) is FIX-FIRST on the brief's binding rule: two PLAN-required items are deferred by the
-coder. Neither is a defect in the delivered code, and neither can be fixed by the coder here - both need access or a
-decision outside this worktree. One sentence each:
+The review (REVIEW-RESULT.md) is FIX-FIRST on the brief's binding rule: one PLAN-required item is deferred by the
+coder. It is not a defect in the delivered code, and it cannot be fixed by the coder here — it needs a tool and
+access outside this worktree. One sentence each, then why / what was established / what would unblock it.
 
-1. **Real-weight slice (PLAN-gl0-1-fixtures.md:12-15; REPORT:70-75).** The plan requires fetching only the needed
-   tensors' byte ranges of Meta's Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf + drafter and writing a truncated 5-layer GGUF
-   under `/opt/llm/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/slices/` (NVMe). The destination is outside this worktree and
-   the fetch needs HTTP-Range access to Meta's repo, which this job may not touch. **The slice tool is built and
-   exercised on the tiny model** (`tools/glimmer/goldens.py:212-237 slice_model`; sha256-per-tensor in
-   `tools/glimmer/test_fixtures.py:142-144`, memcmp in `models/glimmer/tests/ref_fixture_test.cpp:136-143`).
-   Manager: sanction the out-of-worktree fetch or run it. Before the real run, note N2 in REVIEW-RESULT.md (the
-   per-layer-array subsetting in `slice_model` is a length-equals-block_count heuristic - confirm the real 52-layer
-   header has no non-per-layer metadata array of length 52). The G2 KL check that follows also needs a Q4_K dequantizer
-   in gguf.py (a real Q4_K slice is llama-only until then; REPORT:74-75, 90-94).
+1. **The real 5-layer Q4_K slice parity (PLAN-gl0-3a-attn-decode.md:22; REPORT deviation 1, REPORT:76-78).** The
+   plan's Tests require "CPU reference vs gl0-1's goldens on the tiny model and the slice (layers 0-4: 3 local +
+   the first global)". The tiny-model half is delivered and green (glm_attn_ref_test, the fused step at the manifest's
+   1e-5 bar over the tiny trunk's 3 local + 1 global layer, worst rel 4.41e-07). The slice half is blocked three
+   ways, all outside this worktree:
+   - **The slice is outside the worktree.** The real 5-layer slice
+     (slices/Muse-Glimmer-1.5-30B-INT4-Q4_K-5layers.gguf, created by the manager per MANAGER-NOTE.md:6-7) lives
+     under /opt/llm/models, which a job here may not read.
+   - **The Q4_K dequantizer has not landed.** Reading a Q4_K slice needs a Q4_K dequantizer in gguf.py; a real Q4_K
+     slice is llama-only until then (MANAGER-NOTE.md:12-13: "G2 needs a Q4_K dequantizer in gguf.py first"). Building
+     one is not part of GL0.3a's scope.
+   - **The slice's goldens do not exist.** The parity needs gl0-1's goldens on the real slice, which need the
+     llama.cpp CPU reference logits on it — recorded as "still owed (the manager's)" (MANAGER-NOTE.md:12-13).
+   **What would unblock it:** the manager lands the Q4_K dequantizer, produces the slice's goldens (the llama.cpp CPU
+   reference logits on the real slice), and makes the slice readable from the worktree; the slice-parity test can
+   then run the gl0-3a CPU reference against them. Until then the plan's "and the slice" half of the golden-parity
+   test is open. This is the gl0-1 F1 ground continued (gl0-1 fetched the slice; the dequantizer + goldens are the
+   remaining open pieces).
 
-2. **CUDA sm_75 build + gfx1201 HIP syntax check (PLAN-gl0-1-fixtures.md:38-40; REPORT:76-78).** The plan lists both
-   under "Rules that bind this job" ("must pass"). The toolchain paths (`/usr/local/cuda-13.1/bin/nvcc`,
-   `/data/llm/toolchains/rocm-7.1-syntax`, `/data/llm/toolchains/llama.cpp-3cf03257`) are outside this worktree, and
-   GL0.1 ships no GPU sources (the 17 changed files are Python/C++ host code, CMake, fixtures and two markdown notes -
-   verified), so there is nothing for either check to compile in this job; they bind the GL0.3+ kernel jobs. Per the
-   brief a deferred required item is FIX-FIRST whatever the reason (p4-unit-13 precedent, same ground). Manager:
-   confirm both are N/A for GL0.1, or run them for a baseline.
+Everything else in the job is done and verified first-hand: the shared + family attention-decode kernels, the six
+CPU tests green (parity 19716, kv_fmt 7717, ring 1049114, rows 2137, fake_host 226, ref 23), the plan's two required
+build checks passing (the CUDA sm_75 build of maya_kernels + glimmer_kernels, and the gfx1201 HIP syntax check 92/92
+over the default src glob + 1/1 for the family kernel), and the generated registry generator-consistent. The
+remaining card obligations (on-card kernel parity, the TC paths, the real-slice G2 KL) are the manager's per the
+plan's own rule and are listed in REVIEW-RESULT.md.
 
-Everything else in the job is done and verified: the tools/glimmer fixtures + 68-seam CPU goldens (3bcad4756), the
-models/glimmer reader + ctest (637fb7113, 246 checks 0 failed), the Q15 design note (f51dc266c), and the report
-(f4656fae8). All plan-named tests re-run green CPU-only by the reviewer. The remaining card-check obligations
-(kernel parity on the card, the mangonel CPU reference logits for the real slice) are the manager's per the plan's own
-rule ("card checks are the manager's", PLAN:37) and are listed in REVIEW-RESULT.md.
+Note: REVIEW-RESULT.md's one correctness finding, F2 (the INT4/INT8 quantise scale floor constant, 2.72x Meta's
+2^-24), is coder-fixable and is NOT a BLOCKED item — it is reported there for the coder to fix (the three code sites
++ the test transcription).
