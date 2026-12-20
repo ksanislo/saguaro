@@ -35,6 +35,16 @@
 #include <cstdint>
 #include <cstring>
 
+// The act_i8 helpers below are called from device code (linear.cu's dot_act_i8 and quantise kernel), so
+// under nvcc / hipcc they are host + device.  __host__ / __device__ are nvcc's own language extensions (and
+// the HIP runtime's), available before cuda_runtime.h - linear_body.inc's GL_DEVICE relies on the same - so
+// a plain host build (linear_cpu.cpp, the tests) sees an empty macro and these stay ordinary inline.
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
+#define GLIMMER_HD __host__ __device__
+#else
+#define GLIMMER_HD
+#endif
+
 namespace glimmer::kernels {
 
 /// The stable ggml type ids this library accepts.  The same ids maya::kernels::native_mmvq takes, so a
@@ -184,10 +194,10 @@ void embd_norm(int type, const void* w, const std::int32_t* tokens, float eps, s
 /// supported types run gemv_q_i8 / mmq_i8's dequant path (the weight dequantised, the activation
 /// expanded code * scale, the products accumulated in double - gl0-4's gemv_q arithmetic on the
 /// per-token form).
-inline bool act_int8_types(int type) noexcept { return type == 8 || type == 12 || type == 13 || type == 14; }
+GLIMMER_HD inline bool act_int8_types(int type) noexcept { return type == 8 || type == 12 || type == 13 || type == 14; }
 
-inline std::size_t act_i8_row_bytes(std::int64_t n_in) { return (std::size_t) n_in + 4; }
-inline std::size_t act_i8_bytes(std::int64_t n_in, std::int64_t rows) {
+GLIMMER_HD inline std::size_t act_i8_row_bytes(std::int64_t n_in) { return (std::size_t) n_in + 4; }
+GLIMMER_HD inline std::size_t act_i8_bytes(std::int64_t n_in, std::int64_t rows) {
     return (std::size_t) rows * act_i8_row_bytes(n_in);
 }
 
