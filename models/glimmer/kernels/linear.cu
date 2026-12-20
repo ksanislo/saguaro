@@ -18,9 +18,8 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace glimmer::kernels {
@@ -28,21 +27,19 @@ namespace {
 
 constexpr int64_t kThreads = 256;   ///< one thread per output element of the elementwise / GEMV kernels
 
+// A launch or sync failure throws, naming the entry and carrying the CUDA error string: what to do
+// about a failed launch is the caller's call, not the library's (the review's nit 8).
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 void sync(const char* what, void* stream) {
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-            std::exit(1);
-        }
+        if (e != cudaSuccess)
+            throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
     }
 }
 
