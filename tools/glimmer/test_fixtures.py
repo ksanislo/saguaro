@@ -123,7 +123,8 @@ class Tiny(unittest.TestCase):
         self.assertEqual(r.value("dflash.selector_rank"), p["selector_rank"])
         self.assertEqual(r.value("dflash.selector_top_k"), p["selector_top_k"])
         self.assertEqual(r.tensors["fc.weight"].shape, [len(p["target_layers"]) * E, E])
-        self.assertEqual(r.tensors["blk.0.attn_conv_base"].shape, [E, 2, p["conv_kernel"]])
+        # the conv base: numpy (2, kernel, E) = [side][tap][channel], the GGUF shape its reversal
+        self.assertEqual(r.tensors["blk.0.attn_conv_base"].shape, [E, p["conv_kernel"], 2])
         self.assertEqual(r.tensors["blk.1.ffn_conv_proj.weight"].shape, [E, 2 * p["conv_kernel"] * groups])
         self.assertEqual(r.tensors["selector_hidden.weight"].shape, [E, p["selector_rank"]])
         self.assertEqual(r.tensors["selector_predecessor.weight"].shape, [p["selector_rank"], p["vocab_size"]])

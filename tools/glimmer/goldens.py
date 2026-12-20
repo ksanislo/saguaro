@@ -254,8 +254,9 @@ def check(out: pathlib.Path, fixtures: pathlib.Path = FIXTURES) -> int:
         print(f"ref.py vs llama.cpp past {BARS['f32']}: {worse}", file=sys.stderr)
         bad += 1
     # the drafter's golden (GL0.7): ref.py's DFlashModel - the taps from the trunk's own seams - against
-    # the committed llama.cpp records
+    # the committed llama.cpp records; the tests read it from the fixture dir too, so it is copied there
     if "dflash_golden" in man:
+        (out / man["dflash_golden"]).write_bytes((fixtures / man["dflash_golden"]).read_bytes())
         G_df = gld.read(fixtures / man["dflash_golden"])
         toks_df = [int(t) for t in G_df["dflash.tokens"]]
         taps = taps_from(R, [int(t) for t in G_df["dflash.target_layers"]])

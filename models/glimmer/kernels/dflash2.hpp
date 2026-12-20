@@ -215,8 +215,9 @@ struct DFlash2Head {
 };
 
 /// The drafter's weights: the caller's buffers (a loader - GL0.2's, or the test's - reads the GGUF
-/// and widens the BF16 pieces at load; the library never reads a file).  Shapes are checked against
-/// the geometry at bind (a mismatch throws with the tensor's name, QFN's rule).
+/// and widens the BF16 pieces at load; the library never reads a file).  Bind checks the per-layer
+/// counts and the non-null weights (a mismatch throws, QFN's rule); the tensor shapes are the
+/// loader's contract - the entries read the GGUF blocks at the geometry's shapes.
 struct DFlash2Weights {
     int matrix_type = -1;        ///< the matrices' ggml type (Q4_K as published; the tiny fixture F32)
     const void* fc = nullptr;              ///< (n_embd, taps * n_embd)

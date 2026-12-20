@@ -111,9 +111,21 @@ if(MAYA_BUILD_TESTS)
     endif()
     add_test(NAME glimmer_head_fixture_test COMMAND glimmer_head_fixture_test)
     set_tests_properties(glimmer_head_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
-                     LABELS glimmer)
+                         LABELS glimmer)
+    # GL0.7's golden parity: the drafter against the committed tiny-dflash goldens - the final norm,
+    # the head's window, the proposed block, the probabilities from the lattice's walk, and the
+    # shared head's TP2 / TP4 split
+    add_executable(glimmer_dflash2_fixture_test tests/dflash2_fixture_test.cpp)
+    target_link_libraries(glimmer_dflash2_fixture_test PRIVATE glimmer_ref glimmer_dflash2)
+    if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+      target_link_libraries(glimmer_dflash2_fixture_test PRIVATE ${_maya_gpu_runtime_target})
+    endif()
+    add_test(NAME glimmer_dflash2_fixture_test COMMAND glimmer_dflash2_fixture_test)
+    set_tests_properties(glimmer_dflash2_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
+                         LABELS glimmer)
   else()
     message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test, "
-                    "glimmer_linear_fixture_test and glimmer_head_fixture_test are NOT registered")
+                    "glimmer_linear_fixture_test, glimmer_head_fixture_test and "
+                    "glimmer_dflash2_fixture_test are NOT registered")
   endif()
 endif()
