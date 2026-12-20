@@ -269,6 +269,9 @@ MOVED: dict[str, str] = {
                                                                # kVramSafeMib) co-located with stall_report in the same cpp,
                                                                # but its #2065 call sites keep the lit anchor resolving in
                                                                # generate.cpp, so no MOVED entry is needed for R20.
+    "R71": "engines/qfn/src/sched/read_run.cpp",           # sync_stages (P4 sched/ move; the map's M10 core - read (with
+                                                               # its nested run), deeper and the region's five read-beat
+                                                               # statics joined it, the statics as the file's accessors)
 }
 
 
