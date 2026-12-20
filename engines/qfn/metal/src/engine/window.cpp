@@ -64,7 +64,6 @@ namespace {
 namespace geo = strata::geo;
 // the model's shape (compiled_geo.hpp), chosen at load: Flash-Next's 2560 / 48 layers / 512 x 10, or Qwen4-35B-A3B's
 constexpr int64_t kKvFirst = 32768, kKvStep = 65536;   // the K/V's first capacity and growth step (cells)
-constexpr int64_t kKvPregrow = 8192;   // PERF-9 (the P3 exit): a decoding slot's K/V grows ahead when fewer cells are left
 constexpr int HC = geo::kHC, MAXT = 8, NVOCAB_MAX = geo::kVocab;
 int &N = geo::kN, &LR = geo::kLR, &NFF = geo::kFF, &TOPK = geo::kTopK, &NEXP = geo::kNE;
 int &NL = geo::kLayers, &NGDN = geo::kGdnLayers, &HV = geo::kVHeads, &ZV = geo::kZV, &CCH = geo::kC, &HCD = geo::kHCD,
@@ -254,8 +253,10 @@ public:
     uint64_t unified_free() const;   // the room under the footprint cap (the unified Broker's free bytes, D-046)
     uint64_t arena_given() const { return st_ ? st_->given_bytes() : 0; }   // MU-2: what the arena has given back
     uint64_t regrow_room() const;    // MU-2: what a regrow may take now (the cap less the footprint and the n-gram reserve)
-    void kv_fit(int64_t cells, bool trim = true, int step = 0);   // step: 0 decode, 1 prefill, -1 not a step (the /metrics facts)
-    void kv_pregrow(int64_t cells, int cls);   // PERF-9 on the Mac: the K/V grown ahead of need, between steps (cls: its class)   // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`
+    // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`; step: 0 decode, 1 prefill,
+    // -1 not a step (the /metrics facts: a step that waits on the growth is a grow stall)
+    void kv_fit(int64_t cells, bool trim = true, int step = 0);
+    void kv_pregrow(int64_t cells, int cls);   // PERF-9 on the Mac: a prompt's K/V sized before its first chunk (cls: its class)
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
@@ -2105,13 +2106,6 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
 
 bool Window::commit_rows(const int* keep, std::string& err) {
     if (last_groups_.empty()) { err = "metal window: commit_rows without a batch window"; return false; }
-    for (const Grp& g : last_groups_)   // (PERF-9: each decoding slot's K/V ahead of need, at the step boundary)
-        if (g.s->cap - (g.s->used + MAXT) < kKvPregrow) {
-            Slot* was = s_;
-            s_ = g.s;
-            kv_pregrow(s_->used + MAXT + kKvPregrow, 0);
-            s_ = was;
-        }
     using namespace strata::kernels;
     for (const Grp& g : last_groups_) {
         // the accepted prefix: every row with no verdict (keep == nullptr, a window that drafts nothing), the slot's
@@ -2155,7 +2149,6 @@ bool Window::commit_rows(const int* keep, std::string& err) {
 
 bool Window::commit(int n_keep, std::string& err) {
     if (n_keep < 1 || n_keep > last_T_) { err = "metal window: commit count out of range"; return false; }
-    if (last_head_ && s_->cap - (s_->used + MAXT) < kKvPregrow) kv_pregrow(s_->used + MAXT + kKvPregrow, 0);   // (PERF-9)
     using namespace strata::kernels;
     if (last_T_ > 1) {
         // the GDN layers: the kept prefix folded into the state (gdn_step over n_keep tokens from the window's own
@@ -3532,11 +3525,10 @@ std::atomic<uint64_t> g_step_ns[2] = {{0}, {0}};
 std::atomic<uint64_t> g_grow_stalls{0};
 }  // namespace
 
-// PERF-9 on the Mac (the P3 exit's g3-metrics: "growth is backed ahead of need, off the step"): the K/V grows BETWEEN
-// steps - before a prompt's first chunk to the whole prompt (prompt_run_rows), and at a decode window's commit when
-// fewer than kKvPregrow cells are left - so a step's own kv_fit finds the room.  Synchronous (the Mac has no memory
-// worker): the time is the class's host seconds; the step that follows does not grow, and is no stall.  `used` stays
-// (it is what the K/V holds, not what it may hold).
+// PERF-9 on the Mac (the P3 exit's g3-metrics: "growth is backed ahead of need, off the step"): a prompt's K/V is
+// sized for the whole prompt before its first chunk (prompt_run_rows - the admission, before any step of the read),
+// so no chunk grows.  A decoding slot's growth is counted honestly: a step that waits on its K/V's growth is a grow
+// stall (kv_fit), whatever thread or point the wait sits at.  `used` stays (what the K/V holds, not what it may).
 void Window::kv_pregrow(int64_t cells, int cls) {
     cells = std::min<int64_t>(max_cells_, cells);
     if (cells <= s_->cap) return;
