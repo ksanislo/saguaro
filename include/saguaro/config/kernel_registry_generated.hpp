@@ -369,6 +369,26 @@ constexpr KernelVariant kKernelVariants[] = {
      "the int8 tensor-core prompt kernels (sm_75+; DESIGN's per-arch map)"},   // needs mma_i8
     {"prompt_mma_i8", "", 0u, "", "", true,
      "the dp4a MMQ tiles (dp4a_mmq.cu - the sm_61 path today)"},   // portable
+    {"attn_qk_norm", "", 0u, "", "", true,
+     "the gated-attention families' QK RMS-norm (src/kernels/cuda/glimmer_attn.cu and its CPU twin; DESIGN-glimmer-shared.md's shared row) - one warp reduction per head_dim vector, memory-bound at every class: no tensor-core variant exists to declare"},   // portable
+    {"attn_out_gate", "", 0u, "", "", true,
+     "the sigmoid output gate before o_proj (the same source) - element-wise, the portable kernel is the only variant"},   // portable
+    {"attn_decode_splitk", "", 2u, "", "cuda", false,
+     "the FP16 tensor-core split-K decode (sm_70+: nvcuda::wmma, the GQA group as the M = 16 tile, two passes over the range - glimmer_decode_body.cuh)"},   // needs mma_f16
+    {"attn_decode_splitk", "", 256u, "", "hip", false,
+     "the gfx11 WMMA path of the same split-K decode (rdna_wmma.hpp's builtins, the hy4 operand conventions)"},   // needs wmma_gfx11
+    {"attn_decode_splitk", "", 512u, "", "hip", false,
+     "the gfx12 (RDNA4) WMMA path of the same split-K decode"},   // needs wmma_gfx12
+    {"attn_decode_splitk", "", 0u, "", "", true,
+     "the FP32 warp-shuffle path - sm_60/61 (FP16 is 1/64 rate there), RDNA2 and every class declaring no matrix cores (D-005: the portable kernel, one log line, never an abort)"},   // portable
+    {"attn_prefill", "", 2u, "", "cuda", false,
+     "the FP16 tensor-core prefill tile (sm_70+: nvcuda::wmma, the GQA group as the M = 16 tile, two passes over the causal + window key range - glimmer_prefill_body.cuh)"},   // needs mma_f16
+    {"attn_prefill", "", 256u, "", "hip", false,
+     "the gfx11 WMMA path of the same prefill tile (rdna_wmma.hpp's builtins, the hy4 operand conventions)"},   // needs wmma_gfx11
+    {"attn_prefill", "", 512u, "", "hip", false,
+     "the gfx12 (RDNA4) WMMA path of the same prefill tile (the #35129 chunk / ubatch > 64 hazard class: the per-tile loop is the on-card gfx1201 batch's to confirm)"},   // needs wmma_gfx12
+    {"attn_prefill", "", 0u, "", "", true,
+     "the FP32 warp-shuffle prefill path - sm_60/61 (FP16 is 1/64 rate there), RDNA2 and every class declaring no matrix cores (D-005: the portable kernel, one log line, never an abort)"},   // portable
     {"decode_simdgroup", "", 2048u, "", "metal", false,
      "the Metal simdgroup matrix kernels (engines/qfn/metal/kernels/mma.metal)"},   // needs simdgroup_mm
     {"decode_simdgroup", "", 0u, "", "", true,

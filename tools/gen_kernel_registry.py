@@ -144,6 +144,42 @@ KERNEL_VARIANTS = (
          note="the int8 tensor-core prompt kernels (sm_75+; DESIGN's per-arch map)"),
     dict(op="prompt_mma_i8", quant="", needs=(), exact_class="", backend="", portable=True,
          note="the dp4a MMQ tiles (dp4a_mmq.cu - the sm_61 path today)"),
+    dict(op="attn_qk_norm", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="the gated-attention families' QK RMS-norm (src/kernels/cuda/glimmer_attn.cu and its CPU "
+              "twin; DESIGN-glimmer-shared.md's shared row) - one warp reduction per head_dim vector, "
+              "memory-bound at every class: no tensor-core variant exists to declare"),
+    dict(op="attn_out_gate", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="the sigmoid output gate before o_proj (the same source) - element-wise, the portable "
+              "kernel is the only variant"),
+    dict(op="attn_decode_splitk", quant="", needs=("mma_f16",), exact_class="", backend="cuda",
+         portable=False,
+         note="the FP16 tensor-core split-K decode (sm_70+: nvcuda::wmma, the GQA group as the M = 16 "
+              "tile, two passes over the range - glimmer_decode_body.cuh)"),
+    dict(op="attn_decode_splitk", quant="", needs=("wmma_gfx11",), exact_class="", backend="hip",
+         portable=False,
+         note="the gfx11 WMMA path of the same split-K decode (rdna_wmma.hpp's builtins, the hy4 "
+              "operand conventions)"),
+    dict(op="attn_decode_splitk", quant="", needs=("wmma_gfx12",), exact_class="", backend="hip",
+         portable=False,
+         note="the gfx12 (RDNA4) WMMA path of the same split-K decode"),
+    dict(op="attn_decode_splitk", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="the FP32 warp-shuffle path - sm_60/61 (FP16 is 1/64 rate there), RDNA2 and every class "
+              "declaring no matrix cores (D-005: the portable kernel, one log line, never an abort)"),
+    dict(op="attn_prefill", quant="", needs=("mma_f16",), exact_class="", backend="cuda",
+         portable=False,
+         note="the FP16 tensor-core prefill tile (sm_70+: nvcuda::wmma, the GQA group as the M = 16 tile, "
+              "two passes over the causal + window key range - glimmer_prefill_body.cuh)"),
+    dict(op="attn_prefill", quant="", needs=("wmma_gfx11",), exact_class="", backend="hip",
+         portable=False,
+         note="the gfx11 WMMA path of the same prefill tile (rdna_wmma.hpp's builtins, the hy4 operand "
+              "conventions)"),
+    dict(op="attn_prefill", quant="", needs=("wmma_gfx12",), exact_class="", backend="hip",
+         portable=False,
+         note="the gfx12 (RDNA4) WMMA path of the same prefill tile (the #35129 chunk / ubatch > 64 "
+              "hazard class: the per-tile loop is the on-card gfx1201 batch's to confirm)"),
+    dict(op="attn_prefill", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="the FP32 warp-shuffle prefill path - sm_60/61 (FP16 is 1/64 rate there), RDNA2 and every "
+              "class declaring no matrix cores (D-005: the portable kernel, one log line, never an abort)"),
     dict(op="decode_simdgroup", quant="", needs=("simdgroup_mm",), exact_class="", backend="metal",
          portable=False,
          note="the Metal simdgroup matrix kernels (engines/qfn/metal/kernels/mma.metal)"),
