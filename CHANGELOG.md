@@ -16,6 +16,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answers. Test releases for the gates
 on every host, not release candidates.
 
+**Fixed since beta.11**
+- Mac: the Qwen engine builds again (beta.11's stock update stopped at `stubs.cpp: out-of-line definition of 'native' does not match`).
+
 **Fixed/changed since beta.10**
 
 *Fixes*
