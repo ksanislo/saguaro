@@ -8,11 +8,13 @@ speak the same GEN / rid / BGEN lines the real engines do, serve/server.py's --e
 """
 from pathlib import Path
 import contextlib
+import io
 import json
 import sys
 import tempfile
 import types
 import unittest
+import urllib.error
 from unittest.mock import MagicMock, patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
@@ -144,14 +146,28 @@ def _run_real_bench_compare(root, other, rounds=2):
     return recorded, runs, run_session
 
 
-def _run_real_plain_bench(root):
+def _fake_port_answer(body: bytes, code: int = 200):
+    """The fake port's /health answer for the bench harness (defect 1): urlopen's side_effect - `code` >= 400
+    raises urllib.error.HTTPError carrying the body (the way urlopen raises it, the body readable off it), else
+    a response reading it.  `body` b'{"status": "ok"}' is llama-swap's shape; one with a Saguaro-only field
+    (engine_stamp / supervisor / elapsed_s / max_context ...) is Saguaro's."""
+    def urlopen(url, timeout=None):
+        if code >= 400:
+            raise urllib.error.HTTPError(url, code, "status", {}, io.BytesIO(body))
+        return types.SimpleNamespace(status=code, read=lambda: body)
+    return urlopen
+
+
+def _run_real_plain_bench(root, health=None, anyway=False):
     """Runs the REAL maya.bench (saguaro.py's --bench orchestrator) as a plain run (no --compare, no
-    --bench-parallel) over a temp root.  Faked: the health probe (urlopen answers OSError - no server running),
-    the tokenizer (sys.modules' strata_tokenizer), select_build_backend, S.gpus() (a fake card), the quiet check
-    (MB.wait_quiet - the card probe - answered "quiet"), the GPU locks (MB.take_locks / release_locks, and the
-    asked flags), MB.run_session, MB.summarize, MB.commit_of (git).  Barred: MB.machine_quiet, MB.start_command,
-    S.amd_gpus() / S.intel_gpus() (the backend is cuda) and every real subprocess / os.system call.  Wrapped
-    (real underneath): maya.bench_start_command.  Returns (recorded, ret)."""
+    --bench-parallel) over a temp root.  Faked: the health probe (urlopen answers OSError - no server running -
+    or `health`, the fake port's /health answer: _fake_port_answer), the tokenizer (sys.modules'
+    strata_tokenizer), select_build_backend, S.gpus() (a fake card), the quiet check (MB.wait_quiet - the card
+    probe - answered "quiet"; with `anyway`, MB.machine_quiet instead, also "quiet"), the GPU locks
+    (MB.take_locks / release_locks, and the asked flags), MB.run_session, MB.summarize, MB.commit_of (git).
+    Barred: MB.machine_quiet without `anyway`, MB.wait_quiet with it, MB.start_command, S.amd_gpus() /
+    S.intel_gpus() (the backend is cuda) and every real subprocess / os.system call.  Wrapped (real underneath):
+    maya.bench_start_command.  Returns (recorded, ret)."""
     recorded = []
     builder, QE = _recording_builder(recorded)
     cfg = _qfn_cfg(root)
@@ -160,24 +176,27 @@ def _run_real_plain_bench(root):
     with _no_subprocess(), \
             patch.object(maya, "ROOT", root), \
             patch.object(maya, "select_build_backend"), \
-            patch("urllib.request.urlopen", side_effect=OSError("no server on the harness's port")), \
+            patch("urllib.request.urlopen",
+                  side_effect=health if health is not None else OSError("no server on the harness's port")), \
             patch.dict(sys.modules, {"strata_tokenizer": _fake_tokenizer_module()}), \
             patch.object(QE, "_CARD_CLASS", ["other"]), \
             patch.object(maya.S, "gpus", return_value=[{"index": 0, "name": "Fake Card", "driver": "999.0"}]), \
             patch.object(maya.S, "amd_gpus", side_effect=_barred), \
             patch.object(maya.S, "intel_gpus", side_effect=_barred), \
             patch.object(maya, "bench_start_command", builder), \
-            patch.object(MB, "machine_quiet", side_effect=_barred), \
-            patch.object(MB, "wait_quiet", return_value=[]), \
+            (patch.object(MB, "machine_quiet", return_value=[]) if anyway
+             else patch.object(MB, "machine_quiet", side_effect=_barred)), \
+            (patch.object(MB, "wait_quiet", side_effect=_barred) if anyway
+             else patch.object(MB, "wait_quiet", return_value=[])), \
             patch.object(MB, "take_locks", return_value=[]), \
             patch.object(MB, "release_locks"), \
             patch.object(MB, "lock_ok_asked", return_value=False), \
-            patch.object(MB, "anyway_asked", return_value=False), \
+            patch.object(MB, "anyway_asked", return_value=anyway), \
             patch.object(MB, "start_command", side_effect=_barred), \
             patch.object(MB, "run_session", side_effect=lambda *a, **k: _fake_session()), \
             patch.object(MB, "summarize", side_effect=lambda rs, pr: _fake_summary()), \
             patch.object(MB, "commit_of", return_value="deadcode1"):
-        ret = maya.bench(cfg_file, "9.9.9", parallel=False)
+        ret = maya.bench(cfg_file, "9.9.9", parallel=False, anyway=anyway)
     return recorded, ret
 
 
@@ -1536,6 +1555,80 @@ class PlainBenchKeptConversations(unittest.TestCase):
             self.assertFalse(folder.exists())                         # (the folder goes with the run)
             self.assertTrue((root / "saguaro-bench.txt").exists())    # (the run completed and wrote its report)
             self.assertTrue((root / MB.RESULTS_FILE).exists())
+
+
+class PortProbeIdentifiesSaguaro(unittest.TestCase):
+    """Defect 1 found 12-20 (ref/prod-port-refusal.out): the bench's port probe refused for ANY server answering
+    /health on the config's port - on the boxes that front Saguaro with llama-swap that is llama-swap, and --bench
+    stopped even with no Saguaro holding the GPU.  The probe identifies Saguaro's own /health by its shape (fields
+    only Saguaro sends); anything else is "port in use by another program" and the run goes on - the bench's engine
+    is a stdio-driven process that binds no port.  A real Saguaro still refuses, and --bench-anyway passes it too,
+    said in the report as the quiet check's findings are."""
+
+    SAGUARO_READY = json.dumps({"status": "ok", "max_context": 65536, "model": "m", "engine_stamp": None,
+                                "supervisor": None, "mcp_tools": False}).encode()
+    SAGUARO_LOADING = json.dumps({"status": "loading", "model": "m", "elapsed_s": 12, "line": "loading weights",
+                                  "supervisor": None, "pct": 40, "step": "weights", "engine_stamp": None}).encode()
+    LLAMA_SWAP = b'{"status": "ok"}'        # (what answered on mangonel and Paul: a bare status, nothing Saguaro's)
+
+    def test_health_is_saguaro_reads_the_shapes(self):
+        self.assertTrue(maya.health_is_saguaro(self.SAGUARO_READY))       # (the ready page's /health)
+        self.assertTrue(maya.health_is_saguaro(self.SAGUARO_LOADING))     # (the loading page's, the 503 shape)
+        self.assertFalse(maya.health_is_saguaro(self.LLAMA_SWAP))         # (llama-swap: a bare status)
+        self.assertFalse(maya.health_is_saguaro(b'{"status": "ready", "models": []}'))
+        self.assertFalse(maya.health_is_saguaro(b"<html>ok</html>"))      # (not JSON)
+        self.assertFalse(maya.health_is_saguaro(b"[1, 2, 3]"))            # (JSON, not an object)
+        self.assertFalse(maya.health_is_saguaro(b""))                     # (empty)
+        self.assertFalse(maya.health_is_saguaro(None))                    # (no body at all)
+
+    def test_bench_port_health_reads_the_answer(self):
+        with patch("urllib.request.urlopen", side_effect=_fake_port_answer(self.SAGUARO_READY)):
+            self.assertEqual(maya.bench_port_health(8080), (self.SAGUARO_READY, 200))
+        with patch("urllib.request.urlopen", side_effect=_fake_port_answer(self.SAGUARO_LOADING, 503)):
+            self.assertEqual(maya.bench_port_health(8080), (self.SAGUARO_LOADING, 503))
+        with patch("urllib.request.urlopen", side_effect=OSError("connection refused")):
+            self.assertEqual(maya.bench_port_health(8080), (None, None))  # (nothing listens: the port is free)
+
+    def test_another_program_on_the_port_goes_past(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                recorded, ret = _run_real_plain_bench(root, health=_fake_port_answer(self.LLAMA_SWAP))
+            self.assertEqual(ret, 0)
+            self.assertEqual(len(recorded), 1)                             # (the engine ran: no refusal)
+            self.assertIn("in use by another program", out.getvalue())
+            self.assertTrue((root / "saguaro-bench.txt").exists())         # (and the run wrote its report)
+
+    def test_a_real_saguaro_on_the_port_still_refuses(self):
+        for answer, said, code in ((self.SAGUARO_READY, "Saguaro is running (port 8080)", 200),
+                                   (self.SAGUARO_LOADING, "Saguaro is loading on port 8080", 503)):
+            with self.subTest(code=code):
+                with tempfile.TemporaryDirectory() as d:
+                    root = Path(d)
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        with self.assertRaises(SystemExit):
+                            _run_real_plain_bench(root, health=_fake_port_answer(answer, code))
+                    self.assertIn(said, out.getvalue())                    # (the old refusal, byte for byte)
+                    self.assertFalse((root / "saguaro-bench.txt").exists())  # (the run never started)
+
+    def test_bench_anyway_passes_a_real_saguaro_and_says_so(self):
+        for answer, said, code in ((self.SAGUARO_READY, "Saguaro is running on port 8080", 200),
+                                   (self.SAGUARO_LOADING, "Saguaro is loading on port 8080", 503)):
+            with self.subTest(code=code):
+                with tempfile.TemporaryDirectory() as d:
+                    root = Path(d)
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        recorded, ret = _run_real_plain_bench(root, health=_fake_port_answer(answer, code),
+                                                              anyway=True)
+                    self.assertEqual(ret, 0)
+                    self.assertEqual(len(recorded), 1)                     # (the engine ran beside it)
+                    self.assertIn("going on anyway (--bench-anyway)", out.getvalue())   # (said on the console)
+                    report = (root / "saguaro-bench.txt").read_text(encoding="utf-8")
+                    self.assertIn(said, report)                             # (and written to the report)
+                    self.assertIn("--bench-anyway", report)
 
 
 class CompareFreshSessions(unittest.TestCase):

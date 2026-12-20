@@ -8444,6 +8444,49 @@ def bench_prompt_text(ref: str | None = None) -> str:
     return "\n\n".join(git("show", f"{ref}:{n}") for n in MB.prompt_text_files(names))
 
 
+# (defect 1, found 12-20 on the boxes that front Saguaro with llama-swap - ref/prod-port-refusal.out: the bench's
+#  port probe refused for ANY server answering /health on the config's port, and there that is llama-swap's
+#  /health, not Saguaro's.  The probe identifies a Saguaro server by its own /health shape - fields only Saguaro
+#  sends; anything else is "port in use by another program" and the bench starts its engine, which binds no port.)
+SAGUARO_HEALTH_KEYS = ("engine_stamp", "supervisor", "elapsed_s", "max_context", "model_label", "mcp_tools",
+                       "engine_stale", "context_unbacked", "history_thinking")
+
+
+def health_is_saguaro(body) -> bool:
+    """Whether a /health answer's body is Saguaro's own /health JSON.  Every Saguaro /health - the ready page's
+    (serve/server.py's /health handler) and the loading / failed page's alike (LoadState.health()) - carries
+    "status" plus fields no other server sends (SAGUARO_HEALTH_KEYS: engine_stamp and supervisor on both shapes,
+    max_context / model_label / mcp_tools on the ready one, elapsed_s on the loading one).  Anything else's answer
+    (llama-swap's, a stale proxy's, a bare 200, HTML, nothing) is not Saguaro's."""
+    try:
+        doc = json.loads(body)
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return False
+    return isinstance(doc, dict) and "status" in doc and any(k in doc for k in SAGUARO_HEALTH_KEYS)
+
+
+def bench_port_health(port) -> tuple:
+    """The bench's "is a Saguaro server holding this port?" probe: (body, HTTP status) of
+    http://127.0.0.1:<port>/health - (None, None) when nothing listens or the answer cannot be read.  An
+    HTTPError (Saguaro's 503 while it loads or failed) still carries its body: that is read too, the shape
+    above says whose it is."""
+    import urllib.error
+    import urllib.request
+    try:
+        resp = urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.read(), e.code
+        except Exception:                    # (an answer cut mid-body reads as nothing: the run goes on, the quiet check stands)
+            return None, None
+    except OSError:
+        return None, None
+    try:
+        return resp.read(), getattr(resp, "status", 200)
+    except Exception:                        # (same: an answer cut mid-body reads as nothing)
+        return None, None
+
+
 def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int = 2, wait_min: float = 10.0,
           lock_ok: bool = False, tokens_file: Path | None = None, text_ref: str | None = None,
           smoke: bool = False, parallel: bool = True, anyway: bool = False) -> int:
@@ -8459,28 +8502,45 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     answers and the nightly check use it for a model too large for its box); no result line, never a speed number.
     anyway (--bench-anyway): the run goes on whatever the machine holds - the quiet check's findings are said and
     written to the report instead of refusing it, and no waiting (issue #4: a shared box's small holders - under
-    1 GiB on a card under 5% busy - are noted in the report and gone past even without it)."""
+    1 GiB on a card under 5% busy - are noted in the report and gone past even without it).  A Saguaro server
+    answering on the config's port is refused - identified by its own /health JSON's shape (a llama-swap in front
+    is not Saguaro: another program on the port is never a refusal, the bench's engine binds no port); with
+    anyway that refusal becomes a note in the report, as the quiet check's does."""
     import socket
     if smoke and compare:
         fail("--bench-smoke runs this build alone", "leave --compare out")
-    import urllib.error
-    import urllib.request
     cfg = read_json(cfg_path)
     select_build_backend(cfg.get("backend", "cuda"))
     if cfg.get("backend") == "hip":
         cfg["exe"] = str(bench_exe(cfg))
+    # (defect 1, found 12-20: the probe below used to refuse for ANY server answering /health on the config's
+    #  port - on the boxes that front Saguaro with llama-swap that is llama-swap, and --bench stopped even with
+    #  no Saguaro holding the GPU.  It identifies Saguaro's own /health now (health_is_saguaro); anything else
+    #  is "port in use by another program" and the run goes on - the bench's engine is a stdio-driven process
+    #  that binds no port.  anyway is resolved before the probe: --bench-anyway passes a real Saguaro too, the
+    #  note going to the report as the quiet check's do.)
+    anyway = MB.anyway_asked(anyway)             # (--bench-anyway / SAGUARO_BENCH_ANYWAY=1: go on whatever it holds)
     port = cfg.get("port") or 8080
-    try:
-        urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2)
-        fail(f"Saguaro is running (port {port}): the benchmark needs the GPU memory it holds",
-             "stop it (Ctrl+C in its window), then run --bench again")
-    except urllib.error.HTTPError:
-        # 503 the model is loading: the page is up since the first second and the engine child is already
-        # filling its memory just the same - it holds what the benchmark needs, exactly as when it answers 200
-        fail(f"Saguaro is loading on port {port}: the benchmark needs the GPU memory it is taking",
-             "wait for it (its page says \"loading\") or stop it, then run --bench again")
-    except OSError:
-        pass
+    body, code = bench_port_health(port)
+    port_notes = []
+    if body is not None:
+        if not health_is_saguaro(body):
+            say(f"  port {port} is in use by another program (not Saguaro): the benchmark's engine binds no "
+                "port - the run goes on beside it")
+        elif anyway:
+            note = (f"Saguaro is running on port {port}: the benchmark needs the GPU memory it holds"
+                    if code < 300 else
+                    f"Saguaro is loading on port {port}: the benchmark needs the GPU memory it is taking")
+            warn(note + " - going on anyway (--bench-anyway)")
+            port_notes.append(note + " - run anyway (--bench-anyway)")
+        elif code < 300:
+            fail(f"Saguaro is running (port {port}): the benchmark needs the GPU memory it holds",
+                 "stop it (Ctrl+C in its window), then run --bench again")
+        else:
+            # 503 the model is loading: the page is up since the first second and the engine child is already
+            # filling its memory just the same - it holds what the benchmark needs, exactly as when it answers 200
+            fail(f"Saguaro is loading on port {port}: the benchmark needs the GPU memory it is taking",
+                 "wait for it (its page says \"loading\") or stop it, then run --bench again")
     sys.path.insert(0, str(ROOT))
     import serve.server as SV                      # the server's own engine command and environment
     import strata_tokenizer as ST
@@ -8494,7 +8554,6 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     step(1, f"benchmark: {cfg_path.name}" + (f" against {compare}" if compare else ""))
     note = f"saguaro --bench pid {os.getpid()} on {socket.gethostname()} {time.strftime('%Y-%m-%d %H:%M')}"
     lock_ok = MB.lock_ok_asked(lock_ok)          # (--bench-lock-ok / SAGUARO_BENCH_LOCK_OK=1: a lock taken by hand)
-    anyway = MB.anyway_asked(anyway)             # (--bench-anyway / SAGUARO_BENCH_ANYWAY=1: go on whatever it holds)
     if lock_ok:
         for p, who in MB.held_locks(MB.lock_names(backend, gpus)):
             say(f"  using the GPU lock already held ({p}: {who or 'no note'}); it stays as it is")
@@ -8511,8 +8570,10 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
                  f"wait for it (or give it longer: {ME} --bench --bench-wait <minutes>), then run --bench again")
     for x in quiet_notes:
         say(f"  noted, not refused: {x}")
-    quiet_report = list(quiet_notes)             # (the report says what was there: the noted holders - and, with
-    if anyway:                                   #  --bench-anyway, what the check found that would have refused)
+    # (the report says what was there: the port's note - a real Saguaro gone past with --bench-anyway -, the
+    #  noted holders, and, with --bench-anyway, what the quiet check found that would have refused)
+    quiet_report = port_notes + list(quiet_notes)
+    if anyway:
         quiet_report += [f"not quiet, run anyway (--bench-anyway): {x}" for x in why]
     t_quiet = time.time() - t_all
     try:
@@ -16241,7 +16302,8 @@ def main() -> int:
     ap.add_argument("--bench-anyway", action="store_true", help="--bench: run on whatever the machine holds - the "
                     "quiet check's findings are said and written to saguaro-bench.txt instead of refusing the run, "
                     "and it does not wait (a small holder - under 1 GiB on a card under 5%% busy - is noted and gone "
-                    "past without this; also SAGUARO_BENCH_ANYWAY=1)")
+                    "past without this; a Saguaro server on the config's port is gone past too, said in the report - "
+                    "another program's /health there, llama-swap's say, was never a refusal: also SAGUARO_BENCH_ANYWAY=1)")
     ap.add_argument("--bench-tokens", type=Path, metavar="FILE", help="--bench: also write every request's greedy "
                     "tokens to this JSON file (tools/maya_golden.py: saved answers)")
     ap.add_argument("--bench-text-ref", metavar="REF", help="--bench: cut the 2K / 8K prompts from the docs of this "
