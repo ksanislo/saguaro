@@ -34,24 +34,24 @@ inline constexpr int64_t kGlmSplitChunk = 1024;
 inline constexpr int64_t kGlmMaxSplits = 64;
 
 /// The split count for `len` keys: one per ~kGlmSplitChunk, clamped to [1, kGlmMaxSplits].
-inline int64_t glimmer_attn_splits_for(int64_t len) {
+MAYA_HD inline int64_t glimmer_attn_splits_for(int64_t len) {
     if (len <= kGlmSplitChunk) return 1;
     const int64_t s = (len + kGlmSplitChunk - 1) / kGlmSplitChunk;
     return s < kGlmMaxSplits ? s : kGlmMaxSplits;
 }
 
 /// Split `s` of `splits` over [0, len): [begin, end), the ranges tiling exactly and in order.
-inline void glm_splitk_chunk_range(int64_t len, int64_t splits, int64_t s, int64_t* begin, int64_t* end) {
+MAYA_HD inline void glm_splitk_chunk_range(int64_t len, int64_t splits, int64_t s, int64_t* begin, int64_t* end) {
     *begin = s * len / splits;
     *end = (s + 1) * len / splits;
 }
 
 /// One (unit, split)'s partials: gqa rows of (2 + head_dim) floats - [row * (2 + head_dim)] = m,
 /// [+1] = l, [+2 .. +2 + head_dim) = o.  `stride` is one split's float count.
-inline int64_t glm_splitk_partial_stride(int64_t gqa, int64_t head_dim) { return gqa * (2 + head_dim); }
+MAYA_HD inline int64_t glm_splitk_partial_stride(int64_t gqa, int64_t head_dim) { return gqa * (2 + head_dim); }
 
 /// The partials buffer's float count: units (= rows * n_kv) x splits x one split's stride.
-inline int64_t glm_splitk_partials_elems(int64_t units, int64_t splits, int64_t gqa, int64_t head_dim) {
+MAYA_HD inline int64_t glm_splitk_partials_elems(int64_t units, int64_t splits, int64_t gqa, int64_t head_dim) {
     return units * splits * glm_splitk_partial_stride(gqa, head_dim);
 }
 

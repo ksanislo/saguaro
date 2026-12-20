@@ -76,7 +76,8 @@ def command(clang: Path, rocm: Path, arch: str, ggml: Path, gen: Path, rel: str,
     base = [str(clang), "-x", "hip", f"--offload-arch={arch}", f"--rocm-path={rocm}", "-nogpulib", "-std=c++20",
             "-fsyntax-only", "-w", "-Wpointer-arith", "-Werror=pointer-arith",
             "-D__HIP_PLATFORM_AMD__=1", "-D__HIP_ROCclr__=1", "-DNDEBUG",
-            f"-I{REPO / 'include'}", f"-I{ggml / 'ggml/include'}", f"-I{rocm / 'include'}"]
+            f"-I{REPO / 'include'}", f"-I{REPO / 'models'}",   # (models/ kernels include "glimmer/kernels/..." etc.; additive, after include/ so it never shadows it)
+            f"-I{ggml / 'ggml/include'}", f"-I{rocm / 'include'}"]
     if rel in GGML_FILES:   # (llama.cpp's own HIP kernels: ggml-cuda's headers, no hip_compat)
         return base + ["-DGGML_USE_HIP=1", f"-I{ggml / 'ggml/src'}", f"-I{ggml / 'ggml/src/ggml-cuda'}",
                        str(REPO / rel)]

@@ -40,13 +40,13 @@ namespace glimmer::kernels {
 inline constexpr int kGlmKvInt4G32 = 3;
 
 /// The bytes one INT4-g32 record takes at head_dim (the plan's 80 B at 128).
-inline int64_t glm_int4_record_bytes(int64_t head_dim) { return head_dim / 2 + head_dim / 8; }
+MAYA_HD inline int64_t glm_int4_record_bytes(int64_t head_dim) { return head_dim / 2 + head_dim / 8; }
 
 /// The groups per record (head_dim / 32) and the bytes one group's codes take (16).
-inline int64_t glm_int4_groups(int64_t head_dim) { return head_dim / 32; }
+MAYA_HD inline int64_t glm_int4_groups(int64_t head_dim) { return head_dim / 32; }
 
 /// The record's group g metadata (scale, offset FP16 bits): the 4 B that follow the codes.
-inline uint16_t* glm_int4_meta(uint8_t* rec, int64_t head_dim, int64_t g) {
+MAYA_HD inline uint16_t* glm_int4_meta(uint8_t* rec, int64_t head_dim, int64_t g) {
     return (uint16_t*) (rec + head_dim / 2 + 4 * g);
 }
 
