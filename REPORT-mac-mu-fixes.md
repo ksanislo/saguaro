@@ -10,7 +10,9 @@ This is the design and the CPU/build side. No live run was done here: the GPU an
 | 30ea9f9c3 | Build fix needed to link Metal on int-14l. It takes the `Gemm::native` stub line from 450f819dc (q1-mac-1313-stub). |
 | 7e4a622d4 | MU-2: drain coalescing, the armed and retried regrow, the idle K/V yield, in-place arena regrow, and refill of the revived slots. |
 | fe2fab45f | MU-1: the resident booking rule, purged allocations un-booked, the host_heap and metal_driver overheads, `INFO mem=`, and the reconcile gap. Also: the regrow stays armed past the CLEAR's room. |
-| 574ae3749 | Metal /metrics: step host seconds and grow stalls, plus PERF-9 pre-growth on the Mac. |
+| 574ae3749 | Metal /metrics: step host seconds and grow stalls. Its synchronous pre-grow at commit was reverted in c0275675b. |
+| c0275675b | Honest stall count, as the manager decided: any step that waits on K/V growth counts a stall. The whole-prompt sizing before the first chunk stays. |
+| b599b6377 | PERF-9 on the Mac (metal-unify Q7 (a)): a decoding slot's copy growth runs on the mem thread and lands between windows. `kv_grow.hpp` plus `kv_grow_test`. |
 
 ## 1. MU-2: the arena regrow
 
@@ -76,14 +78,38 @@ This is the design and the CPU/build side. No live run was done here: the GPU an
   - The window brackets `kv_fit` (the step's own host work: the growth check, the K/V growth, the trim, the arena regrow) per class: decode, or prefill for a prompt chunk.
   - A step that has to grow its K/V inside the step counts `saguaro_grow_stall_total`.
   - `step_info_facts()` in mem_worker.hpp prints them in the same names and order as `StepHostClock::info_facts`; the test pins the two as one format.
-- **PERF-9 on the Mac.** g3-metrics requires the stall total to be 0, so growth now happens ahead of need, between steps:
-  - before a prompt's first chunk, the K/V is sized for the whole prompt (`prompt_run_rows`);
-  - at a decoding window's commit (solo or batch), a slot with fewer than 8192 cells left grows one step.
-
-  This growth is synchronous (the Mac has no memory worker). Its time goes into the class's host seconds, the step that follows does not grow, and that step is not counted as a stall. `used` is unchanged by a pre-grow.
+- **PERF-9 on the Mac** (the manager's decision: never pass by definition; Ken's metal-unify Q7 (a): copy growth on the mem thread).
+  - **The stall rule** (c0275675b): any step that waits on its K/V's growth counts `saguaro_grow_stall_total`, whatever thread or point the wait sits at.
+    - A step that grows synchronously is a stall.
+    - A step that waits for a posted growth still copying is a stall.
+    - A step that finds the growth already landed, or finds room, is not.
+    - The whole prompt's K/V is sized before its first chunk (`prompt_run_rows`, before any step of the read). That stays and is not a stall.
+  - **The mem thread** (b599b6377, window.cpp plus the pure half in `engines/qfn/metal/src/engine/kv_grow.hpp`):
+    - At a decode step's `kv_fit`, a slot whose free cells drop under the low-water mark posts its growth to a `saguaro::mem::MemWorker`. That is ARCH 2.3's "back" shape: mapping new memory, which needs no quiet point.
+    - The worker maps the new lazy buffers, copies the cells `[0, used)` the slot held at posting, and, if the slot is the largest, copies and extends the RoPE table. The window keeps decoding into the old buffers meanwhile.
+    - The growth **lands** at the next window's `kv_fit`, on the serve thread, between windows. This is the only point a buffer the kernels bind may change, and the same point the synchronous `kv_resize` always used. Landing:
+      - copies again the cells written since posting: from the lowest cell written (tracked at every write path: `run`, `run_batch`, `prompt_chunk`, both MTP paths, and a restore through `window_kv_reserve`, which marks cell 0) up to `used`. Cells past `used` are draft rows, rewritten before they are read.
+      - swaps the buffers and frees the old ones;
+      - resizes `mrope_` (copied whole, 3 MB at 262K) and the score scratch (mapped, untouched), then clears `bcache_`.
+    - A step that needs the cells before the growth has landed waits for it and counts a stall.
+  - **The low-water mark:** `kv_low_water = 256 cells/s x copy seconds x 4 + one window`, with a floor of 4096 cells and a ceiling of 32768.
+    - The copy cost starts at 160 ms/GB, the P3 runs' worst (1.16 GB copied in 119 to 180 ms on the M2 Max), and then follows the window's own copies (a running mean, half weight to the newest).
+    - 256 cells/s is above the 41 tok/s decode with MTP drafts.
+    - Worst case at max context: 196608 cells x 17.7 KB = 3.48 GB, so 557 ms of copy, 143 cells of decode, 570 cells with the 4x safety. The 4096 floor rules, so the copy lands about 16 s of the fastest decode before it is needed.
+    - A copy measured at 2 s/GB (heavy compression) raises the mark to about 7100 cells.
+  - **Safety:**
+    - **The window reading the old K/V during the copy:** the worker only reads old buffers and writes new ones the kernels never bind. The GPU's writes during the copy are covered by the landing's delta.
+    - **The swap point:** landing happens only on the serve thread at `kv_fit`, between windows.
+    - **No frees under the copy:** any synchronous `kv_resize` first drops the slot's own job (a give or trim to a smaller cap, after it finishes) or lands it (a larger growth, or another slot's resize, which touches the shared tables). The serve thread therefore never frees a buffer the worker reads, and two growths never interleave. One job at a time.
+    - **Shutdown:** `kvworker_` is declared last, so it is destroyed first and drains the job while `cx_` stands.
+    - **Allocations off the serve thread:** `Context::allocated_` is atomic now. The Ledger route has its own mutex; the new buffers are booked when they are made, and the old ones are un-booked before their munmap.
+  - **Arena, footprint cap and give-way:** the growth's peak footprint is the same as the synchronous copy's (old plus new while copying). Posting only moves it earlier, by the mark (4096 cells, about 70 MB of extra capacity). Nothing refuses: under pressure the unified drain and the arena give way as for any growth ("degrade, don't stop").
+    - The posted capacity is not in `s_->cap` until it lands, so `kv_room`/`kv_short` plan on the old capacity. The footprint they read is measured, so it already includes the copied pages.
+    - The drain's `cap_room` sees the copy's pages as footprint, so an armed regrow holds off during a copy.
+  - **What is not CPU-testable:** the landing, the delta copy and the swap are window code (Metal). `kv_grow_test` pins the mark, the target, the step decision and the stall rule, and the delta's byte spans. The live run confirms the landing lines below.
 
 ## Tests
-- **CPU** (`build-cpu`, configured with MAYA_BUILD_TESTS=ON): all 15 runtime/mem and ledger ctests pass (broker, giveway_order, host_arena, host_signals, mac_facts, mac_pressure, mem_binding, mem_ledger, mem_overheads, mem_planner, mem_reconcile, mem_worker, mtl_ledger, pressure, unified_drain). Check counts:
+- **CPU** (`build-cpu`, configured with MAYA_BUILD_TESTS=ON): all 16 runtime/mem, ledger and kv_grow ctests pass (kv_grow_test 21 checks: the mark, the target, the step decision and the stall rule, the cost figure, the delta) (broker, giveway_order, host_arena, host_signals, mac_facts, mac_pressure, mem_binding, mem_ledger, mem_overheads, mem_planner, mem_reconcile, mem_worker, mtl_ledger, pressure, unified_drain). Check counts:
   - unified_drain_test 114 (new: coalescing, the armed retry, the K/V yield, disarm, the spent room with the wait and the go-on at the bar, the CLEAR's room, `unified_regrow_step` cases)
   - mtl_ledger_test 49 (new: resident booking with settle, rewrap and free; `set_overhead`)
   - mem_worker_test 88 (new: `step_info_facts`)
@@ -140,4 +166,5 @@ Then the g3-metrics read: `curl -s -H "Authorization: Bearer <key>" http://127.0
 - **The arena stops short with `mem.unified_regrow_wait`:** macOS's available share stayed under 30% after the drop. That is the hysteresis by design. Report the pct, because the bar is a single constant (`kUnifiedGiveSkipPct`).
 - **"cannot grow back ... the addresses past it are taken":** a chunk lost its reservation. This should not happen with the MAP_FIXED reservation.
 - **A POINT is past 256 MiB:** the rows show which owner. Compare `metal_driver` (fixed at load) with the gap; the stderr reconcile line names the top owners.
-- **The stall total is above 0:** a step grew inside itself. Likely causes are a trim followed by a regrow in `kv_fit`, or a drafter range past the pre-grow margin.
+- **The stall total is above 0:** look for "the step waited for it" (the copy was too slow for the mark: report the ms/GB figure in the "grows ... on the mem thread" line), or a synchronous "grew to" line during decode (no growth was posted: a trim followed by a regrow in `kv_fit`, or a jump past the mark, such as a restore or a long drafter range).
+- **Wrong text after a growth:** that would mean a missed write path in the delta tracking. Report the turn and the "landed ... (D MB written meanwhile)" line.
