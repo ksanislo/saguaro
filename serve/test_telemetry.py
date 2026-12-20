@@ -528,7 +528,6 @@ sys.exit(S.main())
             self.assertIsNotNone(r.proc.poll())                   # (ended and reaped, not left running)
         finally:
             T._READER = saved
-            T._ENDING = False
 
     def test_a_call_open_when_the_exit_kills_the_reader_is_no_crash(self):
         # int-14n loop: the atexit kill ended the reader under a sampler's open call, the daemon thread reported
@@ -560,7 +559,6 @@ sys.exit(S.main())
             self.assertNotIn("crashed", log.getvalue())
         finally:
             T._READER = saved
-            T._ENDING = False
             if r.proc is not None:
                 r._stop()
 

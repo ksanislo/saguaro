@@ -62,6 +62,7 @@ class _Reader:
         self.skip: set = set()        # the calls that crashed or hung a reader
         self.crashes = 0
         self.off = False              # no NVML here (no NVIDIA driver), or the reader crashed too often
+        self.ending = False           # end_readers ended it: the process is on its way out
         self.proc = None
         self.lines = None
         self.pump = None
@@ -70,7 +71,7 @@ class _Reader:
         """The reader's answer (a dict) to `req`, or None: no NVML, or the reader crashed on it."""
         with self.lock:
             for _ in range(2):
-                if self.off or _ENDING:
+                if self.off or self.ending:
                     return None
                 try:
                     if self.proc is None:
@@ -91,7 +92,7 @@ class _Reader:
                         self._stop()
                         return None
                     return rep
-                if _ENDING:                           # (end_readers killed it on the way out: no crash, no
+                if self.ending:                       # (end_readers killed it on the way out: no crash, no
                     return None                       #  report from a daemon thread while the interpreter ends)
                 self._crashed(culprit, why)
             return None
@@ -176,7 +177,6 @@ class _Reader:
 
 _READER = None
 _READER_LOCK = threading.Lock()
-_ENDING = False                       # end_readers ran: the process is on its way out
 
 
 def _reader() -> _Reader:
@@ -193,9 +193,9 @@ def end_readers(grace: float = 2.0) -> None:
     server (a --nvml-child was found alive 44 minutes after the run it belonged to ended); the ending
     process kills it and waits at most `grace` seconds for it, and goes on whatever it does: the exit
     never waits on the readings.  Registered with atexit for every process that imports this module."""
-    global _ENDING
-    _ENDING = True
     r = _READER
+    if r is not None:
+        r.ending = True               # (the process is on its way out: no report, no new reader from here)
     p = None if r is None else r.proc
     if p is None:
         return
