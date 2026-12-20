@@ -437,6 +437,21 @@ int main() {
         gf::free_device(base);
     }
 
+    // ---- gate 1 does not veto an insisting give (a warn past macOS's lag) -------------------------------------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arena.fill(16);
+        seat.pct_now = 45;   // the share stands high
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false}) == 0, "a plain ask at 45%: gate 1 skips it");
+        PressureRequest in{Where::unified, 0, 3 * M, false};
+        in.insist = true;
+        check(seat.drain->run(in) == 3 * M && seat.arena.mapped() == 13 * M,
+              "an insisting ask (macOS held its warn past the lag) gives though the share is high");
+        std::vector<PressureRequest> q = {PressureRequest{Where::unified, 0, 3 * M, false}, in};
+        check(seat.drain->run_batch(q) == 6 * M, "a batch with an insisting ask gives the sum");
+    }
+
     // ---- the regrow step, pure (unified_regrow_step: the P3 exit's fix) ----------------------------------------
     {
         UnifiedRegrowStep st = unified_regrow_step(0, 10 * M, 10 * M, 0, true);

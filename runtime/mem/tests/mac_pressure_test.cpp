@@ -298,15 +298,12 @@ int main() {
         check(posted.empty(), "normal but inside the hold: nothing posts");
         check(monitor.mac_pressed(), "still pressed until the regrow");
 
-        // 11 s of normal, share 20% - within a 1.5 GB step of the 18% floor: the hysteresis holds
+        // 11 s of normal, share 20% - within a 1.5 GB step of the 18% floor: the CLEAR still comes (the live speed
+        // bisection of 12-20: without it the arena never regrew), with no hysteresis room - the arena's own regrow
+        // bound (the cap, macOS's keep) is the guard
         monitor.beat_at(at(t0, 9000 + 11000));
-        check(posted.empty(), "over the hold but within a step of the warn floor: no regrow (the hysteresis)");
-
-        // the share clears the floor by a step: the CLEAR posts
-        script.next = sample(0, 26, 14 * G);
-        monitor.beat_at(at(t0, 9000 + 12000));
         check(posted.size() == 1 && posted[0].where == Where::unified && posted[0].want == 0,
-              "the share over the floor plus a step posts the CLEAR");
+              "over the hold within a step of the warn floor: the CLEAR, with no room of its own");
         check(!monitor.mac_pressed(), "the press is over");
         check(logs.back().rfind("mem.pressure_mac_clear{", 0) == 0 &&
                   logs.back().find("given=10000000000") != std::string::npos,
@@ -333,7 +330,9 @@ int main() {
         std::vector<Posted> posted;
         PressureMonitor::Samplers samplers;
         samplers.mac = [&script] { return script(); };
-        PressureMonitor monitor(mac_cfg(), samplers, [&](const PressureRequest& r) {
+        PressureMonitor::Config f1cfg = mac_cfg();
+        f1cfg.mac.lag_ms = 60000;   // (this case pins the hold's start: no lag expiry inside it)
+        PressureMonitor monitor(f1cfg, samplers, [&](const PressureRequest& r) {
             posted.push_back({r.where, r.dev, r.want});
         });
         const auto t0 = std::chrono::steady_clock::now();
@@ -371,6 +370,36 @@ int main() {
         check(posted.size() == 2 && posted[1].where == Where::unified && posted[1].want == 0,
               "the CLEAR comes only hold_ms of normal after the return to normal");
         check(!monitor.mac_pressed(), "the press is over");
+    }
+
+    // ---- a warn that outlasts macOS's lag gives again, marked insist (the live speed bisection of 12-20) ---------
+    {
+        ScriptedMac script;
+        script.next = sample(0, 40, 14 * G);
+        std::vector<PressureRequest> posted;
+        PressureMonitor::Samplers samplers;
+        samplers.mac = [&script] { return script(); };
+        PressureMonitor monitor(mac_cfg(), samplers, [&](const PressureRequest& r) { posted.push_back(r); });
+        const auto t0 = std::chrono::steady_clock::now();
+        script.next = sample(1, 26, 14 * G);
+        monitor.beat_at(at(t0, 1000));
+        check(posted.size() == 1 && !posted[0].insist, "the warn's first give: a plain ask");
+        script.next = sample(1, 31, 14 * G);   // the give took: the share rose
+        monitor.beat_at(at(t0, 3500));
+        monitor.beat_at(at(t0, 6000));
+        check(posted.size() == 1, "within the lag (6 s) the counted rule holds: macOS's level lags its count");
+        monitor.beat_at(at(t0, 7100));
+        check(posted.size() == 2 && posted[1].want == 1500000000ull && posted[1].insist,
+              "the warn outlasted the lag: another 1.5 GB, marked insist");
+        monitor.beat_at(at(t0, 8000));
+        check(posted.size() == 2, "the same-level pace (2 s) still holds");
+        monitor.beat_at(at(t0, 13200));
+        check(posted.size() == 3 && posted[2].insist, "and again while macOS keeps its warn");
+        // the warn clears: the CLEAR follows the hold as before
+        script.next = sample(0, 45, 14 * G);
+        monitor.beat_at(at(t0, 14000));
+        monitor.beat_at(at(t0, 25000));
+        check(posted.size() == 4 && posted[3].want == 0 && !posted[3].insist, "normal for the hold: the CLEAR");
     }
 
     // ---- nothing in dedicated mode (MEM-11: the Mac slot posts nothing whatever the sampler says) -----------

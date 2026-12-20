@@ -201,7 +201,10 @@ public:
             if (!mine(reqs[i])) continue;
             if (reqs[i].want == 0) { clear = &reqs[i]; continue; }
             if (gives++ == 0) give = reqs[i];
-            else give.want += reqs[i].want;
+            else {
+                give.want += reqs[i].want;
+                give.insist = give.insist || reqs[i].insist;
+            }
         }
         if (gives > 1) {
             coalesced_ += gives - 1;
@@ -250,7 +253,7 @@ public:
             return 0;
         }
         const double p = ops_.pct ? ops_.pct() : -1.0;
-        if (p >= cfg_.skip_pct) {   // gate 1: the level lags; available is high - the arena keeps its fill
+        if (p >= cfg_.skip_pct && !r.insist) {   // gate 1: the level lags; available is high - the arena keeps its fill
             ++skipped_high_;
             if (!high_said_) {
                 high_said_ = true;

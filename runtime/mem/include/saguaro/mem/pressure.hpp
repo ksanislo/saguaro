@@ -388,6 +388,9 @@ struct PressureRequest {
     // drain arms its regrow with it and retries within it until the arena is back (MU-2, the P3 exit's fix:
     // the CLEAR used to be one regrow attempt, and an attempt that found no room was never made again).
     size_t room = 0;
+    // A unified give for a warn that outlasted macOS's lag (mac_pressure_step's insist): the drain's gate 1 (the
+    // share stands high: the level lags) does not apply - macOS has said warn past its lag.
+    bool insist = false;
 };
 
 // ---- the monitor (ARCH 2.1's `pressure` row: shared mode only; posts to sched) ----------------------
@@ -671,11 +674,12 @@ private:
             }
             log("mem.pressure_mac_give{level=" + std::string(f.level == 2 ? "critical" : "warn") +
                 ",bytes=" + std::to_string(st.give) + ",pool_used=" + std::to_string(f.pool_used) +
-                ",given_total=" + std::to_string(mac_given_) + "}");
-            if (post_) post_(PressureRequest{Where::unified, 0, static_cast<size_t>(st.give), false});
+                ",given_total=" + std::to_string(mac_given_) + (st.insist ? ",insist=1" : "") + "}");
+            if (post_) post_(PressureRequest{Where::unified, 0, static_cast<size_t>(st.give), false, HostCause::none, 0,
+                                             st.insist});
             return;
         }
-        if (st.grow > 0) {
+        if (st.clear) {
             log("mem.pressure_mac_clear{seconds=" +
                 fmt_secs(std::chrono::duration<double>(now - mac_since_).count()) + ",given=" +
                 std::to_string(mac_given_) + ",room=" + std::to_string(st.grow) + "}");
