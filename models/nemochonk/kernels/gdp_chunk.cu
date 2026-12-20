@@ -1409,6 +1409,7 @@ void gdp_chunk_prefill(float* state, const float* q, const float* k, const float
     }
     const int64_t rh_total = rows * h;
     const float qdiv = (float) std::sqrt((double) d);
+    const GdpChunkShape shape = gdp_chunk_shape();   // N0.11: the load-time launch choice
     cudaStream_t cs = (cudaStream_t) stream;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -1420,11 +1421,11 @@ void gdp_chunk_prefill(float* state, const float* q, const float* k, const float
 #endif
     Ws& w = ws();
     const size_t chunks_total = (size_t) ((T + kGdpChunkCH - 1) / kGdpChunkCH);
-    const size_t seg_chunks = chunks_total < (size_t) kGdpChunkSEG ? chunks_total : (size_t) kGdpChunkSEG;
+    const size_t seg_chunks = chunks_total < (size_t) shape.seg ? chunks_total : (size_t) shape.seg;
     if (!w.ensure(seg_chunks * (size_t) rh_total, tier)) return;
-    for (int64_t t0 = 0; t0 < T; t0 += (int64_t) kGdpChunkSEG * kGdpChunkCH) {
+    for (int64_t t0 = 0; t0 < T; t0 += (int64_t) shape.seg * kGdpChunkCH) {
         const int64_t left = (T - t0 + kGdpChunkCH - 1) / kGdpChunkCH;
-        const int nch = (int) (left < (int64_t) kGdpChunkSEG ? left : (int64_t) kGdpChunkSEG);
+        const int nch = (int) (left < (int64_t) shape.seg ? left : (int64_t) shape.seg);
         const float* qseg = q + t0 * rows * h * d;
         const float* kseg = k + t0 * rows * r * h * d;
         const float* vseg = vbuf + t0 * rows * r * h * v;
@@ -1438,11 +1439,14 @@ void gdp_chunk_prefill(float* state, const float* q, const float* k, const float
         switch (tier) {
         case GdpChunkTier::Fma: {
             const int kkt_smem = (int) (gdp_chunk_kkt_smem(d) + gdp_chunk_ap_elems(r) * 4 + kGdpChunkCH * 4);
-            gdp_chunk_kkt_kernel<<<dim3((unsigned) nch, (unsigned) rh_total), 128, kkt_smem, cs>>>(
+            gdp_chunk_kkt_kernel<<<dim3((unsigned) nch, (unsigned) rh_total), (unsigned) shape.kkt_block,
+                                   kkt_smem, cs>>>(
                 w.ap, w.gcum, kseg, qseg, bseg, rows, h, d, r, rh_total, nch, T, t0);
             check("gdp_chunk kkt");
             sync("gdp_chunk kkt", stream);
-            gdp_chunk_fma_scan_kernel<<<dim3((unsigned) rh_total, (unsigned) ((v + 63) / 64)), 64, 0, cs>>>(
+            gdp_chunk_fma_scan_kernel<<<dim3((unsigned) rh_total,
+                                             (unsigned) ((v + shape.scan_block - 1) / shape.scan_block)),
+                                        (unsigned) shape.scan_block, 0, cs>>>(
                 state, w.ap, w.gcum, kseg, qseg, vseg, bseg, oseg, rows, h, v, d, r, rh_total, nch, T, t0,
                 qdiv);
             check("gdp_chunk fma scan");
