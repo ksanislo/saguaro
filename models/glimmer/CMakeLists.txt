@@ -43,6 +43,15 @@ if(MAYA_ENABLE_HIP)
   target_link_libraries(glimmer_head PRIVATE maya_hip_runtime)
 endif()
 
+# GL0.7: the DFlash-2 drafter - one API (kernels/dflash2.hpp), one implementation per build: the CPU
+# backend (kernels/dflash2_cpu.cpp) for now, the backend every test in this job runs; the job's step 5
+# adds the CUDA / HIP single source (kernels/dflash2.cu) and switches this selection the way
+# glimmer_linear and glimmer_head do.  Both run the same body (kernels/dflash2_body.inc).
+add_library(glimmer_dflash2 kernels/dflash2_cpu.cpp)
+target_include_directories(glimmer_dflash2 PUBLIC ${PROJECT_SOURCE_DIR}/models)
+target_link_libraries(glimmer_dflash2 PUBLIC glimmer_linear glimmer_head maya_artifact)
+target_link_libraries(glimmer_dflash2 PRIVATE maya_warnings)
+
 if(MAYA_BUILD_TESTS)
   # GL0.4's kernel tests: the synthetic ones need no fixtures, the golden-parity one reads the tiny goldens
   add_executable(glimmer_linear_test tests/linear_test.cpp)
@@ -62,6 +71,14 @@ if(MAYA_BUILD_TESTS)
   endif()
   add_test(NAME glimmer_head_test COMMAND glimmer_head_test)
   set_tests_properties(glimmer_head_test PROPERTIES LABELS glimmer)
+
+  # GL0.7's synthetic test: the gate, the load-time widening, the entries against plainly-written
+  # references, and a full draft round over small random weights (no fixtures - the golden parity
+  # comes with the job's steps 2-4)
+  add_executable(glimmer_dflash2_test tests/dflash2_test.cpp)
+  target_link_libraries(glimmer_dflash2_test PRIVATE glimmer_dflash2)
+  add_test(NAME glimmer_dflash2_test COMMAND glimmer_dflash2_test)
+  set_tests_properties(glimmer_dflash2_test PROPERTIES LABELS glimmer)
 
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
