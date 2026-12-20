@@ -123,7 +123,8 @@ endif()
 add_library(glimmer_model glm_model.cpp register.cpp ${GLIMMER_MEM_SRC})
 target_include_directories(glimmer_model PUBLIC ${PROJECT_SOURCE_DIR}/models)
 target_link_libraries(glimmer_model PUBLIC glimmer_kernels glimmer_head glimmer_linear glimmer_dflash2
-                      maya_artifact maya_mem_planner maya_exec_choose maya_sample)
+                      glimmer_tp glimmer_cpu_slice maya_artifact maya_mem_planner maya_exec_choose maya_exec_comm
+                      maya_sample)
 target_link_libraries(glimmer_model PRIVATE maya_warnings)
 if(MAYA_ENABLE_HIP)
   set_source_files_properties(glm_mem.cu PROPERTIES LANGUAGE HIP)
@@ -147,6 +148,14 @@ if(NOT MSVC AND NOT _maya_clang_cl)
 endif()
 
 if(MAYA_BUILD_TESTS)
+  # GL1.2's placement arithmetic (glm_place.hpp): the real 30B geometry on exec's fake topologies - the
+  # layout rows per host, the block-aligned cuts, the CPU share, the fit at 256K / 1M, the vision route.
+  # Pure (no device, no pack), so it runs in every build.
+  add_executable(glimmer_place_test tests/glm_place_test.cpp)
+  target_link_libraries(glimmer_place_test PRIVATE glimmer_model maya_warnings)
+  add_test(NAME glimmer_place_test COMMAND glimmer_place_test)
+  set_tests_properties(glimmer_place_test PROPERTIES LABELS glimmer)
+
   # GL0.3a's kernel tests.  The CPU backend is compiled into each test's TU unmodified (the
   # artifact_qfn_source_test pattern), so they run in every build - including a GPU build, where
   # glimmer_kernels is the device source: the tests hold the CPU reference the goldens pin, and the
