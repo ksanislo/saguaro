@@ -2,7 +2,8 @@
 // goldens, the CPU reference's parity bar (manifest.json's f32 bar, 1e-5; rel = max|got - want| /
 // max|want|).  The state parts are allocated here - the test is the runtime - on gpu::fake's device memory
 // (a CPU build: the fake's device memory is host memory, which the CPU kernels read), so the save / restore
-// round trip is the runtime's own copy discipline (fake memcpy device -> host -> device).
+// round trip is the runtime's own copy discipline (fake memcpy device -> host -> device).  A CUDA / HIP
+// build runs the same test over the Model's glm_mem calls (device parts, device windows) - the card run.
 //
 //   A. prefill: the 40-token read's last logits vs golden row 39; a 7 + 33 chunked read the same
 //   B. decode: prefill(1) then 39 single-cell steps, every step's logits vs its golden row
@@ -19,6 +20,7 @@
 //   I. the declaration and the registration (drafter on / off)
 #include "glimmer/ref/fixture.hpp"
 
+#include "glimmer/glm_mem.hpp"
 #include "glimmer/glm_model.hpp"
 #include "glimmer/glm_spec.hpp"
 #include "glimmer/loader/gguf_loader.hpp"
@@ -57,7 +59,9 @@ static const int64_t V = 256, T = 40;
 static const double BAR = 1e-5;
 static const int64_t CELLS = 64;   // the conversations' kv_global room in these tests
 
-// ---- the runtime's side: device memory for the parts (gpu::fake on a CPU build)
+// ---- the runtime's side: device memory for the parts (gpu::fake on a CPU build; on a CUDA / HIP build
+// the Model's own glm_mem calls, so the same test runs on a card - the manager's batch)
+namespace gm = glimmer::model;
 
 static void* dalloc(size_t bytes) {
 #if GLIMMER_MODEL_TEST_FAKE
@@ -65,35 +69,36 @@ static void* dalloc(size_t bytes) {
     if (maya::gpu::fake::malloc_device(&p, bytes) != maya::gpu::fake::kSuccess) return nullptr;
     return p;
 #else
-    return std::malloc(bytes);
+    return gm::dev_alloc(bytes);
 #endif
 }
 static void dfree(void* p) {
 #if GLIMMER_MODEL_TEST_FAKE
     maya::gpu::fake::free_device(p);
 #else
-    std::free(p);
+    gm::dev_free(p);
 #endif
 }
 static void dcopy_out(void* host, const void* dev, size_t bytes) {
 #if GLIMMER_MODEL_TEST_FAKE
     maya::gpu::fake::memcpy_sync(host, dev, bytes, 2);
 #else
-    std::memcpy(host, dev, bytes);
+    gm::d2h(host, dev, bytes);
 #endif
 }
 static void dcopy_in(void* dev, const void* host, size_t bytes) {
 #if GLIMMER_MODEL_TEST_FAKE
     maya::gpu::fake::memcpy_sync(dev, host, bytes, 1);
 #else
-    std::memcpy(dev, host, bytes);
+    gm::h2d(dev, host, bytes);
 #endif
 }
 static void dpoison(void* dev, size_t bytes) {
 #if GLIMMER_MODEL_TEST_FAKE
     maya::gpu::fake::memset_device(dev, 0x7f, bytes);
 #else
-    std::memset(dev, 0x7f, bytes);
+    std::vector<uint8_t> junk(bytes, 0x7f);
+    gm::h2d(dev, junk.data(), bytes);
 #endif
 }
 
@@ -103,7 +108,7 @@ struct Conv {
     uint64_t id = 0;
     std::vector<sm::PartView> parts;
     std::vector<void*> dev;
-    std::vector<std::vector<uint8_t>> host;
+    std::vector<void*> pinned;
     Conv(uint64_t id_, const sm::ModelSpec& s, int64_t cells, int64_t split = 0, bool with_drafter = true) : id(id_) {
         for (size_t i = 0; i < s.state.size(); ++i) {
             const sm::StatePart& sp = s.state[i];
@@ -112,8 +117,11 @@ struct Conv {
             if (sp.bytes_per_cell > 0) {
                 pv.split = split;
                 if (split > 0) {
-                    host.emplace_back((size_t) split * sp.bytes_per_cell);
-                    pv.host = sm::PartRegion{host.back().data(), host.back().size(), split, -1};
+                    // the host tier: host memory the kernels read (pinned + mapped on a card)
+                    const size_t hb = (size_t) split * sp.bytes_per_cell;
+                    void* h = gm::pinned_alloc(hb);
+                    pinned.push_back(h);
+                    pv.host = sm::PartRegion{h, hb, split, -1};
                 }
                 const uint64_t vb = (uint64_t) (cells - split) * sp.bytes_per_cell;
                 void* d = dalloc(vb);
@@ -129,6 +137,7 @@ struct Conv {
     }
     ~Conv() {
         for (void* d : dev) dfree(d);
+        for (void* h : pinned) gm::pinned_free(h);
     }
     Conv(const Conv&) = delete;
     Conv& operator=(const Conv&) = delete;
@@ -145,7 +154,8 @@ struct Conv {
         for (const sm::PartView& pv : parts) {
             out.emplace_back(pv.vram.bytes);
             dcopy_out(out.back().data(), pv.vram.base, pv.vram.bytes);
-            out.emplace_back((const uint8_t*) pv.host.base, (const uint8_t*) pv.host.base + pv.host.bytes);
+            out.emplace_back(pv.host.bytes);
+            if (pv.host.bytes) std::memcpy(out.back().data(), pv.host.base, pv.host.bytes);
         }
         return out;
     }
@@ -182,12 +192,20 @@ static sm::Status read(sg::GlimmerModel& m, const Conv& c, int64_t pos, std::spa
                        std::vector<float>* logits) {
     sm::ReadCtx rc;
     ss::LogitsWindow w;
+    void* dw = nullptr;
     if (logits) {
         logits->assign((size_t) V, 0.0f);
-        w = ss::LogitsWindow{logits->data(), 1, 1, (int) V, ss::Where::kHost};
+        dw = gm::dev_alloc((size_t) V * 4);
+        w = ss::LogitsWindow{(const float*) dw, 1, 1, (int) V,
+                             gm::device_backend() ? ss::Where::kDevice : ss::Where::kHost};
         rc.logits = &w;
     }
-    return m.prefill(c.view(pos), chunk, rc);
+    const sm::Status st = m.prefill(c.view(pos), chunk, rc);
+    if (dw) {
+        gm::d2h(logits->data(), dw, (size_t) V * 4);
+        gm::dev_free(dw);
+    }
+    return st;
 }
 
 // One step over `convs` at their positions, `width` cells each (tokens row-major), into `win`.
@@ -196,12 +214,17 @@ static sm::Status step(sg::GlimmerModel& m, const std::vector<const Conv*>& conv
     std::vector<sm::SeqView> rows;
     for (size_t i = 0; i < convs.size(); ++i) rows.push_back(convs[i]->view(pos[i]));
     win.assign(convs.size() * (size_t) width * (size_t) V, 0.0f);
+    void* dw = gm::dev_alloc(win.size() * 4);
     sm::HandleSet handles;
     sm::StepOut out;
-    out.logits = ss::LogitsWindow{win.data(), (int) convs.size(), width, (int) V, ss::Where::kHost};
+    out.logits = ss::LogitsWindow{(const float*) dw, (int) convs.size(), width, (int) V,
+                                  gm::device_backend() ? ss::Where::kDevice : ss::Where::kHost};
     sm::Step st{std::span<const sm::SeqView>(rows), std::span<const int32_t>(toks),
                 sm::StepShape{(int) convs.size(), width}, sm::ScratchView{}, handles};
-    return m.decode(st, out);
+    const sm::Status r = m.decode(st, out);
+    gm::d2h(win.data(), dw, win.size() * 4);
+    gm::dev_free(dw);
+    return r;
 }
 
 static double rel_row(const float* got, const float* want) { return diff(got, want, (size_t) V).rel(); }
