@@ -76,7 +76,9 @@ struct Caps {
     std::vector<std::string> turbo;
 };
 
-// One piece of a conversation's state (ARCH 3's StatePart; DRAFT-3: the drafter's parts included).
+// One piece of a conversation's state (ARCH 3's StatePart; DRAFT-3: the drafter's parts included). A part
+// is fixed (bytes_per_cell 0) or per cell (fixed_bytes 0), never both - a family with both shapes declares
+// two parts. The runtime hands the allocated parts back to every call as SeqView::kv (PartView).
 struct StatePart {
     std::string name;               // "kv", "index_keys", "drafter", ...
     Tier tiers = Tier::vram;        // the tiers it may live on
@@ -138,13 +140,58 @@ struct ScratchView {
 // P4's sched; until then the set is empty and the engine's own handles stay the engine's.
 struct HandleSet {};
 
-// One conversation's view into a call (ARCH 3's SeqView). The KvView / ResidencyView fields arrive with
-// the conv-owned K/V (the DS4 port's unit 2); today's seat carries the conversation's identity and
-// position only.
+// ---- the conversation's state as the runtime hands it to a call (ARCH 3's KvView; 5.5: conversation-owned
+// K/V, rows as views). The runtime allocates every StatePart the spec declared (the planner sizes it), keeps
+// it, parks it, saves and restores it as bytes; the model reads and writes it only through these views and
+// holds no conversation state of its own ("no model holds a bound sequence", ARCH 3).
+
+// One region of one part: memory the runtime allocated. `dev` >= 0: the backend's pointer space on that
+// device; -1: host memory (the host tier, registered for DMA by mem - ARCH 5.6).
+struct PartRegion {
+    void* base = nullptr;
+    uint64_t bytes = 0;
+    int64_t cells = 0;   // the positions the region holds (0 for a fixed part)
+    int dev = -1;
+};
+
+// One state part of one conversation, in the order of ModelSpec::state. A part is either fixed
+// (bytes_per_cell 0: one region of >= fixed_bytes, in `vram` - or `host` for a host-only part) or per cell
+// (fixed_bytes 0): positions [0, split) live in `host` (the host tier; caps.kv_host_tier), positions
+// [split, split + vram.cells) in `vram`. The layout inside a region is the family's (its spec header names
+// it); the runtime only ever moves whole regions or their bytes.
+struct PartView {
+    PartRegion vram;
+    PartRegion host;
+    int64_t split = 0;
+};
+
+struct KvView {
+    std::span<const PartView> parts;   // ModelSpec::state's order (empty: the call touches no state)
+};
+
+// ARCH 3's ResidencyView: the experts' residency a row sees (P3's experts::Residency). Empty until the
+// MoE families move their expert caches onto it; a dense family ignores it.
+struct ResidencyView {};
+
+// One conversation's row in a call (ARCH 3's SeqView - "all explicit"). `pos` is the position of the
+// row's FIRST token in this call: a prefill chunk's tokens sit at pos .. pos + n - 1, a decode row's
+// cells at pos .. pos + width - 1 (cell 0 the last sampled token, cells 1.. the drafts). The model keeps
+// no depth of its own: everything at or past `pos` in the row's state is the call's to overwrite.
 struct SeqView {
     uint64_t conv = 0;
     int64_t pos = 0;
+    KvView kv;
+    ResidencyView res;
     bool turbo = false;
+};
+
+// One read chunk's context (ARCH 3's ReadCtx; the contract is ARCH 2.1's). `logits`: where the chunk's
+// LAST position's logits land (row 0, cell 0 of the runtime's window); null for a chunk whose logits
+// nobody samples (a middle chunk of a long read). The ReadPipeline's handles arrive with P4's sched.
+struct ReadCtx {
+    sample::LogitsWindow* logits = nullptr;
+    ScratchView scratch;
+    HandleSet* handles = nullptr;
 };
 
 // The model's declaration to the runtime (ARCH 3's ModelSpec: pure - from the artifact + the host
@@ -162,7 +209,10 @@ struct ModelSpec {
     int64_t answer_reserve = 32768;   // compiled per family (D-001; the table's row is the source)
 };
 
-// THE shared step (ARCH 3; SCHED-1: any number of rows, sched only).
+// THE shared step (ARCH 3; SCHED-1: any number of rows, sched only). `tokens` is [rows x width], row
+// major: row r's cell c is tokens[r * width + c], at position rows[r].pos + c. A row's cells are causal
+// among themselves (cell c sees cells < c of its own row and the row's state below rows[r].pos); rows
+// never see each other.
 struct Step {
     std::span<const SeqView> rows;
     std::span<const int32_t> tokens;
@@ -171,18 +221,50 @@ struct Step {
     HandleSet& handles;
 };
 
-// The step's answer: the runtime-owned logits window (ARCH 3.1; one definition - the sampler's type).
-// Unit 1 leaves it default: the window is planned and owned by the runtime once the sampler drives it
-// (P8); the engine keeps its logits where today's path keeps them.
+// The step's answer: the runtime-owned logits window (ARCH 3.1; one definition - the sampler's type). The
+// model writes cell c of row r for every (r, c) of the step's shape (the window's `rows` pointer is the
+// runtime's buffer: const in the sampler's type, written by the model) and never allocates logits.
 struct StepOut {
     sample::LogitsWindow logits;
 };
 
-// The forward declarations ARCH 3's Model names (spec::ModelDrafter: P4/P8's seat; vision::Tower:
-// P3's seat). A family that has neither answers nullptr, as today's engines do.
+// ---- the model-provided drafter (ARCH 8's spec::Drafter for the MTP / DSpark / DFlash heads that live with
+// the model; lookup / suffix are runtime-provided and implement the same propose()).
 namespace spec {
-class ModelDrafter;
-}
+
+// One conversation's draft request. `row.pos` is the anchor's position (the anchor is the last sampled
+// token, not yet in the row's state); `row.kv` carries the conversation's parts - the drafter's own parts
+// (DRAFT-3) among them. At most `max_drafts` tokens are proposed.
+struct DraftReq {
+    SeqView row;
+    int32_t anchor = 0;
+    int max_drafts = 0;
+};
+
+// The proposals: `tokens` and `q` are [reqs x stride]; `n[i]` the drafts written for request i. `q` holds
+// each drafted token's draft probability (rejection sampling's q, D-010; single-token q). It may be empty
+// when the method is exact match. A drafter whose method needs the full q distribution writes `q_window`
+// (a second runtime-owned window, ARCH 3.1's drafting note) when it is non-null.
+struct DraftOut {
+    std::span<int32_t> tokens;
+    std::span<float> q;
+    std::span<int> n;
+    int stride = 0;
+    sample::LogitsWindow* q_window = nullptr;
+};
+
+class ModelDrafter {
+public:
+    virtual ~ModelDrafter() = default;
+    virtual DraftKind kind() const = 0;
+    // The most drafts one propose() offers a row (DFlash: block - 1); the spec controller picks the width.
+    virtual int max_drafts() const = 0;
+    virtual Status propose(std::span<const DraftReq> reqs, DraftOut& out) = 0;
+};
+
+}  // namespace spec
+
+// vision::Tower: P3's seat (the external vision process today). A family without one answers nullptr.
 namespace vision {
 class Tower;
 }
@@ -207,14 +289,15 @@ public:
     };
     virtual Status bind(const BindInput& in) = 0;
 
-    // One read chunk for one conversation (ARCH 3; the contract is 2.1's). ARCH's ReadCtx arrives with
-    // the ReadPipeline (the DS4 port's units 2-3); until then the chunk carries the conversation's view.
-    virtual Status prefill(const SeqView& row, std::span<const int32_t> chunk) = 0;
+    // One read chunk for one conversation (ARCH 3; the contract is 2.1's): the chunk's tokens at
+    // row.pos .. row.pos + n - 1 into the row's state, the last position's logits into ctx.logits when set.
+    virtual Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) = 0;
 
     // THE shared step: any number of rows (1 + draft tokens each); sched only (SCHED-1).
     virtual Status decode(const Step& step, StepOut& out) = 0;
 
-    virtual spec::ModelDrafter* drafter() { return nullptr; }   // MTP / DSpark heads live with the model
+    // MTP / DSpark / DFlash heads live with the model; valid after bind(), owned by the model.
+    virtual spec::ModelDrafter* drafter() { return nullptr; }
     virtual vision::Tower* tower() { return nullptr; }
 };
 
