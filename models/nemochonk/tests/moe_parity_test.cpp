@@ -4,6 +4,7 @@
 // matmuls, plus the encodings' cross-checks against nemochonk/ref and the router's tie / bias-space / clamp
 // rules and the wiring on a synthetic F32 layer.  No GPU.
 #include "nemochonk/moe/moe.hpp"
+#include "nemochonk/moe/moe_tune.hpp"
 #include "nemochonk/ref/fixture.hpp"
 
 #include <algorithm>
@@ -597,12 +598,32 @@ static void q2k() {
 
 }
 
+// the launch shapes (N0.11): the table's size, the default being N0.7's own launches, every entry a
+// usable block and split, and the setter's clamp (the card batch cannot wedge the choice)
+static void shape_table() {
+    static_assert(kMoeNSHapes == 3, "the candidate table");
+    static_assert(kMoeShapes[0].threads == 256 && kMoeShapes[0].isplit == 1, "constexpr");
+    for (int i = 0; i < kMoeNSHapes; ++i) {
+        CHECK(kMoeShapes[i].threads > 0 && kMoeShapes[i].threads <= 256, "the shapes are usable blocks");
+        CHECK(kMoeShapes[i].isplit >= 1, "the splits are at least one");
+    }
+    CHECK(moe_shape().threads == 256 && moe_shape().isplit == 1, "the load-time default is N0.7's launches");
+    moe_set_shape(-1);
+    CHECK(moe_shape().threads == 256, "the setter clamps a negative index to the default");
+    moe_set_shape(kMoeNSHapes);
+    CHECK(moe_shape().isplit == 1, "the setter clamps a past-the-table index to the default");
+    moe_set_shape(2);
+    CHECK(moe_shape().threads == 256 && moe_shape().isplit == 4, "the setter selects");
+    moe_set_shape(0);
+}
+
 int main() {
     if (fixture_dir().empty()) {
         std::fprintf(stderr, "built without NEMOCHONK_FIXTURE_DIR (link nemochonk_ref)\n");
         return 1;
     }
     try {
+        shape_table();
         encodings();
         router_rules();
         q2k();
