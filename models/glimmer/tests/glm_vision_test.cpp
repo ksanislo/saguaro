@@ -33,6 +33,8 @@ static int g_fail = 0, g_checks = 0;
 
 namespace {
 
+constexpr int32_t SVE1_MAGIC_TEST = 0x31455653;      // 'SVE1', the answer file's magic
+
 // a file under the build directory (the test's working directory), removed at the end
 std::vector<std::string> g_paths;
 
@@ -330,6 +332,17 @@ int main() {
         CHECK(back[0].rows.size() == 4 * static_cast<size_t>(Limits::n_embd), "its rows");
         CHECK(back[0].rows[0] == 0.25f && back[1].rows.back() == -1.0f, "its values");
         CHECK(!sve1_read(tmp_path("missing"), back, err), "a missing embeddings file is refused");
+        // a trailing partial record is refused, not silently dropped (serve/img1.py's sve1_headers agrees)
+        const std::string cut = tmp_path("cut");
+        {
+            std::FILE* f = std::fopen(cut.c_str(), "ab");
+            CHECK(f != nullptr, "cannot append");
+            const int32_t partial[3] = {SVE1_MAGIC_TEST, 1, 1};
+            std::fwrite(partial, sizeof(int32_t), 3, f);
+            std::fclose(f);
+        }
+        std::vector<Sve1Record> dropped;
+        CHECK(!sve1_read(cut, dropped, err), "a trailing partial record is refused");
     }
 
     // ---- the encode, on a synthetic tower ---------------------------------------------------------------------

@@ -284,7 +284,13 @@ bool sve1_read(const std::string& path, std::vector<Sve1Record>& out, std::strin
     }
     for (;;) {
         int32_t hdr[5];
-        if (std::fread(hdr, sizeof(int32_t), 5, f) != 5) break;
+        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
+        if (got == 0) break;                       // a clean end
+        if (got != 5) {
+            err = "not an SVE1 embeddings file (trailing bytes): " + path;
+            std::fclose(f);
+            return false;
+        }
         Sve1Record r;
         r.n_tokens = hdr[1];
         r.nx = hdr[2];
