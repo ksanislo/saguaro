@@ -351,18 +351,23 @@ int main(int argc, char** argv) {
                 cpu::ExpertPool pool(workers, true, true);
                 if (cpu::active_numa_split().on || pool.numa_slices() != 0) { std::fprintf(stderr, "split on a %d-node machine\n", nodes); return 1; }
             }
-            {   // the default worker count and cores of a one-node machine do not depend on the split code at all
+            {   // the default worker count and cores of a one-node machine do not depend on the split code at all.
+                // The reference is the pool with the split OFF (SAGUARO_NUMA_POOL=0), not the real host's default:
+                // a 2-node host runs the automatic split (its cores interleaved over the nodes, its default count
+                // spanning every socket), which is exactly what the split code must not do on a one-node machine.
                 build(1);
                 cpu::ExpertPool a(0, true, true);
                 const std::vector<int> a_cores = a.worker_cores();
                 const int a_workers = a.workers();
                 unset_env("SAGUARO_TEST_SYSFS_ROOT");
+                put_env("SAGUARO_NUMA_POOL", "0");
                 cpu::ExpertPool b(0, true, true);
+                unset_env("SAGUARO_NUMA_POOL");
                 if (a_workers != b.workers() || a_cores != b.worker_cores()) {
                     std::fprintf(stderr, "a one-node fake machine changed the pool's workers or cores\n");
                     return 1;
                 }
-                std::printf("pool tasks: one node: %d workers and the same cores as with no topology override\n", a_workers);
+                std::printf("pool tasks: one node: %d workers and the same cores as with the split off\n", a_workers);
             }
             unset_env("SAGUARO_TEST_SYSFS_ROOT");
             fs::remove_all(root);
