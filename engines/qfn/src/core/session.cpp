@@ -36,6 +36,10 @@
 #endif
 #include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
+#if defined(SAGUARO_GPU_METAL)
+#include "strata/core/step.hpp"   // MU-6a: the Step interface (model_step) the rewired seam calls through
+#endif
+
 namespace strata::core {
 namespace {
 
@@ -480,7 +484,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
 #if defined(SAGUARO_GPU_METAL)
     // the running state lives in the Metal decode window; the session's own device buffers are not read there
     (void) g; (void) R_init; (void) stream;
-    strata::metal_engine::window_reset(&s);
+    strata::core::model_step().window_reset(&s);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
