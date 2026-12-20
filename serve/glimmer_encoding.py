@@ -210,7 +210,8 @@ def _render_tool_defs(tools, mode: str) -> str:
             members = tool.get("tools") or []
             any_maybe, any_eager = False, False
             for m in members:
-                d = (m.get("defer_loading") if isinstance(m, dict) else None)
+                mfn = (m.get("function") or m) if isinstance(m, dict) else m
+                d = mfn.get("defer_loading") if isinstance(mfn, dict) else None
                 any_maybe = any_maybe or d is not False
                 any_eager = any_eager or d is False
             if ns_deferred:
