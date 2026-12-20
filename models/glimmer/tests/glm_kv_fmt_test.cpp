@@ -53,7 +53,7 @@ static void expect_group(const float* x, uint8_t* codes, uint16_t* meta) {
     }
     const float span = (high - low > 0.0f) ? (high - low) : fabsf(high);
     float s = span / 15.0f;
-    if (!(s > 1.6219910336711967e-07f)) s = 1.6219910336711967e-07f;   // the 2^-24 floor
+    if (!(s > std::ldexp(1.0f, -24))) s = std::ldexp(1.0f, -24);   // the 2^-24 floor, derived here (not transcribed): a wrong literal in the formula fails this test
     const uint16_t sb = maya::kernels::f16_from_f32(s);
     const float scale = maya::kernels::f32_from_f16(sb);
     const uint16_t ob = maya::kernels::f16_from_f32(low / scale);
@@ -101,7 +101,7 @@ static void check_int8(const char* what, const std::vector<float>& x) {
     float amax = 0.0f;
     for (float v : x) amax = fmaxf(amax, fabsf(v));
     float s = amax / 127.0f;
-    if (!(s > 1.6219910336711967e-07f)) s = 1.6219910336711967e-07f;
+    if (!(s > std::ldexp(1.0f, -24))) s = std::ldexp(1.0f, -24);   // the 2^-24 floor, derived here (not transcribed)
     const uint16_t bits_e = maya::kernels::f16_from_f32(s);
     const uint16_t bits = glm_int8_scale_bits(amax);
     CHECK(bits == bits_e, "%s: scale bits %04x, the formula says %04x", what, bits, bits_e);

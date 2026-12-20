@@ -182,7 +182,7 @@ __global__ void sandwich_kernel(const float* y, const float* xin, const float* p
     if (threadIdx.x == 0) ss[0] = acc;
     __syncthreads();
     const float sc1 = detail::rms_scale(detail::rms_mean(ss[0], n), eps_post);
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) pa[i] = detail::rms_elem(yr[i], sc1, post_w[i]);
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) pa[i] = detail::rms_elem(yr[i], sc1, post_w ? post_w[i] : 1.0f);
     __syncthreads();
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) rr[i] = pa[i] + xr[i];
 
@@ -192,7 +192,7 @@ __global__ void sandwich_kernel(const float* y, const float* xin, const float* p
     if (threadIdx.x == 0) ss[1] = acc;
     __syncthreads();
     const float sc2 = detail::rms_scale(detail::rms_mean(ss[1], n), eps);
-    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) pr[i] = detail::rms_elem(rr[i], sc2, pre_w[i]);
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) pr[i] = detail::rms_elem(rr[i], sc2, pre_w ? pre_w[i] : 1.0f);
     __syncthreads();
 
     if (quant) {

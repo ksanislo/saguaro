@@ -94,7 +94,7 @@ MAYA_HD inline void glm_int8_quant_value(float x, float scale, int8_t* code) {
 }
 MAYA_HD inline float glm_int8_scale_from_amax(float amax) {
     float s = amax / 127.0f;
-    if (s < 1.6219910336711967e-07f) s = 1.6219910336711967e-07f;   // 2^-24
+    if (s < 5.9604644775390625e-08f) s = 5.9604644775390625e-08f;   // 2^-24, exactly
     return f32_from_f16(f16_from_f32(s));
 }
 MAYA_HD inline float glm_int8_dequant_value(int8_t code, float scale) { return (float) code * scale; }

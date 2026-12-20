@@ -61,7 +61,7 @@ MAYA_HD inline void glm_int4_quant_group(const float* x, uint8_t* codes, uint16_
     }
     const float span = (high - low > 0.0f) ? (high - low) : fabsf(high);
     float s = span / 15.0f;
-    if (s < 1.6219910336711967e-07f) s = 1.6219910336711967e-07f;   // 2^-24
+    if (s < 5.9604644775390625e-08f) s = 5.9604644775390625e-08f;   // 2^-24, exactly
     const uint16_t sb = maya::kernels::f16_from_f32(s);
     const float scale = maya::kernels::f32_from_f16(sb);
     const uint16_t ob = maya::kernels::f16_from_f32(low / scale);
@@ -102,7 +102,7 @@ MAYA_HD inline float glm_int4_g32_load(const void* rec, int64_t head_dim, int64_
 /// MAYA_HD: the family's append (both backends) writes the same bits.
 MAYA_HD inline uint16_t glm_int8_scale_bits(float amax) {
     float s = amax / 127.0f;
-    if (s < 1.6219910336711967e-07f) s = 1.6219910336711967e-07f;   // 2^-24
+    if (s < 5.9604644775390625e-08f) s = 5.9604644775390625e-08f;   // 2^-24, exactly
     return maya::kernels::f16_from_f32(s);
 }
 
