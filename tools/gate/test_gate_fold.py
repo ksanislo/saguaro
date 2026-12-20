@@ -369,6 +369,21 @@ class GateFoldTest(unittest.TestCase):
         self.assertIn("PERS", detail)
         self.assertIn("rc 1", detail)
 
+    def test_g4_not_applicable_step_is_a_skip_not_a_fail(self):
+        # b10 on mortar: park-beside declines a qfn config - rc 77 is SKIP, the gate passes on the steps that ran
+        steps = [{"name": "pause", "rc": 0, "rule": "SCHED"},
+                 {"name": "park-beside", "rc": M4.SKIP_RC, "rule": "SCHED"}]
+        ok, detail = M4.pass_rule(steps)
+        self.assertTrue(ok, detail)
+        self.assertIn("1 step(s) passed (pause)", detail)
+        self.assertIn("SKIP (not applicable to this engine): park-beside", detail)
+        ok, detail = M4.pass_rule([dict(steps[1])])
+        self.assertFalse(ok)                                   # only skips: nothing ran, nothing passed
+        steps.append({"name": "layer-pause", "rc": 1, "rule": "SCHED"})
+        ok, detail = M4.pass_rule(steps)
+        self.assertFalse(ok)
+        self.assertIn("layer-pause", detail)
+
     def test_g4_empty_steps_fail(self):
         ok, detail = M4.pass_rule([])
         self.assertFalse(ok)

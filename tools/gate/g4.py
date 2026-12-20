@@ -27,7 +27,9 @@ Inputs (--gate G4):
   --g4-steps-json  judge mode: a recorded steps file [{"name", "rc", "rule"}], no card, no server
 
 Pass rule (pure, `pass_rule` on recorded steps): every step's rc == 0 (the cardrun verdict convention: a step's
-exit code is its verdict).  A non-zero rc fails and names the step, its rule tag and its rc.
+exit code is its verdict) or SKIP_RC (77, the automake "skipped" code: the step does not apply to this config's
+engine - park-beside on a qfn config - recorded as SKIP, never a FAIL); at least one step must have run.  Any
+other rc fails and names the step, its rule tag and its rc.
 
     tools/gate/run.py --gate G4 --host mangonel --config <cfg>
     tools/gate/run.py --gate G4 --host mortar --config <cfg> --g4-only pause,save-restore,mortar-pressure
@@ -42,6 +44,7 @@ from pathlib import Path
 GATE = "G4"
 RULE = ("G4 feature: every behaviour step (save->restart->restore, pause, end-marker, elastic start, layer pause, "
         "park beside, mortar pressure) passes - a step's exit code is its verdict (ARCH 15.1, the cardrun convention)")
+SKIP_RC = 77                      # a step that does not apply to this engine (it says why and exits 77)
 PORT_BASE_DEFAULT = 8190          # the gate's own ports (the card tools default to 809x for their own runs)
 CARD_TESTS = Path(__file__).resolve().parents[2] / "tools" / "card_tests"
 
@@ -125,12 +128,19 @@ def pass_rule(steps: list) -> tuple:
     detail) naming the first failure's step, rule tag and rc."""
     if not steps:
         return False, "no steps recorded - nothing ran, so nothing passed"
-    bad = [s for s in steps if s.get("rc") != 0]
+    skipped = [s for s in steps if s.get("rc") == SKIP_RC]
+    bad = [s for s in steps if s.get("rc") not in (0, SKIP_RC)]
+    skip_note = (f"; SKIP (not applicable to this engine): {', '.join(str(s.get('name', '?')) for s in skipped)}"
+                 if skipped else "")
     if bad:
         s = bad[0]
         return False, (f"{len(bad)} of {len(steps)} step(s) failed - first: {s.get('name', '?')} "
-                       f"(rule {s.get('rule', '?')}) rc {s.get('rc')} - a step's exit code is its verdict")
-    return True, f"{len(steps)} step(s) passed ({', '.join(str(s.get('name', '?')) for s in steps)})"
+                       f"(rule {s.get('rule', '?')}) rc {s.get('rc')} - a step's exit code is its verdict"
+                       + skip_note)
+    ran = [s for s in steps if s.get("rc") == 0]
+    if not ran:
+        return False, "every step was skipped (none applies to this engine) - nothing ran, so nothing passed" + skip_note
+    return True, f"{len(ran)} step(s) passed ({', '.join(str(s.get('name', '?')) for s in ran)})" + skip_note
 
 
 def run(inp: dict, *, runner, out: Path | None = None, cfg_path=None, python=None) -> tuple:
@@ -156,6 +166,10 @@ def run(inp: dict, *, runner, out: Path | None = None, cfg_path=None, python=Non
             env = {"CFG": str(cfg_path)}
         p = runner(cmd, env=env)
         recorded.append({"name": name, "rule": tag, "script": script, "rc": p.returncode,
-                         "out": str(step_out), "stdout": (p.stdout or "")[-1000:]})
+                         "verdict": "PASS" if p.returncode == 0 else "SKIP" if p.returncode == SKIP_RC else "FAIL",
+                         "out": str(step_out), "stdout": (p.stdout or "")[-1000:],
+                         # (a shell step's FAIL line goes to stderr - layer_pause.sh's fail(): b10's record had
+                         #  only the stdout tail, the verdict cut off)
+                         "stderr": (getattr(p, "stderr", None) or "")[-1000:]})
     ok, detail = pass_rule(recorded)
     return ok, detail, {"steps": recorded, "out": str(folder)}

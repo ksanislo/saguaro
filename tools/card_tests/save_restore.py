@@ -40,7 +40,10 @@ TURN2 = "Now in five words."
 
 READBACK_RE = re.compile(r"read back a saved conversation of (\d+) tokens in ([\d.]+) s")
 QFN_READ_RE = re.compile(r"sessions: (?:reading .*? back from disk|switched to .*? from disk)")
-QFN_SAVE_RE = re.compile(r"sessions: saved .*? to disk")
+QFN_SAVE_RE = re.compile(r"sessions: saved .*?(?: to disk| after its turn)")
+# the answers are 48 tokens: a thinking model would spend them all on its reasoning (content '', finish length -
+# the b10 G4 run on mortar's Qwen4), so both turns ask with the thinking off; the check is the save, not the answer
+NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 # the engines' own save gates say why they ignore the slot folder: hy4 with KV streaming or a drafter
 # (src/hy4/hy4_main.cpp:983), mm3 with --tp or the drafter (src/mm3/mm3_state_gate.hpp:31-32) - both
 # end their note with "<FAMILY>_SLOT_DIR ignored"
@@ -136,15 +139,15 @@ def main(argv: list) -> int:
                                        "", park_build.measure_with_server(a.port))
         res["turn1_tokens"] = count
         r1 = cardrun.ask(a.port, {"model": model, "messages": msgs, "max_tokens": a.max_tokens,
-                                  "temperature": 0})
+                                  "temperature": 0, **NO_THINK})
         ans1, _, _ = cardrun.answer_of(r1)
         res["turn1_answered"], res["turn1_tail"] = bool(ans1), ans1[-40:]
         cardrun.ask(a.port, {"model": model, "messages": [{"role": "user", "content": DISPLACE}],
-                             "max_tokens": 40})
+                             "max_tokens": 40, **NO_THINK})
         srv.restart()
         msgs2 = msgs + [{"role": "assistant", "content": ans1}, {"role": "user", "content": TURN2}]
         r2 = cardrun.ask(a.port, {"model": model, "messages": msgs2, "max_tokens": a.max_tokens,
-                                  "temperature": 0})
+                                  "temperature": 0, **NO_THINK})
         ans2, _, cached = cardrun.answer_of(r2)
         res["turn2_answered"], res["turn2_tail"], res["cached_tokens"] = bool(ans2), ans2[-40:], cached
         ev = readback_evidence(srv.read_engine_log(), srv.read_serve_log())

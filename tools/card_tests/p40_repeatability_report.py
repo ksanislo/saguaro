@@ -174,6 +174,12 @@ def render(runs: list, ref: str = "C") -> str:
     lines.append("from the reference arm's majority answer, \"vs-%s first\" the first differing character any of" % ref)
     lines.append("them shows against it.  A cell with fewer runs than the batch asked for is a resumed or")
     lines.append("interrupted batch's: its figures cover the runs the line holds.")
+    skips = {}
+    for r in runs:
+        for k in r.get("skipped") or []:
+            skips.setdefault((str(r.get("arm", "?")), k.get("p", "?")), k.get("why", ""))
+    for (arm, p), why in sorted(skips.items()):
+        lines.append("skipped: arm %s prompt %s - %s" % (arm, p, why))
     return "\n".join(lines)
 
 

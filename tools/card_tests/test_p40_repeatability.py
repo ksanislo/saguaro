@@ -51,6 +51,39 @@ class G1Prompts(unittest.TestCase):
         self.assertEqual([n for n, _ in B.prompts()], ["p0", "p1", "p2", "p3", "p4"])
 
 
+class ArmSkip(unittest.TestCase):
+    """beta.10's P3 exit: arm B (give path off) on an elastic picture encoder without --vram-elastic - the server
+    refuses the picture by design, so the probe is skipped, not a failed run."""
+    PIC = [{"type": "image_url", "image_url": {"url": "data:,"}}]
+
+    def cfg(self, arm, **kw):
+        c, _ = B.apply_arm({"env": {"SAGUARO_ELASTIC_SLOTS_GIVE": "1"}, "args": [], "vision": {"elastic": True}, **kw},
+                           arm)
+        return c
+
+    def test_give_off_arms_skip_the_picture(self):
+        for arm in ("B", "D"):
+            self.assertIn("refuses pictures", B.arm_skip(self.cfg(arm), arm, "picture", self.PIC))
+            self.assertEqual(B.arm_skip(self.cfg(arm), arm, "short", "hello"), "")
+
+    def test_the_other_arms_and_configs_ask_it(self):
+        for arm in ("A", "C", "E"):
+            self.assertEqual(B.arm_skip(self.cfg(arm), arm, "picture", self.PIC), "")
+        self.assertEqual(B.arm_skip(self.cfg("B", vram_elastic=True), "B", "picture", self.PIC), "")
+        c = self.cfg("B")
+        c["args"] += ["--vram-elastic"]
+        self.assertEqual(B.arm_skip(c, "B", "picture", self.PIC), "")
+        c = self.cfg("B")
+        c["vision"] = {"elastic": False}
+        self.assertEqual(B.arm_skip(c, "B", "picture", self.PIC), "")
+
+    def test_the_report_names_the_skip(self):
+        import p40_repeatability_report as R
+        runs = [{"arm": "B", "run": 1, "probes": [{"p": "short", "sha": "a", "text": "x"}],
+                 "skipped": [{"p": "picture", "why": "no room"}]}]
+        self.assertIn("skipped: arm B prompt picture - no room", R.render(runs))
+
+
 class DryRun(unittest.TestCase):
     def run_main(self, host, gpu, extra=()):
         with tempfile.TemporaryDirectory() as td:

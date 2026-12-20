@@ -173,7 +173,10 @@ def main(argv: list) -> int:
         if why:
             return cardrun.verdict(False, why)
         reply = cardrun.ask(a.port, {"model": model, "messages": msgs, "max_tokens": a.max_tokens,
-                                     "temperature": 0})
+                                     "temperature": 0,
+                                     # the check is the elastic grow, not the answer: a thinking model can spend
+                                     # max_tokens on its reasoning (content '' - the b10 G4 run on mangonel)
+                                     "chat_template_kwargs": {"enable_thinking": False}})
         text, finish, _ = cardrun.answer_of(reply)
         res["answered"], res["tail"] = bool(text), text[-40:]
         res["after"] = vram_used(a.port)
