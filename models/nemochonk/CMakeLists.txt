@@ -47,8 +47,10 @@ endif()
 
 # N0.7: the family's MoE library - the CPU core is the header nemochonk/moe/moe.hpp; moe_buffers.cpp is the
 # device buffer plan (empty without a backend), moe_gpu.cu the kernels.  One target, as the plan binds.
+# N0.8: moe_cpu_lane.cpp the CPU lane - the RAM experts' rows on the x86 tiers (moe_lane_kern.inc one
+# body per tier), bit-identical across tiers and to the core.
 # third_party/ggml: the block layouts and codebook grids (llama.cpp MIT) the core and the kernels read.
-add_library(nemochonk_moe STATIC moe/moe_buffers.cpp)
+add_library(nemochonk_moe STATIC moe/moe_buffers.cpp moe/moe_cpu_lane.cpp)
 target_include_directories(nemochonk_moe PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/third_party/ggml)
 target_link_libraries(nemochonk_moe PUBLIC maya_warnings)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
@@ -205,12 +207,17 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(nemochonk_mtp_chain_test PRIVATE nemochonk_mtp nemochonk_ref maya_warnings)
     add_test(NAME nemochonk_mtp_chain_test COMMAND nemochonk_mtp_chain_test)
     set_tests_properties(nemochonk_mtp_chain_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # N0.8: the CPU lane - the RAM experts' rows on the x86 tiers, bit for bit against the CPU core
+    add_executable(nemochonk_moe_cpu_lane_test tests/moe_cpu_lane_test.cpp)
+    target_link_libraries(nemochonk_moe_cpu_lane_test PRIVATE nemochonk_moe nemochonk_ref maya_warnings)
+    add_test(NAME nemochonk_moe_cpu_lane_test COMMAND nemochonk_moe_cpu_lane_test)
+    set_tests_properties(nemochonk_moe_cpu_lane_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
   else()
     message(WARNING "nemochonk: python3 not found - nemochonk_fixtures, nemochonk_ref_test, "
                     "nemochonk_loader_test, nemochonk_loader_py, nemochonk_gdp_fixture_test, "
                     "nemochonk_dense_fixture_test, nemochonk_gdp_chunk_fixture_test, nemochonk_dsa_test, "
                     "nemochonk_mqa_test, nemochonk_moe_parity_test, nemochonk_moe_fake_test, "
-                    "nemochonk_mtp_parity_test and nemochonk_mtp_chain_test are NOT registered")
+                    "nemochonk_mtp_parity_test, nemochonk_mtp_chain_test and nemochonk_moe_cpu_lane_test are NOT registered")
   endif()
   # N0.5: the device kernels' bodies on the CPU (their own subdirectory: it compiles kernels/dsa.cu as C++)
   add_subdirectory(tests/device)
