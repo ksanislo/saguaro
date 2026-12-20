@@ -7,12 +7,14 @@
 //
 // Included exactly once per translation unit, after linear.hpp.  Not a header on its own.
 //
-// The block decodes are transcribed from the same ggml-quants.c at llama.cpp 3cf03257 that
-// include/maya/artifact/dequant.hpp transcribes.  That header is host-only (std::vector), so a kernel
-// cannot reuse it; tests/linear_test.cpp checks this body's decodes against maya's on random blocks of
-// every accepted type rather than trusting the copy.  The fp16 conversions come from
-// maya/kernels/f16_bits.hpp, whose bits are checked against numpy's float16, rather than cuda_fp16.h -
-// so one source serves nvcc and hipcc alike, and a q8_1 block's bits are the registry kernel's bits.
+// The block decodes and the q8_1 quantise's warp butterfly are transcribed from ggml/src/ggml-quants.c at
+// the pinned llama.cpp 3cf03257 (MIT License, Copyright (c) 2023-2026 The ggml authors) - the same source
+// include/maya/artifact/dequant.hpp transcribes and src/kernels/cuda/dequant_bf16.cu carries this notice
+// for; that header is host-only (std::vector), so a kernel cannot reuse it. tests/linear_test.cpp checks
+// this body's decodes against maya's on random blocks of every accepted type rather than trusting the copy.
+// The fp16 conversions come from maya/kernels/f16_bits.hpp, whose bits are checked against numpy's
+// float16, rather than cuda_fp16.h - so one source serves nvcc and hipcc alike, and a q8_1 block's bits are
+// the registry kernel's bits.
 //
 // The op order mirrors tools/glimmer/ref.py: a GEMV row accumulates f32 products in double and rounds
 // once to f32, and a norm is a double sum of f32 squares with an f32 mean and scale.
