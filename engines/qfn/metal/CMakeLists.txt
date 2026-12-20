@@ -160,6 +160,7 @@ set(SAGUARO_METAL_HOST_SOURCES
   ${S}/mem/chunk_plan.cpp   # P4 item 1's twelfth unit: the chunk plan moved out of generate.cpp (strata/mem/chunk_plan.hpp); not CPU-only - it compiles under metal_compat like the prefill sources above
   ${S}/obs/batch_stall.cpp   # int-14i integration fix (the int-14h 39669772d shape, for p4-unit-9): the batch stall detector + the stall report + the adaptive-tier readers moved out of generate.cpp (strata/obs/batch_stall.hpp); the Metal strata target compiles generate.cpp, which calls them, and the move listed the file in the CUDA / HIP build only
   ${S}/conv/session_identity.cpp   # P4 item 1's fourteenth unit: the session identity + the ckpt-usage counters + the park/spill preflight moved out of generate.cpp (strata/conv/session_identity.hpp); not CPU-only - it compiles under metal_compat like the prefill sources above
+  ${S}/exec/stage_serve.cpp   # P4 item 1's seventeenth unit: the stage serve threads moved out of generate.cpp (strata/exec/stage_serve.hpp); not CPU-only - the moved types' serve loop needs strata::core::Verifier whole, and verify.hpp reaches <cuda_runtime.h> - it compiles under metal_compat like the host sources above
   ${S}/kernels/cpu/pool.cpp ${S}/kernels/cpu/expert_layout.cpp ${S}/kernels/cpu/native_expert.cpp
   ${S}/kernels/cpu/hadamard.cpp ${S}/kernels/cpu/tq_cpu.cpp)   # Gyro: the Hadamard rotation, the scalar trellis rows
 list(APPEND SAGUARO_METAL_HOST_SOURCES   # PLAN-p3-conv-owned-kv (REVIEW-RESULT B2): generate.cpp's start block calls

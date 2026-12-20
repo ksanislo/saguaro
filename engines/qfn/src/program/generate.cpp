@@ -52,6 +52,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "strata/mem/chunk_plan.hpp"   // (P4 item 1's twelfth unit: the chunk plan - the map's R35 - moved to strata/mem/)
 #include "strata/exec/split_search.hpp"   // (P4 item 1's thirteenth unit: the layer split's search - the map's R30 - moved to strata/exec/)
 #include "strata/conv/session_identity.hpp"   // (P4 item 1's fourteenth unit: the session identity + the ckpt-usage counters + the park/spill preflight - the map's R41 - moved to strata/conv/)
+#include "strata/exec/stage_serve.hpp"   // (P4 item 1's seventeenth unit: the stage serve threads - the map's R16 - moved to strata/exec/)
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/nv_defaults.hpp"
 #include "strata/core/pcie_fast_link.hpp"
@@ -1570,7 +1571,6 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
     return true;
 }
 
-struct StageServe;
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
 struct Drive {
     strata::core::ExpertDispatch d;
@@ -1581,7 +1581,7 @@ struct Drive {
     /// needs no locking.  `d.layers` is the CURRENT layer on entry (the adapter increments it as it walks the
     /// blob), which is why the layer index comes from there rather than from a counter of our own.
     std::FILE* routing = nullptr;
-    StageServe* stage = nullptr;   ///< SAGUARO_STAGE_SERVE: the stage this Drive serves (drive_pool_stage)
+    strata::exec::StageServe<Drive>* stage = nullptr;   ///< SAGUARO_STAGE_SERVE: the stage this Drive serves (drive_pool_stage)
 };
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
@@ -1728,138 +1728,21 @@ void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t 
     drive_pool_multi(s->base, x_f, ids, n_tok, k, out, layer);
 }
 
-/// SAGUARO_STAGE_SERVE=1: a layer-split stage's expert pool, a Drive per verifier of the stage (the plan sink, cache and
-/// PCIe share set once), and a thread pinned on the stage GPU's NUMA node that builds the pool there and serves the
-/// stage's windows: the pipelined batch windows (`serving`) and the run() and pipelined windows handed to it
-/// (Verifier::set_external_server).  Between windows it spins for kSpin, then sleeps until `wake` (a launch).
-inline void spin_pause() {
-#if defined(__x86_64__) || defined(_M_X64)
-    _mm_pause();
-#else
-    std::this_thread::yield();
-#endif
-}
-
-struct StagePools;
-struct StageServe {
-    static constexpr std::chrono::milliseconds kSpin{20};
-    std::unique_ptr<strata::kernels::cpu::ExpertPool> pool;
-    std::vector<strata::core::Verifier*> vers;    ///< [0]: the stage's verifier (batch windows); [1]: --pipeline-windows' odd
-    std::vector<std::unique_ptr<Drive>> drives;   ///< one per verifier
-    strata::program::StageCores cores;
-    bool host_works = true;
-    int tasks = 0;
-    std::atomic<bool> stop{false}, serving{false}, waiting{false};
-    bool ready = false;
-    std::string pool_err;
-    std::mutex mu;
-    std::condition_variable cv;
-    std::thread th;
-
-    void start() {
-        th = std::thread([this] { loop(); });
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return ready; });
-    }
-    void wake() {
-        std::atomic_thread_fence(std::memory_order_seq_cst);   // pairs with loop()'s: one side sees the other
-        if (waiting.load(std::memory_order_relaxed)) {
-            std::lock_guard<std::mutex> lk(mu);
-            cv.notify_all();
-        }
-    }
-    StagePools* group = nullptr;   ///< the stages that share the engine's pool (null: =split, each its own)
-    /// A window of this stage is in flight (served by its thread or not).
-    bool working() const {
-        for (const strata::core::Verifier* v : vers)
-            if (v->batch_busy() || v->external_busy()) return true;
-        return false;
-    }
-    bool busy() const {
-        for (const strata::core::Verifier* v : vers)
-            if ((serving.load(std::memory_order_acquire) && v->batch_busy()) || v->external_busy()) return true;
-        return false;
-    }
-    void loop() {
-        strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves it
-        if (cores.service >= 0) (void) strata::kernels::cpu::pin_current_thread(cores.service);
-        try {   // built here, so its scratch is first touched on this node
-            pool = std::make_unique<strata::kernels::cpu::ExpertPool>(cores.workers, host_works, tasks);
-            for (auto& d : drives) d->d.pool = pool.get();
-        } catch (const std::exception& x) {
-            pool_err = x.what();
-        }
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            ready = true;
-        }
-        cv.notify_all();
-        Clock::time_point busy_at = Clock::now();
-        while (!stop.load(std::memory_order_acquire)) {
-            bool any = false, waits = true;
-            for (size_t i = 0; i < vers.size(); ++i) {
-                strata::core::Verifier& v = *vers[i];
-                if (serving.load(std::memory_order_acquire) && v.batch_busy()) {
-                    waits = v.batch_serve(&drive_pool_stage, drives[i].get()) == 0 && waits;
-                    any = true;
-                }
-                if (v.external_busy()) {
-                    waits = v.serve_external(&drive_pool_stage, drives[i].get()) == 0 && waits;
-                    any = true;
-                }
-            }
-            if (any) {
-                // waiting for a ring: pause, so a worker on the other hardware thread of this core keeps its cycles
-                if (waits) spin_pause();
-                busy_at = Clock::now();
-                continue;
-            }
-            if (Clock::now() - busy_at < kSpin) {
-                std::this_thread::yield();
-                continue;
-            }
-            std::unique_lock<std::mutex> lk(mu);
-            waiting.store(true, std::memory_order_relaxed);
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-            cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return stop.load(std::memory_order_acquire) || busy(); });
-            waiting.store(false, std::memory_order_relaxed);
-        }
-        pool.reset();
-    }
-    ~StageServe() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop.store(true, std::memory_order_release);
-        }
-        cv.notify_all();
-        if (th.joinable()) th.join();
-    }
-};
-
-/// SAGUARO_STAGE_SERVE=1: the CPU workers follow the work.  The expert kernels are compute-bound on an AVX-only CPU
-/// (~1.2 GB/s a thread; local memory buys nothing), so a stage working alone - one conversation, its stages one after
-/// another - takes the engine's whole pool; with another stage's window in flight each stage keeps its own pool.
-struct StagePools {
-    std::vector<StageServe*> stages;
-    strata::kernels::cpu::ExpertPool* shared = nullptr;
-    std::atomic<int64_t> shared_layers{0}, own_layers{0};
-    /// when a stage last saw another one working (steady ns): the engine's pool waits until the stage pools' workers
-    /// have stopped spinning (ExpertPool::kSpinBeforeSleep), so the two never spin on one core
-    std::atomic<int64_t> together_ns{0};
-    std::atomic<int64_t> shared_ns{0};   ///< when the engine's pool last ran a stage's layer
-};
+// P4 item 1's seventeenth unit (PLAN-p4-unit-17; the map's M12 leaf, R16): the StageServe / StagePools types -
+// the CPU-lane serve thread + the stages sharing the engine's pool, with the spin_pause only they call - moved to
+// strata/exec/ (strata/exec/stage_serve.hpp); main() and drive_pool_stage below use them through that header.
 
 /// The pool for a stage Drive's layer (see StagePools), decided per layer.
 void drive_pool_stage(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                       int64_t layer) {
     Drive* t = (Drive*) user;
-    StagePools* g = t->stage != nullptr ? t->stage->group : nullptr;
+    strata::exec::StagePools<Drive>* g = t->stage != nullptr ? t->stage->group : nullptr;
     if (g == nullptr || g->shared == nullptr) {
         drive_pool_multi(user, x_f, ids, n_tok, k, out, layer);
         return;
     }
     bool alone = true;
-    for (const StageServe* o : g->stages)
+    for (const strata::exec::StageServe<Drive>* o : g->stages)
         if (o != t->stage && o->working()) { alone = false; break; }
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
     const int64_t quiet = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -18975,8 +18858,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         // run() windows on the host thread as before; =split: always the stage's own pool (the first form, an A/B).
         const char* stage_serve_env = std::getenv("SAGUARO_STAGE_SERVE");
         const bool stage_split_only = stage_serve_env != nullptr && std::strcmp(stage_serve_env, "split") == 0;
-        StagePools stage_pools;
-        std::vector<std::unique_ptr<StageServe>> stsv;
+        strata::exec::StagePools<Drive> stage_pools;
+        std::vector<std::unique_ptr<strata::exec::StageServe<Drive>>> stsv;
         bool stage_serving = false;
         auto stage_pool_note = [&] {   // =1: where the layers' CPU experts ran since the last note
             if (stage_pools.shared == nullptr) return;
@@ -19027,12 +18910,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 stage_pools.stages.reserve((size_t) n_stages);
                 bool ok = true;
                 for (int k = 0; k < n_stages && ok; ++k) {
-                    auto sv = std::make_unique<StageServe>();
+                    auto sv = std::make_unique<strata::exec::StageServe<Drive>>();
                     sv->group = &stage_pools;
                     stage_pools.stages.push_back(sv.get());
                     sv->cores = plan[(size_t) k];
                     sv->host_works = !o.no_host_worker;
                     sv->tasks = o.pool_tasks;
+                    sv->serve_fn = &drive_pool_stage;   // (P4 item 1's seventeenth unit: the loop's doorbell server - generate.cpp's drive_pool_stage, the map's R15 - bound here as the moved struct's seam)
                     for (int par = 0; par < (pipe ? 2 : 1); ++par) {   // --pipeline-windows: the odd windows' verifier too
                         strata::core::Verifier& vk = stage_ver_p(k, par);
                         auto d = std::make_unique<Drive>();
@@ -19060,12 +18944,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     stage_pools.stages.clear();
                 }
                 for (int k = 0; k < (int) stsv.size(); ++k) {
-                    StageServe& sv = *stsv[(size_t) k];
+                    strata::exec::StageServe<Drive>& sv = *stsv[(size_t) k];
                     split_drive.own[k] = sv.drives[0].get();
                     split_drive_b.own[k] = sv.drives.back().get();
                     for (size_t i = 0; i < sv.vers.size(); ++i) {   // run() and the pipelined windows: served by sv
                         Drive* dr = sv.drives[i].get();
-                        StageServe* svp = &sv;
+                        strata::exec::StageServe<Drive>* svp = &sv;
                         sv.vers[i]->set_external_server([svp] { svp->wake(); }, [dr, &drive] {
                             drive_fold(*dr, drive);
                             drive_sync(*dr, drive);

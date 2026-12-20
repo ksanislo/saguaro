@@ -271,6 +271,9 @@ MOVED: dict[str, str] = {
                                                                # but its #2065 call sites keep the lit anchor resolving in
                                                                # generate.cpp, so no MOVED entry is needed for R20.
     "R41": "engines/qfn/src/conv/session_identity.cpp",        # session_identity (P4 conv/ move)
+    "R16": "engines/qfn/include/strata/exec/stage_serve.hpp",  # StageServe (P4 exec/ move; the type is a template over
+                                                               # generate.cpp's file-local Drive - the anchor resolves in
+                                                               # the header, strata::exec)
 }
 
 
