@@ -58,6 +58,7 @@ MEM-10: pending: P2
 MEM-11: runtime/tests/p3_scenarios_test.cpp engines/qfn/src/core/memory_modes_test.cpp runtime/platform/tests/lock_test.cpp
 MEM-12: engines/qfn/tests/program/loan_room_test.cpp
 MEM-13: runtime/tests/p3_scenarios_test.cpp serve/test_vision_scale_server.py
+MEM-14: runtime/mem/tests/unified_drain_test.cpp
 LIFE-1: pending: P5
 LIFE-2: pending: P3
 LIFE-3: pending: P3
