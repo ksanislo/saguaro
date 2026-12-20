@@ -41,8 +41,10 @@ def variants(rel: str) -> list:
     # its own headers first, then hy4's, ds4's, mm3's and the GLM kernel dir (ling compiles hy4's and the glmd
     # kernels too, so those shared files are checked with this config as well as their home target's)
     LING = MIN_FORMS + ["-DMAYA_LING_SWIGLU"] + inc("src/ling", "src/hy4", "src/ds4", "src/mm3", "src/kernels/cuda")
-    if rel.startswith("models/nemochonk/"):   # (the family's library target: models/ on the path, the GPU half on)
+    if rel.startswith("models/nemochonk/moe/"):   # (the MoE library target: models/ on the path, the GPU half on)
         return [["-DNEMOCHONK_MOE_GPU=1"] + inc("models")]
+    if rel.startswith("models/"):   # (the model families' kernels, e.g. models/nemochonk's nemochonk_kernels:
+        return [["-DNEMOCHONK_BACKEND_HIP=1"] + inc("models")]   #  -I models, the backend macro the HIP build sets)
     if rel.startswith("src/ik2/"):
         return [["-ffp-contract=on"] + (MIN_FORMS if rel.endswith(("ik2_draft.cu", "ik2_main.cu")) else []) +
                 inc(*HY4_INC, "src/ik2", "src/strata_fmt")]
@@ -68,7 +70,7 @@ def variants(rel: str) -> list:
 def sources(names) -> list:
     if names:
         return [str(Path(n).resolve().relative_to(REPO)) for n in names]
-    return sorted(str(p.relative_to(REPO)) for p in (REPO / "src").rglob("*.cu")
+    return sorted(str(p.relative_to(REPO)) for d in ("src", "models") for p in (REPO / d).rglob("*.cu")
                   if str(p.relative_to(REPO)) not in CUDA_ONLY)
 
 

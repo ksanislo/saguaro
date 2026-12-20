@@ -22,24 +22,38 @@ endif()
 # N0.4 adds the chunked WY prefill (kernels/gdp_chunk.hpp) to the same target: gdp_chunk_cpu.cpp /
 # gdp_chunk.cu on the same switch.  The backend macro tells the header's gdp_chunk_tile_max() (and the
 # tests that read it) which tiers this build has - PUBLIC so a test reads the library's own answer.
+# N0.5: the DSA library.  kernels/dsa.hpp holds the arithmetic (inline, host and device alike), kernels/dsa.cpp
+# the host side; kernels/dsa.cu (the kernels over that same core) and kernels/dsa_launch.cu (the one file that
+# spells the launch syntax) join the one target only with a backend on, so a tree with no toolkit builds the
+# family, its CPU test and the device test unchanged.  N0.6 adds the MQA library the same way (kernels/mqa.hpp's
+# core, kernels/mqa.cpp the host side, kernels/mqa.cu + kernels/mqa_launch.cu the device half).
+set(NEMOCHONK_KERNELS_HOST kernels/dsa.cpp kernels/mqa.cpp)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
-  set(NEMOCHONK_KERNELS_SRC kernels/gdp.cu kernels/gdp_chunk.cu)
+  set(NEMOCHONK_KERNELS_SRC kernels/gdp.cu kernels/gdp_chunk.cu
+                            kernels/dsa.cu kernels/dsa_launch.cu
+                            kernels/mqa.cu kernels/mqa_launch.cu)
+  list(APPEND NEMOCHONK_KERNELS_SRC ${NEMOCHONK_KERNELS_HOST})
 else()
-  set(NEMOCHONK_KERNELS_SRC kernels/gdp_cpu.cpp kernels/gdp_chunk_cpu.cpp)
+  set(NEMOCHONK_KERNELS_SRC kernels/gdp_cpu.cpp kernels/gdp_chunk_cpu.cpp ${NEMOCHONK_KERNELS_HOST})
 endif()
-add_library(nemochonk_kernels ${NEMOCHONK_KERNELS_SRC})
+if(MAYA_ENABLE_HIP)   # (cmake/hip_backend.cmake's .cu -> HIP glob covers src/ bench/ tests/ only; the family's
+  set_source_files_properties(kernels/gdp.cu kernels/gdp_chunk.cu    # sources name their own language, and
+                              kernels/dsa.cu kernels/dsa_launch.cu   # maya_hip_runtime - what the GPU runtime
+                              kernels/mqa.cu kernels/mqa_launch.cu   # target resolves to on HIP - brings the
+                              PROPERTIES LANGUAGE HIP)               # compat cuda_runtime.h and the HIP runtime)
+endif()
+add_library(nemochonk_kernels STATIC ${NEMOCHONK_KERNELS_SRC})
 target_include_directories(nemochonk_kernels PUBLIC ${PROJECT_SOURCE_DIR}/models)
-target_link_libraries(nemochonk_kernels PRIVATE maya_warnings)
+target_link_libraries(nemochonk_kernels PUBLIC maya_warnings)
 if(MAYA_ENABLE_CUDA)
   target_compile_definitions(nemochonk_kernels PUBLIC NEMOCHONK_BACKEND_CUDA=1)
 elseif(MAYA_ENABLE_HIP)
   target_compile_definitions(nemochonk_kernels PUBLIC NEMOCHONK_BACKEND_HIP=1)
-  # the root's HIP GLOB covers src/ bench/ tests/ only; the family's sources name their own language, and
-  # maya_hip_runtime brings the compat cuda_runtime.h (-include) and the HIP runtime
-  set_source_files_properties(kernels/gdp.cu kernels/gdp_chunk.cu PROPERTIES LANGUAGE HIP)
-  target_link_libraries(nemochonk_kernels PRIVATE maya_hip_runtime)
 else()
   target_compile_definitions(nemochonk_kernels PUBLIC NEMOCHONK_BACKEND_CPU=1)
+endif()
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)   # cudart, or HIP's runtime + hip_compat's cuda_runtime.h
+  target_link_libraries(nemochonk_kernels PRIVATE ${_maya_gpu_runtime_target})
 endif()
 
 if(MAYA_BUILD_TESTS)
@@ -97,6 +111,17 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME nemochonk_gdp_chunk_fixture_test COMMAND nemochonk_gdp_chunk_fixture_test)
     set_tests_properties(nemochonk_gdp_chunk_fixture_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
                      LABELS nemochonk)
+    # N0.5: the DSA test reads the same fixtures (llama.cpp's indexer seams) and the synthetic half needs none
+    add_executable(nemochonk_dsa_test tests/dsa_index_test.cpp)
+    target_link_libraries(nemochonk_dsa_test PRIVATE nemochonk_kernels nemochonk_ref)
+    add_test(NAME nemochonk_dsa_test COMMAND nemochonk_dsa_test)
+    set_tests_properties(nemochonk_dsa_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # N0.6: the MQA test reads the same fixtures (the DSA blocks' q / K / V / picks / kqv seams) and the
+    # synthetic half - the nano geometry, the split-K merges, the ubatch > 64 rows - needs none
+    add_executable(nemochonk_mqa_test tests/mqa_test.cpp)
+    target_link_libraries(nemochonk_mqa_test PRIVATE nemochonk_kernels nemochonk_ref)
+    add_test(NAME nemochonk_mqa_test COMMAND nemochonk_mqa_test)
+    set_tests_properties(nemochonk_mqa_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
     # N0.7: the MoE library's CPU parity test against the tiny goldens
     add_executable(nemochonk_moe_parity_test tests/moe_parity_test.cpp)
     target_link_libraries(nemochonk_moe_parity_test PRIVATE nemochonk_moe nemochonk_ref maya_warnings)
@@ -119,6 +144,8 @@ if(MAYA_BUILD_TESTS)
       set_tests_properties(nemochonk_moe_ggml_test PROPERTIES LABELS nemochonk)
     endif()
   else()
-    message(WARNING "nemochonk: python3 not found - nemochonk_fixtures, nemochonk_ref_test, nemochonk_gdp_fixture_test, nemochonk_gdp_chunk_fixture_test, nemochonk_moe_parity_test and nemochonk_moe_fake_test are NOT registered")
+    message(WARNING "nemochonk: python3 not found - nemochonk_fixtures, nemochonk_ref_test, nemochonk_gdp_fixture_test, nemochonk_gdp_chunk_fixture_test, nemochonk_dsa_test, nemochonk_mqa_test, nemochonk_moe_parity_test and nemochonk_moe_fake_test are NOT registered")
   endif()
+  # N0.5: the device kernels' bodies on the CPU (their own subdirectory: it compiles kernels/dsa.cu as C++)
+  add_subdirectory(tests/device)
 endif()
