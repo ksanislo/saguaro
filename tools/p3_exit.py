@@ -370,7 +370,6 @@ moving_verdict() {   # moving_verdict TAG: every engine gap sample within the bo
 }
 
 point at-load
-M0=$(mark)
 say "conversation A (~100K tokens) ..."
 watch_gap A &
 WP=$!
