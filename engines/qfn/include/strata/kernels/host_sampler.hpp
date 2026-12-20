@@ -263,10 +263,11 @@ private:
 };
 
 // batch-logit-bias: does a batch slot's row need a pick past the window's own argmax?  The window's graph picks the
-// UNBIASED, unpenalised argmax; a sampled request, a penalised row (Metal applies a slot's penalties) or a biased slot
-// (its request's logit_bias moves the argmax: a biased greedy row takes the biased argmax) is drawn again.  A greedy
-// slot with neither keeps the window's pick - the path it took before batch slots took a bias, byte for byte.  CUDA's
-// sample_rows and Metal's metal_sample_rows both ask this (tests/core/slot_logit_bias_test.cpp pins its table).
+// UNBIASED, unpenalised argmax; a sampled request, a penalised row (both backends count the slot's penalties over
+// set_slot_history's window) or a biased slot (its request's logit_bias moves the argmax: a biased greedy row takes
+// the biased argmax) is drawn again.  A greedy slot with neither keeps the window's pick - the path it took before
+// batch slots took a bias, byte for byte.  CUDA's sample_rows and Metal's metal_sample_rows both ask this
+// (tests/core/slot_logit_bias_test.cpp pins its table).
 inline bool slot_row_redraw(const SamplerParams& sp, bool penalised, bool biased) {
     return !sampler_greedy_request(sp) || penalised || biased;
 }
