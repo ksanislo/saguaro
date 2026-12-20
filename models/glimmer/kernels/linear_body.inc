@@ -1,6 +1,7 @@
 // models/glimmer/kernels/linear_body.inc - the linear layers' computation in ONE body, shared by the CPU
 // backend (linear_cpu.cpp) and the CUDA / HIP kernels (linear.cu): every function here is portable C++,
-// and GL_DEVICE makes it a device function under nvcc / hipcc and a plain inline under g++.  A block's
+// and GL_DEVICE makes it host + device under nvcc / hipcc (linear.cu's embd_norm runs the same dequant and
+// norm on the HOST, which is why the host half is here) and a plain inline under g++.  A block's
 // decode and an element's op order are therefore the same on every backend; only the loop and reduction
 // structure around them is per backend.
 //
@@ -22,7 +23,7 @@
 #include <cstddef>
 
 #if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP_DEVICE_COMPILE__)
-#define GL_DEVICE __device__ __forceinline__
+#define GL_DEVICE __host__ __device__ __forceinline__
 #else
 #define GL_DEVICE static inline
 #endif
