@@ -217,7 +217,7 @@ __global__ void glm_decode_tc_kernel(const GlmKvView* views, const float* q, flo
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
             wmma::load_matrix_sync(a, (const __half*) sQ + kk * 16, (unsigned) glm_decode_detail::kTileStride);
-            wmma::load_matrix_sync(b, (const __half*) sKV, (unsigned) glm_decode_detail::kTileStride);
+            wmma::load_matrix_sync(b, (const __half*) sKV + kk * 16, (unsigned) glm_decode_detail::kTileStride);
             wmma::mma_sync(s, a, b, s);
         }
         wmma::store_matrix_sync(sS, s, 16, wmma::mem_row_major);
@@ -253,7 +253,7 @@ __global__ void glm_decode_tc_kernel(const GlmKvView* views, const float* q, flo
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
             wmma::load_matrix_sync(a, (const __half*) sQ + kk * 16, (unsigned) glm_decode_detail::kTileStride);
-            wmma::load_matrix_sync(b, (const __half*) sKV, (unsigned) glm_decode_detail::kTileStride);
+            wmma::load_matrix_sync(b, (const __half*) sKV + kk * 16, (unsigned) glm_decode_detail::kTileStride);
             wmma::mma_sync(s, a, b, s);
         }
         wmma::store_matrix_sync(sS, s, 16, wmma::mem_row_major);
@@ -281,7 +281,7 @@ __global__ void glm_decode_tc_kernel(const GlmKvView* views, const float* q, flo
 #else
         for (int64_t t = 0; t < ntile; ++t) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> b;
             wmma::load_matrix_sync(a, (const __half*) sP, 16);
             wmma::load_matrix_sync(b, (const __half*) sKV + t * 16, (unsigned) glm_decode_detail::kTileStride);
             wmma::mma_sync(acc[t], a, b, acc[t]);

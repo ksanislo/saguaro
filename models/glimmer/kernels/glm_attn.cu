@@ -351,7 +351,7 @@ void glm_int4_decode_splitk(const GlmKvView* views, const float* q, float* out, 
     if (units > 2147483647LL || splits > 65535)
         throw std::invalid_argument("glm_int4_decode_splitk: grid too large");
     if (tc_device_ok()) {
-        maya::kernels::glm_decode_tc_kernel<Int4Loader><<<(unsigned) units, (unsigned) splits, 0,
+        maya::kernels::glm_decode_tc_kernel<Int4Loader><<<dim3((unsigned) units, (unsigned) splits), 32, 0,
             (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, shapes.head_dim,
                                      shapes.gqa(), splits, scale, (maya::kernels::GlmKvFmt) kGlmKvInt4G32);
     } else {
