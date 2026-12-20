@@ -61,8 +61,10 @@ def round_act(x: np.ndarray, wtype: str) -> np.ndarray:
         return gguf.bf16_round(x)
     if wtype == "F16":          # this ggml's F16 vec_dot_type is F32: the activations stay f32
         return x
-    if wtype in ("MXFP4", "Q8_0") or wtype.startswith(("Q", "IQ")):
+    if wtype in ("MXFP4", "Q8_0", "Q4_0", "Q5_0", "IQ4_NL"):   # ggml-cpu's vec_dot_type Q8_0
         return gguf.q8_0_act(x)
+    if wtype.endswith("_K") or wtype.startswith("IQ"):        # vec_dot_type Q8_K (Q2_K .. Q6_K, the IQ2/IQ3s)
+        return gguf.q8_K_act(x)
     raise ValueError(wtype)
 
 
