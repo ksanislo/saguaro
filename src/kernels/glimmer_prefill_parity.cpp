@@ -131,6 +131,10 @@ int main() {
             {512, 128, 64, 1, 2, 3, {64, 512}, "plan chunk 512"},
             {2048, 128, 32, 1, 2, 3, {512, 2048}, "plan chunk 2048"},
             {4096, 128, 32, 1, 2, 3, {2048, 4096}, "plan chunk 4096"},
+            // the real model's 2,048 window at a prompt crossing its edge (head 32, one kv head, gqa 2
+            // keep the O(L * W) cost bounded; the window mask is W-parameterised, the same path the
+            // 2,048 takes)
+            {2100, 2048, 32, 1, 1, 2, {2048, 2100}, "window 2048 edge"},
         };
 
         for (GlmKvFmt fmt : {kGlmKvF32, kGlmKvF16, kGlmKvInt8G32}) {
