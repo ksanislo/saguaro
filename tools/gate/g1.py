@@ -139,4 +139,5 @@ def run(inp: dict, *, runner, out: Path | None = None, cfg_path=None, python=Non
                 {"exit": p.returncode, "stdout": (p.stdout or "")[-2000:], "stderr": (p.stderr or "")[-2000:]})
     runs = _report_module().load_runs(runs_file)
     ok, detail = judge(runs)
-    return ok, detail, {"runs_jsonl": str(runs_file), "lines": len(runs), "batch_exit": p.returncode}
+    return ok, detail, {"runs_jsonl": str(runs_file), "lines": len(runs), "batch_exit": p.returncode,
+                        "stdout": (p.stdout or "")[-1500:], "stderr": (p.stderr or "")[-1500:]}
