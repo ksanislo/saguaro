@@ -192,11 +192,12 @@ def host_includes(path: Path, base: dict, ggml: Path | None) -> list:
     repo = base["repo"]
     # (mac-sampling-14: the repo root's include/ (arch_rows_generated.hpp) and the runtime's header-only libraries
     #  the shared sources read - mem_route.hpp -> saguaro/mem; strata/kernels/sampler.hpp aliases saguaro/sample,
-    #  and the Mac sampling's host_sampler.hpp reads its rng)
+    #  and the Mac sampling's host_sampler.hpp reads its rng; MU-5: runtime/mem itself, as engines/qfn/metal's
+    #  CMakeLists puts it PUBLIC, for the shared sources' platform/mac/mac_memory.hpp)
     inc = [f"-I{d}" for d in (base["stubs"], qfn / "metal/include", qfn / "include",
                               qfn / "src", qfn / "src" / "core", qfn / "third_party/ggml",
                               repo / "include", repo / "runtime" / "mem" / "include",
-                              repo / "runtime" / "sample" / "include")]
+                              repo / "runtime" / "mem", repo / "runtime" / "sample" / "include")]
     if ggml is not None:
         inc += [f"-I{ggml / 'ggml/include'}", f"-I{ggml / 'ggml/src'}", f"-I{ggml / 'ggml/src/ggml-cpu'}"]
     return inc
