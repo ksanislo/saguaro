@@ -24,12 +24,19 @@ Every check is BUILT from what exists, called and never copied:
                 read, a lone chat at solo speed from every origin, TTFT under load, resume, edits - g3.py's
                 COVERAGE) are reported by the gate itself, never passed silently; the CB2 rows ref/CARD-TESTS.md
                 names stay with the manager until a tool measures them.
-  g3-metrics    the P3 exit's own reads off the RUNNING install's /metrics: saguaro_grow_stall_total MUST be 0
-                (the plan's words), saguaro_step_host_seconds_decode / _prefill are recorded (PERF-9's budget is
-                enforced by the step_overhead CI check - the per-step mean needs the engine's step count, which
-                /metrics does not carry), and saguaro_quiet_wait_seconds / saguaro_return_after_give_total are
-                recorded when the build reports them (this tree folds the engine's INFO facts into /metrics'
-                engine section verbatim - serve/metrics.py).
+  g3-metrics    the P3 exit's own reads off the BETA's /metrics - never production's (12-19/20: the check read
+                the config's port, 8080, which is production's on the card boxes, and measured the production
+                install - 401 without a key).  The beta server is the kit's own, on the kit's own port
+                (--port, 8091 by default): USED when it already answers on it, STARTED by the check when it
+                does not (the install's own serve/server.py, its config, its own process group - release_gate's
+                _server_up pattern - and stopped again only when the check started it), so the check carries
+                the model steps' card protocol unless --metrics-url names a server elsewhere (then: no pick,
+                no start, no key).  saguaro_grow_stall_total MUST be 0 (the plan's words),
+                saguaro_step_host_seconds_decode / _prefill are recorded (PERF-9's budget is enforced by the
+                step_overhead CI check - the per-step mean needs the engine's step count, which /metrics does
+                not carry), and saguaro_quiet_wait_seconds / saguaro_return_after_give_total are recorded when
+                the build reports them (this tree folds the engine's INFO facts into /metrics' engine section
+                verbatim - serve/metrics.py).
   g4            the feature gate - tools/gate/run.py --gate G4 (the behaviour steps, each with its rule tag;
                 mortar-pressure rides on mortar).  ARCH 15.1's G4 row's pictures and drafting are the two steps
                 below (the release gate's own tools); 1M smoke is gm's max_context conversation; exit-within-
@@ -39,8 +46,11 @@ Every check is BUILT from what exists, called and never copied:
   g4-smoke      answer / stream / thinking / tool / parallel / drafting - tools/release_gate.py's served-smoke
                 step (tools/qwen4/served_smoke.py).
   step-overhead the PERF-9 hot-path budget's CI micro-benchmark - ctest -R '^step_overhead$' in the install's
-                build dir (CPU only, gpu::fake; Release-only target, so a build without it fails the check
-                naming --build-dir - a budget the tree cannot show is not a pass).
+                OWN engine build, picked the way saguaro.sh's setup builds it (the config's backend: CUDA
+                build/qfn, HIP build-hip/qfn, Metal build-metal; --build-dir still overrides - 12-19/20: the
+                default build/ was wrong on mortar, whose install builds into build-hip).  CPU only, gpu::fake;
+                Release-only target, so a build without it fails the check naming --build-dir - a budget the
+                tree cannot show is not a pass.
   mu1-reconcile, arena-regrow   (the Mac only) the MU-1 reconcile (GM reconcile + Ledger vs phys_footprint
                 within 256 MiB at load / after a 100K conversation / after a give-way / after a drop) and the
                 MU-2 arena-regrow scenario (PLAN-migration P3 items 15/18; DESIGN-metal-unify 4; the reference
@@ -116,6 +126,13 @@ PAUL_GPU1_MIB = 1024                    # Paul's box: GPU 1 above this is "not i
 METRIC_REQUIRED = ("saguaro_grow_stall_total", "saguaro_step_host_seconds_decode",
                    "saguaro_step_host_seconds_prefill")
 METRIC_RECORDED = ("saguaro_quiet_wait_seconds", "saguaro_return_after_give_total")
+# The step-overhead check's build-dir pick (12-19/20: the default build/ was wrong on mortar, whose install is
+# HIP and builds into build-hip): the install's OWN engine build, the way saguaro.sh's setup builds it -
+# saguaro.py's BUILD per the config's backend ({"hip": "build-hip", "metal": "build-metal"}, else "build")
+# with the QFN engine in its own <BUILD>/qfn folder (CUDA build/qfn, HIP build-hip/qfn); the plan names
+# Metal's build-metal.  --build-dir still overrides.
+BUILD_DIR_BY_BACKEND = {"hip": "build-hip/qfn", "metal": "build-metal"}
+BUILD_DIR_DEFAULT = "build/qfn"
 # The Mac's two scenario checks (PLAN-migration P3 items 15/18; DESIGN-metal-unify 4; the reference scenario is
 # saguaro/q1-mac-arena-fill's, not merged code).  (name, timing) - arena-regrow's lone-chat >= 38 tok/s line is
 # a speed figure, so the guard runs before it.
@@ -191,48 +208,104 @@ def _gate_script(host: str, a, gate: str, extra: str, wrap: str) -> str:
 
 
 def _metrics_script(host: str, a) -> str:
-    """The g3-metrics check: the RUNNING install's /metrics body after the marker - the port from the config
-    (8080 when it does not say), the config's own api_key sent as x-api-key and never printed (the soak step's
-    key handling), --metrics-url naming one when the default is not it.  The verdict is metrics_verdict's, off
-    the body this script prints."""
+    """The g3-metrics check: the BETA's own /metrics body after the marker - never production's (12-19/20: the
+    check read the config's port, 8080, which is production's on the card boxes, and measured the production
+    install - 401 without a key).  The beta server is the kit's own, on the kit's own port (--port, 8091 by
+    default): USED when it already answers on it, STARTED by the check when it does not (the install's own
+    serve/server.py, its config, its own process group - release_gate's _server_up pattern - and stopped again
+    only when the check started it, _server_down).  The config's own api_key is sent as x-api-key and never
+    printed (the soak step's key handling).  --metrics-url names another server's URL: no config pick, no
+    start, no key.  The verdict is metrics_verdict's, off the body this script prints."""
     beta = shlex.quote(a.beta)
     if a.metrics_url:
-        url = shlex.quote(a.metrics_url)
-        pick = ""
-    else:
-        url = ""
-        pick = (RG._config_pick(a)
-                + 'PORT=$("$BETA/.venv/bin/python" -c \'import json,sys; print(json.load(open(sys.argv[1])).get("port", 8080))\' "$CFG" 2>/dev/null)\n'
-                + '[ -n "$PORT" ] || PORT=8080\n'
-                + 'URL="http://127.0.0.1:$PORT/metrics"\n')
+        return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
+                + f"URL={shlex.quote(a.metrics_url)}\n"
+                + "# --metrics-url names the URL: a server elsewhere - no config pick, no key, no start\n"
+                + 'BODY=$(curl -fsS --max-time 10 "$URL") && { echo "' + MEASURED_MARK + '"; printf \'%s\\n\' "$BODY"; }\n'
+                + "rc=$?\n"
+                + "exit $rc\n")
+    waits = max(1, int(a.start_timeout) // 2)
     return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
-            + pick + (f"URL={url}\n" if a.metrics_url else "")
-            + "# the install's own API key (read from its own config here, sent as x-api-key, never printed;\n"
-              "# no config pick - --metrics-url names the URL - sends no key)\n"
+            + RG._config_pick(a)
+            + _wrap(host, a, "full")
+            + f"PORT={int(a.port)}\n"
+            + 'URL="http://127.0.0.1:$PORT/metrics"\n'
+            + "# the beta's own server on the kit's own port (never production's): used when it answers,\n"
+            + "# started when it does not - and stopped again only when the check started it\n"
+            + "started=''\n"
+            + f'if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/null; then\n'
+            + '  echo "the beta server is not answering on the kit\'s own port $PORT: starting it (the install\'s own serve/server.py, its config)"\n'
+            + '  if command -v setsid >/dev/null 2>&1; then\n'
+            + f'    setsid nohup "$BETA/.venv/bin/python" serve/server.py --config "$CFG" --port "$PORT" --host 127.0.0.1 > saguaro-p3-metrics-server.log 2>&1 &\n'
+            + "  else\n"
+            + "    # macOS has no setsid(1): the install's own python makes the child its own session and group leader\n"
+            + f'    "$BETA/.venv/bin/python" -c \'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])\' nohup "$BETA/.venv/bin/python" serve/server.py --config "$CFG" --port "$PORT" --host 127.0.0.1 > saguaro-p3-metrics-server.log 2>&1 &\n'
+            + "  fi\n"
+            + "  started=$!\n"
+            + "  up=''\n"
+            + f"  for _ in $(seq 1 {waits}); do\n"
+            + '    if curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/null; then up=1; break; fi\n'
+            + '    if ! kill -0 "$started" 2>/dev/null; then\n'
+            + '      echo "the start ended; saguaro-p3-metrics-server.log:"\n'
+            + "      tail -5 saguaro-p3-metrics-server.log\n"
+            + "      exit 1\n"
+            + "    fi\n"
+            + "    sleep 2\n"
+            + "  done\n"
+            + '  if [ -z "$up" ]; then\n'
+            + f'    echo "the beta server did not come up in {int(a.start_timeout)} s; saguaro-p3-metrics-server.log:"\n'
+            + "    tail -5 saguaro-p3-metrics-server.log\n"
+            + '    kill -- -"$started" 2>/dev/null; sleep 5; kill -9 -- -"$started" 2>/dev/null\n'
+            + RG._port_free()
+            + "    exit 1\n"
+            + "  fi\n"
+            + "fi\n"
+            + "# the install's own API key (read from its own config here, sent as x-api-key, never printed)\n"
             + 'KEY=""\n'
             + 'if [ -n "${CFG:-}" ]; then\n'
             + '  KEY=$("$BETA/.venv/bin/python" -c \'import json,sys; v=json.load(open(sys.argv[1])).get("api_key"); print(v if isinstance(v, str) else (v[0] if isinstance(v, list) and v else ""))\' "$CFG" 2>/dev/null)\n'
             + "fi\n"
+            + "# the body AFTER the marker (the shape parse_measured reads - the gate's result file's shape)\n"
             + 'if [ -n "$KEY" ]; then\n'
-            + '  curl -fsS --max-time 10 -H "x-api-key: $KEY" "$URL" && { echo; echo "' + MEASURED_MARK + '"; }\n'
+            + '  BODY=$(curl -fsS --max-time 10 -H "x-api-key: $KEY" "$URL") && { echo "' + MEASURED_MARK + '"; printf \'%s\\n\' "$BODY"; }\n'
             + "  rc=$?\n"
             + "else\n"
-            + '  curl -fsS --max-time 10 "$URL" && { echo; echo "' + MEASURED_MARK + '"; }\n'
+            + '  BODY=$(curl -fsS --max-time 10 "$URL") && { echo "' + MEASURED_MARK + '"; printf \'%s\\n\' "$BODY"; }\n'
             + "  rc=$?\n"
             + "fi\n"
-            + 'unset KEY\n'
+            + "unset KEY BODY\n"
+            + "# stop only what the check started (a server that was already up is never touched)\n"
+            + RG._server_down()
             + "exit $rc\n")
 
 
 def _step_overhead_script(a) -> str:
-    """The step_overhead check: ctest -R '^step_overhead$' in the install's build dir (the PERF-9 budget's CI
-    micro-benchmark - CPU only, gpu::fake, fails at 2x the ARCH 2.4 bar).  A Release-only target: a build
-    without it (ctest's rc 8, no tests run) fails the check naming --build-dir - a budget the tree cannot show
-    is not a pass."""
-    bdir = shlex.quote(a.build_dir) if a.build_dir else "build"
+    """The step_overhead check: ctest -R '^step_overhead$' in the install's OWN engine build (the PERF-9
+    budget's CI micro-benchmark - CPU only, gpu::fake, fails at 2x the ARCH 2.4 bar).  The build dir is
+    picked the way saguaro.sh's setup builds it: the install's config's backend maps to the engine's build
+    folder (BUILD_DIR_BY_BACKEND - CUDA build/qfn, HIP build-hip/qfn, Metal build-metal); --build-dir still
+    overrides.  A Release-only target: a build without it (ctest's rc 8, no tests run) fails the check naming
+    --build-dir - a budget the tree cannot show is not a pass."""
+    if a.build_dir:
+        bdir = shlex.quote(a.build_dir)
+        said = f'echo "no CTest build at $BETA/{a.build_dir} - name the install\'s build dir with --build-dir"\n'
+        pick = ""
+        echo = f'echo "the step_overhead build dir: {a.build_dir} (--build-dir)"\n'
+    else:
+        bdir = '"$BDIR"'
+        pick = (RG._config_pick(a)
+                + 'BDIR=$("$BETA/.venv/bin/python" -c '
+                + shlex.quote(f'import json,sys; print({json.dumps(BUILD_DIR_BY_BACKEND)}.get('
+                              f'json.load(open(sys.argv[1])).get("backend") or "cuda", '
+                              f'{json.dumps(BUILD_DIR_DEFAULT)}))')
+                + ' "$CFG" 2>/dev/null)\n'
+                + f'[ -n "$BDIR" ] || BDIR={BUILD_DIR_DEFAULT}\n')
+        echo = 'echo "the step_overhead build dir: $BDIR (the install\'s config\'s backend)"\n'
+        said = 'echo "no CTest build at $BETA/$BDIR - name the install\'s build dir with --build-dir"\n'
     return (f"BETA={shlex.quote(a.beta)}\ncd \"$BETA\" || exit 1\n"
+            + pick + echo
             + f"if [ ! -f {bdir}/CTestTestfile.cmake ]; then\n"
-            + f'  echo "no CTest build at $BETA/{bdir} - name the install\'s build dir with --build-dir"\n'
+            + "  " + said
             + "  exit 1\n"
             + "fi\n"
             + f"ctest --test-dir {bdir} -R '^step_overhead$' --output-on-failure\n"
@@ -275,7 +348,11 @@ def checks_for(host: str, a) -> list:
         add("g3", timing=True, wrap="full",
             notrun=("no --g3-baseline named - PERF-1 is always against the previous release (fix: name the "
                     "tag or folder, e.g. --g3-baseline v1.3.10)"))
-    add("g3-metrics", wrap="none", script=_metrics_script(host, a))
+    # g3-metrics reads the BETA's own /metrics: the beta server on the kit's own port, started by the check
+    # when it is not up - a model step's card protocol (12-19/20: reading the config's port measured the
+    # production install).  --metrics-url naming a server elsewhere loads nothing: no wrap, as before.
+    add("g3-metrics", wrap=("none" if a.metrics_url else "full"),
+        script=_metrics_script(host, a))
     add("g4", wrap="full",
         script=_gate_script(host, a, "G4", "", "full"))
     add("g4-saves", wrap="full",
@@ -543,17 +620,23 @@ def main(argv=None) -> int:
                     help="the Mac's scenario script (run as `bash <script> <name>`): the MU-1 reconcile and "
                          "the arena-regrow scenario; without it both are recorded NOT-RUN")
     ap.add_argument("--metrics-url", default=None, metavar="URL",
-                    help="the g3-metrics check's /metrics URL (default: the install's own config's port)")
+                    help="the g3-metrics check's /metrics URL: a server elsewhere - no config pick, no start, "
+                         "no key (default: the beta server on the kit's own --port, started by the check when "
+                         "it is not up)")
     ap.add_argument("--key-file", default=None, metavar="F",
                     help="a file holding the production server's API key for the prod-clear's in-flight wait "
                          "(release_gate's key handling: sent as x-api-key, never printed)")
-    ap.add_argument("--port", type=int, default=8091, help="the gate's own port for the model steps (never "
-                                                            "production's)")
+    ap.add_argument("--port", type=int, default=8091, help="the gate's own port for the model steps and the "
+                                                             "g3-metrics check's beta server (never production's)")
+    ap.add_argument("--start-timeout", type=int, default=600, help="the g3-metrics check's wait for the beta "
+                                                                    "server it starts (release_gate's default)")
     ap.add_argument("--longctx-tokens", type=int, default=200000, help="the gm step's grown conversation "
                                                                        "(release_gate's long-ctx default)")
     ap.add_argument("--longctx-timeout", type=int, default=3600, help="the gm step's one-request timeout")
     ap.add_argument("--build-dir", default=None, help="the install's build dir for the step-overhead check "
-                                                      "(default: build/)")
+                                                       "(default: the install's own engine build, picked from "
+                                                       "the config's backend - CUDA build/qfn, HIP "
+                                                       "build-hip/qfn, Metal build-metal)")
     ap.add_argument("--out", default=OUT_DEFAULT, help=f"where the results files land (default {OUT_DEFAULT})")
     ap.add_argument("--only", default=None, metavar="A,B",
                     help="run only these checks (a re-run after a fix; the earlier run's file keeps the rest)")
