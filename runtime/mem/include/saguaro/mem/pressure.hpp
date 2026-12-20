@@ -391,6 +391,10 @@ struct PressureRequest {
     // A unified give for a warn that outlasted macOS's lag (mac_pressure_step's insist): the drain's gate 1 (the
     // share stands high: the level lags) does not apply - macOS has said warn past its lag.
     bool insist = false;
+    // The pool in use the monitor saw when it posted a unified give (0: not known).  Asks posted against the same
+    // figure are repeats of ONE need (nothing ran between them - the drain waits for a quiet point); the drain's
+    // coalesce takes the largest of them, and sums only across different figures (distinct needs).
+    uint64_t seen = 0;
 };
 
 // ---- the monitor (ARCH 2.1's `pressure` row: shared mode only; posts to sched) ----------------------
@@ -676,7 +680,7 @@ private:
                 ",bytes=" + std::to_string(st.give) + ",pool_used=" + std::to_string(f.pool_used) +
                 ",given_total=" + std::to_string(mac_given_) + (st.insist ? ",insist=1" : "") + "}");
             if (post_) post_(PressureRequest{Where::unified, 0, static_cast<size_t>(st.give), false, HostCause::none, 0,
-                                             st.insist});
+                                             st.insist, f.pool_used});
             return;
         }
         if (st.clear) {

@@ -29,11 +29,12 @@
 //     three minutes - the monitor kept posting a warn's 1.5 GB every few seconds meanwhile, and at the read's
 //     end all of them ran at once (7 gives in 30 ms: the arena 12.9 -> 3.07 GB).  The damage was not the
 //     size of that give - the regrow then failed (below) and the arena stayed low.  run_batch() takes the queue
-//     as ONE decision: asks before the last CLEAR are stale (REVIEW N3's rule), the gives after it are ONE give
-//     of their SUM - each was the monitor's judgment that macOS's warn lasted.  (The first cut gave only the
-//     largest ask: the monitor's counted rule then stops asking - the share rose - while macOS stays in warn
-//     with no CLEAR, and the arena sat 1.5 GB short for good: decode 42-43 tok/s against the base's 46-47 at
-//     load, the live speed bisection of 12-20.)
+//     as ONE decision: asks before the last CLEAR are stale (REVIEW N3's rule), the gives after it are ONE give:
+//     the largest ask of each need, summed over distinct needs.  Asks the monitor posted against the same pool
+//     figure (PressureRequest::seen) repeat one need - nothing ran between them - and are never added up (a
+//     100K read queued 21 such asks; their sum, 31.5 GB, took the arena to 3.07 GB, round 3).  A warn that
+//     outlasts the give is the monitor's again (its insist ask after the lag), and the CLEAR regrows after
+//     the hold whatever its room - what kept the arena short at load in the first cut (12-20).
 //   * THE ONE-SHOT REGROW: the CLEAR ran Broker::regrow once; with no room under the footprint cap at that
 //     instant (two idle slots' K/V held 3.9 GB) nothing tried again - the monitor posts a CLEAR only after a
 //     give.  The CLEAR now ARMS the regrow with its room (PressureRequest::room, the hysteresis's allowance)
@@ -188,7 +189,7 @@ public:
     UnifiedGiveDrain(Ops ops, Config cfg) : ops_(std::move(ops)), cfg_(cfg) {}
 
     // The queue the serve loop drained, as ONE decision (the backlog fix above): the asks before the last
-    // CLEAR are stale; gives after it run as one give of their sum; a batch whose last word is a
+    // CLEAR are stale; gives after it run as one give (the largest ask per need, summed over distinct needs); a batch whose last word is a
     // CLEAR regrows (and arms). Returns the bytes the arena gave.
     size_t run_batch(const std::vector<PressureRequest>& reqs) {
         size_t from = 0;
@@ -197,20 +198,28 @@ public:
         PressureRequest give{};
         size_t gives = 0;
         const PressureRequest* clear = nullptr;
+        std::vector<std::pair<uint64_t, size_t>> needs;   // (the pool figure seen, the largest ask against it)
         for (size_t i = from; i < reqs.size(); ++i) {
             if (!mine(reqs[i])) continue;
             if (reqs[i].want == 0) { clear = &reqs[i]; continue; }
             if (gives++ == 0) give = reqs[i];
-            else {
-                give.want += reqs[i].want;
-                give.insist = give.insist || reqs[i].insist;
-            }
+            give.insist = give.insist || reqs[i].insist;
+            bool same = false;
+            for (auto& [seen, want] : needs)
+                if (reqs[i].seen != 0 && seen == reqs[i].seen) {
+                    want = want > reqs[i].want ? want : reqs[i].want;
+                    same = true;
+                }
+            if (!same) needs.emplace_back(reqs[i].seen, reqs[i].want);
         }
         if (gives > 1) {
+            give.want = 0;
+            for (const auto& n : needs) give.want += n.second;
             coalesced_ += gives - 1;
-            log("mem.unified_coalesce{asks=" + std::to_string(gives) + ",want=" + std::to_string(give.want) +
-                ",note=the asks queued while no quiet point came run as one give of their sum (the monitor posted each "
-                "one on a warn that lasted; the armed regrow takes back what macOS lets it)}");
+            log("mem.unified_coalesce{asks=" + std::to_string(gives) + ",needs=" + std::to_string(needs.size()) +
+                ",want=" + std::to_string(give.want) +
+                ",note=the asks queued while no quiet point came run as one give: the largest ask of each need (asks "
+                "posted against the same pool figure repeat one need), summed over distinct needs}");
         }
         if (gives > 0) {
             if (clear != nullptr) ++stale_clears_;   // (a clear followed by gives: the gives are the news)

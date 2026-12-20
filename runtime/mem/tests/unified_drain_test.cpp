@@ -488,13 +488,14 @@ int main() {
         }
         check(seat.posted.size() == 7, "seven gives queued behind the prompt read");
         seat.tick();
-        check(seat.arena.mapped() < 16 * M && seat.drain->asks() == 1,
-              "the read's end runs ONE give of the asks' sum (7 x 3 MiB: the arena gives what it holds)");
+        check(seat.arena.mapped() == 13 * M && seat.drain->asks() == 1,
+              "the read's end runs ONE give of the need, not of the repeats' sum (7 asks against one pool figure: "
+              "3 MiB, the arena 16 -> 13; round 3: the 21 x 1.5 GB sum took the live arena to 3.07 GB)");
         check(seat.drain->coalesced() == 6, "the six others were folded into it");
         bool line = false;
         for (const std::string& l : seat.logs)
-            if (l.rfind("mem.unified_coalesce{asks=7,want=22020096", 0) == 0) line = true;
-        check(line, "the coalesce says how many asks it folded");
+            if (l.rfind("mem.unified_coalesce{asks=7,needs=1,want=3145728", 0) == 0) line = true;
+        check(line, "the coalesce says how many asks it folded and how many needs they were");
 
         // a CLEAR then gives queued after it: the gives are the news - one give, no regrow
         std::vector<PressureRequest> q = {PressureRequest{Where::unified, 0, 3 * M, false},
@@ -518,6 +519,23 @@ int main() {
         q = {PressureRequest{Where::device, 0, 3 * M, false}, PressureRequest{Where::host_pinned, kNoDevice, 3 * M, true}};
         check(seat.drain->run_batch(q) == 0 && seat.arena.mapped() == 16 * M, "other pools' asks change nothing");
         gf::free_device(base);
+    }
+
+    // ---- distinct needs (asks against different pool figures) do add up; a critical's bigger ask is the need
+    {
+        gf::configure(mac_shape());
+        PressureRequest a{Where::unified, 0, 2 * M, false}, b = a, c = a;
+        a.seen = 100;
+        b.seen = 100;
+        b.want = 5 * M;   // the same need, judged bigger (a critical's half of the pool)
+        c.seen = 90;      // a need the monitor saw after the pool moved
+        Seat s2(3 * M);
+        s2.arena.fill(16);
+        s2.pct_now = 15;
+        std::vector<PressureRequest> v = {a, b, c};
+        const size_t got = s2.drain->run_batch(v);
+        check(got == 7 * M && s2.arena.mapped() == 9 * M,
+              "repeats take their largest ask (5), distinct needs add (5 + 2 = 7)");
     }
 
     // ---- the armed regrow: retried until the arena is back (the P3 exit's one-shot regrow) ----------------
