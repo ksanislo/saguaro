@@ -126,14 +126,54 @@ static void fill_q4_k(uint8_t* buf, int64_t n_rows, int64_t n_cols, Rng& r) {
     }
 }
 
+static void fill_f16(uint8_t* buf, int64_t n_rows, int64_t n_cols, Rng& r) {
+    uint16_t* h = (uint16_t*) buf;
+    for (int64_t i = 0, n = n_rows * n_cols; i < n; ++i) h[i] = maya::kernels::f16_from_f32(r.f32());
+}
+
+// The remaining types share one generator: random payload with each block's fp16 scale pinned to 1.0
+// (and Q4_K / Q5_K's dmin zeroed), so every decoded block is finite and non-degenerate - the trick
+// gl0-4's linear_test's ref_weights uses, with each type's own d offset (Q3_K's d sits at 108, Q6_K's
+// at 208).  The dequant itself is linear_body.inc's, which gl0-4's linear_test holds against maya's on
+// random blocks of every type; this generator only has to make the parity comparison non-vacuous.
+static void fill_generic(uint8_t* buf, int type, int64_t n_rows, int64_t n_cols, Rng& r) {
+    int64_t be = 0, bb = 0, d_off = 0;
+    bool dmin = false;
+    switch (type) {
+        case kQ5_0: be = 32; bb = 22; break;
+        case kIQ4_NL: be = 32; bb = 18; break;
+        case kQ2_0: be = 64; bb = 18; break;
+        case kQ3_K: be = 256; bb = 110; d_off = 108; break;
+        case kIQ4_XS: be = 256; bb = 136; break;
+        case kQ5_K: be = 256; bb = 176; dmin = true; break;
+        case kQ6_K: be = 256; bb = 210; d_off = 208; break;
+        default: throw std::runtime_error("test: no generic generator for type " + std::to_string(type));
+    }
+    const int64_t nb = n_cols / be;
+    for (int64_t row = 0; row < n_rows; ++row) {
+        uint8_t* p = buf + (size_t) row * (size_t) nb * (size_t) bb;
+        for (int64_t b = 0; b < nb; ++b, p += bb) {
+            for (int64_t j = 0; j < bb; ++j) p[j] = (uint8_t) r.below(256);
+            put16(p + d_off, maya::kernels::f16_from_f32(1.0f));
+            if (dmin) {
+                p[2] = 0;
+                p[3] = 0;
+            }
+        }
+    }
+}
+
 static std::vector<uint8_t> gen_weights(int type, int64_t n_rows, int64_t n_cols, uint64_t seed) {
     std::vector<uint8_t> buf(weight_bytes(type, n_cols, n_rows));
     Rng r(seed);
     switch (type) {
         case kF32: fill_f32(buf.data(), n_rows, n_cols, r); break;
+        case kF16: fill_f16(buf.data(), n_rows, n_cols, r); break;
         case kQ4_0: fill_q4_0(buf.data(), n_rows, n_cols, r); break;
         case kQ8_0: fill_q8_0(buf.data(), n_rows, n_cols, r); break;
         case kQ4_K: fill_q4_k(buf.data(), n_rows, n_cols, r); break;
+        case kQ5_0: case kQ3_K: case kQ5_K: case kQ6_K: case kIQ4_NL: case kIQ4_XS: case kQ2_0:
+            fill_generic(buf.data(), type, n_rows, n_cols, r); break;
         default: throw std::runtime_error("test: no generator for type " + std::to_string(type));
     }
     return buf;
@@ -157,12 +197,13 @@ static const char* tier_name(int t) {
     }
 }
 
-// ---- 1. the tiers bitwise equal, on every type the synthetic generators cover.  One share, one run a
-// tier, the act and the down compared byte for byte against the scalar tier's.
+// ---- 1. the tiers bitwise equal, on every type the library supports.  One share, one run a tier, the
+// act and the down compared byte for byte against the scalar tier's.
 static void test_tier_parity() {
     const int64_t E = 256, FF = 512, rows = 2;
     const int j0 = 64, j1 = 64 + 200;  // a share that is not block-aligned on the down's slice
-    const int types[] = {kF32, kQ4_0, kQ8_0, kQ4_K};
+    const int types[] = {kF32, kF16, kQ4_0, kQ5_0, kQ8_0, kQ3_K, kQ4_K, kQ5_K, kQ6_K, kIQ4_NL, kIQ4_XS,
+                         kQ2_0};
     const std::vector<int> tiers = tiers_ok();
     CHECK(tiers.size() >= 1, "no tier runs");
 
