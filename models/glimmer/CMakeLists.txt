@@ -90,6 +90,13 @@ if(MAYA_ENABLE_HIP)
   target_link_libraries(glimmer_tp PRIVATE maya_hip_runtime)
 endif()
 
+# GL1.5: the family's vision process side (vision/glm_vision.hpp + tower.hpp) - the vision::Tower seat's
+# stub, the two ports of the pinned mtmd, the video's frame plan, the loan and the per-encode place, the
+# IMG1 / SVE1 files.  Host code only: no ggml, no device, no fixtures.
+add_library(glimmer_vision vision/glm_vision.cpp)
+target_include_directories(glimmer_vision PUBLIC ${PROJECT_SOURCE_DIR}/models)
+target_link_libraries(glimmer_vision PRIVATE maya_warnings)
+
 if(MAYA_BUILD_TESTS)
   # GL0.3a's kernel tests.  The CPU backend is compiled into each test's TU unmodified (the
   # artifact_qfn_source_test pattern), so they run in every build - including a GPU build, where
@@ -163,6 +170,16 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_tp_layer_test PRIVATE glimmer_tp glimmer_linear maya_warnings)
   add_test(NAME glm_tp_layer_test COMMAND glm_tp_layer_test)
   set_tests_properties(glm_tp_layer_test PROPERTIES LABELS glimmer TIMEOUT 300)
+
+  # GL1.5: the family's vision process side - the vision::Tower seat's stub, the two ports of the pinned
+  # mtmd (the picture's grid under the 4,096-token cap and the graph's host inputs), the video's frame
+  # plan (2 fps, 600 frames, 256 tokens a frame), the accumulation's width per arch (GR5), the encode's
+  # loan (Q9 / D-031) and the per-encode place (R1), the IMG1 / SVE1 files, and the encode itself on a
+  # synthetic tower.  Host code only: no ggml, no device, no fixtures - it runs in every build.
+  add_executable(glm_vision_test tests/glm_vision_test.cpp)
+  target_link_libraries(glm_vision_test PRIVATE glimmer_vision maya_warnings)
+  add_test(NAME glm_vision_test COMMAND glm_vision_test)
+  set_tests_properties(glm_vision_test PROPERTIES LABELS glimmer TIMEOUT 300)
 
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
