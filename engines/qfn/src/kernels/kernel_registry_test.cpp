@@ -43,12 +43,12 @@ void scenario_pick_table() {
     std::printf("kernel_registry[pick_table]: the plan's cards - the registry against today's selection\n");
 
     // sm_61 (Tesla P40, Pascal with dp4a): class nv.c61.  Today: the IL path is on (arch_allowed),
-    // the sm_61 default row fires (6 keys); the card declares dp4a but no FP16/int8 tensor cores
+    // the sm_61 default row fires (7 keys); the card declares dp4a but no FP16/int8 tensor cores
     // (sm_61 runs FP16 at 1/64 rate - CFG-5's own example), so the tensor-core ops fall back.
     check(std::strcmp(kr::classify_cc(6, 1), "nv.c61") == 0, "sm_61 classifies to nv.c61");
     check(il::arch_allowed(6, 1), "today: the P40 takes the IL kernels (SAGUARO_SM61_TABLE)");
     check(!is_portable(pick("decode_mmvq_il", "nv.c61")), "registry: sm_61 picks the IL kernels, as today");
-    check(strata::core::nv_default_env(6, 1).size() == 6, "today: the sm_61 row fires (6 keys)");
+    check(strata::core::nv_default_env(6, 1).size() == 7, "today: the sm_61 row fires (7 keys: PR #22 added SIDE_MIXER=2)");
     check(is_portable(pick("prompt_mma_f16", "nv.c61")), "registry: sm_61 has no FP16 tensor cores -> portable");
     check(is_portable(pick("prompt_mma_i8", "nv.c61")), "registry: sm_61 has no int8 tensor cores -> portable");
     check((kr::class_of("nv.c61")->caps & kr::kCapDp4a) != 0, "nv.c61 declares dp4a (dp4a.hpp:7)");

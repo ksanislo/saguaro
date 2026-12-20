@@ -253,7 +253,7 @@ int main() {
         const std::vector<int> d = decl_lines(a, pb0, pb1);
         size_t n = 0;
         for (const Site& x : s) {
-            if (!has(x.args, "park_ss(f, 0)")) continue;
+            if (!has(x.args, "park_ss(f, 0)") && !has(x.args, "park_ss(session_identity_state, f, 0)")) continue;   // (1.4: R41 moved park_ss to strata::conv)
             ++n;
             char label[160];
             std::snprintf(label, sizeof label, "park_body:%d stage-0 %s selects stage0_dev", x.line + 1,
@@ -268,7 +268,7 @@ int main() {
         const std::vector<int> d = decl_lines(a, pb0, pb1);
         size_t n = 0;
         for (const Site& x : s) {
-            if (!has(x.args, "park_ss(f, k + 1)")) continue;
+            if (!has(x.args, "park_ss(f, k + 1)") && !has(x.args, "park_ss(session_identity_state, f, k + 1)")) continue;   // (1.4: R41)
             ++n;
             char label[160];
             std::snprintf(label, sizeof label, "park_body:%d later-stage %s selects st->dev", x.line + 1,
@@ -318,7 +318,7 @@ int main() {
         size_t n = 0;
         for (const Site& x : s) {
             if (x.name != "conversation_snapshot_sources") continue;
-            if (!has(x.args, "park_ss(f, 0)")) continue;
+            if (!has(x.args, "park_ss(f, 0)") && !has(x.args, "park_ss(session_identity_state, f, 0)")) continue;   // (1.4: R41 moved park_ss to strata::conv)
             ++n;
             char label[160];
             std::snprintf(label, sizeof label, "generate.cpp:%d stage-0 sources %s selects dev0", x.line + 1,
