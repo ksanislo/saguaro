@@ -238,6 +238,7 @@ engines/qfn/src/core/remote_experts.cpp	SAGUARO_REMOTE_SPIN
 engines/qfn/src/core/remote_experts.cpp	SAGUARO_REMOTE_ZEROCOPY
 engines/qfn/src/core/session.cpp	SAGUARO_TG_FLUSH_US
 engines/qfn/src/core/session_dir.cpp	SAGUARO_CKPT_LIVE_REUSE
+engines/qfn/src/core/session_dir.cpp	SAGUARO_DIRTY_CAP_MB
 engines/qfn/src/core/session_dir.cpp	SAGUARO_SESSION_IO_PRIO
 engines/qfn/src/core/session_dir.cpp	SAGUARO_TURN_SAVE_DELAY_S
 engines/qfn/src/core/session_dir.cpp	SAGUARO_TURN_SAVE_MIN_TOKENS
@@ -273,6 +274,7 @@ engines/qfn/src/core/verify.cpp	SAGUARO_PLE_BATCH
 engines/qfn/src/core/verify.cpp	SAGUARO_QFUSE
 engines/qfn/src/core/verify.cpp	SAGUARO_QFUSE_HC
 engines/qfn/src/core/verify.cpp	SAGUARO_QIL
+engines/qfn/src/core/verify.cpp	SAGUARO_QSA_BESIDE
 engines/qfn/src/core/verify.cpp	SAGUARO_QSA_SPLIT_ATTN
 engines/qfn/src/core/verify.cpp	SAGUARO_ROUTER_SPLITK
 engines/qfn/src/core/verify.cpp	SAGUARO_ROUTE_PRIOR
@@ -362,6 +364,7 @@ engines/qfn/src/kernels/cuda/fused_gr.cu	SAGUARO_NO_MULTI_GR
 engines/qfn/src/kernels/cuda/fused_gr.cu	SAGUARO_QFUSE_HC_LOCAL
 engines/qfn/src/kernels/cuda/fused_gr.cu	SAGUARO_SM70_TABLE
 engines/qfn/src/kernels/cuda/fused_gr.cu	SAGUARO_TSUM
+engines/qfn/src/kernels/cuda/gdn_p40.cuh	SAGUARO_GDN_P40
 engines/qfn/src/kernels/cuda/gr.cu	SAGUARO_NO_MULTI_GR
 engines/qfn/src/kernels/cuda/iq_kernels.cu	SAGUARO_EXPERT_V2
 engines/qfn/src/kernels/cuda/iq_kernels.cu	SAGUARO_EXPERT_V2K
@@ -512,9 +515,12 @@ engines/qfn/src/prefill/gemm.cu	SAGUARO_HIP_PROMPT_F16
 engines/qfn/src/prefill/gemm.cu	SAGUARO_PF_GEMM
 engines/qfn/src/prefill/gemm.cu	SAGUARO_PF_PAD
 engines/qfn/src/prefill/gemm.cu	SAGUARO_PF_SWITCH_MIN_T
+engines/qfn/src/prefill/gemm.cu	SAGUARO_PREFILL_MMQ_SKIP
 engines/qfn/src/prefill/gemm.cu	SAGUARO_RDNA2_SGEMM
 engines/qfn/src/prefill/gemm.cu	SAGUARO_ROCBLAS_TUNING
 engines/qfn/src/prefill/gemm.cu	SAGUARO_ROCBLAS_VERBOSE
+engines/qfn/src/prefill/gemm.cu	SAGUARO_SM61_DENSE_MMQ
+engines/qfn/src/prefill/gemm.cu	SAGUARO_SM61_DENSE_MMQ_SKIP
 engines/qfn/src/prefill/gemm.cu	SAGUARO_WMMA_BF16
 engines/qfn/src/prefill/gemm.cu	SAGUARO_WMMA_GEMM
 engines/qfn/src/prefill/kernels.cu	SAGUARO_GDN_CHUNK
