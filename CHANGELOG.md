@@ -44,8 +44,9 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
 - **Over-allocation warns, never refuses.** A config that asks for more memory than the box has is reported with
   the numbers - what is short, and the context the machine holds - in the load line, the Monitor's context bar (its
   red tail) and `/metrics` (`saguaro_overallocated`, `saguaro_overallocation_shortfall_bytes`,
-  `saguaro_pin_failed`), and the load goes on. `force_config`, the way past the check on 1.4's development
-  branches, is withdrawn (D-041): a config naming it gets one warning and the key is ignored. `--update` checks
+  `saguaro_pin_failed`), and the load goes on. `force_config` - in beta.2's and beta.3's schema, withdrawn
+  before beta.4 (D-041) - is gone: over-allocation is reported, never forced; a config naming it gets one
+  warning and the key is ignored. `--update` checks
   every installed config against the new release before it reports success: an invalid config at a terminal offers
   the suggested valid context, keep the config as it is, or cancel; an unattended update stops with the checkout,
   the engines and the stamps from before back in place. An over-allocated config warns with the numbers and goes
