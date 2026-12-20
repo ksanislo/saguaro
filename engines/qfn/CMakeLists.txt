@@ -1128,6 +1128,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/devnotes.cpp src/core/conversation_file.cpp src/core/session_dir.cpp
     src/core/session_log.cpp
+    src/core/step.cpp src/core/step_cuda.cpp   # MU-6a: the Step interface's one model step (model_step) + the CUDA/HIP seat.  step_metal.cpp (the MetalStep that wires strata::metal_engine behind the interface) is compiled by metal/'s own project - it is empty off Metal, so it is not listed here
     src/program/conv_chunks.cpp   # PLAN-p3-conv-owned-kv: the conversation's own K/V chunks (Ledger-charged, CUDA-free; the engine's slot binding uses it)
     src/program/overrides.cpp     # PLAN-p3-conv-owned-kv item 2: SAGUARO_OVERRIDE's gates (CFG-2/CFG-3), CUDA-free
     src/program/slot_binding.cpp  # PLAN-p3-conv-owned-kv item 2: the K/V binding's verdict (PERF-7) + the binding override, CUDA-free
