@@ -132,6 +132,12 @@ class ReadEngine(ResumingEngine):
     CHUNKS = 6
     reports_reused = True           # it says RESUME (the engine's own reused figure) like QFN's solo engine does
     answer_delay = None             # the answer's own pace per token (None: the read's delay below)
+    hold = None                     # race_read's gate: the first read waits at its third chunk until the second
+    #                                 request stands in the line (else a loaded box ends the read before it comes)
+
+    def _gate(self, key):
+        if self.hold is not None and self.ticks.get(key, 0) == 2:
+            self.hold.wait(30)
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)
@@ -153,6 +159,7 @@ class ReadEngine(ResumingEngine):
             self.reused = pos
         self._tls.own_pp = None
         while pos < total:
+            self._gate(key)
             pos = min(total, pos + step)
             if cancel.is_set():
                 return
@@ -303,6 +310,7 @@ class Ik2Read(ReadEngine):
         self.progress_reuse = start           # (the call's PP lines will report it, fixed driver's parse)
         try:
             while pos < total:
+                self._gate(key)
                 pos = min(total, pos + step)
                 if cancel.is_set():
                     return
@@ -412,6 +420,7 @@ class QfnBatchRead(ReadEngine):
             self.reused = pos
         try:
             while pos < total:
+                self._gate(key)
                 pos = min(total, pos + step)
                 if cancel.is_set():
                     return
@@ -645,6 +654,21 @@ class TailEngine(ResumingEngine):
             self.collect = False
 
 
+class HeldEngine(ResumingEngine):
+    """The "short" answer starts (holding) and then waits for `release` before its first token: the high request
+    keeps the place for as long as the test needs it."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.holding, self.release = threading.Event(), threading.Event()
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        if "short" in self.tok.decode(ids):
+            self.holding.set()
+            self.release.wait(30)
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+
 class ServicePreempts(Env):
     def setUp(self):
         super().setUp()
@@ -793,6 +817,8 @@ class ServicePreempts(Env):
     def test_a_cancel_while_paused_leaves_the_line(self):
         out, log = {}, io.StringIO()
         cancel = threading.Event()
+        self.engine = HeldEngine(self.tok, {"long": LONG, "short": SHORT})   # the high answer holds the place
+        self.svc.engine = self.engine                   #  until the cut one has left the line
         with contextlib.redirect_stdout(log):
             a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_LOW),
                                  kwargs={"cancel": cancel})
@@ -803,10 +829,14 @@ class ServicePreempts(Env):
             b.start()
             wait_while(lambda: not any(getattr(s, "paused_for_priority", False) for s in list(self.svc.running)),
                        "the answer to be cut for priority")   # it is cut, and waits in the line with keep-alives
-            self.assertIn(self.svc.fifo.waiting(), (1, 2))         # (1 once the high one took the free place)
+            wait_while(lambda: not self.engine.holding.is_set(), "the high one to take the place")
+            self.assertEqual(self.svc.fifo.waiting(), 1)            # the cut one, in the line behind it
             self.assertTrue(self.svc.fifo.locked())
             cancel.set()                                # its client goes away while it waits
             a.join(10)
+            self.assertFalse(a.is_alive())
+            self.assertEqual(self.svc.fifo.waiting(), 0)    # it left the line while the high one still runs
+            self.engine.release.set()
             b.join(30)
         self.assertEqual(out["short one"][0], SHORT)
         self.assertFalse(self.svc.fifo.locked())
@@ -827,8 +857,9 @@ class ServicePreempts(Env):
             b.start()
             wait_while(lambda: not any(getattr(s, "paused_for_priority", False) for s in list(self.svc.running)),
                        "the answer to be cut for priority")
-            self.assertEqual([s.priority for s in self.svc.running if getattr(s, "paused_for_priority", False)],
-                             [PRIORITY_NAMES[PRIORITY_LOW]])   # it waits: still a low request
+            with self.svc.status_lock:                  # (the service threads change the set under this lock)
+                paused = [s.priority for s in self.svc.running if getattr(s, "paused_for_priority", False)]
+            self.assertEqual(paused, [PRIORITY_NAMES[PRIORITY_LOW]])   # it waits: still a low request
             clock = [time.monotonic()]
 
             def fake():                                               # a minute of waiting per call: the ten-
@@ -1005,9 +1036,12 @@ class ReadsPreempt(Env):
         with contextlib.redirect_stdout(log):
             a = threading.Thread(target=ask, args=(svc, "long one", 4096, out, PRIORITY_LOW))
             a.start()
+            engine.hold = threading.Event()
             wait_while(lambda: sum(engine.ticks.values()) < 2, "the read to reach its second chunk")
             b = threading.Thread(target=ask, args=(svc, "short one", 4096, out, second))
             b.start()
+            wait_while(lambda: not svc.fifo.waiting(), "the second request to wait in the line")
+            engine.hold.set()                           # (the read goes on with the request it may yield to there)
             a.join(30)
             b.join(30)
         return out, log.getvalue()
