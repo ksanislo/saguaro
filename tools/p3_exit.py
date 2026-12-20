@@ -151,7 +151,7 @@ def _wrap(host: str, a, kind: str) -> str:
     restore = RG._restore_block(host)
     if kind == "claim" or host == "mac":
         return claim + restore
-    return (claim + restore + RG._hold_block(host) + RG._stop_block(host, a)
+    return (claim + restore + RG._hold_block(host, a) + RG._stop_block(host, a)
             + (RG._paul_recheck() if host == "paul" else "") + RG._vram_block(host))
 
 

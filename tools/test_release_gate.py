@@ -851,7 +851,7 @@ class DerivedConfig(unittest.TestCase):
         self.assertIn("derive_longctx_config", s)               # (the derivation is release_gate's own, one source)
         self.assertIn('LONGCTX_CFG="$CFG"', s)
         self.assertIn("--config \"$LONGCTX_CFG\"", s)
-        self.assertIn("longctx-derived.json", s)
+        self.assertIn("longctx-derived-$ENGINE.json", s)   # (int-14l: one derived config per engine - 1.4's per-engine long-ctx loop)
         self.assertIn("over-allocated for this box", s)
         self.assertIn("the gate log names both configs", s)
         self.assertLess(s.index('LONGCTX_CFG="$DERIVED"'), s.index("tools/qwen4/long_ctx_check.py"))
