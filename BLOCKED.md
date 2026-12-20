@@ -1,32 +1,39 @@
-BLOCKED: both gl0-1-fixtures FIX-FIRST grounds are manager actions the coder cannot perform inside this worktree - (1) the real-weight slice fetch and (2) the CUDA sm_75 / gfx1201 HIP toolchain checks - because their destinations and toolchains live outside the worktree.
+BLOCKED: the gl0-1b review's two FIX-FIRST grounds are manager actions - (1) the goldens must be moved to the plan-named destination under /opt/llm/models (the coder's and my harness both refuse the write) and (2) the real-slice check bar (~1.5e-2 vs the reference's measured ~2.9e-2/3.5e-2 floor) is a scope decision only the manager can make.
 
-# BLOCKED.md — gl0-1-fixtures (job GL0.1): items the manager must action
+# BLOCKED.md — gl0-1b-real-goldens: items the manager must action
 
-The review (REVIEW-RESULT.md) is FIX-FIRST on the brief's binding rule: two PLAN-required items are deferred by the
-coder. Neither is a defect in the delivered code, and neither can be fixed by the coder here - both need access or a
-decision outside this worktree. One sentence each:
+The review (REVIEW-RESULT.md) is FIX-FIRST on the brief's binding plan-conformance rule: two plan-required
+outcomes are deferred by the coder, and neither is a code defect nor fixable by the coder (or the reviewer) inside
+this worktree. One sentence each, then why / what was tried / what would unblock.
 
-1. **Real-weight slice (PLAN-gl0-1-fixtures.md:12-15; REPORT:70-75).** The plan requires fetching only the needed
-   tensors' byte ranges of Meta's Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf + drafter and writing a truncated 5-layer GGUF
-   under `/opt/llm/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/slices/` (NVMe). The destination is outside this worktree and
-   the fetch needs HTTP-Range access to Meta's repo, which this job may not touch. **The slice tool is built and
-   exercised on the tiny model** (`tools/glimmer/goldens.py:212-237 slice_model`; sha256-per-tensor in
-   `tools/glimmer/test_fixtures.py:142-144`, memcmp in `models/glimmer/tests/ref_fixture_test.cpp:136-143`).
-   Manager: sanction the out-of-worktree fetch or run it. Before the real run, note N2 in REVIEW-RESULT.md (the
-   per-layer-array subsetting in `slice_model` is a length-equals-block_count heuristic - confirm the real 52-layer
-   header has no non-per-layer metadata array of length 52). The G2 KL check that follows also needs a Q4_K dequantizer
-   in gguf.py (a real Q4_K slice is llama-only until then; REPORT:74-75, 90-94).
+1. **The goldens are not at the plan-named destination (PLAN-gl0-1b-real-goldens.md:6).** The plan requires the
+   real-slice goldens at `/opt/llm/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/goldens/` (created; not in git). They
+   were built, sha256-verified and recorded, but live in the gitignored `scratch/glimmer-goldens/` because the
+   job's harness refused every write under /opt/llm while reads succeeded (REPORT Deviations item 1); the review
+   harness forbids /opt/llm access outright, so neither role can place them. The goldens themselves are complete
+   and verified (reviewer recomputed both sha256s, structure, tokens, window crossing). **Unblock:** the manager
+   runs the command the REPORT already gives -
+   `cp -a scratch/glimmer-goldens /opt/llm/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/goldens` - and verifies with
+   `sha256sum -c` against the REPORT table (or re-runs `goldens.py check-real`, which verifies the golden sha256s
+   against the manifest first). Until then, later GL0 jobs looking at the plan-named path will not find the
+   goldens.
 
-2. **CUDA sm_75 build + gfx1201 HIP syntax check (PLAN-gl0-1-fixtures.md:38-40; REPORT:76-78).** The plan lists both
-   under "Rules that bind this job" ("must pass"). The toolchain paths (`/usr/local/cuda-13.1/bin/nvcc`,
-   `/data/llm/toolchains/rocm-7.1-syntax`, `/data/llm/toolchains/llama.cpp-3cf03257`) are outside this worktree, and
-   GL0.1 ships no GPU sources (the 17 changed files are Python/C++ host code, CMake, fixtures and two markdown notes -
-   verified), so there is nothing for either check to compile in this job; they bind the GL0.3+ kernel jobs. Per the
-   brief a deferred required item is FIX-FIRST whatever the reason (p4-unit-13 precedent, same ground). Manager:
-   confirm both are N/A for GL0.1, or run them for a baseline.
+2. **The real-slice check bar is unresolved and the decision is the manager's (PLAN:18-19; REPORT Deviations
+   item 3).** The plan's step 3 is a check runner comparing ref.py against the real goldens "with the NC-style
+   bar (rel <= ~1.5e-2 per seam), so later GL0 jobs can call it". The runner is delivered and correct, and the
+   coder rightly did NOT weaken REAL_BARS (a weakened bar would itself be FIX-FIRST), but the reference's measured
+   floor is 2.94e-2 (512) / 3.49e-2 (3072) - about 2x the bar, 14/16 of 84 seams over - so `check-real` honestly
+   reports FAIL, and a gate that always fails cannot be called by later GL0 jobs until the bar question is
+   settled. The coder's evidence that the floor is inherent to a float64 reference against llama.cpp's Q8_K
+   activation-quantised backend (isolation ~1e-7 per op, self-consistency, smooth ~10x/layer growth) is
+   consistent with everything the reviewer could re-verify, but reaching 1.5e-2 would need a bit-exact
+   integer-GEMM emulation of llama.cpp's accumulation - a scope decision beyond GL0.1b. **Unblock:** the manager
+   decides - accept ~0.03 as ref.py's reference floor for the real Q4_K slice, recalibrate the later kernels' bar
+   against the goldens directly (the goldens are the ground truth), or commission the bit-exact emulation.
 
-Everything else in the job is done and verified: the tools/glimmer fixtures + 68-seam CPU goldens (3bcad4756), the
-models/glimmer reader + ctest (637fb7113, 246 checks 0 failed), the Q15 design note (f51dc266c), and the report
-(f4656fae8). All plan-named tests re-run green CPU-only by the reviewer. The remaining card-check obligations
-(kernel parity on the card, the mangonel CPU reference logits for the real slice) are the manager's per the plan's own
-rule ("card checks are the manager's", PLAN:37) and are listed in REVIEW-RESULT.md.
+Everything else in the job is done and verified by the reviewer: the Q4_K dequantizer (bit-equal to llama.cpp's
+on synthetic edge-case blocks first-hand + the coder's 42-real-tensor run), the Q8_K activation path (bit-equal
+to a C-faithful transcription of repack.cpp first-hand), both goldens (sha256 recomputed, 85 records each,
+two-run equality enforced in code), the check runner (logs match the REPORT exactly), and the REPORT (every
+sha256/size re-verified). The HIP/CUDA syntax check is N/A for this job (no GPU sources; ref/gl0-1-MANAGER-NOTE.md:11
+rules the same ground N/A for GL0.1; binds GL0.3+), recorded in REVIEW-RESULT.md so it is not silently dropped.
