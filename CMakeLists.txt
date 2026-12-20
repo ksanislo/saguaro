@@ -1088,6 +1088,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/glm_kda.cu
                           src/kernels/cuda/glm_ffn.cu
                           src/kernels/cuda/glm_dsa.cu
+                          src/kernels/cuda/glimmer_linear.cu
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
@@ -2855,7 +2856,7 @@ if(MAYA_BUILD_TESTS)
 endif()
 
 set(_maya_cpu_sources src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp
-                        src/kernels/cpu/exl3_ref.cpp)
+                        src/kernels/cpu/exl3_ref.cpp src/kernels/cpu/glimmer_linear.cpp)
 if(MAYA_CPU_X86)
   list(APPEND _maya_cpu_sources src/kernels/cpu/expert.cpp src/kernels/cpu/q2_avx2.cpp
        src/kernels/cpu/exl3_cpu.cpp)
