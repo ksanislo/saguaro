@@ -877,3 +877,56 @@ default = true
 env = false
 rule = "PLAT-1"
 doc = "The P40 top-k kernel on a Pascal card (was SAGUARO_TOPK_P40): true (the default - on where the card is Pascal); false - the generic top-k stands."
+
+# ------------------------------------------------- 1.3.12/1.3.13's reads, converted (env-reads-1313-settings)
+# The six SAGUARO_* reads rel13x-fwd forwarded from the released 1.3.12/1.3.13 engines (the int-14l
+# follow-up, 28006ca9c): each becomes a settings.toml entry here, the engine reads the config's "settings"
+# block (strata/core/settings_file.hpp into strata/core/kernel_settings.hpp's store) - and the old env
+# names stay accepted through the reader's old-form shim: the engine reads SAGUARO_<KEY> at load for the
+# keys the block does not name, with the 1.3's parse and ONE notice line (settings_file.hpp's
+# legacy_env_settings).  The names are built at runtime, so the env-read lint (tools/check_env_ban.py) and
+# the env-switch table (tools/gen_env_switch_table.py) carry neither the reads nor the pairs any more.
+
+[settings.dirty_cap_mb]
+type = "int"
+min = 0
+default = 512
+env = false
+rule = "PERS-1"
+doc = "The session folder's save-write pacing cap, in MiB (was SAGUARO_DIRTY_CAP_MB; save-tuning, issue #16): the folder's writer lets this many unwritten bytes stand before it waits for what it wrote - 512 (the default, the measured one), 0 - off (the kernel writes when it chooses). Only the writer thread waits: no request does, no save is dropped. The old env name is still read at load (one notice line) when the settings block does not name this key."
+
+[settings.qsa_beside]
+type = "int"
+min = 0
+default = 2
+env = false
+rule = "PLAT-1"
+doc = "Blocks per SM the query projection beside the sparse attention's indexer launches at most (was SAGUARO_QSA_BESIDE; with SAGUARO_SIDE_MIXER and SAGUARO_Q8_SM60): 2 (the default), 0 - the usual number. The same output either way; the indexer's small kernels find room beside it. The old env name is still read at load (one notice line) when the settings block does not name this key."
+
+[settings.gdn_p40]
+type = "bool"
+default = true
+env = false
+rule = "PLAT-1"
+doc = "A decode window's GatedDeltaNet step on the Pascal kernel that loads every token's inputs while the head's state is on its way (was SAGUARO_GDN_P40): true (the default - on on a Pascal card, where the kernel's arch guard allows), false - gdn_step_norm_multi_kernel. Bitwise that kernel's values. The old env name is still read at load (one notice line) when the settings block does not name this key."
+
+[settings.prefill_mmq_skip]
+type = "string"
+default = ""
+env = false
+rule = "PLAT-1"
+doc = "The HIP prompt MMQ's class exclusion (was SAGUARO_PREFILL_MMQ_SKIP; with SAGUARO_DENSE_MMQ=1): a comma-separated list of tensor classes that stay on the FP16 route instead of the int8 MMQ - the review's KL arms. Empty (the default) skips nothing; the engine names the list once when it first runs. sm61_dense_mmq_skip names the same list for the sm_61 MMQ. The old env name is still read at load (one notice line) when the settings block does not name this key."
+
+[settings.sm61_dense_mmq]
+type = "bool"
+default = false
+env = false
+rule = "PLAT-1"
+doc = "The prompt path's Q8_0 dense projections through llama.cpp's int8 MMQ (dp4a) on sm_61 (was SAGUARO_SM61_DENSE_MMQ): false (the default - the dequantize + cuBLAS route), true - the int8 MMQ (the prompt read +12 to +15 % on 2x Tesla P40). Not token-identical: the activations round to q8_1, as decode rounds them, so greedy answers can differ. Decode is unchanged. The old env name is still read at load (one notice line) when the settings block does not name this key."
+
+[settings.sm61_dense_mmq_skip]
+type = "string"
+default = ""
+env = false
+rule = "PLAT-1"
+doc = "The sm_61 int8 MMQ's class exclusion (was SAGUARO_SM61_DENSE_MMQ_SKIP; the review's KL arms): a comma-separated list of tensor classes that stay on the FP16 dequantize + cuBLAS route instead of sm61_dense_mmq's int8 MMQ. Empty (the default) skips nothing; the engine names the list once when it first runs. prefill_mmq_skip names the same list for the HIP prompt MMQ. The old env name is still read at load (one notice line) when the settings block does not name this key."

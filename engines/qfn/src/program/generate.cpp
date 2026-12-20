@@ -3420,6 +3420,11 @@ int main(int argc, char** argv) {
                          o.settings.oom_priority.c_str());
 #endif
         }
+    } else {
+        // env-reads-1313-settings: without --settings-file the settings hold the schema defaults; the six
+        // converted switches' 1.3 env names still apply over them (the same old-form shim the reader
+        // applies to a loaded block - settings_file.hpp's legacy_env_settings), with its one notice line.
+        strata::core::legacy_env_settings(o.settings, nullptr);
     }
     // settings-1311-env-to-toml: the kernel switches the loaded settings carry go into the store the P40
     // kernels' and the spec-pipe's readers consult (strata/core/kernel_settings.hpp); without
@@ -20194,6 +20199,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // SAGUARO_SESSION_APPEND=0: whole v1/v2 files, as before (both kinds are always read)
                 so.append = [] { const char* v = std::getenv("SAGUARO_SESSION_APPEND"); return v == nullptr || std::atoi(v) != 0; }() &&
                             strata::core::session_log_supported();
+                // env-reads-1313-settings: the writer's dirty cap is the setting dirty_cap_mb now (was
+                // SAGUARO_DIRTY_CAP_MB; the old env name still applies through the reader's shim): 0 - pacing off
+                so.dirty_cap_bytes = (uint64_t) o.settings.switches.dirty_cap_mb << 20;
                 // a save that appends is small: it starts soon, so a parked conversation is releasable almost at once
                 const double delay_s = o.session_dir_delay_s >= 0.0 ? o.session_dir_delay_s : so.append ? 2.0 : 30.0;
                 so.write_delay = std::chrono::milliseconds((int64_t) (delay_s * 1000.0));

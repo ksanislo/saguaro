@@ -439,7 +439,13 @@ MECHANISM_SEEDS = {"memory_mode", "oom_priority", "ram_cap_mib", "vram_cap_mib",
                    "spec_pipe", "spec_pipe_rows", "spec_pipe_chain", "spec_pipe_gate", "spec_pipe_copy",
                    "spec_pipe_copy_rows", "spec_pipe_adapt", "spec_pipe_rows_lo", "spec_pipe_gate_lo",
                    "hc_p40", "qkv_packed", "p40_shgate", "attn_p40", "p40_expert", "router_p40",
-                   "router_p40_dry", "scores_p40", "topk_p40"}
+                   "router_p40_dry", "scores_p40", "topk_p40",
+                   # env-reads-1313-settings: the 1.3.12/1.3.13 reads, converted - the same engine-read
+                   # family (settings_file.hpp parses them into the store; the session folder's options,
+                   # verify.cpp, the GDN and the prefill MMQ's readers consume them), and their old env
+                   # names stay accepted through the reader's legacy_env_settings shim
+                   "dirty_cap_mb", "qsa_beside", "gdn_p40", "prefill_mmq_skip", "sm61_dense_mmq",
+                   "sm61_dense_mmq_skip"}
 
 
 # --------------------------------------------------------------------------------- the completeness functions

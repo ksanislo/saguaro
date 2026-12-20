@@ -691,7 +691,8 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(gemm_autotune_test PRIVATE include)
   add_test(NAME gemm_autotune_test COMMAND gemm_autotune_test)
 
-  # SAGUARO_SM61_DENSE_MMQ_SKIP / SAGUARO_PREFILL_MMQ_SKIP: the class exclusion that keeps a tensor's class on the
+  # sm61_dense_mmq_skip / prefill_mmq_skip (env-reads-1313-settings; were SAGUARO_SM61_DENSE_MMQ_SKIP /
+  # SAGUARO_PREFILL_MMQ_SKIP): the class exclusion that keeps a tensor's class on the
   # prompt's FP16 route instead of the int8 MMQ (the review's KL arms): header-only rule, no GPU
   add_executable(mmq_dense_skip_test tests/prefill/mmq_dense_skip_test.cpp)
   target_include_directories(mmq_dense_skip_test PRIVATE include)
@@ -1910,9 +1911,11 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
 
   # PR #23's GDN step kernel (gdn_step_p40) against the kernel it replaces (gdn_step_norm_multi_kernel), bitwise
   # and kernel time, on real Qwen4 GDN shapes through the engine's own entry point (tests/kernels/
-  # p40_gdn_step_test.cu).  CUDA only; the binary runs itself twice on the device (SAGUARO_GDN_P40 off/on, the
-  # same seeds) and compares the two output streams word for word, so the switch - read once per process - is
-  # honoured.  Exits 77 (skip) off a Pascal (cc 6.x) card, where the kernel PR #23 adds never runs.  With no model
+  # p40_gdn_step_test.cu).  CUDA only; the binary runs itself twice on the device (the gdn_p40 switch published
+  # off/on per arm - env-reads-1313-settings, was SAGUARO_GDN_P40's env - the
+  # same seeds) and compares the two output streams word for word, so the switch - read once per process
+  # from the kernel switches' store - is honoured.  Exits 77 (skip) off a Pascal (cc 6.x) card, where the kernel PR
+  # #23 adds never runs.  With no model
   # file it runs the engine's compiled Qwen4-35B-A3B config; the manager builds and runs it on the card host
   # (REPORT-pr23-kernel-check.md).
   if(SAGUARO_BUILD_TESTS AND SAGUARO_ENABLE_CUDA)

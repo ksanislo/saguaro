@@ -2208,7 +2208,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         il_ready = true;
                     }
                     if (!branch(pfork_, cs, side2_, "fork")) return false;
-                    static const int beside = [] { const char* v = std::getenv("SAGUARO_QSA_BESIDE"); return v ? std::atoi(v) : 2; }();
+                    // env-reads-1313-settings: the setting qsa_beside now (was SAGUARO_QSA_BESIDE; the old env
+                    // name still applies through the reader's shim); the kernel's own guard takes 0 or less
+                    static const int beside = (int) ::strata::core::kernel_switches().qsa_beside;
                     if (sidem) strata::kernels::native_q8_sm60_beside(beside);   // (room for the indexer's small kernels)
                     const bool q_ok = q_chain(side2_);
                     strata::kernels::native_q8_sm60_beside(0);

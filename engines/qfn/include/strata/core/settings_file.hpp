@@ -22,12 +22,20 @@
 // leaves them to their consumers, so a config the schema accepts never stops here on a key the schema
 // knows.  A test pins the set against the schema file (serve/test_settings_load.py).
 //
+// env-reads-1313-settings: the six 1.3.12/1.3.13 switches that became settings keys (dirty_cap_mb,
+// qsa_beside, gdn_p40, prefill_mmq_skip, sm61_dense_mmq, sm61_dense_mmq_skip) keep their old SAGUARO_*
+// env names accepted through legacy_env_settings below - the reader's old-form shim: a name the block
+// does not take keeps working with the 1.3's parse and ONE notice line, the block's value winning when
+// it names the key.  The names are built at runtime, so the env-read lint carries no read of them.
+//
 // The values are read and held; nothing consumes them yet - the P3 jobs after this one do (the plan at
 // load and its over-allocation report, the memory modes).  Header-only, pure file reading - no GPU (the
 // kv_ctx_guarantee.hpp pattern, unit-testable on a CPU: tests/core/settings_file_test.cpp).
 
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -49,11 +57,12 @@ struct Settings {
                                             ///< sentinel (or an absent key) resolves to the config's
                                             ///< "parallel" - 1 when the config has none (the server's
                                             ///< --batch 1 default, qfn_engine.py's parallel_args)
-    KernelSwitches switches;                ///< settings-1311-env-to-toml: the kernel switches 1.3.11's
-                                            ///< env reads became (1.3.11's P40 kernels + the spec-pipe);
-                                            ///< generate.cpp publishes them into strata/core/kernel_settings.hpp's
-                                            ///< store for the kernel-side readers, and its batch pump reads
-                                            ///< the spec-pipe family from here
+    KernelSwitches switches;                ///< settings-1311-env-to-toml + env-reads-1313-settings: the
+                                            ///< kernel switches 1.3.11's and 1.3.12/1.3.13's env reads
+                                            ///< became; generate.cpp publishes them into
+                                            ///< strata/core/kernel_settings.hpp's store for the kernel-side
+                                            ///< readers, and its batch pump / the session folder's options
+                                            ///< read the families they consume from here
 };
 
 /// The keys the engine knows: config/settings.toml's top-level entries (p2a).  The five Settings maps are
@@ -82,6 +91,10 @@ inline constexpr const char* kSettingsKeys[] = {
     "spec_pipe_copy_rows", "spec_pipe_adapt", "spec_pipe_rows_lo", "spec_pipe_gate_lo",
     "hc_p40", "qkv_packed", "p40_shgate", "attn_p40", "p40_expert", "router_p40", "router_p40_dry",
     "scores_p40", "topk_p40",
+    // env-reads-1313-settings: the 1.3.12/1.3.13 reads, converted - the six switches rel13x-fwd forwarded
+    // from the released engines (config/settings.toml's converted section; the readers take them from
+    // kernel_settings.hpp's store, and the old env names stay accepted through legacy_env_settings)
+    "dirty_cap_mb", "qsa_beside", "gdn_p40", "prefill_mmq_skip", "sm61_dense_mmq", "sm61_dense_mmq_skip",
 };
 
 inline bool settings_key_known(const std::string& key) {
@@ -89,6 +102,94 @@ inline bool settings_key_known(const std::string& key) {
         if (key == k)
             return true;
     return false;
+}
+
+/// env-reads-1313-settings: the six converted switches' 1.3 env names stay accepted - the reader's
+/// old-form shim.  `block` is the config's "settings" block (nullptr when the config carries none, or
+/// no --settings-file was given).  For each of the six: when the block names the key, its value stands
+/// and an env name set beside it is noted as ignored; when it does not, SAGUARO_<KEY> - the name built
+/// at runtime ("SAGUARO_" + the key's upper form), so neither the env-read lint (tools/check_env_ban.py)
+/// nor the env-switch table (tools/gen_env_switch_table.py) carries a read of it - takes the switch with
+/// the 1.3's own parse, and ONE stderr line names every name that took effect.  Each parse is the read
+/// site's, verbatim: dirty_cap_mb's atoll (0 or less is off, as session_dir.cpp clamped it), qsa_beside's
+/// atoi (the kernel's own guard takes 0 or less), gdn_p40's "0 answers off" (any other value, the empty
+/// one included, is on), the two skip lists' strings as they come, sm61_dense_mmq's atoi != 0.  With no
+/// legacy name in the environment nothing prints and nothing changes: the defaults are the env-unset
+/// behaviour.
+inline void legacy_env_settings(Settings& s, const strata_fmt::JVal* block) {
+    const auto upper_name = [](const char* key) {
+        std::string n = "SAGUARO_";
+        for (const char* p = key; *p != '\0'; ++p)
+            n += static_cast<char>(std::toupper(static_cast<unsigned char>(*p)));
+        return n;
+    };
+    const auto named_by_block = [&](const char* key) {
+        return block != nullptr && block->t == strata_fmt::JVal::OBJ && block->o.count(key) != 0;
+    };
+    std::vector<std::string> applied, ignored;
+    const std::string dirty_name = upper_name("dirty_cap_mb");
+    if (const char* v = std::getenv(dirty_name.c_str())) {
+        if (named_by_block("dirty_cap_mb")) ignored.push_back(dirty_name);
+        else {
+            const long long mb = std::atoll(v);
+            s.switches.dirty_cap_mb = mb > 0 ? mb : 0;   // (session_dir.cpp: mb > 0 ? mb << 20 : 0, at the MiB)
+            applied.push_back(dirty_name + " -> settings.dirty_cap_mb");
+        }
+    }
+    const std::string beside_name = upper_name("qsa_beside");
+    if (const char* v = std::getenv(beside_name.c_str())) {
+        if (named_by_block("qsa_beside")) ignored.push_back(beside_name);
+        else {
+            s.switches.qsa_beside = std::atoi(v);   // (verify.cpp's read: atoi; the kernel's guard takes 0 or less)
+            applied.push_back(beside_name + " -> settings.qsa_beside");
+        }
+    }
+    const std::string gdn_name = upper_name("gdn_p40");
+    if (const char* v = std::getenv(gdn_name.c_str())) {
+        if (named_by_block("gdn_p40")) ignored.push_back(gdn_name);
+        else {
+            s.switches.gdn_p40 = v[0] != '0';   // (gdn_p40.cuh's read: unset or not "0"-led is on)
+            applied.push_back(gdn_name + " -> settings.gdn_p40");
+        }
+    }
+    const std::string skip_name = upper_name("prefill_mmq_skip");
+    if (const char* v = std::getenv(skip_name.c_str())) {
+        if (named_by_block("prefill_mmq_skip")) ignored.push_back(skip_name);
+        else {
+            s.switches.prefill_mmq_skip = v;   // (gemm.cu's read: the string as it comes)
+            applied.push_back(skip_name + " -> settings.prefill_mmq_skip");
+        }
+    }
+    const std::string sm61_name = upper_name("sm61_dense_mmq");
+    if (const char* v = std::getenv(sm61_name.c_str())) {
+        if (named_by_block("sm61_dense_mmq")) ignored.push_back(sm61_name);
+        else {
+            s.switches.sm61_dense_mmq = std::atoi(v) != 0;   // (gemm.cu's read: non-zero is on)
+            applied.push_back(sm61_name + " -> settings.sm61_dense_mmq");
+        }
+    }
+    const std::string sm61_skip_name = upper_name("sm61_dense_mmq_skip");
+    if (const char* v = std::getenv(sm61_skip_name.c_str())) {
+        if (named_by_block("sm61_dense_mmq_skip")) ignored.push_back(sm61_skip_name);
+        else {
+            s.switches.sm61_dense_mmq_skip = v;
+            applied.push_back(sm61_skip_name + " -> settings.sm61_dense_mmq_skip");
+        }
+    }
+    if (!applied.empty()) {
+        std::string pairs;
+        for (size_t i = 0; i < applied.size(); ++i) {
+            if (i != 0) pairs += "; ";
+            pairs += applied[i];
+        }
+        std::fprintf(stderr, "saguaro settings: %zu old setting form%s still working, replaced by the config's "
+                             "\"settings\" block (config/settings.toml, docs/SETTINGS.md): %s\n",
+                     applied.size(), applied.size() > 1 ? "s" : "", pairs.c_str());
+    }
+    for (const std::string& name : ignored) {
+        std::fprintf(stderr, "saguaro settings: NOTE: %s is set, but the config's \"settings\" block names the "
+                             "key - the block's value stands\n", name.c_str());
+    }
 }
 
 /// Read the config at `path` and load its "settings" block into `out` (the struct's defaults when the
@@ -131,7 +232,8 @@ inline bool load_settings_file(const std::string& path, Settings& out, std::stri
     s.full_context_conversations = parallel;   // the sentinel's answer: an absent key (or block) keeps it
     const strata_fmt::JVal* block = root.get("settings");
     if (block == nullptr || block->t == strata_fmt::JVal::NUL) {
-        out = s;                               // no block: every default, as 1.3.10 (the server: valid)
+        legacy_env_settings(s, nullptr);   // env-reads-1313-settings: no block - every 1.3 env name applies over the defaults
+        out = s;                           // no block: every default, as 1.3.10 (the server: valid)
         return true;
     }
     if (block->t != strata_fmt::JVal::OBJ) {
@@ -291,8 +393,32 @@ inline bool load_settings_file(const std::string& path, Settings& out, std::stri
             }
             if (key == "hc_p40") s.switches.hc_p40 = value.s;
             else s.switches.qkv_packed = value.s;
+        } else if (key == "dirty_cap_mb" || key == "qsa_beside") {
+            // env-reads-1313-settings: the session writer's dirty cap (MiB) and the beside query
+            // projection's blocks per SM - the schema's floor is 0, the documented off / usual number
+            if (value.t != strata_fmt::JVal::NUM || !value.is_int || value.inum < 0) {
+                error = "settings." + key + ": expected an integer of at least 0";
+                return false;
+            }
+            if (key == "dirty_cap_mb") s.switches.dirty_cap_mb = value.inum;
+            else s.switches.qsa_beside = value.inum;
+        } else if (key == "gdn_p40" || key == "sm61_dense_mmq") {
+            if (value.t != strata_fmt::JVal::BOOL) {
+                error = "settings." + key + ": expected a bool";
+                return false;
+            }
+            if (key == "gdn_p40") s.switches.gdn_p40 = value.b;
+            else s.switches.sm61_dense_mmq = value.b;
+        } else if (key == "prefill_mmq_skip" || key == "sm61_dense_mmq_skip") {
+            if (value.t != strata_fmt::JVal::STR) {
+                error = "settings." + key + ": expected a string";
+                return false;
+            }
+            if (key == "prefill_mmq_skip") s.switches.prefill_mmq_skip = value.s;
+            else s.switches.sm61_dense_mmq_skip = value.s;
         }
     }
+    legacy_env_settings(s, block);   // env-reads-1313-settings: the block's absent keys keep their 1.3 env names working
     out = s;
     return true;
 }

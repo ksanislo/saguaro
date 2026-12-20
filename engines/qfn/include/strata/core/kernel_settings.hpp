@@ -46,6 +46,18 @@ struct KernelSwitches {
     bool router_p40_dry = true;           ///< SAGUARO_ROUTER_P40_DRY: the router's dry run
     bool scores_p40 = true;               ///< SAGUARO_SCORES_P40: the P40 scores kernel on a Pascal card
     bool topk_p40 = true;                 ///< SAGUARO_TOPK_P40: the P40 top-k kernel on a Pascal card
+
+    // the 1.3.12/1.3.13 reads, converted (env-reads-1313-settings; the six reads rel13x-fwd forwarded from
+    // the released engines).  Unlike the family above, these keep their old env names working: the engine's
+    // reader (strata/core/settings_file.hpp, legacy_env_settings) takes SAGUARO_<KEY> at load for the keys
+    // the config's "settings" block does not name, with the 1.3's parse and one notice line - the block's
+    // value wins when it names the key.
+    int64_t dirty_cap_mb = 512;           ///< SAGUARO_DIRTY_CAP_MB: the session folder's writer's dirty cap, in MiB (0: pacing off)
+    int64_t qsa_beside = 2;               ///< SAGUARO_QSA_BESIDE: blocks per SM the beside query projection launches (0: the usual number)
+    bool gdn_p40 = true;                  ///< SAGUARO_GDN_P40: the Pascal GDN step kernel (on where the card is Pascal; 0 answered off)
+    std::string prefill_mmq_skip;         ///< SAGUARO_PREFILL_MMQ_SKIP: the HIP prompt MMQ's tensor classes that stay on the FP16 route
+    bool sm61_dense_mmq = false;          ///< SAGUARO_SM61_DENSE_MMQ: the sm_61 Q8_0 dense projections through the int8 MMQ (not token-identical)
+    std::string sm61_dense_mmq_skip;      ///< SAGUARO_SM61_DENSE_MMQ_SKIP: the sm_61 int8 MMQ's tensor classes that stay on the FP16 route
 };
 
 /// The store: generate.cpp publishes the loaded settings' switches once at startup; every kernel reader

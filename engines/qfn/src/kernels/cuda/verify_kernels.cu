@@ -5,6 +5,7 @@
 #include "resident_plan_body.cuh"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/kernel_geo.hpp"
+#include "strata/core/kernel_settings.hpp"   // env-reads-1313-settings: gdn_p40.cuh's gdn_p40_on reads the store (global scope: the .cuh is included inside a namespace)
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
 #include "strata/kernels/dp4a.hpp"

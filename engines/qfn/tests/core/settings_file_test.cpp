@@ -4,9 +4,12 @@
 // resolving against the config's "parallel" (absent, false, a non-number or below 1: 1, the server's
 // --batch 1 default), the recognised-not-read pair (ignore_machine_profile CFG-6, turbo DET-6) neither
 // stopping a valid config nor accepting a wrong shape, the refusals (a file that cannot be read, a
-// config that is not an object or JSON, a "settings" that is not a table), and p3-force UPDATE 1's
+// config that is not an object or JSON, a "settings" that is not a table), p3-force UPDATE 1's
 // (Ken 12-17, D-041) withdrawn-key rule: a config still naming force_config is accepted - the key is
-// warned about once on stderr and otherwise ignored, whatever its value.  Synthetic configs only -
+// warned about once on stderr and otherwise ignored, whatever its value, and env-reads-1313-settings'
+// old-form shim: the six converted switches' 1.3 env names apply over the defaults (and over a block
+// that does not name the key) with the 1.3's own parses, the block's value winning when it names it.
+// Synthetic configs only -
 // no model, no GPU (the route_window_test pattern, header-only CPU).
 //
 //     ctest -R settings_file_test
@@ -15,6 +18,7 @@
 #include "strata/core/settings_file.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -71,6 +75,25 @@ int main() {
     dir = std::filesystem::temp_directory_path() / "strata_settings_file_test";
     std::filesystem::create_directories(dir);
 
+    // env-reads-1313-settings: the reader's legacy_env_settings shim takes the six converted switches'
+    // 1.3 env names when the block does not - no ambient value may leak into the defaults below (the
+    // write_pacer_test pattern; the compat cases set and unset the names themselves)
+#ifdef _WIN32
+    _putenv_s("SAGUARO_DIRTY_CAP_MB", "");
+    _putenv_s("SAGUARO_QSA_BESIDE", "");
+    _putenv_s("SAGUARO_GDN_P40", "");
+    _putenv_s("SAGUARO_PREFILL_MMQ_SKIP", "");
+    _putenv_s("SAGUARO_SM61_DENSE_MMQ", "");
+    _putenv_s("SAGUARO_SM61_DENSE_MMQ_SKIP", "");
+#else
+    unsetenv("SAGUARO_DIRTY_CAP_MB");
+    unsetenv("SAGUARO_QSA_BESIDE");
+    unsetenv("SAGUARO_GDN_P40");
+    unsetenv("SAGUARO_PREFILL_MMQ_SKIP");
+    unsetenv("SAGUARO_SM61_DENSE_MMQ");
+    unsetenv("SAGUARO_SM61_DENSE_MMQ_SKIP");
+#endif
+
     // the known set: config/settings.toml's top-level entries and nothing else - since 1.4 P6 the
     // COMPLETE file's (a test in serve/test_settings_load.py pins the set against the schema file
     // itself): the engine's mapped and recognised keys, and the server's and the setup's knobs among
@@ -83,7 +106,9 @@ int main() {
                           "no_peer", "spec_pipe", "spec_pipe_rows", "spec_pipe_chain", "spec_pipe_gate",
                           "spec_pipe_copy", "spec_pipe_copy_rows", "spec_pipe_adapt", "spec_pipe_rows_lo",
                           "spec_pipe_gate_lo", "hc_p40", "qkv_packed", "p40_shgate", "attn_p40", "p40_expert",
-                          "router_p40", "router_p40_dry", "scores_p40", "topk_p40"})
+                          "router_p40", "router_p40_dry", "scores_p40", "topk_p40",
+                          "dirty_cap_mb", "qsa_beside", "gdn_p40", "prefill_mmq_skip", "sm61_dense_mmq",
+                          "sm61_dense_mmq_skip"})
         CHECK(settings_key_known(k));
     CHECK(!settings_key_known("force_config"));
     CHECK(!settings_key_known("force"));
@@ -121,7 +146,13 @@ int main() {
                 "router_p40": 8,
                 "router_p40_dry": false,
                 "scores_p40": false,
-                "topk_p40": false
+                "topk_p40": false,
+                "dirty_cap_mb": 256,
+                "qsa_beside": 4,
+                "gdn_p40": false,
+                "prefill_mmq_skip": "attn_q,ffn_gate",
+                "sm61_dense_mmq": true,
+                "sm61_dense_mmq_skip": "attn_v"
             }
         })", s);
         CHECK(s.memory_mode == "dedicated");
@@ -139,6 +170,10 @@ int main() {
         CHECK(!s.switches.p40_shgate && !s.switches.attn_p40 && !s.switches.p40_expert);
         CHECK(s.switches.router_p40 == 8 && !s.switches.router_p40_dry);
         CHECK(!s.switches.scores_p40 && !s.switches.topk_p40);
+        // env-reads-1313-settings: the six 1.3.12/1.3.13 reads, converted - same ride into Settings::switches
+        CHECK(s.switches.dirty_cap_mb == 256 && s.switches.qsa_beside == 4);
+        CHECK(!s.switches.gdn_p40 && s.switches.sm61_dense_mmq);
+        CHECK(s.switches.prefill_mmq_skip == "attn_q,ffn_gate" && s.switches.sm61_dense_mmq_skip == "attn_v");
     }
 
     // the defaults: no block at all (a 1.3.10 config), an empty block, a null block - and the sentinel's
@@ -155,6 +190,11 @@ int main() {
         CHECK(s.full_context_conversations == 2 && s.memory_mode == "shared");
         accepts(R"({"settings": {"memory_mode": "shared"}})", s = Settings{});
         CHECK(s.memory_mode == "shared" && s.ram_cap_mib == 0);
+        // env-reads-1313-settings: the six defaults are the env-unset behaviour (the schema's defaults;
+        // the legacy names were unset at the top of main, so the shim had nothing to apply)
+        CHECK(s.switches.dirty_cap_mb == 512 && s.switches.qsa_beside == 2);
+        CHECK(s.switches.gdn_p40 && !s.switches.sm61_dense_mmq);
+        CHECK(s.switches.prefill_mmq_skip.empty() && s.switches.sm61_dense_mmq_skip.empty());
     }
 
     // the sentinel: "parallel" (explicit, or the key absent) resolves to the config's "parallel"; an
@@ -224,6 +264,17 @@ int main() {
     refuses(R"({"settings": {"router_p40_dry": 1}})", "settings.router_p40_dry");
     refuses(R"({"settings": {"scores_p40": "off"}})", "settings.scores_p40");
     refuses(R"({"settings": {"topk_p40": "off"}})", "settings.topk_p40");
+    // env-reads-1313-settings: the six converted keys carry the schema's types and ranges (the two ints'
+    // floor is 0 - the documented off / usual number - the two bools are bools, the two skip lists strings)
+    refuses(R"({"settings": {"dirty_cap_mb": -1}})", "settings.dirty_cap_mb");
+    refuses(R"({"settings": {"dirty_cap_mb": 1.5}})", "settings.dirty_cap_mb");
+    refuses(R"({"settings": {"dirty_cap_mb": "512"}})", "settings.dirty_cap_mb");
+    refuses(R"({"settings": {"qsa_beside": -1}})", "settings.qsa_beside");
+    refuses(R"({"settings": {"qsa_beside": 2.5}})", "settings.qsa_beside");
+    refuses(R"({"settings": {"gdn_p40": 1}})", "settings.gdn_p40");
+    refuses(R"({"settings": {"sm61_dense_mmq": "off"}})", "settings.sm61_dense_mmq");
+    refuses(R"({"settings": {"prefill_mmq_skip": 5}})", "settings.prefill_mmq_skip");
+    refuses(R"({"settings": {"sm61_dense_mmq_skip": true}})", "settings.sm61_dense_mmq_skip");
 
     // p3-force UPDATE 1 (Ken 12-17, D-041): force_config is WITHDRAWN - an old config naming it is
     // accepted: the reader warns about the key once on stderr and otherwise ignores it, whatever its value
@@ -239,6 +290,74 @@ int main() {
         CHECK(s.memory_mode == "shared");
         accepts(R"({"settings": {"force_config": 1}})", s = Settings{});
         CHECK(s.memory_mode == "shared");
+    }
+
+    // env-reads-1313-settings: the old-form shim - the six converted switches' 1.3 env names stay
+    // accepted.  A name the config's "settings" block does not take applies with the 1.3's own parse (the
+    // read site's, verbatim - the notices themselves go to stderr; what is pinned is the value); a name
+    // the block takes is noted and ignored, the block's value standing.  The names are set by the case
+    // and unset after it (the ambient environment was cleared at the top of main).
+    {
+        auto set_legacy = [](const char* name, const char* value) {
+#ifdef _WIN32
+            _putenv_s(name, value);
+#else
+            setenv(name, value, 1);
+#endif
+        };
+        auto unset_legacy = [](const char* name) {
+#ifdef _WIN32
+            _putenv_s(name, "");
+#else
+            unsetenv(name);
+#endif
+        };
+        // the block names none of them: every name applies, each with its 1.3 parse - dirty_cap_mb's atoll
+        // (a positive value is the cap), qsa_beside's atoi (the kernel's guard takes 0 or less), gdn_p40's
+        // "0 answers off" (any other value, the empty one included, is on), the skip lists' strings as
+        // they come, sm61_dense_mmq's atoi != 0
+        set_legacy("SAGUARO_DIRTY_CAP_MB", "1024");
+        set_legacy("SAGUARO_QSA_BESIDE", "8");
+        set_legacy("SAGUARO_GDN_P40", "0");
+        set_legacy("SAGUARO_PREFILL_MMQ_SKIP", "attn_q");
+        set_legacy("SAGUARO_SM61_DENSE_MMQ", "2");
+        set_legacy("SAGUARO_SM61_DENSE_MMQ_SKIP", "attn_v,ssm_out");
+        {
+            Settings s;
+            accepts(R"({"parallel": 2})", s);
+            CHECK(s.switches.dirty_cap_mb == 1024 && s.switches.qsa_beside == 8);
+            CHECK(!s.switches.gdn_p40 && s.switches.sm61_dense_mmq);
+            CHECK(s.switches.prefill_mmq_skip == "attn_q" && s.switches.sm61_dense_mmq_skip == "attn_v,ssm_out");
+        }
+        // the parses' edges, each the old read's own: a garbage or 0 dirty cap is off, an empty gdn_p40 is
+        // on, a garbage sm61_dense_mmq is off, a negative qsa_beside passes through (the kernel's guard
+        // takes it as the usual number)
+        set_legacy("SAGUARO_DIRTY_CAP_MB", "abc");
+        set_legacy("SAGUARO_QSA_BESIDE", "-3");
+        set_legacy("SAGUARO_GDN_P40", "");
+        set_legacy("SAGUARO_SM61_DENSE_MMQ", "abc");
+        {
+            Settings s;
+            accepts(R"({"settings": {}})", s);
+            CHECK(s.switches.dirty_cap_mb == 0 && s.switches.qsa_beside == -3);
+            CHECK(s.switches.gdn_p40 && !s.switches.sm61_dense_mmq);
+        }
+        unset_legacy("SAGUARO_DIRTY_CAP_MB");
+        unset_legacy("SAGUARO_GDN_P40");
+        unset_legacy("SAGUARO_SM61_DENSE_MMQ");
+        // the block names the key: its value stands, the env name set beside it is ignored
+        set_legacy("SAGUARO_DIRTY_CAP_MB", "1024");
+        set_legacy("SAGUARO_GDN_P40", "0");
+        {
+            Settings s;
+            accepts(R"({"settings": {"dirty_cap_mb": 64, "gdn_p40": true}})", s);
+            CHECK(s.switches.dirty_cap_mb == 64 && s.switches.gdn_p40);
+        }
+        unset_legacy("SAGUARO_DIRTY_CAP_MB");
+        unset_legacy("SAGUARO_GDN_P40");
+        unset_legacy("SAGUARO_QSA_BESIDE");
+        unset_legacy("SAGUARO_PREFILL_MMQ_SKIP");
+        unset_legacy("SAGUARO_SM61_DENSE_MMQ_SKIP");
     }
 
     // the file itself: not a config object, not JSON, a "settings" that is not a table, no such file

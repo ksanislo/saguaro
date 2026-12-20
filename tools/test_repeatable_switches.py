@@ -96,6 +96,10 @@ NEUTRAL: frozenset[str] = frozenset({
     # (the nine SAGUARO_*_P40 / P40_* / HC_P40 / QKV_PACKED neutrals left with the reads:
     # settings-1311-env-to-toml converted them to the config's "settings" block - the P40 family's
     # keys - and the env switch table no longer carries them)
+    # (the six 1.3.12/1.3.13 neutrals - DIRTY_CAP_MB, QSA_BESIDE, GDN_P40, PREFILL_MMQ_SKIP,
+    # SM61_DENSE_MMQ, SM61_DENSE_MMQ_SKIP - left with the reads: env-reads-1313-settings converted them
+    # to the config's "settings" block; the old env names stay accepted through the reader's
+    # legacy_env_settings shim, whose names are built at runtime - no read site for the scan to see)
     "SAGUARO_DF2_HEAD_Q4",
     "SAGUARO_DMTP_FULL_WINDOW",
     "SAGUARO_DMTP_NOGRAPH",
@@ -189,7 +193,6 @@ NEUTRAL: frozenset[str] = frozenset({
        "SAGUARO_DF_PDL",
     "SAGUARO_DF_PLE",
     "SAGUARO_DF_QB_Q4",
-    "SAGUARO_DIRTY_CAP_MB",
     "SAGUARO_DISJOINT_ADAPT",
        "SAGUARO_DRAFT_TIMING",
     "SAGUARO_DUMMY_NODES",
@@ -231,7 +234,6 @@ NEUTRAL: frozenset[str] = frozenset({
        "SAGUARO_GDN_HEAD",
     "SAGUARO_GDN_KEYHEAD",
     "SAGUARO_GDN_NOY",
-    "SAGUARO_GDN_P40",
     "SAGUARO_GDN_PIPELINE",
        "SAGUARO_GDN_PP",
     "SAGUARO_GDN_REC_HEADS",
@@ -527,7 +529,6 @@ NEUTRAL: frozenset[str] = frozenset({
     "SAGUARO_PREFILL_ISSUER",
     "SAGUARO_PREFILL_LEND_PCT",
        "SAGUARO_PREFILL_MMQ",
-    "SAGUARO_PREFILL_MMQ_SKIP",
     "SAGUARO_PREFILL_MULTI",
     "SAGUARO_PREFILL_MULTI_TEST",
        "SAGUARO_PREFILL_NVFP4",
@@ -566,7 +567,6 @@ NEUTRAL: frozenset[str] = frozenset({
     "SAGUARO_QFUSE_HC",
        "SAGUARO_QFUSE_HC_LOCAL",
     "SAGUARO_QIL",
-    "SAGUARO_QSA_BESIDE",
     "SAGUARO_QSA_CLUSTER",
     "SAGUARO_QSA_DUMP",
        "SAGUARO_QSA_DUMP_LAST",
@@ -648,8 +648,6 @@ NEUTRAL: frozenset[str] = frozenset({
        "SAGUARO_SM60_PERF",
     "SAGUARO_SM60_TABLE",
     "SAGUARO_SM61_DEFAULTS",
-    "SAGUARO_SM61_DENSE_MMQ",
-    "SAGUARO_SM61_DENSE_MMQ_SKIP",
     "SAGUARO_SM61_EXPERT_GRP",
     "SAGUARO_SM61_EXPERT_GRP_SM75",
        "SAGUARO_SM61_Q8IL",
