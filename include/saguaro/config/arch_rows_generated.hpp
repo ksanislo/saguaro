@@ -93,13 +93,14 @@ constexpr ArchRowValue kQfnNvValues[] = {
     {"SAGUARO_EXPERT_V2K", "1"},
     {"SAGUARO_SM61_EXPERT_GRP", "1"},
     {"SAGUARO_TSUM", "1"},
+    {"SAGUARO_SIDE_MIXER", "2"},
 };
 
 constexpr ArchDefaultRow kQfnNvRows[] = {
     {"sm_86", "SAGUARO_SM86_PERF", &kQfnNvValues[0], 9},
     {"sm_75", "SAGUARO_SM75_STACK", &kQfnNvValues[9], 9},
     {"sm_60", "SAGUARO_SM60_PERF", &kQfnNvValues[18], 8},
-    {"sm_61", "SAGUARO_SM61_DEFAULTS", &kQfnNvValues[26], 6},
+    {"sm_61", "SAGUARO_SM61_DEFAULTS", &kQfnNvValues[26], 7},
 };
 
 // ---- qfn: the arch rows (runtime/tuning/qfn.toml;

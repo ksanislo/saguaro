@@ -39,6 +39,9 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # (gate_work beside this file)
 import gate_work as GW  # noqa: E402  (tools/qwen4/gate_work.py: the work folder on disk, its sessions/ removed at the end)
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from workdir import WorkFolder   # noqa: E402  (the gate's step work folder: removed on exit / signal, logs copied to --out)
+
 # the plan's words: a prompt that makes the model think at length (the budget, not the prompt, caps the answer -
 # max_tokens 6000 with thinking on is the > 90 s of decoding on the Mac the plan names)
 LONG_PROMPT = ("Think step by step, and be exhaustive: explain the complete history of how mathematics developed, "
@@ -94,6 +97,10 @@ def main() -> int:
     ap.add_argument("--python", default=sys.executable, help="the server's Python (the setup's venv)")
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--work", type=pathlib.Path, default=None)
+    ap.add_argument("--out", type=pathlib.Path, default=None,
+                    help="the gate's own out dir: the run's logs are copied there and the tool's own temp "
+                         "work dir (the session saves with it) removed on exit, on SIGINT/SIGTERM and on an "
+                         "exception (PLAN-gate-tool-fixes-1311 item 1)")
     ap.add_argument("--max-tokens", type=int, default=6000, help="the answer's token budget (the plan: ~6000)")
     ap.add_argument("--timeout", type=float, default=1800.0, help="the answer's own timeout, seconds")
     ap.add_argument("--load-timeout", type=float, default=900.0)
@@ -103,6 +110,7 @@ def main() -> int:
     work = a.work or GW.default_work(root, "qwen4-long-")
     GW.register(work)
     work.mkdir(parents=True, exist_ok=True)
+    keeper = WorkFolder(work, own=a.work is None, out=a.out).install()
     cfg = json.loads(a.config.read_text(encoding="utf-8"))
     cfg.update(port=a.port, log=str(work / "server.log"))
     cfg.pop("api_key", None)   # (the test server is local, on its own port: no key to send, none to print)
@@ -113,6 +121,7 @@ def main() -> int:
               "--host", "127.0.0.1"]
     print(f"work {work}\nconfig: {json.dumps(cfg)}\nserver: {' '.join(server)}")
     if a.dry_run:
+        keeper.cleanup()
         return 0
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     if held := cards_held():
@@ -178,7 +187,7 @@ def main() -> int:
                 print(f"  engine log: {l}")
         print(f"{'PASS' if ok else 'FAIL'} long-answer: "
               f"{'the answer came back and the engine log is clean' if ok else 'see the lines above'} "
-              f"({elapsed:.0f} s; logs in {work})")
+              f"({elapsed:.0f} s; logs in {keeper.where()})")
     finally:
         try:
             os.killpg(p.pid, signal.SIGTERM)
@@ -186,6 +195,7 @@ def main() -> int:
         except Exception:   # noqa: BLE001
             os.killpg(p.pid, signal.SIGKILL)
         log.close()
+        keeper.cleanup()
     return 0 if ok else 1
 
 

@@ -417,6 +417,13 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   target_include_directories(stop_save_backlog_test PRIVATE include)
   target_link_libraries(stop_save_backlog_test PRIVATE Threads::Threads)
   add_test(NAME stop_save_backlog_test COMMAND stop_save_backlog_test)
+  # issue #16 (PLAN-disk-stall-writes) item 3: the folder's writer paces the save writes - the pacer's decisions
+  # on a fake clock and the wiring through SessionDir with a fake sync (CPU only)
+  add_executable(write_pacer_test src/core/write_pacer_test.cpp src/core/session_dir.cpp
+                 src/core/session_log.cpp src/core/conversation_file.cpp)
+  target_include_directories(write_pacer_test PRIVATE include)
+  target_link_libraries(write_pacer_test PRIVATE Threads::Threads)
+  add_test(NAME write_pacer_test COMMAND write_pacer_test)
 endif()
 
 if(SAGUARO_HIP_GFX906)
@@ -688,6 +695,12 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(gemm_autotune_test tests/prefill/gemm_autotune_test.cpp)
   target_include_directories(gemm_autotune_test PRIVATE include)
   add_test(NAME gemm_autotune_test COMMAND gemm_autotune_test)
+
+  # SAGUARO_SM61_DENSE_MMQ_SKIP / SAGUARO_PREFILL_MMQ_SKIP: the class exclusion that keeps a tensor's class on the
+  # prompt's FP16 route instead of the int8 MMQ (the review's KL arms): header-only rule, no GPU
+  add_executable(mmq_dense_skip_test tests/prefill/mmq_dense_skip_test.cpp)
+  target_include_directories(mmq_dense_skip_test PRIVATE include)
+  add_test(NAME mmq_dense_skip_test COMMAND mmq_dense_skip_test)
 
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
@@ -1888,6 +1901,21 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_link_libraries(gdn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gdn_parity COMMAND gdn_parity --selftest)
 
+  # PR #23's GDN step kernel (gdn_step_p40) against the kernel it replaces (gdn_step_norm_multi_kernel), bitwise
+  # and kernel time, on real Qwen4 GDN shapes through the engine's own entry point (tests/kernels/
+  # p40_gdn_step_test.cu).  CUDA only; the binary runs itself twice on the device (SAGUARO_GDN_P40 off/on, the
+  # same seeds) and compares the two output streams word for word, so the switch - read once per process - is
+  # honoured.  Exits 77 (skip) off a Pascal (cc 6.x) card, where the kernel PR #23 adds never runs.  With no model
+  # file it runs the engine's compiled Qwen4-35B-A3B config; the manager builds and runs it on the card host
+  # (REPORT-pr23-kernel-check.md).
+  if(SAGUARO_BUILD_TESTS AND SAGUARO_ENABLE_CUDA)
+    add_executable(p40_gdn_step_test tests/kernels/p40_gdn_step_test.cu)
+    target_include_directories(p40_gdn_step_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(p40_gdn_step_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME p40_gdn_step_test COMMAND p40_gdn_step_test)
+    set_tests_properties(p40_gdn_step_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  endif()
+
   # v100/gdn-chunk: the chunked GDN prompt recurrence vs the token recurrence and a host reference (GPU,
   # synthetic, no model).  The chunked path changes the summation order - FP32-level, not bit-exact - so the
   # test asserts measured error bounds, and --selftest pins them.
@@ -2170,6 +2198,15 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   add_test(NAME conversation_copy_streams_test COMMAND conversation_copy_streams_test)
   set_tests_properties(conversation_copy_streams_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
+  # #28: a failed snapshot copy reports its error and leaves the last-error slot clean (the stale "invalid argument"
+  # ended the engine at the next check()).  Needs a device (the slot contract is only observable where errors are
+  # clearable; with none visible the runtime latches cudaErrorNoDevice), else skips.
+  add_executable(conversation_copy_fail_quiet_test src/core/conversation_copy_fail_quiet_test.cpp)
+  target_include_directories(conversation_copy_fail_quiet_test PRIVATE include)
+  target_link_libraries(conversation_copy_fail_quiet_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+  add_test(NAME conversation_copy_fail_quiet_test COMMAND conversation_copy_fail_quiet_test)
+  set_tests_properties(conversation_copy_fail_quiet_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)
     target_link_libraries(pinned_shared_test PRIVATE strata_core ${_strata_gpu_runtime_target})
@@ -2413,6 +2450,20 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
     target_include_directories(conv_cache_test PRIVATE include)
     add_test(NAME conv_cache_test COMMAND conv_cache_test)
   endif()
+  # #28: exit(1) under a ticking VramLive beat stops the beat before the statics are destroyed (header-only, CPU; the
+  # field SIGABRT was the beat's fn assigning into the destroyed VramLive's string vector after a failed save's exit)
+  add_executable(vram_live_exit_test src/program/vram_live_exit_test.cpp)
+  target_include_directories(vram_live_exit_test PRIVATE include)
+  target_link_libraries(vram_live_exit_test PRIVATE Threads::Threads)
+  add_test(NAME vram_live_exit_test COMMAND vram_live_exit_test)
+  set_tests_properties(vram_live_exit_test PROPERTIES TIMEOUT 60)
+  # #28: every stage-0 snapshot call site in park_body/unpark runs under an OnDevice for its stage (source
+  # test, CPU: reads generate.cpp; the device is not mockable - the snapshot copies call the CUDA runtime)
+  add_executable(park_stage0_device_test src/program/park_stage0_device_test.cpp)
+  target_include_directories(park_stage0_device_test PRIVATE include)
+  target_compile_definitions(park_stage0_device_test PRIVATE
+    SAGUARO_GENERATE_CPP="${CMAKE_CURRENT_SOURCE_DIR}/src/program/generate.cpp")
+  add_test(NAME park_stage0_device_test COMMAND park_stage0_device_test)
   # which window-size graph is freed when the next one does not fit (#3702; header-only, CPU)
   add_executable(window_evict_test src/core/window_evict_test.cpp)
   target_include_directories(window_evict_test PRIVATE include)

@@ -43,6 +43,13 @@ def close_for_restart(svc, why: str = "Saguaro is starting again"):
                 part.close()
         except Exception as e:  # noqa: BLE001 - ending anyway
             print(f"[saguaro] stopping {type(part).__name__}: {e}", flush=True)
+    if svc.savings is not None:   # (PLAN-disk-stall-writes: the queued counts land before os._exit skips atexit)
+        try:
+            svc.savings.close()
+        except Exception as e:  # noqa: BLE001 - ending anyway
+            print(f"[saguaro] stopping: the token count did not land ({type(e).__name__}: {e})", flush=True)
+    from serve.server import flush_server_log   # (lazy: serve/server.py imports this package)
+    flush_server_log()             # (the callers end with os._exit: the queued log lines first)
 
 
 def _engine_ready(svc) -> bool:
@@ -136,4 +143,8 @@ def _restart_for_models(svc, name: str, why: str):
               f"[saguaro] starting again with {name}'s new engine settings ...", flush=True)
         svc.close_for_restart(f"the server switches to {name}" if why == "switch" else
                                "Saguaro is starting again with new engine settings")
+        from serve import telemetry
+        from serve.server import flush_server_log
+        telemetry.end_readers()
+        flush_server_log()                           # (os._exit skips atexit: the queued log lines first)
         os._exit(RESTART_EXIT)

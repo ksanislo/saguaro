@@ -41,6 +41,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # (gate_work 
 import gate_work as GW  # noqa: E402  (tools/qwen4/gate_work.py: the work folder on disk, its sessions/ removed at the end)
 
 HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from workdir import WorkFolder   # noqa: E402  (the gate's step work folder: removed on exit / signal, logs copied to --out)
+
 ROOT = HERE.parents[1]
 THINK_OFF = {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "off"}
 # ---------------------------------------------------------------------------------------------- synthetic pictures
@@ -276,6 +279,10 @@ def main() -> int:
     ap.add_argument("--python", default=sys.executable, help="the server's Python (the setup's venv)")
     ap.add_argument("--port", type=int, default=8092)
     ap.add_argument("--work", type=pathlib.Path, default=None)
+    ap.add_argument("--out", type=pathlib.Path, default=None,
+                    help="the gate's own out dir: the run's logs are copied there and the tool's own temp "
+                         "work dir (the session saves with it) removed on exit, on SIGINT/SIGTERM and on an "
+                         "exception (PLAN-gate-tool-fixes-1311 item 1)")
     ap.add_argument("--load-timeout", type=float, default=900.0)
     ap.add_argument("--write-pngs", type=pathlib.Path, default=None, help="write the test pictures there and stop")
     ap.add_argument("--saves", action="store_true",
@@ -294,6 +301,7 @@ def main() -> int:
     work = a.work or GW.default_work(root, "qwen4-vision-")
     GW.register(work)
     work.mkdir(parents=True, exist_ok=True)
+    keeper = WorkFolder(work, own=a.work is None, out=a.out).install()
     cfg = json.loads(a.config.read_text(encoding="utf-8"))   # (only the port, the log and the saved conversations moved)
     cfg.update(port=a.port, log=str(work / "server.log"))
     cfg.pop("api_key", None)   # (the test server is local, on its own port: no key to send, none to print)
@@ -304,10 +312,12 @@ def main() -> int:
               "--host", "127.0.0.1"]
     print(f"work {work}\nconfig: {json.dumps(cfg)}\nserver: {' '.join(server)}")
     if a.dry_run:
+        keeper.cleanup()
         return 0
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     if a.saves and "--session-dir" not in cfg["args"][:-1]:
         print("FAIL saves: the config has no --session-dir")
+        keeper.cleanup()
         return 1
     log = open(work / "server.out", "w")
     srv: dict = {}
@@ -367,7 +377,10 @@ def main() -> int:
     finally:
         stop()
         log.close()
-    print(f"vision smoke: {'PASS' if all(results) else 'FAIL'} ({sum(results)}/{len(results)}; logs in {work})")
+        keeper.cleanup()
+    kept = "" if not keeper.kept() else f" (kept: {work} - no --out, or --work named)"
+    print(f"vision smoke: {'PASS' if all(results) else 'FAIL'} "
+          f"({sum(results)}/{len(results)}; logs in {keeper.where()}){kept}")
     return 0 if all(results) else 1
 
 

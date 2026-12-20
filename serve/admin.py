@@ -151,6 +151,10 @@ def _restart_on_port(svc, n: int):
     with svc.fifo:                                  # the request in flight finishes first
         print(f"[saguaro] starting again on port {n} ...", flush=True)
         svc.close_for_restart()
+        from serve import telemetry
+        from serve.server import flush_server_log
+        telemetry.end_readers()
+        flush_server_log()                           # (os._exit skips atexit: the queued log lines first)
         os._exit(RESTART_EXIT)
 
 
