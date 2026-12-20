@@ -27,10 +27,13 @@
 // The P3 exit's three findings on the M2 Max (gate-p3exit REPORT.md; the 1.4.0 fix, Ken: the regrow ships):
 //   * THE BACKLOG: the drain runs at the serve loop's quiet points only, and a 100K prompt read has none for
 //     three minutes - the monitor kept posting a warn's 1.5 GB every few seconds meanwhile, and at the read's
-//     end all of them ran at once (7 gives in 30 ms: the arena 12.9 -> 3.07 GB, worn down on asks the first
-//     give had already answered).  run_batch() takes the queue as ONE decision: asks before the last CLEAR are
-//     stale (REVIEW N3's rule), the gives after it are ONE give of the largest want - the next one waits for
-//     the next beat, which sees what this one freed (the level, the share, gate 1 read fresh).
+//     end all of them ran at once (7 gives in 30 ms: the arena 12.9 -> 3.07 GB).  The damage was not the
+//     size of that give - the regrow then failed (below) and the arena stayed low.  run_batch() takes the queue
+//     as ONE decision: asks before the last CLEAR are stale (REVIEW N3's rule), the gives after it are ONE give
+//     of their SUM - each was the monitor's judgment that macOS's warn lasted.  (The first cut gave only the
+//     largest ask: the monitor's counted rule then stops asking - the share rose - while macOS stays in warn
+//     with no CLEAR, and the arena sat 1.5 GB short for good: decode 42-43 tok/s against the base's 46-47 at
+//     load, the live speed bisection of 12-20.)
 //   * THE ONE-SHOT REGROW: the CLEAR ran Broker::regrow once; with no room under the footprint cap at that
 //     instant (two idle slots' K/V held 3.9 GB) nothing tried again - the monitor posts a CLEAR only after a
 //     give.  The CLEAR now ARMS the regrow with its room (PressureRequest::room, the hysteresis's allowance)
@@ -185,7 +188,7 @@ public:
     UnifiedGiveDrain(Ops ops, Config cfg) : ops_(std::move(ops)), cfg_(cfg) {}
 
     // The queue the serve loop drained, as ONE decision (the backlog fix above): the asks before the last
-    // CLEAR are stale; gives after it run as one give of the largest want; a batch whose last word is a
+    // CLEAR are stale; gives after it run as one give of their sum; a batch whose last word is a
     // CLEAR regrows (and arms). Returns the bytes the arena gave.
     size_t run_batch(const std::vector<PressureRequest>& reqs) {
         size_t from = 0;
@@ -197,12 +200,14 @@ public:
         for (size_t i = from; i < reqs.size(); ++i) {
             if (!mine(reqs[i])) continue;
             if (reqs[i].want == 0) { clear = &reqs[i]; continue; }
-            if (gives++ == 0 || reqs[i].want > give.want) give = reqs[i];
+            if (gives++ == 0) give = reqs[i];
+            else give.want += reqs[i].want;
         }
         if (gives > 1) {
             coalesced_ += gives - 1;
             log("mem.unified_coalesce{asks=" + std::to_string(gives) + ",want=" + std::to_string(give.want) +
-                ",note=the asks queued while no quiet point came run as one give; the next beat sees what it freed}");
+                ",note=the asks queued while no quiet point came run as one give of their sum (the monitor posted each "
+                "one on a warn that lasted; the armed regrow takes back what macOS lets it)}");
         }
         if (gives > 0) {
             if (clear != nullptr) ++stale_clears_;   // (a clear followed by gives: the gives are the news)
