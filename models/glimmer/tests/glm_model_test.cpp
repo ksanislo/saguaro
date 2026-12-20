@@ -229,7 +229,101 @@ static sm::Status step(sg::GlimmerModel& m, const std::vector<const Conv*>& conv
 
 static double rel_row(const float* got, const float* want) { return diff(got, want, (size_t) V).rel(); }
 
-int main() {
+// The real-slice parity run (the manager's; the sandbox cannot read the real files):
+//   glimmer_model_test --real <slice.gguf> <golden.gld> [--kv int4|int8|f16|f32]
+// One read of the golden's tokens, its last logits row vs llama.logits' last row; then the same row
+// through prefill(T - 1) + one decode step, and through prefill(T - 2) + a width-2 step (the 1-draft
+// shape). Bar: the manager's 12-20 real-slice ruling, 4.5e-2 (ref.py's own floor ~2.9e-2 / 3.5e-2).
+static int real_run(int argc, char** argv) {
+    if (argc < 4) {
+        std::fprintf(stderr, "usage: %s --real <slice.gguf> <golden.gld> [--kv int4|int8|f16|f32]\n", argv[0]);
+        return 2;
+    }
+    sg::KvOverride kv;
+    for (int i = 4; i + 1 < argc; ++i)
+        if (std::string(argv[i]) == "--kv") {
+            const std::string f = argv[i + 1];
+            kv.global = f == "int4" ? glimmer::kernels::kGlmKvInt4G32
+                        : f == "int8" ? (int) maya::kernels::kGlmKvInt8G32
+                        : f == "f16"  ? (int) maya::kernels::kGlmKvF16
+                                      : (int) maya::kernels::kGlmKvF32;
+        }
+    const double bar = 4.5e-2;
+    sm::ModelConfig cfg;
+    cfg.pack = argv[2];
+    sg::GlimmerModel m(cfg, kv);
+    sm::Status st = m.bind(sm::Model::BindInput{});
+    if (!st.ok) {
+        std::fprintf(stderr, "bind: %s\n", st.message.c_str());
+        return 1;
+    }
+    const Golden g(argv[3]);
+    const std::vector<int32_t> toks = g.tokens();
+    const Array& L = g.at("llama.logits");
+    const int64_t n = (int64_t) toks.size(), vocab = m.spec().info.vocab;
+    const float* want_last = L.f.data() + L.f.size() - (size_t) vocab;
+    const float* want_prev = want_last - vocab;
+    const std::span<const int32_t> all(toks);
+    auto run = [&](const char* what, auto&& body) {
+        Conv c(1, m.spec(), n + 1);
+        std::vector<float> got;
+        sm::Status s2 = body(c, got);
+        if (!s2.ok) {
+            std::fprintf(stderr, "%s: %s\n", what, s2.message.c_str());
+            return false;
+        }
+        const double r = diff(got.data() + got.size() - (size_t) vocab, want_last, (size_t) vocab).rel();
+        std::printf("%s: last-row rel %.4g (bar %.1e) %s\n", what, r, bar, r <= bar ? "PASS" : "FAIL");
+        return r <= bar;
+    };
+    bool ok = true;
+    ok &= run("prefill", [&](Conv& c, std::vector<float>& got) {
+        sm::ReadCtx rc;
+        void* dw = gm::dev_alloc((size_t) vocab * 4);
+        ss::LogitsWindow w{(const float*) dw, 1, 1, (int) vocab,
+                           gm::device_backend() ? ss::Where::kDevice : ss::Where::kHost};
+        rc.logits = &w;
+        sm::Status r = m.prefill(c.view(0), all, rc);
+        got.resize((size_t) vocab);
+        gm::d2h(got.data(), dw, (size_t) vocab * 4);
+        gm::dev_free(dw);
+        return r;
+    });
+    auto stepped = [&](int width) {
+        return [&, width](Conv& c, std::vector<float>& got) {
+            sm::ReadCtx rc;
+            sm::Status r = m.prefill(c.view(0), all.subspan(0, (size_t) (n - width)), rc);
+            if (!r.ok) return r;
+            const size_t cells = (size_t) width * (size_t) vocab;
+            void* dw = gm::dev_alloc(cells * 4);
+            std::vector<sm::SeqView> rows{c.view(n - width)};
+            std::vector<int32_t> tk(toks.end() - width, toks.end());
+            sm::HandleSet h;
+            sm::StepOut out;
+            out.logits = ss::LogitsWindow{(const float*) dw, 1, width, (int) vocab,
+                                          gm::device_backend() ? ss::Where::kDevice : ss::Where::kHost};
+            sm::Step stp{std::span<const sm::SeqView>(rows), std::span<const int32_t>(tk), sm::StepShape{1, width},
+                         sm::ScratchView{}, h};
+            r = m.decode(stp, out);
+            got.resize(cells);
+            gm::d2h(got.data(), dw, cells * 4);
+            gm::dev_free(dw);
+            if (width == 2 && r.ok) {
+                const double r0 = diff(got.data(), want_prev, (size_t) vocab).rel();
+                std::printf("1-draft step cell 0 (row T-2): rel %.4g %s\n", r0, r0 <= bar ? "PASS" : "FAIL");
+                if (r0 > bar) r = sm::Status::fail("cell 0 above the bar");
+            }
+            return r;
+        };
+    };
+    ok &= run("prefill(T-1) + decode", stepped(1));
+    ok &= run("prefill(T-2) + 1-draft step", stepped(2));
+    std::printf("glimmer_model_test --real: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--real") return real_run(argc, argv);
     if (fixture_dir().empty()) {
         std::fprintf(stderr, "built without GLIMMER_FIXTURE_DIR (link glimmer_ref)\n");
         return 1;

@@ -156,7 +156,7 @@ public:
 // ---- the model --------------------------------------------------------------------------------------------
 
 struct GlimmerModel::Impl {
-    explicit Impl(const sm::ModelConfig& c) : cfg(c) {}
+    Impl(const sm::ModelConfig& c, const KvOverride& o) : cfg(c), kv_override(o) {}
     ~Impl() {
         drafter.reset();
         for (void* p : uploads) gm::dev_free(p);
@@ -164,6 +164,7 @@ struct GlimmerModel::Impl {
     }
 
     const sm::ModelConfig cfg;
+    const KvOverride kv_override;
     bool bound = false;
     gl::Pack pack;
     sm::ModelSpec spec = empty_spec();
@@ -349,7 +350,7 @@ struct GlimmerModel::Impl {
         global_idx.assign((size_t) n_layer, -1);
         for (int64_t il = 0, nl = 0, ng = 0; il < n_layer; ++il)
             (is_local[(size_t) il] ? local_idx[(size_t) il] = nl++ : global_idx[(size_t) il] = ng++);
-        fmt = kv_formats(pack);
+        fmt = kv_formats(pack, kv_override);
         quant_path = !f32_path(pack);
         ring_block = ring_block_bytes(g, fmt.ring);
 
@@ -394,7 +395,7 @@ struct GlimmerModel::Impl {
 
         if (pack.has_drafter && cfg.drafter) bind_drafter();
 
-        spec = describe(pack);
+        spec = describe(pack, kv_override);
         if (spec.info.layers != n_layer) throw std::runtime_error("the declaration failed on a loaded pack");
         if (!cfg.drafter && pack.has_drafter) {
             // the declaration follows the config: no drafter, no drafter part
@@ -654,7 +655,8 @@ struct GlimmerModel::Impl {
     }
 };
 
-GlimmerModel::GlimmerModel(const sm::ModelConfig& cfg) : p_(std::make_unique<Impl>(cfg)) {}
+GlimmerModel::GlimmerModel(const sm::ModelConfig& cfg, const KvOverride& kv)
+    : p_(std::make_unique<Impl>(cfg, kv)) {}
 
 GlimmerModel::~GlimmerModel() = default;
 

@@ -28,6 +28,8 @@
 
 #include "saguaro/model/model.hpp"
 
+#include "glm_spec.hpp"
+
 #include <memory>
 #include <span>
 
@@ -35,7 +37,9 @@ namespace saguaro::model::glimmer {
 
 class GlimmerModel final : public saguaro::model::Model {
 public:
-    explicit GlimmerModel(const saguaro::model::ModelConfig& cfg);
+    // kv: a K/V format setting over the activation path's default (glm_spec.hpp's KvOverride; the
+    // registry's factory takes the default until ModelConfig carries the family's settings).
+    explicit GlimmerModel(const saguaro::model::ModelConfig& cfg, const KvOverride& kv = {});
     ~GlimmerModel() override;
     GlimmerModel(const GlimmerModel&) = delete;
     GlimmerModel& operator=(const GlimmerModel&) = delete;

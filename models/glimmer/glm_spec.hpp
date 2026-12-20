@@ -97,12 +97,21 @@ inline bool f32_path(const gl::Pack& p) {
     return it != p.model.tensor_types.end() && it->second == "F32";
 }
 
-inline KvFormats kv_formats(const gl::Pack& p) {
+// A format setting over the path's default (-1: the default). Q3: the global K/V's INT8 is a config
+// setting; F16 / F32 serve parity runs against llama.cpp's FP16 K/V (the real slice's goldens).
+struct KvOverride {
+    int ring = -1;
+    int global = -1;
+};
+
+inline KvFormats kv_formats(const gl::Pack& p, const KvOverride& o = {}) {
     KvFormats f;
     if (!f32_path(p)) {
         f.ring = maya::kernels::kGlmKvF16;
         f.global = gk::kGlmKvInt4G32;
     }
+    if (o.ring >= 0) f.ring = o.ring;
+    if (o.global >= 0) f.global = o.global;
     return f;
 }
 
@@ -159,7 +168,7 @@ inline uint64_t per_slot_bytes(const gl::Geometry& g, int64_t n_taps, bool quant
 
 // ---- describe() (ARCH 3: pure - from the pack, no allocation) ------------------------------------------------
 
-inline ModelSpec describe(const gl::Pack& p) {
+inline ModelSpec describe(const gl::Pack& p, const KvOverride& kv_override = {}) {
     try {
         const gl::Geometry& g = p.geo;
         const gl::Quant uniform = gl::quant_for(p.model.dominant);
@@ -225,7 +234,7 @@ inline ModelSpec describe(const gl::Pack& p) {
         // the conversation's state (PLAN-glimmer section 3's table; DRAFT-3: the drafter's part with it), in
         // the kPart* order, sized from the layouts above in the pack's formats
         {
-            const KvFormats f = kv_formats(p);
+            const KvFormats f = kv_formats(p, kv_override);
             StatePart kv;
             kv.name = "kv_global";
             kv.tiers = Tier::both;   // vram, then the host tier (GL1.3)
