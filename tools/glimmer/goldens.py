@@ -16,8 +16,12 @@ F32, so the only slack is llama.cpp's f32 accumulation order).
 
 The dflash drafter gets no golden math here: GL0.1 checks its GGUF loads and its context builds against the
 trunk (llama_ref --check-dflash); the drafter's forward reference comes with the spec-decode job. `run --ref`
-needs weights gguf.decode can read (F32/F16/BF16/Q8_0/MXFP4/I32) - a real Q4_K slice is llama-only until a
-Q4_K dequantizer lands.
+needs weights gguf.decode can read (F32/F16/BF16/Q8_0/Q4_K/MXFP4/I32) - since GL0.1b a real Q4_K slice decodes
+too (gguf.q4_k_decode, bit-equal to llama.cpp's dequantize_row_q4_K).
+
+`real` makes the real slice's goldens (GL0.1b): llama.cpp CPU twice on the slice, the two runs bit-equal, the
+golden + the fixed token ids + the manifest written beside them (NVMe, not in git); `check-real` compares
+ref.py against those goldens at the NC-style bar (REAL_BARS), per seam, rc 1 on any breach.
 """
 from __future__ import annotations
 
@@ -27,6 +31,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -43,6 +48,10 @@ LLAMA_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
 LLAMA_SRC = ROOT / "scratch" / "build-glimmer" / "_deps" / "maya_llamacpp-src"
 LLAMA_BUILD = ROOT / "scratch" / "llama-build"
 BARS = {"f32": 1e-5}
+# GL0.1b: the real slice's goldens vs ref.py - the NC-style bar (nemochonk's "mx" layout bar, 1.5e-2): the real
+# Q4_K weights dequantise exactly, but llama.cpp computes the Q4_K matmuls in its own accumulation order, so the
+# seams carry that rounding, not the tiny model's f32 slack.
+REAL_BARS = {"real": 1.5e-2}
 THREADS = 1
 # every seam llama.cpp's graph names, in the order the golden lists them; "{}" = per layer, the RoPE seams
 # exist only on the local (is_swa) layers
@@ -74,14 +83,14 @@ def build(src: pathlib.Path, out: pathlib.Path) -> pathlib.Path:
     return exe
 
 
-def run_llama(exe, model, toks, out, ubatch=0, threads=THREADS) -> dict:
+def run_llama(exe, model, toks, out, ubatch=0, threads=THREADS, read: bool = True) -> dict:
     cmd = [str(exe), str(model), str(out), "--tokens", ",".join(map(str, toks)), "--threads", str(threads)]
     if ubatch:
         cmd += ["--ubatch", str(ubatch)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
         raise RuntimeError(f"llama_ref failed ({r.returncode}):\n{r.stderr[-4000:]}")
-    return gld.read(out)
+    return gld.read(out) if read else {}
 
 
 def check_dflash(exe, target, drafter, threads=THREADS) -> None:
@@ -237,6 +246,91 @@ def slice_model(src, out, n_blocks: int = 5) -> pathlib.Path:
     return w.write(out)
 
 
+def real_tokens(model, n: int, seed: int) -> list:
+    """The fixed token ids of a real-slice golden: n ids drawn from the real tokenizer's vocab (the slice's own
+    tokenizer.ggml table), deterministic in the seed - the same pattern as tiny.tokens on the tiny vocab."""
+    r = gguf.Reader(model)
+    V = r.value("muse-glimmer.vocab_size") or len(r.value("tokenizer.ggml.tokens", []))
+    return [int(t) for t in np.random.default_rng(seed).integers(0, V, n)]
+
+
+def real(src: pathlib.Path, build_dir: pathlib.Path, model: pathlib.Path, goldens_dir: pathlib.Path,
+         n_tokens: int, seed: int, threads: int, ubatch: int) -> dict:
+    """The real slice's goldens (GL0.1b): llama.cpp CPU over the real 5-layer slice, twice, the two runs
+    bit-equal (the two GLD dumps byte-identical); the golden (tokens + every llama.<seam>), the fixed token ids
+    and the manifest are written beside them (NVMe, not in git). A 3072-token prompt crosses the 2048 sliding
+    window on the local layers, as the plan requires."""
+    exe = build(src, build_dir)
+    goldens_dir = pathlib.Path(goldens_dir)
+    goldens_dir.mkdir(parents=True, exist_ok=True)
+    toks = real_tokens(model, n_tokens, seed)
+    stem = f"real-{n_tokens}"
+    work = ROOT / "scratch" / "glimmer-real"
+    work.mkdir(parents=True, exist_ok=True)
+    a, b = work / f"{stem}-run1.gld", work / f"{stem}-run2.gld"
+    t0 = time.time()
+    run_llama(exe, model, toks, a, ubatch=ubatch, threads=threads, read=False)
+    run_llama(exe, model, toks, b, ubatch=ubatch, threads=threads, read=False)
+    secs = time.time() - t0
+    ha, hb = tiny.sha256(a), tiny.sha256(b)
+    if ha != hb:
+        raise RuntimeError(f"llama.cpp is not bit-reproducible on the real slice: {stem} run1 {ha} != run2 {hb}")
+    L = canon_llama(gld.read(a))
+    recs = {"tokens": np.asarray(toks, np.int32)}
+    recs.update({f"llama.{k}": v for k, v in L.items()})
+    dst = gld.write(goldens_dir / f"{stem}.gld", recs)
+    tf = goldens_dir / f"tokens-{n_tokens}.txt"
+    tf.write_text("".join(f"{t}\n" for t in toks))
+    man_path = goldens_dir / "manifest.json"
+    man = json.loads(man_path.read_text()) if man_path.exists() else {}
+    man.update({"llama_cpp": LLAMA_COMMIT, "slice": str(model), "slice_sha256": tiny.sha256(model),
+                "bars": REAL_BARS,
+                "two_run": "bit-equal: the two llama_ref GLD dumps are byte-identical (sha256 under runs)"})
+    runs = man.setdefault("runs", {})
+    runs[stem] = {"tokens_file": tf.name, "token_seed": seed, "tokens": n_tokens, "threads": threads,
+                  "ubatch": ubatch or n_tokens, "n_ctx": max(4096, n_tokens), "run_seconds": round(secs, 1),
+                  "golden": dst.name, "golden_sha256": tiny.sha256(dst), "golden_bytes": dst.stat().st_size,
+                  "two_run_sha256": ha}
+    man_path.write_text(json.dumps(man, indent=1, sort_keys=True) + "\n")
+    a.unlink()
+    b.unlink()
+    return runs[stem]
+
+
+def check_real(model: pathlib.Path, goldens_dir: pathlib.Path, n_tokens: int = 0) -> dict:
+    """GL0.1b's check runner: ref.py (with gguf.q4_k_decode) against the real slice's goldens, per seam. The
+    golden's own token ids drive ref.py, so the comparison is on exactly the prompt llama.cpp saw; the slice and
+    the golden are sha256-verified against the manifest first, and the tokens file must match the golden's
+    tokens record. -> {stem: {seam: rel}} (rel = max|ref - llama| / max|llama|, a missing seam inf); the caller
+    judges REAL_BARS. n_tokens 0 checks every real-* golden the manifest lists."""
+    goldens_dir = pathlib.Path(goldens_dir)
+    man = json.loads((goldens_dir / "manifest.json").read_text())
+    stems = sorted(s for s in man["runs"] if s.startswith("real-"))
+    if n_tokens:
+        stems = [s for s in stems if s == f"real-{n_tokens}"]
+        if not stems:
+            raise RuntimeError(f"no real-{n_tokens} golden in {goldens_dir / 'manifest.json'}")
+    if tiny.sha256(model) != man["slice_sha256"]:
+        raise RuntimeError(f"{model}: sha256 != the manifest's slice_sha256 - not the slice the goldens came from")
+    m = ref.Model(model)
+    res = {}
+    for stem in stems:
+        rec = man["runs"][stem]
+        gp = goldens_dir / rec["golden"]
+        if tiny.sha256(gp) != rec["golden_sha256"]:
+            raise RuntimeError(f"{gp}: sha256 != the manifest's - the golden is not the one recorded")
+        G = gld.read(gp)
+        toks = [int(t) for t in G["tokens"]]
+        tf = goldens_dir / rec["tokens_file"]
+        if toks != [int(x) for x in tf.read_text().split()]:
+            raise RuntimeError(f"{tf}: does not match the golden's tokens record")
+        L = {k[len("llama."):]: v for k, v in G.items() if k.startswith("llama.")}
+        R = m.forward(toks)
+        res[stem] = compare(L, R, m.p["pattern"])
+        del G, R
+    return res
+
+
 def run(src: pathlib.Path, build_dir: pathlib.Path, model: pathlib.Path, out: pathlib.Path, n_tokens: int,
         with_ref: bool, seed: int = 1) -> dict:
     """One slice (or the tiny trunk) through llama.cpp; with with_ref, ref.py's seams and the per-seam rel
@@ -262,7 +356,7 @@ def run(src: pathlib.Path, build_dir: pathlib.Path, model: pathlib.Path, out: pa
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for c in ("build", "make", "run"):
+    for c in ("build", "make", "run", "real"):
         s = sub.add_parser(c)
         s.add_argument("--src", type=pathlib.Path, default=LLAMA_SRC)
         s.add_argument("--build", type=pathlib.Path, default=LLAMA_BUILD)
@@ -282,6 +376,17 @@ def main(argv=None) -> int:
     s.add_argument("--tokens", type=int, default=512)
     s.add_argument("--seed", type=int, default=1)
     s.add_argument("--ref", action="store_true", help="also run ref.py and report llama.cpp vs ref per seam")
+    s = sub.choices["real"]
+    s.add_argument("--model", type=pathlib.Path, required=True, help="the real slice GGUF")
+    s.add_argument("--goldens", type=pathlib.Path, required=True, help="the goldens dir beside the slice (NVMe)")
+    s.add_argument("--tokens", type=int, default=512)
+    s.add_argument("--seed", type=int, default=20261219)
+    s.add_argument("--threads", type=int, default=16)
+    s.add_argument("--ubatch", type=int, default=0)
+    s = sub.add_parser("check-real")
+    s.add_argument("--model", type=pathlib.Path, required=True, help="the real slice GGUF the goldens came from")
+    s.add_argument("--goldens", type=pathlib.Path, required=True, help="the goldens dir (manifest.json inside)")
+    s.add_argument("--tokens", type=int, default=0, help="check only this golden's size; default: every real-* golden")
     a = ap.parse_args(argv)
     os.environ.setdefault("OMP_NUM_THREADS", str(THREADS))
     if a.cmd == "build":
@@ -297,4 +402,21 @@ def main(argv=None) -> int:
         res = run(a.src, a.build, a.model, a.out, a.tokens, a.ref, a.seed)
         for k, v in sorted(res.items()):
             print(f"{k:28s} {v:.3g}")
+    elif a.cmd == "real":
+        info = real(a.src, a.build, a.model, a.goldens, a.tokens, a.seed, a.threads, a.ubatch)
+        print(json.dumps(info, indent=1, sort_keys=True))
+    elif a.cmd == "check-real":
+        res = check_real(a.model, a.goldens, a.tokens)
+        bar = REAL_BARS["real"]
+        rc = 0
+        for stem in sorted(res):
+            seams = res[stem]
+            bad = sorted(k for k, v in seams.items() if not v <= bar)
+            for k in sorted(seams):
+                print(f"{stem} {k:24s} {seams[k]:.3g}")
+            worst = max(seams.values(), default=float("inf"))
+            print(f"{stem}: {len(seams)} seams, worst rel {worst:.3g}, bar {bar:.3g} - "
+                  + ("FAIL: " + ", ".join(bad) if bad else "PASS"))
+            rc |= bool(bad)
+        return rc
     return 0
