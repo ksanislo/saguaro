@@ -1,20 +1,23 @@
-// models/nemochonk/moe/moe.hpp - NemoChonk (Mistral 5 Nano) MoE, job N0.7: the CPU core - router (sigmoid,
-// score-space bias, top-k, normalised-sigmoid weights), the latent down/up path, the MXFP4 / IQ3_S / Q8_0 /
-// Q2_K experts with the relu^2 tanh-clamp epilogue, and the shared expert.  The arithmetic is ref.py's
-// Model.moe (tools/nemochonk) held to llama.cpp 3ea58b12's seams, op for op:
+// models/nemochonk/moe/moe.hpp - NemoChonk (Mistral 5 Nano) MoE, jobs N0.7 / N0.7b: the CPU core - router
+// (sigmoid, score-space bias, top-k, normalised-sigmoid weights), the latent down/up path, the MXFP4 / IQ3_S /
+// Q8_0 / Q2_K / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ3_XXS experts with the relu^2 tanh-clamp epilogue, and the
+// shared expert.  The arithmetic is ref.py's Model.moe (tools/nemochonk) held to llama.cpp 3ea58b12's seams,
+// op for op:
 //   - F32 / F16 / BF16 weights: activations rounded per the round_act rule (BF16 -> bf16, else pass), the dot
 //     accumulated in f64 and cast to f32 - ref.py's mm();
 //   - Q8_0 / MXFP4 weights (ggml-cpu's vec_dot_type Q8_0): activations quantised the ggml-cpu SIMD way
 //     (q8_0_quant: id = 127/amax, ties to even, f16 scale), every 32-value block's dot an exact int32 of the
 //     codes scaled by (act_scale * weight_scale) in f32, accumulated in f32;
-//   - Q2_K / IQ3_S weights (vec_dot_type Q8_K): activations quantised per 256 values by ggml's
-//     quantize_row_q8_K_ref (q8_K_quant: iscale = -127/max, f32 scale), every 256-value block's dot taken as
-//     ggml's vec_dot_q2_K_q8_K / vec_dot_iq3_s_q8_K generic rows do it (exact ints, one f32 step a block).
+//   - Q2_K / IQ3_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / IQ3_XXS weights (vec_dot_type Q8_K - ggml-cpu.c's
+//     dispatch table): activations quantised per 256 values by ggml's quantize_row_q8_K_ref (q8_K_quant:
+//     iscale = -127/max, f32 scale), every 256-value block's dot taken as ggml-cpu's quants.c generic rows do
+//     it (exact ints, one f32 step a block; the iq formats' final 0.125 / 0.25 step once a row, the rows' own).
 //   moe_gpu.cu runs the same arithmetic, so the device path is the CPU path's bits up to FMA contraction (the
 //   bars absorb that; ref.py's f64 matmul of the decoded values differs by ~1e-7 relative).
-// Block layouts and codebook grids: llama.cpp MIT (third_party/ggml/ggml-common.h); the Q2_K / IQ3_S decodes
-// and dots are ggml's dequantize_row_q2_K / ggml-cpu's quants.c rows.  No IQ2_M: the manager amendment
-// (12-19) - no IQ2_M file is published; Q2_K is ggml-org's small file's expert type.
+// Block layouts and codebook grids: llama.cpp MIT (third_party/ggml/ggml-common.h); the decodes and dots are
+// ggml's dequantize_row_* / ggml-cpu's quants.c generic rows (Q1_S's delta term reads the Q8_K activation
+// codes' 16-value sums, which quantize_row_q8_K_ref fills as bsums - derived from the codes here).  No IQ2_M:
+// the manager amendment (12-19) - no IQ2_M file is published; Q2_K is ggml-org's small file's expert type.
 #pragma once
 
 #include "nemochonk/moe/moe_types.hpp"
@@ -33,9 +36,15 @@
 
 namespace nemochonk::moe {
 
-inline bool quantized(uint32_t t) { return t == kTypeQ8_0 || t == kTypeMXFP4 || t == kTypeIQ3_S || t == kTypeQ2_K; }
+inline bool quantized(uint32_t t) {
+    return t == kTypeQ8_0 || t == kTypeMXFP4 || t == kTypeIQ3_S || t == kTypeQ2_K || t == kTypeIQ2_XXS ||
+           t == kTypeIQ2_XS || t == kTypeIQ3_XXS || t == kTypeIQ1_S || t == kTypeIQ2_S;
+}
 // the types whose ggml-cpu vec_dot_type is Q8_K (256-value activation blocks); the rest take Q8_0
-inline bool act_q8_K(uint32_t t) { return t == kTypeQ2_K || t == kTypeIQ3_S; }
+inline bool act_q8_K(uint32_t t) {
+    return t == kTypeQ2_K || t == kTypeIQ3_S || t == kTypeIQ2_XXS || t == kTypeIQ2_XS || t == kTypeIQ3_XXS ||
+           t == kTypeIQ1_S || t == kTypeIQ2_S;
+}
 
 // ---- the bit-exact encodings, ggml-cpu's rows (the parity test cross-checks each against nemochonk/ref)
 inline float bf16_to_f32(uint16_t b) {
@@ -306,6 +315,101 @@ inline void decode_row(uint32_t type, const uint8_t* raw, size_t n, float* out) 
             }
         }
         return;
+    case kTypeIQ2_XXS:   // ggml's dequantize_row_iq2_xxs: 66-byte blocks, d + 32 uint16; the 32-value group's
+        for (size_t b = 0; b < n / 256; ++b) {   // scale from the top 4 bits, the grid from the low bytes
+            const uint8_t* blk = raw + 66 * b;
+            const float d = f16_at(blk);
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                uint32_t aux32[2];
+                std::memcpy(aux32, blk + 2 + 8 * ib32, 8);
+                const uint8_t* aux8 = (const uint8_t*)aux32;
+                const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t* grid = (const uint8_t*)(iq2xxs_grid + aux8[l]);
+                    const uint8_t signs = ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
+                    for (int j = 0; j < 8; ++j)
+                        out[256 * b + 32 * ib32 + 8 * l + j] =
+                            db * (float)grid[j] * (float)(signs & kmask_iq2xs[j] ? -1 : 1);
+                }
+            }
+        }
+        return;
+    case kTypeIQ2_XS:   // ggml's dequantize_row_iq2_xs: 74-byte blocks, d + 32 uint16 + 8 scale bytes
+        for (size_t b = 0; b < n / 256; ++b) {   // (two 4-bit scales a 32-value group)
+            const uint8_t* blk = raw + 74 * b;
+            const float d = f16_at(blk);
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const float db0 = d * (0.5f + (float)(blk[66 + ib32] & 0xf)) * 0.25f;
+                const float db1 = d * (0.5f + (float)(blk[66 + ib32] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint16_t q = (uint16_t)(blk[2 + 8 * ib32 + 2 * l] | (blk[3 + 8 * ib32 + 2 * l] << 8));
+                    const uint8_t* grid = (const uint8_t*)(iq2xs_grid + (q & 511));
+                    const uint8_t signs = ksigns_iq2xs[q >> 9];
+                    const float db = l < 2 ? db0 : db1;
+                    for (int j = 0; j < 8; ++j)
+                        out[256 * b + 32 * ib32 + 8 * l + j] =
+                            db * (float)grid[j] * (float)(signs & kmask_iq2xs[j] ? -1 : 1);
+                }
+            }
+        }
+        return;
+    case kTypeIQ2_S:   // ggml's dequantize_row_iq2_s: 82-byte blocks, d + qs[64] (32 grid + 32 signs) +
+        for (size_t b = 0; b < n / 256; ++b) {   // qh[8] (two grid bits a lookup) + scales[8]
+            const uint8_t* blk = raw + 82 * b;
+            const float d = f16_at(blk);
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const float db0 = d * (0.5f + (float)(blk[74 + ib32] & 0xf)) * 0.25f;
+                const float db1 = d * (0.5f + (float)(blk[74 + ib32] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; ++l) {
+                    const int idx = (int)blk[2 + 4 * ib32 + l] | (((int)blk[66 + ib32] << (8 - 2 * l)) & 0x300);
+                    const uint8_t* grid = (const uint8_t*)(iq2s_grid + idx);
+                    const uint8_t sg = blk[34 + 4 * ib32 + l];
+                    const float dl = l < 2 ? db0 : db1;
+                    for (int j = 0; j < 8; ++j)
+                        out[256 * b + 32 * ib32 + 8 * l + j] =
+                            dl * (float)grid[j] * (float)(sg & kmask_iq2xs[j] ? -1 : 1);
+                }
+            }
+        }
+        return;
+    case kTypeIQ3_XXS:   // ggml's dequantize_row_iq3_xxs: 98-byte blocks, d + qs[96] (64 grid + 32 scale/sign)
+        for (size_t b = 0; b < n / 256; ++b) {
+            const uint8_t* blk = raw + 98 * b;
+            const float d = f16_at(blk);
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                uint32_t aux32;
+                std::memcpy(&aux32, blk + 66 + 4 * ib32, 4);
+                const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * l) & 127];
+                    const uint8_t* grid1 = (const uint8_t*)(iq3xxs_grid + blk[2 + 8 * ib32 + 2 * l]);
+                    const uint8_t* grid2 = (const uint8_t*)(iq3xxs_grid + blk[2 + 8 * ib32 + 2 * l + 1]);
+                    for (int j = 0; j < 4; ++j) {
+                        out[256 * b + 32 * ib32 + 8 * l + j] =
+                            db * (float)grid1[j] * (float)(signs & kmask_iq2xs[j] ? -1 : 1);
+                        out[256 * b + 32 * ib32 + 8 * l + 4 + j] =
+                            db * (float)grid2[j] * (float)(signs & kmask_iq2xs[j + 4] ? -1 : 1);
+                    }
+                }
+            }
+        }
+        return;
+    case kTypeIQ1_S:   // ggml's dequantize_row_iq1_s: 50-byte blocks, d + qs[32] + qh[8] uint16 (three grid
+        for (size_t b = 0; b < n / 256; ++b) {   // bits a lookup, a 3-bit scale, the delta's sign); value = dl*(grid + delta)
+            const uint8_t* blk = raw + 50 * b;
+            const float d = f16_at(blk);
+            for (int ib = 0; ib < 8; ++ib) {
+                const uint16_t qh = (uint16_t)(blk[34 + 2 * ib] | (blk[35 + 2 * ib] << 8));
+                const float dl = d * (float)(2 * ((qh >> 12) & 7) + 1);
+                const float delta = (qh & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA;
+                for (int l = 0; l < 4; ++l) {
+                    const int idx = (int)blk[2 + 4 * ib + l] | (((qh >> 3 * l) & 7) << 8);
+                    const int8_t* grid = (const int8_t*)(iq1s_grid + idx);
+                    for (int j = 0; j < 8; ++j) out[256 * b + 32 * ib + 8 * l + j] = dl * ((float)grid[j] + delta);
+                }
+            }
+        }
+        return;
     default:
         break;
     }
@@ -351,11 +455,14 @@ inline float wblock32(uint32_t wt, const uint8_t* row, size_t b, const int8_t* a
     return (float)dot * (ad * ws);
 }
 
-// Q2_K / IQ3_S: the f32 contribution of 256-value block b against 256 Q8_K activation codes under scale ad,
-// ggml-cpu's generic rows step for step.  Q2_K (84 bytes: scales[16], qs[64], f16 d at 80, f16 dmin at 82;
-// value = d*(sc&0xF)*code - dmin*(sc>>4) per 16 values): dall*isum - dmin*summs, isum the scale-weighted int
-// code dots, summs the min-weighted activation sums (Q8_K's bsums).  IQ3_S: (d * ad) * sum over 32-value
-// sub-blocks of (2*nibble+1) * the signed grid dot.
+// the quantised types' 256-value block dots against 256 Q8_K activation codes under scale ad, ggml-cpu's
+// generic rows step for step (the f32 step a block; the iq formats' final 0.125 / 0.25 step is qrow_dot's).
+// Q2_K (84 bytes: scales[16], qs[64], f16 d at 80, f16 dmin at 82; value = d*(sc&0xF)*code - dmin*(sc>>4) per
+// 16 values): dall*isum - dmin*summs, isum the scale-weighted int code dots, summs the min-weighted activation
+// sums (Q8_K's bsums).  IQ3_S: (d * ad) * sum over 32-value sub-blocks of (2*nibble+1) * the signed grid dot.
+// The iq2 formats: d * the 32-value groups' signed grid dots weighted by the group scales' ints.  IQ3_XXS:
+// the same with two 4-value grids a group.  IQ1_S: d * (sumi + IQ1S_DELTA * sumi1), sumi1 the delta-signed
+// activation 16-value sums (Q8_K's bsums, derived from the codes here).
 inline float wblock256(uint32_t wt, const uint8_t* row, size_t b, const int8_t* ac, float ad) {
     if (wt == kTypeQ2_K) {
         const uint8_t* blk = row + b * 84;
@@ -380,6 +487,125 @@ inline float wblock256(uint32_t wt, const uint8_t* row, size_t b, const int8_t* 
         }
         return dall * (float)isum - dmin * (float)summs;
     }
+    if (wt == kTypeIQ2_XXS) {
+        const uint8_t* blk = row + b * 66;
+        const float d = f16_at(blk) * ad;
+        int32_t bsum = 0;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            uint32_t aux32[2];
+            std::memcpy(aux32, blk + 2 + 8 * ib32, 8);
+            const uint8_t* aux8 = (const uint8_t*)aux32;
+            const int ls = 2 * (int)(aux32[1] >> 28) + 1;
+            int32_t sumi = 0;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t* grid = (const uint8_t*)(iq2xxs_grid + aux8[l]);
+                const uint8_t signs = ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
+                for (int j = 0; j < 8; ++j)
+                    sumi += (int)grid[j] * (int)ac[32 * ib32 + 8 * l + j] * (signs & kmask_iq2xs[j] ? -1 : 1);
+            }
+            bsum += sumi * ls;
+        }
+        return d * (float)bsum;
+    }
+    if (wt == kTypeIQ2_XS) {
+        const uint8_t* blk = row + b * 74;
+        const float d = f16_at(blk) * ad;
+        int32_t bsum = 0;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const int ls1 = 2 * (blk[66 + ib32] & 0xf) + 1, ls2 = 2 * (blk[66 + ib32] >> 4) + 1;
+            int32_t sumi = 0;
+            for (int l = 0; l < 2; ++l) {
+                const uint16_t q = (uint16_t)(blk[2 + 8 * ib32 + 2 * l] | (blk[3 + 8 * ib32 + 2 * l] << 8));
+                const uint8_t* grid = (const uint8_t*)(iq2xs_grid + (q & 511));
+                const uint8_t signs = ksigns_iq2xs[q >> 9];
+                for (int j = 0; j < 8; ++j)
+                    sumi += (int)grid[j] * (int)ac[32 * ib32 + 8 * l + j] * (signs & kmask_iq2xs[j] ? -1 : 1);
+            }
+            bsum += sumi * ls1;
+            sumi = 0;
+            for (int l = 2; l < 4; ++l) {
+                const uint16_t q = (uint16_t)(blk[2 + 8 * ib32 + 2 * l] | (blk[3 + 8 * ib32 + 2 * l] << 8));
+                const uint8_t* grid = (const uint8_t*)(iq2xs_grid + (q & 511));
+                const uint8_t signs = ksigns_iq2xs[q >> 9];
+                for (int j = 0; j < 8; ++j)
+                    sumi += (int)grid[j] * (int)ac[32 * ib32 + 8 * l + j] * (signs & kmask_iq2xs[j] ? -1 : 1);
+            }
+            bsum += sumi * ls2;
+        }
+        return d * (float)bsum;
+    }
+    if (wt == kTypeIQ2_S) {
+        const uint8_t* blk = row + b * 82;
+        const float d = f16_at(blk) * ad;
+        int32_t bsum = 0;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const int ls1 = 1 + 2 * (blk[74 + ib32] & 0xf), ls2 = 1 + 2 * (blk[74 + ib32] >> 4);
+            int32_t sumi1 = 0, sumi2 = 0;
+            for (int l = 0; l < 2; ++l) {
+                const int idx = (int)blk[2 + 4 * ib32 + l] | (((int)blk[66 + ib32] << (8 - 2 * l)) & 0x300);
+                const uint8_t* grid = (const uint8_t*)(iq2s_grid + idx);
+                const uint8_t sg = blk[34 + 4 * ib32 + l];
+                for (int j = 0; j < 8; ++j)
+                    sumi1 += (int)ac[32 * ib32 + 8 * l + j] * (int)grid[j] * (sg & kmask_iq2xs[j] ? -1 : 1);
+            }
+            for (int l = 2; l < 4; ++l) {
+                const int idx = (int)blk[2 + 4 * ib32 + l] | (((int)blk[66 + ib32] << (8 - 2 * l)) & 0x300);
+                const uint8_t* grid = (const uint8_t*)(iq2s_grid + idx);
+                const uint8_t sg = blk[34 + 4 * ib32 + l];
+                for (int j = 0; j < 8; ++j)
+                    sumi2 += (int)ac[32 * ib32 + 8 * l + j] * (int)grid[j] * (sg & kmask_iq2xs[j] ? -1 : 1);
+            }
+            bsum += ls1 * sumi1 + ls2 * sumi2;
+        }
+        return d * (float)bsum;
+    }
+    if (wt == kTypeIQ3_XXS) {
+        const uint8_t* blk = row + b * 98;
+        const float d = f16_at(blk) * ad;
+        int32_t bsum = 0;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            uint32_t aux32;
+            std::memcpy(&aux32, blk + 66 + 4 * ib32, 4);
+            const int ls = 2 * (int)(aux32 >> 28) + 1;
+            int32_t sumi = 0;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t signs = ksigns_iq2xs[(aux32 >> 7 * l) & 127];
+                const uint8_t* grid1 = (const uint8_t*)(iq3xxs_grid + blk[2 + 8 * ib32 + 2 * l]);
+                const uint8_t* grid2 = (const uint8_t*)(iq3xxs_grid + blk[2 + 8 * ib32 + 2 * l + 1]);
+                for (int j = 0; j < 4; ++j) {
+                    sumi += (int)grid1[j] * (int)ac[32 * ib32 + 8 * l + j] * (signs & kmask_iq2xs[j] ? -1 : 1);
+                    sumi += (int)grid2[j] * (int)ac[32 * ib32 + 8 * l + 4 + j] * (signs & kmask_iq2xs[j + 4] ? -1 : 1);
+                }
+            }
+            bsum += sumi * ls;
+        }
+        return d * (float)bsum;
+    }
+    if (wt == kTypeIQ1_S) {
+        const uint8_t* blk = row + b * 50;
+        const float d = f16_at(blk) * ad;
+        int32_t bsums[16];
+        for (int g = 0; g < 16; ++g) {
+            int32_t s = 0;
+            for (int l = 0; l < 16; ++l) s += ac[16 * g + l];
+            bsums[g] = s;
+        }
+        int32_t sumi = 0, sumi1 = 0;
+        for (int ib = 0; ib < 8; ++ib) {
+            const uint16_t qh = (uint16_t)(blk[34 + 2 * ib] | (blk[35 + 2 * ib] << 8));
+            const int ls = 2 * ((qh >> 12) & 7) + 1;
+            const int delta = (qh & 0x8000) ? -1 : 1;
+            int32_t lsum = 0;
+            for (int l = 0; l < 4; ++l) {
+                const int idx = (int)blk[2 + 4 * ib + l] | (((qh >> 3 * l) & 7) << 8);
+                const int8_t* grid = (const int8_t*)(iq1s_grid + idx);
+                for (int j = 0; j < 8; ++j) lsum += (int)ac[32 * ib + 8 * l + j] * (int)grid[j];
+            }
+            sumi += ls * lsum;
+            sumi1 += ls * delta * (bsums[2 * ib] + bsums[2 * ib + 1]);
+        }
+        return d * ((float)sumi + IQ1S_DELTA * (float)sumi1);
+    }
     const uint8_t* blk = row + b * 110;
     const float d = f16_at(blk) * ad;
     int32_t bsum = 0;
@@ -393,15 +619,25 @@ inline float wblock256(uint32_t wt, const uint8_t* row, size_t b, const int8_t* 
     return d * (float)bsum;
 }
 
+// ggml-cpu's generic rows take the row's sum once and scale it at the end: 0.125f for the iq2 formats (their
+// decode's (0.5 + s) * 0.25 against the dot's (2s + 1)), 0.25f for IQ3_XXS, 1 for the rest - the library sums
+// the same per-block terms and applies the same final step (x * 1.0f is the identity, so the existing types'
+// bits do not move)
+inline float qrow_tail(uint32_t wt) {
+    if (wt == kTypeIQ2_XXS || wt == kTypeIQ2_XS || wt == kTypeIQ2_S) return 0.125f;
+    if (wt == kTypeIQ3_XXS) return 0.25f;
+    return 1.0f;
+}
+
 // a quantised weight row of `in` values against its activation codes / scales (act_quant's): the per-block
-// contributions summed in f32 in block order - ggml's vec_dot rows
+// contributions summed in f32 in block order - ggml's vec_dot rows (qrow_tail's final step once a row)
 inline float qrow_dot(uint32_t wt, const uint8_t* row, size_t in, const int8_t* ac, const float* ad) {
     float acc = 0;
     if (act_q8_K(wt))
         for (size_t b = 0; b < in / 256; ++b) acc += wblock256(wt, row, b, ac + 256 * b, ad[b]);
     else
         for (size_t b = 0; b < in / 32; ++b) acc += wblock32(wt, row, b, ac + 32 * b, ad[b]);
-    return acc;
+    return acc * qrow_tail(wt);
 }
 inline size_t act_blocks(uint32_t wt, size_t in) { return act_q8_K(wt) ? in / 256 : in / 32; }
 
@@ -485,7 +721,8 @@ inline void moe_forward(const Layer& L, const float* x, const float* routed, siz
     if ((act_q8_K(L.t_up) && lat % 256) || (act_q8_K(L.t_down) && fexp % 256) ||
         ((act_q8_K(L.t_gate) || act_q8_K(L.t_lat_down) || act_q8_K(L.t_sh_up)) && dim % 256) ||
         (act_q8_K(L.t_sh_down) && fexp % 256) || (act_q8_K(L.t_lat_up) && lat % 256))
-        throw std::runtime_error("nemochonk moe: IQ3_S / Q2_K need their contraction a multiple of 256");
+        throw std::runtime_error("nemochonk moe: the Q8_K types (Q2_K / IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / "
+                                 "IQ2_S / IQ1_S) need their contraction a multiple of 256");
     R.logits.assign(T * ne, 0);
     R.probs.assign(T * ne, 0);
     R.sel.assign(T * ne, 0);
