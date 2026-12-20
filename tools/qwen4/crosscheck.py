@@ -36,7 +36,7 @@ import sys
 
 import numpy as np
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # (gate_work beside this file)
-import gate_work as GW  # noqa: E402  (tools/qwen4/gate_work.py: the work folder on disk, its sessions/ removed at the end)
+import gate_work as GW  # noqa: E402  (tools/qwen4/gate_work.py: the work folder on disk, removed when the run ends)
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD = ROOT / "build-q4-sm75"
@@ -152,7 +152,11 @@ def main() -> int:
     ap.add_argument("--expert-profile", type=pathlib.Path, default=None,
                     help="an STRP expert profile for the model's layers x experts (default: <work>/expert-profile.bin); "
                          "with random weights any ranking will do, e.g. a copy of Flash-Next's (48 x 512)")
-    ap.add_argument("--work", type=pathlib.Path, default=None, help="where the logits go (default: a temp folder)")
+    ap.add_argument("--work", type=pathlib.Path, default=None,
+                    help="where the logits go (default: a temp folder, removed when the run ends)")
+    ap.add_argument("--keep-work", action="store_true",
+                    help="keep the run's work folder for debugging (its path prints); default: the folder is "
+                         "removed when the run ends, the saved conversations and logs with it")
     ap.add_argument("--dry-run", action="store_true", help="print the commands only")
     ap.add_argument("--mtp", action="store_true", help="also check drafting from the file's MTP block (compiled engine)")
     ap.add_argument("--llama", type=pathlib.Path, required=True,
@@ -162,6 +166,7 @@ def main() -> int:
                     "follows timing and is not repeatable)")
     ap.add_argument("--pcie-frac", type=float, default=0.3, help="the compiled engine's --pcie-frac (pinned)")
     a = ap.parse_args()
+    GW.set_keep(a.keep_work)
     work = a.work or GW.default_work(None, "qwen4-xcheck-")
     GW.register(work)
     work.mkdir(parents=True, exist_ok=True)
@@ -235,4 +240,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(GW.run_main(main))   # (the work folder's sessions/ removed on every exit path)
+    sys.exit(GW.run_main(main))   # (the run's work folder removed on every exit path; --keep-work keeps it)

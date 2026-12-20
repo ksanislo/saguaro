@@ -32,7 +32,7 @@ import time
 import urllib.error
 import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # (gate_work beside this file)
-import gate_work as GW  # noqa: E402  (tools/qwen4/gate_work.py: the work folder on disk, its sessions/ removed at the end)
+import gate_work as GW  # noqa: E402  (tools/qwen4/gate_work.py: the work folder on disk, removed when the run ends)
 
 THINK_OFF = {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "off"}
 
@@ -176,9 +176,13 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--parallel", type=int, default=None, help="conversations at once (default: the config's)")
     ap.add_argument("--work", type=pathlib.Path, default=None)
+    ap.add_argument("--keep-work", action="store_true",
+                    help="keep the run's work folder for debugging (its path prints); default: the folder is "
+                         "removed when the run ends, the saved conversations and logs with it")
     ap.add_argument("--load-timeout", type=float, default=900.0)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    GW.set_keep(a.keep_work)
     root = a.root.resolve()
     work = a.work or GW.default_work(root, "qwen4-served-")
     GW.register(work)
@@ -247,4 +251,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(GW.run_main(main))   # (the work folder's sessions/ removed on every exit path)
+    sys.exit(GW.run_main(main))   # (the run's work folder removed on every exit path; --keep-work keeps it)
