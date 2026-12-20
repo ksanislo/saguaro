@@ -63,7 +63,6 @@ slots = int(args[args.index("--batch") + 1])
 log = open(args[args.index("--log") + 1], "a")
 REFUSALS = 8          # past BGEN_REFUSALS_MAX: the driver's wait (5 s of heartbeats) must run at least once
 REPLY = [11, 12, 257]
-CH = 128
 tries = 0
 busy = set()
 print(f"INFO batch_slots={slots} slot_cache=1 layer_pause=1 slot_admit=1", flush=True)
@@ -94,25 +93,18 @@ while True:
     busy.add(slot)
     print(f"BPLACE {slot} new none", flush=True)
     log.write("BGEN %d\n" % len(ids)); log.flush()
-    fresh, got, t0 = len(ids), 0, time.time()
-    while got < fresh:                       # the read, in chunks
-        got = min(fresh, got + CH)
-        time.sleep(0.005)
-        ms = (time.time() - t0) * 1000
-        print(f"PP {got} {fresh} {ms:.0f} {got / max(ms, 1e-3) * 1000:.1f} new_read={got} read_ms={ms:.1f} rid=0",
-              flush=True)
-    print(f"RDONE rid=0 new={got} ms={(time.time() - t0) * 1000:.1f}", flush=True)
-    # the answer: the first token on the control lines, the rest on the slot's - the compiled engine's shape
-    print(f"T {REPLY[0]}", flush=True)
-    made = 1
-    print(f"DONE {made} {len(ids)} 5.0 1.0 length 0 0 0 0 0 0 0 0.0 {got} 0", flush=True)
-    print(f"BADM {slot} 1", flush=True)
-    want = max(min(max_new - 1, len(REPLY) - made), 0)
+    # (int-14l: the engine's batch protocol after takeover-dead-code - every request is read in its slot: the
+    #  placement's BQ, the read's BRA, then the slot's own BT lines and its BDONE; no T/DONE/BADM leg)
+    print(f"BQ {slot} 1", flush=True)
+    time.sleep(0.005)
+    print(f"BRA {slot} 1 prompt={len(ids)} reused=0 read_ms=5.0 wait_ms=0.0", flush=True)
+    made = 0
+    want = min(max_new, len(REPLY))
     for _ in range(want):
         time.sleep(0.005)
         print(f"BT {slot} {REPLY[made]}", flush=True)
         made += 1
-    print(f"BDONE {slot} {made} {'length' if want == max_new - 1 else 'stop'} 1.0", flush=True)
+    print(f"BDONE {slot} {made} {'length' if want == max_new else 'stop'} 1.0", flush=True)
     busy.discard(slot)
 '''
 
