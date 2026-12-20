@@ -866,6 +866,25 @@ int64_t host_step_pages(int64_t page_size) {
     }();
     return std::max<int64_t>(1, (cells + page_size - 1) / page_size);
 }
+// hang-2111 follow-up 2: the bounded pin/release step.  SAGUARO_KV_HOST_PIN_STEP_MIB caps how much RAM ONE
+// qsa_host_grow / qsa_host_trim call pins or gives back (default 256 MiB; 0: unbounded, the pre-fix one-long-
+// call).  The cap is in the pool's logical pages - the step's bytes over the arrays' bytes-per-page summed -
+// so it means the same RAM whatever the layout.  A capped grow/trim still makes a whole growth step's
+// progress (kv_host_bounded_grow_pages / kv_host_bounded_trim_pages); the remainder is the next call's, and
+// the scheduler's own refit (the read's per-chunk fit, the slot fit's coverage check) drives it - no new thread.
+int64_t host_pin_step_pages(const HostPool& p) {
+    static const int64_t mib = [] {
+        const char* v = std::getenv("SAGUARO_KV_HOST_PIN_STEP_MIB");
+        if (v == nullptr) return (int64_t) 256;
+        const long long n = std::atoll(v);
+        return n >= 0 ? (int64_t) n : (int64_t) 256;
+    }();
+    if (mib <= 0) return 0;   // unbounded: the pre-fix path
+    uint64_t per_page = 0;
+    for (const uint64_t b : p.per) per_page += b;
+    if (per_page == 0) return 0;
+    return std::max<int64_t>(1, (int64_t) (((uint64_t) mib << 20) / per_page));
+}
 // A state's host copy as addresses only; `arr` gets the arrays' bases (null in prefix mode until the first grow).
 // -1: not made (the caller pins it whole).
 int32_t host_pool_make(const std::vector<uint64_t>& per, int64_t pages, int64_t page_size, uint8_t** arr,
@@ -1584,7 +1603,11 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
     if (p.prefix) {   // P124e: one registration per array - grow the prefixes, remap, done (the device must be
                       // quiet, and the caller must OWN this state's copy launches: the remap rewrites st.host -
                       // see host_prefix_reregister_locked; serve grows on the session's own admit thread)
-        const int64_t target = kv_host_grow_pages(p.backed, std::min(pages, p.pages), p.pages, p.unit);
+        // hang-2111 follow-up 2: bounded step - one call pins at most SAGUARO_KV_HOST_PIN_STEP_MIB of NEW pages
+        // (the 12-19 21:10 re-pin registered ~2.5 GiB in one call and stopped the card for 42 s).  The remainder
+        // is the next refit's (the read's per-chunk fit, the slot fit's coverage check), so decode runs between them.
+        const int64_t target = kv_host_bounded_grow_pages(p.backed, std::min(pages, p.pages), p.pages, p.unit,
+                                                          host_pin_step_pages(p));
         if (target <= p.backed) { g_host_failed = false; return true; }
         const uint64_t want = host_prefix_bytes(p, target);
         const uint64_t have = host_prefix_bytes(p, p.backed);
@@ -1641,12 +1664,21 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
         g_host_failed = false;
         return true;
     }
+    // hang-2111 follow-up 2: bounded step - one call pins at most SAGUARO_KV_HOST_PIN_STEP_MIB of NEW pieces.
+    // The pieces path registers piece by piece, so capping the ask bounds this call's work directly (the prefix
+    // path above caps its target instead); host_pieces rounds the cap up to a whole growth step, so a call always
+    // makes a step's progress.  The remainder is the next refit's (the read's per-chunk fit, the slot fit's
+    // coverage check), so decode runs between the steps - no new thread.
+    const int64_t step_pages = host_pin_step_pages(p);
+    const int64_t pin_pages = step_pages > 0
+        ? std::min(pages, pieces_backed_cells(p) / p.page_size + step_pages)
+        : pages;
     const auto t0 = std::chrono::steady_clock::now();
     const std::vector<int64_t> had = p.pinned;   // (a failed step gives back what it pinned, every array)
     {   // (P124e: room first - what this grow will pin, all arrays)
         uint64_t grow = 0;
         for (size_t i = 0; i < p.per.size(); ++i)
-            grow += (uint64_t) std::max<int64_t>(0, host_pieces(p, i, pages) - p.pinned[i]) * kHostPiece;
+            grow += (uint64_t) std::max<int64_t>(0, host_pieces(p, i, pin_pages) - p.pinned[i]) * kHostPiece;
         bool started = false;   // (the load's first step is not gated: the load has its own RAM checks)
         for (size_t i = 0; i < had.size(); ++i) started = started || had[i] > 0;
         const bool room = unlocked([&] { return (uint64_t) (host_make_room(grow, started) ? 1 : 0); }) != 0;
@@ -1657,7 +1689,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
     for (int round = 0;; ++round) {
         bool failed = false;
         for (size_t i = 0; i < p.per.size() && !failed; ++i) {
-            const int64_t want = host_pieces(p, i, pages);
+            const int64_t want = host_pieces(p, i, pin_pages);
             while (p.pinned[i] < want) {
                 uint8_t* a = p.base + p.off[i] + (uint64_t) p.pinned[i] * kHostPiece;
                 void* d = nullptr;
@@ -1702,7 +1734,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
             if (round > 0 || p.pinned != had)   // (P124e nit: the pieces line carries the grow call's time too - the
                                                 // card script's "(..., N ms)" criteria quote it for BOTH modes now)
                 std::fprintf(stderr, "saguaro: KV streaming: the host copy backs %lld cells now (%.2f GiB pinned for "
-                                     "K/V in all, %lld ms)\n", (long long) (std::min(pages, p.pages) * p.page_size),
+                                     "K/V in all, %lld ms)\n", (long long) (std::min(pin_pages, p.pages) * p.page_size),
                              (double) g_kv_host_bytes.load() / 1073741824.0,
                              (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
                                              std::chrono::steady_clock::now() - t0).count());
@@ -1725,7 +1757,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
         }
         uint64_t need = 0;   // the bytes this grow still wants (what a give-way must free at least)
         for (size_t i = 0; i < p.per.size(); ++i)
-            need += (uint64_t) std::max<int64_t>(0, host_pieces(p, i, pages) - p.pinned[i]) * kHostPiece;
+            need += (uint64_t) std::max<int64_t>(0, host_pieces(p, i, pin_pages) - p.pinned[i]) * kHostPiece;
         for (size_t j = 0; j < p.per.size(); ++j)
             for (; p.pinned[j] > had[j]; --p.pinned[j]) {
                 uint8_t* q = p.base + p.off[j] + (uint64_t) (p.pinned[j] - 1) * kHostPiece;
@@ -1757,7 +1789,11 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
     const int64_t pages = kv_host_pages_for(cells, p.page_size);
     if (p.prefix) {   // give the prefixes back to the step the conversation still needs (P124e); same ownership
                       // rule as the grow above: park/reset/end run on the thread that launches this state's copies
-        const int64_t keep = kv_host_trim_pages(p.backed, std::min(pages, p.pages), p.unit, p.unit);
+        // hang-2111 follow-up 2: bounded release - one call gives back at most SAGUARO_KV_HOST_PIN_STEP_MIB
+        // (the give-back re-registers the prefix; a whole conversation's worth at once stopped the card just the
+        // same).  The remainder goes at the next trim, so decode runs between them.
+        const int64_t keep = kv_host_bounded_trim_pages(p.backed, std::min(pages, p.pages), p.unit, p.unit,
+                                                        host_pin_step_pages(p));
         if (keep >= p.backed) return 0;
         // P125z2 Part 1: exclusive first, then the device sync: no enqueue may reach the bytes being given back,
         // in flight or about to start.  The remap moves (or shortens) the prefix, so the epoch always bumps -
@@ -1780,8 +1816,16 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
                          (double) g_kv_host_bytes.load() / 1073741824.0);
         return before - g_kv_host_bytes.load();
     }
+    // hang-2111 follow-up 2: bounded release - one call gives back at most SAGUARO_KV_HOST_PIN_STEP_MIB of pieces
+    // (the unpins are per-piece, so this bounds the call's work directly; the prefix path above caps its keep
+    // instead).  A whole step's worth even when the step is under the growth unit (progress: a trim that gives
+    // nothing back re-does the same unregistration for nothing).  The remainder goes at the next trim.
+    const int64_t step_pages = host_pin_step_pages(p);
+    const int64_t pin_pages = step_pages > 0
+        ? std::max(pages, pieces_backed_cells(p) / p.page_size - std::max(step_pages, p.unit))
+        : pages;
     bool more = false;
-    for (size_t i = 0; i < p.per.size(); ++i) more = more || p.pinned[i] > std::max<int64_t>(1, host_pieces(p, i, pages));
+    for (size_t i = 0; i < p.per.size(); ++i) more = more || p.pinned[i] > std::max<int64_t>(1, host_pieces(p, i, pin_pages));
     if (!more) return 0;
     // P125z2 Part 1: exclusive first (no new enqueue against the pieces being given back), then the device sync
     // drains the queued writers; the pieces' unregistration moves no base, but the range shrinks and the epoch
@@ -1792,7 +1836,7 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
         (void) cudaDeviceSynchronize();
     }
     const uint64_t before = g_kv_host_bytes.load();
-    host_unpin_locked(p, pages);
+    host_unpin_locked(p, pin_pages);
     p.gate.backed.store(pieces_backed_cells(p), std::memory_order_release);
     strata::core::host_gate_unlock(p.gate, /*bump=*/true);
     strata::core::progress_beat();   // hang-2111: a finished give-back step beats (the prefix cycle's note)
