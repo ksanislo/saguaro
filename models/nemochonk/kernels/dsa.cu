@@ -135,8 +135,12 @@ __global__ void topk_kernel(const float* score, long long stride, int n0, int T,
     const int lo = (int) ((long long) n * threadIdx.x / blockDim.x);
     const int hi = (int) ((long long) n * (threadIdx.x + 1) / blockDim.x);
 
-    std::uint32_t prefix = 0, mask = 0;
-    int remaining = k;
+    __shared__ std::uint32_t prefix, mask;
+    __shared__ int remaining;
+    prefix = 0;
+    mask = 0;
+    remaining = k;
+    __syncthreads();
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0u;
         __syncthreads();
