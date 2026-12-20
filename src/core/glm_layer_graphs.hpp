@@ -1,4 +1,4 @@
-// GLM decode layer capture (SAGUARO_GLM_KDA_GRAPH): no per-layer wait, explicit host request accounting.
+// GLM decode layer capture (kda_graph_wanted): no per-layer wait, explicit host request accounting.
 #pragma once
 
 #include "maya/core/graph.hpp"

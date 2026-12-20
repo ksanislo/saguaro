@@ -4785,7 +4785,6 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         except ImportError:
             # The policy module is part of the application; without it, refuse rather than silently
             # running a child with network access under a flag that promised otherwise.
-            env["SAGUARO_OFFLINE"] = "1"
             env["HF_HUB_OFFLINE"] = "1"
             env["TRANSFORMERS_OFFLINE"] = "1"
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]

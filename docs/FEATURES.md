@@ -232,9 +232,8 @@ this section is the feature list — every feature, switch and behaviour, how it
   the main context's outgoing conversation is not parked when a batch slot holds it and the request only rewinds its
   own reply `7f5ffc989`. (`SAGUARO_PARALLEL_SOLO` is retired with the split: a lone slot decodes at solo speed in
   place, so there is no going back to a solo path to switch between.)
-- **Reply reuse / wrap spill** — `SAGUARO_REPLY_REUSE`: the next turn's prompt keeps the reply's own token ids up to
-  where its text differs, and a thinking budget's stop keeps the tokens generated past it; `SAGUARO_BATCH_WRAP_SPILL`:
-  the tokens run past a budget's stop join the wrap-up under `--batch` — SETTINGS.md.
+- **Wrap spill** — `SAGUARO_BATCH_WRAP_SPILL`: the tokens run past a budget's stop join the wrap-up under
+  `--batch` — SETTINGS.md.
 - **Message-boundary checkpoints** — `SAGUARO_CACHE_MESSAGE_BOUNDARY`: the turn checkpoint an admitted read takes
   also lands on a message boundary inside the turn — SETTINGS.md.
 - **Admission copy direct** — `SAGUARO_SLOT_COPY_DIRECT`: an admission copies the session's state GPU-to-GPU across
@@ -276,8 +275,8 @@ this section is the feature list — every feature, switch and behaviour, how it
   layer and the experts that fit on it, the smaller an expert-cache tier — measured +39-44 % prompt reads on a P40 +
   GTX 1080 pair; `"no_peer": true` keeps the layer split.
 - **Replicas** — `"replicas"`: N data-parallel replicas, one engine per card group, each with its own log and CPU
-  cores (`"replica_cpus": false` drops the pinning, `"replica_load_tokens"` is the load the balancer weighs);
-  `SAGUARO_REPLICA_START=serial` for cards that fail a simultaneous start — SETTINGS.md.
+  cores (`"replica_cpus": false` drops the pinning, `"replica_load_tokens"` is the load the balancer weighs) —
+  SETTINGS.md.
 - **VRAM lines per card** — `--serve` prints a VRAM line per CUDA device it uses (the Monitor's format,
   serve/gpu_map.py: weight arena, native projections, head, session state, `--batch` slot sessions, expert cache,
   MTP drafter, layers; `act` besides the named parts; remote/peer expert cards get a line) `b5f4c45f7`; the K/V
@@ -342,15 +341,18 @@ this section is the feature list — every feature, switch and behaviour, how it
   short once it waited `_MAX_WAIT_S` 30), `SAGUARO_KEEP_LEFTOVERS`, `SAGUARO_REQUEST_LINES`, `SAGUARO_BATCH_TRACE`,
   `SAGUARO_MAX_BODY_MIB` (256), `SAGUARO_HTTP_BACKLOG` (256), `SAGUARO_ENGINE_NICE` (+5 on a built-in Radeon APU
   desktop), `SAGUARO_LOG_TIME` (on), `SAGUARO_ENGINE_STALL_S` (90: a frozen engine is ended and restarted),
-  `SAGUARO_START_RETRIES` (3: a ROCm `hsa_exception` death is retried), `SAGUARO_DROP_CACHE_ON_EXIT`,
-  `SAGUARO_OFFLINE`, `SAGUARO_NO_ACQUIRE`, `SAGUARO_REQUIRE_SIGNED_COMPONENTS` (+ `SAGUARO_UPDATE_TRUSTED_KEYS`),
-  `SAGUARO_HIPBLASLT_TABLE`, `SAGUARO_TELEMETRY_KEY`, `SAGUARO_OWNER_ATTEST_KEY`, `SAGUARO_HOME` /
+  `SAGUARO_START_RETRIES` (3: a ROCm `hsa_exception` death is retried),
+  `SAGUARO_NO_ACQUIRE`,
+  `SAGUARO_REQUIRE_SIGNED_COMPONENTS` (+ `SAGUARO_UPDATE_TRUSTED_KEYS`),
+  `SAGUARO_HIPBLASLT_TABLE`, `SAGUARO_HOME` /
   `SAGUARO_PROFILE_DIR` / `SAGUARO_INSTALL_DIR` / `SAGUARO_RUNTIME_DIR` / `SAGUARO_STATE_DIR`,
   `SAGUARO_COMPONENTS_DIR` / `SAGUARO_ENGINE_BACKEND`, `SAGUARO_SYCL_BIN`, `SAGUARO_LIFELINE` /
-  `SAGUARO_RUNTIME_PROFILE`, `SAGUARO_API_KEY`, `SAGUARO_ALLOW`, `SAGUARO_ALLOWED_HOSTS`, `SAGUARO_ENGINE_READY_S` —
+  `SAGUARO_RUNTIME_PROFILE`, `SAGUARO_API_KEY`, `SAGUARO_ALLOW`, `SAGUARO_ENGINE_READY_S` —
   SETTINGS.md env table.
 - **Dropped settings** — `SAGUARO_BATCH_READS_OVERTAKE` and `SAGUARO_PARK_STAGING_MIB` are set in some live configs
-  but read nowhere any more (SETTINGS.md note — droppable at the next edit).
+  but read nowhere any more (SETTINGS.md note — droppable at the next edit).  1.4 deleted thirteen more names (the
+  four behaviour-changing ones pinned to their defaults, nine read nowhere; SETTINGS.md's note and the CHANGELOG's
+  1.4 section name them, and a start whose env or config still carries one says so).
 
 ### Setup and fit
 
@@ -464,7 +466,7 @@ version/section; `?` means unsure — the whole list is at the end of this secti
 |---|---|---|---|---|---|---|---|
 | **[contract]** Batch decode (N chats together) | yes `--batch N`, SETTINGS | yes `--parallel` 1-8, enforced (a4 S4.4: `src/program/generate.cpp:5514-5517`) | yes `--parallel` `df2d53a4d` | yes `--parallel` 1-8, SETTINGS | no — a second request waits (Limits) | yes `--parallel` (v1.1.74 section), graph memory fixed `86bee4be0` | yes `--parallel`, ONE GPU only (LING.md §8) |
 | **[contract]** Conversations pipelined through the cards | partial — `--batch-groups G` + piped MTP, SETTINGS | yes — the `multi_issue` pipelined decode, `SAGUARO_GLM_SPLIT_ROWS` (a4 S4.3: `src/program/generate.cpp:2719-2736`) | ? | yes `--tp-chunk` pipeline, SETTINGS | no — single conversation | no — `--tp` refuses `--parallel > 1`; several conversations decoding across a split is not supported (a4 S4.3: `src/ik2/ik2_main.cu:11441`, `:14801`) | no — `--parallel` refuses the split/`--tp` (LING.md §8) |
-| **[contract]** CUDA graphs for decode | yes TokenGraph (stale re-captures `0378df758`) | yes decode layers' graphs default on NVIDIA (v1.1.75, `SAGUARO_GLM_KDA_GRAPH`) | ? | yes `SAGUARO_MM3_GRAPH`, SETTINGS | ? | yes a token's graph on the resident path `314e42d3c` | ? |
+| **[contract]** CUDA graphs for decode | yes TokenGraph (stale re-captures `0378df758`) | yes decode layers' graphs default on NVIDIA (v1.1.75; pinned on since 1.4 - the on/off name is deleted) | ? | yes `SAGUARO_MM3_GRAPH`, SETTINGS | ? | yes a token's graph on the resident path `314e42d3c` | ? |
 | **[contract]** Output head split over the last cards | no | yes — the head's GEMV runs in pieces across the split's parts (a4 S4.3: `src/core/glm_model.cu:1478-1615`) | partial — a second PC runs the last layers + head + sampling + DSpark `f4227791f` | no — the TP path slices the projections by head rows but the head, draft and tower sit on one member (a4 S4.3: `src/mm3/mm3_tp.cu:128`, `:304`) | ? | ? | ? |
 | **[contract]** Drafting: MTP (and Lamina) | yes `--mtp`/`--spec`/`--spec-min-p`, SETTINGS; in-file NextN `db2e65562` | yes NextN split's recurrent-state backup `456a5ca02`; spec sampling `8e32deb0f`, cancel `fd6fa3281` | yes — MTP and DSpark batched through `step_multi`/`step_multi_spec` (a4 S4.3) | ? | partial — MTP present but not installed: no faster on 4 T4s (Limits) | ? | yes `--mtp` `0962546bb`, works under `--tp` `d89f550cf` |
 | **[contract]** Drafting: DSpark | n/a — QFN's drafters are MTP + prompt lookup (SETTINGS `--suffix-draft`) | ? | yes DSpark + lookup metrics split `e0aa39358`, block spread default `fffa0250b` | yes `--dspark`/`--dspark-conf`, SETTINGS | yes on AMD, near-identical answers to plain `8d50ceb32` | yes on the Mac: DSpark + prompt lookup, cost-picking controller (1.2.14) | ? |

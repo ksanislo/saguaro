@@ -8,13 +8,9 @@
 #include <string>
 #include <vector>
 
-static void graph_mode(bool on) {
-#ifdef _WIN32
-    _putenv_s("SAGUARO_GLM_KDA_GRAPH", on ? "1" : "0");
-#else
-    setenv("SAGUARO_GLM_KDA_GRAPH", on ? "1" : "0", 1);
-#endif
-}
+// The graphs' A/B: kda_graph_force()'s test-only hook (glm_model.hpp), not an env name - the old
+// SAGUARO_GLM_KDA_GRAPH read is deleted (p6-delete-names), pinned to the compiled default.
+static void graph_mode(bool on) { maya::core::kda_graph_force() = on ? 1 : 0; }
 static void require(bool ok, const std::string& msg) {
     if (!ok) { std::fprintf(stderr, "glm_pack_graph_test: %s\n", msg.c_str()); std::exit(1); }
 }
