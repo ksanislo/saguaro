@@ -6,8 +6,10 @@
 //   * bind() loads the pack (GL0.2's loader: the model, the drafter beside it, the mmproj's size check),
 //     uploads the weights the kernels read into the backend's pointer space (device memory on CUDA / HIP,
 //     the mapping itself on the CPU backend; the embedding stays in host RAM, dequantised per token) and
-//     binds the drafter.  The planner-sized bind (weights into buffers the planner allocated, GL1.2) and
-//     the placement (layer split / TP) replace the upload; this bind is single-device.
+//     binds the drafter.  GL1.2: the placement (glm_place.hpp - one card, layer split, TP, TP x stages,
+//     the CPU slice) decides which card holds which share; with the planner's verdict the workspace and
+//     the TP slots are sized at bind for the planned rows (no growth on the decode path), and a step's
+//     ScratchView, when it is large enough, is the one-card workspace.
 //   * The model holds NO conversation state.  Every call reads and writes the conversation's parts
 //     through SeqView::kv - kv_global, kv_local and (with a drafter) drafter_kv, at the layouts
 //     glm_spec.hpp names - and every position is the call's (SeqView::pos), so the runtime saves, parks
@@ -32,6 +34,7 @@
 
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace saguaro::model::glimmer {
 
@@ -39,7 +42,11 @@ class GlimmerModel final : public saguaro::model::Model {
 public:
     // kv: a K/V format setting over the activation path's default (glm_spec.hpp's KvOverride; the
     // registry's factory takes the default until ModelConfig carries the family's settings).
-    explicit GlimmerModel(const saguaro::model::ModelConfig& cfg, const KvOverride& kv = {});
+    // placement (GL1.2): the family's placement (glm_place.hpp) - the cards, the TP cuts, the CPU slice.
+    // Null: bind() places from BindInput::exec (exec::choose's plan) when given, else one card
+    // (cfg.devices[0], or 0).
+    explicit GlimmerModel(const saguaro::model::ModelConfig& cfg, const KvOverride& kv = {},
+                          const GlmPlacement* placement = nullptr);
     ~GlimmerModel() override;
     GlimmerModel(const GlimmerModel&) = delete;
     GlimmerModel& operator=(const GlimmerModel&) = delete;
@@ -50,8 +57,15 @@ public:
     saguaro::model::Status decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
     saguaro::model::spec::ModelDrafter* drafter() override;
 
-    // The family's declaration over the bound pack (the empty spec before a successful bind).
+    // The family's declaration over the bound pack and placement (the empty spec before a successful bind):
+    // the parts per member (describe_placed), the scratch the model carves from a step's ScratchView.
     const saguaro::model::ModelSpec& spec() const;
+    // The bound placement (GL1.2) and the bytes each member's card holds (weights + comm slots + the
+    // owned workspace), for the planner's per-card lines and the tests.
+    const GlmPlacement& placement() const;
+    std::vector<uint64_t> member_bytes() const;
+    // The CPU slice's last call (GL0.8's stats: the planner reads ms to pick the share).
+    double cpu_slice_ms() const;
 
 private:
     struct Impl;

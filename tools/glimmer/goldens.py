@@ -265,6 +265,7 @@ def check(out: pathlib.Path, fixtures: pathlib.Path = FIXTURES) -> int:
     if bad:
         return 1
     slice_model([out / "tiny-glimmer.gguf"], out / "tiny-glimmer.slice.gguf", n_blocks=2)
+    tiny.write_glimmer_wide(out / "tiny-glimmer-wide.gguf")   # GL1.2's placement tests (no golden)
     G = gld.read(fixtures / man["golden"])
     toks = [int(t) for t in G["tokens"]]
     L = {k[6:]: v for k, v in G.items() if k.startswith("llama.")}

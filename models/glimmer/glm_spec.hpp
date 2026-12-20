@@ -30,6 +30,8 @@
 #include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/model/model.hpp"
 
+#include "glm_place.hpp"
+
 #include "glimmer/kernels/glm_kv_fmt.hpp"
 #include "glimmer/kernels/glm_store.hpp"
 #include "glimmer/loader/gguf_loader.hpp"
@@ -287,6 +289,54 @@ inline ModelSpec describe(const gl::Pack& p, const KvOverride& kv_override = {})
         // describe() is total: a pack that will not declare lands the empty spec; bind() names the error.
         return empty_spec();
     }
+}
+
+// ---- the declaration under a placement (GL1.2): the state parts per member (glm_place.hpp's order) ---------
+
+// One member's kv_global bytes per cell and kv_local fixed bytes (its global / local layers x its K/V heads).
+inline int64_t member_global_bpc(const gl::Geometry& g, const GlmMember& m, int fmt) {
+    int64_t ng = 0;
+    for (int64_t il = m.layer_begin; il < m.layer_end; ++il) ng += g.is_swa[(size_t) il] ? 0 : 1;
+    return ng * 2 * m.kv_n * kv_record_bytes(fmt, g.head_dim);
+}
+inline int64_t member_local_fixed(const gl::Geometry& g, const GlmMember& m, int fmt) {
+    int64_t nl = 0;
+    for (int64_t il = m.layer_begin; il < m.layer_end; ++il) nl += g.is_swa[(size_t) il] ? 1 : 0;
+    return nl * 2 * gk::glm_ring_capacity(g.window) * m.kv_n * kv_record_bytes(fmt, g.head_dim);
+}
+
+// describe() with the parts laid out per member: [kv_global m, kv_local m] for every member, then drafter_kv
+// (the drafter's card).  One member is describe()'s own declaration, byte for byte.  The must weights stay
+// the model's totals (the per-card split is glm_place.hpp's device_need); the scratch is the caller's (the
+// bound model declares its own, glm_model.cpp).
+inline ModelSpec describe_placed(const gl::Pack& p, const GlmPlacement& pl, const KvOverride& kv_override = {},
+                                 bool drafter = true) {
+    ModelSpec s = describe(p, kv_override);
+    if (s.state.empty()) return s;
+    const bool with_drafter = drafter && p.has_drafter && s.state.size() > (size_t) kPartDrafter;
+    if (!with_drafter) {
+        s.caps.drafts.clear();
+        s.state.resize((size_t) kPartDrafter);
+    }
+    if (pl.n() == 1) return s;
+    const KvFormats f = kv_formats(p, kv_override);
+    std::vector<StatePart> st;
+    for (int mi = 0; mi < pl.n(); ++mi) {
+        const GlmMember& m = pl.members[(size_t) mi];
+        StatePart kv = s.state[(size_t) kPartGlobal];
+        kv.name = "kv_global@" + std::to_string(mi);
+        kv.bytes_per_cell = (uint64_t) member_global_bpc(p.geo, m, f.global);
+        kv.layers = LayerRange{(int) m.layer_begin, (int) m.layer_end};
+        st.push_back(kv);
+        StatePart kl = s.state[(size_t) kPartLocal];
+        kl.name = "kv_local@" + std::to_string(mi);
+        kl.fixed_bytes = (uint64_t) member_local_fixed(p.geo, m, f.ring);
+        kl.layers = kv.layers;
+        st.push_back(kl);
+    }
+    if (with_drafter) st.push_back(s.state[(size_t) kPartDrafter]);
+    s.state = std::move(st);
+    return s;
 }
 
 }  // namespace saguaro::model::glimmer

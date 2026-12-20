@@ -137,6 +137,13 @@ def write_glimmer(path, seed: int = SEED) -> pathlib.Path:
     return _write(path, meta, _glimmer_specs(p), seed)
 
 
+def write_glimmer_wide(path, seed: int = SEED) -> pathlib.Path:
+    """GL1.2's wide trunk (geometry.GLIMMER_WIDE_PARAMS): the TP4 / TP2 x 2 placement tests' pack."""
+    p = geometry.GLIMMER_WIDE_PARAMS
+    meta = geometry.gguf_metadata_glimmer("Muse Glimmer tiny wide", p) + geometry.tokenizer_keys(p["vocab_size"])
+    return _write(path, meta, _glimmer_specs(p), seed)
+
+
 def write_dflash(path, seed: int = SEED) -> pathlib.Path:
     p = geometry.DFLASH_PARAMS
     meta = geometry.gguf_metadata_dflash() + geometry.tokenizer_keys(p["vocab_size"])

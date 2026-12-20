@@ -7,6 +7,10 @@
 
 #include <cstddef>
 
+namespace saguaro::exec {
+struct DeviceApi;
+}
+
 namespace glimmer::model {
 
 /// True when the kernels read device memory (a CUDA / HIP build); false on the CPU backend.
@@ -28,5 +32,15 @@ void* pinned_alloc(size_t bytes);
 void pinned_free(void* p);
 /// Waits for the device's queued work (a no-op on the CPU backend).
 void sync();
+
+// ---- GL1.2: several cards (the placement's members; the CPU backend and gpu::fake have one address space)
+/// The card the next calls allocate on and launch on (cudaSetDevice / hipSetDevice; a no-op on the CPU
+/// backend).  d2d and d2d_2d copy between any two cards (UVA: the runtime's default copy kind).
+void set_device(int dev);
+/// Waits for `dev`'s queued work (sync() is the current card's).
+void sync_dev(int dev);
+/// The device layer the family's TP Comm runs over (GlmTpComm's DeviceApi: peer copies, the bounce's
+/// pinned slots, stream syncs) - the runtime's CUDA / HIP calls on a card build, memcpy on the CPU backend.
+saguaro::exec::DeviceApi* device_api();
 
 }  // namespace glimmer::model

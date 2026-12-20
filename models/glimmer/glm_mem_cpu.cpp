@@ -1,6 +1,8 @@
 // models/glimmer/glm_mem_cpu.cpp - glm_mem.hpp on the CPU backend: host memory, plain copies.
 #include "glimmer/glm_mem.hpp"
 
+#include "saguaro/exec/device_api.hpp"
+
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -36,5 +38,32 @@ void d2d_2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t wid
 void* pinned_alloc(size_t bytes) { return dev_alloc(bytes); }
 void pinned_free(void* p) { std::free(p); }
 void sync() {}
+
+void set_device(int) {}
+void sync_dev(int) {}
+
+namespace {
+
+// One address space: every "card" is host memory, so a peer copy is a memcpy and every pair has "P2P".
+struct HostDeviceApi final : saguaro::exec::DeviceApi {
+    bool can_access_peer(int, int) override { return true; }
+    int copy(void* dst, int, const void* src, int, size_t bytes, saguaro::exec::CopyKind, saguaro::exec::Stream) override {
+        if (bytes) std::memmove(dst, src, bytes);
+        return 0;
+    }
+    int host_pin(void** p, size_t bytes) override {
+        *p = std::malloc(bytes > 0 ? bytes : 1);
+        return *p ? 0 : 2;
+    }
+    void host_unpin(void* p) override { std::free(p); }
+    void stream_sync(saguaro::exec::Stream) override {}
+};
+
+}  // namespace
+
+saguaro::exec::DeviceApi* device_api() {
+    static HostDeviceApi api;
+    return &api;
+}
 
 }  // namespace glimmer::model

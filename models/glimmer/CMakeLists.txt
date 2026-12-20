@@ -340,6 +340,16 @@ if(MAYA_BUILD_TESTS)
       target_compile_definitions(glimmer_model_test PRIVATE GLIMMER_MODEL_TEST_FAKE=1)
     endif()
     add_test(NAME glimmer_model_test COMMAND glimmer_model_test)
+    # GL1.2: every layout on 1 / 2 / 4 fake cards against the one-card run (the CPU build's gpu::fake; on a
+    # card the layouts are the manager's G3 rows)
+    if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
+      add_executable(glimmer_layout_test tests/glm_layout_test.cpp)
+      target_link_libraries(glimmer_layout_test PRIVATE glimmer_model glimmer_ref maya_gpu_fake maya_warnings)
+      target_compile_definitions(glimmer_layout_test PRIVATE GLIMMER_MODEL_TEST_FAKE=1)
+      add_test(NAME glimmer_layout_test COMMAND glimmer_layout_test)
+      set_tests_properties(glimmer_layout_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer
+                           TIMEOUT 900)
+    endif()
     set_tests_properties(glimmer_model_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer
                          TIMEOUT 600)
 
