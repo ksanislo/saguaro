@@ -12,6 +12,7 @@
 #include "linear_body.inc"
 
 #include <stdexcept>
+#include <string>
 
 namespace glimmer::kernels {
 namespace {
