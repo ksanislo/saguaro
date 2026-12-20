@@ -1,6 +1,16 @@
+// runtime/mem/platform/mac/mac_memory.hpp - the macOS memory samplers, ONE reader per fact (MU-5, 1.4 P3 item 17;
+// ref/DESIGN-metal-unify.md 4 + 6's MU-5 row): what Linux takes from /proc (meminfo, self/status, self/stat,
+// self/io) - the host's RAM, VM page counts, swap and pressure state, the raised wired limit, the file-cache floor,
+// and this process's footprint, I/O and region walks.  Every caller reads these: the Metal engine (window.cpp,
+// stream.cpp, mtl_ledger.hpp), the engine's host code (generate.cpp, conversation_memory.cpp, expert_source.cpp,
+// host_telemetry.cpp), PressureMonitor's Mac adapter (mac_pressure.cpp), the MEM-3 reconcile's host figure
+// (platform_use.cpp) and the platform lock's wired-limit check (lock.cpp).  Moved here from the engine's
+// strata/platform/mac_memory.hpp, which is gone; mac_pressure.cpp's and platform_use.cpp's own copies are deleted.
+// Header-only (no link dependency for the engine trees); every function answers false / 0 / -1 off macOS, so the
+// cross-platform engine sources include it unguarded.  No state beyond the constants (hw.memsize) and the
+// footprint-mode switch, no caching: callers that read often carry their own cadence.
 #pragma once
-// macOS readings of what Linux takes from /proc (meminfo, self/status, self/stat, self/io): the host's RAM and swap,
-// and this process's footprint and I/O.  Header-only; every function answers false / 0 off macOS.
+
 #include <cstdint>
 #include <vector>
 
@@ -11,49 +21,63 @@
 #include <sys/sysctl.h>
 #endif
 
-namespace strata::platform {
+namespace saguaro::mem {
 
-struct MacHostMemory {
-    uint64_t total = 0;      ///< hw.memsize
-    uint64_t free = 0;       ///< free + speculative pages (MemFree's sense: handed out without reclaiming anything)
-    uint64_t available = 0;  ///< kern.memorystatus_level of the RAM (MemAvailable's sense)
-};
-
-inline bool mac_host_memory(MacHostMemory& m) {
+/// The RAM (hw.memsize), bytes; 0 when unknown.  A constant of the machine: read once (the window's give-way rules ask
+/// for it from the serve thread).
+inline uint64_t mac_phys_bytes() {
 #if defined(__APPLE__)
-    uint64_t total = 0;
-    size_t len = sizeof total;
-    if (sysctlbyname("hw.memsize", &total, &len, nullptr, 0) != 0 || total == 0) return false;
-    vm_statistics64_data_t vs{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    vm_size_t page = 0;
-    if (host_page_size(mach_host_self(), &page) != KERN_SUCCESS ||
-        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS) return false;
-    m.total = total;
-    m.free = ((uint64_t) vs.free_count + vs.speculative_count) * (uint64_t) page;
-    // the kernel's own "memory free percentage" (kern.memorystatus_level, what memory_pressure prints and what the
-    // pressure levels and jetsam go by): free pages plus the file cache and what the compressor can still take -
-    // MemAvailable's sense on macOS.  The page counts (free + inactive + purgeable) where it cannot be read.
-    uint32_t level = 0;
-    size_t llen = sizeof level;
-    if (sysctlbyname("kern.memorystatus_level", &level, &llen, nullptr, 0) == 0 && level > 0 && level <= 100)
-        m.available = total / 100 * level;
-    else
-        m.available = ((uint64_t) vs.free_count + vs.speculative_count + vs.inactive_count + vs.purgeable_count) *
-                      (uint64_t) page;
-    if (m.available > total) m.available = total;
-    return m.available > 0;
+    static const uint64_t phys = [] {
+        uint64_t v = 0;
+        size_t len = sizeof v;
+        return sysctlbyname("hw.memsize", &v, &len, nullptr, 0) == 0 ? v : (uint64_t) 0;
+    }();
+    return phys;
 #else
-    (void) m;
-    return false;
+    return 0;
 #endif
+}
+
+/// The raised GPU wired limit (iogpu.wired_limit_mb), bytes; 0 when not raised, unreadable or over 1 PiB (not a limit)
+/// - the planner's and the lock's "the term does not bind".  Read fresh: setup raises it while the machine runs.
+inline uint64_t mac_wired_limit_bytes() {
+#if defined(__APPLE__)
+    int mib = 0;
+    size_t len = sizeof mib;
+    if (sysctlbyname("iogpu.wired_limit_mb", &mib, &len, nullptr, 0) == 0 && mib > 0 && (uint64_t) mib <= (uint64_t(1) << 30))
+        return (uint64_t) mib << 20;
+#endif
+    return 0;
+}
+
+/// The file cache macOS keeps before it compresses anonymous memory (vm.vm_page_filecache_min: a 4-byte count of
+/// pages, read into a zeroed 8), bytes; 0 when unknown (mac_facts.hpp's ArenaMem::filecache_min).
+inline uint64_t mac_filecache_min_bytes() {
+#if defined(__APPLE__)
+    unsigned long long pages = 0;
+    size_t len = sizeof pages;
+    if (sysctlbyname("vm.vm_page_filecache_min", &pages, &len, nullptr, 0) == 0) return (uint64_t) pages * (uint64_t) vm_page_size;
+#endif
+    return 0;
+}
+
+/// The kernel's share of the RAM available now (kern.memorystatus_level, %: what memory_pressure prints and what the
+/// pressure levels and jetsam go by); -1 when unknown.  The one reader of it (mac_host_memory, mac_pressure_state).
+inline int mac_available_pct() {
+#if defined(__APPLE__)
+    int pct = -1;
+    size_t len = sizeof pct;
+    if (sysctlbyname("kern.memorystatus_level", &pct, &len, nullptr, 0) == 0) return pct;
+#endif
+    return -1;
 }
 
 /// The host's VM page counts (host_statistics64 HOST_VM_INFO64), in pages - the raw figures the Mac arena-budget
 /// rule's arena_avail (runtime/mem/platform/mac_facts.hpp) turns into "what macOS can give now without paging
 /// anything out": free + purgeable + the clean file cache, other programs' inactive memory left out (macOS frees it
 /// only by compressing or swapping it).  `file_backed` is external_page_count, the file-backed pages macOS drops
-/// without writing.  The one sampler of this shape (MU-5: the Metal window's copies deleted); false off macOS / on failure.
+/// without writing.  The one HOST_VM_INFO64 reader (MU-5: the Metal window's copies deleted; mac_host_memory reads
+/// through it); false off macOS / on failure.
 struct MacVmPages {
     uint64_t free = 0;
     uint64_t purgeable = 0;
@@ -83,6 +107,36 @@ inline bool mac_vm_pages(MacVmPages& p) {
 #endif
 }
 
+struct MacHostMemory {
+    uint64_t total = 0;      ///< hw.memsize
+    uint64_t free = 0;       ///< free + speculative pages (MemFree's sense: handed out without reclaiming anything)
+    uint64_t available = 0;  ///< kern.memorystatus_level of the RAM (MemAvailable's sense)
+};
+
+inline bool mac_host_memory(MacHostMemory& m) {
+#if defined(__APPLE__)
+    const uint64_t total = mac_phys_bytes();
+    if (total == 0) return false;
+    MacVmPages vp;
+    if (!mac_vm_pages(vp)) return false;
+    m.total = total;
+    m.free = (vp.free + vp.speculative) * vp.page;
+    // the kernel's own "memory free percentage" (kern.memorystatus_level, what memory_pressure prints and what the
+    // pressure levels and jetsam go by): free pages plus the file cache and what the compressor can still take -
+    // MemAvailable's sense on macOS.  The page counts (free + inactive + purgeable) where it cannot be read.
+    const int level = mac_available_pct();
+    if (level > 0 && level <= 100)
+        m.available = total / 100 * (uint64_t) level;
+    else
+        m.available = (vp.free + vp.speculative + vp.inactive + vp.purgeable) * vp.page;
+    if (m.available > total) m.available = total;
+    return m.available > 0;
+#else
+    (void) m;
+    return false;
+#endif
+}
+
 /// The swap in use (vm.swapusage); false when unknown.
 inline bool mac_swap_used(uint64_t& bytes) {
 #if defined(__APPLE__)
@@ -101,7 +155,8 @@ inline bool mac_swap_used(uint64_t& bytes) {
 /// 1 normal, 2 warning, 4 critical; 0 when it cannot be read) and `pct` (kern.memorystatus_level: the share of
 /// the RAM macOS says is available, %; -1 unknown) - the two figures the arena's pressure hysteresis works with
 /// (runtime/mem/platform/mac_facts.hpp's pressure_step takes them mapped: 0 normal, 1 warn, 2 critical).  The one
-/// sampler of this shape (MU-5: the Metal window's copy deleted); callers that read often carry their own cadence.
+/// sampler of this shape (MU-5: the Metal window's and PressureMonitor's adapter's copies deleted); callers that read
+/// often carry their own cadence (window.cpp's 0.5 s, the pressure thread's 1 Hz).
 struct MacPressureState {
     int level = 0;
     int pct = -1;
@@ -113,9 +168,7 @@ inline MacPressureState mac_pressure_state() {
     int level = 0;
     size_t len = sizeof level;
     if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &len, nullptr, 0) == 0) s.level = level;
-    int pct = -1;
-    len = sizeof pct;
-    if (sysctlbyname("kern.memorystatus_level", &pct, &len, nullptr, 0) == 0) s.pct = pct;
+    s.pct = mac_available_pct();
     return s;
 #else
     return {};
@@ -134,7 +187,9 @@ struct MacProcessMemory {
     uint64_t reads = 0;       ///< block input operations (ru_inblock)
 };
 
-inline bool mac_process_memory(MacProcessMemory& p) {
+/// The task's VM figures alone (task_info TASK_VM_INFO: resident, phys_footprint - MEM-3's one process figure on a
+/// unified platform - and compressed); the faults and reads are left 0.  The one TASK_VM_INFO reader.
+inline bool mac_task_memory(MacProcessMemory& p) {
 #if defined(__APPLE__)
     task_vm_info_data_t vi{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
@@ -142,6 +197,17 @@ inline bool mac_process_memory(MacProcessMemory& p) {
     p.resident = vi.resident_size;
     p.footprint = vi.phys_footprint;
     p.compressed = vi.compressed;
+    return true;
+#else
+    (void) p;
+    return false;
+#endif
+}
+
+/// mac_task_memory plus the rusage figures (major faults, block reads).
+inline bool mac_process_memory(MacProcessMemory& p) {
+#if defined(__APPLE__)
+    if (!mac_task_memory(p)) return false;
     rusage ru{};
     if (getrusage(RUSAGE_SELF, &ru) == 0) {
         p.major_faults = (uint64_t) ru.ru_majflt;
@@ -284,4 +350,4 @@ inline bool mac_untagged_regions(std::vector<MacRegion>* out, MacRegionTotals* t
 #endif
 }
 
-}  // namespace strata::platform
+}  // namespace saguaro::mem

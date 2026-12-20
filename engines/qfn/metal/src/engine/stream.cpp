@@ -4,9 +4,9 @@
 
 #include "ref_quant.h"
 #include "platform/mac_facts.hpp"   // MU-5: the arena-budget rule, moved here from engine/arena_budget.h (runtime/mem/platform/)
+#include "platform/mac/mac_memory.hpp"   // MU-5: the macOS samplers' one copy (hw.memsize: mac_phys_bytes)
 #include "strata/core/expert_cache.hpp"
 
-#include <sys/sysctl.h>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -45,9 +45,7 @@ bool ExpertStream::wanted(const ModelFile& f, const mtl::Context& cx) {
     uint64_t all = 0;
     for (const auto& kv : f.tensors)
         if (kv.first != "per_layer_token_embd.weight") all += kv.second.bytes;
-    uint64_t phys = 0;
-    size_t len = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
     return !saguaro::mem::resident_fits((double) phys, (double) cx.recommended_working_set(), (double) all, 12.0 * (1ull << 30));
 }
 
@@ -566,9 +564,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     // shrink the file cache.  SAGUARO_METAL_WIRE_ARENA=0/1; the default is on for a Mac of 64 GB or more (the M4 32 GB was measured
     // unwired).  Not when the fill stopped early for lack of memory (the unused slots would be wired too).
     {
-        uint64_t phys = 0;
-        size_t plen = sizeof phys;
-        sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
+        const uint64_t phys = saguaro::mem::mac_phys_bytes();
         const char* we = std::getenv("SAGUARO_METAL_WIRE_ARENA");
         const bool want = we && *we ? std::atoi(we) != 0 : (double) phys >= saguaro::mem::kBigMac;
         if (want && !stopped) {

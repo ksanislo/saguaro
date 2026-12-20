@@ -26,7 +26,6 @@ void check(bool ok, const char* label) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
 }
 const uint64_t GI = 1073741824ull;
-const uint64_t MI = 1048576ull;
 
 // The production fixtures' Qwen4-35B-A3B UD-Q4_K_XL demand (tests/fixtures/mem_planner/*.txt: the model
 // GGUF's real dense/expert split, the int8 K/V's 10560 B/token over the 10 QSA layers, the 32768-cell
@@ -80,9 +79,6 @@ int main() {
         check(parse_meminfo_total("MemTotal: xyz kB\n") == 0, "malformed MemTotal: 0");
         check(parse_ttm_pages_limit("12345678\n") == 12345678, "the TTM pages_limit reads its pages");
         check(parse_ttm_pages_limit("") == 0 && parse_ttm_pages_limit("garbage\n") == 0, "an unreadable pages_limit: 0");
-        check(parse_wired_limit_mib("512\n") == 512 * MI, "the wired limit MiB becomes bytes");
-        check(parse_wired_limit_mib("0\n") == 0, "not raised: 0 (the term does not bind)");
-        check(parse_wired_limit_mib("nonsense\n") == 0, "malformed wired limit: 0");
     }
     {   // Paul's production config (2 x 512K) loads valid - the manager's CB1: each production config
         // loads valid (the fixture's verdict, through the glue)

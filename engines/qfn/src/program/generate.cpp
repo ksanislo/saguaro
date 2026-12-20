@@ -1,5 +1,5 @@
 #include "strata/core/mem_route.hpp"
-#include "strata/platform/mac_memory.hpp"
+#include "platform/mac/mac_memory.hpp"
 #if defined(SAGUARO_GPU_METAL)
 #include <sys/mman.h>
 #include <string>
@@ -103,7 +103,6 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro/platform/lock.hpp"       // p3-memory-modes (MEM-11, ARCH 5.7 "Host locking per OS"): the platform lock library - the mlock arena, the pin check's figures, the ERR-12 fix line
 #include "strata/core/numa_place.hpp"      // p3-plan-at-load (CTX-3a): the card's NUMA node (device_numa_node)
 #if defined(SAGUARO_GPU_METAL)
-#include <sys/sysctl.h>                    // p3-plan-at-load (CTX-3a): iogpu.wired_limit_mb, the raised wired limit
 #include "platform/mac_facts.hpp"   // p3-plan-at-load (CTX-3a): the engine's own macOS keep-free (arena_keep), the Metal pool's OS allowance (MU-5: the rule moved here from engine/arena_budget.h)
 #endif
 #include "overrides.hpp"   // PLAN-p3-conv-owned-kv item 2: SAGUARO_OVERRIDE's gates (CFG-2/CFG-3) - the one sanctioned read of the name
@@ -2632,8 +2631,8 @@ bool engine_lock_ops(saguaro::platform::LockOps& ops) {
 /// from vm.vm_page_filecache_min, SAGUARO_METAL_LEAVE_SHARE when set) - so the plan's one pool cannot promise
 /// past what the engine itself holds under.
 bool probe_metal_facts(saguaro::mem::MachineFacts& facts) {
-    strata::platform::MacHostMemory hm;
-    if (!strata::platform::mac_host_memory(hm)) return false;
+    saguaro::mem::MacHostMemory hm;
+    if (!saguaro::mem::mac_host_memory(hm)) return false;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     saguaro::mem::ArenaMem am;
@@ -2642,22 +2641,12 @@ bool probe_metal_facts(saguaro::mem::MachineFacts& facts) {
     const char* keep = std::getenv("SAGUARO_METAL_KEEP_FREE_GB");
     am.keep_gb = keep != nullptr && keep[0] != '\0' ? std::atof(keep) : -1.0;
     if (const char* e = std::getenv("SAGUARO_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);
-    {   // the file cache macOS keeps before it compresses (window.cpp's own read: a page count into a zeroed 8)
-        unsigned long long pages = 0;
-        size_t pl = sizeof pages;
-        if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) {
-            const long pgs = sysconf(_SC_PAGE_SIZE);
-            am.filecache_min = (double) pages * (double) (pgs > 0 ? pgs : 4096);
-        }
-    }
-    int wired_mib = 0;
-    size_t len = sizeof wired_mib;
-    if (sysctlbyname("iogpu.wired_limit_mb", &wired_mib, &len, nullptr, 0) != 0 || wired_mib <= 0) wired_mib = 0;
+    am.filecache_min = (double) saguaro::mem::mac_filecache_min_bytes();   // the file cache macOS keeps before it compresses (window.cpp's reader)
     saguaro::mem::MetalFacts m;
     m.pool_bytes = hm.total;
     m.os_allowance_bytes = (uint64_t) saguaro::mem::arena_keep(am);
     m.recommended_max_working_set_bytes = total_b;
-    m.wired_limit_bytes = strata::core::parse_wired_limit_mib(std::to_string(wired_mib));
+    m.wired_limit_bytes = saguaro::mem::mac_wired_limit_bytes();
     m.footprint_cap_bytes = (uint64_t) saguaro::mem::footprint_cap(am);
     facts.metal = m;
     return true;
@@ -23765,26 +23754,26 @@ vs.d_skip_usage = gs.d_skip_usage;
                 ub->regrow();
                 uregrow_limit = UINT64_MAX;
             };
-            dop.pct = [] { return static_cast<double>(strata::platform::mac_pressure_state().pct); };
+            dop.pct = [] { return static_cast<double>(saguaro::mem::mac_pressure_state().pct); };
             dop.arena_given = [] { return strata::metal_engine::window_arena_given(); };
             dop.cap_room = [] { return strata::metal_engine::window_arena_regrow_room(); };
             dop.level = [] {
-                const int l = strata::platform::mac_pressure_state().level;
+                const int l = saguaro::mem::mac_pressure_state().level;
                 return l >= 4 ? 2 : l >= 2 ? 1 : 0;
             };
             dop.idle_kv = [&uidle_kv] { return uidle_kv(nullptr); };
             dop.kv_yield = [&]() -> uint64_t {
                 int keep = -1;
                 if (!vram_reclaim || !uidle_kv(&keep)) return 0;
-                strata::platform::MacProcessMemory m0, m1;
-                (void) strata::platform::mac_process_memory(m0);
+                saguaro::mem::MacProcessMemory m0, m1;
+                (void) saguaro::mem::mac_task_memory(m0);
                 char why[192];
                 std::snprintf(why, sizeof why, "the expert arena regrows: it gave back %.2f GB and the footprint cap leaves "
                                                "%.2f GB", (double) strata::metal_engine::window_arena_given() / 1e9,
                               (double) strata::metal_engine::window_arena_regrow_room() / 1e9);
                 metal_give_why = why;
                 if (vram_reclaim(0, keep) != 0) return 0;
-                (void) strata::platform::mac_process_memory(m1);
+                (void) saguaro::mem::mac_task_memory(m1);
                 return m0.footprint > m1.footprint ? m0.footprint - m1.footprint : 0;
             };
             udrain = std::make_unique<saguaro::mem::UnifiedGiveDrain>(std::move(dop));

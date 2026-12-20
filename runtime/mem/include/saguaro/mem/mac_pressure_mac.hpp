@@ -18,8 +18,9 @@ namespace saguaro::mem {
 // One sample of macOS's memory state, read fresh (no caching: the pressure thread beats at 1 Hz,
 // and window.cpp's 0.5 s cache was a per-window decode-loop artifact, W:3325-3331). `pool_used` is
 // the caller's figure for the engine's unified-pool bytes in use now (the critical give's basis -
-// the Metal side's arena/footprint); everything else is read here. See mac_pressure.cpp for the
-// six reads and what the Mac build must check.
+// the Metal side's arena/footprint); everything else is read here, through
+// runtime/mem/platform/mac/mac_memory.hpp's samplers (MU-5: one reader per fact). See
+// mac_pressure.cpp for the six reads and what the Mac build must check.
 MacUseFigures mac_sample_pressure(uint64_t pool_used);
 
 }  // namespace saguaro::mem

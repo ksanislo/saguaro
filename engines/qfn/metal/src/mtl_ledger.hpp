@@ -28,7 +28,7 @@
 #pragma once
 
 #include "saguaro/mem/ledger.hpp"
-#include "strata/platform/mac_memory.hpp"
+#include "platform/mac/mac_memory.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -131,7 +131,7 @@ struct Record {
 using ResidentProbe = uint64_t (*)(const void* p, size_t bytes);
 inline uint64_t mincore_charged(const void* p, size_t bytes) {
 #if defined(__APPLE__)
-    (void) strata::platform::mac_region_footprint_mode();   // round 3: mincore in phys_footprint's terms (mac_memory.hpp)
+    (void) saguaro::mem::mac_region_footprint_mode();   // round 3: mincore in phys_footprint's terms (mac_memory.hpp)
     const size_t pg = (size_t) getpagesize();
     const uintptr_t a = (uintptr_t) p, a0 = a / pg * pg;
     const size_t len = (size_t) (a + bytes - a0), n = (len + pg - 1) / pg;

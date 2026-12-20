@@ -284,7 +284,7 @@ void test_real_probe() {
     check(lr::mincore_charged(p, n) == 0, "real probe: untouched pages are not the footprint's");
     std::memset(p, 7, n / 2);
     check(lr::mincore_charged(p, n) == n / 2, "real probe: the CPU-written half is");
-    check(strata::platform::mac_region_footprint_mode(), "real probe: footprint mode is on (vm.self_region_footprint)");
+    check(saguaro::mem::mac_region_footprint_mode(), "real probe: footprint mode is on (vm.self_region_footprint)");
     munmap(p, n);
 #endif
 }

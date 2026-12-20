@@ -34,7 +34,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/platform/mac_memory.hpp"   // MU-5: the macOS samplers' one copy (the window's copies deleted)
+#include "platform/mac/mac_memory.hpp"   // MU-5: the macOS samplers' one copy (the window's copies deleted)
 
 #include <algorithm>
 #include <chrono>
@@ -51,7 +51,6 @@
 #include <memory>
 #include <string>
 #include <sys/mman.h>
-#include <sys/sysctl.h>
 #include <mach/mach.h>
 #include "strata/platform/protocol_out.hpp"
 #include <thread>
@@ -1560,16 +1559,16 @@ double Window::run_ds(Cached& c) {
 
 namespace {
 Window* g_stream_window = nullptr;
-// What the process holds now, all of it (mac_memory.hpp's mac_process_memory, task_info TASK_VM_INFO): phys_footprint
+// What the process holds now, all of it (mac_memory.hpp's mac_task_memory, task_info TASK_VM_INFO): phys_footprint
 // is its anonymous + wired + compressed memory (not the clean file pages it only maps), resident_size is the RSS (those
 // pages too).  Bytes; 0 when the call fails.
 struct ProcMem {
     double footprint = 0, rss = 0;
 };
 ProcMem proc_mem() {
-    strata::platform::MacProcessMemory m;
+    saguaro::mem::MacProcessMemory m;
     ProcMem r;
-    if (strata::platform::mac_process_memory(m)) {
+    if (saguaro::mem::mac_task_memory(m)) {
         r.footprint = (double) m.footprint;
         r.rss = (double) m.resident;
     }
@@ -1585,9 +1584,7 @@ void stream_atexit() {
 // froze with an 89 GB arena and 7 GB left beside a 50 GB n-gram table read through the file cache; mac_facts.hpp);
 // SAGUARO_METAL_ARENA_GB sets it.
 bool Window::stream_arena(std::string& err) {
-    uint64_t phys = 0;
-    size_t len = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
     const double gb = 1e9;
     if (!(std::getenv("SAGUARO_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("SAGUARO_METAL_KEEP_HOST_WEIGHTS")) == "1")) {
         std::vector<void*> purged;
@@ -1602,8 +1599,8 @@ bool Window::stream_arena(std::string& err) {
     // what macOS gives now without paging anything out (arena_avail: free, purgeable, the clean file cache; not other
     // programs' inactive memory, freed only by compressing or swapping it) - mac_memory.hpp's page counts, the one sampler
     auto avail_now = [&]() -> double {
-        strata::platform::MacVmPages vp;
-        if (strata::platform::mac_vm_pages(vp)) {
+        saguaro::mem::MacVmPages vp;
+        if (saguaro::mem::mac_vm_pages(vp)) {
             const double pg = (double) vp.page;
             return saguaro::mem::arena_avail((double) vp.free * pg, (double) vp.purgeable * pg, (double) vp.inactive * pg,
                                              (double) vp.speculative * pg, (double) vp.file_backed * pg);
@@ -1618,7 +1615,7 @@ bool Window::stream_arena(std::string& err) {
         (void) mtl::ledger_route::settle();
         auto& L = strata::mem_route::ledger();
         uint64_t heap = 0, other = 0;
-        (void) strata::platform::mac_host_footprint(&heap, &other);
+        (void) saguaro::mem::mac_host_footprint(&heap, &other);
         L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", heap);
         L.set_overhead(saguaro::mem::Where::unified, 0, "host_other", other);
         uint64_t booked = 0;
@@ -1629,11 +1626,7 @@ bool Window::stream_arena(std::string& err) {
     }
     const ProcMem pm0 = proc_mem();   // everything the process holds, not only the Metal buffers (the old 67% rule missed it)
     am.proc_footprint = pm0.footprint;
-    {   // the file cache macOS keeps before it compresses anonymous memory (a 4-byte count of pages, read into a zeroed 8)
-        unsigned long long pages = 0;
-        size_t pl = sizeof pages;
-        if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) am.filecache_min = (double) pages * (double) vm_page_size;
-    }
+    am.filecache_min = (double) saguaro::mem::mac_filecache_min_bytes();   // the file cache macOS keeps before it compresses
     am.available = avail_now();
     if (s_->ss && s_->ss->ple.table && s_->ss->ple.table->mode() == strata::kernels::PleIo::Mmap)
         am.ple_mapped = (double) s_->ss->ple.table->rows() * (double) s_->ss->ple.table->row_bytes();   // the table's real bytes (192/row counted UD-Q4's 10.7 GB as 30.7)
@@ -2939,9 +2932,7 @@ int Window::prompt_chunk_planned() const {
     // same). The longer chunk's buffers (4.3 GB) come out of the arena only while a prompt runs, so it is the default on a
     // big Mac; a small one keeps 1024 (the buffers would cost it cache) - but Qwen4-35B-A3B's are half Flash-Next's:
     // 2048 (2.2 GB) on an M2 Max 32 GB, UD-Q4_K_XL: a 7.3K read 13.5 s against 22.8, 16K beside a decode 42 against 49
-    uint64_t phys = 0;
-    size_t plen = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
     const int stream_chunk = phys >= (96ull << 30) ? 4096 : (geo::kQwen4 ? 2048 : 1024);
     return std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
 }
@@ -3384,8 +3375,8 @@ namespace {
 // what macOS gives now without paging anything out: mac_memory.hpp's page counts (the one sampler) under
 // mac_facts.hpp's arena_avail.  The window's own host_statistics64 copy is deleted (MU-5).
 double mac_avail_now() {
-    strata::platform::MacVmPages vp;
-    if (!strata::platform::mac_vm_pages(vp)) return 0;
+    saguaro::mem::MacVmPages vp;
+    if (!saguaro::mem::mac_vm_pages(vp)) return 0;
     const double pg = (double) vp.page;
     return saguaro::mem::arena_avail((double) vp.free * pg, (double) vp.purgeable * pg, (double) vp.inactive * pg,
                                      (double) vp.speculative * pg, (double) vp.file_backed * pg);
@@ -3403,7 +3394,7 @@ MemPressure mem_pressure() {
     const double n = now_ms();
     if (n - t < 500) return mp;
     t = n;
-    const strata::platform::MacPressureState s = strata::platform::mac_pressure_state();
+    const saguaro::mem::MacPressureState s = saguaro::mem::mac_pressure_state();
     mp.level = s.level >= 4 ? 2 : s.level >= 2 ? 1 : 0;
     mp.pct = s.pct >= 0 ? (double) s.pct : -1;
     return mp;
@@ -3851,15 +3842,11 @@ void Window::arena_regrow(const char* when, bool trimmed) {
 
 // kv_room's and the arena's give-way rule: the RAM, SAGUARO_METAL_KEEP_FREE_GB (mac_facts.hpp: arena_keep)
 saguaro::mem::ArenaMem Window::kv_mem() const {
-    uint64_t phys = 0;
-    size_t len = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
     saguaro::mem::ArenaMem am;
     am.phys = (double) phys;
     am.working_set = (double) cx_->recommended_working_set();
-    unsigned long long pages = 0;   // (footprint_cap's file-cache floor, as stream_arena reads it)
-    size_t pl = sizeof pages;
-    if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) am.filecache_min = (double) pages * (double) vm_page_size;
+    am.filecache_min = (double) saguaro::mem::mac_filecache_min_bytes();   // (footprint_cap's file-cache floor, as stream_arena reads it)
     if (const char* e = std::getenv("SAGUARO_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
     if (const char* e = std::getenv("SAGUARO_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);
     return am;
@@ -4045,9 +4032,7 @@ uint64_t ple_auto_window_bytes() {
             if (kv.first != "per_layer_token_embd.weight") all += kv.second.bytes;
         return all;
     }
-    uint64_t phys = 0;
-    size_t len = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
     saguaro::mem::ArenaMem am;
     am.phys = (double) phys;
     am.working_set = (double) cx.recommended_working_set();
@@ -4216,12 +4201,12 @@ MemReport& mem_report_slot() {
 // disagree on by over 64 MiB is logged, named by its biggest record; the walk is ~450 regions and re-probes only the
 // records a region boundary cuts.  The summary line comes at most every 30 s, and at once when the mismatches change.
 void region_self_check(uint64_t footprint) {   // (also books the unrecorded untagged regions: host_untagged)
-    static std::vector<strata::platform::MacRegion> walk;
+    static std::vector<saguaro::mem::MacRegion> walk;
     static std::vector<mtl::ledger_route::Region> regions;
     static std::chrono::steady_clock::time_point said{};
     static std::string last;
-    strata::platform::MacRegionTotals tot;
-    if (!strata::platform::mac_untagged_regions(&walk, &tot)) return;
+    saguaro::mem::MacRegionTotals tot;
+    if (!saguaro::mem::mac_untagged_regions(&walk, &tot)) return;
     regions.clear();
     uint64_t charged = 0;
     for (const auto& w : walk) {
@@ -4260,12 +4245,12 @@ void mem_report_once() {
     (void) mtl::ledger_route::settle();
     auto& L = strata::mem_route::ledger();
     uint64_t heap = 0, other = 0;
-    (void) strata::platform::mac_host_footprint(&heap, &other);
+    (void) saguaro::mem::mac_host_footprint(&heap, &other);
     L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", heap);
     L.set_overhead(saguaro::mem::Where::unified, 0, "host_other", other);
     {
-        strata::platform::MacProcessMemory pm;
-        region_self_check(strata::platform::mac_process_memory(pm) ? pm.footprint : 0);   // (sets host_untagged)
+        saguaro::mem::MacProcessMemory pm;
+        region_self_check(saguaro::mem::mac_task_memory(pm) ? pm.footprint : 0);   // (sets host_untagged)
     }
     std::map<std::string, uint64_t> rows;
     for (const auto& v : L.table().views) {
@@ -4279,8 +4264,8 @@ void mem_report_once() {
         mem += name + "@unified:" + std::to_string(bytes);
     }
     saguaro::mem::ProcessUse use;
-    strata::platform::MacProcessMemory m;
-    if (strata::platform::mac_process_memory(m)) {
+    saguaro::mem::MacProcessMemory m;
+    if (saguaro::mem::mac_task_memory(m)) {
         use.footprint = m.footprint;
         use.footprint_valid = true;
     }
