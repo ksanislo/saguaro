@@ -70,7 +70,7 @@ void glimmer_attn_prefill(const GlmKvView* views, const float* q, float* out, co
         const int64_t row = unit / shapes.n_kv, kv = unit % shapes.n_kv;
         for (int64_t t = 0; t < chunk; ++t) {
             const int64_t p = base + t;                       // the query's absolute position
-            const int64_t k_lo = window > 0 ? (p - window + 1 > 0 ? p - window + 1 : 0) : 0;
+            const int64_t k_lo = glm_prefill_klo(p, window);
             for (int64_t r = 0; r < gqa; ++r) {
                 const int64_t h = kv * gqa + r;
                 const float* qrow = q + ((row * chunk + t) * shapes.n_heads + h) * hd;
