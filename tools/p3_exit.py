@@ -285,6 +285,9 @@ def checks_for(host: str, a) -> list:
             else:
                 add(name, timing=timing, wrap="claim",
                     notrun=(f"no --mac-scenario named - the {name} scenario ({'MU-1: the Ledger vs phys_footprint within 256 MiB at load / after a 100K conversation / after a give-way / after a drop' if name == 'mu1-reconcile' else 'MU-2: the arena-regrow scenario, DESIGN-metal-unify 4; the reference is saguaro/q1-mac-arena-fill, not merged code'}) has no tool in this tree; fix: --mac-scenario <the script on the Mac, run as `bash <script> {name}>"))
+    if getattr(a, "only", None):
+        want = {x.strip() for x in a.only.split(",") if x.strip()}
+        checks = [c for c in checks if c["name"] in want]
     return checks
 
 
