@@ -43,6 +43,7 @@ namespace glimmer::kernels {
 // The five shared linear rows live in maya::kernels since gl0-4-shared; the public names the head's
 // backends and tests call unqualified are brought into the family's namespace here, so the head's
 // code stays as the job wrote it.
+using maya::kernels::gemv_q;
 using maya::kernels::min_n_in;
 using maya::kernels::q8_1_bytes;
 using maya::kernels::q8_1_row_bytes;
