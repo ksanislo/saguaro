@@ -117,9 +117,13 @@ __global__ void mqa_merge_kernel(const double* partials, int splits, int heads, 
     const double* parts = partials + ((size_t) row * heads + h) * splits * w;
     double m = -HUGE_VAL;
     for (int j = 0; j < splits; ++j) m = std::fmax(m, parts[(size_t) j * w]);
+    float* o = out + ((size_t) row * heads + h) * dim;
+    if (m == -HUGE_VAL) {
+        for (int d = (int) threadIdx.x; d < dim; d += (int) blockDim.x) o[d] = 0.0f;
+        return;
+    }
     double l = 0.0;
     for (int j = 0; j < splits; ++j) l += parts[(size_t) j * w + 1] * std::exp(parts[(size_t) j * w] - m);
-    float* o = out + ((size_t) row * heads + h) * dim;
     for (int d = (int) threadIdx.x; d < dim; d += (int) blockDim.x) {
         double acc = 0.0;
         for (int j = 0; j < splits; ++j) acc += parts[(size_t) j * w + 2 + d] * std::exp(parts[(size_t) j * w] - m);
