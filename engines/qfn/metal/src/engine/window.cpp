@@ -21,17 +21,20 @@
 #include "platform/mac_facts.hpp"   // MU-5: the arena-budget rule, moved here from engine/arena_budget.h (runtime/mem/platform/)
 #include "ctx_check.h"   // metal-ctx-check-1311: the load-time context check's pure arithmetic
 #include "stream.h"
+#include "kv_grow.hpp"   // PERF-9 on the Mac: the K/V growth on the mem thread, its pure half
+#include "saguaro/mem/mem_worker.hpp"   // (the mem thread: MemWorker)
 #include "../../tests/coop_probe.h"
 
 #include "strata/core/compiled_geo.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/mem_route.hpp"   // MU-1: the process Ledger the mtl_rt route records into
+#include "saguaro/mem/reconcile.hpp"   // MU-1 (the P3 exit): the footprint reconcile the engine reports
 #include "strata/core/session.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/platform/mac_memory.hpp"   // MU-5: the macOS samplers' one copy (the window's copies deleted)
+#include "platform/mac/mac_memory.hpp"   // MU-5: the macOS samplers' one copy (the window's copies deleted)
 
 #include <algorithm>
 #include <chrono>
@@ -48,12 +51,15 @@
 #include <memory>
 #include <string>
 #include <sys/mman.h>
-#include <sys/sysctl.h>
 #include <mach/mach.h>
+#include "strata/platform/protocol_out.hpp"
 #include <thread>
 #include <vector>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
 
-namespace strata::gpu { uint64_t purge_device_allocations(size_t min_bytes); }   // metal/src/gpu/runtime.cpp
+namespace strata::gpu { uint64_t purge_device_allocations(size_t min_bytes, std::vector<void*>* purged = nullptr); }   // metal/src/gpu/runtime.cpp
 
 namespace strata::metal_engine {
 
@@ -249,7 +255,12 @@ public:
     uint64_t arena_grow(uint64_t room);   // the arena grows back within room (pressure_regrow_fits bounds it)
     uint64_t arena_used() const { return st_ ? st_->arena_used_bytes() : 0; }
     uint64_t unified_free() const;   // the room under the footprint cap (the unified Broker's free bytes, D-046)
-    void kv_fit(int64_t cells, bool trim = true);   // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`
+    uint64_t arena_given() const { return st_ ? st_->given_bytes() : 0; }   // MU-2: what the arena has given back
+    uint64_t regrow_room() const;    // MU-2: what a regrow may take now (the cap less the footprint and the n-gram reserve)
+    // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`; step: 0 decode, 1 prefill,
+    // -1 not a step (the /metrics facts: a step that waits on the growth is a grow stall)
+    void kv_fit(int64_t cells, bool trim = true, int step = 0);
+    void kv_pregrow(int64_t cells, int cls);   // PERF-9 on the Mac: a prompt's K/V sized before its first chunk (cls: its class)
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
@@ -603,6 +614,20 @@ private:
     int lchain_ = -1;
     bool chain_ = false;
     mtl::Buffer dout_, dprob_, posv_, dmap_;
+    // PERF-9 on the Mac (metal-unify Q7 (a)): a decoding slot's K/V growth posted to the mem thread (kv_grow.hpp).
+    // One at a time; it lands between windows (kv_fit) or is waited for by a step that needs it (a grow stall).
+    struct KvGrowJob;
+    std::unique_ptr<KvGrowJob> kvjob_;
+    double kv_copy_ms_per_gb_ = kKvCopyMsPerGbStart;
+    void kv_job_post();                    // the low-water check of the current slot (kv_fit, a decode step)
+    void kv_job_work(KvGrowJob& j);        // ON THE MEM THREAD: map the new buffers, copy the held cells
+    bool kv_job_land(bool wait);           // between windows: the delta, the swap, the old buffers freed
+    void kv_job_drop();                    // a give / trim of the slot: the growth's buffers freed unused
+public:
+    void kv_job_wrote(const void* slot, int64_t from);   // a write below the copy's start (a rewind, a restore)
+private:
+    // (last: destroyed first - it drains a posted job while cx_ still stands)
+    std::unique_ptr<saguaro::mem::MemWorker> kvworker_;
 };
 
 namespace {
@@ -1446,6 +1471,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     s_->mtp_row0 = 0;   // (alone, the drafter reads the window's rows from 0)
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
+    kv_job_wrote(s_, pos0);   // (PERF-9: a posted growth copies these cells again if they are below its snapshot)
     kv_fit(pos0 + Tn + 1);
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
@@ -1533,16 +1559,16 @@ double Window::run_ds(Cached& c) {
 
 namespace {
 Window* g_stream_window = nullptr;
-// What the process holds now, all of it (mac_memory.hpp's mac_process_memory, task_info TASK_VM_INFO): phys_footprint
+// What the process holds now, all of it (mac_memory.hpp's mac_task_memory, task_info TASK_VM_INFO): phys_footprint
 // is its anonymous + wired + compressed memory (not the clean file pages it only maps), resident_size is the RSS (those
 // pages too).  Bytes; 0 when the call fails.
 struct ProcMem {
     double footprint = 0, rss = 0;
 };
 ProcMem proc_mem() {
-    strata::platform::MacProcessMemory m;
+    saguaro::mem::MacProcessMemory m;
     ProcMem r;
-    if (strata::platform::mac_process_memory(m)) {
+    if (saguaro::mem::mac_task_memory(m)) {
         r.footprint = (double) m.footprint;
         r.rss = (double) m.resident;
     }
@@ -1558,12 +1584,14 @@ void stream_atexit() {
 // froze with an 89 GB arena and 7 GB left beside a 50 GB n-gram table read through the file cache; mac_facts.hpp);
 // SAGUARO_METAL_ARENA_GB sets it.
 bool Window::stream_arena(std::string& err) {
-    uint64_t phys = 0;
-    size_t len = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
     const double gb = 1e9;
     if (!(std::getenv("SAGUARO_METAL_KEEP_HOST_WEIGHTS") && std::string(std::getenv("SAGUARO_METAL_KEEP_HOST_WEIGHTS")) == "1")) {
-        const uint64_t g = strata::gpu::purge_device_allocations(32u << 20);
+        std::vector<void*> purged;
+        const uint64_t g = strata::gpu::purge_device_allocations(32u << 20, &purged);
+        // MU-1 (the P3 exit): a purged allocation holds no memory - its Ledger record goes (a later free of it is a
+        // no-op in the route: a pointer it no longer knows)
+        for (void* p : purged) strata::mem_route::track_free(p);
         std::fprintf(stderr, "strata metal stream: %.2f GB of the host code's device weight copies given back (unused by the "
                              "Metal window)\n", g / 1e9);
     }
@@ -1571,8 +1599,8 @@ bool Window::stream_arena(std::string& err) {
     // what macOS gives now without paging anything out (arena_avail: free, purgeable, the clean file cache; not other
     // programs' inactive memory, freed only by compressing or swapping it) - mac_memory.hpp's page counts, the one sampler
     auto avail_now = [&]() -> double {
-        strata::platform::MacVmPages vp;
-        if (strata::platform::mac_vm_pages(vp)) {
+        saguaro::mem::MacVmPages vp;
+        if (saguaro::mem::mac_vm_pages(vp)) {
             const double pg = (double) vp.page;
             return saguaro::mem::arena_avail((double) vp.free * pg, (double) vp.purgeable * pg, (double) vp.inactive * pg,
                                              (double) vp.speculative * pg, (double) vp.file_backed * pg);
@@ -1583,13 +1611,22 @@ bool Window::stream_arena(std::string& err) {
     am.phys = (double) phys;
     am.working_set = (double) cx_->recommended_working_set();
     am.allocated = used;
+    {   // MU-1 (the P3 exit): the ledger against the footprint before the arena exists - a line for the reconcile's reader
+        (void) mtl::ledger_route::settle();
+        auto& L = strata::mem_route::ledger();
+        uint64_t heap = 0, other = 0;
+        (void) saguaro::mem::mac_host_footprint(&heap, &other);
+        L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", heap);
+        L.set_overhead(saguaro::mem::Where::unified, 0, "host_other", other);
+        uint64_t booked = 0;
+        for (const auto& v : L.table().views) booked += v.backed + v.overheads;
+        std::fprintf(stderr, "strata metal stream: the ledger books %.2f GB before the arena (host heap %.2f GB, other host "
+                             "regions %.2f GB), the footprint is %.2f GB\n", booked / 1e9, heap / 1e9, other / 1e9,
+                     proc_mem().footprint / 1e9);
+    }
     const ProcMem pm0 = proc_mem();   // everything the process holds, not only the Metal buffers (the old 67% rule missed it)
     am.proc_footprint = pm0.footprint;
-    {   // the file cache macOS keeps before it compresses anonymous memory (a 4-byte count of pages, read into a zeroed 8)
-        unsigned long long pages = 0;
-        size_t pl = sizeof pages;
-        if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) am.filecache_min = (double) pages * (double) vm_page_size;
-    }
+    am.filecache_min = (double) saguaro::mem::mac_filecache_min_bytes();   // the file cache macOS keeps before it compresses
     am.available = avail_now();
     if (s_->ss && s_->ss->ple.table && s_->ss->ple.table->mode() == strata::kernels::PleIo::Mmap)
         am.ple_mapped = (double) s_->ss->ple.table->rows() * (double) s_->ss->ple.table->row_bytes();   // the table's real bytes (192/row counted UD-Q4's 10.7 GB as 30.7)
@@ -1976,6 +2013,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         g.s->mtp_row0 = g.row0;   // (the slot's drafter reads its rows from here: a batch window's group)
         Slot* was = s_;
         s_ = g.s;
+        kv_job_wrote(s_, g.pos0);
         kv_fit(g.pos0 + g.n + 1);
         s_ = was;
         flush_fold(g.s);
@@ -2707,6 +2745,7 @@ bool Window::mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_t
     const int mi = mtp_slot_of(kv);
     Slot* was = s_;
     if (mi >= 0) s_ = slots_[(size_t) mi].get();
+    kv_job_wrote(s_, cell0);
     kv_fit(std::min<int64_t>(max_cells_, cell0 + n + 1));
     mrope_sync(cell0, n);
     // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
@@ -2765,6 +2804,7 @@ bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* 
     if (mi >= 0) s_ = slots_[(size_t) mi].get();
     const int64_t row0 = s_->mtp_row0;
     const size_t r0 = (size_t) row0 * HC * N * 4;
+    kv_job_wrote(s_, p);
     kv_fit(std::min<int64_t>(max_cells_, p + a + max_steps + 2));
     mrope_sync(p, a + max_steps + 1);
     int n = 0;
@@ -2892,9 +2932,7 @@ int Window::prompt_chunk_planned() const {
     // same). The longer chunk's buffers (4.3 GB) come out of the arena only while a prompt runs, so it is the default on a
     // big Mac; a small one keeps 1024 (the buffers would cost it cache) - but Qwen4-35B-A3B's are half Flash-Next's:
     // 2048 (2.2 GB) on an M2 Max 32 GB, UD-Q4_K_XL: a 7.3K read 13.5 s against 22.8, 16K beside a decode 42 against 49
-    uint64_t phys = 0;
-    size_t plen = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
     const int stream_chunk = phys >= (96ull << 30) ? 4096 : (geo::kQwen4 ? 2048 : 1024);
     return std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
 }
@@ -2993,7 +3031,8 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     auto TN = [this](const std::string& n) -> const ModelTensor& { return this->T(n); };
     if (Tn < 1 || Tn > p.MT) { err = "metal prompt: chunk size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal prompt: the chunk runs past the context"; return false; }
-    kv_fit(pos0 + Tn + 1);
+    kv_job_wrote(s_, pos0);
+    kv_fit(pos0 + Tn + 1, true, 1);   // (a prompt chunk: the prefill class)
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
     if (s_->pend_fold > 0) {   // the last decode window's commit, still pending
         std::vector<mtl::Dispatch> fd;
@@ -3336,8 +3375,8 @@ namespace {
 // what macOS gives now without paging anything out: mac_memory.hpp's page counts (the one sampler) under
 // mac_facts.hpp's arena_avail.  The window's own host_statistics64 copy is deleted (MU-5).
 double mac_avail_now() {
-    strata::platform::MacVmPages vp;
-    if (!strata::platform::mac_vm_pages(vp)) return 0;
+    saguaro::mem::MacVmPages vp;
+    if (!saguaro::mem::mac_vm_pages(vp)) return 0;
     const double pg = (double) vp.page;
     return saguaro::mem::arena_avail((double) vp.free * pg, (double) vp.purgeable * pg, (double) vp.inactive * pg,
                                      (double) vp.speculative * pg, (double) vp.file_backed * pg);
@@ -3355,7 +3394,7 @@ MemPressure mem_pressure() {
     const double n = now_ms();
     if (n - t < 500) return mp;
     t = n;
-    const strata::platform::MacPressureState s = strata::platform::mac_pressure_state();
+    const saguaro::mem::MacPressureState s = saguaro::mem::mac_pressure_state();
     mp.level = s.level >= 4 ? 2 : s.level >= 2 ? 1 : 0;
     mp.pct = s.pct >= 0 ? (double) s.pct : -1;
     return mp;
@@ -3412,6 +3451,14 @@ uint64_t Window::unified_free() const {
     return room > 0.0 ? (uint64_t) room : 0;
 }
 
+// MU-2 (the P3 exit): the room the armed regrow judges - pressure_regrow_fits' own bound (the footprint plus the
+// n-gram table's reserve under the cap), so the drain's plan and the arena's fits lambda agree on the figure.
+uint64_t Window::regrow_room() const {
+    const saguaro::mem::ArenaMem am = kv_mem();
+    const double room = saguaro::mem::footprint_cap(am) - proc_mem().footprint - saguaro::mem::arena_ple_reserve(am);
+    return room > 0.0 ? (uint64_t) room : 0;
+}
+
 void Window::rope_fill(int64_t from, int64_t to) {
     // cos/sin [pos][32] for the first 64 dims, NEOX pairs (i, i + 32), in double as build_rope_table
     for (int64_t p = from; p < to; ++p)
@@ -3432,7 +3479,208 @@ size_t Window::kv_cell_bytes() const {
     return (s_->kq.size() + mtp) * (512 + 512 + 16 + 16 + 128) + 256 + 12 + MAXT + pb_.C + (pg_ ? pg_->MT : 0);
 }
 
+// ---- PERF-9 on the Mac: the K/V growth on the mem thread (kv_grow.hpp has the shape and the numbers) -------------
+struct Window::KvGrowJob {
+    struct Part {
+        mtl::Buffer* dst = nullptr;   // the slot's buffer the growth replaces (the serve thread's; read here, never moved)
+        const void* src = nullptr;    // its memory when the job was posted (the copy's source)
+        size_t src_bytes = 0, bytes = 0, copy = 0, unit = 0;
+        int div = 1;
+        saguaro::mem::Owner owner = saguaro::mem::Owner::kv;
+        mtl::Buffer made;             // the new buffer (made on the mem thread)
+    };
+    Slot* s = nullptr;
+    int64_t cap = 0, k0 = 0, lo = 0;   // the new capacity; the cells copied ([0, k0)); the lowest cell written since
+    std::vector<Part> parts;
+    bool shared = false;               // the RoPE table grows too (the job's capacity is the slots' largest)
+    int64_t want = 0, was = 0;
+    Part cs;
+    double rope_base = 0.0;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    double copy_ms = 0.0;
+    uint64_t copied = 0;
+};
+
+void Window::kv_job_post() {
+    if (kvjob_ || s_ == nullptr) return;
+    const int64_t lw = kv_low_water(s_->used, (double) kv_cell_bytes(), kv_copy_ms_per_gb_, MAXT);
+    const int64_t to = kv_grow_target(s_->used, s_->cap, max_cells_, lw, kKvStep);
+    if (to <= s_->cap) return;
+    if (!kvworker_)
+        kvworker_ = std::make_unique<saguaro::mem::MemWorker>([this](const saguaro::mem::Job& jb) {
+            saguaro::mem::Completion c;
+            c.kind = jb.kind;
+            c.seq = jb.seq;
+            kv_job_work(*static_cast<KvGrowJob*>(jb.ptr));
+            c.ok = true;
+            return c;
+        }, 4);
+    auto j = std::make_unique<KvGrowJob>();
+    j->s = s_;
+    j->cap = to;
+    j->k0 = std::min(s_->used, s_->cap);
+    j->lo = j->k0;
+    const size_t MB = (size_t) to / 4 + 2, kb = (size_t) j->k0 / 4 + 2;
+    auto part = [&](mtl::Buffer& b, size_t bytes, size_t copy, size_t unit, int div) {
+        KvGrowJob::Part x;
+        x.dst = &b;
+        x.src = b.ptr;
+        x.src_bytes = b.bytes;
+        x.bytes = bytes;
+        x.copy = std::min(copy, std::min(bytes, b.bytes));
+        x.unit = unit;
+        x.div = div;
+        x.owner = b.owner;
+        j->parts.push_back(x);
+    };
+    // (kv_resize's buffers, in its order: the slot's K/V, its scales, its pooled keys, its drafter's set)
+    for (auto* g : {&s_->kq, &s_->vq})
+        for (mtl::Buffer& b : *g) part(b, (size_t) to * 512, (size_t) j->k0 * 512, 512, 1);
+    for (auto* g : {&s_->ksc, &s_->vsc})
+        for (mtl::Buffer& b : *g) part(b, (size_t) to * 16, (size_t) j->k0 * 16, 16, 1);
+    for (mtl::Buffer& b : s_->pooled) part(b, MB * 512, kb * 512, 512, 4);
+    const int mi = slot_ix();
+    if (mi >= 0 && mi < (int) mkq_.size()) {
+        part(mkq_[(size_t) mi], (size_t) to * 512, (size_t) j->k0 * 512, 512, 1);
+        part(mvq_[(size_t) mi], (size_t) to * 512, (size_t) j->k0 * 512, 512, 1);
+        part(mksc_[(size_t) mi], (size_t) to * 16, (size_t) j->k0 * 16, 16, 1);
+        part(mvsc_[(size_t) mi], (size_t) to * 16, (size_t) j->k0 * 16, 16, 1);
+        part(mpooled_[(size_t) mi], MB * 512, kb * 512, 512, 4);
+    }
+    if (to > shared_cap_) {   // the RoPE rows: copied and the new ones computed there too (read-only to the kernels)
+        j->shared = true;
+        j->want = to;
+        j->was = shared_cap_;
+        j->rope_base = rope_base_;
+        j->cs.dst = &cs_;
+        j->cs.src = cs_.ptr;
+        j->cs.src_bytes = cs_.bytes;
+        j->cs.bytes = 8 * (size_t) (to + 16) * 32;
+        j->cs.copy = std::min(j->cs.bytes, std::min(cs_.bytes, 8 * (size_t) (shared_cap_ + 16) * 32));
+        j->cs.owner = cs_.owner;
+    }
+    saguaro::mem::Job jb;
+    jb.kind = saguaro::mem::JobKind::back;
+    jb.cells = to;
+    jb.ptr = j.get();
+    if (!kvworker_->post(jb)) return;   // (the queue refused: the step grows when it must - a stall, counted)
+    std::fprintf(stderr, "strata metal: the K/V%s grows to %lld cells on the mem thread (%lld cells free, the low-water mark "
+                         "%lld at %.0f ms/GB)\n", slots_.size() > 1 ? (mi == 0 ? " (slot 0)" : " (a batch slot)") : "",
+                 (long long) to, (long long) (s_->cap - s_->used), (long long) lw, kv_copy_ms_per_gb_);
+    kvjob_ = std::move(j);
+}
+
+void Window::kv_job_work(KvGrowJob& j) {   // ON THE MEM THREAD
+    const double t0 = now_ms();
+    for (KvGrowJob::Part& x : j.parts) {
+        x.made = cx_->alloc_lazy(x.bytes, x.owner);   // (mapping new memory: no quiet point - ARCH 2.3)
+        if (x.copy) std::memcpy(x.made.ptr, x.src, x.copy);
+        j.copied += x.copy;
+    }
+    if (j.shared) {
+        j.cs.made = cx_->alloc_lazy(j.cs.bytes, j.cs.owner);
+        if (j.cs.copy) std::memcpy(j.cs.made.ptr, j.cs.src, j.cs.copy);
+        float* f = j.cs.made.as<float>();
+        for (int64_t p = j.was + 16; p < j.want + 16; ++p)   // (rope_fill's rows, into the new table)
+            for (int i = 0; i < 32; ++i) {
+                const double th = (double) p * std::pow(j.rope_base, -2.0 * i / 64.0);
+                f[(p * 32 + i) * 2] = (float) std::cos(th);
+                f[(p * 32 + i) * 2 + 1] = (float) std::sin(th);
+            }
+    }
+    j.copy_ms = now_ms() - t0;
+    {
+        std::lock_guard<std::mutex> lk(j.mu);
+        j.done = true;
+    }
+    j.cv.notify_all();
+}
+
+void Window::kv_job_wrote(const void* slot, int64_t from) {
+    if (kvjob_ && kvjob_->s == slot && from < kvjob_->lo) kvjob_->lo = std::max<int64_t>(from, 0);
+}
+
+bool Window::kv_job_land(bool wait) {
+    if (!kvjob_) return false;
+    KvGrowJob& j = *kvjob_;
+    {
+        std::unique_lock<std::mutex> lk(j.mu);
+        if (!j.done) {
+            if (!wait) return false;
+            j.cv.wait(lk, [&] { return j.done; });
+        }
+    }
+    const double t0 = now_ms();
+    Slot* was = s_;
+    s_ = j.s;
+    // the delta: every cell written since the copy's snapshot - from the lowest such cell (or the snapshot's end) to
+    // what the slot holds now; the cells past `used` are a window's draft rows, written again before they are read
+    const int64_t from = std::min(j.lo, j.k0), upto = std::min(s_->used, j.cap);
+    uint64_t delta = 0;
+    for (KvGrowJob::Part& x : j.parts) {
+        const KvSpan d = kv_delta_bytes(from, upto, x.unit, x.div, x.dst->bytes, x.made.bytes);
+        if (d.end > d.begin) {
+            std::memcpy(x.made.as<uint8_t>() + d.begin, x.dst->as<uint8_t>() + d.begin, d.end - d.begin);
+            delta += d.end - d.begin;
+        }
+        cx_->free_lazy(*x.dst);
+        *x.dst = x.made;
+    }
+    s_->cap = j.cap;
+    if (j.shared && j.want > shared_cap_) {   // the shared tables at the new largest capacity (kv_resize's tail)
+        cx_->free_lazy(cs_);
+        cs_ = j.cs.made;
+        j.cs.made = mtl::Buffer{};
+        auto re = [&](mtl::Buffer& b, size_t bytes, size_t copy) {
+            mtl::Buffer n = cx_->alloc_lazy(bytes, b.owner);
+            if (copy) std::memcpy(n.ptr, b.ptr, std::min(copy, std::min(bytes, b.bytes)));
+            cx_->free_lazy(b);
+            b = n;
+        };
+        const size_t SB = (size_t) j.want / 4 + 2;
+        re(mrope_, 12 * (size_t) (j.want + 16), 12 * (size_t) (std::min(shared_cap_, j.want) + 16));   // (3 MB at 262K)
+        re(scores_, 4 * (size_t) MAXT * SB, 0);   // (scratch: mapped, nothing touched)
+        if (pb_.C > 0) re(pb_.scores, 4 * (size_t) pb_.C * SB, 0);
+        if (pg_) re(pg_->scores, 4 * (size_t) pg_->MT * SB, 0);
+        shared_cap_ = j.want;
+        bcache_.clear();
+    } else if (j.cs.made.handle != nullptr) {
+        cx_->free_lazy(j.cs.made);   // (a synchronous growth of another slot took the tables past it meanwhile)
+    }
+    kv_copy_ms_per_gb_ = kv_copy_cost_update(kv_copy_ms_per_gb_, j.copy_ms, (double) j.copied / 1e9);
+    const int mi = slot_ix();
+    std::fprintf(stderr, "strata metal: the K/V%s grew to %lld cells (%.2f GB with the tables) on the mem thread: copied "
+                         "%.2f GB in %.0f ms there, landed in %.1f ms (%.1f MB written meanwhile)%s\n",
+                 slots_.size() > 1 ? (mi == 0 ? " (slot 0)" : " (a batch slot)") : "", (long long) j.cap,
+                 (double) j.cap * kv_cell_bytes() / 1e9, (double) j.copied / 1e9, j.copy_ms, now_ms() - t0, delta / 1e6,
+                 wait ? " - the step waited for it" : "");
+    s_ = was;
+    kvjob_.reset();
+    return true;
+}
+
+void Window::kv_job_drop() {
+    if (!kvjob_) return;
+    KvGrowJob& j = *kvjob_;
+    {
+        std::unique_lock<std::mutex> lk(j.mu);
+        j.cv.wait(lk, [&] { return j.done; });
+    }
+    for (KvGrowJob::Part& x : j.parts)
+        if (x.made.handle != nullptr) cx_->free_lazy(x.made);
+    if (j.cs.made.handle != nullptr) cx_->free_lazy(j.cs.made);
+    kvjob_.reset();
+}
+
 void Window::kv_resize(int64_t cap) {
+    // a synchronous resize after a posted growth: the slot's own shrink or give drops it unused; anything else (a
+    // growth past it, another slot's resize - the shared tables) lands it first, so the two never interleave
+    if (kvjob_) {
+        if (kvjob_->s == s_ && cap < kvjob_->cap) kv_job_drop();
+        else (void) kv_job_land(true);
+    }
     const double t0 = now_ms();
     const int64_t old = s_->cap, keep = std::min<int64_t>(s_->used, std::min(old, cap));
     auto re = [&](mtl::Buffer& b, size_t bytes, size_t copy) {
@@ -3479,7 +3727,49 @@ void Window::kv_resize(int64_t cap) {
                  (long long) cap, (double) cap * kv_cell_bytes() / 1e9, now_ms() - t0);
 }
 
-void Window::kv_fit(int64_t cells, bool trim) {
+// The Metal engine's step facts (the P3 exit: /metrics' saguaro_step_host_seconds_decode / _prefill and
+// saguaro_grow_stall_total were absent on the Mac).  The runtime's own host work at a Metal step is kv_fit - the
+// growth check, the K/V's growth when the step outruns its capacity (kv_resize: new lazy buffers, the copy, the
+// arena giving way), the trim and the arena's regrow - bracketed here per class (ARCH 2.4: the model's time stays
+// out); a step that had to grow its K/V waited for it - nothing pre-grows on the Mac - and counts as a grow stall.
+namespace {
+std::atomic<uint64_t> g_step_ns[2] = {{0}, {0}};
+std::atomic<uint64_t> g_grow_stalls{0};
+}  // namespace
+
+// PERF-9 on the Mac (the P3 exit's g3-metrics: "growth is backed ahead of need, off the step"): a prompt's K/V is
+// sized for the whole prompt before its first chunk (prompt_run_rows - the admission, before any step of the read),
+// so no chunk grows.  A decoding slot's growth is counted honestly: a step that waits on its K/V's growth is a grow
+// stall (kv_fit), whatever thread or point the wait sits at.  `used` stays (what the K/V holds, not what it may).
+void Window::kv_pregrow(int64_t cells, int cls) {
+    cells = std::min<int64_t>(max_cells_, cells);
+    if (cells <= s_->cap) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    kv_resize(std::min<int64_t>(max_cells_, (cells + kKvStep - 1) / kKvStep * kKvStep));
+    g_step_ns[cls == 1 ? 1 : 0].fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
+}
+
+void Window::kv_fit(int64_t cells, bool trim, int step) {
+    const auto t_fit = std::chrono::steady_clock::now();
+    struct Bracket {
+        int step;
+        std::chrono::steady_clock::time_point t0;
+        ~Bracket() {
+            if (step < 0 || step > 1) return;
+            g_step_ns[step].fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
+        }
+    } bracket{step, t_fit};
+    if (kvjob_) {   // a posted growth: landed now if it finished (between windows - no wait), waited for if this step needs it
+        const KvStepGrow g = kvjob_->s == s_ ? kv_step_grow(cells, s_->cap, kvjob_->cap, [&] {
+            std::lock_guard<std::mutex> lk(kvjob_->mu);
+            return kvjob_->done;
+        }()) : KvStepGrow::fits;
+        if (g == KvStepGrow::wait_landing && step >= 0) g_grow_stalls.fetch_add(1, std::memory_order_relaxed);
+        (void) kv_job_land(g == KvStepGrow::wait_landing);
+    }
+    if (step >= 0 && cells > s_->cap) g_grow_stalls.fetch_add(1, std::memory_order_relaxed);   // (grows itself: a stall)
     bool shrank = false;
     if (trim && s_->shrink_to >= 0) {   // kv_room's trim, now that the host has parked the conversation it replaced
         const int64_t to = std::min<int64_t>(max_cells_, (std::max(s_->shrink_to, cells) + kKvStep - 1) / kKvStep * kKvStep);
@@ -3492,6 +3782,7 @@ void Window::kv_fit(int64_t cells, bool trim) {
     if (cells > s_->cap) kv_resize(std::min<int64_t>(max_cells_, (cells + kKvStep - 1) / kKvStep * kKvStep));
     s_->used = std::max(s_->used, cells);
     if (shrank) arena_regrow("the K/V shrank", true);
+    if (step == 0) kv_job_post();   // a decoding slot under its low-water mark: its growth goes to the mem thread
 }
 
 // 1.3.11 (Ken 12-13: "the engine should give way for KV when needed, speeds can reduce from more offloading to ram or
@@ -3551,15 +3842,11 @@ void Window::arena_regrow(const char* when, bool trimmed) {
 
 // kv_room's and the arena's give-way rule: the RAM, SAGUARO_METAL_KEEP_FREE_GB (mac_facts.hpp: arena_keep)
 saguaro::mem::ArenaMem Window::kv_mem() const {
-    uint64_t phys = 0;
-    size_t len = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
     saguaro::mem::ArenaMem am;
     am.phys = (double) phys;
     am.working_set = (double) cx_->recommended_working_set();
-    unsigned long long pages = 0;   // (footprint_cap's file-cache floor, as stream_arena reads it)
-    size_t pl = sizeof pages;
-    if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) am.filecache_min = (double) pages * (double) vm_page_size;
+    am.filecache_min = (double) saguaro::mem::mac_filecache_min_bytes();   // (footprint_cap's file-cache floor, as stream_arena reads it)
     if (const char* e = std::getenv("SAGUARO_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
     if (const char* e = std::getenv("SAGUARO_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);
     return am;
@@ -3745,9 +4032,7 @@ uint64_t ple_auto_window_bytes() {
             if (kv.first != "per_layer_token_embd.weight") all += kv.second.bytes;
         return all;
     }
-    uint64_t phys = 0;
-    size_t len = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    const uint64_t phys = saguaro::mem::mac_phys_bytes();
     saguaro::mem::ArenaMem am;
     am.phys = (double) phys;
     am.working_set = (double) cx.recommended_working_set();
@@ -3842,7 +4127,8 @@ void window_kv_reserve(const strata::core::QsaState* st, int64_t cells) {
     const auto* x = g_the_window->slot_of_kv(st);
     if (x == nullptr) return;
     Window::Use u(*g_the_window, x->ss);
-    g_the_window->kv_fit(cells, false);   // (no trim: a save checks it too)
+    g_the_window->kv_job_wrote(x, 0);          // (a restore writes every cell: a posted growth copies them again)
+    g_the_window->kv_fit(cells, false, -1);   // (no trim: a save checks it too; a restore, not a step)
 }
 // 1.3.11: an idle conversation's K/V gives way (generate.cpp's vram_reclaim on Metal); `ss` null: the solo session's slot
 bool window_kv_short(const strata::core::SessionState* ss, int64_t want, std::string& why) {
@@ -3883,6 +4169,159 @@ uint64_t window_unified_used() {
 uint64_t window_unified_free() {
     if (g_the_window == nullptr || !g_the_window->ready()) return 0;
     return g_the_window->unified_free();
+}
+// The P3 exit's /metrics facts: the step classes' host seconds and the grow stalls (kv_fit's bracket)
+void window_step_facts(double* decode_s, double* prefill_s, uint64_t* stalls) {
+    if (decode_s) *decode_s = (double) g_step_ns[0].load(std::memory_order_relaxed) / 1e9;
+    if (prefill_s) *prefill_s = (double) g_step_ns[1].load(std::memory_order_relaxed) / 1e9;
+    if (stalls) *stalls = g_grow_stalls.load(std::memory_order_relaxed);
+}
+// MU-1 (the P3 exit): the ledger reconciled against phys_footprint - on the reporter thread, never the serve thread.
+// The first cut ran it at the park tick: the resident records' mincore (the weights map and the arena, ~35 GB) and
+// the heap's region walk cost the serve loop ~20 ms a decode window (31.6 tok/s against the base's 46 - the live
+// acceptance of c0cdd93fd).  The reporter refreshes every 2 s on its own thread (settle and the walk are read-only:
+// a record's free takes the route's mutex before its munmap, so settle never probes freed memory); the park tick
+// prints the newest.  `mem`: the INFO mem= value (owner@unified:bytes, the overheads beside the owners), `gap`: the
+// footprint less the ledger, `line`: the Reconciler's log line when the gap is past its bound (empty otherwise).
+namespace {
+struct MemReport {
+    std::mutex mu;
+    std::string mem, line;
+    int64_t gap = 0;
+    bool have = false;
+    double ms = 0.0;
+    uint64_t seq = 0;   // the reports made so far (the park tick prints each new one)
+};
+MemReport& mem_report_slot() {
+    static MemReport* r = new MemReport;   // (leaked: the detached reporter may outlive every static's destructor)
+    return *r;
+}
+// MU-1 round 3: the region self-check - the kernel's untagged regions (the arena, the lazy K/V and the drafter's, the
+// prompt region) against the resident records in each, on the reporter thread after the settle.  A region the two
+// disagree on by over 64 MiB is logged, named by its biggest record; the walk is ~450 regions and re-probes only the
+// records a region boundary cuts.  The summary line comes at most every 30 s, and at once when the mismatches change.
+void region_self_check(uint64_t footprint) {   // (also books the unrecorded untagged regions: host_untagged)
+    static std::vector<saguaro::mem::MacRegion> walk;
+    static std::vector<mtl::ledger_route::Region> regions;
+    static std::chrono::steady_clock::time_point said{};
+    static std::string last;
+    saguaro::mem::MacRegionTotals tot;
+    if (!saguaro::mem::mac_untagged_regions(&walk, &tot)) return;
+    regions.clear();
+    uint64_t charged = 0;
+    for (const auto& w : walk) {
+        regions.push_back(mtl::ledger_route::Region{w.lo, w.hi, w.charged, w.resident});
+        charged += w.charged;
+    }
+    uint64_t unrecorded = 0;
+    const auto bad = mtl::ledger_route::check_regions(regions, 64ull << 20, &saguaro::mem::owner_name, &unrecorded);
+    strata::mem_route::ledger().set_overhead(saguaro::mem::Where::unified, 0, "host_untagged", unrecorded);
+    std::string key;
+    for (const auto& m : bad) key += m.biggest + ";";
+    const auto now = std::chrono::steady_clock::now();
+    if (key == last && now - said < std::chrono::seconds(30)) return;
+    said = now;
+    last = key;
+    uint64_t res = 0, com = 0;
+    mtl::ledger_route::booked_split(&res, &com);
+    const double Mi = 1048576.0;
+    std::fprintf(stderr, "mem.region_check{untagged_regions=%zu,charged_mib=%.0f,mismatches=%zu,kernel_untagged_mib=%.0f,"
+                         "kernel_malloc_mib=%.0f,kernel_gpu_mapped_mib=%.0f,kernel_other_mib=%.0f,footprint_mib=%.0f,"
+                         "booked_resident_mib=%.0f,booked_committed_mib=%.0f}\n",
+                 regions.size(), charged / Mi, bad.size(), tot.untagged / Mi, tot.malloc / Mi, tot.gpu / Mi, tot.other / Mi,
+                 footprint / Mi, res / Mi, com / Mi);
+    int n = 0;
+    for (const auto& m : bad) {
+        if (++n > 8) break;
+        std::fprintf(stderr, "mem.region_mismatch{range=0x%lx-0x%lx,charged_mib=%.0f,resident_mib=%.0f,booked_mib=%.0f,"
+                             "records=%d,biggest=%s}\n",
+                     (unsigned long) m.region.lo, (unsigned long) m.region.hi, m.region.charged / 1048576.0,
+                     m.region.resident / 1048576.0, m.booked / 1048576.0, m.records, m.biggest.c_str());
+    }
+}
+
+void mem_report_once() {
+    const auto t0 = std::chrono::steady_clock::now();
+    (void) mtl::ledger_route::settle();
+    auto& L = strata::mem_route::ledger();
+    uint64_t heap = 0, other = 0;
+    (void) saguaro::mem::mac_host_footprint(&heap, &other);
+    L.set_overhead(saguaro::mem::Where::unified, 0, "host_heap", heap);
+    L.set_overhead(saguaro::mem::Where::unified, 0, "host_other", other);
+    {
+        saguaro::mem::MacProcessMemory pm;
+        region_self_check(saguaro::mem::mac_task_memory(pm) ? pm.footprint : 0);   // (sets host_untagged)
+    }
+    std::map<std::string, uint64_t> rows;
+    for (const auto& v : L.table().views) {
+        for (const auto& o : v.owners)
+            if (o.conv == saguaro::mem::kNoConv) rows[saguaro::mem::owner_name(o.owner)] += o.current;
+        for (const auto& [name, bytes] : v.overhead_rows) rows[name] += bytes;
+    }
+    std::string mem;
+    for (const auto& [name, bytes] : rows) {
+        if (!mem.empty()) mem += ",";
+        mem += name + "@unified:" + std::to_string(bytes);
+    }
+    saguaro::mem::ProcessUse use;
+    saguaro::mem::MacProcessMemory m;
+    if (saguaro::mem::mac_task_memory(m)) {
+        use.footprint = m.footprint;
+        use.footprint_valid = true;
+    }
+    const saguaro::mem::Reconciler rec(L);
+    const saguaro::mem::ReconcileResult r = rec.reconcile(use);
+    MemReport& out = mem_report_slot();
+    std::lock_guard<std::mutex> lk(out.mu);
+    out.mem = mem;
+    out.gap = r.footprint_gap;
+    out.line = r.footprint_over_bound ? r.log_line : std::string();
+    out.have = r.footprint_checked;
+    out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++out.seq;
+    // the report goes out from here, not at the serve loop's park tick: a 100K prompt read has no park tick for
+    // minutes, and /metrics' gap then stood still at its pre-read value (round 3's live run: 35 samples, one figure).
+    // An INFO after READY is the engine's fact whatever the thread (protocol_write: one write, the line whole).
+    if (r.footprint_checked)
+        strata::platform::protocol_printf("INFO mem=%s saguaro_reconcile_footprint_gap_bytes=%lld\n", mem.c_str(),
+                                          (long long) r.footprint_gap);
+    else
+        strata::platform::protocol_printf("INFO mem=%s\n", mem.c_str());
+}
+}  // namespace
+bool window_mem_report(std::string& mem, int64_t* gap, std::string& line, uint64_t* seq) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    static std::once_flag started;
+    std::call_once(started, [] {
+        std::thread([] {
+            for (;;) {
+                mem_report_once();
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
+        }).detach();
+    });
+    MemReport& r = mem_report_slot();
+    std::lock_guard<std::mutex> lk(r.mu);
+    if (!r.have) return false;
+    mem = r.mem;
+    if (gap) *gap = r.gap;
+    if (seq) *seq = r.seq;
+    line = r.line;
+    if (!line.empty()) {
+        char b[64];
+        std::snprintf(b, sizeof b, " (the report took %.0f ms)", r.ms);
+        line += b;
+    }
+    return true;
+}
+// MU-2 (the P3 exit): the armed regrow's figures - the arena's given bytes and the room a regrow may take now
+uint64_t window_arena_given() {
+    if (g_the_window == nullptr || !g_the_window->ready()) return 0;
+    return g_the_window->arena_given();
+}
+uint64_t window_arena_regrow_room() {
+    if (g_the_window == nullptr || !g_the_window->ready()) return 0;
+    return g_the_window->regrow_room();
 }
 bool window_checkpoint_sizes(std::array<uint64_t, 5>& sizes) {
     if (g_the_window == nullptr || !g_the_window->ready()) return false;
@@ -3984,6 +4423,7 @@ bool prompt_run(const strata::core::SessionState* ss, const int64_t* tokens, int
 bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
                      const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
     if (g_window == nullptr) { err = "metal prompt: the decode window is not up yet"; return false; }
+    g_window->kv_pregrow(pos0 + n + 1, 1);   // PERF-9: the whole prompt's K/V before its first chunk (no chunk grows)
     static const bool windows = std::getenv("SAGUARO_METAL_PROMPT") && std::string(std::getenv("SAGUARO_METAL_PROMPT")) == "window";
     static const int64_t min_rows = std::getenv("SAGUARO_METAL_PROMPT_MIN") ? std::atoll(std::getenv("SAGUARO_METAL_PROMPT_MIN")) : 32;
     if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);

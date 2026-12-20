@@ -348,17 +348,17 @@ target_link_libraries(maya_mem_planner INTERFACE maya_warnings)
 # ---- saguaro_mem_mac_pressure ------------------------------------------------
 # 1.4 P3 item 19 / MU-3 (ref/DESIGN-metal-unify.md 4's "macOS pressure", 6's MU-3 row; ref/SPEC-saguaro.md
 # MEM-9, MEM-14): PressureMonitor's Mac sampler - the thin adapter
-# (runtime/mem/platform/mac/mac_pressure.cpp), and nothing but the Apple API calls
+# (runtime/mem/platform/mac/mac_pressure.cpp), which maps macOS's figures
 # (kern.memorystatus_vm_pressure_level, kern.memorystatus_level, hw.memsize, task_vm_info.phys_footprint,
-# iogpu.wired_limit_mb, vm.swapusage).  Every decision is the pure header (saguaro/mem/mac_pressure.hpp),
-# driven on Linux by mac_pressure_test's recorded Mac-like samples; the adapter is macOS-only, so the
-# target exists only under APPLE - the Linux build never compiles it and the Mac build verifies it
-# (REPORT-mu-3-mac-pressure.md lists the checks).  MU-5's mac_facts.hpp is not merged into this base,
-# so the sampler's inputs stay plain (MU-5 deduplicates this copy with mac_memory.hpp later).
+# iogpu.wired_limit_mb, vm.swapusage) to MacUseFigures; the reads themselves are
+# runtime/mem/platform/mac/mac_memory.hpp's (MU-5: one sampler per fact, the Metal engine's too).  Every
+# decision is the pure header (saguaro/mem/mac_pressure.hpp), driven on Linux by mac_pressure_test's
+# recorded Mac-like samples; the adapter is macOS-only, so the target exists only under APPLE - the Linux
+# build never compiles it and the Mac build verifies it (REPORT-mu-3-mac-pressure.md lists the checks).
 if(APPLE)
   add_library(saguaro_mem_mac_pressure STATIC runtime/mem/platform/mac/mac_pressure.cpp)
   target_include_directories(saguaro_mem_mac_pressure PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include)
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem)
   target_link_libraries(saguaro_mem_mac_pressure PUBLIC maya_warnings)
 endif()
 
@@ -378,6 +378,8 @@ add_library(saguaro_platform_lock STATIC runtime/platform/src/lock.cpp)
 target_include_directories(saguaro_platform_lock PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform/include
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include)
+# (MU-5: lock.cpp's macOS arm reads the wired limit through runtime/mem/platform/mac/mac_memory.hpp)
+target_include_directories(saguaro_platform_lock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem)
 target_link_libraries(saguaro_platform_lock PUBLIC maya_warnings)
 
 # ---- saguaro_conv_claims --------------------------------------------------
@@ -517,9 +519,15 @@ if(MAYA_BUILD_TESTS)
   # a fake context drives the route (alloc -> a Ledger entry with the owner and the bytes, free -> the entry
   # gone) on CPU (engines/qfn/metal/tests/mtl_ledger_test.cpp; no GPU, no Metal, no macOS)
   add_executable(mtl_ledger_test engines/qfn/metal/tests/mtl_ledger_test.cpp)
-  target_include_directories(mtl_ledger_test PRIVATE engines/qfn/metal/src runtime/mem/include)
+  target_include_directories(mtl_ledger_test PRIVATE engines/qfn/metal/src runtime/mem/include runtime/mem engines/qfn/include)
   target_link_libraries(mtl_ledger_test PRIVATE maya_warnings)
   add_test(NAME mtl_ledger_test COMMAND mtl_ledger_test)
+  # PERF-9 on the Mac (metal-unify Q7 (a), the P3 exit's g3-metrics): the Metal K/V growth's pure half - the
+  # low-water mark, the growth target, the step's decision and the stall rule (engines/qfn/metal/src/engine/kv_grow.hpp)
+  add_executable(kv_grow_test engines/qfn/metal/tests/kv_grow_test.cpp)
+  target_include_directories(kv_grow_test PRIVATE engines/qfn/metal/src)
+  target_link_libraries(kv_grow_test PRIVATE maya_warnings)
+  add_test(NAME kv_grow_test COMMAND kv_grow_test)
   # p3-memory-modes (1.4 P3 item 8; MEM-11, ARCH 5.7 "Host locking per OS", D-020): the platform
   # lock library's CPU test - lock success, the partial-lock stop's numbers and fix (the plan's fake
   # seams: a fake /proc/self/status file and a fake rlimit reader), the ROCm VmPin rule (a lock
@@ -541,7 +549,7 @@ if(MAYA_BUILD_TESTS)
   # the reconcile's math, the leak detector and the platform parsers on CPU against a fake backend
   # (runtime/mem/tests/reconcile_test.cpp + runtime/mem/src/platform_use.cpp; no GPU, no CUDA)
   add_executable(mem_reconcile_test runtime/mem/tests/reconcile_test.cpp runtime/mem/src/platform_use.cpp)
-  target_include_directories(mem_reconcile_test PRIVATE runtime/mem/include)
+  target_include_directories(mem_reconcile_test PRIVATE runtime/mem/include runtime/mem)   # (MU-5: platform/mac/mac_memory.hpp)
   target_link_libraries(mem_reconcile_test PRIVATE maya_warnings)
   add_test(NAME mem_reconcile_test COMMAND mem_reconcile_test)
   # mu-5-mac-facts (1.4 P3 item 17; DESIGN-metal-unify MU-5): the Mac arena-budget arithmetic - keep-free, the

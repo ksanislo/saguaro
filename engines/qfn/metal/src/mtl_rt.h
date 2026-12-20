@@ -10,6 +10,7 @@
 // the Ledger's (saguaro/mem), so a Buffer carries its owner and the free un-records it.
 #include "mtl_ledger.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -89,7 +90,7 @@ public:
     bool supports_metal4() const;
     uint64_t recommended_working_set() const;
     uint64_t max_buffer_length() const;
-    uint64_t allocated() const { return allocated_; }   // bytes of alloc() + wrap() buffers so far
+    uint64_t allocated() const { return allocated_.load(); }   // bytes of alloc() + wrap() buffers so far
 
     // Compiles a library from MSL source files (paths), prepended by `prelude` (defines) and, if include_ggml,
     // ggml-common.h with GGML_COMMON_DECL_METAL/IMPL_METAL.  Returns a library id (index); aborts with the
@@ -147,7 +148,7 @@ public:
 private:
     struct Impl;
     Impl* impl_;
-    uint64_t allocated_ = 0;
+    std::atomic<uint64_t> allocated_{0};   // (atomic: the window's mem thread maps a K/V growth's buffers)
 };
 
 double now_s();                                  // monotonic wall clock (seconds)

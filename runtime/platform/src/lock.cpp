@@ -26,8 +26,7 @@
 #endif
 
 #if defined(__APPLE__)
-#include <sys/sysctl.h>
-#include <sys/types.h>
+#include "platform/mac/mac_memory.hpp"   // MU-5: the one iogpu.wired_limit_mb reader (runtime/mem's Mac platform layer)
 #endif
 
 #if defined(_WIN32)
@@ -96,12 +95,10 @@ PinFigures read_pin_figures(const std::string& status_path) {
     }
 #elif defined(__APPLE__)
     // iogpu.wired_limit_mb (CTX-3a): the raised wired limit, 0 = not raised (the term does not
-    // bind) - the same read the plan's Metal facts make (generate.cpp's probe_metal_facts).
-    int wired_mib = 0;
-    size_t len = sizeof wired_mib;
-    if (sysctlbyname("iogpu.wired_limit_mb", &wired_mib, &len, nullptr, 0) == 0 && wired_mib > 0) {
+    // bind) - the same reader the plan's Metal facts use (generate.cpp's probe_metal_facts).
+    if (const uint64_t wired = saguaro::mem::mac_wired_limit_bytes(); wired > 0) {
         f.known = true;
-        f.wired_limit_bytes = (uint64_t) wired_mib * 1024ull * 1024ull;
+        f.wired_limit_bytes = wired;
     }
 #else
     f.known = false;   // a platform with no reader: the check fails safe (unknown is 0, never a vouch)

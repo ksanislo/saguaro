@@ -9,7 +9,7 @@
 
 #include "strata/core/conversation_memory.hpp"   // strata::core::memory_source_name (ram_note)
 #include "strata/core/progress.hpp"              // strata::core::Progress, progress(), progress_now_ms() (stage_text)
-#include "strata/platform/mac_memory.hpp"        // strata::platform::mac_process_memory / mac_host_memory (the __APPLE__ arms)
+#include "platform/mac/mac_memory.hpp"        // saguaro::mem::mac_process_memory / mac_host_memory (the __APPLE__ arms)
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -77,12 +77,12 @@ MemSample mem_sample() {
     m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
 #if defined(__APPLE__)
     // no /proc: the task's VM info (resident, and its compressed/swapped pages as "swap"), rusage, host VM counters
-    if (strata::platform::MacProcessMemory pm; strata::platform::mac_process_memory(pm)) {
+    if (saguaro::mem::MacProcessMemory pm; saguaro::mem::mac_process_memory(pm)) {
         m.faults = pm.major_faults;
         m.rss_mib = pm.resident >> 20;
         m.commit_mib = pm.compressed >> 20;
     }
-    if (strata::platform::MacHostMemory hm; strata::platform::mac_host_memory(hm)) m.avail_mib = hm.available >> 20;
+    if (saguaro::mem::MacHostMemory hm; saguaro::mem::mac_host_memory(hm)) m.avail_mib = hm.available >> 20;
 #endif
 #endif
     return m;
@@ -124,8 +124,8 @@ uint64_t file_tier_activity() {
     return total;
 #elif defined(__APPLE__)
     // major faults (the mapped model) and block reads (the Metal expert stream's preads that reach the SSD)
-    strata::platform::MacProcessMemory pm;
-    if (!strata::platform::mac_process_memory(pm)) return 0;
+    saguaro::mem::MacProcessMemory pm;
+    if (!saguaro::mem::mac_process_memory(pm)) return 0;
     return pm.major_faults + pm.reads;
 #else
     return 0;

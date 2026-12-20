@@ -69,11 +69,17 @@ struct MacUseFigures {
 inline constexpr uint64_t kMacPressureWarnGiveBytes = 1500000000ull;  // 1.5 GB: a warn gives this
 inline constexpr uint64_t kMacPressureHoldMs = 10000;                 // 10 s normal before the regrow looks
 inline constexpr uint64_t kMacPressureSameLevelMs = 2000;             // at most one give per 2 s at one level
+// How long macOS's level may lag its own count after a give (the M2 Max: the warn stayed ~2 s after the share rose).
+// A warn that outlasts it is macOS insisting, not lagging (the live speed bisection of 12-20: after one 1.5 GB give
+// the share rose, the counted rule went quiet, and macOS held its warn for minutes - no more gives, no CLEAR, the
+// arena 1.5 GB short for good and decode 43 tok/s against 46.7 at the full arena).
+inline constexpr uint64_t kMacPressureLagMs = 6000;
 
 struct MacPressureConfig {
     uint64_t warn_give = kMacPressureWarnGiveBytes;
     uint64_t hold_ms = kMacPressureHoldMs;
     uint64_t same_level_ms = kMacPressureSameLevelMs;
+    uint64_t lag_ms = kMacPressureLagMs;
 };
 
 // ---- the decisions (the table, pure) ------------------------------------------------------------------
@@ -84,6 +90,9 @@ struct MacPressureConfig {
 struct MacPressureStep {
     uint64_t give = 0;
     uint64_t grow = 0;
+    bool insist = false;   // a give for a warn that outlasted cfg.lag_ms since the last give: the drain's gate 1 lets it run
+    bool clear = false;    // the CLEAR: normal for the hold with bytes given (`grow`: its hysteresis room, 0: none -
+                           // the regrow is then bound by the cap and macOS's keep alone, pressure_regrow_fits)
 };
 
 // `level` / `was`: 0 normal, 1 warn, 2 critical (was: the level last acted on); `since_ms`: since
@@ -96,7 +105,8 @@ struct MacPressureStep {
 //         at one level - and a warn that lasts gives again only when the last give-back did NOT
 //         raise the share (macOS's level lags its own count by seconds: the M2 Max 32 GB's give-back
 //         took the share to 23-24% at once, the warn stayed 2 s more, and a second give was for
-//         nothing - window.cpp:3344-3351);
+//         nothing - window.cpp:3344-3351) - but only within cfg.lag_ms of that give: a warn that
+//         lasts longer gives again, marked insist (the drain's gate 1 does not veto it);
 //   grow  normal (was back to 0) for over cfg.hold_ms with bytes given and a warn floor recorded:
 //         what keeps the share a cfg.warn_give step above the floor - nothing while the load that
 //         brought the warn lasts (the timer-only grow-back's warn storms, window.cpp:3347-3351).
@@ -106,13 +116,22 @@ inline MacPressureStep mac_pressure_step(int level, int was, double since_ms, ui
     MacPressureStep s;
     if (level > 0) {
         const bool again = was == level && since_ms < static_cast<double>(cfg.same_level_ms);
-        const bool counted = was == 1 && level == 1 && pct > pct_gave;
-        if (!again && !counted) s.give = level == 2 ? pool_used / 2 : cfg.warn_give;
+        const bool lasted = was == level && since_ms >= static_cast<double>(cfg.lag_ms);
+        const bool counted = was == 1 && level == 1 && pct > pct_gave && !lasted;
+        if (!again && !counted) {
+            s.give = level == 2 ? pool_used / 2 : cfg.warn_give;
+            s.insist = lasted;
+        }
         return s;
     }
     if (was != 0 || given == 0 || floor_pct < 0 || pct < 0) return s;
     if (since_ms <= static_cast<double>(cfg.hold_ms)) return s;
     const double room = (pct - floor_pct) / 100.0 * phys - static_cast<double>(cfg.warn_give);
+    // The CLEAR comes whatever the room: the live speed bisection of 12-20 - a warn at load, one or two 1.5 GB gives,
+    // macOS back to normal with the share barely above the warn floor (its file cache refilled), room <= 0, and no
+    // CLEAR ever: the arena sat 3 GB short at 35 tok/s.  The arena's own regrow bound (pressure_regrow_fits: the
+    // footprint cap and macOS's keep of what is available) is the guard then.
+    s.clear = true;
     if (room > 0.0) s.grow = static_cast<uint64_t>(room);
     return s;
 }

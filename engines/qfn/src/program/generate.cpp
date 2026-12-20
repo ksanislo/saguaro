@@ -1,5 +1,5 @@
 #include "strata/core/mem_route.hpp"
-#include "strata/platform/mac_memory.hpp"
+#include "platform/mac/mac_memory.hpp"
 #if defined(SAGUARO_GPU_METAL)
 #include <sys/mman.h>
 #include <string>
@@ -13,6 +13,10 @@ uint64_t window_arena_give(uint64_t want);   // the arena gives back (give_way b
 uint64_t window_arena_grow(uint64_t room);   // the arena grows back within room (pressure_regrow_fits bounds it)
 uint64_t window_unified_used();              // the engine's unified-pool bytes in use (the Mac sampler's pool_used)
 uint64_t window_unified_free();              // the room under the footprint cap (the unified Broker's free bytes, D-046)
+uint64_t window_arena_given();               // MU-2 (the P3 exit): the arena's bytes given back now
+uint64_t window_arena_regrow_room();         // MU-2: the room a regrow may take now (pressure_regrow_fits' bound)
+void window_step_facts(double* decode_s, double* prefill_s, uint64_t* stalls);   // the P3 exit: /metrics' step facts
+bool window_mem_report(std::string& mem, int64_t* gap, std::string& line, uint64_t* seq);   // MU-1: the ledger vs phys_footprint
 }
 namespace strata::core { struct SessionState; }
 namespace strata::metal_engine {   // 1.3.11: an idle conversation's K/V gives way (window.cpp)
@@ -99,7 +103,6 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro/platform/lock.hpp"       // p3-memory-modes (MEM-11, ARCH 5.7 "Host locking per OS"): the platform lock library - the mlock arena, the pin check's figures, the ERR-12 fix line
 #include "strata/core/numa_place.hpp"      // p3-plan-at-load (CTX-3a): the card's NUMA node (device_numa_node)
 #if defined(SAGUARO_GPU_METAL)
-#include <sys/sysctl.h>                    // p3-plan-at-load (CTX-3a): iogpu.wired_limit_mb, the raised wired limit
 #include "platform/mac_facts.hpp"   // p3-plan-at-load (CTX-3a): the engine's own macOS keep-free (arena_keep), the Metal pool's OS allowance (MU-5: the rule moved here from engine/arena_budget.h)
 #endif
 #include "overrides.hpp"   // PLAN-p3-conv-owned-kv item 2: SAGUARO_OVERRIDE's gates (CFG-2/CFG-3) - the one sanctioned read of the name
@@ -2628,8 +2631,8 @@ bool engine_lock_ops(saguaro::platform::LockOps& ops) {
 /// from vm.vm_page_filecache_min, SAGUARO_METAL_LEAVE_SHARE when set) - so the plan's one pool cannot promise
 /// past what the engine itself holds under.
 bool probe_metal_facts(saguaro::mem::MachineFacts& facts) {
-    strata::platform::MacHostMemory hm;
-    if (!strata::platform::mac_host_memory(hm)) return false;
+    saguaro::mem::MacHostMemory hm;
+    if (!saguaro::mem::mac_host_memory(hm)) return false;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     saguaro::mem::ArenaMem am;
@@ -2638,22 +2641,12 @@ bool probe_metal_facts(saguaro::mem::MachineFacts& facts) {
     const char* keep = std::getenv("SAGUARO_METAL_KEEP_FREE_GB");
     am.keep_gb = keep != nullptr && keep[0] != '\0' ? std::atof(keep) : -1.0;
     if (const char* e = std::getenv("SAGUARO_METAL_LEAVE_SHARE")) am.leave_share = std::atof(e);
-    {   // the file cache macOS keeps before it compresses (window.cpp's own read: a page count into a zeroed 8)
-        unsigned long long pages = 0;
-        size_t pl = sizeof pages;
-        if (sysctlbyname("vm.vm_page_filecache_min", &pages, &pl, nullptr, 0) == 0) {
-            const long pgs = sysconf(_SC_PAGE_SIZE);
-            am.filecache_min = (double) pages * (double) (pgs > 0 ? pgs : 4096);
-        }
-    }
-    int wired_mib = 0;
-    size_t len = sizeof wired_mib;
-    if (sysctlbyname("iogpu.wired_limit_mb", &wired_mib, &len, nullptr, 0) != 0 || wired_mib <= 0) wired_mib = 0;
+    am.filecache_min = (double) saguaro::mem::mac_filecache_min_bytes();   // the file cache macOS keeps before it compresses (window.cpp's reader)
     saguaro::mem::MetalFacts m;
     m.pool_bytes = hm.total;
     m.os_allowance_bytes = (uint64_t) saguaro::mem::arena_keep(am);
     m.recommended_max_working_set_bytes = total_b;
-    m.wired_limit_bytes = strata::core::parse_wired_limit_mib(std::to_string(wired_mib));
+    m.wired_limit_bytes = saguaro::mem::mac_wired_limit_bytes();
     m.footprint_cap_bytes = (uint64_t) saguaro::mem::footprint_cap(am);
     facts.metal = m;
     return true;
@@ -17296,7 +17289,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         // (hysteresis). The stopgap pressure_tick (beta.8's restore) is deleted with this wiring.
         std::unique_ptr<saguaro::mem::UnifiedArenaEvictable> uarena_ev;
         std::unique_ptr<saguaro::mem::Broker> ubroker;
-        std::unique_ptr<saguaro::mem::UnifiedGiveDrain> udrain;
+        std::unique_ptr<saguaro::mem::UnifiedGiveDrain> udrain;   // (made beside foreign_unified_tick: its ops read the slots)
+        uint64_t uregrow_limit = UINT64_MAX;   // the drain's regrow limit while Broker::regrow offers (the CLEAR's room)
         {
             saguaro::mem::UnifiedArenaEvictable::Ops aops;
             aops.give = [](size_t want) { return strata::metal_engine::window_arena_give((uint64_t) want); };
@@ -17304,18 +17298,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             aops.mapped = [] { return (size_t) strata::metal_engine::window_unified_used(); };
             uarena_ev = std::make_unique<saguaro::mem::UnifiedArenaEvictable>(std::move(aops));
             ubroker = std::make_unique<saguaro::mem::Broker>(
-                [](saguaro::mem::Where w, int) -> uint64_t {
+                [&uregrow_limit](saguaro::mem::Where w, int) -> uint64_t {
                     if (w != saguaro::mem::Where::unified) return 0;
-                    return strata::metal_engine::window_unified_free();
+                    return std::min<uint64_t>(strata::metal_engine::window_unified_free(), uregrow_limit);
                 });
             ubroker->add(uarena_ev.get());
-            saguaro::mem::UnifiedGiveDrain::Ops dop;
-            dop.give = [ub = ubroker.get()](size_t want) {
-                return ub->external_pressure(saguaro::mem::Where::unified, 0, want);
-            };
-            dop.regrow = [ub = ubroker.get()] { ub->regrow(); };
-            dop.pct = [] { return static_cast<double>(strata::platform::mac_pressure_state().pct); };
-            udrain = std::make_unique<saguaro::mem::UnifiedGiveDrain>(std::move(dop));
         }
 #endif
         // The request queue: the pressure thread posts, the serve loop drains (the settle for the cards,
@@ -23800,6 +23787,101 @@ vs.d_skip_usage = gs.d_skip_usage;
         // asks queued BEFORE the clear are dropped - the regrow would take their bytes straight back).
         // UnifiedGiveDrain's gates decide what actually runs (skip while the available share is high;
         // stop after a give that freed nothing until the clear).
+        // MU-2 (the P3 exit, Ken: the regrow ships in 1.4.0): an idle conversation's K/V that may give back so the
+        // arena regrows - a batch slot with no turn running, holding K/V past its first capacity, whose turn ended
+        // kUnifiedKvIdleS ago or more (an agent's tool-call gap is seconds; the P3 run's dropped conversations sat
+        // for minutes).  `keep`: the most recently ended slot that is not yet idle that long (vram_reclaim's pick
+        // passes over it).
+        auto uidle_kv = [&](int* keep) -> bool {
+            const double now_s = park_clock();
+            bool any = false;
+            double young = -1.0;
+            if (keep) *keep = -1;
+            for (int b = 0; b < (int) bs.size(); ++b) {
+                const BSlot& sl = bs[(size_t) b];
+                if (sl.active || sl.reading || sl.partial || adm_queued[(size_t) b] || adm_paused[(size_t) b] ||
+                    adm_reading == b || adm_stop_of[(size_t) b] != nullptr) continue;
+                bool holds = false;
+                for (size_t k = 0; k < bslot_ss.size(); ++k)
+                    holds = holds || strata::metal_engine::window_kv_holds(bslot_ss[k][(size_t) b].get());
+                if (!holds) continue;
+                double ended = idle_vram.turn_end(b);
+                if (ended == 0.0) ended = std::chrono::duration<double>(sl.t0.time_since_epoch()).count();
+                if (now_s - ended >= saguaro::mem::kUnifiedKvIdleS) {
+                    any = true;
+                } else if (ended > young) {
+                    young = ended;
+                    if (keep) *keep = b;
+                }
+            }
+            return any;
+        };
+        {
+            saguaro::mem::UnifiedGiveDrain::Ops dop;
+            dop.give = [ub = ubroker.get()](size_t want) {
+                return ub->external_pressure(saguaro::mem::Where::unified, 0, want);
+            };
+            dop.regrow = [ub = ubroker.get(), &uregrow_limit](size_t limit) {
+                uregrow_limit = (uint64_t) limit;   // (the Broker's room for this offer: the cap's, within the limit)
+                ub->regrow();
+                uregrow_limit = UINT64_MAX;
+            };
+            dop.pct = [] { return static_cast<double>(saguaro::mem::mac_pressure_state().pct); };
+            dop.arena_given = [] { return strata::metal_engine::window_arena_given(); };
+            dop.cap_room = [] { return strata::metal_engine::window_arena_regrow_room(); };
+            dop.level = [] {
+                const int l = saguaro::mem::mac_pressure_state().level;
+                return l >= 4 ? 2 : l >= 2 ? 1 : 0;
+            };
+            dop.idle_kv = [&uidle_kv] { return uidle_kv(nullptr); };
+            dop.kv_yield = [&]() -> uint64_t {
+                int keep = -1;
+                if (!vram_reclaim || !uidle_kv(&keep)) return 0;
+                saguaro::mem::MacProcessMemory m0, m1;
+                (void) saguaro::mem::mac_task_memory(m0);
+                char why[192];
+                std::snprintf(why, sizeof why, "the expert arena regrows: it gave back %.2f GB and the footprint cap leaves "
+                                               "%.2f GB", (double) strata::metal_engine::window_arena_given() / 1e9,
+                              (double) strata::metal_engine::window_arena_regrow_room() / 1e9);
+                metal_give_why = why;
+                if (vram_reclaim(0, keep) != 0) return 0;
+                (void) saguaro::mem::mac_task_memory(m1);
+                return m0.footprint > m1.footprint ? m0.footprint - m1.footprint : 0;
+            };
+            udrain = std::make_unique<saguaro::mem::UnifiedGiveDrain>(std::move(dop));
+        }
+        // The P3 exit (MU-1 reconcile, g3-metrics): the Metal engine's INFO facts for /metrics, at the park tick's
+        // quiet point - the step classes' host seconds and grow stalls (window_step_facts), the Ledger per owner with
+        // its named overheads (INFO mem=, serve/mem_ledger.py's report: /metrics' "mem" section) and the reconcile's
+        // gap against phys_footprint (saguaro_reconcile_footprint_gap_bytes).  The ledger's report is made on the
+        // window's reporter thread every 2 s and printed from there (the first cut printed when the gap moved: rows that
+        // moved together with the footprint stayed 30 s stale; the park tick then had none in a 100K read).  The Reconciler's line
+        // on stderr when the gap is past its bound, once a minute at most.
+        Clock::time_point mfacts_at{}, mrec_said{};
+        std::string mfacts_steps;
+        auto metal_facts_tick = [&](Clock::time_point now) {
+            if (now - mfacts_at < std::chrono::seconds(2)) return;
+            mfacts_at = now;
+            double dec = 0.0, pre = 0.0;
+            uint64_t stalls = 0;
+            strata::metal_engine::window_step_facts(&dec, &pre, &stalls);
+            const std::string steps = saguaro::mem::step_info_facts(dec, pre, stalls);
+            std::string mem, rec_line;
+            int64_t gap = 0;
+            uint64_t seq = 0;
+            const bool have = strata::metal_engine::window_mem_report(mem, &gap, rec_line, &seq);
+            (void) gap;
+            (void) seq;   // (the report prints itself from the reporter thread: window.cpp's mem_report_once)
+            if (steps != mfacts_steps) {
+                mfacts_steps = steps;
+                strata::platform::protocol_printf("INFO %s\n", steps.c_str());
+            }
+            (void) have;
+            if (!rec_line.empty() && now - mrec_said >= std::chrono::seconds(60)) {
+                mrec_said = now;
+                std::fprintf(stderr, "saguaro serve: %s\n", rec_line.c_str());
+            }
+        };
         auto foreign_unified_tick = [&]() {
             if (udrain == nullptr) return;
             std::vector<saguaro::mem::PressureRequest> reqs;
@@ -23814,12 +23896,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 }
             }
-            if (reqs.empty()) return;
-            size_t run_from = 0;
-            for (size_t i = 0; i < reqs.size(); ++i)
-                if (reqs[i].want == 0) { run_from = i; break; }
-            for (size_t i = run_from; i < reqs.size(); ++i)
-                (void) udrain->run(reqs[i]);
+            // the queue as one decision (the P3 exit's backlog: the asks a long prompt read queued ran all at once,
+            // 7 gives in 30 ms) - run_batch: the asks before the last CLEAR stale (REVIEW N3), the gives after it
+            // ONE give; then the armed regrow's retry (the CLEAR's regrow is no longer one attempt)
+            if (!reqs.empty()) (void) udrain->run_batch(reqs);
+            (void) udrain->tick(std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count());
         };
 #endif
         auto park_tick = [&]() {
@@ -23854,6 +23935,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             foreign_host_tick();   // p3-foreign-pressure item A: the host-RAM give order runs with or without the conversation cache
 #if defined(SAGUARO_GPU_METAL)
             foreign_unified_tick();   // MU-2: the unified asks (macOS pressure -> the arena's give / regrow) at the same pace
+            metal_facts_tick(now);    // the P3 exit: the ledger's report and the step facts for /metrics
 #endif
             if (!conversations.enabled()) return;
             namespace pk = strata::core::park;

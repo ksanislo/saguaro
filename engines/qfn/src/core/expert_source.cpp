@@ -1,6 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/mem_route.hpp"
-#include "strata/platform/mac_memory.hpp"
+#include "platform/mac/mac_memory.hpp"
 #include "strata/core/compiled_geo.hpp"
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/expert_source.hpp"
@@ -63,9 +63,6 @@ void host_ring_record_arena(int op, int dev, uint64_t base, uint64_t size, const
 #include <windows.h>
 #else
 #include <fcntl.h>
-#if defined(__APPLE__)
-#include <mach/mach.h>   // host_statistics64: the available memory
-#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -474,12 +471,9 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo, const std:
 #elif defined(__APPLE__)
     // macOS: free + inactive + purgeable pages (what the OS can hand out without swapping), as vm_stat reports them
     (void) meminfo; (void) self_cgroup; (void) cgroup_root;
-    vm_statistics64_data_t vs{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    vm_size_t page_bytes = 0;
-    if (host_page_size(mach_host_self(), &page_bytes) != KERN_SUCCESS ||
-        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS) return false;
-    m.available = ((uint64_t) vs.free_count + vs.inactive_count + vs.purgeable_count) * (uint64_t) page_bytes;
+    saguaro::mem::MacVmPages vp;   // MU-5: mac_memory.hpp's one HOST_VM_INFO64 reader
+    if (!saguaro::mem::mac_vm_pages(vp)) return false;
+    m.available = (vp.free + vp.inactive + vp.purgeable) * vp.page;
     return m.available > 0;
 #else
     (void) meminfo; (void) self_cgroup; (void) cgroup_root;
@@ -529,8 +523,8 @@ bool free_memory_bytes(uint64_t& bytes) {
     bytes = detail::numa_pin_free(bytes, nodes);
     return bytes > 0;
 #elif defined(__APPLE__)
-    strata::platform::MacHostMemory m;
-    if (!strata::platform::mac_host_memory(m)) return false;
+    saguaro::mem::MacHostMemory m;
+    if (!saguaro::mem::mac_host_memory(m)) return false;
     bytes = m.free;
     return bytes > 0;
 #else
@@ -2027,8 +2021,8 @@ uint64_t gate_cache_room() {
     text << info.rdbuf();
     return detail::meminfo_bytes(text.str(), "MemAvailable");
 #elif defined(__APPLE__)
-    strata::platform::MacHostMemory m;
-    return strata::platform::mac_host_memory(m) ? m.available : 0;
+    saguaro::mem::MacHostMemory m;
+    return saguaro::mem::mac_host_memory(m) ? m.available : 0;
 #else
     return 0;
 #endif

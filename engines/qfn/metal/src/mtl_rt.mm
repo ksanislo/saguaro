@@ -204,7 +204,8 @@ Buffer Context::alloc_lazy(size_t bytes, saguaro::mem::Owner owner) {
     }
     Buffer r = wrap(p, sz, owner);   // (the window keeps these for its lifetime: no deallocator, never unmapped)
     r.bytes = bytes;
-    ledger_route::note_replace(r.handle, bytes, owner);   // MU-1: counted at the logical bytes, not the page rounding
+    ledger_route::note_free(r.handle);   // MU-1 (the P3 exit): booked at its touched pages within the logical bytes
+    ledger_route::note_alloc_resident(r.handle, p, bytes, owner);
     allocated_ -= sz - bytes;
     return r;
 }
@@ -230,7 +231,7 @@ Buffer Context::wrap(void* p, size_t bytes, saguaro::mem::Owner owner) {
     r.ptr = p;
     r.bytes = bytes;
     r.owner = owner;
-    ledger_route::note_alloc(r.handle, bytes, owner);   // MU-1: the Ledger sees it under its owner
+    ledger_route::note_alloc_resident(r.handle, p, bytes, owner);   // MU-1: under its owner, at the pages the footprint holds
     return r;
 }
 
@@ -278,7 +279,7 @@ Buffer Context::wrap(void* p, size_t bytes, size_t max_span, saguaro::mem::Owner
     r.ptr = p;
     r.bytes = bytes;
     r.owner = owner;
-    ledger_route::note_alloc(r.handle, bytes, owner);   // MU-1: the Ledger sees it under its owner (the chunks are one record)
+    ledger_route::note_alloc_resident(r.handle, p, bytes, owner);   // MU-1: under its owner, at its footprint pages (one record)
     std::fprintf(stderr, "mtl: wrapped %.2f GB as %zu overlapping buffers (maxBufferLength %.2f GB, overlap %.2f GB)\n",
                  bytes / 1e9, r.chunks->size(), maxlen / 1e9, span / 1e9);
     return r;

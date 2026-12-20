@@ -94,6 +94,9 @@ private:
     bool wired_ = false;
     std::vector<uint64_t> full_;     // each chunk's size before any give-way
     std::vector<uint8_t> gave_;      // the slots give_way retired (grow_back revives only these)
+    std::vector<uint8_t> tail_held_;  // MU-2: each chunk's given tail is still the arena's reservation (PROT_NONE)
+    uint64_t refilled_ = 0;           // MU-2: the revived slots grow_back refilled
+    void refill_locked(const std::vector<int>& revived);
     uint64_t given_ = 0;
     int chunk_of(int s) const { return (int) (code_[(size_t) s] >> 28); }
     uint64_t slot_bytes(int s) const;

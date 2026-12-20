@@ -415,6 +415,18 @@ struct PressureRequest {
     size_t want = 0;
     bool host = false;
     HostCause cause = HostCause::none;   // a host ask's cause (rocm-pressure-swap: the serve loop keys on swap_out)
+    // The unified CLEAR's regrow room (the Mac's hysteresis: what keeps macOS's available share a step above
+    // the share where it last said warn - mac_pressure_step's grow).  0 on every other request.  The unified
+    // drain arms its regrow with it and retries within it until the arena is back (MU-2, the P3 exit's fix:
+    // the CLEAR used to be one regrow attempt, and an attempt that found no room was never made again).
+    size_t room = 0;
+    // A unified give for a warn that outlasted macOS's lag (mac_pressure_step's insist): the drain's gate 1 (the
+    // share stands high: the level lags) does not apply - macOS has said warn past its lag.
+    bool insist = false;
+    // The pool in use the monitor saw when it posted a unified give (0: not known).  Asks posted against the same
+    // figure are repeats of ONE need (nothing ran between them - the drain waits for a quiet point); the drain's
+    // coalesce takes the largest of them, and sums only across different figures (distinct needs).
+    uint64_t seen = 0;
 };
 
 // ---- the monitor (ARCH 2.1's `pressure` row: shared mode only; posts to sched) ----------------------
@@ -702,18 +714,20 @@ private:
             }
             log("mem.pressure_mac_give{level=" + std::string(f.level == 2 ? "critical" : "warn") +
                 ",bytes=" + std::to_string(st.give) + ",pool_used=" + std::to_string(f.pool_used) +
-                ",given_total=" + std::to_string(mac_given_) + "}");
-            if (post_) post_(PressureRequest{Where::unified, 0, static_cast<size_t>(st.give), false});
+                ",given_total=" + std::to_string(mac_given_) + (st.insist ? ",insist=1" : "") + "}");
+            if (post_) post_(PressureRequest{Where::unified, 0, static_cast<size_t>(st.give), false, HostCause::none, 0,
+                                             st.insist, f.pool_used});
             return;
         }
-        if (st.grow > 0) {
+        if (st.clear) {
             log("mem.pressure_mac_clear{seconds=" +
                 fmt_secs(std::chrono::duration<double>(now - mac_since_).count()) + ",given=" +
                 std::to_string(mac_given_) + ",room=" + std::to_string(st.grow) + "}");
             mac_t_ = now;   // the next look cfg_.mac.hold_ms later (window.cpp:3372's pattern)
             mac_given_ = 0;
             mac_pressed_ = false;
-            if (post_) post_(PressureRequest{Where::unified, 0, 0, false});   // the CLEAR: Broker::regrow()
+            if (post_) post_(PressureRequest{Where::unified, 0, 0, false, HostCause::none,
+                                             static_cast<size_t>(st.grow)});   // the CLEAR: the drain's regrow, armed with the room
         }
     }
 

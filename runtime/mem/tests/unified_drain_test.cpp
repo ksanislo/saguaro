@@ -54,6 +54,7 @@
 #include "saguaro/mem/unified_drain.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -249,19 +250,54 @@ struct Seat {
         aops.grow = [this](size_t room) { return arena.grow(room); };
         aops.mapped = [this] { return arena.mapped(); };
         ev = std::make_unique<UnifiedArenaEvictable>(std::move(aops));
-        broker = std::make_unique<Broker>([](Where w, int) -> uint64_t {
+        broker = std::make_unique<Broker>([this](Where w, int) -> uint64_t {
             if (w != Where::unified) return 0;
-            return pool_free();
+            const size_t f = pool_free();
+            return f < limit_ ? f : limit_;
         });
         broker->set_log_sink([this](std::string_view line) { logs.emplace_back(line); });
         broker->add(ev.get());
         UnifiedGiveDrain::Ops dop;
         dop.give = [this](size_t want) { return broker->external_pressure(Where::unified, 0, want); };
-        dop.regrow = [this] { broker->regrow(); };
+        dop.regrow = [this](size_t limit) {   // generate.cpp's wiring: the Broker's room bounded by the limit
+            limit_ = limit;
+            broker->regrow();
+            limit_ = SIZE_MAX;
+        };
         dop.pct = [this] { return pct_now; };
         dop.log = [this](std::string_view line) { logs.emplace_back(line); };
         drain = std::make_unique<UnifiedGiveDrain>(std::move(dop));
     }
+
+    // The armed regrow's figures, as generate.cpp wires them to the window's seams: the arena's given bytes,
+    // the room under the cap (the pool's free), macOS's level, and an idle conversation's K/V (a pool
+    // allocation the test frees when it yields).
+    int level_now = 0;
+    std::vector<void*> idle_kv;
+    void arm_ops() {
+        UnifiedGiveDrain::Ops dop;
+        dop.give = [this](size_t want) { return broker->external_pressure(Where::unified, 0, want); };
+        dop.regrow = [this](size_t limit) {
+            limit_ = limit;
+            broker->regrow();
+            limit_ = SIZE_MAX;
+        };
+        dop.pct = [this] { return pct_now; };
+        dop.log = [this](std::string_view line) { logs.emplace_back(line); };
+        dop.arena_given = [this] { return (uint64_t) arena.retired() * SLOT; };
+        dop.cap_room = [] { return (uint64_t) pool_free(); };
+        dop.level = [this] { return level_now; };
+        dop.idle_kv = [this] { return !idle_kv.empty(); };
+        dop.kv_yield = [this]() -> uint64_t {
+            if (idle_kv.empty()) return 0;
+            void* p = idle_kv.back();
+            idle_kv.pop_back();
+            gf::free_device(p);
+            return 2 * M;
+        };
+        drain = std::make_unique<UnifiedGiveDrain>(std::move(dop));
+    }
+    size_t limit_ = SIZE_MAX;
 
     static PressureMonitor::Config cfg(uint64_t warn_give) {
         PressureMonitor::Config c;
@@ -271,17 +307,15 @@ struct Seat {
         return c;
     }
 
-    // generate.cpp's foreign_unified_tick's shape: the posted asks drain, the ones queued before a
-    // CLEAR dropped (REVIEW N3)
-    void tick() {
+    // generate.cpp's foreign_unified_tick's shape: the posted asks drain as one decision (run_batch: the
+    // asks before the last CLEAR stale - REVIEW N3 -, the gives after it one give), then the armed regrow's
+    // retry at the same quiet point
+    void tick(double now_ms = 0.0) {
         std::vector<PressureRequest> reqs;
         reqs.swap(posted);
-        if (reqs.empty() || drain == nullptr) return;
-        size_t run_from = 0;
-        for (size_t i = 0; i < reqs.size(); ++i)
-            if (reqs[i].want == 0) { run_from = i; break; }
-        for (size_t i = run_from; i < reqs.size(); ++i)
-            (void) drain->run(reqs[i]);
+        if (drain == nullptr) return;
+        if (!reqs.empty()) (void) drain->run_batch(reqs);
+        (void) drain->tick(now_ms);
     }
 };
 
@@ -313,7 +347,7 @@ int main() {
         size_t gives = 0, regrows = 0;
         UnifiedGiveDrain::Ops dop;
         dop.give = [&gives](size_t) { ++gives; return (size_t) 100; };
-        dop.regrow = [&regrows] { ++regrows; };
+        dop.regrow = [&regrows](size_t) { ++regrows; };
         UnifiedGiveDrain d(std::move(dop));
         check(d.run(PressureRequest{Where::device, 0, 500, false}) == 0 && gives == 0,
               "a card's ask is not the drain's");
@@ -483,6 +517,233 @@ int main() {
               "with the room back the arena regrows to its target (fill-to-cap)");
         check(pool_free() == 0, "the pool whole at the cap again");
         gf::free_device(base);
+    }
+
+    // ---- gate 1 does not veto an insisting give (a warn past macOS's lag) -------------------------------------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arena.fill(16);
+        seat.pct_now = 45;   // the share stands high
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false}) == 0, "a plain ask at 45%: gate 1 skips it");
+        PressureRequest in{Where::unified, 0, 3 * M, false};
+        in.insist = true;
+        check(seat.drain->run(in) == 3 * M && seat.arena.mapped() == 13 * M,
+              "an insisting ask (macOS held its warn past the lag) gives though the share is high");
+        std::vector<PressureRequest> q = {PressureRequest{Where::unified, 0, 3 * M, false}, in};
+        check(seat.drain->run_batch(q) == 6 * M, "a batch with an insisting ask gives the sum");
+    }
+
+    // ---- the regrow step, pure (unified_regrow_step: the P3 exit's fix) ----------------------------------------
+    {
+        UnifiedRegrowStep st = unified_regrow_step(0, 10 * M, 10 * M, 0, true);
+        check(!st.kv_yield && st.grow_limit == 0, "nothing given: nothing to regrow, no K/V asked");
+        st = unified_regrow_step(4 * M, 10 * M, 10 * M, 1, true);
+        check(!st.kv_yield && st.grow_limit == 0, "a warn standing: the regrow waits (the give side's turn)");
+        st = unified_regrow_step(4 * M, 10 * M, 0, 0, true);
+        check(!st.kv_yield && st.grow_limit == 0, "the CLEAR's room spent: no regrow");
+        st = unified_regrow_step(4 * M, 10 * M, 10 * M, 0, true);
+        check(!st.kv_yield && st.grow_limit == 4 * M, "room under the cap: the arena takes back all it gave, no K/V asked");
+        st = unified_regrow_step(4 * M, 1 * M, 10 * M, 0, true);
+        check(st.kv_yield && st.grow_limit == 1 * M,
+              "the cap leaves less than the arena wants and a K/V idles: the idle K/V gives first (MEM-7's ranks)");
+        st = unified_regrow_step(4 * M, 1 * M, 10 * M, 0, false);
+        check(!st.kv_yield && st.grow_limit == 1 * M, "no idle K/V: the arena takes what the cap leaves");
+        st = unified_regrow_step(4 * M, 10 * M, 3 * M, 0, true);
+        check(st.grow_limit == 3 * M, "the hysteresis's allowance bounds the regrow (macOS's keep)");
+    }
+
+    // ---- the backlog: asks queued while no quiet point came run as ONE give (the P3 exit's wear-down) -------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        void* base = nullptr;
+        check(gf::malloc_device(&base, 4 * M) == gf::kSuccess, "the engine's other bytes take 4");
+        seat.arena.fill(16);
+        check(seat.arena.mapped() == 16 * M, "a 16-slot arena");
+        seat.pct_now = 15;
+        // a 100K prompt read: no quiet point for minutes, the warn lasts, the share does not rise (nothing was
+        // given yet) - the monitor posts a give every 2 s; seven of them queue
+        for (int i = 0; i < 7; ++i) {
+            seat.script = sample(1, 15, seat.arena.mapped());
+            seat.monitor->beat_at(at(seat.t0, 1000 + i * 2500));
+        }
+        check(seat.posted.size() == 7, "seven gives queued behind the prompt read");
+        seat.tick();
+        check(seat.arena.mapped() == 13 * M && seat.drain->asks() == 1,
+              "the read's end runs ONE give of the need, not of the repeats' sum (7 asks against one pool figure: "
+              "3 MiB, the arena 16 -> 13; round 3: the 21 x 1.5 GB sum took the live arena to 3.07 GB)");
+        check(seat.drain->coalesced() == 6, "the six others were folded into it");
+        bool line = false;
+        for (const std::string& l : seat.logs)
+            if (l.rfind("mem.unified_coalesce{asks=7,needs=1,want=3145728", 0) == 0) line = true;
+        check(line, "the coalesce says how many asks it folded and how many needs they were");
+
+        // a CLEAR then gives queued after it: the gives are the news - one give, no regrow
+        std::vector<PressureRequest> q = {PressureRequest{Where::unified, 0, 3 * M, false},
+                                          PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M},
+                                          PressureRequest{Where::unified, 0, 3 * M, false},
+                                          PressureRequest{Where::unified, 0, 3 * M, false}};
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M});
+        check(seat.arena.mapped() == 16 * M, "the CLEAR regrows the arena the sum emptied");
+        const size_t before = seat.arena.mapped();
+        check(seat.drain->run_batch(q) == before - seat.arena.mapped() && before - seat.arena.mapped() <= 6 * M &&
+                  before > seat.arena.mapped(),
+              "asks before the last CLEAR are stale; the two after it run as one give of their 6 MiB");
+        check(seat.arena.mapped() == 10 * M, "the arena gave the sum: 16 -> 10");
+        check(!seat.drain->armed(), "and no regrow is armed (the pressure came back after the clear)");
+        // a batch whose last word is the CLEAR regrows
+        q = {PressureRequest{Where::unified, 0, 3 * M, false},
+             PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M}};
+        (void) seat.drain->run_batch(q);
+        check(seat.arena.mapped() == 16 * M, "a batch that ends in the CLEAR regrows (the bare drain: one attempt)");
+        // a card's / the host's asks in the batch are not the drain's
+        q = {PressureRequest{Where::device, 0, 3 * M, false}, PressureRequest{Where::host_pinned, kNoDevice, 3 * M, true}};
+        check(seat.drain->run_batch(q) == 0 && seat.arena.mapped() == 16 * M, "other pools' asks change nothing");
+        gf::free_device(base);
+    }
+
+    // ---- distinct needs (asks against different pool figures) do add up; a critical's bigger ask is the need
+    {
+        gf::configure(mac_shape());
+        PressureRequest a{Where::unified, 0, 2 * M, false}, b = a, c = a;
+        a.seen = 100;
+        b.seen = 100;
+        b.want = 5 * M;   // the same need, judged bigger (a critical's half of the pool)
+        c.seen = 90;      // a need the monitor saw after the pool moved
+        Seat s2(3 * M);
+        s2.arena.fill(16);
+        s2.pct_now = 15;
+        std::vector<PressureRequest> v = {a, b, c};
+        const size_t got = s2.drain->run_batch(v);
+        check(got == 7 * M && s2.arena.mapped() == 9 * M,
+              "repeats take their largest ask (5), distinct needs add (5 + 2 = 7)");
+    }
+
+    // ---- the armed regrow: retried until the arena is back (the P3 exit's one-shot regrow) ----------------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arm_ops();
+        void* base = nullptr;
+        check(gf::malloc_device(&base, 8 * M) == gf::kSuccess, "the engine's other bytes take 8");
+        seat.arena.fill(12);   // 8 + 12 = 20: whole at the cap
+        seat.pct_now = 15;
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false}) == 3 * M, "a warn gave 3 slots");
+        // the conversation being answered grows its K/V into the freed room (the arena gave way for it)
+        void* kv = nullptr;
+        check(gf::malloc_device(&kv, 3 * M) == gf::kSuccess, "the live K/V takes the 3 MiB");
+        check(pool_free() == 0, "the pool is whole again");
+        // the CLEAR comes with a room of 40 MiB of hysteresis; the cap leaves nothing now: armed, nothing grows
+        seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M});
+        check(seat.drain->armed() && seat.arena.retired() == 3, "the CLEAR arms the regrow; no room under the cap yet");
+        seat.tick(1000);
+        check(seat.arena.retired() == 3, "the retry waits its pace (5 s)");
+        // the conversation ends and nobody idles long enough yet: the K/V is dropped by its owner (a slot that
+        // took another, shorter conversation) - the room is back
+        gf::free_device(kv);
+        seat.tick(4000);
+        check(seat.arena.retired() == 3, "still inside the pace: nothing");
+        seat.tick(5100);
+        check(seat.arena.retired() == 0 && seat.arena.mapped() == 12 * M,
+              "the retry finds the room: the arena is back at its size (no new CLEAR was needed)");
+        check(!seat.drain->armed(), "the regrow is done and disarms");
+        bool grew = false, done = false;
+        for (const std::string& l : seat.logs) {
+            if (l.rfind("mem.unified_regrow{grew=3145728", 0) == 0) grew = true;
+            if (l.rfind("mem.unified_regrow_done{", 0) == 0) done = true;
+        }
+        check(grew && done, "the regrow says what it grew and that it is done");
+        gf::free_device(base);
+    }
+
+    // ---- the idle K/V gives back so the arena regrows (the P3 exit's held slots) --------------------------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arm_ops();
+        void* base = nullptr;
+        check(gf::malloc_device(&base, 6 * M) == gf::kSuccess, "the engine's other bytes take 6");
+        seat.arena.fill(14);   // 6 + 14 = 20
+        seat.pct_now = 15;
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false}) == 6 * M, "two warns' worth given (6 slots)");
+        // two conversations' K/V took the room (2 MiB each) and their turns ended; one more MiB is the live rest
+        for (int i = 0; i < 2; ++i) {
+            void* p = nullptr;
+            check(gf::malloc_device(&p, 2 * M) == gf::kSuccess, "an idle conversation's K/V (2 MiB)");
+            seat.idle_kv.push_back(p);
+        }
+        void* live = nullptr;
+        check(gf::malloc_device(&live, 2 * M) == gf::kSuccess, "the rest of the room (2 MiB) is held");
+        check(pool_free() == 0, "the cap is whole");
+        seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M});
+        check(seat.drain->kv_yields() == 1 && seat.idle_kv.size() == 1, "the CLEAR's first look: one idle K/V gave back");
+        check(seat.arena.retired() == 4, "and the arena took its room (2 slots)");
+        seat.tick(5100);
+        check(seat.drain->kv_yields() == 2 && seat.idle_kv.empty() && seat.arena.retired() == 2,
+              "the next retry: the second idle K/V, two more slots");
+        // a warn while the regrow is armed: the regrow stands down, the next look waits for the clear
+        seat.level_now = 1;
+        seat.tick(10200);
+        check(seat.arena.retired() == 2 && seat.drain->armed(), "macOS not normal: the regrow waits, still armed");
+        seat.level_now = 0;
+        gf::free_device(live);
+        seat.tick(15300);
+        check(seat.arena.retired() == 0 && !seat.drain->armed(), "normal again with room: the arena is whole");
+        // a give disarms an armed regrow
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false}) == 3 * M, "a warn gives again");
+        seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M});
+        // (the pool has the room: the CLEAR's first look took it all)
+        check(seat.arena.retired() == 0 && !seat.drain->armed(), "the CLEAR's first look is enough when the room is there");
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false}) == 3 * M, "warn");
+        void* hog = nullptr;
+        check(gf::malloc_device(&hog, 3 * M) == gf::kSuccess, "something takes the room");
+        seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M});
+        check(seat.drain->armed(), "armed with no room");
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 3 * M, false}) == 3 * M && !seat.drain->armed(),
+              "a new give disarms the regrow");
+        gf::free_device(hog);
+        gf::free_device(base);
+    }
+
+    // ---- the CLEAR's allowance bounds the regrow (the hysteresis: macOS's keep) ------------------------------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arm_ops();
+        void* base = nullptr;
+        check(gf::malloc_device(&base, 8 * M) == gf::kSuccess, "the engine's other bytes take 8");
+        seat.arena.fill(12);
+        seat.pct_now = 15;
+        check(seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false}) == 6 * M, "6 slots given");
+        seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 2 * M});
+        check(seat.arena.retired() == 4 && seat.drain->armed(), "the regrow took the 2 MiB the CLEAR allowed, then waits armed");
+        bool spent = false;
+        for (const std::string& l : seat.logs)
+            if (l.find("the CLEAR's room is spent") != std::string::npos) spent = true;
+        check(spent, "and says the room is spent");
+        seat.tick(5100);
+        check(seat.arena.retired() == 4, "the share below gate 1's bar: still waiting");
+        seat.pct_now = 45;   // the drop: macOS has plenty again
+        seat.tick(10200);
+        check(seat.arena.retired() == 0 && !seat.drain->armed(), "the share at the bar: the regrow goes on to the arena's size");
+        gf::free_device(base);
+    }
+
+    // ---- the monitor's CLEAR carries the hysteresis room (PressureRequest::room) ---------------------------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.script = sample(1, 18, 8 * M);
+        seat.monitor->beat_at(at(seat.t0, 1000));
+        seat.posted.clear();
+        seat.script = sample(0, 30, 8 * M);
+        seat.monitor->beat_at(at(seat.t0, 2000));
+        seat.monitor->beat_at(at(seat.t0, 13000));
+        // room = (30 - 18)% of 64 MiB less the 3 MiB step
+        const size_t want_room = (size_t) ((30.0 - 18.0) / 100.0 * (double) (64 * M) - (double) (3 * M));
+        check(seat.posted.size() == 1 && seat.posted[0].want == 0 && seat.posted[0].room == want_room,
+              "the CLEAR posts the hysteresis's room with it");
     }
 
     // ---- nothing in dedicated mode (MEM-11: the unified slot posts nothing whatever the sampler says) --------
