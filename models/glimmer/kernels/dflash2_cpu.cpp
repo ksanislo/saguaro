@@ -20,60 +20,10 @@
 #include <vector>
 
 namespace glimmer::kernels {
-namespace {
 
-constexpr int64_t kCtxChunk = 16;      ///< the context update's rows per chunk (the scratch prices one)
-constexpr int64_t kHeadDimMax = 256;   ///< the gate's head-dim ceiling (the stack scratch)
-
-// The scratch's layout, in floats (the int32 buffers priced separately): the context chunk's four
-// buffers, then the block's, then the selector's.  Both backends price it the same way.
-struct ScratchPlan {
-    int64_t ctx_a, ctx_k, ctx_v, ctx_tab;
-    int64_t inpL, xn, xn2, dyn, q, k, qn, kblk, v, ao, o, gate, up, act, mlp, tab, hp, topval;
-};
-
-ScratchPlan scratch_plan(const DFlash2Geometry& g) {
-    const int64_t N = g.n_embd, I = g.n_ff, NH = g.q_heads, NKV = g.kv_heads;
-    const int64_t HD = g.head_dim, B = g.block, projected = dflash2_conv_stride(g);
-    ScratchPlan p;
-    p.ctx_a   = kCtxChunk * N;
-    p.ctx_k   = kCtxChunk * NKV * HD;
-    p.ctx_v   = kCtxChunk * NKV * HD;
-    p.ctx_tab = kCtxChunk * HD;
-    p.inpL = B * N;
-    p.xn   = B * N;
-    p.xn2  = B * N;
-    p.dyn  = B * projected;
-    p.q    = B * NH * HD;
-    p.k    = B * NKV * HD;
-    p.qn   = B * NH * HD;
-    p.kblk = B * NKV * HD;
-    p.v    = B * NKV * HD;
-    p.ao   = B * NH * HD;
-    p.o    = B * N;
-    p.gate = B * I;
-    p.up   = B * I;
-    p.act  = B * I;
-    p.mlp  = B * N;
-    p.tab  = B * HD;
-    p.hp   = (B - 1) * g.rank;
-    p.topval = (B - 1) * g.top_k;
-    return p;
-}
-
-size_t scratch_floats(const ScratchPlan& p) {
-    return (size_t) (p.ctx_a + p.ctx_k + p.ctx_v + p.ctx_tab + p.inpL + p.xn + p.xn2 + p.dyn + p.q +
-                     p.k + p.qn + p.kblk + p.v + p.ao + p.o + p.gate + p.up + p.act + p.mlp + p.tab +
-                     p.hp + p.topval);
-}
-
-// The block's rows' tokens: the anchor then the mask (the target's embedding, raw - df2_embed).
-void block_tokens(const DFlash2Geometry& g, int32_t anchor, std::int32_t* toks) {
-    toks[0] = anchor;
-    for (int64_t r = 1; r < g.block; ++r) toks[r] = (int32_t) g.mask_token;
-}
-
-}  // namespace
+// (The scratch plan and the block's tokens - kCtxChunk, kHeadDimMax, ScratchPlan, scratch_plan,
+// scratch_floats, block_tokens - come from dflash2_body.inc, shared with dflash2.cu so the two
+// backends cannot price the class's state differently.)
 
 // ---- the gate
 

@@ -44,13 +44,24 @@ if(MAYA_ENABLE_HIP)
 endif()
 
 # GL0.7: the DFlash-2 drafter - one API (kernels/dflash2.hpp), one implementation per build: the CPU
-# backend (kernels/dflash2_cpu.cpp) for now, the backend every test in this job runs; the job's step 5
-# adds the CUDA / HIP single source (kernels/dflash2.cu) and switches this selection the way
-# glimmer_linear and glimmer_head do.  Both run the same body (kernels/dflash2_body.inc).
-add_library(glimmer_dflash2 kernels/dflash2_cpu.cpp)
+# backend (kernels/dflash2_cpu.cpp, the backend every test in this job runs) or the CUDA / HIP single
+# source (kernels/dflash2.cu - nvcc sm_75+ and hipcc wave32).  Both run the same body
+# (kernels/dflash2_body.inc), down to the shared scratch plan, and the selection is the same as
+# glimmer_linear's and glimmer_head's.
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  set(GLIMMER_DFLASH2_SRC kernels/dflash2.cu)
+else()
+  set(GLIMMER_DFLASH2_SRC kernels/dflash2_cpu.cpp)
+endif()
+add_library(glimmer_dflash2 ${GLIMMER_DFLASH2_SRC})
 target_include_directories(glimmer_dflash2 PUBLIC ${PROJECT_SOURCE_DIR}/models)
 target_link_libraries(glimmer_dflash2 PUBLIC glimmer_linear glimmer_head maya_artifact)
 target_link_libraries(glimmer_dflash2 PRIVATE maya_warnings)
+if(MAYA_ENABLE_HIP)
+  # the root's HIP GLOB covers src/ bench/ tests/ only; the family's source names its own language
+  set_source_files_properties(kernels/dflash2.cu PROPERTIES LANGUAGE HIP)
+  target_link_libraries(glimmer_dflash2 PRIVATE maya_hip_runtime)
+endif()
 
 if(MAYA_BUILD_TESTS)
   # GL0.4's kernel tests: the synthetic ones need no fixtures, the golden-parity one reads the tiny goldens
@@ -77,6 +88,9 @@ if(MAYA_BUILD_TESTS)
   # comes with the job's steps 2-4)
   add_executable(glimmer_dflash2_test tests/dflash2_test.cpp)
   target_link_libraries(glimmer_dflash2_test PRIVATE glimmer_dflash2)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    target_link_libraries(glimmer_dflash2_test PRIVATE ${_maya_gpu_runtime_target})
+  endif()
   add_test(NAME glimmer_dflash2_test COMMAND glimmer_dflash2_test)
   set_tests_properties(glimmer_dflash2_test PROPERTIES LABELS glimmer)
 
