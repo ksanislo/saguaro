@@ -1,199 +1,204 @@
 VERDICT: MERGE-WITH-NITS
 
-# REVIEW-RESULT - nc-n0-7 (NemoChonk N0.7: the MoE library), ninth review, at 69423aa1a
+# REVIEW-RESULT - nc-n0-11 (NemoChonk N0.11: the gfx1201 tuning pass, OFF-CARD part), at 81fd0b71f
 
-Read-only review of `git diff 16db01c3afc789de9333b71beee67760b140a1d2..HEAD` (38 commits, 34 files
-+5734/-201, all by Ken Sanislo, 0 attribution trailers, no upstream, clean tree) against
-PLAN-nc-n0-7.md including the MANAGER AMENDMENT (12-19, 64dab8bca), REPORT-nc-n0-7.md, FIX-REPORT.md and
-the refs the plan names. The delta since the eighth review (ff62cbbd5, FIX-FIRST on the IQ2_M deferral):
-the manager amendment 64dab8bca (+ ref-q2k-header.txt), the coder's Q2_K expert variant d57060b5b, the
-tenth run's two self-found defects and their fix 9f86a67fb (Q2_K/IQ3_S on ggml's Q8_K activations - the
-wrong-activation-rule defect D1 - and the library's CUDA/HIP CMake include path - D2), the two fix reports
-and the coder's self-review 69423aa1a. The self-review (VERDICT: MERGE-WITH-NITS, written by the same agent
-that wrote the fix) does not replace this independent review - and it does not pass the house review lint
-(`python3 tools/review_lint.py` on it: FAIL, no "rules checked" line, rc=1). This review re-verified every
-load-bearing claim first-hand and re-ran the plan-named test modules; the verdict below is my own.
+Read-only review of `git diff 81f7ea668943cf0f7fa78b3b7671ca99bcdb163f..HEAD` (69 commits; the seven the
+job owns are the two dependency merges 60b930c90 / 1b3d7cbeb, the three per-kernel steps 264d4eca8 /
+b2f2bd6db / cec3e4aef, the HIP compile fix 19787e4c4 and the report 81fd0b71f - the rest is the n0-3..n0-6
+history the merges carry, its content reviewed to MERGE / MERGE-WITH-NITS on those branches and not
+re-litigated here) against PLAN-nc-n0-11.md (incl. its MANAGER NOTE and NC BAR), REPORT-nc-n0-11.md and
+the refs they name. All by Ken Sanislo, no attribution trailers on the seven, no upstream, clean tree.
+Both compile checks the plan names were re-run by this review first-hand (never a manager action), and the
+plan's CPU parity suite re-run one module at a time; nothing that touches a GPU was run.
 
-## The amendment's ask, verified first-hand against the pinned llama.cpp (3cf03257f)
+## The three shape mechanisms, checked line by line
 
-The amendment (PLAN:30-36) resolves the eight-review FIX-FIRST: no IQ2_M file is published; the Q2_K
-expert variant (ggml-org's 44.22 GB small file, ref-q2k-header.txt: experts 28 MXFP4 + 28 Q2_K mixed per
-layer) is to be implemented in this job; IQ2_XXS/IQ3_XXS are a follow-up. It is implemented
-(d57060b5b + 9f86a67fb) and I verified it against the pinned sources, not against the report:
+The job's deliverable is three per-kernel candidate tables behind one load-time choice each. I read every
+changed kernel and launch site, not the report's account of them:
 
-- The dispatch table (ggml-cpu.c:287-292, 299-302, 356-359): MXFP4 and Q8_0 take Q8_0 activations, Q2_K
-  and IQ3_S take Q8_K (ggml_vec_dot_q2_K_q8_K / ggml_vec_dot_iq3_s_q8_K). The library's act_q8_K set
-  (moe.hpp:38) is exactly {Q2_K, IQ3_S} - right. d57060b5b's original Q8_0 rule for these two was wrong
-  (the tenth run's D1) and 9f86a67fb fixed it on both paths; ref.py's round_act (ref.py:56-69) had the
-  same error and is fixed too - its routing matches the dispatch table type for type (Q4_0/Q5_0/IQ4_NL/
-  MXFP4/Q8_0 -> Q8_0; the *_K and IQ* -> Q8_K; Q4_1/Q5_1 refused because ggml gives them Q8_1, which is
-  not implemented - ggml-cpu.c:245-249/256-260; TQ1_0/TQ2_0/Q1_0/Q2_0 refused as unimplemented).
-- The Q2_K decode (moe.hpp:297-308) is ggml's dequantize_row_q2_K (ggml-quants.c:961-990): 84-byte block,
-  scales[16] at 0, qs[64] at 16, f16 d at 80, f16 dmin at 82 (block_q2_K, ggml-common.h:298-309); I
-  re-derived the index formula (scale v>>4; qs byte 32*(v>>7) + 16*((v>>4)&1) + (v&15); shift 2*((v>>5)&3))
-  against the pinned loops - it matches, including the two-128-pass / 4-scale / 2-half walk. The known-
-  answer block (parity test kQ2kBlk, d = 0.25 / dmin = 0.125, 16 positions spanning the index space) is
-  corroborated non-circularly by the ggml test's memcmp against ggml's own to_float on ggml-quantized
-  weights (64 rows per type, bit-exact).
-- The Q2_K row dot (moe.hpp:360-382) is ggml-cpu's ggml_vec_dot_q2_K_q8_K_generic (quants.c:565-613) step
-  for step: summs over the 16 min-nibbles x the 16-value activation sums, dall = ad*d, dmin = ad*dmin,
-  isum in the (pass, j, half) order with the scale nibble per 16-value group, one f32 step per 256 block
-  (dall*isum - dmin*summs). The int ranges are safe (|isum| <= ~1.5e6, |summs| <= ~4.9e5). The IQ3_S row
-  (moe.hpp:383-394) matches ggml_vec_dot_iq3_s_q8_K_generic (quants.c:1094-1151): d = d_w*d_a, the
-  2*nibble+1 sub-block scales, the signed grid codes, the same term order; integer-exact so order cannot
-  bite.
-- The Q8_K activation rule (moe.hpp:126-154) is quantize_row_q8_K_ref (ggml-quants.c:2768-2805): first
-  largest |x| (strict >) sets the signed max, iscale = -127/max, code = min(127, nearest_int(iscale*x)),
-  d = 1/iscale, all-zero block -> d 0 and zero codes. nearest_int (moe.hpp:126-131) is ggml's magic-number
-  round-to-even, equal to __float2int_rn on the device for the reachable range. The device mirror
-  q8k_block_d (moe_gpu.cu:63-95) reduces the first-max rule correctly across lanes: per-lane first max,
-  then a shfl butterfly that takes the smaller index on equal amax - the global first-max index, which is
-  ggml's rule; the am == 0 branch matches ggml's !amax branch; the MIN(127, v) cap matches.
-- The device path mirrors the CPU core operation for operation (wblock256_d moe_gpu.cu:151-188, same loop
-  order; qrow_dot_d :191-200; the expert kernel's up and down each quantise with their own type's rule,
-  :412/:422, so the Q2_K file's mixed per-layer types work; the 4x4 up x down dispatch :490-497 + :541-544
-  admits all 16 pairs). The Q2_K/IQ3_S contraction guards (% 256) are on moe_forward (moe.hpp:485-488, all
-  seven tensors checked against their own contraction) and moe_gpu_run (moe_gpu.cu:515-517) alike.
-- Q8_0 / MXFP4 (the goldens' types) are untouched: q8_0_quant (moe.hpp:107-115) and wblock32 unchanged,
-  the golden seams dump byte-identical before/after (scratch/n0-7-fixrun10/seams-{old,new}.bin, cmp clean
-  - I re-ran the cmp), and the parity test's 11514 checks include every tiny-golden seam.
-- QFN carries no Q2_K kernel to reuse (engines/qfn/src/kernels/cuda/iq_kernels.cu:896-899: "Q2_K 10 and
-  Q3_K 11 are in no format list - this tree has no expert or dense GEMV kernel for them"), so the
-  amendment's "reuse ... where it exists" condition is honestly absent and the code is the tree's MIT
-  ggml rows + the family's own mirrors (D-043 clean).
-- The type ids and block sizes match the pinned ggml.h (Q2_K = 10, ggml.h:400) and ggml-common.h
-  (static_assert 84 B / 256 values); row_bytes (moe_types.hpp:45), the fixture's row_bytes (fixture.hpp:137)
-  and row_bytes_d (moe_gpu.cu:118-124) all take it.
-- ref.py's Model.moe (ref.py:310-319) routes the expert up input and down input through round_act with
-  each tensor's own type, so a real-weight Q2_K golden generated from it will follow llama.cpp's Q8_K
-  arithmetic - the D1 fix's point, and the reason the card-check goldens must be regenerated with the
-  fixed ref.py (FIX-REPORT:73-75 says exactly this).
-- gguf.py's q8_K_act / q2_k_decode (gguf.py:237-264) are bit-exact against ggml's own on 64 blocks
-  including signed zeros and a negative max (scratch/n0-7-fixrun10/py-vs-ggml.log, pydump.cpp reviewed -
-  it feeds ggml's quantize_row_q8_K and to_float outputs; the int32 code cast kills the -0.0 corner).
+- **GDP chunk** (`models/nemochonk/kernels/gdp_chunk.hpp:196-222`, `gdp_chunk.cu:1414,1426-1430,1444-1453`):
+  the Fma kkt kernel stages a row per thread under `tid < kGdpChunkM` (48) and `tid < kGdpChunkCH` (16) and
+  copies out through a `blockDim.x`-strided loop (`gdp_chunk.cu:121-144`), so `kkt_block >= 48` is the only
+  constraint - the table's 128/128/64 holds it and the gate test pins it. The scan kernel is thread-
+  independent by construction (one thread a v column, `col[128]` in registers, no barrier, the
+  `j >= v` early return is barrier-safe, `gdp_chunk.cu:150-188`), so `scan_block` 32/64 with the grid's
+  `ceil(v/scan_block)` cover is the same arithmetic. `seg` drives the loop stride and the workspace
+  (`gdp_chunk.cu:1426-1430`); `Ws::ensure` keeps the larger allocation (`slots <= cap` short-circuit), so
+  walking shapes in one process load never under-sizes. Default shape 0 = {64, 128, 32} = N0.4's own
+  launches (kGdpChunkSEG 32, 128-thread kkt, 64-thread scan) - feature OFF is byte-identical.
+- **MQA-256** (`models/nemochonk/kernels/mqa.hpp:35-64`, `mqa.cu`, `mqa_launch.cu:12-34`): the attn
+  kernel's `__shared__ double red[kMqaBlock]` (mqa.cu:48) is sized by the 256 constant, every loop strides
+  `blockDim.x` (mqa.cu:67,76,88,92,104,123), the thread-0 combines run `t < blockDim.x` in fixed order
+  (mqa.cu:81,96) - deterministic per block size, and the one-thread device run (tests/device) is the limit
+  case. The empty-split early return (mqa.cu:55-60) is block-uniform and barrier-free. `kMqaBlock` moved to
+  the shared header (mqa.hpp:37); the include chain (mqa_device.hpp -> mqa.hpp, mqa_launch.cu ->
+  mqa_device.hpp) resolves it for the launchers and the test. Default 256 = kMqaBlock - identical.
+- **Grouped MoE** (`models/nemochonk/moe/moe_tune.hpp`, `moe_gpu.cu`): every kernel now strides
+  `blockDim.x` (dense :238, router :284-295, expert :423,433, acc_norm :456,470, act_quant_d's warp stride
+  :209-213); `group_kernel` was already blockDim.x-strided at the base (verified against 81f7ea668), so
+  its variable-thread launch is safe. The expert item split (:415-417) is contiguous, disjoint, and covers
+  the list exactly (`blockIdx.y * cnt / isplit`); items are unique (t, j) pairs (the router marks `taken`,
+  :322), so the slot / a.a writes are disjoint across the split blocks; `lo`/`hi` are block-uniform, so the
+  per-item `__syncthreads()` (:421,429,431,437) cannot deadlock, and gridDim.y 1 reproduces N0.7's
+  whole-list block bit the same. The router's final reduction now reads `nw = blockDim.x >> 5` entries
+  (:291,317) - the latent wedge a 128-thread launch would have hit (red_v[4..7] unwritten, scanned before)
+  is closed, and at 256 nw == kWarps so the default is unchanged. acc_norm's f64 sequential sum (:464-468)
+  is block-size independent by order. Default {256, 1} = N0.7's launches - identical.
 
-## Tests I re-ran myself (CPU only, CUDA_VISIBLE_DEVICES=, TMPDIR=scratch/tmp; logs scratch/n0-7-review9/)
+The latent-wedge fix is real and the report's account of it is accurate; the striding conversions leave the
+arithmetic untouched (same per-element / per-stride work, the two block sums still f64 in fixed order).
 
-- Incremental build of scratch/build-n0-7 at this HEAD: "ninja: no work to do", 0 warnings.
-- nemochonk_fixtures: rc=0. nemochonk_ref_test: rc=0.
-- nemochonk_moe_parity_test: 11514 checks, 0 failed - the FIX-REPORT's exact figure, run one at a time
-  (ctest and directly); every golden seam, the q2k() known answers, the Q8_K rule checks (first max sets
-  d's sign, ties to even, all-zero block), the guards' throws and the mixed-type GGUF round-trip included.
-- nemochonk_moe_fake_test: 73 checks, 0 failed.
-- nemochonk_moe_ggml_test: 325 checks, 0 failed - decode bit-exact vs ggml's to_float, activation codes
-  and scales bit-exact vs quantize_row_q8_K_ref / quantize_row_q8_0, row dots bit-exact vs the four
-  ggml_vec_dot_*_generic rows (272/272) and within rel 9.0e-9 .. 3.0e-8 of the runtime SIMD vec_dot; the
-  three mixed expert pairs (Q2_K/MXFP4, MXFP4/Q2_K, Q2_K/Q2_K) bit-exact. This is the test that really
-  exercises the change: weights quantised by ggml itself, compared against ggml's own rows, not against
-  the library's own view (d57060b5b's original self-comparison was D1's blind spot; this closes it).
-- python3 -m unittest tools/nemochonk: 19 OK, 2 skipped - both skips environmental (they need
-  scratch/llama.cpp-3ea58b12 with a CPU build, absent here; pre-existing skip conditions at
-  test_fixtures.py:128/:238, unchanged by this branch, disclosed identically in the FIX-REPORT).
-- nvcc 13.1 `nvcc -arch=sm_75 -std=c++17 -Xcompiler -Wall,-Wextra -I models -I third_party/ggml -I
-  include -c models/nemochonk/moe/moe_gpu.cu`: rc 0, 0 warnings, 0 errors, object 939,464 B (build only,
-  nothing ran on a card) - the FIX-REPORT's arm re-run independently; the object size matches the tenth
-  run's scratch/n0-7-fixrun10/moe_gpu_sm75.o exactly.
-- The coder's logs I verified by inspection: ctest-all.log 111/111 (whole tree, CPU build), cuda-build.log
-  (the -DMAYA_ENABLE_CUDA=ON sm_75 CMake build, rc 0, which D2's fix was needed for), hip-syntax.log
-  "2 of 2 HIP compiles clean for gfx1201" (tools/hip_syntax_check.py --rocm/--ggml on the disclosed
-  toolchain paths - see INFO below; I cannot re-run it, the toolchain is outside the worktree),
-  qfn-ctest logs (below).
+## What I re-ran (CPU only, CUDA_VISIBLE_DEVICES= , TMPDIR under scratch/, logs in scratch/)
 
-## Findings
+- **CUDA sm_75, fresh configure** (`-DMAYA_ENABLE_CUDA=ON
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75`,
+  scratch/review-cuda-configure.log): rc 0. Libraries + all thirteen test executables (scratch/review-cuda-
+  build-libs.log, scratch/review-cuda-build-tests.log): **rc 0, 0 warnings, 0 errors**, all seven family
+  .cu through nvcc 13.1 (the log's "Building CUDA object" lines: gdp, gdp_chunk, dsa, dsa_launch, mqa,
+  mqa_launch, moe_gpu). One note for the record: a relative `TMPDIR=scratch/tmp` breaks nvcc's compiler-id
+  step when cmake runs it from the build dir ("Could not open output file") - the configure needs an
+  absolute in-worktree TMPDIR; the report's own configure used one (its log is clean).
+- **HIP -fsyntax-only gfx1201, the manager's exact command** (scratch/review-hip-syntax.log):
+  **98 of 98 clean, rc 0**. The default sweep covers src/ + models/ (94 .cu on disk, 93 after the
+  tool's CUDA_ONLY set, 98 variants - the report's count reconciles); models/ holds only nemochonk, so
+  the merge's new `NEMOCHONK_BACKEND_HIP=1` arm touches nothing else. The seven family files also re-run
+  individually through the tool's two arms: 7/7 clean.
+- **The plan's CPU parity suite, one module at a time**: all fourteen nemochonk ctest tests pass
+  (gdp, gdp_chunk, gdp_chunk_gate, fixtures, ref, gdp_fixture, gdp_chunk_fixture, dsa, mqa, moe_parity,
+  moe_fake, moe_ggml, dsa_device, mqa_device). The binaries re-run direct reproduce the report's figures
+  to the digit: gdp_chunk_test 21/0 worst 9.48e-07, gdp_chunk_fixture_test 74/0 worst 7.58e-07,
+  mqa_test 913/0, moe_parity_test 11524/0, moe_fake_test 73/0, gate ok. The table pins reconcile by hand
+  (gate +9, mqa +8, moe_parity +10 CHECKs in the added blocks).
 
-No correctness defect found. The Q2_K / Q8_K arithmetic is right against the pinned authority, the
-unchanged types' seams are byte-identical, and the tests that gate the merge compare against ggml itself.
+## Merge integrity and the standing checks
 
-Nits (none blocks the merge):
+- Nothing dropped by either merge: `git ls-tree` containment vs both dependency tips (956d218b7,
+  18a797392) is complete; dsa.hpp/cu/launch/cpp and gdp.cu are byte-identical to the branch tips, and the
+  only other deltas in the family files are the N0.11 shape work plus launcher rewraps (mqa_launch.cu's
+  continuation lines). The CMakeLists unification (one nemochonk_kernels target, one LANGUAGE HIP block
+  over all six .cu, backend macros PUBLIC, `_maya_gpu_runtime_target`, the eight-test WARNING,
+  tests/device after the python3 block) and the hip_syntax_check.py two-arm split are sound - the fresh
+  builds, the 14/14 and the 98/98 above are the proof.
+- Feature OFF unchanged: 0-line diffs over serve/ engines/ include/ src/; generated serve/qfn_engine.py
+  untouched (no generator run owed); default shapes reproduce the prior launches exactly.
+- No locks/threads/async introduced (the three slots are the only shared state - see I1); no stdout
+  interleaving surface.
+- CFG-2: grep clean - the three choices are library functions (set_shape/getter), no SAGUARO_* env knob.
+- D-043: no forbidden Maya path (src/nemochonk, tests/nemochonk, tools/nemochonk, src/qwen4moe) in the
+  diff or in the branch's seven commits; provenance is the family's own code + llama.cpp MIT tables it
+  already carries (the DS4/QFN citations in the comments are our own precedent).
+- No absolute paths or secrets in the added code; the two toolchain paths and nvcc are the brief's own.
+- Tests not weakened: the three test-file changes are pure additions (+22 / +20 / +21, 0 deletions); the
+  new shape_table blocks pin the table, the defaults, the usable bounds and the setter clamps both ways.
+- Commit hygiene: seven commits, named paths only, plain messages, no attribution trailers, no upstream.
 
-- N4 (the tenth run's own nit, confirmed): a new file under models/nemochonk/ref/ is ignored by the
-  shared clone's .git/info/exclude:1839 (`ref/` rule) - `git check-ignore -v` matches it; fixture.hpp is
-  tracked so its edit landed, but a new file there needs `git add -f`. The .gitignore's
-  `!/models/nemochonk/` (line 38) does not reach it. Re-include `!/models/nemochonk/ref/` next to it when
-  convenient.
-- N5 (the tenth run's own nit, confirmed): moe_ggml_test.cpp:17-29 declares ggml-cpu's internal
-  ggml_vec_dot_*_generic symbols under `#if defined(__x86_64__)`. They exist on x86 in the pinned ggml
-  (arch-fallback.h renames none of the four there), a ggml bump could rename them and the test would fail
-  at link time - loudly, which is the right failure mode; on other arches the test falls back to the
-  runtime vec_dot with the rel bar. Accepted as scoped.
-- N8 (new): models/nemochonk/CMakeLists.txt:47-52 registers nemochonk_moe_ggml_test under
-  `if(TARGET ggml-cpu)` with no else, and inside the `if(MAYA_PYTHON3)` branch whose WARNING (:54) names
-  only nemochonk_fixtures and nemochonk_ref_test - on a box without python3 all five family tests vanish
-  while the warning lists two. The root project always FetchContents llama.cpp so ggml-cpu is present in
-  every real configure; same family as n0-1's N1 (tests that vanish silently), cheap to complete: widen
-  the warning's list and add an else-message for the ggml-cpu gate.
+## Findings by severity
 
-INFO:
+**N1 (nit, one character).** `models/nemochonk/moe/moe_tune.hpp` does not end with a newline (the file's
+last line, :31) - the same class N0.6's review raised and N0.6 fixed (ad38790e1, "the seven new MQA files
+end with a newline - the same nit N0.4's review raised"); this job's one new file reintroduces it. No
+behaviour effect.
 
-- I1 The coder's self-review at 69423aa1a is not a house review and fails the lint (no "rules checked"
-  line - verified). Its substance (D1/D2 found and fixed) held up under my independent verification, but
-  the headline "VERDICT: MERGE-WITH-NITS" in that commit could mislead a reader into thinking the branch
-  passed review; it had not until this review.
-- I2 The HIP syntax check ran against /data/llm/toolchains/rocm-7.1-syntax and
-  /data/llm/toolchains/llama.cpp-3cf03257 - outside the worktree, disclosed at FIX-REPORT:59-61. The
-  plan's "HIP -fsyntax-only for gfx1201 where you can" needed a toolchain and this box has no ROCm
-  install (the prior reviews verified that); the manager should confirm these toolchain locations are the
-  sanctioned ones for coder runs. The check's substance is sound: the family variant (hip_syntax_check.py:44-45)
-  gives the family's sources -I models and -DNEMOCHONK_MOE_GPU=1, so moe_buffers.cpp is no longer checked
-  as an empty file (D2's gap), and the base command carries the HIP defines + hip_compat (lines 78-90).
-- I3 The qfn ctest the tenth run ran as extra diligence (engines/qfn, 0-line diff under engines/ over the
-  whole range - these are the base tree's binaries): 132/134, pool_tasks_test times out at its own 180 s
-  limit (twice, once alone, host load average 27-48 from other agents cited) and pool_cores_test fails its
-  topology-order check. Not caused by this job; carried for the manager (qfn-ctest.log,
-  qfn-ctest-rerun.log verified).
-- I4 IQ3_S experts changed behaviour in this run (Q8_0 -> Q8_K activations - D1's fix reached them
-  because ggml gives IQ3_S Q8_K too). That is llama.cpp's rule, verified bit-exact against its generic
-  row; no published file carries IQ3_S experts and no golden exists, so the card-validation obligation
-  (REPORT:124-127) stands unchanged.
-- I5 The device's launch_dense refuses dense Q2_K / IQ3_S with a loud throw (moe_gpu.cu:485-487) while
-  the CPU core supports them - the tenth run's N6. No published file carries them dense (the Q2_K header:
-  attention/mixer Q8_0/BF16/F32, other Q8_0/BF16/F32), so the asymmetry is scoped and documented; the
-  CPU/device guard split (k >= ne on the CPU only, k <= 16 on the device only) stays as N3's fix left it.
-- I6 The two skipped python tests (I above) are environmental, pre-existing, disclosed; the C++ ggml test
-  covers the llama.cpp cross-check on this box regardless.
-- I7 The full-tree ctest (111/111) was not re-run by me - only the plan-named family modules, per the
-  run instruction - the coder's ctest-all.log verified by inspection; the diff outside models/ + tools/ is
-  +5 lines of root CMakeLists (add_subdirectory, reviewed since n0-1) and +1 .gitignore line, so the 99
-  base tests' inputs are untouched.
+**I1 (info).** The three shape slots are unsynchronized function-local `static int`s
+(gdp_chunk.hpp:213-216, mqa.hpp:54-57, moe_tune.hpp:20-23). The contract is "one choice per process,
+resolved at load" and the card recipe (REPORT §4) walks the table sequentially, so the intended use has no
+concurrent access; but a harness that called a setter while a run was in flight on another thread would
+race the int (benign in practice, formally UB). House precedent exists (N0.4's review N2 put a mutex on
+gdp_chunk_path()'s per-device cache, 7a05f1c42) - those guard state read during dispatch; these are
+write-once tuning knobs. Not a blocker; if the batch ever re-toggles mid-flight, make the slots
+`std::atomic<int>` or guard them.
+
+**I2 (info, comment precision).** gdp_chunk.hpp:196-201 calls the shape "the Fma tier's three launch
+knobs", but `seg` is applied to the loop and workspace for every tier (gdp_chunk.cu:1426-1430) - the WMMA
+tiers keep their block/tile yet take the shape's segmentation. Semantically safe (verified above; the
+kernel reads ap slots ch < nch <= seg_chunks <= cap) and arguably what the recipe wants (it times
+tier x shape), so this is comment wording, not code.
+
+**I3 (info, commit message).** 19787e4c4's message describes "tools/hip_syntax_check.py's models arm
+splits as the two family targets do" as part of step 4, but that change landed in the merge 1b3d7cbeb
+(step 4's diff touches only gdp_chunk.cu). Both messages describe the split; only the merge's is accurate
+as to where it landed. No code effect.
+
+**I4 (info, plan typo).** PLAN-nc-n0-11.md:24 names "REPORT-nc-n0-10.md"; :12 names REPORT-nc-n0-11.md,
+which is what the coder wrote, and it carries :24's three content asks (what was built §1, tests run with
+results §3, what the card checks later must prove §5). Read as the n0-11 report.
+
+**I5 (info, the manager's call - flagged so it is seen at a glance).** The plan's job sentence lists
+"WMMA where the DS4 HIP path uses it" among the tuning dimensions (:7-8). The coder considered it and
+recorded why no WMMA MoE candidate ships (REPORT §2): DS4's HIP WMMA tiles 64 rows of one expert's tokens
+(ds4_gguf.cu:1105-1131), while NemoChonk Nano routes top-10 of 512 - about ten items an expert at T=512 -
+so a 16-row fragment rarely fills and the expert kernel is GEMV-bound at decode; shipping an unverifiable
+new kernel as a "tuning candidate" would burn card time. The GDP chunk keeps its HipWmma tier (N0.4), and
+the exact-int argument (E2M1x2 / Q8_0 / Q8_K exact in f16, 11x11-bit products exact in f32) is recorded as
+a possible follow-up (REPORT §6 Q4). The plan's Output deliverable - the per-kernel candidate table, 2-4
+shapes each, behind one load-time choice - is fully delivered for all three kernels, so this is a
+documented judgment on one dimension routed to the manager, not a conformance failure. The manager should
+confirm the reading (ship no WMMA MoE candidate here) or schedule the follow-up.
 
 ## Plan conformance
 
-| plan item (PLAN-nc-n0-7.md) | state |
-|---|---|
-| Base int-p3d; build from ref/PLAN-nemochonk.md's N0.7 row, sections 3-6, DECISIONS-ken | done (the work sits on the int-p3d lineage via step 0's merge ed209c7a4; the refs are cited through the report and the amendment) |
-| LICENCE D-043: only MIT sources (llama.cpp 3ea58b12 + PRs, basalt, Strata #10138, PolyStrata #872) + our own DS4/QFN code; Maya's nemochonk/qwen4moe never read/copied | done (provenance this review re-verified: the tree's MIT ggml-common.h rows + the pinned ggml-quants.c/ggml-cpu rows + our own DS4 decode; no forbidden path appears in any code file; src/ carries no nemochonk/qwen4moe dir) |
-| No Saguaro-made quants; the published GGUFs as offered, no requantizing (MANAGER NOTE: Q8_0 dense primary, BF16 dense from unsloth; AMENDMENT: the Q2_K expert variant, no IQ2_M) | done (types read as offered per tensor from the GGUF - the parity test's mixed-type round-trip; dense Q8_0/BF16/F32/F16 paths; Q2_K experts d57060b5b + 9f86a67fb; IQ2_M dropped as unpublished per the amendment; no requantizing anywhere) |
-| N0 = libraries with CPU parity tests and the fake backend; no runtime dependency, no GPU, no card time | done (nemochonk_moe static lib; parity 11514/0 + ggml 325/0 + fake 73/0 re-run by me CPU-only; 0-line diff under serve/ include/ src/ engines/; every run here CPU-only, CUDA/HIP arms build-only) |
-| CUDA/HIP sources must compile (nvcc sm_75; HIP -fsyntax-only gfx1201 where you can) | done (nvcc 13.1 sm_75 -Wall -Wextra 0/0 re-run by me; the -DMAYA_ENABLE_CUDA=ON CMake build rc 0 - needed D2's fix; HIP gfx1201 syntax 2/2 clean on the disclosed toolchain, I2; running on gfx1201 hardware stays with the manager) |
-| Code under models/nemochonk, one CMake target, tests in ctest; no SAGUARO_* knobs (CFG-2); minimal comments | done (models/nemochonk; nemochonk_moe the one target, five ctest registrations; CFG-2 grep clean over models/ + tools/nemochonk; the comments are long but carry facts - accepted per the house precedent of the eight prior reviews) |
-| REPORT-nc-n0-7.md: what was built, tests run with results, what the card checks later must prove | done (REPORT-nc-n0-7.md, its IQ2_M section historical per the amendment, + FIX-REPORT.md current; the card-check obligations REPORT:111-132 + FIX-REPORT:71-79) |
-| Commit named paths only, plain message, no attribution lines, no push | done (38 commits, Ken Sanislo on all, trailers empty, no upstream configured) |
-| MANAGER NOTE (12-18): Q8_0 dense the primary real-weight path; BF16 dense from unsloth UD-Q8_K_XL | done (the library reads the dense types as offered; the card-check obligation names the MXFP4 + Q8_0 file primary, REPORT:113-117) |
-| NC BAR (12-18): real-weight parity vs llama.cpp's seams, near-tie pick rule, Q8_0 act rounding | owed to the manager's card checks - the plan places the run after N0 and the goldens live outside git under /opt/llm (off-limits here); the bar is defined for the card run at REPORT:111-132 and the library side is gated by the tests above |
-| MANAGER AMENDMENT (12-19): implement the Q2_K expert variant in this job; IQ2_XXS / IQ3_XXS are a follow-up | done (d57060b5b + 9f86a67fb, verified above; the follow-up types are not implemented, as the amendment scopes) |
+| # | PLAN-nc-n0-11.md requirement | status |
+|---|---|---|
+| 1 | Merge saguaro/q1-nc-n0-4 and saguaro/q1-nc-n0-6 first, git merge, resolve, commit (:3-4) | done - 60b930c90 + 1b3d7cbeb; containment vs both tips complete, dsa.*/gdp.cu byte-identical to the tips, builds + 14/14 + 98/98 green at HEAD |
+| 2 | Read ref/PLAN-nemochonk.md §7 row N0.11, §3-6, ref/DECISIONS-ken-nemochonk.md (:5) | done - both files present; the report cites ref/PLAN-nemochonk.md:266 (the PolyStrata #872 mortar row, verified) and :278 (~45-55 plain) |
+| 3 | gfx1201 HIP variants of the three kernels - tile shapes, wave32, LDS sizes, WMMA where the DS4 HIP path uses it - picked off-card from the kernels' resource counts and PolyStrata #872's rows (:7-8) | done - REPORT §2's tables with the nvcc 13.1 sm_75 -Xptxas -v counts (scratch/n0-11-ptxas/) and the LDS math; wave32 in the MQA/GDP rationale; the WMMA dimension answered (I5, the manager's call) |
+| 4 | Per-kernel candidate table (2-4 shapes each) behind one load-time choice per kernel, the card batch picks the winners in one load (:9-10) | done - three shapes each; gdp_chunk_set_shape / mqa_set_shape / moe_set_shape + getters, default 0, clamped both ways |
+| 5 | CPU parity tests keep passing (:10) | done - all fourteen nemochonk modules re-run one at a time, CPU only: 14/14; the report's figures reproduce to the digit |
+| 6 | HIP -fsyntax-only for gfx1201 passes, the manager's exact command (:10-11) | done - re-run by this review: 98/98 clean rc 0; the seven family files 7/7 individually through both arms |
+| 7 | The CUDA sm_75 build still compiles (:11) | done - re-run fresh: configure rc 0, libraries + 13 test executables rc 0, 0 warnings, all seven .cu through nvcc 13.1 |
+| 8 | REPORT-nc-n0-11.md: the candidates, why each, the exact card-batch recipe (what to time, the toggle, the bar) (:12-13) | done - §2 (candidates + why), §4 (what to time per kernel at the family geometry, the three toggles in one load, the NC BAR + in-library anchors as the bar, winner >= candidate 0 beyond noise) |
+| 9 | LICENCE D-043: MIT sources only; never read, clone, copy or port the forbidden Maya paths (:15-17) | done - no forbidden path in the diff or the branch's seven commits; provenance the family's own + llama.cpp MIT |
+| 10 | No Saguaro-made quants; the published GGUFs as offered; no requantizing (:18-19) | n/a - the job carries no quantization code |
+| 11 | N0 = libraries with CPU parity tests and the fake backend; no runtime dependency, no GPU, no card time (:20) | done - no GPU program run; the two compile checks are build / -fsyntax-only only |
+| 12 | CUDA/HIP sources must compile (nvcc sm_75; HIP -fsyntax-only gfx1201) (:21) | done - rows 6 and 7, both re-run by this review first-hand |
+| 13 | Code under the family's library location (models/nemochonk or its kernels dir); one CMake target; tests in ctest (:22-23) | done - kernels/ + moe/moe_tune.hpp; nemochonk_kernels / nemochonk_moe; fourteen ctest tests under the nemochonk label |
+| 14 | No SAGUARO_* env knobs (CFG-2) (:23) | done - grep clean; the three choices are library functions |
+| 15 | Minimal comments (:23) | done - the family's comment style, consistent with the seat |
+| 16 | The report names what was built, tests run with results, what the card checks later must prove (:24; the line's "REPORT-nc-n0-10.md" is the plan's typo - :12 names REPORT-nc-n0-11.md) | done - REPORT-nc-n0-11.md §1 / §3 / §5 (see I4) |
+| 17 | Commit named paths only, plain message, no attribution lines, no push (:25) | done - seven commits, named paths, Ken Sanislo, no trailers, no upstream configured |
+| 18 | MANAGER NOTE: Q8_0 dense is the primary real-weight path, BF16 dense from unsloth UD-Q8_K_XL (:26-29) | n/a to the tuning pass - no weight-path code in this job; the note stands for the real-weight seams |
+| 19 | NC BAR: rel <= ~1.5e-2 per seam vs llama.cpp 3ea58b12, near-tie pick rule, Q8_0 act rounding; goldens outside git (:31-35) | done - REPORT §4 applies it to the card batch with the in-library anchors (MQA device vs mqa_decode, MoE device vs the CPU core); the goldens are outside git per :35, so the real-weight seams are the manager's |
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent from this worktree - the plans/ dir
-does not exist, re-verified; the job adds no runtime/engine/spec surface; the plan's own D-043, CFG-2 and
-no-requantize rules verified directly above).
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is absent from this worktree; the job adds no
+runtime/engine/spec surface - libraries, kernels, tests and one tool; the plan's own CFG-2 and D-043 rules
+were verified directly by grep and by the diff).
 
-## GPU work owed to the manager (none run by this review)
+## GPU work owed to the manager (left to the card batch, per the brief)
 
-1. The six card-check obligations (REPORT:111-132), now including the Q2_K file's real-weight parity from
-   goldens regenerated with the fixed ref.py, and the device-vs-CPU bit parity of q8k_block_d /
-   wblock256_d / the Q2_K expert path on sm_75.
-2. The same parity seams on gfx1201 hardware (the syntax check is clean; the run is not).
-3. The amendment's follow-up job: unsloth UD-IQ2_XXS / UD-IQ3_XXS (both Q8_K types, they slot into
-   act_q8_K / wblock256); UD-Q2_K_XL's scope is the manager's call - its header is not attached.
-4. The community GGUF header read before N0.2 (n0-1's open item).
-5. Confirmation that /data/llm/toolchains/{rocm-7.1-syntax, llama.cpp-3cf03257} are the sanctioned
-   toolchain locations for coder HIP-syntax runs (I2).
-6. The qfn pool_tasks_test / pool_cores_test failures (I3), base-tree binaries on a loaded host.
+Nothing in this review touched a GPU (no CUDA/HIP test binary, no engine, no nvidia-smi; the nvcc and
+ROCm-clang work above is build and -fsyntax-only). REPORT §4-§5's card obligations stand, re-read and
+confirmed correct against the code at this HEAD:
 
-## Run hygiene
+1. The real HIP build links and the three kernels run on gfx1201 (this box: -fsyntax-only, no codegen, no
+   run) - the shape table's alternate entries (GDP scan 32 / kkt 64, MQA block 128 / 64, MoE threads 128 /
+   isplit 4) have never executed anywhere; the one-thread device runs pin the strided arithmetic's limit
+   case only.
+2. Per-candidate VGPR / LDS counts + occupancy on gfx1201 (the sm_75 -Xptxas table is the proxy; the
+   HipWmma tile's 49280 B = 1 block per 64 KB LDS CU and the expert's 21856 B = 2 are the LDS-side
+   predictions to confirm).
+3. The candidate timing sweep (REPORT §4): per kernel, walk the table in one process load via the three
+   set_shape toggles, time each, the winner >= candidate 0 beyond noise on every timed shape; decode and
+   prefill timed separately (MoE candidate 2 is a decode no-op - expect parity with 0 at T=1).
+4. The NC BAR's real-weight seams for the three kernels (goldens outside git, PLAN:35).
+5. #35129's ubatch > 64 sweep on HIP for the MQA kernels (the row-independence the CPU test pins must hold
+   on the card too).
+6. gdp_chunk's tail-chunk parity case (T % 16 != 0): N0.4's F1 fix is device-only shared memory,
+   compile-verified here, never run anywhere.
+7. The MoE device-vs-CPU bit parity on the card (FMA contraction + tanhf / exp last-bit deltas expected,
+   everything else bitwise) - and with it the expert item split's disjointness on real work lists.
+8. The inherited N0.5 / N0.6 / N0.7 card obligations (REPORT-nc-n0-5 / -6 / -7): device execution past
+   blockDim 1, the DSA real-weight BAR, the MQA real-weight kqv seams, the MoE's Q2_K / IQ3_S
+   activation-rule parity from regenerated goldens.
 
-REVIEW-RESULT.md the only file written and committed (named-path add, replacing the coder's self-review
-copy per the house pattern); no code edited (git status clean before and after but this file); no GPU
-test/engine/nvidia-smi run (the nvcc arm is a build); no path outside the worktree touched by me (the
-coder's disclosed toolchain use is flagged at I2 for the manager); relative paths only; no cd, no git
-stash, no pkill -f/pgrep -f; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session /
-Assisted-by lines. tests re-run one at a time, CPU only, logs under scratch/n0-7-review9/.
+## Process declaration
+
+Read-only review: REVIEW-RESULT.md is the only file written (it replaces the n0-7 review's copy, the house
+pattern), committed by named path; no code edited, nothing else committed. Both compile checks the plan
+names were run by this review first-hand - the CUDA sm_75 configure + build (fresh, scratch/build-review-
+cuda) and the manager's exact HIP -fsyntax-only command - plus the fourteen nemochonk CPU test modules one
+at a time (CUDA_VISIBLE_DEVICES= , TMPDIR under scratch/, logs scratch/review-*.log); the two toolchain
+paths (/data/llm/toolchains/rocm-7.1-syntax, /data/llm/toolchains/llama.cpp-3cf03257) and nvcc
+(/usr/local/cuda-13.1/bin/nvcc) are the brief's own and were the only paths outside the worktree touched,
+all reads inside it. No GPU program run; no cd, no git stash, no pkill -f / pgrep -f; no sub-agents; no
+questions asked; no Co-Authored-By / Claude-Session / Assisted-by lines; no push. tools/review_lint.py: OK
+(verified on this file before committing).
