@@ -2312,6 +2312,18 @@ target_include_directories(strata_sched PUBLIC include)
 if(DEFINED _strata_gpu_runtime_target)
   target_link_libraries(strata_sched PRIVATE ${_strata_gpu_runtime_target})
 endif()
+# P4 item 1's nineteenth unit (PLAN-p4-unit-19; the map's M10 core, R71): the ReadPipeline's read/run moved out of
+# generate.cpp's main() (src/sched/read_run.hpp - the engine-private seat beside conv/checkpoint.hpp, unit 10's
+# precedent: the CUDA-typed surface behind the engine's compat guards).  Not CPU-only: the moved bodies carry the
+# region's ConvSyncScope/device_sync/cudaStreamSynchronize surface and call strata::prefill::Prefill, whose header
+# reaches <cuda_runtime.h> - so the file joins the library behind the GPU gate, as strata_mem's did (the same
+# GPU include seat and the PUBLIC strata_prefill link its Prefill symbols resolve through), and the Metal strata
+# target seats it in metal/CMakeLists.txt's host list.
+if(DEFINED _strata_gpu_runtime_target)
+  target_sources(strata_sched PRIVATE src/sched/read_run.cpp)
+  target_include_directories(strata_sched PUBLIC ${_strata_gpu_include_directories})
+  target_link_libraries(strata_sched PUBLIC strata_prefill)
+endif()
 # P4 item 1's eighth unit (PLAN-p4-unit-8; the map's M2 remainders, R18 + R19): the host-memory telemetry + the
 # disk/IO probes moved out of generate.cpp's anonymous namespace (include/strata/platform/host_telemetry.hpp).
 # CPU only: no model, no GPU - the /proc and sysfs reads, the two env reads and the stdio are the whole of it.

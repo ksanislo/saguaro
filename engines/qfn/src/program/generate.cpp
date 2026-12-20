@@ -255,6 +255,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 
 #include "../conv/checkpoint.hpp"   // (P4 item 1's tenth unit: the conversation checkpoint machinery - the map's M7 first slice, R22 - moved to src/conv/, the plan's path, beside the ../ includes above; CUDA-typed, so it sits with the <cuda_runtime.h> include, after the _WIN32 block above - its own <windows.h> include is then a no-op and the Windows order is unchanged)
 #include "../conv/yarn.hpp"   // (P4 item 1's eighteenth unit: the YaRN K/V-row machinery - the map's R59, M17 - moved to src/conv/, beside unit 10's header above; same CUDA-typed seat, same reasoning)
+#include "../sched/read_run.hpp"   // (P4 item 1's nineteenth unit: the ReadPipeline's read/run - the map's R71 - moved to src/sched/, unit 10's precedent: CUDA-typed, so it sits with the ../ include above)
 #include <cuda_runtime.h>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -21991,179 +21992,37 @@ vs.d_skip_usage = gs.d_skip_usage;
             adm_reading = b;
             const int64_t rows0 = pipe_rows;
             ConvStreams writers = slot_writers();
-            auto sync_stages = [&]() -> bool {   // (on the read's thread, and on this one once it has ended)
-                const ConvSyncScope own(true, &writers);
-                for (size_t k = 0; k < n_st; ++k) {
-                    const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
-                    if (strata::core::device_sync() != cudaSuccess) return false;
-                }
-                return true;
-            };
-            // the read's thread: (first time) the slot's state to `resume` (its checkpoint, kept as it is, or zero);
-            // then the prompt from where it stands to the turn boundary, the slot's turn checkpoint, the rest but the
-            // last token - or up to the chunk where a shorter admission takes over
-            auto read = [&](std::string& err) -> bool {
-                if (!j.started) {
-                    const ConvSyncScope own(true, &writers);
-                    for (size_t k = 0; k < n_st; ++k) {
-                        const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
-                        strata::core::SessionState& x = *bslot_ss[k][(size_t) b];
-                        if (j.ck != nullptr) {
-                            if (!checkpoint_restore(k == 0 ? *j.ck : j.ck->stage_parts[k - 1], x, g)) {
-                                err = "restoring the slot's turn checkpoint failed";
-                                return false;
-                            }
-                        } else if (j.resume == 0) {
-                            strata::core::session_zero(x, g, nullptr, (void*) stage_stream(k));
-                            if (cudaStreamSynchronize(stage_stream(k)) != cudaSuccess) { err = "zeroing the slot failed"; return false; }
-                        }
-                    }
-                    if (dr != nullptr) {   // the drafter's K/V below `resume` is what it held (stale is allowed)
-                        const strata::core::OnDevice on(dr->device());
-                        if (!dr->idle(err)) return false;
-                        if (j.resume > 0) dr->kv_restore(j.resume);
-                        dr->set_prompt_len(n);
-                    }
-                    if (yarn_rows) {   // SAGUARO_YARN_ELASTIC: its level (decided at adm_prepare)
-                        std::vector<strata::core::SessionState*> sx;
-                        for (size_t k = 0; k < n_st; ++k) sx.push_back(bslot_ss[k][(size_t) b].get());
-                        if (j.yarn_mv) {
-                            const std::string who = "slot " + std::to_string(b);
-                            if (!strata::conv::yarn_move(yarn_state, sx, dr != nullptr ? &dr->kv_state() : nullptr,
-                                                         j.resume, &bs[(size_t) b].checks, who.c_str(), err))
-                                return false;
-                        } else {
-                            for (auto* u : sx) u->rope_level = j.yarn_to;
-                            if (j.yarn_to == 0) yarn_trim();
-                        }
-                    }
-                    j.ck = nullptr;
-                    j.started = true;
-                }
-                for (size_t k = 0; k < n_st; ++k) {
-                    strata::core::SessionState& x = *bslot_ss[k][(size_t) b];
-                    x.ple_prev[0] = j.at >= 2 ? (int32_t) ids[(size_t) j.at - 2] : -1;
-                    x.ple_prev[1] = j.at >= 1 ? (int32_t) ids[(size_t) j.at - 1] : -1;
-                }
-                // [j.at, z): false on an error; `paused` when it stopped early (j.at is where)
-                auto run = [&](int64_t z) -> bool {
-                    if (z <= j.at) return true;
-                    if (strata::program::read_stop::before_run(adm_stop.load(std::memory_order_acquire))) {
-                        paused = true;   // (a BSTOP taken: no next run - the read stands at j.at)
-                        return true;
-                    }
-                    if (z > j.read_end) {   // past the loan this read was given: its buffers would lie over live experts
-                        err = "a prompt pass past the end of its read (token " + std::to_string(z) + " of " +
-                              std::to_string(j.read_end) + ")";
-                        return false;
-                    }
-                    const int64_t a = j.at, c = sp.plan_chunk(z - a, a);
-                    if (c > 0) {
-                        const bool chunked = c < std::min(z - a, sp.chunk());
-                        if (chunked) strata::prefill::Prefill::log_plan(z - a, c, sp.stage_count());
-                        sp.force_chunk(c, z - a <= c, chunked);
-                    }
-                    const bool ok = sp.run(ids.data() + a, z - a, a, err);
-                    grid_collect();
-                    if (!ok) return false;
-                    const int64_t stopped = sp.stopped_at();
-                    j.at = strata::program::read_stop::run_end(a, z, stopped);
-                    paused = stopped >= 0;
-                    return true;
-                };
-                if (j.read_end <= j.at) return true;   // (the slot's windows read it all: nothing was lent)
-                // 1.3.11 fix (#26): the root checkpoint first - the end of the run of leading same-role turns,
-                // as the solo read saves it (its cuts list root_at before message_at: a message boundary the
-                // root's cut has passed is skipped there, and so is it here).  Below the message boundary's
-                // 8,192-token floor this is the batch path's only system-prompt checkpoint (the fix for #26).
-                if (j.root_at > j.at) {
-                    if (!run(j.root_at)) return false;
-                    if (paused) return true;
-                    if (!sync_stages()) { err = "a device sync before the slot's root checkpoint failed"; return false; }
-                    const ConvSyncScope own(true, &writers);
-                    j.root_ck = ConvCheckpoint{};
-                    j.root_ck.ids.assign(ids.begin(), ids.begin() + j.root_at);
-                    j.root_ck.imgs = imgs_below(j.imgs, j.root_at);   // (a picture's key and grid: empty for a text read)
-                    bool rk_ok = true;
-                    for (size_t k = 0; k < n_st && rk_ok; ++k) {
-                        const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
-                        ConvCheckpoint part;
-                        part.ids = j.root_ck.ids;
-                        if (!checkpoint_save(k == 0 ? j.root_ck : part, *bslot_ss[k][(size_t) b], g)) {
-                            // #3350: as the message / turn checkpoints below - a copy out of memory only costs
-                            // the checkpoint; an unwell GPU still fails the read
-                            if (!checkpoint_failure_is_survivable()) { err = "saving the slot's root checkpoint failed"; return false; }
-                            std::fprintf(stderr, "saguaro serve: slot %d: root checkpoint at %lld skipped: its state could "
-                                                 "not be copied out (see above)\n", b, (long long) j.root_at);
-                            rk_ok = false;
-                            break;
-                        }
-                        if (k > 0) j.root_ck.stage_parts.push_back(std::move(part));
-                    }
-                    if (rk_ok) j.have_root = true;
-                    else j.root_ck = ConvCheckpoint{};
-                }
-                if (j.msg_at > j.at) {
-                    if (!run(j.msg_at)) return false;
-                    if (paused) return true;
-                    if (!sync_stages()) { err = "a device sync before the slot's message checkpoint failed"; return false; }
-                    const ConvSyncScope own(true, &writers);
-                    j.msg_ck = ConvCheckpoint{};
-                    j.msg_ck.ids.assign(ids.begin(), ids.begin() + j.msg_at);
-                    j.msg_ck.imgs = imgs_below(j.imgs, j.msg_at);   // (a picture's key and grid: empty for a text read)
-                    j.msg_ck.msg_tail = true;
-                    bool mk_ok = true;
-                    for (size_t k = 0; k < n_st && mk_ok; ++k) {
-                        const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
-                        ConvCheckpoint part;
-                        part.ids = j.msg_ck.ids;
-                        if (!checkpoint_save(k == 0 ? j.msg_ck : part, *bslot_ss[k][(size_t) b], g)) {
-                            if (!checkpoint_failure_is_survivable()) { err = "saving the slot's message checkpoint failed"; return false; }
-                            std::fprintf(stderr, "saguaro serve: slot %d: message checkpoint at %lld skipped: its state could "
-                                                 "not be copied out (see above)\n", b, (long long) j.msg_at);
-                            mk_ok = false;
-                            break;
-                        }
-                        if (k > 0) j.msg_ck.stage_parts.push_back(std::move(part));
-                    }
-                    if (mk_ok) j.have_msg = true;
-                    else j.msg_ck = ConvCheckpoint{};
-                }
-                if (j.turn_at > j.at) {
-                    if (!run(j.turn_at)) return false;
-                    if (paused) return true;
-                    if (!sync_stages()) { err = "a device sync before the slot's turn checkpoint failed"; return false; }
-                    const ConvSyncScope own(true, &writers);
-                    j.turn_ck = ConvCheckpoint{};
-                    j.turn_ck.ids.assign(ids.begin(), ids.begin() + j.turn_at);
-                    j.turn_ck.imgs = imgs_below(j.imgs, j.turn_at);   // (a picture's key and grid: empty for a text read)
-                    bool ck_ok = true;
-                    for (size_t k = 0; k < n_st && ck_ok; ++k) {
-                        const strata::core::OnDevice on(k == 0 ? adm_main_dev : stages[k - 1]->dev);
-                        ConvCheckpoint part;
-                        part.ids = j.turn_ck.ids;
-                        if (!checkpoint_save(k == 0 ? j.turn_ck : part, *bslot_ss[k][(size_t) b], g)) {
-                            // #3350: a copy out of memory only costs the checkpoint; an unwell GPU still fails the read
-                            if (!checkpoint_failure_is_survivable()) { err = "saving the slot's turn checkpoint failed"; return false; }
-                            std::fprintf(stderr, "saguaro serve: slot %d: turn checkpoint at %lld skipped: its state could "
-                                                 "not be copied out (see above)\n", b, (long long) j.turn_at);
-                            ck_ok = false;
-                            break;
-                        }
-                        if (k > 0) j.turn_ck.stage_parts.push_back(std::move(part));
-                    }
-                    if (ck_ok) j.have_ck = true;
-                    else j.turn_ck = ConvCheckpoint{};
-                }
-                return run(j.read_end);
-            };
+            // P4 item 1's nineteenth unit (PLAN-p4-unit-19; the map's M10 core, R71): the ReadPipeline's read/run -
+            // sync_stages, read (with its nested run), deeper, and the region's five read-beat statics - moved to
+            // src/sched/read_run.{hpp,cpp} (strata::sched, under unit 10's precedent: the CUDA-typed surface behind
+            // the engine's compat guards).  The state struct carries the locals the [&] captures were (the unit-5/6/
+            // 7/12 pattern): AdmJob / BSlot / GpuStage are main-local types, so it carries the job's fields and the
+            // slot's checks vector by reference, the stage's dev through one callable (the unit-13 stage_dev seam),
+            // and the generate.cpp-local readers as callables; the references see every later mutation, as the
+            // capture did.  The admission's tail below (the reader thread, the pump loop, the cancel / refusal /
+            // settle paths) stays here - it returns the main-local AdmEnd and writes the main-local BSlot - and
+            // calls through.  REPORT-p4-unit-19.md lists every rewritten line.
+            strata::sched::ReadRunState rrs{
+                bslot_ss, b, n, g, sp, dr, yarn_rows, ids, writers, paused, adm_stop, bs[(size_t) b].checks,
+                adm_main_dev, n_st,
+                j.started, j.ck, j.resume, j.at, j.read_end, j.root_at, j.msg_at, j.turn_at, j.yarn_to, j.yarn_mv,
+                j.root_ck, j.msg_ck, j.turn_ck, j.have_root, j.have_msg, j.have_ck, j.imgs,
+                stages.size(),
+                [&](size_t k) -> int { return stages[k]->dev; },
+                stage_stream, grid_collect, imgs_below,
+                // (p4-unit-18 moved yarn_move to strata::conv: the callable binds its explicit state)
+                [&](const std::vector<strata::core::SessionState*>& sx, const strata::core::QsaState* dk, int64_t have,
+                    std::vector<strata::conv::ConvCheckpoint>* cks, const char* who, std::string& e) {
+                    return strata::conv::yarn_move(yarn_state, sx, dk, have, cks, who, e);
+                },
+                yarn_trim};
             // PLAN-slot-cvec-honour: the reserved request's own read runs without the control vector - the flag
             // every forward reads goes off here; cvec_release puts it back at every ending of the request.
             if (b == cvec_off_b) strata::kernels::cvec_set_enabled(false);
             std::thread reader([&] {
                 adm_thread_cpus();
                 try {
-                    read_ok = read(read_err);
+                    read_ok = strata::sched::read(rrs, read_err);
                 } catch (const std::exception& x) {
                     read_ok = false;
                     read_err = std::string("the prompt read failed: ") + x.what();
@@ -22216,27 +22075,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // position and P124b restores before keeping; a keep of a state in between would double-fold
                     // the committed tokens' recurrent state on the resume).  No such checkpoint: keep nothing.
                     if (!pipe_drain()) return AdmEnd::fatal;   // (pump said ERR)
-                    if (!sync_stages()) {
+                    if (!strata::sched::sync_stages(rrs)) {
                         strata::platform::protocol_printf("ERR a device sync after the cancelled read failed\n");
                         return AdmEnd::fatal;
                     }
                     int64_t kept = 0;
                     if (!j.r.img && !sl.tainted) {   // (a keep these refuse could not land in the slot either)
                         const ConvCheckpoint* land = nullptr;
-                        auto deeper = [&](const ConvCheckpoint& c) {
-                            const int64_t L = (int64_t) c.ids.size();
-                            if (c.imgs.empty() && L > 0 && L <= j.at && c.stage_parts.size() == stages.size() &&
-                                (land == nullptr || L > (int64_t) land->ids.size())) {
-                                bool same = true;   // (the slot's old checkpoints can hold another conversation)
-                                for (int64_t i = 0; same && i < L; ++i) same = c.ids[(size_t) i] == (int32_t) ids[(size_t) i];
-                                if (same) land = &c;
-                            }
-                        };
-                        for (const ConvCheckpoint& c : sl.checks) deeper(c);
-                        for (const ConvCheckpoint& c : j.grid_ck) deeper(c);
-                        if (j.have_root) deeper(j.root_ck);
-                        if (j.have_msg) deeper(j.msg_ck);
-                        if (j.have_ck) deeper(j.turn_ck);
+                        for (const ConvCheckpoint& c : sl.checks) strata::sched::deeper(rrs, land, c);
+                        for (const ConvCheckpoint& c : j.grid_ck) strata::sched::deeper(rrs, land, c);
+                        if (j.have_root) strata::sched::deeper(rrs, land, j.root_ck);
+                        if (j.have_msg) strata::sched::deeper(rrs, land, j.msg_ck);
+                        if (j.have_ck) strata::sched::deeper(rrs, land, j.turn_ck);
                         if (land != nullptr) {
                             bool back = true;
                             for (size_t k = 0; back && k < n_st; ++k) {
@@ -22285,7 +22135,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // the BRE; a drain or a sync that fails is the device itself.
                 if (strata::core::refusal_leaves_no_wait(refusal, sick)) {
                     if (!pipe_drain()) return AdmEnd::fatal;   // (pump said ERR)
-                    if (!sync_stages()) {
+                    if (!strata::sched::sync_stages(rrs)) {
                         strata::platform::protocol_printf("ERR a device sync after the refused read failed\n");
                         return AdmEnd::fatal;
                     }
@@ -22355,51 +22205,6 @@ vs.d_skip_usage = gs.d_skip_usage;
                         (long long) j.resume, j.read_ms, j.wait_ms, adm_stage_ms(j));
             return AdmEnd::done;
         };
-        // a run of admissions read beside the slots: the first is `first`, then every one that is next in line; the
-        // doorbells are served on a thread of their own throughout, the loan is refilled once at the end
-        // SAGUARO_SLOT_ADMIT_MULTI=1: the admissions' reads go through the prompt path's queue (Prefill::enqueue), one
-        // job a piece of one chunk into the slot's sessions, so stage 0 reads the next piece (of this admission or the
-        // next) while the later stages finish this one.  A shorter admission's pieces go to the front of the pieces not
-        // started yet (at most half of what the one being read has left: as SAGUARO_SLOT_ADMIT's pause, between pieces).
-        static const bool adm_multi = [] {
-            const char* v = std::getenv("SAGUARO_SLOT_ADMIT_MULTI");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
-        // SAGUARO_BATCH_READS=1 (with SAGUARO_SLOT_ADMIT_MULTI): pending reads share prompt chunks, up to
-        // SAGUARO_BATCH_READS_MAX (4) of them, each an even share of a chunk (Prefill::take_batch); 0: off.
-        // SAGUARO_BATCH_READS_CHUNK=N: the reads' loan sized for N-token shared chunks (default: the piece's)
-        static const int br_max = [] {
-            if (strata::program::repeatable()) return 0;   // bl33 --repeatable: no reads beside the slots (DESIGN.md 4.3)
-            const int m = strata::prefill::Prefill::batch_reads_max();
-            if (m > 0 && !adm_multi) {
-                std::fprintf(stderr, "saguaro batch: SAGUARO_BATCH_READS needs SAGUARO_SLOT_ADMIT_MULTI=1: off\n");
-                return 0;
-            }
-            if (m > 0) {
-                const strata::prefill::Prefill::BatchFast f = strata::prefill::Prefill::batch_fast();
-                std::fprintf(stderr, "saguaro batch: SAGUARO_BATCH_READS: up to %d reads beside the slots share a prompt "
-                                     "chunk; a read of at most %lld tokens goes in the next chunk (FAST; others %lld each)\n",
-                             m, (long long) f.tokens, (long long) f.share);
-            }
-            return m;
-        }();
-        static const int64_t br_fast = br_max > 0 ? strata::prefill::Prefill::batch_fast().tokens : 0;
-        static const int64_t br_chunk = [] {
-            const char* v = std::getenv("SAGUARO_BATCH_READS_CHUNK");
-            return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
-        }();
-        // SAGUARO_BATCH_READS_DECODE_WINDOWS=N (2; 0 off): while slots decode beside the reads, decode TURNS. A turn
-        // is due when a slot starts decoding, else once the reads ran (1 - SHARE) / SHARE times the last turn
-        // (SAGUARO_BATCH_READS_DECODE_SHARE, 0.3). Then every stage stops taking queued chunks at its next boundary;
-        // once no stage reads (a slow stage only delays the start, at most SAGUARO_BATCH_READS_DECODE_DRAIN_MS, 10000),
-        // the slots decode alone until every decoding group COMPLETED N windows through the last stage (N tokens) and
-        // the turn lasted SHARE / (1 - SHARE) of the reads before it, at most SAGUARO_BATCH_READS_DECODE_MAX_MS (4000);
-        // then all stages read again. The pumping thread runs the turns (it never waits); a stage waits between its
-        // chunks with nothing of the prompt path held, bounded; a chunk with an urgent (FAST) read never waits.
-        static const int br_dec_windows = [] {
-            const char* v = std::getenv("SAGUARO_BATCH_READS_DECODE_WINDOWS");
-            return br_max > 0 ? (v != nullptr ? std::max(0, std::atoi(v)) : 2) : 0;
-        }();
         auto br_env_ms = [](const char* k, double d) {
             const char* v = std::getenv(k);
             return std::max(0.0, v != nullptr ? std::atof(v) : d);
@@ -22617,7 +22422,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // a wait whose signal was never wired. It is now a condition-variable wait signalled by every br_turn
             // change (the br_gate static above), with br_holds counting parked stages for real; every other wait in the list is
             // named for the stall report (strata::core::progress_wait).
-            if (br_dec_windows > 0 && !sp.between_chunks)
+            if (strata::sched::br_dec_windows() > 0 && !sp.between_chunks)
                 for (int k = 0; k < n_pipe; ++k)   // every stage, between its chunks: wait out a decode turn (bounded)
                     stage_prefill((size_t) k).between_chunks = [](double) {
                         if (strata::program::BrGate::open(br_gate.live.load(std::memory_order_acquire),
@@ -22635,7 +22440,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             static TurnState ts;
             ts.t_reads = Clock::now();
             auto br_tick = [&] {
-                if (br_max <= 0) return;
+                if (strata::sched::br_max() <= 0) return;
                 int groups = 0, active = 0;
                 std::vector<char> seen(bs.size(), 0);
                 for (size_t b = 0; b < bs.size(); ++b) {
@@ -22646,10 +22451,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 bool wait = false;
                 for (const auto& j : live)
-                    wait = wait || (br_fast > 0 && !j->fed_any && !j->stop.load() && !j->failed.load() && j->read_end > j->at &&
-                                    j->n - 1 - j->resume <= br_fast);
+                    wait = wait || (strata::sched::br_fast() > 0 && !j->fed_any && !j->stop.load() && !j->failed.load() && j->read_end > j->at &&
+                                    j->n - 1 - j->resume <= strata::sched::br_fast());
                 sp.set_urgent_wait(wait);
-                if (br_dec_windows <= 0) return;
+                if (strata::sched::br_dec_windows() <= 0) return;
                 const auto now = Clock::now();
                 auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
                 const int st = br_gate.turn.load();
@@ -22685,7 +22490,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const int64_t done = wins_done - ts.w0;
                     const double budget = br_dec_share / (1.0 - br_dec_share) * (ts.reads_ms + ms(ts.t_req, ts.t_dec));
                     if (groups == 0 || el >= br_dec_max_ms ||
-                        (done >= (int64_t) br_dec_windows * ts.groups && el >= std::min(budget, br_dec_max_ms))) {
+                        (done >= (int64_t) strata::sched::br_dec_windows() * ts.groups && el >= std::min(budget, br_dec_max_ms))) {
                         ts.last_dec_ms = el;
                         ts.last_drain_ms = ms(ts.t_req, ts.t_dec);
                         ts.t_reads = now;
@@ -22708,12 +22513,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     p.set_urgent_wait(false);
                 }
             } gate_off{sp};
-            br_gate.set_live(br_dec_windows > 0);
+            br_gate.set_live(strata::sched::br_dec_windows() > 0);
             br_tick_fn = br_tick;
             // the loan: lent once for every piece of this run (a relayout waits for no queued read), refilled at the end
             const int64_t piece = std::max<int64_t>(1, adm_loan(o.prefill_chunk));
             // SAGUARO_BATCH_READS_CHUNK=N: a loan of N tokens' chunk for the shared chunks (a read's piece stays `piece`)
-            const int64_t br_lend = br_max > 0 && br_chunk > piece ? std::min(br_chunk, o.prefill_chunk) : 0;
+            const int64_t br_lend = strata::sched::br_max() > 0 && strata::sched::br_chunk() > piece ? std::min(strata::sched::br_chunk(), o.prefill_chunk) : 0;
             // the K/V staging reaches as far as the held reads go (SAGUARO_READ_YIELD: a read set up later that goes
             // further yields the run, and the next one lends for it); without held reads to go on, the whole context
             int64_t run_reach = cy_on ? 1 : 0;
@@ -22898,7 +22703,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 j.fed_any = true;
                 // SAGUARO_BATCH_READS_FAST: a read short enough to go whole is read in the next chunk (a chat question
                 // beside long agent reads waits for one short chunk, not for the queued pieces)
-                pj->urgent = br_fast > 0 && j.n - 1 - j.resume <= br_fast;
+                pj->urgent = strata::sched::br_fast() > 0 && j.n - 1 - j.resume <= strata::sched::br_fast();
                 for (size_t k = 0; k < n_st; ++k) pj->sessions.push_back(bslot_ss[k][(size_t) b].get());
                 AdmJob* jp = &j;
                 strata::core::MtpDrafter* dr = batch_mtp ? slot_mtp[(size_t) b].get() : nullptr;
@@ -23265,7 +23070,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // SAGUARO_BATCH_READS: a piece for every read with none waiting at stage 0 (up to the batch's size), the one
             // starved longest first, then the least left; the prompt path reads them in shared chunks
             auto br_feed = [&] {
-                if (br_max <= 0) return;
+                if (strata::sched::br_max() <= 0) return;
                 std::vector<std::shared_ptr<strata::prefill::PromptJob>> batch;
                 std::vector<int> fed;
                 while (!yielding) {
@@ -23286,7 +23091,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (best == nullptr || j.n - j.at < best->n - best->at) best = &j;
                     }
                     AdmJob* j = starved != nullptr ? starved : best;
-                    if (j == nullptr || waiting >= br_max) break;
+                    if (j == nullptr || waiting >= strata::sched::br_max()) break;
                     const int64_t a = j->at;
                     int64_t z = std::min(j->read_end, a + P);
                     if (j->root_at > a && z > j->root_at) z = j->root_at;   // (a piece ends at the root checkpoint too)
@@ -23684,7 +23489,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // while it runs), so a BGENI never goes through the queued pieces (SAGUARO_SLOT_ADMIT_MULTI's queue);
             // PLAN-slot-cvec-honour: nor does a vector-off request's - the queued pieces run beside the windows,
             // which a reserved engine has none of but the request's own.
-            bool queued = adm_multi && adm_serial == nullptr && cvec_off_b < 0 && first.rfind("BGENI ", 0) != 0 &&
+            bool queued = strata::sched::adm_multi() && adm_serial == nullptr && cvec_off_b < 0 && first.rfind("BGENI ", 0) != 0 &&
                           (batch_on() || pipe_inflight() || cy_held_n > 0);
             std::unique_ptr<AdmJob> cur = queued ? nullptr : take(first);
             if (queued && !adm_multi_run(first, n_adm)) return false;
@@ -23717,14 +23522,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (in_lines.empty() || in_lines.front().empty() || in_lines.front()[0] != '\x01') break;
                 const std::string l = in_lines.front().substr(1);
                 in_lines.pop_front();
-                queued = adm_multi && adm_serial == nullptr && cvec_off_b < 0 && batch_on() && l.rfind("BGENI ", 0) != 0;   // (a picture reads one at a time)
+                queued = strata::sched::adm_multi() && adm_serial == nullptr && cvec_off_b < 0 && batch_on() && l.rfind("BGENI ", 0) != 0;   // (a picture reads one at a time)
                 if (queued) next_queued = l;
                 else cur = take(l);
             }
             if (!next_queued.empty() && !adm_multi_run(next_queued, n_adm)) return false;
             bells.stop();
             bells.stop = nullptr;
-            if (adm_multi && cy_yielded) {   // the held reads keep the loan: refilled when the run that ends them ends
+            if (strata::sched::adm_multi() && cy_yielded) {   // the held reads keep the loan: refilled when the run that ends them ends
                 std::fprintf(stderr, "saguaro batch: %d admission%s read beside the slots in %.0f ms (queued, "
                                      "SAGUARO_SLOT_ADMIT_MULTI); yielded with %zu held, the loan kept; waited %.0f ms "
                                      "for lines, %.0f ms in the pump; decoded %lld rows (%s)\n", n_adm, n_adm == 1 ? "" : "s",

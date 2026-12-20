@@ -275,6 +275,9 @@ MOVED: dict[str, str] = {
     "R16": "engines/qfn/include/strata/exec/stage_serve.hpp",  # StageServe (P4 exec/ move; the type is a template over
                                                                # generate.cpp's file-local Drive - the anchor resolves in
                                                                # the header, strata::exec)
+    "R71": "engines/qfn/src/sched/read_run.cpp",           # sync_stages (P4 sched/ move; the map's M10 core - read (with
+                                                               # its nested run), deeper and the region's five read-beat
+                                                               # statics joined it, the statics as the file's accessors)
 }
 
 

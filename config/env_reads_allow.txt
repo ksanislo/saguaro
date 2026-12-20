@@ -666,8 +666,6 @@ engines/qfn/src/program/generate.cpp	SAGUARO_AUX_CPUS
 engines/qfn/src/program/generate.cpp	SAGUARO_BATCH_DECODE_SHARE
 engines/qfn/src/program/generate.cpp	SAGUARO_BATCH_GRAPH_LAYOUTS
 engines/qfn/src/program/generate.cpp	SAGUARO_BATCH_MTP
-engines/qfn/src/program/generate.cpp	SAGUARO_BATCH_READS_CHUNK
-engines/qfn/src/program/generate.cpp	SAGUARO_BATCH_READS_DECODE_WINDOWS
 engines/qfn/src/program/generate.cpp	SAGUARO_BATCH_SLOT_RECLAIM
 engines/qfn/src/program/generate.cpp	SAGUARO_BATCH_TELEMETRY
 engines/qfn/src/program/generate.cpp	SAGUARO_BATCH_YIELD_CHUNKS
@@ -886,6 +884,9 @@ engines/qfn/src/program/generate.cpp	SAGUARO_YARN_ELASTIC_THR
 engines/qfn/src/program/overrides.cpp	SAGUARO_OVERRIDE
 engines/qfn/src/sched/group_policy.cpp	SAGUARO_BATCH_GROUPS_NV_SERIAL
 engines/qfn/src/sched/group_policy.cpp	SAGUARO_BATCH_MTP_SERIAL
+engines/qfn/src/sched/read_run.cpp	SAGUARO_BATCH_READS_CHUNK
+engines/qfn/src/sched/read_run.cpp	SAGUARO_BATCH_READS_DECODE_WINDOWS
+engines/qfn/src/sched/read_run.cpp	SAGUARO_SLOT_ADMIT_MULTI
 engines/qfn/src/turbo/registry.cpp	SAGUARO_ROUTE_PRIOR
 engines/qfn/src/turbo/registry.cpp	SAGUARO_ROUTE_RESIDENT
 engines/qfn/strata_control/presets.py	SAGUARO_PRESET_DIR
