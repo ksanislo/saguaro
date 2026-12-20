@@ -128,6 +128,13 @@ class CardProtocol(unittest.TestCase):
             self.assertIn('grep -vxF "$GATE_CLAIM"', s)          # the trap's removal: the exact line
             self.assertIn("trap gate_restore EXIT", s)
 
+    def test_g1_runs_the_gate_with_the_hosts_own_name(self):
+        # the batch's card rule is host-aware (GPU 1 only on Paul, the config's gpu elsewhere): the host name
+        # that reaches tools/gate/run.py is what picks it
+        for host in ("mangonel", "mortar", "paul", "mac"):
+            c = [x for x in P.checks_for(host, knobs(**FULL)) if x["name"] == "g1"][0]
+            self.assertIn(f"tools/gate/run.py --gate G1 --host {host} ", c["script"])
+
     def test_mac_is_never_wrapped_with_a_production_stop(self):
         for name in ("gm", "g1", "g3", "g4", "g4-saves", "g4-smoke"):
             c = [x for x in P.checks_for("mac", knobs(**FULL)) if x["name"] == name][0]

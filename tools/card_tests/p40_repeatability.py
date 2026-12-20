@@ -55,6 +55,13 @@ The card protocol is the plan's, and the batch is ONE window around it (the mana
   5. remove the CLAIM.
 The config's gpu must name exactly ONE card and it must be the one --gpu says (default 1: the plan's
 "GPU 1 ONLY - never GPU 0"); a card nvidia-smi does not call a P40 is refused too (ALLOW_OTHER_GPU=1).
+That card rule and the llama-swap check are Paul's box's (his GPU 0 is his own): --host paul (the default) keeps
+them.  Any other --host (tools/gate/g1.py passes run.py's: mangonel, mortar, mac) runs on the config's own gpu
+list, and its llama-swap check is off unless SWAP_URL / --swap-url names one - the caller's card protocol
+(tools/p3_exit.py's wrap) holds production there.
+
+--prompt-set g1 is G1's fixed greedy set (tools/gate/g1.py: short, 32k, 120k, picture) instead of rp1's p0-p4;
+the same deterministic text and picture on every host.
 nvidia-smi is READ - the card guard and three state samples per run (tools/card_tests/p40_gpu_state.py) -
 and never written.  The out folder defaults OUTSIDE the tree (the 12-02 sweep filled an install with 189 GB
 of session folders); an --out inside an install is refused.
@@ -121,7 +128,40 @@ def filler(n_chars: int, seed: str) -> str:
     return " ".join(out)
 
 
-def prompts() -> list:
+# G1's fixed greedy set (tools/gate/g1.py PROMPTS): one short, two fixed-seed reads (~4 chars a token; the server's
+# /tokenize count is printed and recorded) and one picture (tools/qwen4/vision_smoke.py's synthetic circle)
+G1_LONG = {"32k": (32768, "g1-32k"), "120k": (122880, "g1-120k")}
+PAUL_HOSTS = ("paul", "p40")         # the hosts whose GPU-1-only rule and llama-swap check apply
+
+
+def picture_png() -> bytes:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("g1_vision_smoke", ROOT / "tools" / "qwen4" / "vision_smoke.py")
+    vs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vs)
+    return vs.circle_png()
+
+
+def g1_prompts() -> list:
+    import base64
+    ps = [("short", "Spell the word saguaro, one letter at a time, separated by spaces.")]
+    for name, (n, seed) in G1_LONG.items():
+        ps.append((name, f"Repeatability passage {name}, about {n} tokens.\n"
+                         + filler(n * 4, seed) + "\nSummarize the passage above in one sentence."))
+    url = "data:image/png;base64," + base64.b64encode(picture_png()).decode()
+    ps.append(("picture", [{"type": "image_url", "image_url": {"url": url}},
+                           {"type": "text", "text": "Describe this picture in one sentence."}]))
+    return ps
+
+
+def content_text(content) -> str:
+    """A probe's content as text (a picture probe's parts as JSON) - what is hashed and written to disk."""
+    return content if isinstance(content, str) else json.dumps(content, sort_keys=True)
+
+
+def prompts(prompt_set: str = "rp1") -> list:
+    if prompt_set == "g1":
+        return g1_prompts()
     ps = [("p0", "Reply with the single word OK."),
           ("p1", "What is 17 times 4? Answer with the number only."),
           ("p2", "Spell the word saguaro, one letter at a time, separated by spaces.")]
@@ -159,7 +199,7 @@ def busy_check(swap_url: str, idle_ok: bool) -> None:
     """Production first (the plan: stop at once if Paul's own requests arrive at :8080 for his models):
     llama-swap must answer, and nothing may be serving or loaded on it."""
     if not swap_url:
-        print("NOTE: SWAP_URL is empty - the llama-swap check is SKIPPED. Nothing on this P40 must be serving.")
+        print("NOTE: SWAP_URL is empty - the llama-swap check is SKIPPED. Nothing else on the card must be serving.")
         return
     try:
         with urllib.request.urlopen(swap_url + "/running", timeout=5) as r:
@@ -190,12 +230,20 @@ def busy_check(swap_url: str, idle_ok: bool) -> None:
                          "the card is really free" % ", ".join(loaded))
 
 
-def gpu_guard(cfg: dict, want: int, allow_other: bool, check_name: bool) -> str:
-    """The config's gpu must name exactly one card and it must be `want` (the plan: GPU 1 ONLY - never GPU 0);
-    with check_name the card must be a P40 unless ALLOW_OTHER_GPU.  Returns the card's name when it answered."""
+def config_gpus(cfg: dict) -> list:
     g = cfg.get("gpu")
     items = g if isinstance(g, (list, tuple)) else str(g or "").split(",")
-    idx = [int(str(x).strip()) for x in items if str(x).strip() != ""]
+    return [int(str(x).strip()) for x in items if str(x).strip() != ""]
+
+
+def gpu_guard(cfg: dict, want: int, allow_other: bool, check_name: bool, host: str = "paul") -> str:
+    """On Paul's box (host paul/p40) the config's gpu must name exactly one card and it must be `want` (the plan:
+    GPU 1 ONLY - never GPU 0); with check_name the card must be a P40 unless ALLOW_OTHER_GPU.  Any other host
+    runs on the config's own gpu list, unchecked.  Returns the card's name when it answered."""
+    g = cfg.get("gpu")
+    idx = config_gpus(cfg)
+    if host not in PAUL_HOSTS:
+        return ""
     if idx != [want]:
         raise SystemExit(f"rp1 measures GPU {want} only (the plan: GPU 1 ONLY - never GPU 0): the config's gpu "
                          f"is {g!r}")
@@ -249,7 +297,7 @@ def write_probes(out: Path, ps: list) -> None:
     d = out / "probes"
     d.mkdir(parents=True, exist_ok=True)
     for name, text in ps:
-        (d / f"{name}.txt").write_text(text + "\n", encoding="utf-8")
+        (d / f"{name}.txt").write_text(content_text(text) + "\n", encoding="utf-8")
 
 
 _CURRENT = None                      # the run's live server, so a signal stops it before the batch dies
@@ -286,6 +334,8 @@ def run_one(arm: str, run_i: int, cfg_base: dict, args, gpu_idx: int, gpu_name: 
         state_before = gs.sample(gpu_idx)
         model = cardrun.model_id(args.port)
         for name, text in ps:                 # the prompt's size, once per batch: the same text every run
+            if name not in token_cache and not isinstance(text, str):
+                token_cache[name] = (None, None)  # a picture probe: tiny, and /tokenize takes text
             if name not in token_cache:
                 count, max_len = cardrun.tokenize_count(args.port, [{"role": "user", "content": text}])
                 why = cardrun.context_guard(max_len, count, args.maxt)
@@ -308,6 +358,7 @@ def run_one(arm: str, run_i: int, cfg_base: dict, args, gpu_idx: int, gpu_name: 
             results.append({"p": name, "text": got,
                             "sha": hashlib.sha256(got.encode("utf-8")).hexdigest()[:16],
                             "tokens": usage.get("completion_tokens"), "finish": finish,
+                            "prompt_tokens": token_cache[name][0],
                             "wall": round(time.time() - t0, 2)})
             print(f"   {name}: {results[-1]['tokens']} tokens, finish={finish}, {results[-1]['wall']} s, "
                   f"sha={results[-1]['sha']}")
@@ -348,8 +399,13 @@ def main(argv=None) -> int:
     ap.add_argument("--only", default="", help="comma-separated arms to run (default: all five)")
     ap.add_argument("--ready-s", type=int, default=2400, help="the model-load budget per run (default 2400)")
     ap.add_argument("--request-s", type=int, default=7200, help="one request's timeout (default 7200)")
-    ap.add_argument("--swap-url", default=os.environ.get("SWAP_URL", "http://127.0.0.1:8080"),
-                    help="llama-swap to gate on (default http://127.0.0.1:8080; empty skips the check)")
+    ap.add_argument("--swap-url", default=None,
+                    help="llama-swap to gate on (default $SWAP_URL, else http://127.0.0.1:8080 on Paul's box and "
+                         "no check on any other host; empty skips the check)")
+    ap.add_argument("--host", default="paul", help="the box (default paul: GPU 1 only + the llama-swap check; any "
+                    "other host runs on the config's own gpu list)")
+    ap.add_argument("--prompt-set", choices=("rp1", "g1"), default="rp1",
+                    help="rp1's p0-p4 (default) or G1's fixed set: short, 32k, 120k, picture")
     ap.add_argument("--idle-ok", action="store_true", help="a model merely LOADED does not stop the batch")
     ap.add_argument("--allow-other-gpu", action="store_true", help="a card that is not a P40 may run")
     ap.add_argument("--python", default=os.environ.get("PYTHON") or sys.executable,
@@ -357,6 +413,9 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="the plan only: no card, no server, nothing started")
     ap.add_argument("--report-only", action="store_true", help="the table from a finished or lost run's runs.jsonl")
     args = ap.parse_args(argv)
+    args.host = str(args.host or "paul").lower()
+    if args.swap_url is None:
+        args.swap_url = os.environ.get("SWAP_URL", "http://127.0.0.1:8080" if args.host in PAUL_HOSTS else "")
 
     if not args.out:
         base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
@@ -384,9 +443,11 @@ def main(argv=None) -> int:
         print(f"no config at {cfg_path}", file=sys.stderr)
         return 2
     cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-    gpu_name = gpu_guard(cfg, args.gpu, args.allow_other_gpu, check_name=not args.dry_run)
+    gpu_name = gpu_guard(cfg, args.gpu, args.allow_other_gpu, check_name=not args.dry_run, host=args.host)
+    if args.host not in PAUL_HOSTS:       # the card the state samples read: the config's first one
+        args.gpu = (config_gpus(cfg) or [0])[0]
 
-    ps = prompts()
+    ps = prompts(args.prompt_set)
     arms = [a.strip().upper() for a in args.only.split(",") if a.strip()] or list(ARMS)
     for a in arms:
         if a not in ARMS:
@@ -400,7 +461,8 @@ def main(argv=None) -> int:
             done.add((str(r.get("arm")), r.get("run")))
 
     print(f"rp1 repeatability batch: {len(arms)} arms x {args.runs} runs x {len(ps)} prompts, "
-          f"max_tokens {args.maxt}, port {args.port}, GPU {args.gpu}"
+          f"max_tokens {args.maxt}, port {args.port}, host {args.host}, "
+          + (f"GPU {args.gpu}" if args.host in PAUL_HOSTS else f"the config's gpu {config_gpus(cfg) or '-'}")
           + (f" ({gpu_name})" if gpu_name else ""))
     print(f"out: {out}")
     print(f"exe: {Path(str(cfg.get('exe', ''))).name}"
@@ -408,12 +470,12 @@ def main(argv=None) -> int:
     for a in arms:
         print(f"  arm {a} ({ARMS[a]['desc']}): env {ARMS[a]['env'] or '-'}  args {ARMS[a]['args'] or '-'}")
     for name, text in ps:
-        print(f"  {name}: {len(text)} chars, sha256[:16]="
-              f"{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}")
+        print(f"  {name}: {len(content_text(text))} chars, sha256[:16]="
+              f"{hashlib.sha256(content_text(text).encode('utf-8')).hexdigest()[:16]}")
     todo = [(a, i) for a in arms for i in range(1, args.runs + 1) if (a, i) not in done]
     print(f"runs already in runs.jsonl: {len(done)}; to run: {len(todo)}")
     if args.dry_run:
-        per_run = 300 + sum(len(t) // 4 for _n, t in ps) // 200 + len(ps) * args.maxt // 15 + 60
+        per_run = 300 + sum(len(content_text(t)) // 4 for _n, t in ps) // 200 + len(ps) * args.maxt // 15 + 60
         print(f"rough wall time: {len(todo) * per_run / 3600:.1f} h "
               f"(a run is the load plus 5 reads and answers; --only / --runs scope it)")
         print("card protocol (the manager's, around this one batch): CLAIM in Paul's /tmp/gpu-status; unload "
