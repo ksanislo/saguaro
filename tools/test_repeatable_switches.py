@@ -62,7 +62,6 @@ REVIEW: dict[str, str] = {
     "SAGUARO_ELASTIC_IDLE_SPARE_MIB": 'inert: SAGUARO_ELASTIC_IDLE is forced off',
     "SAGUARO_ELASTIC_SLOTS": 'inert: no batch slots exist to give the budget to',
     "SAGUARO_ELASTIC_SLOTS_GIVE": 'forced off: the expert cache never lends to the slots (elastic_give_env)',
-    "SAGUARO_ELASTIC_SLOTS_MIB": 'inert: no batch slots',
     "SAGUARO_ELASTIC_SLOTS_STEP": 'inert: no batch slots',
     "SAGUARO_FAST_LANE": "inert: no batch groups' windows for a read's rows",
     "SAGUARO_FAST_LANE_ADAPTIVE": 'inert: the fast lane never runs',

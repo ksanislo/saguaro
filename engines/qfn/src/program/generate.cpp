@@ -296,7 +296,7 @@ std::string df2_vram_note(const std::string& e) {
 
 // SAGUARO_ELASTIC_SLOTS (read once; off by default): the --batch slot sessions keep only their sequence state and borrow
 // the stage's RoPE table ("lean"), and with "1" their K/V and indexer arrays are also reserved, not backed, and grow with
-// the conversation from a per-card budget of SAGUARO_ELASTIC_SLOTS_MIB (default 1024), in steps of
+// the conversation from a per-card budget (1024 MiB a card by default), in steps of
 // SAGUARO_ELASTIC_SLOTS_STEP cells (default 4096), where the card has VMM; 0 = off, 1 = lean, 2 = elastic
 // SAGUARO_KV_VRAM_ELASTIC (default on; =0: off): the solo session's VRAM pools and pooled keys grow with its context
 // (session_vram_fit) instead of being carved for --max-context
@@ -7718,7 +7718,7 @@ int main(int argc, char** argv) {
                 // the budget the slots grow into, made now: the expert cache is sized around it
                 for (auto& u : bslot_ss[k]) reserved += strata::core::session_slot_reserved(*u);
                 const uint64_t full =
-                    std::min<uint64_t>((uint64_t) elastic_slots_env("SAGUARO_ELASTIC_SLOTS_MIB", 1024) << 20, reserved);
+                    std::min<uint64_t>((uint64_t) 1024 << 20, reserved);
                 uint64_t want = full;
                 if (elastic_idle_env()) {   // SAGUARO_ELASTIC_IDLE: the first cells and a spare; the expert cache holds the rest
                     // PLAN-p40-slot-budget-order step 1: only when the give path will run (decided above, from the
@@ -17715,7 +17715,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 uint64_t reserved = 0, bt = 0, bf = 0;
                 for (auto& u : bslot_ss[k]) reserved += strata::core::session_slot_reserved(*u);
                 const uint64_t full =
-                    std::min<uint64_t>((uint64_t) elastic_slots_env("SAGUARO_ELASTIC_SLOTS_MIB", 1024) << 20, reserved);
+                    std::min<uint64_t>((uint64_t) 1024 << 20, reserved);
                 strata::core::qsa_slot_budget(eslot_dev(k), bt, bf);
                 // PLAN-p40-slot-budget-order step 1: the load kept the budget whole (no give path to fill it back),
                 // so there is nothing to make up - and no WARNING saying the top-up ate the windows' room
