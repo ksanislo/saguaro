@@ -114,20 +114,24 @@ a `glimmer_cpu_slice_synth_test` (with `GLIMMER_CPU_SLICE_NO_FIXTURES=1`) for a 
   `m.raw(...)` — the layout gl0-4's gemv and ref.py's mm() both use; the golden test proves it end to end
   against llama.cpp's seams.
 
-## Inherited from the base (not GL0.8's, but the manager should know)
+## Inherited from the base (resolved by the manager's 12-20 ruling)
 
-The merge of `saguaro/q1-gl0-4-linear` brought its FIX-FIRST state with it: `BLOCKED.md` (F1 "MMQ for
-reads" deferred, F2 the shared-kernel placement question) and `REVIEW-RESULT.md` are at the tree root,
-untouched. Of the review's items, **C1 — the GPU sandwich_kernel's null post_w/pre_w deref
-(linear.cu:185,195) — must be fixed before any on-card parity run**, since the card check below exercises
-that kernel. GL0.8's placement follows the plan's own "code under models/glimmer/" and the family-local
-precedent the review describes; it creates no new placement question.
+The merge of `saguaro/q1-gl0-4-linear` brought its FIX-FIRST state with it — `BLOCKED.md` (F1 "MMQ for
+reads" deferred, F2 the shared-kernel placement question) and `REVIEW-RESULT.md` (incl. C1, the GPU
+sandwich_kernel's null post_w/pre_w deref at linear.cu:185,195). The manager ruled on those papers on
+12-20 and dropped them from the tree (`6fe0f010e`), so nothing of them is pending here; the card checks
+below mention C1 only as a caution whose disposition is the manager's ruling. GL0.8's placement follows
+the plan's own "code under models/glimmer/" and the family-local precedent; it creates no new placement
+question.
 
 ## What the card checks must prove later
 
 1. **On-card parity**: the card's share (the card's own kernels) + the CPU's share's partial = the unsplit
-   FFN on the real model, at the 1e-5 golden bar — which needs the real Q4_K slice's goldens (GL0.1's F1;
-   the committed goldens are the F32 tiny trunk and its 2-block slice). Fix C1 first.
+   FFN on the real model — which needs the real Q4_K slice's goldens (GL0.1's F1; the committed goldens are
+   the F32 tiny trunk and its 2-block slice, held at 1e-5 here). The real-slice bar is the manager's 12-20
+   ruling (gl0-1b-bar implements it as 4.5e-2 per seam against ref.py's measured floor), not the tiny
+   fixture's 1e-5. Confirm the disposition of inherited C1 (the GPU sandwich_kernel's null deref) before
+   the run, per the manager's ruling.
 2. **q8_1 on the card**: bit-exactness of the card's quantise against the slice's `actq`, and the card's
    down reading the CPU's q8_1 act — the form `ffn_share_q` produces.
 3. **AVX2 / AVX-512 tier parity on a host with those ISAs**: this host has AVX only, so the runtime parity
