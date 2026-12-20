@@ -1,6 +1,8 @@
 """Muse Glimmer forward pass in numpy: our transcription of llama.cpp 3cf03257's graph (src/models/muse-glimmer.cpp,
 llama-graph.cpp build_norm / build_qkv / build_attn_mha / build_ffn, ggml-cpu rms_norm / rope / soft_max), kept to
-the same numerics: every weight is F32 so no activation rounding happens; matmuls, softmax and the head accumulate
+the same numerics: F32 weights run as plain f32 matmuls (no activation rounding); Q4_K weights run through
+q8k_quant first, because llama.cpp's CPU repack path quantises the activations to Q8_K for them (that quantisation
+is the backend's real numeric path, not slack - see q8k_quant); matmuls, softmax and the head accumulate
 in float64 and round to f32; rms_norm follows ggml-cpu's op order; RoPE replicates ggml_rope_cache_init's
 incremental f32 theta (theta starts at the position, multiplied by powf(freq_base, -2/n_rot) each pair) and
 rotate_pairs' consecutive-pair rotation for GGML_ROPE_TYPE_NORMAL.
@@ -36,6 +38,32 @@ def silu(x):
     return (x / (1.0 + np.exp(-x))).astype(np.float32)
 
 
+def q8k_quant(x):
+    """x (..., in) -> the activations as llama.cpp's CPU repack path sees them for Q4_K weights, dequantised:
+    per row, per 256 super-block (QK_K), amax and the signed value achieving it -> iscale = -127/max (0 when
+    the block is all zero), qs = nearest_int(x*iscale) - round-half-even, ggml-quants.c:621's magic-number
+    form - d = 1/iscale; return qs*d, f32. Source: repack.cpp's ggml_quantize_mat_q8_K_4x*/_generic (the
+    GEMM path) and ggml-quants.c's quantize_row_q8_K_ref (the GEMV path) - one convention, iscale = -127/max.
+    The backend's integer dot runs on qs and multiplies the scales per block, so qs*d - not x - is what the
+    backend really multiplies the weights by. Verified on the real goldens (GL0.1b): rebuilding logits_head
+    from the golden's own result_norm lands at rel 8.5e-07 with this quantisation vs 1.0e-02 without
+    (scratch/exp-q8k.py)."""
+    X = np.asarray(x, dtype=F32)
+    K = X.shape[-1]
+    assert K % 256 == 0, "llama.cpp's q8_K quantiser asserts k % QK_K == 0"
+    Xb = X.reshape(-1, K // 256, 256)
+    ax = np.abs(Xb)
+    amax = ax.max(axis=2)
+    idx = ax.argmax(axis=2)                       # the C loop keeps the first strict maximum
+    maxs = np.take_along_axis(Xb, idx[:, :, None], 2)[:, :, 0]
+    safe = np.where(amax > 0, maxs, F32(1.0)).astype(F32)
+    iscale = np.where(amax > 0, F32(-127.0) / safe, F32(0.0)).astype(F32)
+    qs = np.rint(Xb * iscale[:, :, None]).astype(F32)
+    nz = iscale != 0
+    d = np.where(nz, F32(1.0) / np.where(nz, iscale, F32(1.0)), F32(0.0)).astype(F32)
+    return (qs * d[:, :, None]).reshape(X.shape)
+
+
 class Model:
     def __init__(self, path):
         self.r = gguf.Reader(path)
@@ -62,8 +90,13 @@ class Model:
         self.W = {n: gguf.decode(t.type_name, r.raw(n), t.shape) for n, t in r.tensors.items()}
 
     def mm(self, name, x):
-        """ggml_mul_mat(W, x) for x (..., in) -> (..., out), float64 accumulation rounded to f32."""
+        """ggml_mul_mat(W, x) for x (..., in) -> (..., out), float64 accumulation rounded to f32. On Q4_K
+        weights the activations go through q8k_quant first: llama.cpp's CPU repack path quantises them to
+        Q8_K for those weights (tensor_traits<block_q4_K, .., GGML_TYPE_Q8_K>), so the quantisation is the
+        backend's real numeric path, not slack to be averaged out; F32 weights run clean, as the backend does."""
         W = self.W[name]
+        if self.r.tensors[name].type_name == "Q4_K":
+            x = q8k_quant(x)
         return (np.asarray(x, np.float64) @ W.astype(np.float64).T).astype(np.float32)
 
     def rope(self, x, pos, base):

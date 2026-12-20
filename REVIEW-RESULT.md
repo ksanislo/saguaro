@@ -1,198 +1,141 @@
 VERDICT: FIX-FIRST
 
-# REVIEW-RESULT.md — gl0-3a-attn-decode (job GL0.3a, Muse Glimmer 1.5 30B attention decode)
+# REVIEW-RESULT.md — gl0-1b-real-goldens (job GL0.1b: the CPU reference on the REAL 5-layer slice + a Q4_K dequantizer)
 
-Read-only review of `git diff ba4dc3f9bb7b83bda264738a753e92c64870262a..HEAD` against PLAN-gl0-3a-attn-decode.md,
-REPORT-gl0-3a-attn-decode.md and the binding inputs the plan names (ref/PLAN-glimmer.md §3/§4/§7,
-ref/DECISIONS-ken-glimmer.md, DESIGN-glimmer-shared.md). The range carries the previously-reviewed gl0-1 fixtures
-(via the merge 687dbb86b, reviewed at ea836c118) plus the four gl0-3a commits (d73208946 shared kernels, 702fc3478
-family kernels + the five tests, f5837633b device-build fixes, 0c7225601 REPORT); my conformance analysis is against
-the gl0-3a plan. 41 files, +6173/-2.
+Read-only review of `git diff 232accb0677c25c1f024d6b3835beeb087bab3bb..HEAD` (four commits: 48373fcae the Q4_K
+dequantizer + its C ground truth, b25cc9c89 the real-slice goldens, 741e6212c the check-real runner + the Q8_K
+activation path, 766dc7f74 the REPORT) against PLAN-gl0-1b-real-goldens.md and REPORT-gl0-1b-real-goldens.md.
+6 files, +495/-8, all additive to tools/glimmer plus the REPORT.
 
-The delivered code is correct and complete for its scope, with two exceptions. I re-ran the plan's two required build
-checks and every plan-named CPU test first-hand and they are all green: the CUDA sm_75 build (maya_kernels +
-glimmer_kernels) compiles clean for compute_75, the gfx1201 HIP syntax check is clean over the default src glob and
-the family kernel, and the six CPU tests pass (19716 / 7717 / 1049114 / 2137 / 226 / 23 checks, 0 failed). The
-verdict is FIX-FIRST on the brief's binding plan-conformance rule: the plan's slice-parity test is a required item
-the coder deferred, and — because it needs a Q4_K dequantizer that has not landed, the slice's goldens that do not
-exist yet, and a real slice that lives outside this worktree — it is not a defect the coder can fix here; it is
-recorded in ./BLOCKED.md so the manager is told at once. Separately, one correctness finding (F2, coder-fixable):
-the INT4/INT8 quantise scale floor is 2.72x Meta's spec value and the tests mirror it instead of catching it. No
-test changed answered->refused, no assertion weakened, no out-of-repo path or secret in any code hunk, no CFG-2
-knob, no Project Maya.
+The delivered code is correct as far as I could verify: no correctness bug found, no test changed from answered to
+refused, no assertion weakened (the test files are pure additions; test_fixtures.py untouched), serve/qfn_engine.py
+and engines/ untouched (nothing generated owed), no locks/threads added (llama_ref runs are sequential subprocesses,
+no stdout interleaving), no secrets, D-043 clean (the dequant port is llama.cpp 3cf03257's ggml-quants.c, MIT,
+cited at tools/glimmer/gguf.py:247-250 and q4k_dequant_ref.c:1-3; no Maya/peasantsmith code; no Saguaro-made
+quants). The verdict is FIX-FIRST on the brief's binding plan-conformance rule alone: two plan-required outcomes
+are deferred by the coder to the manager, and neither is a defect the coder (or I) can fix inside this worktree.
+Both are recorded in ./BLOCKED.md so the manager is told at once.
 
-## What I re-ran (CPU-only; no GPU / engine / nvidia-smi; logs + builds under scratch/)
+## What I verified first-hand (CPU-only, in-worktree; scratch files under scratch/q4k-review/)
 
-- CUDA sm_75 build (the plan's rule, PLAN:31-33): a fresh build dir configured with
-  `cmake -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75
-  -DMAYA_BUILD_TESTS=ON` (the pinned llama.cpp 3cf03257 reused via MAYA_GGML_DIR, no re-clone): **95/95, no errors**
-  — maya_kernels (src/kernels/cuda/glimmer_attn.cu) and glimmer_kernels
-  (models/glimmer/kernels/glm_attn.cu) both compile clean for compute_75; the only warnings are pre-existing
-  (exl3.cu's kUnion), none name these two kernels.
-- HIP syntax check (the plan's rule): `python3 tools/hip_syntax_check.py --rocm .../rocm-7.1-syntax --ggml
-  .../llama.cpp-3cf03257 --arch gfx1201` — **92 of 92 clean** over the default src glob (which carries the shared
-  glimmer_attn.cu); the family glm_attn.cu passed explicitly — **1 of 1 clean**. The tool's additive `-I models`
-  (f5837633b) is what lets a models/ kernel resolve its includes; the default glob and nemochonk are untouched.
-- The six CPU tests, one at a time, all green (the report's figures exactly): glimmer_attn_parity **19716/0**,
-  glm_kv_fmt_test **7717/0**, glm_ring_test **1049114/0**, glm_rows_test **2137/0**, glm_fake_host_test **226/0**,
-  glm_attn_ref_test **23/0** (worst rel 4.41e-07 vs the 1e-5 bar). The fixtures for glm_attn_ref_test were
-  regenerated with the sanctioned venv python (goldens.py check).
-- Generated registry: `python3 tools/gen_kernel_registry.py --check` — **EXIT 0**; the committed
-  kernel_registry_generated.hpp + kernel_targets_generated.cmake are exactly what the generator gives (the check
-  left both files unmodified).
-- No GPU, engine or nvidia-smi: the tests TU-compile the CPU twin and link maya_kernels_cpu; glm_fake_host_test uses
-  maya_gpu_fake (the gpu_fake_expert_cache pattern), not a card. Nothing CUDA/HIP was executed.
+- **The dequantizer is bit-equal to llama.cpp's.** I built tools/glimmer/q4k_dequant_ref.c against the CPU-only
+  build's libggml-base (scratch/llama-build/bin, gcc -ffp-contract=off, the test's own recipe) and ran
+  gguf.q4_k_decode (tools/glimmer/gguf.py:247) against it on 4096 synthetic Q4_K blocks - random bytes plus
+  structured edge cases (zero and max scale/min bytes, all-zero and all-ones nibbles, fp16 d/dmin extremes incl.
+  inf/NaN/subnormal/negative) - plus a truncated n, an all-zero block and an all-ones block: **all bit-equal**
+  (uint32 views, scratch/q4k-review/check.py). I also checked the port structurally against the C source
+  (scratch/llama-src/ggml/src/ggml-quants.c:880-887 get_scale_min_k4, :1529-1551 dequantize_row_q4_K): the
+  scale/min unpack indices, the output order (per 64 elements the low nibbles of a 32-byte chunk, then the high
+  nibbles), and the f32 multiply/subtract order all match. The coder's real-tensor run (42 Q4_K tensors, all
+  bit-equal) is recorded in scratch/test-q4k-dequant.log; I could not re-run tools/glimmer/test_q4k_dequant.py
+  myself because it reads the real slice under /opt/llm, outside this worktree (forbidden to me) - the synthetic
+  check above plus the structural comparison plus that log cover the same claim.
+- **The Q8_K activation path models the backend's real convention.** I compared ref.q8k_quant (tools/glimmer/ref.py:41)
+  term by term against scratch/llama-src/ggml/src/ggml-cpu/repack.cpp:103-131 (first strict maximum via
+  `amax < fabsf`, iscale = -127/max, d = 1/iscale, qs = nearest_int(x*iscale) with no clamp on the GEMM path,
+  zero block -> 0) and ggml-quants.c:2768-2798 (the GEMV path, same iscale convention; nearest_int at
+  ggml-quants.c:625-630 is the magic-number round-half-even). A scalar C-faithful transcription of the repack loop
+  is **bit-equal** to ref.q8k_quant on 200 random rows (incl. zero super-blocks and tied maxima), and np.rint ==
+  nearest_int on a dense sample incl. exact .5 boundaries (scratch/q4k-review/check-q8k.py).
+- **The goldens are what the REPORT says.** I recomputed the sha256 of scratch/glimmer-goldens/real-512.gld
+  (097817ce...e870bde) and real-3072.gld (58eb5e4d...e97d52): both match the REPORT table and the manifest. Each
+  golden carries 85 records - tokens + 84 llama seams - with logits (T, 202048); the tokens files hold 512/3072 ids,
+  all < 202048, and 3072 > 2048 crosses the sliding window on the local layers, as the plan requires. Every other
+  sha256/size in the REPORT's tables re-verified (tokens, manifest, the inkling2 patch, the three exp scripts, and
+  all five tracked files). The two-run equality is enforced in code (goldens.py:277 raises unless the two GLD dumps
+  are sha256-identical) and recorded per run in the manifest; the raw dumps are unlinked after, so that claim rests
+  on the code path + the manifest record.
+- **The check-runner numbers in the REPORT match the logs.** scratch/check-real-both.log: real-512 worst rel 0.0294
+  with exactly the 14 seams the REPORT names, real-3072 worst 0.0349 with 16 over; the pre-Q8_K run
+  (scratch/check-real-512.log) worst 0.0433 - the "4.3e-2 -> 2.9e-2" improvement claim holds. check-real verifies
+  the slice and golden sha256s against the manifest and cross-checks the tokens file before comparing
+  (goldens.py:313-323), and the golden's own token ids drive ref.py, so the comparison is on exactly the prompt
+  llama.cpp saw. I could not run check-real myself (it hashes/reads the real slice under /opt/llm - forbidden to
+  me); its logic, its logs and the goldens it would compare are all verified above.
+- **The F32 path is unchanged by inspection.** mm() routes only type_name == "Q4_K" weights through q8k_quant
+  (ref.py:98-99); the tiny fixtures are all F32, so GL0.1's 9.26e-07 agreement is untouched.
+- **The inkling2 allowance is real, pinned and harmless to the goldens.** scratch/llama-src is at 3cf03257 with a
+  6-line working-tree diff in src/llama-vocab.cpp that is exactly the patch quoted in the REPORT; libllama.so
+  carries the branch; CMakeCache shows the build from scratch/llama-src with GGML_CUDA:BOOL=OFF (CPU-only). The
+  pre-tokenizer cannot move a golden value: llama_ref feeds explicit token ids (llama_ref.cpp:147
+  llama_batch_get_one).
+- **House rules.** No attribution trailers in the four commits, single author, not pushed (no upstream on the
+  branch). Threads: real runs at --threads 16, the plan's ceiling. The only out-of-worktree path in the diff is the
+  plan-named read-only slice default in test_q4k_dequant.py:26-28 (env-overridable). No GPU/engine/nvidia-smi run;
+  the only binary built here is the CPU dequant helper.
 
 ## Findings by severity
 
-### FIX-FIRST (manager action — see ./BLOCKED.md; not coder-fixable in this worktree)
+### FIX-FIRST (both are manager actions - see ./BLOCKED.md; neither is a code defect)
 
-**F1 — the plan's slice-parity test is deferred (PLAN-gl0-3a-attn-decode.md:22; REPORT deviation 1, REPORT:76-78).**
-The plan's Tests require "CPU reference vs gl0-1's goldens on the tiny model and the slice (layers 0-4: 3 local +
-the first global)". The tiny-model half is delivered and green (glm_attn_ref_test holds the fused step to gl0-1's
-goldens over the tiny trunk's 3 local + 1 global layer). The slice half is deferred. It is blocked three ways, all
-outside this worktree: the real 5-layer Q4_K slice (slices/Muse-Glimmer-1.5-30B-INT4-Q4_K-5layers.gguf, created by
-the manager per MANAGER-NOTE.md:6-7) lives under /opt/llm/models, which a job here may not read; reading a Q4_K
-slice needs a Q4_K dequantizer in gguf.py that has not landed (MANAGER-NOTE.md:12-13: "G2 needs a Q4_K dequantizer
-in gguf.py first"); and the slice's goldens do not exist yet (they need the llama.cpp CPU reference logits on the
-real slice, which MANAGER-NOTE.md:12-13 records as "still owed (the manager's)"). Per the brief's binding rule a
-deferred required item is FIX-FIRST whatever the reason. This is the gl0-1 F1 ground continued — gl0-1 fetched the
-slice, but the Q4_K dequantizer and the slice goldens that the gl0-3a parity needs are still open. Manager action;
-recorded in ./BLOCKED.md.
+1. **The goldens are not at the plan-named destination** (PLAN-gl0-1b-real-goldens.md:6: write them to
+   /opt/llm/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/goldens/). They are complete and verified in the gitignored
+   scratch/glimmer-goldens/ because the harness refused every write under /opt/llm while the job ran (REPORT
+   Deviations item 1, with the exact move + verify command). My harness forbids /opt/llm access outright, so
+   neither the coder nor I can place them: the move is a manager action. Until it is done, the plan-named
+   destination does not exist and later GL0 jobs looking there will not find the goldens.
+2. **The plan's step-3 bar is unmet and its resolution is deferred to the manager** (PLAN:18-19: a check runner
+   comparing ref.py against the real goldens "with the NC-style bar (rel <= ~1.5e-2 per seam), so later GL0 jobs
+   can call it"). The runner is delivered and correct, and the coder rightly did NOT weaken REAL_BARS
+   (goldens.py:54) - a weakened bar would itself be FIX-FIRST - but the reference's measured floor (2.94e-2 at
+   512 / 3.49e-2 at 3072, ~2x the bar, 14/16 of 84 seams over) means check-real honestly reports FAIL, and the
+   coder flags the decision as the manager's (REPORT Deviations item 3: accept ~0.03 as ref.py's floor,
+   recalibrate the later kernels' bar against the goldens, or commission a bit-exact integer-GEMM emulation).
+   A gate that always fails at its own bar cannot be "called by later GL0 jobs" until that decision is made,
+   and the decision is a scope call only the manager can make. The coder's evidence that the floor is inherent
+   to an f64 reference against this Q8_K backend (isolation ~1e-7 per op, self-consistency, smooth ~10x/layer
+   growth) is consistent with everything I could re-verify, but per the brief a deferred required item is
+   FIX-FIRST whatever the reason.
 
-### Correctness finding (coder-fixable; not a merge blocker on its own, not a BLOCKED item)
+### Nits (non-blocking)
 
-**F2 — the INT4/INT8 quantise scale floor is 1.6219910336711967e-07, not Meta's 2^-24 (glm_kv_fmt.hpp:64,
-glm_kv_fmt.hpp:105, glimmer_attn.hpp:97).** Meta's QAT spec — the job's listed input — fixes the floor at 2^-24 in
-all three formulas (qat_quantization_spec.json:87 weights, :104 activations, :120 kv_cache:
-`scale = fp16(max(span / 15.0, 2^-24))` and `... amax / 127.0 ...`), and 2^-24 = 5.9604644775390625e-08. The code's
-constant is 2.72x that, and each site's own comment says `// 2^-24`, so the constant contradicts both the spec and
-its comment. The format test's "independent transcription" of the formula uses the same constant
-(glm_kv_fmt_test.cpp:56,104) and the shared parity reference too (glimmer_attn_parity.cpp:50), so the tests mirror
-the bug instead of catching it: the test's dedicated "the scale floor" case (glm_kv_fmt_test.cpp:176, an all-1e-7
-group) passes only because both sides clamp to the same wrong value — fp16(1.62e-7) is subnormal mantissa 3
-(0x0003, 1.79e-7), not fp16(2^-24) = mantissa 1 (0x0001, 5.96e-8). Runtime impact is negligible: the floor only
-engages for span < 2.43e-6 (INT4) / amax < 2.06e-5 (INT8), while the trained model's post-QK-norm K and post-v_proj
-V are O(0.01-10) and the tiny fixture is F32, so it never fires in practice. But the quantise formula is this job's
-contract ("INT4 and INT8 quantise round-trip vs Meta's formula", PLAN:23), the deviation is undocumented, and the
-one test that exists to hold the formula to the spec does not hold the floor. Fix: use 5.9604644775390625e-08 at the
-three code sites and correct the test's transcription to the true 2^-24 so the floor is actually verified.
-
-### Info (for the record; nothing to fix)
-
-**I1 — the device RoPE's cosf/sinf vs the CPU twin's f64 cos/sin (REPORT deviation 2).** The CPU twin keeps ref.py's
-f64 order and the goldens hold it (glm_attn_ref_test's rope seam, rel 2.01e-07); the device walks the same f32
-sequential theta (ts computed once host-side and passed in) but uses cosf/sinf. The per-backend reduction is the
-house rule and the 1e-5 bar absorbs it; the report lists the on-card cosf/sinf-vs-f64 check at large theta as a card
-obligation. Sound.
-
-**I2 — the TC paths are compile-only here (REPORT deviation 6).** The sm_75 FP16-wmma and gfx11/12 wmma paths compile
-(the CUDA + HIP checks) but are not exercised on a CPU-only host; the FP32 warp-shuffle path is the CPU-verified
-fallback and what the goldens pin. On-card TC parity is the manager's (listed below). Consistent with the plan's
-no-GPU rule.
-
-**I3 — "maya" in the code is Saguaro's own namespace, not the third-party Project Maya D-043 forbids.** The
-maya::kernels / maya_kernels / maya_artifact symbols are this tree's own (the gl0-1 review's I3 established this);
-grep over the gl0-3a code finds no Project Maya reference. The only third-party input is Meta's QAT spec formula
-(Apache-2.0, quoted, not copied) and llama.cpp's published approach (read for design, not lifted). D-043 clean; no
-lifted llama.cpp kernel in this job's additive code, so no notice/LICENSES.md line is owed here.
-
-## Checks the brief asks for, with file:line
-
-- **Correctness bugs:** one found (F2, the quantise floor). The rest of the numerics check out: the split-K policy
-  (glimmer_splitk.hpp:37-74 — the tiling tiles [0,len) exactly and in order with the tail taking the remainder, the
-  partials layout, the sequential in-order merge, the empty-split m=-inf/l=0 inertness) is correct; the ring /
-  two-tier view resolution (glm_store.hpp:78-146) is correct (the 1049114-check ring test + the fake-host test
-  exercise the 2064 wrap and the one-/two-span equivalence); the RoPE (glm_rope.hpp:31-55) mirrors ref.py's
-  f32-sequential theta + f64 cos/sin (golden-verified); the QK-norm and the gate are golden-verified (norm 2.01e-07,
-  sig 6.19e-08). The INT4 record layout (80 B at head 128, the plan's 4,160 B/token) and the INT8 layout (130 B,
-  the plan's 6,760 B/token) match the plan's byte figures (glm_kv_fmt_test.cpp:133-141).
-- **Feature OFF unchanged:** the job is additive. New files (the kernels, the tests) + additive edits to existing
-  files: CMakeLists.txt adds glimmer_attn.cu to maya_kernels and glimmer_attn.cpp to maya_kernels_cpu and the
-  glimmer subdirectory + test targets (no existing target's source list changes behaviour); the registry variant
-  table is purely additive (3 new ops; every existing entry untouched — the kernel_registry_generated.hpp diff);
-  hip_syntax_check.py gains `-I models` after include/ (additive, the default glob untouched). The device-fix
-  commit's MAYA_HD change is empty in host builds (f16_bits.hpp:28-32: `__host__ __device__` only under
-  `__CUDACC__`/`__HIPCC__`), so the CPU side is byte-identical. serve/qfn_engine.py, engines/qfn/serve/ and serve/
-  have empty diffs. No existing code path is modified.
-- **Locks / threads / stdout interleaving:** none added. The kernels are pure compute called synchronously (no
-  locks, no threads); the tests are single-threaded and print one summary line at the end (stdout), CHECK to stderr
-  only on failure. No nested acquire, no thread, no interleaving surface.
-- **Generated file:** kernel_registry_generated.hpp + kernel_targets_generated.cmake are regenerated via
-  tools/gen_kernel_registry.py (`--check` EXIT 0 — the committed files are what the generator gives). serve/qfn_engine.py
-  untouched (empty diff) — no generator run owed.
-- **Tests really exercise the change:** yes for the delivered scope — the goldens are llama.cpp output (ground
-  truth), the CPU twin is held to them (glm_attn_ref_test), the shared decode against a naive reference
-  (glimmer_attn_parity), the format against a transcription of Meta's formula (glm_kv_fmt_test — with the F2 caveat
-  that its floor transcription mirrors the code's bug, so the floor is not independently verified), and the ring /
-  rows / fake-host over the store logic. No test changed from answered to refused; no assertion weakened (all test
-  files are pure additions).
-- **No paths outside the repo, no secrets:** grep over the changed code hunks (*.cu/*.cuh/*.cpp/*.hpp/*.py/CMake):
-  no /data, /opt, /usr/local, /tmp or /home path; no credential/token/key. The toolchain + venv paths appear only in
-  the REPORT prose and the build commands, not in committed code.
-- **CFG-2 (no SAGUARO_* env knobs):** grep for getenv / SAGUARO_* over the new kernels + tests: none.
-- **One CMake target per library, tests in ctest:** glimmer_kernels is one library (models/glimmer/CMakeLists.txt:17,
-  the device source under a GPU build, the CPU twin otherwise); the five family tests + glimmer_attn_parity are ctest
-  tests (CMakeLists.txt:3321-3328, models/glimmer/CMakeLists.txt:39-87).
-- **Commit hygiene:** the four gl0-3a commits (d73208946, 702fc3478, f5837633b, 0c7225601) carry named paths per
-  commit, no Co-Authored-By / Claude-Session / Assisted-by trailers, plain (house-style, detailed) messages, not
-  pushed.
+- N1. REPORT:105-106 describes the 3072 over-bar set as "the above plus attn_gate_proj-4, attn_norm-4,
+  ffn_post_norm-3", but attn_gated-2 is under the bar at 3072, so the true set is 14 - 1 + 3 = 16, not a superset
+  of the 512 list. The count (16) and the worst (3.49e-2) match scratch/check-real-both.log; only the prose is
+  imprecise.
+- N2. q8k_quant can return -0.0 where the backend's int8 qs carries 0 (np.rint keeps a signed zero; C stores
+  int8_t, ref.py:61). Numerically identical for every metric in play (|−0.0 − 0.0| = 0, and rms_norm squares the
+  sign away), but the docstring's "verified bit-equal" (ref.py:44) is against a numpy-loop transcription, not
+  against the C integer path at the sign-of-zero level; a one-line comment would pin it.
+- N3. q8k_quant has no committed unit test pinning the convention - the plan did not require one (the Q8_K path
+  was a discovered addition), but a small test against quantize_row_q8_K_ref through a C helper, the way
+  q4k_dequant_ref.c pins the dequantizer, would protect it as the later kernels start relying on it.
+- N4. The manifest's "slice"/"slice_sha256" are directory-global (goldens.py:286-288): goldens from two different
+  slices in one directory would leave check_real verifying against whichever slice was written last
+  (goldens.py:313). Single-slice-per-directory is an undocumented assumption.
+- N5. tools/glimmer/goldens.py ends without a trailing newline (the diff's "\ No newline at end of file").
 
 ## Plan conformance
 
-| # | PLAN-gl0-3a-attn-decode.md required item | Status | Commit | Note |
-|---|---|---|---|---|
-| 1 | QK RMS-norm (head 128) shared kernel (:8) | done | d73208946 | golden-verified (norm 2.01e-07) |
-| 2 | RoPE on local layers, NoPE on globals, per-layer flag (:8) | done | 702fc3478 | glm_rope.hpp + the is_local route; golden-verified (rope 2.01e-07) |
-| 3 | sigmoid output gate shared kernel (:8) | done | d73208946 | golden-verified (sig 6.19e-08) |
-| 4 | Local FP16 ring K/V store, 2048+16, wraps, no growth (:9) | done | 702fc3478 | glm_store.hpp; ring test 1049114/0 |
-| 5 | Decode split over 2 K/V heads x 16 Q rows (rows dimension) (:9) | done | 702fc3478 | glm_rows_test 2137/0 |
-| 6 | Global INT4 g32 default + INT8 setting, Meta's formula (:10-12) | done | 702fc3478 | glm_kv_fmt.hpp; kv_fmt test 7717/0 — see F2 (floor constant) |
-| 7 | Global split-K decode over a VRAM window + host-tier view (:12) | done | 702fc3478 | glm_store.hpp two-tier view; fake-host test 226/0 |
-| 8 | Arch paths sm_75/70/61/60 + HIP gfx11/12; shared to src/kernels + registry, family to models/glimmer (:13-14) | done | d73208946, 702fc3478 | TC paths compile-only (I2), FP32 warp CPU-verified |
-| 9 | Test: CPU reference vs goldens on the tiny model (:22) | done | 702fc3478 | glm_attn_ref_test 23/0, worst rel 4.41e-07 |
-| 10 | Test: CPU reference vs goldens on the slice, layers 0-4 (:22) | missing (deferred to manager) | - | F1 / BLOCKED: needs the Q4_K dequantizer + the slice goldens + slice access, all outside the worktree |
-| 11 | Test: fake-backend runs of the CUDA path's host logic (:23) | done | 702fc3478 | glm_fake_host_test 226/0 |
-| 12 | Test: ring wrap at 2,064 (:23) | done | 702fc3478 | glm_ring_test 1049114/0 |
-| 13 | Test: INT4 + INT8 quantise round-trip vs Meta's formula (:23) | done | 702fc3478 | glm_kv_fmt_test 7717/0 — see F2 (its floor transcription mirrors the code's bug) |
-| 14 | Test: rows 1/4/16 per-row K/V views same per-row results (:24) | done | 702fc3478 | glm_rows_test 2137/0 |
-| 15 | REPORT: what was built, tests + results, card checks for later (:37) | done | 0c7225601 | present, deviations disclosed |
+| # | item (PLAN-gl0-1b-real-goldens.md) | status |
+|---|---|---|
+| 1 | Q4_K dequantizer in tools/glimmer/gguf.py, numpy-vectorised, tested bit-equal to llama.cpp's dequant on real Q4_K blocks from the slice (PLAN:10-13) | done (48373fcae) - reviewer re-verified bit-equality independently (synthetic blocks vs the C helper, all bit-equal) + structural comparison vs ggml-quants.c + the coder's 42-real-tensor run (scratch/test-q4k-dequant.log) |
+| 2 | Real-slice goldens from the llama.cpp CPU backend: logits + per-layer intermediates, 512 and 3072 tokens, fixed token ids written beside them, run twice bit-equal, 3072 crossing the 2048 window; goldens written to /opt/llm/models/.../goldens/ (PLAN:14-17, 5-6) | substance done (b25cc9c89): both sizes present, sha256-verified by the reviewer, 84 seams + tokens each, two-run equality enforced in code, window crossed - but the goldens are NOT at the plan-named destination (gitignored scratch/glimmer-goldens/; the write there was refused): deferred to the manager -> FIX-FIRST ground 1, ./BLOCKED.md |
+| 3 | A golden check runner comparing ref.py (with the new dequant) against the real-slice goldens with the NC-style bar (rel <= ~1.5e-2 per seam), so later GL0 jobs can call it (PLAN:18-19) | runner done (741e6212c): check-real at REAL_BARS 1.5e-2, rc 1 on breach, sha256-verified inputs, golden's tokens drive ref.py - but the bar outcome is deferred: the reference's measured floor is 2.94e-2/3.49e-2 (~2x the bar), the check honestly FAILs, and the bar decision is flagged for the manager (REPORT Deviations 3) -> FIX-FIRST ground 2, ./BLOCKED.md |
+| 4 | REPORT-gl0-1b-real-goldens.md: files written (path, size, sha256), the dequant test, the two-run equality, the ref.py vs goldens numbers (PLAN:20-21) | done (766dc7f74) - every sha256/size re-verified by the reviewer; the test/two-run/check numbers corroborated by the scratch logs; the three deviations disclosed with evidence |
+| 5 | Rules: D-043 (llama.cpp MIT only, never Maya code), no Saguaro-made quants, named paths, plain messages, no attribution lines, no push; CPU only, -j 16 at most (PLAN:20, 22-23) | done - verified directly: provenance cited (gguf.py:247-250, q4k_dequant_ref.c:1-3); no Maya code in the diff; commits carry no attribution trailers and are not pushed; the build is CPU-only (CMakeCache GGML_CUDA:BOOL=OFF); runs at 16 threads; the only out-of-worktree path is the plan-named read-only slice default |
 
-Binding rules (not numbered items): LICENCE D-043 — compliant (I3; Meta's spec formula quoted, Apache-2.0; no
-Project Maya; no lifted llama.cpp kernel in this job's additive code); no GPU runs — compliant (CPU tests + the fake
-only; I ran everything CPU-only); CUDA sm_75 build + HIP syntax check "must pass" (:31-33) — **done, verified
-first-hand** (95/95 + 92/92 + 1/1; this resolves the gl0-1 F2 ground, which the manager noted binds GL0.3+); one
-CMake target per library + tests in ctest — compliant; CFG-2 no SAGUARO_* knobs — compliant; minimal comments — the
-comments document the numerics/contracts (house style); commit named paths / no attribution / no push — compliant.
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md and ref/SPEC-saguaro.md are absent - no plans/ dir;
+the job is additive glimmer tooling + goldens + a CPU-reference change, no runtime/engine/spec surface; the plan's
+own rules - D-043, no Saguaro quants, named paths, plain messages, no attribution, no push, CPU-only at <= 16
+threads - verified directly, row 5).
 
-One required item is missing or deferred (row 10, the slice parity), so per the brief the verdict is FIX-FIRST, never
-a merge verdict. It is a manager action, recorded in ./BLOCKED.md; it is not a defect in the delivered code. F2 is a
-coder-fixable correctness finding (the quantise floor), reported above; it does not change the verdict.
+## GPU / out-of-worktree work left to the manager (listed, not run - the no-GPU rule and the plan's CPU-only scope)
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md and ref/SPEC-saguaro.md are absent from this worktree —
-there is no plans/ directory; the job is additive attention-decode kernels, CPU tests and a regenerated registry and
-touches no runtime/engine/spec surface; the plan's own binding rules — D-043 LICENCE, CFG-2 no SAGUARO_* knobs,
-no-GPU, the CUDA/HIP build, named-path commits — were verified directly and are listed above).
+- **HIP/CUDA syntax check: N/A for this job, and not deferred.** The plan names no GPU work ("CPU only, no cards",
+  PLAN:20) and the diff adds no GPU sources (the only C file is the CPU dequant helper). ref/gl0-1-MANAGER-NOTE.md:11
+  already rules "F2 (CUDA sm_75 / gfx1201 HIP): N/A for GL0.1 (no GPU sources); they bind GL0.3+", and the REPORT
+  records the same for GL0.1b (REPORT:175-177) so it is not silently dropped. I did not run
+  tools/hip_syntax_check.py: there is nothing in this diff for it to check, and the toolchain paths it needs are
+  outside this worktree, which my rules forbid. It binds the GL0.3+ kernel jobs.
+- **On-card kernel parity** against real-512/real-3072: GL0.3+, once the kernels exist; the goldens + check-real
+  are the reusable harness (REPORT:178-180).
+- **The bar decision** (FIX-FIRST ground 2): accept ~0.03 as ref.py's reference floor, recalibrate the kernels' bar
+  against the goldens, or commission a bit-exact integer-GEMM emulation.
+- **The golden move** (FIX-FIRST ground 1): `cp -a scratch/glimmer-goldens
+  /opt/llm/models/Muse-Glimmer-1.5-30B-INT4-Q4_K/goldens`, then sha256-verify against the REPORT table (the REPORT
+  gives the exact command).
 
-## GPU / out-of-worktree work owed to the manager (none run here)
-
-- The real 5-layer Q4_K slice parity (F1; needs the Q4_K dequantizer in gguf.py, the slice's goldens — the llama.cpp
-  CPU reference logits on the real slice — and the slice readable from the worktree).
-- The on-card kernel parity against these goldens and the real slice, and the TC paths (sm_75 FP16-wmma, gfx11/12
-  wmma) selected by the runtime routing and their bits against the CPU twin (REPORT:96-100) — compile-only here.
-- The real geometry's decode (2 K/V heads x 16 Q rows, head 128) and both K/V formats on the card (REPORT:100).
-- The long-position RoPE: the on-card cosf/sinf against the f64 reference at large theta (REPORT:102-104).
-- The real slice's G2 KL check against the CPU reference, which needs the Q4_K dequantizer (REPORT:101).
-
-## Process note
-
-REVIEW-RESULT.md and BLOCKED.md are the only files written by this review (REVIEW-RESULT.md is named-path `add -f`
-past the shared gitdir exclude entry, the house pattern; BLOCKED.md is not excluded). No code, plan, config, test or
-fixture was edited. The tree carried the manager's uncommitted BLOCKED.md -> BLOCKED-answered-1219.md rename (their
-answer to the gl0-1 review) before and after; I left it untouched and wrote the new gl0-3a BLOCKED.md alongside it.
-My build/test runs wrote only under the gitignored scratch/. No GPU, engine or nvidia-smi; no CUDA/HIP binary run;
-the only out-of-worktree paths are the two sanctioned toolchains the plan names for the build checks and the
-sanctioned venv interpreter. Relative paths only; one stray `cd` into a subshell that failed harmlessly (every
-command ran from the worktree root), no git stash, no pkill -f / pgrep -f; no sub-agents; no questions asked; no
-Co-Authored-By / Claude-Session / Assisted-by lines; no git add -A. tools/review_lint.py run on this file before
-committing.
+Not run, and why: tools/glimmer/test_q4k_dequant.py and goldens.py check-real both read the real slice under
+/opt/llm - outside this worktree, forbidden to me (their central claims are verified above by other means).
+test_fixtures.py is not named by this plan, and the F32 path is unchanged by inspection (ref.py:98-99).
