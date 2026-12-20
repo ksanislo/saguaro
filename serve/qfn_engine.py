@@ -1437,9 +1437,16 @@ class StrataEngine:
         captures (a restart replaces proc/lines/slot_q - #344), the fatal line's marks, the stream's end."""
         proc, log, slot_q = self.proc, self.log, self.slot_q
         es = self.__dict__.get("estats") or self.__dict__.setdefault("estats", EngineStats())
+        first = list(slot_q)                        # (the reader's own list: read_lines ends these with None)
+
+        def eof(line, p):
+            self._pump_eof(line, p)
+            for q in slot_q:                        # a placement's fresh queue (BPLACE, below) ends too
+                if not any(q is f for f in first):
+                    q.put(None)
         return dict(on_line=lambda line: self._pump_dispatch(line, proc, log, slot_q, es),
                     fatal_line=fatal_engine_line,
-                    on_eof=self._pump_eof, on_fatal=self._pump_fatal,
+                    on_eof=eof, on_fatal=self._pump_fatal,
                     fatal_exit_s=ENGINE_FATAL_EXIT_S)
 
     def _pump_dispatch(self, line, proc, log, slot_q, es):
@@ -1542,6 +1549,13 @@ class StrataEngine:
                 self.pause_waiting.pop(b, None)
             except (IndexError, ValueError):
                 pass
+        if line.startswith("BPLACE ") and slot_q:     # each placement reads its own slot lines: the engine may
+            try:                                      #  place a BGEN on a slot the moment the previous request's
+                k = int(line.split()[1])              #  BDONE is out, before that consumer read its tail - the
+                if 0 <= k < len(slot_q):              #  lines before this one stay in the old queue (the old
+                    slot_q[k] = queue.Queue()         #  request's, to its terminal line), the rest are the new one's
+            except (IndexError, ValueError):
+                pass                                  # (still a control line: the request books it)
         if line.startswith(SLOT_LINES) and slot_q:   # --batch: a batch slot's own lines
             try:
                 slot_q[int(line.split()[1])].put(line)
@@ -2218,6 +2232,8 @@ class StrataEngine:
             live = getattr(self, "_adm_live", None)
             if live is not None:
                 live["slot"] = sl
+                live["q"] = self.slot_q[sl]         # this placement's own queue (the pump made it at this line;
+                #  no other BPLACE of this slot can come before this request reads its BQ: it holds the ctl lines)
                 live["mode"], live["tier"] = mode, tier   # the placement's mode and tier on this request's own
                 #  record: the turn record's (serve/server.py's _admission_wait override's on_turn) reads them
                 #  from here - the shared _bplace can be reset and answered over by a concurrent request once
@@ -2239,6 +2255,11 @@ class StrataEngine:
             #  engine may place this request on the slot the moment its BDONE is out, before this
             #  driver thread has read it.)
             logctx.set_slot(sl)
+
+    def _owns_slot(self, slot, q) -> bool:
+        """The slot is still this request's placement (its queue is the slot's current one): the engine has not
+        placed another request there since.  A request whose slot was placed again leaves the slot's tables alone."""
+        return q is None or (0 <= slot < len(self.slot_q) and self.slot_q[slot] is q)
 
     def _drain_control(self, until: str, timeout: float = 300.0, born: int | None = None, collect: list | None = None):
         """After a consumer left early: read the control lines up to the next `until` line (BQ) so the next
@@ -2284,7 +2305,7 @@ class StrataEngine:
                 except ValueError:
                     pass
 
-    def _bdone_after_eos(self, slot: int, wait_s: float = 2.0):
+    def _bdone_after_eos(self, slot: int, wait_s: float = 2.0, q=None):
         """#1869: a request in a slot whose consumer left at the stop token has its BDONE right behind it (the engine prints it
         in the same window).  Read it here, so the request's figures are the slot leg's (the background wait would eat it,
         and the request kept the admission's single token).  None when it does not come in `wait_s`: then the background
@@ -2294,7 +2315,7 @@ class StrataEngine:
         end = time.monotonic() + wait_s
         while time.monotonic() < end:
             try:
-                line = self.slot_q[slot].get(timeout=max(0.05, end - time.monotonic()))
+                line = (q or self.slot_q[slot]).get(timeout=max(0.05, end - time.monotonic()))
             except queue.Empty:
                 return None
             if line is None:
@@ -2303,7 +2324,7 @@ class StrataEngine:
                 return line
         return None
 
-    def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, sync_s: float = 0.0):
+    def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, sync_s: float = 0.0, q=None):
         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
         says BDONE (in the background).  `stream`: the prompt and every token of it so far - with the tokens still to
         come before BDONE, all but the last are what the slot holds then (the next turn of its conversation).  A read
@@ -2313,13 +2334,17 @@ class StrataEngine:
         the wait goes on in the background)."""
         if slot >= len(self.slot_q):                    # the engine restarted with fewer slots: this one is gone
             return None
-        try:
-            self._send(f"BSTOP {slot}")
-        except EngineDied:
-            pass
-        q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
+        qs, busy, held = self.slot_q, self.slot_busy, self.slot_held   # this process's: restart() replaces them
+        q = q or qs[slot]
+        mine = qs[slot] is q        # placed again: this request ended already (its terminal line is in q) - no BSTOP,
+        if mine:                    #  which would stop the request placed there now
+            try:
+                self._send(f"BSTOP {slot}")
+            except EngineDied:
+                pass
         releasing = self.slot_releasing
-        releasing.add(slot)
+        if mine:
+            releasing.add(slot)
 
         tail = list(stream or [])
         kept_read = [0]                             # G10: a stopped read's kept=<n>: the tokens its slot still holds
@@ -2357,11 +2382,13 @@ class StrataEngine:
             else:
                 if until is not None:
                     return False                    # not done in time: the background wait goes on
-            held[slot] = list(stream[:kept_read[0]]) if kept_read[0] and stream \
-                else (tail[:-1] if stream and tail else [])
             with self.slot_cv:
-                busy[slot] = False
-                releasing.discard(slot)
+                if qs[slot] is q:                   # (placed again meanwhile: the tables are the new request's)
+                    held[slot] = list(stream[:kept_read[0]]) if kept_read[0] and stream \
+                        else (tail[:-1] if stream and tail else [])
+                    busy[slot] = False
+                if mine:
+                    releasing.discard(slot)
                 self.slot_cv.notify_all()
             return True
         if sync_s > 0 and wait(time.monotonic() + sync_s):
@@ -2644,6 +2671,8 @@ class StrataEngine:
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
+        sq = None                       # this placement's own slot queue (BPLACE's: the pump made it at that line) -
+        #  the slot's lines read from it only, and the slot's tables are touched only while it is still the slot's
         live = None                     # this request's slot_live record: the BPLACE branch stamps live["slot"] with
         #  the row the engine placed, so the finally can give a claim back even when the consumer left before
         #  generate_batched read _bplace (the local `slot` is assigned only after _control returns)
@@ -2817,11 +2846,12 @@ class StrataEngine:
                               f"({refused}/{self.BGEN_REFUSALS_MAX}) (issue #1994)", flush=True)
                         if slot is not None:   # a previous attempt's slot: its bookkeeping goes back (the engine
                             #  places now - there is no slot to park, and the loop head waits for room)
-                            self.slot_live[slot] = None
-                            self.slot_held[slot] = []
                             with self.slot_cv:
-                                self.slot_busy[slot] = False
-                                self.slot_claims.discard(slot)
+                                if self._owns_slot(slot, sq):
+                                    self.slot_live[slot] = None
+                                    self.slot_held[slot] = []
+                                    self.slot_busy[slot] = False
+                                    self.slot_claims.discard(slot)
                                 self.slot_cv.notify_all()
                         phase = "none"
                         self._ctl_erred = False
@@ -2844,6 +2874,7 @@ class StrataEngine:
                         raise EngineDied("the engine answered a BGEN without a BPLACE: it places no request "
                                          "(PLAN-p5-conv-identity needs the engine's BGEN intake)")
                     slot = self._bplace["slot"]
+                    sq = live.get("q")
                     if not 0 <= slot < len(self.slot_busy):
                         # the booking side ignores a row outside the batch (_book_bplace_line books only
                         #  0 <= sl < len(slot_busy)); the use side taking the row as given would IndexError the
@@ -2882,18 +2913,19 @@ class StrataEngine:
                             room_tries += 1
                             room_since = room_since or time.monotonic()
                             yield from self._leave_slot(gone, adm["why"], cancel, left,
-                                                              room_tries, room_since, len(prompt), room_idle)
+                                                              room_tries, room_since, len(prompt), room_idle, q=sq)
                         elif adm.get("why") == "yield" and not cancel.is_set():
                             # P4: the engine cut this read at a chunk boundary for a queued high request (prio=); it
                             # kept its part in the slot (kept=<n>).  It goes again: the placement routes the same
                             # prompt back to that slot and the read goes on there, nothing re-read.
                             gone, slot, gen0, again = slot, None, None, True
-                            self.slot_held[gone] = list(prompt[:adm.get("kept", 0)])
-                            self.slot_live[gone] = None
                             yields += 1
                             with self.slot_cv:
-                                self.slot_busy[gone] = False
-                                self.slot_claims.discard(gone)
+                                if self._owns_slot(gone, sq):
+                                    self.slot_held[gone] = list(prompt[:adm.get("kept", 0)])
+                                    self.slot_live[gone] = None
+                                    self.slot_busy[gone] = False
+                                    self.slot_claims.discard(gone)
                                 cut_epoch = self.ctl_epoch
                                 self.slot_cv.notify_all()
                         elif adm.get("kept"):
@@ -2919,7 +2951,7 @@ class StrataEngine:
                     stop_sent = True
                 while True:
                     try:
-                        line = self.slot_q[slot].get(timeout=10.0)
+                        line = (sq or self.slot_q[slot]).get(timeout=10.0)
                     except queue.Empty:
                         if cancel.is_set() and not stop_sent:
                             self._send(f"BSTOP {slot}")
@@ -2951,11 +2983,14 @@ class StrataEngine:
                         f = line.split()
                         self._apply_bdone(f)
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
-                        self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        mine = self._owns_slot(slot, sq)        # (placed again already: the new request's tables)
+                        if mine:
+                            self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
                         if f[3:4] == ["nonfinite"]:             # #879: the engine dropped the slot's state
-                            self.slot_held[slot] = []
+                            if mine:
+                                self.slot_held[slot] = []
                             raise_bad_finish(f[3])
-                        elif f[3:4] == ["vram"]:                # the engine dropped the slot's state: the held read
+                        elif f[3:4] == ["vram"] and mine:       # the engine dropped the slot's state: the held read
                             self.slot_held[slot] = []           #  is gone with it; the request ends with what it
                                                                  #  made - a memory end is never the request's
                                                                  #  refusal (the ERR set's Removed list, CTX-1;
@@ -3005,11 +3040,11 @@ class StrataEngine:
             except EngineDied:
                 pass
             if slot is None and live is not None and live.get("slot") is not None:
-                slot = live["slot"]     # the engine placed this request (BPLACE claimed the slot) but _control had
+                slot, sq = live["slot"], live.get("q")     # the engine placed this request (BPLACE claimed the slot) but _control had
                 #  not returned yet: the consumer left mid-admission.  The claim must be given back below.
             bdone_in = False
             if phase == "slot" and slot is not None and out and out[-1] in EOS_IDS and self.gen == born:
-                bd = self._bdone_after_eos(slot)            # (#1869) the slot's figures, not the admission's
+                bd = self._bdone_after_eos(slot, q=sq)            # (#1869) the slot's figures, not the admission's
                 if bd is not None:
                     self._apply_bdone(bd.split())
                     bdone_in = True
@@ -3028,20 +3063,27 @@ class StrataEngine:
                     self.slot_claims.discard(reserved)
                     self.slot_cv.notify_all()
             if slot is not None:
-                self.slot_live[slot] = None
+                # the engine may have placed another request on this slot already (after this one's terminal line):
+                #  then the slot's tables are that request's - this one reads its own queue to its end and leaves them
+                mine = self._owns_slot(slot, sq)
+                if mine:
+                    self.slot_live[slot] = None
                 if getattr(self._next_pass, "on", False):
                     self._next_pass.on = False
-                    with self.slot_cv:
-                        self.slot_kept[slot] = (threading.get_ident(), time.monotonic() + self.SLOT_KEEP_S)
+                    if mine:
+                        with self.slot_cv:
+                            self.slot_kept[slot] = (threading.get_ident(), time.monotonic() + self.SLOT_KEEP_S)
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    self.slot_held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
                     with self.slot_cv:
-                        self.slot_busy[slot] = False
-                        self.slot_claims.discard(slot)
+                        if mine:
+                            self.slot_held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
+                            self.slot_busy[slot] = False
+                            self.slot_claims.discard(slot)
                         self.slot_cv.notify_all()
                 elif phase in ("slot", "queued"):
-                    self.slot_held[slot] = []
+                    if mine:
+                        self.slot_held[slot] = []
                     # G10's queued-phase stream/wait ride on slot_keepread: an older engine's kept read does not
                     #  exist, and there the consumer that left mid-read must return at once as before (no 2 s
                     #  BRA 0 wait, no spill figure for a keep that never happens).
@@ -3053,7 +3095,7 @@ class StrataEngine:
                     # (PLAN-p5-conv-identity: its table matches the conversation, its held streams serve it).
                     t_wait = time.monotonic()
                     after = self._release_slot_when_done(
-                        slot, stream,
+                        slot, stream, q=sq,
                         sync_s=10.0 if spill is not None and stream
                         else 2.0 if self.slot_keepread and phase == "queued" and cancel.is_set() else 0.0)
                     #  freed at its BDONE (or, queued: at its BRA 0)
@@ -3065,11 +3107,13 @@ class StrataEngine:
                                 self.slot_kept[slot] = (self.slot_kept[slot][0], time.monotonic() + self.SLOT_KEEP_S)
                     if after is not None and spill is not None:
                         self._next_pass.spill = after
-                    self.slot_claims.discard(slot)                # (the BDONE wait owns it now)
+                    if mine:
+                        self.slot_claims.discard(slot)            # (the BDONE wait owns it now)
                 else:
                     with self.slot_cv:
-                        self.slot_busy[slot] = False
-                        self.slot_claims.discard(slot)
+                        if self._owns_slot(slot, sq):
+                            self.slot_busy[slot] = False
+                            self.slot_claims.discard(slot)
                         self.slot_cv.notify_all()
 
     # PLAN-solo-loop-removal step 4: the main context's solo leg is gone with the engine's decode loop - a request
@@ -3111,7 +3155,7 @@ class StrataEngine:
                 self.slot_cv.notify_all()
 
     def _leave_slot(self, slot: int, why: str, cancel, left: int, tries: int = 0, since: float = 0.0,
-                    plen: int = 0, room_idle=None):
+                    plen: int = 0, room_idle=None, q=None):
         """A slot has no memory for its request: the slot is freed, and the request waits until one of the requests
         that was running ends - that gives its memory back - yielding None heartbeats, then a slot is tried again.
         With nothing running the engine's own give may still be completing (a settle parking conversations, the RAM
@@ -3132,11 +3176,12 @@ class StrataEngine:
         alone (PLAN-room-wait-bound) is refused at once with its sizes, not waited for.  `room_idle`: the caller's
         [count] of the refusals in a row with nothing running - bumped here, reset when a running request ends (its
         memory is back: the wait is making progress).  Call it without the control lines; the slot is the caller's no
-        more."""
-        self.slot_live[slot] = None
+        more.  `q`: the refused placement's queue - a slot placed again since is the new request's, left alone."""
         with self.slot_cv:
-            self.slot_busy[slot] = False
-            self.slot_claims.discard(slot)
+            if self._owns_slot(slot, q):
+                self.slot_live[slot] = None
+                self.slot_busy[slot] = False
+                self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
             before = {b: self.slot_live[b] for b, v in enumerate(self.slot_busy) if v}
         if cancel.is_set() or left <= 0:
@@ -3227,8 +3272,9 @@ class StrataEngine:
         Returns {"start": True, "figures": ...} at `BRA <slot> 1`, {"start": False, "why": ...} at `BRA <slot> 0 <why>`;
         `BRE <slot> <why>` (refused) raises ValueError.  A cancel sends BSTOP once (the engine drops a queued admission
         or stops its read at the next chunk, and answers BRA 0 - G10: a read that had read something keeps its part in
-        its slot and says `kept=<n>` on that line, and the returned dict carries it as "kept")."""
-        q = self.slot_q[slot]
+        its slot and says `kept=<n>` on that line, and the returned dict carries it as "kept").  It reads the
+        placement's own queue (live["q"], the BPLACE booking's), never whatever the slot's queue is by now."""
+        q = live.get("q") or self.slot_q[slot]
         beat = time.monotonic()
         stopped = False
         while True:

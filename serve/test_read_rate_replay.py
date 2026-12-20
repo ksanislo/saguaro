@@ -246,10 +246,11 @@ def replay(reads=None, chunk_end=True, tick=1.0):
                 eng._rhb(line)                          # (the pump parses before it routes)
             if slot not in gens:                        # the read's first line starts its admission wait
                 eng.slot_q[slot].put(line)
-                gens[slot] = eng._admission_wait(slot, threading.Event(), {"prompt_read": 0})
+                live = {"prompt_read": 0}
+                gens[slot] = eng._admission_wait(slot, threading.Event(), live)
                 try:
                     next(gens[slot])
-                    views[slot] = eng.slot_q[slot]      # (the server's counting view over the slot's queue)
+                    views[slot] = live["q"]             # (the server's counting view over the slot's queue)
                 except StopIteration:
                     gens.pop(slot)
             else:

@@ -609,14 +609,13 @@ if __name__ == "__main__":
 
 
 class ReadCountedQueueStaysAQueue(unittest.TestCase):
-    """Live 11-19: the QFN pump puts into slot_q[slot] while a request waits through the counting view - it must take put."""
+    """Live 11-19: the QFN pump puts into slot_q[slot] while a request waits through the counting view - the puts must reach it."""
 
     def test_the_wrapped_slot_queue_takes_puts(self):
-        # (was a pin over server.py's source; P1 item 7: it runs - the real _admission_wait wraps slot_q[slot]
-        # in its counting view while the request waits, and the pump-side puts land in the queue underneath
-        # and reach the waiting request: the view forwards put/put_nowait/empty and only intercepts get(),
-        # and the real queue is back in place when the wait ends.  The puts go through eng.slot_q[slot] WHILE
-        # the view stands (a pump thread, as the class says): the view's put-forwarding is the property.)
+        # (was a pin over server.py's source; P1 item 7: it runs - the real _admission_wait wraps the
+        # placement's queue (live["q"]) in its counting view while the request waits, and the pump-side puts
+        # land in the queue underneath (eng.slot_q[slot], untouched) and reach the waiting request: the view
+        # only intercepts get(), and the placement's real queue is back in live["q"] when the wait ends.)
         svc = make_svc()
         cls = _qfn_engine_class()
         eng = cls.__new__(cls)
@@ -631,14 +630,15 @@ class ReadCountedQueueStaysAQueue(unittest.TestCase):
             stat, n, ts, ex, prov, rms)
         eng._tls.on_read_start = lambda: svc._read_start(stat)
 
-        it = eng._admission_wait(3, threading.Event(), {"state": "reading", "prompt_read": 0})
+        live = {"state": "reading", "prompt_read": 0, "q": q0}
+        it = eng._admission_wait(3, threading.Event(), live)
         saw_view = []
 
         def pump():
             time.sleep(0.3)                            # (the generator's first advance installs the view)
-            saw_view.append(type(eng.slot_q[3]).__name__ == "_ReadCounted")
+            saw_view.append(type(live["q"]).__name__ == "_ReadCounted")
             eng.slot_q[3].put("BRP 3 2000 8000 500 4000.0 new_read=2000 read_ms=500.0")   # (the pump's put:
-            eng.slot_q[3].put("BRA 3 1 prompt=5000 reused=0 read_ms=1000 wait_ms=20")      #  through the view)
+            eng.slot_q[3].put("BRA 3 1 prompt=5000 reused=0 read_ms=1000 wait_ms=20")      #  the slot's queue)
 
         t = threading.Thread(target=pump)
         t.start()
@@ -651,7 +651,8 @@ class ReadCountedQueueStaysAQueue(unittest.TestCase):
             t.join(timeout=10)
         self.assertEqual(saw_view, [True], "the pump put before the counting view was installed")
         self.assertEqual(svc._read_counted(stat), 5000)     # (the waiting request read them: the view counted)
-        self.assertIs(eng.slot_q[3], q0)                    # (the view is off after the wait: the real queue stands)
+        self.assertIs(eng.slot_q[3], q0)                    # (the pump's queue is never swapped for the view)
+        self.assertIs(live["q"], q0)                        # (the view is off after the wait: the real queue stands)
 
 
 class OnReadTakesTheProvisionalFlag(unittest.TestCase):
