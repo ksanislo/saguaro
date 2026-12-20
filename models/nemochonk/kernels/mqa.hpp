@@ -32,6 +32,36 @@ struct Config {
 };
 inline constexpr Config kMqaNano{16, 256, 0.0625f, 2048};
 
+// The kernels' block: the merge's shared reductions are sized by it, so no launcher passes more threads
+// (mqa_device.hpp's launchers and N0.11's shape table read it).
+inline constexpr int kMqaBlock = 256;
+
+// ---- the kernels' launch shape (N0.11's gfx1201 tuning pass): the block the gather / partial / merge run
+// with.  The kernels stride over blockDim.x and their shared reductions are sized kMqaBlock, so any block
+// up to kMqaBlock is the same arithmetic (the device test's one-thread run is the limit case).  One choice
+// per process, resolved at load (CFG-2: no env knobs): the card batch walks the table and leaves the
+// winner selected.  The splits (decode) and the tile (prefill) are the entries' own arguments - the recipe
+// varies them beside the shape.
+struct MqaShape {
+    int block;   ///< the block's threads (<= kMqaBlock; a multiple of 32 on the wave32 cards)
+};
+inline constexpr MqaShape kMqaShapes[] = {
+    {kMqaBlock},   // 0: the library's default
+    {128},         // 1: four waves
+    {64},          // 2: two waves
+};
+inline constexpr int kMqaNSHapes = 3;
+inline int& mqa_shape_slot() {
+    static int s = 0;
+    return s;
+}
+inline void mqa_set_shape(int i) {
+    mqa_shape_slot() = (i >= 0 && i < kMqaNSHapes) ? i : 0;
+}
+inline const MqaShape& mqa_shape() {
+    return kMqaShapes[mqa_shape_slot()];
+}
+
 // ---- the int8 K/V token row: K's dim codes then V's dim codes (int8), K's kv_blocks scales then V's
 // kv_blocks scales (f32) - dsa.hpp's quant_kv / dequant_kv per vector, kv_bytes(dim) a token's total (528 B at
 // dim 256, section 3's arithmetic).

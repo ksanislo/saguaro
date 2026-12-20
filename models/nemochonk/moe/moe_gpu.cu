@@ -11,6 +11,7 @@
 // DS4's ds4_iq.cu decode); the MXFP4 staging is DS4's (byte loads for the unaligned 17-byte blocks); the Q2_K /
 // IQ3_S / iq block dots are ggml-cpu's generic vec_dot rows.
 #include "nemochonk/moe/moe_gpu.cuh"
+#include "nemochonk/moe/moe_tune.hpp"
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -29,6 +30,8 @@
 namespace nemochonk::moe {
 namespace {
 
+// the largest block the launches use (the launch bounds and the router's reduction arrays are sized by
+// it; N0.11's shape table's blocks are <= it, and the kernels stride over blockDim.x)
 constexpr int kThreads = 256, kWarps = kThreads / 32;
 
 // ---- the encodings, device mirrors of moe.hpp's (bit-identical; the f16 round is the hardware's rn)
@@ -347,11 +350,11 @@ __device__ __forceinline__ float qrow_dot_d(const uint8_t* __restrict__ row, int
 template <uint32_t T>
 __device__ __forceinline__ void act_quant_d(const float* __restrict__ x, int n, int8_t* __restrict__ codes,
                                             float* __restrict__ d) {
-    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int w = threadIdx.x >> 5, nw = (int) blockDim.x >> 5, lane = threadIdx.x & 31;
     if (act_q8_K_d(T))
-        for (int b = w; b < n / 256; b += kWarps) q8k_block_d(x + (size_t)b * 256, codes + (size_t)b * 256, d + b, lane);
+        for (int b = w; b < n / 256; b += nw) q8k_block_d(x + (size_t) b * 256, codes + (size_t) b * 256, d + b, lane);
     else
-        for (int b = w; b < n / 32; b += kWarps) q8_block_d(x + (size_t)b * 32, codes + (size_t)b * 32, d + b, lane);
+        for (int b = w; b < n / 32; b += nw) q8_block_d(x + (size_t) b * 32, codes + (size_t) b * 32, d + b, lane);
 }
 
 // ---- the dense matmul: y (T, out) = W (out, in) @ x (T, in); EPI 0 none, 1 relu^2 clamp, 2 add
@@ -376,8 +379,8 @@ __global__ void __launch_bounds__(kThreads) dense_kernel(const DenseArgs a) {
         act_quant_d<kTypeQ8_0>(x, a.in, sh8, shf);
         __syncthreads();
     }
-    for (int o = threadIdx.x; o < a.out; o += kThreads) {
-        const uint8_t* row = a.w + (size_t)o * a.w_row;
+    for (int o = threadIdx.x; o < a.out; o += (int) blockDim.x) {
+        const uint8_t* row = a.w + (size_t) o * a.w_row;
         float acc;
         if (WT == kTypeQ8_0) {
             acc = qrow_dot_d<kTypeQ8_0>(row, a.in, sh8, shf);
@@ -422,18 +425,18 @@ __global__ void __launch_bounds__(kThreads) router_kernel(const RouterArgs a) {
     const float* lg = a.logits + (size_t)t * a.ne;
     float* pr = a.probs + (size_t)t * a.ne;
     float* sl = a.sel + (size_t)t * a.ne;
-    for (int e = threadIdx.x; e < a.ne; e += kThreads) {
+    for (int e = threadIdx.x; e < a.ne; e += (int) blockDim.x) {
         const float p = (float)(1.0 / (1.0 + exp(-(double)lg[e])));
         pr[e] = p;
         sl[e] = (a.score_space ? p : lg[e]) + a.bias[e];
     }
-    for (int i = threadIdx.x; i < a.ne; i += kThreads) taken[i] = 0;
+    for (int i = threadIdx.x; i < a.ne; i += (int) blockDim.x) taken[i] = 0;
     __syncthreads();
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (int) blockDim.x >> 5;
     for (int j = 0; j < a.k; ++j) {
         float bv = __int_as_float(0xff800000);
         int bi = -1;
-        for (int e = threadIdx.x; e < a.ne; e += kThreads)
+        for (int e = threadIdx.x; e < a.ne; e += (int) blockDim.x)
             if (!taken[e] && (sl[e] > bv || (sl[e] == bv && (bi < 0 || e < bi)))) {
                 bv = sl[e];
                 bi = e;
@@ -455,7 +458,7 @@ __global__ void __launch_bounds__(kThreads) router_kernel(const RouterArgs a) {
         if (threadIdx.x == 0) {
             float wv = __int_as_float(0xff800000);
             int wi = -1;
-            for (int i = 0; i < kWarps; ++i)
+            for (int i = 0; i < nw; ++i)
                 if (red_i[i] >= 0 && (red_v[i] > wv || (red_v[i] == wv && (wi < 0 || red_i[i] < wi)))) {
                     wv = red_v[i];
                     wi = red_i[i];
@@ -551,13 +554,18 @@ __global__ void __launch_bounds__(kThreads) expert_kernel(const ExpertArgs a) {
     float* ascales = (float*)(acodes + a.fexp);         // fexp / 32 or fexp / 256
     const int e = blockIdx.x;
     if (a.counts[e] == 0) return;
-    for (int it = a.offsets[e]; it < a.offsets[e + 1]; ++it) {
+    // N0.11's item split: gridDim.y blocks share an expert's work list by contiguous slices (disjoint
+    // items, disjoint slot writes - the same arithmetic per item); 1 is N0.7's whole-list block
+    const int cnt = a.offsets[e + 1] - a.offsets[e], isplit = (int) gridDim.y;
+    const int lo = a.offsets[e] + (int) ((int64_t) blockIdx.y * cnt / isplit);
+    const int hi = a.offsets[e] + (int) ((int64_t) (blockIdx.y + 1) * cnt / isplit);
+    for (int it = lo; it < hi; ++it) {
         const int t = a.items_t[it], j = a.items_j[it];
         act_quant_d<TU>(a.latent + (size_t)t * a.lat, a.lat, lcodes, lscales);
         __syncthreads();
         const uint8_t* up_e = a.up + (size_t)e * a.up_e;
-        for (int o = threadIdx.x; o < a.fexp; o += kThreads) {
-            const uint8_t* row = up_e + (size_t)o * row_bytes_d<TU>((size_t)a.lat);
+        for (int o = threadIdx.x; o < a.fexp; o += (int) blockDim.x) {
+            const uint8_t* row = up_e + (size_t) o * row_bytes_d<TU>((size_t) a.lat);
             const float av = relu2_d(qrow_dot_d<TU>(row, a.lat, lcodes, lscales), a.clamp);
             ash[o] = av;
             a.a[((size_t)t * a.k + j) * a.fexp + o] = av;
@@ -566,8 +574,8 @@ __global__ void __launch_bounds__(kThreads) expert_kernel(const ExpertArgs a) {
         act_quant_d<TD>(ash, a.fexp, acodes, ascales);
         __syncthreads();
         const uint8_t* down_e = a.down + (size_t)e * a.down_e;
-        for (int l = threadIdx.x; l < a.lat; l += kThreads) {
-            const uint8_t* row = down_e + (size_t)l * row_bytes_d<TD>((size_t)a.fexp);
+        for (int l = threadIdx.x; l < a.lat; l += (int) blockDim.x) {
+            const uint8_t* row = down_e + (size_t) l * row_bytes_d<TD>((size_t) a.fexp);
             a.slots[((size_t)t * a.k + j) * a.lat + l] = qrow_dot_d<TD>(row, a.fexp, acodes, ascales);
         }
         __syncthreads();
@@ -589,7 +597,7 @@ __global__ void __launch_bounds__(kThreads) acc_norm_kernel(const AccNormArgs a)
     extern __shared__ float shacc[];   // lat
     __shared__ float sinv;
     const int t = blockIdx.x;
-    for (int i = threadIdx.x; i < a.lat; i += kThreads) {
+    for (int i = threadIdx.x; i < a.lat; i += (int) blockDim.x) {
         float s = 0;
         for (int j = 0; j < a.k; ++j)
             s += a.slots[((size_t)t * a.k + j) * a.lat + i] * a.weights[(size_t)t * a.k + j];
@@ -603,46 +611,49 @@ __global__ void __launch_bounds__(kThreads) acc_norm_kernel(const AccNormArgs a)
         sinv = 1.0f / sqrtf((float)(s / (double)a.lat) + a.eps);
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < a.lat; i += kThreads)
+    for (int i = threadIdx.x; i < a.lat; i += (int) blockDim.x)
         a.routed[(size_t)t * a.lat + i] = shacc[i] * sinv * a.norm[i];
 }
 
 void launch_dense(uint32_t wt, int epi, const DenseArgs& a, size_t T, cudaStream_t s) {
     const size_t sh = wt == kTypeQ8_0 ? (size_t)a.in + (size_t)(a.in / 32) * 4 : 0;
-    const unsigned grid = (unsigned)T;
+    const unsigned grid = (unsigned)T, thr = (unsigned) moe_shape().threads;   // N0.11: the load-time shape
     if (wt == kTypeF32) {
-        if (epi == 0) dense_kernel<kTypeF32, 0><<<grid, kThreads, sh, s>>>(a);
-        else if (epi == 1) dense_kernel<kTypeF32, 1><<<grid, kThreads, sh, s>>>(a);
-        else dense_kernel<kTypeF32, 2><<<grid, kThreads, sh, s>>>(a);
+        if (epi == 0) dense_kernel<kTypeF32, 0><<<grid, thr, sh, s>>>(a);
+        else if (epi == 1) dense_kernel<kTypeF32, 1><<<grid, thr, sh, s>>>(a);
+        else dense_kernel<kTypeF32, 2><<<grid, thr, sh, s>>>(a);
     } else if (wt == kTypeF16) {
-        if (epi == 0) dense_kernel<kTypeF16, 0><<<grid, kThreads, sh, s>>>(a);
-        else if (epi == 1) dense_kernel<kTypeF16, 1><<<grid, kThreads, sh, s>>>(a);
-        else dense_kernel<kTypeF16, 2><<<grid, kThreads, sh, s>>>(a);
+        if (epi == 0) dense_kernel<kTypeF16, 0><<<grid, thr, sh, s>>>(a);
+        else if (epi == 1) dense_kernel<kTypeF16, 1><<<grid, thr, sh, s>>>(a);
+        else dense_kernel<kTypeF16, 2><<<grid, thr, sh, s>>>(a);
     } else if (wt == kTypeBF16) {
-        if (epi == 0) dense_kernel<kTypeBF16, 0><<<grid, kThreads, sh, s>>>(a);
-        else if (epi == 1) dense_kernel<kTypeBF16, 1><<<grid, kThreads, sh, s>>>(a);
-        else dense_kernel<kTypeBF16, 2><<<grid, kThreads, sh, s>>>(a);
+        if (epi == 0) dense_kernel<kTypeBF16, 0><<<grid, thr, sh, s>>>(a);
+        else if (epi == 1) dense_kernel<kTypeBF16, 1><<<grid, thr, sh, s>>>(a);
+        else dense_kernel<kTypeBF16, 2><<<grid, thr, sh, s>>>(a);
     } else if (wt == kTypeQ8_0) {
-        if (epi == 0) dense_kernel<kTypeQ8_0, 0><<<grid, kThreads, sh, s>>>(a);
-        else if (epi == 1) dense_kernel<kTypeQ8_0, 1><<<grid, kThreads, sh, s>>>(a);
-        else dense_kernel<kTypeQ8_0, 2><<<grid, kThreads, sh, s>>>(a);
+        if (epi == 0) dense_kernel<kTypeQ8_0, 0><<<grid, thr, sh, s>>>(a);
+        else if (epi == 1) dense_kernel<kTypeQ8_0, 1><<<grid, thr, sh, s>>>(a);
+        else dense_kernel<kTypeQ8_0, 2><<<grid, thr, sh, s>>>(a);
     } else {
         throw std::runtime_error("nemochonk moe: dense weight type " + std::to_string(wt));
     }
 }
 
-// the grouped experts' launch: the up type picks the kernel's TU, the down type its TD
+// the grouped experts' launch: the up type picks the kernel's TU, the down type its TD; the grid's
+// second dimension is N0.11's item split (the kernel slices the expert's work list by gridDim.y)
 template <uint32_t TU>
 void launch_expert_down(uint32_t td, const ExpertArgs& ea, unsigned nexp, size_t sh, cudaStream_t s) {
-    if (td == kTypeMXFP4) expert_kernel<TU, kTypeMXFP4><<<nexp, kThreads, sh, s>>>(ea);
-    else if (td == kTypeIQ3_S) expert_kernel<TU, kTypeIQ3_S><<<nexp, kThreads, sh, s>>>(ea);
-    else if (td == kTypeQ2_K) expert_kernel<TU, kTypeQ2_K><<<nexp, kThreads, sh, s>>>(ea);
-    else if (td == kTypeIQ2_XXS) expert_kernel<TU, kTypeIQ2_XXS><<<nexp, kThreads, sh, s>>>(ea);
-    else if (td == kTypeIQ2_XS) expert_kernel<TU, kTypeIQ2_XS><<<nexp, kThreads, sh, s>>>(ea);
-    else if (td == kTypeIQ3_XXS) expert_kernel<TU, kTypeIQ3_XXS><<<nexp, kThreads, sh, s>>>(ea);
-    else if (td == kTypeIQ1_S) expert_kernel<TU, kTypeIQ1_S><<<nexp, kThreads, sh, s>>>(ea);
-    else if (td == kTypeIQ2_S) expert_kernel<TU, kTypeIQ2_S><<<nexp, kThreads, sh, s>>>(ea);
-    else expert_kernel<TU, kTypeQ8_0><<<nexp, kThreads, sh, s>>>(ea);
+    const unsigned thr = (unsigned) moe_shape().threads;
+    const dim3 grid(nexp, (unsigned) moe_shape().isplit);
+    if (td == kTypeMXFP4) expert_kernel<TU, kTypeMXFP4><<<grid, thr, sh, s>>>(ea);
+    else if (td == kTypeIQ3_S) expert_kernel<TU, kTypeIQ3_S><<<grid, thr, sh, s>>>(ea);
+    else if (td == kTypeQ2_K) expert_kernel<TU, kTypeQ2_K><<<grid, thr, sh, s>>>(ea);
+    else if (td == kTypeIQ2_XXS) expert_kernel<TU, kTypeIQ2_XXS><<<grid, thr, sh, s>>>(ea);
+    else if (td == kTypeIQ2_XS) expert_kernel<TU, kTypeIQ2_XS><<<grid, thr, sh, s>>>(ea);
+    else if (td == kTypeIQ3_XXS) expert_kernel<TU, kTypeIQ3_XXS><<<grid, thr, sh, s>>>(ea);
+    else if (td == kTypeIQ1_S) expert_kernel<TU, kTypeIQ1_S><<<grid, thr, sh, s>>>(ea);
+    else if (td == kTypeIQ2_S) expert_kernel<TU, kTypeIQ2_S><<<grid, thr, sh, s>>>(ea);
+    else expert_kernel<TU, kTypeQ8_0><<<grid, thr, sh, s>>>(ea);
 }
 
 }  // namespace
@@ -676,7 +687,7 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     // 2. the router
     const RouterArgs ra{B.logits, B.bias, B.probs, B.sel, B.ids, B.weights, (int)ne, (int)k, L.p.routed_scale,
                         L.p.bias_in_score_space ? 1 : 0};
-    router_kernel<<<(unsigned)T, kThreads, (size_t)ne, s>>>(ra);
+    router_kernel<<<(unsigned)T, (unsigned) moe_shape().threads, (size_t)ne, s>>>(ra);
     // 3. the latent down
     launch_dense(L.t_lat_down, 0,
                  {B.lat_down, row_bytes(L.t_lat_down, dim), (int)dim, (int)lat, B.routed_in, B.latent, nullptr,
@@ -684,7 +695,7 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
                  T, s);
     // 4. the experts' work list
     const GroupArgs ga{B.ids, B.counts, B.offsets, B.items_t, B.items_j, (int)T, (int)k, (int)ne};
-    group_kernel<<<1, kThreads, ne * 4, s>>>(ga);
+    group_kernel<<<1, (unsigned) moe_shape().threads, ne * 4, s>>>(ga);
     // 5. the grouped experts
     const ExpertArgs ea{B.up, B.down, (size_t)fexp * row_bytes(L.t_up, lat), (size_t)lat * row_bytes(L.t_down, fexp),
                         B.latent, B.counts, B.offsets, B.items_t, B.items_j, B.a, B.slots, (int)lat, (int)fexp,
@@ -702,7 +713,7 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     else launch_expert_down<kTypeQ8_0>(L.t_down, ea, nexp, sh_exp, s);
     // 6. the weighted slots and the routed norm
     const AccNormArgs an{B.slots, B.weights, B.routed_norm, B.acc, B.routed, (int)lat, (int)k, L.p.eps};
-    acc_norm_kernel<<<(unsigned)T, kThreads, (size_t)lat * 4, s>>>(an);
+    acc_norm_kernel<<<(unsigned)T, (unsigned) moe_shape().threads, (size_t)lat * 4, s>>>(an);
     // 7. the shared expert on the FFN input: up with the relu^2 clamp, then down
     launch_dense(L.t_sh_up, 1,
                  {B.sh_up, row_bytes(L.t_sh_up, dim), (int)dim, (int)fexp, B.x, B.shared_inter, nullptr,

@@ -101,10 +101,10 @@ def variants(rel: str) -> list:
     # its own headers first, then hy4's, ds4's, mm3's and the GLM kernel dir (ling compiles hy4's and the glmd
     # kernels too, so those shared files are checked with this config as well as their home target's)
     LING = MIN_FORMS + ["-DMAYA_LING_SWIGLU"] + inc("src/ling", "src/hy4", "src/ds4", "src/mm3", "src/kernels/cuda")
-    if rel.startswith("models/nemochonk/"):   # (the family's library target: models/ on the path, the GPU half on)
+    if rel.startswith("models/nemochonk/moe/"):   # (the MoE library target: models/ on the path, the GPU half on)
         return [["-DNEMOCHONK_MOE_GPU=1"] + inc("models")]
-    if rel.startswith("models/"):   # (the model families' kernels, e.g. models/nemochonk's nemochonk_kernels: -I models)
-        return [inc("models")]
+    if rel.startswith("models/"):   # (the model families' kernels, e.g. models/nemochonk's nemochonk_kernels:
+        return [["-DNEMOCHONK_BACKEND_HIP=1"] + inc("models")]   #  -I models, the backend macro the HIP build sets)
     if rel.startswith("engines/qfn/"):
         # the engine's per-file flags (the target's own live in qfn_command()); the KGEO files compile twice, as
         # saguaro_kernel_variants() compiles them: the base and the SAGUARO_KGEO_QWEN4=1 variant
