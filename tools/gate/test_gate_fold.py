@@ -22,10 +22,10 @@ What is pinned (PLAN item 3, ARCH 15.1):
     result JSON is written); a measured gate answers with one verdict line and a result JSON carrying gate, host,
     engine, rule, the config sha256, the tree stamp, the GS checks and the measurement - PASS or FAIL;
   * the clean-build check binds only the gates that report numbers (GS, G2, G3 - PERF-8: a number only from a
-    known build): G0/G1/G4 run without it, the check listed as "not a timing gate" in the result JSON, because
-    nothing writes build/<engine>.clean + <engine>.stamp yet (build-stamp-1310 in review - PLAN
-    gate-run-preflight item 2; do not fake a marker);
-  * --engine names the engine everywhere (the build-dir marker/stamp files, the result JSON).
+    known build): G0/G1/G4 run without it, the check listed as "not a timing gate" in the result JSON (PLAN
+    gate-run-preflight item 2);
+  * --engine names the engine in the result JSON; the build-dir files are the exe target's
+    (<BUILD>/saguaro-qfn.stamp + .clean, as the stock build writes them).
 
     /opt/llm/saguaro/.venv/bin/python tools/gate/test_gate_fold.py    (or python3; stdlib only)"""
 from __future__ import annotations
@@ -49,6 +49,7 @@ import g1 as M1  # noqa: E402
 import g2 as M2  # noqa: E402
 import g3 as M3  # noqa: E402
 import g4 as M4  # noqa: E402
+import build_stamp as BS  # noqa: E402  (run.py put tools/ on the path)
 
 ROOT = HERE.parents[1]
 WORK = ROOT / "scratch" / f"gate-fold-tests-{os.getpid()}"
@@ -74,6 +75,15 @@ class FakeRunner:
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
 
+_STAMP = []
+
+
+def this_stamp() -> str:
+    if not _STAMP:
+        _STAMP.append(BS.compute_stamp(G.ROOT, "saguaro-qfn", {}))
+    return _STAMP[0]
+
+
 def fake_cfg(**over) -> dict:
     cfg = {"exe": str(WORK / "bin" / "saguaro-qfn"), "gpu": [0, 1]}
     cfg.update(over)
@@ -89,8 +99,9 @@ class GateFoldTest(unittest.TestCase):
         self.build = WORK / "build"
         self.build.mkdir()
         self.status = WORK / "gpu-status"
-        (self.build / "qfn.clean").write_text(self.tree)
-        (self.build / "qfn.stamp").write_text(self.tree)
+        stamp = this_stamp()                                     # the stock build's record of this tree
+        BS.write_stamp(self.build / "saguaro-qfn.stamp", "saguaro-qfn", {}, stamp)
+        BS.write_clean_marker(self.build, "saguaro-qfn", stamp)
         self.status.write_text("".join(f"CLAIM {G.claim_tag('somebox', g)}: gate-fold test\n"
                                        for g in ("GS", "G0", "G1", "G2", "G3", "G4")))
 
@@ -125,10 +136,11 @@ class GateFoldTest(unittest.TestCase):
     def test_engine_override_names_the_engine_everywhere(self):
         self.assertEqual(G.engine_of(fake_cfg(), "myengine"), "myengine")
         self.assertEqual(G.engine_of(fake_cfg()), "qfn")
-        (self.build / "myengine.clean").write_text(self.tree)
-        (self.build / "myengine.stamp").write_text(self.tree)
-        ok, lines = self.gs_pass(engine="myengine")
+        ok, lines = self.gs_pass(engine="myengine", out=WORK / "out-eng")
         self.assertTrue(ok, lines)
+        result = json.loads((WORK / "out-eng" / f"gate-GS-somebox-{G.config_hash(self.make_config())}.json")
+                            .read_text())
+        self.assertEqual(result["engine"], "myengine")
         self.assertTrue(any(l.startswith("PASS: GS on somebox") for l in lines))
 
     def test_main_g2_judge_end_to_end(self):
@@ -433,11 +445,11 @@ class GateFoldTest(unittest.TestCase):
         self.assertTrue(any(l.startswith("REFUSE [G0]") and "--g0-base" in l for l in lines))
 
     # ------------------------------- PLAN gate-run-preflight item 2: the clean-build check binds only the
-    # gates that report numbers (GS, G2, G3); the behaviour/identity gates run without it until build-stamp-1310
-    # lands the marker/stamp writers - listed as "not a timing gate" in the result JSON, never faked
+    # gates that report numbers (GS, G2, G3); the behaviour/identity gates run without it
+    # - listed as "not a timing gate" in the result JSON, never faked
     def unmark(self):
-        (self.build / "qfn.clean").unlink()
-        (self.build / "qfn.stamp").unlink()
+        BS.drop_clean_marker(self.build, "saguaro-qfn")
+        (self.build / "saguaro-qfn.stamp").unlink()
 
     def test_timing_gates_binding(self):
         self.assertEqual(set(G.TIMING_GATES), {"GS", "G2", "G3"})
@@ -454,7 +466,6 @@ class GateFoldTest(unittest.TestCase):
                 self.assertTrue(cb[1], gate)
                 self.assertEqual(refusals, [], gate)
                 self.assertIn("not a timing gate", cb[2], gate)
-                self.assertIn("build-stamp-1310", cb[2], gate)
 
     def test_g4_runs_without_a_clean_build_marker(self):
         self.unmark()

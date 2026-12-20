@@ -772,7 +772,7 @@ class PascalBuild(unittest.TestCase):
             build.mkdir()
             got = []
 
-            def fake_steps(conf, build_cmd, env, bat, nvcc=None):
+            def fake_steps(conf, build_cmd, env, bat, nvcc=None, clean=None):   # (--rebuild: a clean build)
                 got.append(conf)
                 return None
 

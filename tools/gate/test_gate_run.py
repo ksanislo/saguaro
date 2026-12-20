@@ -7,8 +7,10 @@ clock-status runner is a lambda answering what a real `llm-gpu-clocks status` wo
 placeholder's own (a git rev-parse of the checkout - CPU-only, in-repo) or a literal.
 
 What is pinned, per PLAN item 2's four refusals and item 3's two asks:
-  * the clean-build marker / stamp file missing, disagreeing, or of another tree each refuse, and the refusal
-    names the fix (rebuild clean / rebuild from this tree);
+  * the clean-build marker / stamp record missing, disagreeing, or of another tree each refuse, and the refusal
+    names the fix (rebuild clean / rebuild from this tree) - the files laid out as the stock build writes them:
+    <BUILD>/<target>.stamp (tools/build_stamp's JSON record) + <BUILD>/<target>.clean (its stamp), found from
+    the exe's own folder (BUILD/qfn for saguaro-qfn) and the record judged by tools/build_stamp.verdict;
   * Turbo on refuses; a plain config passes - and a config still naming force_config passes too (the setting
     is withdrawn, Ken 12-17 p3-force UPDATE 1 D-041: the gate has no force_config handling);
     p3-force UPDATE 1 (VER-4): the RUNNING engine's /health is read too - an over-allocated or pin-failed
@@ -26,7 +28,6 @@ What is pinned, per PLAN item 2's four refusals and item 3's two asks:
   * --dry-run prints every check with its verdict and writes nothing;
   * the entry refuses the gate P0 has not landed (GM) with where it lands; G0-G4 are folded in under P1
     (test_gate_fold.py pins their inputs, pass rules and JSON) and refuse on their own missing inputs;
-  * the tree stamp placeholder's TODO names build-stamp-1310 (PLAN item 2's parenthetical);
   * PLAN-p2-mac-gate (PLAN-migration P2 item 10): the mac host entry - what it runs on Metal (the QFN Metal
     engine, IQ3_XXS, the production config shape 2 x 512K at parallel 2), the handoff (the Mac runs it locally
     and posts the result file; no ssh), every GATES row listed applies-or-N/A with its reason (N/A: G0's
@@ -48,8 +49,17 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import run as G  # noqa: E402
+import build_stamp as BS  # noqa: E402  (run.py put tools/ on the path)
 
 ROOT = HERE.parents[1]
+THIS = "this-tree"            # write_build: the stamp the checkout's tree compiles (the stock build's record)
+_STAMPS = {}
+
+
+def this_stamp(target: str = "saguaro-qfn") -> str:
+    if target not in _STAMPS:
+        _STAMPS[target] = BS.compute_stamp(G.ROOT, target, {})
+    return _STAMPS[target]
 WORK = ROOT / "scratch" / f"gate-tests-{os.getpid()}"
 
 
@@ -97,21 +107,23 @@ class GateTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(WORK, ignore_errors=True)
 
-    def write_build(self, marker: str | None, stamp: str | None, engine: str = "qfn"):
+    def write_build(self, marker: str | None, stamp: str | None, target: str = "saguaro-qfn"):
+        """The stock build's layout: <BUILD>/<target>.clean (plain stamp) + <BUILD>/<target>.stamp (the JSON
+        record, tools/build_stamp.write_stamp).  None: no file; THIS: the checkout's own stamp; else a literal."""
         if marker is not None:
-            (self.build / f"{engine}.clean").write_text(marker)
+            BS.write_clean_marker(self.build, target, this_stamp(target) if marker == THIS else marker)
         if stamp is not None:
-            (self.build / f"{engine}.stamp").write_text(stamp)
+            BS.write_stamp(self.build / f"{target}.stamp", target, {},
+                           this_stamp(target) if stamp == THIS else stamp)
 
-    # ---------------------------------------------------------------- the tree stamp placeholder (item 2's TODO)
-    def test_tree_stamp_placeholder_is_a_git_tree_hash(self):
+    # ---------------------------------------------------------------- the tree stamp (the result's identity)
+    def test_tree_stamp_is_a_git_tree_hash(self):
         t = G.tree_stamp()
         self.assertRegex(t, r"^[0-9a-f]{40}$")
 
-    def test_tree_stamp_todo_names_build_stamp_1310(self):
+    def test_tree_stamp_doc_names_the_build_stamp(self):
         doc = G.tree_stamp.__doc__ or ""
-        self.assertIn("TODO(build-stamp-1310)", doc)
-        self.assertIn("tools/stamp.py", doc)
+        self.assertIn("build_stamp.verdict", doc)
 
     def test_tree_stamp_uncomputable_refuses_with_the_fix(self):
         real = G.tree_stamp
@@ -123,7 +135,7 @@ class GateTest(unittest.TestCase):
             G.tree_stamp = real
         self.assertIsNone(tree)
         self.assertEqual([n for n, _ in refusals], ["tree stamp"])
-        self.assertIn("build-stamp-1310", refusals[0][1])
+        self.assertIn("git checkout", refusals[0][1])
         self.assertIn("fix:", refusals[0][1])
 
     def test_tree_stamp_uncomputable_dry_run_lists_skipped_checks(self):
@@ -158,41 +170,71 @@ class GateTest(unittest.TestCase):
 
     # ---------------------------------------------------------------- refusal 1: clean build + stamp (PERF-8)
     def test_clean_marker_missing_refuses(self):
-        why = G.clean_build_refusal(fake_cfg(), self.build, self.tree)
+        self.write_build(marker=None, stamp=THIS)            # an incremental build: the record, no marker
+        why = G.clean_build_refusal(fake_cfg(), self.build)
         self.assertIn("clean build dir", why)
-        self.assertIn("qfn.clean", why)
+        self.assertIn("saguaro-qfn.clean", why)
         self.assertIn("fix:", why)
 
     def test_stamp_file_missing_refuses(self):
-        self.write_build(marker=self.tree, stamp=None)
-        why = G.clean_build_refusal(fake_cfg(), self.build, self.tree)
-        self.assertIn("qfn.stamp", why)
+        self.write_build(marker=THIS, stamp=None)
+        why = G.clean_build_refusal(fake_cfg(), self.build)
+        self.assertIn("saguaro-qfn.stamp", why)
         self.assertIn("fix:", why)
 
+    def test_a_plain_text_stamp_file_is_not_a_record(self):
+        self.write_build(marker=THIS, stamp=None)
+        (self.build / "saguaro-qfn.stamp").write_text(this_stamp())    # the old guessed layout: not a record
+        why = G.clean_build_refusal(fake_cfg(), self.build)
+        self.assertIn("not a stamp record", why)
+
     def test_marker_and_stamp_disagree_refuses(self):
-        self.write_build(marker="x" * 40, stamp="y" * 40)
-        why = G.clean_build_refusal(fake_cfg(), self.build, self.tree)
+        self.write_build(marker="x" * 32, stamp=THIS)
+        why = G.clean_build_refusal(fake_cfg(), self.build)
         self.assertIn("disagree", why)
         self.assertIn("fix:", why)
 
     def test_stamp_of_another_tree_refuses_and_names_both(self):
-        self.write_build(marker=self.tree, stamp=self.tree)
-        other = "b" * 40
-        why = G.clean_build_refusal(fake_cfg(), self.build, other)
-        self.assertIn(other[:12], why)
-        self.assertIn(self.tree[:12], why)
+        self.write_build(marker=THIS, stamp=THIS)
+        other = WORK / "other-tree"                          # another checkout: one engine file differs
+        (other / "engines" / "qfn" / "src").mkdir(parents=True)
+        (other / "engines" / "qfn" / "src" / "x.cpp").write_text("int x;\n")
+        expected = BS.compute_stamp(other, "saguaro-qfn", {})
+        why = G.clean_build_refusal(fake_cfg(), self.build, root=other)
+        self.assertIn(this_stamp()[:12], why)
+        self.assertIn(expected[:12], why)
         self.assertIn("void", why)
         self.assertIn("fix:", why)
 
     def test_clean_build_of_this_tree_passes(self):
-        self.write_build(marker=self.tree, stamp=self.tree)
-        self.assertEqual(G.clean_build_refusal(fake_cfg(), self.build, self.tree), "")
+        self.write_build(marker=THIS, stamp=THIS)
+        self.assertEqual(G.clean_build_refusal(fake_cfg(), self.build), "")
 
-    def test_engine_name_is_the_config_family(self):
+    def test_the_stock_layout_is_found_from_the_qfn_exe_folder(self):
+        # the install's config names <BUILD>/qfn/saguaro-qfn; the stock build writes <BUILD>/saguaro-qfn.{stamp,clean}
+        install = WORK / "install"
+        bhip = install / "build-hip"
+        (bhip / "qfn").mkdir(parents=True)
+        BS.write_stamp(bhip / "saguaro-qfn.stamp", "saguaro-qfn", {}, this_stamp())
+        cfg = {"exe": str(bhip / "qfn" / "saguaro-qfn"), "gpu": [0]}
+        bdir = G.resolve_build_dir(cfg, None)
+        self.assertEqual(bdir, bhip / "qfn")
+        why = G.clean_build_refusal(cfg, bdir)
+        self.assertIn(str(bhip / "saguaro-qfn.clean"), why)  # the marker is looked for where the build writes it
+        BS.write_clean_marker(bhip, "saguaro-qfn", this_stamp())
+        self.assertEqual(G.clean_build_refusal(cfg, bdir), "")
+        self.assertEqual(G.tree_stamp_short(cfg, bdir), this_stamp()[:12])
+
+    def test_files_are_named_by_the_exe_target(self):
         self.assertEqual(G.engine_of(fake_cfg()), "qfn")
-        self.assertEqual(G.engine_of({"exe": "bin/maya-ds4"}), "deepseek")
-        self.write_build(marker=self.tree, stamp=self.tree, engine="deepseek")
-        self.assertEqual(G.clean_build_refusal({"exe": "bin/maya-ds4"}, self.build, self.tree), "")
+        self.assertEqual(G.engine_of({"exe": "bin/saguaro-ds4"}), "deepseek")
+        self.write_build(marker=THIS, stamp=THIS, target="maya-ds4")
+        self.assertEqual(G.clean_build_refusal({"exe": str(self.build / "saguaro-ds4")}, self.build), "")
+
+    def test_an_unstamped_engine_refuses(self):
+        why = G.clean_build_refusal({"exe": "bin/some-other-engine"}, self.build)
+        self.assertIn("not one this version's build stamps", why)
+        self.assertIn("fix:", why)
 
     # ---------------------------------------------------------------- refusal 2: the config (VER-4)
     def test_a_config_naming_force_config_passes(self):
@@ -273,7 +315,7 @@ class GateTest(unittest.TestCase):
     def test_claim_tag_override_names_the_callers_own_tag(self):
         # release_gate.py's claim block writes "CLAIM release-gate: ...": a caller that holds the cards itself
         # names its own tag, and the default tag must NOT match that line.
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text("CLAIM release-gate: v1.3.10 2026-12-15\n")
         ok, _ = G.run_gate("GS", "mangonel", self.make_config(), out=WORK / "out", build_dir=str(self.build),
                            status_path=self.status, tree=self.tree, clocks_run=locked_ok,
@@ -428,7 +470,7 @@ class GateTest(unittest.TestCase):
     def test_every_refusal_names_its_fix(self):
         self.write_build(marker=None, stamp=None)
         refusals = [
-            G.clean_build_refusal(fake_cfg(), self.build, self.tree),
+            G.clean_build_refusal(fake_cfg(), self.build),
             G.config_refusal(fake_cfg(turbo={})),
             G.overallocated_health_refusal({"overallocated": True}),
             G.overallocated_health_refusal({"pin_failed": True}),
@@ -436,15 +478,15 @@ class GateTest(unittest.TestCase):
             G.clocks_refusal(fake_cfg(), "mangonel", unlocked)[0],
             G.clocks_refusal(fake_cfg(), "mangonel", lambda: (None, "gone"))[0],
         ]
-        self.write_build(marker=self.tree, stamp="b" * 40)
-        refusals.append(G.clean_build_refusal(fake_cfg(), self.build, self.tree))
+        self.write_build(marker="b" * 32, stamp=THIS)
+        refusals.append(G.clean_build_refusal(fake_cfg(), self.build))
         for why in refusals:
             self.assertTrue(why)
             self.assertIn("fix:", why)
 
     # ---------------------------------------------------------------- the checks' order and the entry
     def test_gs_checks_run_in_order_and_report_every_check(self):
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('mangonel')}: x\n")
         checks, refusals, notes, tree = G.gs_checks(fake_cfg(), "mangonel", build_dir=self.build,
                                                     status_path=self.status, tree=self.tree, clocks_run=locked_ok)
@@ -455,7 +497,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(tree, self.tree)   # F1: the resolved stamp comes back to the caller
 
     def test_gs_checks_keep_going_past_a_refusal(self):
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('mangonel')}: x\n")
         checks, refusals, _, _ = G.gs_checks(fake_cfg(turbo={}), "mangonel", build_dir=self.build,
                                              status_path=self.status, tree=self.tree, clocks_run=locked_ok)
@@ -467,7 +509,7 @@ class GateTest(unittest.TestCase):
         after the load leaves the engine over-allocated and the file check cannot see it), and does not run
         when nothing is running (the config check covers the file; the five-check list stays the five-check
         list)."""
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('mangonel')}: x\n")
         # nothing running: the check does not run - the order and the count stand as they were
         checks, refusals, _, _ = G.gs_checks(fake_cfg(), "mangonel", build_dir=self.build,
@@ -500,7 +542,7 @@ class GateTest(unittest.TestCase):
     def test_run_gate_refuses_an_overallocated_engine_over_a_clean_config(self):
         """The entry, end to end with a fake health: a clean config but an over-allocated running engine
         refuses (UPDATE 1, VER-4 - the gate never tests an unguaranteed setup), before any measurement."""
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('mangonel')}: x\n")
         ok, lines = G.run_gate("GS", "mangonel", self.make_config(), build_dir=str(self.build),
                                status_path=self.status, tree=self.tree, clocks_run=locked_ok,
@@ -518,7 +560,7 @@ class GateTest(unittest.TestCase):
         return p
 
     def test_run_gate_pass_writes_the_result_json(self):
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('mangonel')}: x\n")
         out = WORK / "out"
         ok, lines = G.run_gate("GS", "mangonel", self.make_config(), out=out, build_dir=str(self.build),
@@ -539,7 +581,7 @@ class GateTest(unittest.TestCase):
         # F1 (REVIEW-RESULT): the CLI path (main) passes no tree - the resolved stamp must still land in the
         # result JSON, or a consumer reading result["tree_stamp"] silently gets nothing (PERF-8's audit point).
         real = G.tree_stamp()                        # the checkout's own git-tree hash (CPU-only, in-repo)
-        self.write_build(marker=real, stamp=real)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('mangonel')}: x\n")
         out = WORK / "out-none"
         ok, lines = G.run_gate("GS", "mangonel", self.make_config(), out=out, build_dir=str(self.build),
@@ -551,7 +593,7 @@ class GateTest(unittest.TestCase):
     def test_run_gate_pass_line_on_amd_does_not_claim_clocks_verified(self):
         # N2 (REVIEW-RESULT): on mortar the clock check skips with a note - the PASS line must print the note,
         # not "clocks verified".
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('mortar')}: x\n")
         ok, lines = G.run_gate("GS", "mortar", self.make_config(), out=WORK / "out-amd",
                                build_dir=str(self.build), status_path=self.status, tree=self.tree,
@@ -562,7 +604,7 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("clocks verified", pass_line)
 
     def test_run_gate_refusal_writes_nothing(self):
-        self.write_build(marker=self.tree, stamp=self.tree)   # no CLAIM line: the claim refuses
+        self.write_build(marker=THIS, stamp=THIS)   # no CLAIM line: the claim refuses
         out = WORK / "out"
         ok, lines = G.run_gate("GS", "mangonel", self.make_config(), out=out, build_dir=str(self.build),
                                status_path=self.status, tree=self.tree, clocks_run=locked_ok)
@@ -571,7 +613,7 @@ class GateTest(unittest.TestCase):
         self.assertFalse(out.exists())
 
     def test_run_gate_dry_run_prints_every_check_and_writes_nothing(self):
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('somebox')}: x\n")
         out = WORK / "out"
         ok, lines = G.run_gate("GS", "somebox", self.make_config(), out=out, build_dir=str(self.build),
@@ -583,7 +625,7 @@ class GateTest(unittest.TestCase):
         self.assertFalse(out.exists())
 
     def test_run_gate_dry_run_would_refuse_exit(self):
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('mangonel')}: x\n")
         out = WORK / "out"
         ok, lines = G.run_gate("GS", "mangonel", self.make_config(), out=out, build_dir=str(self.build),
@@ -612,7 +654,7 @@ class GateTest(unittest.TestCase):
         self.assertTrue(any("unknown gate" in l for l in lines))
 
     def test_arms_are_recorded_not_used(self):
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('mangonel')}: x\n")
         ok, lines = G.run_gate("GS", "mangonel", self.make_config(), out=WORK / "out",
                                build_dir=str(self.build), status_path=self.status, tree=self.tree,
@@ -637,7 +679,7 @@ class GateTest(unittest.TestCase):
         # N7 + F1's CLI path: main() passes no tree and the real STATUS_FILE - the result JSON must still carry
         # the stamp gs_checks resolved.
         real = G.tree_stamp()
-        self.write_build(marker=real, stamp=real)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('somebox')}: cli test\n")
         out = WORK / "cli-out"
         with self.fake_status_file(), contextlib.redirect_stdout(io.StringIO()):
@@ -652,7 +694,7 @@ class GateTest(unittest.TestCase):
 
     def test_main_dry_run_writes_nothing(self):
         real = G.tree_stamp()
-        self.write_build(marker=real, stamp=real)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text("CLAIM somebox: the caller's own tag (the --claim-tag seam)\n")
         out = WORK / "cli-out"
         with self.fake_status_file(), contextlib.redirect_stdout(io.StringIO()) as buf:
@@ -665,7 +707,7 @@ class GateTest(unittest.TestCase):
 
     def test_main_refusal_exits_one(self):
         real = G.tree_stamp()
-        self.write_build(marker=real, stamp=real)   # no CLAIM line for somebox: the claim refuses
+        self.write_build(marker=THIS, stamp=THIS)   # no CLAIM line for somebox: the claim refuses
         out = WORK / "cli-out"
         with self.fake_status_file(), contextlib.redirect_stdout(io.StringIO()) as buf:
             rc = G.main(["tools/gate/run.py", "--gate", "GS", "--host", "somebox",
@@ -763,7 +805,7 @@ class GateTest(unittest.TestCase):
     def test_run_gate_applies_rows_on_mac_reach_the_gs_checks(self):
         # the host entry's refusal is its N/A rows only: GS on mac runs its checks - the clock check skips with
         # its note (one Apple device, not a multi-card NVIDIA host) and the run passes on a clean build
-        self.write_build(marker=self.tree, stamp=self.tree)
+        self.write_build(marker=THIS, stamp=THIS)
         self.status.write_text(f"CLAIM {G.claim_tag('mac')}: gate run 2026-12-16\n")
         ok, lines = G.run_gate("GS", "mac", self.make_config(), out=WORK / "out-mac", build_dir=str(self.build),
                                status_path=self.status, tree=self.tree)
