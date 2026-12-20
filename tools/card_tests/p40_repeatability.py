@@ -332,6 +332,24 @@ def _on_signal(signum, _frame):
     sys.exit(128 + signum)
 
 
+def cards_wait(cfg: dict, python: str, gpu_idx: int) -> None:
+    """Wait for the config's cards to empty before the run's server starts (PLAN-gate-wait-cards-empty): the
+    server that just stopped may still be releasing VRAM, and a load started then OOMs at init (the mangonel
+    g4-saves FAIL, ref/mangonel-6-saves-oom.out).  The shared helper tools/gate/cards.py, run with the batch's
+    own python - its report goes to the batch's stdout; a tree without the helper is a NOTE, not a stop, and a
+    timeout stops the batch (the helper names the holder above)."""
+    helper = ROOT / "tools" / "gate" / "cards.py"
+    if not helper.is_file():
+        print("NOTE: no tools/gate/cards.py in this tree: the cards-empty wait could not run")
+        return
+    gpus = config_gpus(cfg) or [gpu_idx]
+    rc = subprocess.run([python, str(helper), "wait", "--gpus", ",".join(str(g) for g in gpus),
+                         "--below-mib", "1024", "--timeout-s", "180"]).returncode
+    if rc != 0:
+        raise SystemExit("the cards did not empty in 180 s before the run's server started - the batch stops "
+                         "(the helper's report above names the holder)")
+
+
 def run_one(arm: str, run_i: int, cfg_base: dict, args, gpu_idx: int, gpu_name: str, ps: list,
             token_cache: dict) -> dict:
     """One (arm, run): a fresh server, the 5 prompts in order, the card's state around them, one runs.jsonl
@@ -350,6 +368,7 @@ def run_one(arm: str, run_i: int, cfg_base: dict, args, gpu_idx: int, gpu_name: 
     results = []
     skipped = []
     try:
+        cards_wait(cfg_base, args.python, gpu_idx)
         server.start()
         server.wait_ready(args.ready_s)
         state_before = gs.sample(gpu_idx)

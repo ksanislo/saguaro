@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""tools/card_tests/test_p40_repeatability.py - the batch's host-aware card rule and G1's prompt set, CPU only:
-no server, no card (the dry-run reads the config and starts nothing).
+"""tools/card_tests/test_p40_repeatability.py - the batch's host-aware card rule, the cards-empty wait's batch
+side (PLAN-gate-wait-cards-empty: the helper's own verdicts are tools/gate/test_cards.py's) and G1's prompt set,
+CPU only: no server, no card (the dry-run reads the config and starts nothing; the wait's helper call is faked).
 Run: python -m unittest tools.card_tests.test_p40_repeatability -v"""
 from __future__ import annotations
 
@@ -33,6 +34,68 @@ class GpuRule(unittest.TestCase):
         for host, gpu in (("mortar", [0]), ("mangonel", [0, 1, 2, 3]), ("mac", None)):
             cfg = {"gpu": gpu} if gpu is not None else {}
             self.assertEqual(B.gpu_guard(cfg, 1, False, True, host=host), "")
+
+
+class CardsWait(unittest.TestCase):
+    """PLAN-gate-wait-cards-empty: before each run's server starts, the batch waits on the shared helper
+    tools/gate/cards.py for the config's cards to empty.  The helper's OWN verdicts are faked in
+    tools/gate/test_cards.py; these pin the batch's side of the call - the --gpus it builds from the config, the
+    NOTE when the tree has no helper, and the stop when the wait times out.  CPU only: the helper file and the
+    subprocess are both faked, nothing runs and no card is read."""
+
+    def test_the_gpus_are_the_configs_own(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "tools" / "gate").mkdir(parents=True)
+            (root / "tools" / "gate" / "cards.py").write_text("")
+            seen = {}
+
+            class FakeProc:
+                returncode = 0
+
+            def fake_run(cmd, **kw):
+                seen["cmd"] = cmd
+                return FakeProc()
+
+            old_root, old_run = B.ROOT, B.subprocess.run
+            B.ROOT, B.subprocess.run = root, fake_run
+            try:
+                B.cards_wait({"gpu": [0, 1, 2, 3]}, "py", 0)
+                self.assertEqual(seen["cmd"][2:6], ["wait", "--gpus", "0,1,2,3", "--below-mib"])
+                B.cards_wait({}, "py", 1)                    # no gpu in the config: the run's own card
+                self.assertEqual(seen["cmd"][4], "1")
+            finally:
+                B.ROOT, B.subprocess.run = old_root, old_run
+
+    def test_a_tree_without_the_helper_is_a_note_not_a_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_root = B.ROOT
+            B.ROOT = Path(td)                                 # no tools/gate/cards.py under it
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    B.cards_wait({"gpu": [1]}, "py", 1)       # returns, does not raise
+            finally:
+                B.ROOT = old_root
+            self.assertIn("NOTE", buf.getvalue())
+
+    def test_a_timeout_stops_the_batch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "tools" / "gate").mkdir(parents=True)
+            (root / "tools" / "gate" / "cards.py").write_text("")
+
+            class FakeProc:
+                returncode = 1
+
+            old_root, old_run = B.ROOT, B.subprocess.run
+            B.ROOT, B.subprocess.run = root, lambda cmd, **kw: FakeProc()
+            try:
+                with self.assertRaises(SystemExit) as cm:
+                    B.cards_wait({"gpu": [1]}, "py", 1)
+                self.assertIn("did not empty", str(cm.exception))
+            finally:
+                B.ROOT, B.subprocess.run = old_root, old_run
 
 
 class G1Prompts(unittest.TestCase):

@@ -1369,6 +1369,15 @@ serve_start() {   # serve_start <config> <serve-log> <label>: a free port, the s
         sleep 1
     done
     [ -z "$(port_pids)" ] || fail "port $PORT is still held by $(port_pids | tr '\n' ' ') - stop the server on it first"
+    # wait for the cards to empty (PLAN-gate-wait-cards-empty): the server that just stopped may still be
+    # releasing VRAM, and a load started then OOMs at init - the config's own cards are the ones that matter
+    if [ -f tools/gate/cards.py ]; then
+        "$PYTHON" tools/gate/cards.py wait --gpus "$(IFS=,; printf '%s' "${GPU_INDEXES[*]}")" \
+            --below-mib 1024 --timeout-s 180 \
+            || fail "$label: the cards did not empty in 180 s (the helper above names the holder)"
+    else
+        echo "NOTE: no tools/gate/cards.py here: the cards-empty wait could not run"
+    fi
     nohup "$PYTHON" -m serve.server --config "$cf" --port "$PORT" >"$slog" 2>&1 &
     echo $! > "$DIR/serve.pid"
     for _ in $(seq 1 $(( READY_S / 5 ))); do
