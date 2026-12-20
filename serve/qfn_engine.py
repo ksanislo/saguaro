@@ -2341,9 +2341,9 @@ class StrataEngine:
                     except (IndexError, ValueError):
                         tail = []
                 if line.startswith("BDONE "):
-                    if line.split()[3:4] in (["nonfinite"], ["vram"]):   # #879 / no VRAM: the engine dropped the slot's state
-                        tail = []
-                    break
+                    if line.split()[3:4] == ["nonfinite"]:   # #879: the engine dropped the slot's state
+                        tail = []                            # (p3-refusals-row6: the `vram` end is gone - the engine
+                    break                                    #  holds and retries for memory, never ends a slot for it)
                 if line.startswith("BRE ") or (line.startswith("BRA ") and line.split()[2:3] == ["0"]):
                     tail = []                       # SAGUARO_SLOT_ADMIT: an admission that never started
                     if line.startswith("BRA "):     # G10: `BRA <slot> 0 cancel kept=<n>`: the read stopped part-way and
@@ -2933,14 +2933,10 @@ class StrataEngine:
                         if f[3:4] == ["nonfinite"]:             # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise_bad_finish(f[3])
-                        elif f[3:4] == ["vram"]:                # the engine dropped the slot's state: the held read
-                            self.slot_held[slot] = []           #  is gone with it; the request ends with what it
-                                                                 #  made - a memory end is never the request's
-                                                                 #  refusal (the ERR set's Removed list, CTX-1;
-                                                                 #  D-053: the memory classes are the last resort
-                                                                 #  only - a BDONE's word is not that site)
-                        # (the `ram` end raised nothing either and raises nothing now - D-053: the slot keeps what
-                        #  it holds, the request ends with what it made)
+                        # (p3-refusals-row6: the `vram` / `ram` ends are gone from the engine - it holds and
+                        #  retries for memory (BWAIT heartbeats) and never ends a slot for it, so no branch here
+                        #  reads those words any more.  D-053: the memory classes are the last resort only -
+                        #  _leave_slot's bound - and a finish word is not that site.)
                         # PLAN-port-conv-reuse: the turn, by its tokens - the prompt as sent and every token the
                         # engine made for the reply (out[gen0:]; the slot's own held stream is that less the last
                         # one).
