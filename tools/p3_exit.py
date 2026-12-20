@@ -413,6 +413,10 @@ if [ "$POINT_FAIL" = 0 ] && [ "$MOVE_FAIL" = 0 ]; then
   say "mu1-reconcile PASS"; exit 0
 fi
 say "mu1-reconcile FAIL (points $([ "$POINT_FAIL" = 0 ] && echo pass || echo FAIL), the engine gap during movement $([ "$MOVE_FAIL" = 0 ] && echo pass || echo FAIL))"; exit 1
+# NOTE: the scenario never cleans up its run folder ($GATE_OUT/run-mu1-reconcile-*): it is kept for inspection
+# (the engine log, the steps, the gap samples) and its cfg.json is a copy of the install's config, carrying the
+# api_key at rest under the user's cache (the reference's run folders do the same - the key never leaves the box
+# and is never printed).  Remove the folder by hand once the run's results are read.
 """
 
 
