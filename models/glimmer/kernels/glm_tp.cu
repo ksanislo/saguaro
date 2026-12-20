@@ -70,7 +70,7 @@ void glm_tp_sum_f32(const GlmTpPartsF32& parts, int64_t nm, float* out, int64_t 
     for (int64_t j = 0; j < nm; ++j)
         if (parts.p[j] == nullptr) throw std::invalid_argument("glimmer tp sum: a null partial");
     if (n == 0) return;
-    const bool vec = (n % 4 == 0) && aligned16(out);
+    bool vec = (n % 4 == 0) && aligned16(out);
     for (int64_t j = 0; j < nm; ++j) vec = vec && aligned16(parts.p[j]);
     if (vec) {
         const int64_t n4 = n / 4;
