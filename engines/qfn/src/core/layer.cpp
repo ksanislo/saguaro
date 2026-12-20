@@ -1820,6 +1820,11 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
     // (the unpins are per-piece, so this bounds the call's work directly; the prefix path above caps its keep
     // instead).  A whole step's worth even when the step is under the growth unit (progress: a trim that gives
     // nothing back re-does the same unregistration for nothing).  The remainder goes at the next trim.
+    // (Review N1: this is the bounded trim INLINE, not kv_host_bounded_trim_pages's answer - the give-back is
+    // not rounded down to whole growth units first.  host_pieces rounds the target up to a whole step
+    // (kv_host_pieces, kv_host_growth.hpp), so the unpin target lands where the helper's whole-step rounding
+    // lands; the inline form bounds the per-piece unpin loop directly.  tools/test_hang_2111_bounded_steps.py
+    // pins this wiring.)
     const int64_t step_pages = host_pin_step_pages(p);
     const int64_t pin_pages = step_pages > 0
         ? std::max(pages, pieces_backed_cells(p) / p.page_size - std::max(step_pages, p.unit))
