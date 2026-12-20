@@ -6,11 +6,15 @@
 //
 // The tiny GGUFs are F32, so this runs the f32-activation path (head) - the path ref.py's matmul is
 // the reference for.  The q8_1 path runs at the format's own error, as linear_fixture_test's does.
+// And the float accumulator path - the Metal contract (glimmer_linear_body.inc's GL_ACC at float): the
+// dot and the tanh at float, held to the same 1e-5 bar on the tiny goldens.
 //
 // Usage: head_fixture_test [model.gguf] [golden.gld]  - the defaults are the committed tiny fixtures.
 #include "glimmer/ref/fixture.hpp"
 
 #include "glimmer/kernels/head.hpp"
+
+#include "maya/kernels/glimmer_linear_body.inc"
 
 #include "saguaro/sample/sampler.hpp"
 
@@ -19,6 +23,13 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+// gl0-4-shared moved the linear body's detail to maya::kernels::detail; the head's detail:: calls
+// stay as the job wrote them.
+namespace glimmer::kernels::detail {
+using maya::kernels::detail::dot_f32_act;
+using maya::kernels::detail::head_epilogue;
+}  // namespace glimmer::kernels::detail
 
 using namespace glimmer::ref;
 using namespace glimmer::kernels;
@@ -160,6 +171,47 @@ static void run(const Model& m, const Golden& g, const std::vector<int32_t>& tok
     }
 }
 
+// The float accumulator path - the Metal contract: the body's dot and the epilogue's tanh at float
+// (what a build without a usable double picks), held to the goldens' 1e-5 bar on the tiny goldens.
+// The body's templates instantiated at float - the very functions the default (double) build runs,
+// one accumulator narrower.  The tiny model's head is F32, so this is the f32-activation path.
+static void run_f32acc(const Model& m, const Golden& g, const std::vector<int32_t>& toks) {
+    const int64_t T = (int64_t) toks.size();
+    const int64_t E = (int64_t) m.u("muse-glimmer.embedding_length");
+    const int64_t V = (int64_t) m.u("muse-glimmer.vocab_size");
+    const float scale = (float) m.f("muse-glimmer.logit_scale");
+    const float cap = (float) m.f("muse-glimmer.final_logit_softcapping");
+    const int type = (int) m.type("output.weight");
+    if (type != 0) {
+        // a quantised head's goldens do not exist yet (GL0.1's F1); the case is the F32 path's
+        std::printf("glimmer_head_fixture_test: float accumulator skipped (head type %d, not F32)\n", type);
+        return;
+    }
+    const std::vector<float> x = g.at("llama.result_norm").f;
+    CHECK(x.size() == (size_t) T * (size_t) E, "result_norm's shape");
+
+    const std::size_t wr = weight_bytes(type, E, 1);
+    const uint8_t* w = m.raw("output.weight");
+    const float inv_cap = head_inv_cap(cap);
+
+    // logits_head: the raw dot (scale 1, cap off) - the float accumulator on its own
+    std::vector<float> raw((size_t) T * (size_t) V);
+    // the full head: the float dot and the float tanh (the model's own scale + cap)
+    std::vector<float> full((size_t) T * (size_t) V);
+    for (int64_t r = 0; r < T; ++r) {
+        for (int64_t o = 0; o < V; ++o) {
+            const float s = detail::dot_f32_act<float>(type, w + (size_t) o * wr, E,
+                                                       x.data() + (size_t) r * E);
+            raw[(size_t) r * (size_t) V + (size_t) o] =
+                detail::head_epilogue<float>(s, 1.0f, 0.0f, 0.0f);
+            full[(size_t) r * (size_t) V + (size_t) o] =
+                detail::head_epilogue<float>(s, scale, cap, inv_cap);
+        }
+    }
+    seam(g, raw, "logits_head", 1e-5);
+    seam(g, full, "logits", 1e-5);
+}
+
 int main(int argc, char** argv) {
     if (fixture_dir().empty()) {
         std::fprintf(stderr, "built without GLIMMER_FIXTURE_DIR (link glimmer_ref)\n");
@@ -176,6 +228,11 @@ int main(int argc, char** argv) {
         const auto toks = g.tokens();
         run(m, g, toks, bar, false);
         std::printf("glimmer_head_fixture_test: %s, worst rel %.3g\n", model_path.c_str(), g_worst);
+
+        // the float accumulator path (the Metal contract) at the same 1e-5 bar
+        g_worst = 0.0;
+        run_f32acc(m, g, toks);
+        std::printf("glimmer_head_fixture_test: float accumulator, worst rel %.3g (bar 1e-5)\n", g_worst);
 
         // the same seams through the q8_1 activation path, at the format's own error
         g_worst = 0.0;

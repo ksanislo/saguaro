@@ -185,7 +185,7 @@ void glimmer_attn_decode_splitk(const GlmKvView* views, const float* q, float* o
     if (tc) {
         if (units > 2147483647LL || splits > 65535)
             throw std::invalid_argument("glimmer_attn_decode_splitk: grid too large");
-        glm_decode_tc_kernel<glm_decode_detail::StdLoader><<<(unsigned) units, (unsigned) splits, 0,
+        glm_decode_tc_kernel<glm_decode_detail::StdLoader><<<dim3((unsigned) units, (unsigned) splits), 32, 0,
             (cudaStream_t) stream>>>(views, q, partials, shapes.n_heads, shapes.n_kv, shapes.head_dim,
                                      shapes.gqa(), splits, scale, fmt);
     } else {

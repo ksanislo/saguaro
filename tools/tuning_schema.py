@@ -42,8 +42,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TUNING_DIR = ROOT / "tuning"
 
-# PLAN-p6-tuning-tomls.md's family list, the files that must exist.
-FAMILIES = ("qfn", "ds4", "glm", "ik2", "hy4", "ling", "mm3")
+# PLAN-p6-tuning-tomls.md's family list, the files that must exist - plus glimmer, the Muse Glimmer
+# family's file GL0.9 (PLAN-gl0-9-tuning.md; DESIGN-glimmer-shared.md's "per-family rows in the
+# registry's tuning/*.toml class tree") adds; its class tree is the same CFG-5 data set.
+FAMILIES = ("qfn", "ds4", "glm", "ik2", "hy4", "ling", "mm3", "glimmer")
 
 # CFG-5's capabilities - the vocabulary a class declares from, in the spec's order.
 CAPS = ("dp4a", "mma_f16", "mma_i8", "bf16", "cp_async", "fp8",

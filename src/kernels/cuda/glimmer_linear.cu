@@ -24,31 +24,43 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include <vector>
+
+// The norms' shuffle tree - rms_norm_kernel's sum and sandwich_kernel's two - reduces a 32-lane
+// warp (offsets 16, 8, 4, 2, 1 under a full mask), and the launches are 32-thread blocks to match:
+// wave32-only.  A raw wave64 target (gfx9 / CDNA) would have the tree sum lanes outside the block -
+// the reduction and the launch would have to follow the wavefront size - so such a build fails here
+// with this message rather than computing a wrong norm.  (engines/qfn's gfx906 path is exempt: its
+// hip_compat shim remaps the shuffles to logical 32-lane warps, which is exactly what the tree
+// wants.)  The family's own HIP builds are wave32 (the root's MAYA_ENABLE_HIP: gfx1100 / gfx1201).
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(SAGUARO_HIP_GFX906) &&                                    \
+    (defined(__gfx900__) || defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) ||           \
+     defined(__gfx942__) || defined(__gfx950__))
+static_assert(false,
+              "src/kernels/cuda/glimmer_linear.cu: the warp reduction is wave32-only; a wave64 target "
+              "(gfx9 / CDNA) needs a wavefront-sized reduction and launch");
+#endif
 
 namespace maya::kernels {
 namespace {
 
 constexpr int64_t kThreads = 256;   ///< one thread per output element of the elementwise / GEMV kernels
 
+// A launch or sync failure throws, naming the entry and carrying the CUDA error string: what to do
+// about a failed launch is the caller's call, not the library's (the review's nit 8).
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess)
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 void sync(const char* what, void* stream) {
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-            std::exit(1);
-        }
+        if (e != cudaSuccess)
+            throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
     }
 }
 
