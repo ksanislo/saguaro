@@ -1,0 +1,136 @@
+// models/nemochonk/model/nc_spec.hpp - the NemoChonk family's declaration (ref/ARCH-saguaro.md 3; PLAN-nemochonk
+// section 7's ModelSpec): N0.2's loader ModelSpec (the section 3 / 6 numbers loader_test already holds) bridged
+// onto the runtime's ModelSpec seat (include/saguaro/model/model.hpp).
+//
+// Pure: the pack's header and tensor directory only, no GPU, no allocation.  describe() is total - a pack that
+// will not declare lands the empty spec (the family's identity, zeros) and bind() names the error.
+//
+//   caps    read_beside, keep_read, layer_pause; images through the external Pixtral tower (N1.6) when the pack
+//           has an mmproj beside it (not known from the GGUF: off until N1.6 wires it); kv_host_tier (Q7: the
+//           main K/V rows past a VRAM window stream from host RAM, N1.4); parallel {layer_split, cpu_lane}
+//           (tp later, P9); drafts {mtp} when the pack carries the MTP block; turbo {} (Q13)
+//   must    the trunk's dense weights (one group over the trunk's layers), the MTP block's dense weights, the
+//           head (one tensor, the empty range); the embedding stays in host RAM (section 4) - not a must
+//   experts 28 + 1 groups of 512 x bytes-an-expert (MXFP4 3.342 MB; the file's own type)
+//   state   nc_state.hpp's parts, one per block: kv.<b> (both tiers, 528 B a cell), index_keys.<b> (128 B) +
+//           index_scales.<b> (4 B) in VRAM, gdp.<b> (fixed, both tiers) + gdp_window.<b> (the verify window,
+//           VRAM, when steps can be wider than one token), mtp_h (the drafter's h rows), nc_meta (host, 64 B)
+//   det     E1; answer_reserve 32768 (the table's family row, else the plan's compiled value)
+#pragma once
+
+#include "nemochonk/loader/gguf_loader.hpp"
+#include "nemochonk/model/nc_state.hpp"
+#include "saguaro/config/tuning_table_generated.hpp"
+#include "saguaro/model/model.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+namespace nemochonk::model {
+
+namespace sm = saguaro::model;
+
+inline constexpr const char* kFamily = "nemochonk";
+inline constexpr int kMaxDraftDepth = 3;   // the MTP head's trained depth (params.json mtp.depth)
+
+inline int64_t answer_reserve_cells(std::string_view family) {
+    for (const saguaro::config::FamilyAnswerReserve& row : saguaro::config::kAnswerReserve)
+        if (family == row.family) return row.cells;
+    return 32768;   // no nemochonk row yet; PLAN-nemochonk section 7's compiled value
+}
+
+// nc_state.hpp's layout as the runtime's StateParts (names, shapes, tiers, the block each belongs to)
+inline std::vector<sm::StatePart> state_parts(const StateLayout& lay) {
+    std::vector<sm::StatePart> out;
+    for (const PartDesc& d : lay.parts) {
+        sm::StatePart p;
+        p.name = d.name;
+        p.tiers = d.tier;
+        p.bytes_per_cell = d.per_cell;
+        p.fixed_bytes = d.fixed;
+        p.layers = d.block >= 0 ? sm::LayerRange{d.block, d.block + 1} : sm::LayerRange{};
+        out.push_back(p);
+    }
+    return out;
+}
+
+inline sm::ModelSpec empty_spec() {
+    sm::ModelSpec s;
+    s.info.family = kFamily;
+    s.info.architecture = "nemochonk";
+    return s;
+}
+
+// The per-(row, token) forward workspace the Model's layer walk holds (nc_model.cpp's scratch), re-derived from
+// the geometry: the stream stack x3, the f32 activations, the GDP's qkv / conv / core rows, the attention's q /
+// o rows and one row's logits.  The model's own sizing until the planner sizes it (the seat's note).
+inline uint64_t per_slot_bytes(const loader::Geometry& g) {
+    const int64_t E = g.dim, S = g.n_stream, C = g.gdp_channels();
+    const int64_t hv = g.gdp_qk_heads * g.gdp_v_dim, attn = g.n_heads * g.head_dim;
+    const int64_t f32 = 3 * S * E + 8 * E + 3 * C + 4 * hv + 2 * attn + g.idx_heads * g.idx_dim +
+                        std::max<int64_t>(g.hidden_dim, g.expert_hidden) + g.vocab_size;
+    return (uint64_t) f32 * 4;
+}
+
+inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true, bool windows = true) {
+    const loader::Geometry& g = L.geo;
+    const loader::ModelSpec ls = loader::describe(g, L.expert, L.dense, L.metadata_only ? nullptr : &L.tensor_types);
+    sm::ModelSpec s = empty_spec();
+    s.info.name = ls.name;
+    s.info.trained_context = ls.context;
+    s.info.vocab = ls.vocab;
+    s.info.layers = ls.trunk_blocks;
+
+    sm::Caps& c = s.caps;
+    c.read_beside = true;
+    c.keep_read = true;
+    c.layer_pause = true;
+    c.images = false;   // N1.6: the Pixtral tower rides the external vision process, wired there
+    c.kv_host_tier = true;
+    c.parallel = {sm::ParallelMode::layer_split, sm::ParallelMode::cpu_lane};
+    if (ls.mtp) c.drafts = {sm::DraftKind::mtp};
+    c.turbo = {};
+
+    const std::string dq = ls.dense_quant;
+    s.must.push_back({"trunk", (uint64_t) std::max<int64_t>(0, ls.dense_trunk), dq, {0, ls.trunk_blocks}});
+    if (ls.mtp)
+        s.must.push_back({"mtp", (uint64_t) std::max<int64_t>(0, ls.dense_mtp), dq,
+                          {ls.trunk_blocks, ls.trunk_blocks + 1}});
+    s.must.push_back({"head", (uint64_t) std::max<int64_t>(0, ls.head_bytes), dq, {0, 0}});
+
+    for (const loader::Block& b : g.blocks) {
+        if (b.ffn != 'm') continue;
+        sm::ExpertGroup e;
+        e.layers = {b.index, b.index + 1};
+        e.n = (int) g.n_experts;
+        e.bytes_per_expert = (uint64_t) ls.expert_bytes;
+        e.quant = ls.expert_quant;
+        e.staging_bytes = (uint64_t) ls.expert_bytes * (uint64_t) g.topk;   // one token's picks in flight
+        s.experts.push_back(e);
+    }
+
+    // the state parts: nc_state.hpp's layout, one part per block (a layer split places each on its card)
+    const StateLayout lay = make_layout(g, false, false, mtp_on && ls.mtp, windows, 1 + kMaxDraftDepth);
+    s.state = state_parts(lay);
+    const uint64_t slot = per_slot_bytes(g);
+    s.scratch = [slot](const sm::StepShape& sh) { return slot * (uint64_t) std::max(1, sh.rows) * (uint64_t) std::max(1, sh.width); };
+    s.det = sm::DeterminismClass::E1;
+    s.answer_reserve = answer_reserve_cells(kFamily);
+    return s;
+}
+
+// ARCH 3's describe(): the pack is the GGUF (a single shard; the loader names a split file's refusal).
+inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
+    try {
+        const loader::Loaded L = loader::load(cfg.pack, "", "", "");
+        sm::ModelSpec s = describe_loaded(L, cfg.drafter, cfg.drafter || cfg.lookup);
+        if (!cfg.drafter) s.caps.drafts.clear();   // the drafter off: its parts left the layout above
+        return s;
+    } catch (const std::exception&) {
+        return empty_spec();
+    }
+}
+
+}  // namespace nemochonk::model
