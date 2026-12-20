@@ -84,11 +84,12 @@ inline Quant quant_for(const std::string& name) {
     throw std::runtime_error("unknown quant type '" + name + "'");
 }
 
-// one line naming the tensor and the type (D-054): empty when the type maps
+// one line naming the tensor and the type (D-054): empty when the type maps - which needs both a name in
+// the tree's table and a block geometry (IQ1_M has the geometry but no name: one we cannot run)
 inline std::string unsupported_type_line(uint32_t t, const std::string& tensor) {
-    int be = 0, bb = 0;
-    if (maya::block_geometry(t, be, bb)) return {};
     const char* n = maya::ggml_type_name(t);
+    int be = 0, bb = 0;
+    if (n && n[0] != '?' && maya::block_geometry(t, be, bb)) return {};
     std::string o = "tensor " + tensor + ": type ";
     o += (n && n[0] != '?') ? n : "?";
     o += " (ggml id " + std::to_string(t) + ") is not a type we run";
@@ -624,14 +625,18 @@ inline ModelSpec describe(const Geometry& g, const Quant& uniform,
     s.logit_scale = g.logit_scale;
 
     const std::vector<Spec> sp = main_specs(g);
+    int64_t layer_sum = 0;
     for (const Spec& x : sp) {
         const int64_t b = spec_bytes(x, uniform, types);
-        if (x.block >= 0) s.per_layer += b;
+        if (x.block >= 0) layer_sum += b;
         else if (x.kind == "output.weight") s.head_bytes += b;
         else if (x.kind == "token_embd.weight") s.embedding_bytes += b;
         else if (x.kind == "output_norm.weight") s.output_norm_bytes += b;
         else throw std::runtime_error("unaccounted global tensor " + x.kind);
     }
+    if (layer_sum % g.n_layer)
+        throw std::runtime_error("the per-layer tensors do not divide into equal layers");
+    s.per_layer = layer_sum / g.n_layer;
     s.on_card = s.layers * s.per_layer + s.head_bytes;
     s.file_total = s.on_card + s.embedding_bytes + s.output_norm_bytes;
     s.on_card_gib = (double)s.on_card / (double)(1ULL << 30);

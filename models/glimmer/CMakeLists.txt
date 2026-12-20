@@ -22,7 +22,19 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(glimmer_ref_test PRIVATE glimmer_ref)
     add_test(NAME glimmer_ref_test COMMAND glimmer_ref_test)
     set_tests_properties(glimmer_ref_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer)
+    # GL0.2: the loader's C++ test (the tiny + slice fixtures, the real geometry at the plan's section 3
+    # numbers, the mmproj, the unsupported-type lines, the refusals) and the CLI's Python test (synthetic
+    # real-geometry headers: every published type maps or is refused with one line naming tensor and type)
+    add_executable(glimmer_loader_test tests/loader_test.cpp)
+    target_link_libraries(glimmer_loader_test PRIVATE glimmer_ref)
+    add_test(NAME glimmer_loader_test COMMAND glimmer_loader_test)
+    set_tests_properties(glimmer_loader_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer)
+    add_test(NAME glimmer_loader_py
+             COMMAND ${MAYA_PYTHON3} ${PROJECT_SOURCE_DIR}/tools/glimmer/test_loader.py
+                     --describe-bin $<TARGET_FILE:glimmer_describe>)
+    set_tests_properties(glimmer_loader_py PROPERTIES LABELS glimmer)
   else()
-    message(WARNING "glimmer: python3 not found - glimmer_fixtures and glimmer_ref_test are NOT registered")
+    message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test, glimmer_loader_test "
+                    "and glimmer_loader_py are NOT registered")
   endif()
 endif()
