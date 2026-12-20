@@ -103,7 +103,7 @@ EXPECTED_DEFAULTS = {
     "oom_priority": "neutral",
     "open_browser": True,
     "parallel": 1,
-    "p40_expert": True,
+    "p40_expert": False,
     "p40_shgate": True,
     "pin_model": False,
     "port": 8080,

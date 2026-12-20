@@ -41,7 +41,7 @@ struct KernelSwitches {
     std::string qkv_packed = "auto";      ///< SAGUARO_QKV_PACKED: auto | on | off - the merged qkv/gate views' packed planes
     bool p40_shgate = true;               ///< SAGUARO_P40_SHGATE: the shared expert's gate row with the P40 router entry
     bool attn_p40 = true;                 ///< SAGUARO_ATTN_P40: the P40 decode attention on a Pascal card
-    bool p40_expert = true;               ///< SAGUARO_P40_EXPERT: the grouped expert kernel's fewer-waits register kernels
+    bool p40_expert = false;              ///< SAGUARO_P40_EXPERT: the grouped expert kernel's fewer-waits register kernels - opt-in since 1.4 (PLAN-sm61-q5k-q6k-experts): they carry the pre-1.4 grouped kernel's values (the reporter's summation order, NOT row_dot's tree); off (the default), sm61_grp_kernel takes the Q5_K / Q6_K gate/up and Q6_K down calls with row_dot's bits
     int64_t router_p40 = 16;              ///< SAGUARO_ROUTER_P40: warps a block (0: off, 8: eight warps, 16: sixteen, the default)
     bool router_p40_dry = true;           ///< SAGUARO_ROUTER_P40_DRY: the router's dry run
     bool scores_p40 = true;               ///< SAGUARO_SCORES_P40: the P40 scores kernel on a Pascal card

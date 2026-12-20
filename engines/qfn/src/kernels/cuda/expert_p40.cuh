@@ -1,4 +1,9 @@
-// src/kernels/cuda/expert_p40.cuh - the Q5_K gate / up product of the Qwen4 experts for a P40, sm61_grp_kernel's values bit for bit.
+// src/kernels/cuda/expert_p40.cuh - the Q5_K gate / up and Q6_K gate / up and down products of the Qwen4 experts for a P40,
+// the pre-1.4 sm61_grp_kernel's values bit for bit (the reporter's issue #16 summation order - NOT row_dot's tree, so not
+// token-identical to SAGUARO_SM61_EXPERT_GRP=0's).  Since 1.4 (PLAN-sm61-q5k-q6k-experts) sm61_grp_kernel itself runs
+// row_dot's tree, and these kernels - which were measured faster than the smem-staged kernel they mirror - sit behind
+// the p40_expert setting, off by default: on it, they take the Q5_K / Q6_K gate/up and Q6_K down calls with these
+// (old) values; off it, sm61_grp_kernel takes them with row_dot's bits.
 // sm61_grp_kernel copies 16 rows to shared memory: 25 KB a block, so two blocks fit an SM and 16 of its 64 warps run - too few to
 // hide a DRAM load.  Here a lane takes its 16-byte pieces straight to registers (the next piece in flight while it computes on this
 // one), shared memory holds the activations only, and up to EB tokens of an expert share one read and one decode of its weights.

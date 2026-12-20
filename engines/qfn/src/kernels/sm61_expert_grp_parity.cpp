@@ -14,13 +14,16 @@
 // the compiled Qwen4 copy - the one the kernel exists in.  Needs a GPU and compute capability 6.1 - or 7.5, where
 // the kernel is gated in by SAGUARO_SM61_EXPERT_GRP_SM75=1, which the check arm sets itself; elsewhere both arms
 // skip (77).  On a 7.5 card the off arm's reference is what the card's other expert paths answer (KQL's Turing
-// default there, the per-entry kernels on a P40) - the same row_dot bits, the bound below covering the re-ordering.
+// default there, the per-entry kernels on a P40) - the same row_dot bits (KQL is bitwise the per-entry kernels,
+// iq_kernels.cu's kql_bits comment), so every case below is held bitwise.
 //
-// The bound: the kernel is NOT row_dot's summation tree - the same terms in another order - and the fused call
-// requantizes the SwiGLU output to q8_1 between the two products, so a last-bit gate/up difference can flip a code:
-// the tolerance cases are held to the house activation-rounding bound (relative L1 3e-2 of the off arm's values,
-// native_expert_parity's), with the measured relative L1/L2 and the hq code differences printed per case.  The
-// fall-throughs must be BITWISE: a shape the guard declines (2560) and a type the kernel does not cover (Q2_0 both
+// The bound: BITWISE, every case.  Since 1.4 (PLAN-sm61-q5k-q6k-experts) the kernel runs row_dot's summation tree -
+// Fmt<T>::dot on the staged rows, row_dot_subw's streams and combine (src/kernels/cpu/sm61_grp_exact_test.cpp gates
+// that arithmetic per type on the host, bit for bit plus an fp64 oracle; this test gates the device's codegen) - and
+// the off arm's paths answer the same row_dot bits, so the fused call's SwiGLU requantization sees identical
+// gate/up outputs and identical q8_1 codes follow.  The bound's old 3e-2 (relative L1 of the off arm's values,
+// native_expert_parity's) covered the reporter kernel's re-ordering; it is gone with it.  The fall-throughs were
+// always bitwise and stay so: a shape the guard declines (2560) and a type the kernel does not cover (Q2_0 both
 // halves) take the current kernels and must equal the off arm's bits word for word.  The unaligned-base case (check
 // arm only) runs zero blobs with the first group's base +1 - the kernel's byte-at-a-time copy path - against the same
 // run aligned: the same bits, and nothing but zeros written (zero weights).  The down_off misalignment fall-through
@@ -219,37 +222,6 @@ float word_f(uint32_t w) {
     return f;
 }
 
-void cmp_tol(const char* tag, int gu, int dt, int64_t H, int64_t FF, const Rec& ref, const Rec& got) {
-    double num = 0, den = 0, num2 = 0, den2 = 0;
-    size_t diffs = 0, bad = 0;
-    if (ref.out.size() != got.out.size() || ref.hq.size() != got.hq.size()) {
-        std::printf("%-8s %-6s %-6s %5lld x %4lld record sizes differ (%zu/%zu, %zu/%zu)  FAIL\n", tag, name_of(gu), name_of(dt),
-                    (long long) H, (long long) FF, ref.out.size(), got.out.size(), ref.hq.size(), got.hq.size());
-        ++g_fail;
-        return;
-    }
-    for (size_t i = 0; i < ref.out.size(); ++i) {
-        const float r = word_f(ref.out[i]);
-        if (!std::isnan(r)) { den += std::fabs((double) r); den2 += (double) r * r; }
-        if (ref.out[i] == got.out[i]) continue;
-        ++diffs;
-        const float g = word_f(got.out[i]);
-        if (std::isnan(r) || std::isnan(g)) { ++bad; continue; }
-        num += std::fabs((double) g - r);
-        num2 += (double) (g - r) * (g - r);
-    }
-    size_t hqdiff = 0;
-    for (size_t i = 0; i < ref.hq.size(); ++i) hqdiff += ref.hq[i] != got.hq[i];
-    const double l1 = num / (den + 1e-30), l2 = std::sqrt(num2 / (den2 + 1e-30));
-    const bool ok = bad == 0 && l1 < 3e-2;
-    std::printf("%-8s %-6s %-6s %5lld x %4lld rel L1 %.2e  rel L2 %.2e  %zu of %zu out words, %zu of %zu hq bytes differ  %s\n",
-                tag, name_of(gu), name_of(dt), (long long) H, (long long) FF, l1, l2, diffs, ref.out.size(), hqdiff, ref.hq.size(),
-                ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-    g_out_diffs += (int) diffs;
-    g_hq_diffs += (int) hqdiff;
-}
-
 void cmp_bits(const char* tag, int gu, int dt, int64_t H, int64_t FF, const Rec& ref, const Rec& got) {
     size_t diffs = 0, hqdiff = 0;
     const bool sized = ref.out.size() == got.out.size() && ref.hq.size() == got.hq.size();
@@ -351,7 +323,7 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
-    std::printf("sm61_expert_grp_parity: %s arm on a %d.%d card (bound: relative L1 3e-2)\n", dump ? "dump (switch off)" : "check (switch on)",
+    std::printf("sm61_expert_grp_parity: %s arm on a %d.%d card (bound: bitwise against the off arm)\n", dump ? "dump (switch off)" : "check (switch on)",
                 prop.major, prop.minor);
 
     struct Case { int gu, dt; int64_t H, FF; int kind; int base; std::vector<int> sizes; int64_t gy; };
@@ -363,8 +335,8 @@ int main(int argc, char** argv) {
                                                        };
     for (int gu : types)
         for (int dt : types) {
-            cases.push_back({gu, dt, 2048, 512, 0, 0, {1, 2, 3, 4}, 0});   // tolerance: plan A
-            cases.push_back({gu, dt, 2048, 512, 0, 7, {2, 5}, 1});         // tolerance: plan B, grid_groups 1 (the kernel strides its groups)
+            cases.push_back({gu, dt, 2048, 512, 0, 0, {1, 2, 3, 4}, 0});   // bitwise: plan A
+            cases.push_back({gu, dt, 2048, 512, 0, 7, {2, 5}, 1});         // bitwise: plan B, grid_groups 1 (the kernel strides its groups)
         }
     cases.push_back({12, 13, 2560, 512, 1, 0, {1, 2, 3}, 0});   // bitwise: a shape the guard declines
     cases.push_back({42, 42, 2048, 512, 1, 0, {1, 2, 3}, 0});   // bitwise: a type the kernel does not cover, both halves
@@ -387,16 +359,15 @@ int main(int argc, char** argv) {
             Setup S(c.gu, c.dt, c.H, c.FF, 6, 4, 9, rng, s);
             S.plan_sizes(c.sizes, c.base, rng);
             const Rec got = S.result(c.gy, (ci & 1) ? 0x7F : 0x00, s);
-            const char* tag = c.kind == 0 ? (c.gy ? "tol-B" : "tol-A") : (c.H == 2560 ? "bit-shape" : "bit-type");
-            if (c.kind == 0) cmp_tol(tag, c.gu, c.dt, c.H, c.FF, recs[ci], got);
-            else cmp_bits(tag, c.gu, c.dt, c.H, c.FF, recs[ci], got);
+            const char* tag = c.kind == 0 ? (c.gy ? "bit-B" : "bit-A") : (c.H == 2560 ? "bit-shape" : "bit-type");
+            cmp_bits(tag, c.gu, c.dt, c.H, c.FF, recs[ci], got);
         }
         // the unaligned-base fallback (this arm only): zero blobs, the first group's base +1 - the kernel's
         // byte-at-a-time copy - against the same run aligned: the same bits, and nothing but zeros written.
-        // Q4_K, not Q5_K / Q6_K: with p40_expert on (its default) a P40 routes the Q5_K / Q6_K gate/up
-        // calls to the p40 kernels, which have no unaligned-base fallback and fault on the misaligned uint4
-        // loads, so the fallback is only reachable through a type p40_expert_launch declines - the check then
-        // holds on every card and under either switch setting, as it did before PR #25.
+        // Q4_K, not Q5_K / Q6_K: with the p40_expert setting ON (opt-in since 1.4 - the exact kernel's default
+        // took its place), a P40 routes the Q5_K / Q6_K gate/up calls to the p40 kernels, which have no
+        // unaligned-base fallback and fault on the misaligned uint4 loads, so Q4_K keeps the fallback check
+        // meaningful under either setting.
         {
             std::mt19937 rng(7777);
             Setup S(12, 12, 2048, 512, 6, 4, 9, rng, s, true);

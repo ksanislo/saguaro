@@ -3628,6 +3628,21 @@ if(SAGUARO_BUILD_TESTS)
     set_tests_properties(q2_bitplane_parity PROPERTIES ENVIRONMENT "SAGUARO_Q2_BITPLANE=1")
   endif()
 
+  # PLAN-sm61-q5k-q6k-experts step 1: the exact sm61_grp_kernel (row_dot's tree on the staged rows) against
+  # row_dot's own tree, bit for bit per type (Q4_K / Q5_K / Q6_K / Q8_0), gate/up and down, on random blocks;
+  # the fp64 oracle (strata's dequantizers) catches a mis-transcribed mirror.  Scalar: no AVX, little-endian
+  # x86-64 only (the half-pair reads), -ffp-contract=off so neither mirror contracts.
+  if(SAGUARO_BUILD_TESTS AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|x64|X86")
+    add_executable(sm61_grp_exact_test src/kernels/cpu/sm61_grp_exact_test.cpp)
+    target_include_directories(sm61_grp_exact_test PRIVATE include third_party/ggml)
+    if(NOT MSVC)
+      set_source_files_properties(src/kernels/cpu/sm61_grp_exact_test.cpp PROPERTIES COMPILE_OPTIONS
+                                  "-ffp-contract=off;-fno-strict-aliasing")
+    endif()
+    add_test(NAME sm61_grp_exact_test COMMAND sm61_grp_exact_test)
+    set_tests_properties(sm61_grp_exact_test PROPERTIES TIMEOUT 600)
+  endif()
+
   if(SAGUARO_NATIVE_EXPERTS)
     # APR port: a Hadamard-folded trellis expert (TQ2_T / TQK6 / TQK7) on the CPU path vs llama.cpp's graph for the
     # same weights (synthetic; needs SAGUARO_GGML_DIR = a ggml with the trellis types, else it reports and fails)
