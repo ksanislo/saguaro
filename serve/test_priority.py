@@ -2590,7 +2590,8 @@ class ConversationPriority(Env):
             for t in threads:
                 t.join(60)
         self.assertEqual(out["chat A"][0], out["chat B is longer"][0])   # nothing lost in the reorder
-        self.assertLess(out["chat B is longer"][1], out["chat A"][1])    # B was granted first
+        self.assertLess(b_stat.started, a_stat.started)  # B was granted first (its turn's start: a client's last
+        #  event comes after its release, and a loaded box can run that tail after the next whole answer)
         self.assertFalse(self.svc.fifo.locked())
         self.assertEqual(self.svc.fifo._held, [])         # (the pairs balanced: it was granted at high, given
         self.assertEqual(self.svc.fifo._yields, 0)        #  back at high, and any place it claimed was given up)

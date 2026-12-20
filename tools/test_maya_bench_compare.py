@@ -3,19 +3,37 @@ PLAN-h1-compare-harness.md): conversations kept between rounds (the fixed bench 
 conversation, ~7 tok/s prompt lines from round 2 on), the other checkout built from only part of this build's
 CMake cache (a HIP configure without its CMAKE_PREFIX_PATH, a renamed option the old tree never sees, a standalone
 engines/qfn build folder that cannot build at all), and the INFO start check refusing a pair whose expert arena
-differs by a few slots.  No GPU, no network, no engine process; git and subprocess are mocked where a real one
-would run.
+differs by a few slots.
+
+And PLAN-g3-compare-parallel (issue #30, found 12-20): the speed gate's A/B now measures several conversations at
+once.  The several-at-once rounds' figures aggregate to a per-answer tok/s (the per-row decode figure) and the
+engine total per N (maya_bench.parallel_summary), reach the compare line and the bench table as "1 / 2 / 4 at
+once" arms (compare_line, parallel_compare_section), and the gate reads and judges them (gate/g3's parse_lines /
+pass_rule) by the same same-build noise band as the solo rows.  bench() plans those rounds for an A/B only when
+the config has >= 2 places and --bench-parallel is on, and bench_compare() rides them in every session.  The G3
+coverage list marks the multi-chat arm measured.
+
+No GPU, no network, no engine process; git and subprocess are mocked where a real one would run (the A/B's
+orchestrators run over the fakes tools/test_bench.py's harness provides - a fake session stands in for the
+engine, so no card is touched).
 
     python -m unittest tools.test_maya_bench_compare -v
 """
 from pathlib import Path
+import json
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
-sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent),
+                str(Path(__file__).resolve().parent / "gate")]
 import maya_bench as MB  # noqa: E402
+import saguaro as maya  # noqa: E402
+import g3 as G3  # noqa: E402  (tools/gate: the compare-line parser the A/B's several-at-once arms ride)
+from test_bench import (_barred, _no_subprocess, _fake_session, _fake_summary,  # noqa: E402
+                        _qfn_cfg, _fake_tokenizer_module)
 
 
 class KeptConversations(unittest.TestCase):
@@ -243,6 +261,236 @@ class InfoStartTolerance(unittest.TestCase):
 
     def test_silent_engines_still_agree(self):
         self.assertEqual(MB.fingerprint_pair({}, {}), ([], ""))       # (the line engines: no INFO numbers at all)
+
+
+# PLAN-g3-compare-parallel (issue #30): the several-at-once rounds' figures - one round's (n, engine total, each
+# answer's own tok/s) per N, the shape run_parallel returns and parallel_summary reads.
+PAR = {"places": 4, "size": 2048, "skipped": [],
+       "runs": [(1, 22.0, [22.0]), (2, 41.0, [20.8, 20.2]), (4, 58.0, [15.1, 14.9, 14.5, 13.5])]}
+
+
+class SeveralAtOnceArms(unittest.TestCase):
+    """The A/B's several-at-once arms (PLAN-g3-compare-parallel, issue #30): parallel_summary aggregates a side's
+    rounds to a per-answer tok/s (the per-row decode figure) and the engine total per N; compare_line and
+    parallel_compare_section report them.  Pure - no GPU, no engine."""
+
+    def test_parallel_summary_takes_the_per_answer_and_the_total(self):
+        out = MB.parallel_summary([{"parallel": PAR}, {"parallel": PAR}])
+        self.assertEqual(sorted(out), [1, 2, 4])
+        self.assertEqual(out[1]["per_answer"], 22.0)
+        self.assertEqual(out[1]["total"], 22.0)
+        self.assertAlmostEqual(out[2]["per_answer"], 20.5)      # (median of 20.8 / 20.2 over the two rounds)
+        self.assertEqual(out[2]["total"], 41.0)
+        self.assertAlmostEqual(out[4]["total"], 58.0)
+
+    def test_parallel_summary_takes_no_figure_from_a_failed_answer(self):
+        par = {"places": 2, "size": 2048, "skipped": [],
+               "runs": [(2, 30.0, [15.0, "failed: no RAM is left"])]}
+        out = MB.parallel_summary([{"parallel": par}])
+        self.assertEqual(out[2]["per_answer"], 15.0)            # (the dead slot's "failed:" line is no tok/s)
+        self.assertEqual(out[2]["total"], 30.0)
+
+    def test_parallel_summary_empty_without_measured_rounds(self):
+        self.assertEqual(MB.parallel_summary([{"parallel": None}, {}]), {})
+        self.assertEqual(MB.parallel_summary([]), {})
+
+    def test_parallel_size_reads_the_plan(self):
+        self.assertEqual(MB.parallel_size([{"parallel": PAR}]), 2048)
+        self.assertEqual(MB.parallel_size([{}, {"parallel": None}]), 0)
+
+    def test_compare_line_gains_the_at_once_arms(self):
+        a = {"decode": (60.0, 59, 61), "prompt": {2048: (400.0, 1, 1)}}
+        b = {"decode": (63.0, 62, 64), "prompt": {2048: (420.0, 1, 1)}}
+        par = MB.parallel_summary([{"parallel": PAR}])
+        line = MB.compare_line(a, b, "old", "new", "yes", par_a=par, par_b=par)
+        for n in (1, 2, 4):
+            self.assertIn(f"{n} at once", line)
+        self.assertIn("(total", line)                            # (the engine total rides each arm)
+        self.assertEqual(MB.compare_line(a, b, "old", "new", "yes"),
+                         "compare new vs old | exact: yes | decode 63.0 vs 60.0 +5.0% | 2K 420 vs 400 +5.0%")
+
+    def test_parallel_compare_section(self):
+        par = MB.parallel_summary([{"parallel": PAR}])
+        section = MB.parallel_compare_section(par, par, 2048)
+        self.assertTrue(section[0].startswith("several at once (2K-token prompts"))
+        self.assertEqual(len([x for x in section if "at once:" in x]), 3)
+        self.assertEqual(MB.parallel_compare_section(None, None, 0), [])
+        self.assertEqual(MB.parallel_compare_section({}, {}, 2048), [])
+
+
+class G3ReadsTheAtOnceArms(unittest.TestCase):
+    """The gate's side of PLAN-g3-compare-parallel: the compare line's several-at-once arms parse to rows the
+    PERF-1 rule judges (the per-answer figure), carrying the engine total alongside.  Recorded lines stand in for
+    the run's output - no card, no engine."""
+
+    LINE = ("compare v1.4 vs v1.3 | exact: yes | decode 55.3 vs 56.0 -1.2% | 8K 850 vs 860 -1.2% | "
+            "1 at once 22.4 vs 22.1 +1.4% (total 22.4 vs 22.1 +1.4%) | "
+            "2 at once 20.8 vs 20.2 +3.0% (total 41.0 vs 40.4 +1.5%) | "
+            "4 at once 15.1 vs 14.9 +1.3% (total 58.0 vs 57.0 +1.8%)")
+
+    def test_the_arms_parse_with_their_engine_total(self):
+        rows = G3.parse_lines(self.LINE)
+        self.assertEqual([r["arm"] for r in rows],
+                         ["decode", "8K read", "1 at once", "2 at once", "4 at once"])
+        four = rows[-1]
+        self.assertEqual(four["cand"], 15.1)
+        self.assertEqual(four["base"], 14.9)
+        self.assertAlmostEqual(four["pct"], 1.3)
+        self.assertEqual(four["total_cand"], 58.0)
+        self.assertEqual(four["total_base"], 57.0)
+        self.assertAlmostEqual(four["total_pct"], 1.8)
+
+    def test_the_old_arms_still_parse(self):
+        rows = G3.parse_lines("compare B vs A | exact: identical | decode 55.3 vs 56.0 -1.2% | "
+                              "2K 900 vs 910 -1.1%")
+        self.assertEqual([r["arm"] for r in rows], ["decode", "2K read"])
+        self.assertFalse(any("total_cand" in r for r in rows))    # (no engine total on the old arms)
+
+    def test_a_multi_chat_slowdown_beyond_the_noise_fails_the_gate(self):
+        # (issue #30: the candidate more than the tolerance slower per-answer at 4 at once - the gate must catch
+        #  it now that the A/B measures the round)
+        line = self.LINE.replace("4 at once 15.1 vs 14.9 +1.3%", "4 at once 13.0 vs 15.0 -13.3%")
+        ok, detail = G3.pass_rule(G3.parse_lines(line))
+        self.assertFalse(ok)
+        self.assertIn("4 at once", detail)
+        self.assertIn("-13.3%", detail)
+
+    def test_the_multi_chat_arm_is_marked_measured(self):
+        # (PLAN step 3: the G3 coverage list marks the multi-chat arm measured - by the gate's own A/B now)
+        self.assertEqual(G3.COVERAGE["decode 2"], "measured")
+        self.assertEqual(G3.COVERAGE["decode 4"], "measured")
+        note = G3.uncovered_note()
+        self.assertNotIn("decode 2", note)
+        self.assertNotIn("decode 4", note)
+
+
+class CompareRunsTheSeveralAtOnceRounds(unittest.TestCase):
+    """PLAN-g3-compare-parallel steps 1-2, run: the real bench_compare over the fakes tools/test_bench.py's
+    harness provides (a fake run_session stands in for the engine - no card, no engine process).  With a plan it
+    passes the plan into every session's run_session (the several-at-once rounds ride the solo rounds' order and
+    their throwaway conversations) and the compare line and the bench table carry the "N at once" arms; without
+    one, the sessions run as before and the line keeps the old bytes."""
+
+    def _run(self, root, other, par_plan, cfg_places=4, rounds=2):
+        recorded = []
+        cfg = _qfn_cfg(root)
+        cfg["parallel"] = cfg_places
+        cfg_file = root / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg))
+        base = {"machine": "testbox", "gpus": "?", "driver": "?", "model": "qfn ?", "date": "2026-12-16"}
+
+        def fake_run_session(*a, **k):
+            recorded.append(k)
+            run = _fake_session()
+            if k.get("par") is not None:          # (the rounds measured only when a plan rode the session)
+                run["parallel"] = PAR
+                run["phases"]["several"] = 5.0    # (as run_session records: the several-at-once phase ran)
+            return run
+
+        with _no_subprocess(), \
+                patch.object(maya, "ROOT", root), \
+                patch.object(maya.S, "cpu_info", return_value=("a CPU", 0)), \
+                patch.object(maya, "bench_start_command", lambda c, tok=None: (["fake-exe"], {})), \
+                patch.object(maya, "installed_version", return_value="1.2.5"), \
+                patch.object(MB, "other_root", return_value=other), \
+                patch.object(MB, "start_command", side_effect=_barred), \
+                patch.object(MB, "machine_quiet", side_effect=_barred), \
+                patch.object(MB, "LearnedState", MagicMock()), \
+                patch.object(MB, "run_session", side_effect=fake_run_session), \
+                patch.object(MB, "summarize", side_effect=lambda rs, pr: _fake_summary()), \
+                patch.object(MB, "commit_of", return_value="deadcode1"):
+            lines, records, runs = maya.bench_compare(
+                cfg, cfg_file, "50582ac95", rounds,
+                lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(root), root / f"saguaro-bench{tag}.log"),
+                [[1, 2]], {2048: [[3, 4]]}, [5], base, "9.9.9", 65536, [], "?", 1.0, 0.0,
+                SimpleNamespace(child_env=lambda c: {}), tok=None, par_plan=par_plan, cfg_places=cfg_places)
+        return lines, records, runs, recorded
+
+    def _roots(self, d):
+        root, other = Path(d) / "here", Path(d) / "there"
+        root.mkdir(), other.mkdir()
+        (other / "build-hip" / "qfn").mkdir(parents=True)
+        (other / "build-hip" / "qfn" / "saguaro-qfn").write_text("")
+        return root, other
+
+    def test_with_a_plan_every_session_gets_it_and_the_line_gains_the_arms(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, other = self._roots(d)
+            plan = MB.plan_parallel(list(range(20000)), 65536)
+            lines, records, runs, recorded = self._run(root, other, plan)
+            self.assertEqual(len(recorded), 4)                            # (2 rounds x 2 sides)
+            self.assertTrue(all(k.get("par") is plan for k in recorded))  # (the plan rides every session)
+            self.assertTrue(all(k.get("cfg_places") == 4 for k in recorded))
+            self.assertIn("1 at once", records[-1])                       # (the compare line carries the arms)
+            self.assertIn("4 at once", records[-1])
+            self.assertTrue(any("several at once" in x for x in lines))   # (the bench table shows the section)
+
+    def test_without_a_plan_the_sessions_run_as_before_and_the_line_is_the_old_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, other = self._roots(d)
+            lines, records, runs, recorded = self._run(root, other, None)
+            self.assertEqual(len(recorded), 4)
+            self.assertTrue(all(k.get("par") is None for k in recorded))
+            self.assertNotIn("at once", records[-1])                      # (no arms: the old compare line)
+            self.assertFalse(any("several at once" in x for x in lines))
+
+
+class BenchPlansTheRoundsForAnAofB(unittest.TestCase):
+    """PLAN-g3-compare-parallel step 1's gate, run: bench() plans the several-at-once rounds for --compare only
+    when the config has >= 2 places and --bench-parallel is on (issue #30), and hands the plan and the config's
+    places to bench_compare.  bench_compare is a recorder here (the rounds themselves are tested above); every
+    card / build / subprocess probe is barred or faked - no card, no engine."""
+
+    def _bench(self, root, parallel, places):
+        cfg = _qfn_cfg(root)
+        if places:
+            cfg["parallel"] = places
+        cfg_file = root / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg))
+        seen = {}
+
+        def fake_bench_compare(*a, **k):
+            seen.update(k)
+            return ["line"], ["record"], {"this": [], "other": []}
+
+        with _no_subprocess(), \
+                patch.object(maya, "ROOT", root), \
+                patch.object(maya, "select_build_backend"), \
+                patch("urllib.request.urlopen", side_effect=OSError("no server on the harness's port")), \
+                patch.dict(sys.modules, {"strata_tokenizer": _fake_tokenizer_module()}), \
+                patch.object(maya.S, "gpus", return_value=[{"index": 0, "name": "Fake Card", "driver": "999.0"}]), \
+                patch.object(maya.S, "amd_gpus", side_effect=_barred), \
+                patch.object(maya.S, "intel_gpus", side_effect=_barred), \
+                patch.object(MB, "machine_quiet", side_effect=_barred), \
+                patch.object(MB, "wait_quiet", return_value=[]), \
+                patch.object(MB, "take_locks", return_value=[]), \
+                patch.object(MB, "release_locks"), \
+                patch.object(MB, "lock_ok_asked", return_value=False), \
+                patch.object(MB, "anyway_asked", return_value=False), \
+                patch.object(MB, "start_command", side_effect=_barred), \
+                patch.object(MB, "commit_of", return_value="deadcode1"), \
+                patch.object(maya, "bench_compare", side_effect=fake_bench_compare):
+            ret = maya.bench(cfg_file, "9.9.9", compare="v1.2.5", parallel=parallel)
+        return ret, seen
+
+    def test_a_compare_with_two_or_more_places_gets_a_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            ret, seen = self._bench(Path(d), parallel=True, places=4)
+        self.assertEqual(ret, 0)
+        self.assertIsNotNone(seen.get("par_plan"))
+        self.assertEqual(seen.get("cfg_places"), 4)
+
+    def test_a_compare_under_two_places_gets_no_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            ret, seen = self._bench(Path(d), parallel=True, places=1)
+        self.assertEqual(ret, 0)
+        self.assertIsNone(seen.get("par_plan"))
+
+    def test_bench_parallel_off_gets_no_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            ret, seen = self._bench(Path(d), parallel=False, places=4)
+        self.assertEqual(ret, 0)
+        self.assertIsNone(seen.get("par_plan"))
 
 
 if __name__ == "__main__":

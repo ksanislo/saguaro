@@ -1622,6 +1622,35 @@ def summarize(runs, prompts) -> dict:
             "answers": answers, "short": sum(a["produced"] < MIN_ANSWER for a in answers)}
 
 
+def parallel_summary(runs) -> dict:
+    """A side's several-at-once rounds aggregated for the A/B (PLAN-g3-compare-parallel, issue #30): for every N
+    its rounds measured, the per-answer tok/s - the median of every answer's own figure across the rounds, the
+    per-row decode figure issue #30 reports - and the engine total (the median of the rounds' totals).  ->
+    {N: {"per_answer": x, "total": y}}; {} when no round measured any (the section is then absent, as the old
+    compare's bytes)."""
+    eachs, totals = {}, {}
+    for r in runs:
+        for n, total, each in (r.get("parallel") or {}).get("runs") or []:
+            floats = [x for x in each if isinstance(x, (int, float)) and not isinstance(x, bool)]
+            if floats:
+                eachs.setdefault(n, []).extend(floats)
+            if total and total > 0:
+                totals.setdefault(n, []).append(float(total))
+    return {n: {"per_answer": median(eachs[n]) if n in eachs else 0.0,
+                "total": median(totals[n]) if n in totals else 0.0}
+            for n in sorted(set(eachs) | set(totals))}
+
+
+def parallel_size(runs) -> int:
+    """The several-at-once prompts' token size a side's rounds measured (0 when none did): every round's plan
+    carries it, and they all cut from the same docs."""
+    for r in runs:
+        size = (r.get("parallel") or {}).get("size")
+        if size:
+            return int(size)
+    return 0
+
+
 def phase_line(runs) -> str:
     keys = [k for k in ("load", "warm-up", "decode", "prompts", "several", "stop")   # (several: only of a run
             if any(k in r["phases"] for r in runs)]                                  #  that measured it)
@@ -1629,11 +1658,40 @@ def phase_line(runs) -> str:
     return ", ".join(f"{k} {tot[k]:.0f} s" for k in keys) + f" (total {sum(tot.values()):.0f} s)"
 
 
-def compare_line(a: dict, b: dict, a_name: str, b_name: str, verdict: str) -> str:
-    """The one-line A/B summary: exactness, then this build's speed against the other's."""
+def compare_line(a: dict, b: dict, a_name: str, b_name: str, verdict: str,
+                par_a: dict | None = None, par_b: dict | None = None) -> str:
+    """The one-line A/B summary: exactness, then this build's speed against the other's.  par_a / par_b
+    (parallel_summary's - the other's and this build's): the several-at-once arms (PLAN-g3-compare-parallel,
+    issue #30) - one "N at once" a N both builds measured, judged by its per-answer tok/s (the per-row decode
+    figure the gate's PERF-1 rule reads) with the engine total of both alongside."""
     parts = [f"compare {b_name} vs {a_name}", f"exact: {verdict}",
              f"decode {b['decode'][0]:.1f} vs {a['decode'][0]:.1f} {pct(b['decode'][0], a['decode'][0])}"]
     for n in sorted(set(a["prompt"]) & set(b["prompt"])):
         parts.append(f"{n // 1024}K {b['prompt'][n][0]:.0f} vs {a['prompt'][n][0]:.0f} "
                      f"{pct(b['prompt'][n][0], a['prompt'][n][0])}")
+    for n in sorted(set(par_a or {}) & set(par_b or {})):
+        pa, pb = (par_a or {})[n], (par_b or {})[n]
+        parts.append(f"{n} at once {pb['per_answer']:.1f} vs {pa['per_answer']:.1f} "
+                     f"{pct(pb['per_answer'], pa['per_answer'])} "
+                     f"(total {pb['total']:.1f} vs {pa['total']:.1f} {pct(pb['total'], pa['total'])})")
     return " | ".join(parts)
+
+
+def parallel_compare_section(par_a: dict | None, par_b: dict | None, size: int = 0) -> list:
+    """saguaro-bench.txt's A/B "several at once" part (PLAN-g3-compare-parallel): one line a N both builds
+    measured - this build's per-answer tok/s against the other's (the arm the gate judges, issue #30's per-row
+    decode) and the engine total of both.  [] when neither side measured any: the section is absent, as the old
+    compare's bytes (and --bench-parallel off, or a config under 2 places, run no such round)."""
+    if not par_a and not par_b:
+        return []
+    ns = sorted(set(par_a or {}) & set(par_b or {}))
+    if not ns:
+        return []
+    out = [f"several at once ({size // 1024}K-token prompts sent together, {DECODE_TOKENS} tokens each, greedy, "
+           "thinking off; each answer's own time includes its prompt read and queueing; this build vs the other):"]
+    for n in ns:
+        a, b = (par_a or {})[n], (par_b or {})[n]
+        out.append(f"  {n} at once: {b['per_answer']:.1f} vs {a['per_answer']:.1f} tok/s per answer "
+                   f"({pct(b['per_answer'], a['per_answer'])}), engine total {b['total']:.1f} vs {a['total']:.1f} "
+                   f"tok/s ({pct(b['total'], a['total'])})")
+    return out
