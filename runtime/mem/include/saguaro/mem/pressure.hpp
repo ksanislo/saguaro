@@ -383,6 +383,11 @@ struct PressureRequest {
     size_t want = 0;
     bool host = false;
     HostCause cause = HostCause::none;   // a host ask's cause (rocm-pressure-swap: the serve loop keys on swap_out)
+    // The unified CLEAR's regrow room (the Mac's hysteresis: what keeps macOS's available share a step above
+    // the share where it last said warn - mac_pressure_step's grow).  0 on every other request.  The unified
+    // drain arms its regrow with it and retries within it until the arena is back (MU-2, the P3 exit's fix:
+    // the CLEAR used to be one regrow attempt, and an attempt that found no room was never made again).
+    size_t room = 0;
 };
 
 // ---- the monitor (ARCH 2.1's `pressure` row: shared mode only; posts to sched) ----------------------
@@ -677,7 +682,8 @@ private:
             mac_t_ = now;   // the next look cfg_.mac.hold_ms later (window.cpp:3372's pattern)
             mac_given_ = 0;
             mac_pressed_ = false;
-            if (post_) post_(PressureRequest{Where::unified, 0, 0, false});   // the CLEAR: Broker::regrow()
+            if (post_) post_(PressureRequest{Where::unified, 0, 0, false, HostCause::none,
+                                             static_cast<size_t>(st.grow)});   // the CLEAR: the drain's regrow, armed with the room
         }
     }
 

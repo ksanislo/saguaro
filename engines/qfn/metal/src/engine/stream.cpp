@@ -485,6 +485,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     retired_.assign((size_t) base, 0);
     gave_.assign((size_t) base, 0);
     for (const auto& c : chunks_) full_.push_back(c.bytes);
+    tail_held_.assign(chunks_.size(), 1);
     where_.assign((size_t) NL * NE, -1);
     for (auto& k : cls_) {
         for (int s = k.base; s < k.base + k.n; ++s) {
@@ -834,13 +835,21 @@ void ExpertStream::drain_locked(std::unique_lock<std::mutex>& g) {
     done_cv_.wait(g, [&] { return outstanding_ == 0; });
 }
 
-// the bytes of a slot in RAM now (mincore): a cold slot macOS compressed or swapped frees no RAM when it goes
+// the bytes of a slot the process's footprint holds now (mincore): its pages in RAM and - MU-2, the P3 exit - the ones
+// macOS compressed or swapped (MINCORE_PAGED_OUT): phys_footprint counts those too, and unmapping them frees them from
+// it.  A slot never touched (a revived one no read has filled yet) holds nothing: giving it back frees nothing - the
+// drain's gate 2 reads that as a give-back that freed nothing.
 static uint64_t resident_bytes(const uint8_t* p, uint64_t len) {
     const size_t pg = (size_t) getpagesize(), n = (size_t) ((len + pg - 1) / pg);
     std::vector<char> v(n);
     if (mincore((void*) p, (size_t) len, v.data()) != 0) return len;
+#if defined(MINCORE_PAGED_OUT)
+    const char held = (char) (MINCORE_INCORE | MINCORE_PAGED_OUT);
+#else
+    const char held = (char) MINCORE_INCORE;
+#endif
     uint64_t r = 0;
-    for (char c : v) r += (c & MINCORE_INCORE) ? pg : 0;
+    for (char c : v) r += (c & held) ? pg : 0;
     return r;
 }
 
@@ -890,7 +899,17 @@ uint64_t ExpertStream::give_way(uint64_t bytes, int* experts, bool by_size) {
                 uint8_t* p = b.as<uint8_t>();
                 const uint64_t old = b.bytes;
                 cx_->rewrap(b, (size_t) end);
-                munmap(p + end, (size_t) (old - end));
+                // MU-2 (the P3 exit): the tail's pages go back, but its ADDRESSES stay the arena's - a fresh PROT_NONE
+                // mapping replaces them in place (MAP_FIXED: atomic, the pages and their wiring dropped).  The old
+                // munmap left a hole any later mapping could take (a K/V's growth, a conversation's capture), and
+                // grow_back's mmap at the chunk's end then landed elsewhere and gave up without a word: the arena
+                // stayed at 8.39 GB through 120 s of idle with 19 GB of regrow room (gate-p3exit run-arena-regrow).
+                void* r = mmap(p + end, (size_t) (old - end), PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
+                if (r != (void*) (p + end)) {   // (cannot happen on our own range; the old behaviour if it does)
+                    if (r != MAP_FAILED) munmap(r, (size_t) (old - end));
+                    munmap(p + end, (size_t) (old - end));
+                    tail_held_[(size_t) c] = 0;
+                }
             }
         }
         given_ += given;
@@ -903,6 +922,7 @@ uint64_t ExpertStream::give_way(uint64_t bytes, int* experts, bool by_size) {
 uint64_t ExpertStream::grow_back(const std::function<bool(uint64_t)>& room, int* experts) {
     int n = 0;
     uint64_t back = 0;
+    std::vector<int> revived;
     if (cx_ != nullptr && given_ > 0) {
         std::unique_lock<std::mutex> g(mu_);
         for (int c = 0; c < (int) chunks_.size(); ++c) {
@@ -922,9 +942,15 @@ uint64_t ExpertStream::grow_back(const std::function<bool(uint64_t)>& room, int*
             if (k == mine.size()) end = full_[(size_t) c];
             uint8_t* p = b.as<uint8_t>();
             const uint64_t want = end - b.bytes;
-            void* m = mmap(p + b.bytes, (size_t) want, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            // MU-2: the range past the chunk is the arena's own reservation (give_way's PROT_NONE): mapped in place,
+            // MAP_FIXED - it cannot collide.  A chunk whose tail was ever unmapped instead asks at the address and
+            // takes only what it gets (the old rule) - and says so, the line the P3 exit's run never had.
+            const int fixed = tail_held_[(size_t) c] ? MAP_FIXED : 0;
+            void* m = mmap(p + b.bytes, (size_t) want, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | fixed, -1, 0);
             if (m != (void*) (p + b.bytes)) {   // the address range past the chunk is taken: it stays as it is
                 if (m != MAP_FAILED) munmap(m, (size_t) want);
+                std::fprintf(stderr, "strata metal stream: the expert arena cannot grow back %.2f GB at its chunk %d: the "
+                                     "addresses past it are taken\n", want / 1e9, c);
                 continue;
             }
             if (wired_) mlock(m, (size_t) want);
@@ -934,6 +960,7 @@ uint64_t ExpertStream::grow_back(const std::function<bool(uint64_t)>& room, int*
                 retired_[(size_t) s] = 0;
                 gave_[(size_t) s] = 0;
                 lru_back(s);   // empty: the first victims
+                revived.push_back(s);
                 back += slot_bytes(s);
                 ++n;
             }
@@ -941,9 +968,50 @@ uint64_t ExpertStream::grow_back(const std::function<bool(uint64_t)>& room, int*
         }
         given_ -= back;
         arena_live_ += back;
+        refill_locked(revived);
     }
+    if (!revived.empty()) cv_.notify_all();
     if (experts) *experts = n;
     return back;
+}
+
+// MU-2 (the P3 exit: fresh-chat decode 20.0 tok/s after the drop, 41.1 before): a revived slot is empty, and an arena of
+// empty slots decodes at the miss rate until the reads refill it.  The revived slots are filled at once, in the
+// background (the I/O threads' read-ahead queue - a decode that starts meanwhile goes first and drops what it does not
+// need), with the best-ranked experts the arena does not hold: the decode's own lookups since the start (use_), then the
+// profile's order (prior_) - the make_arena fill's ranking, kept up to date.  The best of them at the LRU's front.
+void ExpertStream::refill_locked(const std::vector<int>& revived) {
+    if (revived.empty() || fake_) return;
+    std::vector<int> per_cls(cls_.size(), 0);
+    for (int s : revived) ++per_cls[(size_t) cls_of(s)];
+    std::vector<int> pos((size_t) NL * NE, (int) prior_.size());
+    for (size_t i = 0; i < prior_.size(); ++i) pos[(size_t) (prior_[i].first * NE + prior_[i].second)] = (int) i;
+    std::vector<int> keys;
+    for (int k = 0; k < NL * NE; ++k)
+        if (where_[(size_t) k] < 0) keys.push_back(k);
+    auto used = [&](int k) { return use_.empty() ? 0u : use_[(size_t) k]; };
+    std::sort(keys.begin(), keys.end(), [&](int a, int b) {
+        return used(a) != used(b) ? used(a) > used(b) : pos[(size_t) a] < pos[(size_t) b];
+    });
+    std::vector<std::vector<int>> free_of(cls_.size());
+    for (int s : revived) free_of[(size_t) cls_of(s)].push_back(s);
+    std::vector<int> filled;
+    for (int k : keys) {
+        const int l = k / NE, e = k % NE, c = lay_[(size_t) l].cls;
+        if (free_of[(size_t) c].empty()) continue;
+        const int s = free_of[(size_t) c].back();
+        free_of[(size_t) c].pop_back();
+        submit(s, l, e, false);
+        filled.push_back(s);
+        bool any = false;
+        for (const auto& f : free_of) any = any || !f.empty();
+        if (!any) break;
+    }
+    for (size_t i = filled.size(); i-- > 0;) lru_front(filled[i]);   // (the best-ranked ends at the front)
+    refilled_ += (uint64_t) filled.size();
+    if (!filled.empty())
+        std::fprintf(stderr, "strata metal stream: the expert arena refills its %zu revived slots with the best-ranked experts "
+                             "it does not hold (read in the background)\n", filled.size());
 }
 
 void ExpertStream::save_profile(const char* why) {

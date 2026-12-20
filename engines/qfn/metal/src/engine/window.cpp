@@ -249,6 +249,8 @@ public:
     uint64_t arena_grow(uint64_t room);   // the arena grows back within room (pressure_regrow_fits bounds it)
     uint64_t arena_used() const { return st_ ? st_->arena_used_bytes() : 0; }
     uint64_t unified_free() const;   // the room under the footprint cap (the unified Broker's free bytes, D-046)
+    uint64_t arena_given() const { return st_ ? st_->given_bytes() : 0; }   // MU-2: what the arena has given back
+    uint64_t regrow_room() const;    // MU-2: what a regrow may take now (the cap less the footprint and the n-gram reserve)
     void kv_fit(int64_t cells, bool trim = true);   // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
@@ -3412,6 +3414,14 @@ uint64_t Window::unified_free() const {
     return room > 0.0 ? (uint64_t) room : 0;
 }
 
+// MU-2 (the P3 exit): the room the armed regrow judges - pressure_regrow_fits' own bound (the footprint plus the
+// n-gram table's reserve under the cap), so the drain's plan and the arena's fits lambda agree on the figure.
+uint64_t Window::regrow_room() const {
+    const saguaro::mem::ArenaMem am = kv_mem();
+    const double room = saguaro::mem::footprint_cap(am) - proc_mem().footprint - saguaro::mem::arena_ple_reserve(am);
+    return room > 0.0 ? (uint64_t) room : 0;
+}
+
 void Window::rope_fill(int64_t from, int64_t to) {
     // cos/sin [pos][32] for the first 64 dims, NEOX pairs (i, i + 32), in double as build_rope_table
     for (int64_t p = from; p < to; ++p)
@@ -3883,6 +3893,15 @@ uint64_t window_unified_used() {
 uint64_t window_unified_free() {
     if (g_the_window == nullptr || !g_the_window->ready()) return 0;
     return g_the_window->unified_free();
+}
+// MU-2 (the P3 exit): the armed regrow's figures - the arena's given bytes and the room a regrow may take now
+uint64_t window_arena_given() {
+    if (g_the_window == nullptr || !g_the_window->ready()) return 0;
+    return g_the_window->arena_given();
+}
+uint64_t window_arena_regrow_room() {
+    if (g_the_window == nullptr || !g_the_window->ready()) return 0;
+    return g_the_window->regrow_room();
 }
 bool window_checkpoint_sizes(std::array<uint64_t, 5>& sizes) {
     if (g_the_window == nullptr || !g_the_window->ready()) return false;
