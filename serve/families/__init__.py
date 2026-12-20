@@ -45,7 +45,9 @@ def render_ids(svc, messages, tools, kwargs, suffix="") -> list[int]:
 def chat_prompt(svc, req: dict):
     """A chat request's template messages, tools and kwargs as prepare() gets them (the run config's thinking
     level included), for measuring its prompt without running it."""
-    messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
+    messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False),
+                                             inkling=getattr(svc.template, "inkling", False),
+                                             glimmer=getattr(svc.template, "glimmer", False))
     kw = {k: v for k, v in kw.items() if k != "_force_tool"}
     if req.get("strata_mcp") is True and svc.mcp is not None:
         own = {t.get("name") for t in tools or []}

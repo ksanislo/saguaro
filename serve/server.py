@@ -85,7 +85,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
-from serve.families import qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing)
+from serve.families import glimmer, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
@@ -4682,7 +4682,12 @@ class Service:
                             # every engine speaks), so the server ends the answer here - the marker's text is not it
                             _special_ids("<|role_end|>") +
                             # Inkling 2 with <|content_model_end_sampling|>
-                            _special_ids("<|content_model_end_sampling|>"))
+                            _special_ids("<|content_model_end_sampling|>") +
+                            # Muse Glimmer ends a turn with <|eot|> (200008) and generation with its EOS
+                            # (200001, <|end_of_text|>); <|eom|> (200007) ends a message inside a turn, not the
+                            # turn, so it is not a stop
+                            (sum((_special_ids(s) for s in glimmer.stops()), [])
+                             if getattr(template, "glimmer", False) else []))
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (SAGUARO_DS4_RESTORE_POINTS)
         self.ds_user_id = (_special_ids("<｜User｜>") or [None])[0]
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
@@ -6680,6 +6685,10 @@ class Service:
             elif getattr(self.template, "inkling", False):
                 # Inkling 2: a call is a model message of its own, <|message_model|>NAME<|content_invoke_tool_json|>{..}
                 prefill = "<|message_model|>" + (force + "<|content_invoke_tool_json|>" if force else "")
+            elif getattr(self.template, "glimmer", False):
+                # Muse Glimmer: a call is a message to the tool's name; the header opens it and the model writes
+                # the <atem:function_calls> block (with no name, the model names the tool itself)
+                prefill = glimmer.force_prefill(force or "")
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
@@ -6917,7 +6926,10 @@ class Service:
                                       "are never truncated")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
         # (Inkling 2's hidden thinking: the answer starts in the reasoning, as with thinking on - run() hides it)
-        thinking = kwargs.get("enable_thinking", True) is not False or given.get("_prefill") == IK2_HIDDEN_THINK
+        # (Muse Glimmer always thinks - "thinking off" is effort low, Q13 / llama.cpp #35191 - so its parser is
+        # always in the reasoning state: the to=self channel is the reasoning, the other channels the answer)
+        thinking = kwargs.get("enable_thinking", True) is not False or given.get("_prefill") == IK2_HIDDEN_THINK \
+            or getattr(self.template, "glimmer", False)
         if thinking and self.think_end_id is not None:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
@@ -7616,6 +7628,7 @@ class Service:
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
                                 ernie=getattr(self.template, "ernie", False),
+                                glimmer=getattr(self.template, "glimmer", False),
                                 strict_tools=responses, single_tool=single_tool, inkling_note=note,
                                 reject_tool_protocol=reject_tool_protocol,
                                 call_marks=marks and bool(getattr(self, "call_marks", None)))
@@ -9628,7 +9641,7 @@ def make_handler(svc: Service):
             self._rank_header(oreq)                             # (P5 item 4: the X-Saguaro-Rank header + the key's ceiling)
             self._client_meta(oreq)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(oreq)
-            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -10807,7 +10820,7 @@ def make_handler(svc: Service):
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
-            messages, tools, kw = openai_to_messages(sampling, inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(sampling, inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -10849,7 +10862,7 @@ def make_handler(svc: Service):
             self._rank_header(req)                               # (P5 item 4: the X-Saguaro-Rank header + the key's ceiling)
             self._client_meta(req)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
-            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -10972,7 +10985,7 @@ def make_handler(svc: Service):
             self._rank_header(req)                               # (P5 item 4: the X-Saguaro-Rank header + the key's ceiling)
             self._client_meta(req)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(req)                             # a bad sampling field: a 400, now
-            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
+            messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
