@@ -1,12 +1,16 @@
-// GL0.8's CPU slice tests, CPU-only.  Three things the plan names:
+// GL0.8's CPU slice tests, CPU-only.  Three things the plan names, plus the q8_1 half of the API:
 //
 //   1. the tiers (scalar / AVX1 / AVX2 / AVX-512) bitwise equal on every weight type - the dot's order
 //      is fixed, so the tier a CPU runs never changes an answer (DS4's rule);
 //   2. card share + cpu share = the unsplit FFN within E1 on the CPU, at 5 / 10 / 25 / 30 % - the split
 //      is exact up to the one extra rounding the join adds;
-//   3. the tiny and slice goldens - the FFN share against llama.cpp's committed seams.
+//   3. the tiny and slice goldens - the FFN share against llama.cpp's committed seams;
+//   4. ffn_share_q, the q8_1 form the real run carries: the actq tiles the unsplit's quantised act byte
+//      for byte, the down is held against maya's decode of the slice against the actq's own expansion,
+//      the tiers are bitwise equal on the _q path, and a share that is not a multiple of 32 is refused
+//      when actq is asked for (the review's F1).
 //
-// The synthetic halves (1, 2) need no fixtures.  The golden half (3) reads the tiny GGUF and the GLD1
+// The synthetic halves (1, 2, 4) need no fixtures.  The golden half (3) reads the tiny GGUF and the GLD1
 // goldens the glimmer_fixtures ctest test writes; it is skipped when they are not there (a build without
 // python3, or before the fixtures run).
 #include "glimmer/kernels/cpu_slice.hpp"
@@ -15,12 +19,14 @@
 #include "glimmer/ref/fixture.hpp"
 #endif
 
+#include "maya/artifact/dequant.hpp"
 #include "maya/kernels/f16_bits.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -256,6 +262,220 @@ static void test_split() {
     std::printf("glimmer_cpu_slice_test: split vs unsplit, worst rel %.3g (bar 1e-4)\n", g_worst_split);
 }
 
+// ---- 4. the q8_1 share (ffn_share_q), the form the real run carries.  The input x is built with an
+// exact q8_1 form (fill_exact_xq), so the _q path's gate/up reads the very same bits the f32 path's
+// does - which is what lets actq be held bit for bit against a quantise of the f32 path's own act, and
+// the down against a reference that is not the slice's arithmetic.
+static void fill_exact_xq(int64_t n_embd, int64_t rows, Rng& r, std::vector<float>& x,
+                          std::vector<uint8_t>& xq) {
+    x.assign((size_t) rows * (size_t) n_embd, 0.0f);
+    xq.assign(q8_1_bytes(n_embd, rows), 0);
+    const float ds[] = {0.0625f, 0.03125f, 0.015625f};  // 2^-4, 2^-5, 2^-6: fp16-exact scales
+    for (int64_t i = 0; i < rows; ++i) {
+        for (int64_t b = 0; b < n_embd / 32; ++b) {
+            const float d = ds[r.below(3)];
+            uint8_t* blk = xq.data() + (size_t) i * q8_1_row_bytes(n_embd) + (size_t) b * 36;
+            float sum = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                // one element at +-127 pins the block's amax at exactly 127 * d, so the kernel's
+                // scale min(amax / 127, 65504) is d exactly and every code round(v / d) is exact
+                const int c = j == 0 ? (r.below(2) ? 127 : -127) : r.below(255) - 127;
+                const float v = (float) c * d;
+                x[(size_t) i * (size_t) n_embd + (size_t) b * 32 + (size_t) j] = v;
+                blk[4 + j] = (uint8_t) (int8_t) c;
+                sum += v;
+            }
+            put16(blk, maya::kernels::f16_from_f32(d));
+            put16(blk + 2, maya::kernels::f16_from_f32(sum));  // the sum field; the CPU's down never reads it
+        }
+    }
+}
+
+// maya's scalar decode of one block - the reference gl0-4's linear_test holds the library's own decode
+// against - and a whole row through it, so the down below is held against a decode that is not the
+// slice's own.
+static void ref_block(int t, const uint8_t* blk, float* out) {
+    switch (t) {
+        case kQ8_0: maya::dequantize_q8_0(blk, out); break;
+        case kQ4_K: maya::dequantize_q4_K(blk, out); break;
+        default: throw std::runtime_error("test: no maya reference for type " + std::to_string(t));
+    }
+}
+
+static void ref_dequant_row(int type, const uint8_t* w, float* out, int64_t n) {
+    if (type == kF32) {
+        std::memcpy(out, w, (size_t) n * 4);
+        return;
+    }
+    if (type == kF16) {
+        maya::dequantize_f16(w, out, (int) n);
+        return;
+    }
+    int64_t be = 0, bb = 0;
+    switch (type) {
+        case kQ8_0: be = 32; bb = 34; break;
+        case kQ4_K: be = 256; bb = 144; break;
+        default: throw std::runtime_error("test: no reference decode for type " + std::to_string(type));
+    }
+    for (int64_t k = 0; k < n; k += be) ref_block(type, w + (k / be) * bb, out + k);
+}
+
+static void test_ffn_share_q() {
+    const int64_t E = 256, FF = 512, rows = 2;
+    const int types[] = {kQ4_K, kQ8_0};
+    const int j0 = 64, j1 = 256;  // share 192 = 6 * 32
+    const int64_t share = j1 - j0;
+    const std::vector<int> tiers = tiers_ok();
+    double worst_dn = 0.0, worst_split = 0.0;
+
+    for (int type : types) {
+        const auto gate = gen_weights(type, FF, E, 0x0AA001u + type);
+        const auto up = gen_weights(type, FF, E, 0x0AA002u + type);
+        const auto down = gen_weights(type, E, FF, 0x0AA003u + type);
+        std::vector<float> x;
+        std::vector<uint8_t> xq;
+        Rng xr(0x0AA004u + type);
+        fill_exact_xq(E, rows, xr, x, xq);
+
+        // the f32 path's act over the share: with x's q8_1 form exact, the _q path's act is this, bitwise
+        std::vector<float> act((size_t) rows * (size_t) share), dn32((size_t) rows * E);
+        ffn_share(type, gate.data(), up.data(), down.data(), x.data(), act.data(), dn32.data(), E, FF, j0,
+                  j1, rows, 1, nullptr, tiers.front());
+
+        // the tiers bitwise equal on the _q path, actq and the down both
+        std::vector<uint8_t> actq0(q8_1_bytes(share, rows), 0xCD);
+        std::vector<float> dn0((size_t) rows * E);
+        ffn_share_q(type, gate.data(), up.data(), down.data(), xq.data(), actq0.data(), dn0.data(), E, FF,
+                    j0, j1, rows, 1, nullptr, tiers.front());
+        for (int t : tiers) {
+            std::vector<uint8_t> actq(q8_1_bytes(share, rows));
+            std::vector<float> dn((size_t) rows * E);
+            ffn_share_q(type, gate.data(), up.data(), down.data(), xq.data(), actq.data(), dn.data(), E,
+                        FF, j0, j1, rows, 1, nullptr, t);
+            const bool aq_same = std::memcmp(actq.data(), actq0.data(), actq.size()) == 0;
+            const bool dn_same = std::memcmp(dn.data(), dn0.data(), dn.size() * sizeof(float)) == 0;
+            CHECK(aq_same && dn_same, "type %d tier %s _q path differs from %s", type, tier_name(t),
+                  tier_name(tiers.front()));
+        }
+
+        // actq is the q8_1 form of the f32 path's act, bit for bit: the scale is min(amax / 127, 65504)
+        // in fp16, the codes are round(x / scale) clamped to +-127 against the PRE-fp16 scale -
+        // llama.cpp's quantize_q8_1.  The stored sum is the block's butterfly sum of the original
+        // floats; the CPU's down never reads it, so it is not re-derived here.
+        for (int64_t i = 0; i < rows; ++i) {
+            for (int64_t b = 0; b < share / 32; ++b) {
+                const float* a = act.data() + (size_t) i * (size_t) share + (size_t) b * 32;
+                const uint8_t* blk = actq0.data() + (size_t) i * q8_1_row_bytes(share) + (size_t) b * 36;
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::fmax(amax, std::fabs(a[j]));
+                const float d = std::fmin(amax / 127.0f, 65504.0f);
+                const uint16_t got_d = (uint16_t) ((uint16_t) blk[0] | ((uint16_t) blk[1] << 8));
+                const uint16_t want_d = maya::kernels::f16_from_f32(d);
+                CHECK(got_d == want_d, "type %d actq block scale %04x vs %04x", type, got_d, want_d);
+                for (int j = 0; j < 32; ++j) {
+                    const int want = amax == 0.0f
+                                         ? 0
+                                         : (int) std::fmin(127.0f, std::fmax(-127.0f, std::roundf(a[j] / d)));
+                    CHECK((int) (int8_t) blk[4 + j] == want, "type %d actq block %lld code %d: %d vs %d",
+                          type, (long long) b, j, (int) (int8_t) blk[4 + j], want);
+                }
+            }
+        }
+
+        // the down against an independent reference: maya's decode of each down row, dotted in double
+        // over [j0, j1) against the actq's own expansion (code * scale) - the same numbers the runtime
+        // would sum, only without the kernel's accumulator order.
+        std::vector<float> wrow((size_t) FF), exp_act((size_t) rows * (size_t) share);
+        for (int64_t i = 0; i < rows; ++i) {
+            for (int64_t b = 0; b < share / 32; ++b) {
+                const uint8_t* blk = actq0.data() + (size_t) i * q8_1_row_bytes(share) + (size_t) b * 36;
+                const float d = maya::kernels::f32_from_f16((uint16_t) ((uint16_t) blk[0] |
+                                                                        ((uint16_t) blk[1] << 8)));
+                for (int j = 0; j < 32; ++j)
+                    exp_act[(size_t) i * (size_t) share + (size_t) b * 32 + (size_t) j] =
+                        (float) (int8_t) blk[4 + j] * d;
+            }
+        }
+        for (int64_t k = 0; k < E; ++k) {
+            ref_dequant_row(type, down.data() + (size_t) k * weight_bytes(type, FF, 1), wrow.data(), FF);
+            for (int64_t i = 0; i < rows; ++i) {
+                double s = 0.0;
+                for (int64_t j = j0; j < j1; ++j)
+                    s += (double) wrow[(size_t) j] *
+                         (double) exp_act[(size_t) i * (size_t) share + (size_t) (j - j0)];
+                const double got = (double) dn0[(size_t) i * E + (size_t) k];
+                const double e = std::fabs(s - got);
+                worst_dn = std::fmax(worst_dn, e / std::fmax(1.0, std::fabs(s)));
+                CHECK(e <= 1e-5 * std::fmax(1.0, std::fabs(s)), "type %d down[%lld, %lld]: %.9g vs reference %.9g",
+                      type, (long long) i, (long long) k, got, s);
+            }
+        }
+
+        // the actq halves tile the unsplit's quantised act byte for byte - a q8_1 block never spans the
+        // cut, which is a multiple of 32 - and the two partial downs sum to the unsplit's down to
+        // within the join's rounding, the same the f32 split above is held to.
+        const int64_t cut = 256;
+        std::vector<uint8_t> aqf(q8_1_bytes(FF, rows), 0xCD), aq1(q8_1_bytes(cut, rows)),
+            aq2(q8_1_bytes(FF - cut, rows));
+        std::vector<float> dnf((size_t) rows * E), d1((size_t) rows * E), d2((size_t) rows * E);
+        ffn_share_q(type, gate.data(), up.data(), down.data(), xq.data(), aqf.data(), dnf.data(), E, FF, 0,
+                    FF, rows, 1, nullptr, tiers.front());
+        ffn_share_q(type, gate.data(), up.data(), down.data(), xq.data(), aq1.data(), d1.data(), E, FF, 0,
+                    cut, rows, 1, nullptr, tiers.front());
+        ffn_share_q(type, gate.data(), up.data(), down.data(), xq.data(), aq2.data(), d2.data(), E, FF,
+                    cut, FF, rows, 1, nullptr, tiers.front());
+        for (int64_t i = 0; i < rows; ++i) {
+            const uint8_t* af = aqf.data() + (size_t) i * q8_1_row_bytes(FF);
+            CHECK(std::memcmp(af, aq1.data() + (size_t) i * q8_1_row_bytes(cut), q8_1_row_bytes(cut)) == 0,
+                  "type %d actq first half differs from the unsplit's", type);
+            CHECK(std::memcmp(af + q8_1_row_bytes(cut),
+                              aq2.data() + (size_t) i * q8_1_row_bytes(FF - cut), q8_1_row_bytes(FF - cut)) ==
+                      0,
+                  "type %d actq second half differs from the unsplit's", type);
+        }
+        double max_abs = 0, max_want = 0;
+        for (size_t i = 0; i < dnf.size(); ++i) {
+            const double sum = (double) d1[i] + (double) d2[i];
+            max_abs = std::fmax(max_abs, std::fabs(sum - (double) dnf[i]));
+            max_want = std::fmax(max_want, std::fabs((double) dnf[i]));
+        }
+        const double split_rel = max_want > 0 ? max_abs / max_want : max_abs;
+        worst_split = std::fmax(worst_split, split_rel);
+        CHECK(split_rel <= 1e-5, "type %d q8_1 split: rel %.3g > 1e-5", type, split_rel);
+
+        // the share-%32 contract (the review's F1): actq's blocks are 32 values, so a share that is
+        // not a multiple of 32 is refused when actq is asked for - it used to quantise nothing and read
+        // the untouched buffer.  Without actq the down reads the f32 act, so any share works - and
+        // bitwise the f32 path's own down.
+        bool threw = false;
+        try {
+            std::vector<uint8_t> bad(q8_1_bytes(200, rows), 0);
+            std::vector<float> bd((size_t) rows * E);
+            ffn_share_q(type, gate.data(), up.data(), down.data(), xq.data(), bad.data(), bd.data(), E, FF,
+                        64, 264, rows, 1, nullptr, tiers.front());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw, "type %d: share 200 with actq not refused", type);
+
+        threw = false;
+        std::vector<float> dnA((size_t) rows * E), dnB((size_t) rows * E);
+        try {
+            ffn_share(type, gate.data(), up.data(), down.data(), x.data(), nullptr, dnA.data(), E, FF, 64,
+                      264, rows, 1, nullptr, tiers.front());
+            ffn_share_q(type, gate.data(), up.data(), down.data(), xq.data(), nullptr, dnB.data(), E, FF,
+                        64, 264, rows, 1, nullptr, tiers.front());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(!threw, "type %d: share 200 without actq refused", type);
+        CHECK(std::memcmp(dnA.data(), dnB.data(), dnA.size() * sizeof(float)) == 0,
+              "type %d: share 200 without actq differs from the f32 path's", type);
+    }
+    std::printf("glimmer_cpu_slice_test: ffn_share_q, down vs reference worst rel %.3g, q8_1 split worst rel %.3g (bar 1e-5)\n",
+                worst_dn, worst_split);
+}
+
 #ifndef GLIMMER_CPU_SLICE_NO_FIXTURES
 // ---- 3. the tiny and slice goldens: the FFN share against llama.cpp's committed ffn_out.  The FFN's
 // input is the golden's own ffn_norm seam, so this tests the slice's arithmetic alone.
@@ -332,6 +552,7 @@ int main() {
     try {
         test_tier_parity();
         test_split();
+        test_ffn_share_q();
 #ifndef GLIMMER_CPU_SLICE_NO_FIXTURES
         test_golden();
 #endif
