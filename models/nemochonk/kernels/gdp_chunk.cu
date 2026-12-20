@@ -68,9 +68,11 @@ void sync(const char* what, void* stream) {
 #if defined(__HIPCC__)
 NC_DEVICE _Float16 gdp_h(float x) { return (_Float16) x; }
 NC_DEVICE float gdp_u(_Float16 x) { return (float) x; }
+using gdp_half = _Float16;   // (the workspace's tile pointer: the same split, for the host-side struct)
 #else
 NC_DEVICE __half gdp_h(float x) { return __float2half_rn(x); }
 NC_DEVICE float gdp_u(__half x) { return __half2float(x); }
+using gdp_half = __half;
 #endif
 
 // ---------------------------------------------------------------- the cumsum (every tier)
@@ -1269,7 +1271,7 @@ __global__ void __launch_bounds__(128) gdp_chunk_hip_kernel(float* __restrict__ 
 struct Ws {
     float* gcum = nullptr;   // [slots][CH]
     float* ap = nullptr;     // [slots][ap_elems(r=3)]   (Fma)
-    __half* tm = nullptr;    // [slots][sm75_tiles]      (Sm75)
+    gdp_half* tm = nullptr;  // [slots][sm75_tiles]      (Sm75; the tier is CUDA's, the type the split's)
     float* gms = nullptr;    // [slots][CH + 2]          (Sm75)
     size_t cap = 0;          // slots
 
@@ -1296,7 +1298,7 @@ struct Ws {
                             slots * (size_t) gdp_chunk_ap_elems(kGdpChunkR) * sizeof(float)) == cudaSuccess;
         if (ok && need_sm75)
             ok = cudaMalloc(reinterpret_cast<void**>(&tm),
-                            slots * (size_t) gdp_chunk_sm75_tiles() * sizeof(__half)) == cudaSuccess &&
+                            slots * (size_t) gdp_chunk_sm75_tiles() * sizeof(gdp_half)) == cudaSuccess &&
                  cudaMalloc(reinterpret_cast<void**>(&gms), slots * (kGdpChunkCH + 2) * sizeof(float)) ==
                      cudaSuccess;
         if (!ok) {
