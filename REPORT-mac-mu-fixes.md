@@ -17,6 +17,9 @@ This is the design and the CPU/build side. No live run was done here: the GPU an
 | f7d35f5eb | Decode speed: the queued gives run as one give of their SUM (was: the largest ask). |
 | 02c47b34f | MU-1 and speed: the ledger report on its own thread; every report printed; host_heap/host_other by region tag; the metal_driver residual removed. |
 | b842bf3ca | Mac pressure: a warn that outlasts macOS's lag (6 s) gives again (`insist`, gate 1 does not veto it); the CLEAR comes after the hold even with no hysteresis room. |
+| a789e7598 | REPORT: the 12-20 follow-up (section 5). |
+| c9b38336a | MU-2 coalesce: repeats of one need (asks against the same pool figure) give their largest, distinct needs add. |
+| 7f5382634 | MU-1 round 3: footprint-mode probe, ledger moves under the records' lock, the region self-check and host_untagged, owned-graphics tag, the report printed from the reporter thread. |
 
 ## 1. MU-2: the arena regrow
 
@@ -237,3 +240,89 @@ Measured on :8091 (GPU holds via mac-gpu.sh, Option B config copies), the beta e
      rather than at touched pages; and scratch's 272 MiB while the prompt region sits inside the arena. Next step: an
      in-engine self-check that walks the tag-0 regions (mach_vm_region_recurse, dirtied + swapped pages) against the
      resident records overlapping each one and logs the records that disagree.
+
+## 6. Round 3 (12-20): MU-1 closed, the coalesce, the scenario method
+
+### What the over-booking was
+The suspects from section 5 (kv/drafter at capacity, scratch inside the arena) were symptoms of one cause, found by
+experiment (a 256 MiB anonymous map wrapped with `newBufferWithBytesNoCopy`, phys_footprint from TASK_VM_INFO):
+
+| what touched the pages | phys_footprint | mincore INCORE |
+|---|---|---|
+| the GPU read it | +0 MiB | 256 MiB |
+| the GPU filled it (0 or 7) | +0 | 256 |
+| the CPU memset it | +256 | 256 |
+
+Pages the GPU alone faulted in or wrote through a no-copy wrap never enter the task's CPU page tables, and
+phys_footprint does not charge them; mincore, `mach_vm_region` and `mach_vm_page_range_query` all report them as
+resident and dirty. The lazy K/V's capacity (the GPU reads it), the arena's slot tails and the prompt buffers are such
+pages. `vm.self_region_footprint=1` (a per-task switch) makes this task's own mincore and region queries count exactly
+what phys_footprint charges (the GPU-filled wrap then reads 0 pages, the memset one 256 MiB). The engine sets it once
+(`mac_region_footprint_mode`, mac_memory.hpp), so the resident booking rule stays as it was, now in footprint terms.
+In footprint mode the owned graphics memory shows as pseudo-regions with tag 0xFFFFFFFF: counted as GPU memory
+(`mac_gpu_tag`), not host_other.
+
+Two more fixes the live runs exposed:
+- **Drift.** settle (reporter thread) and the frees (serve thread) moved the Ledger outside the records' lock; a free
+  could subtract a record's new size before settle added it, the Ledger clamped at 0, and the experts row stayed
+  5.4 GB low (7997 MiB booked against 14804 in the records). Every Ledger move is now made under the lock with its
+  record's change; settle probes outside the lock and applies only to records still the ones probed
+  (`mtl_ledger_test`'s race case).
+- **A still gap in movement.** The ledger report was printed at the park tick, which a 100K read does not reach for
+  minutes: /metrics' gap stood at its pre-read value for all 35 samples. The reporter thread now prints its own
+  `INFO mem=... saguaro_reconcile_footprint_gap_bytes=...` (an INFO after READY is the engine's fact whatever the
+  thread); the park tick prints the step facts.
+
+### The region self-check (item 2)
+On the reporter thread after each settle: `mac_untagged_regions` walks the tag-0 regions and
+`ledger_route::check_regions` compares each one's charged bytes with the resident records lying in it (a record the
+region boundary cuts is re-probed over the overlap). A region off by more than 64 MiB is logged as
+`mem.region_mismatch{range,charged_mib,resident_mib,booked_mib,records,biggest=<owner> <MiB> at <addr>|unrecorded}`,
+and `mem.region_check{...}` summarizes (untagged / malloc / GPU-tag charge, footprint, booked resident / committed) at
+most every 30 s or when the mismatches change. Cost: ~600 regions, no extra mincore except the cut records. The
+regions no record lies in (Metal's and the libraries' own anonymous maps, ~200 MiB) are booked as `host_untagged` -
+measured per region, not a residual. In the passing run the only mismatches were transient (a give between the
+settle and the walk), none at the points.
+
+### The coalesce (B)
+The monitor posts a 1.5 GB ask every 2 s while macOS's warn lasts; with no quiet point (a 100K read) they queue, all
+against the same pool figure. `PressureRequest::seen` now carries the pool in use the monitor saw; `run_batch` takes
+the largest ask per figure (one need) and sums only across figures (distinct needs). Live: `mem.unified_coalesce{asks=58,
+needs=1,want=1500000000}` - the arena went 14.4 -> 12.9 GB during the reads, not to 3.07 GB, and was back at 14.4 GB
+15 s later.
+
+### The scenario method (A; a deviation from the first method, ruled by the manager 12-20)
+Reason: the ledger is the engine's 2 s report (made in up to ~0.75 s), so it is up to ~2.75 s old when /metrics
+serves it, while the arena moves GBs a second (a 14 GB regrow lands in 0.3 s; the refill reads for seconds after).
+- Points are read only at a quiet moment: `QUIET_S`=8 s with no arena or K/V movement in the engine log (a give posted
+  or run, a regrow, a refill, a give-way, a K/V growth or give-back) AND the external footprint steady within 64 MiB
+  over 3 s, then one more report (3 s). 8 s is two whole report cycles (2 x 2.75 s) after the last movement plus
+  margin; the footprint check catches a refill still reading past its log line. The wait is bounded (240 s); a
+  point with no quiet moment FAILs.
+- At each point the engine's same-instant gap (footprint - ledger) must agree with the external diff within 64 MiB,
+  so the in-engine figure is itself verified. Same 256 MiB bar.
+- During each long read the engine's gap is sampled every 5 s (`gap-A.txt`, `gap-B.txt`); every sample must be
+  within 256 MiB (the check during movement).
+- Changed in `/Users/ken/llm/gate-p3exit/p3-scenarios-mufix.sh` and `p3lib-mufix.py` (new commands `gap`, `quiet`;
+  the round-2 copies are kept beside them as `*.bak-round2`). This branch carries no live scenario tool of its own
+  (serve/test_p3_scenarios.py and runtime/tests/p3_scenarios_test.cpp are the fake-engine suites), so nothing in the
+  repo changed for it.
+
+### Live (7f5382634 + c9b38336a; run-mu1-reconcile-1220-044751)
+
+| point | ledger MiB | phys_footprint MiB | diff | engine gap | agree | |
+|---|---|---|---|---|---|---|
+| at-load | 20566 | 20585 | -20 | +19.7 | 0 | PASS |
+| after-100K | 23801 | 23823 | -22 | +21.6 | 0 | PASS |
+| after-give-way | 25176 | 25198 | -22 | +22.3 | 0 | PASS |
+| after-drop | 25193 | 25215 | -22 | +22.3 | 0 | PASS |
+
+During movement: read A, 35 engine-gap samples, worst 67.7 MiB; read B, 36 samples, worst 53.4 MiB - PASS.
+Before the round-3 fixes, the same method gave +773 / +995 / -608 / -118 (the over-booking) and a gap that never moved.
+
+### arena-regrow and speed on the final build
+- `p3-scenarios-mufix.sh arena-regrow` (run-arena-regrow-1220-045840): **PASS** - pre 14.40 GB, low 9.89 GB (three
+  1.5 GB gives; the 100K read's 59 queued asks ran as one 1.5 GB need), back to 14.40 GB within 20 s of the drop
+  (an idle conversation's K/V yielded 1.33 GB first), needle 7/7 in the 40-turn grow phase at 40.0 tok/s average,
+  speed sanity 46.2 / 47.0 tok/s, grow stalls 0. The round-2 run had gone down to 3.07 GB.
+- Speed, 4 fresh runs: 38.9 / 44.8 / **47.3 / 46.6** tok/s against base 46.6 / 47.0 (within 1%).
