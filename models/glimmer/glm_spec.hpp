@@ -276,7 +276,9 @@ inline ModelSpec describe(const gl::Pack& p, const KvOverride& kv_override = {})
         // encode - no reservation).  The tower's max input is 4,096 tokens a picture (the plan's limit).
         if (p.mmproj.present) {
             VisionSpec v;
-            v.peak_bytes = 0;   // GL1.5's measurement (PLAN-glimmer section 6's loan estimate)
+            // the activation loan, counted in the planner's guarantee (D-031) - not reserved: free for K/V
+            // growth between encodes.  glm_place.hpp's ESTIMATE until GL1.5 measures vision-memory.json.
+            v.peak_bytes = kVisionLoanEstimate;
             v.tokens_per_picture = 4096;
             s.vision = v;
         }

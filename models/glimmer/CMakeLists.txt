@@ -349,6 +349,13 @@ if(MAYA_BUILD_TESTS)
       add_test(NAME glimmer_layout_test COMMAND glimmer_layout_test)
       set_tests_properties(glimmer_layout_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer
                            TIMEOUT 900)
+      # GL1.3: the global K/V host tier (elastic growth, the window + host rows, park / restore, the decode
+      # across the window edge vs all-VRAM)
+      add_executable(glimmer_kv_tier_test tests/glm_kv_tier_test.cpp)
+      target_link_libraries(glimmer_kv_tier_test PRIVATE glimmer_model glimmer_ref maya_gpu_fake maya_warnings)
+      add_test(NAME glimmer_kv_tier_test COMMAND glimmer_kv_tier_test)
+      set_tests_properties(glimmer_kv_tier_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer
+                           TIMEOUT 900)
     endif()
     set_tests_properties(glimmer_model_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer
                          TIMEOUT 600)
