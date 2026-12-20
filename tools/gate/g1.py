@@ -24,6 +24,10 @@ The fixed prompt set (PROMPTS): short, 32k, 120k, picture - the probe names the 
 batch's probes carry their name in each line's "p" field).  From P2 on the ledger's per-card table equal is added
 (PLAN-migration's G1 row); that lands with the ledger, not here.
 
+The run mode passes the batch --prompt-set g1 (the fixed set above, the same text and picture on every host) and
+--host (run.py's): Paul's box keeps the batch's GPU-1-only rule and llama-swap check, every other host runs on
+the config's own gpu list.
+
 Pass rule (pure, `pass_rule` on the recorded runs.jsonl lines): every (arm, prompt) cell with runs is identical
 across its runs (the report's own verdict), and every prompt of the fixed set is covered by at least one cell.
 A cell whose runs differ fails and names the arm, prompt and first differing position; a missing prompt of the
@@ -69,6 +73,7 @@ def inputs(cfg: dict, host: str, *, engine: str, build_dir: Path, out: Path | No
             raise ValueError(f"--g1-runs-jsonl {judge} is not a file - fix: point it at the batch's runs.jsonl")
         return {"mode": "judge", "runs_jsonl": p}
     return {"mode": "run", "config": None,          # filled by run_gate with the config path it loaded
+            "host": host,                            # the batch's card rule: GPU 1 only on Paul's box, else the config's
             "runs": getattr(a, "g1_runs", None), "maxt": getattr(a, "g1_maxt", None),
             "arms": getattr(a, "g1_arms", "") or ""}
 
@@ -104,7 +109,7 @@ def plan(inp: dict, cfg_path=None, python=None, out=None) -> list:
     """The commands a run would issue (the dry-run prints them; nothing runs in a dry-run)."""
     if inp["mode"] != "run":
         return [f"[judge mode: read {inp['runs_jsonl']}, run nothing]"]
-    cmd = [sys.executable, BATCH]
+    cmd = [sys.executable, BATCH, "--prompt-set", "g1", "--host", str(inp.get("host") or "paul")]
     if inp.get("runs"):
         cmd += ["--runs", str(inp["runs"])]
     if inp.get("maxt"):
@@ -131,7 +136,7 @@ def run(inp: dict, *, runner, out: Path | None = None, cfg_path=None, python=Non
     runs_file = folder / "runs.jsonl"
     if not runs_file.is_file():
         return (False, f"the batch produced no {runs_file} (exit {p.returncode}) - its log: {folder}",
-                {"exit": p.returncode, "stdout": (p.stdout or "")[-2000:]})
+                {"exit": p.returncode, "stdout": (p.stdout or "")[-2000:], "stderr": (p.stderr or "")[-2000:]})
     runs = _report_module().load_runs(runs_file)
     ok, detail = judge(runs)
     return ok, detail, {"runs_jsonl": str(runs_file), "lines": len(runs), "batch_exit": p.returncode}

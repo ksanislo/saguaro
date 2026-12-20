@@ -160,8 +160,8 @@ def _measured_dump(gate: str, host: str) -> str:
     record) printed after the marker, so the results file carries the measured numbers.  The newest matching
     file is this run's when the run just wrote it (a stale one from another config only rides along when this
     run wrote none - the gate's own exit code is the verdict either way)."""
-    return (f'if [ -d scratch/p3-exit ]; then\n'
-            f'  f=$(ls -t scratch/p3-exit/gate-{gate}-{host}-*.json 2>/dev/null | head -1)\n'
+    return (f'if [ -d "$GATE_OUT" ]; then\n'
+            f'  f=$(ls -t "$GATE_OUT"/gate-{gate}-{host}-*.json 2>/dev/null | head -1)\n'
             f'  [ -n "$f" ] && {{ echo "{MEASURED_MARK}"; cat "$f"; }}\n'
             f"fi\n")
 
@@ -171,12 +171,17 @@ def _gate_script(host: str, a, gate: str, extra: str, wrap: str) -> str:
     --config when named, else its most recently used - the sidecars never taken for one), the card protocol
     around it, then the gate with THIS run's claim tag."""
     beta = shlex.quote(a.beta)
+    # the gates refuse an --out inside the install (the 12-02 session-folder sweep): theirs goes to the cache
     return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
+            + 'GATE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-p3-exit"; mkdir -p "$GATE_OUT"\n'
             + RG._config_pick(a)
             + _wrap(host, a, wrap)
+            # Paul: the wrap has stopped his production Qwen4 and re-checked GPU 1; llama-swap still lists his
+            # own models (GPU 0) as loaded, so the batch's "model loaded" stop is answered here.
+            + ("export IDLE_OK=1\n" if host in ("paul", "p40") and wrap == "full" else "")
             + f'echo "the {gate} gate: tools/gate/run.py --gate {gate} --host {host} (the install\'s own config)"\n'
             + f'"$BETA/.venv/bin/python" tools/gate/run.py --gate {gate} --host {host} --config "$CFG"'
-            + f" --claim-tag {claim_tag(host)} --out scratch/p3-exit{extra}\n"
+            + f' --claim-tag {claim_tag(host)} --out "$GATE_OUT"{extra}\n'
             + "rc=$?\n"
             + _measured_dump(gate, host)
             + "exit $rc\n")
@@ -282,6 +287,9 @@ def checks_for(host: str, a) -> list:
             else:
                 add(name, timing=timing, wrap="claim",
                     notrun=(f"no --mac-scenario named - the {name} scenario ({'MU-1: the Ledger vs phys_footprint within 256 MiB at load / after a 100K conversation / after a give-way / after a drop' if name == 'mu1-reconcile' else 'MU-2: the arena-regrow scenario, DESIGN-metal-unify 4; the reference is saguaro/q1-mac-arena-fill, not merged code'}) has no tool in this tree; fix: --mac-scenario <the script on the Mac, run as `bash <script> {name}>"))
+    if getattr(a, "only", None):
+        want = {x.strip() for x in a.only.split(",") if x.strip()}
+        checks = [c for c in checks if c["name"] in want]
     return checks
 
 
@@ -544,6 +552,8 @@ def main(argv=None) -> int:
     ap.add_argument("--build-dir", default=None, help="the install's build dir for the step-overhead check "
                                                       "(default: build/)")
     ap.add_argument("--out", default=OUT_DEFAULT, help=f"where the results files land (default {OUT_DEFAULT})")
+    ap.add_argument("--only", default=None, metavar="A,B",
+                    help="run only these checks (a re-run after a fix; the earlier run's file keeps the rest)")
     ap.add_argument("--dry-run", action="store_true", help="print the host's check scripts, run nothing")
     a = ap.parse_args(argv)
 
@@ -572,6 +582,13 @@ def main(argv=None) -> int:
             return 2
 
     checks = checks_for(a.host, a)
+    if a.only:
+        want = {x.strip() for x in a.only.split(",") if x.strip()}
+        unknown = want - {c["name"] for c in checks}
+        if unknown:
+            print(f"--only names checks this host does not have: {', '.join(sorted(unknown))}")
+            return 2
+        checks = [c for c in checks if c["name"] in want]
     if a.dry_run:
         print(f"the P3 exit on {a.host} ({RG.HOSTS[a.host]['desc']}): beta {a.beta}, "
               f"config {a.config or '(the most recently used)'}")

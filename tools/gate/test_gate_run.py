@@ -817,5 +817,30 @@ class GateTest(unittest.TestCase):
         self.assertIn("macos.yml", G.host_entry("mac")["ci"])
 
 
+class G1HostRule(unittest.TestCase):
+    """G1's run mode hands the batch run.py's host and G1's own prompt set: Paul keeps GPU 1 only, every other
+    host runs on the config's gpu list (the 1.4.0 exit: mortar's G1 died on the P40-only guard)."""
+
+    def plan_for(self, host):
+        import g1 as M1
+        from argparse import Namespace
+        inp = M1.inputs({}, host, engine="qfn", build_dir=WORK, out=None, a=Namespace())
+        return M1.plan(inp)[0]
+
+    def test_plan_passes_host_and_g1_prompt_set(self):
+        for host in ("mangonel", "mortar", "paul", "mac"):
+            cmd = self.plan_for(host)
+            self.assertEqual(cmd[cmd.index("--host") + 1], host)
+            self.assertEqual(cmd[cmd.index("--prompt-set") + 1], "g1")
+
+    def test_batch_guard_per_host(self):
+        sys.path.insert(0, str(HERE.parent / "card_tests"))
+        import p40_repeatability as B
+        self.assertEqual(B.gpu_guard({"gpu": [0]}, 1, False, False, host="mortar"), "")
+        self.assertEqual(B.gpu_guard({"gpu": [0, 1, 2, 3]}, 1, False, False, host="mangonel"), "")
+        with self.assertRaises(SystemExit):
+            B.gpu_guard({"gpu": [0]}, 1, False, False, host="paul")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
