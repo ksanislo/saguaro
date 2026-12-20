@@ -144,9 +144,11 @@ void df2_rope_table(const int32_t* pos, int64_t rows, float theta, int64_t rope_
                     void* stream);
 
 /// The block's q and k per row: per (row, head) the RMS norm (ggml-cpu's order, GL0.4's) over
-/// head_dim with `gq` / `gk`, then the consecutive-pair rotation by the row's entry of `table`
-/// (ref.py's rotate_pairs: out[2i] = v0 * c - v1 * s, out[2i + 1] = v0 * s + v1 * c).  q is
-/// [rows][q_heads * head_dim], k [rows][kv_heads * head_dim]; qo / ko the same shapes.
+/// head_dim with `gq` / `gk`, then the rotation by the row's entry of `table` - llama.cpp's
+/// LLM_ARCH_DFLASH rope type, NEOX: pair d < rope_dim / 2 rotates the elements d and d + rope_dim / 2
+/// (out[d] = v0 * c - v1 * s, out[d + rope_dim / 2] = v0 * s + v1 * c), the theta chain and the table
+/// as df2_rope_table's.  q is [rows][q_heads * head_dim], k [rows][kv_heads * head_dim]; qo / ko the
+/// same shapes.
 void df2_norm_rope_qk(const float* q, const float* k, const float* gq, const float* gk,
                       const float* table, float* qo, float* ko, int64_t rows, int64_t q_heads,
                       int64_t k_heads, int64_t head_dim, float eps, void* stream);

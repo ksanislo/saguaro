@@ -70,13 +70,17 @@ GL_DEVICE void rope_table_row(int32_t pos, float theta, int64_t rope_dim, float*
     }
 }
 
-// The consecutive-pair rotation (ref.py's rotate_pairs for GGML_ROPE_TYPE_NORMAL): element d of a
-// normed head, y the whole normed head (head_dim values), the row's table entry.
+// The rotation, llama.cpp's LLM_ARCH_DFLASH rope type: NEOX - the pairs of head values are offset by
+// rope_dim / 2 (ggml-cpu's rotate_pairs with n_offset = n_dims / 2), pair d < rope_dim / 2 rotating the
+// elements d and d + rope_dim / 2 by the row's entry for pair d.  (The trunk's rope is the consecutive-
+// pair NORMAL type - llama_model_rope_type lists MUSE_GLIMMER there and DFLASH under NEOX - so the two
+// models' rotations differ and each follows its own.)
 GL_DEVICE float rope_elem(int64_t d, const float* y, const float* table, int64_t rope_dim) {
-    const int64_t i = d >> 1;
-    const float c = table[i], s = table[rope_dim / 2 + i];
-    const float v0 = y[(d & ~1LL)], v1 = y[(d | 1LL)];
-    return (d & 1) ? v0 * s + v1 * c : v0 * c - v1 * s;
+    const int64_t half = rope_dim / 2;
+    const int64_t i = d < half ? d : d - half;
+    const float c = table[i], s = table[half + i];
+    const float v0 = y[i], v1 = y[i + half];
+    return (d < half) ? v0 * c - v1 * s : v0 * s + v1 * c;
 }
 
 // ---- one (row, head) RMS norm + rope (GL0.4's rms order over the head, then rope_elem).  `y` is

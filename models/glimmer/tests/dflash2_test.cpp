@@ -240,7 +240,8 @@ static void test_rope_table() {
     }
 }
 
-// ---- 5. q / k norm + rope: GL0.4's rms_norm per head, then the consecutive-pair rotation
+// ---- 5. q / k norm + rope: GL0.4's rms_norm per head, then the NEOX rotation (the drafter's rope type:
+// pair d rotates the elements d and d + HD / 2)
 static void test_norm_rope() {
     const int64_t rows = 2, qh = 2, kh = 1, HD = 32;
     std::vector<float> q((size_t) rows * qh * HD), k((size_t) rows * kh * HD);
@@ -262,9 +263,9 @@ static void test_norm_rope() {
             rms_norm(q.data() + ((size_t) r * qh + h) * HD, gq.data(), 1e-5f, HD, 1, y.data(), nullptr);
             for (int64_t i = 0; i < HD / 2; ++i) {
                 const float c = tb[i], s = tb[HD / 2 + i];
-                const float v0 = y[(size_t) (2 * i)], v1 = y[(size_t) (2 * i + 1)];
-                want[(size_t) r * qh * HD + (size_t) h * HD + (size_t) (2 * i)] = v0 * c - v1 * s;
-                want[(size_t) r * qh * HD + (size_t) h * HD + (size_t) (2 * i + 1)] = v0 * s + v1 * c;
+                const float v0 = y[(size_t) i], v1 = y[(size_t) (HD / 2 + i)];
+                want[(size_t) r * qh * HD + (size_t) h * HD + (size_t) i] = v0 * c - v1 * s;
+                want[(size_t) r * qh * HD + (size_t) h * HD + (size_t) (HD / 2 + i)] = v0 * s + v1 * c;
             }
         }
     }
@@ -276,9 +277,9 @@ static void test_norm_rope() {
             std::vector<float> wk((size_t) HD);
             for (int64_t i = 0; i < HD / 2; ++i) {
                 const float c = tb[i], s = tb[HD / 2 + i];
-                const float v0 = y[(size_t) (2 * i)], v1 = y[(size_t) (2 * i + 1)];
-                wk[(size_t) (2 * i)] = v0 * c - v1 * s;
-                wk[(size_t) (2 * i + 1)] = v0 * s + v1 * c;
+                const float v0 = y[(size_t) i], v1 = y[(size_t) (HD / 2 + i)];
+                wk[(size_t) i] = v0 * c - v1 * s;
+                wk[(size_t) (HD / 2 + i)] = v0 * s + v1 * c;
             }
             CHECK(std::memcmp(ko.data() + ((size_t) r * kh + h) * HD, wk.data(), HD * 4) == 0,
                   "norm_rope k differs at row %lld head %lld", (long long) r, (long long) h);
@@ -308,9 +309,9 @@ static void test_kv_ring() {
                      nullptr);
             for (int64_t i = 0; i < HD / 2; ++i) {
                 const float c = tb[i], s = tb[HD / 2 + i];
-                const float v0 = y[(size_t) (2 * i)], v1 = y[(size_t) (2 * i + 1)];
-                wk[(size_t) (h * slots + slot) * HD + (size_t) (2 * i)] = v0 * c - v1 * s;
-                wk[(size_t) (h * slots + slot) * HD + (size_t) (2 * i + 1)] = v0 * s + v1 * c;
+                const float v0 = y[(size_t) i], v1 = y[(size_t) (HD / 2 + i)];
+                wk[(size_t) (h * slots + slot) * HD + (size_t) i] = v0 * c - v1 * s;
+                wk[(size_t) (h * slots + slot) * HD + (size_t) (HD / 2 + i)] = v0 * s + v1 * c;
             }
             std::memcpy(wv.data() + ((size_t) h * slots + slot) * HD,
                         vin.data() + ((size_t) r * heads + h) * HD, HD * 4);
