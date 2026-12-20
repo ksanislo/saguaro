@@ -174,6 +174,9 @@ def _gate_script(host: str, a, gate: str, extra: str, wrap: str) -> str:
     return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
             + RG._config_pick(a)
             + _wrap(host, a, wrap)
+            # Paul: the wrap has stopped his production Qwen4 and re-checked GPU 1; llama-swap still lists his
+            # own models (GPU 0) as loaded, so the batch's "model loaded" stop is answered here.
+            + ("export IDLE_OK=1\n" if host in ("paul", "p40") and wrap == "full" else "")
             + f'echo "the {gate} gate: tools/gate/run.py --gate {gate} --host {host} (the install\'s own config)"\n'
             + f'"$BETA/.venv/bin/python" tools/gate/run.py --gate {gate} --host {host} --config "$CFG"'
             + f" --claim-tag {claim_tag(host)} --out scratch/p3-exit{extra}\n"
