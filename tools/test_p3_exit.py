@@ -52,12 +52,13 @@ HAS_BASH = shutil.which("bash") is not None
 def knobs(**kw) -> argparse.Namespace:
     d = dict(beta=BETA, config=None, note="P3 exit (1.4.0)", g3_baseline=None, mac_scenario=None,
              metrics_url=None, prod_key="", port=8091, longctx_tokens=200000, longctx_timeout=3600,
-             build_dir=None, out="scratch/p3-exit")
+             build_dir=None, out="scratch/p3-exit", hold_unloaded=None)
     d.update(kw)
     return argparse.Namespace(**d)
 
 
 FULL = dict(g3_baseline="v1.3.10", mac_scenario="/tmp/p3-scenarios.sh")
+HOLD_SPEC = "http://127.0.0.1:8080,Qwen4-35B-A3B-UD-Q4_K_XL,/home/ken/.config/llama-swap-claude-key"
 
 
 # `llm-gpu-clocks status`'s real answer: per-card CSV, every card at the T4's 1590 MHz pin (tools/gate/run.py's
@@ -92,6 +93,26 @@ class CheckTable(unittest.TestCase):
         self.assertIn("--g3-baseline v1.3.10", g3["script"])
         self.assertIn("--claim-tag p3-exit-mangonel", g3["script"])
 
+    def test_the_hold_rides_on_the_g3_check_only(self):
+        """PLAN-bench-hold-unloaded: --hold-unloaded URL,MODEL,KEYFILE rides on the g3 timing check - the
+        KEYFILE's path on the command line (its content never: the gate reads it on the host and sends it as
+        a header from the file), the other checks carry no hold."""
+        a = knobs(**FULL, hold_unloaded=HOLD_SPEC)
+        by = {c["name"]: c for c in P.checks_for("mangonel", a)}
+        self.assertIn(f"--hold-unloaded {HOLD_SPEC}", by["g3"]["script"])
+        for name in ("gs", "gm", "g1", "g3-metrics", "g4", "g4-saves", "g4-smoke", "step-overhead"):
+            self.assertNotIn("--hold-unloaded", by[name]["script"], name)
+        # without the option, no check carries it
+        by = {c["name"]: c for c in P.checks_for("mangonel", knobs(**FULL))}
+        self.assertNotIn("--hold-unloaded", by["g3"]["script"])
+
+    def test_the_cli_refuses_a_malformed_hold_spec(self):
+        for bad in ("bad", "http://x,y"):
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                rc = P.main(["mangonel", "--beta", BETA, "--hold-unloaded", bad, "--dry-run"])
+            self.assertEqual(rc, 2)
+            self.assertIn("refused:", buf.getvalue())
+
     def test_mac_scenarios_without_a_script_are_not_run_with_their_pointers(self):
         for name, why in (("mu1-reconcile", "phys_footprint"), ("arena-regrow", "arena-regrow")):
             c = [x for x in P.checks_for("mac", knobs()) if x["name"] == name][0]
@@ -109,7 +130,8 @@ class CheckTable(unittest.TestCase):
             self.skipTest("no bash on this box")
         for host in P.HOSTS:
             for a in (knobs(), knobs(**FULL), knobs(config="saguaro-q.json", build_dir="build-hip",
-                                                    metrics_url="http://127.0.0.1:8080/metrics")):
+                                                    metrics_url="http://127.0.0.1:8080/metrics"),
+                      knobs(**FULL, hold_unloaded=HOLD_SPEC)):
                 for c in P.checks_for(host, a):
                     if c.get("notrun"):
                         continue
@@ -316,6 +338,15 @@ class VerdictsAndRecord(unittest.TestCase):
         out = P.parse_measured(f"{P.MEASURED_MARK}\nnot json at all")
         self.assertIn("raw", out)
 
+    def test_mark_disturbed(self):
+        """PLAN-bench-hold-unloaded: the row is marked only when the gate's record says the run was
+        disturbed; everything else (no record, a quiet hold) carries no mark."""
+        for measured in (None, {}, {"gate": "G3"}, {"hold_unloaded": {"disturbed": False}},
+                         {"hold_unloaded": "not a record"}):
+            self.assertNotIn("disturbed", P.mark_disturbed({"name": "g3"}, measured))
+        row = P.mark_disturbed({"name": "g3"}, {"hold_unloaded": {"disturbed": True}})
+        self.assertTrue(row["disturbed"])
+
 
 class RunHost(unittest.TestCase):
     def setUp(self):
@@ -325,7 +356,7 @@ class RunHost(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def ssh_factory(self, stall=0, fail_at=None):
+    def ssh_factory(self, stall=0, fail_at=None, g3_hold=False):
         calls = []
 
         def ssh(host, script):
@@ -343,7 +374,12 @@ class RunHost(unittest.TestCase):
             if fail_at and fail_at in script:
                 return 1, "boom\nthe check failed"
             if "--gate G3" in script:
-                return 0, "compare lines\n" + P.MEASURED_MARK + "\n" + json.dumps({"gate": "G3", "rule": "r"})
+                measured = {"gate": "G3", "rule": "r"}
+                if g3_hold:
+                    # the gate's own result JSON carries the hold's record (PLAN-bench-hold-unloaded)
+                    measured["hold_unloaded"] = {"disturbed": True,
+                                                 "events": [{"t": 1.0, "action": "unload[watch]", "ok": True}]}
+                return 0, "compare lines\n" + P.MEASURED_MARK + "\n" + json.dumps(measured)
             if "curl" in script:
                 body = {"engine": {"saguaro_grow_stall_total": stall,
                                    "saguaro_step_host_seconds_decode": 0.001,
@@ -410,6 +446,27 @@ class RunHost(unittest.TestCase):
         self.assertEqual(met["verdict"], "FAIL")
         self.assertIn("saguaro_grow_stall_total is 7", met["detail"])
         self.assertEqual(doc["verdict"], "FAIL")
+
+    def test_a_g3_run_the_front_reloaded_midway_comes_back_marked_disturbed(self):
+        """PLAN-bench-hold-unloaded: the gate's result JSON carries hold_unloaded.disturbed when the
+        fronting swap reloaded the model mid-measurement; the results row is marked so the verdict can drop
+        or flag it."""
+        ssh, _ = self.ssh_factory(g3_hold=True)
+        out = self.out / "held"
+        out.mkdir()
+        rc, doc = P.run_host("mangonel", knobs(**FULL), out, ssh=ssh)
+        g3 = [r for r in doc["checks"] if r["name"] == "g3"][0]
+        self.assertEqual(g3["verdict"], "PASS")
+        self.assertTrue(g3["disturbed"])
+        self.assertTrue(g3["measured"]["hold_unloaded"]["disturbed"])
+        # a quiet run carries no mark
+        ssh2, _ = self.ssh_factory()
+        out2 = self.out / "quiet"
+        out2.mkdir()
+        P.run_host("mangonel", knobs(**FULL), out2, ssh=ssh2)
+        checks2 = json.loads((out2 / "p3-exit-mangonel.json").read_text())["checks"]
+        g32 = [r for r in checks2 if r["name"] == "g3"][0]
+        self.assertNotIn("disturbed", g32)
 
 
 class TableAndCli(unittest.TestCase):
