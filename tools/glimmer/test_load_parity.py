@@ -289,6 +289,28 @@ class RunStepsTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("idle stretch", detail)
 
+    def test_the_10min_figure_counts_only_the_window(self):
+        # F7: step 1's decode tokens are produced before the window - they must not ride the
+        # tokens-a-minute figure.  The window's own ask (the default max_tokens on a 2K-sized body)
+        # is refused here, so the window's tokens are 0 and the figure must read 0, not step 1's.
+        clock = Clock()
+        inner = fake_ask(clock)
+
+        def ask(body):
+            content = body["messages"][0]["content"]
+            if body.get("max_tokens") == LP.DECODE_TOKENS and len(content) < 50_000:
+                raise OSError("the window's ask refused")
+            return inner(body)
+
+        records = LP.run_steps("mangonel", ask=ask, now=clock, filler=lambda n: "x" * n,
+                               sample_busy=lambda secs: LP.parse_dmon(DMON_BUSY),
+                               restart=lambda: None)
+        by = {r["name"]: r for r in records}
+        fig = by["load_10min_figures"]["evidence"]
+        self.assertEqual(fig["tokens"], 0)
+        self.assertEqual(fig["tokens_per_min"], 0.0)
+        self.assertEqual(by["load_10min_figures"]["rc"], 0)   # the busy figures still carry the step
+
     def test_the_tta_record_is_never_a_criterion(self):
         clock = Clock()
 

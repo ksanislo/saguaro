@@ -485,7 +485,8 @@ def run_steps(host: str, *, ask, sample_busy=None, now=None, restart=None, fille
         wall = now() - t0
         stop.set()
         kt.join()
-        total = sum(tokens) + window_tokens[0]
+        total = window_tokens[0]          # the window's own tokens only - step 1's decode tokens
+                                          # are produced before the window and are not this figure
         stretches = idle_stretches(per_card, idle_limit)
         tpm = tokens_per_min(total, wall)
         record("load_10min_figures",
