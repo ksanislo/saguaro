@@ -128,6 +128,7 @@ private:
     Geo geo_;
     StateLayout layout_;
     std::unique_ptr<loader::Loaded> loaded_;
+    std::unique_ptr<loader::MtpLoaded> mtp_loaded_;   // the second file of the two-file layout (the MoE rows point into it)
     std::unique_ptr<Weights> w_;
     std::unique_ptr<sm::spec::ModelDrafter> drafter_;
     std::vector<dev::Buf> scratch_;

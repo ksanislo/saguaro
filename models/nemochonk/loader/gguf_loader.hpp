@@ -875,6 +875,20 @@ struct MtpLoaded {
     std::map<std::string, std::string> tensor_types;          // blk name -> type name
 };
 
+// The trunk's geometry with the MTP block a second file (load_mtp) fills appended: DSA + MoE, the index the
+// block takes after the trunk - the geometry the two-file Model and its describe() walk.
+inline Geometry with_mtp_block(const Geometry& trunk) {
+    Geometry g = trunk;
+    Block mb;
+    mb.index = (int) trunk.blocks.size();
+    mb.mixer = 'd';
+    mb.ffn = 'm';
+    mb.mtp = true;
+    g.blocks.push_back(mb);
+    g.has_mtp = true;
+    return g;
+}
+
 inline MtpLoaded load_mtp(const std::string& path, const Geometry& trunk) {
     MtpLoaded M;
     M.file = std::make_unique<maya::GgufFile>(path);
@@ -882,19 +896,11 @@ inline MtpLoaded load_mtp(const std::string& path, const Geometry& trunk) {
     if (const auto* sc = f.get("split.count"); sc && sc->u > 1)
         throw std::runtime_error("a split GGUF of " + std::to_string(sc->u) + " shards: N0.2 reads a single shard");
     // the expected tensors: the trunk's geometry with the block the second file fills appended
-    Geometry mg = trunk;
-    mg.blocks.clear();
-    Block mb;
-    mb.index = (int) trunk.blocks.size();
-    mb.mixer = 'd';
-    mb.ffn = 'm';
-    mb.mtp = true;
-    mg.blocks.push_back(mb);
-    mg.has_mtp = true;
-    const std::string pre = "blk." + std::to_string(mb.index) + ".";
-    std::map<std::string, std::vector<int64_t>> want;   // kind -> shape (GGUF order)
+    const Geometry mg = with_mtp_block(trunk);
+    const std::string pre = "blk." + std::to_string(mg.blocks.back().index) + ".";
+    std::map<std::string, std::vector<int64_t>> want;   // kind -> shape (GGUF order); the MTP block's alone
     for (const Spec& s : specs(mg))
-        if (s.block >= 0) want[s.kind] = s.shape;
+        if (s.block >= 0 && mg.blocks[(size_t) s.block].mtp) want[s.kind] = s.shape;
     auto kind_of = [](const std::string& name) -> std::string {
         for (const auto& e : orig_table())
             if (name == e.orig) return e.kind;
