@@ -290,7 +290,8 @@ __global__ void glm_decode_tc_kernel(const GlmKvView* views, const float* q, flo
         __syncwarp();
     }
 
-    // the partials: O / l per row, m and l beside it
+    // the partials: the unnormalised O per row, m and l beside it (the merge's (m, l, o) triple - the warp
+    // path's form; the merge divides by the combined l)
 #if defined(MAYA_USE_HIP)
     for (int64_t t = 0; t < ntile; ++t)
         for (int i = 0; i < 8; ++i)
@@ -304,8 +305,7 @@ __global__ void glm_decode_tc_kernel(const GlmKvView* views, const float* q, flo
         float* pr = part + lane * (2 + hd);
         pr[0] = m_r;
         pr[1] = l_r;
-        const float inv = l_r > 0.0f ? 1.0f / l_r : 0.0f;
-        for (int64_t d = 0; d < hd; ++d) pr[2 + d] = sO[lane * glm_decode_detail::kTileStride + d] * inv;
+        for (int64_t d = 0; d < hd; ++d) pr[2 + d] = sO[lane * glm_decode_detail::kTileStride + d];
     }
 #else
     (void) views; (void) q; (void) partials; (void) n_heads; (void) n_kv; (void) hd; (void) gqa;
