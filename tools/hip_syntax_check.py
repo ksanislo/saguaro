@@ -2,8 +2,9 @@
 """tools/hip_syntax_check.py - every HIP source of the AMD build through ROCm's clang with -fsyntax-only (host and device
 passes, no GPU, no link): a HIP build break shows on a PC without an AMD GPU too, if it has ROCm's compiler and headers.
 check_hip_compat.py's scans miss what only a compiler sees (a member a HIP stub lacks, an asm constraint, a missing
-overload); this sees those.  The flags mirror CMakeLists.txt's HIP targets (saguaro-glm / -ds4 / -mm3 / -hy4 / -ik2)
-and engines/qfn's HIP targets (strata_core / -kernels / -engine / -prefill / -mmq, SAGUARO_ENABLE_HIP through
+overload); this sees those.  The flags mirror CMakeLists.txt's HIP targets (saguaro-glm / -ds4 / -mm3 / -hy4 / -ik2),
+models/nemochonk's HIP libraries (nemochonk_kernels / -moe / -mtp, models/nemochonk/CMakeLists.txt) and engines/qfn's
+HIP targets (strata_core / -kernels / -engine / -prefill / -mmq, SAGUARO_ENABLE_HIP through
 engines/qfn/cmake/hip_backend.cmake); the file list covers the src/ + models/ trees and engines/qfn's, the two
 counts printed separately, and the CUDA-only engines/qfn files are listed in QFN_CUDA_ONLY with the guard that
 excludes them.
@@ -101,9 +102,20 @@ def variants(rel: str) -> list:
     # its own headers first, then hy4's, ds4's, mm3's and the GLM kernel dir (ling compiles hy4's and the glmd
     # kernels too, so those shared files are checked with this config as well as their home target's)
     LING = MIN_FORMS + ["-DMAYA_LING_SWIGLU"] + inc("src/ling", "src/hy4", "src/ds4", "src/mm3", "src/kernels/cuda")
-    if rel.startswith("models/nemochonk/"):   # (the family's library target: models/ on the path, the GPU half on)
+    # models/nemochonk's three GPU libraries (models/nemochonk/CMakeLists.txt): nemochonk_kernels'
+    # NEMOCHONK_KERNELS_GPU_SRC take the models/ include + NEMOCHONK_BACKEND_HIP (PUBLIC on the HIP build);
+    # nemochonk_moe's moe_gpu.cu takes models/ + third_party/ggml (the ggml block layouts; third_party/ggml
+    # rides the base command's -I already) and NEMOCHONK_MOE_GPU (PUBLIC); nemochonk_mtp links both, so its
+    # mtp.cu carries both defines over both include dirs.  maya_hip_runtime's interface (MAYA_USE_HIP,
+    # MAYA_HAS_WMMA, MAYA_HIP_ARCHS, the hip_compat include dir, the cuda_runtime.h force-include,
+    # -munsafe-fp-atomics) the base command already carries.
+    if rel == "models/nemochonk/moe/moe_gpu.cu":
         return [["-DNEMOCHONK_MOE_GPU=1"] + inc("models")]
-    if rel.startswith("models/"):   # (the model families' kernels, e.g. models/nemochonk's nemochonk_kernels: -I models)
+    if rel == "models/nemochonk/mtp/mtp.cu":
+        return [["-DNEMOCHONK_BACKEND_HIP=1", "-DNEMOCHONK_MOE_GPU=1"] + inc("models")]
+    if rel.startswith("models/nemochonk/kernels/"):   # (the family's kernels library: the backend define is PUBLIC)
+        return [["-DNEMOCHONK_BACKEND_HIP=1"] + inc("models")]
+    if rel.startswith("models/"):   # (the model families' kernels, e.g. glimmer's: -I models per its CMakeLists)
         return [inc("models")]
     if rel.startswith("engines/qfn/"):
         # the engine's per-file flags (the target's own live in qfn_command()); the KGEO files compile twice, as
