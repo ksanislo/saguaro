@@ -121,10 +121,11 @@ void attn_f32(const float* q, const float* K, const float* V, const int* picks, 
 struct MoeLayer {
     moe::Layer L;
     moe::MoeResult R;
+    std::vector<float> slots;   // (T, k, latent): the split run's
 };
 void MoeLayerDeleter::operator()(MoeLayer* p) const { delete p; }
 
-MoeLayerPtr moe_make(const moe::Layer& host, size_t max_T) {
+MoeLayerPtr moe_make(const moe::Layer& host, size_t max_T, bool) {
     (void) max_T;
     MoeLayerPtr p(new MoeLayer);
     p->L = host;
@@ -138,5 +139,75 @@ void moe_run(MoeLayer& L, const float* x, const float* routed, size_t T, float* 
 }
 
 size_t moe_device_bytes(const MoeLayer&) { return 0; }
+
+const moe::Layer& moe_layer(const MoeLayer& L) { return L.L; }
+
+// moe_forward's lines, split at the experts (the same operations in the same order: the bits are its bits)
+void moe_front(MoeLayer& M, const float* routed, size_t T, int32_t* ids_h, float* latent_h) {
+    const moe::Layer& L = M.L;
+    const moe::LayerParams& p = L.p;
+    moe::MoeResult& R = M.R;
+    const size_t ne = p.experts, k = p.top_k, dim = p.dim, lat = p.latent;
+    R.logits.assign(T * ne, 0);
+    R.probs.assign(T * ne, 0);
+    R.sel.assign(T * ne, 0);
+    R.ids.assign(T * k, 0);
+    R.weights.assign(T * k, 0);
+    R.latent.assign(T * lat, 0);
+    moe::dense_mm(L.t_gate, L.gate, dim, ne, routed, R.logits.data(), T);
+    for (size_t i = 0; i < T * ne; ++i) R.probs[i] = moe::sigmoid_f32(R.logits[i]);
+    for (size_t t = 0; t < T; ++t) {
+        for (size_t e = 0; e < ne; ++e)
+            R.sel[t * ne + e] = (p.bias_in_score_space ? R.probs[t * ne + e] : R.logits[t * ne + e]) + L.bias[e];
+        moe::topk_row(R.sel.data() + t * ne, ne, k, R.ids.data() + t * k);
+        moe::route_weights(R.probs.data() + t * ne, R.ids.data() + t * k, R.weights.data() + t * k, k,
+                           p.routed_scale, p.renorm);
+    }
+    moe::dense_mm(L.t_lat_down, L.lat_down, dim, lat, routed, R.latent.data(), T);
+    M.slots.assign(T * k * lat, 0.0f);
+    std::memcpy(ids_h, R.ids.data(), T * k * 4);
+    std::memcpy(latent_h, R.latent.data(), T * lat * 4);
+}
+
+void moe_put_slots(MoeLayer& M, size_t T, const float* slots_h) {
+    std::memcpy(M.slots.data(), slots_h, T * M.L.p.top_k * M.L.p.latent * 4);
+}
+
+void moe_experts(MoeLayer& M, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab) {
+    const moe::Layer& L = M.L;
+    const size_t ne = L.p.experts, k = L.p.top_k, lat = L.p.latent, fexp = L.p.ffn;
+    std::vector<float> a(fexp);
+    for (size_t e = 0; e < ne; ++e) {
+        const uint8_t* up_e = up_tab ? up_tab[e] : L.up + moe::row_bytes(L.t_up, fexp * lat) * e;
+        const uint8_t* dn_e = down_tab ? down_tab[e] : L.down + moe::row_bytes(L.t_down, lat * fexp) * e;
+        if (!up_e || !dn_e) continue;
+        for (size_t t = 0; t < T; ++t)
+            for (size_t j = 0; j < k; ++j) {
+                if (M.R.ids[t * k + j] != (int32_t) e) continue;
+                moe::expert_up(L.t_up, up_e, lat, fexp, M.R.latent.data() + t * lat, a.data(), L.p.clamp);
+                moe::expert_down(L.t_down, dn_e, fexp, lat, a.data(), M.slots.data() + (t * k + j) * lat);
+            }
+    }
+}
+
+void moe_back(MoeLayer& M, const float* x, size_t T, float* y) {
+    const moe::Layer& L = M.L;
+    const moe::LayerParams& p = L.p;
+    moe::MoeResult& R = M.R;
+    const size_t k = p.top_k, dim = p.dim, lat = p.latent, fexp = p.ffn;
+    R.acc.assign(T * lat, 0);
+    R.routed.assign(T * lat, 0);
+    for (size_t t = 0; t < T; ++t)   // moe_forward's expert order is the picks' order (ascending ids)
+        for (size_t j = 0; j < k; ++j)
+            for (size_t i = 0; i < lat; ++i) R.acc[t * lat + i] += M.slots[(t * k + j) * lat + i] * R.weights[t * k + j];
+    for (size_t t = 0; t < T; ++t)
+        moe::rms_norm(R.acc.data() + t * lat, R.routed.data() + t * lat, L.routed_norm, lat, p.eps);
+    std::vector<float> si(T * fexp), sh(T * dim), ly(T * dim);
+    moe::dense_mm(L.t_sh_up, L.sh_up, dim, fexp, x, si.data(), T);
+    moe::relu2_clamp(si.data(), si.data(), T * fexp, p.clamp);
+    moe::dense_mm(L.t_sh_down, L.sh_down, fexp, dim, si.data(), sh.data(), T);
+    moe::dense_mm(L.t_lat_up, L.lat_up, lat, dim, R.routed.data(), ly.data(), T);
+    for (size_t i = 0; i < T * dim; ++i) y[i] = sh[i] + ly[i];
+}
 
 }  // namespace nemochonk::model::ops

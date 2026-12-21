@@ -33,6 +33,7 @@
 #include "nemochonk/loader/gguf_loader.hpp"
 #include "nemochonk/model/nc_dev.hpp"
 #include "nemochonk/model/nc_comm.hpp"
+#include "nemochonk/model/nc_experts.hpp"
 #include "nemochonk/model/nc_ops.hpp"
 #include "nemochonk/model/nc_place.hpp"
 #include "nemochonk/model/nc_scratch.hpp"
@@ -64,6 +65,9 @@ struct NcOptions {
     bool windows = true;       // steps wider than one token keep the verify window (gdp_window.* parts)
     int64_t max_context = 0;   // the context the indexer's score tile is planned for (0: cfg.max_context, else trained)
     bool seq_conv = true;      // a read's GDP conv in one launch over the chunk (N1.2's fusion), else token steps
+    bool residency = false;    // N1.3: the trunk's routed experts through nc_experts (VRAM cache / RAM / file + lane)
+    ResidencyOpts res;
+    bool overlap = true;       // the lane's experts beside the mixer (the shortcut read routes before it)
 };
 
 // Each state part's card under a placement (nc_place.hpp): a block's parts on its block's card, the MTP head's
@@ -121,6 +125,9 @@ public:
     const NcCosts& costs() const { return costs_; }
     // the hand-offs' bytes so far (the layer split's traffic)
     size_t handoff_bytes() const;
+    // N1.3's residency (null without NcOptions::residency); refill() at a quiet point (the runtime's step end)
+    NcExperts* experts() { return experts_.get(); }
+    int refill_experts() { return experts_ ? experts_->refill() : 0; }
     // the seams of a pass, named as the goldens name them (attn_norm-<b>, mixer_out-<b>, ffn_out-<b>, l_out-<b>,
     // result_norm): the debugging entry G2's bisection uses; pointers are the backend's, n floats
     using Tap = std::function<void(const std::string& name, const float* p, size_t n)>;
@@ -144,6 +151,9 @@ private:
                      float* mtp_logits);
     void mtp_block(const float* emb, const float* hin, const std::vector<Row>& rows, int M, float* mh);
     void embed(const int32_t* tokens, int64_t n, float* out);
+    struct MoeJob;   // nc_model.cpp: one MoE block's split run (residency)
+    void moe_start(int blk, const float* sh, int T, MoeJob& j);
+    void moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j);
     float* f(int slot, size_t n);
     void* raw(int slot, size_t bytes);
     void to_stage(int s);       // the pass's current stage (its card and its scratch)
@@ -171,6 +181,7 @@ private:
     std::vector<StageRt> stages_;
     std::vector<std::unique_ptr<NcHandoff>> handoffs_;
     int cur_ = 0;
+    std::unique_ptr<NcExperts> experts_;
     std::vector<int32_t> host_tokens_;
     bool bound_ = false;
     bool mtp_on_ = false;

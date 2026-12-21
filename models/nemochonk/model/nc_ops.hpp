@@ -68,10 +68,23 @@ struct MoeLayerDeleter {
 };
 using MoeLayerPtr = std::unique_ptr<MoeLayer, MoeLayerDeleter>;
 // `host` points at the GGUF's host rows; the GPU build uploads them once (the plan's buffers for max_T rows)
-MoeLayerPtr moe_make(const moe::Layer& host, size_t max_T);
+// experts_on_card false (N1.3's residency): no expert buffers - moe_experts reads the residency's tables
+MoeLayerPtr moe_make(const moe::Layer& host, size_t max_T, bool experts_on_card = true);
 // y (T, dim) = the layer on x (the FFN read) and routed (the shortcut read); T <= max_T
 void moe_run(MoeLayer& L, const float* x, const float* routed, size_t T, float* y);
 // the experts' and the layer's own device bytes (0 on the CPU build: the weights are read in place)
 size_t moe_device_bytes(const MoeLayer& L);
+
+// ---- the same layer in parts (N1.3: the residency's lane and the shortcut overlap - moe_run is front, experts
+// with the layer's own rows, back).  front: the router and the latent down on the shortcut read, the picks
+// (T, k) and the latent (T, latent) to host.  put_slots: the lane's slots (host, (T, k, latent)) into the slot
+// buffer - before experts, which overwrite the rows of the experts their tables hold.  experts: the grouped
+// experts whose table entries are set (device pointer arrays, n entries; null = the lane's).  back: the
+// weighted slots in pick order, the routed norm, the shared expert on x, latent up + add into y.
+void moe_front(MoeLayer& L, const float* routed, size_t T, int32_t* ids_h, float* latent_h);
+void moe_put_slots(MoeLayer& L, size_t T, const float* slots_h);
+void moe_experts(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab);
+void moe_back(MoeLayer& L, const float* x, size_t T, float* y);
+const moe::Layer& moe_layer(const MoeLayer& L);
 
 }  // namespace nemochonk::model::ops

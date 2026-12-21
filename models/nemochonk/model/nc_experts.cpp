@@ -1,0 +1,426 @@
+// models/nemochonk/model/nc_experts.cpp - N1.3's expert residency (nc_experts.hpp).
+#include "nemochonk/model/nc_experts.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace nemochonk::model {
+
+namespace mem = saguaro::mem;
+
+namespace {
+constexpr int kChunk = 32;   // slots an allocation (give-way returns whole chunks)
+
+bool pread_all(int fd, uint8_t* dst, size_t n, uint64_t off) {   // QFN's pread_full
+    while (n) {
+        const ssize_t r = ::pread(fd, dst, n, (off_t) off);
+        if (r <= 0) return false;
+        dst += r, n -= (size_t) r, off += (uint64_t) r;
+    }
+    return true;
+}
+}  // namespace
+
+struct NcExperts::Pool {
+    int dev = 0;
+    size_t slot_bytes = 0;
+    std::vector<dev::Buf> chunks;
+    std::vector<std::pair<int, int>> owner;   // slot -> (layer, expert), (-1, -1) free
+    std::vector<int> free;
+    char* at(int s) const { return chunks[(size_t) s / kChunk].as<char>() + (size_t) (s % kChunk) * slot_bytes; }
+};
+
+struct NcExperts::Gw {
+    struct Ram final : mem::Evictable {
+        NcExperts* x;
+        explicit Ram(NcExperts* p) : x(p) {}
+        mem::Owner owner() const override { return mem::Owner::experts; }
+        mem::GiveRank rank() const override { return 5; }   // expert_ram_tier, coldest first
+        size_t releasable(mem::Where w, int) const override { return w == mem::Where::host_pageable ? x->ram_bytes() : 0; }
+        double cost_per_byte() const override { return 1.0; }
+        size_t release(mem::Where w, int, size_t want, mem::QuietPoint) override {
+            return w == mem::Where::host_pageable ? x->give_ram(want) : 0;
+        }
+    };
+    struct Vram final : mem::Evictable {
+        NcExperts* x;
+        explicit Vram(NcExperts* p) : x(p) {}
+        mem::Owner owner() const override { return mem::Owner::experts; }
+        mem::GiveRank rank() const override { return 7; }   // expert_vram_cache, coldest first
+        size_t releasable(mem::Where w, int dev) const override {
+            return w == mem::Where::device ? x->vram_bytes(dev) : 0;
+        }
+        double cost_per_byte() const override { return 1.0; }
+        size_t release(mem::Where w, int dev, size_t want, mem::QuietPoint) override {
+            return w == mem::Where::device ? x->give_vram(dev, want) : 0;
+        }
+    };
+    Ram ram;
+    Vram vram;
+    explicit Gw(NcExperts* p) : ram(p), vram(p) {}
+};
+
+NcExperts::NcExperts() : gw_(std::make_unique<Gw>(this)) {}
+NcExperts::~NcExperts() {
+    if (fd_ >= 0) ::close(fd_);
+}
+
+std::vector<mem::Evictable*> NcExperts::evictables() { return {&gw_->ram, &gw_->vram}; }
+
+int NcExperts::add_layer(const Layer& L) {
+    L_.push_back(L);
+    return (int) L_.size() - 1;
+}
+
+NcExperts::Pool& NcExperts::pool(int dev) {
+    for (auto& p : pools_)
+        if (p->dev == dev) return *p;
+    throw std::runtime_error("nemochonk experts: no cache on card " + std::to_string(dev));
+}
+
+const uint8_t* const* NcExperts::up_tab(int li) const { return tab_d_[(size_t) li].as<const uint8_t* const>(); }
+const uint8_t* const* NcExperts::down_tab(int li) const {
+    return tab_d_[(size_t) li].as<const uint8_t* const>() + L_[(size_t) li].n;
+}
+
+void NcExperts::publish(int li) {
+    const Layer& L = L_[(size_t) li];
+    std::vector<const uint8_t*>& h = tab_h_[(size_t) li];
+    h.assign(2 * L.n, nullptr);
+    if (!slot_of_[(size_t) li].empty()) {
+        Pool& P = pool(L.dev);
+        for (size_t e = 0; e < L.n; ++e) {
+            const int s = slot_of_[(size_t) li][e];
+            if (s < 0) continue;
+            h[e] = reinterpret_cast<const uint8_t*>(P.at(s));
+            h[L.n + e] = h[e] + L.up_e;
+        }
+    }
+    dev::OnDevice on(L.dev);
+    if (tab_d_[(size_t) li].size() < h.size() * sizeof(void*)) tab_d_[(size_t) li] = dev::Buf(h.size() * sizeof(void*));
+    dev::h2d(tab_d_[(size_t) li].get(), h.data(), h.size() * sizeof(void*));
+    dirty_[(size_t) li] = 0;
+}
+
+void NcExperts::put(int li, int e, int s) {
+    const Layer& L = L_[(size_t) li];
+    Pool& P = pool(L.dev);
+    const auto& r = ram_[(size_t) li][(size_t) e];
+    const uint8_t* up = r.empty() ? L.map_up + (size_t) e * L.up_e : r.data();
+    const uint8_t* dn = r.empty() ? L.map_down + (size_t) e * L.down_e : r.data() + L.up_e;
+    dev::OnDevice on(L.dev);
+    dev::h2d(P.at(s), up, L.up_e);
+    dev::h2d(P.at(s) + L.up_e, dn, L.down_e);
+    P.owner[(size_t) s] = {li, e};
+    slot_of_[(size_t) li][(size_t) e] = s;
+    dirty_[(size_t) li] = 1;
+}
+
+void NcExperts::evict(int li, int e) {
+    const int s = slot_of_[(size_t) li][(size_t) e];
+    if (s < 0) return;
+    Pool& P = pool(L_[(size_t) li].dev);
+    P.owner[(size_t) s] = {-1, -1};
+    P.free.push_back(s);
+    slot_of_[(size_t) li][(size_t) e] = -1;
+    dirty_[(size_t) li] = 1;
+    ++st_.evictions;
+}
+
+void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
+    o_ = o;
+    path_ = path;
+    const size_t nl = L_.size();
+    slot_of_.assign(nl, {});
+    ram_.assign(nl, {});
+    use_.assign(nl, {});
+    tab_h_.assign(nl, {});
+    tab_d_.clear();
+    tab_d_.resize(nl);
+    dirty_.assign(nl, 1);
+    for (size_t li = 0; li < nl; ++li) {
+        slot_of_[li].assign(L_[li].n, -1);
+        ram_[li].resize(L_[li].n);
+        use_[li].assign(L_[li].n, 0.0);
+    }
+    if (!o.profile.empty()) load_profile(o.profile);
+    // the cards' pools
+    pools_.clear();
+    std::vector<int> devs;
+    for (const Layer& L : L_)
+        if (std::find(devs.begin(), devs.end(), L.dev) == devs.end()) devs.push_back(L.dev);
+    all_resident_ = true;
+    for (int d : devs) {
+        auto P = std::make_unique<Pool>();
+        P->dev = d;
+        int64_t total = 0;
+        for (const Layer& L : L_)
+            if (L.dev == d) {
+                P->slot_bytes = std::max(P->slot_bytes, L.up_e + L.down_e);
+                total += (int64_t) L.n;
+            }
+        P->slot_bytes = (P->slot_bytes + 255) & ~(size_t) 255;
+        const int64_t cap = o.vram_experts < 0 ? total : std::min<int64_t>(o.vram_experts, total);
+        if (cap < total) all_resident_ = false;
+        dev::OnDevice on(d);
+        for (int64_t s = 0; s < cap; s += kChunk) P->chunks.emplace_back(P->slot_bytes * (size_t) kChunk);
+        P->owner.assign(P->chunks.size() * kChunk, {-1, -1});
+        for (int64_t s = (int64_t) P->owner.size() - 1; s >= 0; --s)
+            if (s >= cap) P->owner[(size_t) s] = {-2, -2};   // past the cap: not a slot
+            else P->free.push_back((int) s);
+        pools_.push_back(std::move(P));
+    }
+    // the first fill: hottest first; with no profile one expert of every block in turn (expert order)
+    struct C {
+        double h;
+        int e, li;
+    };
+    auto order = [&](std::vector<C>& v) {
+        std::sort(v.begin(), v.end(), [](const C& a, const C& b) {
+            if (a.h != b.h) return a.h > b.h;
+            if (a.e != b.e) return a.e < b.e;
+            return a.li < b.li;
+        });
+    };
+    for (auto& P : pools_) {
+        std::vector<C> v;
+        for (size_t li = 0; li < nl; ++li)
+            if (L_[li].dev == P->dev)
+                for (size_t e = 0; e < L_[li].n; ++e) v.push_back({use_[li][e], (int) e, (int) li});
+        order(v);
+        for (const C& c : v) {
+            if (P->free.empty()) break;
+            const int s = P->free.back();
+            P->free.pop_back();
+            put(c.li, c.e, s);
+        }
+    }
+    // the RAM tier: the hottest of the rest
+    std::vector<C> rest;
+    for (size_t li = 0; li < nl; ++li)
+        for (size_t e = 0; e < L_[li].n; ++e)
+            if (slot_of_[li][e] < 0) rest.push_back({use_[li][e], (int) e, (int) li});
+    order(rest);
+    const size_t keep = o.ram_experts < 0 ? rest.size() : std::min<size_t>((size_t) o.ram_experts, rest.size());
+    for (size_t i = 0; i < keep; ++i) {
+        const Layer& L = L_[(size_t) rest[i].li];
+        auto& r = ram_[(size_t) rest[i].li][(size_t) rest[i].e];
+        r.resize(L.up_e + L.down_e);
+        std::memcpy(r.data(), L.map_up + (size_t) rest[i].e * L.up_e, L.up_e);
+        std::memcpy(r.data() + L.up_e, L.map_down + (size_t) rest[i].e * L.down_e, L.down_e);
+    }
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = path.empty() ? -1 : ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    for (size_t li = 0; li < nl; ++li) publish((int) li);
+}
+
+void NcExperts::host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down) {
+    const Layer& L = L_[(size_t) li];
+    std::lock_guard<std::mutex> g(mu_);
+    const auto& r = ram_[(size_t) li][(size_t) e];
+    if (!r.empty()) {
+        *up = r.data();
+        *down = r.data() + L.up_e;
+        ++st_.lane_ram;
+        return;
+    }
+    ++st_.lane_file;
+    stage.resize(L.up_e + L.down_e);
+    if (fd_ >= 0 && pread_all(fd_, stage.data(), L.up_e, L.off_up + (uint64_t) e * L.up_e) &&
+        pread_all(fd_, stage.data() + L.up_e, L.down_e, L.off_down + (uint64_t) e * L.down_e)) {
+        *up = stage.data();
+        *down = stage.data() + L.up_e;
+        return;
+    }
+    std::memcpy(stage.data(), L.map_up + (size_t) e * L.up_e, L.up_e);   // no fd: the mapping (same bytes)
+    std::memcpy(stage.data() + L.up_e, L.map_down + (size_t) e * L.down_e, L.down_e);
+    *up = stage.data();
+    *down = stage.data() + L.up_e;
+}
+
+void NcExperts::note_use(int li, const int32_t* ids, size_t n) {
+    std::lock_guard<std::mutex> g(mu_);
+    auto& u = use_[(size_t) li];
+    for (size_t i = 0; i < n; ++i) {
+        if (ids[i] < 0 || (size_t) ids[i] >= u.size()) continue;
+        u[(size_t) ids[i]] += 1.0;
+        if (slot_of_[(size_t) li][(size_t) ids[i]] >= 0) ++st_.vram_hits;
+    }
+}
+
+int NcExperts::refill() {
+    std::lock_guard<std::mutex> g(mu_);
+    int swaps = 0;
+    for (auto& P : pools_) {
+        struct C {
+            double h;
+            int li, e;
+        };
+        std::vector<C> miss, res;
+        for (size_t li = 0; li < L_.size(); ++li) {
+            if (L_[li].dev != P->dev) continue;
+            for (size_t e = 0; e < L_[li].n; ++e) {
+                const double h = use_[li][e];
+                if (slot_of_[li][e] >= 0) res.push_back({h, (int) li, (int) e});
+                else if (h > 0) miss.push_back({h, (int) li, (int) e});
+            }
+        }
+        std::sort(miss.begin(), miss.end(), [](const C& a, const C& b) { return a.h > b.h; });
+        std::sort(res.begin(), res.end(), [](const C& a, const C& b) { return a.h < b.h; });
+        size_t ri = 0;
+        for (const C& m : miss) {
+            if (swaps >= o_.refill_swaps) break;
+            if (P->free.empty()) {
+                if (ri >= res.size() || res[ri].h >= m.h) break;   // the coldest resident is not colder
+                evict(res[ri].li, res[ri].e);
+                ++ri;
+            }
+            const int s = P->free.back();
+            P->free.pop_back();
+            put(m.li, m.e, s);
+            ++st_.refills;
+            ++swaps;
+        }
+    }
+    for (size_t li = 0; li < L_.size(); ++li)
+        if (dirty_[li]) publish((int) li);
+    return swaps;
+}
+
+size_t NcExperts::vram_bytes(int dev) const {
+    for (const auto& P : pools_)
+        if (P->dev == dev) {
+            size_t n = 0;
+            for (const auto& c : P->chunks) n += c.size();
+            return n;
+        }
+    return 0;
+}
+
+size_t NcExperts::ram_bytes() const {
+    size_t n = 0;
+    for (const auto& l : ram_)
+        for (const auto& r : l) n += r.size();
+    return n;
+}
+
+size_t NcExperts::give_vram(int dev, size_t want) {
+    std::lock_guard<std::mutex> g(mu_);
+    size_t got = 0;
+    for (auto& P : pools_) {
+        if (P->dev != dev) continue;
+        while (got < want && !P->chunks.empty()) {
+            // the coldest chunk: the least summed heat over its experts
+            size_t best = 0;
+            double bh = 1e300;
+            for (size_t c = 0; c < P->chunks.size(); ++c) {
+                if (!P->chunks[c].get()) continue;
+                double h = 0;
+                for (int s = 0; s < kChunk; ++s) {
+                    const auto& ow = P->owner[c * kChunk + (size_t) s];
+                    if (ow.first >= 0) h += use_[(size_t) ow.first][(size_t) ow.second];
+                }
+                if (h < bh) bh = h, best = c;
+            }
+            if (bh == 1e300) break;
+            for (int s = 0; s < kChunk; ++s) {
+                const int slot = (int) (best * kChunk + (size_t) s);
+                auto ow = P->owner[(size_t) slot];
+                if (ow.first >= 0) evict(ow.first, ow.second);
+                P->owner[(size_t) slot] = {-2, -2};
+            }
+            P->free.erase(std::remove_if(P->free.begin(), P->free.end(),
+                                         [&](int s) { return (size_t) s / kChunk == best; }),
+                          P->free.end());
+            P->chunks[best] = dev::Buf();
+            got += P->slot_bytes * kChunk;
+        }
+        // the freed chunks stay as empty entries (slot numbers keep their chunk)
+        size_t live = 0;
+        for (const auto& c : P->chunks) live += c.get() ? 1 : 0;
+        if (live == 0) P->chunks.clear(), P->owner.clear(), P->free.clear();
+    }
+    st_.gave_vram += got;
+    all_resident_ = false;
+    for (size_t li = 0; li < L_.size(); ++li)
+        if (dirty_[li]) publish((int) li);
+    return got;
+}
+
+size_t NcExperts::give_ram(size_t want) {
+    std::lock_guard<std::mutex> g(mu_);
+    struct C {
+        double h;
+        int li, e;
+    };
+    std::vector<C> v;
+    for (size_t li = 0; li < L_.size(); ++li)
+        for (size_t e = 0; e < L_[li].n; ++e)
+            if (!ram_[li][e].empty()) v.push_back({use_[li][e], (int) li, (int) e});
+    std::sort(v.begin(), v.end(), [](const C& a, const C& b) { return a.h < b.h; });
+    size_t got = 0;
+    for (const C& c : v) {
+        if (got >= want) break;
+        auto& r = ram_[(size_t) c.li][(size_t) c.e];
+        got += r.size();
+        std::vector<uint8_t>().swap(r);
+    }
+    st_.gave_ram += got;
+    return got;
+}
+
+int64_t NcExperts::resident(int dev) const {
+    int64_t n = 0;
+    for (size_t li = 0; li < L_.size(); ++li)
+        if (L_[li].dev == dev)
+            for (int s : slot_of_[li]) n += s >= 0;
+    return n;
+}
+
+int64_t NcExperts::in_ram() const {
+    int64_t n = 0;
+    for (const auto& l : ram_)
+        for (const auto& r : l) n += !r.empty();
+    return n;
+}
+
+bool NcExperts::save_profile(const std::string& path) const {
+    std::ofstream f(path);
+    if (!f) return false;
+    f << "nemochonk-expert-profile 1\n";
+    for (size_t li = 0; li < L_.size(); ++li)
+        for (size_t e = 0; e < L_[li].n; ++e)
+            if (use_[li][e] > 0) f << L_[li].block << ' ' << e << ' ' << use_[li][e] << '\n';
+    return (bool) f;
+}
+
+bool NcExperts::load_profile(const std::string& path) {
+    std::ifstream f(path);
+    std::string head;
+    if (!f || !std::getline(f, head) || head != "nemochonk-expert-profile 1") return false;
+    int b;
+    size_t e;
+    double c;
+    while (f >> b >> e >> c)
+        for (size_t li = 0; li < L_.size(); ++li)
+            if (L_[li].block == b && e < L_[li].n) use_[li][e] = c;
+    return true;
+}
+
+std::string NcExperts::summary() const {
+    std::ostringstream s;
+    for (const auto& P : pools_)
+        s << "card " << P->dev << ": " << resident(P->dev) << " experts in VRAM (" << (vram_bytes(P->dev) >> 20)
+          << " MiB); ";
+    s << in_ram() << " in the RAM tier (" << (ram_bytes() >> 20) << " MiB), the rest the file tier";
+    return s.str();
+}
+
+}  // namespace nemochonk::model

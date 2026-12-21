@@ -11,6 +11,7 @@
 #include "nemochonk/ref/fixture.hpp"
 
 #include "gpu_fake.hpp"
+#include "saguaro/mem/evictable.hpp"
 
 #include <cstdio>
 #include <string>
@@ -243,6 +244,97 @@ int main() {
             CHECK(m.bind(in).ok && m.placement().n() == 3, "bind from exec's plan: %d stages", m.placement().n());
             const Out r = script(m, tok, "exec plan");
             CHECK(same(r, ref), "exec's plan: the single-card logits");
+        }
+
+        // ---- N1.3: the residency - every tier mix gives the single-card all-VRAM logits bit for bit
+        {
+            auto res_run = [&](ResidencyOpts ro, const NcPlacement* pl, bool overlap, const char* tag,
+                               NcModel** keep = nullptr) {
+                NcOptions o;
+                o.residency = true;
+                o.res = ro;
+                o.overlap = overlap;
+                auto* m = new NcModel(cfg, o, pl);
+                const sm::Status st = m->bind({});
+                CHECK(st.ok, "%s: bind: %s", tag, st.message.c_str());
+                const Out r = script(*m, tok, tag);
+                CHECK(same(r, ref), "%s: the all-VRAM logits bit for bit", tag);
+                std::printf("%s: %s; hits %llu, lane RAM %llu, lane file %llu\n", tag, m->experts()->summary().c_str(),
+                            (unsigned long long) m->experts()->stats().vram_hits,
+                            (unsigned long long) m->experts()->stats().lane_ram,
+                            (unsigned long long) m->experts()->stats().lane_file);
+                if (keep) *keep = m;
+                else delete m;
+            };
+            ResidencyOpts all;
+            res_run(all, nullptr, true, "residency all in VRAM");
+            ResidencyOpts few;
+            few.vram_experts = 8;
+            NcModel* m = nullptr;
+            res_run(few, nullptr, true, "8 VRAM experts + RAM tier", &m);
+            CHECK(m->experts()->stats().lane_ram > 0 && m->experts()->stats().lane_file == 0, "the RAM tier ran the misses");
+            CHECK(m->experts()->resident(0) == 8 && m->experts()->in_ram() == 3 * 16 - 8, "8 resident, 40 in RAM");
+            // refill: the hottest misses in, the coldest out; the next run the same bits
+            const int sw = m->refill_experts();
+            CHECK(sw > 0 && m->experts()->resident(0) == 8, "refill swapped %d", sw);
+            CHECK(m->experts()->stats().evictions > 0, "refill evicted the coldest");
+            CHECK(same(script(*m, tok, "after refill"), ref), "after the refill: the same logits");
+            // the profile: saved, and a new bind's first fill takes the hottest
+            const std::string prof = std::string(NEMOCHONK_FIXTURE_DIR) + "/../nc-expert-profile.txt";
+            CHECK(m->experts()->save_profile(prof), "profile saved");
+            // give-way: rank 5 the RAM tier, rank 7 the VRAM cache (whole chunks), through the Evictables
+            const auto ev = m->experts()->evictables();
+            CHECK(ev.size() == 2 && ev[0]->rank() == 5 && ev[1]->rank() == 7 &&
+                      ev[0]->owner() == saguaro::mem::Owner::experts,
+                  "the give-way ranks");
+            const uint64_t before = used(0);
+            const size_t vb = ev[1]->releasable(saguaro::mem::Where::device, 0);
+            const size_t gv = ev[1]->release(saguaro::mem::Where::device, 0, 1, saguaro::mem::QuietPoint::decode_step_end);
+            CHECK(gv == vb && gv > 0 && used(0) + gv == before && m->experts()->resident(0) == 0,
+                  "VRAM cache given back: %zu B, card 0 %llu -> %llu", gv, (unsigned long long) before,
+                  (unsigned long long) used(0));
+            const size_t gr =
+                ev[0]->release(saguaro::mem::Where::host_pageable, -1, 1ull << 40, saguaro::mem::QuietPoint::decode_step_end);
+            CHECK(gr > 0 && m->experts()->in_ram() == 0, "RAM tier given back: %zu B", gr);
+            CHECK(same(script(*m, tok, "after give-way"), ref), "everything on the file tier + lane: the same logits");
+            CHECK(m->experts()->stats().lane_file > 0, "the file tier ran");
+            delete m;
+            ResidencyOpts pf = few;
+            pf.profile = prof;
+            res_run(pf, nullptr, true, "warm profile", &m);
+            {
+                NcModel* m0 = m;
+                // the profile's hottest expert of the first MoE layer is in VRAM
+                std::FILE* fp = std::fopen(prof.c_str(), "r");
+                char line[128];
+                int b = -1, e = -1, hb = -1, he = -1;
+                double c = 0, hc = -1;
+                if (fp && std::fgets(line, sizeof line, fp))
+                    while (std::fscanf(fp, "%d %d %lf", &b, &e, &c) == 3)
+                        if (c > hc) hc = c, hb = b, he = e;
+                if (fp) std::fclose(fp);
+                int li = -1;
+                for (size_t i = 0; i < m0->experts()->n_layers(); ++i)
+                    if (m0->experts()->layer((int) i).block == hb) li = (int) i;
+                CHECK(li >= 0 && m0->experts()->in_vram(li, he), "the hottest (block %d expert %d) warm in VRAM", hb, he);
+                delete m0;
+            }
+            ResidencyOpts file = few;
+            file.ram_experts = 0;
+            res_run(file, nullptr, false, "8 VRAM + file tier, no overlap", &m);
+            CHECK(m->experts()->stats().lane_file > 0 && m->experts()->in_ram() == 0, "the file tier ran the misses");
+            delete m;
+            // the layer split + the residency: each card its blocks' cache
+            NcPlacement p4;
+            CHECK(place(costs, row_plan(NcLayout::layer_split, {0, 1, 2, 3}), mangonel(), NcPlaceOpts{}, &p4).empty(),
+                  "4-card placement");
+            ResidencyOpts r4;
+            r4.vram_experts = 4;
+            res_run(r4, &p4, true, "4 cards x 4 VRAM experts", &m);
+            int cards = 0;
+            for (int d = 0; d < 4; ++d) cards += m->experts()->resident(d) > 0;
+            CHECK(cards >= 2, "the caches on their blocks' cards (%d cards)", cards);
+            delete m;
         }
 
         // ---- a step past the planned scratch is refused, never grown

@@ -83,7 +83,7 @@ endif()
 # N0 libraries, model/nc_state.cpp the state parts' layout and views, model/nc_dev.cpp the memory seat,
 # model/register.cpp the registry entry; the composite ops one implementation per build - model/nc_ops_cpu.cpp
 # (the parity tests' backend) or model/nc_ops_gpu.cu (CUDA / HIP single source).
-set(NEMOCHONK_MODEL_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/register.cpp)
+set(NEMOCHONK_MODEL_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/register.cpp)
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   list(APPEND NEMOCHONK_MODEL_SRC model/nc_ops_gpu.cu)
 else()
@@ -259,7 +259,7 @@ if(MAYA_BUILD_TESTS)
     # underneath), the Model's memory seat on the fake's per-card allocator: the CPU build only (a card build's
     # kernel libraries read real device memory)
     if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
-      set(NEMOCHONK_MODEL_FAKE_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_ops_cpu.cpp)
+      set(NEMOCHONK_MODEL_FAKE_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/nc_ops_cpu.cpp)
       add_executable(nemochonk_model_place_fake_test tests/model_place_fake_test.cpp ${NEMOCHONK_MODEL_FAKE_SRC})
       target_compile_definitions(nemochonk_model_place_fake_test PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
       target_include_directories(nemochonk_model_place_fake_test PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/fake/compat

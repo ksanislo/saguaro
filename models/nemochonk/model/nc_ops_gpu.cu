@@ -209,11 +209,17 @@ void MoeLayerDeleter::operator()(MoeLayer* p) const {
     delete p;
 }
 
-MoeLayerPtr moe_make(const moe::Layer& host, size_t max_T) {
+MoeLayerPtr moe_make(const moe::Layer& host_in, size_t max_T, bool experts_on_card) {
     MoeLayerPtr p(new MoeLayer);
+    moe::Layer host = host_in;
     p->L = host;
     p->max_T = max_T;
     p->P = moe::moe_plan(host, max_T);
+    if (!experts_on_card) {   // the residency's tables hold the experts (N1.3)
+        p->P.total -= p->P.w_up + p->P.w_down;
+        p->P.w_up = p->P.w_down = 0;
+        host.up = host.down = nullptr;
+    }
     moe::moe_buffers_alloc(p->B, p->P, nullptr);
     const std::vector<float> zx(max_T * host.p.dim, 0.0f);
     moe::moe_buffers_upload(p->B, host, zx.data(), zx.data(), p->P, nullptr);
@@ -231,5 +237,30 @@ void moe_run(MoeLayer& L, const float* x, const float* routed, size_t T, float* 
 }
 
 size_t moe_device_bytes(const MoeLayer& L) { return L.P.total; }
+
+const moe::Layer& moe_layer(const MoeLayer& L) { return L.L; }
+
+void moe_front(MoeLayer& L, const float* routed, size_t T, int32_t* ids_h, float* latent_h) {
+    if (T > L.max_T) throw std::runtime_error("nemochonk model: an MoE step past its planned rows");
+    dev::d2d(L.B.routed_in, routed, T * L.L.p.dim * sizeof(float));
+    moe::moe_gpu_front(L.B, L.L, T, nullptr);
+    dev::d2h(ids_h, L.B.ids, T * L.L.p.top_k * 4);
+    dev::d2h(latent_h, L.B.latent, T * L.L.p.latent * 4);
+}
+
+void moe_put_slots(MoeLayer& L, size_t T, const float* slots_h) {
+    dev::h2d(L.B.slots, slots_h, T * L.L.p.top_k * L.L.p.latent * 4);
+}
+
+void moe_experts(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab) {
+    moe::moe_gpu_experts(L.B, L.L, T, nullptr, up_tab, down_tab);
+}
+
+void moe_back(MoeLayer& L, const float* x, size_t T, float* y) {
+    const size_t bytes = T * L.L.p.dim * sizeof(float);
+    dev::d2d(L.B.x, x, bytes);
+    moe::moe_gpu_back(L.B, L.L, T, nullptr);
+    dev::d2d(y, L.B.y, bytes);
+}
 
 }  // namespace nemochonk::model::ops

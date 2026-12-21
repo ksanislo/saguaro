@@ -1,0 +1,110 @@
+// models/nemochonk/model/nc_experts.hpp - N1.3: the routed experts' residency (ARCH 5.5-5.7, D-002), the family's
+// port of QFN's expert source (engines/qfn/src/core/expert_source.cpp): every (block, expert) lives in one of three
+// tiers - the VRAM cache (a slot pool per card, the experts its stage's blocks run), the RAM tier (owned host
+// copies, QFN's resident RAM store) and the file tier (pread from the pack at the tensor's offset, QFN's
+// FileExpertSource::spans / pread_full).  A step's picks hit the VRAM cache or run on the CPU lane from the RAM
+// tier (a file-tier miss reads into the lane's staging first) - NemoChonk has no streamed-to-card expert path:
+// the lane computes misses where QFN would stage them through a ring (the lane is the family's miss path,
+// PLAN-nemochonk section 5).  The warm profile is QFN's expert-profile.bin idea (usage counts per (block, expert),
+// text here): the bind's first fill takes the hottest; refill() at a quiet point swaps the hottest misses in for
+// the coldest residents, a bounded number a call (QFN's per-step refill budget).  Give-way (config::kGiveWayOrder):
+// rank 5 the RAM tier coldest first (its experts fall to the file tier), rank 7 the VRAM cache coldest first (its
+// experts fall to the lane), each a mem::Evictable.  The layer split places each block's cache on its card.
+#pragma once
+
+#include "nemochonk/model/nc_dev.hpp"
+#include "saguaro/mem/evictable.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace nemochonk::model {
+
+struct ResidencyOpts {
+    int64_t vram_experts = -1;   // VRAM cache slots per card over its blocks; -1 = every expert of its blocks
+    int64_t ram_experts = -1;    // RAM-tier copies over all blocks; -1 = every expert not in VRAM, 0 = file tier only
+    int refill_swaps = 64;       // refill()'s bound a call
+    std::string profile;         // the warm profile: read at build(), written by save_profile()
+};
+
+struct ExpertStats {
+    uint64_t vram_hits = 0, lane_ram = 0, lane_file = 0, refills = 0, evictions = 0, gave_vram = 0, gave_ram = 0;
+};
+
+class NcExperts {
+public:
+    // one MoE block's routed experts: its card, the two tensors' types, the bytes an expert, the file offsets
+    struct Layer {
+        int block = -1, dev = 0;
+        uint32_t t_up = 0, t_down = 0;
+        size_t n = 0, up_e = 0, down_e = 0;
+        uint64_t off_up = 0, off_down = 0;   // the tensors' byte offsets in the pack
+        const uint8_t* map_up = nullptr;     // the mapped tensors (the file tier's source when no fd)
+        const uint8_t* map_down = nullptr;
+    };
+
+    NcExperts();
+    ~NcExperts();
+    NcExperts(const NcExperts&) = delete;
+    NcExperts& operator=(const NcExperts&) = delete;
+
+    int add_layer(const Layer& L);   // the layer's index here
+    // the tiers by the options and the profile (or the first experts of each block in turn); `path` the pack
+    void build(const ResidencyOpts& o, const std::string& path);
+    bool all_resident() const { return all_resident_; }
+
+    // the step's view: the device pointer tables (n entries each, null = the lane) on the layer's card
+    const uint8_t* const* up_tab(int li) const;
+    const uint8_t* const* down_tab(int li) const;
+    bool in_vram(int li, int e) const { return slot_of_[(size_t) li][(size_t) e] >= 0; }
+    // the expert's host bytes for the lane: the RAM tier's copy, else a file read into `stage` (up then down)
+    void host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down);
+    void note_use(int li, const int32_t* ids, size_t n);
+    int refill();   // at a quiet point: the hottest misses into free / coldest slots; the swaps made
+
+    // give-way (mem::Evictable through evictables(); also called directly)
+    size_t vram_bytes(int dev) const;
+    size_t ram_bytes() const;
+    size_t give_vram(int dev, size_t want);
+    size_t give_ram(size_t want);
+    std::vector<saguaro::mem::Evictable*> evictables();
+
+    bool save_profile(const std::string& path) const;
+    bool load_profile(const std::string& path);
+    const ExpertStats& stats() const { return st_; }
+    int64_t resident(int dev) const;   // experts in the card's cache
+    int64_t in_ram() const;
+    size_t n_layers() const { return L_.size(); }
+    const Layer& layer(int li) const { return L_[(size_t) li]; }
+    std::string summary() const;
+
+private:
+    struct Pool;   // a card's slots
+    struct Gw;     // the two Evictables
+    Pool& pool(int dev);
+    void publish(int li);   // the layer's pointer tables to its card
+    void put(int li, int e, int slot);
+    void evict(int li, int e);
+    double heat(int li, int e) const { return use_[(size_t) li][(size_t) e]; }
+
+    std::vector<Layer> L_;
+    std::vector<std::vector<int>> slot_of_;                   // (layer, expert) -> the card pool's slot, -1 none
+    std::vector<std::vector<std::vector<uint8_t>>> ram_;      // (layer, expert) -> the RAM copy (empty none)
+    std::vector<std::vector<double>> use_;                    // the warm profile's counts
+    std::vector<std::unique_ptr<Pool>> pools_;
+    std::vector<std::vector<const uint8_t*>> tab_h_;          // host mirrors of the tables (up | down)
+    std::vector<dev::Buf> tab_d_;                             // the tables on the cards
+    std::vector<int> dirty_;
+    std::unique_ptr<Gw> gw_;
+    ResidencyOpts o_;
+    std::string path_;
+    int fd_ = -1;
+    bool all_resident_ = true;
+    mutable std::mutex mu_;
+    ExpertStats st_;
+};
+
+}  // namespace nemochonk::model

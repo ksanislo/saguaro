@@ -613,6 +613,10 @@ struct ExpertArgs {
     float* slots;
     int lat, fexp, k;
     float clamp;
+    // N1.3's residency: per-expert device pointers (null = not on this card - its slots are the lane's);
+    // null tables = the layer's contiguous up / down above
+    const uint8_t* const* up_tab;
+    const uint8_t* const* down_tab;
 };
 
 template <uint32_t TU, uint32_t TD>
@@ -625,6 +629,9 @@ __global__ void __launch_bounds__(kThreads) expert_kernel(const ExpertArgs a) {
     float* ascales = (float*)(acodes + a.fexp);         // fexp / 32 or fexp / 256
     const int e = blockIdx.x;
     if (a.counts[e] == 0) return;
+    const uint8_t* up_e = a.up_tab ? a.up_tab[e] : a.up + (size_t)e * a.up_e;
+    const uint8_t* down_e = a.down_tab ? a.down_tab[e] : a.down + (size_t)e * a.down_e;
+    if (!up_e || !down_e) return;   // the lane's expert
     // N0.11's item split: gridDim.y blocks share an expert's work list by contiguous slices (disjoint
     // items, disjoint slot writes - the same arithmetic per item); 1 is N0.7's whole-list block
     const int cnt = a.offsets[e + 1] - a.offsets[e], isplit = (int) gridDim.y;
@@ -634,7 +641,6 @@ __global__ void __launch_bounds__(kThreads) expert_kernel(const ExpertArgs a) {
         const int t = a.items_t[it], j = a.items_j[it];
         act_quant_d<TU>(a.latent + (size_t)t * a.lat, a.lat, lcodes, lscales);
         __syncthreads();
-        const uint8_t* up_e = a.up + (size_t)e * a.up_e;
         for (int o = threadIdx.x; o < a.fexp; o += (int) blockDim.x) {
             const uint8_t* row = up_e + (size_t) o * row_bytes_d<TU>((size_t) a.lat);
             const float av = relu2_d(qrow_dot_d<TU>(row, a.lat, lcodes, lscales), a.clamp);
@@ -644,7 +650,6 @@ __global__ void __launch_bounds__(kThreads) expert_kernel(const ExpertArgs a) {
         __syncthreads();
         act_quant_d<TD>(ash, a.fexp, acodes, ascales);
         __syncthreads();
-        const uint8_t* down_e = a.down + (size_t)e * a.down_e;
         for (int l = threadIdx.x; l < a.lat; l += (int) blockDim.x) {
             const uint8_t* row = down_e + (size_t) l * row_bytes_d<TD>((size_t) a.fexp);
             a.slots[((size_t)t * a.k + j) * a.lat + l] = qrow_dot_d<TD>(row, a.fexp, acodes, ascales);
@@ -732,7 +737,7 @@ void launch_expert_down(uint32_t td, const ExpertArgs& ea, unsigned nexp, size_t
 
 }  // namespace
 
-void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
+void moe_gpu_front(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     const size_t ne = L.p.experts, k = L.p.top_k, dim = L.p.dim, lat = L.p.latent, fexp = L.p.ffn;
     if (T == 0 || ne == 0 || k == 0 || k > 16 || k > ne || dim == 0 || lat == 0 || fexp == 0)
         throw std::runtime_error("nemochonk moe: empty or past-the-kernel geometry");
@@ -772,10 +777,19 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     // 4. the experts' work list
     const GroupArgs ga{B.ids, B.counts, B.offsets, B.items_t, B.items_j, (int)T, (int)k, (int)ne};
     group_kernel<<<1, (unsigned) moe_shape().threads, ne * 4, s>>>(ga);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+        throw std::runtime_error(std::string("nemochonk moe launch: ") + cudaGetErrorString(err));
+}
+
+void moe_gpu_experts(const Buffers& B, const Layer& L, size_t T, cudaStream_t s, const uint8_t* const* up_tab,
+                     const uint8_t* const* down_tab) {
+    (void) T;
+    const size_t ne = L.p.experts, k = L.p.top_k, lat = L.p.latent, fexp = L.p.ffn;
     // 5. the grouped experts
     const ExpertArgs ea{B.up, B.down, (size_t)fexp * row_bytes(L.t_up, lat), (size_t)lat * row_bytes(L.t_down, fexp),
                         B.latent, B.counts, B.offsets, B.items_t, B.items_j, B.a, B.slots, (int)lat, (int)fexp,
-                        (int)k, L.p.clamp};
+                        (int)k, L.p.clamp, up_tab, down_tab};
     const size_t sh_exp = (size_t)lat + (lat / 32) * 4 + (size_t)fexp * 4 + fexp + (fexp / 32) * 4;
     const unsigned nexp = (unsigned)ne;
     if (L.t_up == kTypeMXFP4) launch_expert_down<kTypeMXFP4>(L.t_down, ea, nexp, sh_exp, s);
@@ -790,6 +804,13 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     else if (L.t_up == kTypeQ5_K) launch_expert_down<kTypeQ5_K>(L.t_down, ea, nexp, sh_exp, s);
     else if (L.t_up == kTypeQ6_K) launch_expert_down<kTypeQ6_K>(L.t_down, ea, nexp, sh_exp, s);
     else launch_expert_down<kTypeQ8_0>(L.t_down, ea, nexp, sh_exp, s);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+        throw std::runtime_error(std::string("nemochonk moe launch: ") + cudaGetErrorString(err));
+}
+
+void moe_gpu_back(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
+    const size_t k = L.p.top_k, dim = L.p.dim, lat = L.p.latent, fexp = L.p.ffn;
     // 6. the weighted slots and the routed norm
     const AccNormArgs an{B.slots, B.weights, B.routed_norm, B.acc, B.routed, (int)lat, (int)k, L.p.eps};
     acc_norm_kernel<<<(unsigned)T, (unsigned) moe_shape().threads, (size_t)lat * 4, s>>>(an);
@@ -809,6 +830,12 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
         throw std::runtime_error(std::string("nemochonk moe launch: ") + cudaGetErrorString(err));
+}
+
+void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
+    moe_gpu_front(B, L, T, s);
+    moe_gpu_experts(B, L, T, s, nullptr, nullptr);
+    moe_gpu_back(B, L, T, s);
 }
 
 }  // namespace nemochonk::moe

@@ -10,12 +10,15 @@
 #include "nemochonk/kernels/mm.hpp"
 #include "nemochonk/model/nc_spec.hpp"
 #include "nemochonk/moe/moe.hpp"
+#include "nemochonk/moe/moe_cpu_lane.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <deque>
 #include <set>
+#include <thread>
+#include <exception>
 #include <stdexcept>
 
 namespace nemochonk::model {
@@ -39,6 +42,7 @@ struct NcModel::Weights {
         const float *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
         ops::Mat up, down;                        // dense FFN
         ops::MoeLayerPtr moe;
+        int expert_li = -1;                       // the residency's layer (N1.3), -1 = the experts on the card
         ops::Mat eh;                              // MTP
         const float *enorm = nullptr, *hnorm = nullptr, *shn = nullptr;
     };
@@ -297,6 +301,7 @@ sm::Status NcModel::bind(const BindInput& in) {
         const size_t max_T = (size_t) std::max(opt_.max_chunk, opt_.max_rows * opt_.max_width);
         int n_gdp = 0, n_attn = 0;
         W.blk.resize(g.blocks.size());
+        experts_.reset(opt_.residency ? new NcExperts() : nullptr);
         for (const loader::Block& b : g.blocks) {
             Weights::Blk& B = W.blk[(size_t) b.index];
             const std::string p = "blk." + std::to_string(b.index) + ".";
@@ -384,11 +389,33 @@ sm::Status NcModel::bind(const BindInput& in) {
             raw2("ffn_down_exps.weight", Lm.t_down, Lm.down);
             Lm.bias = hostvec(p + "exp_probs_b.bias");
             Lm.routed_norm = hostvec(p + "ffn_routed_norm.weight");
-            B.moe = ops::moe_make(Lm, max_T);
+            const bool res = opt_.residency && !b.mtp;   // the MTP block keeps its experts on its card
+            B.moe = ops::moe_make(Lm, max_T, !res);
             stages_[(size_t) up_stage].weights += ops::moe_device_bytes(*B.moe);
+            if (res) {
+                const maya::TensorInfo& tu = info(p + "ffn_up_exps.weight");
+                const maya::TensorInfo& td = info(p + "ffn_down_exps.weight");
+                NcExperts::Layer el;
+                el.block = b.index;
+                el.dev = place_.dev_of_block(b.index);
+                el.t_up = Lm.t_up;
+                el.t_down = Lm.t_down;
+                el.n = mp.experts;
+                el.up_e = moe::row_bytes(Lm.t_up, mp.latent) * mp.ffn;
+                el.down_e = moe::row_bytes(Lm.t_down, mp.ffn) * mp.latent;
+                el.off_up = file.data_start() + tu.offset;
+                el.off_down = file.data_start() + td.offset;
+                el.map_up = Lm.up;
+                el.map_down = Lm.down;
+                B.expert_li = experts_->add_layer(el);
+            }
         }
         if (n_gdp != layout_.n_gdp || n_attn + (mtp_on_ ? 1 : 0) != layout_.n_attn)
             return sm::Status::fail("nemochonk: the block walk and the state layout disagree");
+        if (experts_) {
+            experts_->build(opt_.res, cfg_.pack);
+            for (size_t si = 0; si < stages_.size(); ++si) stages_[si].weights += experts_->vram_bytes(stages_[si].dev);
+        }
         if (mtp_on_) drafter_ = std::make_unique<NcDrafter>(*this);
         bound_ = true;
         return {};
@@ -768,6 +795,84 @@ void NcModel::mtp_entries(std::vector<Row>& rows, const int32_t* tokens, const f
 
 // ----------------------------------------------------------------------------------------- the forward pass
 // tokens (T, host) in row-major order; on return S_H holds the T trunk h rows.
+// ---- N1.3: one MoE block's split run under the residency.  moe_start (before the mixer: the router reads the
+// shortcut, which the block computes first): the front, then the lane - the picks the card's cache does not
+// hold, from the RAM tier or the file tier - on a thread beside the mixer.  moe_finish: the lane joined, its
+// slots in, the card's experts from the tables, the back.  The slot order and the sums are moe_run's.
+struct NcModel::MoeJob {
+    std::vector<int32_t> ids;
+    std::vector<float> latent, slots;
+    std::thread lane;
+    std::exception_ptr err;
+    bool any_lane = false;
+};
+
+namespace {
+bool lane_rows(uint32_t t) { return t == moe::kTypeMXFP4 || moe::act_q8_K(t); }
+
+// one pick on the lane: the up with its relu^2 clamp, the down into the slot (moe_cpu_lane's rows - bit for bit
+// the core's - for its types, the core's own rows for Q8_0)
+void lane_pick(const moe::Layer& L, const uint8_t* up, const uint8_t* dn, const float* x, float* slot) {
+    const size_t lat = L.p.latent, fexp = L.p.ffn;
+    if (!lane_rows(L.t_up) || !lane_rows(L.t_down)) {
+        std::vector<float> a(fexp);
+        moe::expert_up(L.t_up, up, lat, fexp, x, a.data(), L.p.clamp);
+        moe::expert_down(L.t_down, dn, fexp, lat, a.data(), slot);
+        return;
+    }
+    std::vector<int8_t> ac(std::max(lat, fexp));
+    std::vector<float> ad(std::max(moe::act_blocks(L.t_up, lat), moe::act_blocks(L.t_down, fexp)) + 1), a(fexp);
+    const int8_t* ap[1] = {ac.data()};
+    const float* dp[1] = {ad.data()};
+    moe::act_quant(L.t_up, x, lat, ac.data(), ad.data());
+    float* yp[1] = {a.data()};
+    moe::lane::up(L.t_up, up, lat, fexp, ap, dp, 1, yp, L.p.clamp, 0, (int) fexp);
+    moe::act_quant(L.t_down, a.data(), fexp, ac.data(), ad.data());
+    float* sp[1] = {slot};
+    moe::lane::down(L.t_down, dn, fexp, lat, ap, dp, 1, sp, 0, (int) lat);
+}
+}  // namespace
+
+void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
+    const Weights::Blk& B = w_->blk[(size_t) blk];
+    const moe::Layer& L = ops::moe_layer(*B.moe);
+    const size_t k = L.p.top_k, lat = L.p.latent;
+    j.ids.resize((size_t) T * k);
+    j.latent.resize((size_t) T * lat);
+    j.slots.assign((size_t) T * k * lat, 0.0f);
+    ops::moe_front(*B.moe, sh, (size_t) T, j.ids.data(), j.latent.data());
+    const int li = B.expert_li;
+    experts_->note_use(li, j.ids.data(), j.ids.size());
+    j.any_lane = false;
+    for (int32_t e : j.ids) j.any_lane |= !experts_->in_vram(li, e);
+    if (!j.any_lane) return;
+    auto work = [this, li, &L, &j, k, lat, T] {
+        try {
+            std::vector<uint8_t> stage;
+            for (size_t i = 0; i < (size_t) T * k; ++i) {
+                const int e = j.ids[i];
+                if (experts_->in_vram(li, e)) continue;
+                const uint8_t *up = nullptr, *dn = nullptr;
+                experts_->host_rows(li, e, stage, &up, &dn);
+                lane_pick(L, up, dn, j.latent.data() + (i / k) * lat, j.slots.data() + i * lat);
+            }
+        } catch (...) {
+            j.err = std::current_exception();
+        }
+    };
+    if (opt_.overlap) j.lane = std::thread(work);
+    else work();
+}
+
+void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) {
+    const Weights::Blk& B = w_->blk[(size_t) blk];
+    if (j.lane.joinable()) j.lane.join();
+    if (j.err) std::rethrow_exception(j.err);
+    if (j.any_lane) ops::moe_put_slots(*B.moe, (size_t) T, j.slots.data());
+    ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(B.expert_li), experts_->down_tab(B.expert_li));
+    ops::moe_back(*B.moe, fin, (size_t) T, y);
+}
+
 void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool window, float*, bool,
                    float* mtp_logits) {
     const int64_t E = geo_.E, S = geo_.S;
@@ -808,6 +913,14 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
         if (B.ffn == 'm')
             k::hc_read_norm(streams, B.moe_read, B.pre_exp_norm, sh, T, S, E, eps, k::MmAct::None, nullptr);
         if (tap_) tap_("pre_attn_norm-" + std::to_string(B.index), cur, (size_t) T * E);
+        MoeJob job;
+        if (B.expert_li >= 0) moe_start(B.index, sh, T, job);
+        struct Join {   // a throw in the mixer still joins the lane
+            MoeJob& j;
+            ~Join() {
+                if (j.lane.joinable()) j.lane.join();
+            }
+        } join{job};
         if (B.mixer == 'g') gdp_layer(B.index, B.slot, cur, y, rows, T, window);
         else attn_layer(B.index, B.slot, cur, y, rows, T, false);
         if (tap_) {
@@ -825,7 +938,9 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
             tap_("ffn_inp-" + std::to_string(B.index), fin, (size_t) T * E);
             if (B.ffn == 'm') tap_("shortcut-" + std::to_string(B.index), sh, (size_t) T * E);
         }
-        if (B.ffn == 'm') {
+        if (B.expert_li >= 0) {
+            moe_finish(B.index, fin, T, y, job);
+        } else if (B.ffn == 'm') {
             ops::moe_run(*B.moe, fin, sh, (size_t) T, y);
         } else {
             float* up = f(S_UP, (size_t) T * B.up.out);
