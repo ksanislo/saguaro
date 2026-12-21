@@ -1,149 +1,154 @@
-MERGE-WITH-NITS
+VERDICT: FIX-FIRST
 
-# REVIEW-RESULT.md - int-gl0a: Muse Glimmer GL0 integration, first part, onto the 1.4 line
+REVIEW-RESULT.md - gl1-7-harness review: read-only review of git diff b8ef817d3..HEAD (four commits:
+08696e146 the rows, eb8ab007a the load-parity script, 8e8f7fc7b the import cleanup, 2f7e993a4 the
+report; six files +2412/-0 - five new tools/glimmer/ Python files and REPORT-gl1-7-harness.md, no
+existing file touched) against PLAN-gl1-7-harness.md and REPORT-gl1-7-harness.md. Every plan-named
+check re-run first-hand, CPU-only or compile-only, no GPU binary run. FIX-FIRST on two coder-fixable
+grounds: F1 - the load-parity script's headline read measurement is computed from the wrong usage
+field and its own tested parser is never wired in (the plan's named deliverable, the manager's
+release-gate figure, would be nonsense on the real run); F2 - the report's central claim about the
+sibling nc-n1-8-harness branch is false at HEAD and misdirects the integration decision. Both are
+fixes the coder can make on this branch; neither is a manager action, a missing tool or a scope
+decision, so no BLOCKED.md. Plan conformance: all eight items done (table below) - the FIX-FIRST is
+carried by F1/F2, not by a missing item.
 
-Read-only review of `git diff 15f9eb396..HEAD` (50 files, +10157/-18; the +202 line report included) against
-PLAN-int-gl0a.md and REPORT-int-gl0a.md. The integration merges the nine GL0 job branches onto the q1-int-14n tip,
-drops the task papers per the plan's rule, and keeps the Q15 layout. Every plan-named check was re-run first-hand by
-this reviewer (CUDA sm_75 ninja build, all 18 glimmer ctest modules one at a time, the plan's exact HIP syntax check
-command, check_non_linux, check_env_ban, the five gen_* --check, the tools/glimmer suite) - all green, CPU-only or
-compile-only; no GPU binary, engine or nvidia-smi run. Verdict MERGE-WITH-NITS: no correctness bug, no required item
-unmet, the nits below are informational / pre-existing / manager-flagged follow-ups.
+## Findings by severity
 
-## Checks re-run first-hand (this reviewer, this worktree)
+F1 (correctness, FIX-FIRST ground). tools/glimmer/load_parity.py:338-344 - load_read_beside records
+the 64K+ read's figure as {"prompt_tokens": got, "tok_s": got/wall} where got = _usage_tokens(resp)
+(load_parity.py:242-246) reads usage.COMPLETION_tokens, while the read's ask carries max_tokens=16
+(load_parity.py:340). On the real run the evidence would record <= 16 completion tokens over the
+wall as the prompt-read speed (tok_s ~0.0): the checklist's headline "prompt-read tok/s"
+(docs/NEW-MODEL-CHECKLIST.md section 1) and the LOAD row's own bar - "the read's tok/s ... recorded"
+(tools/glimmer/card_rows.py:497-501) - are not measured, and the recorded figure misleads the
+manager's mechanics gate (ref/PLAN-glimmer.md section 7: the test "gates GL1's release on
+mechanics"). The tested parser parse_read_lines (load_parity.py:168-180, pinned at
+tools/glimmer/test_load_parity.py:126-133, the same regex as tools/card_tests/ds4_w4a8_kl.py:51-52's
+READ_LINE) - the engine's own read line, evidently the intended source - is defined and unit-tested
+but never called by run_steps. The suite cannot catch the bug: the fake _resp (load_parity.py:256-259)
+answers completion_tokens=256 so the fake figures look plausible, and the pass flow
+(test_load_parity.py:176-197) pins no read figure. The decoder-side figures are correct (completion-
+based decode speeds, load_parity.py:332,354-359) and the step's pass/fail rides the share, not the
+read figure - so the verdict mechanics are sound and the fix is small: source the read from
+usage.prompt_tokens (or the engine's read line via parse_read_lines) and pin it in a test.
 
-- **CUDA sm_75 ninja** - fresh configure scratch/review-build-cuda (cmake 3.31, Ninja, -DMAYA_ENABLE_CUDA=ON
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75 -DMAYA_BUILD_TESTS=ON):
-  817/817 targets, rc 0, zero errors. All five glimmer .cu sources compiled (maya_kernels' glimmer_attn.cu +
-  glimmer_linear.cu objects present; glimmer_kernels' glm_attn.cu.o, glimmer_head's head.cu.o, glimmer_tp's
-  glm_tp.cu.o linked), every glimmer test and both parity tests linked. Compile + link only; no binary run.
-  (The report's "123/123" is the coder's pre-existing build dir's count; a fresh full build is a superset - green.)
-- **CPU ctest, all glimmer modules, one at a time** (fresh scratch/review-build-cpu, 417/417 rc 0): 18/18 pass -
-  glimmer_fixtures, glimmer_ref_test (246 checks 0 failed; head 1.18e-07 / embd 7.05e-08 / q 1.34e-07 - the report's
-  figures exactly), glimmer_loader_test, glimmer_loader_py, glm_attn_ref_test, glm_kv_fmt_test, glm_ring_test,
-  glm_rows_test, glm_fake_host_test, glimmer_linear_test, glimmer_linear_fixture_test, glimmer_linear_parity,
-  glimmer_head_test, glimmer_head_fixture_test (102 checks 0 failed; worst rel 1.51e-07 at the 1e-5 bar, q8_1
-  5.4e-03 at 0.1 - exact), glimmer_attn_parity, glm_tp_split_test, glm_tp_comm_test, glm_tp_layer_test.
-- **HIP syntax check, the plan's exact command** (tools/hip_syntax_check.py --rocm rocm-7.1-syntax --ggml
-  llama.cpp-3cf03257 --arch gfx1201 -j 16): rc 0 - src/ 106 of 106 and engines/qfn 82 of 82 clean for gfx1201, the
-  report's figures exactly. (The tool's glob covers src/ + engines/qfn, not models/glimmer - the known lineage gap;
-  the family .cu files are nvcc-verified in the CUDA build above, and the diff's -I models addition lets a named
-  family file be checked.)
-- **check_non_linux** (--ggml-dir the in-worktree build's ggml checkout): rc 0 - 642 kernel entry points declared,
-  564 called, all defined in every backend (CUDA, HIP, Metal); the designed pool.cpp skip stands.
-- **check_env_ban**: rc 0 - 3132 SAGUARO_* reads, all in the allowlist. The merges add no env read.
-- **gen_* --check, all five** (gen_env_switch_table, gen_kernel_registry, gen_region_map, gen_settings_doc,
-  gen_tuning_table): rc 0 - the generated files, including include/saguaro/config/kernel_registry_generated.hpp,
-  are generator-consistent after the merges; tools/test_kernel_registry.py OK.
-- **tools/glimmer suite, one module at a time**: test_grade OK (both arms of the 12-20 ruling); test_fixtures OK
-  (2 skipped by design - the two-run reproducibility checks need a CPU llama.cpp build under scratch/, the manager's
-  batch; the equality is enforced in code at goldens.py's real()); test_loader OK with --describe-bin (no skips, the
-  ctest condition); test_q4k_dequant skipped by design (the real slice + CPU llama.cpp build live outside this
-  worktree - the manager's real-slice batch; q4_k_decode's bit-equality to llama.cpp 3cf03257 was verified
-  first-hand by the gl0-1b job and re-verified by that job's reviewer 0662fe03b with a C ground truth on 4096
-  synthetic blocks).
+F2 (report accuracy, FIX-FIRST ground). REPORT-gl1-7-harness.md:96-105 - "That job does not exist
+yet: the branch saguaro/q1-nc-n1-8-harness is at c6823bbd2 (the int-nc0 tip - no harness work
+committed on it, and no nc-n1-8 commit anywhere in the history; verified by log and ls-tree)" is
+false at HEAD: the branch carries seven harness commits under tools/nemochonk/ - 563ece89b (15:26,
+nc_cards.py core), c7531868c (nc_g2.py), 2cc90dfef (nc_g3.py), 8297527fb (nc_g4.py), 18e18cad1
+(15:52, nc_parity.py), 4e6487e29 (16:43, the tests + two fixes), fab729be8 (16:52, its REPORT) - all
+landed before this report's own commit (2f7e993a4, 17:35), and the branch's own review (d0d7b95f9,
+17:49) came back FIX-FIRST (its F1/F2: a KL verdict that ignores --bar-ratio, a config fallback that
+can gate another family's config). The report's guidance ("When nc-n1-8-harness lands, the two
+families' rows should share the machinery ... is the pattern to carry over") therefore misdirects
+the integration decision: the sibling harness exists, its shape is reviewable today, and its review's
+verdict bears on whether that shape is the pattern. The verification may have held earlier in the
+run (the branch moved during it), but the report states it in the present tense and was never
+re-verified; the N1.8 row it quotes IS accurate (c793fe522:PLAN-nemochonk.md:524, verified). Fix:
+correct the paragraph to the branch's actual state.
 
-## Brief checks
+F3 (low). tools/glimmer/load_parity.py:306 - the "solo" baseline is max of the four concurrent
+decode rates, not a solo run; a concurrent rate is <= the true solo rate, so share_of_solo
+(load_parity.py:354-359) is systematically overstated and the checklist's ">= 50 % of their solo
+speed" (docs/NEW-MODEL-CHECKLIST.md:39) is enforced leniently. The figures are recorded (the manager
+sees them) and the report does not name the proxy; either add a solo ask or name the proxy in the
+row's bar (card_rows.py:497-501). Whether to tighten is the manager's.
 
-- **Correctness bugs: none found.** The merge resolutions hold: head.hpp's bridge carries all seven public linear
-  names including the e01a04f81 gemv_q fix (models/glimmer/kernels/head.hpp:46-52); head_cpu.cpp:19-21 and
-  head.cu:26-28 bridge the detail names (dot_f32_act, dot_q81_act, head_epilogue) into glimmer::kernels::detail;
-  glm_tp_layer_test.cpp:37-39 bridges gemv / kF32 / swiglu; glimmer_linear_body.inc is the single body under
-  GLM_LINEAR_DEVICE (its :36-38 macro split, dots at :370/:392, epilogue at :438) and src/kernels/cuda/
-  glimmer_linear.cu:86,97 calls the body's dots. The two carried manager-ruled fixes verified: the 2^-24 scale
-  floor exactly at include/maya/kernels/glimmer_attn.hpp:97 and models/glimmer/kernels/glm_kv_fmt.hpp:64,105, with
-  the tests deriving it via std::ldexp (src/kernels/glimmer_attn_parity.cpp:50,
-  models/glimmer/tests/glm_kv_fmt_test.cpp:56,104) so a wrong literal fails them; C1's null-weight guard at
-  src/kernels/cuda/glimmer_linear.cu:144,155 matches rms_norm_kernel's. gguf.q4_k_decode's get_scale_min_k4
-  transcription is the collision-free 96-bit packing of the K-quant format (bytes 0-3 low-6 scales + high-2 of
-  scales 4-7, bytes 4-7 same for mins, bytes 8-11 split low-4 scales 4-7 / low-4 mins 4-7), matching the two
-  recorded bit-equality verifications.
-- **Feature OFF unchanged (byte-identical paths):** the diff is additive on every existing surface - root
-  CMakeLists.txt appends the two glimmer CUDA sources to maya_kernels' list and the two CPU sources to
-  _maya_cpu_sources (CMakeLists.txt:1095-1110, :2879-2883); the registry diff is pure appends (the existing five
-  ops' picks untouched, the fat-binary lists unchanged); ref.py's mm() routes only Q4_K weights (the tiny model is
-  F32, so GL0.1's path is untouched - glimmer_ref_test reproduces); gguf.py adds one decode branch; goldens.py adds
-  subcommands and a run_llama `read` parameter defaulting to True (existing callers unchanged); hip_syntax_check.py
-  adds -I models after include/ so it never shadows. serve/qfn_engine.py, serve/, engines/, runtime/ are untouched.
-- **Locks / threads / stdout:** no new concurrency surface beyond the already-reviewed gl0-6 Comm (bounded poll
-  budget, D-054 one-line-per-member stderr log, caller-serialized single-threaded driver - reviewed at e8b8496d7).
-- **Generated files:** serve/qfn_engine.py not in the diff; the one generated file touched,
-  include/saguaro/config/kernel_registry_generated.hpp, changed only via tools/gen_kernel_registry.py (--check rc 0).
-- **Tests really exercise the change:** the golden-driven fixture tests run the merged bridge call sites (head over
-  the bridged linear, the TP layer over maya::kernels), glimmer_linear_parity pins the shared-lane move bitwise
-  against the frozen family-local version, and the 18-module ctest run above is the merge resolution's proof.
-- **Out-of-repo paths / secrets:** none in any code path the integration's checks run. Two informational defaults
-  name the manager's real-slice batch paths - goldens.py's REAL_GOLDENS (/opt/llm/models/.../goldens) and
-  test_q4k_dequant.py's slice - both plan-named destinations, read-only, with the in-worktree scratch/ fallback
-  (real_goldens_dir()); the suite passes without them. No secrets.
-- **Commit hygiene:** zero attribution trailers in the range (Co-Authored-By / Claude-Session / Assisted-by /
-  Signed-off grep count 0); named-path commits; the branch is local (pushing is the manager's job per the brief).
+F4 (low). tools/glimmer/card_rows.py:397 - the G4 video row is mangonel + mortar only; the plan's G4
+list (PLAN-gl1-7-harness.md:4, ref/PLAN-glimmer.md:391) names video with no per-host restriction,
+and Paul's exclusion is justified nowhere in the report - contrast mortar's 1M exclusion (justified,
+Q8/section 6, card_rows.py:209-213) and the Mac's (Q12). Paul's 256K default fits the ~150K-token
+video (the rows' own note, card_rows.py:410-411). Pinned at test_card_rows.py:210-211 with an
+ambiguous comment. Manager's call: add an idle-only Paul video row or record the exclusion reason.
 
-## Task papers and layout
+F5 (nit). tools/glimmer/card_rows.py:642-647 - grade()'s kl per_prompt path raises KeyError on a
+malformed per-prompt entry (missing kl_mean/floor_mean) instead of returning "fail"; reachable only
+with a malformed figure (the dry-run figures are well-formed).
 
-- Every merge commit git rm --cached'd the root papers it carried (verified per merge against the second parent:
-  BLOCKED.md, REPORT-gl0-1b-real-goldens.md, REPORT-gl0-1b-bar.md, REPORT-gl0-3a-attn-decode.md,
-  REPORT-gl0-4-linear.md, REPORT-gl0-4-shared.md, REPORT-gl0-5-head.md, REPORT-gl0-6-tp.md, REVIEW-RESULT.md,
-  plus the base's int-14l drops standing - MANAGER-NOTE.md, REPORT-gl0-1-fixtures.md, REPORT-int-14*.md). No
-  REPORT-*/REVIEW-*/PLAN-*/BLOCKED* file is tracked at HEAD; the only root papers tracked are the base's
-  MANAGER-COMPILE-CHECK.md (the manager's own record, predates this branch) and REPORT-int-gl0a.md (committed with
-  add -f as the harness names, the report's own disclosed exception).
-- Q15 layout verified against ref/DECISIONS-ken-glimmer.md:39 ("what both need goes in the shared registry, not the
-  family" - on disk, untracked): the five shared linear rows + the attn shared pieces live in include/maya/kernels/
-  + src/kernels/{cpu,cuda}/ + the registry (10 ops, 16 variants); the family code (INT4-g32 KV format, ring/store,
-  RoPE, TP, head) stays under models/glimmer/. The head and TP are family-local per the manager's accepted gl0-4
-  pattern (the 5-head review flagged the head for the shared-lane follow-up).
+F6 (nit). tools/glimmer/load_parity.py:148-156 - idle_stretches' docstring says "a sample where no
+card answered counts as idle too", but that case is unreachable (vals is never empty: n is the
+longest card's sample count, load_parity.py:152); a card with fewer samples is ignored per index
+(fail-safe direction - the run fails only on cards that answered). Doc/behaviour mismatch only.
+
+F7 (nit). tools/glimmer/load_parity.py:460-462 - the 10-minute figure's tokens_per_min adds step 1's
+decode tokens (sum(tokens), produced before the window) into the window total, mildly inflating the
+figure.
 
 ## Plan conformance
 
-The plan is prose, not numbered rows; each requirement clause it names, with the commits that satisfy it:
+PLAN-gl1-7-harness.md (the GL1.7 row of ref/PLAN-glimmer.md:391) item by item:
 
-| # | Plan requirement | Status | Where |
-|---|------------------|--------|-------|
-| 1 | Base saguaro/q1-int-14n, fetched, newest tip | done | 15f9eb396 is the branch point; the local tip is the newest (the remote-tracking ref is its ancestor - REPORT §Base) |
-| 2 | Merge the nine branches with --no-ff, in the plan's order | done | 1d38ceb9e, 12c6cbd2a, 89eeb675f, af92f6114, 1d20d8af9, f8909c523, 7835ce0b3 in order; fixtures + loader are ancestors of the base so git creates no commit for an ancestor tip - their content (tools/glimmer, models/glimmer loader/ref, the tiny goldens, the describe CLI) is in the tree from the base, verified present |
-| 3 | Conflicts resolve to the later job's version unless the later job only inherited | done | each of the 7 conflict calls documented in REPORT §Each conflict call; the tree builds and all 18 ctest modules pass on it (above) |
-| 4 | Task papers git rm --cached in the merge commit | done | verified per merge (diff against the second parent); none tracked at HEAD |
-| 5 | Glimmer code under models/glimmer/, shared kernels in src/kernels + the registry (Q15) | done | layout verified above; the registry regenerated via its generator |
-| 6 | GL0 is CPU/correctness: no card time | done | every check above is CPU-only or compile-only; no GPU binary run |
-| 7 | Checks: CUDA sm_75 ninja + CPU ctest (all glimmer tests), HIP syntax check, check_non_linux, env_ban + gen_* --check (incl. gen_kernel_registry), tools suite (tools/glimmer tests) | done | all re-run first-hand by this reviewer, all green (above); test_q4k_dequant skips by design here - its real-slice input is the manager's batch, outside the worktree, and its substance was verified in the gl0-1b lineage |
-| 8 | REPORT-int-gl0a.md: each conflict call | done | REPORT §Each conflict call (7 entries) |
-| 9 | Commits on the local branch; plain messages, no attribution lines | done | 0 attribution trailers in the range; the branch is local (the manager pushes) |
+| # | Plan item | Status |
+|---|-----------|--------|
+| 1 | G2 KL vs the CPU reference - both K/V formats, both activation paths, each offered file | done (08696e146; card_rows.py:171-205 the matrix + 104-121 the reference prereq; pinned test_card_rows.py:84-116) |
+| 2 | Needle at 256K and 1M | done (08696e146; card_rows.py:211-240; per-host fit recorded - mortar's 1M out of fit per Q8/section 6, Paul's 1M the one-conversation case per Q11) |
+| 3 | G3 PERF-3 rows per host and layout (TP4, TP2 x 2, one pair, single card + CPU rows) | done (08696e146; card_rows.py:256-333 - mangonel tp4/tp2x2/tp2_pair/tp4_q8_0, mortar q8a/q8b the CPU-slice rows, Paul single card + drafter; PERF3_ARMS card_rows.py:74-76) |
+| 4 | G4 1M smoke + pictures (GPU and CPU encode) + video + drafting | done, carries F4 (08696e146; card_rows.py:341-433 - 1M smoke mangonel+Paul, pictures both paths all three hosts, video mangonel+mortar, drafting all three) |
+| 5 | GM | done (08696e146; card_rows.py:443-467 - VER-4's steps + the 64/256 MiB reconcile; the seam names run.py's PENDING_WHY "P0 item 3", verified tools/gate/run.py:91-93) |
+| 6 | The load-based parity test | done, carries F1/F3 (eb8ab007a; load_parity.py's seven steps + card_rows.py:475-552's LOAD rows + 22 pins) |
+| 7 | Written, unit-tested on canned outputs, not run (no card) | done (31/31 + 22/22 re-run by me, CPU-only; the HIP syntax check is compile-only; no card run anywhere in the diff) |
+| 8 | Commits on the local branch (the manager pushes) | done (08696e146, eb8ab007a, 8e8f7fc7b, 2f7e993a4 on saguaro/q1-gl1-7-harness; no push - the manager's, per the brief) |
 
-The plan names no PLAN-UPDATE or RCA as binding beyond ref/DECISIONS-ken-glimmer.md Q15 (verified above); the
-12-20 rulings the lineage carries are implemented in the merged branches themselves and verified in the tree
-(REAL_BARS 4.5e-2 + grade_pass at tools/glimmer/goldens.py, the 2^-24 floor, C1's guard).
+## Checks re-run first-hand (CPU-only or compile-only)
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md and ref/SPEC-saguaro.md absent - no plans/ dir; this
-integration merges already-reviewed branches and adds only CMake source lists, registry appends and additive tool
-code, no runtime/engine/spec surface; the plan's own binding rules - Q15 layout, the task-papers rule, --no-ff
-order, no card time, the CUDA sm_75 + gfx1201 checks, named-path commits, no attribution, no push - verified
-directly).
+- `python3 -m unittest tools.glimmer.test_card_rows` - 31/31 OK (the report's figure reproduced).
+- `python3 -m unittest tools.glimmer.test_load_parity` - 22/22 OK (the report's figure reproduced).
+- The HIP syntax check, the task's exact command (`python3 tools/hip_syntax_check.py --rocm
+  /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201
+  -j 16`): rc 0 - src/ 106 of 106, engines/qfn 82 of 82 clean for gfx1201
+  (scratch/gl1-7/review-hip-syntax-check.log) - the report's figures, and the int-gl0a base's, to the
+  digit; the diff adds no HIP/CUDA source (pure Python), so the baseline stands. Run, not deferred.
+- CUDA build: not named by this plan, and the diff contains no CUDA source (six files, all Python or
+  markdown) - nothing for nvcc to recompile; the base's CUDA build is the int-gl0a review's, recorded
+  green at b8ef817d3. No GPU test binary, engine or nvidia-smi run.
+- Every called API exists with the signature used: g2.BAR_RATIO_DEFAULT=1.5 / NAT_FLOOR=1e-3 /
+  pass_rule(kl, floor, ratio) (tools/gate/g2.py:45-66), g3.TOLERANCE_DEFAULT=0.05 (g3.py:42),
+  g4.SKIP_RC=77 / pass_rule (g4.py:47,126-143 - all-SKIP fails, at least one 0 passes),
+  needle_bench.haystack / CHARS_PER_TOKEN=3.2 / --lengths / --depths (tools/needle_bench.py:30-33,
+  72-73), ds4_w4a8_kl.py's READ_LINE the same regex (tools/card_tests/ds4_w4a8_kl.py:51-52),
+  run.py's PENDING_WHY (tools/gate/run.py:91-93), release_gate.MODEL_STEPS
+  (tools/release_gate.py:222), cardrun.py / p100_kl.py / maya_bench.py / maya_golden.py present; the
+  bars are imported, not copied (test_card_rows.py:136,317 assert module identity).
+- Rows and budgets: 62 rows (mangonel 28 / mortar 20 / paul 14); mangonel's G2+needle+G3 round
+  4.5 h (the plan's 4-6 h, ref/PLAN-glimmer.md:405-408), mortar's (a)/(b)+encode round 2.08 h (2-3 h),
+  Paul's G2+G3 2.0 h (2-3 h), total 19.42 h (the plan's ~15-24 h) - the report's figures reproduced.
+- Additive-only verified: git diff --name-only shows exactly the five new tools/glimmer files + the
+  report; no existing file moves; serve/qfn_engine.py and every generated file untouched; no
+  registry/CMake/serve/engines/src path; scratch/ gitignored (.gitignore:22).
+- No absolute paths outside the repo and no secrets in the new files (grep clean); the driver's
+  threads never print and no lock is nested (the tests' Clock lock is single-level); the test diffs
+  are pure additions - no assertion weakened.
+- House citations verified at their sources: Q3/Q4/Q5 (ref/PLAN-glimmer.md:14-16), Q11/Q12/Q13/Q17
+  (22-28), section 7's gates (413-434), the card-time bands (405-411), the GL1.7 row (391), R1
+  (ref/DECISIONS-ken-glimmer.md:48), D-031 (25), D-011 (ref/PLAN-glimmer.md:429), D-005
+  (DESIGN-glimmer-shared.md:51), GR6/GR11 (462/467), NEW-MODEL-CHECKLIST section 1 + the 50 % rule
+  (docs/NEW-MODEL-CHECKLIST.md:25-39), docs/DIVERGENCE.md present.
+- tools/review_lint.py run on this file: OK (rc 0).
 
-## Nits / observations (do not turn the verdict)
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md absent from this worktree; the diff is
+tools-only Python - no runtime/engine/spec surface; the review carries VER-6's two conformance
+pieces).
 
-1. goldens.py lacks a trailing newline (pre-existing; recorded at 0662fe03b).
-2. The HIP tool's default glob still misses models/glimmer - the lineage's standing follow-up (REPORT §GPU item 3);
-   the family .cu files are nvcc-verified by this review's CUDA build, and the diff's -I models addition covers
-   naming them.
-3. The head stays family-local although DESIGN-glimmer-shared.md:37 marks it shared - the manager's accepted gl0-4
-   pattern; the shared-lane follow-up (head + its registry variants) remains open (REPORT open question 3).
-4. .gitignore:36 (/models/*) does not re-include models/glimmer - new family files need add -f; left as the base
-   has it (REPORT open question 2).
-5. MANAGER-NOTE.md's drop stands (the base's int-14l drop; not in the plan's drop list; the merges kept it out) -
-   REPORT open question 1, the manager's call.
-6. The two vacuous merges produced no commits (git refuses to merge an ancestor tip even with --no-ff); if empty
-   merge commits are wanted as landmarks they can be added - REPORT open question 5.
+## GPU / card work owed to the manager (listed, never run here)
 
-## GPU / card work owed to the manager (not run here - none is a review item)
+The report's section 4 list stands unchanged: the G2 CPU reference run (llama.cpp pin 6e57182938,
+~3-5 h idle, below the agents); the G2 KL matrix per host once GL1.1's engine logits dump exists
+(the per-arch activation default decided from the rows, Q4); the needle rounds (the ATEM
+thinking-off mapping owed, Q13); the G3 rounds (mangonel 4-6 h clock-locked, mortar 2-3 h unlocked
+noted, Paul 2-3 h IDLE-only); the G4 rows (the 1M read ~70 min, ESTIMATE); GM once run.py's P0 item
+3 wires the steps; the load-based parity on mangonel + mortar (--tta-url against production Qwen4,
+Q17). From F2: the nc-n1-8-harness branch's own card rounds and its FIX-FIRST review fixes are
+separate owed work - and per its review's verdict its shape should be re-read before the two
+families' harnesses are unified.
 
-The report's batch stands: on-card parity for the attn / linear (incl. C1) / head (incl. q8_1 bit-exactness) / TP
-kernels from the CUDA test binaries built here; the real-slice end-to-end (check-real + grade() at 4.5e-2 + 1.2x,
-test_q4k_dequant on the real slice, the two-run reproducibility); the family .cu HIP glob follow-up; the engine
-build's registry test + the read/MMQ benchmark batch.
+## Rules kept by this review
 
-REVIEW-RESULT.md the only file written and committed (named-path add -f past the shared exclude, the house
-pattern); no code/plan/config/test/fixture/generated file edited; builds, logs and the fresh configure/build dirs
-under the gitignored scratch/; no GPU/engine/nvidia-smi run, no CUDA/HIP test binary executed; relative paths only;
-no cd, no git stash, no pkill -f / pgrep -f; no sub-agents; no questions asked; no Co-Authored-By / Claude-Session
-/ Assisted-by lines; no git add -A; tools/review_lint.py OK (rc 0).
+Read-only: REVIEW-RESULT.md the only file written and committed (force-added past the shared
+exclude, the house pattern); no code, plan, config, test, fixture or generated file edited; the
+plan-named test modules run one at a time; the HIP syntax check run first-hand with the task's exact
+command; no GPU binary, engine or nvidia-smi; no path outside the worktree read, listed or written
+(the two toolchain arguments went to the task-named tool); scratch files under scratch/ (gitignored);
+relative paths only; no cd, no git stash, no pkill -f / pgrep -f; no sub-agents; no questions asked;
+no Co-Authored-By / Claude-Session / Assisted-by lines; no push (the manager pushes).
