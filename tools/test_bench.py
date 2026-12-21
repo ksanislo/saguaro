@@ -1411,6 +1411,21 @@ class CompareBuildDir(unittest.TestCase):
         with patch.object(maya, "config_family", return_value="deepseek"):
             self.assertIsNone(maya.bench_build_dir({"exe": "/m/build/saguaro-ds4"}))
 
+    def test_bench_build_dir_the_exes_own_cache_wins_on_a_mac(self):
+        # PLAN-g3-baseline-tag-build: the Mac's QFN engine is built by engines/qfn/metal's own project into
+        # build-metal/qfn (the exe's own folder holds its cache), and build-metal/ may carry maya-metal's top
+        # cache beside it.  The exe's own folder's cache is the one that built this engine, so other_root gets
+        # None and configures the metal project - taking the top cache would ask the other checkout's TOP
+        # project for saguaro-qfn, a target no version's top project has on Metal ("ninja: unknown target",
+        # the Mac's 1.3.13 baseline)
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d) / "build-metal"
+            (top / "qfn").mkdir(parents=True)
+            (top / "CMakeCache.txt").write_text("MAYA_ENABLE_METAL:BOOL=ON\n")
+            (top / "qfn" / "CMakeCache.txt").write_text("METAL_CPP_DIR:PATH=/m/metal-cpp\n")
+            with patch.object(maya, "config_family", return_value="qfn"):
+                self.assertIsNone(maya.bench_build_dir({"exe": str(top / "qfn" / "saguaro-qfn")}))
+
 
 class OneCommandPerSide(unittest.TestCase):
     """Both A/B sides start from this build's ONE command builder (only the exe / paths mapped): the other build's

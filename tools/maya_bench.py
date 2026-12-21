@@ -1409,6 +1409,31 @@ class LearnedState:
 
 
 # ------------------------------------------------------------------------------------------------ the other build
+CMAKE_SET_TARGET_PROPS = re.compile(r"set_target_properties\s*\(\s*([A-Za-z_][\w.-]*)\s+PROPERTIES(.*?)\)", re.S)
+CMAKE_OUTPUT_NAME = re.compile(r"\bOUTPUT_NAME\s+([A-Za-z_][\w.-]*)\b")
+
+
+def cmake_target_for_program(cmakelists: Path, program: str) -> str | None:
+    """The CMake target a checkout's own project builds `program` (saguaro-qfn) under: the target whose
+    OUTPUT_NAME is the program's name - engines/qfn and its metal/ project both declare it (`add_executable(strata
+    ...)` + `set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)`), in every 1.2.x-1.4 - or the target
+    when the project names the executable after the program outright (add_executable(saguaro-qfn ...)).  None when
+    the file names no such target (an unreadable file too: the caller keeps its own default).  The block parse is
+    deliberately shallow - a property value with a ")" in it would end the block early and cost a false negative,
+    never a wrong answer."""
+    try:
+        text = cmakelists.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for m in CMAKE_SET_TARGET_PROPS.finditer(text):
+        on = CMAKE_OUTPUT_NAME.search(m.group(2))
+        if on and on.group(1) == program:
+            return m.group(1)
+    if re.search(r"add_executable\s*\(\s*" + re.escape(program) + r"\b", text):
+        return program
+    return None
+
+
 def other_build_paths(here: Path, exe: Path, build_dir: Path | None = None) -> tuple:
     """(the CMake build folder relative to a checkout, the engine binary's path relative to it) for --compare's other
     checkout.  The build folder is the exe's own folder - every family's engine is built straight into it - except
@@ -1435,7 +1460,11 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
     checkout.  A standalone engines/qfn folder is that case: the top project never made it and has no target for it;
     its cache names engines/qfn, whose `strata` target (OUTPUT_NAME saguaro-qfn, as in the P40's tools/qfn/build.sh)
     builds the exe - the top project's saguaro-qfn custom target does not exist in that project (12-01: the P40's
-    --compare "cannot build at all", ninja: unknown target 'saguaro-qfn')."""
+    --compare "cannot build at all", ninja: unknown target 'saguaro-qfn').  The same rule carries the Mac: its
+    QFN engine is built by engines/qfn/metal's own CMake project (the cache's home is that folder), whose engine
+    target is read from the checked-out tree's own CMakeLists (cmake_target_for_program - `strata` in every
+    1.2.x-1.4); the TOP project has no saguaro-qfn target on Metal in any version, so asking it is the Mac's
+    1.3.13 baseline's "ninja: unknown target 'saguaro-qfn'" (PLAN-g3-baseline-tag-build)."""
     p = Path(spec).expanduser()
     if p.is_dir() and (p / "saguaro.py").exists():
         return p.resolve()
@@ -1461,7 +1490,13 @@ def other_root(spec: str, here: Path, exe: Path, say, target: str | None = None,
         except ValueError:
             rel = Path(".")                 # (a cache of some other checkout: the top project is all we can know)
         if rel.parts[:2] == ("engines", "qfn") and Path(tgt).stem == "saguaro-qfn":
-            tgt = "strata"                  # (engines/qfn and its metal/ project both build the engine as `strata`)
+            # (the baseline version's own build entry names its own target: read it from the checked-out tree's
+            #  CMakeLists - engines/qfn and its metal/ project both build the engine as `strata` in every 1.2.x-1.4,
+            #  but a version that names the target differently would fail "unknown target" the same way.  The Mac's
+            #  1.3.13 baseline is the case that taught this: its own Metal CMake (engines/qfn/metal) builds the
+            #  engine as `strata`, while the TOP project it used to be asked for has no saguaro-qfn target at all
+            #  on Metal - "ninja: unknown target 'saguaro-qfn'")
+            tgt = cmake_target_for_program(wt / rel / "CMakeLists.txt", Path(tgt).stem) or "strata"
         opts = cmake_options(cache_text,
                              old_engine_names=not (wt / "engines" / "qfn" / "cmake"
                                                    / "saguaro_old_names.cmake").exists())

@@ -13,6 +13,13 @@ pass_rule) by the same same-build noise band as the solo rows.  bench() plans th
 the config has >= 2 places and --bench-parallel is on, and bench_compare() rides them in every session.  The G3
 coverage list marks the multi-chat arm measured.
 
+And PLAN-g3-baseline-tag-build (the Mac's G3 tag form): --compare <tag> builds the baseline through the baseline
+version's OWN build entry - on the Mac that is engines/qfn/metal's CMake project (the cache's home is that
+folder) with the target THAT project names (cmake_target_for_program reads it from the checked-out tree's
+CMakeLists), not the top project's saguaro-qfn, which no version's top project has on Metal; and bench_build_dir
+hands other_root the exe's own folder whenever it holds the cache, so a Mac install's shared build-metal/ (with
+maya-metal's top cache beside the metal engine's own) can no longer send the tag form down the top-project path.
+
 No GPU, no network, no engine process; git and subprocess are mocked where a real one would run (the A/B's
 orchestrators run over the fakes tools/test_bench.py's harness provides - a fake session stands in for the
 engine, so no card is touched).
@@ -161,7 +168,15 @@ class OtherBuildCmake(unittest.TestCase):
 
     # ---- the checkout's build: same project, same target, from the cache's own CMAKE_HOME_DIRECTORY
 
-    def _cmakes(self, here, exe, target, build_dir=None, home=None, pre_s11=False, extra_cache=""):
+    # (the baseline's own Metal entry, engines/qfn/metal's CMakeLists as v1.3.13 carries it - the engine target
+    #  strata, OUTPUT_NAME the program's name; the second names the target differently on purpose)
+    METAL_CMAKELISTS = ('add_executable(strata ${S}/program/generate.cpp)\n'
+                        'set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)\n')
+    METAL_CMAKELISTS_RENAMED = ('add_executable(saguaro-qfn-metal ${S}/program/generate.cpp)\n'
+                                'set_target_properties(saguaro-qfn-metal PROPERTIES OUTPUT_NAME saguaro-qfn)\n')
+
+    def _cmakes(self, here, exe, target, build_dir=None, home=None, pre_s11=False, extra_cache="",
+                metal_cmakes=None):
         seen = []
 
         def fake_run(cmd, **kw):
@@ -173,6 +188,10 @@ class OtherBuildCmake(unittest.TestCase):
                     old = wt / "engines" / "qfn" / "cmake"
                     old.mkdir(parents=True, exist_ok=True)
                     (old / "saguaro_old_names.cmake").write_text("")
+                if metal_cmakes is not None:      # (the Mac's baseline: engines/qfn/metal's own project)
+                    metal = wt / "engines" / "qfn" / "metal"
+                    metal.mkdir(parents=True, exist_ok=True)
+                    (metal / "CMakeLists.txt").write_text(metal_cmakes)
             r = MagicMock()
             r.returncode, r.stderr, r.stdout = 0, "", ""
             return r
@@ -228,6 +247,100 @@ class OtherBuildCmake(unittest.TestCase):
             wt = here / ".bench-builds" / self.SHA[:12]
             self.assertEqual(self._flag(cfg, "-S"), str(wt))
             self.assertEqual(self._flag(build, "--target"), "saguaro-qfn")   # (the top's custom target, unchanged)
+
+    # ---- PLAN-g3-baseline-tag-build: the Mac's tag form builds the baseline through ITS own Metal entry
+
+    def test_mac_metal_build_uses_the_baselines_own_metal_project(self):
+        # (the Mac: build-metal/qfn holds engines/qfn/metal's cache and the engine, and build-metal/ carries
+        #  maya-metal's top cache beside it.  The other checkout is built through engines/qfn/metal's own
+        #  project with the target THAT project names - the top project's saguaro-qfn target does not exist on
+        #  Metal in any version, and asking the old top for it was "ninja: unknown target 'saguaro-qfn'" on the
+        #  Mac's 1.3.13 baseline)
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-metal" / "qfn" / "saguaro-qfn"
+            (here / "build-metal").mkdir(parents=True)
+            (here / "build-metal" / "CMakeCache.txt").write_text("MAYA_ENABLE_METAL:BOOL=ON\n")
+            cfg, build = self._cmakes(here, exe, "saguaro-qfn",
+                                      home=here / "engines" / "qfn" / "metal",
+                                      metal_cmakes=self.METAL_CMAKELISTS)
+            wt = here / ".bench-builds" / self.SHA[:12]
+            self.assertEqual(self._flag(cfg, "-S"), str(wt / "engines" / "qfn" / "metal"))
+            self.assertEqual(self._flag(cfg, "-B"), str(wt / "build-metal" / "qfn"))
+            self.assertEqual(self._flag(build, "--target"), "strata")
+
+    def test_mac_metal_target_follows_the_checked_out_tree(self):
+        # (the target is read from the checked-out tree's own CMakeLists, not hardcoded: a baseline that names
+        #  the engine target differently is built under that name)
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            exe = here / "build-metal" / "qfn" / "saguaro-qfn"
+            cfg, build = self._cmakes(here, exe, "saguaro-qfn",
+                                      home=here / "engines" / "qfn" / "metal",
+                                      metal_cmakes=self.METAL_CMAKELISTS_RENAMED)
+            self.assertEqual(self._flag(build, "--target"), "saguaro-qfn-metal")
+
+    def test_bench_build_dir_mac_layout_hands_other_root_the_own_folder(self):
+        # (the wiring: bench_build_dir's answer on the Mac layout - the exe's own folder's cache, even with
+        #  maya-metal's top cache beside it - is None, and other_root with that None builds the metal project)
+        with tempfile.TemporaryDirectory() as d:
+            here = Path(d) / "here"
+            top = here / "build-metal"
+            (top / "qfn").mkdir(parents=True)
+            (top / "CMakeCache.txt").write_text("MAYA_ENABLE_METAL:BOOL=ON\n")
+            (top / "qfn" / "CMakeCache.txt").write_text("METAL_CPP_DIR:PATH=/m/metal-cpp\n")
+            with patch.object(maya, "config_family", return_value="qfn"):
+                self.assertIsNone(maya.bench_build_dir({"exe": str(top / "qfn" / "saguaro-qfn")}))
+            exe = top / "qfn" / "saguaro-qfn"
+            cfg, build = self._cmakes(here, exe, "saguaro-qfn",
+                                      home=here / "engines" / "qfn" / "metal",
+                                      metal_cmakes=self.METAL_CMAKELISTS)
+            wt = here / ".bench-builds" / self.SHA[:12]
+            self.assertEqual(self._flag(cfg, "-S"), str(wt / "engines" / "qfn" / "metal"))
+            self.assertEqual(self._flag(build, "--target"), "strata")
+
+
+class EngineTargetLookup(unittest.TestCase):
+    """The baseline's own target name, read from the checked-out tree's CMakeLists (PLAN-g3-baseline-tag-build):
+    other_root used to hardcode `strata` for the engines/qfn family of projects - right for every 1.2.x-1.4, but
+    the tag form must use the version it checks out has, not this build's."""
+
+    def _write(self, d, text):
+        p = Path(d) / "CMakeLists.txt"
+        p.write_text(text)
+        return p
+
+    def test_the_declared_rename_is_the_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, 'add_executable(strata ${S}/program/generate.cpp)\n'
+                               'set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)\n')
+            self.assertEqual(MB.cmake_target_for_program(p, "saguaro-qfn"), "strata")
+
+    def test_a_version_that_names_the_target_differently_is_followed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, 'add_executable(qfn-metal-engine src/generate.cpp)\n'
+                               'set_target_properties(qfn-metal-engine PROPERTIES\n'
+                               '    RUNTIME_OUTPUT_DIRECTORY bin\n'
+                               '    OUTPUT_NAME saguaro-qfn)\n')
+            self.assertEqual(MB.cmake_target_for_program(p, "saguaro-qfn"), "qfn-metal-engine")
+
+    def test_a_target_named_after_the_program_outright(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, 'add_executable(saguaro-qfn src/generate.cpp)\n')
+            self.assertEqual(MB.cmake_target_for_program(p, "saguaro-qfn"), "saguaro-qfn")
+
+    def test_another_programs_output_name_is_not_taken(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, 'set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-ds4)\n'
+                               'set_target_properties(strata_m PROPERTIES OUTPUT_NAME saguaro-qfn)\n')
+            self.assertEqual(MB.cmake_target_for_program(p, "saguaro-qfn"), "strata_m")
+
+    def test_no_match_and_no_file_are_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._write(d, 'add_executable(other src/other.cpp)\n'
+                               'set_target_properties(other PROPERTIES OUTPUT_NAME something-else)\n')
+            self.assertIsNone(MB.cmake_target_for_program(p, "saguaro-qfn"))
+            self.assertIsNone(MB.cmake_target_for_program(Path(d) / "absent.txt", "saguaro-qfn"))
 
 
 class InfoStartTolerance(unittest.TestCase):
