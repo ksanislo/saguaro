@@ -7,6 +7,9 @@
 #include <cstring>
 #include <stdexcept>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 namespace nemochonk::model {
 
 StateLayout make_layout(const loader::Geometry& g, bool f32_kv, bool f32_keys, bool mtp, bool windows,
@@ -86,14 +89,18 @@ sm::Status bind_view(const StateLayout& L, const sm::KvView& kv, ConvView& out, 
                                         ", its block runs on card " + std::to_string((*devs)[i]));
         }
         if (d.per_cell) {
-            if (v.split != 0 || v.host.cells != 0)
+            // N1.4: only the int8 kv rows take the host tier (Ken Q7: the index keys stay in VRAM)
+            if ((v.split != 0 || v.host.cells != 0) && (d.kind != PartKind::kv || L.f32_kv))
                 return sm::Status::fail("nemochonk: part " + d.name +
-                                        " has rows in the host tier - the host tier's streaming is N1.4's, not bound yet");
+                                        " has rows in the host tier - only the int8 kv rows stream from the host");
+            if (v.split < 0 || v.host.cells < v.split || (v.split > 0 && (!v.host.base || v.host.dev >= 0)) ||
+                v.host.bytes < (uint64_t) v.split * d.per_cell)
+                return sm::Status::fail("nemochonk: part " + d.name + "'s host tier is missing or smaller than its split");
             if (!v.vram.base || v.vram.cells <= 0 || v.vram.bytes < (uint64_t) v.vram.cells * d.per_cell)
                 return sm::Status::fail("nemochonk: part " + d.name + " is missing or smaller than its cells");
             AttnSlot& s = out.attn[(size_t) d.slot];
-            s.cells = std::min<int64_t>(s.cells, v.vram.cells);
-            if (d.kind == PartKind::kv) s.kv = v.vram.base;
+            s.cells = std::min<int64_t>(s.cells, v.split + v.vram.cells);
+            if (d.kind == PartKind::kv) s.kv = v.vram.base, s.kv_host = v.host.base, s.split = v.split;
             else if (d.kind == PartKind::kv_v) s.kv_v = v.vram.base;
             else if (d.kind == PartKind::index_keys) s.keys = v.vram.base;
             else s.scales = static_cast<float*>(v.vram.base);
@@ -129,6 +136,10 @@ sm::Status bind_view(const StateLayout& L, const sm::KvView& kv, ConvView& out, 
 }
 
 void PartArena::alloc(const StateLayout& L, int64_t cells, const std::vector<int>& devs) {
+    for (Map& m : maps_)
+        if (m.p) ::munmap(m.p, m.n);
+    maps_.clear();
+    tiered_ = false;
     views_.assign(L.parts.size(), sm::PartView{});
     dev_.clear();
     host_.clear();
@@ -187,6 +198,135 @@ void PartArena::load(const std::vector<std::vector<uint8_t>>& bytes) {
 size_t PartArena::device_bytes() const {
     size_t n = 0;
     for (const auto& b : dev_) n += b.size();
+    return n;
+}
+
+PartArena::~PartArena() {
+    for (Map& m : maps_)
+        if (m.p) ::munmap(m.p, m.n);
+}
+
+namespace {
+bool windowed(const StateLayout& L, const PartDesc& d) { return d.per_cell && d.kind == PartKind::kv && !L.f32_kv; }
+}  // namespace
+
+void PartArena::alloc_tiered(const StateLayout& L, int64_t window, int64_t max_cells, int64_t key_step,
+                             const std::vector<int>& devs) {
+    if (window < 2 || max_cells < window || key_step < 1)
+        throw std::runtime_error("PartArena::alloc_tiered: window >= 2, max_cells >= window, key_step >= 1");
+    alloc(L, std::min(window, max_cells), devs);
+    tiered_ = true;
+    window_ = window, max_cells_ = max_cells, key_step_ = key_step;
+    devs_ = devs;
+    maps_.assign(L.parts.size(), Map{});
+    for (size_t i = 0; i < L.parts.size(); ++i) {
+        const PartDesc& d = L.parts[i];
+        if (!windowed(L, d)) continue;
+        Map& m = maps_[i];
+        m.n = (size_t) d.per_cell * (size_t) max_cells;
+        m.p = ::mmap(nullptr, m.n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m.p == MAP_FAILED) {
+            m.p = nullptr;
+            throw std::runtime_error("PartArena::alloc_tiered: the host region's reserve failed");
+        }
+        sm::PartRegion h;
+        h.base = m.p;
+        h.bytes = m.n;
+        h.cells = 0;
+        h.dev = -1;
+        views_[i].host = h;
+        views_[i].split = 0;
+    }
+}
+
+void PartArena::ensure(const StateLayout& L, int64_t need) {
+    if (!tiered_) return;
+    if (need > max_cells_) throw std::runtime_error("PartArena: past the conversation's reserved context");
+    for (size_t i = 0; i < L.parts.size(); ++i) {
+        const PartDesc& d = L.parts[i];
+        if (!d.per_cell || d.tier == sm::Tier::host) continue;
+        sm::PartView& v = views_[i];
+        if (windowed(L, d)) {   // spill the oldest rows: [need - window / 2, need) stays in VRAM
+            const int64_t c = v.vram.cells;
+            if (need <= v.split + c) continue;
+            const int64_t ns = need - c / 2, mv = ns - v.split, keep = c - mv;
+            char* vb = static_cast<char*>(v.vram.base);
+            dev::OnDevice on(dev::on_device() ? v.vram.dev : -1);
+            if (mv >= c) {   // a jump past the window (a restore): no rows of the window survive
+                dev::d2h(static_cast<char*>(v.host.base) + (size_t) v.split * d.per_cell, vb, (size_t) c * d.per_cell);
+            } else {
+                dev::d2h(static_cast<char*>(v.host.base) + (size_t) v.split * d.per_cell, vb, (size_t) mv * d.per_cell);
+                dev::Buf tmp((size_t) keep * d.per_cell);
+                dev::d2d(tmp.get(), vb + (size_t) mv * d.per_cell, (size_t) keep * d.per_cell);
+                dev::d2d(vb, tmp.get(), (size_t) keep * d.per_cell);
+            }
+            v.split = ns;
+            v.host.cells = ns;
+            continue;
+        }
+        // the VRAM-only per-cell parts (the index keys and scales): grown by key_step
+        if (need <= v.vram.cells) continue;
+        const int64_t nc = std::min(max_cells_, (need + key_step_ - 1) / key_step_ * key_step_);
+        dev::OnDevice on(dev::on_device() ? v.vram.dev : -1);
+        dev::Buf nb((size_t) nc * d.per_cell);
+        dev::d2d(nb.get(), v.vram.base, (size_t) v.vram.cells * d.per_cell);
+        dev_[i] = std::move(nb);
+        v.vram.base = dev_[i].get();
+        v.vram.bytes = (uint64_t) nc * d.per_cell;
+        v.vram.cells = nc;
+    }
+}
+
+std::vector<std::vector<uint8_t>> PartArena::park(const StateLayout& L, int64_t used) const {
+    std::vector<std::vector<uint8_t>> out(views_.size());
+    for (size_t i = 0; i < views_.size(); ++i) {
+        const PartDesc& d = L.parts[i];
+        const sm::PartView& v = views_[i];
+        if (!d.per_cell) {
+            const sm::PartRegion& r = d.tier == sm::Tier::host ? v.host : v.vram;
+            out[i].resize(r.bytes);
+            if (d.tier == sm::Tier::host) std::memcpy(out[i].data(), r.base, r.bytes);
+            else if (r.bytes) dev::d2h(out[i].data(), r.base, r.bytes);
+            continue;
+        }
+        out[i].resize((size_t) used * d.per_cell);
+        const int64_t h = std::min(v.split, used);
+        if (h > 0) std::memcpy(out[i].data(), v.host.base, (size_t) h * d.per_cell);
+        if (used > h) dev::d2h(out[i].data() + (size_t) h * d.per_cell, v.vram.base, (size_t) (used - h) * d.per_cell);
+    }
+    return out;
+}
+
+void PartArena::restore(const StateLayout& L, const std::vector<std::vector<uint8_t>>& bytes, int64_t used) {
+    if (bytes.size() != views_.size()) throw std::runtime_error("PartArena::restore: part count differs");
+    ensure(L, used);
+    for (size_t i = 0; i < views_.size(); ++i) {
+        const PartDesc& d = L.parts[i];
+        sm::PartView& v = views_[i];
+        if (!d.per_cell) {
+            sm::PartRegion& r = d.tier == sm::Tier::host ? v.host : v.vram;
+            if (bytes[i].size() != r.bytes) throw std::runtime_error("PartArena::restore: a part's size differs");
+            if (d.tier == sm::Tier::host) std::memcpy(r.base, bytes[i].data(), r.bytes);
+            else if (r.bytes) dev::h2d(r.base, bytes[i].data(), r.bytes);
+            continue;
+        }
+        if (bytes[i].size() != (size_t) used * d.per_cell || used > v.split + v.vram.cells)
+            throw std::runtime_error("PartArena::restore: " + d.name + " does not fit the conversation");
+        const int64_t h = std::min(v.split, used);
+        if (h > 0) std::memcpy(v.host.base, bytes[i].data(), (size_t) h * d.per_cell);
+        if (used > h) dev::h2d(v.vram.base, bytes[i].data() + (size_t) h * d.per_cell, (size_t) (used - h) * d.per_cell);
+    }
+}
+
+size_t PartArena::host_bytes_touched() const {
+    const size_t pg = (size_t) ::sysconf(_SC_PAGESIZE);
+    size_t n = 0;
+    for (const Map& m : maps_) {
+        if (!m.p) continue;
+        std::vector<unsigned char> vec((m.n + pg - 1) / pg);
+        if (::mincore(m.p, m.n, vec.data()) != 0) continue;
+        for (unsigned char c : vec) n += (c & 1) ? pg : 0;
+    }
     return n;
 }
 

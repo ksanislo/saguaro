@@ -151,6 +151,10 @@ private:
                      float* mtp_logits);
     void mtp_block(const float* emb, const float* hin, const std::vector<Row>& rows, int M, float* mh);
     void embed(const int32_t* tokens, int64_t n, float* out);
+    void host_tier_attn(const AttnSlot& st, const float* q, const int* picks, int n0, int n, const mqa::Config& mc,
+                        float* o);
+    std::vector<int> ht_picks_, ht_map_, ht_pairs_;   // the host tier's tile staging (the step's own thread)
+    std::vector<char> ht_stage_;
     struct MoeJob;   // nc_model.cpp: one MoE block's split run (residency)
     void moe_start(int blk, const float* sh, int T, MoeJob& j);
     void moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j);

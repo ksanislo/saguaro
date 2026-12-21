@@ -124,6 +124,68 @@ static Out script(NcModel& m, const std::vector<int32_t>& tok, const char* tag, 
     return o;
 }
 
+// N1.4: one conversation in a host-tiered arena (window cells of kv in VRAM, the rest in the host region): a read
+// in chunks of 4 (a call's widest write + the MTP head's one-position lag within half the window: the
+// arena's contract), decode, a verify with a rejection, the MTP draft; park after the read when park_window > 0 and
+// restore into a fresh arena of that window.  window 0: the all-VRAM arena with the same calls (the reference).
+struct TierOut {
+    std::vector<float> lg;
+    int64_t split = 0;
+    size_t touched = 0;
+    int64_t key_cells = 0;
+};
+static TierOut tier_script(NcModel& m, const std::vector<int32_t>& tok, int64_t window, int64_t park_window,
+                           const char* tag) {
+    TierOut o;
+    const int T = (int) tok.size(), P = T / 2, C = 4;
+    const StateLayout& L = m.layout();
+    auto arena = std::make_unique<PartArena>();
+    auto make = [&](PartArena& a, int64_t w) {
+        if (w > 0) a.alloc_tiered(L, w, 1 << 20, 16, m.part_devs());
+        else a.alloc(L, 64, m.part_devs());
+    };
+    make(*arena, window);
+    std::vector<float> lg;
+    for (int p = 0; p < P; p += C) {
+        const int n = std::min(C, P - p);
+        arena->ensure(L, p + n);
+        const sm::Status st = m.prefill_logits(at(*arena, 1, p), std::span<const int32_t>(tok.data() + p, (size_t) n), lg);
+        CHECK(st.ok, "%s: read at %d: %s", tag, p, st.message.c_str());
+        o.lg.insert(o.lg.end(), lg.begin(), lg.end());
+    }
+    if (park_window > 0) {   // park the conversation, restore it into another window
+        const auto bytes = arena->park(L, P);
+        arena = std::make_unique<PartArena>();
+        make(*arena, park_window);
+        arena->restore(L, bytes, P);
+    }
+    for (int t = P; t < T - 4; ++t) {
+        arena->ensure(L, t + 1);
+        const sm::Status st = step(m, {at(*arena, 1, t)}, {tok[(size_t) t]}, 1, lg);
+        CHECK(st.ok, "%s: decode %d: %s", tag, t, st.message.c_str());
+        o.lg.insert(o.lg.end(), lg.begin(), lg.end());
+    }
+    const int64_t p = T - 4;
+    arena->ensure(L, p + 2);
+    CHECK(step(m, {at(*arena, 1, p)}, {tok[(size_t) p], 7}, 2, lg).ok, "%s: verify", tag);
+    o.lg.insert(o.lg.end(), lg.begin(), lg.end());
+    CHECK(step(m, {at(*arena, 1, p + 1)}, {tok[(size_t) p + 1]}, 1, lg).ok, "%s: after the rollback", tag);
+    o.lg.insert(o.lg.end(), lg.begin(), lg.end());
+    if (m.drafter()) {
+        arena->ensure(L, p + 4);
+        std::vector<int32_t> d;
+        std::vector<float> q, dl;
+        CHECK(m.draft(at(*arena, 1, p + 2), tok[(size_t) p + 2], 2, d, &q, &dl).ok, "%s: draft", tag);
+        o.lg.insert(o.lg.end(), dl.begin(), dl.end());
+    }
+    for (size_t i = 0; i < L.parts.size(); ++i) {
+        o.split = std::max(o.split, arena->split(i));
+        if (L.parts[i].kind == PartKind::index_keys) o.key_cells = arena->kv().parts[i].vram.cells;
+    }
+    o.touched = arena->host_bytes_touched();
+    return o;
+}
+
 static bool same(const Out& a, const Out& b) {
     return a.read == b.read && a.dec == b.dec && a.verify == b.verify && a.two == b.two && a.draft == b.draft &&
            a.drafted == b.drafted;
@@ -335,6 +397,63 @@ int main() {
             for (int d = 0; d < 4; ++d) cards += m->experts()->resident(d) > 0;
             CHECK(cards >= 2, "the caches on their blocks' cards (%d cards)", cards);
             delete m;
+        }
+
+        // ---- N1.4: the DSA K/V host tier - decode reads the picks' rows from the host region, bit for bit the
+        // all-VRAM part's; windows 8 / 12 / 24 cells; growth to a 1M-cell reserve that costs only the rows written;
+        // park / restore into another window
+        {
+            NcModel m(cfg);
+            CHECK(m.bind({}).ok, "host tier: bind");
+            const TierOut base = tier_script(m, tok, 0, 0, "all-VRAM chunked");
+            const size_t kvr = m.layout().kv_row();
+            for (int64_t w : {12, 16, 24}) {
+                char tag[64];
+                std::snprintf(tag, sizeof tag, "host tier, window %lld", (long long) w);
+                const TierOut r = tier_script(m, tok, w, 0, tag);
+                CHECK(r.lg == base.lg, "%s: the all-VRAM logits bit for bit", tag);
+                CHECK(r.split > 0, "%s: rows went to the host (split %lld)", tag, (long long) r.split);
+                CHECK(r.touched > 0 && r.touched <= 4 * ((size_t) r.split * kvr + (2u << 20)),
+                      "%s: the 1M-cell reserve holds %zu resident bytes (the rows written, a huge page a part at most)", tag, r.touched);
+                CHECK(r.key_cells % 16 == 0 && r.key_cells >= (int64_t) tok.size() - 2 && r.key_cells < (1 << 20),
+                      "%s: the keys grew to %lld cells", tag, (long long) r.key_cells);
+                std::printf("%s: split %lld, host resident %zu B of a %zu B reserve, keys %lld cells\n", tag,
+                            (long long) r.split, r.touched, (size_t) (1 << 20) * kvr, (long long) r.key_cells);
+            }
+            const TierOut pk = tier_script(m, tok, 12, 24, "park w12 -> restore w24");
+            CHECK(pk.lg == base.lg, "park / restore into another window: the same logits");
+            const TierOut pk2 = tier_script(m, tok, 0, 12, "park all-VRAM -> restore w12");
+            CHECK(pk2.lg == base.lg, "park all-VRAM, restore tiered: the same logits");
+            // the layer split + the host tier + the residency together
+            {
+                NcPlacement p4;
+                CHECK(place(costs, row_plan(NcLayout::layer_split, {0, 1, 2, 3}), mangonel(), NcPlaceOpts{}, &p4).empty(),
+                      "4-card placement");
+                NcOptions o;
+                o.residency = true;
+                o.res.vram_experts = 4;
+                NcModel m4(cfg, o, &p4);
+                CHECK(m4.bind({}).ok, "4 cards + tiers: bind");
+                const TierOut r4 = tier_script(m4, tok, 12, 16, "4 cards, host tier w12, park -> w16, residency");
+                CHECK(r4.lg == base.lg, "4 cards + host tier + residency + park: the single-card all-VRAM logits");
+            }
+            // a key part in the host tier is refused (Ken Q7: the index keys stay in VRAM)
+            PartArena a;
+            a.alloc_tiered(m.layout(), 8, 64, 16, m.part_devs());
+            std::vector<sm::PartView> pv(a.kv().parts.begin(), a.kv().parts.end());
+            for (size_t i = 0; i < pv.size(); ++i)
+                if (m.layout().parts[i].kind == PartKind::index_keys) {
+                    pv[i].split = 1;
+                    pv[i].host = pv[0].host;
+                    break;
+                }
+            sm::SeqView sv;
+            sv.conv = 5;
+            sv.kv = sm::KvView{std::span<const sm::PartView>(pv)};
+            std::vector<float> lg;
+            const sm::Status sk = m.prefill_logits(sv, std::span<const int32_t>(tok.data(), 2), lg);
+            CHECK(!sk.ok && sk.message.find("host tier") != std::string::npos, "keys in the host tier refused: %s",
+                  sk.message.c_str());
         }
 
         // ---- a step past the planned scratch is refused, never grown

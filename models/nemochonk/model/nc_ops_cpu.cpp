@@ -24,6 +24,12 @@ namespace nemochonk::model::ops {
 
 namespace k = nemochonk::kernels;
 
+void gather_rows(void* dst, const void* src, size_t row_bytes, const int* pairs, int n) {
+    for (int i = 0; i < n; ++i)
+        std::memcpy(static_cast<char*>(dst) + (size_t) pairs[2 * i] * row_bytes,
+                    static_cast<const char*>(src) + (size_t) pairs[2 * i + 1] * row_bytes, row_bytes);
+}
+
 void gdp_conv_seq(const float* seq, const float* kW, float* out, int64_t T, int64_t C, int64_t K) {
     if (K < 2 || K > 8) throw std::runtime_error("nemochonk model: the conv kernel width must be 2..8");
     for (int64_t t = 0; t < T; ++t)

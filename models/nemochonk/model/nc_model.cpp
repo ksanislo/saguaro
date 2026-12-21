@@ -654,13 +654,17 @@ void NcModel::attn_layer(int blk, int a, const float* cur, float* y, const std::
         if (r.n <= 0) continue;
         const AttnSlot& st = r.v.attn[(size_t) a];
         const int n0 = (int) r.pos, n = r.n, off = r.off;
-        char* kvb = static_cast<char*>(st.kv);
+        char* kvb = static_cast<char*>(st.kv);   // under the host tier: position st.split's row
+        if (n0 < st.split)
+            throw std::runtime_error("nemochonk: a write at position " + std::to_string(n0) +
+                                     " is in the host tier (split " + std::to_string(st.split) + ")");
         if (L.f32_kv) {
             dev::d2d(static_cast<float*>(st.kv) + (size_t) n0 * hd, kk + (size_t) off * hd, (size_t) n * hd * 4);
             dev::d2d(static_cast<float*>(st.kv_v) + (size_t) n0 * hd, vv + (size_t) off * hd, (size_t) n * hd * 4);
         } else {
-            ops::kv_store(reinterpret_cast<std::int8_t*>(kvb + (size_t) n0 * kv_row), (long long) kv_row,
-                          reinterpret_cast<float*>(kvb + (size_t) n0 * kv_row + 2 * (size_t) hd),
+            const size_t w0 = (size_t) (n0 - st.split);
+            ops::kv_store(reinterpret_cast<std::int8_t*>(kvb + w0 * kv_row), (long long) kv_row,
+                          reinterpret_cast<float*>(kvb + w0 * kv_row + 2 * (size_t) hd),
                           (long long) (kv_row / 4), kk + (size_t) off * hd, vv + (size_t) off * hd, n, hd);
         }
         if (L.f32_keys)
@@ -687,12 +691,65 @@ void NcModel::attn_layer(int blk, int a, const float* cur, float* y, const std::
             ops::attn_f32(q + (size_t) off * nh * hd, static_cast<const float*>(st.kv),
                           static_cast<const float*>(st.kv_v), picks + (size_t) off * topk, n, nh, hd, topk,
                           o + (size_t) off * nh * hd);
-        else
+        else if (st.split == 0)
             ops::mqa_i8(q + (size_t) off * nh * hd, reinterpret_cast<const std::int8_t*>(kvb), (long long) kv_row,
                         reinterpret_cast<const float*>(kvb + 2 * (size_t) hd), (long long) (kv_row / 4),
                         picks + (size_t) off * topk, n0, n, mc, opt_.mqa_splits, o + (size_t) off * nh * hd);
+        else
+            host_tier_attn(st, q + (size_t) off * nh * hd, picks + (size_t) off * topk, n0, n, mc,
+                           o + (size_t) off * nh * hd);
     }
     ops::matmul(B.o, o, y, T);
+}
+
+// N1.4: the picks' rows of a tiered kv part gathered into one compact buffer a tile of tokens - the host tier's
+// rows staged from host memory, the VRAM window's gathered on the card - the picks renumbered into it, and the
+// same attention over it: the same rows in the same pick order, so the same bits as the all-VRAM part.
+void NcModel::host_tier_attn(const AttnSlot& st, const float* q, const int* picks, int n0, int n, const mqa::Config& mc,
+                             float* o) {
+    const size_t kv_row = layout_.kv_row();
+    const int topk = mc.topk, hd = geo_.hd, nh = geo_.nh;
+    const int ht = (int) (stages_[(size_t) cur_].plan.cap[A_HMAP] / (sizeof(int) * (size_t) topk));
+    char* rows = static_cast<char*>(raw(A_HROWS, (size_t) ht * topk * kv_row));
+    int* map_d = static_cast<int*>(raw(A_HMAP, (size_t) ht * topk * sizeof(int)));
+    int* pairs_d = static_cast<int*>(raw(A_HSTAGE, (size_t) ht * topk * 2 * sizeof(int)));
+    std::vector<int>& pk = ht_picks_;
+    std::vector<int>& map = ht_map_;
+    std::vector<int>& pairs = ht_pairs_;
+    std::vector<char>& stage = ht_stage_;
+    const char* host = static_cast<const char*>(st.kv_host);
+    for (int t0 = 0; t0 < n; t0 += ht) {
+        const int tt = std::min(ht, n - t0);
+        pk.resize((size_t) tt * topk);
+        dev::d2h(pk.data(), picks + (size_t) t0 * topk, pk.size() * sizeof(int));
+        map.assign((size_t) tt * topk, 0);
+        pairs.clear();
+        stage.resize((size_t) tt * topk * kv_row);
+        bool any_host = false;
+        for (int t = 0; t < tt; ++t) {
+            const int np = std::min(n0 + t0 + t + 1, topk);
+            for (int i = 0; i < np; ++i) {
+                const int j = t * topk + i, p = pk[(size_t) j];
+                map[(size_t) j] = j;
+                if (p < st.split) {
+                    std::memcpy(stage.data() + (size_t) j * kv_row, host + (size_t) p * kv_row, kv_row);
+                    any_host = true;
+                } else {
+                    pairs.push_back(j);
+                    pairs.push_back((int) (p - st.split));
+                }
+            }
+        }
+        if (any_host) dev::h2d(rows, stage.data(), stage.size());
+        if (!pairs.empty()) {
+            dev::h2d(pairs_d, pairs.data(), pairs.size() * sizeof(int));
+            ops::gather_rows(rows, st.kv, kv_row, pairs_d, (int) (pairs.size() / 2));
+        }
+        dev::h2d(map_d, map.data(), map.size() * sizeof(int));
+        ops::mqa_i8(q + (size_t) t0 * nh * hd, reinterpret_cast<const std::int8_t*>(rows), (long long) kv_row,
+                    reinterpret_cast<const float*>(rows + 2 * (size_t) hd), (long long) (kv_row / 4), map_d, n0 + t0,
+                    tt, mc, opt_.mqa_splits, o + (size_t) t0 * nh * hd);
+    }
 }
 
 // -------------------------------------------------------------------------------------------- the MTP head

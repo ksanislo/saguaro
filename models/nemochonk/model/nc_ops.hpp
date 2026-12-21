@@ -38,6 +38,10 @@ void scale(float* x, float s, int64_t n);
 // gdp_conv_elem per channel, the step kernel's own op order (bit for bit the token-by-token conv)
 void gdp_conv_seq(const float* seq, const float* kW, float* out, int64_t T, int64_t C, int64_t K);
 
+// ---- N1.4's host tier: dst row pairs[2i] <- src row pairs[2i + 1] (row_bytes each, a multiple of 4; pairs on
+// the device)
+void gather_rows(void* dst, const void* src, size_t row_bytes, const int* pairs, int n);
+
 // ---- the stores (Ken Q5: int8 K/V and int8 indexer keys at every context; dsa.hpp's row formats)
 // rows store rows from `code` / `scale` on, code_stride bytes / scale_stride floats apart: K then V a row
 // (mqa.hpp's quant_kv_token: 2 * dim codes, 2 * kv_blocks(dim) scales); the indexer key (dsa.hpp's quant_key:

@@ -95,7 +95,9 @@ inline constexpr uint32_t kMetaMagic = 0x4d434e31;   // "1NCM"
 
 // ---- one call's view of one conversation (pointers into the runtime's regions)
 struct AttnSlot {
-    void* kv = nullptr;     // int8: kv rows; f32_ref: K rows
+    void* kv = nullptr;     // int8: kv rows; f32_ref: K rows (under the host tier: the VRAM window, position split)
+    void* kv_host = nullptr;   // N1.4: the host tier's kv rows, positions [0, split) (host memory)
+    int64_t split = 0;
     void* kv_v = nullptr;   // f32_ref: V rows
     void* keys = nullptr;   // index key codes (int8) / f32 keys
     float* scales = nullptr;
@@ -131,7 +133,31 @@ public:
     void load(const std::vector<std::vector<uint8_t>>& bytes);
     size_t device_bytes() const;
 
+    // ---- N1.4: the host tier as the runtime will run it (ARCH 5.6) - the kv parts' rows past a VRAM window live
+    // in a host region reserved for `max_cells` positions (mmap, no reserve: context not in use costs nothing),
+    // the index keys / scales in VRAM grown in steps of `key_step` cells; the other parts as alloc()
+    void alloc_tiered(const StateLayout& L, int64_t window, int64_t max_cells, int64_t key_step,
+                      const std::vector<int>& devs = {});
+    // before a call that ends at position `need`: the keys grown to hold it, the kv windows' oldest rows spilled
+    // to the host so that [need - window / 2, need) sits in VRAM (a verify window must be narrower)
+    void ensure(const StateLayout& L, int64_t need);
+    // park / restore: positions [0, used) of every part as bytes (the split folded out), back into this arena
+    // at its own split (another window size restores the same conversation)
+    std::vector<std::vector<uint8_t>> park(const StateLayout& L, int64_t used) const;
+    void restore(const StateLayout& L, const std::vector<std::vector<uint8_t>>& bytes, int64_t used);
+    int64_t split(size_t part) const { return views_[part].split; }
+    size_t host_bytes_touched() const;   // the host regions' resident bytes (mincore)
+    ~PartArena();
+
 private:
+    struct Map {
+        void* p = nullptr;
+        size_t n = 0;
+    };
+    std::vector<Map> maps_;   // the tiered parts' host regions
+    std::vector<int> devs_;
+    int64_t window_ = 0, max_cells_ = 0, key_step_ = 0;
+    bool tiered_ = false;
     std::vector<sm::PartView> views_;
     std::vector<dev::Buf> dev_;
     std::vector<std::vector<uint8_t>> host_;

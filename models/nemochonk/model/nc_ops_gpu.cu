@@ -114,6 +114,21 @@ void layer_norm_rows(const float* x, const float* w, const float* b, float* y, i
     if (rows > 0) dsa::layer_norm_device(x, w, b, (int) n, eps, (int) rows, y, nullptr);
 }
 
+__global__ void gather_rows_kernel(uint32_t* dst, const uint32_t* src, size_t words, const int* pairs) {
+    const int i = blockIdx.x;
+    uint32_t* d = dst + (size_t) pairs[2 * i] * words;
+    const uint32_t* s = src + (size_t) pairs[2 * i + 1] * words;
+    for (size_t w = threadIdx.x; w < words; w += blockDim.x) d[w] = s[w];
+}
+
+void gather_rows(void* dst, const void* src, size_t row_bytes, const int* pairs, int n) {
+    if (n <= 0) return;
+    if (row_bytes % 4) throw std::runtime_error("nemochonk model: gather_rows wants 4-byte rows");
+    gather_rows_kernel<<<(unsigned) n, 128>>>(static_cast<uint32_t*>(dst), static_cast<const uint32_t*>(src),
+                                               row_bytes / 4, pairs);
+    ck("gather_rows");
+}
+
 void gdp_conv_seq(const float* seq, const float* kW, float* out, int64_t T, int64_t C, int64_t K) {
     if (K < 2 || K > 8) throw std::runtime_error("nemochonk model: the conv kernel width must be 2..8");
     if (T <= 0) return;

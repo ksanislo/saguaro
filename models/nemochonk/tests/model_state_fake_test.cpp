@@ -1,8 +1,8 @@
 // models/nemochonk/tests/model_state_fake_test.cpp - N1.1: the Model's state parts on gpu::fake (no card): the
 // layout's parts and sizes against PLAN-nemochonk section 3's arithmetic (Nano: K/V 528 B a cell, indexer keys
 // 128 + 4 B), the stand-in runtime's arena in device memory, every part's bytes out and back (the runtime's
-// save / restore is a byte copy of the regions - ARCH 3), and bind_view's rules (the host tier refused until
-// N1.4, nc_meta in host memory, a short or undersized part refused, a fresh meta read as an empty conversation).
+// save / restore is a byte copy of the regions - ARCH 3), and bind_view's rules (the host tier: the int8 kv
+// rows only, in host memory - N1.4; nc_meta in host memory, a short or undersized part refused, a fresh meta read as an empty conversation).
 #include "nemochonk/model/nc_state.hpp"
 
 #include <cstdio>
@@ -158,7 +158,14 @@ static void round_trip() {
         p[0].host = p[0].vram;
         p[0].host.cells = 8;
         st = bind_view(L, sm::KvView{p}, w);
-        CHECK(!st.ok && st.message.find("N1.4") != std::string::npos, "the host tier refused by name: %s",
+        CHECK(!st.ok && st.message.find("host tier") != std::string::npos,
+              "N1.4: a host tier in device memory refused by name: %s", st.message.c_str());
+        std::vector<uint8_t> hm((size_t) 8 * L.parts[0].per_cell);
+        p[0].host.base = hm.data();
+        p[0].host.dev = -1;
+        p[0].host.bytes = hm.size();
+        st = bind_view(L, sm::KvView{p}, w);
+        CHECK(st.ok == (L.parts[0].kind == PartKind::kv && !L.f32_kv), "N1.4: the int8 kv rows' host tier binds: %s",
               st.message.c_str());
     }
     {
