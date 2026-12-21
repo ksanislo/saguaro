@@ -13477,8 +13477,10 @@ def set_up_qwen4_mac(a, prev: dict, pc: dict) -> Path | None:
     # drafting: the model file's MTP block (blk.40), one draft a step - on an M2 Max 32 GB UD-IQ3_XXS at 256K wrote 58.6
     # tok/s against 49.8 with none (2 drafts: 57.4, 3: 50.9: a verify row costs ~8 ms there); only with every expert on
     # the GPU (CPU experts make a verify row dearer); a quant without the block (its own drafter file) stays undrafted
-    # growing K/V: every step must keep them (UD-Q4_K_XL drafting with two layers' experts on the CPU wrote 44.9 tok/s for 48.0)
-    draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and f["where"] == "vram" and \
+    # growing K/V: every step must keep them (UD-Q4_K_XL drafting with two layers' experts on the CPU wrote 44.9 tok/s for 48.0).
+    # D-056: on the Mac MTP drafting is OFF by default until a determinism fix lands - --drafting on is the explicit ask
+    # that turns it back on (the old rule - the catalog's flag, every expert on the GPU - only decides whether it can run at all)
+    draft = getattr(a, "drafting", None) == "on" and bool(e.get("drafting")) and f["where"] == "vram" and \
         f.get("full_spill_gib", 0.0) == 0 and not qwen4_mtp_separate(m, q)
     # the engine streams the experts that do not fit (or a shard 1 bigger than one Metal buffer) from the SSD
     arena = qwen4_compiled_metal_arena_gib(ws[0], ram, pics) if stream else None
@@ -13507,7 +13509,7 @@ def set_up_qwen4_mac(a, prev: dict, pc: dict) -> Path | None:
     elif budget is not None:
         budget = None   # (all of it: a dedicated box, nothing to write)
     if stream:   # (streamed, the MTP block's experts stay in memory: M2 Max UD-IQ3_XXS 4 GB arena 31.7 tok/s drafted, 16.9 not)
-        draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and not qwen4_mtp_separate(m, q)
+        draft = getattr(a, "drafting", None) == "on" and bool(e.get("drafting")) and not qwen4_mtp_separate(m, q)
     models = models_folder(a, inst)
     d = qwen4_dir(a, models, m, q)
     ok(f"model folder: {d}")
@@ -13661,12 +13663,15 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
             "--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2",
             "--max-context", str(ctx), "--mmap-experts", "--session-dir", str(var / "sessions")]
     # drafting: --mtp <shard 1> = its blk.40 NextN block, one draft a step in --spec 2's window (M2 Max 32 GB, UD-IQ3_XXS:
-    # 54.5-62.4 tok/s on prose, code and thinking against 54.6 undrafted; 2 drafts lose)
+    # 54.5-62.4 tok/s on prose, code and thinking against 54.6 undrafted; 2 drafts lose).  D-056: off by default on the Mac
+    # until a determinism fix lands; set_up_qwen4_mac's rule writes it only on --drafting on
     if draft:
         args += ["--mtp", str(files[0])]
     if mmproj is not None:
         args.append("--vision")
-    ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: " +
+    ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else
+                       "off (the Mac's default until a determinism fix lands; --drafting on drafts with the model file's block)") +
+       "; pictures: " +
        ("on (the picture tower, mmproj-F16, read on the GPU)" if mmproj is not None else
         "off (--no-vision)" if getattr(a, "no_vision", False) else "off"))
     # streaming: the engine's choice written (not an old config's); an arena set by hand (not the one the setup wrote) kept
@@ -16266,7 +16271,8 @@ def main() -> int:
                          "then start the model "
                          "(with --no-start: only measure)")
     ap.add_argument("--drafting", choices=("measure", "on", "off"),
-                    help="the drafter (DFlash2 with --draft dflash2, DeepSeek's DSpark, Inkling 2's own): measure = the speed "
+                    help="the drafter (DFlash2 with --draft dflash2, DeepSeek's DSpark, Inkling 2's own, Qwen4's MTP "
+                         "block on a Mac - off by default there until a determinism fix lands): measure = the speed "
                          "calibration keeps it only if it is faster on this PC (the default with --yes; asked "
                          "otherwise), on = draft with it, off = without it - both skip the measuring")
     ap.add_argument("--no-speed-calibration", action="store_true",
