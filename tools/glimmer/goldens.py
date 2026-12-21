@@ -14,10 +14,13 @@ logits_head / logits_scaled / result_output from the head chain, every cb-named 
 GGUF sha256s and the per-seam rel errors (rel = max|ref - llama| / max|llama|; bar 1e-5: every tiny weight is
 F32, so the only slack is llama.cpp's f32 accumulation order).
 
-The dflash drafter gets no golden math here: GL0.1 checks its GGUF loads and its context builds against the
-trunk (llama_ref --check-dflash); the drafter's forward reference comes with the spec-decode job. `run --ref`
-needs weights gguf.decode can read (F32/F16/BF16/Q8_0/Q4_K/MXFP4/I32) - since GL0.1b a real Q4_K slice decodes
-too (gguf.q4_k_decode, bit-equal to llama.cpp's dequantize_row_q4_K).
+The dflash drafter's golden (GL0.7): llama_ref --dflash-golden runs the trunk's prefill with its target layers'
+input embeddings extracted (the taps), the drafter's injection + noise block + the selector-lattice walk over the
+tiny trunk's tokens (the mask token the caller names - the tiny vocab has no <mask>), and commits the drafter's
+result_norm / result_output / lattice seams, the proposals and the round's parameters (tiny-dflash.llama.gld).
+ref.py's DFlashModel reproduces them from the trunk's own seams: the f32 seams within the bar, the proposed block
+exactly. `run --ref` needs weights gguf.decode can read (F32/F16/BF16/Q8_0/Q4_K/MXFP4/I32) - since GL0.1b a
+real Q4_K slice decodes too (gguf.q4_k_decode, bit-equal to llama.cpp's dequantize_row_q4_K).
 
 `real` makes the real slice's goldens (GL0.1b): llama.cpp CPU twice on the slice, the two runs bit-equal, the
 golden + the fixed token ids + the manifest written beside them (NVMe, not in git); `check-real` compares
@@ -47,7 +50,8 @@ from . import gld, gguf, ref, tiny
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests" / "fixtures" / "glimmer"
 LLAMA_COMMIT = "3cf03257f219afbe7334045ff7c6a06ac68c627d"
-LLAMA_SRC = ROOT / "scratch" / "build-glimmer" / "_deps" / "maya_llamacpp-src"
+# the pinned clone (git fetch --depth 1 <commit> into scratch/llama-src); build / make / run take --src
+LLAMA_SRC = ROOT / "scratch" / "llama-src"
 LLAMA_BUILD = ROOT / "scratch" / "llama-build"
 BARS = {"f32": 1e-5}
 # GL0.1b-bar (the manager's 12-20 ruling): the real slice's check bar is 4.5e-2 per seam. ref.py's measured floor
@@ -88,7 +92,9 @@ def build(src: pathlib.Path, out: pathlib.Path) -> pathlib.Path:
     exe = llama_bin(out)
     drv = pathlib.Path(__file__).with_name("llama_ref.cpp")
     if not exe.exists() or exe.stat().st_mtime < drv.stat().st_mtime:
+        # src/ on the include path: the driver reaches the dflash API's staging header (src/llama-ext.h)
         subprocess.run(["g++", "-O2", "-std=c++17", "-I", str(src / "include"), "-I", str(src / "ggml" / "include"),
+                        "-I", str(src / "src"),
                         str(drv), "-o", str(exe), "-L", str(bin_), "-lllama", "-lggml", "-lggml-base",
                         f"-Wl,-rpath,{bin_}"], check=True)
     return exe
@@ -110,6 +116,33 @@ def check_dflash(exe, target, drafter, threads=THREADS) -> None:
                        capture_output=True, text=True)
     if r.returncode:
         raise RuntimeError(f"llama_ref --check-dflash failed ({r.returncode}):\n{r.stderr[-4000:]}")
+
+
+def run_dflash(exe, target, drafter, toks, out, mask, threads=THREADS) -> dict:
+    """The drafter's golden round: the trunk's taps injected, the noise block decoded, the walk run
+    (llama_ref --dflash-golden)."""
+    cmd = [str(exe), "--dflash-golden", str(target), str(drafter), str(out),
+           "--tokens", ",".join(map(str, toks)), "--mask", str(mask), "--threads", str(threads)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f"llama_ref --dflash-golden failed ({r.returncode}):\n{r.stderr[-4000:]}")
+    return gld.read(out)
+
+
+def taps_from(trunk_out: dict, target_layers) -> np.ndarray:
+    """The taps ref.py feeds the drafter: the trunk's residual stream entering each target layer
+    (muse-glimmer.cpp registers t_layer_inp[il] = inpL - layer 0's input is the embedding norm)."""
+    return np.concatenate([trunk_out["embd_norm"] if t == 0 else trunk_out[f"l_out-{t - 1}"]
+                           for t in target_layers], axis=1)
+
+
+def compare_dflash(L: dict, R: dict) -> dict:
+    """seam -> rel error (ref.py vs llama.cpp) on the drafter's f32 seams."""
+    res = {}
+    for s in ("result_norm", "result_output", "lattice"):
+        name = f"dflash.{s}"
+        res[name] = rel(R[s], L[name])
+    return res
 
 
 def canon_llama(raw: dict) -> dict:
@@ -171,17 +204,46 @@ def make(src: pathlib.Path, build_dir: pathlib.Path, out: pathlib.Path, n_tokens
     check_dflash(exe, gg, df)
     L = canon_llama(raw1)
     m = ref.Model(gg)
-    res = compare(L, m.forward(toks), m.p["pattern"])
+    R_trunk = m.forward(toks)
+    res = compare(L, R_trunk, m.p["pattern"])
     bad = {k: v for k, v in res.items() if v > BARS["f32"]}
     if bad:
         raise RuntimeError(f"llama.cpp and ref.py disagree past {BARS['f32']}: {bad}")
     recs = {"tokens": np.asarray(toks, np.int32)}
     recs.update({f"llama.{k}": v for k, v in L.items()})
     gld.write(out / "tiny-glimmer.llama.gld", recs)
+
+    # GL0.7: the drafter's golden - the trunk's taps through llama.cpp's injection + noise block +
+    # walk (bit-reproducible), and ref.py's DFlashModel against it
+    mask = tiny.geometry.DFLASH_PARAMS["vocab_size"] - 1
+    raw_df1 = run_dflash(exe, gg, df, toks, work / "llama-dflash-1.gld", mask)
+    raw_df2 = run_dflash(exe, gg, df, toks, work / "llama-dflash-2.gld", mask)
+    if set(raw_df1) != set(raw_df2) or any(not np.array_equal(raw_df1[k], raw_df2[k]) for k in raw_df1):
+        raise RuntimeError("llama.cpp is not bit-reproducible on the tiny drafter")
+    L_df = canon_llama(raw_df1)
+    taps = taps_from(R_trunk, tiny.geometry.DFLASH_PARAMS["target_layers"])
+    mdf = ref.DFlashModel(df, gg)
+    R_df = mdf.forward(toks, taps, toks[-1], mask)
+    res_df = compare_dflash(L_df, R_df)
+    bad_df = {k: v for k, v in res_df.items() if v > BARS["f32"]}
+    if bad_df:
+        raise RuntimeError(f"llama.cpp and ref.py disagree past {BARS['f32']} on the drafter: {bad_df}")
+    if not np.array_equal(R_df["proposals"], L_df["dflash.proposals"]):
+        raise RuntimeError("the drafter's proposed block differs:\n"
+                           f"ref   {R_df['proposals'].tolist()}\n"
+                           f"llama {L_df['dflash.proposals'].tolist()}")
+    # the committed golden: the drafter's seams, the walk's proposals and the round's parameters
+    commit_df = ("dflash.result_norm", "dflash.result_output", "dflash.lattice", "dflash.proposals",
+                 "dflash.mask", "dflash.anchor", "dflash.pos0", "dflash.block_size", "dflash.top_k",
+                 "dflash.causal", "dflash.target_layers", "dflash.tokens")
+    gld.write(out / "tiny-dflash.llama.gld", {k: L_df[k] for k in commit_df})
+
     manifest = {"llama_cpp": LLAMA_COMMIT, "weight_seed": tiny.SEED, "token_seed": tiny.SEED + 1,
                 "tokens": toks, "gguf_sha256": {gg.name: tiny.sha256(gg), df.name: tiny.sha256(df)},
-                "bars": BARS, "dflash": "loader + context round-trip only (llama_ref --check-dflash)",
+                "bars": BARS, "dflash": "injection + noise block + walk (llama_ref --dflash-golden)",
                 "golden": "tiny-glimmer.llama.gld", "model": gg.name,
+                "dflash_golden": "tiny-dflash.llama.gld", "dflash_mask": mask,
+                "dflash_rel": res_df, "dflash_worst_rel": max(res_df.values()),
                 "rel": res, "worst_rel": max(res.values())}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
     return manifest
@@ -211,6 +273,23 @@ def check(out: pathlib.Path, fixtures: pathlib.Path = FIXTURES) -> int:
     if worse:
         print(f"ref.py vs llama.cpp past {BARS['f32']}: {worse}", file=sys.stderr)
         bad += 1
+    # the drafter's golden (GL0.7): ref.py's DFlashModel - the taps from the trunk's own seams - against
+    # the committed llama.cpp records; the tests read it from the fixture dir too, so it is copied there
+    if "dflash_golden" in man:
+        (out / man["dflash_golden"]).write_bytes((fixtures / man["dflash_golden"]).read_bytes())
+        G_df = gld.read(fixtures / man["dflash_golden"])
+        toks_df = [int(t) for t in G_df["dflash.tokens"]]
+        taps = taps_from(R, [int(t) for t in G_df["dflash.target_layers"]])
+        mdf = ref.DFlashModel(out / "tiny-dflash.gguf", out / man["model"])
+        R_df = mdf.forward(toks_df, taps, int(G_df["dflash.anchor"]), int(G_df["dflash.mask"]))
+        L_df = {k: v for k, v in G_df.items() if k.startswith("dflash.")}
+        worse_df = {k: v for k, v in compare_dflash(L_df, R_df).items() if v > BARS["f32"]}
+        if worse_df:
+            print(f"ref.py vs llama.cpp past {BARS['f32']} on the drafter: {worse_df}", file=sys.stderr)
+            bad += 1
+        if not np.array_equal(R_df["proposals"], G_df["dflash.proposals"]):
+            print("the drafter's proposed block differs from the committed golden", file=sys.stderr)
+            bad += 1
     recs = {"tokens": G["tokens"]}
     recs.update({f"llama.{k}": v for k, v in L.items()})
     recs.update({f"ref.{k}": v for k, v in R.items()})

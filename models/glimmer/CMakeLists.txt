@@ -106,6 +106,26 @@ if(NOT MSVC AND NOT _maya_clang_cl)
   target_compile_options(glimmer_cpu_slice PRIVATE -ffp-contract=off)
 endif()
 
+# GL0.7: the DFlash-2 drafter - one API (kernels/dflash2.hpp), one implementation per build: the CPU
+# backend (kernels/dflash2_cpu.cpp, the backend every test in this job runs) or the CUDA / HIP single
+# source (kernels/dflash2.cu - nvcc sm_75+ and hipcc wave32).  Both run the same body
+# (kernels/dflash2_body.inc), down to the shared scratch plan, and the selection is the same as
+# glimmer_linear's and glimmer_head's.
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  set(GLIMMER_DFLASH2_SRC kernels/dflash2.cu)
+else()
+  set(GLIMMER_DFLASH2_SRC kernels/dflash2_cpu.cpp)
+endif()
+add_library(glimmer_dflash2 ${GLIMMER_DFLASH2_SRC})
+target_include_directories(glimmer_dflash2 PUBLIC ${PROJECT_SOURCE_DIR}/models)
+target_link_libraries(glimmer_dflash2 PUBLIC glimmer_linear glimmer_head maya_artifact)
+target_link_libraries(glimmer_dflash2 PRIVATE maya_warnings)
+if(MAYA_ENABLE_HIP)
+  # the root's HIP GLOB covers src/ bench/ tests/ only; the family's source names its own language
+  set_source_files_properties(kernels/dflash2.cu PROPERTIES LANGUAGE HIP)
+  target_link_libraries(glimmer_dflash2 PRIVATE maya_hip_runtime)
+endif()
+
 if(MAYA_BUILD_TESTS)
   # GL0.3a's kernel tests.  The CPU backend is compiled into each test's TU unmodified (the
   # artifact_qfn_source_test pattern), so they run in every build - including a GPU build, where
@@ -199,6 +219,17 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME glimmer_act_int8_test COMMAND glimmer_act_int8_test)
   set_tests_properties(glimmer_act_int8_test PROPERTIES LABELS glimmer)
 
+  # GL0.7's synthetic test: the gate, the load-time widening, the entries against plainly-written
+  # references, and a full draft round over small random weights (no fixtures - the golden parity
+  # comes with the job's steps 2-4)
+  add_executable(glimmer_dflash2_test tests/dflash2_test.cpp)
+  target_link_libraries(glimmer_dflash2_test PRIVATE glimmer_dflash2)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    target_link_libraries(glimmer_dflash2_test PRIVATE ${_maya_gpu_runtime_target})
+  endif()
+  add_test(NAME glimmer_dflash2_test COMMAND glimmer_dflash2_test)
+  set_tests_properties(glimmer_dflash2_test PROPERTIES LABELS glimmer)
+
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
     # the tiny GGUFs (sha256-checked) + the 2-block slice + the goldens = committed llama.cpp seams +
@@ -284,11 +315,24 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glimmer_act_int8_fixture_test COMMAND glimmer_act_int8_fixture_test)
     set_tests_properties(glimmer_act_int8_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
                      LABELS glimmer)
+
+    # GL0.7's golden parity: the drafter against the committed tiny-dflash goldens - the final norm,
+    # the head's window, the proposed block, the probabilities from the lattice's walk, and the
+    # shared head's TP2 / TP4 split
+    add_executable(glimmer_dflash2_fixture_test tests/dflash2_fixture_test.cpp)
+    target_link_libraries(glimmer_dflash2_fixture_test PRIVATE glimmer_ref glimmer_dflash2)
+    if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+      target_link_libraries(glimmer_dflash2_fixture_test PRIVATE ${_maya_gpu_runtime_target})
+    endif()
+    add_test(NAME glimmer_dflash2_fixture_test COMMAND glimmer_dflash2_fixture_test)
+    set_tests_properties(glimmer_dflash2_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
+                         LABELS glimmer)
   else()
     message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test, glimmer_loader_test, "
                     "glimmer_loader_py, glm_attn_ref_test, glm_prefill_ref_test, "
                     "glimmer_linear_fixture_test, glimmer_head_fixture_test, "
-                    "glimmer_cpu_slice_test and glimmer_act_int8_fixture_test are NOT registered")
+                    "glimmer_cpu_slice_test, glimmer_act_int8_fixture_test and "
+                    "glimmer_dflash2_fixture_test are NOT registered")
   endif()
   # The synthetic half of the CPU slice's tests (tiers bit-identical, the split) needs no fixtures, so it
   # is also registered on its own for a build without python3.
