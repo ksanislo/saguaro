@@ -19,6 +19,7 @@
 namespace glimmer::kernels::detail {
 using maya::kernels::detail::dot_f32_act;
 using maya::kernels::detail::dot_q81_act;
+using maya::kernels::detail::GL_ACC;
 using maya::kernels::detail::head_epilogue;
 }  // namespace glimmer::kernels::detail
 
