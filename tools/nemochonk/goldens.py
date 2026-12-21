@@ -37,6 +37,18 @@ THREADS = 16
 BARS = {"f32": 1e-5, "mx": 1e-2}
 TINY_FILES = {"tiny-f32.blk.gguf": ("f32", "blk"), "tiny-mx.blk.gguf": ("mx", "blk"),
               "tiny-mx.orig.gguf": ("mx", "orig")}
+# the two-file layout's fixtures (nc-mtp-second-file): the main pack without the MTP block and the MTP block's
+# own GGUF under either name map; the manifest pins their sha256 under "split_sha256"
+SPLIT_FILES = ("tiny-mx.trunk.gguf", "tiny-mx.mtp.blk.gguf", "tiny-mx.mtp.orig.gguf")
+
+
+def write_split(out: pathlib.Path) -> dict:
+    """The two-file layout's tiny fixtures: write_split(out) -> {file: sha256}. The trunk's tensors keep the
+    full model's bytes; the MTP files carry the MTP block's tensors alone, no metadata."""
+    tiny.write_trunk(out / "tiny-mx.trunk.gguf")
+    tiny.write_mtp(out / "tiny-mx.mtp.blk.gguf", "blk")
+    tiny.write_mtp(out / "tiny-mx.mtp.orig.gguf", "orig")
+    return {fn: tiny.sha256(out / fn) for fn in SPLIT_FILES}
 
 
 def llama_bin(llama: pathlib.Path) -> pathlib.Path:
@@ -269,9 +281,11 @@ def make(llama: pathlib.Path, out: pathlib.Path, n_tokens: int = 40) -> dict:
     for fn, (lay, nm) in TINY_FILES.items():
         tiny.write(work / fn, lay, nm)
         files[fn] = tiny.sha256(work / fn)
+    split = write_split(work)
     margin, seed_off, toks = pick_tokens(ref.Model(work / "tiny-f32.blk.gguf"), n_tokens)
     manifest = {"llama_cpp": LLAMA_COMMIT, "weight_seed": tiny.SEED, "token_seed": tiny.SEED + 1 + seed_off,
-                "tokens": toks, "min_index_margin": margin, "gguf_sha256": files, "bars": BARS, "layouts": {}}
+                "tokens": toks, "min_index_margin": margin, "gguf_sha256": files, "split_sha256": split,
+                "bars": BARS, "layouts": {}}
     for lay in ("f32", "mx"):
         model_path = work / f"tiny-{lay}.blk.gguf"
         m = ref.Model(model_path)
@@ -305,6 +319,11 @@ def check(out: pathlib.Path, fixtures: pathlib.Path = FIXTURES) -> int:
             print(f"{fn}: sha256 {got} != manifest {man['gguf_sha256'][fn]}", file=sys.stderr)
             bad += 1
     tiny.write(out / "tiny-mx-mixed.blk.gguf", "mx-mixed", "blk")
+    for fn, got in write_split(out).items():
+        want = man.get("split_sha256", {}).get(fn)
+        if want is None or got != want:
+            print(f"{fn}: sha256 {got} != manifest {want}", file=sys.stderr)
+            bad += 1
     if bad:
         return 1
     for lay, d in man["layouts"].items():

@@ -1,8 +1,10 @@
 // models/nemochonk/model/nc_model.cpp - the NemoChonk family's Model (nc_model.hpp): the weights bound from the
-// GGUF (either name scheme - N0.2's loader maps both, Q8), the forward pass over a batch of rows, the GDP layer
-// (projections, conv, the recurrence by token steps or the chunked WY scan, the gated norm), the DSA layer (the
-// indexer's scores and picks over the row's own store, the sparse MQA), the MoE / dense FFNs, the head, the MTP
-// head's entries behind the trunk and its draft chain.  Every op is an N0 library's (nc_ops.hpp says which).
+// GGUF (either name scheme - N0.2's loader maps both, Q8; the release's two-file layout: the MTP block's tensors
+// from the second file, cfg_.mtp_pack, when the pack carries none), the forward pass over a batch of rows, the
+// GDP layer (projections, conv, the recurrence by token steps or the chunked WY scan, the gated norm), the DSA
+// layer (the indexer's scores and picks over the row's own store, the sparse MQA), the MoE / dense FFNs, the
+// head, the MTP head's entries behind the trunk and its draft chain.  Every op is an N0 library's (nc_ops.hpp
+// says which).
 #include "nemochonk/model/nc_model.hpp"
 
 #include "nemochonk/kernels/gdp_chunk.hpp"
@@ -160,6 +162,14 @@ size_t NcModel::weight_device_bytes() const {
 sm::Status NcModel::bind(const BindInput& in) {
     try {
         loaded_ = std::make_unique<loader::Loaded>(loader::load(cfg_.pack, "", "", ""));
+        // The release's two-file layout: the pack carries no MTP tensors and mtp_pack names the MTP block's own
+        // GGUF. The block is appended to the geometry (the block walk and the state layout see it as the last
+        // attention slot); its tensors resolve from the second file below. A pack that carries the MTP block
+        // keeps it and ignores mtp_pack.
+        if (!loaded_->geo.has_mtp && !cfg_.mtp_pack.empty()) {
+            mtp_loaded_ = std::make_unique<loader::MtpLoaded>(loader::load_mtp(cfg_.mtp_pack, loaded_->geo));
+            loaded_->geo = loader::with_mtp_block(loaded_->geo);
+        }
         const loader::Geometry& g = loaded_->geo;
         costs_ = price(*loaded_);
         if (!have_place_) {
@@ -247,18 +257,33 @@ sm::Status NcModel::bind(const BindInput& in) {
         w_ = std::make_unique<Weights>();
         Weights& W = *w_;
         const maya::GgufFile& file = *loaded_->file;
-        auto info = [&](const std::string& n) -> const maya::TensorInfo& {
+        // A tensor resolves from the main pack, or from the MTP file when the two-file layout put it there; the
+        // pair carries the owning file so tensor_data reads the right mapping (the MoE rows point into them).
+        auto resolve = [&](const std::string& n) -> const std::pair<const maya::GgufFile*, const maya::TensorInfo*> {
             auto it = loaded_->tensors.find(n);
-            if (it == loaded_->tensors.end() || !it->second) throw std::runtime_error("no tensor " + n);
-            return *it->second;
+            if (it != loaded_->tensors.end() && it->second) return {loaded_->file.get(), it->second};
+            if (mtp_loaded_) {
+                auto j = mtp_loaded_->tensors.find(n);
+                if (j != mtp_loaded_->tensors.end() && j->second) return {mtp_loaded_->file.get(), j->second};
+            }
+            return {nullptr, nullptr};
         };
-        auto has = [&](const std::string& n) { return loaded_->tensors.count(n) != 0; };
+        auto info = [&](const std::string& n) -> const maya::TensorInfo& {
+            auto r = resolve(n);
+            if (!r.second) throw std::runtime_error("no tensor " + n);
+            return *r.second;
+        };
+        auto has = [&](const std::string& n) { return resolve(n).second != nullptr; };
+        auto tdata = [&](const std::string& n) -> const uint8_t* {
+            auto r = resolve(n);
+            return r.first->tensor_data(*r.second);
+        };
         auto hostvec = [&](const std::string& n) -> const float* {
             const maya::TensorInfo& t = info(n);
             std::vector<float>& h = W.host.emplace_back((size_t) numel(t));
             if (!moe::type_supported(t.type) && t.type != moe::kTypeF16)
                 throw std::runtime_error(n + ": no decode for ggml type " + std::to_string(t.type));
-            moe::decode_row(t.type, file.tensor_data(t), h.size(), h.data());
+            moe::decode_row(t.type, tdata(n), h.size(), h.data());
             return h.data();
         };
         auto put = [&](const std::vector<float>& h) -> const float* {
@@ -279,7 +304,7 @@ sm::Status NcModel::bind(const BindInput& in) {
             if (!ops::mat_supported(t.type))
                 throw std::runtime_error(n + ": ggml type " + std::to_string(t.type) +
                                          " has no dense matmul on this backend");
-            W.bufs.push_back(dev::upload(file.tensor_data(t), moe::row_bytes(t.type, (size_t) m.in) * (size_t) m.out));
+            W.bufs.push_back(dev::upload(tdata(n), moe::row_bytes(t.type, (size_t) m.in) * (size_t) m.out));
             if (dev::on_device()) stages_[(size_t) up_stage].weights += W.bufs.back().size();
             m.w = W.bufs.back().get();
             return m;
@@ -287,7 +312,7 @@ sm::Status NcModel::bind(const BindInput& in) {
 
         {
             const maya::TensorInfo& e = info("token_embd.weight");
-            W.emb = file.tensor_data(e);
+            W.emb = tdata("token_embd.weight");
             W.emb_type = e.type;
             W.emb_row = moe::row_bytes(e.type, (size_t) geo_.E);
             if (!moe::type_supported(e.type) && e.type != moe::kTypeF16)
@@ -386,7 +411,7 @@ sm::Status NcModel::bind(const BindInput& in) {
                 t = ti.type;
                 if (!moe::type_supported(t))
                     throw std::runtime_error(p + n + ": the MoE library has no rows for ggml type " + std::to_string(t));
-                ptr = file.tensor_data(ti);
+                ptr = tdata(p + n);
             };
             raw2("ffn_gate_inp.weight", Lm.t_gate, Lm.gate);
             raw2("ffn_latent_down.weight", Lm.t_lat_down, Lm.lat_down);

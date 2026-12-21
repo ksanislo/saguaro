@@ -17,7 +17,7 @@ import pathlib
 import numpy as np
 
 from . import gguf, names
-from .geometry import Geometry, gguf_metadata, tiny
+from .geometry import TINY_PARAMS, Geometry, from_params, gguf_metadata, tiny
 
 SEED = 20261218
 
@@ -90,16 +90,51 @@ def write(path, layout: str = "mx", names_map: str = "blk", geo: Geometry | None
     for s in names.specs(geo):
         v, mx = vals[s.blk]
         name = s.blk if names_map == "blk" else names.orig_name(geo, s)
-        if layout == "f32":
-            w.add_tensor(name, s.shape, "F32", gguf.encode("F32", v))
-        elif s.expert:
-            if layout == "mx-mixed" and s.blk.endswith("ffn_down_exps.weight"):
-                w.add_tensor(name, s.shape, "BF16", gguf.encode("BF16", v))
-            else:
-                w.add_tensor(name, s.shape, "MXFP4", gguf.mxfp4_from_codes(*mx))
+        _add_tensor(w, s, v, mx, name, layout)
+    return w.write(path)
+
+
+def _add_tensor(w, s, v, mx, name: str, layout: str) -> None:
+    """One spec's tensor under its name, in the layout's value grid (write / write_trunk / write_mtp share it)."""
+    if layout == "f32":
+        w.add_tensor(name, s.shape, "F32", gguf.encode("F32", v))
+    elif s.expert:
+        if layout == "mx-mixed" and s.blk.endswith("ffn_down_exps.weight"):
+            w.add_tensor(name, s.shape, "BF16", gguf.encode("BF16", v))
         else:
-            t = "F32" if s.f32 else "BF16"
-            w.add_tensor(name, s.shape, t, gguf.encode(t, v))
+            w.add_tensor(name, s.shape, "MXFP4", gguf.mxfp4_from_codes(*mx))
+    else:
+        t = "F32" if s.f32 else "BF16"
+        w.add_tensor(name, s.shape, t, gguf.encode(t, v))
+
+
+def trunk_geo() -> Geometry:
+    """The tiny model's trunk: the same blocks without the MTP block (the metadata's block_count, nextn_predict_layers
+    and the per-block arrays shrink with it)."""
+    return from_params(TINY_PARAMS, with_mtp=False)
+
+
+def write_trunk(path, layout: str = "mx", names_map: str = "blk", geo: Geometry | None = None,
+                seed: int = SEED) -> pathlib.Path:
+    """The main pack of the two-file layout: every tensor but the MTP block's, the same bytes as write()'s for
+    them (the MTP block is the last spec, so every earlier draw is unchanged)."""
+    return write(path, layout, names_map, geo=geo or trunk_geo(), seed=seed)
+
+
+def write_mtp(path, names_map: str = "blk", layout: str = "mx", geo: Geometry | None = None,
+              seed: int = SEED) -> pathlib.Path:
+    """The second file of the two-file layout: the MTP block's tensors alone, under either name map, and no
+    metadata (the Model's reader maps the names; it does not read the geometry). The bytes are write()'s for
+    those tensors."""
+    geo = geo or tiny()
+    vals = _values(geo, seed)
+    w = gguf.Writer()
+    for s in names.specs(geo):
+        if s.block < 0 or not geo.blocks[s.block].mtp:
+            continue
+        v, mx = vals[s.blk]
+        name = s.blk if names_map == "blk" else names.orig_name(geo, s)
+        _add_tensor(w, s, v, mx, name, layout)
     return w.write(path)
 
 
