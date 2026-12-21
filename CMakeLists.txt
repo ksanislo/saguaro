@@ -3418,6 +3418,50 @@ add_subdirectory(models/nemochonk)
 # Muse Glimmer: the family's GL0.1 reference fixtures and their ctest
 add_subdirectory(models/glimmer)
 
+# The model host (PLAN-migration P4 item 3 / MU-6; ref/ARCH-saguaro.md 1-3): `saguaro-model` serves any family
+# registered on include/saguaro/model/model.hpp over wire 3. saguaro_wire: the generated codec + the handshake
+# (runtime/wire, from wire/schema.toml); saguaro_host: the conversation store (runtime/conv), the step loop
+# (runtime/sched), the wire session (runtime/serve), the host seat of the part memory; the device seat
+# (part_memory_device.cpp + mem's backend_cuda.cpp, MEM-1) is compiled into the GPU program.
+find_package(Threads REQUIRED)
+add_library(saguaro_wire STATIC runtime/wire/wire_gen.cpp runtime/wire/handshake.cpp)
+target_include_directories(saguaro_wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wire)
+target_link_libraries(saguaro_wire PRIVATE maya_warnings)
+add_library(saguaro_host STATIC runtime/conv/src/store.cpp runtime/sched/src/host_loop.cpp
+                                runtime/serve/src/engine_server.cpp runtime/mem/src/part_memory_host.cpp
+                                app/model_host/host_main.cpp)
+target_include_directories(saguaro_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/conv/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/serve/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(saguaro_host PUBLIC saguaro_wire maya_sample maya_mem_planner maya_exec_choose maya_artifact
+                                          Threads::Threads PRIVATE maya_warnings)
+add_executable(saguaro-model app/model_host/main.cpp)
+target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model maya_warnings)
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  target_sources(saguaro-model PRIVATE runtime/mem/src/part_memory_device.cpp runtime/mem/src/backend_cuda.cpp)
+  target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_DEVICE=1)
+  target_include_directories(saguaro-model PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(saguaro-model PRIVATE ${_maya_gpu_runtime_target})
+  if(MAYA_ENABLE_HIP)
+    target_link_libraries(saguaro-model PRIVATE maya_hip_runtime)
+  endif()
+endif()
+if(MAYA_BUILD_TESTS)
+  # the toy family (app/model_host/tests): the loop's CPU tests, on the host seat and on the device seat over
+  # gpu::fake, and `saguaro-model-toy` for the server's end-to-end test (serve/test_model_host.py)
+  add_library(saguaro_toy_family STATIC app/model_host/tests/toy_family.cpp)
+  target_include_directories(saguaro_toy_family PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(saguaro_toy_family PUBLIC maya_sample maya_mem_planner maya_exec_choose PRIVATE maya_warnings)
+  add_executable(saguaro-model-toy app/model_host/tests/toy_main.cpp)
+  target_link_libraries(saguaro-model-toy PRIVATE saguaro_host saguaro_toy_family maya_warnings)
+  add_executable(host_loop_test app/model_host/tests/host_loop_test.cpp runtime/mem/src/part_memory_device.cpp
+                                runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(host_loop_test PRIVATE src/gpu/fake/compat src/gpu/fake)
+  target_link_libraries(host_loop_test PRIVATE saguaro_host saguaro_toy_family maya_gpu_fake maya_warnings)
+  add_test(NAME host_loop_test COMMAND host_loop_test)
+  set_tests_properties(host_loop_test PROPERTIES TIMEOUT 120 LABELS host)
+endif()
+
 if(MAYA_BUILD_TESTS)
   # Model-level checks may be absent from source distributions.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")

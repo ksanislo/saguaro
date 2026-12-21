@@ -1,0 +1,250 @@
+// app/model_host/tests/host_loop_test.cpp - the model host's loop on the toy family, on CPU: every case on the host
+// seat and again on the device seat over gpu::fake (runtime/mem/src/part_memory_device.cpp + backend_cuda.cpp
+// against src/gpu/fake/compat).
+//
+// The cases: greedy equals the reference; drafting changes no token and accepts some drafts; two rows decode in
+// one step; a third request waits for a row; a cancel ends one row and not the other; a continuation reuses the
+// whole history; an edited reply reuses the reply-start checkpoint; park + restore over the resident limit; a
+// save to the session dir, a new store (a restart) and a continuation from the file; a seeded sampled request
+// repeats; stop / length; a bad prompt fails alone.
+#include "saguaro/conv/store.hpp"
+#include "saguaro/mem/part_memory.hpp"
+#include "saguaro/sched/host_loop.hpp"
+#include "toy_family.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace sm = saguaro::model;
+using namespace saguaro;
+
+namespace {
+
+int g_fail = 0;
+#define CHECK(c)                                                                     \
+    do {                                                                             \
+        if (!(c)) {                                                                  \
+            std::fprintf(stderr, "FAIL %s:%d: %s [%s]\n", __FILE__, __LINE__, #c, g_seat); \
+            ++g_fail;                                                                \
+        }                                                                            \
+    } while (0)
+const char* g_seat = "";
+
+struct Rec : sched::Events {
+    struct S {
+        std::vector<int32_t> toks;
+        std::string finish, mode, error;
+        int64_t reused = -1, accepted = 0, offered = 0;
+        bool waited = false;
+    };
+    std::map<int, S> s;
+    void placed(int slot, const char* mode, const char*, int64_t) override { s[slot].mode = mode; }
+    void queued(int slot, bool admitted) override {
+        if (!admitted) s[slot].waited = true;
+    }
+    void read_progress(int, int64_t, int64_t, double, int64_t) override {}
+    void read_done(int slot, int64_t, int64_t reused, double, double) override { s[slot].reused = reused; }
+    void token(int slot, int32_t tok) override { s[slot].toks.push_back(tok); }
+    void done(int slot, int64_t, const char* finish, double, int64_t a, int64_t o) override {
+        s[slot].finish = finish;
+        s[slot].accepted = a;
+        s[slot].offered = o;
+    }
+    void failed(int slot, const std::string& m) override { s[slot].error = m; }
+};
+
+struct Rig {
+    std::unique_ptr<mem::PartMemory> mem;
+    sm::ModelSpec spec;
+    std::unique_ptr<sm::Model> model;
+    std::unique_ptr<conv::Store> store;
+    Rec ev;
+    std::unique_ptr<sched::HostLoop> loop;
+    Rig(bool device, int rows, int draft, int resident = 4, int keep = 64, std::string dir = "", int chunk = 7) {
+        mem = device ? mem::make_device_part_memory() : mem::make_host_part_memory();
+        sm::ModelConfig cfg;
+        spec = toy::describe(cfg);
+        model = toy::make(cfg);
+        model->bind({});
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;   // small: the conversations grow
+        sc.max_cells = toy::kContext;
+        sc.resident = resident;
+        sc.keep = keep;
+        sc.dir = dir;
+        sc.identity = conv::spec_identity(spec, "toy");
+        for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+        store = std::make_unique<conv::Store>(spec, *mem, sc);
+        store->load_dir();
+        sched::HostConfig hc;
+        hc.rows = rows;
+        hc.max_draft = draft;
+        hc.chunk = chunk;
+        hc.head_dev = mem->device_backed() ? 0 : -1;
+        loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
+    }
+    void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0) {
+        sched::Submit s;
+        s.slot = slot;
+        s.prompt = std::move(prompt);
+        s.max_new = max_new;
+        s.params.greedy = temp <= 0;
+        s.params.temperature = (float) temp;
+        s.params.seed = seed;
+        if (stop >= 0) s.stop = {stop};
+        loop->submit(std::move(s));
+    }
+    void run(int max_steps = 100000) {
+        for (int i = 0; i < max_steps && !loop->idle(); ++i) loop->step();
+    }
+};
+
+std::vector<int32_t> prompt_of(int seed, int n) {
+    std::vector<int32_t> p;
+    for (int i = 0; i < n; ++i) p.push_back((seed * 31 + i * 7) % toy::kVocab);
+    return p;
+}
+
+std::vector<int32_t> cat(std::vector<int32_t> a, const std::vector<int32_t>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+void cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake)" : "host seat";
+    const auto p1 = prompt_of(1, 23), p2 = prompt_of(2, 40);
+    {   // greedy, then the same with drafting
+        Rig a(device, 2, 0), b(device, 2, 3);
+        a.submit(0, p1, 30);
+        b.submit(0, p1, 30);
+        a.run();
+        b.run();
+        CHECK(a.ev.s[0].toks == toy::toy_greedy(p1, 30));
+        CHECK(b.ev.s[0].toks == toy::toy_greedy(p1, 30));
+        CHECK(a.ev.s[0].finish == "length");
+        CHECK(b.ev.s[0].accepted > 0 && b.ev.s[0].accepted < b.ev.s[0].offered);
+        CHECK(b.loop->stats().steps < a.loop->stats().steps);
+        std::fprintf(stderr, "[%s] greedy: %llu steps plain, %llu drafting (accepted %lld / %lld)\n", g_seat,
+                     (unsigned long long) a.loop->stats().steps, (unsigned long long) b.loop->stats().steps,
+                     (long long) b.ev.s[0].accepted, (long long) b.ev.s[0].offered);
+    }
+    {   // two rows in one step; a third waits for a row
+        Rig r(device, 2, 3);
+        r.submit(0, p1, 40);
+        r.submit(1, p2, 40);
+        r.submit(2, prompt_of(3, 9), 10);
+        r.run();
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(p1, 40));
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(p2, 40));
+        CHECK(r.ev.s[2].toks == toy::toy_greedy(prompt_of(3, 9), 10));
+        CHECK(r.ev.s[2].waited);
+        CHECK(r.loop->stats().max_rows_seen == 2);
+    }
+    {   // cancel one row mid-decode: the other goes on
+        Rig r(device, 2, 0);
+        r.submit(0, p1, 200);
+        r.submit(1, p2, 30);
+        for (int i = 0; i < 12; ++i) r.loop->step();
+        r.loop->cancel(0);
+        r.run();
+        CHECK(r.ev.s[0].finish == "cancel");
+        CHECK(r.ev.s[0].toks.size() < 200);
+        const auto ref = toy::toy_greedy(p1, 200);
+        CHECK(std::equal(r.ev.s[0].toks.begin(), r.ev.s[0].toks.end(), ref.begin()));
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(p2, 30));
+    }
+    {   // continuation: the next turn reuses the whole history; an edited reply reuses the checkpoint
+        Rig r(device, 2, 3);
+        r.submit(0, p1, 12);
+        r.run();
+        const auto reply = r.ev.s[0].toks;
+        const auto t2 = cat(cat(p1, reply), prompt_of(4, 5));
+        r.submit(1, t2, 12);
+        r.run();
+        CHECK(r.ev.s[1].mode == "continue");
+        CHECK(r.ev.s[1].reused == (int64_t) (p1.size() + reply.size() - 1));   // the last reply token was not fed
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(t2, 12));
+        auto edited = r.ev.s[1].toks;   // the client re-renders turn 2's reply differently
+        edited[2] = (edited[2] + 5) % toy::kVocab;
+        const auto t3 = cat(cat(t2, edited), prompt_of(5, 4));
+        r.submit(2, t3, 12);
+        r.run();
+        CHECK(r.ev.s[2].reused == (int64_t) t2.size());
+        CHECK(r.ev.s[2].toks == toy::toy_greedy(t3, 12));
+        CHECK(r.ev.s[2].error.empty());
+    }
+    {   // park + restore: resident 1, two conversations taking turns
+        Rig r(device, 1, 2, /*resident=*/1);
+        std::vector<int32_t> h[2] = {p1, p2};
+        int slot = 0;
+        for (int turn = 0; turn < 3; ++turn)
+            for (int c = 0; c < 2; ++c) {
+                r.submit(slot, h[c], 9);
+                r.run();
+                CHECK(r.ev.s[slot].toks == toy::toy_greedy(h[c], 9));
+                CHECK(turn == 0 || r.ev.s[slot].reused > 0);
+                h[c] = cat(cat(h[c], r.ev.s[slot].toks), prompt_of(slot + 7, 3));
+                ++slot;
+            }
+        CHECK(r.store->stats().parks >= 4 && r.store->stats().restores >= 4);
+        std::fprintf(stderr, "[%s] park: %llu parks, %llu restores, %llu grows\n", g_seat,
+                     (unsigned long long) r.store->stats().parks, (unsigned long long) r.store->stats().restores,
+                     (unsigned long long) r.store->stats().grows);
+    }
+    {   // the session dir: keep 1 saves the older one, a restart reads the dir, the continuation comes from the file
+        const std::string dir = (std::filesystem::temp_directory_path() /
+                                 ("host_loop_test-" + std::to_string(::getpid()) + (device ? "-d" : "-h"))).string();
+        std::filesystem::remove_all(dir);
+        std::vector<int32_t> next;
+        {
+            Rig r(device, 1, 0, 4, /*keep=*/1, dir);
+            r.submit(0, p1, 8);
+            r.run();
+            next = cat(cat(p1, r.ev.s[0].toks), prompt_of(9, 4));
+            r.submit(1, p2, 8);
+            r.run();
+            CHECK(r.store->stats().saves >= 1);
+            r.store->save_all();
+        }
+        Rig r(device, 1, 0, 4, 1, dir);
+        CHECK(r.store->records().size() == 2);
+        r.submit(0, next, 10);
+        r.run();
+        CHECK(r.ev.s[0].reused == (int64_t) next.size() - 4 - 1);
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 10));
+        CHECK(r.store->stats().loads == 1);
+        std::filesystem::remove_all(dir);
+    }
+    {   // sampled, seeded: repeats; stop ends the reply; a bad prompt fails alone
+        Rig a(device, 2, 3), b(device, 2, 3);
+        a.submit(0, p1, 25, -1, 0.8, 1234);
+        b.submit(0, p1, 25, -1, 0.8, 1234);
+        a.submit(1, {1, 2, 999}, 5);
+        const auto ref = toy::toy_greedy(p2, 50);
+        b.submit(1, p2, 50, ref[5]);
+        a.run();
+        b.run();
+        CHECK(a.ev.s[0].toks == b.ev.s[0].toks && a.ev.s[0].toks.size() == 25);
+        CHECK(a.ev.s[1].finish == "error" && !a.ev.s[1].error.empty());
+        CHECK(b.ev.s[1].finish == "stop");
+        CHECK(b.ev.s[1].toks == toy::toy_greedy(p2, 50, ref[5]));
+    }
+}
+
+}  // namespace
+
+int main() {
+    cases(false);
+    cases(true);
+    if (g_fail) {
+        std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
+        return 1;
+    }
+    std::fprintf(stderr, "host_loop_test: OK\n");
+    return 0;
+}
