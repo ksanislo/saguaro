@@ -110,7 +110,7 @@ class UnloadHold:
                 ev["detail"] = detail[:200]
             self.events.append(ev)
         if self._log is not None:
-            self._log(f"hold-unloaded: {action} {self.model} at {ev['t']}" + ("" if ok else f" ({ev['detail']})"))
+            self._log(f"hold-unloaded: {action} {self.model} at {ev['t']}" + ("" if ok else f" ({ev.get('detail', '')})"))
         return ev
 
     def unload(self, phase: str = "pre") -> bool:
