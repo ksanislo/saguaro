@@ -52,6 +52,10 @@ def _glimmer_specs(p: dict) -> list:
 
 
 def _dflash_specs(p: dict) -> list:
+    """(name, numpy shape, kind).  The conv bases are [side][tap][channel] - llama.cpp's create_tensor
+    declares {n_embd, kernel, 2}, so the reversal puts the channel fastest, the tap next and the side
+    last, which is the layout build_dflash2_conv's side-strided view reads (the plan's load rule widens
+    these BF16 pieces; the tiny file carries them F32)."""
     E, V = p["n_embd"], p["vocab_size"]
     qdim, kdim, nff = p["n_head"] * p["head_dim"], p["n_head_kv"] * p["head_dim"], p["n_ff"]
     n_inp = len(p["target_layers"]) * E
@@ -77,9 +81,9 @@ def _dflash_specs(p: dict) -> list:
             (b + "ffn_gate.weight", (nff, E), "matmul"),
             (b + "ffn_up.weight", (nff, E), "matmul"),
             (b + "ffn_down.weight", (E, nff), "matmul"),
-            (b + "attn_conv_base", (p["conv_kernel"], 2, E), "conv_base"),
+            (b + "attn_conv_base", (2, p["conv_kernel"], E), "conv_base"),
             (b + "attn_conv_proj.weight", (projected, E), "conv_proj"),
-            (b + "ffn_conv_base", (p["conv_kernel"], 2, E), "conv_base"),
+            (b + "ffn_conv_base", (2, p["conv_kernel"], E), "conv_base"),
             (b + "ffn_conv_proj.weight", (projected, E), "conv_proj"),
         ]
     specs += [
@@ -130,6 +134,13 @@ def _write(path, metadata: list, specs: list, seed: int) -> pathlib.Path:
 def write_glimmer(path, seed: int = SEED) -> pathlib.Path:
     p = geometry.GLIMMER_PARAMS
     meta = geometry.gguf_metadata_glimmer() + geometry.tokenizer_keys(p["vocab_size"])
+    return _write(path, meta, _glimmer_specs(p), seed)
+
+
+def write_glimmer_wide(path, seed: int = SEED) -> pathlib.Path:
+    """GL1.2's wide trunk (geometry.GLIMMER_WIDE_PARAMS): the TP4 / TP2 x 2 placement tests' pack."""
+    p = geometry.GLIMMER_WIDE_PARAMS
+    meta = geometry.gguf_metadata_glimmer("Muse Glimmer tiny wide", p) + geometry.tokenizer_keys(p["vocab_size"])
     return _write(path, meta, _glimmer_specs(p), seed)
 
 

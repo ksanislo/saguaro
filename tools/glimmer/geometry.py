@@ -18,6 +18,12 @@ GLIMMER_PARAMS = {
     "softcap": 20.0, "logit_scale": 0.1961161345243454,
 }
 
+# GL1.2's wide variant (no golden; the placement tests compare every layout with the one-card run on it):
+# 8 Q / 2 K/V heads and 512 FFN rows so TP4 cuts the heads, the K/V heads (replicated at TP4: 2 per 4)
+# and the FFN rows; 6 layers, a global layer in each half, so a 2-stage split holds global state on both.
+GLIMMER_WIDE_PARAMS = dict(GLIMMER_PARAMS, n_head=8, n_head_kv=2, n_ff=512, n_layer=6,
+                           swa_pattern=[True, True, False, True, True, False])
+
 # The tiny DFlash2 drafter for the trunk above. conv_group divides n_embd; top_k*(top_k+1) <= n_embd (llama.cpp
 # checks both when selector_hidden.weight is present). target_layers index the trunk (dflash needs len* n_embd -> fc).
 DFLASH_PARAMS = {
@@ -29,9 +35,9 @@ DFLASH_PARAMS = {
 }
 
 
-def gguf_metadata_glimmer(name: str = "Muse Glimmer tiny") -> list:
+def gguf_metadata_glimmer(name: str = "Muse Glimmer tiny", p: dict | None = None) -> list:
     """(key, value, type) for the tiny muse-glimmer GGUF, in the real header's key order."""
-    p, a = GLIMMER_PARAMS, "muse-glimmer"
+    p, a = p or GLIMMER_PARAMS, "muse-glimmer"
     return [
         ("general.architecture", a, "string"),
         ("general.name", name, "string"),

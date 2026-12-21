@@ -1103,6 +1103,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/glm_kda.cu
                           src/kernels/cuda/glm_ffn.cu
                           src/kernels/cuda/glm_dsa.cu
+                          src/kernels/cuda/glimmer_linear.cu
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
@@ -1111,6 +1112,8 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/native_router.cu
                           src/kernels/cuda/native_rope.cu
                           src/kernels/cuda/native_flash_attn.cu
+                          src/kernels/cuda/glimmer_attn.cu
+                          src/kernels/cuda/glimmer_prefill.cu
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
@@ -2891,7 +2894,9 @@ if(MAYA_BUILD_TESTS)
 endif()
 
 set(_maya_cpu_sources src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp
-                        src/kernels/cpu/exl3_ref.cpp)
+                        src/kernels/cpu/exl3_ref.cpp src/kernels/cpu/glimmer_attn.cpp
+                        src/kernels/cpu/glimmer_linear.cpp
+                        src/kernels/cpu/glimmer_prefill.cpp)
 if(MAYA_CPU_X86)
   list(APPEND _maya_cpu_sources src/kernels/cpu/expert.cpp src/kernels/cpu/q2_avx2.cpp
        src/kernels/cpu/exl3_cpu.cpp)
@@ -3346,6 +3351,12 @@ if(MAYA_BUILD_TESTS)
     message(STATUS "maya: pack/full/experts.bin absent - the expert parity test is NOT registered")
   endif()
 
+  # GL0.4-shared: the five shared rows' CPU backend against the frozen family-local version (GL0.4 as
+  # delivered), bitwise entry for entry - the move's pin (no GPU)
+  add_executable(glimmer_linear_parity src/kernels/glimmer_linear_parity.cpp)
+  target_link_libraries(glimmer_linear_parity PRIVATE maya_kernels_cpu maya_warnings)
+  add_test(NAME glimmer_linear_parity COMMAND glimmer_linear_parity)
+
   add_executable(pool_test src/kernels/cpu/pool_test.cpp)
   target_link_libraries(pool_test PRIVATE maya_kernels_cpu)
   add_test(NAME pool_test COMMAND pool_test --selftest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -3353,6 +3364,23 @@ if(MAYA_BUILD_TESTS)
   add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
   target_link_libraries(pool_stress PRIVATE maya_kernels_cpu)
   add_test(NAME pool_stress COMMAND pool_stress 20)
+  # the shared attention-decode kernels' CPU backend (GL0.3a) against a naive reference written from the
+  # layout and order documents: synthetic, no fixtures, no GPU - and CPU-only in every build (it links
+  # maya_kernels_cpu alone, so a GPU build runs it unchanged; the device kernels' parity is the family's
+  # golden test on the card, the manager's)
+  add_executable(glimmer_attn_parity src/kernels/glimmer_attn_parity.cpp)
+  target_link_libraries(glimmer_attn_parity PRIVATE maya_kernels_cpu maya_warnings)
+  add_test(NAME glimmer_attn_parity COMMAND glimmer_attn_parity)
+  set_tests_properties(glimmer_attn_parity PROPERTIES TIMEOUT 120)
+  # the shared attention-PREFILL kernels' CPU backend (GL0.3b) against a naive reference written from
+  # ref.py's mask and order documents: the causal + sliding-window mask at the plan's chunk numbers and
+  # prompt lengths across the window edge, on all three shared formats - synthetic, no fixtures, no GPU,
+  # and CPU-only in every build (it links maya_kernels_cpu alone, so a GPU build runs it unchanged; the
+  # device kernels' parity is the family's golden test on the card, the manager's)
+  add_executable(glimmer_prefill_parity src/kernels/glimmer_prefill_parity.cpp)
+  target_link_libraries(glimmer_prefill_parity PRIVATE maya_kernels_cpu maya_warnings)
+  add_test(NAME glimmer_prefill_parity COMMAND glimmer_prefill_parity)
+  set_tests_properties(glimmer_prefill_parity PROPERTIES TIMEOUT 600)
   # the EXL3 CPU lane's tiers on random experts: a band's compute speed, and an expert's time on T threads from DRAM
   # in the engine's jobs (what the start-up timing compares with a copy over PCIe) - a benchmark, not a test
   if(MAYA_CPU_X86)

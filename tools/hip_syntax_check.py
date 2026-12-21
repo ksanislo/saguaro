@@ -103,6 +103,8 @@ def variants(rel: str) -> list:
     LING = MIN_FORMS + ["-DMAYA_LING_SWIGLU"] + inc("src/ling", "src/hy4", "src/ds4", "src/mm3", "src/kernels/cuda")
     if rel.startswith("models/nemochonk/moe/"):   # (the MoE library target: models/ on the path, the GPU half on)
         return [["-DNEMOCHONK_MOE_GPU=1"] + inc("models")]
+    if rel.startswith("models/glimmer/"):   # (glimmer_model's glm_mem.cu: exec's DeviceApi for the family's TP Comm)
+        return [inc("models", "runtime/exec/include")]
     if rel.startswith("models/"):   # (the model families' kernels, e.g. models/nemochonk's nemochonk_kernels:
         return [["-DNEMOCHONK_BACKEND_HIP=1"] + inc("models")]   #  -I models, the backend macro the HIP build sets)
     if rel.startswith("engines/qfn/"):
@@ -187,7 +189,8 @@ def command(clang: Path, rocm: Path, arch: str, ggml: Path, gen: Path, rel: str,
     base = [str(clang), "-x", "hip", f"--offload-arch={arch}", f"--rocm-path={rocm}", "-nogpulib", "-std=c++20",
             "-fsyntax-only", "-w", "-Wpointer-arith", "-Werror=pointer-arith",
             "-D__HIP_PLATFORM_AMD__=1", "-D__HIP_ROCclr__=1", "-DNDEBUG",
-            f"-I{REPO / 'include'}", f"-I{ggml / 'ggml/include'}", f"-I{rocm / 'include'}"]
+            f"-I{REPO / 'include'}", f"-I{REPO / 'models'}",   # (models/ kernels include "glimmer/kernels/..." etc.; additive, after include/ so it never shadows it)
+            f"-I{ggml / 'ggml/include'}", f"-I{rocm / 'include'}"]
     if rel in GGML_FILES:   # (llama.cpp's own HIP kernels: ggml-cuda's headers, no hip_compat)
         return base + ["-DGGML_USE_HIP=1", f"-I{ggml / 'ggml/src'}", f"-I{ggml / 'ggml/src/ggml-cuda'}",
                        str(REPO / rel)]
