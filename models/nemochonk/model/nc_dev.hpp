@@ -24,6 +24,36 @@ void d2d(void* dst, const void* src, size_t bytes);
 void copy2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height);
 void sync();
 
+// ---- several cards (N1.2's placement): the card the next allocations and launches go to (cudaSetDevice /
+// hipSetDevice; a no-op on the CPU build, gpu::fake's set_device under the fake), the visible count, and the
+// copies between cards: peer (cudaMemcpy over UVA - the driver takes P2P where the pair has it) and the host
+// bounce's legs through pinned host memory.  exec_api() is the runtime's device layer (exec::DeviceApi) over
+// the same calls - the family-local Comm (nc_comm.hpp) runs on it.
+int device_count();
+void set_device(int dev);
+int current_device();
+void d2d_peer(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes);
+void* host_pinned(size_t bytes);   // throws on failure
+void free_pinned(void* p);
+// The device's free / total bytes (cudaMemGetInfo on `dev`; the CPU build answers 0 / 0).
+void mem_info(int dev, size_t* free_b, size_t* total_b);
+
+// Switch the current card for a scope (a no-op when dev < 0).
+class OnDevice {
+public:
+    explicit OnDevice(int dev) : prev_(dev >= 0 ? current_device() : -1) {
+        if (dev >= 0) set_device(dev);
+    }
+    ~OnDevice() {
+        if (prev_ >= 0) set_device(prev_);
+    }
+    OnDevice(const OnDevice&) = delete;
+    OnDevice& operator=(const OnDevice&) = delete;
+
+private:
+    int prev_;
+};
+
 // An owned buffer (or a borrowed host pointer: the CPU build reads the GGUF's mapped weights in place).
 class Buf {
 public:

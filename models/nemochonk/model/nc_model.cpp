@@ -45,7 +45,7 @@ struct NcModel::Weights {
     std::vector<Blk> blk;
     int mtp_blk = -1;
     ops::Mat head;
-    const float *head_read = nullptr, *out_norm = nullptr, *zero_mix = nullptr, *ones = nullptr;
+    const float *head_read = nullptr, *out_norm = nullptr;
     const uint8_t* emb = nullptr;
     uint32_t emb_type = 0;
     size_t emb_row = 0;
@@ -54,14 +54,6 @@ struct NcModel::Weights {
 };
 
 namespace {
-
-enum Slot : int {
-    S_EMB, S_STREAMS, S_MID, S_CUR, S_SHORT, S_FIN, S_Y, S_H, S_UP, S_LOG, S_PIN, S_POUT,
-    G_QP, G_KP, G_VP, G_QKV, G_MIX, G_Q, G_K, G_V, G_BETA, G_ALPHA, G_GG, G_O, G_GATE, G_NORMED, G_BSTATE, G_BCONV,
-    A_Q, A_K, A_V, A_IK0, A_IK, A_XQ, A_IQ, A_IW, A_O, A_SCORE, A_PICKS, A_MARGIN,
-    MT_EMB, MT_HIN, MT_E, MT_HH, MT_CAT, MT_X, MT_CUR, MT_ATT, MT_RES, MT_CUR2, MT_ROUT, MT_MOE, MT_Y, MT_MH, MT_LOG,
-    kSlots
-};
 
 int64_t numel(const maya::TensorInfo& t) { return (int64_t) t.elements(); }
 
@@ -98,19 +90,50 @@ private:
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------- set up
-NcModel::NcModel(sm::ModelConfig cfg, NcOptions opt) : cfg_(std::move(cfg)), opt_(opt) {
-    scratch_.resize(kSlots);
+NcModel::NcModel(sm::ModelConfig cfg, NcOptions opt, const NcPlacement* placement)
+    : cfg_(std::move(cfg)), opt_(opt) {
+    if (placement) {
+        place_ = *placement;
+        have_place_ = true;
+    }
 }
 NcModel::~NcModel() = default;
 
 float* NcModel::f(int slot, size_t n) { return static_cast<float*>(raw(slot, n * sizeof(float))); }
+// The planned carve (nc_scratch.hpp): a slot past its plan is a shape the bind did not plan - refused by name,
+// never grown on the step's path.
 void* NcModel::raw(int slot, size_t bytes) {
-    dev::Buf& b = scratch_[(size_t) slot];
-    if (b.size() < bytes) {
-        size_t c = std::max<size_t>(bytes, 256);
-        b = dev::Buf(c + c / 4);
+    StageRt& st = stages_[(size_t) cur_];
+    if (bytes > st.plan.cap[(size_t) slot])
+        throw std::runtime_error("nemochonk: scratch slot " + std::to_string(slot) + " asks " + std::to_string(bytes) +
+                                 " B, the plan holds " + std::to_string(st.plan.cap[(size_t) slot]) +
+                                 " (a shape past max_chunk / max_rows x max_width / max_context)");
+    return st.base + st.plan.off[(size_t) slot];
+}
+
+void NcModel::to_stage(int s) {
+    cur_ = s;
+    dev::set_device(stages_[(size_t) s].dev);
+}
+
+void NcModel::stage_scratch(const sm::ScratchView* sv) {
+    for (StageRt& st : stages_) {
+        st.base = st.own.as<char>();
+        if (sv && sv->ptr && sv->bytes >= st.plan.total && (!dev::on_device() || sv->dev == st.dev))
+            st.base = static_cast<char*>(sv->ptr);
     }
-    return b.get();
+}
+
+std::vector<uint64_t> NcModel::stage_weight_bytes() const {
+    std::vector<uint64_t> v;
+    for (const StageRt& st : stages_) v.push_back(st.weights);
+    return v;
+}
+
+size_t NcModel::handoff_bytes() const {
+    size_t n = 0;
+    for (const auto& h : handoffs_) n += h ? h->moved() : 0;
+    return n;
 }
 
 sm::spec::ModelDrafter* NcModel::drafter() { return mtp_on_ ? drafter_.get() : nullptr; }
@@ -118,16 +141,40 @@ sm::spec::ModelDrafter* NcModel::drafter() { return mtp_on_ ? drafter_.get() : n
 size_t NcModel::weight_device_bytes() const {
     if (!w_ || !dev::on_device()) return 0;
     size_t n = 0;
-    for (const auto& b : w_->bufs) n += b.size();
-    for (const auto& b : w_->blk)
-        if (b.moe) n += ops::moe_device_bytes(*b.moe);
+    for (const StageRt& st : stages_) n += st.weights;
     return n;
 }
 
-sm::Status NcModel::bind(const BindInput&) {
+sm::Status NcModel::bind(const BindInput& in) {
     try {
         loaded_ = std::make_unique<loader::Loaded>(loader::load(cfg_.pack, "", "", ""));
         const loader::Geometry& g = loaded_->geo;
+        costs_ = price(*loaded_);
+        if (!have_place_) {
+            // exec's plan when the runtime handed one (its cards in stage order, the cut priced by bytes), else
+            // one card
+            ex::TopologyFacts topo;
+            ex::Plan plan;
+            if (in.exec && !in.exec->stages.empty()) {
+                plan = *in.exec;
+                for (const ex::StagePlan& st : plan.stages)
+                    for (int d : st.devs) topo.devices.push_back(ex::DeviceFact{d, "", 0, -1, 0, 0});
+            } else {
+                const int d0 = cfg_.devices.empty() ? 0 : cfg_.devices[0];
+                plan = row_plan(NcLayout::single, {d0});
+                topo.devices.push_back(ex::DeviceFact{d0, "", 0, -1, 0, 0});
+            }
+            const std::string why = place(costs_, plan, topo, NcPlaceOpts{}, &place_);
+            if (!why.empty()) return sm::Status::fail("nemochonk bind: " + why);
+        }
+        if (place_.n_trunk != g.n_trunk() || place_.stages.empty() || place_.stages.back().b1 != g.n_trunk())
+            return sm::Status::fail("nemochonk bind: the placement does not cover the pack's " +
+                                    std::to_string(g.n_trunk()) + " trunk blocks");
+        if (dev::on_device())
+            for (const NcStage& st : place_.stages)
+                if (st.dev < 0 || st.dev >= dev::device_count())
+                    return sm::Status::fail("nemochonk bind: the placement names card " + std::to_string(st.dev) + " of " +
+                                            std::to_string(dev::device_count()));
         if (g.n_kv_heads != 1) return sm::Status::fail("nemochonk: the sparse attention is MQA (one K/V head)");
         geo_.E = g.dim;
         geo_.S = g.n_stream;
@@ -154,6 +201,36 @@ sm::Status NcModel::bind(const BindInput&) {
         if (geo_.C != g.gdp_channels()) return sm::Status::fail("nemochonk: the GDP channel count disagrees");
         mtp_on_ = cfg_.drafter && g.has_mtp;
         layout_ = make_layout(g, opt_.kv_f32_ref, opt_.kv_f32_ref || opt_.keys_f32_ref, mtp_on_, opt_.windows, opt_.max_width);
+        part_devs_ = part_devices(layout_, place_);
+        stages_.clear();
+        stages_.resize(place_.stages.size());
+        handoffs_.clear();
+        const int64_t ctx = opt_.max_context > 0 ? opt_.max_context : cfg_.max_context > 0 ? cfg_.max_context : g.context;
+        for (size_t si = 0; si < place_.stages.size(); ++si) {
+            StageRt& rt = stages_[si];
+            const NcStage& ps = place_.stages[si];
+            rt.dev = ps.dev;
+            ScratchShape sh;
+            sh.T = std::max(opt_.max_chunk, opt_.max_rows * opt_.max_width);
+            sh.R = opt_.max_rows;
+            sh.ctx = ctx;
+            sh.score_budget = opt_.score_budget;
+            sh.last = si + 1 == place_.stages.size();
+            sh.gdp = sh.dsa = sh.moe = false;
+            for (const loader::Block& b : g.blocks) {
+                if (b.mtp || b.index < ps.b0 || b.index >= ps.b1) continue;
+                sh.gdp |= b.mixer == 'g';
+                sh.dsa |= b.mixer == 'd';
+                sh.moe |= b.ffn == 'm';
+            }
+            rt.plan = plan_scratch(g, sh);
+            dev::OnDevice on(rt.dev);
+            rt.own = dev::Buf(rt.plan.total);
+            rt.base = rt.own.as<char>();
+            if (si + 1 < place_.stages.size())
+                handoffs_.push_back(std::make_unique<NcHandoff>(ps.handoff, ps.dev, place_.stages[si + 1].dev));
+        }
+        int up_stage = (int) place_.stages.size() - 1;   // the stage the uploads below are counted to
 
         w_ = std::make_unique<Weights>();
         Weights& W = *w_;
@@ -174,6 +251,7 @@ sm::Status NcModel::bind(const BindInput&) {
         };
         auto put = [&](const std::vector<float>& h) -> const float* {
             W.bufs.push_back(dev::upload(h.data(), h.size() * sizeof(float)));
+            if (dev::on_device()) stages_[(size_t) up_stage].weights += W.bufs.back().size();
             return W.bufs.back().as<const float>();
         };
         auto vec = [&](const std::string& n) -> const float* {
@@ -190,6 +268,7 @@ sm::Status NcModel::bind(const BindInput&) {
                 throw std::runtime_error(n + ": ggml type " + std::to_string(t.type) +
                                          " has no dense matmul on this backend");
             W.bufs.push_back(dev::upload(file.tensor_data(t), moe::row_bytes(t.type, (size_t) m.in) * (size_t) m.out));
+            if (dev::on_device()) stages_[(size_t) up_stage].weights += W.bufs.back().size();
             m.w = W.bufs.back().get();
             return m;
         };
@@ -202,11 +281,18 @@ sm::Status NcModel::bind(const BindInput&) {
             if (!moe::type_supported(e.type) && e.type != moe::kTypeF16)
                 throw std::runtime_error("token_embd.weight: no decode for its ggml type");
         }
-        W.head = mat("output.weight");
-        W.head_read = vec("hc_head_read.weight");
-        W.out_norm = vec("output_norm.weight");
-        W.zero_mix = put(W.host.emplace_back((size_t) (geo_.S * geo_.S), 0.0f));   // kept: the CPU build borrows
-        W.ones = put(W.host.emplace_back((size_t) geo_.S, 1.0f));
+        {
+            dev::OnDevice on(place_.head_dev());
+            W.head = mat("output.weight");
+            W.head_read = vec("hc_head_read.weight");
+            W.out_norm = vec("output_norm.weight");
+        }
+        for (size_t si = 0; si < stages_.size(); ++si) {   // the embedding's stream write, on every stage's card
+            dev::OnDevice on(stages_[si].dev);
+            up_stage = (int) si;
+            stages_[si].zero_mix = put(W.host.emplace_back((size_t) (geo_.S * geo_.S), 0.0f));   // kept: the CPU build borrows
+            stages_[si].ones = put(W.host.emplace_back((size_t) geo_.S, 1.0f));
+        }
 
         const size_t max_T = (size_t) std::max(opt_.max_chunk, opt_.max_rows * opt_.max_width);
         int n_gdp = 0, n_attn = 0;
@@ -214,6 +300,8 @@ sm::Status NcModel::bind(const BindInput&) {
         for (const loader::Block& b : g.blocks) {
             Weights::Blk& B = W.blk[(size_t) b.index];
             const std::string p = "blk." + std::to_string(b.index) + ".";
+            up_stage = place_.stage_of_block(b.index);
+            dev::OnDevice on_blk(place_.dev_of_block(b.index));
             B.index = b.index;
             B.mixer = b.mixer;
             B.ffn = b.ffn;
@@ -297,6 +385,7 @@ sm::Status NcModel::bind(const BindInput&) {
             Lm.bias = hostvec(p + "exp_probs_b.bias");
             Lm.routed_norm = hostvec(p + "ffn_routed_norm.weight");
             B.moe = ops::moe_make(Lm, max_T);
+            stages_[(size_t) up_stage].weights += ops::moe_device_bytes(*B.moe);
         }
         if (n_gdp != layout_.n_gdp || n_attn + (mtp_on_ ? 1 : 0) != layout_.n_attn)
             return sm::Status::fail("nemochonk: the block walk and the state layout disagree");
@@ -323,14 +412,16 @@ void NcModel::embed(const int32_t* tokens, int64_t n, float* out) {
 
 // Bind one row and bring its recurrent parts to `pos` (nc_model.hpp's contract).
 sm::Status NcModel::begin(Row& r, const sm::SeqView& sv, int n) {
-    sm::Status st = bind_view(layout_, sv.kv, r.v);
+    sm::Status st = bind_view(layout_, sv.kv, r.v, &part_devs_);
     if (!st.ok) return st;
     Meta& m = *r.v.meta;
     const StateLayout& L = layout_;
     const size_t slot = L.gdp_slot_bytes(), ge = (size_t) L.gdp_elems * 4, ce = (size_t) L.conv_elems * 4;
     if (sv.pos < 0) return sm::Status::fail("nemochonk: a negative position");
     if (sv.pos == 0) {
-        for (GdpSlot& g : r.v.gdp) {
+        for (size_t i = 0; i < r.v.gdp.size(); ++i) {
+            GdpSlot& g = r.v.gdp[i];
+            dev::OnDevice on(place_.dev_of_block(L.gdp_blocks[i]));
             dev::zero(g.state, ge);
             dev::zero(g.conv, ce);
         }
@@ -344,13 +435,16 @@ sm::Status NcModel::begin(Row& r, const sm::SeqView& sv, int n) {
                                     std::to_string(m.len) + " positions; a call at " + std::to_string(sv.pos) +
                                     " is neither its next position, 0, nor inside its last step's window");
         const int64_t j = sv.pos - m.win_base;
-        for (GdpSlot& g : r.v.gdp) {
+        for (size_t i = 0; i < r.v.gdp.size(); ++i) {
+            GdpSlot& g = r.v.gdp[i];
+            dev::OnDevice on(place_.dev_of_block(L.gdp_blocks[i]));
             const char* w = reinterpret_cast<const char*>(g.win) + (size_t) j * slot;
             dev::d2d(g.state, w, ge);
             dev::d2d(g.conv, w + ge, ce);
         }
         if (L.mtp) {
             const int64_t E = L.h_dim;
+            dev::OnDevice on(place_.head_dev());
             dev::d2d(r.v.mtp_h, r.v.mtp_h + (1 + j) * E, (size_t) E * 4);
             m.has_pend = j == 0 ? m.has_pend_win0 : 1;
         }
@@ -386,11 +480,11 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
     const size_t ge = (size_t) L.gdp_elems, ce = (size_t) L.conv_elems, slot = ge + ce;
 
     const float* in = cur;
-    if (perm) {
+    if (perm) {   // row-major -> position-major: one strided copy a row (N1.2's fusion; was R x w copies)
         float* p = f(S_PIN, (size_t) T * E);
         for (int ri = 0; ri < R; ++ri)
-            for (int j = 0; j < w; ++j)
-                dev::d2d(p + ((size_t) j * R + ri) * E, cur + ((size_t) ri * w + j) * E, (size_t) E * 4);
+            dev::copy2d(p + (size_t) ri * E, (size_t) R * E * 4, cur + (size_t) ri * w * E, (size_t) E * 4,
+                        (size_t) E * 4, (size_t) w);
         in = p;
     }
     float* qp = f(G_QP, (size_t) T * hd);
@@ -424,12 +518,22 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
             dev::d2d(wn, bstate + ri * ge, ge * 4);
             dev::d2d(wn + ge, bconv + ri * ce, ce * 4);
         }
-    for (int j = 0; j < w; ++j) {
-        k::gdp_conv_step(bconv, qkv + (size_t) j * R * C, B.conv_w, mix + (size_t) j * R * C, R, C, K, nullptr);
-        if (window)
-            for (int ri = 0; ri < R; ++ri)
-                dev::d2d(rows[(size_t) ri].v.gdp[(size_t) gi].win + (size_t) (j + 1) * slot + ge, bconv + ri * ce,
-                         ce * 4);
+    if (R == 1 && !window && w > 1 && opt_.seq_conv) {
+        // a read's conv in one launch (N1.2's fusion; the step kernel's per-channel op order, bit for bit):
+        // [the conv history | the chunk's qkv rows], every output from its K taps, the last K - 1 rows the new history
+        float* seq = f(G_SEQ, (size_t) (w + K - 1) * C);
+        dev::d2d(seq, bconv, ce * 4);
+        dev::d2d(seq + ce, qkv, (size_t) w * C * 4);
+        ops::gdp_conv_seq(seq, B.conv_w, mix, w, C, K);
+        dev::d2d(bconv, seq + (size_t) w * C, ce * 4);
+    } else {
+        for (int j = 0; j < w; ++j) {
+            k::gdp_conv_step(bconv, qkv + (size_t) j * R * C, B.conv_w, mix + (size_t) j * R * C, R, C, K, nullptr);
+            if (window)
+                for (int ri = 0; ri < R; ++ri)
+                    dev::d2d(rows[(size_t) ri].v.gdp[(size_t) gi].win + (size_t) (j + 1) * slot + ge, bconv + ri * ce,
+                             ce * 4);
+        }
     }
     k::gdp_silu_inplace(mix, (int64_t) T * C, nullptr);
     float* q = f(G_Q, (size_t) T * hd);
@@ -480,8 +584,8 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
     float* po = f(S_POUT, (size_t) T * E);
     ops::matmul(B.o, normed, po, T);
     for (int ri = 0; ri < R; ++ri)
-        for (int j = 0; j < w; ++j)
-            dev::d2d(y + ((size_t) ri * w + j) * E, po + ((size_t) j * R + ri) * E, (size_t) E * 4);
+        dev::copy2d(y + (size_t) ri * w * E, (size_t) E * 4, po + (size_t) ri * E, (size_t) R * E * 4, (size_t) E * 4,
+                    (size_t) w);
 }
 
 // --------------------------------------------------------------------------------------------- the DSA layer
@@ -638,10 +742,14 @@ void NcModel::mtp_entries(std::vector<Row>& rows, const int32_t* tokens, const f
         for (int i = 0; i < M; ++i) dev::d2d(hin + (size_t) i * E, src[(size_t) i].p, (size_t) E * 4);
         float* mh = f(MT_MH, (size_t) M * E);
         mtp_block(emb, hin, mrows, M, mh);
-        if (mtp_logits) {
-            float* lg = f(MT_LOG, (size_t) M * geo_.V);
-            ops::matmul(w_->head, mh, lg, M);
-            dev::d2h(mtp_logits, lg, (size_t) M * geo_.V * 4);
+        if (mtp_logits) {   // tiles of the planned logits rows (a 262K-wide row is 1 MB)
+            const int lt = (int) stages_[(size_t) cur_].plan.cap[MT_LOG] / (int) (geo_.V * 4);
+            float* lg = f(MT_LOG, (size_t) lt * geo_.V);
+            for (int i0 = 0; i0 < M; i0 += lt) {
+                const int n = std::min(lt, M - i0);
+                ops::matmul(w_->head, mh + (size_t) i0 * E, lg, n);
+                dev::d2h(mtp_logits + (size_t) i0 * geo_.V, lg, (size_t) n * geo_.V * 4);
+            }
         }
     }
     for (Row& r : rows) {
@@ -665,12 +773,13 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
     const int64_t E = geo_.E, S = geo_.S;
     const double eps = geo_.eps;
     const Weights& W = *w_;
+    to_stage(0);
     float* x0 = f(S_EMB, (size_t) T * E);
     float* streams = f(S_STREAMS, (size_t) T * S * E);
     float* mid = f(S_MID, (size_t) T * S * E);
     embed(tokens, T, x0);
     dev::zero(mid, (size_t) T * S * E * 4);
-    k::hc_write(mid, W.zero_mix, W.ones, x0, streams, T, S, E, nullptr);   // the embedding on every stream
+    k::hc_write(mid, stages_[0].zero_mix, stages_[0].ones, x0, streams, T, S, E, nullptr);   // the embedding on every stream
     if (tap_) {
         tap_("embd", x0, (size_t) T * E);
         tap_("streams0", streams, (size_t) T * S * E);
@@ -681,6 +790,20 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
     float* y = f(S_Y, (size_t) T * E);
     for (const Weights::Blk& B : W.blk) {
         if (B.mtp) continue;
+        const int sb = place_.stage_of_block(B.index);
+        if (sb != cur_) {   // the stage hand-off: the three streams to the next card (nc_comm.hpp, exec's link)
+            if (sb != cur_ + 1) throw std::runtime_error("nemochonk: the placement's stages are not in block order");
+            const float* src = streams;
+            to_stage(sb);
+            float* dst = f(S_STREAMS, (size_t) T * S * E);
+            handoffs_[(size_t) cur_ - 1]->move(dst, src, (size_t) T * S * E * 4);
+            streams = dst;
+            mid = f(S_MID, (size_t) T * S * E);
+            cur = f(S_CUR, (size_t) T * E);
+            sh = f(S_SHORT, (size_t) T * E);
+            fin = f(S_FIN, (size_t) T * E);
+            y = f(S_Y, (size_t) T * E);
+        }
         k::hc_read_norm(streams, B.attn_read, B.attn_norm, cur, T, S, E, eps, k::MmAct::None, nullptr);
         if (B.ffn == 'm')
             k::hc_read_norm(streams, B.moe_read, B.pre_exp_norm, sh, T, S, E, eps, k::MmAct::None, nullptr);
@@ -735,6 +858,7 @@ sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chu
     if (!bound_) return sm::Status::fail("nemochonk: prefill before bind");
     if (chunk.empty()) return {};
     try {
+        stage_scratch(&ctx.scratch);
         const int step = std::max(1, opt_.max_chunk);
         for (size_t done = 0; done < chunk.size(); done += (size_t) step) {
             const int n = (int) std::min(chunk.size() - done, (size_t) step);
@@ -761,6 +885,7 @@ sm::Status NcModel::prefill_logits(const sm::SeqView& row, std::span<const int32
     logits.clear();
     if (mtp_logits) mtp_logits->clear();
     try {
+        stage_scratch(nullptr);
         const int step = std::max(1, opt_.max_chunk);
         const int64_t V = geo_.V;
         for (size_t done = 0; done < chunk.size(); done += (size_t) step) {
@@ -773,11 +898,16 @@ sm::Status NcModel::prefill_logits(const sm::SeqView& row, std::span<const int32
             std::vector<float> ml;
             if (mtp_logits && mtp_on_) ml.resize((size_t) n * V);
             pass(rows, chunk.data() + done, n, false, nullptr, false, ml.empty() ? nullptr : ml.data());
-            float* lg = f(S_LOG, (size_t) n * V);
-            ops::matmul(w_->head, f(S_H, 0), lg, n);
+            const int lt = (int) stages_[(size_t) cur_].plan.cap[S_LOG] / (int) (V * 4);
+            float* lg = f(S_LOG, (size_t) lt * V);
+            const float* h = f(S_H, 0);
             const size_t at = logits.size();
             logits.resize(at + (size_t) n * V);
-            dev::d2h(logits.data() + at, lg, (size_t) n * V * 4);
+            for (int i0 = 0; i0 < n; i0 += lt) {   // tiles of the planned logits rows
+                const int nn = std::min(lt, n - i0);
+                ops::matmul(w_->head, h + (size_t) i0 * geo_.E, lg, nn);
+                dev::d2h(logits.data() + at + (size_t) i0 * V, lg, (size_t) nn * V * 4);
+            }
             if (!ml.empty()) {
                 // the entries this pass made: n, or n - 1 at the conversation's first position
                 const size_t made = (size_t) (sv.pos == 0 ? n - 1 : n);
@@ -804,6 +934,7 @@ sm::Status NcModel::decode(const sm::Step& step, sm::StepOut& out) {
     if (!lw.rows || lw.n_rows < R || lw.width < w || lw.vocab != geo_.V)
         return sm::Status::fail("nemochonk: the logits window does not cover the step");
     try {
+        stage_scratch(&step.scratch);
         std::set<uint64_t> seen;
         std::vector<Row> rows((size_t) R);
         for (int r = 0; r < R; ++r) {
@@ -835,8 +966,10 @@ sm::Status NcModel::draft(const sm::SeqView& row, int32_t anchor, int depth, std
     if (logits) logits->clear();
     if (!bound_ || !mtp_on_) return sm::Status::fail("nemochonk: no MTP head bound");
     try {
+        stage_scratch(nullptr);
+        to_stage((int) stages_.size() - 1);
         Row r;
-        sm::Status st = bind_view(layout_, row.kv, r.v);
+        sm::Status st = bind_view(layout_, row.kv, r.v, &part_devs_);
         if (!st.ok) return st;
         const Meta& m = *r.v.meta;
         // the pending row h[pos - 1]: the conversation's own at its depth, or the window's after a verify step

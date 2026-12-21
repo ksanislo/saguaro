@@ -33,6 +33,11 @@ void layer_norm_rows(const float* x, const float* w, const float* b, float* y, i
 void add(float* y, const float* a, const float* b, int64_t n);   // y = a + b (y may alias a or b)
 void scale(float* x, float s, int64_t n);
 
+// ---- the GDP conv over a read's chunk in one launch (N1.2's fusion): seq ((T + K - 1), C) = the conv history's
+// K - 1 rows then the chunk's qkv rows; out (T, C)[t] from seq rows t .. t + K - 1 - kernels/gdp_body.inc's
+// gdp_conv_elem per channel, the step kernel's own op order (bit for bit the token-by-token conv)
+void gdp_conv_seq(const float* seq, const float* kW, float* out, int64_t T, int64_t C, int64_t K);
+
 // ---- the stores (Ken Q5: int8 K/V and int8 indexer keys at every context; dsa.hpp's row formats)
 // rows store rows from `code` / `scale` on, code_stride bytes / scale_stride floats apart: K then V a row
 // (mqa.hpp's quant_kv_token: 2 * dim codes, 2 * kv_blocks(dim) scales); the indexer key (dsa.hpp's quant_key:

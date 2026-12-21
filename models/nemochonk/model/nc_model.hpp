@@ -32,7 +32,10 @@
 #include "nemochonk/kernels/mqa.hpp"
 #include "nemochonk/loader/gguf_loader.hpp"
 #include "nemochonk/model/nc_dev.hpp"
+#include "nemochonk/model/nc_comm.hpp"
 #include "nemochonk/model/nc_ops.hpp"
+#include "nemochonk/model/nc_place.hpp"
+#include "nemochonk/model/nc_scratch.hpp"
 #include "nemochonk/model/nc_state.hpp"
 #include "saguaro/model/model.hpp"
 
@@ -59,7 +62,18 @@ struct NcOptions {
     int score_budget = 1 << 22;   // indexer score floats a tile (the long read's scores are walked in tiles)
     bool gdp_chunk = true;     // a read's GDP recurrence through the chunked WY scan (kernels/gdp_chunk), else token steps
     bool windows = true;       // steps wider than one token keep the verify window (gdp_window.* parts)
+    int64_t max_context = 0;   // the context the indexer's score tile is planned for (0: cfg.max_context, else trained)
+    bool seq_conv = true;      // a read's GDP conv in one launch over the chunk (N1.2's fusion), else token steps
 };
+
+// Each state part's card under a placement (nc_place.hpp): a block's parts on its block's card, the MTP head's
+// and mtp_h on the last stage's, nc_meta host (-1).
+inline std::vector<int> part_devices(const StateLayout& L, const NcPlacement& p) {
+    std::vector<int> d;
+    for (const PartDesc& pd : L.parts)
+        d.push_back(pd.tier == sm::Tier::host ? -1 : pd.block >= 0 ? p.dev_of_block(pd.block) : p.head_dev());
+    return d;
+}
 
 struct Geo {
     int64_t E = 0, S = 0, V = 0, H = 0;
@@ -76,7 +90,9 @@ struct Geo {
 
 class NcModel final : public sm::Model {
 public:
-    explicit NcModel(sm::ModelConfig cfg, NcOptions opt = {});
+    // placement (N1.2): the cards and the cut (nc_place.hpp).  Null: bind() places from BindInput::exec when given
+    // (its cards in stage order, the cut by priced bytes), else one card (cfg.devices[0], or 0).
+    explicit NcModel(sm::ModelConfig cfg, NcOptions opt = {}, const NcPlacement* placement = nullptr);
     ~NcModel() override;
 
     sm::Status bind(const BindInput& in) override;
@@ -97,6 +113,14 @@ public:
     const StateLayout& layout() const { return layout_; }
     const NcOptions& options() const { return opt_; }
     size_t weight_device_bytes() const;
+    // the bound placement, each state part's card, and the bytes each stage's card holds (weights + scratch)
+    const NcPlacement& placement() const { return place_; }
+    const std::vector<int>& part_devs() const { return part_devs_; }
+    std::vector<uint64_t> stage_weight_bytes() const;
+    uint64_t stage_scratch_bytes(int s) const { return stages_.at((size_t) s).plan.total; }
+    const NcCosts& costs() const { return costs_; }
+    // the hand-offs' bytes so far (the layer split's traffic)
+    size_t handoff_bytes() const;
     // the seams of a pass, named as the goldens name them (attn_norm-<b>, mixer_out-<b>, ffn_out-<b>, l_out-<b>,
     // result_norm): the debugging entry G2's bisection uses; pointers are the backend's, n floats
     using Tap = std::function<void(const std::string& name, const float* p, size_t n)>;
@@ -122,6 +146,16 @@ private:
     void embed(const int32_t* tokens, int64_t n, float* out);
     float* f(int slot, size_t n);
     void* raw(int slot, size_t bytes);
+    void to_stage(int s);       // the pass's current stage (its card and its scratch)
+    void stage_scratch(const sm::ScratchView* sv);   // a step's ScratchView carved where it fits
+    struct StageRt {
+        int dev = 0;
+        ScratchPlan plan;
+        dev::Buf own;
+        char* base = nullptr;
+        uint64_t weights = 0;
+        const float *zero_mix = nullptr, *ones = nullptr;
+    };
 
     sm::ModelConfig cfg_;
     NcOptions opt_;
@@ -130,7 +164,13 @@ private:
     std::unique_ptr<loader::Loaded> loaded_;
     std::unique_ptr<Weights> w_;
     std::unique_ptr<sm::spec::ModelDrafter> drafter_;
-    std::vector<dev::Buf> scratch_;
+    NcPlacement place_;
+    bool have_place_ = false;
+    NcCosts costs_;
+    std::vector<int> part_devs_;
+    std::vector<StageRt> stages_;
+    std::vector<std::unique_ptr<NcHandoff>> handoffs_;
+    int cur_ = 0;
     std::vector<int32_t> host_tokens_;
     bool bound_ = false;
     bool mtp_on_ = false;

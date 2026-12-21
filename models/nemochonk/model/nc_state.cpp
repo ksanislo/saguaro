@@ -67,7 +67,7 @@ StateLayout make_layout(const loader::Geometry& g, bool f32_kv, bool f32_keys, b
     return L;
 }
 
-sm::Status bind_view(const StateLayout& L, const sm::KvView& kv, ConvView& out) {
+sm::Status bind_view(const StateLayout& L, const sm::KvView& kv, ConvView& out, const std::vector<int>* devs) {
     if (kv.parts.size() != L.parts.size())
         return sm::Status::fail("nemochonk: the call carries " + std::to_string(kv.parts.size()) +
                                 " state parts, the model declares " + std::to_string(L.parts.size()));
@@ -79,6 +79,12 @@ sm::Status bind_view(const StateLayout& L, const sm::KvView& kv, ConvView& out) 
     for (size_t i = 0; i < L.parts.size(); ++i) {
         const PartDesc& d = L.parts[i];
         const sm::PartView& v = kv.parts[i];
+        if (devs && dev::on_device() && i < devs->size() && d.tier != sm::Tier::host) {
+            const sm::PartRegion& rv = v.vram;
+            if (rv.base && rv.dev != (*devs)[i])
+                return sm::Status::fail("nemochonk: part " + d.name + " is on card " + std::to_string(rv.dev) +
+                                        ", its block runs on card " + std::to_string((*devs)[i]));
+        }
         if (d.per_cell) {
             if (v.split != 0 || v.host.cells != 0)
                 return sm::Status::fail("nemochonk: part " + d.name +
@@ -122,7 +128,7 @@ sm::Status bind_view(const StateLayout& L, const sm::KvView& kv, ConvView& out) 
     return {};
 }
 
-void PartArena::alloc(const StateLayout& L, int64_t cells) {
+void PartArena::alloc(const StateLayout& L, int64_t cells, const std::vector<int>& devs) {
     views_.assign(L.parts.size(), sm::PartView{});
     dev_.clear();
     host_.clear();
@@ -140,9 +146,11 @@ void PartArena::alloc(const StateLayout& L, int64_t cells) {
             r.dev = -1;
             views_[i].host = r;
         } else {
+            const int dv = i < devs.size() ? devs[i] : -1;
+            dev::OnDevice on(dev::on_device() ? dv : -1);
             dev_[i] = dev::Buf(bytes);
             r.base = dev_[i].get();
-            r.dev = dev::on_device() ? 0 : -1;
+            r.dev = dev::on_device() ? dev::current_device() : -1;
             views_[i].vram = r;
         }
     }

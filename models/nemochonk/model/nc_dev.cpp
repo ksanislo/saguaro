@@ -42,9 +42,44 @@ void d2d(void* dst, const void* src, size_t bytes) {
 void copy2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height) {
     if (!width || !height) return;
     if (height == 1 || (dpitch == width && spitch == width)) return d2d(dst, src, width * height);
+#if NEMOCHONK_MODEL_FAKE   // gpu::fake has no 2-D copy: its rows one by one (the same bytes)
+    for (size_t r = 0; r < height; ++r)
+        d2d(static_cast<char*>(dst) + r * dpitch, static_cast<const char*>(src) + r * spitch, width);
+    return;
+#endif
     ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice, nullptr), "copy2d");
 }
 void sync() { ck(cudaDeviceSynchronize(), "sync"); }
+int device_count() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
+    return n;
+}
+void set_device(int dev) { ck(cudaSetDevice(dev), "cudaSetDevice"); }
+int current_device() {
+    int d = 0;
+    ck(cudaGetDevice(&d), "cudaGetDevice");
+    return d;
+}
+void d2d_peer(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
+    (void) dst_dev;
+    (void) src_dev;
+    // UVA: the pointers name their cards; the driver copies peer to peer where the pair has P2P
+    if (bytes) ck(cudaMemcpy(dst, src, bytes, cudaMemcpyDefault), "d2d_peer");
+}
+void* host_pinned(size_t bytes) {
+    void* p = nullptr;
+    ck(cudaHostAlloc(&p, bytes ? bytes : 1, cudaHostAllocPortable), "cudaHostAlloc");
+    return p;
+}
+void free_pinned(void* p) {
+    if (p) cudaFreeHost(p);
+}
+void mem_info(int dev, size_t* free_b, size_t* total_b) {
+    OnDevice on(dev);
+    *free_b = *total_b = 0;
+    ck(cudaMemGetInfo(free_b, total_b), "cudaMemGetInfo");
+}
 Buf upload(const void* host, size_t bytes) {
     Buf b(bytes);
     h2d(b.get(), host, bytes);
@@ -75,6 +110,15 @@ void copy2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t wid
         std::memmove(static_cast<char*>(dst) + r * dpitch, static_cast<const char*>(src) + r * spitch, width);
 }
 void sync() {}
+int device_count() { return 1; }
+void set_device(int) {}
+int current_device() { return 0; }
+void d2d_peer(void* dst, int, const void* src, int, size_t bytes) {
+    if (bytes) std::memmove(dst, src, bytes);
+}
+void* host_pinned(size_t bytes) { return alloc(bytes); }
+void free_pinned(void* p) { std::free(p); }
+void mem_info(int, size_t* free_b, size_t* total_b) { *free_b = *total_b = 0; }
 Buf upload(const void* host, size_t bytes) { return Buf::borrow(host, bytes); }
 #endif
 

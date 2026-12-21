@@ -255,6 +255,23 @@ if(MAYA_BUILD_TESTS)
                                                             ${PROJECT_SOURCE_DIR}/third_party/ggml)
     add_test(NAME nemochonk_place_test COMMAND nemochonk_place_test)
     set_tests_properties(nemochonk_place_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # N1.2-N1.4: the Model on gpu::fake's cards - the host kernels over the fake's device memory (host memory
+    # underneath), the Model's memory seat on the fake's per-card allocator: the CPU build only (a card build's
+    # kernel libraries read real device memory)
+    if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
+      set(NEMOCHONK_MODEL_FAKE_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_ops_cpu.cpp)
+      add_executable(nemochonk_model_place_fake_test tests/model_place_fake_test.cpp ${NEMOCHONK_MODEL_FAKE_SRC})
+      target_compile_definitions(nemochonk_model_place_fake_test PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
+      target_include_directories(nemochonk_model_place_fake_test PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/fake/compat
+                                 ${PROJECT_SOURCE_DIR}/src/gpu/fake ${PROJECT_SOURCE_DIR}/models
+                                 ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/third_party/ggml)
+      target_link_libraries(nemochonk_model_place_fake_test PRIVATE maya_gpu_fake nemochonk_mtp nemochonk_kernels
+                            nemochonk_moe nemochonk_ref maya_artifact maya_sample maya_mem_planner maya_exec_comm
+                            maya_warnings)
+      add_test(NAME nemochonk_model_place_fake_test COMMAND nemochonk_model_place_fake_test)
+      set_tests_properties(nemochonk_model_place_fake_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
+                           LABELS nemochonk)
+    endif()
   else()
     message(WARNING "nemochonk: python3 not found - nemochonk_fixtures, nemochonk_ref_test, "
                     "nemochonk_loader_test, nemochonk_loader_py, nemochonk_gdp_fixture_test, "

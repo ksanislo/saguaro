@@ -5,6 +5,7 @@
 #include "nemochonk/model/nc_ops.hpp"
 
 #include "nemochonk/kernels/dsa.hpp"
+#include "nemochonk/kernels/gdp.hpp"
 #include "nemochonk/kernels/mm.hpp"
 #include "nemochonk/kernels/mqa.hpp"
 #include "nemochonk/moe/moe.hpp"
@@ -17,9 +18,21 @@
 #include <string>
 #include <vector>
 
+#include "nemochonk/kernels/gdp_body.inc"
+
 namespace nemochonk::model::ops {
 
 namespace k = nemochonk::kernels;
+
+void gdp_conv_seq(const float* seq, const float* kW, float* out, int64_t T, int64_t C, int64_t K) {
+    if (K < 2 || K > 8) throw std::runtime_error("nemochonk model: the conv kernel width must be 2..8");
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t c = 0; c < C; ++c) {
+            float st[8];
+            for (int64_t i = 0; i < K - 1; ++i) st[i] = seq[(t + i) * C + c];
+            out[t * C + c] = gdp_conv_elem(st, 1, kW + c * K, seq[(t + K - 1) * C + c], K);
+        }
+}
 
 static bool mm_type(uint32_t t, k::MmWeight& w) {
     if (t == moe::kTypeF32) w = k::MmWeight::F32;

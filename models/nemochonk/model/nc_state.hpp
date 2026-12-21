@@ -116,13 +116,16 @@ struct ConvView {
 // Bind a call's KvView onto the layout: every part present and large enough, the per-cell parts in their VRAM
 // region (split 0 - the host tier is N1.4's), nc_meta in host memory.  A meta that does not carry the magic (a
 // fresh, unwritten part) reads as an empty conversation.
-sm::Status bind_view(const StateLayout& L, const sm::KvView& kv, ConvView& out);
+// devs (N1.2's placement: each part's card, part_devices()) when given: a device-memory region must sit on its
+// part's card (a layer split's call reads every part from its block's card).
+sm::Status bind_view(const StateLayout& L, const sm::KvView& kv, ConvView& out, const std::vector<int>* devs = nullptr);
 
 // ---- the stand-in runtime: every part of one conversation allocated for `cells` positions, its views, and
 // the parts' bytes out and back (the runtime's save / restore moves regions as bytes - ARCH 3).
 class PartArena {
 public:
-    void alloc(const StateLayout& L, int64_t cells);
+    // devs: each part's card (part_devices(); empty: the current card)
+    void alloc(const StateLayout& L, int64_t cells, const std::vector<int>& devs = {});
     sm::KvView kv() const { return sm::KvView{std::span<const sm::PartView>(views_)}; }
     std::vector<std::vector<uint8_t>> save() const;
     void load(const std::vector<std::vector<uint8_t>>& bytes);

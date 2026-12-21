@@ -7,6 +7,7 @@
 #include "nemochonk/model/nc_ops.hpp"
 
 #include "nemochonk/kernels/dsa_device.hpp"
+#include "nemochonk/kernels/gdp.hpp"
 #include "nemochonk/kernels/mm.hpp"
 #include "nemochonk/kernels/mqa_device.hpp"
 #include "nemochonk/model/nc_dev.hpp"
@@ -20,6 +21,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "nemochonk/kernels/gdp_body.inc"
 
 namespace nemochonk::model::ops {
 
@@ -53,7 +56,17 @@ __global__ void key_store_kernel(std::int8_t* code, float* scale, const float* i
     if (r < rows) dsa::quant_key(ik + r * dim, dim, code + r * dim, scale + r);
 }
 
-// a scratch the size of the largest request so far (one per process; the step is serial on its stream)
+__global__ void conv_seq_kernel(const float* seq, const float* kW, float* out, int64_t T, int64_t C, int64_t K) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * C) return;
+    const int64_t t = i / C, c = i % C;
+    float st[8];
+    for (int64_t j = 0; j < K - 1; ++j) st[j] = seq[(t + j) * C + c];
+    out[i] = gdp_conv_elem(st, 1, kW + c * K, seq[(t + K - 1) * C + c], K);
+}
+
+// a scratch the size of the largest request so far, per card (the layer split runs a stage per card; each
+// card's step is serial on its stream)
 struct Scratch {
     dev::Buf b;
     void* need(size_t bytes) {
@@ -61,9 +74,12 @@ struct Scratch {
         return b.get();
     }
 };
+constexpr int kMaxCards = 16;
 Scratch& scratch(int slot) {
-    static Scratch s[3];
-    return s[slot];
+    static Scratch s[kMaxCards][3];
+    const int d = dev::current_device();
+    if (d < 0 || d >= kMaxCards) throw std::runtime_error("nemochonk model: card index past the ops scratch table");
+    return s[d][slot];
 }
 
 bool mm_type(uint32_t t, k::MmWeight& w) {
@@ -96,6 +112,13 @@ void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64
 
 void layer_norm_rows(const float* x, const float* w, const float* b, float* y, int64_t rows, int64_t n, float eps) {
     if (rows > 0) dsa::layer_norm_device(x, w, b, (int) n, eps, (int) rows, y, nullptr);
+}
+
+void gdp_conv_seq(const float* seq, const float* kW, float* out, int64_t T, int64_t C, int64_t K) {
+    if (K < 2 || K > 8) throw std::runtime_error("nemochonk model: the conv kernel width must be 2..8");
+    if (T <= 0) return;
+    conv_seq_kernel<<<blocks_for(T * C, 256), 256>>>(seq, kW, out, T, C, K);
+    ck("gdp_conv_seq");
 }
 
 void add(float* y, const float* a, const float* b, int64_t n) {
