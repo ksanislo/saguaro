@@ -101,10 +101,11 @@ context, not by the tower.
 
 ## What fits where
 
-The plans' figures - VRAM and RAM arithmetic, before any measurement; the engine's own `--plan` answers for your
-cards once it ships. Conversations are what the card holds with no picture in flight; a picture counts its activations
-(~1.8 GiB on one card) against the guarantee while it encodes, and where they do not fit, that picture encodes on the
-CPU:
+It runs on NVIDIA from Pascal (compute capability 6.1) on - the Tesla P40 on its FP32 / DP4A kernels - and on AMD and
+on the Mac. The plans' figures below are VRAM and RAM arithmetic, before any measurement; the engine's own
+`--plan` answers for your cards once it ships. Conversations are what the card holds with no picture in flight; a
+picture counts its activations (~1.8 GiB on one card) against the guarantee while it encodes, and where they do not
+fit, that picture encodes on the CPU:
 
 | PC | Layout | Weights a card | Conversations at 1M / 256K / 128K |
 | --- | --- | ---: | --- |

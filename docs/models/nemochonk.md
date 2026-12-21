@@ -111,7 +111,9 @@ the same external vision process as the other models. Pictures only - video is n
 
 ## What fits where
 
-The plans' figures - before any measurement; the engine's own `--plan` answers for your cards once it ships:
+It runs on NVIDIA from Pascal (compute capability 6.1) on, and on AMD (ROCm); the Mac's Metal kernels are planned
+inside metal-unify. The plans' figures below are before any measurement; the engine's own `--plan` answers for your
+cards once it ships:
 
 | PC | Nano | Flash |
 | --- | --- | --- |
