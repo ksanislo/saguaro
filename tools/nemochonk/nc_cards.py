@@ -724,8 +724,16 @@ def main(argv=None) -> int:
               f"({RG.BETA_DEFAULT}) and its own ports")
         return 2
     a.beta = beta
-    if not a.config and not a.g3_layouts:
-        ap.error("the harness needs --config (the family's run config on the host)")
+    if not a.config:
+        # every check except g3 runs against --config (g3's layouts name their own); without it those
+        # scripts' _config_pick falls back to the beta's most-recently-used config - another family's at
+        # best - and records its verdicts under nemochonk.  Only --only g3 may run config-less.
+        want = {x.strip() for x in str(a.only or "").split(",") if x.strip()}
+        if not want or want - {"g3"}:
+            ap.error("the harness needs --config (the family's run config on the host): g2/g4/gm/parity run "
+                     "against it, and without it they fall back to the beta's most-recently-used config "
+                     "(release_gate's pick), which could name another family's - only --only g3 runs without "
+                     "one (its --g3-layouts name their own configs)")
     try:
         checks = checks_for(a.host, a)
     except ValueError as e:

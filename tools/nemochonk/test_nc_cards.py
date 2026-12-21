@@ -390,6 +390,32 @@ class ScriptGeneration(unittest.TestCase):
             NC._g3_layouts(a_obj(g3_layouts="split4=/a,split4=/b"))
 
 
+# ------------------------------------------------------------------------------------------------ --config is enforced
+class ConfigEnforcement(unittest.TestCase):
+    """F2: --config is required whenever a config-using check (g2/g4/gm/parity) is in scope - without it
+    those scripts' _config_pick falls back to the beta's most-recently-used config, another family's at
+    best.  Only --only g3 (its --g3-layouts name their own configs) may run config-less."""
+
+    def test_no_config_is_refused(self):
+        with self.assertRaises(SystemExit) as cm:
+            NC.main(["mangonel", "--dry-run"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_layouts_alone_do_not_excuse_it(self):
+        # g3 would run, but g4/gm/parity still would - and they fall back to the most-recently-used config
+        with self.assertRaises(SystemExit) as cm:
+            NC.main(["mangonel", "--g3-layouts", "split4=/h/cfg4.json", "--dry-run"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_only_g3_runs_configless(self):
+        rc = NC.main(["mangonel", "--only", "g3", "--g3-layouts", "split4=/h/cfg4.json", "--dry-run"])
+        self.assertEqual(rc, 0)
+
+    def test_config_satisfies_it(self):
+        rc = NC.main(["mangonel", "--config", "/h/cfg.json", "--dry-run"])
+        self.assertEqual(rc, 0)
+
+
 # ------------------------------------------------------------------------------------------------ the record
 class Record(unittest.TestCase):
     def test_host_verdict(self):
