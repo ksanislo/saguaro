@@ -248,13 +248,21 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(nemochonk_model_test PRIVATE nemochonk_model nemochonk_ref maya_warnings)
     add_test(NAME nemochonk_model_test COMMAND nemochonk_model_test)
     set_tests_properties(nemochonk_model_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # nc-mtp-second-file: the two-file layout on the tiny goldens - the main pack without the MTP block + the
+    # MTP block's own GGUF (either name map) give the one-file pack's logits, entries, greedy stream and drafts
+    # bit for bit; the drafter-off arm, the pack-carries-the-MTP arm, the declaration and the refusals
+    add_executable(nemochonk_model_mtp_split_test tests/model_mtp_split_test.cpp)
+    target_link_libraries(nemochonk_model_mtp_split_test PRIVATE nemochonk_model nemochonk_ref maya_warnings)
+    add_test(NAME nemochonk_model_mtp_split_test COMMAND nemochonk_model_mtp_split_test)
+    set_tests_properties(nemochonk_model_mtp_split_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
+                     LABELS nemochonk)
   else()
     message(WARNING "nemochonk: python3 not found - nemochonk_fixtures, nemochonk_ref_test, "
                     "nemochonk_loader_test, nemochonk_loader_py, nemochonk_gdp_fixture_test, "
                     "nemochonk_dense_fixture_test, nemochonk_gdp_chunk_fixture_test, nemochonk_dsa_test, "
                     "nemochonk_mqa_test, nemochonk_moe_parity_test, nemochonk_moe_fake_test, "
-                    "nemochonk_mtp_parity_test, nemochonk_mtp_chain_test, nemochonk_moe_cpu_lane_test and "
-                    "nemochonk_model_test are NOT registered")
+                    "nemochonk_mtp_parity_test, nemochonk_mtp_chain_test, nemochonk_moe_cpu_lane_test, "
+                    "nemochonk_model_test and nemochonk_model_mtp_split_test are NOT registered")
   endif()
   # N1.1: the state parts on gpu::fake - the compat shim first, the parts' layout / views / arena compiled in
   # with the device memory seat (no kernel runs off card): the round trip of every part's bytes through device
