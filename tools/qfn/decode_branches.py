@@ -56,7 +56,7 @@ RE_DEC_TIMING = re.compile(
     r"saguaro decode timing: (\d+) windows, avg T (\d+\.\d+), (\d+\.\d+) tokens/window, (\d+\.\d+) ms/window = "
     r"verify (\d+\.\d+) \(GPU-reach wait (\d+\.\d+) \+ per-layer host (\d+\.\d+) \[plan (\d+\.\d+) actq (\d+\.\d+) "
     r"jobs (\d+\.\d+) CPU (\d+\.\d+)\] \+ stage (\d+\.\d+)\) \+ commit/emit (\d+\.\d+) \+ draft (\d+\.\d+)")
-RE_MTP = re.compile(r"^(mtp|dmtp|dflash2)\s+(\d+\.\d+) ms/round drafting \((\d+) rounds\)")
+RE_MTP = re.compile(r"^(mtp|dmtp|dflash2)\s+(\d+\.\d+) ms/round drafting \((\d+) rounds[,)]")
 RE_WINDOW_COST = re.compile(r"window cost \(ms/round\)(.*)$")
 RE_WINDOW_COST_ITEM = re.compile(r"T(\d+):(\d+\.\d+)\(n=(\d+)\)")
 RE_SPECULATION = re.compile(r"^speculation\s+(\d+) rounds of (\d+), drafts accepted (\d+) of (\d+) \((\d+\.\d+)\), "
