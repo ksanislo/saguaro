@@ -253,11 +253,14 @@ def entry(name: str, pack_name: str) -> dict:
     Raises ValueError while the pack's pins are unfilled - the gate holds the pack until then (the message
     names what to fill, from where)."""
     files = pack_files(name, pack_name)
-    held = [e["role"] for e in files if not pinned(e)]
+    held = [e for e in files if not pinned(e)]
     if held:
-        raise ValueError(f"{name}/{pack_name}: the catalog's pins are not filled - {', '.join(held)} have no "
-                         f"name, size or sha256 yet; fill them from the repo's tree at the pinned revision "
-                         f"before the pack is offered (Q2/Q11: a published file, pinned, never re-quantized)")
+        repos = sorted({e["repo"] for e in held if e.get("repo")})
+        raise ValueError(f"{name}/{pack_name}: the catalog's pins are not filled - "
+                         f"{', '.join(e['role'] for e in held)} have no name, size or sha256 yet; fill them "
+                         f"from the repo's tree at the pinned revision"
+                         f"{(' (' + ', '.join(repos) + ')') if repos else ''} before the pack is offered "
+                         f"(Q2/Q11: a published file, pinned, never re-quantized)")
     first = next(e for e in files if e["role"] == "model")
     m = {"about": about(name), "format": "nemochonk-gguf", "repo": first["repo"], "revision": first["revision"],
          "folder": "", "files": {}, "sha256": {}, "sources": {}, "download_gb": 0.0,
