@@ -30,13 +30,16 @@ talks to it over stdin/stdout; `MockEngine` is a scripted stand-in that makes ev
 from __future__ import annotations
 
 def engine_kind(cfg: dict) -> str | None:
-    """The driver a config needs: "batch" for a Qwen3.8-Flash-Next config - its engine is the QFN batch binary
+    """The driver a config needs: "host" for a family served by the model host (serve/model_host.py: "engine":
+    "model-host" or an exe named saguaro-model), "batch" for a Qwen3.8-Flash-Next config - its engine is the QFN batch binary
     (engines/qfn: saguaro-qfn, driven by serve/qfn_engine.py's batch protocol) - and "line" for every
     other engine config (today's maya engine, the one-token-at-a-time line protocol - saguaro-hy4, saguaro-ik2
     and saguaro-ling among them: Ling-3.2-air's engine speaks the same GEN/DONE line protocol and answers one
     request at a time); None with no config.  The signal is the engine binary (only the batch driver's name ends
     in qfn), or the model: a Qwen4 config ("arch": "qwen4exp") speaks the batch protocol whatever its engine is called
     (a 1.3.x config's saguaro-qfn-qwen4, before the start moves it to saguaro-qfn)."""
+    if model_host.is_model_host(cfg):                   # (the generic model host: a family with a Model, wire 3)
+        return "host"
     exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     if exe.endswith(".exe"):
         exe = exe[:-4]
@@ -212,6 +215,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
 import config_names  # noqa: E402  (tools/) the config name family: saguaro-<model>.json, the old maya- one found too
+from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
 import turbo_registry  # noqa: E402  (tools/) the Turbo registry (PLAN-p6-turbo): the lossy modes, the model's
@@ -12733,6 +12737,8 @@ def main() -> int:
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
     tok = ByteTokenizer()
+    if kind == "host" and cfg.get("tokenizer") == "bytes":   # (a test pack without a tokenizer: bytes in its vocab)
+        tok = model_host.ByteIdTokenizer()
     tpath = Path(a.tokenizer)
     if kind in ("line", "batch") and not (tpath / "vocab.json").exists():
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
@@ -12852,6 +12858,13 @@ def main() -> int:
                     print("[saguaro] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
                           "runs on the CPU", flush=True)
                     vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+        elif kind == "host":
+            vision = None
+            sampling_defaults = sampling_defaults_from_config(cfg) if "sampling" in cfg else {}
+            stop_ids = sorted({i for s_ in (IM_END, "<|endoftext|>") for i in tok.encode(s_, parse_special=True)[-1:]})
+            engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=child_env(cfg))
+            print(f"[saguaro] model host: {engine.family} ({engine.info.get('model')}), "
+                  f"{engine.multi} rows, context {engine.max_context}, drafts {engine.info.get('draft')}", flush=True)
         elif kind == "batch":
             engine, vision, sampling_defaults = start_qfn(cfg, tok, a.config,
                                                           Path(a.config).resolve().with_name("vision-memory.json"))
@@ -13003,7 +13016,8 @@ def main() -> int:
     svc.engine_stale = engine_stale_note(ROOT, cfg)
     if svc.engine_stale and supervisor:
         print(f"[saguaro] !!! ENGINE STALE: {svc.engine_stale}", flush=True)
-    svc.engine_kind = "qfn" if kind == "batch" else (maya_quants.family_of(cfg) if cfg else "mock")
+    svc.engine_kind = "qfn" if kind == "batch" else (f"host:{engine.family}" if kind == "host" else
+                                                      maya_quants.family_of(cfg) if cfg else "mock")
     svc.model_label = cfg.get("label") or (maya_quants.config_label(cfg)   # (configs of every release: their installer record)
                                           if (cfg.get("installer") or {}).get("written") else None)   # (else the id)
     svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
