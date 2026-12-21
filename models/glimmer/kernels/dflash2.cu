@@ -255,6 +255,10 @@ __global__ void kv_ring_kernel(const float* kin, const float* vin, const float* 
     if (gid >= rows * heads) return;
     const int64_t r = gid / heads, h = gid % heads;
     const int64_t slot = ((int64_t) pos[r]) % slots;
+    // the later row wins a slot two rows of the batch share (the CPU loop's order): an earlier row
+    // whose slot a later one rewrites writes nothing, so no two threads race on one slot
+    for (int64_t r2 = r + 1; r2 < rows; ++r2)
+        if (((int64_t) pos[r2]) % slots == slot) return;
     const float* tab = table + (size_t) r * (size_t) head_dim;
     float y[kHeadDimMax], rot[kHeadDimMax];
     df2::norm_rope_head(kin + ((size_t) r * (size_t) heads + (size_t) h) * (size_t) head_dim, gk,
