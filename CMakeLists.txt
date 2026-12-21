@@ -3465,7 +3465,7 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME host_e2e_py COMMAND ${Python3_EXECUTABLE} -m unittest serve.test_model_host
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(host_e2e_py PROPERTIES TIMEOUT 300 LABELS host
-                         ENVIRONMENT "SAGUARO_MODEL_HOST_TOY=$<TARGET_FILE:saguaro-model-toy>")
+                         ENVIRONMENT "MODEL_HOST_TEST_TOY=$<TARGET_FILE:saguaro-model-toy>")
   endif()
 endif()
 

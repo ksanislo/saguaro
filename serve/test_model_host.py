@@ -1,7 +1,7 @@
 """serve/test_model_host.py - the model host end to end on CPU: `saguaro-model-toy` (the host over the toy family,
 app/model_host/tests) driven by serve/model_host.py, then the whole server (serve/server.py) in front of it.
 
-SAGUARO_MODEL_HOST_TOY names the binary (ctest sets it: host_e2e_py); without it the tests skip.
+MODEL_HOST_TEST_TOY names the binary (ctest sets it: host_e2e_py); without it the tests skip.
 Checked: greedy equals the toy's reference (toy_greedy, mirrored below), with drafting too; two requests at once;
 a cancel ends its request and the host goes on; a continuation reuses the history; park + restore (resident 1);
 the session dir across a restart; the server's chat completions, streaming and not, equal, two at once, and an
@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT))
 
 from serve import model_host  # noqa: E402
 
-TOY = os.environ.get("SAGUARO_MODEL_HOST_TOY")
+TOY = os.environ.get("MODEL_HOST_TEST_TOY")
 try:
     import jinja2  # noqa: F401  (the server's templates: the server half skips in a Python without it)
     HAVE_SERVER = True
@@ -60,7 +60,7 @@ def run(engine, ids, n, sampling=None, cancel=None):
     return [t for t in engine.generate(ids, n, sampling or {}, ev) if t is not None]
 
 
-@unittest.skipUnless(TOY and Path(TOY).exists(), "SAGUARO_MODEL_HOST_TOY names no built saguaro-model-toy")
+@unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
 class HostEngineTest(unittest.TestCase):
     def engine(self, **kw):
         cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 2, "draft": 3}
@@ -141,7 +141,7 @@ def free_port() -> int:
 
 
 @unittest.skipUnless(TOY and Path(TOY).exists() and HAVE_SERVER,
-                     "SAGUARO_MODEL_HOST_TOY names no built saguaro-model-toy, or this Python has no jinja2")
+                     "MODEL_HOST_TEST_TOY names no built saguaro-model-toy, or this Python has no jinja2")
 class HostServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -220,12 +220,12 @@ class HostServerTest(unittest.TestCase):
         self.assertEqual(self.chat("hello there"), a)
 
 
-# ---- NemoChonk TINY on a card (skips unless SAGUARO_MODEL_HOST_BIN, SAGUARO_NEMOCHONK_PACK and SAGUARO_NEMOCHONK_RUN
+# ---- NemoChonk TINY on a card (skips unless MODEL_HOST_TEST_BIN, MODEL_HOST_TEST_NC_PACK and MODEL_HOST_TEST_NC_RUN
 # name the built saguaro-model, the tiny pack and nemochonk_model_run; the caller pins the card with
 # CUDA_VISIBLE_DEVICES): the host's greedy equals nemochonk_model_run's on the same tokens.
-HOST = os.environ.get("SAGUARO_MODEL_HOST_BIN")
-NC_PACK = os.environ.get("SAGUARO_NEMOCHONK_PACK")
-NC_RUN = os.environ.get("SAGUARO_NEMOCHONK_RUN")
+HOST = os.environ.get("MODEL_HOST_TEST_BIN")
+NC_PACK = os.environ.get("MODEL_HOST_TEST_NC_PACK")
+NC_RUN = os.environ.get("MODEL_HOST_TEST_NC_RUN")
 
 
 def nc_reference(prompt, n, draft=0):
@@ -243,7 +243,7 @@ def nc_reference(prompt, n, draft=0):
     return [int(t) for t in line.split()[1:]]
 
 
-@unittest.skipUnless(HOST and NC_PACK and NC_RUN, "no card run asked (SAGUARO_MODEL_HOST_BIN / _NEMOCHONK_PACK / _RUN)")
+@unittest.skipUnless(HOST and NC_PACK and NC_RUN, "no card run asked (MODEL_HOST_TEST_BIN / _NC_PACK / _NC_RUN)")
 class HostNemoChonkTest(unittest.TestCase):
     def engine(self, **kw):
         cfg = {"engine": "model-host", "exe": HOST, "pack": NC_PACK, "devices": [0], "parallel": 2, "draft": 0}
