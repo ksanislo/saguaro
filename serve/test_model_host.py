@@ -220,5 +220,89 @@ class HostServerTest(unittest.TestCase):
         self.assertEqual(self.chat("hello there"), a)
 
 
+# ---- NemoChonk TINY on a card (skips unless SAGUARO_MODEL_HOST_BIN, SAGUARO_NEMOCHONK_PACK and SAGUARO_NEMOCHONK_RUN
+# name the built saguaro-model, the tiny pack and nemochonk_model_run; the caller pins the card with
+# CUDA_VISIBLE_DEVICES): the host's greedy equals nemochonk_model_run's on the same tokens.
+HOST = os.environ.get("SAGUARO_MODEL_HOST_BIN")
+NC_PACK = os.environ.get("SAGUARO_NEMOCHONK_PACK")
+NC_RUN = os.environ.get("SAGUARO_NEMOCHONK_RUN")
+
+
+def nc_reference(prompt, n, draft=0):
+    """nemochonk_model_run's greedy continuation (one read, then n decode tokens)."""
+    with tempfile.NamedTemporaryFile("w", suffix=".tok", delete=False) as f:
+        f.write(" ".join(str(t) for t in prompt))
+    args = [NC_RUN, "--pack", NC_PACK, "--tokens", f.name, "--decode", str(n)]
+    if draft:
+        args += ["--draft", str(draft)]
+    out = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    os.unlink(f.name)
+    if out.returncode:
+        raise RuntimeError(out.stderr[-2000:])
+    line = next(x for x in out.stdout.splitlines() if x.startswith("tokens:"))
+    return [int(t) for t in line.split()[1:]]
+
+
+@unittest.skipUnless(HOST and NC_PACK and NC_RUN, "no card run asked (SAGUARO_MODEL_HOST_BIN / _NEMOCHONK_PACK / _RUN)")
+class HostNemoChonkTest(unittest.TestCase):
+    def engine(self, **kw):
+        cfg = {"engine": "model-host", "exe": HOST, "pack": NC_PACK, "devices": [0], "parallel": 2, "draft": 0}
+        cfg.update(kw)
+        self.log = Path(tempfile.mkdtemp()) / "host.log"
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log))
+        self.addCleanup(e.close)
+        return e
+
+    P1 = [(i * 37 + 11) % 240 for i in range(48)]
+    P2 = [(i * 53 + 5) % 240 for i in range(29)]
+
+    def test_greedy_two_draft_cancel(self):
+        ref1, ref2 = nc_reference(self.P1, 40), nc_reference(self.P2, 40)
+        e = self.engine()
+        self.assertEqual(e.family, "nemochonk")
+        self.assertEqual(run(e, self.P1, 40), ref1, "solo greedy vs nemochonk_model_run")
+        out = {}
+        th = [threading.Thread(target=lambda k, p: out.__setitem__(k, run(e, p, 40)), args=(k, p))
+              for k, p in ((1, self.P1), (2, self.P2))]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join(120)
+        self.assertEqual(out[1], ref1, "row 1 of two at once")
+        self.assertEqual(out[2], ref2, "row 2 of two at once")
+        cancel = threading.Event()
+        got = []
+        for t in e.generate(self.P2, 3000, {}, cancel):
+            if t is not None:
+                got.append(t)
+            if len(got) == 6:
+                cancel.set()
+        self.assertEqual(e.last["finish"], "cancel")
+        self.assertEqual(got[:6], ref2[:6])
+        self.assertEqual(run(e, self.P1, 40), ref1, "after the cancel")
+        e.close()
+        d = self.engine(draft=3)
+        self.assertEqual(run(d, self.P1, 40), nc_reference(self.P1, 40, draft=3), "drafting vs --draft 3")
+        self.assertGreater(d.last["drafts_accepted"] or 0, 0)
+
+    def test_continue_park_restore_save(self):
+        sdir = tempfile.mkdtemp()
+        e = self.engine(parallel=1, resident=1, session_dir=sdir)
+        h = [list(self.P1), list(self.P2)]
+        for turn in range(2):
+            for c in range(2):
+                r = run(e, h[c], 12)
+                self.assertEqual(r, nc_reference(h[c], 12), f"turn {turn} conversation {c}")
+                if turn:
+                    self.assertGreater(e.last["reused"], 0)
+                h[c] = h[c] + r + [7, 8, 9]
+        e.close()
+        self.assertRegex(self.log.read_text(), r"[1-9]\d* parked, [1-9]\d* restored")
+        e2 = self.engine(parallel=1, resident=1, session_dir=sdir)
+        r = run(e2, h[0], 12)
+        self.assertEqual(r, nc_reference(h[0], 12), "after a restart, from the session dir")
+        self.assertEqual(e2.last["reused"], len(h[0]) - 4)
+
+
 if __name__ == "__main__":
     unittest.main()
