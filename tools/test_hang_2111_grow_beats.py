@@ -52,7 +52,7 @@ class HostStepsBeat(unittest.TestCase):
     def test_trim_beats(self):
         # the prefix trim beats through host_prefix_reregister_locked; the pieces give-back beats itself
         self.assertIn("host_prefix_reregister_locked(p, keep, ok, false);", self.trim)
-        tail = self.trim[self.trim.index("host_unpin_locked(p, pages);"):]
+        tail = self.trim[self.trim.index("host_unpin_locked(p, pin_pages);"):]
         self.assertLess(tail.index("strata::core::progress_beat();"), tail.index("return before - g_kv_host_bytes.load();"))
 
 
