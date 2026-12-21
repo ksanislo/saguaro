@@ -68,6 +68,10 @@ MODEL_DEFAULTS = {
     # do_sample, temperature 1.0, top_p 0.95, top_k 64; the ATEM template's own default reasoning is xhigh
     # (Q13: "thinking off" is low, never off)
     "glimmer": ({"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "xhigh"),
+    # NemoChonk Nano 95B-A7B (saguaro-mistral5): the model card's sampling (PLAN-nemochonk's N1.5 row) -
+    # temperature 1.0, top_p 1.0, min_p 0.005, no top-k; the v15 template's own default reasoning is high
+    # ("thinking off" is low, never off)
+    "mistral5": ({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "high"),
 }
 IK2_MINI = "ik2-mini"
 
@@ -489,6 +493,8 @@ def family_of(cfg: dict) -> str:
         return "minimax"
     if inst.get("family") == "glimmer" or exe.startswith(("maya-glimmer", "saguaro-glimmer")):   # (Muse Glimmer)
         return "glimmer"
+    if inst.get("family") == "mistral5" or exe.startswith(("maya-mistral5", "saguaro-mistral5")):   # (NemoChonk)
+        return "mistral5"
     if inst.get("family") in ("qfn", "qwen"):          # ("qwen": every config of the old path reads as QFN)
         return "qfn"
     args = cfg.get("args") or []

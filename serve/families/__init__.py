@@ -47,7 +47,8 @@ def chat_prompt(svc, req: dict):
     level included), for measuring its prompt without running it."""
     messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False),
                                              inkling=getattr(svc.template, "inkling", False),
-                                             glimmer=getattr(svc.template, "glimmer", False))
+                                             glimmer=getattr(svc.template, "glimmer", False),
+                                             mistral5=getattr(svc.template, "mistral5", False))
     kw = {k: v for k, v in kw.items() if k != "_force_tool"}
     if req.get("strata_mcp") is True and svc.mcp is not None:
         own = {t.get("name") for t in tools or []}
