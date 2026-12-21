@@ -208,7 +208,12 @@ class G4CoverageTests(unittest.TestCase):
         self.assertEqual(names["mortar"], {"g4_picture_gpu", "g4_picture_cpu", "g4_video",
                                            "g4_drafting"})     # no 1M: out of fit (Q8/section 6)
         self.assertEqual(names["paul"], {"g4_1m_smoke", "g4_picture_gpu", "g4_picture_cpu",
-                                         "g4_drafting"})       # no video row: the plan's G4 names it
+                                         "g4_drafting"})
+        # No video row for Paul (the review's F4 - the manager's call, not settled here): the plan's
+        # G4 names video with no per-host restriction, the exclusion is justified nowhere in the
+        # report (contrast mortar's 1M, Q8/section 6, and the Mac, Q12), and Paul's 256K default
+        # fits the ~150K-token video.  Whether to add an idle-only Paul video row or record an
+        # exclusion reason is the manager's; until then the gap stands and this pin marks it.
         for host in CR.HOSTS:
             for r in CR.rows_of(host, "G4"):
                 self.assertEqual(r["bar"]["kind"], "steps")
