@@ -224,6 +224,16 @@ class Kl(unittest.TestCase):
         ok, _ = NC.kl_verdict([])
         self.assertFalse(ok)
 
+    def test_verdict_respects_the_bar_ratio(self):
+        # the bar the caller names is THE bar: a tightened one must fail what the default 1.5x passes
+        # (nc_g2 passes --bar-ratio through, so a run's printed FAIL rows and its exit code agree)
+        row = [{"len": 2048, "kl": 0.0012, "floor": 0.0010, "bar": 0.0, "ok": True}]
+        ok, _ = NC.kl_verdict(row, 1.5)           # bar max(1.5*0.001, 1e-3)=0.0015 >= 0.0012 -> PASS
+        self.assertTrue(ok)
+        ok, detail = NC.kl_verdict(row, 1.0)      # bar max(1.0*0.001, 1e-3)=0.001 < 0.0012 -> FAIL
+        self.assertFalse(ok)
+        self.assertIn("2048", detail)
+
 
 class G4Rule(unittest.TestCase):
     def test_step_rule(self):

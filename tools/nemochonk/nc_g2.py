@@ -167,7 +167,7 @@ def main(argv=None) -> int:
             print(f"AWAY: {why}", flush=True)
         print("AWAY: the inputs are not on this host", flush=True)
         return 254
-    ok_kl, kl_detail = NC.kl_verdict(kl_rows) if kl_rows else (False, "no KL rows")
+    ok_kl, kl_detail = NC.kl_verdict(kl_rows, a.bar_ratio) if kl_rows else (False, "no KL rows")
     ok_nd, nd_detail = NC.needle_verdict(needle_rows) if sizes else (True, "no needle asked")
     parts = []
     if a.golden:
