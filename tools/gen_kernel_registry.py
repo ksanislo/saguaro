@@ -217,9 +217,9 @@ KERNEL_VARIANTS = (
               "reproduced) - the portable path on every backend; the trained per-token INT8 "
               "activation path is GL0.10's"),
     dict(op="act_mmq_i8", quant="", needs=("dp4a",), exact_class="", backend="cuda", portable=False,
-         note="the per-token INT8 activation MMQ's int8 dp4a path (models/glimmer/kernels/linear.cu's "
-              "mmv_q_i8_kernel, __dp4a on sm_61+); the kernel is family-only under models/glimmer pending "
-              "the gl0-4 review's F2 placement ruling, and this entry is the selection table the GL0.10 "
+         note="the per-token INT8 activation MMQ's int8 dp4a path (src/kernels/cuda/glimmer_linear.cu's "
+              "mmv_q_i8_kernel, __dp4a on sm_61+); the kernel is in the shared lane since gl0-4-shared, "
+              "and this entry is the selection table the GL0.10 "
               "plan names for the 27B (the second family the design promotes a path for); the sm_75 IMMA "
               "and the iu8 WMMA accelerated variants land with their kernels after a card check"),
     dict(op="act_mmq_i8", quant="", needs=(), exact_class="", backend="", portable=True,
