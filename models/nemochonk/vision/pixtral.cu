@@ -410,12 +410,15 @@ bool encode_device(const DevWeights& w, const Geo& geo, const float* d_chw, int 
 
     const int block = 256;
     auto grid = [](int64_t total) -> dim3 { return dim3(static_cast<unsigned>((total + block - 1) / block)); };
+    // the launch's stream argument is cudaStream_t (CUstream_st*); the API takes an opaque void* (the host header
+    // carries no cuda_runtime.h), so each launch casts - mtp.cu's pattern
+    const cudaStream_t sh = static_cast<cudaStream_t>(stream);
 
     // 1. the patch matrix, the patch convolution and its pre-norm
-    pack_patches_kernel<<<grid(N), block, 0, stream>>>(d_chw, width, height, ps, patches);
-    gemv_kernel<<<grid(N * D), block, 0, stream>>>(w.patch_conv.data, (int) w.patch_conv.type, patches, h, N, D,
+    pack_patches_kernel<<<grid(N), block, 0, sh>>>(d_chw, width, height, ps, patches);
+    gemv_kernel<<<grid(N * D), block, 0, sh>>>(w.patch_conv.data, (int) w.patch_conv.type, patches, h, N, D,
                                                    geo.patch_in(), nullptr);
-    rms_norm_rows_kernel<<<dim3(static_cast<unsigned>(N)), kNormBlock, 0, stream>>>(h, w.ln_pre, x, N, D, geo.eps);
+    rms_norm_rows_kernel<<<dim3(static_cast<unsigned>(N)), kNormBlock, 0, sh>>>(h, w.ln_pre, x, N, D, geo.eps);
 
     // 2. the rotary table for this picture's grid, built on the host in the same doubles as the CPU backend's
     std::vector<double> freqs;
@@ -435,41 +438,41 @@ bool encode_device(const DevWeights& w, const Geo& geo, const float* d_chw, int 
     const float attn_scale = 1.0f / sqrtf((float) hd);
     for (int il = 0; il < geo.n_layer; ++il) {
         const DevLayer& l = w.layers[static_cast<size_t>(il)];
-        rms_norm_rows_kernel<<<dim3(static_cast<unsigned>(N)), kNormBlock, 0, stream>>>(x, l.attn_norm, h, N, D,
+        rms_norm_rows_kernel<<<dim3(static_cast<unsigned>(N)), kNormBlock, 0, sh>>>(x, l.attn_norm, h, N, D,
                                                                                          geo.eps);
-        gemv_kernel<<<grid(N * D), block, 0, stream>>>(l.wq.data, (int) l.wq.type, h, q, N, D, D, nullptr);
-        gemv_kernel<<<grid(N * D), block, 0, stream>>>(l.wk.data, (int) l.wk.type, h, k, N, D, D, nullptr);
-        gemv_kernel<<<grid(N * D), block, 0, stream>>>(l.wv.data, (int) l.wv.type, h, v, N, D, D, nullptr);
-        rope2d_kernel<<<grid(N), block, 0, stream>>>(q, k, rope_cos, rope_sin, N, D, H, hd);
-        attn_kernel<<<grid(H * N), block, 0, stream>>>(q, k, v, attn, scores, N, D, H, hd, attn_scale);
-        gemv_kernel<<<grid(N * D), block, 0, stream>>>(l.wo.data, (int) l.wo.type, attn, proj, N, D, D, nullptr);
-        add_kernel<<<grid(N * D), block, 0, stream>>>(x, proj, N * D);
-        rms_norm_rows_kernel<<<dim3(static_cast<unsigned>(N)), kNormBlock, 0, stream>>>(x, l.ffn_norm, h, N, D,
+        gemv_kernel<<<grid(N * D), block, 0, sh>>>(l.wq.data, (int) l.wq.type, h, q, N, D, D, nullptr);
+        gemv_kernel<<<grid(N * D), block, 0, sh>>>(l.wk.data, (int) l.wk.type, h, k, N, D, D, nullptr);
+        gemv_kernel<<<grid(N * D), block, 0, sh>>>(l.wv.data, (int) l.wv.type, h, v, N, D, D, nullptr);
+        rope2d_kernel<<<grid(N), block, 0, sh>>>(q, k, rope_cos, rope_sin, N, D, H, hd);
+        attn_kernel<<<grid(H * N), block, 0, sh>>>(q, k, v, attn, scores, N, D, H, hd, attn_scale);
+        gemv_kernel<<<grid(N * D), block, 0, sh>>>(l.wo.data, (int) l.wo.type, attn, proj, N, D, D, nullptr);
+        add_kernel<<<grid(N * D), block, 0, sh>>>(x, proj, N * D);
+        rms_norm_rows_kernel<<<dim3(static_cast<unsigned>(N)), kNormBlock, 0, sh>>>(x, l.ffn_norm, h, N, D,
                                                                                          geo.eps);
-        gemv_kernel<<<grid(N * F), block, 0, stream>>>(l.w1.data, (int) l.w1.type, h, gate, N, F, D, nullptr);
-        gemv_kernel<<<grid(N * F), block, 0, stream>>>(l.w3.data, (int) l.w3.type, h, up, N, F, D, nullptr);
-        swiglu_kernel<<<grid(N * F), block, 0, stream>>>(gate, up, N * F);
-        gemv_kernel<<<grid(N * D), block, 0, stream>>>(l.w2.data, (int) l.w2.type, gate, proj, N, D, F, nullptr);
-        add_kernel<<<grid(N * D), block, 0, stream>>>(x, proj, N * D);
+        gemv_kernel<<<grid(N * F), block, 0, sh>>>(l.w1.data, (int) l.w1.type, h, gate, N, F, D, nullptr);
+        gemv_kernel<<<grid(N * F), block, 0, sh>>>(l.w3.data, (int) l.w3.type, h, up, N, F, D, nullptr);
+        swiglu_kernel<<<grid(N * F), block, 0, sh>>>(gate, up, N * F);
+        gemv_kernel<<<grid(N * D), block, 0, sh>>>(l.w2.data, (int) l.w2.type, gate, proj, N, D, F, nullptr);
+        add_kernel<<<grid(N * D), block, 0, sh>>>(x, proj, N * D);
     }
 
     // 4. the pre-mm-projector norm, the merger, the adapter
     const float* adapter_in = x;
     if (w.pre_proj) {
-        rms_norm_rows_kernel<<<dim3(static_cast<unsigned>(N)), kNormBlock, 0, stream>>>(x, w.pre_proj, proj, N, D,
+        rms_norm_rows_kernel<<<dim3(static_cast<unsigned>(N)), kNormBlock, 0, sh>>>(x, w.pre_proj, proj, N, D,
                                                                                          geo.eps);
         adapter_in = proj;
     }
     if (merge > 1 && !w.merger.nil()) {
-        merge_unfold_kernel<<<grid(Nm * D), block, 0, stream>>>(adapter_in, ph, pw, D, merge, merged);
-        gemv_kernel<<<grid(Nm * D), block, 0, stream>>>(w.merger.data, (int) w.merger.type, merged, feat, Nm, D,
+        merge_unfold_kernel<<<grid(Nm * D), block, 0, sh>>>(adapter_in, ph, pw, D, merge, merged);
+        gemv_kernel<<<grid(Nm * D), block, 0, sh>>>(w.merger.data, (int) w.merger.type, merged, feat, Nm, D,
                                                         D * merge * merge, nullptr);
         adapter_in = feat;
     }
-    gemv_kernel<<<grid(Nm * geo.n_out), block, 0, stream>>>(w.adapter_in.data, (int) w.adapter_in.type, adapter_in,
+    gemv_kernel<<<grid(Nm * geo.n_out), block, 0, sh>>>(w.adapter_in.data, (int) w.adapter_in.type, adapter_in,
                                                             mid, Nm, geo.n_out, D, w.adapter_b_in);
-    gelu_kernel<<<grid(Nm * geo.n_out), block, 0, stream>>>(mid, Nm * geo.n_out, geo.gelu_tanh ? 1 : 0);
-    gemv_kernel<<<grid(Nm * geo.n_out), block, 0, stream>>>(w.adapter_out.data, (int) w.adapter_out.type, mid, d_rows,
+    gelu_kernel<<<grid(Nm * geo.n_out), block, 0, sh>>>(mid, Nm * geo.n_out, geo.gelu_tanh ? 1 : 0);
+    gemv_kernel<<<grid(Nm * geo.n_out), block, 0, sh>>>(w.adapter_out.data, (int) w.adapter_out.type, mid, d_rows,
                                                             Nm, geo.n_out, geo.n_out, w.adapter_b_out);
 
     const bool launched = check("encode_device");
