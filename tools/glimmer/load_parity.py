@@ -144,9 +144,10 @@ def parse_dmon(text: str) -> dict:
 
 def idle_stretches(per_card: dict, limit: int = IDLE_STRETCH_LIMIT) -> list:
     """The stretches of >= `limit` consecutive samples where EVERY sampled card sits at 0 (sm and
-    mem both) - the checklist's "any stretch where every card and the bus sit at 0".  A sample
-    where no card answered counts as idle too (nothing was read).  -> [{"start", "length"}] in
-    sample order.  Pure: the tests feed it canned sequences."""
+    mem both) - the checklist's "any stretch where every card and the bus sit at 0".  A card with
+    fewer samples is ignored at that index (n is the longest card's count, so every index has at
+    least one answer) - the fail-safe direction: a stretch needs every card that answered at 0.
+    -> [{"start", "length"}] in sample order.  Pure: the tests feed it canned sequences."""
     if not per_card:
         return []
     n = max(len(v) for v in per_card.values())
