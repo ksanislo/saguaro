@@ -67,8 +67,10 @@ STEPS = (
     ("load_4conv_decode", "LOAD",
      "the conversations of the host's shape (CONTEXTS), all decoding: mangonel the checklist's "
      "4 at ~30K / 100K / 250K, mortar within its one-conversation fit (Q8)",
-     "every answer's usage (prompt_tokens, completion_tokens) and its wall time; the solo decode "
-     "tok/s of one conversation (the read-beside step's baseline)"),
+     "every answer's usage (prompt_tokens, completion_tokens) and its wall time; the read-beside "
+     "step's baseline - the fastest of the concurrent conversations' decode rates (a proxy for a "
+     "solo run: a concurrent rate is at most the solo rate, so the share reads leniently; a true "
+     "solo ask is the manager's call to add)"),
     ("load_read_beside", "LOAD",
      f"a {READ_TOKENS // 1024}K+ prompt read arriving while the decoding conversations run; the "
      "decoding conversations keep >= 50 % of their solo speed (NEW-MODEL-CHECKLIST section 2)",

@@ -496,9 +496,12 @@ def _load_rows(host: str):
                       "while the fit's own decoding conversations run)",
              seam="tools/glimmer/load_parity.py (the read-beside timing: the decoding conversations "
                   "keep >= 50 % of their solo speed - NEW-MODEL-CHECKLIST section 2's rule)",
-             bar=dict(kind="steps", metric="rc",
-                      rule="the step's exit code 0, or 77 = SKIP; the decoding conversations' share "
-                           "of their solo speed recorded (>= 50 % is the checklist's bar)"),
+              bar=dict(kind="steps", metric="rc",
+                       rule="the step's exit code 0, or 77 = SKIP; the decoding conversations' share "
+                            "of their solo speed recorded (>= 50 % is the checklist's bar; the "
+                            "baseline is the fastest of the concurrent decode rates - a proxy for a "
+                            "solo run, so the share reads leniently; tightening is the manager's "
+                            "call)"),
              budget_s=1200, notes=()),
         _row("load_picture_beside", "LOAD", (host,),
              measures=("a picture arriving during decode, on BOTH encode paths (GPU and CPU - Q9's "
