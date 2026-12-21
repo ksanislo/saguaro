@@ -485,6 +485,7 @@ struct RouterArgs {
     int ne, k;
     float scale;
     int score_space;
+    int renorm;
 };
 
 __global__ void __launch_bounds__(kThreads) router_kernel(const RouterArgs a) {
@@ -534,6 +535,12 @@ __global__ void __launch_bounds__(kThreads) router_kernel(const RouterArgs a) {
                     wv = red_v[i];
                     wi = red_i[i];
                 }
+            if (wi < 0)
+                for (int e = 0; e < a.ne; ++e)
+                    if (!taken[e]) {
+                        wi = e;
+                        break;
+                    }
             taken[wi] = 1;
             picks[j] = wi;
         }
@@ -556,8 +563,11 @@ __global__ void __launch_bounds__(kThreads) router_kernel(const RouterArgs a) {
             wv[j] = pr[(size_t)picks[j]];
             s += (double)wv[j];
         }
-        const float sf = (float)s, den = sf > 6.103515625e-5f ? sf : 6.103515625e-5f;
-        for (int j = 0; j < a.k; ++j) a.weights[(size_t)t * a.k + j] = wv[j] / den * a.scale;
+        if (a.renorm) {
+            const float sf = (float)s, den = sf > 6.103515625e-5f ? sf : 6.103515625e-5f;
+            for (int j = 0; j < a.k; ++j) wv[j] = wv[j] / den;
+        }
+        for (int j = 0; j < a.k; ++j) a.weights[(size_t)t * a.k + j] = wv[j] * a.scale;
     }
 }
 
@@ -752,7 +762,7 @@ void moe_gpu_front(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
                  T, s);
     // 2. the router
     const RouterArgs ra{B.logits, B.bias, B.probs, B.sel, B.ids, B.weights, (int)ne, (int)k, L.p.routed_scale,
-                        L.p.bias_in_score_space ? 1 : 0};
+                        L.p.bias_in_score_space ? 1 : 0, L.p.renorm ? 1 : 0};
     router_kernel<<<(unsigned)T, (unsigned) moe_shape().threads, (size_t)ne, s>>>(ra);
     // 3. the latent down
     launch_dense(L.t_lat_down, 0,
