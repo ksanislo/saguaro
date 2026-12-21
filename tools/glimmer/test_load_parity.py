@@ -83,8 +83,11 @@ class Clock:
 
 def fake_ask(clock, fail_under_chars: int = 0, slow_decoder: bool = False):
     """The fake ask: every answer carries DECODE_TOKENS completion tokens; the read-beside step's
-    decoder (max_tokens = 4 x DECODE_TOKENS) answers slowly when slow_decoder asks for it; bodies
-    whose content is shorter than fail_under_chars raise (the fail path's one broken conversation)."""
+    decoder (max_tokens = 4 x DECODE_TOKENS) answers slowly when slow_decoder asks for it; the 64K+
+    read's ask (max_tokens = 16 on a READ_TOKENS-sized body) answers with the read's own usage -
+    prompt_tokens = READ_TOKENS, completion capped at 16 (the review's F1: the completion is never
+    the read's figure); bodies whose content is shorter than fail_under_chars raise (the fail path's
+    one broken conversation)."""
     def ask(body):
         with clock.lock:
             clock.t += 1.0
@@ -94,6 +97,9 @@ def fake_ask(clock, fail_under_chars: int = 0, slow_decoder: bool = False):
         if slow_decoder and body.get("max_tokens") == LP.DECODE_TOKENS * 4:
             return {"choices": [{"message": {"content": "ok"}}],
                     "usage": {"prompt_tokens": 100, "completion_tokens": 10}}
+        if body.get("max_tokens") == 16 and len(content) > 150_000:
+            return {"choices": [{"message": {"content": "ok"}}],
+                    "usage": {"prompt_tokens": LP.READ_TOKENS, "completion_tokens": 16}}
         return LP._resp({})
     return ask
 
@@ -131,6 +137,14 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(rows[0]["tok_s"], 12542.4)
         self.assertEqual(rows[1]["read"], 2048)          # the part-way "of TOTAL" spelling
         self.assertEqual(LP.parse_read_lines("nothing here"), [])
+
+    def test_pick_read_line_takes_the_closest_to_the_size(self):
+        # F1: the engine's read line is attributed by size - the decoders sit at other sizes, so the
+        # closest match is the read's own line (the sibling nc_parity's pick_read rule)
+        reads = LP.parse_read_lines(READ_LOG)
+        self.assertEqual(LP.pick_read_line(reads, LP.READ_TOKENS)["prompt"], 67104)
+        self.assertEqual(LP.pick_read_line(reads, 2048)["prompt"], 2048)
+        self.assertEqual(LP.pick_read_line([], 65536), {})    # no line: {} - the arm is missing
 
     def test_tokens_per_min(self):
         self.assertAlmostEqual(LP.tokens_per_min(1200, 600), 120.0)
@@ -183,6 +197,12 @@ class RunStepsTests(unittest.TestCase):
         self.assertEqual(by["load_4conv_decode"]["evidence"]["contexts"],
                          [30_000, 100_000, 250_000, 250_000])
         self.assertIsNotNone(by["load_4conv_decode"]["evidence"]["solo_tok_s"])
+        # F1: the read's figure is the read's own prompt tokens over the wall - never the (<= 16)
+        # completion tokens, and never the generic fake's plausible-looking figures
+        read = by["load_read_beside"]["evidence"]["read"]
+        self.assertEqual(read["prompt_tokens"], LP.READ_TOKENS)
+        self.assertEqual(read["tok_s"], round(LP.READ_TOKENS / read["wall_s"], 1))
+        self.assertNotIn("engine_line", read)        # no engine log given: no cross-check rides
         self.assertEqual(by["load_picture_beside"]["evidence"]["pictures"][0]["path_asked"], "gpu")
         self.assertEqual(by["load_picture_beside"]["evidence"]["pictures"][1]["path_asked"], "cpu")
         self.assertEqual(len(by["load_displaced_back"]["evidence"]["asked"]), 3)  # slots + 1
@@ -234,6 +254,19 @@ class RunStepsTests(unittest.TestCase):
         self.assertIn("below the checklist's", by["load_read_beside"]["evidence"]["note"])
         ok, _ = LP.verdict(records)
         self.assertFalse(ok)
+
+    def test_the_read_step_carries_the_engine_read_line(self):
+        # F1: the tested parser is wired into the step - when an engine log is given, the read's own
+        # line (closest to the read's size) rides the evidence as the cross-check
+        clock = Clock()
+        records = LP.run_steps("mangonel", ask=fake_ask(clock), now=clock, filler=lambda n: "x" * n,
+                               sample_busy=lambda secs: LP.parse_dmon(DMON_BUSY),
+                               restart=lambda: None, log_text=READ_LOG)
+        by = {r["name"]: r for r in records}
+        read = by["load_read_beside"]["evidence"]["read"]
+        self.assertEqual(read["engine_line"]["prompt"], 67104)   # the 64K+ read's line, not the 2K one
+        self.assertEqual(read["engine_line"]["tok_s"], 12542.4)
+        self.assertEqual(read["prompt_tokens"], LP.READ_TOKENS)  # the usage figure still rides
 
     def test_no_restart_skips_the_reload_step(self):
         clock, records = self.run_flow(restart=None)

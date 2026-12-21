@@ -180,6 +180,20 @@ def parse_read_lines(text: str) -> list:
     return out
 
 
+def pick_read_line(reads: list, want_tokens: int) -> dict:
+    """The read line of the `want_tokens`-sized read out of parse_read_lines' rows: the match whose
+    prompt is closest to the size (the sibling nc_parity's pick_read rule - the decoders sit at other
+    sizes, so the closest match attributes the line to the request actually measured, never to a
+    decoder's continuation completing after the read).  {} when no line is given."""
+    best, best_d = {}, None
+    for r in reads:
+        d = abs(r["prompt"] - want_tokens)
+        if best_d is None or d < best_d:
+            best_d = d
+            best = r
+    return best
+
+
 def tokens_per_min(tokens: int, seconds: float) -> float:
     """The figure's own arithmetic: tokens a minute over the window (0 for a non-positive window -
     never a division by zero in a result the manager reads)."""
@@ -242,6 +256,13 @@ def _chat(content: str, max_tokens: int = DECODE_TOKENS, model: str = "glimmer")
 def _usage_tokens(resp: dict) -> int:
     try:
         return int(resp["usage"]["completion_tokens"])
+    except (KeyError, TypeError, ValueError):
+        return 0
+
+
+def _usage_prompt_tokens(resp: dict) -> int:
+    try:
+        return int(resp["usage"]["prompt_tokens"])
     except (KeyError, TypeError, ValueError):
         return 0
 
@@ -339,9 +360,15 @@ def run_steps(host: str, *, ask, sample_busy=None, now=None, restart=None, fille
         try:
             resp = ask(_chat(build_prompt(READ_TOKENS, filler), max_tokens=16))
             wall = now() - t0
-            got = _usage_tokens(resp)
+            got = _usage_prompt_tokens(resp)
             read_ev["read"] = {"prompt_tokens": got, "wall_s": round(wall, 1),
-                               "tok_s": round(got / wall, 1) if wall > 0 else None}
+                               "tok_s": round(got / wall, 1) if wall > 0 else None,
+                               "source": "the ask's usage.prompt_tokens over the wall - the read's "
+                                         "figure (the ask's max_tokens=16 caps the completion, "
+                                         "never the read)"}
+            line = pick_read_line(parse_read_lines(log_text), READ_TOKENS)
+            if line:
+                read_ev["read"]["engine_line"] = line   # the engine's own read line, when a log is given
         except Exception as e:
             read_ev["error"] = str(e)
         dt.join()
