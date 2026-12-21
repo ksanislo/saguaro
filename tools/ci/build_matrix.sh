@@ -156,6 +156,17 @@ run_leg() {
     return 1
   fi
   grep -E '^-- (Saguaro|Strata)' "$OUT/$leg-configure.log" | sed 's/^-- //' | while read -r l; do say "[$leg] $l"; done
+  # (issue #30 / qfn-dlcm-strip: the Pascal -dlcm=ca flag's scope in this leg's own build tree - the 12.x leg's
+  #  is a Pascal configure, so its Maya targets carry the flag and saguaro-qfn carries none of it; the sm_75+
+  #  leg's carries it nowhere.  tools/check_qfn_dlcm.py reads the command database `ninja -t commands` writes -
+  #  no compile, no GPU.  A SKIP (77: no CUDA in the tree, no ninja) is named, not failed.)
+  local dlcm_rc=0
+  "${SAGUARO_CI_PYTHON:-python3}" "$TREE/tools/check_qfn_dlcm.py" "$bd" > "$OUT/$leg-dlcm.log" 2>&1 || dlcm_rc=$?
+  case $dlcm_rc in
+    0) say "[$leg] dlcm scope: $(tail -1 "$OUT/$leg-dlcm.log") ($OUT/$leg-dlcm.log)";;
+    77) say "[$leg] dlcm scope: SKIP ($(tail -1 "$OUT/$leg-dlcm.log"))";;
+    *) say "[$leg] DLCM SCOPE FAILED ($OUT/$leg-dlcm.log)"; tail -8 "$OUT/$leg-dlcm.log"; return 1;;
+  esac
   say "[$leg] $([ $DRY = 1 ] && echo 'dry build (-n)' || echo "building ${targets[*]} (-j $JOBS)")"
   local rc=0
   if [ $DRY = 1 ]; then

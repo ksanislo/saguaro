@@ -69,12 +69,15 @@ dropped sm_70 and older). The **new** leg - the newest CUDA 13.x - builds `--arc
 (`MAYA_ENABLE_CUDA=ON`, saguaro-qfn's ExternalProject when a llama.cpp checkout is at `--llama-dir`, else
 `TREE/third_party/llama.cpp`; without one, `-DMAYA_NATIVE_EXPERTS=OFF` and no saguaro-qfn in a real build) plus
 a build of every engine target the arch list can produce - `maya` (saguaro-glm), `maya-ds4`, `maya-hy4`,
-`saguaro-ik2`, `saguaro-ling` (61+), `maya-mm3` (70+), `saguaro-qfn`. `--dry` keeps the configure real and makes
-the build a `-n` dry run - nothing compiles. Build dirs and logs under `--out` (default
-`TREE/scratch/build-matrix`: `<leg>/`, `<leg>-configure.log`, `<leg>-build.log`). A leg whose toolkit is not
-installed is skipped with a warning (`--only` naming it fails); a CUDA 13 toolkit with a pre-Turing `--archs-new`
-is refused up front, as the setup refuses it (`cuda_arch_refusal`). Exit: 0 every leg that could run built,
-3 a leg failed, 64 usage.
+`saguaro-ik2`, `saguaro-ling` (61+), `maya-mm3` (70+), `saguaro-qfn`. Between configure and build,
+`tools/check_qfn_dlcm.py` reads the leg's own command database (issue #30): the old leg's Pascal configure must
+carry `-Xptxas -dlcm=ca` on the Maya engines' targets and none of it on saguaro-qfn; the new leg's carries it
+nowhere (`<leg>-dlcm.log`; a SKIP - no CUDA, no ninja - is named, not failed). `--dry` keeps the configure real
+and makes the build a `-n` dry run - nothing compiles. Build dirs and logs under `--out` (default
+`TREE/scratch/build-matrix`: `<leg>/`, `<leg>-configure.log`, `<leg>-dlcm.log`, `<leg>-build.log`). A leg whose
+toolkit is not installed is skipped with a warning (`--only` naming it fails); a CUDA 13 toolkit with a
+pre-Turing `--archs-new` is refused up front, as the setup refuses it (`cuda_arch_refusal`). Exit: 0 every leg
+that could run built, 3 a leg failed, 64 usage.
 
 Every CUDA target embeds PTX for its newest arch (the CMakeLists' `<max>-virtual` append, the unknown-card
 path), so a card newer than the list JIT-compiles that PTX instead of failing with no image for it - the leg's
