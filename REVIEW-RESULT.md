@@ -1,166 +1,163 @@
 VERDICT: MERGE-WITH-NITS
 
-# REVIEW-RESULT - int-nc0 (NemoChonk N0 integration onto the 1.4 line), at 04fc5f4f7
+# REVIEW-RESULT - nc-n1-5-server-family (NemoChonk N1.5: the server family), at 65f4336fd
 
-Read-only review of `git diff 15f9eb39635c834d45321bb74247a52a914f4502..HEAD` (five commits on the base:
-the merge fa151a0aa, the three review-nit folds 250f4e7c5 / 3467d8e9a / e3d88a66f, the report 04fc5f4f7;
-the merge carries saguaro/q1-nc-n0-11's own history, reviewed MERGE-WITH-NITS at 2ad943c59 and not
-re-litigated here) against PLAN-int-nc0.md (incl. the MANAGER NOTE 12-20), REPORT-int-nc0.md and the refs
-they name. 14 files, +479/-64: models/nemochonk/** (ten files), tools/hip_syntax_check.py, .gitignore,
-the report. Nothing under serve/, engines/, src/ or include/ moves, so serve/qfn_engine.py (generated) is
-untouched and the engine surface is untouched. All by Ken Sanislo, no attribution trailers on the five,
-no push, clean tree. Every check the plan names that is runnable here was re-run by this review first-hand
-(CPU-only: nvcc/ROCm-clang builds and -fsyntax-only, ctest); nothing that touches a GPU was run.
+Read-only review of `git diff c6823bbd27fa29cb0ed486c56b12f25f3c08cc26..HEAD` (six commits on
+saguaro/q1-int-nc0: 12d4c9c7c the pin, d7e4e5f26 the Tekken tokenizer, 0f22fda0d the encoding module,
+1c457155b the wiring, 5a40b0c21 the tests, 65f4336fd the report; 12 files, +1618/-27) against
+PLAN-nc-n1-5-server-family.md (row N1.5 of ref/PLAN-nemochonk.md, read at :319) and
+REPORT-nc-n1-5-server-family.md. Python only, no card: nothing under src/, engines/ or serve/qfn_engine.py
+moves (git diff over those paths is empty - verified), so the generated engine file is untouched and the
+engine surface is untouched. Commits: one per step, named paths, no attribution trailers (grepped over the
+range), no push, clean tree. Every check the plan names that is runnable here was re-run by this review
+first-hand (CPU-only); nothing that touches a GPU was run.
 
-## The merge and its four content conflicts
+## The checks re-run first-hand (CPU-only)
 
-- **models/nemochonk/CMakeLists.txt** - HEAD's union kept whole, verified by target-set comparison: every
-  add_executable/add_library the n0-11 tip (2ad943c59) declares is present at HEAD, and HEAD adds the
-  n0-2 loader, n0-8 lane, n0-9 dense, n0-10 mtp targets and nemochonk_describe the branch predates. The
-  14-test python3-absent WARNING names all fourteen fixture-dependent tests (CMakeLists:216-220).
-- **models/nemochonk/moe/moe_gpu.cu** - the two sides verified unioned, not merged by eye: the diff vs the
-  n0-7b tip (073e0ca3e) is 97 lines and equals the diff vs the base exactly, i.e. HEAD = the n0-7b file +
-  n0-11's change set and nothing else; the branch's own changes (the moe_tune.hpp include, the
-  blockDim.x-striding loops, the expert item split, the router's nw fix, the thr reads) are all present in
-  that 97. The 7b dispatch stands: launch_expert_down carries all nine type branches (MXFP4, IQ3_S, Q2_K,
-  IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ2_S, Q8_0 fallback) under n0-11's dim3(nexp, isplit) grid, and
-  moe_gpu.cu:670's up_ok is the expanded type list. The split is contiguous and disjoint (lo/hi slice
-  offsets[e]..offsets[e+1] by gridDim.y; items are unique (t,j) pairs, so the slot writes are disjoint);
-  every barrier is block-uniform (counts[e] and lo/hi are block-uniform; an empty slice skips the loop
-  with no barrier left dangling); the router's red_v/red_i are kWarps-sized and nw = blockDim.x >> 5 is
-  <= 8 for every table block (all <= 256 = the launch bounds). Default shape {256, 1} reproduces N0.7's
-  launches exactly (256 threads = kThreads, isplit 1 = the whole-list block).
-- **models/nemochonk/tests/moe_parity_test.cpp** - both additions kept: the branch's shape_table() and the
-  base's iqxxs() (n0-7b); main() calls both (moe_parity_test.cpp:863). The test diff is pure addition
-  (+21, 0 deletions) - no assertion weakened, nothing turned from answered to refused.
-- **tools/hip_syntax_check.py** - the base's QFN machinery and two-count summary kept whole (the diff vs
-  the base is the 6-line models-arm split and nothing else); the split matches the CMake seats
-  (models/nemochonk/moe/ -> NEMOCHONK_MOE_GPU=1 = nemochonk_moe, CMakeLists:57; the rest of models/ ->
-  NEMOCHONK_BACKEND_HIP=1 = nemochonk_kernels, CMakeLists:39 - the define the HIP build sets, so
-  gdp_chunk.cu's HIP tier is the one syntax-checked). The tool's own test module passes at HEAD: 15/15.
-- **models/nemochonk/kernels/gdp_chunk.cu** - the base's int-14j include fix (cuda_fp16.h under HIP too,
-  gdp_chunk.cu:35) stands beside the branch's gdp_half split (:67-75); Ws::tm is gdp_half and the Sm75
-  allocation sizes with sizeof(gdp_half), so the host struct and the device type agree per backend.
-- **Task papers** - no tracked task papers at the repo root at HEAD (git ls-files: only REPORT-int-nc0.md,
-  the integration report itself); the merge commit's message records the git rm --cached the plan names.
-- **Feature OFF** - the three shape tables' entry 0 is the library's own launch on each kernel (gdp
-  {64, 128, 32} = N0.4's, mqa 256 = kMqaBlock, moe {256, 1} = N0.7's), and the CPU lane / host cores are
-  untouched by the diff, so the default path is the prior behaviour line for line.
-
-## MANAGER NOTE 12-20 (binding)
-
-- "In moe_gpu.cu launch_expert_down KEEP the 7b dispatch (IQ2_XXS/XS/S, IQ1_S, IQ3_XXS) and add n0-11's
-  change on top" - done, verified above: the nine-branch dispatch stands with n0-11's grid/threads on top;
-  taking the branch's 4-type chain would have dropped the five IQ formats, and it did not.
-- "The moe_parity test must cover every format afterwards" - done: encodings() pins row_bytes for eight
-  types (moe_parity_test.cpp:166-173), q2k() is the full Q2_K parity (dense_mm / expert_up / expert_down
-  and the synthetic layer), iqxxs() walks the five IQ types (kIqTypes:612) with known-answer decodes and
-  random-row matmul parity against a naive f64 view, MXFP4 and Q8_0 ride the synthetic layers; 11601
-  checks, 0 failed (re-run direct by this review).
-
-## The checks re-run first-hand (CPU-only; logs under scratch/review-*)
-
-Host load was 100-138 from other tenants throughout (the coder's run saw 40-48); everything below still
-ran to completion, nice -n 10, -j 16, cards hidden (CUDA_VISIBLE_DEVICES=), no GPU program run.
-
-1. **CUDA sm_75 ninja** - fresh configure + engine build into scratch/review-build-cuda: rc 0, 249 files;
-   11 `warning:` lines, every one in an engines/qfn core file the merge never touched (layer.cpp, verify.cpp,
-   conversation_file.cpp, generate.cpp - pre-existing engine warnings; the per-file set differs from the
-   coder's 16 because their build carried the test targets too), zero in any merge-touched file. Then the
-   merge-relevant family targets: nemochonk_kernels / nemochonk_moe / nemochonk_mtp + the three tests the
-   merge touched, rc 0 - all ten family .cu (gdp, gdp_chunk, dsa, dsa_launch, mqa, mqa_launch, mm, hc,
-   moe_gpu, mtp) through nvcc 13.1, 0 warnings. Scope note: the other 17 test targets are merge-untouched
-   .cpp (the test diff is additive in three files only) and build + pass in the CPU build below; the
-   coder's full 750-target build stands as their record.
-2. **CPU ctest -L nemochonk** (the plan's "NemoChonk's CPU tests must pass") - fresh CPU build
-   (scratch/review-build-cpu, Ninja, -DMAYA_BUILD_TESTS=ON): 377 steps rc 0, 0 errors. ctest -L nemochonk:
-   21/21 passed, 0 failed (73.73 s*proc serial, cards hidden). The three merged modules re-run direct:
-   nemochonk_moe_parity_test 11601 checks 0 failed, nemochonk_mqa_test 913/0, nemochonk_gdp_chunk_gate_test
-   ok - the report's figures to the digit.
-3. **HIP syntax check** - the brief's exact command (python3 tools/hip_syntax_check.py --rocm
+1. **serve.test_mistral5_encoding** (the plan's template/parser/server tests) - `python -m unittest`, 27
+   tests, OK: the pin's sha256; detection and the six other templates detected as themselves
+   (serve/test_mistral5_encoding.py:161-170); the effort table through the server's map (:172-181); the
+   port against the pinned jinja case for case - the 21-case PARITY table including the three refusals by
+   message verbatim (:106-203); the streaming parser over the 11-case table fed whole and at every
+   single-byte cut and two-piece cut (:248-266); a call cut off by max_tokens (:268-282); reasoning never
+   reaching the answer (:284-293); the stops, the efforts through prepare(), the required-call prefills
+   (named / any-tool / nothing-written), tool_choice none, the OpenAI and Anthropic round trips; and the
+   fake engine end to end through /v1/chat/completions with a tool call (:398-420).
+2. **tools.test_mistral5_tokenizer** (the plan's tokenizer round trips) - 9 tests, OK: the fixture from the
+   published vocab header's shape through both sources the server uses (from_tekken - the file's own Split
+   read as written, a file without tables refused - and from_gguf with tokenizer.ggml.pre = "tekken"),
+   extract()'s tokenizer/ pack and from_dir, the v15 marks as CONTROL tokens (single tokens with
+   parse_special, text without), the call line's round trip, the corpus round trips, and the 30K one-class
+   runs (#27783).
+3. **HIP syntax check** - the rule's exact command (python3 tools/hip_syntax_check.py --rocm
    /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201
-   -j 16): rc 0, "src/ 101 of 101, engines/qfn 82 of 82 HIP compiles clean for gfx1201", 0 FAIL.
-4. **check_non_linux** - rc 0: "33 of 33 source(s) checked", 642 backend entry points declared / 564
-   called / all defined in every backend (CUDA, HIP, Metal), SAGUARO_GGML_DIR at the toolchain. The two
-   SKIPs are the documented pair (pool.cpp, generate.cpp), both outside every merged hunk.
-5. **check_env_ban** - rc 0: "3132 reads, all in the allowlist (2281 pairs)". The merge adds no env read.
-6. **The five gen_* --check** - all rc 0 (gen_env_switch_table, gen_kernel_registry, gen_region_map,
-   gen_settings_doc, gen_tuning_table): the generated files are in sync, and serve/qfn_engine.py is
-   untouched by the diff.
-7. **serve + tools suites** - relied on the coder's record, not re-run here (55 min at their load, hours
-   at this one; the merge touches no serve/, engines/ or src/ path, and the tools suite's one merge-relevant
-   module - tools/test_hip_syntax_check.py, for the only tools/ file the diff moves - was re-run: 15/15 OK).
-   The record: serve 2528 tests OK skipped=24, zero FAIL/ERROR; tools 3958 tests, 3871 ok, 85 skipped,
-   2 failed = the two test_rename_upstream.RealTree worktree checks, in files the merge never touched.
+   -j 16): "src/ 101 of 101, engines/qfn 82 of 82 HIP compiles clean for gfx1201" - the report's figures
+   to the digit. (This job has a zero C++ diff, so the check is the tree's; run anyway, never deferred.)
+4. **CUDA build** - the plan names none ("Python only, no card") and the diff carries no C++ at all; there
+   is nothing to build. Not run, per the plan.
+5. **The Basalt #3201 edge probe** (the one rewriter edge the suite does not cover, N4 below) - probed
+   direct through OutputParser(mistral5=True) at 1/3/1000-byte cuts: off-shape arguments after an announced
+   call close the call empty and resync the stream, stable at every cut, no crash, no hang.
+6. The regression modules the report lists as run on its own (glimmer/glm/inkling/qwen4 tokenizers,
+   serve.test_families, ik2_streaming, inkling2_frontend, maya_quants x2) are not plan-named and were not
+   re-run here (run-only-the-plan's-modules); the coder's record stands, and the plan-named modules
+   exercise the shared paths they cover (the detection test, Family.test_maya_quants).
 
-No card time was taken: no GPU test binary run, the engine binary built and never executed, no nvidia-smi
-or NVML load; the nvcc / ROCm-clang activity is build and -fsyntax-only only.
+No card time was taken: no GPU test binary run, no engine run, no nvidia-smi or NVML load.
+
+## The diff, checked against the brief's list
+
+- **Correctness** - no bug found. The rewriter's scanner was read state by state (serve/mistral5_encoding.py:264-416):
+  marks held while they may still be arriving (:457-465), the arguments' object read with its string state
+  tracked so [TOOL_CALLS]/[ARGS] inside a JSON string is the argument's text (:395-414 - the plan's Basalt
+  #3201 item), nested objects/arrays swallowed whole by raw_decode so their content never reaches the mark
+  scanner (:383-394), the `_safe` defer rule byte-identical to Glimmer's (glimmer_encoding.py:422-432) and
+  matched by OutputParser's own drop-and-reopen (frontend.py:2357-2358, 2438-2444), and a THINK_AGAIN
+  deferred at the last feed is still read at finish (frontend.py:2578 feeds the rewriter's finish() output).
+  The render branch follows the glimmer branch line for line (frontend.py:267-294), and the effort table
+  through effort_kwargs (frontend.py:340-342) lands on the template's names at every client word (low,
+  medium->high, high, xhigh/maximum->max, max, none/off -> low, auto -> the template's default high).
+- **Feature OFF unchanged** - every shared-path change is gated: server.py's stops/prefill/thinking/parser
+  and frontend.py's render branch all sit behind `getattr(template, "mistral5", False)` or a new keyword
+  default; strata_tokenizer.py's changes are additive (a new pre name, an optional `pattern=None` -
+  existing callers build the same regex as before); maya_quants.py adds a new dict key and a family_of
+  branch over new names (maya-mistral5 / saguaro-mistral5 / installer family "mistral5" - no existing
+  config carries them). Detection cannot fire on another template: "[TOOL_CALLS]" appears in no other
+  .jinja in the tree (grepped; glimmer has "reasoning_effort_map" but not "[TOOL_CALLS]", and the glimmer
+  check precedes mistral5's in render - frontend.py:267 vs 281), and test_other_templates_are_not pins
+  the six shipped templates as not-mistral5.
+- **Locks / threads / stdout** - the diff adds no lock, no thread and no print: the rewriter and the
+  renderer are pure per-request state; the only new I/O is the tests' own.
+- **Generated file** - serve/qfn_engine.py (and engines/, src/) untouched (diff empty over those paths);
+  no hand-edit of a generated file.
+- **Tests exercise the change** - yes: the port is checked against the jinja itself (21 cases, the three
+  refusals verbatim), the parser is cut at every single byte, the server paths run through prepare()/run()
+  and one request end to end through the real HTTP handler; the tokenizer fixture goes through both
+  sources and the extract()/from_dir pack. No existing test file is touched by the diff - nothing turned
+  from answered to refused, no assertion weakened.
+- **Paths / secrets** - every path in the diff is in the repo; the test configs' "/saguaro/bin/..." and
+  "/models/..." strings are fixtures, not real paths; no secrets.
 
 ## Findings, by severity
 
-No correctness bug found; no weakened assertion; no test turned from answered to refused; no lock, thread
-or stdout hazard (the diff adds no threading or locking - the three shape slots are write-once load-time
-statics, the report's owed I1, already routed); no path outside the repo and no secret in the code (the
-report's toolchain paths are the plan's own, arguments to its commands); commit hygiene clean (five
-commits, named paths, no attribution trailers, no push). No N findings. The three items below are
-confirmations of disclosures the coder's report already raises - they are the manager's calls, not defects
-of the merge:
+No correctness bug found; no required plan item outstanding; no weakened assertion. Five nits, all
+cosmetic or edge-of-the-edge, none blocking:
 
-- **I1** (report open question 1): the plan's "merge with --no-ff, in order" for the ten branches is
-  satisfied by the base - all twelve tips (nc-n0-1..10, 7b-iq2xxs, n0-11) were verified ancestors of HEAD
-  independently of the report; git creates no merge commit for an already-merged branch ("Already up to
-  date" by design), and the int-14k precedent ("satisfied by the base, no action taken") stands. The plan's
-  substance - every branch's code on the 1.4 line - is complete and verified; whether empty --no-ff commits
-  recording the order are wanted anyway is the manager's call (the report offers them on request).
-- **I2** (report open question 3): REPORT-int-nc0.md is tracked at the root, force-added past the shared
-  clone's info/exclude (the house pattern, int-14o's open question 5); test_repo_tidy re-run after the
-  fact would name it and this review's file. The rc-final untracking stays the manager's call.
-- **I3** (report open question 2, verified here): the plan's "known failures as int-14n's REPORT" names a
-  document that exists in no tree and no history (git log --all over REPORT-int-14n.md is empty; the base's
-  root carries no REPORT-int-14* file). The coder's substitute - REPORT-int-14o's record, taken on int-14n's
-  tip - is the nearest available and is disclosed; the two failures this run hit match it exactly and live
-  in files the merge never touched.
+- **N1** serve/families/mistral5.py:55 - no trailing newline at end of file (the only file in the diff
+  without one).
+- **N2** tools/strata_tokenizer.py:592-598 - extract()'s `pre_pattern_source` for pre="tekken" falls to
+  the final else and ships ".ref/llama.cpp ... LLAMA_VOCAB_PRE_TYPE_QWEN35" as the pack's provenance,
+  while TEKKEN_PATTERN is documented (:98-105) as the fixture's transcription of the GPT-4 family's shape
+  until the release's tokenizer.json arrives. A documentation string in the shipped pack config only (the
+  pattern itself is what the tests pin, and from_tekken reads the file's own Split); worth a tekken arm
+  when the real file lands, or now.
+- **N3** tools/strata_tokenizer.py:239-241 - the ValueError's "known:" list gains "tekken" here but still
+  omits "bailingmoe2" (pre-existing omission; the line is touched by this diff).
+- **N4** serve/mistral5_encoding.py:350-372 - in the arguments' scanner, a member key already consumed
+  when the object goes off shape (acolon/aval -> `_break_call()` at :354, :359, :369) is dropped whole:
+  its raw text reaches neither the call's arguments nor the answer text, while the class docstring
+  (:215-217) says off-shape call text "goes out as the answer's as it is consumed". Probed (check 5
+  above): `[TOOL_CALLS]f[ARGS]{"k" x}` yields the announced call closed empty plus "x}" as the answer's
+  text, stable at every cut - no crash, no hang, the stream resyncs. Malformed-JSON-after-announced-call
+  only; consider emitting the held raw key as the junk.
+- **N5** REPORT-nc-n1-5-server-family.md:130 (and 5a40b0c21's message) say the parity suite is "19
+  cases"; the PARITY table has 21 entries (counted by AST). Prose count only; the suite runs all 21.
+
+Two notes for the manager (disclosures the coder's report already raises - the manager's calls, not
+defects of the diff):
+
+- **M1** (the template's provenance - the plan's "Mistral's v15 chat template from the model's jinja"):
+  the model's own files are not in this worktree (verified: models/nemochonk/ref/ carries only
+  fixture.hpp; no tekken.json or model jinja anywhere in the tree) and the worktree rule forbids
+  fetching them, so the pin at tools/mistral5/chat_template.jinja is authored to the published spec -
+  which is the sourcing ref/PLAN-nemochonk.md:319's own N1.5 row names (Basalt, llama.cpp, the model
+  card) and matches the plan's own fixture direction for the tokenizer ("the tekken.json fixtures you
+  write from the published vocab header"). Disclosed at tools/mistral5/README.md:9-18 and in the report;
+  the re-check against the real jinja/tekken.json is N1.7's (the release download is not this plan's
+  scope, which is why N1.5 "runs beside N0"). One thing the swap job should know: the pin's sha256 is
+  pinned by the tests (serve/test_mistral5_encoding.py:35, :157-159, :425-427), so replacing the file
+  fails those two tests until the constant is updated - a deliberate re-pin, not a regression.
+- **M2** the fixture's SPECIALS ids (265-276) and TEKKEN_PATTERN are the fixture's until the release
+  lands (the report's decisions); the server resolves the marks through the loaded tokenizer either way,
+  so nothing in serve/ is keyed to them (families/mistral5.py:24-27 says so), and maya_quants' engine
+  binary names (saguaro-mistral5 / maya-mistral5) assume N1.1's naming - both flagged in the report's
+  open questions.
 
 ## Plan conformance
 
-| # | PLAN-int-nc0.md requirement | status |
+| # | PLAN-nc-n1-5-server-family.md requirement | status |
 |---|---|---|
-| 1 | Base: saguaro/q1-int-14n, its newest tip (:2) | done - the diff starts at 15f9eb3963, the local tip carrying the test_priority race fixes (the report records the remote's q1-int-14n one step behind at b782e8616) |
-| 2 | Merge with --no-ff, in order: nc-n0-1..10, 7b-iq2xxs after nc-n0-7, nc-n0-11 last (:3-4) | done - n0-11 merged --no-ff at fa151a0aa (Merge: 15f9eb396 + 2ad943c59); the other ten + 7b verified ancestors of the base (all twelve tips are ancestors of HEAD; git's "Already up to date" on them is by design - int-14k precedent; the empty-commit question is the manager's, I1) |
-| 3 | All eleven reviews passed; fold the one-liner nits, list the others owed in REPORT-int-nc0.md (:4-6) | done - all twelve branch-tip reviews read from history at MERGE / MERGE-WITH-NITS; three one-liners folded and verified present (250f4e7c5 mtp.hpp comment, 3467d8e9a moe_tune.hpp trailing newline, e3d88a66f .gitignore ref/ re-include - git check-ignore rc 1 after); the already-in-base nits verified no-action; seven owed items listed, spot-checked against the review files (n0-5 N6/I1 and n0-9 N2 match their reviews' own routing) |
-| 4 | Resolve onto 1.4's structure; NemoChonk code under its family dir per ref/PLAN-nemochonk.md and ref/DECISIONS-ken-nemochonk.md (:6-7) | done - both refs present in the tree; every changed file is models/nemochonk/** plus tools/hip_syntax_check.py, .gitignore and the report; nothing lands outside the family dir |
-| 5 | Task papers at the repo root: git rm --cached in the merge commit (:7) | done - no tracked task papers at HEAD (git ls-files); the merge commit's message records the removals |
-| 6 | CUDA sm_75 ninja (:8) | done - re-run first-hand: fresh engine build rc 0 (249 files, 0 warnings in any merge-touched file); the family libraries + the three touched tests rc 0 with all ten family .cu through nvcc 13.1 |
-| 7 | CPU ctest - NemoChonk's CPU tests must pass (:8) | done - re-run first-hand: fresh CPU build 377 steps rc 0; ctest -L nemochonk 21/21; the three merged modules direct: 11601/0, 913/0, gate ok - the report's figures to the digit |
-| 8 | HIP syntax check (:8-9) | done - re-run first-hand with the brief's exact command: rc 0, src/ 101 of 101 + engines/qfn 82 of 82 clean for gfx1201, 0 FAIL |
-| 9 | check_non_linux (:9) | done - re-run: rc 0, 33/33, 642 declared / 564 called / all defined in CUDA + HIP + Metal; the two SKIPs are the documented pair |
-| 10 | env_ban + gen_* --check (:9) | done - re-run: env ban rc 0 (3132 reads / 2281 pairs); all five gen checks rc 0 |
-| 11 | serve + tools suites, known failures as int-14n's REPORT (:9) | done (coder's record; not re-run here - see the checks section and I3) - serve 2528 OK skipped=24; tools 3871 ok / 85 skipped / 2 failed = the disclosed known set; the merge-relevant tools module (test_hip_syntax_check) re-run: 15/15 |
-| 12 | No card time (:9) | done - no GPU test binary run, the engine built and never executed, no nvidia-smi/NVML load; this review ran nothing on a GPU either |
-| 13 | Commits on the local branch (the manager pushes); plain messages, no attribution lines (:10) | done - five commits, named paths, no trailers (verified over the range), no push |
-| 14 | MANAGER NOTE: keep the 7b dispatch in launch_expert_down, add n0-11's change on top; the four conflict files resolved (NOTE 12-20) | done - verified line by line above: nine-branch dispatch + n0-11's grid/threads, CMakeLists union, both moe_parity additions, the hip_syntax_check arm split matching the CMake defines |
-| 15 | MANAGER NOTE: the moe_parity test must cover every format afterwards | done - eight-type encodings + Q2_K full + five-IQ known-answer/random-row parity + MXFP4/Q8_0 synthetic layers; 11601 checks 0 failed (re-run direct) |
+| 1 | families/mistral5.py, the shape gl1-4 did it (same registry, no second pattern) | done - 1c457155b: serve/families/mistral5.py mirrors serve/families/glimmer.py function for function (force_prefill / parser_kwargs / stops / sampling / effort_for / SPECIALS / TEMPLATE); the registry is the same mechanism glimmer uses (ChatTemplate source detection + the families module + the maya_quants row) - every glimmer registration point in server.py / frontend.py / families/__init__.py / maya_quants.py has a verified mistral5 parallel, and no second pattern is introduced |
+| 2 | the Tekken tokenizer (tekken.json and the GGUF vocab; tiktoken-style) | done - d7e4e5f26: Tokenizer.from_tekken (tokens / merges / token_type / special_ids, the file's own Split read as written, a file without tables refused), from_gguf with tokenizer.ggml.pre = "tekken", TEKKEN_PATTERN, the Tokenizer(pattern=) override; merges by rank, no ignore_merges, no normalizer |
+| 3 | Mistral's v15 chat template from the model's jinja | done - 12d4c9c7c + 0f22fda0d, with the provenance caveat disclosed: the model's own jinja is not in this worktree (verified) and the worktree rule forbids fetching, so the pin is authored to the published spec - the sourcing ref/PLAN-nemochonk.md:319's N1.5 row names and the plan's own fixture direction for the tokenizer; README.md:9-18 + the report say so; the re-check against the real file is N1.7's (note M1) |
+| 4 | reasoning effort low / high / max | done - 0f22fda0d (EFFORT 1024/8192/32768, effort_for, the render branch's refusal in the template's own words) + 1c457155b (the frontend render branch: low/high/max by name, thinking off -> low, medium/xhigh via the server's map, nothing named -> the template's default high); the full client-word table tested (serve/test_mistral5_encoding.py:172-181) |
+| 5 | the [TOOL_CALLS]/[ARGS] streaming tool-call parser incl. markers inside JSON strings (the Basalt #3201 bug) | done - 0f22fda0d: Mistral5Rewriter, the arguments' object scanned character by character with its string state tracked (serve/mistral5_encoding.py:395-414), nested content swallowed whole by raw_decode; tested with in-string markers at every nesting, fed whole and at every single-byte cut (:217-221, :248-266) |
+| 6 | stops | done - 0f22fda0d (STOP_TOKENS = the EOS) + 1c457155b (server.py:4691-4694 adds them to stop_ids where the template is mistral5; the turn marks are already carried unconditionally at :4668); test_stop |
+| 7 | sampling defaults temperature 1.0 / top_p 1.0 / min_p 0.005 | done - 0f22fda0d (SAMPLING) + 1c457155b (maya_quants MODEL_DEFAULTS' mistral5 row + family_of's branch); Family.test_the_numbers and test_maya_quants |
+| 8 | Tests: tokenizer round trips vs the tekken.json fixtures written from the published vocab header | done - d7e4e5f26: tools/test_mistral5_tokenizer.py (the fixture from the header's shape through from_tekken and from_gguf, the extract()/from_dir pack, the marks as CONTROL tokens, the call line, the corpus, the 30K one-class runs); re-run by this review: 9 OK |
+| 9 | Tests: the template renders vs the jinja | done - 5a40b0c21: the PARITY suite, the port against the pinned jinja case for case, the three refusals by message verbatim; re-run by this review: OK (21 cases - note N5 on the report's count) |
+| 10 | Tests: the streaming parser on split chunks | done - 5a40b0c21: every single-byte cut and every two-piece cut of the 11-case table (serve/test_mistral5_encoding.py:248-266); re-run by this review: OK |
+| 11 | Python only, no card | done - no engine/C++ code in the diff; git diff over src/, engines/, serve/qfn_engine.py is empty (verified); every test run by this review is CPU-only |
+| 12 | Commits on the local branch (the manager pushes) | done - six commits 12d4c9c7c..65f4336fd on saguaro/q1-nc-n1-5-server-family, one per step, named paths, no attribution trailers; pushing is the manager's job per REVIEW-BRIEF (not a review concern) |
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is absent from this worktree; the merge adds no
-runtime/engine/spec surface - family kernels, tests, one tool's arm split, .gitignore; the plan's own checks
-were re-run directly by this review).
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is absent from this worktree; the diff adds no
+runtime/engine/spec surface - a Python-only server family beside the existing ones).
 
 ## GPU / card work owed to the manager
 
-Nothing in this review touched a GPU. REPORT-int-nc0.md's owed list (its nine items) stands, re-read and
-confirmed against the code at this HEAD: the N0.11 card batch (the timing sweep over the three set_shape
-toggles in one load, the per-candidate VGPR/LDS/occupancy, the real HIP build + alternate shape entries),
-the real-weight NC BAR seams, the device execution past blockDim 1 behind the device-memory harness, the
-avx2/avx512 CPU-lane tiers, the WMMA-MoE scoping call, the Q5 scoping flag, the dense K-quant scope call,
-the inherited n0-5/6/7/9 card obligations, and the toolchain-location confirmations.
+Nothing in this review touched a GPU, and this plan owes no GPU test (Python only, no card - the plan's own
+words). The manager's follow-up list stands as the report's five card-check items, re-read and confirmed
+against the code: the real template (replace the pin, re-run the PARITY suite - note M1's hash re-pin), the
+real tokenizer (the 262K vocab, the Split, the ids), the efforts on the real model, the parser against a
+real model's stream, and the sampling on the card. The CUDA build the plan does not name was not run (no
+C++ in the diff); the HIP syntax check was run first-hand and is clean (check 3 above).
 
 ## Run discipline
 
 CPU only throughout: no GPU test binary run, no engine run, no nvidia-smi as a command, no NVML load. Stayed
-inside the worktree; relative paths only, the plan's own toolchain paths and the venv python
-(/opt/llm/saguaro/.venv/bin/python) as arguments to its commands, nothing read or listed outside them. Temp
-files and logs under scratch/ (scratch/review-*: the two build dirs, the configure/build/ctest/hip logs).
-No cd, no git stash, no pkill -f / pgrep -f; no sub-agents; no questions asked; named-path adds only (never
-git add -A); no Co-Authored-By / Claude-Session / Assisted-by lines; no push. REVIEW-RESULT.md the only file
-written and committed (force-added past the shared clone's info/exclude, the house pattern - I2); no code
-edited; tools/review_lint.py run on this file.
+inside the worktree; relative paths only, the rule's own toolchain paths and the venv python
+(/opt/llm/saguaro/.venv/bin/python) as arguments to its commands, nothing read or listed outside them. No
+temp files were needed (the one probe ran from stdin; scratch/ untouched). No cd, no git stash, no
+pkill -f / pgrep -f; no sub-agents; no questions asked; named-path adds only (never git add -A); no
+Co-Authored-By / Claude-Session / Assisted-by lines; no push. REVIEW-RESULT.md the only file written and
+committed; no code edited; tools/review_lint.py run on this file.
