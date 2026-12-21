@@ -1,253 +1,586 @@
 #!/usr/bin/env python3
-"""tools/hip_syntax_check.py - every HIP source of the AMD build through ROCm's clang with -fsyntax-only (host and device
-passes, no GPU, no link): a HIP build break shows on a PC without an AMD GPU too, if it has ROCm's compiler and headers.
-check_hip_compat.py's scans miss what only a compiler sees (a member a HIP stub lacks, an asm constraint, a missing
-overload); this sees those.  The flags mirror CMakeLists.txt's HIP targets (saguaro-glm / -ds4 / -mm3 / -hy4 / -ik2)
-and engines/qfn's HIP targets (strata_core / -kernels / -engine / -prefill / -mmq, SAGUARO_ENABLE_HIP through
-engines/qfn/cmake/hip_backend.cmake); the file list covers the src/ + models/ trees and engines/qfn's, the two
-counts printed separately, and the CUDA-only engines/qfn files are listed in QFN_CUDA_ONLY with the guard that
-excludes them.
+"""tools/hip_syntax_check.py - every source of the AMD (HIP) build through ROCm's clang with -fsyntax-only
+(host and device passes, no GPU, no link), with the flags of a real CMake configure - so a HIP build break shows
+on a PC without an AMD GPU too, if it has ROCm's compiler and headers.
 
-    python tools/hip_syntax_check.py --rocm /opt/rocm [--arch gfx1201] [--ggml third_party/llama.cpp] [-j 8] [FILE ...]
+beta.11's break is the reason for the redesign: engines/qfn's strata_exec (a plain .cpp library) reached
+<cuda_runtime.h> without linking the GPU runtime target, so its compile had no ROCm include path, and the
+stock AMD build stopped at stage_serve.cpp.  The check that should have seen it passed, because it mirrored
+CMake's flags by hand and added the ROCm include path to every file itself - hiding exactly that class of
+defect.  This check therefore derives every compile from a real CMake configure of the build's own CMakeLists
+(MAYA_ENABLE_HIP + SAGUARO_QFN, the setup's own HIP configure line, engines/qfn inside the one tree):
+compile_commands.json says what CMake gives each target, and the check runs -fsyntax-only per entry with
+exactly those flags - nothing added, nothing mirrored.  A library that forgets the GPU runtime target loses
+the runtime target's interface (the ROCm include path among it) in its recorded compile, and its files fail
+here the way they failed on the card host.
 
---rocm: a ROCm install, or a copy of its llvm/bin/clang-20 (+ the clang / clang++ links and *.cfg), llvm/lib/clang/20/include,
-include/ and share/hip/version (without it clang takes an old HIP and leaves its math wrapper out) - 46 MB as tar.xz;
---ggml: the llama.cpp at setup.py's LLAMA_CPP_COMMIT (src/prefill's ggml kernels compile against its ggml-cuda);
-SAGUARO_HIP_SYNTAX_ROCM names it for tools/test_hip_compat.py, which skips the check when it is not set.
+Before the configure, a static scan reads engines/qfn/CMakeLists.txt and the headers: every engine library the
+HIP build configures whose sources transitively include <cuda_runtime.h> must link the GPU runtime target (or
+a target whose interface carries it - strata_mmq's HIP branch links hip::host directly); beta.11's strata_exec
+is that defect, and the scan names it without a compiler.
+
+The configure needs more than the syntax toolchain (compiler + headers) gives: ROCm's CMake package configs
+(hip, hipblas, hipblaslt, rocblas, and hip-lang for CMake's HIP detection), and - on a toolchain with no
+device libraries and no lld / clang-offload-bundler - the device pipeline the compiler test drives.  Where
+--rocm is a full ROCm install all of it is found there and used as is; where it is the syntax toolchain the
+check synthesizes the stand-ins under its build folder (scratch/hip-syntax by default) and says what it did.
+Without --rocm's clang and HIP headers the check fails loudly - it never adds include paths of its own.
+
+    python tools/hip_syntax_check.py --rocm /opt/rocm [--ggml third_party/llama.cpp] [--arch gfx1201]
+                                     [-j 8] [--build-dir scratch/hip-syntax]
+
+--rocm: a ROCm install, or the syntax toolchain (llvm/bin/clang-20 + the clang / clang++ links and *.cfg,
+llvm/lib/clang/20/include, include/ and share/hip/version); SAGUARO_HIP_SYNTAX_ROCM names it for
+tools/test_hip_compat.py, which skips the check when it is not set.  --ggml: the llama.cpp at setup.py's pin
+(the build's ggml comes from it, and the MMQ sources compile against its ggml-cuda).  --build-dir: where the
+configure, its stand-ins and the compilers' temp files go (all under the repo; wiped and re-configured each
+run - a stale CMake cache is the #575 hazard engines/qfn's own hip_backend.cmake documents).  The file list is
+the database's: every entry the configure writes, per tree, counts printed together.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-CUDA_ONLY = {"src/kernels/peer_probe.cu"}   # (not in any HIP target)
-GGML_FILES = {"src/prefill/ggml_cuda_host.cu", "src/prefill/moe_fused_rdna4.cu", "src/prefill/moe_mmq.cu"}
-IQ_ONLY = ["-DMAYA_DS4_IQ_ONLY"]
-MIN_FORMS = ["-DDS4_IQ_MIN_FORMS", "-DMAYA_DS4_IQ_ONLY"]
+QFN_REL = "engines/qfn"
 
-# ---- engines/qfn (the Qwen4 engine, strata's targets under SAGUARO_ENABLE_HIP) -------------------------------
-# The engine's HIP build (tools/qfn/build_hip.sh: -DCMAKE_HIP_ARCHITECTURES=gfx1201 -DSAGUARO_ENABLE_HIP=ON
-# -DSAGUARO_PREFILL_MMQ=ON -DSAGUARO_BUILD_TESTS=ON) compiles every .cu under src/, bench/ and tests/ as HIP
-# (hip_backend.cmake's LANGUAGE HIP glob), but only the ones a target names: the skips below are the files no HIP
-# target compiles, each with the guard that leaves it out.
-QFN = "engines/qfn"
-QFN_CUDA_ONLY = {
-    "engines/qfn/bench/micro/fusions_parity.cu": "fusions_parity: SAGUARO_ENABLE_CUDA only",
-    "engines/qfn/src/kernels/cuda/dp4a_mmq.cu": "strata_mmq's dp4a tiles: the CUDA branch only (the HIP branch leaves them out)",
-    "engines/qfn/src/kernels/cuda/hc_q8_load_bench.cu": "hc_q8_load_bench: SAGUARO_ENABLE_CUDA only",
-    "engines/qfn/src/prefill/gdn_chunk.cu": "strata_prefill: SAGUARO_ENABLE_CUDA only (the Volta dispatch)",
-    "engines/qfn/src/prefill/gdn_rec_parity.cu": "the parity block: SAGUARO_ENABLE_CUDA only (cp.async)",
-    "engines/qfn/src/prefill/gemm_bf16_parity.cu": "the parity block: SAGUARO_ENABLE_CUDA only",
-    "engines/qfn/src/prefill/gemm_f32_parity.cu": "the parity block: SAGUARO_ENABLE_CUDA only",
-    "engines/qfn/src/prefill/gemm_grow_beside_spin_test.cu": "the parity block: SAGUARO_ENABLE_CUDA only",
-    "engines/qfn/src/prefill/gemm_h16_parity.cu": "the parity block: SAGUARO_ENABLE_CUDA only",
-    "engines/qfn/src/prefill/gr_upmix_parity.cu": "the parity block: SAGUARO_ENABLE_CUDA only",
-    "engines/qfn/src/prefill/mmq_kq_lib.cu": "saguaro_kq: CUDA only (no kq libraries on HIP)",
-    "engines/qfn/src/prefill/mmq_kq_tab_lib.cu": "saguaro_kq_tab: CUDA only (no kq libraries on HIP)",
-    "engines/qfn/src/prefill/mmq_nvfp4_w4a4.cu": "strata_mmq_w4a4: CUDA only (RTX 50's FP4 MMA)",
-    "engines/qfn/src/prefill/mmq_nvfp4_w4a8.cu": "strata_mmq's NVFP4 W4A8: the CUDA branch only",
-    "engines/qfn/tests/core/dma_batch_parity.cu": "dma_batch_parity: SAGUARO_ENABLE_CUDA only",
-    "engines/qfn/tests/core/host_graph_launch_test.cu": "host_graph_launch_test: SAGUARO_ENABLE_CUDA only",
-    "engines/qfn/tests/cuda/prefill_mmq_tab_test.cu": "SAGUARO_MMQ_TAB: CUDA only, off by default",
-}
-# strata_mmq (SAGUARO_PREFILL_MMQ's HIP branch): the ggml MMQ library's shape - GGML_USE_HIP, the pinned llama.cpp's
-# ggml-cuda headers, no strata_hip_runtime interface (no SAGUARO_USE_HIP, no force-includes).  Its trellis overlay
-# (SAGUARO_MMQ_TQ / SAGUARO_MMQ_IQ1M and the overlay's include dirs) is written into the BUILD tree at configure
-# time (cmake/strata_ggml_tq_overlay.cmake) and so has no place here; these compiles are the overlay's base path.
-QFN_MMQ = {"engines/qfn/src/prefill/moe_mmq.cu", "engines/qfn/src/prefill/moe_fused.cu",
-           "engines/qfn/src/prefill/moe_fused_iq.cu", "engines/qfn/src/prefill/moe_f16_kq.cu",
-           "engines/qfn/src/prefill/ggml_cuda_host.cu"}
-# (the source-file INCLUDE_DIRECTORIES: these three take the hip_compat shim, ggml's MMQ sources do not)
-QFN_MMQ_COMPAT = {"engines/qfn/src/prefill/moe_fused.cu", "engines/qfn/src/prefill/moe_fused_iq.cu",
-                  "engines/qfn/src/prefill/moe_f16_kq.cu"}
-QFN_PREFILL = {"engines/qfn/src/prefill/gemm.cu", "engines/qfn/src/prefill/kernels.cu",
-               "engines/qfn/src/prefill/wmma_gemm.cu"}   # (strata_prefill: SAGUARO_PREFILL_MMQ / _FUSED, PUBLIC)
-# (the HIP branch's COMPILE_OPTIONS: Q8_K's multiply stays two roundings, the embedding gather too)
-QFN_FFP_OFF = {"engines/qfn/src/kernels/cuda/elementwise.cu", "engines/qfn/src/kernels/cuda/quantize_act.cu"}
-# BLD-4's saguaro_kernel_variants(): the same source compiled a second time under SAGUARO_KGEO_QWEN4=1 (the qwen4
-# variant's object library) - the seven strata_kernels sources, strata_prefill's kernels.cu and strata_mmq's
-# moe_fused_iq.cu / moe_f16_kq.cu (gdn_chunk.cu's variant is CUDA-only).
-QFN_KGEO = {"engines/qfn/src/kernels/cuda/s2_expert_grouped.cu", "engines/qfn/src/kernels/cuda/native_ple_postops.cu",
-            "engines/qfn/src/kernels/cuda/fused_gr.cu", "engines/qfn/src/kernels/cuda/qsa_decode_attn.cu",
-            "engines/qfn/src/kernels/cuda/qsa_prompt_attn.cu", "engines/qfn/src/kernels/cuda/qsa_pattn.cu",
-            "engines/qfn/src/kernels/cuda/iq_kernels.cu", "engines/qfn/src/prefill/kernels.cu",
-            "engines/qfn/src/prefill/moe_fused_iq.cu", "engines/qfn/src/prefill/moe_f16_kq.cu"}
+# ---- the static scan: a GPU-build library that reaches <cuda_runtime.h> but does not link the GPU runtime ----
+# The backend assignment the check's configure runs under (the top level's SAGUARO_QFN + MAYA_ENABLE_HIP branch:
+# engines/qfn's CMakeLists.txt sets these itself there).  A guard condition the evaluator cannot decide is
+# neither confirmed nor refused - the target stays in scope, so an undecided guard can only over-scan.
+HIP_CONFIG = {"SAGUARO_ENABLE_HIP": True, "SAGUARO_ENABLE_CUDA": False, "SAGUARO_PREFILL_MMQ": True,
+              "SAGUARO_NATIVE_EXPERTS": True, "SAGUARO_HIP_GFX906": False}
+# The GPU runtime's spellings on a link line: the variable the tree uses, the interface target it names on the
+# wave32 HIP branch, and hip::host - strata_mmq's HIP branch links it directly (the ggml MMQ library's shape:
+# no strata_hip_runtime interface, the ROCm include path from hip::host itself).
+RUNTIME_TOKENS = {"${_strata_gpu_runtime_target}", "strata_hip_runtime", "hip::host"}
+SRC_EXT = (".cpp", ".cu", ".c", ".cc")
+MARK = "cuda_runtime.h"          # the include that needs the runtime target's interface on every backend
+NON_TARGET_KIND = {"INTERFACE", "ALIAS", "IMPORTED"}
+# The include roots the engine's sources resolve against (the recorded compiles' -I set, plus the engine's own
+# source tree for the quoted "src/..." includes).
+SCAN_ROOTS = ("include", "src", "runtime/mem/include", "runtime/platform/include", "runtime/sample/include",
+              "include/maya/hip_compat")
+
+_INC = re.compile(r'^\s*#\s*include\s*[<"]([^">]+)[>"]', re.M)
 
 
-def qfn_version() -> str:
-    """project(strata VERSION ...) from engines/qfn/CMakeLists.txt: the STRATA_VERSION define's value."""
-    m = re.search(r"project\(strata VERSION ([0-9][0-9.]*)",
-                  (REPO / QFN / "CMakeLists.txt").read_text(encoding="utf-8"))
-    return m.group(1) if m else "0"
+def _strip(line: str) -> str:
+    """A CMakeLists line without its comment (a # outside a quote starts one; the quote walk keeps a message
+    string's # - CMakeLists.txt:507's "#220" - harmless)."""
+    out, quote = [], None
+    for c in line:
+        if quote:
+            out.append(c)
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+            out.append(c)
+        elif c == "#":
+            break
+        else:
+            out.append(c)
+    return "".join(out)
 
 
-def inc(*dirs) -> list:
-    return [f"-I{REPO / d}" for d in dirs]
+def _closed(text: str) -> bool:
+    """Whether a condition's text (everything after the if's opening paren) carries its closing paren."""
+    s = text.rstrip()
+    return s.endswith(")") and s.count(")") - s.count("(") >= 1
 
 
-HY4_INC = ("src/hy4", "src/hy4/ds4", "src/ds4", "src/mm3")   # (saguaro-hy4's order: its own ds4 copy first)
+def _cond_closes(text: str) -> bool:
+    return _closed(text)
 
 
-def variants(rel: str) -> list:
-    """The extra flags of each target that compiles the file (one entry a distinct compile)."""
-    # saguaro-ling's build (CMakeLists.txt's ling target): the IQ lane at its minimal forms, the post-SiLU clamp,
-    # its own headers first, then hy4's, ds4's, mm3's and the GLM kernel dir (ling compiles hy4's and the glmd
-    # kernels too, so those shared files are checked with this config as well as their home target's)
-    LING = MIN_FORMS + ["-DMAYA_LING_SWIGLU"] + inc("src/ling", "src/hy4", "src/ds4", "src/mm3", "src/kernels/cuda")
-    if rel.startswith("models/nemochonk/"):   # (the family's library target: models/ on the path, the GPU half on)
-        return [["-DNEMOCHONK_MOE_GPU=1"] + inc("models")]
-    if rel.startswith("models/"):   # (the model families' kernels, e.g. models/nemochonk's nemochonk_kernels: -I models)
-        return [inc("models")]
-    if rel.startswith("engines/qfn/"):
-        # the engine's per-file flags (the target's own live in qfn_command()); the KGEO files compile twice, as
-        # saguaro_kernel_variants() compiles them: the base and the SAGUARO_KGEO_QWEN4=1 variant
-        extra = ["-ffp-contract=off"] if rel in QFN_FFP_OFF else []
-        if rel in QFN_KGEO:
-            return [extra, extra + ["-DSAGUARO_KGEO_QWEN4=1"]]
-        return [extra]
-    if rel.startswith("src/ik2/"):
-        return [["-ffp-contract=on"] + (MIN_FORMS if rel.endswith(("ik2_draft.cu", "ik2_main.cu")) else []) +
-                inc(*HY4_INC, "src/ik2", "src/strata_fmt")]
-    if rel.startswith("src/ling/"):
-        return [LING]
-    if rel == "src/hy4/hy4_kernels.cu":   # (ling's order puts src/ling first: hy4_kernels.cu reaches ling's
-        return [MIN_FORMS + inc(*HY4_INC), LING]   #  ds4_iq.cuh routing header there, hy4's own build its copy)
-    if rel.startswith("src/hy4/"):
-        return [MIN_FORMS + inc(*HY4_INC)]
-    if rel.startswith("src/mm3/"):
-        return [IQ_ONLY + inc("src/mm3")]
-    if rel in ("src/ds4/ds4_iq.cu", "src/ds4/ds4_lt.cu"):   # saguaro-ds4's, saguaro-mm3's and saguaro-ling's builds
-        return [[], IQ_ONLY, LING]
-    if rel in ("src/kernels/cuda/glmd_dec.cu", "src/kernels/cuda/glmd_batch.cu"):   # saguaro-ling's only (never HIP-
-        return [LING]   #  built anywhere else; the first HIP compile of them is this check / that build)
-    if rel in ("src/kernels/cuda/elementwise.cu", "src/kernels/cuda/quantize_act.cu"):
-        return [["-ffp-contract=off"]]
-    if rel == "src/kernels/cuda/exl3.cu":
-        return [["-ffp-contract=on"]]
-    return [[]]
+def _guard_chains(lines: list) -> dict:
+    """{line: [branch condition per open if]} - the if group's branch chain a target on that line sits in.
+    An elseif's own condition replaces its group's entry (a target in that branch is configured by the
+    branch's condition alone - the if's own condition being false is what reaches the branch); an else()
+    marks its group ELSE (undecidable here: the target stays in scope unless an outer branch is decided
+    false).  A condition spanning lines is read to its close."""
+    chains, stack = {}, []
+    buf = None                                    # (kind, text) while an if condition spans lines
+
+    def record(n):
+        chains[n] = [g[0] for g in stack]
+
+    for n, raw in enumerate(lines, 1):
+        line = _strip(raw).strip()
+        if buf is not None:
+            buf = (buf[0], buf[1] + " " + line)
+            if not _cond_closes(buf[1]):
+                continue
+            kind, text = buf
+            buf = None
+        else:
+            m = re.match(r"(if|elseif)\s*\((.*)$", line)
+            if m:
+                kind, text = m.group(1), m.group(2)
+                if not _cond_closes(text):
+                    buf = (kind, text)
+                    continue
+            elif re.match(r"else\s*\(", line) and stack:
+                stack[-1] = ["ELSE"]
+                record(n)
+                continue
+            elif re.match(r"endif\s*\(", line) and stack:
+                stack.pop()
+                record(n)
+                continue
+            else:
+                record(n)
+                continue
+        text = text.rstrip()
+        text = text[:-1] if text.endswith(")") else text
+        if kind == "if":
+            stack.append([text.strip()])
+        elif stack:
+            stack[-1] = [text.strip()]
+        record(n)
+    return chains
 
 
-def sources(names) -> list:
-    if names:
-        return [str(Path(n).resolve().relative_to(REPO)) for n in names]
-    return sorted(str(p.relative_to(REPO)) for d in ("src", "models", "engines/qfn") for p in (REPO / d).rglob("*.cu")
-                  if str(p.relative_to(REPO)) not in CUDA_ONLY
-                  and str(p.relative_to(REPO)) not in QFN_CUDA_ONLY)
+def _eval(cond: str, known: dict):
+    """True / False / None (undecided) for a CMake if condition over the backend assignment.  AND / OR / NOT
+    and bare variables are decided; every other form (STREQUAL, MATCHES, DEFINED, TARGET, EXISTS, an unknown
+    variable) is None - the scan then keeps the target in scope rather than guess."""
+    cond = cond.strip()
+    if not cond:
+        return None
+    if cond.startswith("(") and _closed(cond + ")"):
+        return _eval(cond[1:-1], known)
+
+    def split_top(text: str, word: str):
+        parts, depth, cur, i, up = [], 0, [], 0, text.upper()
+        while i < len(text):
+            c = text[i]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            if depth == 0 and up.startswith(word, i) and (i == 0 or not text[i - 1].isalnum()) \
+                    and (i + len(word) >= len(text) or not text[i + len(word)].isalnum()):
+                parts.append("".join(cur))
+                cur = []
+                i += len(word)
+                continue
+            cur.append(c)
+            i += 1
+        parts.append("".join(cur))
+        return parts
+
+    vals = []
+    for or_part in split_top(cond, "OR"):
+        av = []
+        for a in split_top(or_part, "AND"):
+            a = a.strip()
+            if a.upper().startswith("NOT "):
+                v = _eval(a[4:], known)
+                av.append(None if v is None else not v)
+            elif a.startswith("(") and a.endswith(")"):
+                av.append(_eval(a[1:-1], known))
+            elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", a):
+                av.append(known.get(a))
+            else:
+                av.append(None)
+        if any(v is False for v in av):
+            vals.append(False)
+        elif all(v is True for v in av):
+            vals.append(True)
+        else:
+            vals.append(None)
+    if any(v is True for v in vals):
+        return True
+    if all(v is False for v in vals):
+        return False
+    return None
 
 
-def qfn_command(clang: Path, rocm: Path, arch: str, ggml: Path, rel: str, extra: list) -> list:
-    # engines/qfn's HIP build (SAGUARO_ENABLE_HIP, cmake/hip_backend.cmake), two flag shapes: strata_mmq's (the
-    # ggml MMQ library: GGML_USE_HIP and the pinned llama.cpp's ggml-cuda headers, no strata_hip_runtime interface)
-    # and everything else's (the strata_hip_runtime interface: SAGUARO_USE_HIP, the hip_compat shim force-included
-    # between the engine's two headers, -munsafe-fp-atomics).  Both carry the directory-scope defines
-    # (STRATA_VERSION, SAGUARO_Q6K_EXPERTS) and include dirs (the engine's include/, the runtime's, the top's).
-    # SAGUARO_BUILD_STAMP rides the same way but no .cu reads it, so it stays out; the trellis overlay's defines
-    # (SAGUARO_MMQ_TQ / SAGUARO_MMQ_IQ1M) name build-tree files and stay out with it (see QFN_MMQ's comment).
-    base = [str(clang), "-x", "hip", f"--offload-arch={arch}", f"--rocm-path={rocm}", "-nogpulib", "-std=c++20",
-            "-fsyntax-only", "-w", "-Wpointer-arith", "-Werror=pointer-arith",
-            "-D__HIP_PLATFORM_AMD__=1", "-D__HIP_ROCclr__=1", "-DNDEBUG", f"-I{rocm / 'include'}"]
-    dirs = [f"-I{REPO / 'runtime' / 'mem' / 'include'}", f"-I{REPO / 'runtime' / 'platform' / 'include'}",
-            f"-I{REPO / 'include'}", f"-I{REPO / 'runtime' / 'sample' / 'include'}"]
-    ver = f'-DSTRATA_VERSION="{qfn_version()}"'
-    if rel in QFN_MMQ:
-        inc = [f"-I{ggml / 'ggml' / 'include'}", f"-I{ggml / 'ggml' / 'src'}",
-               f"-I{ggml / 'ggml' / 'src' / 'ggml-cuda'}", f"-I{REPO / QFN / 'include'}", *dirs]
-        if rel in QFN_MMQ_COMPAT:
-            inc.append(f"-I{REPO / 'include' / 'maya' / 'hip_compat'}")
-        return base + ["-DGGML_USE_HIP=1", "-DSAGUARO_MMQ_KQUANTS=1", "-DSAGUARO_Q6K_EXPERTS=1", ver,
-                       *inc, *extra, str(REPO / rel)]
-    wmma = ("" if not arch.startswith(("gfx11", "gfx12")) else
-            "-DSAGUARO_WMMA_GFX11=1" if arch.startswith("gfx11") else "-DSAGUARO_WMMA_GFX12=1")
-    # strata_prefill's PRIVATE defines: a full ROCm install (mortar's build) finds hipBLASLt and rocBLAS, and the
-    # solution-table paths they open compile here too (the syntax toolchain carries their headers)
-    blas = ["-DSAGUARO_HIPBLASLT_AVAILABLE=1", "-DSAGUARO_ROCBLAS_AVAILABLE=1"] if rel in QFN_PREFILL else []
-    return base + ["-DSAGUARO_USE_HIP=1", f'-DSAGUARO_HIP_ARCHS="{arch}"', wmma, "-DSAGUARO_HAVE_DFLASH2=1",
-                   "-DSAGUARO_Q6K_EXPERTS=1", ver,
-                   f"-I{REPO / 'include' / 'maya' / 'hip_compat'}", f"-I{REPO / QFN / 'include'}", *dirs,
-                   f"-I{REPO / QFN / 'third_party' / 'ggml'}", "-munsafe-fp-atomics",
-                   "-include", str(REPO / QFN / "include" / "strata" / "hip_qfn_pre.h"),
-                   "-include", str(REPO / "include" / "maya" / "hip_compat" / "cuda_runtime.h"),
-                   "-include", str(REPO / QFN / "include" / "strata" / "hip_qfn_post.h"),
-                   *(["-DSAGUARO_PREFILL_MMQ=1", "-DSAGUARO_PREFILL_FUSED=1"] if rel in QFN_PREFILL else []),
-                   *blas, *extra, str(REPO / rel)]
+def _guarded_out(chain: list, known: dict) -> bool:
+    """Whether the target sits in a guard the HIP configure refuses: a branch condition decided false.  An
+    ELSE entry is undecided (the group's earlier branches are not in the chain) and never excludes."""
+    return any(_eval(e, known) is False for e in chain if e and e != "ELSE")
 
 
-def command(clang: Path, rocm: Path, arch: str, ggml: Path, gen: Path, rel: str, extra: list) -> list:
-    if rel.startswith("engines/qfn/"):
-        return qfn_command(clang, rocm, arch, ggml, rel, extra)
-    # (the two -Wpointer-arith flags ride after -w on purpose: ROCm's clang treats arithmetic on a void* as a hard
-    #  error in C++ - mortar's batch 18 - and where a build has it as a warning instead, these keep it an error)
-    base = [str(clang), "-x", "hip", f"--offload-arch={arch}", f"--rocm-path={rocm}", "-nogpulib", "-std=c++20",
-            "-fsyntax-only", "-w", "-Wpointer-arith", "-Werror=pointer-arith",
-            "-D__HIP_PLATFORM_AMD__=1", "-D__HIP_ROCclr__=1", "-DNDEBUG",
-            f"-I{REPO / 'include'}", f"-I{ggml / 'ggml/include'}", f"-I{rocm / 'include'}"]
-    if rel in GGML_FILES:   # (llama.cpp's own HIP kernels: ggml-cuda's headers, no hip_compat)
-        return base + ["-DGGML_USE_HIP=1", f"-I{ggml / 'ggml/src'}", f"-I{ggml / 'ggml/src/ggml-cuda'}",
-                       str(REPO / rel)]
-    return base + ["-DMAYA_USE_HIP=1", "-DMAYA_HAS_WMMA=1", f'-DMAYA_HIP_ARCHS="{arch}"',
-                   "-DMAYA_NATIVE_EXPERTS=1", "-DMAYA_HIPBLASLT_AVAILABLE=1", "-DMAYA_PREFILL_MMQ=1",
-                   "-DMAYA_HIP_PREFILL_FUSED=1", "-DDS4_CUDA_PEER_AR=1", "-DHIPBLASLT_USE_ROCROLLER",
-                   '-DMAYA_VERSION="0"', f"-I{REPO / 'include/maya/hip_compat'}",
-                   f"-I{REPO / 'third_party/ggml'}", f"-I{gen}",
-                   "-include", str(REPO / "include/maya/hip_compat/cuda_runtime.h")] + extra + [str(REPO / rel)]
+def _located(text: str, name: str):
+    """(line, args) for every name(...) in the comment-stripped text, balanced over parens."""
+    out, i, pat = [], 0, name + "("
+    while True:
+        j = text.find(pat, i)
+        if j < 0:
+            return out
+        k, depth = j + len(pat), 1
+        while k < len(text) and depth:
+            depth += (text[k] == "(") - (text[k] == ")")
+            k += 1
+        out.append((text.count("\n", 0, j) + 1, text[j + len(pat):k - 1]))
+        i = k
 
 
-def check(rocm: Path, arch: str = "gfx1201", ggml: Path | None = None, jobs: int = os.cpu_count() or 4,
-          names=()) -> list:
-    """[(file, flags, first error lines)] for every compile that fails."""
+def scan_missing_gpu_runtime_links(repo: Path) -> list:
+    """[(library, source)] of the engine's HIP-build libraries whose sources transitively include
+    <cuda_runtime.h> but whose own compile carries no GPU runtime target's interface.  The beta.11 class:
+    strata_exec reached cuda_runtime.h through verify.hpp without linking strata_hip_runtime, so its compile
+    had no ROCm include path and hip/hip_runtime.h was not found on the card host.  Libraries only (the plan's
+    wording); a target defined twice under two backend branches shares one entry (its link lines merge - a
+    superset, so the scan can only under-flag there, the compile sweep being the authority)."""
+    cmk_path = repo / QFN_REL / "CMakeLists.txt"
+    text = "\n".join(_strip(ln) for ln in cmk_path.read_text(encoding="utf-8").splitlines())
+    chains = _guard_chains(text.splitlines())
+
+    libs = {}        # name -> (kind, [(line, source)])
+    for start, args in _located(text, "add_library"):
+        toks = [t for t in args.replace("\n", " ").split() if t and not t.startswith("#")]
+        if not toks or toks[0].startswith("$"):
+            continue
+        kind = next((x for x in toks[1:] if x in ("STATIC", "SHARED", "MODULE", "OBJECT", "INTERFACE", "ALIAS",
+                                                  "IMPORTED")), "")
+        srcs = [(start, t) for t in toks[1:] if t.endswith(SRC_EXT)]
+        libs[toks[0]] = (kind, srcs)
+
+    links = {}       # target -> [(scope, dep)]
+    for _start, args in _located(text, "target_link_libraries"):
+        toks = [t for t in args.replace("\n", " ").split() if t and not t.startswith("#")]
+        if not toks:
+            continue
+        scope = None
+        for dep in toks[1:]:
+            if dep in ("PUBLIC", "INTERFACE", "PRIVATE"):
+                scope = dep
+            else:
+                links.setdefault(toks[0], []).append((scope or "PRIVATE", dep))
+
+    roots = [repo / d for d in SCAN_ROOTS] + [repo / QFN_REL / "include", repo / QFN_REL / "src",
+                                              repo / QFN_REL / "third_party" / "ggml"]
+
+    def _resolve(inc: str, from_file: Path):
+        for base in (from_file.parent, *roots):
+            q = base / inc
+            if q.is_file():
+                return q.resolve()
+        return None
+
+    def _reaches(src: Path, seen: set) -> bool:
+        if src in seen or not src.is_file():
+            return False
+        seen.add(src)
+        try:
+            body = src.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        for inc in _INC.findall(body):
+            if inc == MARK or inc.endswith("/" + MARK):
+                return True
+            nxt = _resolve(inc, src)
+            if nxt is not None and _reaches(nxt, seen):
+                return True
+        return False
+
+    def _interface_has(dep: str, depth: int) -> bool:
+        """dep's INTERFACE (what its own compilation and its dependents see) carries a runtime token."""
+        if depth > 8:
+            return False
+        for scope, d in links.get(dep, []):
+            if scope not in ("PUBLIC", "INTERFACE"):
+                continue
+            if d in RUNTIME_TOKENS:
+                return True
+            if d in libs and _interface_has(d, depth + 1):
+                return True
+        return False
+
+    def _own_has(tgt: str, depth: int) -> bool:
+        """tgt's own compile carries a runtime token's interface: a direct link (any scope) or a linked
+        target's PUBLIC / INTERFACE chain to one (a PRIVATE link of the dependency does not travel)."""
+        if depth > 8:
+            return False
+        for scope, d in links.get(tgt, []):
+            if d in RUNTIME_TOKENS:
+                return True
+            if d in libs and _interface_has(d, depth + 1):
+                return True
+        return False
+
+    bad = []
+    for name, (kind, srcs) in sorted(libs.items()):
+        if kind in NON_TARGET_KIND or not srcs:
+            continue
+        if _guarded_out(chains.get(srcs[0][0], []), HIP_CONFIG):
+            continue                      # (a CUDA-only target: the HIP build never configures it)
+        for _start, rel in srcs:
+            if _reaches((repo / QFN_REL / rel).resolve(), set()):
+                if not _own_has(name, 0):
+                    bad.append((name, rel))
+                break
+    return bad
+
+
+# ---- the check's CMake configure ------------------------------------------------------------------------
+# The adaptations a syntax toolchain needs and a full ROCm install does not, each one a configure entry the
+# database records and the sweep then runs exactly:
+#   -nogpulib            the toolchain carries no device libraries (a full ROCm has them; the flag is a no-op
+#                        for -fsyntax-only either way)
+#   -x hip               CMake's HIP rule hands clang the .cu without a language marker when its HIP compiler
+#                        identification came out unknown (this toolchain's), and clang then reads .cu as CUDA;
+#                        the marker is the HIP language CMake meant
+#   -std=c++20           the tree's CMAKE_CXX_STANDARD 20; CMake 3.31's HIP language does not carry a CXX
+#                        standard into HIP compiles, and the kernels are C++20 (std::popcount, std::bit_cast)
+#   the two platform defines on CMAKE_CXX_FLAGS   the .cpp compiles of a GPU-gated library reach
+#                        <cuda_runtime.h> -> the hip_compat shim -> <hip/hip_runtime.h> in plain C++ mode,
+#                        where ROCm's hip_common.h auto-enables __HIP_PLATFORM_AMD__ only for clang in HIP
+#                        mode ("Other compiler (GCC,ICC,etc) need to set one of these macros explicitly")
+#   STATIC_LIBRARY       the compiler test's link step needs clang's builtins runtime library, which the
+#                        toolchain does not carry; the test's compile is what validates the compiler
+HIP_FLAGS = "-nogpulib -x hip -std=c++20"
+CXX_FLAGS = "-D__HIP_PLATFORM_AMD__=1 -D__HIP_ROCclr__=1"
+
+_LLD_SHIM = """#!/bin/sh
+# Stand-in lld, written by tools/hip_syntax_check.py for a --rocm that is the syntax toolchain (no device
+# libraries, no lld): CMake's HIP compiler test compiles a test source, and clang's device pipeline at -c
+# time runs amdgcn-link.  This writes the -o target so the embed step finds a file.  Nothing the check builds
+# ever links or runs - every compile the check runs is -fsyntax-only, which never reaches amdgcn-link - and
+# on a full ROCm install the real lld is first on PATH and this is never used.
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+[ -n "$out" ] && : > "$out"
+exit 0
+"""
+
+_BUNDLER_SHIM = """#!/bin/sh
+# Stand-in clang-offload-bundler, written by tools/hip_syntax_check.py beside the stand-in lld: the syntax
+# toolchain carries neither, and clang's device-object bundling at -c time cannot run without it.  This
+# writes the -output target so the embed step finds a file.  Nothing the check builds ever links or runs, and
+# on a full ROCm install the real bundler is first on PATH and this is never used.
+out=""
+prev=""
+for a in "$@"; do
+  case "$a" in
+    -output=*) out="${a#-output=}" ;;
+  esac
+  if [ "$prev" = "-output" ]; then out="$a"; fi
+  prev="$a"
+done
+[ -n "$out" ] && : > "$out"
+exit 0
+"""
+
+
+def _pkg_config(pkg: str, target: str, version_var: str, rocm: Path) -> str:
+    return (f"# Synthesized stand-in for ROCm's {pkg}-config.cmake, written by tools/hip_syntax_check.py for\n"
+            f"# a --rocm that is the syntax toolchain (compiler + headers, no lib/cmake tree).  It gives the\n"
+            f"# build the target ROCm's own package gives it, carrying the ROCm include directory; no link\n"
+            f"# libraries ride it - the check runs -fsyntax-only and never links.  (The rocm root is baked in\n"
+            f"# at generation time: CMake's try_compile test projects do not see the configure's -D entries.)\n"
+            f'set(_hip_syntax_rocm_root "{rocm}")\n'
+            f"if(NOT TARGET {target})\n"
+            f"  add_library({target} INTERFACE IMPORTED)\n"
+            f"  set_target_properties({target} PROPERTIES\n"
+            f'    INTERFACE_INCLUDE_DIRECTORIES "${{_hip_syntax_rocm_root}}/include")\n'
+            f"endif()\n"
+            f'set({version_var} "7.1.0" CACHE STRING "" FORCE)\n')
+
+
+def prepare(rocm: Path, work: Path) -> dict:
+    """The toolchain the configure runs with: clang, the CMake prefix path, the detection root, the PATH and
+    environment.  Fails loudly when --rocm has no clang or no HIP headers - the check never adds include paths
+    of its own to hide that.  Synthesizes under `work` only what the toolchain lacks (a full ROCm install
+    supplies all of it: nothing is written then)."""
     clang = rocm / "llvm" / "bin" / "clang++"
-    ggml = ggml or REPO / "third_party" / "llama.cpp"
     if not clang.exists():
-        raise FileNotFoundError(f"{clang} not found")
-    if not (ggml / "ggml" / "include").exists():
-        raise FileNotFoundError(f"{ggml}/ggml/include not found (--ggml: the llama.cpp checkout the setup fetches)")
-    with tempfile.TemporaryDirectory() as gen:
-        Path(gen, "maya_build_id.h").write_text('#define MAYA_BUILD_ID "syntax"\n#define MAYA_RELEASE "0"\n')
-        jobs_ = [(rel, ex) for rel in sources(names) for ex in variants(rel)]
+        raise FileNotFoundError(
+            f"no ROCm clang at {clang}: --rocm names a ROCm install (its llvm/bin/clang++) or the syntax "
+            f"toolchain (a copy of its llvm/bin/clang-20 + the clang / clang++ links and *.cfg, "
+            f"llvm/lib/clang/20/include, include/ and share/hip/version)")
+    if not (rocm / "include" / "hip" / "hip_runtime.h").is_file():
+        raise FileNotFoundError(
+            f"no ROCm HIP headers at {rocm / 'include' / 'hip' / 'hip_runtime.h'}: --rocm names a ROCm "
+            f"install or the syntax toolchain; the check does not add include paths of its own")
+    info = {"clang": clang, "prefix": [str(rocm)], "shim_bin": None}
+    # CMake's HIP detection wants the hip-lang package under the ROCm root; the engine's HIP backend wants the
+    # hip / hipblas (+ hipblaslt, rocblas) packages on the prefix path.  A full install has them; the syntax
+    # toolchain has none, so they are synthesized (the rocm root baked in).
+    detect = rocm
+    if not any((rocm / d / "cmake" / "hip-lang" / "hip-lang-config.cmake").is_file()
+               for d in ("lib", "lib64")):
+        detect = work / "rocm-root"
+        (detect / "lib" / "cmake" / "hip-lang").mkdir(parents=True, exist_ok=True)
+        (detect / "lib" / "cmake" / "hip-lang" / "hip-lang-config.cmake").write_text(
+            _pkg_config("hip-lang", "hip::host", "hip-lang_VERSION", rocm), encoding="utf-8")
+    if not (rocm / "lib" / "cmake" / "hip" / "hip-config.cmake").is_file():
+        prefix = work / "cmake-prefix"
+        for pkg, tgt, var in (("hip", "hip::host", "hip_VERSION"), ("hipblas", "roc::hipblas", "hipblas_VERSION"),
+                              ("hipblaslt", "roc::hipblaslt", "hipblaslt_VERSION"),
+                              ("rocblas", "roc::rocblas", "rocblas_VERSION")):
+            d = prefix / "lib" / "cmake" / pkg
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{pkg}-config.cmake").write_text(_pkg_config(pkg, tgt, var, rocm), encoding="utf-8")
+        info["prefix"].append(str(prefix))
+    # The device pipeline the compiler test drives: the real tools when the install has them, stand-ins when
+    # it does not.  The stand-in folder goes last on PATH so a real lld / clang-offload-bundler always wins.
+    path = [str(rocm / "llvm" / "bin")]
+    if not ((rocm / "llvm" / "bin" / "lld").exists() or (rocm / "llvm" / "bin" / "clang-offload-bundler").exists()):
+        shim = work / "bin"
+        shim.mkdir(parents=True, exist_ok=True)
+        for name, body in (("lld", _LLD_SHIM), ("clang-offload-bundler", _BUNDLER_SHIM)):
+            p = shim / name
+            p.write_text(body, encoding="utf-8")
+            p.chmod(0o755)
+        path.append(str(shim))
+        info["shim_bin"] = str(shim)
+    path.append(os.environ.get("PATH", ""))
+    info["path"] = os.pathsep.join(p for p in path if p)
+    (work / "tmp").mkdir(parents=True, exist_ok=True)
+    info["env"] = dict(os.environ, TMPDIR=str(work / "tmp"), PATH=info["path"])
+    info["detect_root"] = str(detect)
+    return info
 
-        def one(job):
-            rel, ex = job
-            r = subprocess.run(command(clang, rocm, arch, ggml, Path(gen), rel, ex), capture_output=True, text=True)
-            if r.returncode == 0:
-                return None
-            errs = [ln for ln in r.stderr.splitlines() if "error:" in ln]
-            return rel, " ".join(ex), "\n".join(errs[:8] or r.stderr.splitlines()[-8:])
 
-        with cf.ThreadPoolExecutor(max(1, jobs)) as pool:
-            return [x for x in pool.map(one, jobs_) if x is not None]
+def configure_args(cfg: Path, rocm: Path, ggml: Path, arch: str, info: dict) -> list:
+    """The cmake configure of the build's own HIP line (saguaro.py's compile_engine_hip for the QFN target)
+    plus the toolchain adaptations documented above."""
+    return [shutil.which("cmake") or "cmake", "-S", str(REPO), "-B", str(cfg), "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release", "-DMAYA_ENABLE_HIP=ON", "-DMAYA_ENABLE_CUDA=OFF",
+            "-DMAYA_PREFILL_MMQ=ON", "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
+            "-DSAGUARO_QFN=ON", f"-DCMAKE_HIP_ARCHITECTURES={arch}",
+            f"-DCMAKE_HIP_COMPILER={info['clang']}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={info['detect_root']}",
+            "-DCMAKE_PREFIX_PATH=" + ";".join(info["prefix"]),
+            f"-DCMAKE_HIP_FLAGS={HIP_FLAGS}", f"-DCMAKE_CXX_FLAGS={CXX_FLAGS}",
+            "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+            f"-DMAYA_GGML_DIR={ggml}", f"-DSAGUARO_QFN_GGML_DIR={ggml}",
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+
+
+def run_configure(cfg: Path, rocm: Path, ggml: Path, arch: str, info: dict, work: Path) -> Path:
+    """Configure into cfg (wiped first - a stale cache is the #575 hazard), returning its compile database.
+    Fails loudly with the configure's own tail when it does not come up."""
+    if cfg.exists():
+        shutil.rmtree(cfg)
+    cfg.mkdir(parents=True)
+    args = configure_args(cfg, rocm, ggml, arch, info)
+    log = work / "configure.log"
+    with open(log, "w", encoding="utf-8") as fh:
+        r = subprocess.run(args, cwd=str(REPO), env=info["env"], stdout=fh, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]
+        raise RuntimeError("the CMake HIP configure failed - its tail:\n  " + "\n  ".join(tail)
+                           + f"\n  (full log: {log.relative_to(REPO)})")
+    db = cfg / "compile_commands.json"
+    if not db.is_file():
+        raise RuntimeError(f"the configure wrote no {db}")
+    return db
+
+
+# ---- the sweep -------------------------------------------------------------------------------------------
+def entry_command(entry: dict) -> list:
+    """The recorded compile with its -o OBJECT -c SOURCE turned into -fsyntax-only - the entry's own flags,
+    nothing added (the -c/-o pair drops: a syntax pass writes no object)."""
+    raw = entry.get("command") or " ".join(shlex.quote(a) for a in entry.get("arguments", []))
+    cmd = shlex.split(raw)
+    out, i = [], 0
+    while i < len(cmd):
+        if cmd[i] == "-o":
+            i += 2
+            continue
+        if cmd[i] == "-c":
+            i += 1
+            continue
+        out.append(cmd[i])
+        i += 1
+    out.append("-fsyntax-only")
+    return out
+
+
+def _tree(rel: str) -> str:
+    if rel.startswith(QFN_REL + "/"):
+        return "engines/qfn"
+    top = rel.split("/", 1)[0]
+    return {"src": "src/", "models": "models/", "tests": "tests/", "tools": "tools/", "runtime": "runtime/"
+            }.get(top, "ggml" if rel.startswith("..") else top)
+
+
+def sweep(db: Path, jobs: int, tmp: Path) -> tuple:
+    """(per-tree (ok, total), [(file, error lines)]) for every database entry run with -fsyntax-only."""
+    entries = json.loads(db.read_text(encoding="utf-8"))
+    env = dict(os.environ, TMPDIR=str(tmp))
+
+    def one(entry):
+        try:
+            r = subprocess.run(entry_command(entry), capture_output=True, text=True,
+                               cwd=entry["directory"], env=env, timeout=900)
+        except subprocess.TimeoutExpired:
+            return entry["file"], "TIMEOUT (900 s)"
+        if r.returncode == 0:
+            return None
+        errs = [ln for ln in r.stderr.splitlines() if "error" in ln.lower()][:6]
+        return entry["file"], "\n".join(errs) or r.stderr[-400:]
+
+    counts, fails = {}, []
+    with cf.ThreadPoolExecutor(max(1, jobs)) as pool:
+        for entry, res in zip(entries, pool.map(one, entries)):
+            rel = os.path.relpath(entry["file"], str(REPO))
+            tree = _tree(rel)
+            ok, total = counts.get(tree, (0, 0))
+            counts[tree] = (ok + (res is None), total + 1)
+            if res is not None:
+                fails.append((rel, res[1]))
+    return counts, fails
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--rocm", default=os.environ.get("SAGUARO_HIP_SYNTAX_ROCM") or os.environ.get("ROCM_PATH") or "/opt/rocm")
+    ap.add_argument("--rocm", default=os.environ.get("SAGUARO_HIP_SYNTAX_ROCM") or os.environ.get("ROCM_PATH")
+                    or "/opt/rocm")
     ap.add_argument("--arch", default="gfx1201")
-    ap.add_argument("--ggml", help="llama.cpp checkout (default third_party/llama.cpp)")
+    ap.add_argument("--ggml", default=str(REPO / "third_party" / "llama.cpp"),
+                    help="llama.cpp checkout (default third_party/llama.cpp)")
     ap.add_argument("-j", type=int, default=os.cpu_count() or 4)
-    ap.add_argument("files", nargs="*")
+    ap.add_argument("--build-dir", default=str(REPO / "scratch" / "hip-syntax"),
+                    help="the configure's folder (wiped each run); its stand-ins and temp files live under it")
     a = ap.parse_args()
-    bad = check(Path(a.rocm), a.arch, Path(a.ggml) if a.ggml else None, a.j, a.files)
-    for rel, ex, msg in bad:
-        print(f"FAIL {rel} {ex}\n{msg}\n")
-    rels = sources(a.files)
-    qfn = [r for r in rels if r.startswith("engines/qfn/")]
-    src = [r for r in rels if not r.startswith("engines/qfn/")]
-    n_q = sum(len(variants(r)) for r in qfn)
-    n_s = sum(len(variants(r)) for r in src)
-    q_bad = sum(1 for rel, _, _ in bad if rel.startswith("engines/qfn/"))
-    line = ""
-    if n_s:
-        line += f"src/ {n_s - (len(bad) - q_bad)} of {n_s}"
-    if n_q:
-        line += ("" if not line else ", ") + f"engines/qfn {n_q - q_bad} of {n_q}"
-    print(line + f" HIP compiles clean for {a.arch}" + ("" if not bad else f", {len(bad)} FAIL"))
-    return 1 if bad else 0
+    rocm, ggml, work = Path(a.rocm), Path(a.ggml), Path(a.build_dir)
+    work.mkdir(parents=True, exist_ok=True)
+
+    bad = scan_missing_gpu_runtime_links(REPO)
+    if bad:
+        for name, src in bad:
+            print(f"FAIL {QFN_REL}: {name} - {src} reaches <cuda_runtime.h>, the target does not link "
+                  f"${{_strata_gpu_runtime_target}} (or a target whose interface carries it)")
+        print(f"{len(bad)} engine librar{'y' if len(bad) == 1 else 'ies'} of the HIP build reach "
+              f"<cuda_runtime.h> without the GPU runtime target's interface - the beta.11 strata_exec class")
+        return 1
+    if not (ggml / "ggml" / "include").is_dir():
+        print(f"FAIL --ggml: no llama.cpp checkout at {ggml} (the build's ggml comes from it; pass the pin's)")
+        return 1
+    if shutil.which("cmake") is None:
+        print("FAIL CMake not on PATH (the check configures the build's own CMakeLists)")
+        return 1
+    try:
+        info = prepare(rocm, work)
+        db = run_configure(work / "configure", rocm, ggml, a.arch, info, work)
+    except (FileNotFoundError, RuntimeError, OSError) as e:
+        print(f"FAIL {e}")
+        return 1
+    counts, fails = sweep(db, a.j, work / "tmp")
+    for rel, msg in fails:
+        print(f"FAIL {rel}\n{msg}\n")
+    line = ", ".join(f"{tree} {ok} of {total}" for tree, (ok, total) in sorted(counts.items()))
+    print(line + f" HIP compiles clean for {a.arch}" + ("" if not fails else f", {len(fails)} FAIL"))
+    return 1 if fails else 0
 
 
 if __name__ == "__main__":
