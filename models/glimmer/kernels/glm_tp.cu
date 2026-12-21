@@ -27,6 +27,15 @@ void check(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("glimmer tp sum: ") + what + ": " + cudaGetErrorString(e));
 }
 
+// the tree's stream convention (glimmer_linear.cu's sync): a null stream is the synchronous form - the
+// sum has landed when the entry returns, so a caller reading `out` on the host (the Comm driven with no
+// stream, the tests) sees the sum, not the partial
+void sync_null(void* stream) {
+    if (stream != nullptr) return;
+    const cudaError_t e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("glimmer tp sum: sync: ") + cudaGetErrorString(e));
+}
+
 bool aligned16(const void* p) { return ((reinterpret_cast<uintptr_t>(p)) & 0xFu) == 0; }
 
 __global__ void glm_tp_sum4_f32_kernel(GlmTpPartsF32 parts, int64_t nm, int64_t n4, int64_t n, float* __restrict__ out) {
@@ -79,6 +88,7 @@ void glm_tp_sum_f32(const GlmTpPartsF32& parts, int64_t nm, float* out, int64_t 
         glm_tp_sum4_f32_scalar_kernel<<<sum_blocks(n), 256, 0, (cudaStream_t) stream>>>(parts, nm, n, out);
     }
     check("launch");
+    sync_null(stream);
 }
 
 void glm_tp_sum_f16(const GlmTpPartsF16& parts, int64_t nm, uint16_t* out, int64_t n, void* stream) {
@@ -91,6 +101,7 @@ void glm_tp_sum_f16(const GlmTpPartsF16& parts, int64_t nm, uint16_t* out, int64
     if (n == 0) return;
     glm_tp_sum16_f16_kernel<<<sum_blocks(n), 256, 0, (cudaStream_t) stream>>>(parts, nm, n, out);
     check("launch");
+    sync_null(stream);
 }
 
 }  // namespace glimmer::kernels
