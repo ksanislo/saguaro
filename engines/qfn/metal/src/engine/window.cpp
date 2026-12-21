@@ -2548,15 +2548,23 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     }
     // ---- the attention hyper-connection, K/V (and the indexer keys) into the layer's own cache
     gr_read_m(ds, L + "attn_hyper_connection", mR_, mbo_, minj_[1], minj_[0], false, XA_, false, n);
+    // the projections run beside each other (nb_ = true right before each one that is pushed); qsa_prep below reads
+    // kcur_ / vcur_ (and qfull_), so it must stay behind a barrier.  mac-mtp-stable: with the NextN block (no indexer
+    // projection) and full == false (the catch-up rows, mtp_prefill) the `nb_ = true` after v_proj used to be left
+    // set, and qsa_prep ran beside the K and V GEMVs - the drafter's K/V cells took whatever kcur_ / vcur_ held at
+    // that moment, the drafts changed from start to start, and so did the window shapes and the greedy answer
     gm(L + "self_attn.k_proj.weight", XA_, kcur_, 512, n);
     nb_ = true;
     gm(L + "self_attn.v_proj.weight", XA_, vcur_, 512, n);
-    nb_ = true;
-    if (!mtp_nextn_) gm(L + "self_attn.indexer.index_qk_proj.weight", XA_, midx_, 640, n);   // (no reader: dense attention)
+    if (!mtp_nextn_) {
+        nb_ = true;
+        gm(L + "self_attn.indexer.index_qk_proj.weight", XA_, midx_, 640, n);   // (no reader: dense attention)
+    }
     if (full) {
         nb_ = true;
         gm(L + "self_attn.q_proj.weight", XA_, qfull_, QG, n);
     }
+    nb_ = false;   // (push leaves it false already; said here because qsa_prep's barrier is what this block is about)
     QsaArgs qa{(uint32_t) cell0, 0, (uint32_t) s_->cap, (uint32_t) n, eps_};
     {
         mtl::Dispatch d;
