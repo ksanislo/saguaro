@@ -469,5 +469,195 @@ GLM_LINEAR_DEVICE float head_epilogue(float raw, float logit_scale, float softca
     return scaled;
 }
 
+// ---- per-token INT8 activations (GL0.10).  The recipe is the tree's own int8 activation rule
+// (engines/qfn's quantize_act, as engines/qfn/include/strata/kernels/dp4a_mmq.hpp pins it: the f32
+// scale amax / 127, the codes dividing it IN DOUBLE, rounded half to even, clamped to [-128, 127],
+// the all-zero row's codes zero) applied per token - one scale per row - which is Meta's "dynamic
+// per-token symmetric INT8" (PLAN-glimmer Q4; the rounding differs from llama.cpp's q8_1's
+// roundf/+-127 above).  A row is its n_in codes then the f32 scale; the scale is read and written
+// through memcpy, so no alignment or aliasing assumption enters the walk.
+
+/// Round to nearest, ties to even - the spec's "rtne", the mode nearbyint uses by default (the same
+/// expression dp4a_mmq.hpp's rint_even carries: __double2int_rn on a CUDA device, std::nearbyint
+/// elsewhere - gl0-3a's glm_kv_fmt.hpp compiles std::nearbyintf as device code under hipcc).
+GLM_LINEAR_DEVICE int rint_even_i(double v) {
+#if defined(__CUDA_ARCH__)
+    return __double2int_rn(v);
+#else
+    return (int) std::nearbyint(v);
+#endif
+}
+
+/// The row's amax: the max of fabsf in index order, f32 (exact under any add order, so the GPU's
+/// shuffle-tree reduction lands on the same bits as this loop).
+GLM_LINEAR_DEVICE float act_i8_amax(const float* x, int64_t n) {
+    float amax = 0.0f;
+    for (int64_t i = 0; i < n; ++i) amax = fmaxf(amax, fabsf(x[i]));
+    return amax;
+}
+
+GLM_LINEAR_DEVICE float act_i8_scale(float amax) { return amax / 127.0f; }
+
+/// The row's codes at the scale: the values divided by the f32 scale IN DOUBLE (an f32 divide would
+/// shift every quant near a .5 boundary - dp4a_mmq.hpp's rule 2), rint-even, clamped; an all-zero
+/// row (scale 0) gets zero codes.
+GLM_LINEAR_DEVICE void act_i8_quant(const float* x, int64_t n, float d32, int8_t* codes) {
+    if (d32 == 0.0f) {
+        for (int64_t i = 0; i < n; ++i) codes[i] = 0;
+        return;
+    }
+    const double d = (double) d32;
+    for (int64_t i = 0; i < n; ++i) {
+        int q = rint_even_i((double) x[i] / d);
+        if (q > 127) q = 127;
+        if (q < -128) q = -128;
+        codes[i] = (int8_t) q;
+    }
+}
+
+GLM_LINEAR_DEVICE void act_i8_write_scale(uint8_t* row, float d32) {
+    __builtin_memcpy(row, &d32, 4);
+}
+
+GLM_LINEAR_DEVICE float act_i8_read_scale(const uint8_t* row) {
+    float d32;
+    __builtin_memcpy(&d32, row, 4);
+    return d32;
+}
+
+/// One row of x into its act_i8 row buffer (codes then scale) - the CPU backend's and the reference's
+/// quantise in one call.
+GLM_LINEAR_DEVICE void act_i8_quant_row(const float* x, int64_t n, uint8_t* row) {
+    const float d32 = act_i8_scale(act_i8_amax(x, n));
+    act_i8_quant(x, n, d32, (int8_t*) row);
+    act_i8_write_scale(row + n, d32);
+}
+
+// ---- the integer dot: the exact int32 code products and the f32 per-sub-block combine of
+// dp4a_mmq.hpp's block walks, with the per-token scale (d_row) in place of the q8_1 block's fp16 d.
+// The code products are exact integers (order-free by construction - dp4a chains, IMMA fragments and
+// the byte-wise fallback below all land on the same int32), and the combine is dp4a_mmq.hpp's
+// expression and order: per sub-block, the q term then the min term, explicit fmaf.
+
+/// dp4a over the four signed bytes of two words: __dp4a on a CUDA device (sm_61+; maya/kernels/
+/// dp4a.hpp's vmad fallback below sm_61) and on HIP (hip_compat's strata_dp4a: v_dot4_i32_iu8 on
+/// gfx11/12, v_dot4_i32_i8 on gfx103x/gfx906, the byte-wise form elsewhere), the byte-wise reference
+/// on the host - the contract dp4a_mmq.hpp's dot4 states, and the same int32 on every one.
+GLM_LINEAR_DEVICE int dot4(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __dp4a(a, b, c);
+#else
+    int r = c;
+    r += (int) (int8_t) (a & 0xFF) * (int) (int8_t) (b & 0xFF);
+    r += (int) (int8_t) ((a >> 8) & 0xFF) * (int) (int8_t) ((b >> 8) & 0xFF);
+    r += (int) (int8_t) ((a >> 16) & 0xFF) * (int) (int8_t) ((b >> 16) & 0xFF);
+    r += (int) (int8_t) ((a >> 24) & 0xFF) * (int) (int8_t) ((b >> 24) & 0xFF);
+    return r;
+#endif
+}
+
+/// One sub-block's combine, dp4a_mmq.hpp's fma_combine: the q term first, then the min term.
+GLM_LINEAR_DEVICE void act_fma_combine(float& acc, float scale_q, int32_t i32, float scale_m, int32_t sa) {
+    acc = fmaf(scale_q, (float) i32, acc);
+    acc = fmaf(scale_m, (float) sa, acc);
+}
+
+/// One Q4_K block (144 B: f16 d, f16 dmin, 12 scale bytes, 128 nibble bytes) against the row's 256
+/// codes: the 8 sub-blocks of 32 in ascending order, the even sub-block's codes the bytes' low
+/// nibbles and the odd's the high (dequant_q4_K above reads the same bytes the same way).
+GLM_LINEAR_DEVICE void act_dot_q4_K(const uint8_t* blk, const int8_t* aq, float d_row, float& acc) {
+    const float d = maya::kernels::f32_from_f16(rd16(blk)), dmin = maya::kernels::f32_from_f16(rd16(blk + 2));
+    const uint8_t* scales = blk + 4;
+    const uint8_t* q = blk + 16;
+    for (int g = 0; g < 8; ++g) {
+        uint8_t sc = 0, mn = 0;
+        scale_min_k4(g, scales, sc, mn);
+        const int nsh = (g & 1) * 4;
+        const uint8_t* q32 = q + 32 * (g / 2);
+        const int8_t* a32 = aq + g * 32;
+        int32_t i32 = 0, sa = 0;
+        for (int p = 0; p < 8; ++p) {
+            const uint32_t x = rd32(q32 + 4 * p);
+            const int a = (int) rd32((const uint8_t*) a32 + 4 * p);
+            i32 = dot4((int) ((x >> nsh) & 0x0F0F0F0Fu), a, i32);
+            sa = dot4(a, 0x01010101, sa);
+        }
+        act_fma_combine(acc, d_row * (d * (float) sc), i32, -(d_row * (dmin * (float) mn)), sa);
+    }
+}
+
+/// One Q5_K block (176 B) against the row's 256 codes: the Q4_K walk plus the 5th-bit plane - value
+/// v takes bit g of byte v%32 (dequant_q5_K above, u1 = 1 << g).
+GLM_LINEAR_DEVICE void act_dot_q5_K(const uint8_t* blk, const int8_t* aq, float d_row, float& acc) {
+    const float d = maya::kernels::f32_from_f16(rd16(blk)), dmin = maya::kernels::f32_from_f16(rd16(blk + 2));
+    const uint8_t* scales = blk + 4;
+    const uint8_t* qh = blk + 16;
+    const uint8_t* ql = blk + 48;
+    for (int g = 0; g < 8; ++g) {
+        uint8_t sc = 0, mn = 0;
+        scale_min_k4(g, scales, sc, mn);
+        const int nsh = (g & 1) * 4;
+        const uint8_t* q32 = ql + 32 * (g / 2);
+        const int8_t* a32 = aq + g * 32;
+        int32_t i32 = 0, sa = 0;
+        for (int p = 0; p < 8; ++p) {
+            const uint32_t x = rd32(q32 + 4 * p);
+            const uint32_t h = rd32(qh + 4 * p);
+            const int a = (int) rd32((const uint8_t*) a32 + 4 * p);
+            const uint32_t w = ((x >> nsh) & 0x0F0F0F0Fu) | (((h >> g) & 0x01010101u) << 4);
+            i32 = dot4((int) w, a, i32);
+            sa = dot4(a, 0x01010101, sa);
+        }
+        act_fma_combine(acc, d_row * (d * (float) sc), i32, -(d_row * (dmin * (float) mn)), sa);
+    }
+}
+
+/// One Q6_K block (210 B: ql[128], qh[64], 16 signed scales, f16 d LAST) against the row's 256
+/// codes: 16 groups of 16 values (dequant_q6_K above), the -32 code bias folded into the integer sum
+/// exactly (i16 - 32 * sa is the sum of the biased products, dp4a_mmq.hpp's sub_q6), one fmaf a group.
+GLM_LINEAR_DEVICE void act_dot_q6_K(const uint8_t* blk, const int8_t* aq, float d_row, float& acc) {
+    const float d = maya::kernels::f32_from_f16(rd16(blk + 208));
+    const int8_t* scs = (const int8_t*) (blk + 192);
+    for (int g = 0; g < 16; ++g) {
+        const int c = (g % 8) / 2;
+        const int nsh = (c >= 2) * 4;
+        const uint8_t* ql16 = blk + (g / 8) * 64 + 32 * (c & 1) + 16 * (g & 1);
+        const uint8_t* qh16 = blk + 128 + (g / 8) * 32 + 16 * (g & 1);
+        const int8_t* a16 = aq + g * 16;
+        int32_t i16 = 0, sa = 0;
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t w = ((rd32(ql16 + 4 * p) >> nsh) & 0x0F0F0F0Fu) |
+                               ((rd32(qh16 + 4 * p) >> (2 * c)) & 0x03030303u) << 4;
+            const int a = (int) rd32((const uint8_t*) a16 + 4 * p);
+            i16 = dot4((int) w, a, i16);
+            sa = dot4(a, 0x01010101, sa);
+        }
+        acc = fmaf(d_row * (d * (float) scs[g]), (float) (i16 - 32 * sa), acc);
+    }
+}
+
+/// One Q8_0 block (34 B: f16 d, 32 signed codes) against the row's 32 codes.
+GLM_LINEAR_DEVICE void act_dot_q8_0(const uint8_t* blk, const int8_t* aq, float d_row, float& acc) {
+    const float d = maya::kernels::f32_from_f16(rd16(blk));
+    int32_t i32 = 0;
+    for (int p = 0; p < 8; ++p) i32 = dot4((int) rd32(blk + 2 + 4 * p), (int) rd32((const uint8_t*) aq + 4 * p), i32);
+    acc = fmaf(d_row * d, (float) i32, acc);
+}
+
+/// One weight block of an act_int8_types type against the row's codes for those values.
+GLM_LINEAR_DEVICE void act_dot_block(int type, const uint8_t* blk, const int8_t* aq, float d_row, float& acc) {
+    switch (type) {
+        case 12: act_dot_q4_K(blk, aq, d_row, acc); break;
+        case 13: act_dot_q5_K(blk, aq, d_row, acc); break;
+        case 14: act_dot_q6_K(blk, aq, d_row, acc); break;
+        default: act_dot_q8_0(blk, aq, d_row, acc); break;   // 8
+    }
+}
+
+// The activation a row's act_i8 buffer stands for: the codes times the row's scale.
+GLM_LINEAR_DEVICE void act_i8_expand(const int8_t* codes, float scale, float* out, int64_t n) {
+    for (int64_t i = 0; i < n; ++i) out[i] = (float) codes[i] * scale;
+}
+
 }  // namespace detail
 }  // namespace maya::kernels

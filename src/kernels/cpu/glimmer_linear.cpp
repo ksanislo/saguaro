@@ -157,4 +157,100 @@ void embd_norm(int type, const void* w, const std::int32_t* tokens, float eps, i
     }
 }
 
+// ---- GL0.10: per-token INT8 activations.  The CPU backend is the reference: quantize_act_i8 applies
+// engines/qfn's quantise_act rule (dp4a_mmq.hpp's: the f32 scale amax / 127, the codes dividing it in
+// double, rint-even, clamped) per row, and the entries below walk the same weight blocks the GPU's dot4
+// tile does - the integer types' code products are exact int32 and the per-sub-block combine is
+// dp4a_mmq.hpp's fmaf expression in the same order, so mmq_i8 is gemv_q_i8's values bit for bit here
+// and on the GPU's per-thread kernel.  The other supported types run the dequant path: the weight row
+// dequantised, the activation expanded code * scale, the products accumulated in double ascending k -
+// gl0-4's gemv_q arithmetic on the per-token form.
+
+void quantize_act_i8(const float* x, void* xq, int64_t n_in, int64_t rows, void* stream) {
+    (void) stream;
+    if (rows <= 0 || n_in <= 0 || n_in % 32 != 0) return;
+    const std::size_t xr = act_i8_row_bytes(n_in);
+    uint8_t* out = (uint8_t*) xq;
+    for (int64_t r = 0; r < rows; ++r)
+        detail::act_i8_quant_row(x + (size_t) r * (size_t) n_in, n_in, out + (size_t) r * xr);
+}
+
+void gemv_q_i8(int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out,
+               int64_t rows, void* stream) {
+    (void) stream;
+    require(type, n_in);
+    if (rows <= 0) return;
+    const std::size_t wr = weight_bytes(type, n_in, 1);
+    const std::size_t xr = act_i8_row_bytes(n_in);
+    const uint8_t* wp = (const uint8_t*) w;
+    const uint8_t* xp = (const uint8_t*) xq;
+    if (act_int8_types(type)) {
+        const int64_t be = detail::block_elems(type), bb = detail::block_bytes(type);
+        for (int64_t o = 0; o < n_out; ++o) {
+            const uint8_t* wrow = wp + (std::size_t) o * wr;
+            for (int64_t r = 0; r < rows; ++r) {
+                const uint8_t* xrow = xp + (size_t) r * xr;
+                const float d_row = detail::act_i8_read_scale(xrow + n_in);
+                float acc = 0.0f;
+                for (int64_t k = 0; k < n_in; k += be)
+                    detail::act_dot_block(type, wrow + (k / be) * bb, (const int8_t*) xrow + k, d_row, acc);
+                y[(size_t) r * (size_t) n_out + (std::size_t) o] = acc;
+            }
+        }
+        return;
+    }
+    std::vector<float> wrow((size_t) n_in), xa((size_t) n_in);
+    for (int64_t o = 0; o < n_out; ++o) {
+        detail::dequant_row(type, wp + (std::size_t) o * wr, wrow.data(), n_in);
+        for (int64_t r = 0; r < rows; ++r) {
+            const uint8_t* xrow = xp + (size_t) r * xr;
+            detail::act_i8_expand((const int8_t*) xrow, detail::act_i8_read_scale(xrow + n_in), xa.data(), n_in);
+            double s = 0.0;
+            for (int64_t k = 0; k < n_in; ++k) s += (double) wrow[(std::size_t) k] * (double) xa[(std::size_t) k];
+            y[(size_t) r * (size_t) n_out + (std::size_t) o] = (float) s;
+        }
+    }
+}
+
+void mmq_i8(int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out,
+            int64_t rows, void* stream) {
+    // One arithmetic on the CPU: the per-(row, output) walk gemv_q_i8 runs, which the GPU's dot4 tile
+    // reproduces bit for bit and its tensor-core tiles to float rounding.
+    gemv_q_i8(type, w, xq, y, n_in, n_out, rows, stream);
+}
+
+void qkv_gate_i8(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
+                 const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v, int64_t n_in,
+                 int64_t n_q, int64_t n_gate, int64_t n_k, int64_t n_v, int64_t rows, void* stream) {
+    require(type, n_in);
+    quantize_act_i8(x, xq, n_in, rows, stream);
+    gemv_q_i8(type, wq, xq, y_q, n_in, n_q, rows, stream);
+    gemv_q_i8(type, w_gate, xq, y_gate, n_in, n_gate, rows, stream);
+    gemv_q_i8(type, wk, xq, y_k, n_in, n_k, rows, stream);
+    gemv_q_i8(type, wv, xq, y_v, n_in, n_v, rows, stream);
+}
+
+void swiglu_i8(const float* gate, const float* up, float* act, void* actq, int64_t n,
+               int64_t rows, void* stream) {
+    silu_mul(gate, up, act, rows * n, stream);
+    if (actq != nullptr) quantize_act_i8(act, actq, n, rows, stream);
+}
+
+void sandwich_i8(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                 float eps, float* res_out, float* pre, void* preq, int64_t n, int64_t rows, void* stream) {
+    (void) stream;
+    if (rows <= 0 || n <= 0) return;
+    std::vector<float> pa((size_t) n);
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* yr = y + (size_t) r * (size_t) n;
+        const float* xr = xin + (size_t) r * (size_t) n;
+        float* rr = res_out + (size_t) r * (size_t) n;
+        float* pr = pre + (size_t) r * (size_t) n;
+        norm_row(yr, pa.data(), post_w, eps_post, n);
+        for (int64_t i = 0; i < n; ++i) rr[i] = pa[(std::size_t) i] + xr[i];
+        norm_row(rr, pr, pre_w, eps, n);
+    }
+    if (preq != nullptr) quantize_act_i8(pre, preq, n, rows, stream);
+}
+
 }  // namespace maya::kernels

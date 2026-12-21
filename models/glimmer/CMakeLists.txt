@@ -189,6 +189,16 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME glm_prefill_decode_test COMMAND glm_prefill_decode_test)
   set_tests_properties(glm_prefill_decode_test PROPERTIES LABELS glimmer TIMEOUT 300)
 
+  # GL0.10's synthetic kernel test: the per-token INT8 activation entries (act_i8 format, the integer
+  # and dequant gemv / mmq paths, the fused entries), no fixtures needed
+  add_executable(glimmer_act_int8_test tests/act_int8_test.cpp)
+  target_link_libraries(glimmer_act_int8_test PRIVATE glimmer_linear)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    target_link_libraries(glimmer_act_int8_test PRIVATE ${_maya_gpu_runtime_target})
+  endif()
+  add_test(NAME glimmer_act_int8_test COMMAND glimmer_act_int8_test)
+  set_tests_properties(glimmer_act_int8_test PROPERTIES LABELS glimmer)
+
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
     # the tiny GGUFs (sha256-checked) + the 2-block slice + the goldens = committed llama.cpp seams +
@@ -262,13 +272,23 @@ if(MAYA_BUILD_TESTS)
       target_compile_options(glimmer_cpu_slice_test PRIVATE -ffp-contract=off)
     endif()
     add_test(NAME glimmer_cpu_slice_test COMMAND glimmer_cpu_slice_test)
-    set_tests_properties(glimmer_cpu_slice_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
+    set_tests_properties(glimmer_cpu_slice_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures LABELS glimmer)
+
+    # GL0.10's fixture test: the per-token INT8 activation path's GEMV / MMQ variants on the tiny model and
+    # the 2-block slice, against the goldens (format bar) and an independent float model (tight bar)
+    add_executable(glimmer_act_int8_fixture_test tests/act_int8_fixture_test.cpp)
+    target_link_libraries(glimmer_act_int8_fixture_test PRIVATE glimmer_ref glimmer_linear)
+    if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+      target_link_libraries(glimmer_act_int8_fixture_test PRIVATE ${_maya_gpu_runtime_target})
+    endif()
+    add_test(NAME glimmer_act_int8_fixture_test COMMAND glimmer_act_int8_fixture_test)
+    set_tests_properties(glimmer_act_int8_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
                      LABELS glimmer)
   else()
     message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test, glimmer_loader_test, "
                     "glimmer_loader_py, glm_attn_ref_test, glm_prefill_ref_test, "
-                    "glimmer_linear_fixture_test, glimmer_head_fixture_test and "
-                    "glimmer_cpu_slice_test are NOT registered")
+                    "glimmer_linear_fixture_test, glimmer_head_fixture_test, "
+                    "glimmer_cpu_slice_test and glimmer_act_int8_fixture_test are NOT registered")
   endif()
   # The synthetic half of the CPU slice's tests (tiers bit-identical, the split) needs no fixtures, so it
   # is also registered on its own for a build without python3.
