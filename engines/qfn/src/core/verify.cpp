@@ -4466,16 +4466,41 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return false;
         }
     }
-    // batch-logit-bias: one bias per slot, none until set_slot_logit_bias (sized here, never resized while windows run)
+    // batch-logit-bias: one bias per slot, none until set_slot_logit_bias (sized here, never resized while windows run).
+    // batch-slots-regrow (PLAN-batch-slots-regrow): init_slots runs AGAIN when a late slot joins the batch -
+    // the owed-slot book's placement re-inits the verifier with the grown session list - so the bias the
+    // admission set for the slots already there is PRESERVED across the re-call (the host figures, their
+    // generations and the applied-rows counters): a request mid-decode with a bias keeps it (the next
+    // window's upload - sample_rows, dev == nullptr after the re-size - re-uploads the kept figure), and
+    // the slot's end line still says the rows its bias applied to.  Slots beyond the old count start with
+    // none, as at the first init.  The re-call runs between windows on the serve thread (the book's pace):
+    // no window of this verifier is in flight, and a pipelined stage's odd windows read their own buffers.
+    // (The commit staging and the batch arena are re-allocated here as at the first init; the old arena's
+    // bytes are not freed - the re-inits are bounded by the owed slots' count, the report says so.)
+    std::vector<std::vector<float>> kept_bias;
+    std::vector<uint32_t> kept_bias_gen;
+    kept_bias.swap(slot_bias_);
+    kept_bias_gen.swap(slot_bias_gen_);
     for (float* p : slot_bias_dev_)
         if (p) cudaFree(p);
     slot_bias_.assign(slots.size(), {});
     slot_bias_gen_.assign(slots.size(), 0);
+    for (size_t i = 0; i < std::min(kept_bias.size(), slots.size()); ++i) {
+        slot_bias_[i] = std::move(kept_bias[i]);
+        slot_bias_gen_[i] = kept_bias_gen[i];
+    }
     slot_bias_dev_gen_.assign(slots.size(), 0);
     slot_bias_dev_.assign(slots.size(), nullptr);
+    std::vector<uint64_t> kept_rows;
+    if (slot_bias_rows_ != nullptr) {
+        kept_rows.resize(slot_bias_rows_n_);
+        for (size_t i = 0; i < slot_bias_rows_n_; ++i)
+            kept_rows[i] = slot_bias_rows_[i].load(std::memory_order_relaxed);
+    }
     slot_bias_rows_.reset(new std::atomic<uint64_t>[slots.size()]);
     slot_bias_rows_n_ = slots.size();
-    for (size_t i = 0; i < slots.size(); ++i) slot_bias_rows_[i].store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < slots.size(); ++i)
+        slot_bias_rows_[i].store(i < kept_rows.size() ? kept_rows[i] : 0, std::memory_order_relaxed);
 #if defined(SAGUARO_GPU_METAL)
     // the window keeps a slot per session (its own K/V and running state): no device staging here
     slots_ = slots;
