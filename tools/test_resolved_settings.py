@@ -15,8 +15,10 @@ runtime/tuning/<family>.toml and the generated header cannot drift unnoticed):
   * the nine P40 names and the nine spec-pipe names the settings-1311 conversion moved into config/settings.toml:
     every store default is the v1.3.13 env-unset behaviour (the golden's second table, each value traced to the
     1.3.13 read site it replaces), and none of the eighteen is read by a literal getenv any more (the conversion's
-    disclosed half: the old env names are dead on this base - the 1.3.13 six keep their reads, they are not
-    converted here);
+    disclosed half: the old env names are dead on this base).  One deliberate 1.4 change: p40_expert defaults
+    off since sm61-q5k-q6k-experts (CHANGELOG 1.4.0, the P40 grouped kernel bullet), so it is pinned to that;
+  * the 1.3.12/1.3.13 six (env-reads-1313-settings, in this base since int-14q) resolve from the store too, each
+    default the v1.3.13 env-unset behaviour;
   * the rows still arrive as rows: the sm_61 names resolve from the nv row and the gfx1201 names from the arch row,
     so a row that silently stopped being applied (the lookup no longer matching) fails the source check too.
 
@@ -85,7 +87,7 @@ GOLDEN_STORE = {
     "SAGUARO_QKV_PACKED": "auto",
     "SAGUARO_P40_SHGATE": "true",
     "SAGUARO_ATTN_P40": "true",
-    "SAGUARO_P40_EXPERT": "true",
+    "SAGUARO_P40_EXPERT": "false",       # 1.3.13 ran true; 1.4 defaults it off (sm61-q5k-q6k-experts, CHANGELOG)
     "SAGUARO_ROUTER_P40": "16",
     "SAGUARO_ROUTER_P40_DRY": "true",
     "SAGUARO_SCORES_P40": "true",
@@ -101,6 +103,14 @@ GOLDEN_STORE = {
     "SAGUARO_SPEC_PIPE_GATE_LO": "0.2",
 }
 
+GOLDEN_1313_SIX = {
+    "SAGUARO_DIRTY_CAP_MB": "512",
+    "SAGUARO_QSA_BESIDE": "2",
+    "SAGUARO_GDN_P40": "true",
+    "SAGUARO_PREFILL_MMQ_SKIP": "",
+    "SAGUARO_SM61_DENSE_MMQ": "false",
+    "SAGUARO_SM61_DENSE_MMQ_SKIP": "",
+}
 
 def _resolved(arch: str) -> dict:
     """This tree's resolution for an arch, no config, with every SAGUARO_* stripped from the environment
@@ -156,18 +166,17 @@ class ResolvedSettingsPin(unittest.TestCase):
             self.assertFalse(self.sm61[name]["read"],
                              f"{name} is read by a literal getenv again - the old env name is live on this base")
 
-    def test_the_six_1313_reads_stay_env_on_this_base(self):
-        # env-reads-1313-settings is NOT an ancestor of this base: the 1.3.12/1.3.13 six keep their env reads
-        # (the tool finds them as literal reads, no store entry).  If they are ever converted, this test says
-        # the resolution moved and the report with it.
-        for name in ("SAGUARO_DIRTY_CAP_MB", "SAGUARO_QSA_BESIDE", "SAGUARO_GDN_P40",
-                     "SAGUARO_PREFILL_MMQ_SKIP", "SAGUARO_SM61_DENSE_MMQ", "SAGUARO_SM61_DENSE_MMQ_SKIP"):
+    def test_the_six_1313_names_resolve_from_the_store(self):
+        # env-reads-1313-settings is in this base (int-14q): the 1.3.12/1.3.13 six are settings keys, their store
+        # defaults the v1.3.13 env-unset behaviour (session_dir.hpp's 512 MiB dirty cap, verify.cpp's beside 2,
+        # gdn_p40.cuh's unset-means-on, gemm.cu's unset-means-off dense MMQ and empty skip lists).
+        for name, value in GOLDEN_1313_SIX.items():
             got = self.sm61.get(name)
             self.assertIsNotNone(got, f"{name} resolved by nothing")
-            self.assertTrue(got["read"], f"{name} is no longer a literal read on this base - the conversion landed")
-            self.assertEqual(got["source"], "site default",
-                             f"{name} resolves from {got['source']!r} with no config and no environment")
-
+            self.assertEqual(got["value"], value, f"{name} resolves to {got['value']!r}; 1.3.13 ran {value!r}")
+            self.assertTrue(got["source"].startswith("settings."),
+                            f"{name} resolves from {got['source']!r}, not the store")
+            self.assertFalse(got["read"], f"{name} is read by a literal getenv again")
 
 if __name__ == "__main__":
     unittest.main()
