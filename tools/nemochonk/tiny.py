@@ -2,6 +2,7 @@
 dense, F32 small tensors), written as a GGUF under either name map.
 
   layout "mx":  MXFP4 experts, BF16 dense, F32 where the converter keeps F32 (the ggml-org MXFP4+BF16 layout)
+  layout "mx-mixed": like "mx", but ffn_down_exps.weight is BF16 (up stays MXFP4) - the mixed-stride fixture
   layout "f32": every tensor F32 holding the same values (the pure-math reference)
   names "blk" (llama.cpp) or "orig" (the release's safetensors names; same tensors, same bytes)
 
@@ -92,7 +93,10 @@ def write(path, layout: str = "mx", names_map: str = "blk", geo: Geometry | None
         if layout == "f32":
             w.add_tensor(name, s.shape, "F32", gguf.encode("F32", v))
         elif s.expert:
-            w.add_tensor(name, s.shape, "MXFP4", gguf.mxfp4_from_codes(*mx))
+            if layout == "mx-mixed" and s.blk.endswith("ffn_down_exps.weight"):
+                w.add_tensor(name, s.shape, "BF16", gguf.encode("BF16", v))
+            else:
+                w.add_tensor(name, s.shape, "MXFP4", gguf.mxfp4_from_codes(*mx))
         else:
             t = "F32" if s.f32 else "BF16"
             w.add_tensor(name, s.shape, t, gguf.encode(t, v))

@@ -304,6 +304,7 @@ def check(out: pathlib.Path, fixtures: pathlib.Path = FIXTURES) -> int:
         if got != man["gguf_sha256"][fn]:
             print(f"{fn}: sha256 {got} != manifest {man['gguf_sha256'][fn]}", file=sys.stderr)
             bad += 1
+    tiny.write(out / "tiny-mx-mixed.blk.gguf", "mx-mixed", "blk")
     if bad:
         return 1
     for lay, d in man["layouts"].items():

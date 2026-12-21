@@ -884,8 +884,6 @@ inline ExpertIndex build_expert_index(const Loaded& L) {
     if (slash != std::string::npos) ix.model = ix.model.substr(slash + 1);
     ix.data_start = L.file->data_start();
     const int64_t per = L.geo.latent * L.geo.expert_hidden;
-    const int64_t stride = (int64_t)L.expert.bytes((uint64_t)per);
-    if (!stride) throw std::runtime_error("the expert quant has no geometry for the expert shape");
     for (const Block& b : L.geo.blocks) {
         if (b.ffn != 'm') continue;
         const std::string up_name = "blk." + std::to_string(b.index) + ".ffn_up_exps.weight";
@@ -894,21 +892,27 @@ inline ExpertIndex build_expert_index(const Loaded& L) {
         auto down = L.tensors.find(down_name);
         if (up == L.tensors.end() || down == L.tensors.end())
             throw std::runtime_error("no expert tensors for block " + std::to_string(b.index));
-        const uint64_t total = (uint64_t)stride * L.geo.n_experts;
-        const maya::TensorInfo* tis[2] = {up->second, down->second};
-        for (const maya::TensorInfo* t : tis) {
-            if (t->offset + total > L.file->file_size() - L.file->data_start())
-                throw std::runtime_error(up_name + ": the expert tensors do not fit the file");
-        }
-        for (uint64_t e = 0; e < (uint64_t)L.geo.n_experts; ++e) {
+        const int64_t up_stride =
+            (int64_t) quant_for(maya::ggml_type_name(up->second->type)).bytes((uint64_t) per);
+        const int64_t down_stride =
+            (int64_t) quant_for(maya::ggml_type_name(down->second->type)).bytes((uint64_t) per);
+        if (!up_stride || !down_stride)
+            throw std::runtime_error("the expert quant has no geometry for the expert shape");
+        const uint64_t up_total = (uint64_t) up_stride * L.geo.n_experts;
+        const uint64_t down_total = (uint64_t) down_stride * L.geo.n_experts;
+        if (up->second->offset + up_total > L.file->file_size() - L.file->data_start())
+            throw std::runtime_error(up_name + ": the expert tensors do not fit the file");
+        if (down->second->offset + down_total > L.file->file_size() - L.file->data_start())
+            throw std::runtime_error(down_name + ": the expert tensors do not fit the file");
+        for (uint64_t e = 0; e < (uint64_t) L.geo.n_experts; ++e) {
             ExpertRecord r;
             r.block = b.index;
             r.up_tensor = up_name;
-            r.up_offset = L.file->data_start() + up->second->offset + e * (uint64_t)stride;
-            r.up_bytes = (uint64_t)stride;
+            r.up_offset = L.file->data_start() + up->second->offset + e * (uint64_t) up_stride;
+            r.up_bytes = (uint64_t) up_stride;
             r.down_tensor = down_name;
-            r.down_offset = L.file->data_start() + down->second->offset + e * (uint64_t)stride;
-            r.down_bytes = (uint64_t)stride;
+            r.down_offset = L.file->data_start() + down->second->offset + e * (uint64_t) down_stride;
+            r.down_bytes = (uint64_t) down_stride;
             ix.records.push_back(std::move(r));
         }
     }
