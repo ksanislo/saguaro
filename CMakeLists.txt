@@ -255,7 +255,13 @@ if(MAYA_ENABLE_CUDA)
   # small loads of weights, scales and the q8_1 activations every warp of a block reads - starve there (Maya-L's Q6_K
   # dense GEMV ran at a quarter of a P40's bandwidth or less).  -dlcm=ca caches them in L1, as Volta and newer do by
   # default: two P40s, decode 9.7 -> 16.9 tok/s with Maya-L and 9.4 -> 28.0 with Maya-S24, the same answers (#212).
-  # A build for sm_70 and newer only is unchanged.
+  # A build for sm_70 and newer only is unchanged.  The flag is a per-target option of the Maya engines' targets -
+  # the ones #212 measured - applied by the block after their definitions below, NOT a global CMAKE_CUDA_FLAGS
+  # append: since beta.2 engines/qfn joins this build with add_subdirectory and a global flag leaks into it
+  # (issue #30 - on two P40s the flag alone cost QFN ~5 %, decode and prompt reads; p40_down_q6's 80 -> 81
+  # registers loses a block per SM), and a mixed-arch build must not slow the sm_70+ code either
+  # (docs/design/arch14/arch14-kernel-libs.md heads the per-target property).
+  set(_maya_pascal_dlcm OFF)
   set(_maya_archs "${CMAKE_CUDA_ARCHITECTURES}")
   if(_maya_archs MATCHES "native")
     set(_maya_archs "${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
@@ -263,8 +269,8 @@ if(MAYA_ENABLE_CUDA)
   foreach(_a IN LISTS _maya_archs)
     string(REGEX REPLACE "-.*$" "" _base "${_a}")
     if(_base MATCHES "^6[0-9]$")
-      string(APPEND CMAKE_CUDA_FLAGS " -Xptxas -dlcm=ca")
-      message(STATUS "Saguaro: Pascal (sm_${_base}): global loads cached in L1 (-Xptxas -dlcm=ca)")
+      set(_maya_pascal_dlcm ON)
+      message(STATUS "Saguaro: Pascal (sm_${_base}): global loads cached in L1 (-Xptxas -dlcm=ca, per Maya target)")
       break()
     endif()
   endforeach()
@@ -3384,6 +3390,23 @@ endif()
 
 if(MAYA_BUILD_TESTS)
   enable_testing()
+endif()
+# The Pascal L1-caching flag (#212's P40 decode fix, detected above as _maya_pascal_dlcm) is a per-target option
+# of the Maya engines' targets - the ones it was measured on - and of nothing else (issue #30).  engines/qfn
+# joins this build with add_subdirectory below and must not carry it: on two P40s the flag alone cost QFN ~5 %,
+# decode and prompt reads (p40_down_q6 80 -> 81 registers loses a block per SM), and the flag was never measured
+# on its kernels.  Nor do the model families' libraries below, nor the test programs.  A global CMAKE_CUDA_FLAGS
+# append - what beta.2's add_subdirectory of engines/qfn turned into a leak - reached every CUDA target of this
+# build and every sub-build; docs/design/arch14/arch14-kernel-libs.md heads the per-target property for this.
+# The option carries the flag string the append used to carry, so a Maya target's compile line on a Pascal build
+# is byte the same as before (the genex keeps it off the HIP pass and off every C++ file).
+if(_maya_pascal_dlcm)
+  foreach(_t maya_core maya_kernels maya_engine maya_prefill maya maya-ds4 maya-mm3 maya-hy4
+             ik2_kernels saguaro-ik2 saguaro-ling maya_mmq)
+    if(TARGET ${_t})
+      target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas -dlcm=ca>)
+    endif()
+  endforeach()
 endif()
 # NemoChonk (Mistral 5 Nano): the family's N0 libraries and their CPU tests
 add_subdirectory(models/nemochonk)
