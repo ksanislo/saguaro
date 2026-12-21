@@ -29,6 +29,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace saguaro::sched {
@@ -51,6 +52,7 @@ struct Submit {
     std::vector<int32_t> stop;   // end-of-turn ids: the reply ends after one ("stop")
     int64_t hint = 0;            // the server's conversation id (a display key; never the match)
     int rank = 5;
+    uint64_t seq = 0;            // the loop's arrival order (set by submit(): a cancel ends only what came before it)
 };
 
 // The loop's outputs, in wire 3's words (the EngineServer writes them as frames; the tests record them).
@@ -146,7 +148,8 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
-    std::vector<int> in_cancel_;
+    std::vector<std::pair<int, uint64_t>> in_cancel_;   // (slot, arrival order)
+    uint64_t seq_ = 0;
     bool quit_ = false;
     LoopStats stats_;
 };

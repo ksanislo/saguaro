@@ -38,6 +38,7 @@ HostLoop::~HostLoop() {
 void HostLoop::submit(Submit s) {
     {
         std::lock_guard lk(mu_);
+        s.seq = ++seq_;
         in_submit_.push_back(std::move(s));
     }
     cv_.notify_one();
@@ -46,7 +47,7 @@ void HostLoop::submit(Submit s) {
 void HostLoop::cancel(int slot) {
     {
         std::lock_guard lk(mu_);
-        in_cancel_.push_back(slot);
+        in_cancel_.emplace_back(slot, ++seq_);
     }
     cv_.notify_one();
 }
@@ -110,7 +111,7 @@ bool HostLoop::step() {
 
 void HostLoop::drain() {
     std::vector<Submit> subs;
-    std::vector<int> cancels;
+    std::vector<std::pair<int, uint64_t>> cancels;
     bool quitting;
     {
         std::lock_guard lk(mu_);
@@ -124,12 +125,14 @@ void HostLoop::drain() {
         ev_.placed(s.slot, mt.mode, mt.rec ? conv::tier_name(mt.rec->tier) : "none", s.hint);
         queue_.push_back(Pending{std::move(s), Clock::now()});
     }
-    for (int slot : cancels) {
+    // a bstop ends the slot's request that arrived BEFORE it: a late bstop for a finished request must not end the
+    // next request the same handle carries (the wire reuses a handle once its bdone is out)
+    for (auto [slot, seq] : cancels) {
         bool hit = false;
         for (Row& r : rows_)
-            if (r.used && r.req.slot == slot) r.cancel = hit = true;
+            if (r.used && r.req.slot == slot && r.req.seq < seq) r.cancel = hit = true;
         for (auto it = queue_.begin(); it != queue_.end(); ++it)
-            if (it->req.slot == slot) {
+            if (it->req.slot == slot && it->req.seq < seq) {
                 ev_.done(slot, 0, "cancel", 0.0, 0, 0);
                 ++stats_.cancelled;
                 queue_.erase(it);

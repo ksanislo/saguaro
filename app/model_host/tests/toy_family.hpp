@@ -22,7 +22,7 @@
 
 namespace toy {
 
-inline constexpr int kVocab = 64;
+inline constexpr int kVocab = 256;   // a byte vocabulary: the server's ByteIdTokenizer serves a chat over it
 inline constexpr int kMaxWin = 8;
 inline constexpr int64_t kContext = 1024;
 

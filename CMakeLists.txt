@@ -3460,6 +3460,13 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(host_loop_test PRIVATE saguaro_host saguaro_toy_family maya_gpu_fake maya_warnings)
   add_test(NAME host_loop_test COMMAND host_loop_test)
   set_tests_properties(host_loop_test PROPERTIES TIMEOUT 120 LABELS host)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME host_e2e_py COMMAND ${Python3_EXECUTABLE} -m unittest serve.test_model_host
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(host_e2e_py PROPERTIES TIMEOUT 300 LABELS host
+                         ENVIRONMENT "SAGUARO_MODEL_HOST_TOY=$<TARGET_FILE:saguaro-model-toy>")
+  endif()
 endif()
 
 if(MAYA_BUILD_TESTS)

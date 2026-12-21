@@ -157,6 +157,11 @@ void cases(bool device) {
         const auto ref = toy::toy_greedy(p1, 200);
         CHECK(std::equal(r.ev.s[0].toks.begin(), r.ev.s[0].toks.end(), ref.begin()));
         CHECK(r.ev.s[1].toks == toy::toy_greedy(p2, 30));
+        // a late cancel of a finished handle, then a new request on that handle in the same drain: it runs
+        r.loop->cancel(1);
+        r.submit(1, p1, 5);
+        r.run();
+        CHECK(r.ev.s[1].finish == "length");
     }
     {   // continuation: the next turn reuses the whole history; an edited reply reuses the checkpoint
         Rig r(device, 2, 3);
