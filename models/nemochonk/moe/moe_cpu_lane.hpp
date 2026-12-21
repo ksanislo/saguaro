@@ -7,7 +7,8 @@
 // tier never changes an answer.  The numbers are the CPU core's (moe.hpp): the activations are
 // act_quant's (the golden's q8_0_act / quantize_row_q8_K rules - the lane quantises nothing itself),
 // each row's dot the core's qrow_dot op for op (MXFP4: the per-32 exact int dot times
-// (act_scale * weight_scale) in f32, summed in f32 in block order; Q2_K / IQ3_S: ggml's generic rows
+// (act_scale * weight_scale) in f32, summed in f32 in block order; the Q8_K-activation types (Q2_K, IQ3_S,
+// and since N1.3 the UD packs' Q4_K / Q5_K / Q6_K and IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ1_S): ggml's generic rows
 // through wblock256, on every tier - vector IQ rows are a follow-up, DS4's ds4_iq512_kern.inc /
 // iq_avx1_kern.inc the idea source), the up's relu^2 tanh clamp the core's relu2_one.  A baseline build
 // (no FMA target, as this project's x86 baseline) gives the core's bits exactly; an FMA-compiled

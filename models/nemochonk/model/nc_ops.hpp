@@ -1,0 +1,96 @@
+// models/nemochonk/model/nc_ops.hpp - the NemoChonk Model's composite ops (N1.1): the calls whose host and device
+// entries differ in the N0 libraries (the DSA indexer's scores / picks, the MQA attention, the MoE layer, the
+// row norms the MTP head runs) behind one signature, plus the few element ops the Model's wiring needs (add,
+// scale, the int8 K/V and key stores).  One implementation per build, the kernels libraries' rule:
+// nc_ops_cpu.cpp (host pointers, the parity tests' backend) or nc_ops_gpu.cu (device pointers, CUDA / HIP).
+// The arithmetic is the libraries' own - nothing here re-implements a kernel (the nc-n0-fixes rule): the
+// stores call dsa.hpp / mqa.hpp's inline quantizers, the norms the libraries' norm rows.
+//
+// The hc / mm / gdp / gdp_chunk libraries already take one API on every backend; the Model calls them directly.
+#pragma once
+
+#include "nemochonk/kernels/mqa.hpp"
+#include "nemochonk/moe/moe_types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace nemochonk::model::ops {
+
+// ---- the dense matmul over any weight type the backend runs: y (rows, out) = x (rows, in) @ W^T
+struct Mat {
+    const void* w = nullptr;   // the backend's copy of the raw GGUF rows
+    uint32_t type = 0;         // the ggml type id
+    int64_t in = 0, out = 0;
+};
+bool mat_supported(uint32_t type);   // F32 / BF16 / Q8_0 everywhere (mm.hpp); the CPU build also every moe.hpp type
+void matmul(const Mat& m, const float* x, float* y, int64_t rows);
+
+// ---- the element ops
+void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps);
+void layer_norm_rows(const float* x, const float* w, const float* b, float* y, int64_t rows, int64_t n, float eps);
+void add(float* y, const float* a, const float* b, int64_t n);   // y = a + b (y may alias a or b)
+void scale(float* x, float s, int64_t n);
+
+// ---- the GDP conv over a read's chunk in one launch (N1.2's fusion): seq ((T + K - 1), C) = the conv history's
+// K - 1 rows then the chunk's qkv rows; out (T, C)[t] from seq rows t .. t + K - 1 - kernels/gdp_body.inc's
+// gdp_conv_elem per channel, the step kernel's own op order (bit for bit the token-by-token conv)
+void gdp_conv_seq(const float* seq, const float* kW, float* out, int64_t T, int64_t C, int64_t K);
+
+// ---- N1.4's host tier: dst row pairs[2i] <- src row pairs[2i + 1] (row_bytes each, a multiple of 4; pairs on
+// the device)
+void gather_rows(void* dst, const void* src, size_t row_bytes, const int* pairs, int n);
+
+// ---- the stores (Ken Q5: int8 K/V and int8 indexer keys at every context; dsa.hpp's row formats)
+// rows store rows from `code` / `scale` on, code_stride bytes / scale_stride floats apart: K then V a row
+// (mqa.hpp's quant_kv_token: 2 * dim codes, 2 * kv_blocks(dim) scales); the indexer key (dsa.hpp's quant_key:
+// dim codes, one scale) into dense rows
+void kv_store(std::int8_t* code, long long code_stride, float* scale, long long scale_stride, const float* k,
+              const float* v, int64_t rows, int dim);
+void key_store(std::int8_t* code, float* scale, const float* ik, int64_t rows, int dim);
+
+// ---- the DSA indexer (kernels/dsa.hpp): row t of the (T, n) matrix sees n0 + t + 1 positions
+void index_scores_i8(const float* iq, const float* iw, const std::int8_t* kcode, const float* kscale, int n0, int T,
+                     int n, int heads, int dim, float* out);
+void index_scores_f32(const float* iq, const float* iw, const float* ik, int n0, int T, int n, int heads, int dim,
+                      float* out);
+// picks (T, topk) in position order, -1 past each row's count; the counts min(n0 + t + 1, topk)
+void index_picks(const float* score, long long stride, int n0, int T, int topk, int* picks, float* margin);
+
+// ---- the attention over the picks: the int8 store through N0.6's MQA (decode split-K + merge), or the
+// f32 reference store through N0.10's per-head core (the correctness path, kv_ref)
+void mqa_i8(const float* q, const std::int8_t* code, long long code_stride, const float* scale,
+            long long scale_stride, const int* picks, int n0, int T, const mqa::Config& c, int splits, float* out);
+void attn_f32(const float* q, const float* K, const float* V, const int* picks, int T, int heads, int head_dim,
+              int topk, float* out);
+
+// ---- the MoE layer (N0.7's library: the CPU core, or moe_gpu.cu over the layer's device buffer plan)
+struct MoeLayer;
+struct MoeLayerDeleter {
+    void operator()(MoeLayer* p) const;
+};
+using MoeLayerPtr = std::unique_ptr<MoeLayer, MoeLayerDeleter>;
+// `host` points at the GGUF's host rows; the GPU build uploads them once (the plan's buffers for max_T rows)
+// experts_on_card false (N1.3's residency): no expert buffers - moe_experts reads the residency's tables
+MoeLayerPtr moe_make(const moe::Layer& host, size_t max_T, bool experts_on_card = true);
+// y (T, dim) = the layer on x (the FFN read) and routed (the shortcut read); T <= max_T
+void moe_run(MoeLayer& L, const float* x, const float* routed, size_t T, float* y);
+// the experts' and the layer's own device bytes (0 on the CPU build: the weights are read in place)
+size_t moe_device_bytes(const MoeLayer& L);
+
+// ---- the same layer in parts (N1.3: the residency's lane and the shortcut overlap - moe_run is front, experts
+// with the layer's own rows, back).  front: the router and the latent down on the shortcut read, the picks
+// (T, k) and the latent (T, latent) to host.  put_slots: the lane's slots (host, (T, k, latent)) into the slot
+// buffer - before experts, which overwrite the rows of the experts their tables hold.  experts: the grouped
+// experts whose table entries are set (device pointer arrays, n entries; null = the lane's).  back: the
+// weighted slots in pick order, the routed norm, the shared expert on x, latent up + add into y.
+void moe_front(MoeLayer& L, const float* routed, size_t T, int32_t* ids_h, float* latent_h);
+void moe_put_slots(MoeLayer& L, size_t T, const float* slots_h);
+void moe_experts(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab);
+void moe_back(MoeLayer& L, const float* x, size_t T, float* y);
+const moe::Layer& moe_layer(const MoeLayer& L);
+// the backend's card computes these expert types (the CPU build: all; a card build: not F32 / BF16)
+bool moe_experts_on_card_ok(uint32_t t_up, uint32_t t_down);
+
+}  // namespace nemochonk::model::ops

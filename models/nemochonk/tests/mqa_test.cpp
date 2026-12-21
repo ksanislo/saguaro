@@ -448,12 +448,32 @@ static void synth_ubatch() {
     }
 }
 
+// the launch shapes (N0.11): the table's size, the default being the kernels' own block, every entry a
+// usable block (the shared reductions are sized kMqaBlock, so a block past it would overflow them), and
+// the setter's clamp (the card batch cannot wedge the choice)
+static void shape_table() {
+    static_assert(kMqaNSHapes == 3, "the candidate table");
+    static_assert(kMqaShapes[0].block == kMqaBlock, "constexpr");
+    CHECK(kMqaShapes[0].block == kMqaBlock, "the default is the library's block");
+    for (int i = 0; i < kMqaNSHapes; ++i)
+        CHECK(kMqaShapes[i].block > 0 && kMqaShapes[i].block <= kMqaBlock, "the shapes are usable blocks");
+    CHECK(mqa_shape().block == kMqaBlock, "the load-time default");
+    mqa_set_shape(-1);
+    CHECK(mqa_shape().block == kMqaBlock, "the setter clamps a negative index to the default");
+    mqa_set_shape(kMqaNSHapes);
+    CHECK(mqa_shape().block == kMqaBlock, "the setter clamps a past-the-table index to the default");
+    mqa_set_shape(1);
+    CHECK(mqa_shape().block == 128, "the setter selects");
+    mqa_set_shape(0);
+}
+
 int main() {
     if (fixture_dir().empty()) {
         std::fprintf(stderr, "built without NEMOCHONK_FIXTURE_DIR (link nemochonk_ref)\n");
         return 1;
     }
     try {
+        shape_table();
         fixtures("f32", 1e-5);
         fixtures("mx", 1e-2);
         synth_contracts();

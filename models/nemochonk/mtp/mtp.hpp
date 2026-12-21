@@ -10,9 +10,10 @@
 // K/V + indexer state (a growable store the draft chain appends to and rolls back by row count), the depth-3
 // draft chain, and the draft head over a likely-vocabulary subset (the QFN MtpDrafter's --mtp-draft-vocab
 // precedent: a validated int32 id subset the head scores instead of the whole matrix).  The indexer's scores
-// and picks are kernels/dsa.hpp's (N0.5), the MoE layer is moe/moe.hpp's (N0.7), and every matmul and rms norm
-// is moe.hpp's dense_mm / rms_norm - the same functions the parity tests and the device kernels run, so a
-// kernel checked against another copy of itself proves nothing.
+// and picks are kernels/dsa.hpp's (N0.5), the MoE layer is moe/moe.hpp's (N0.7), and every matmul is
+// moe.hpp's dense_mm; the rms norms are this header's mtp_rms_norm, op-order-identical to moe.hpp's rms_norm
+// (moe.hpp's is not device-marked) - one arithmetic, no divergent copy, so a kernel checked against another
+// copy of itself proves nothing.  The device norm kernel runs its own warp-shuffle reduction (mtp.cu:4-6).
 //
 // The attention over the picked rows (ref.py's dsa() tail) is this library's: one K/V head (MQA), the picks
 // shared across the query heads, the softmax in double the way ref.py's einsum runs.  It is the correctness

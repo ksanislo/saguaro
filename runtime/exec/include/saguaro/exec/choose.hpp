@@ -41,7 +41,7 @@ inline constexpr double kPeerHotShare = 0.45;
 /// hang off, so the estimate stays honest on every box until the probe fills LinkFacts::host_gbs.
 inline constexpr double kHostBounceDefaultGbs = 15.75;
 
-const char* comm_name(CommKind k) {
+inline const char* comm_name(CommKind k) {
     switch (k) {
         case CommKind::None: return "none";
         case CommKind::Nvlink: return "nvlink";

@@ -1,0 +1,204 @@
+// models/nemochonk/model/nc_model.hpp - the NemoChonk family's Model (PLAN-nemochonk N1.1; ref/ARCH-saguaro.md 3):
+// bind / prefill / decode over N rows x (1 + d) tokens, the conversation's state parts (nc_state.hpp), the MTP
+// draft path, built from N0's libraries - the wide residual (kernels/hc), the dense matmuls (kernels/mm, moe.hpp's
+// dense_mm for the other published types on the CPU), the GDP step and its chunked WY prefill (kernels/gdp,
+// kernels/gdp_chunk), the DSA indexer + its top-k (kernels/dsa), the sparse MQA (kernels/mqa), the MoE layer
+// (moe/: every offered expert format), the MTP head's norms and attention (mtp/).  The composite ops whose host
+// and device entries differ sit behind nc_ops.hpp; memory behind nc_dev.hpp.
+//
+// The calls' contract (ARCH 3 as include/saguaro/model/model.hpp states it):
+//   - The model holds no conversation state: every call binds the row's parts (SeqView::kv, nc_state.hpp's
+//     layout) and writes them.  `pos` is the row's first token's position; the K/V cells at and past it are
+//     the call's to overwrite.  The recurrent parts hold one depth (nc_meta's len): pos == len continues,
+//     pos 0 starts over, a pos inside the last decode step's window rolls the GDP state, the conv history and
+//     the MTP head's pending row back to that token boundary (by token: r = 3 rank-1 updates each, the
+//     checkpoint at the boundary - never a count of steps); anything else is refused by name.
+//   - decode(): rows x width tokens, row r's cells at rows[r].pos + c; a step wider than one token keeps the
+//     verify window (when the layout has windows).  Logits land in the caller's window (host memory on the
+//     CPU build, device memory under a GPU backend), (rows x width) x vocab.
+//   - prefill(): a chunk of any length, read in passes of at most max_chunk tokens; the last position's
+//     logits into ctx.logits when it is set; no window.
+//   - drafter(): the MTP head's greedy chain from the anchor (the last sampled token, at row.pos) over the
+//     pending h row: entry 1 is (anchor, h[pos - 1]), entry k + 1 (draft k, the head's own output row mh_k) -
+//     the depth chain's h is the head's normed output (the assumption the report names; Mistral's depth-1
+//     training makes entry 1 the trained case).  Its K/V writes land at cells the verify overwrites.
+//
+// The MTP head runs behind every forward when the drafter is on: each new token at position p (p >= 1) is the
+// head's entry at cell p - 1 with the trunk's h row of position p - 1 - llama.cpp #35052's batch, the tiny
+// goldens' mtp.* records.
+#pragma once
+
+#include "nemochonk/kernels/gdp.hpp"
+#include "nemochonk/kernels/mqa.hpp"
+#include "nemochonk/loader/gguf_loader.hpp"
+#include "nemochonk/model/nc_dev.hpp"
+#include "nemochonk/model/nc_comm.hpp"
+#include "nemochonk/model/nc_experts.hpp"
+#include "nemochonk/model/nc_ops.hpp"
+#include "nemochonk/model/nc_place.hpp"
+#include "nemochonk/model/nc_scratch.hpp"
+#include "nemochonk/model/nc_state.hpp"
+#include "saguaro/model/model.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace nemochonk::model {
+
+namespace sm = saguaro::model;
+
+// The family's own options (not ModelConfig's: these are the Model's construction facts the tests and the card
+// harness pick; the factory takes the defaults).
+struct NcOptions {
+    bool kv_f32_ref = false;   // the f32 reference K/V + keys (the tiny goldens' f32 bar; never a serving format, Q5)
+    bool keys_f32_ref = false; // the f32 reference indexer keys only (int8 K/V: separates the K/V's error from pick flips)
+    int max_chunk = 512;       // prompt tokens a forward pass
+    int max_rows = 8;          // decode rows a step (the scratch's plan)
+    int max_width = 1 + 3;     // 1 + the MTP depth
+    int mqa_splits = 4;        // the decode attention's split-K
+    int score_budget = 1 << 22;   // indexer score floats a tile (the long read's scores are walked in tiles)
+    // the chunked scan's tier (kernels::GdpChunkTier): Fma by default - the tensor-core tiers (Wmma, Sm75) miss the
+    // token-step recurrence on a T4 past the first 16-token chunk (G1, 12-20: Sm75 rel 0.33, Wmma 2.4e-3, Fma 1.4e-5)
+    // until their own card parity passes; -1: the card's best (gdp_chunk_path)
+    int gdp_tier = 0;
+    bool gdp_chunk = true;     // a read's GDP recurrence through the chunked WY scan (kernels/gdp_chunk), else token steps
+    bool windows = true;       // steps wider than one token keep the verify window (gdp_window.* parts)
+    int64_t max_context = 0;   // the context the indexer's score tile is planned for (0: cfg.max_context, else trained)
+    bool seq_conv = true;      // a read's GDP conv in one launch over the chunk (N1.2's fusion), else token steps
+    bool residency = false;    // N1.3: the trunk's routed experts through nc_experts (VRAM cache / RAM / file + lane)
+    ResidencyOpts res;
+    bool overlap = true;       // the lane's experts beside the mixer (the shortcut read routes before it)
+};
+
+// Each state part's card under a placement (nc_place.hpp): a block's parts on its block's card, the MTP head's
+// and mtp_h on the last stage's, nc_meta host (-1).
+inline std::vector<int> part_devices(const StateLayout& L, const NcPlacement& p) {
+    std::vector<int> d;
+    for (const PartDesc& pd : L.parts)
+        d.push_back(pd.tier == sm::Tier::host ? -1 : pd.block >= 0 ? p.dev_of_block(pd.block) : p.head_dev());
+    return d;
+}
+
+struct Geo {
+    int64_t E = 0, S = 0, V = 0, H = 0;
+    float eps = 1e-5f, dsa_eps = 1e-6f;
+    kernels::GdpShapes gs;
+    int64_t C = 0;
+    bool decay_floor = false;
+    double decay_lo = 0;
+    int nh = 0, hd = 0, ih = 0, idim = 0, topk = 0;
+    std::vector<loader::Block> blocks;
+    int n_trunk = 0;
+    bool has_mtp = false;
+};
+
+class NcModel final : public sm::Model {
+public:
+    // placement (N1.2): the cards and the cut (nc_place.hpp).  Null: bind() places from BindInput::exec when given
+    // (its cards in stage order, the cut by priced bytes), else one card (cfg.devices[0], or 0).
+    explicit NcModel(sm::ModelConfig cfg, NcOptions opt = {}, const NcPlacement* placement = nullptr);
+    ~NcModel() override;
+
+    sm::Status bind(const BindInput& in) override;
+    sm::Status prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) override;
+    sm::Status decode(const sm::Step& step, sm::StepOut& out) override;
+    sm::spec::ModelDrafter* drafter() override;
+
+    // ---- the family's own entries
+    // a read with every position's logits (n x vocab, host) - G2's entry: the KL run reads every prompt
+    // position - and, with mtp_logits, the MTP head's logits of the entries the read made (host)
+    sm::Status prefill_logits(const sm::SeqView& row, std::span<const int32_t> chunk, std::vector<float>& logits,
+                              std::vector<float>* mtp_logits = nullptr);
+    // the drafter's chain for one row, greedy (the ModelDrafter's propose() runs this per request); logits,
+    // when given, gets depth x vocab (host)
+    sm::Status draft(const sm::SeqView& row, int32_t anchor, int depth, std::vector<int32_t>& tokens,
+                     std::vector<float>* q = nullptr, std::vector<float>* logits = nullptr);
+    const Geo& geo() const { return geo_; }
+    const StateLayout& layout() const { return layout_; }
+    const NcOptions& options() const { return opt_; }
+    size_t weight_device_bytes() const;
+    // the bound placement, each state part's card, and the bytes each stage's card holds (weights + scratch)
+    const NcPlacement& placement() const { return place_; }
+    const std::vector<int>& part_devs() const { return part_devs_; }
+    std::vector<uint64_t> stage_weight_bytes() const;
+    uint64_t stage_scratch_bytes(int s) const { return stages_.at((size_t) s).plan.total; }
+    const NcCosts& costs() const { return costs_; }
+    // the hand-offs' bytes so far (the layer split's traffic)
+    size_t handoff_bytes() const;
+    // N1.3's residency (null without NcOptions::residency); refill() at a quiet point (the runtime's step end)
+    NcExperts* experts() { return experts_.get(); }
+    int refill_experts() { return experts_ ? experts_->refill() : 0; }
+    // the seams of a pass, named as the goldens name them (attn_norm-<b>, mixer_out-<b>, ffn_out-<b>, l_out-<b>,
+    // result_norm): the debugging entry G2's bisection uses; pointers are the backend's, n floats
+    using Tap = std::function<void(const std::string& name, const float* p, size_t n)>;
+    void set_tap(Tap t) { tap_ = std::move(t); }
+
+    struct Weights;   // nc_model.cpp
+    struct Row {      // one row of a forward pass: its view, its tokens' offset and count in the pass
+        ConvView v;
+        int64_t pos = 0;
+        int off = 0, n = 0;
+    };
+
+private:
+    sm::Status begin(Row& r, const sm::SeqView& sv, int n);
+    void pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool window, float* logits,
+              bool all_logits, float* mtp_logits);
+    void gdp_layer(int blk, int g, const float* cur, float* y, std::vector<Row>& rows, int T, bool window);
+    void attn_layer(int blk, int a, const float* cur, float* y, const std::vector<Row>& rows, int T,
+                    bool mtp_cells);
+    void mtp_entries(std::vector<Row>& rows, const int32_t* tokens, const float* h, int T, bool window,
+                     float* mtp_logits);
+    void mtp_block(const float* emb, const float* hin, const std::vector<Row>& rows, int M, float* mh);
+    void embed(const int32_t* tokens, int64_t n, float* out);
+    void host_tier_attn(const AttnSlot& st, const float* q, const int* picks, int n0, int n, const mqa::Config& mc,
+                        float* o);
+    std::vector<int> ht_picks_, ht_map_, ht_pairs_;   // the host tier's tile staging (the step's own thread)
+    std::vector<char> ht_stage_;
+    struct MoeJob;   // nc_model.cpp: one MoE block's split run (residency)
+    void moe_start(int blk, const float* sh, int T, MoeJob& j);
+    void moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j);
+    float* f(int slot, size_t n);
+    void* raw(int slot, size_t bytes);
+    void to_stage(int s);       // the pass's current stage (its card and its scratch)
+    void stage_scratch(const sm::ScratchView* sv);   // a step's ScratchView carved where it fits
+    struct StageRt {
+        int dev = 0;
+        ScratchPlan plan;
+        dev::Buf own;
+        char* base = nullptr;
+        uint64_t weights = 0;
+        const float *zero_mix = nullptr, *ones = nullptr;
+    };
+
+    sm::ModelConfig cfg_;
+    NcOptions opt_;
+    Geo geo_;
+    StateLayout layout_;
+    std::unique_ptr<loader::Loaded> loaded_;
+    std::unique_ptr<Weights> w_;
+    std::unique_ptr<sm::spec::ModelDrafter> drafter_;
+    NcPlacement place_;
+    bool have_place_ = false;
+    NcCosts costs_;
+    std::vector<int> part_devs_;
+    std::vector<StageRt> stages_;
+    std::vector<std::unique_ptr<NcHandoff>> handoffs_;
+    int cur_ = 0;
+    std::unique_ptr<NcExperts> experts_;
+    std::vector<int32_t> host_tokens_;
+    bool bound_ = false;
+    bool mtp_on_ = false;
+    Tap tap_;
+};
+
+// The family's registry entries (register.cpp): describe() and the factory over the default options.
+sm::ModelSpec describe_config(const sm::ModelConfig& cfg);
+std::unique_ptr<sm::Model> make_model(const sm::ModelConfig& cfg);
+void register_nemochonk();
+
+}  // namespace nemochonk::model

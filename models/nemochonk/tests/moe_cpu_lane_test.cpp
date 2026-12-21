@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -74,10 +75,39 @@ static std::vector<uint8_t> iq3s_weights(size_t rows, size_t in) {
     }
     return v;
 }
+// the K-quant / IQ super-blocks of the UD packs (N1.3): random codes, the block's f16 scale(s) at their offsets
+// set small and finite (Q6_K keeps d last)
+static std::vector<uint8_t> kq_weights(uint32_t wt, size_t rows, size_t in) {
+    size_t bb = 0;
+    std::vector<size_t> at;
+    switch (wt) {
+        case kTypeQ4_K: bb = 144, at = {0, 2}; break;
+        case kTypeQ5_K: bb = 176, at = {0, 2}; break;
+        case kTypeQ6_K: bb = 210, at = {208}; break;
+        case kTypeIQ2_XXS: bb = 66, at = {0}; break;
+        case kTypeIQ2_XS: bb = 74, at = {0}; break;
+        case kTypeIQ2_S: bb = 82, at = {0}; break;
+        case kTypeIQ3_XXS: bb = 98, at = {0}; break;
+        case kTypeIQ1_S: bb = 50, at = {0}; break;
+        default: throw std::runtime_error("kq_weights: type");
+    }
+    if (bb * (in / 256) != nemochonk::moe::row_bytes(wt, in)) throw std::runtime_error("kq_weights: block bytes");
+    const size_t w = rows * (in / 256) * bb;
+    std::vector<uint8_t> v(w);
+    for (auto& b : v) b = rbyte();
+    for (size_t i = 0; i < w; i += bb)
+        for (size_t o : at) {
+            const uint16_t d = nemochonk::moe::f32_to_f16(0.02f * rndf());
+            v[i + o] = (uint8_t)(d & 0xff);
+            v[i + o + 1] = (uint8_t)(d >> 8);
+        }
+    return v;
+}
 static std::vector<uint8_t> weights(uint32_t wt, size_t rows, size_t in) {
     if (wt == kTypeMXFP4) return mx_weights(rows, in);
     if (wt == kTypeQ2_K) return q2k_weights(rows, in);
-    return iq3s_weights(rows, in);
+    if (wt == kTypeIQ3_S) return iq3s_weights(rows, in);
+    return kq_weights(wt, rows, in);
 }
 
 // ---- the tiers
@@ -255,6 +285,8 @@ static void guards() {
           "IQ3_S with in %% 256 != 0 is refused");
     CHECK(throws([&] { down_tier(kScalar, kTypeQ2_K, (const uint8_t*) y, 32, 1, ap, dp, 1, yp, 0, 1); }),
           "Q2_K with in %% 256 != 0 is refused");
+    CHECK(throws([&] { down_tier(kScalar, kTypeQ4_K, (const uint8_t*) y, 32, 1, ap, dp, 1, yp, 0, 1); }),
+          "Q4_K with in %% 256 != 0 is refused");
     CHECK(throws([&] { down_tier(kScalar, kTypeMXFP4, (const uint8_t*) y, 32, 1, ap, dp, 0, yp, 0, 1); }),
           "nt 0 is refused");
     CHECK(throws([&] { down_tier(kScalar, kTypeMXFP4, (const uint8_t*) y, 32, 1, ap, dp, kMaxN + 1, yp, 0, 1); }),
@@ -381,6 +413,16 @@ int main() {
         tier_identity(kTypeMXFP4, "MXFP4", 256, 30);
         tier_identity(kTypeQ2_K, "Q2_K", 256, 30);
         tier_identity(kTypeIQ3_S, "IQ3_S", 256, 30);
+        // N1.3: the UD packs' K-quant / IQ expert rows (UD-Q4_K_XL's Q4_K / Q5_K / Q6_K, the IQ2 / IQ3 / IQ1
+        // quants of the small packs), bit for bit the core's
+        const struct { uint32_t t; const char* n; } kq[] = {
+            {kTypeQ4_K, "Q4_K"},       {kTypeQ5_K, "Q5_K"},       {kTypeQ6_K, "Q6_K"},       {kTypeIQ2_XXS, "IQ2_XXS"},
+            {kTypeIQ2_XS, "IQ2_XS"},   {kTypeIQ2_S, "IQ2_S"},     {kTypeIQ3_XXS, "IQ3_XXS"}, {kTypeIQ1_S, "IQ1_S"}};
+        for (const auto& q : kq) {
+            vs_core(q.t, q.n, 256, 256);
+            vs_core(q.t, q.n, 512, 256);
+            tier_identity(q.t, q.n, 256, 30);
+        }
         guards();
         fixture_experts();
     } catch (const std::exception& e) {

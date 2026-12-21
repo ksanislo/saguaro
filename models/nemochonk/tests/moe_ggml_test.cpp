@@ -37,6 +37,12 @@ void ggml_vec_dot_mxfp4_q8_0_generic(int n, float* s, size_t bs, const void* vx,
                                      size_t by, int nrc);
 void ggml_vec_dot_q8_0_q8_0_generic(int n, float* s, size_t bs, const void* vx, size_t bx, const void* vy,
                                     size_t by, int nrc);
+void ggml_vec_dot_q4_K_q8_K_generic(int n, float* s, size_t bs, const void* vx, size_t bx, const void* vy,
+                                    size_t by, int nrc);
+void ggml_vec_dot_q5_K_q8_K_generic(int n, float* s, size_t bs, const void* vx, size_t bx, const void* vy,
+                                    size_t by, int nrc);
+void ggml_vec_dot_q6_K_q8_K_generic(int n, float* s, size_t bs, const void* vx, size_t bx, const void* vy,
+                                    size_t by, int nrc);
 }
 #endif
 
@@ -102,6 +108,9 @@ static float generic_dot(uint32_t wt, const uint8_t* row, const uint8_t* act, si
     else if (wt == kTypeIQ3_XXS) ggml_vec_dot_iq3_xxs_q8_K_generic((int)in, &s, 0, row, 0, act, 0, 1);
     else if (wt == kTypeIQ1_S) ggml_vec_dot_iq1_s_q8_K_generic((int)in, &s, 0, row, 0, act, 0, 1);
     else if (wt == kTypeMXFP4) ggml_vec_dot_mxfp4_q8_0_generic((int)in, &s, 0, row, 0, act, 0, 1);
+    else if (wt == kTypeQ4_K) ggml_vec_dot_q4_K_q8_K_generic((int)in, &s, 0, row, 0, act, 0, 1);
+    else if (wt == kTypeQ5_K) ggml_vec_dot_q5_K_q8_K_generic((int)in, &s, 0, row, 0, act, 0, 1);
+    else if (wt == kTypeQ6_K) ggml_vec_dot_q6_K_q8_K_generic((int)in, &s, 0, row, 0, act, 0, 1);
     else ggml_vec_dot_q8_0_q8_0_generic((int)in, &s, 0, row, 0, act, 0, 1);
     return s;
 }
@@ -252,6 +261,23 @@ int main() {
     rows_vs_ggml(kTypeIQ2_S, "IQ2_S", 768, 16);
     rows_vs_ggml(kTypeIQ1_S, "IQ1_S", 768, 16);
     rows_vs_ggml(kTypeIQ3_XXS, "IQ3_XXS", 768, 16);
+    // N1.1: the UD-Q4_K_XL file's K-quants (Q8_K activations, ggml-cpu's eight-lane rows)
+    CHECK(ggml_get_type_traits_cpu(GGML_TYPE_Q4_K)->vec_dot_type == GGML_TYPE_Q8_K &&
+              ggml_get_type_traits_cpu(GGML_TYPE_Q5_K)->vec_dot_type == GGML_TYPE_Q8_K &&
+              ggml_get_type_traits_cpu(GGML_TYPE_Q6_K)->vec_dot_type == GGML_TYPE_Q8_K,
+          "ggml: Q4_K / Q5_K / Q6_K take Q8_K activations (act_q8_K)");
+    CHECK(row_bytes(kTypeQ4_K, 256) == ggml_row_size(GGML_TYPE_Q4_K, 256) &&
+              row_bytes(kTypeQ5_K, 256) == ggml_row_size(GGML_TYPE_Q5_K, 256) &&
+              row_bytes(kTypeQ6_K, 256) == ggml_row_size(GGML_TYPE_Q6_K, 256),
+          "row_bytes == ggml_row_size (the K-quants)");
+    rows_vs_ggml(kTypeQ4_K, "Q4_K", 768, 16);
+    rows_vs_ggml(kTypeQ4_K, "Q4_K", 4096, 4);
+    rows_vs_ggml(kTypeQ5_K, "Q5_K", 768, 16);
+    rows_vs_ggml(kTypeQ6_K, "Q6_K", 768, 16);
+    rows_vs_ggml(kTypeQ6_K, "Q6_K", 4096, 4);
+    expert_vs_ggml(kTypeQ4_K, kTypeQ6_K, "Q4_K up / Q6_K down");
+    expert_vs_ggml(kTypeQ5_K, kTypeQ4_K, "Q5_K up / Q4_K down");
+    expert_vs_ggml(kTypeQ4_K, kTypeMXFP4, "Q4_K up / MXFP4 down");
     expert_vs_ggml(kTypeQ2_K, kTypeMXFP4, "Q2_K up / MXFP4 down");
     expert_vs_ggml(kTypeMXFP4, kTypeQ2_K, "MXFP4 up / Q2_K down");
     expert_vs_ggml(kTypeQ2_K, kTypeQ2_K, "Q2_K up / Q2_K down");

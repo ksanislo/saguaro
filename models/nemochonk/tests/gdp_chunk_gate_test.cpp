@@ -82,6 +82,28 @@ int main() {
     CHECK(gdp_chunk_path_of_hip(nullptr, 1) == GdpChunkTier::Fma, "no arch name: refuse");
     static_assert(gdp_chunk_path_of_hip("gfx1201", 1) == GdpChunkTier::HipWmma, "constexpr");
 
+    // ---- the launch shapes (N0.11): the table's size, the default being N0.4's own launches, the
+    // staging constraint (the kkt kernel stages a row per thread: kkt_block >= kGdpChunkM), and the
+    // setter's clamp (an out-of-range index lands on the default - the card batch cannot wedge it)
+    static_assert(kGdpChunkNSHapes == 3, "the candidate table");
+    static_assert(kGdpChunkShapes[0].scan_block == 64 && kGdpChunkShapes[0].kkt_block == 128 &&
+                      kGdpChunkShapes[0].seg == kGdpChunkSEG,
+                  "constexpr");
+    for (int i = 0; i < kGdpChunkNSHapes; ++i) {
+        CHECK(kGdpChunkShapes[i].kkt_block >= kGdpChunkM, "the kkt staging fits the block");
+        CHECK(kGdpChunkShapes[i].scan_block > 0 && kGdpChunkShapes[i].seg > 0, "the shapes are positive");
+    }
+    CHECK(gdp_chunk_shape().scan_block == 64 && gdp_chunk_shape().kkt_block == 128 &&
+              gdp_chunk_shape().seg == 32,
+          "the load-time default is N0.4's launches");
+    gdp_chunk_set_shape(-1);
+    CHECK(gdp_chunk_shape().scan_block == 64, "the setter clamps a negative index to the default");
+    gdp_chunk_set_shape(kGdpChunkNSHapes);
+    CHECK(gdp_chunk_shape().seg == 32, "the setter clamps a past-the-table index to the default");
+    gdp_chunk_set_shape(2);
+    CHECK(gdp_chunk_shape().seg == 16 && gdp_chunk_shape().kkt_block == 64, "the setter selects");
+    gdp_chunk_set_shape(0);
+
     // ---- the build's own tile maxes (the backend macro the family CMake seat defines)
 #if defined(NEMOCHONK_BACKEND_CPU)
     CHECK(gdp_chunk_tile_max(GdpChunkTier::Fma) == kGdpChunkCH, "CPU: Fma");
