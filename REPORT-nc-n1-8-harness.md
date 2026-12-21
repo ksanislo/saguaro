@@ -116,7 +116,7 @@ check's two toolchain folders are the brief's own command's arguments).
    the cards' busy % (nvidia-smi / rocm-smi) and flags all-zero stretches - the bus's own figure is left
    to the manager to read off the box during the run.
 6. The 8091-8099 band: the harness takes --port-base 8091 (g2), 8092-8095 (g3's layouts), 8092-8095
-   (g4's steps), 8097 (parity), 8097 (gm) - within win4.sh's test-server band; a host whose production
+   (g4's steps), 8096 (parity), 8097 (gm) - within win4.sh's test-server band; a host whose production
    sits inside it needs the bases moved (--port-base).
 
 ## Rules checked
