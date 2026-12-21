@@ -135,9 +135,15 @@ __global__ void topk_kernel(const float* score, long long stride, int n0, int T,
     const int lo = (int) ((long long) n * threadIdx.x / blockDim.x);
     const int hi = (int) ((long long) n * (threadIdx.x + 1) / blockDim.x);
 
-    std::uint32_t prefix = 0, mask = 0;
-    int remaining = k;
+    // the radix state lives in shared memory: thread 0 picks each pass's digit and every thread must see it
+    // (as thread-local values only thread 0 had them - the other threads filtered with prefix 0 / mask 0 and cut
+    // at 0, G1's wrong picks on the card)
+    __shared__ std::uint32_t s_prefix, s_mask;
+    __shared__ int s_remaining;
+    if (threadIdx.x == 0) s_prefix = 0, s_mask = 0, s_remaining = k;
+    __syncthreads();
     for (int shift = 24; shift >= 0; shift -= 8) {
+        const std::uint32_t prefix = s_prefix, mask = s_mask;
         for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0u;
         __syncthreads();
         for (int i = lo; i < hi; ++i) {
@@ -149,10 +155,10 @@ __global__ void topk_kernel(const float* score, long long stride, int n0, int T,
             int cum = 0;
             for (int d = 255; d >= 0; --d) {
                 const int h = (int) hist[d];
-                if (cum + h >= remaining) {
-                    prefix |= (std::uint32_t) d << shift;
-                    mask |= 0xffu << shift;
-                    remaining -= cum;
+                if (cum + h >= s_remaining) {
+                    s_prefix |= (std::uint32_t) d << shift;
+                    s_mask |= 0xffu << shift;
+                    s_remaining -= cum;
                     break;
                 }
                 cum += h;
@@ -160,7 +166,8 @@ __global__ void topk_kernel(const float* score, long long stride, int n0, int T,
         }
         __syncthreads();
     }
-    const std::uint32_t thr = prefix;
+    const std::uint32_t thr = s_prefix;
+    const int remaining = s_remaining;
 
     int gt = 0, eq = 0, nb = 0;
     std::uint32_t below = 0;
