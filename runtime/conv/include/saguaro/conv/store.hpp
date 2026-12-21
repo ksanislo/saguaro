@@ -1,0 +1,140 @@
+// runtime/conv/include/saguaro/conv/store.hpp - conv::Store: the conversations a model host holds, their state
+// parts, and their tiers (ref/ARCH-saguaro.md 3, 5.5 and 10; SPEC LIFE-I5, LIFE-I6; D-003).
+//
+// A conversation owns its state (ARCH 5.5: "conversation-owned K/V, rows as views"): the Store allocates every
+// StatePart the model's ModelSpec declared, hands the regions to the model as a KvView per call, and moves them
+// as bytes - the model never writes sessions (ARCH 3). The tiers, newest first:
+//   device  the regions are allocated (VRAM for the vram parts, host memory for the host parts);
+//   host    parked: every part's bytes in host memory, the device regions given back;
+//   file    saved under the session dir (the header + the parts' bytes), nothing in memory.
+//
+// The identity is QFN's continuation rule (engines/qfn/include/strata/program/conv_identity.hpp:99-145,
+// Table::find - a request continues a conversation iff its prompt starts with exactly that conversation's
+// history; the longest match wins, a tie goes to the request's hint, then the newest; the hint is never the
+// match), over two histories per record, since the host keeps no per-position state of its own:
+//   fed     every token the state holds, in position order (the prompt, then each decoded token the model fed);
+//           a prompt that starts with all of it continues at pos = fed.size();
+//   ckpt    the reply-start checkpoint: the fixed parts' bytes at the end of the last read, at pos = the read's
+//           prompt length - QFN's held_prefix turn rule (conv_identity.hpp:189-202) and GLM's "state kept
+//           before the reply opening" in the generic form: a next turn whose re-rendered reply differs from what
+//           was decoded still reuses the whole previous prompt. A per-cell part needs no checkpoint: everything
+//           at or past a call's `pos` is the call's to overwrite (model.hpp's SeqView contract).
+// Anything else reads from position 0 (the model's "pos 0 starts over").
+//
+// THE LAYOUT RULE the Store relies on (model.hpp's PartView): a per-cell region is position-major - position p's
+// bytes_per_cell bytes at (p - region start) * bytes_per_cell - so the Store grows a region and parks it by its
+// [0, used) prefix. A fixed part is moved whole.
+//
+// One owner: the sched thread (ARCH 2.1). No locks.
+#pragma once
+
+#include "saguaro/mem/part_memory.hpp"
+#include "saguaro/model/model.hpp"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace saguaro::conv {
+
+enum class Tier : uint8_t { device, host, file };
+const char* tier_name(Tier t);
+
+struct StoreConfig {
+    int64_t initial_cells = 4096;  // a new conversation's per-cell capacity (grown by doubling, ARCH 5.6's elastic)
+    int64_t max_cells = 0;         // the context: no part grows past it (0: initial_cells)
+    int resident = 4;              // conversations kept on the device tier; an idle one past it parks (LRU)
+    int keep = 64;                 // conversations kept at all (conv_identity.hpp's kMaxRecords); past it the
+                                   // LRU idle one is saved (with a session dir) or dropped
+    std::string dir;               // the session dir (empty: no files)
+    std::string identity;          // the model's identity (family + pack + state layout): a file of another drops
+    std::vector<int> part_dev;     // each part's device (the plan's; -1 for a host part)
+};
+
+struct Record {
+    uint64_t id = 0;
+    int64_t hint = 0;                // the server's conversation id (a display key only, LIFE-I5)
+    std::vector<int32_t> fed;        // the tokens the state holds, position order
+    std::vector<int32_t> ckpt_tokens;   // the reply-start checkpoint's prompt (empty: none)
+    std::vector<std::vector<uint8_t>> ckpt_fixed;   // its fixed parts' bytes (spec order; empty for per-cell)
+    Tier tier = Tier::device;
+    bool busy = false;               // a row holds it
+    uint64_t stamp = 0;              // the last use (LRU)
+    int64_t cells = 0;               // the per-cell regions' capacity (device tier)
+    std::vector<model::PartView> views;            // device tier
+    std::vector<std::vector<uint8_t>> parked;      // host tier: each part's bytes
+    std::string file;                // file tier (and the last save's path)
+};
+
+struct Match {
+    Record* rec = nullptr;    // null: a new conversation
+    int64_t reuse = 0;        // the positions the state serves
+    bool from_ckpt = false;   // the reuse is the reply-start checkpoint's
+    const char* mode = "new"; // conv_identity's Mode names: new / continue
+};
+
+struct StoreStats {
+    uint64_t parks = 0, restores = 0, saves = 0, loads = 0, drops = 0, grows = 0;
+    uint64_t park_bytes = 0, restore_bytes = 0;
+    double park_ms = 0, restore_ms = 0;
+};
+
+class Store {
+public:
+    Store(const model::ModelSpec& spec, mem::PartMemory& memory, StoreConfig cfg);
+    ~Store();
+    Store(const Store&) = delete;
+    Store& operator=(const Store&) = delete;
+
+    // The record an admission continues (idle records only), or none. Pure: nothing moves.
+    Match match(std::span<const int32_t> prompt, int64_t hint) const;
+    // A new conversation on the device tier at the initial capacity; null with `err` when the memory is not there.
+    Record* create(int64_t hint, std::string& err);
+    // Back onto the device tier (from host or file). False with `err` (the record is then dropped).
+    bool make_resident(Record& r, std::string& err);
+    // Every per-cell part able to hold positions [0, need). False when need > max_cells or the memory is short.
+    bool ensure_cells(Record& r, int64_t need, std::string& err);
+    // The reply-start checkpoint: the fixed parts' bytes now, at pos = prompt.size().
+    bool checkpoint(Record& r, std::span<const int32_t> prompt, std::string& err);
+    // Roll the fixed parts back to the checkpoint (the caller then reads from ckpt_tokens.size()).
+    bool restore_checkpoint(Record& r, std::string& err);
+    bool park(Record& r, std::string& err);   // device -> host
+    bool save(Record& r, std::string& err);   // -> file (the record stays on its tier)
+    void drop(Record& r);
+    // After a turn: the LRU idle records past `resident` park, past `keep` are saved (with a dir) or dropped.
+    void settle();
+    // At exit: every record saved (with a dir). At start: the dir's files indexed as file-tier records.
+    void save_all();
+    int load_dir();
+
+    model::KvView kv(const Record& r) const { return model::KvView{std::span<const model::PartView>(r.views)}; }
+    std::vector<Record*> records();
+    const StoreStats& stats() const { return stats_; }
+    uint64_t device_bytes(const Record& r) const;   // its regions' bytes (device tier)
+    const model::ModelSpec& spec() const { return spec_; }
+    const StoreConfig& config() const { return cfg_; }
+    void touch(Record& r) { r.stamp = ++tick_; }
+
+private:
+    bool alloc_views(Record& r, int64_t cells, std::string& err);
+    void free_views(Record& r);
+    std::vector<std::vector<uint8_t>> bytes_of(const Record& r, std::string& err) const;
+    bool fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err);
+    size_t part_bytes(size_t i, int64_t used) const;
+    bool read_file(const std::string& path, Record& r, bool header_only, std::vector<std::vector<uint8_t>>* bytes,
+                   std::string& err) const;
+    void forget(Record& r);
+
+    model::ModelSpec spec_;
+    mem::PartMemory& mem_;
+    StoreConfig cfg_;
+    std::vector<Record*> recs_;
+    uint64_t next_id_ = 1, tick_ = 0;
+    StoreStats stats_;
+};
+
+// The identity a session file carries: the family, the pack's name, every part's name and shape.
+std::string spec_identity(const model::ModelSpec& spec, const std::string& pack);
+
+}  // namespace saguaro::conv

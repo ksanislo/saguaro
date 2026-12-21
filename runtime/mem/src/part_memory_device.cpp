@@ -1,0 +1,67 @@
+// runtime/mem/src/part_memory_device.cpp - the device seat of part_memory.hpp. Allocation through the
+// mem::Backend (MEM-1: backend_cuda.cpp holds the raw calls); the copies and the zero fill through the device
+// runtime. One source for CUDA, HIP (include/maya/hip_compat) and gpu::fake (src/gpu/fake/compat).
+#include "saguaro/mem/backend.hpp"
+#include "saguaro/mem/part_memory.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdlib>
+#include <cstring>
+
+namespace saguaro::mem {
+namespace {
+
+class DevicePartMemory final : public PartMemory {
+public:
+    DevicePartMemory() : be_(make_cuda_backend()) {}
+
+    void* alloc(int dev, size_t bytes) override {
+        if (dev < 0) return std::calloc(bytes ? bytes : 1, 1);
+        if (cudaSetDevice(dev) != cudaSuccess) return nullptr;
+        void* p = nullptr;
+        if (be_->alloc_device(dev, bytes ? bytes : 1, &p) != BackendError::ok) return nullptr;
+        if (cudaMemset(p, 0, bytes ? bytes : 1) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+            be_->free_device(p);
+            return nullptr;
+        }
+        return p;
+    }
+    void release(void* p, int dev) override {
+        if (p == nullptr) return;
+        if (dev < 0) {
+            std::free(p);
+            return;
+        }
+        cudaSetDevice(dev);
+        be_->free_device(p);
+    }
+    bool copy(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) override {
+        if (bytes == 0) return true;
+        if (dst_dev < 0 && src_dev < 0) {
+            std::memmove(dst, src, bytes);
+            return true;
+        }
+        const cudaMemcpyKind k = dst_dev < 0 ? cudaMemcpyDeviceToHost
+                                 : src_dev < 0 ? cudaMemcpyHostToDevice
+                                               : cudaMemcpyDeviceToDevice;
+        if (cudaSetDevice(dst_dev >= 0 ? dst_dev : src_dev) != cudaSuccess) return false;
+        return cudaMemcpy(dst, src, bytes, k) == cudaSuccess;
+    }
+    bool device_backed() const override { return true; }
+    void mem_info(int dev, size_t* f, size_t* t) override {
+        *f = 0, *t = 0;
+        if (dev < 0 || cudaSetDevice(dev) != cudaSuccess) return;
+        be_->mem_get_info(dev, f, t);
+    }
+    const char* name() const override { return be_->name(); }
+
+private:
+    Backend* be_;
+};
+
+}  // namespace
+
+std::unique_ptr<PartMemory> make_device_part_memory() { return std::make_unique<DevicePartMemory>(); }
+
+}  // namespace saguaro::mem

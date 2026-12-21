@@ -1,0 +1,532 @@
+// runtime/conv/src/store.cpp - conv::Store (store.hpp has the design).
+#include "saguaro/conv/store.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+namespace saguaro::conv {
+
+namespace fs = std::filesystem;
+
+const char* tier_name(Tier t) {
+    switch (t) {
+        case Tier::device: return "slot";
+        case Tier::host: return "ram";
+        default: return "file";
+    }
+}
+
+namespace {
+
+constexpr char kMagic[8] = {'S', 'G', 'C', 'V', '0', '0', '0', '1'};
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+bool per_cell(const model::StatePart& p) { return p.bytes_per_cell > 0; }
+
+// The region a part's bytes live in: a host-only part's host region, else its vram region.
+const model::PartRegion& primary(const model::StatePart& p, const model::PartView& v) {
+    return p.tiers == model::Tier::host ? v.host : v.vram;
+}
+model::PartRegion& primary(const model::StatePart& p, model::PartView& v) {
+    return p.tiers == model::Tier::host ? v.host : v.vram;
+}
+
+void put_u64(std::ofstream& o, uint64_t v) { o.write(reinterpret_cast<const char*>(&v), 8); }
+bool get_u64(std::ifstream& in, uint64_t& v) { return (bool) in.read(reinterpret_cast<char*>(&v), 8); }
+
+}  // namespace
+
+std::string spec_identity(const model::ModelSpec& spec, const std::string& pack) {
+    std::string s = spec.info.family + "|" + fs::path(pack).filename().string() + "|" + spec.info.name;
+    for (const model::StatePart& p : spec.state)
+        s += "|" + p.name + ":" + std::to_string(p.bytes_per_cell) + ":" + std::to_string(p.fixed_bytes) + ":" +
+             std::to_string((int) p.tiers);
+    return s;
+}
+
+Store::Store(const model::ModelSpec& spec, mem::PartMemory& memory, StoreConfig cfg)
+    : spec_(spec), mem_(memory), cfg_(std::move(cfg)) {
+    if (cfg_.max_cells <= 0) cfg_.max_cells = cfg_.initial_cells;
+    cfg_.initial_cells = std::min(cfg_.initial_cells, cfg_.max_cells);
+    cfg_.part_dev.resize(spec_.state.size(), 0);
+    for (size_t i = 0; i < spec_.state.size(); ++i)
+        if (spec_.state[i].tiers == model::Tier::host) cfg_.part_dev[i] = -1;
+}
+
+Store::~Store() {
+    for (Record* r : recs_) {
+        free_views(*r);
+        delete r;
+    }
+}
+
+std::vector<Record*> Store::records() { return recs_; }
+
+size_t Store::part_bytes(size_t i, int64_t used) const {
+    const model::StatePart& p = spec_.state[i];
+    return per_cell(p) ? (size_t) std::max<int64_t>(0, used) * p.bytes_per_cell : (size_t) p.fixed_bytes;
+}
+
+uint64_t Store::device_bytes(const Record& r) const {
+    uint64_t n = 0;
+    for (size_t i = 0; i < r.views.size(); ++i)
+        if (primary(spec_.state[i], r.views[i]).dev >= 0) n += primary(spec_.state[i], r.views[i]).bytes;
+    return n;
+}
+
+Match Store::match(std::span<const int32_t> prompt, int64_t hint) const {
+    Match best;
+    bool best_hint = false;
+    uint64_t best_stamp = 0;
+    auto starts = [&](const std::vector<int32_t>& h) {
+        return !h.empty() && h.size() < prompt.size() && std::equal(h.begin(), h.end(), prompt.begin());
+    };
+    for (Record* r : recs_) {
+        if (r->busy) continue;
+        int64_t len = 0;
+        bool ck = false;
+        if (starts(r->fed)) len = (int64_t) r->fed.size();
+        else if (starts(r->ckpt_tokens)) len = (int64_t) r->ckpt_tokens.size(), ck = true;
+        if (len == 0) continue;
+        const bool hm = hint != 0 && r->hint == hint;
+        if (!best.rec || len > best.reuse || (len == best.reuse && hm && !best_hint) ||
+            (len == best.reuse && hm == best_hint && r->stamp > best_stamp)) {
+            best.rec = r;
+            best.reuse = len;
+            best.from_ckpt = ck;
+            best.mode = "continue";
+            best_hint = hm;
+            best_stamp = r->stamp;
+        }
+    }
+    return best;
+}
+
+bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
+    r.views.assign(spec_.state.size(), model::PartView{});
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        const model::StatePart& p = spec_.state[i];
+        const int dev = p.tiers == model::Tier::host ? -1 : cfg_.part_dev[i];
+        const size_t bytes = per_cell(p) ? (size_t) cells * p.bytes_per_cell : (size_t) p.fixed_bytes;
+        void* b = mem_.alloc(dev, bytes);
+        if (!b) {
+            err = "conv: no memory for part " + p.name + " (" + std::to_string(bytes) + " bytes on " +
+                  (dev < 0 ? std::string("the host") : "device " + std::to_string(dev)) + ")";
+            free_views(r);
+            return false;
+        }
+        model::PartView& v = r.views[i];
+        model::PartRegion& reg = primary(p, v);
+        reg.base = b;
+        reg.bytes = bytes;
+        reg.cells = per_cell(p) ? cells : 0;
+        reg.dev = dev;
+        if (per_cell(p) && p.tiers == model::Tier::host) v.split = cells;   // a host-only part: all of it below split
+    }
+    r.cells = cells;
+    r.tier = Tier::device;
+    return true;
+}
+
+void Store::free_views(Record& r) {
+    for (size_t i = 0; i < r.views.size(); ++i) {
+        model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
+        if (reg.base) mem_.release(reg.base, reg.dev);
+        reg = model::PartRegion{};
+    }
+    r.views.clear();
+    r.cells = 0;
+}
+
+Record* Store::create(int64_t hint, std::string& err) {
+    auto* r = new Record;
+    r->id = next_id_++;
+    r->hint = hint;
+    if (!alloc_views(*r, cfg_.initial_cells, err)) {
+        delete r;
+        return nullptr;
+    }
+    touch(*r);
+    recs_.push_back(r);
+    return r;
+}
+
+bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
+    if (need <= r.cells) return true;
+    if (need > cfg_.max_cells) {
+        err = "conv: the conversation needs " + std::to_string(need) + " positions, the context is " +
+              std::to_string(cfg_.max_cells);
+        return false;
+    }
+    int64_t cells = std::max<int64_t>(r.cells, 1);
+    while (cells < need) cells *= 2;
+    cells = std::min(cells, cfg_.max_cells);
+    // every per-cell part grows to the same capacity (a family binds a slot's parts at their common cells)
+    std::vector<model::PartRegion> fresh(spec_.state.size());
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        const model::StatePart& p = spec_.state[i];
+        if (!per_cell(p)) continue;
+        const model::PartRegion& old = primary(p, r.views[i]);
+        const size_t bytes = (size_t) cells * p.bytes_per_cell;
+        void* b = mem_.alloc(old.dev, bytes);
+        if (!b || !mem_.copy(b, old.dev, old.base, old.dev, old.bytes)) {
+            if (b) mem_.release(b, old.dev);
+            for (model::PartRegion& f : fresh)
+                if (f.base) mem_.release(f.base, f.dev);
+            err = "conv: no memory to grow part " + p.name + " to " + std::to_string(cells) + " positions";
+            return false;
+        }
+        fresh[i] = model::PartRegion{b, bytes, cells, old.dev};
+    }
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        const model::StatePart& p = spec_.state[i];
+        if (!per_cell(p)) continue;
+        model::PartRegion& reg = primary(p, r.views[i]);
+        mem_.release(reg.base, reg.dev);
+        reg = fresh[i];
+        if (p.tiers == model::Tier::host) r.views[i].split = cells;
+    }
+    r.cells = cells;
+    ++stats_.grows;
+    return true;
+}
+
+std::vector<std::vector<uint8_t>> Store::bytes_of(const Record& r, std::string& err) const {
+    std::vector<std::vector<uint8_t>> out(spec_.state.size());
+    const int64_t used = (int64_t) r.fed.size();
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        const model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
+        const size_t n = std::min<size_t>(part_bytes(i, used), reg.bytes);
+        out[i].resize(n);
+        if (n && !mem_.copy(out[i].data(), -1, reg.base, reg.dev, n)) {
+            err = "conv: the copy of part " + spec_.state[i].name + " to the host failed";
+            out.clear();
+            return out;
+        }
+    }
+    return out;
+}
+
+bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err) {
+    if (bytes.size() != spec_.state.size()) {
+        err = "conv: the saved conversation carries " + std::to_string(bytes.size()) + " parts, the model declares " +
+              std::to_string(spec_.state.size());
+        return false;
+    }
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        const model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
+        if (bytes[i].size() > reg.bytes) {
+            err = "conv: part " + spec_.state[i].name + " is larger than its region";
+            return false;
+        }
+        if (!bytes[i].empty() && !mem_.copy(reg.base, reg.dev, bytes[i].data(), -1, bytes[i].size())) {
+            err = "conv: the copy of part " + spec_.state[i].name + " to its region failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Store::checkpoint(Record& r, std::span<const int32_t> prompt, std::string& err) {
+    r.ckpt_fixed.assign(spec_.state.size(), {});
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        if (per_cell(spec_.state[i])) continue;
+        const model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
+        r.ckpt_fixed[i].resize(reg.bytes);
+        if (reg.bytes && !mem_.copy(r.ckpt_fixed[i].data(), -1, reg.base, reg.dev, reg.bytes)) {
+            err = "conv: the checkpoint copy of part " + spec_.state[i].name + " failed";
+            r.ckpt_fixed.clear();
+            r.ckpt_tokens.clear();
+            return false;
+        }
+    }
+    r.ckpt_tokens.assign(prompt.begin(), prompt.end());
+    return true;
+}
+
+bool Store::restore_checkpoint(Record& r, std::string& err) {
+    if (r.ckpt_tokens.empty() || r.ckpt_fixed.size() != spec_.state.size()) {
+        err = "conv: no checkpoint";
+        return false;
+    }
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        if (per_cell(spec_.state[i])) continue;
+        const model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
+        if (!mem_.copy(reg.base, reg.dev, r.ckpt_fixed[i].data(), -1, std::min<size_t>(reg.bytes, r.ckpt_fixed[i].size()))) {
+            err = "conv: the checkpoint restore of part " + spec_.state[i].name + " failed";
+            return false;
+        }
+    }
+    r.fed = r.ckpt_tokens;
+    return true;
+}
+
+bool Store::park(Record& r, std::string& err) {
+    if (r.tier != Tier::device) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::vector<uint8_t>> b = bytes_of(r, err);
+    if (b.empty() && !spec_.state.empty()) return false;
+    uint64_t n = 0;
+    for (const auto& x : b) n += x.size();
+    free_views(r);
+    r.parked = std::move(b);
+    r.tier = Tier::host;
+    ++stats_.parks;
+    stats_.park_bytes += n;
+    stats_.park_ms += ms_since(t0);
+    return true;
+}
+
+bool Store::make_resident(Record& r, std::string& err) {
+    if (r.tier == Tier::device) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::vector<uint8_t>> bytes;
+    if (r.tier == Tier::file) {
+        Record tmp;
+        if (!read_file(r.file, tmp, false, &bytes, err)) {
+            drop(r);
+            return false;
+        }
+        ++stats_.loads;
+        std::error_code ec;
+        fs::remove(r.file, ec);   // the conversation lives in memory again; the exit save writes it anew
+        r.file.clear();
+    } else {
+        bytes = std::move(r.parked);
+        r.parked.clear();
+    }
+    int64_t cells = cfg_.initial_cells;
+    while (cells < (int64_t) r.fed.size() + 1 && cells < cfg_.max_cells) cells = std::min(cells * 2, cfg_.max_cells);
+    if (!alloc_views(r, cells, err) || !fill_views(r, bytes, err)) {
+        free_views(r);
+        drop(r);
+        return false;
+    }
+    uint64_t n = 0;
+    for (const auto& x : bytes) n += x.size();
+    ++stats_.restores;
+    stats_.restore_bytes += n;
+    stats_.restore_ms += ms_since(t0);
+    return true;
+}
+
+bool Store::save(Record& r, std::string& err) {
+    if (cfg_.dir.empty()) {
+        err = "conv: no session dir";
+        return false;
+    }
+    std::vector<std::vector<uint8_t>> local;
+    const std::vector<std::vector<uint8_t>>* bytes = &r.parked;
+    if (r.tier == Tier::device) {
+        local = bytes_of(r, err);
+        if (local.empty() && !spec_.state.empty()) return false;
+        bytes = &local;
+    } else if (r.tier == Tier::file) {
+        return true;
+    }
+    std::error_code ec;
+    fs::create_directories(cfg_.dir, ec);
+    char name[64];
+    std::snprintf(name, sizeof name, "conv-%016llx.sgcv",
+                  (unsigned long long) fnv(r.fed.data(), r.fed.size() * 4, fnv(&r.id, 8, (uint64_t) r.stamp)));
+    const std::string path = (fs::path(cfg_.dir) / name).string();
+    const std::string tmp = path + ".part";
+    {
+        std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+        o.write(kMagic, 8);
+        put_u64(o, cfg_.identity.size());
+        o.write(cfg_.identity.data(), (std::streamsize) cfg_.identity.size());
+        put_u64(o, (uint64_t) r.hint);
+        put_u64(o, r.fed.size());
+        o.write(reinterpret_cast<const char*>(r.fed.data()), (std::streamsize) (r.fed.size() * 4));
+        put_u64(o, r.ckpt_tokens.size());
+        o.write(reinterpret_cast<const char*>(r.ckpt_tokens.data()), (std::streamsize) (r.ckpt_tokens.size() * 4));
+        put_u64(o, bytes->size());
+        for (const auto& b : *bytes) {
+            put_u64(o, b.size());
+            o.write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
+        }
+        put_u64(o, r.ckpt_fixed.size());
+        for (const auto& b : r.ckpt_fixed) {
+            put_u64(o, b.size());
+            o.write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
+        }
+        if (!o) {
+            err = "conv: writing " + tmp + " failed";
+            return false;
+        }
+    }
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        err = "conv: " + ec.message();
+        return false;
+    }
+    if (!r.file.empty() && r.file != path) fs::remove(r.file, ec);
+    r.file = path;
+    ++stats_.saves;
+    return true;
+}
+
+bool Store::read_file(const std::string& path, Record& r, bool header_only, std::vector<std::vector<uint8_t>>* bytes,
+                      std::string& err) const {
+    std::ifstream in(path, std::ios::binary);
+    char magic[8];
+    uint64_t n = 0;
+    if (!in.read(magic, 8) || std::memcmp(magic, kMagic, 8) != 0 || !get_u64(in, n) || n > (1u << 20)) {
+        err = "conv: " + path + " is not a saved conversation of this version";
+        return false;
+    }
+    std::string ident(n, '\0');
+    in.read(ident.data(), (std::streamsize) n);
+    if (ident != cfg_.identity) {
+        err = "conv: " + path + " was saved by another model or layout";
+        return false;
+    }
+    uint64_t hint = 0;
+    get_u64(in, hint);
+    r.hint = (int64_t) hint;
+    auto ints = [&](std::vector<int32_t>& v) {
+        uint64_t k = 0;
+        if (!get_u64(in, k) || k > (1ull << 32)) return false;
+        v.resize(k);
+        return (bool) in.read(reinterpret_cast<char*>(v.data()), (std::streamsize) (k * 4));
+    };
+    if (!ints(r.fed) || !ints(r.ckpt_tokens)) {
+        err = "conv: " + path + " is truncated";
+        return false;
+    }
+    if (header_only) return true;
+    auto blobs = [&](std::vector<std::vector<uint8_t>>& v) {
+        uint64_t k = 0;
+        if (!get_u64(in, k) || k > 1u << 16) return false;
+        v.resize(k);
+        for (auto& b : v) {
+            uint64_t m = 0;
+            if (!get_u64(in, m)) return false;
+            b.resize(m);
+            if (m && !in.read(reinterpret_cast<char*>(b.data()), (std::streamsize) m)) return false;
+        }
+        return true;
+    };
+    if (!blobs(*bytes) || !blobs(r.ckpt_fixed)) {
+        err = "conv: " + path + " is truncated";
+        return false;
+    }
+    return true;
+}
+
+int Store::load_dir() {
+    if (cfg_.dir.empty()) return 0;
+    std::error_code ec;
+    if (!fs::is_directory(cfg_.dir, ec)) return 0;
+    int n = 0;
+    for (const auto& e : fs::directory_iterator(cfg_.dir, ec)) {
+        if (e.path().extension() != ".sgcv") continue;
+        auto* r = new Record;
+        std::string err;
+        if (!read_file(e.path().string(), *r, true, nullptr, err)) {
+            std::fprintf(stderr, "[host] %s - dropped (D-013)\n", err.c_str());
+            fs::remove(e.path(), ec);
+            delete r;
+            continue;
+        }
+        r->id = next_id_++;
+        r->tier = Tier::file;
+        r->file = e.path().string();
+        touch(*r);
+        recs_.push_back(r);
+        ++n;
+    }
+    return n;
+}
+
+void Store::forget(Record& r) {
+    recs_.erase(std::remove(recs_.begin(), recs_.end(), &r), recs_.end());
+    free_views(r);
+    delete &r;
+}
+
+void Store::drop(Record& r) {
+    if (!r.file.empty()) {
+        std::error_code ec;
+        fs::remove(r.file, ec);
+    }
+    ++stats_.drops;
+    forget(r);
+}
+
+void Store::settle() {
+    auto lru_idle = [&](Tier t) -> Record* {
+        Record* v = nullptr;
+        for (Record* r : recs_)
+            if (!r->busy && r->tier == t && (!v || r->stamp < v->stamp)) v = r;
+        return v;
+    };
+    for (;;) {
+        int dev = 0;
+        for (Record* r : recs_) dev += r->tier == Tier::device;
+        if (dev <= cfg_.resident) break;
+        Record* v = lru_idle(Tier::device);
+        if (!v) break;
+        std::string err;
+        if (!park(*v, err)) {
+            std::fprintf(stderr, "[host] park: %s - the conversation is dropped\n", err.c_str());
+            drop(*v);
+        }
+    }
+    // the conversations in memory (device + host) past `keep`: the LRU idle one goes to its file, or leaves
+    for (;;) {
+        int held = 0;
+        Record* v = nullptr;
+        for (Record* r : recs_) {
+            if (r->tier == Tier::file) continue;
+            ++held;
+            if (!r->busy && (!v || r->stamp < v->stamp)) v = r;
+        }
+        if (held <= cfg_.keep || !v) break;
+        std::string err;
+        if (!cfg_.dir.empty() && save(*v, err)) {
+            free_views(*v);
+            v->parked.clear();
+            v->tier = Tier::file;
+        } else {
+            drop(*v);
+        }
+    }
+    // the files past four times `keep`: the oldest leave (the cross-model LRU of ARCH 10 is the follow-up)
+    for (;;) {
+        int files = 0;
+        Record* v = nullptr;
+        for (Record* r : recs_) {
+            if (r->tier != Tier::file) continue;
+            ++files;
+            if (!v || r->stamp < v->stamp) v = r;
+        }
+        if (files <= 4 * cfg_.keep || !v) break;
+        drop(*v);
+    }
+}
+
+void Store::save_all() {
+    if (cfg_.dir.empty()) return;
+    for (Record* r : recs_) {
+        if (r->fed.empty() || r->tier == Tier::file) continue;
+        std::string err;
+        if (!save(*r, err)) std::fprintf(stderr, "[host] save: %s\n", err.c_str());
+    }
+}
+
+}  // namespace saguaro::conv
