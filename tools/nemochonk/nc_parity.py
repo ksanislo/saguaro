@@ -79,6 +79,26 @@ def busy_sample(vendor: str):
     return vals or None
 
 
+def pick_read(log: str, want_tokens: int) -> dict:
+    """The engine's read line for the read THIS arm measured: the READ_LINE match whose prompt token count is
+    closest to want_tokens.  ds4_w4a8_kl.parse_read takes the LAST matching line, but the decoders run beside
+    the 64K+ read and each continuation request prints its own "prompt N tokens = ... (Y tok/s)" line at its
+    body's size (30K / 100K / 250K), so the last line in the joined log is not necessarily the read's - a
+    decoder completing after the read would otherwise become the read-<tokens//1000>k arm.  The read's own
+    prompt is want_tokens and the decoders sit at other sizes, so closest-to-want_tokens attributes the arm to
+    the request actually measured (a decoder set to want_tokens itself would tie - the default 65536 does
+    not).  {} when the log holds no read line (the arm is then missing, which the verdict reads as a fail)."""
+    best, best_d = {}, None
+    for m in KL.READ_LINE.finditer(log or ""):
+        toks = int(m.group(1))
+        d = abs(toks - want_tokens)
+        if best_d is None or d < best_d:
+            best_d = d
+            best = {"tokens": toks, "reused": int(m.group(2)), "read": int(m.group(3)),
+                    "read_ms": int(m.group(4)), "read_tok_s": float(m.group(5))}
+    return best
+
+
 class Workload:
     """The five phases over one test copy.  Every figure prints as a PARITY line as it is measured and is
     collected for the verdict; a phase that cannot be measured says so on its line's absence, never as a
@@ -161,7 +181,7 @@ class Workload:
         for t in threads:
             t.join(timeout=max(1.0, self.a.decode_secs - elapsed))
         log = self.server.read_engine_log()   # whole, from this run's mark - no second slice (see decode_one)
-        read = KL.parse_read(log)
+        read = pick_read(log, self.a.read_tokens)   # the 64K+ read's OWN line, never a decoder's (F4)
         if read:
             self.emit(f"read-{read['tokens'] // 1000}k", read["read_tok_s"], "tok/s")
         # the others' decode DURING the read: their tokens over the read's own wall time

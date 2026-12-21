@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "tools" / "nemochonk"))
 
 import nc_cards as NC                   # noqa: E402
 import nc_g3                            # noqa: E402
+import nc_parity as NCP                 # noqa: E402  (pick_read - the 64K read's own log line)
 import g4 as G4MOD                      # noqa: E402
 
 
@@ -267,6 +268,40 @@ class BenchOutput(unittest.TestCase):
 
     def test_nothing(self):
         self.assertEqual(nc_g3.parse_bench_output("nothing here"), [])
+
+
+# ------------------------------------------------------------------------------------------------ the read attribution
+class PickRead(unittest.TestCase):
+    """F4: the read-<size> arm is the 64K+ read's OWN engine log line.  pick_read takes the READ_LINE match
+    closest to the read's size, so a decoder continuation that prints after the read (parse_read would take it
+    as the last line) cannot become the arm."""
+
+    def test_picks_the_read_not_a_late_decoder(self):
+        # the read (65536) is followed by a 250K decoder's line; parse_read's "last line" rule would take the 250K
+        log = ("some startup noise\n"
+               "prompt 65536 tokens = 0 reused + 65536 read in 5000 ms (13107.2 tok/s)\n"
+               "prompt 250000 tokens = 250000 reused + 0 read in 50 ms (5000.0 tok/s)\n")
+        read = NCP.pick_read(log, 65536)
+        self.assertEqual(read["tokens"], 65536)
+        self.assertEqual(read["read_tok_s"], 13107.2)
+
+    def test_a_small_decoder_line_does_not_win_either(self):
+        log = ("prompt 30000 tokens = 30000 reused + 0 read in 10 ms (3000.0 tok/s)\n"
+               "prompt 65536 tokens = 0 reused + 65536 read in 5000 ms (13107.2 tok/s)\n"
+               "prompt 100000 tokens = 100000 reused + 0 read in 20 ms (5000.0 tok/s)\n")
+        read = NCP.pick_read(log, 65536)
+        self.assertEqual(read["tokens"], 65536)          # closest to 65536, not 30000 or 100000
+
+    def test_the_read_restate_is_the_same_arm(self):
+        # the engine's second line of the shape is the same request's re-state - same token count, same arm
+        line = "prompt 65536 tokens = 0 reused + 65536 read in 5000 ms (13107.2 tok/s)\n"
+        read = NCP.pick_read(line + line, 65536)
+        self.assertEqual(read["tokens"], 65536)
+        self.assertEqual(read["read_tok_s"], 13107.2)
+
+    def test_no_read_line_is_empty(self):
+        self.assertEqual(NCP.pick_read("nothing here", 65536), {})
+        self.assertEqual(NCP.pick_read("", 65536), {})
 
 
 # ------------------------------------------------------------------------------------------------ the guard
