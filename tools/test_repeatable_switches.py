@@ -327,6 +327,7 @@ NEUTRAL: frozenset[str] = frozenset({
        "SAGUARO_KV_HOST_DMA",
     "SAGUARO_KV_HOST_ELASTIC",
     "SAGUARO_KV_HOST_MIB",
+    "SAGUARO_KV_HOST_PIN_STEP_MIB",   # (hang-2111: the host K/V pin/release step size - timing, not numerics)
        "SAGUARO_KV_HOST_REGISTER",
     "SAGUARO_KV_HOST_STEP",
     "SAGUARO_KV_INT8_ROT",
@@ -362,6 +363,7 @@ NEUTRAL: frozenset[str] = frozenset({
        "SAGUARO_METAL_EXPERT_PROFILE",
     "SAGUARO_METAL_KEEP_FREE_GB",
     "SAGUARO_METAL_LEAVE_SHARE",
+    "SAGUARO_METAL_UNIFIED_DRAIN",    # (the Mac A/B: the unified drain's give/regrow - memory, not numerics)
     "SAGUARO_MMQ_DIRECT",
     "SAGUARO_MMQ_DIRECT_LOG",
     "SAGUARO_MMQ_DP4A",
