@@ -60,9 +60,22 @@ void need_prefill_dims(const GlmPrefillShapes& s) {
             "of 32 in [32, 256] and chunk >= 1");
 }
 
+// The views array is checked host-side only where the host can read it: a caller that staged its views in
+// device memory (glm_attn_decode_step's backend copy) checked the host staging it copied from, and a host
+// read of device memory faults.  Pinned, managed and plain host memory read fine (the tests' vectors).
+bool views_host_readable(const void* p) {
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        (void) cudaGetLastError();   // an unregistered host pointer on an older runtime: host memory
+        return true;
+    }
+    return a.type != cudaMemoryTypeDevice;
+}
+
 void need_prefill_views(const GlmKvView* views, int64_t units, GlmKvFmt fmt, int64_t head_dim, int64_t base,
                         int64_t chunk) {
     if (!views) throw std::invalid_argument("glimmer prefill: null views");
+    if (!views_host_readable(views)) return;
     const int64_t rec = glm_kv_record_bytes(fmt, head_dim);
     const int64_t need = base + chunk;
     for (int64_t u = 0; u < units; ++u) {

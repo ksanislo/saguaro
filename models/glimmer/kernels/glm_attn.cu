@@ -75,8 +75,21 @@ void need_pos(const int64_t* pos, int64_t rows, const char* what) {
         if (pos[r] < 0) throw std::invalid_argument(std::string(what) + ": a negative position");
 }
 
+// The views array is checked host-side only where the host can read it: a caller that staged its views in
+// device memory (glm_attn_decode_step's backend copy) checked the host staging it copied from, and a host
+// read of device memory faults.  Pinned, managed and plain host memory read fine (the tests' vectors).
+bool views_host_readable(const void* p) {
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        (void) cudaGetLastError();   // an unregistered host pointer on an older runtime: host memory
+        return true;
+    }
+    return a.type != cudaMemoryTypeDevice;
+}
+
 void need_views(const GlmKvView* views, int64_t units, int fmt, int64_t head_dim) {
     if (!views) throw std::invalid_argument("glimmer attention: null views");
+    if (!views_host_readable(views)) return;
     const int64_t rec = fmt == kGlmKvInt4G32 ? glm_int4_record_bytes(head_dim)
                                              : maya::kernels::glm_kv_record_bytes((maya::kernels::GlmKvFmt) fmt,
                                                                                   head_dim);
@@ -107,6 +120,7 @@ void need_prefill_dims(const maya::kernels::GlmPrefillShapes& s) {
 void need_prefill_views_int4(const GlmKvView* views, int64_t units, int64_t head_dim, int64_t base,
                              int64_t chunk) {
     if (!views) throw std::invalid_argument("glimmer prefill: null views");
+    if (!views_host_readable(views)) return;
     const int64_t rec = glm_int4_record_bytes(head_dim);
     const int64_t need = base + chunk;
     for (int64_t u = 0; u < units; ++u) {
@@ -489,6 +503,7 @@ void glm_attn_decode_step(const float* q, const float* k, const float* v, const 
         glm_ring_views(rings, pos, shapes, shapes.rows, bufs.views_host);
     else
         glm_global_views(globals, shapes, shapes.rows, bufs.views_host);
+    need_views(bufs.views_host, shapes.rows * shapes.n_kv, fmt, shapes.head_dim);   // the decode's checks, on the staging
     cudaMemcpyAsync(bufs.views, bufs.views_host, (size_t) shapes.rows * shapes.n_kv * sizeof(GlmKvView),
                     cudaMemcpyHostToDevice, (cudaStream_t) stream);
     check("glm_attn_decode_step:views");
