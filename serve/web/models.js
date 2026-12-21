@@ -506,6 +506,7 @@ function qfnFields(m, d, s, ch, gpus) {
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
       html`<${Row} label="Drafting" flag="--mtp-max-t" changed=${ch("draft")}
         hint=${mtp ? "The Lamina MTP layer drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off."
+          : m.backend === "metal" ? "MTP drafting is off by default on the Mac until a determinism fix lands; the setup's --drafting on turns it back on."
           : "This setup did not download the MTP draft layer: the setup adds it."}>
         <${Seg} label="Drafting" value=${d.draft} options=${[...(mtp ? [{id: "mtp", label: "MTP"}] : []), {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`,
