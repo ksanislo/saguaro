@@ -303,6 +303,11 @@ class GradingTests(unittest.TestCase):
         self.assertEqual(CR.grade(r, per), "fail")                       # one length past
         self.assertEqual(CR.grade(r, None), "fail")
         self.assertEqual(CR.grade(r, dict(kl_mean=1e-4)), "fail")        # no floor: not a pass
+        # F5: a malformed per-prompt entry fails the row, it does not raise
+        self.assertEqual(CR.grade(r, dict(per_prompt={"2K": dict(kl_mean=1e-4)})), "fail")
+        self.assertEqual(CR.grade(r, dict(per_prompt={"2K": "nonsense"})), "fail")
+        self.assertEqual(CR.grade(r, dict(per_prompt={"2K": dict(kl_mean="x", floor_mean=6e-4)})),
+                         "fail")
 
     def test_needle_kind(self):
         r = self.row("needle")

@@ -646,6 +646,10 @@ def grade(row: dict, figure) -> str:
         if per:
             ok, _ = True, ""
             for _length, n in per.items():
+                if (not isinstance(n, dict)
+                        or not isinstance(n.get("kl_mean"), (int, float))
+                        or not isinstance(n.get("floor_mean"), (int, float))):
+                    return "fail"          # a malformed per-prompt entry is not a pass (the review's F5)
                 ok_i, _ = G2.pass_rule(n["kl_mean"], n["floor_mean"], BAR_KL_RATIO)
                 ok = ok and ok_i
             return "pass" if ok else "fail"
