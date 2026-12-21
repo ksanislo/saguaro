@@ -74,8 +74,15 @@ def busy_sample(vendor: str):
         return None
     if p.returncode != 0:
         return None
-    vals = [int(m) for ln in (p.stdout or "").splitlines()
-            for m in re.findall(r"\b(\d{1,3})\b", ln) if int(m) <= 100]
+    if vendor == "amd":
+        # rocm-smi --showuse prints "GPU[<i>] use (%): <v>" per card: the use (%) figure IS the busy %.  A
+        # generic \d{1,3} scan also caught the GPU index (the "0" in "GPU[0] use (%): 42"), biasing the
+        # recorded busy-pct downward; anchoring on "use (%)" reads the utilisation and nothing else.
+        nums = re.findall(r"use \(%\):\s*(\d{1,3})", p.stdout or "")
+    else:
+        # nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits: one figure per line
+        nums = re.findall(r"\b(\d{1,3})\b", p.stdout or "")
+    vals = [int(n) for n in nums if int(n) <= 100]
     return vals or None
 
 

@@ -27,6 +27,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -302,6 +303,36 @@ class PickRead(unittest.TestCase):
     def test_no_read_line_is_empty(self):
         self.assertEqual(NCP.pick_read("nothing here", 65536), {})
         self.assertEqual(NCP.pick_read("", 65536), {})
+
+
+# ------------------------------------------------------------------------------------------------ the busy sampler
+class BusySample(unittest.TestCase):
+    """F6: busy_sample reads each card's busy % - on AMD it must take the use (%) figure, not the GPU index
+    inside "GPU[0] use (%): 42".  busy-pct is recorded, never compared, but a wrong figure is a wrong figure."""
+
+    def test_amd_reads_use_percent_not_the_gpu_index(self):
+        out = "GPU[0] use (%): 42\nGPU[1] use (%): 0\nGPU[2] use (%): 55\n"
+        with mock.patch.object(NCP.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout=out)
+            vals = NCP.busy_sample("amd")
+        self.assertEqual(vals, [42, 0, 55])       # the old generic scan also caught the 0/1/2 indices
+
+    def test_nvidia_reads_one_figure_per_line(self):
+        with mock.patch.object(NCP.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout="42\n55\n")
+            vals = NCP.busy_sample("nvidia")
+        self.assertEqual(vals, [42, 55])
+
+    def test_tool_failure_is_none(self):
+        with mock.patch.object(NCP.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=1, stdout="")
+            self.assertIsNone(NCP.busy_sample("amd"))
+
+    def test_unmatched_amd_output_is_none(self):
+        # rocm-smi answered but no use (%) line: None -> the busy-pct arm is missing -> the verdict reads it
+        with mock.patch.object(NCP.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout="some other output\n")
+            self.assertIsNone(NCP.busy_sample("amd"))
 
 
 # ------------------------------------------------------------------------------------------------ the guard
