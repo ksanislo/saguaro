@@ -19,10 +19,6 @@
    "name": "NemoChonk-Nano-95B-A7B",
    "shown": "NemoChonk Nano 95B-A7B",
    "context_max": 1048576,
-   "default": {
-    "_": "TODO (G3): per-host defaults stay markers until the G3 rows exist (the manager fills them - PLAN-nc-n1-7-setup.md)",
-    "pack": null
-   },
    "packs": {
     "mxfp4": {
      "_": "the primary (N1.7: \"ggml-org MXFP4\"): ggml-org's file as published - 53.38 GB, MXFP4 experts (up + down, 47,915,728,896 B) + Q8_0 dense (5,260,836,864 B) + F32/BF16 small parts; the plan's \"(+BF16 parts)\" label matches no published file (ref/gguf-headers-nemochonk.md); the BF16-dense layout is unsloth's UD-Q8_K_XL, carried importable below and offered as the manager directs",
@@ -306,10 +302,6 @@
    "name": "NemoChonk-Flash-422B-A24B",
    "shown": "NemoChonk Flash 422B-A24B",
    "context_max": 1048576,
-   "default": {
-    "_": "TODO (G3): per-host defaults stay markers until the G3 rows exist (the manager fills them - PLAN-nc-n1-7-setup.md)",
-    "pack": null
-   },
    "packs": {
     "mxfp4": {
      "_": "the primary (Q10 revised: \"ggml-org MXFP4 233 GB\"): 233.34 GB over three shards - MXFP4 experts 215,620,780,032 B (the plan's \"215.6 GB\") + Q8_0 dense 17,266,089,984 B (its \"17 GB at Q8_0\")",

@@ -71,14 +71,19 @@ def pack(name: str, pack_name: str) -> dict:
     return p
 
 
-def default_for(name: str) -> dict:
-    """The model's per-host default - a TODO marker until the G3 rows exist (the manager fills the catalog;
-    PLAN-nc-n1-7-setup.md).  The marker carries \"pack\": None; is_default_filled() says when a pack is set."""
-    return model(name)["default"]
+def default_for(host: str, name: str) -> dict:
+    """The host's default pack for `name` - a TODO marker until the G3 rows exist (the manager fills the
+    catalog; PLAN-nc-n1-7-setup.md: \"Per-host defaults stay TODO markers until the G3 rows exist\").  The
+    marker carries \"pack\": None; is_default_filled() says when a pack is set.  A host a decision already
+    names (Paul's ud_iq2_xxs, Q12 revised) carries it in \"named\", which is not the default's fill."""
+    h = hosts(name).get(host)
+    if h is None:
+        raise KeyError(f"no host {host!r} for {name} in {CATALOG.name} (known: " + ", ".join(hosts(name)) + ")")
+    return h["default"]
 
 
-def is_default_filled(name: str) -> bool:
-    return bool(default_for(name).get("pack"))
+def is_default_filled(host: str, name: str) -> bool:
+    return bool(default_for(host, name).get("pack"))
 
 
 def hosts(name: str) -> dict:
@@ -214,7 +219,7 @@ def fit(host: str, name: str) -> dict:
     state = {k: v for k, v in model(name)["state"].items() if not k.startswith("_")}
     return {"host": host, "model": name, "cards": list(h["cards"]), "ram_gb": h["ram_gb"],
             "backend": h["backend"], "arch": h["arch"], "said": h["said"], "named": h.get("named"),
-            "default": default_for(name), "packs": footprint(name), "state": state,
+            "default": default_for(host, name), "packs": footprint(name), "state": state,
             "context_max": model(name)["context_max"], "planner": engine()["planner"]}
 
 
@@ -282,6 +287,7 @@ if __name__ == "__main__":
                 off = pack_files(mname, pname)
                 print(f"{mname}/{pname}: {len(off)} files, {download_gb(mname, pname):.2f} GB; "
                       f"gate holds: {', '.join(unpinned(off)) or 'none'}")
-            print(f"  {mname}: default {default_for(mname).get('pack') or 'TODO (G3)'}; "
-                  f"importable: {len(importable(mname))} published files "
-                  f"(--import-model matches them by size and sha256)")
+            print(f"  {mname}: defaults " + ", ".join(
+                f"{h}={default_for(h, mname).get('pack') or 'TODO (G3)'}" for h in hosts(mname)) +
+                f"; importable: {len(importable(mname))} published files "
+                f"(--import-model matches them by size and sha256)")
