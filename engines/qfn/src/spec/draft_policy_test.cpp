@@ -377,21 +377,21 @@ int main() {
     {
         // basalt's DraftRule controller (NInfer's speculative controller, Apache-2.0): the chain's chance blends the
         // measured survival at that depth with the draft's own probability in log-odds (0.35 / 0.65)
-        const auto near = [](double a, double b) { return std::fabs(a - b) < 2e-3; };
+        const auto close = [](double a, double b) { return std::fabs(a - b) < 2e-3; };
         DraftPolicy p(8);
         p.set_draft_rule(true);
         // no window seen: the Beta(2.4, 1) prior's survival, 2.4/3.4 at every depth, blended with the draft's own p
-        check(near(p.chain_chance(0, 0.2f), 0.35556) && near(p.chain_chance(0, 0.6f), 0.63876) &&
-                  near(p.chain_chance(0, 0.9f), 0.85000),
+        check(close(p.chain_chance(0, 0.2f), 0.35556) && close(p.chain_chance(0, 0.6f), 0.63876) &&
+                  close(p.chain_chance(0, 0.9f), 0.85000),
               "draft rule: no window seen, the prior survival blended with the draft's probability");
         const float pr[2] = {0.6f, 0.6f};
         for (int i = 0; i < 30; ++i) p.observe_probs(pr, 2, 2);   // both drafts hold, every round
-        check(near(p.chain_chance(0, 0.6f), 0.76568) && near(p.chain_chance(2, 0.6f), 0.63876),
+        check(close(p.chain_chance(0, 0.6f), 0.76568) && close(p.chain_chance(2, 0.6f), 0.63876),
               "draft rule: held drafts raise the shallow depths' survival; an unseen depth keeps the prior");
-        check(!near(p.chain_chance(0, 0.6f), p.draft_rate(0.6)),
+        check(!close(p.chain_chance(0, 0.6f), p.draft_rate(0.6)),
               "draft rule: the blend keeps the draft's own probability, draft_rate's measured rate does not");
         p.set_cal_prior(true);
-        check(near(p.chain_chance(0, 0.6f), 0.76568), "draft rule: takes precedence over the calibrated prior");
+        check(close(p.chain_chance(0, 0.6f), 0.76568), "draft rule: takes precedence over the calibrated prior");
         // the blend prices a middling chain more conservatively than the measured rate alone
         DraftPolicy q(8), r(8);
         r.set_draft_rule(true);
