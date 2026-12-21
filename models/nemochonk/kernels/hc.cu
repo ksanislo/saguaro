@@ -13,8 +13,8 @@
 
 #include <cuda_runtime.h>
 
-#include <cstdio>
-#include <cstdlib>
+#include <stdexcept>
+#include <string>
 
 namespace nemochonk::kernels {
 namespace {
@@ -23,19 +23,13 @@ constexpr int kReadThreads = 32;   // one warp per row: wave32 on every target
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 void sync(const char* what, void* stream) {
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-            std::exit(1);
-        }
+        if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
     }
 }
 
