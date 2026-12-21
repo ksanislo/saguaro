@@ -111,13 +111,15 @@ class Workload:
         return out
 
     # ---- one conversation's decode phase
-    def decode_one(self, body, mark):
+    def decode_one(self, body):
         """One conversation's first request: the engine log's read line is the read arm; the decode figure is
-        the completion tokens over the wall time minus the engine's own read.  -> (decode tok/s, read dict)."""
+        the completion tokens over the wall time minus the engine's own read.  -> (decode tok/s, read dict).
+        read_engine_log() already starts at this run's engine_mark, so the log is read whole - slicing it
+        again by the mark would drop a further engine_mark bytes of THIS run's log on a reused --out."""
         t0 = time.monotonic()
         reply = CR.ask(self.port, body, timeout=self.a.timeout)
         elapsed = time.monotonic() - t0
-        log = self.server.read_engine_log()[mark:] if self.server else ""
+        log = self.server.read_engine_log() if self.server else ""
         read = KL.parse_read(log)
         usage = reply.get("usage") or {}
         completion = int(usage.get("completion_tokens") or 0)
@@ -129,9 +131,8 @@ class Workload:
     def decode_phase(self, bodies):
         per_size = {}
         marks = {}
-        for i, b in enumerate(bodies):
-            mark = self.server.engine_mark or 0
-            decode_s, read = self.decode_one(b["body"], mark)
+        for b in bodies:
+            decode_s, read = self.decode_one(b["body"])
             if read:
                 marks.setdefault(b["size"], read["read_tok_s"])
             per_size.setdefault(b["size"], []).append(decode_s)
@@ -151,7 +152,6 @@ class Workload:
         for t in threads:
             t.start()
         time.sleep(2.0)                      # let the decoders settle into their requests
-        mark = self.server.engine_mark or 0
         t0 = time.monotonic()
         try:
             CR.ask(self.port, read_body, timeout=self.a.timeout)
@@ -160,7 +160,7 @@ class Workload:
         elapsed = time.monotonic() - t0
         for t in threads:
             t.join(timeout=max(1.0, self.a.decode_secs - elapsed))
-        log = self.server.read_engine_log()[mark:]
+        log = self.server.read_engine_log()   # whole, from this run's mark - no second slice (see decode_one)
         read = KL.parse_read(log)
         if read:
             self.emit(f"read-{read['tokens'] // 1000}k", read["read_tok_s"], "tok/s")
