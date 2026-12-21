@@ -241,7 +241,7 @@ class Tokenizer:
         if pre not in ("qwen35", "qwen4", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2",
                        "ernie5", "tekken") + O200K:
             raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, qwen4, glm4, glm5, deepseek3, "
-                             "minimax, hy_v4, ernie5, tekken, gpt-4o, inkling, inkling2" % pre)
+                             "minimax, hy_v4, bailingmoe2, ernie5, tekken, gpt-4o, inkling, inkling2" % pre)
         # glm4/glm5 set ignore_merges: an exact vocab hit emits the whole pre-token piece.  `gpt-4o` (Inkling 2's: its
         # tokenizer.json's one Split with GPT-4o's o200k regex - MINIMAX_PATTERN - and no normalizer, its BPE with
         # ignore_merges; also named "inkling": O200K) the same
@@ -591,6 +591,8 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
         "ignore_merges": tk.ignore_merges,
         "pre_pattern": MINIMAX_PATTERN if tk.pre in ("minimax",) + O200K else pre_pattern(tk.pre),
         "pre_pattern_source": ("GPT-4o's o200k Split, as the model's tokenizer.json gives it" if tk.pre in O200K else
+                               "the fixture's transcription of the GPT-4 family's Split, until the release's "
+                               "tokenizer.json lands" if tk.pre == "tekken" else
                                "llama.cpp PR 33626 src/llama-vocab.cpp (qwen4: LLAMA_VOCAB_PRE_TYPE_QWEN35 + "
                                "ignore_merges)" if tk.pre in QWEN4_PRE else
                                ".ref/llama.cpp src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4; "
