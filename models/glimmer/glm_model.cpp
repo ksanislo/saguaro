@@ -464,11 +464,12 @@ struct GlimmerModel::Impl {
         g.eps = (float) d.norm_eps;
         g.vocab = V;
         g.causal = d.causal;
-        // the block's mask token: the target's tokenizer key when the pack carries it, else the last id
-        // (the tiny fixture's choice - the goldens record 255; the real pack's <mask> is 201818, so a
-        // real pack without the key is named in the report's owed checks)
+        // the block's mask token: the tokenizer key when a file carries it - the drafter's GGUF first (the
+        // real pack's: mask_token_id 201818 is in dflash-*.gguf, not the trunk's), then the trunk's - else
+        // the last id (the tiny fixture's choice - the goldens record 255)
         g.mask_token = V - 1;
-        if (const auto* mv = pack.model.file->get("tokenizer.ggml.mask_token_id")) g.mask_token = (int64_t) mv->u;
+        if (const auto* mv = f.file->get("tokenizer.ggml.mask_token_id")) g.mask_token = (int64_t) mv->u;
+        else if (const auto* tv = pack.model.file->get("tokenizer.ggml.mask_token_id")) g.mask_token = (int64_t) tv->u;
         if (d.embd != E) throw std::runtime_error("the drafter's hidden differs from the trunk's");
 
         gk::DFlash2Weights w;
