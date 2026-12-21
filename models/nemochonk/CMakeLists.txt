@@ -79,7 +79,36 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   endif()
 endif()
 
+# N1.6: the family's vision tower - the Pixtral encoder and its preprocessing, read from the published mmproj GGUF.
+# vision/vit_shared.hpp is the file the two parallel vision jobs (this one and gl1-5-vision) share: the ViT ops that
+# are literally the same operation in both towers, kept in one file so the integration can join them (REPORT names
+# each item).  vision/pixtral.hpp is the tower's API and geometry, vision/mmproj.hpp reads the file (maya_artifact's
+# GGUF reader), vision/img1.hpp reads the picture blob (serve/img1.py's ABI), vision/model_handoff.hpp is the stub
+# seam N1.1's Model meets the tower at.  pixtral.cpp is the host backend - the reference, and what the CPU tests run;
+# pixtral.cu is the CUDA / HIP single source carrying the same graph over the device (the family's rule: one source,
+# one op order, the pointer space following the backend).
+add_library(nemochonk_vision STATIC vision/pixtral.cpp)
+target_include_directories(nemochonk_vision PUBLIC ${PROJECT_SOURCE_DIR}/models)
+target_link_libraries(nemochonk_vision PUBLIC maya_artifact maya_warnings)
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  target_sources(nemochonk_vision PRIVATE vision/pixtral.cu)
+  target_include_directories(nemochonk_vision PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(nemochonk_vision PRIVATE ${_maya_gpu_runtime_target})
+  if(MAYA_ENABLE_HIP)   # (the root's HIP GLOB covers src/ bench/ tests/ only)
+    set_source_files_properties(vision/pixtral.cu PROPERTIES LANGUAGE HIP)
+    target_link_libraries(nemochonk_vision PRIVATE maya_hip_runtime)
+  endif()
+endif()
+
 if(MAYA_BUILD_TESTS)
+  # N1.6: the vision tower's CPU test - a synthetic tower, no fixtures, no device: the whole graph against an
+  # independent transcription of it, the preprocessing against its own definition, IMG1 against the blob
+  # serve/img1.py writes, and the refusals (geometry, weights shapes, sides).
+  add_executable(nemochonk_vision_test tests/vision_test.cpp)
+  target_link_libraries(nemochonk_vision_test PRIVATE nemochonk_vision)
+  add_test(NAME nemochonk_vision_test COMMAND nemochonk_vision_test)
+  set_tests_properties(nemochonk_vision_test PROPERTIES LABELS nemochonk)
+
   # N0.3's kernel tests: the synthetic ones (rollback by update count, the rows dimension, the element
   # ops) need no fixtures; the golden-parity ones read the tiny goldens like nemochonk_ref_test does.
   add_executable(nemochonk_gdp_test tests/gdp_test.cpp)
