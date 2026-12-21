@@ -158,7 +158,9 @@ struct PartRegion {
 // (bytes_per_cell 0: one region of >= fixed_bytes, in `vram` - or `host` for a host-only part) or per cell
 // (fixed_bytes 0): positions [0, split) live in `host` (the host tier; caps.kv_host_tier), positions
 // [split, split + vram.cells) in `vram`. The layout inside a region is the family's (its spec header names
-// it); the runtime only ever moves whole regions or their bytes.
+// it), with ONE rule the runtime relies on: a per-cell region is position-major - position p's bytes_per_cell
+// bytes at (p - the region's first position) * bytes_per_cell - so the runtime grows a region and parks or
+// saves it by its [0, used) prefix (runtime/conv's Store). A fixed part is moved whole.
 struct PartView {
     PartRegion vram;
     PartRegion host;
@@ -177,6 +179,9 @@ struct ResidencyView {};
 // row's FIRST token in this call: a prefill chunk's tokens sit at pos .. pos + n - 1, a decode row's
 // cells at pos .. pos + width - 1 (cell 0 the last sampled token, cells 1.. the drafts). The model keeps
 // no depth of its own: everything at or past `pos` in the row's state is the call's to overwrite.
+// A family whose state is recurrent may refuse a `pos` it cannot serve (NemoChonk: only 0, the state's
+// length, or a position inside its last decode window); the host (runtime/sched) only ever sends those:
+// 0, the conversation's history length, or its reply-start checkpoint (the fixed parts restored first).
 struct SeqView {
     uint64_t conv = 0;
     int64_t pos = 0;
