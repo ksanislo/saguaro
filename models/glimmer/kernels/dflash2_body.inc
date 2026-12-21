@@ -91,12 +91,22 @@ GL_DEVICE void rope_table_row(int32_t pos, float theta, int64_t rope_dim, float*
 // elements d and d + rope_dim / 2 by the row's entry for pair d.  (The trunk's rope is the consecutive-
 // pair NORMAL type - llama_model_rope_type lists MUSE_GLIMMER there and DFLASH under NEOX - so the two
 // models' rotations differ and each follows its own.)
+// The products are rounded on their own before the add (nvcc / hipcc contract a * b - c * d into an FMA
+// by default; the CPU backend builds with -ffp-contract=off), so both backends land the same bits.
+GL_DEVICE float rope_mul(float a, float b) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return __fmul_rn(a, b);
+#else
+    return a * b;
+#endif
+}
+
 GL_DEVICE float rope_elem(int64_t d, const float* y, const float* table, int64_t rope_dim) {
     const int64_t half = rope_dim / 2;
     const int64_t i = d < half ? d : d - half;
     const float c = table[i], s = table[half + i];
     const float v0 = y[i], v1 = y[i + half];
-    return (d < half) ? v0 * c - v1 * s : v0 * s + v1 * c;
+    return (d < half) ? rope_mul(v0, c) - rope_mul(v1, s) : rope_mul(v0, s) + rope_mul(v1, c);
 }
 
 // ---- one (row, head) RMS norm + rope (GL0.4's rms order over the head, then rope_elem).  `y` is
