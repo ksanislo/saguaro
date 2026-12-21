@@ -19,9 +19,9 @@ import pathlib
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))   # tools/: not tools/glimmer, whose gguf.py would shadow gguf-py
 
-import card_batch as CB  # noqa: E402
+from glimmer import card_batch as CB  # noqa: E402
 
 HOST = "paul"
 
