@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import qfn_engine as QE  # noqa: E402  (the module the pump reads `time` from - step() scopes it)
+from serve import engine_client as EC  # noqa: E402  (heartbeat_due's clock since p5-engine-client: scoped too)
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, RequestStat, Service, _qfn_engine_class  # noqa: E402
 
@@ -106,7 +107,7 @@ class ReadingEngine:
 
     def step(self, it, slot=7):
         self.active = slot                               # (which admission this step belongs to)
-        with unittest.mock.patch.object(QE, "time", self.beat):
+        with unittest.mock.patch.object(QE, "time", self.beat), unittest.mock.patch.object(EC, "time", self.beat):
             # (the pump's own clock only, only while it runs this step: its empty-queue poll and its
             #  10 s keep-alive beat are real-time waits between engine lines - hand-fed lines answer them)
             try:
