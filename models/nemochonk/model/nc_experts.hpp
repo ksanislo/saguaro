@@ -44,6 +44,7 @@ public:
         uint64_t off_up = 0, off_down = 0;   // the tensors' byte offsets in the pack
         const uint8_t* map_up = nullptr;     // the mapped tensors (the file tier's source when no fd)
         const uint8_t* map_down = nullptr;
+        bool cache = true;   // false: never in VRAM (the card has no rows for the type) - the lane only
     };
 
     NcExperts();

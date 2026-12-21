@@ -254,6 +254,7 @@ void moe_run(MoeLayer& L, const float* x, const float* routed, size_t T, float* 
 size_t moe_device_bytes(const MoeLayer& L) { return L.P.total; }
 
 const moe::Layer& moe_layer(const MoeLayer& L) { return L.L; }
+bool moe_experts_on_card_ok(uint32_t t_up, uint32_t t_down) { return moe::moe_gpu_expert_types(t_up, t_down); }
 
 void moe_front(MoeLayer& L, const float* routed, size_t T, int32_t* ids_h, float* latent_h) {
     if (T > L.max_T) throw std::runtime_error("nemochonk model: an MoE step past its planned rows");

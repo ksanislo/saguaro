@@ -147,6 +147,7 @@ void moe_run(MoeLayer& L, const float* x, const float* routed, size_t T, float* 
 size_t moe_device_bytes(const MoeLayer&) { return 0; }
 
 const moe::Layer& moe_layer(const MoeLayer& L) { return L.L; }
+bool moe_experts_on_card_ok(uint32_t, uint32_t) { return true; }
 
 // moe_forward's lines, split at the experts (the same operations in the same order: the bits are its bits)
 void moe_front(MoeLayer& M, const float* routed, size_t T, int32_t* ids_h, float* latent_h) {

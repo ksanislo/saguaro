@@ -90,5 +90,7 @@ void moe_put_slots(MoeLayer& L, size_t T, const float* slots_h);
 void moe_experts(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab);
 void moe_back(MoeLayer& L, const float* x, size_t T, float* y);
 const moe::Layer& moe_layer(const MoeLayer& L);
+// the backend's card computes these expert types (the CPU build: all; a card build: not F32 / BF16)
+bool moe_experts_on_card_ok(uint32_t t_up, uint32_t t_down);
 
 }  // namespace nemochonk::model::ops

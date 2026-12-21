@@ -746,21 +746,6 @@ void moe_gpu_front(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     if (!type_supported(L.t_gate) || !type_supported(L.t_lat_down) || !type_supported(L.t_lat_up) ||
         !type_supported(L.t_sh_up) || !type_supported(L.t_sh_down))
         throw std::runtime_error("nemochonk moe: unsupported dense weight type");
-    const bool up_ok = L.t_up == kTypeMXFP4 || L.t_up == kTypeIQ3_S || L.t_up == kTypeQ8_0 || L.t_up == kTypeQ2_K ||
-                       L.t_up == kTypeIQ2_XXS || L.t_up == kTypeIQ2_XS || L.t_up == kTypeIQ3_XXS ||
-                       L.t_up == kTypeIQ1_S || L.t_up == kTypeIQ2_S || L.t_up == kTypeQ4_K ||
-                       L.t_up == kTypeQ5_K || L.t_up == kTypeQ6_K;
-    const bool down_ok =
-        L.t_down == kTypeMXFP4 || L.t_down == kTypeIQ3_S || L.t_down == kTypeQ8_0 || L.t_down == kTypeQ2_K ||
-        L.t_down == kTypeIQ2_XXS || L.t_down == kTypeIQ2_XS || L.t_down == kTypeIQ3_XXS ||
-        L.t_down == kTypeIQ1_S || L.t_down == kTypeIQ2_S || L.t_down == kTypeQ4_K || L.t_down == kTypeQ5_K ||
-        L.t_down == kTypeQ6_K;
-    if (!up_ok || !down_ok)
-        throw std::runtime_error("nemochonk moe: F32 / BF16 experts are the CPU core's (no published file)");
-    if ((act_q8_K_d(L.t_up) && lat % 256) || (act_q8_K_d(L.t_down) && fexp % 256))
-        throw std::runtime_error("nemochonk moe: the Q8_K types (Q2_K / IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / "
-                                 "IQ2_S / IQ1_S) need their contraction a multiple of 256");
-
     // 1. the router's logits: gate_inp (F32 / F16 / BF16 / Q8_0) on the shortcut read
     launch_dense(L.t_gate, 0, {B.gate, row_bytes(L.t_gate, dim), (int)dim, (int)ne, B.routed_in, B.logits, nullptr,
                                0.0f},
@@ -786,6 +771,21 @@ void moe_gpu_experts(const Buffers& B, const Layer& L, size_t T, cudaStream_t s,
                      const uint8_t* const* down_tab) {
     (void) T;
     const size_t ne = L.p.experts, k = L.p.top_k, lat = L.p.latent, fexp = L.p.ffn;
+    const bool up_ok = L.t_up == kTypeMXFP4 || L.t_up == kTypeIQ3_S || L.t_up == kTypeQ8_0 || L.t_up == kTypeQ2_K ||
+                       L.t_up == kTypeIQ2_XXS || L.t_up == kTypeIQ2_XS || L.t_up == kTypeIQ3_XXS ||
+                       L.t_up == kTypeIQ1_S || L.t_up == kTypeIQ2_S || L.t_up == kTypeQ4_K ||
+                       L.t_up == kTypeQ5_K || L.t_up == kTypeQ6_K;
+    const bool down_ok =
+        L.t_down == kTypeMXFP4 || L.t_down == kTypeIQ3_S || L.t_down == kTypeQ8_0 || L.t_down == kTypeQ2_K ||
+        L.t_down == kTypeIQ2_XXS || L.t_down == kTypeIQ2_XS || L.t_down == kTypeIQ3_XXS ||
+        L.t_down == kTypeIQ1_S || L.t_down == kTypeIQ2_S || L.t_down == kTypeQ4_K || L.t_down == kTypeQ5_K ||
+        L.t_down == kTypeQ6_K;
+    if (!up_ok || !down_ok)
+        throw std::runtime_error("nemochonk moe: F32 / BF16 experts are the CPU core's (no published file)");
+    if ((act_q8_K_d(L.t_up) && lat % 256) || (act_q8_K_d(L.t_down) && fexp % 256))
+        throw std::runtime_error("nemochonk moe: the Q8_K types (Q2_K / IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / "
+                                 "IQ2_S / IQ1_S) need their contraction a multiple of 256");
+
     // 5. the grouped experts
     const ExpertArgs ea{B.up, B.down, (size_t)fexp * row_bytes(L.t_up, lat), (size_t)lat * row_bytes(L.t_down, fexp),
                         B.latent, B.counts, B.offsets, B.items_t, B.items_j, B.a, B.slots, (int)lat, (int)fexp,
@@ -830,6 +830,15 @@ void moe_gpu_back(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
         throw std::runtime_error(std::string("nemochonk moe launch: ") + cudaGetErrorString(err));
+}
+
+bool moe_gpu_expert_types(uint32_t t_up, uint32_t t_down) {
+    auto ok = [](uint32_t t) {
+        return t == kTypeMXFP4 || t == kTypeIQ3_S || t == kTypeQ8_0 || t == kTypeQ2_K || t == kTypeIQ2_XXS ||
+               t == kTypeIQ2_XS || t == kTypeIQ3_XXS || t == kTypeIQ1_S || t == kTypeIQ2_S || t == kTypeQ4_K ||
+               t == kTypeQ5_K || t == kTypeQ6_K;
+    };
+    return ok(t_up) && ok(t_down);
 }
 
 void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {

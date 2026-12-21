@@ -162,13 +162,17 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
         P->dev = d;
         int64_t total = 0;
         for (const Layer& L : L_)
-            if (L.dev == d) {
+            if (L.dev == d && L.cache) {
                 P->slot_bytes = std::max(P->slot_bytes, L.up_e + L.down_e);
                 total += (int64_t) L.n;
             }
         P->slot_bytes = (P->slot_bytes + 255) & ~(size_t) 255;
         const int64_t cap = o.vram_experts < 0 ? total : std::min<int64_t>(o.vram_experts, total);
         if (cap < total) all_resident_ = false;
+        if (P->slot_bytes == 0) {   // only lane layers on this card
+            pools_.push_back(std::move(P));
+            continue;
+        }
         dev::OnDevice on(d);
         for (int64_t s = 0; s < cap; s += kChunk) P->chunks.emplace_back(P->slot_bytes * (size_t) kChunk);
         P->owner.assign(P->chunks.size() * kChunk, {-1, -1});
@@ -192,7 +196,7 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
     for (auto& P : pools_) {
         std::vector<C> v;
         for (size_t li = 0; li < nl; ++li)
-            if (L_[li].dev == P->dev)
+            if (L_[li].dev == P->dev && L_[li].cache)
                 for (size_t e = 0; e < L_[li].n; ++e) v.push_back({use_[li][e], (int) e, (int) li});
         order(v);
         for (const C& c : v) {
@@ -265,7 +269,7 @@ int NcExperts::refill() {
         };
         std::vector<C> miss, res;
         for (size_t li = 0; li < L_.size(); ++li) {
-            if (L_[li].dev != P->dev) continue;
+            if (L_[li].dev != P->dev || !L_[li].cache) continue;
             for (size_t e = 0; e < L_[li].n; ++e) {
                 const double h = use_[li][e];
                 if (slot_of_[li][e] >= 0) res.push_back({h, (int) li, (int) e});

@@ -26,5 +26,7 @@ void moe_gpu_front(const Buffers& B, const Layer& L, size_t T, cudaStream_t s);
 void moe_gpu_experts(const Buffers& B, const Layer& L, size_t T, cudaStream_t s, const uint8_t* const* up_tab,
                      const uint8_t* const* down_tab);
 void moe_gpu_back(const Buffers& B, const Layer& L, size_t T, cudaStream_t s);
+// the expert types moe_gpu_experts runs (F32 / BF16 experts are the CPU core's: the Model runs them on the lane)
+bool moe_gpu_expert_types(uint32_t t_up, uint32_t t_down);
 
 }  // namespace nemochonk::moe

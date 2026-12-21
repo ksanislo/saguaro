@@ -253,6 +253,9 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(nemochonk_place_test PRIVATE nemochonk_ref maya_artifact maya_exec_comm maya_warnings)
     target_include_directories(nemochonk_place_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                                             ${PROJECT_SOURCE_DIR}/third_party/ggml)
+    # G1's bisection: a read's seams against the golden's (a debugging entry, run by hand on a card)
+    add_executable(nemochonk_model_seams tests/model_seams.cpp)
+    target_link_libraries(nemochonk_model_seams PRIVATE nemochonk_model nemochonk_ref)
     add_test(NAME nemochonk_place_test COMMAND nemochonk_place_test)
     set_tests_properties(nemochonk_place_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
     # N1.2-N1.4: the Model on gpu::fake's cards - the host kernels over the fake's device memory (host memory

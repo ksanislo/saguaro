@@ -57,6 +57,14 @@ struct NcModel::Weights {
     std::deque<dev::Buf> bufs;             // the backend's copies
 };
 
+struct NcModel::MoeJob {
+    std::vector<int32_t> ids;
+    std::vector<float> latent, slots;
+    std::thread lane;
+    std::exception_ptr err;
+    bool any_lane = false;
+};
+
 namespace {
 
 int64_t numel(const maya::TensorInfo& t) { return (int64_t) t.elements(); }
@@ -389,7 +397,11 @@ sm::Status NcModel::bind(const BindInput& in) {
             raw2("ffn_down_exps.weight", Lm.t_down, Lm.down);
             Lm.bias = hostvec(p + "exp_probs_b.bias");
             Lm.routed_norm = hostvec(p + "ffn_routed_norm.weight");
-            const bool res = opt_.residency && !b.mtp;   // the MTP block keeps its experts on its card
+            // the MTP block keeps its experts on its card; experts the card has no rows for (the f32 fixture's
+            // F32 experts on a card build) run on the lane from the RAM tier
+            const bool card_ok = ops::moe_experts_on_card_ok(Lm.t_up, Lm.t_down);
+            const bool res = (opt_.residency && !b.mtp) || !card_ok;
+            if (res && !experts_) experts_ = std::make_unique<NcExperts>();
             B.moe = ops::moe_make(Lm, max_T, !res);
             stages_[(size_t) up_stage].weights += ops::moe_device_bytes(*B.moe);
             if (res) {
@@ -407,6 +419,7 @@ sm::Status NcModel::bind(const BindInput& in) {
                 el.off_down = file.data_start() + td.offset;
                 el.map_up = Lm.up;
                 el.map_down = Lm.down;
+                el.cache = card_ok;
                 B.expert_li = experts_->add_layer(el);
             }
         }
@@ -582,7 +595,8 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
     float* o = f(G_O, (size_t) T * hv);
     const bool chunk_shape = d == k::kGdpChunkD && v == k::kGdpChunkV && r == k::kGdpChunkR;
     if (!window && R == 1 && T > 1 && opt_.gdp_chunk && chunk_shape) {
-        k::gdp_chunk_prefill(bstate, q, kk, vv, gg, beta, o, s, 1, T, k::gdp_chunk_path(), nullptr);
+        k::gdp_chunk_prefill(bstate, q, kk, vv, gg, beta, o, s, 1, T,
+                             opt_.gdp_tier >= 0 ? (k::GdpChunkTier) opt_.gdp_tier : k::gdp_chunk_path(), nullptr);
     } else {
         for (int j = 0; j < w; ++j) {
             const size_t b0 = (size_t) j * R;
@@ -618,7 +632,7 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
 // --------------------------------------------------------------------------------------------- the DSA layer
 // rows[i] covers tokens [off, off + n) of cur at store cells [pos, pos + n) of attention slot a.
 void NcModel::attn_layer(int blk, int a, const float* cur, float* y, const std::vector<Row>& rows, int T,
-                         bool) {
+                         bool mtp_cells) {
     const Weights::Blk& B = w_->blk[(size_t) blk];
     const int nh = geo_.nh, hd = geo_.hd, ih = geo_.ih, idim = geo_.idim, topk = geo_.topk;
     const int64_t E = geo_.E;
@@ -686,6 +700,16 @@ void NcModel::attn_layer(int blk, int a, const float* cur, float* y, const std::
                 ops::index_scores_i8(iqr, iwr, static_cast<const std::int8_t*>(st.keys), st.scales, n0 + t0, tt, nc,
                                      ih, idim, score);
             ops::index_picks(score, nc, n0 + t0, tt, topk, picks + (size_t) (off + t0) * topk, margin + off + t0);
+            if (tap_ && rows.size() == 1 && n0 == 0 && t0 == 0 && tt == n)
+                tap_((mtp_cells ? "mtp.indexer_score-" : "indexer_score-") + std::to_string(blk), score, (size_t) tt * nc);
+        }
+        if (tap_ && rows.size() == 1 && n0 == 0) {   // the picks as floats (the goldens' indexer_top_k seam)
+            std::vector<int> ph((size_t) n * topk);
+            dev::d2h(ph.data(), picks + (size_t) off * topk, ph.size() * sizeof(int));
+            std::vector<float> pf(ph.begin(), ph.end());
+            dev::Buf b(pf.size() * 4);
+            dev::h2d(b.get(), pf.data(), pf.size() * 4);
+            tap_((mtp_cells ? "mtp.indexer_top_k-" : "indexer_top_k-") + std::to_string(blk), b.as<float>(), pf.size());
         }
         if (L.f32_kv)
             ops::attn_f32(q + (size_t) off * nh * hd, static_cast<const float*>(st.kv),
@@ -784,7 +808,13 @@ void NcModel::mtp_block(const float* emb, const float* hin, const std::vector<Ro
         ops::rms_norm_rows(x, B.pre_exp_norm, rout, M, E, eps);
         routed = rout;
     }
-    ops::moe_run(*B.moe, cur2, routed, (size_t) M, mo);
+    if (B.expert_li >= 0) {   // the lane's experts (the card has no rows for the type)
+        MoeJob job;
+        moe_start(B.index, routed, M, job);
+        moe_finish(B.index, cur2, M, mo, job);
+    } else {
+        ops::moe_run(*B.moe, cur2, routed, (size_t) M, mo);
+    }
     ops::add(yv, res, mo, M * E);
     ops::rms_norm_rows(yv, B.shn, mh, M, E, eps);
 }
@@ -856,13 +886,6 @@ void NcModel::mtp_entries(std::vector<Row>& rows, const int32_t* tokens, const f
 // shortcut, which the block computes first): the front, then the lane - the picks the card's cache does not
 // hold, from the RAM tier or the file tier - on a thread beside the mixer.  moe_finish: the lane joined, its
 // slots in, the card's experts from the tables, the back.  The slot order and the sums are moe_run's.
-struct NcModel::MoeJob {
-    std::vector<int32_t> ids;
-    std::vector<float> latent, slots;
-    std::thread lane;
-    std::exception_ptr err;
-    bool any_lane = false;
-};
 
 namespace {
 bool lane_rows(uint32_t t) { return t == moe::kTypeMXFP4 || moe::act_q8_K(t); }
@@ -898,6 +921,12 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     j.latent.resize((size_t) T * lat);
     j.slots.assign((size_t) T * k * lat, 0.0f);
     ops::moe_front(*B.moe, sh, (size_t) T, j.ids.data(), j.latent.data());
+    if (tap_) {   // the picks as floats (the goldens' ffn_moe_topk seam)
+        std::vector<float> pf(j.ids.begin(), j.ids.end());
+        dev::Buf b(pf.size() * 4);
+        dev::h2d(b.get(), pf.data(), pf.size() * 4);
+        tap_((B.mtp ? "mtp.ffn_moe_topk-" : "ffn_moe_topk-") + std::to_string(blk), b.as<float>(), pf.size());
+    }
     const int li = B.expert_li;
     experts_->note_use(li, j.ids.data(), j.ids.size());
     j.any_lane = false;
@@ -926,7 +955,8 @@ void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) 
     if (j.lane.joinable()) j.lane.join();
     if (j.err) std::rethrow_exception(j.err);
     if (j.any_lane) ops::moe_put_slots(*B.moe, (size_t) T, j.slots.data());
-    ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(B.expert_li), experts_->down_tab(B.expert_li));
+    if (experts_->layer(B.expert_li).cache)   // a lane-only layer (no card rows for its type) has none here
+        ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(B.expert_li), experts_->down_tab(B.expert_li));
     ops::moe_back(*B.moe, fin, (size_t) T, y);
 }
 

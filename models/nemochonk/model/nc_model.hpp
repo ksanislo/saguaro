@@ -61,6 +61,10 @@ struct NcOptions {
     int max_width = 1 + 3;     // 1 + the MTP depth
     int mqa_splits = 4;        // the decode attention's split-K
     int score_budget = 1 << 22;   // indexer score floats a tile (the long read's scores are walked in tiles)
+    // the chunked scan's tier (kernels::GdpChunkTier): Fma by default - the tensor-core tiers (Wmma, Sm75) miss the
+    // token-step recurrence on a T4 past the first 16-token chunk (G1, 12-20: Sm75 rel 0.33, Wmma 2.4e-3, Fma 1.4e-5)
+    // until their own card parity passes; -1: the card's best (gdp_chunk_path)
+    int gdp_tier = 0;
     bool gdp_chunk = true;     // a read's GDP recurrence through the chunked WY scan (kernels/gdp_chunk), else token steps
     bool windows = true;       // steps wider than one token keep the verify window (gdp_window.* parts)
     int64_t max_context = 0;   // the context the indexer's score tile is planned for (0: cfg.max_context, else trained)

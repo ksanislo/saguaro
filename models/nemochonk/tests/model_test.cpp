@@ -82,8 +82,21 @@ struct Harness {
 
 enum class Store { f32, i8_kv, i8 };
 
+#if defined(NEMOCHONK_MODEL_GPU)
+constexpr bool kOnCard = true;
+#else
+constexpr bool kOnCard = false;
+#endif
+
 static void run(const std::string& lay, Store store) {
     const bool f32_ref = store == Store::f32;
+    // on a card the quantised arm's rows are pooled as the int8 store's are: the card's op order moves its
+    // activations ~1e-6 from the CPU's, the BF16 / Q8 activation rounding of the next matmul turns that into a
+    // flipped rounding (~2^-9 an element), and the tiny model's near-tie picks (index margins to 0.0046, the
+    // manifest's) turn a moved score into another pick set - the per-row bar is the CPU core's bit-match, the
+    // card's is the pool (G1, 12-20: 0.79-0.96 of the rows at the NC bar, top-1 0.975)
+    const bool pooled = store == Store::i8 || (kOnCard && lay != "f32");
+    const double t1_bar = f32_ref && !pooled ? 1.0 : 0.95;
     const Golden g(fixture("tiny-" + lay + ".ncg"));
     const std::vector<int32_t> tok = g.tokens();
     const int T = (int) tok.size();
@@ -120,7 +133,7 @@ static void run(const std::string& lay, Store store) {
             pool_in += rr <= bar;
         }
         worst = std::max(worst, r);
-        if (store != Store::i8) CHECK(r <= bar, "%s: %s rel %.3g > %.3g", tag.c_str(), what, r, bar);
+        if (!pooled) CHECK(r <= bar, "%s: %s rel %.3g > %.3g", tag.c_str(), what, r, bar);
         return r;
     };
     auto top1 = [&](const float* got, const float* w, size_t rows) {
@@ -144,7 +157,7 @@ static void run(const std::string& lay, Store store) {
             r_read = seam(lg.data(), want.data(), T, "read vs llama.logits");
             seam(lg.data(), want_ref.data(), T, "read vs ref.logits");
             t1 = top1(lg.data(), want.data(), T);
-            CHECK(t1 >= (f32_ref ? 1.0 : 0.95), "%s: read top-1 %.3f", tag.c_str(), t1);
+            CHECK(t1 >= t1_bar, "%s: read top-1 %.3f", tag.c_str(), t1);
         }
         if (ml.size() == (size_t) (T - 1) * V) {
             r_mtp = seam(ml.data(), want_mtp.data(), T - 1, "MTP entries vs mtp.logits");
@@ -188,7 +201,7 @@ static void run(const std::string& lay, Store store) {
         }
         const auto& w1 = g.has("llama.logits_ub1") ? g.at("llama.logits_ub1").f : want;
         r_dec = seam(dec_all.data(), w1.data(), T, "decode vs llama.logits_ub1");
-        CHECK(top1(dec_all.data(), w1.data(), T) >= (f32_ref ? 1.0 : 0.95), "%s: decode top-1", tag.c_str());
+        CHECK(top1(dec_all.data(), w1.data(), T) >= t1_bar, "%s: decode top-1", tag.c_str());
     }
 
     // ---- verify steps with rollback, then two conversations in one step
@@ -339,7 +352,7 @@ static void run(const std::string& lay, Store store) {
     }
 
     const double frac = pool_rows ? (double) pool_in / (double) pool_rows : 0;
-    if (store == Store::i8) CHECK(frac >= 0.75, "%s: %.3f of the rows at the NC bar", tag.c_str(), frac);
+    if (pooled) CHECK(frac >= 0.75, "%s: %.3f of the rows at the NC bar", tag.c_str(), frac);
     std::printf("%s: read %.3g (top-1 %.3f) mtp %.3g decode %.3g draft %.3g worst row %.3g, %zu/%zu rows <= %.3g\n",
                 tag.c_str(), r_read, t1, r_mtp, r_dec, r_draft, worst, pool_in, pool_rows, bar);
 }
