@@ -93,16 +93,29 @@ THE HEADER with a fixed fallback (the real column order is not verifiable on thi
 nvidia-smi - and --busy-cmd names mortar's own utilisation read).  Modes: --plan (the step table +
 the host's shape), the real run (--url; the manager's), --steps-json (judge a recorded run).
 
-**The "as NemoChonk's nc-n1-8-harness" note.**  That job does not exist yet: the branch
-saguaro/q1-nc-n1-8-harness is at c6823bbd2 (the int-nc0 tip - no harness work committed on it, and
-no nc-n1-8 commit anywhere in the history; verified by log and ls-tree).  The job therefore follows
-the N1.8 row of PLAN-nemochonk.md (in git history at c793fe522: "Card harness rows: G2 KL vs the
-CPU reference, G3 PERF-3 row per candidate layout (picks the defaults), G4 1M smoke + pictures +
-drafting, GM; the load-based parity test script | our harness") and the tree's own harness
+**The "as NemoChonk's nc-n1-8-harness" note.**  Corrected by the fix run (REVIEW-RESULT.md's F2):
+the sibling job EXISTS.  This paragraph originally claimed the branch saguaro/q1-nc-n1-8-harness
+was at c6823bbd2 (the int-nc0 tip) with no nc-n1-8 commit anywhere in the history; that was true
+only before the harness landed on it and was never re-verified - the review caught it false at
+HEAD.  At the correction the branch carries the nc-n1-8 harness: six step commits under
+tools/nemochonk/ (563ece89b nc_cards.py's entry, c7531868c nc_g2.py, 2cc90dfef nc_g3.py, 8297527fb
+nc_g4.py, 18e18cad1 nc_parity.py, 4e6487e29 the tests + two fixes) plus its report (fab729be8,
+REPORT-nc-n1-8-harness.md at the root).  The branch's own review (d0d7b95f9) came back FIX-FIRST
+(its F1: the final KL verdict ignored --bar-ratio; its F2: a --g3-layouts-only run fell through to
+another family's config), and all seven of its findings are since fixed on that branch (45cbb00a8,
+c291372ca, 5a0a98eb2, 1e3ee17ab, dc5271feb, 166f241af, 2a25a9c90), with its FIX-REPORT at the tip
+(7628c8012 - the branch is live and moved twice during this correction's own verification, so the
+hashes pin the state as of this commit).  The job followed the N1.8 row of PLAN-nemochonk.md (in
+git history at c793fe522: "Card harness rows: G2 KL vs the CPU reference, G3 PERF-3 row per
+candidate layout (picks the defaults), G4 1M smoke + pictures + drafting, GM; the load-based parity
+test script | our harness" - the quoted row itself verified accurate) and the tree's own harness
 infrastructure (the GL0.9 card_batch pattern, tools/gate's g2/g3/g4 rules, tools/card_tests'
-cardrun shape).  When nc-n1-8-harness lands, the two families' rows should share the machinery -
-card_rows.py's shape (rows + fake backend + result table + the gates' own bars) is the pattern to
-carry over.
+cardrun shape).  Integration: the two families' harnesses now exist side by side and should share
+machinery, but which shape is the pattern - card_rows.py's rows + fake backend + result table, or
+nc_cards.py's release_gate-protocol entry over p3_exit's timing guard - is an integration decision
+to make by reading both (the sibling's shape carries its own review's verdicts, folded in; its
+parity harness's read-line attribution, pick_read, is the same rule this branch's F1 fix mirrors in
+load_parity.py's pick_read_line), not a carry-over to take on trust.
 
 ## 2. Files
 
