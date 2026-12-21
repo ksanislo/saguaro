@@ -56,12 +56,14 @@ class Prices(unittest.TestCase):
                           ("hy4-flash", "Tencent"), ("Hy4-Flash", "Tencent"), ("tencent/Hy4-flash", "Tencent"),
                           ("hy4_flash", "Tencent"), ("Hy4-Flash-Maya-GGUF", "Tencent"),
                           ("Qwen3.8-Flash-Next-UD-Q4_K_XL", "Qwen"),          # (every quant: the family's API)
-                          ("Inkling-2-Mini-UD-Q4_K_XL", "Thinking Machines")):
+                          ("Inkling-2-Mini-UD-Q4_K_XL", "Thinking Machines"),
+                          ("NemoChonk-Nano-95B-A7B", "Mistral"),              # (one family, two geometries: both
+                          ("NemoChonk-Flash-422B-A24B", "Mistral")):          #  priced (PLAN-nc-n1-7-setup.md)
             self.assertEqual((SV.reference(name) or {}).get("api"), api, name)
         for flat in ("minimax-m3.1-flash", "hy4-flash"):              # (MiniMax's and Tencent's: flat, no peak hours)
             self.assertIsNone(SV.reference(flat).get("peak"), flat)
         self.assertEqual(SV.reference("deepseek-v4.1-flash").get("peak"), 2.0)   # (the one API with peak hours)
-        for name in ("why4-flash", "hy4", "hy4-pro", "qwen3.9-flash", "inkling-3-mini"):
+        for name in ("why4-flash", "hy4", "hy4-pro", "qwen3.9-flash", "inkling-3-mini", "nemochonk"):
             self.assertIsNone(SV.reference(name), name)
 
     def test_openrouter_ids(self):
@@ -77,7 +79,8 @@ class Prices(unittest.TestCase):
         self.assertEqual({p["openrouter"] for p in SV.REFERENCES},
                          {"deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3-flash", "minimax/minimax-m3.1-flash",
                           "tencent/hy4-flash", "qwen/qwen3.8-flash", "thinkingmachines/inkling-2-mini",
-                          "qwen/qwen4-35b-a3b", "inclusionai/ling-3.2-air", "baidu/ernie-5.5-flash-preview"})
+                          "qwen/qwen4-35b-a3b", "inclusionai/ling-3.2-air", "baidu/ernie-5.5-flash-preview",
+                          "mistralai/mistral-5-nano", "mistralai/mistral-5-flash"})
 
     def test_peak_hours(self):
         self.assertTrue(SV.deepseek_peak(TUE_PEAK))
@@ -148,6 +151,19 @@ class OfferedFamilies(unittest.TestCase):
             self.assertEqual([n for n, p in doc["prices"].items() if re.search(p["match"], name, re.I)],
                              ["qwen4-35b-a3b"], name)
             self.assertEqual((book.reference(name) or {}).get("openrouter"), "qwen/qwen4-35b-a3b", name)
+        # (NemoChonk Nano / Flash: one family, two geometries - the plan prices both (PLAN-nc-n1-7-setup.md;
+        #  OpenRouter's list of 2026-12-20 prices mistral-5-nano at 0.042/0.005/0.12 and mistral-5-flash at
+        #  0.084/0.01/0.24 per 1M).  The family is not in FAMILIES yet (N1.1 registers it), so the names are
+        #  read from the family's own catalog: each geometry's name - the catalog's, the published name with
+        #  "-Preview", and a quant-suffixed one - resolves to exactly its own entry and no other's)
+        nc = json.loads((ROOT / "tools" / "nemochonk" / "models.json").read_text(encoding="utf-8"))
+        for mkey, entry in (("nano", "nemochonk-nano"), ("flash", "nemochonk-flash")):
+            name = nc["models"][mkey]["name"]
+            for n in (name, name + "-Preview", name + "-UD-Q4_K_XL"):
+                fits = [n2 for n2, p in doc["prices"].items() if re.search(p["match"], n, re.I)]
+                self.assertEqual(fits, [entry], f"nemochonk/{mkey}: {n}")
+                self.assertEqual((book.reference(n) or {}).get("openrouter"),
+                                 doc["prices"][entry]["openrouter"], n)
         # (CYBER-FROST-3.8-PS: Blackfrost-AI's fine-tune of Qwen3.8-Flash-Next, served under its own name -
         #  no source lists an API price for it, so it counts tokens only; widening the qwen regex to fit it
         #  must be a deliberate change here)
