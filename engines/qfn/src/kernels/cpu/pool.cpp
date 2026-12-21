@@ -1396,7 +1396,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
     // burst-b2: the buffers grow on demand up to kMaxSplitMulti (one batch's worth at a time below)
-    const int need = std::min(kMaxSplitMulti, n);
+    const int need = (std::min)(kMaxSplitMulti, n);
     if ((int) split_multi_.size() < need) split_multi_.resize((size_t) need);
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {

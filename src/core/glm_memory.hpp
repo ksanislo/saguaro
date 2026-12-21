@@ -69,11 +69,11 @@ inline size_t expert_pool_budget(bool unified, size_t device_free, size_t ram_av
 
 // The VRAM kept free beside a discrete card's expert pool: the reserve, except on a small card where the default
 // one would leave the pool short of its floor (a route's experts and the spares in every layer) - there an automatic
-// budget lowers it to what leaves exactly the floor, down to `small`.  A reserve set by hand, a fixed budget
-// (--expert-cache N) and a card short even at `small` keep it.  {reserve, lowered}
+// budget lowers it to what leaves exactly the floor, down to `min_reserve`.  A reserve set by hand, a fixed budget
+// (--expert-cache N) and a card short even at `min_reserve` keep it.  {reserve, lowered}
 inline std::pair<size_t, bool> pool_reserve(size_t device_free, size_t reserve, bool given, bool fixed, size_t floor,
-                                            size_t small) {
-    if (given || fixed || device_free >= reserve + floor || device_free < floor + small) return {reserve, false};
+                                            size_t min_reserve) {
+    if (given || fixed || device_free >= reserve + floor || device_free < floor + min_reserve) return {reserve, false};
     return {device_free - floor, true};
 }
 

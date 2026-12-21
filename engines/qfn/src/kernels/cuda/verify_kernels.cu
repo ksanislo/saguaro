@@ -449,11 +449,11 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
 // at ~60 GB/s. Every column's arithmetic is the original's; the output norm, which needs all 128 columns of a head,
 // moves to gdn_out_norm_kernel: this kernel leaves the unnormalized output `oc` in y and the second kernel sums the
 // squares by the same warps (columns 32w..32w+31, the same butterfly) in the same order.
-// S26: OUT = false (the commit, whose outputs nobody reads) drops the output reduction and its two barriers; the
+// S26: WRITE_OUT = false (the commit, whose outputs nobody reads) drops the output reduction and its two barriers; the
 // norm kernel below has the old kernel's code shape (S x RG threads, rg 0 holding oc), which makes it bitwise equal -
 // the 128-thread version differed from the old kernel by 1 ulp in ~7% of the outputs.
 constexpr int GS_COLS = 32;
-template<bool OUT>
+template<bool WRITE_OUT>   // (`OUT`: the Windows SDK's annotation macro - #31)
 __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __restrict__ state,
                                                                       const float* __restrict__ hbuf, int C,
                                                                       const float* __restrict__ gate,
@@ -497,7 +497,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
             s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
             o = fmaf(s[r], sq[rg * RPG + r], o);
         }
-        if (!OUT) continue;
+        if (!WRITE_OUT) continue;
         __syncthreads();
         red[rg][lc] = o;
         __syncthreads();

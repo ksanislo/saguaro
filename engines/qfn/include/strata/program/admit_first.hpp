@@ -26,10 +26,10 @@ inline bool small_read(int64_t n, int64_t held, int64_t lane_max) {
 
 /// The out-of-line take (the admission run's line queue, in_mu held): a queued admission's line goes ahead of the
 /// lines the run cannot take when the head of the queue is one of them (`head_blocking`) and its read is small
-/// (`small`).  The head waits for the run either way - it is an old-way request, which the run never takes; this
+/// (`little`).  The head waits for the run either way - it is an old-way request, which the run never takes; this
 /// only keeps a small admission from waiting behind it for the whole round.
-inline bool out_of_line(bool head_blocking, bool small) {
-    return head_blocking && small;
+inline bool out_of_line(bool head_blocking, bool little) {   // (`small`: rpcndr.h's macro on a Windows build - #31)
+    return head_blocking && little;
 }
 
 }  // namespace strata::program::admit_first

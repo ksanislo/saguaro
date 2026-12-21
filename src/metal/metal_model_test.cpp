@@ -108,7 +108,7 @@ double kl(const float* a, const float* b, size_t n) {
     return s;
 }
 
-int small(const std::string& gguf, const std::string& dumps, const std::string& dumps12) {
+int mini(const std::string& gguf, const std::string& dumps, const std::string& dumps12) {
     const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
     GlmMetal m;
     load(m, gguf, 64);
@@ -435,7 +435,7 @@ int window(const std::string& gguf, int n_gen) {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "small")
-        return small(argc > 2 ? argv[2] : "data/glm5-synth.gguf", argc > 3 ? argv[3] : "data/glm5-synth-dumps",
+        return mini(argc > 2 ? argv[2] : "data/glm5-synth.gguf", argc > 3 ? argv[3] : "data/glm5-synth-dumps",
                      argc > 4 ? argv[4] : "data/glm5-synth-dumps12");
     if (mode == "big" && argc > 2) return big(argv[2], argc > 3 ? argv[3] : "data/glm5-big-dumps/result_output.f32");
     if (mode == "prefill" && argc > 2) return prefill(argv[2], argc > 3 ? std::atoi(argv[3]) : 512);

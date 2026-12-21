@@ -194,9 +194,6 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include <windows.h>
 #include <psapi.h>
 #include <io.h>
-#undef small   // rpcndr.h's `#define small char` and minwindef.h's far / near: this file has locals of those names
-#undef far
-#undef near
 #else
 #include <unistd.h>
 #include <cerrno>
@@ -10766,8 +10763,8 @@ int main(int argc, char** argv) {
             // one falls back to the old rule, which takes the largest chunk whose ring clears kRingMin (the
             // value at or below which ring_slots() returns STAGE and streaming is off).
             constexpr int64_t kRingMin = 16;
-            const int64_t small = old_rule();   // 0.1.39's chunk (and its ring for the prompts that fit it)
-            const int64_t ring_max = strata::prefill::Prefill::ring_cap_for(small);
+            const int64_t old_chunk = old_rule();   // 0.1.39's chunk (and its ring for the prompts that fit it)
+            const int64_t ring_max = strata::prefill::Prefill::ring_cap_for(old_chunk);
             const int64_t budget = std::min(xcache.slots() - 128, kAutoLendPct * xcache.slots() / 100);
             // The room is a BYTE budget.  A ring slot is max_blob bytes (`carve` lays out one whole blob each),
             // while these cache slots hold their own layer's blob, which is smaller than max_blob unless the cache
@@ -10797,12 +10794,12 @@ int main(int argc, char** argv) {
             int64_t c = scan(ring_max);
             if (c == 0 && ring_max < strata::prefill::Prefill::ring_default_slots()) c = scan(kRingMin);
             // a prompt that fits 0.1.39's chunk keeps 0.1.39's ring (one chunk: the smaller ring only slowed it)
-            if (small >= c) {   // the scan bought nothing: 0.1.39's choice
+            if (old_chunk >= c) {   // the scan bought nothing: 0.1.39's choice
                 strata::prefill::Prefill::set_ring_budget(0, 0);
-                if (small > 0) { chunk = small; return slots_for(small); }
+                if (old_chunk > 0) { chunk = old_chunk; return slots_for(old_chunk); }
                 return 0;
             }
-            strata::prefill::Prefill::set_ring_budget((int) room_of(c), small);
+            strata::prefill::Prefill::set_ring_budget((int) room_of(c), old_chunk);
             chunk = c;
             return slots_for(c);
         }
@@ -11782,8 +11779,8 @@ int main(int argc, char** argv) {
                     return 0;
                 }
                 if (!strata::prefill::Prefill::ring_bytes_enabled()) return old_pick(only);   // SAGUARO_RING_BYTES=0
-                const int64_t small = old_pick(only);
-                const int64_t cap = strata::prefill::Prefill::ring_cap_for(small);
+                const int64_t old_chunk = old_pick(only);
+                const int64_t cap = strata::prefill::Prefill::ring_cap_for(old_chunk);
                 auto probe = [&](int64_t floor) -> int64_t {
                     return biggest_chunk(auto_ceiling, [&](int64_t t) -> bool {
                         const int64_t room = ring_room(t, only, cap);
@@ -11796,7 +11793,7 @@ int main(int argc, char** argv) {
                 };
                 int64_t c = probe(cap);
                 if (c == 0 && cap < strata::prefill::Prefill::ring_default_slots()) c = probe(kRingMin);
-                return std::max(c, small);   // never a smaller chunk than 0.1.39's
+                return std::max(c, old_chunk);   // never a smaller chunk than 0.1.39's
             };
             int64_t chunk = scan(nullptr);
             // #448: a small card in a layer split caps every stage's chunk (an RTX 3080's 512-slot cache held a
@@ -11808,10 +11805,10 @@ int main(int argc, char** argv) {
             if (chunk > 0 && o.prefill_auto && strata::prefill::Prefill::ring_bytes_enabled()) {
                 // a prompt that fits 0.1.39's chunk keeps 0.1.39's ring (one chunk: the smaller ring only slowed
                 // it); the byte-budget ring is for the chunks past it
-                const int64_t small = old_pick(nullptr);
+                const int64_t old_chunk = old_pick(nullptr);
                 strata::prefill::Prefill::set_ring_budget(
-                    small >= chunk ? 0 : (int) ring_room(chunk, nullptr, strata::prefill::Prefill::ring_cap_for(small)),
-                    small);
+                    old_chunk >= chunk ? 0 : (int) ring_room(chunk, nullptr, strata::prefill::Prefill::ring_cap_for(old_chunk)),
+                    old_chunk);
             }
             // #2824: the VRAM pick, priced against the host (RAM left for the page cache, the displaced experts with no RAM
             // backup, the drive): a smaller chunk / ring when the file set the prompt re-reads outgrows the page cache.
@@ -17918,7 +17915,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::vector<uint8_t> buf(4096), blob;
                 static std::mt19937 pick(20261211);
                 int64_t whole_left = 64;
-                int64_t n = 0, bad = 0, twice = 0, small = 0, first = -1, first_slot = -1;
+                int64_t n = 0, bad = 0, twice = 0, tight = 0, first = -1, first_slot = -1;
                 for (size_t i = (size_t) v.lb * (size_t) g.n_expert; i < (size_t) v.le * (size_t) g.n_expert; ++i) {
                     const int32_t sl = host_res[i];
                     if (sl < 0 || sl >= xc.slots()) continue;
@@ -17927,7 +17924,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     owner[(size_t) sl] = (int32_t) i;
                     const int64_t l = (int64_t) i / g.n_expert, e = (int64_t) i % g.n_expert;
                     const uint64_t bytes = lay.blob_bytes(l);
-                    if (xc.slot_room(sl) < bytes) ++small;
+                    if (xc.slot_room(sl) < bytes) ++tight;
                     const uint8_t* b = srcp->blob_stable(l, e);
                     if (b == nullptr || bytes < 8192) continue;
                     bool same = true;
@@ -17965,8 +17962,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 char x[200];
                 std::snprintf(x, sizeof x, " CUDA%d: %lld resident, %lld differ (first layer %lld expert %lld slot %lld), %lld slots named twice, %lld too small, lo %lld top %lld;",
                               v.dev, (long long) n, (long long) bad, (long long) (first < 0 ? -1 : first / g.n_expert),
-                              (long long) (first < 0 ? -1 : first % g.n_expert), (long long) first_slot, (long long) twice,
-                              (long long) small, (long long) v.lo, (long long) v.top);
+                              (long long) (first < 0 ? -1 : first % g.n_expert),                               (long long) first_slot, (long long) twice,
+                              (long long) tight, (long long) v.lo, (long long) v.top);
                 all += x;
             }
             if (all == xc_verify_last) return;
@@ -24176,14 +24173,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // yield at the next piece boundary: nothing more fed, the pieces stage 0 has not started taken back
                 // (they never ran), the ones in flight finish; a run that went on from held reads feeds one piece first
                 // a read set up past the loan's K/V staging: held with the others, the next run lends for it
-                bool far = false;
+                bool out_of_reach = false;
                 for (const auto& j : live)
-                    far = far || (cy_on && j->set_up.load(std::memory_order_acquire) && j->setup_ok && !cy_done(*j) &&
+                    out_of_reach = out_of_reach || (cy_on && j->set_up.load(std::memory_order_acquire) && j->setup_ok && !cy_done(*j) &&
                                   !lent_reaches(j->n, &adm_slot_ses[(size_t) j->r.slot]));
-                if (far && !yielding)
+                if (out_of_reach && !yielding)
                     std::fprintf(stderr, "saguaro batch: a read reaches past the loan's K/V staging: the reads stop at their "
                                          "next piece boundary and the loan is lent again for it\n");
-                if (((other && (resumed == 0 || cy_fed > 0)) || far) && !yielding && !live.empty()) {
+                if (((other && (resumed == 0 || cy_fed > 0)) || out_of_reach) && !yielding && !live.empty()) {
                     yielding = true;
                     const auto back = sp.withdraw([](const strata::prefill::PromptJob&) { return true; });
                     for (const auto& pj : back)
