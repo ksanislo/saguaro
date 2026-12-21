@@ -21,6 +21,7 @@
 
 #include "strata/core/layer.hpp"
 #include "strata/core/mtp_prefill_elision.hpp"
+#include "strata/core/mtp_prefill_pass.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -318,7 +319,8 @@ private:
     // sentinel, so graphs captured before the pool's first bump were never found stale after it. The fold is
     // the seed with no pool (a pool appearing later is a change too) and never kHostEpochNone.
     uint64_t host_epoch_now() const { return qsa_host_epoch_fold_step(&st_, kHostEpochFoldSeed); }
-    void host_epoch_stamp() { host_epoch_ = host_epoch_now(); }
+    // #31: a capture joining a stale set keeps its stamp (the next check drops the set whole); a drop re-stamps
+    void host_epoch_stamp() { host_epoch_ = mtp_prefill_pass::stamp_on_capture(host_epoch_, host_epoch_now()); }
     bool host_graphs_stale() const { return host_graph_stale(host_epoch_, host_epoch_now()); }
     bool host_backed_grow(int64_t end_cell, std::string& err);
     void drop_host_graphs();
