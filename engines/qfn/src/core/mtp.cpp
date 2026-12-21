@@ -68,6 +68,7 @@
 #include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 #if defined(SAGUARO_GPU_METAL)
+#include "strata/core/step.hpp"   // MU-6a: the Step interface (model_step) the rewired seam calls through
 // The Metal backend's MTP drafter (metal/src/engine/window.cpp, beside the decode window it reads): load, prefill and
 // draft hand over to it; bind has nothing to bind there.
 namespace strata::metal_engine {
@@ -360,8 +361,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     max_t_ = max_t;
     // the drafter's K/V lives in the window (window_kv_pools); its extent is the trunk's, so snapshots carry it
     st_.max_cells = ss.qsa_states != nullptr ? ss.qsa_states[0].max_cells : 0;
-    strata::metal_engine::mtp_kv_register(&st_, &ss);
-    return strata::metal_engine::mtp_load(rt_dir, max_t, err);
+    strata::core::model_step().mtp_kv_register(&st_, &ss);
+    return strata::core::model_step().mtp_load(rt_dir, max_t, err);
 #endif
     cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
     g_ = &g;
@@ -2255,7 +2256,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                          bool sync) {
 #if defined(SAGUARO_GPU_METAL)
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::metal_engine::mtp_prefill(&st_, next_tokens, n, cell0, err);
+    return strata::core::model_step().mtp_prefill(&st_, next_tokens, n, cell0, err);
 #endif
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
@@ -2655,7 +2656,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         int n = 0;
         std::vector<float> own((size_t) max_t_, 0.0f);   // (sure_drafts() needs the last step's probability)
         float* const pr = probs ? probs : own.data();
-        if (!strata::metal_engine::mtp_draft(&st_, T, tokens, p, a, max_steps, drafts, pr, min_p, &n, err)) return false;
+        if (!strata::core::model_step().mtp_draft(&st_, T, tokens, p, a, max_steps, drafts, pr, min_p, &n, err)) return false;
         sure_ = n > 0 && min_p > 0.0f && pr[n - 1] < min_p ? n - 1 : n;
         for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
         if (n_drafts) *n_drafts = n;

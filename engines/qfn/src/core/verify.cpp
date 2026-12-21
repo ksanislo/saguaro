@@ -92,6 +92,7 @@
 #include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 #if defined(SAGUARO_GPU_METAL)
+#include "strata/core/step.hpp"   // MU-6a: the Step interface (model_step) the rewired seam calls through
 // The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
 namespace strata::metal_engine {
 void window_destroy(void* w);
@@ -744,7 +745,7 @@ void Verifier::diag(std::FILE* f) const {
 
 Verifier::~Verifier() {
 #if defined(SAGUARO_GPU_METAL)
-    strata::metal_engine::window_destroy(metal_);
+    strata::core::model_step().window_destroy(metal_);
     metal_ = nullptr;
 #endif
     const Verifier* self = this;
@@ -905,8 +906,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
 #if defined(SAGUARO_GPU_METAL)
-    if (metal_ == nullptr) metal_ = strata::metal_engine::window_create();
-    return strata::metal_engine::window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_,
+    if (metal_ == nullptr) metal_ = strata::core::model_step().window_create();
+    return strata::core::model_step().window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_,
                                              err);
 #endif
     // burst-b1 (SAGUARO_BURST_WIDE): the wide window's cap; off, the ceiling is kVerifyMaxT as before.
@@ -3754,7 +3755,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #if defined(SAGUARO_GPU_METAL)
     (void) pool;
     (void) user;
-    if (!strata::metal_engine::window_run(metal_, T, tokens, pos0, head_sampling_, out, err)) return false;
+    if (!strata::core::model_step().window_run(metal_, T, tokens, pos0, head_sampling_, out, err)) return false;
     // the request's sampling, penalties and bias (the window's own pick is the plain argmax); the drafts are judged
     // by exact match against these picks, as on CUDA without SAGUARO_SPEC_PROB (whose q rows are not read here)
     spec_q_ = nullptr;
@@ -4289,7 +4290,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
     }
     std::vector<float> h((size_t) T * (size_t) n_vocab_);
     for (int t = 0; t < T; ++t)
-        if (!strata::metal_engine::window_copy_logits(metal_, t, h.data() + (size_t) t * (size_t) n_vocab_)) {
+        if (!strata::core::model_step().window_copy_logits(metal_, t, h.data() + (size_t) t * (size_t) n_vocab_)) {
             err = "window_logprobs: the head logits copy failed";
             return false;
         }
@@ -4352,7 +4353,7 @@ void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("S
 
 bool Verifier::commit(int n_keep, std::string& err) {
 #if defined(SAGUARO_GPU_METAL)
-    return strata::metal_engine::window_commit(metal_, n_keep, err);
+    return strata::core::model_step().window_commit(metal_, n_keep, err);
 #endif
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
@@ -4480,7 +4481,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     // the window keeps a slot per session (its own K/V and running state): no device staging here
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);
-    return strata::metal_engine::window_init_slots(metal_, slots, err);
+    return strata::core::model_step().window_init_slots(metal_, slots, err);
 #endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     // the commit record of a slot: kept count, last row, the rows' cells, then (per-slot positions) their blocks' (t, h, w)
@@ -5164,7 +5165,7 @@ bool Verifier::metal_sample(int T, int64_t pos0, int32_t* out, std::string& err)
     sp.counter = (uint64_t) pos0;
     auto& rs = metal_row_sampler();
     for (int t = 0; t < T; ++t) {
-        const float* row = strata::metal_engine::window_logits_row(metal_, t);
+        const float* row = strata::core::model_step().window_logits_row(metal_, t);
         if (row == nullptr) { err = "verify: the Metal window has no head logits for row " + std::to_string(t); return false; }
         out[t] = rs.pick(row, (int) n_vocab_, hist ? hist + (size_t) t * (size_t) hist_len_ : nullptr, hist_len_, bias, sp, t);
     }
@@ -5198,7 +5199,7 @@ bool Verifier::metal_sample_rows(int S, const int* rows, const int32_t* tokens, 
         // the window's argmax is the pick - an unbiased one's only: a bias moves the argmax, so a biased greedy row is
         // picked again here (and b_out_, which the MTP verdict reads, holds the biased pick)
         if (!strata::kernels::host_sampler::slot_row_redraw(sp, pen, bias != nullptr)) continue;
-        const float* row = strata::metal_engine::window_logits_row(metal_, t);
+        const float* row = strata::core::model_step().window_logits_row(metal_, t);
         if (row == nullptr) { err = "verify batch: the Metal window has no head logits for row " + std::to_string(t); return false; }
         if (pen) {
             hrow.resize((size_t) h);
@@ -5231,9 +5232,9 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
         last_tokens_[t] = tokens[t];
     }
     (void) hbase;
-    if (!strata::metal_engine::window_run_rows(metal_, rows, S, tokens, pos, b_out_, err)) return false;
+    if (!strata::core::model_step().window_run_rows(metal_, rows, S, tokens, pos, b_out_, err)) return false;
     if (!metal_sample_rows(S, rows, tokens, pos, err)) return false;   // (before the commit: the rows' picks are final)
-    if (!defer && !strata::metal_engine::window_commit_rows(metal_, nullptr, err)) return false;
+    if (!defer && !strata::core::model_step().window_commit_rows(metal_, nullptr, err)) return false;
     b_ar_.store(ar_on(), std::memory_order_relaxed);   // #9342: the verdict this window ran with (batch_serve's reads keep the shape)
     b_running_ = true;
     return true;
@@ -5527,7 +5528,7 @@ bool Verifier::commit_deferred(int hbase, const int* keep, std::string& err) {
     // holds the last one's groups - and last_batch_ says whether one is still uncommitted
     (void) hbase;
     if (!last_batch_) return true;
-    if (!strata::metal_engine::window_commit_rows(metal_, keep, err)) return false;
+    if (!strata::core::model_step().window_commit_rows(metal_, keep, err)) return false;
     last_batch_ = false;
     return true;
 #endif
@@ -5948,7 +5949,7 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
 
 bool Verifier::copy_logits(int t, float* host) const {
 #if defined(SAGUARO_GPU_METAL)
-    return strata::metal_engine::window_copy_logits(metal_, t, host);
+    return strata::core::model_step().window_copy_logits(metal_, t, host);
 #endif
     if (next_ != nullptr) return next_->copy_logits(t, host);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;

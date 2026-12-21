@@ -21,6 +21,7 @@
 #include <strata/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
 
 #if defined(SAGUARO_GPU_METAL)
+#include "strata/core/step.hpp"   // MU-6a: the Step interface (model_step) the rewired seam calls through
 namespace strata::metal_engine {
 // The Metal decode window (metal/src/engine/window.cpp) holds the QSA layers' K/V itself; the session's own K/V
 // buffers are given back at load.  This hands out the window's CPU-visible buffers for one of the session's QSA
@@ -128,7 +129,7 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 #if defined(SAGUARO_GPU_METAL)
     (void) resident;
     std::array<void*, 5> w{};
-    if (!strata::metal_engine::window_kv_pools(&st, w)) w = {};
+    if (!strata::core::model_step().window_kv_pools(&st, w)) w = {};
     return w;
 #endif
     const bool host = st.kv_mode != 0 && !resident;
@@ -147,8 +148,8 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
 #if defined(SAGUARO_GPU_METAL)
     // the window's buffers (pools above): the session's paging fields describe buffers Metal does not use
     std::array<void*, 5> w{};
-    if (upto > 0 && upto <= st.max_cells) strata::metal_engine::window_kv_reserve(&st, upto);
-    if (upto < 0 || upto > st.max_cells || !strata::metal_engine::window_kv_pools(&st, w) ||
+    if (upto > 0 && upto <= st.max_cells) strata::core::model_step().window_kv_reserve(&st, upto);
+    if (upto < 0 || upto > st.max_cells || !strata::core::model_step().window_kv_pools(&st, w) ||
         l.pooled_rows > st.idx_pooled_rows) {
         error = "conversation snapshot: not a K/V state of the Metal decode window, or beyond its extent";
         return false;

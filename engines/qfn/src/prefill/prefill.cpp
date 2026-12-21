@@ -139,6 +139,7 @@ void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, 
 #endif
 
 #if defined(SAGUARO_GPU_METAL)
+#include "strata/core/step.hpp"   // MU-6a: the Step interface (model_step) the rewired seam calls through
 // The Metal backend reads a prompt through its decode window (metal/src/engine/window.cpp): init keeps the chunk, run
 // hands over, draft_kv declines (the MTP hook reads the window's rows itself).
 namespace strata::metal_engine {
@@ -1662,13 +1663,13 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     (void) wt; (void) src; (void) cache; (void) host_res; (void) stream; (void) borrow;
     (void) borrow_bytes;
     m.ss = &ss;
-    if (!strata::metal_engine::window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err)) return false;
+    if (!strata::core::model_step().window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err)) return false;
     // the chunk is the window's own (2048 rows for Qwen4-35B-A3B on a 32 GB Mac): the window reads a prompt in chunks
     // of that size whatever it is handed, and the serve loop cuts a --batch read into pieces of chunk() - pieces of the
     // CUDA no-loan fallback (--prefill auto's 1024) made every 2048-row chunk two, each streaming the whole
     // non-resident expert set (~4,700 experts a chunk, whatever its rows): 1.3.7-rc8's lone reads in a slot ran at
     // ~470 tok/s for that.  chunk 0 keeps the token path (one row).
-    m.T = chunk > 0 ? std::max(1, strata::metal_engine::prompt_chunk_planned()) : 1;
+    m.T = chunk > 0 ? std::max(1, strata::core::model_step().prompt_chunk_planned()) : 1;
     return true;
 #endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
@@ -7118,7 +7119,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #if defined(SAGUARO_GPU_METAL)
     {
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = strata::metal_engine::prompt_run(impl_ ? impl_->ss : nullptr, tokens, n, pos0, embd_rows, on_chunk, err);
+        const bool ok = strata::core::model_step().prompt_run(impl_ ? impl_->ss : nullptr, tokens, n, pos0, embd_rows, on_chunk, err);
         stats_.tokens += n;
         stats_.chunks += 1;
         stats_.ms_total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -5,6 +5,7 @@
 #include <string>
 #include "../../metal/src/engine/ctx_check.h"   // metal-ctx-check-1311: the load-time context check's pure arithmetic
 #include "saguaro/mem/mac_pressure_mac.hpp"   // MU-2: the Mac pressure sampler's declaration (MU-3's adapter; __APPLE__-gated inside, empty elsewhere)
+#include "strata/core/step.hpp"   // MU-6a: the Step interface (model_step) the rewired seam calls through
 namespace strata::metal_engine {
 bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 bool window_ctx_figures(CtxFigures& f);   // metal-ctx-check-1311: the window's unified-memory figures
@@ -4372,7 +4373,7 @@ int main(int argc, char** argv) {
     // for that floor, so a native pack's experts run there on ggml-cpu (every AVX2 kernel is behind cpu_avx2_ok).
     const char* isa_floor = strata::kernels::cpu::isa_floor_build();
 #if defined(SAGUARO_GPU_METAL)   // Apple Silicon: every expert is on the GPU; ggml-cpu (NEON) is the only CPU expert code
-    strata::metal_engine::set_model_shard(o.native_preset.c_str());   // the decode window reads the model GGUF itself
+    strata::core::model_step().set_model_shard(o.native_preset.c_str());   // the decode window reads the model GGUF itself
     o.mmap_experts = true;   // ... experts included: no resident copy of them (the GGUF shards in place)
     // the streamed expert arena ranks its slots by a profile (metal/src/engine/window.cpp, stream_arena), which it
     // looks up itself (SAGUARO_METAL_EXPERT_PROFILE, else Strata's data/expert-profile.bin, which Saguaro does not
@@ -7647,7 +7648,7 @@ int main(int argc, char** argv) {
 #if defined(SAGUARO_GPU_METAL)
         // Metal: the decode window's arena / mapped pack lands after this choice (1.3.5-rc4 Mac gate: ram chosen on 16.9 GiB,
         // then the 14.4 GB arena -> killed); counted with the tier, so the line's "expert tier" shows it.
-        pf.tier += strata::metal_engine::ple_auto_window_bytes();
+        pf.tier += strata::core::model_step().ple_auto_window_bytes();
 #endif
         const auto ch = strata::core::pleauto::decide(pf);
         std::fprintf(stderr, "saguaro generate: --ple-io auto: %s\n", ch.why.c_str());
@@ -17311,14 +17312,14 @@ vs.d_skip_usage = gs.d_skip_usage;
         uint64_t uregrow_limit = UINT64_MAX;   // the drain's regrow limit while Broker::regrow offers (the CLEAR's room)
         if (unified_drain_on) {
             saguaro::mem::UnifiedArenaEvictable::Ops aops;
-            aops.give = [](size_t want) { return strata::metal_engine::window_arena_give((uint64_t) want); };
-            aops.grow = [](size_t room) { strata::metal_engine::window_arena_grow((uint64_t) room); };
-            aops.mapped = [] { return (size_t) strata::metal_engine::window_unified_used(); };
+            aops.give = [](size_t want) { return strata::core::model_step().window_arena_give((uint64_t) want); };
+            aops.grow = [](size_t room) { strata::core::model_step().window_arena_grow((uint64_t) room); };
+            aops.mapped = [] { return (size_t) strata::core::model_step().window_unified_used(); };
             uarena_ev = std::make_unique<saguaro::mem::UnifiedArenaEvictable>(std::move(aops));
             ubroker = std::make_unique<saguaro::mem::Broker>(
                 [&uregrow_limit](saguaro::mem::Where w, int) -> uint64_t {
                     if (w != saguaro::mem::Where::unified) return 0;
-                    return std::min<uint64_t>(strata::metal_engine::window_unified_free(), uregrow_limit);
+                    return std::min<uint64_t>(strata::core::model_step().window_unified_free(), uregrow_limit);
                 });
             ubroker->add(uarena_ev.get());
         }
@@ -17437,7 +17438,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // side: the monitor posts no unified asks, so the arena is never worn down.)
         if (unified_drain_on)
             fps.mac = [](void) -> saguaro::mem::MacUseFigures {
-                return saguaro::mem::mac_sample_pressure((uint64_t) strata::metal_engine::window_unified_used());
+                return saguaro::mem::mac_sample_pressure((uint64_t) strata::core::model_step().window_unified_used());
             };
 #endif
         saguaro::mem::PressureMonitor fmonitor(fpc, fps, [&](const saguaro::mem::PressureRequest& r) {
@@ -18156,7 +18157,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // only the solo window had: the 1.3.10 long-ctx step's batch slot took a 259-token conversation and kept
             // the earlier one's 262144 cells)
             for (size_t k = 0; k < bslot_ss.size(); ++k)
-                strata::metal_engine::window_kv_take(bslot_ss[k][(size_t) b].get(), upto + 1);
+                strata::core::model_step().window_kv_take(bslot_ss[k][(size_t) b].get(), upto + 1);
 #endif
             if (!efit_on) return true;   // (P124e: elastic VRAM ring OR elastic host copies - the slots' memory follows
                                          // their conversations in both kinds; pinned-whole slots keep the old fast return)
@@ -24184,7 +24185,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             // (vram_reclaim: the one used longest ago, saved first; not while a read or a window is in flight)
             if (vram_reclaim && Clock::now() - metal_give_t >= std::chrono::seconds(2)) {
                 metal_give_t = Clock::now();
-                if (strata::metal_engine::window_kv_short(nullptr, 0, metal_give_why)) (void) vram_reclaim(0, -1);
+                if (strata::core::model_step().window_kv_short(nullptr, 0, metal_give_why)) (void) vram_reclaim(0, -1);
             }
 #endif
             if (!strata::program::vlen_pause::idle_ticks(eidle_on, give_on)) return true;
@@ -24462,7 +24463,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                       adm_paused[(size_t) b] || adm_reading == b || adm_stop_of[(size_t) b] != nullptr;
 #if defined(SAGUARO_GPU_METAL)
                 // (the Mac: the decode window's K/V past its first capacity - there is no ring; slot_cells stays -1)
-                cc[(size_t) b].holds = strata::metal_engine::window_kv_holds(bslot_ss[k][(size_t) b].get());
+                cc[(size_t) b].holds = strata::core::model_step().window_kv_holds(bslot_ss[k][(size_t) b].get());
 #else
                 cc[(size_t) b].holds = bslot_ss[k][(size_t) b]->slot_cells > 1;   // (a resting slot's ring is already at 1)
 #endif
@@ -24480,7 +24481,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             uint64_t freed = 0;
             for (size_t q = 0; q < bslot_ss.size(); ++q) {
                 strata::core::SessionState& u = *bslot_ss[q][(size_t) j];
-                freed += strata::metal_engine::window_kv_give(&u);
+                freed += strata::core::model_step().window_kv_give(&u);
                 strata::core::session_zero(u, g, nullptr, nullptr);
             }
             // and the whole capture its last turn save left for a park to adopt (TurnHold::adopt_cap - a host copy of
@@ -25472,7 +25473,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // to what the memory holds now - refused when its prompt does not fit, its answer shortened when that does not
                 int64_t room = 0;
                 std::string why;
-                if (strata::metal_engine::window_kv_room(n + max_new + 8, &room, why) && n + max_new + 8 > room) {
+                if (strata::core::model_step().window_kv_room(n + max_new + 8, &room, why) && n + max_new + 8 > room) {
                     if (n + 16 > room) {
                         std::fprintf(stderr, "saguaro serve: refused: %s\n", why.c_str());
                         strata::platform::protocol_printf("ERR %s\n", why.c_str());
@@ -25489,7 +25490,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // the rest grows as it comes (the idle tick).
                 if (vram_reclaim) {
                     const int64_t grows_to = n + std::min<int64_t>(max_new, kSoloPinAhead) + 8;
-                    while (strata::metal_engine::window_kv_short(nullptr, grows_to, metal_give_why) && vram_reclaim(0, -1) == 0) {}
+                    while (strata::core::model_step().window_kv_short(nullptr, grows_to, metal_give_why) && vram_reclaim(0, -1) == 0) {}
                 }
             }
 #endif
@@ -29464,7 +29465,7 @@ vs.d_skip_usage = gs.d_skip_usage;
 #if defined(SAGUARO_GPU_METAL)
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
-        strata::metal_engine::stream_exit();   // (a streamed arena's report and learned expert profile, Qwen4-35B-A3B)
+        strata::core::model_step().stream_exit();   // (a streamed arena's report and learned expert profile, Qwen4-35B-A3B)
         std::fflush(stderr);
         strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
         std::_Exit(0);
