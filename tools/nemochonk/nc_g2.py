@@ -173,7 +173,7 @@ def main(argv=None) -> int:
     if a.golden:
         parts.append(("KL: " + kl_detail) if ok_kl else ("KL BEYOND THE BAR: " + kl_detail))
     if sizes:
-        parts.append(("needles: " + nd_detail) if ok_nd else ("needles: " + nd_detail))
+        parts.append("needles: " + nd_detail)          # nd_detail names the misses on a FAIL, so one line serves both
     ok = (ok_kl if a.golden else True) and (ok_nd if sizes else True)
     if not a.golden and not sizes:
         return verdict(False, "nothing to do: neither --golden nor --needles named")
