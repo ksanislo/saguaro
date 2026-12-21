@@ -35,7 +35,9 @@
 
 namespace glimmer::vision {
 
-// ---- the family's picture facts (mtmd at the pin, clip.cpp's PROJECTOR_TYPE_MUSE_GLIMMER branch) ----------
+// ---- the family's picture facts (mtmd at the pin, clip.cpp's PROJECTOR_TYPE_MUSE_GLIMMER branch;
+// ref/PLAN-glimmer.md section 3's "The tower: 50 layers, every 4th full attention, the rest windowed;
+// patch 14, merge 2; ij position encoding" and its mmproj row's 1.55 GiB) ------------------------------------
 
 struct Limits {
     static constexpr int patch = 14;                    // hparams.patch_size, pixels
@@ -67,6 +69,10 @@ enum class Accum { F16, F32 };
 // T4 (sm_75) has FP16 tensor cores but no BF16; P100 / P40 (sm_60 / sm_61) and RDNA2 have neither, and
 // #35195's overflow is what the plan guards with "F32 accumulation on T4 / P40 / RDNA2".  Everything from
 // sm_80 up and RDNA3 / 4 has BF16, so the tower's sums run at their native width there.
+// The pin already carries the same rule inside mtmd: clip.cpp's encoder attention sets
+// ggml_prec_set_acc(cur, GGML_PREC_F32) on the flash-attention path (#35195, merged d01252fb5e - the
+// commit the plan's "pin >= d01252fb5e" names).  This is the host's half of it: the width the plan and the
+// loan assume, and what the reader process sets on the graph.
 //   sm: the CUDA compute capability x 10 (75 = T4, 61 = P40, 60 = P100); rdna: the HIP arch number
 //   (1030 = RDNA2, 1100 = RDNA3, 1201 = mortar).  0 for "not this backend".
 constexpr Accum accum_for(int sm, int rdna) {
