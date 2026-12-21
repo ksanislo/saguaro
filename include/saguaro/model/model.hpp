@@ -308,6 +308,8 @@ public:
 // from config/settings.toml).
 struct ModelConfig {
     std::string pack;             // the model's pack (DS4: the <model>/maya-ds4 folder, or a GGUF)
+    std::string mtp_pack;         // the family's separate MTP GGUF (the release's two-file layout: mtp-<model>-*.gguf),
+                                  // read when the pack carries no MTP tensors; empty: the pack alone (nc-n1-7-setup's key)
     int64_t max_context = 0;      // 0: the family's trained context
     std::vector<int> devices;     // the card indices (empty: every visible)
     int tp = 1;                   // the tensor-parallel width of a group

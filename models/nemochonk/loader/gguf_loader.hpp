@@ -863,6 +863,101 @@ inline Loaded load(const std::string& path, const std::string& params_path, cons
     return L;
 }
 
+// ---- the MTP-only GGUF (the release's two-file layout, mtp-<model>-*.gguf): the MTP block's tensors alone,
+// under either name map. The file's own metadata is not read (the trunk geometry carries it): every tensor maps
+// to a kind of the MTP block that follows the trunk, named blk.<trunk block count>.<kind>. The blk scheme's own
+// block index is irrelevant (one index across the file, any); the release scheme is the MTP names (mtp_linear,
+// mtp_norm_e / _h, mtp_norm, mtp_layers.0.*). ffn_pre_exp_norm.weight is optional, as the Model reads it.
+// Throws with the tensor that is missing, unknown, doubled or misshapen.
+struct MtpLoaded {
+    std::unique_ptr<maya::GgufFile> file;
+    std::map<std::string, const maya::TensorInfo*> tensors;   // blk.<K>.<kind> -> tensor (into file->tensors())
+    std::map<std::string, std::string> tensor_types;          // blk name -> type name
+};
+
+inline MtpLoaded load_mtp(const std::string& path, const Geometry& trunk) {
+    MtpLoaded M;
+    M.file = std::make_unique<maya::GgufFile>(path);
+    const maya::GgufFile& f = *M.file;
+    if (const auto* sc = f.get("split.count"); sc && sc->u > 1)
+        throw std::runtime_error("a split GGUF of " + std::to_string(sc->u) + " shards: N0.2 reads a single shard");
+    // the expected tensors: the trunk's geometry with the block the second file fills appended
+    Geometry mg = trunk;
+    mg.blocks.clear();
+    Block mb;
+    mb.index = (int) trunk.blocks.size();
+    mb.mixer = 'd';
+    mb.ffn = 'm';
+    mb.mtp = true;
+    mg.blocks.push_back(mb);
+    mg.has_mtp = true;
+    const std::string pre = "blk." + std::to_string(mb.index) + ".";
+    std::map<std::string, std::vector<int64_t>> want;   // kind -> shape (GGUF order)
+    for (const Spec& s : specs(mg))
+        if (s.block >= 0) want[s.kind] = s.shape;
+    auto kind_of = [](const std::string& name) -> std::string {
+        for (const auto& e : orig_table())
+            if (name == e.orig) return e.kind;
+        return {};
+    };
+    std::map<std::string, const maya::TensorInfo*> by_kind;
+    bool any_blk = false, any_orig = false;
+    int blk_index = -1;
+    for (const auto& t : f.tensors()) {
+        std::string kind;
+        if (t.name.starts_with("blk.")) {
+            any_blk = true;
+            const size_t d1 = t.name.find('.', 4);
+            bool digits = d1 != std::string::npos && d1 > 4;
+            for (size_t i = 4; digits && i < d1; ++i) digits = t.name[i] >= '0' && t.name[i] <= '9';
+            if (!digits) throw std::runtime_error("unrecognised tensor name " + t.name + " in " + path);
+            const int idx = std::stoi(t.name.substr(4, d1 - 4));
+            if (blk_index >= 0 && idx != blk_index)
+                throw std::runtime_error("the MTP file's blk tensors carry two block indices in " + path);
+            blk_index = idx;
+            kind = t.name.substr(d1 + 1);
+        } else if (t.name.starts_with("mtp_")) {
+            any_orig = true;
+            for (const auto& kv : orig_mtp())
+                if (t.name == kv.second) {
+                    kind = kv.first;
+                    break;
+                }
+            if (kind.empty() && t.name.rfind("mtp_layers.0.", 0) == 0) kind = kind_of(t.name.substr(13));
+            if (kind.empty()) throw std::runtime_error("unknown release tensor name " + t.name + " in " + path);
+        } else {
+            throw std::runtime_error("not an MTP tensor: " + t.name + " in " + path);
+        }
+        if (!by_kind.emplace(kind, &t).second)
+            throw std::runtime_error("two tensors map to " + kind + " in " + path);
+    }
+    if (any_orig && any_blk) throw std::runtime_error("mixed blk / release tensor names in " + path);
+    if (f.tensors().empty()) throw std::runtime_error("no tensors in " + path);
+    for (const auto& kv : want) {
+        if (kv.first == "ffn_pre_exp_norm.weight") continue;   // optional, as the Model reads it
+        auto it = by_kind.find(kv.first);
+        if (it == by_kind.end()) throw std::runtime_error("missing tensor " + pre + kv.first + " in " + path);
+        const maya::TensorInfo& t = *it->second;
+        if (strip_ones(t.shape) != std::vector<uint64_t>(kv.second.begin(), kv.second.end())) {
+            std::string e = "tensor " + pre + kv.first + ": shape";
+            for (auto d : t.shape) e += " " + std::to_string(d);
+            e += " vs";
+            for (auto d : kv.second) e += " " + std::to_string(d);
+            throw std::runtime_error(e + " in " + path);
+        }
+    }
+    for (const auto& kv : by_kind) {
+        if (!want.count(kv.first)) throw std::runtime_error("unexpected tensor " + pre + kv.first + " in " + path);
+        int be = 0, bb = 0;
+        if (!block_geometry_ext(kv.second->type, be, bb))
+            throw std::runtime_error("tensor " + pre + kv.first + ": unrecognised ggml type id " +
+                                     std::to_string(kv.second->type) + " in " + path);
+        M.tensors[pre + kv.first] = kv.second;
+        M.tensor_types[pre + kv.first] = maya::ggml_type_name(kv.second->type);
+    }
+    return M;
+}
+
 // ---- the sidecar expert index (ARCH 11: expert -> offset, built once by setup in seconds). Plain text:
 // one record per (block, expert); the up and down slices are contiguous per expert in the GGUF.
 struct ExpertRecord {
