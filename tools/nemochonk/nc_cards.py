@@ -144,12 +144,6 @@ def _wrap(host: str, a, kind: str = "full") -> str:
             + RG._vram_block(host))
 
 
-def _echo_cmd(cmd: list) -> str:
-    """The exact command a step runs, echoed before it runs (the plan: every script prints the exact command
-    to run it) - shlex.join so a copy-paste of the line IS the command."""
-    return 'echo "the command: ' + shlex.join([str(c) for c in cmd]) + '"\n'
-
-
 def _tail_block(rc_var: str = "rc") -> str:
     """The house PASS/FAIL tail over a step's exit code (cardrun.verdict's words): 0 PASS, RG.AWAY_RC REFUSED
     (the reason is the script's own last line), anything else FAIL."""
@@ -184,33 +178,34 @@ def _g2_script(host: str, a) -> str:
     beta = shlex.quote(a.beta)
     golden = shlex.quote(a.g2_golden)
     return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
+            + 'GATE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-nc-cards"; mkdir -p "$GATE_OUT"\n'
             + RG._config_pick(a) + _wrap(host, a)
             + 'OUT="$GATE_OUT/g2"; mkdir -p "$OUT"\n'
-            + _echo_cmd(cmd)
-            + 'CMD=(tools/nemochonk/nc_g2.py --config "$CFG" --port ' + str(a.port_base)
-            + ' --out "$GATE_OUT/g2" --golden ' + golden + ' --prompts ' + shlex.quote(a.g2_prompts)
-            + ' --bar-ratio ' + str(a.g2_bar_ratio) + ' --needles ' + shlex.quote(a.g2_needles)
-            + ' --timeout ' + str(a.g2_timeout) + ')\n'
-            + '"$BETA/.venv/bin/python" "${CMD[@]}" 2>&1 | tee "$OUT/run.log"\n'
+            + 'CMD=("$BETA/.venv/bin/python" tools/nemochonk/nc_g2.py --config "$CFG" --port '
+            + str(a.port_base) + ' --out "$OUT" --golden ' + golden + ' --prompts '
+            + shlex.quote(a.g2_prompts) + ' --bar-ratio ' + str(a.g2_bar_ratio) + ' --needles '
+            + shlex.quote(a.g2_needles) + ' --timeout ' + str(a.g2_timeout) + ')\n'
+            + 'echo "the command: ${CMD[*]}"\n'
+            + '"${CMD[@]}" 2>&1 | tee "$OUT/run.log"\n'
             + 'rc=${PIPESTATUS[0]}\n'
             + _tail_block()
             + "exit $rc\n")
 
 
 def _g3_script(host: str, a) -> str:
-    """The g3 check: the PERF-3 row per candidate layout, in --g3-layouts order, each under the full protocol
-    (the claim lives for the whole loop: the cards are this run's from the first layout to the last).  Each
-    layout's rows go to its own folder; the pick among them (the fastest that passes G2, Ken Q2) is the
-    manager's - the run prints the table and the exact commands."""
+    """The g3 check: the PERF-3 row per candidate layout, in --g3-layouts order, under ONE claim: the cards
+    are this run's from the first layout to the last (the protocol - hold, production stop, VRAM check - is
+    set up once around the whole loop).  Each layout's rows go to its own folder; the pick among them (the
+    fastest that passes G2, Ken Q2) is the manager's - the run prints the table and the exact commands."""
     beta = shlex.quote(a.beta)
     layouts = _g3_layouts(a)
     parts = [f"BETA={beta}\ncd \"$BETA\" || exit 1\n",
-             'GATE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-nc-cards"; mkdir -p "$GATE_OUT"\n']
+             'GATE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-nc-cards"; mkdir -p "$GATE_OUT"\n',
+             _wrap(host, a)]
+    parts.append('OVERALL=0\n')
     for i, (name, path) in enumerate(layouts):
         port = a.port_base + i
         parts.append(f"\n# layout {name}: {path}\n")
-        parts.append(_wrap(host, a) if i == 0 else _wrap(host, a, "claim") + RG._stop_block(host, a)
-                     + (RG._paul_recheck() if host == "paul" else "") + RG._vram_block(host))
         cmd = ("$BETA/.venv/bin/python tools/nemochonk/nc_g3.py --config " + shlex.quote(path)
                + " --port " + str(port) + " --out \"$GATE_OUT/g3/" + name + "\""
                + (" --rounds " + str(a.g3_rounds) if a.g3_rounds else "")
@@ -218,10 +213,9 @@ def _g3_script(host: str, a) -> str:
         parts.append(f'echo "the command: {cmd}"\n')
         parts.append(f"mkdir -p \"$GATE_OUT/g3/{name}\"\n")
         parts.append(f"{cmd} 2>&1 | tee \"$GATE_OUT/g3/{name}/run.log\"\n")
-        parts.append(f"rc=${{PIPESTATUS[0]}}\n")
+        parts.append("rc=${PIPESTATUS[0]}\n")
         parts.append(f'echo "LAYOUT {name} rc=$rc"\n')
         parts.append('if [ "$rc" -ne 0 ]; then OVERALL=1; fi\n')
-    parts.append('OVERALL=${OVERALL:-0}\n')
     parts.append('if [ "$OVERALL" -eq 0 ]; then echo "PASS: every layout\'s PERF-3 row measured"; '
                  'else echo "FAIL: a layout\'s row failed - see the runs above"; fi\n')
     parts.append("exit $OVERALL\n")
@@ -234,6 +228,7 @@ def _g4_script(host: str, a) -> str:
            + str(a.port_base + 1) + ' --out "$GATE_OUT/g4" --steps ' + shlex.quote(a.g4_steps)
            + ' --timeout ' + str(a.g4_timeout))
     return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
+            + 'GATE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-nc-cards"; mkdir -p "$GATE_OUT"\n'
             + RG._config_pick(a) + _wrap(host, a)
             + 'OUT="$GATE_OUT/g4"; mkdir -p "$OUT"\n'
             + f'echo "the command: {cmd}"\n'
@@ -252,6 +247,7 @@ def _gm_script(host: str, a) -> str:
            + str(a.port_base + 6) + ' --long-tokens ' + str(a.longctx_tokens)
            + ' --timeout ' + str(a.longctx_timeout) + ' --out "$GATE_OUT/gm"')
     return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
+            + 'GATE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-nc-cards"; mkdir -p "$GATE_OUT"\n'
             + RG._config_pick(a) + _wrap(host, a)
             + 'OUT="$GATE_OUT/gm"; mkdir -p "$OUT"\n'
             + f'echo "the command: {cmd}"\n'
@@ -272,6 +268,7 @@ def _parity_script(host: str, a) -> str:
            + (' --baseline ' + shlex.quote(a.parity_baseline) if a.parity_baseline else "")
            + ' --timeout ' + str(a.g2_timeout))
     return (f"BETA={beta}\ncd \"$BETA\" || exit 1\n"
+            + 'GATE_OUT="${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-nc-cards"; mkdir -p "$GATE_OUT"\n'
             + RG._config_pick(a) + _wrap(host, a)
             + 'OUT="$GATE_OUT/parity"; mkdir -p "$OUT"\n'
             + f'echo "the command: {cmd}"\n'
