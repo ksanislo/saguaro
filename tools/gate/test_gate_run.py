@@ -44,7 +44,9 @@ import os
 import shutil
 import sys
 import unittest
+from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -857,6 +859,131 @@ class G1HostRule(unittest.TestCase):
                 self.assertEqual(ok, want, detail)
                 if not want:
                     self.assertIn("exited 1", detail)
+
+
+class HoldWiring(unittest.TestCase):
+    """PLAN-bench-hold-unloaded step 2: the --hold-unloaded wiring of run_gate.  The fronting server is the
+    FAKE HTTP server of tools/gate/test_hold_unloaded.py (127.0.0.1, no card, no real llama-swap): the
+    pre-unload and the watcher wrap the measuring gates' run, a reloaded model mid-measurement marks the run
+    "disturbed" in the result JSON, a quiet run is not, and a malformed spec refuses BEFORE anything runs."""
+
+    def setUp(self):
+        if WORK.exists():
+            shutil.rmtree(WORK)
+        (WORK / "bin").mkdir(parents=True)
+        self.tree = "a" * 40
+        self.build = WORK / "build"
+        self.build.mkdir()
+        self.status = WORK / "gpu-status"
+        stamp = this_stamp()                        # the stock build's record of this tree
+        BS.write_stamp(self.build / "saguaro-qfn.stamp", "saguaro-qfn", {}, stamp)
+        BS.write_clean_marker(self.build, "saguaro-qfn", stamp)
+        self.status.write_text(f"CLAIM {G.claim_tag('somebox', 'G3')}: hold wiring test\n")
+        from test_hold_unloaded import KEY
+        self.keyfile = WORK / "key"
+        self.keyfile.write_text(KEY + "\n")         # the fake front's own key
+
+    def tearDown(self):
+        shutil.rmtree(WORK, ignore_errors=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(WORK, ignore_errors=True)
+
+    def make_config(self) -> Path:
+        p = WORK / "cfg.json"
+        p.write_text(json.dumps(fake_cfg()))
+        return p
+
+    def g3_args(self):
+        return Namespace(g3_baseline="v1.3.10", g3_tolerance=0.05, g3_rounds=2, g3_lines=None)
+
+    def runner(self, on_call=None):
+        calls = []
+
+        def run(cmd, env=None, timeout=None):
+            calls.append(cmd)
+            if on_call is not None:
+                on_call()
+            return SimpleNamespace(returncode=0, stdout="decode 55.3 vs 56.0 -1.2%\n", stderr="")
+        return run, calls
+
+    def hold_spec(self, swap):
+        from test_hold_unloaded import MODEL
+        return f"{swap.url},{MODEL},{self.keyfile}"
+
+    def test_a_g3_run_holds_the_model_unloaded_and_a_reloaded_one_marks_the_run_disturbed(self):
+        from test_hold_unloaded import FakeSwap
+        swap = FakeSwap()
+        self.addCleanup(swap.stop)
+        import time as _t
+
+        def reload_and_wait():
+            swap.reload()                           # the 12-20 incident, mid-measurement
+            _t.sleep(0.4)                           # the watcher's poll catches it
+
+        run, calls = self.runner(on_call=reload_and_wait)
+        out = WORK / "out"
+        ok, lines = G.run_gate("G3", "somebox", self.make_config(), out=out, build_dir=str(self.build),
+                               status_path=self.status, tree=self.tree, runner=run, gate_args=self.g3_args(),
+                               hold_unloaded=self.hold_spec(swap), hold_interval=0.05)
+        self.assertTrue(ok, lines)
+        self.assertTrue(calls)                      # the measurement ran
+        result = json.loads((out / f"gate-G3-somebox-{G.config_hash(self.make_config())}.json").read_text())
+        hu = result["hold_unloaded"]
+        self.assertEqual(hu["model"], "Qwen4-35B-A3B-UD-Q4_K_XL")
+        self.assertEqual(hu["keyfile"], str(self.keyfile))
+        self.assertTrue(hu["disturbed"])
+        self.assertTrue(any(e["action"] == "unload[pre]" for e in hu["events"]))
+        self.assertTrue(any(e["action"] == "unload[watch]" for e in hu["events"]))
+        self.assertTrue(all("t" in e for e in hu["events"]))     # each re-unload logged with its time
+        self.assertTrue(any("disturbed" in ln for ln in lines))
+        self.assertFalse(swap.loaded)               # the watcher left it unloaded; nothing reloaded it
+
+    def test_a_quiet_g3_run_is_not_disturbed(self):
+        from test_hold_unloaded import FakeSwap
+        swap = FakeSwap()
+        self.addCleanup(swap.stop)
+        run, calls = self.runner()
+        out = WORK / "out"
+        ok, lines = G.run_gate("G3", "somebox", self.make_config(), out=out, build_dir=str(self.build),
+                               status_path=self.status, tree=self.tree, runner=run, gate_args=self.g3_args(),
+                               hold_unloaded=self.hold_spec(swap), hold_interval=0.05)
+        self.assertTrue(ok, lines)
+        result = json.loads((out / f"gate-G3-somebox-{G.config_hash(self.make_config())}.json").read_text())
+        hu = result["hold_unloaded"]
+        self.assertFalse(hu["disturbed"])
+        self.assertFalse(any(e["action"] == "unload[watch]" for e in hu["events"]))
+        self.assertFalse(any("disturbed" in ln for ln in lines))
+
+    def test_a_malformed_spec_or_a_missing_keyfile_refuses_before_anything_runs(self):
+        from test_hold_unloaded import FakeSwap, MODEL
+        swap = FakeSwap()
+        self.addCleanup(swap.stop)
+        run, calls = self.runner(on_call=lambda: self.fail("the runner ran on a refused spec"))
+        for bad in ("bad", f"{swap.url},{MODEL}", f"{swap.url},{MODEL},{WORK / 'missing'}"):
+            ok, lines = G.run_gate("G3", "somebox", self.make_config(), out=WORK / "out-ref",
+                                   build_dir=str(self.build), status_path=self.status, tree=self.tree,
+                                   runner=run, gate_args=self.g3_args(), hold_unloaded=bad)
+            self.assertFalse(ok)
+            self.assertTrue(lines[0].startswith("REFUSE [hold-unloaded]"), lines)
+        self.assertEqual(calls, [])
+        self.assertFalse((WORK / "out-ref").exists())          # a refusal writes no result JSON
+
+    def test_dry_run_with_a_hold_touches_nothing(self):
+        from test_hold_unloaded import FakeSwap
+        swap = FakeSwap()
+        self.addCleanup(swap.stop)
+        run, calls = self.runner(on_call=lambda: self.fail("the runner ran on a dry run"))
+        ok, lines = G.run_gate("G3", "somebox", self.make_config(), out=WORK / "out-dry",
+                               build_dir=str(self.build), status_path=self.status, tree=self.tree,
+                               runner=run, gate_args=self.g3_args(), hold_unloaded=self.hold_spec(swap),
+                               dry_run=True)
+        self.assertTrue(ok, lines)
+        self.assertTrue(any("hold-unloaded" in ln for ln in lines))
+        self.assertEqual(calls, [])
+        self.assertEqual(swap.requests, [])            # no pre-unload, no watcher: the hold runs only for real
+        self.assertFalse((WORK / "out-dry").exists())
 
 
 if __name__ == "__main__":

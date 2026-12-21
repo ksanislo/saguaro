@@ -49,6 +49,14 @@ p100_kl.py, maya_golden.bench_command over maya_bench's interleaved --compare, t
 - nothing is copied, nothing they measure changes.  GM's steps are tools/release_gate.py's until P0 item 3 wires
 them here; the entry names every gate and refuses the one that is not yet in.
 
+PLAN-bench-hold-unloaded adds the optional --hold-unloaded URL,MODEL,KEYFILE: before the measurement the gate
+POSTs the fronting llama-swap's unload for MODEL (the API key read from KEYFILE, sent as the x-api-key header
+FROM THE FILE - never on a command line, never in a log), and while the measurement runs a watcher thread
+repeats the unload whenever URL/running lists MODEL again - those runs are marked "disturbed" in the result
+JSON (hold_unloaded.events carries each re-unload's time) so the verdict can drop or flag them; at the end
+nothing is reloaded (the caller does that).  tools/gate/hold_unloaded.py is the mechanism; 12-20: a client
+request reloaded production Qwen4 on mangonel two minutes into a Q6_K A/B and every run then failed.
+
 Nothing here starts a server or runs a card in the tool itself: GS is the checks (its "measurement" is the
 verification), the clock-lock check only READS the clock state (`llm-gpu-clocks status`), and the gate modules'
 card runs go through an injectable runner - the real-host runs of G0-G4 are the manager's (this run's REPORT
@@ -79,6 +87,7 @@ import g1 as G1MOD  # noqa: E402
 import g2 as G2MOD  # noqa: E402
 import g3 as G3MOD  # noqa: E402
 import g4 as G4MOD  # noqa: E402
+import hold_unloaded as HOLD  # noqa: E402  (PLAN-bench-hold-unloaded: --hold-unloaded's mechanism)
 
 STATUS_FILE = "/tmp/gpu-status"        # the host's card log: one CLAIM line per run (tools/release_gate.py:203)
 CLOCK_CMD_DEFAULT = "sudo -n llm-gpu-clocks"   # (tools/ik2/bench.py's SAGUARO_CLOCK_CMD convention)
@@ -611,7 +620,7 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
              arms: str = "", status_path: Path | None = None, tree: str | None = None,
              clocks_run=None, dry_run: bool = False, claim_tag_override: str | None = None,
              engine: str | None = None, runner=None, gate_args=None, python: str | None = None,
-             health=None) -> tuple:
+             health=None, hold_unloaded: str | None = None, hold_interval: float | None = None) -> tuple:
     """One card gate on one host with one config.  Returns (ok, lines): the lines are what the caller prints -
     every refusal with its fix, then the verdict.  GS runs its checks and nothing else (its measurement IS the
     verification).  G0-G4 (P1, PLAN item 1) run the SAME GS checks first - ARCH 15.1's all-gates row: the GS
@@ -623,7 +632,11 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
     (release_gate.py's claim block) name the tag its CLAIM line carries.  health is the RUNNING engine's parsed
     /health JSON when a server is up (the caller that starts one reads it and passes it): the over-allocated-
     engine check then runs against the engine's own word - a config edited after the load leaves the engine
-    over-allocated and the file check cannot see it (UPDATE 1, VER-4); None: the check does not run."""
+    over-allocated and the file check cannot see it (UPDATE 1, VER-4); None: the check does not run.
+    hold_unloaded is the --hold-unloaded URL,MODEL,KEYFILE spec (PLAN-bench-hold-unloaded): a malformed spec or
+    an unreadable KEYFILE refuses BEFORE any measurement; otherwise the pre-unload and the watcher wrap the
+    measuring gates' mod.run and the result JSON carries hold_unloaded (disturbed + events).  hold_interval
+    substitutes the watcher's poll seconds (the tests' only)."""
     if gate not in GATES:
         return False, [f"REFUSE: unknown gate {gate!r} - the entry knows {', '.join(GATES)} (ARCH 15.1)"]
     mod = GATE_MODULES.get(gate)
@@ -636,6 +649,13 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
             return False, [f"REFUSE [{gate}]: the {host} host entry says {gate} is N/A on this host - {row[1]}; "
                            f"fix: run {gate} on a host its row applies to (the {host} entry's 'gates' row names "
                            f"where it runs)"]
+    hold = None
+    if hold_unloaded:
+        try:
+            hold = HOLD.UnloadHold(HOLD.parse_spec(hold_unloaded),
+                                   **({"interval": hold_interval} if hold_interval is not None else {}))
+        except ValueError as e:
+            return False, [f"REFUSE [hold-unloaded]: {e}"]
     cfg = load_config(cfg_path)
     bdir = resolve_build_dir(cfg, build_dir)
     eng = engine or engine_of(cfg)
@@ -646,6 +666,11 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
     if arms:
         lines.append(f"NOTE: --arms {arms} - recorded for the result JSON"
                      + ("; G4 selects its steps with --g4-only" if mod is G4MOD else ""))
+    if hold is not None:
+        lines.append(f"NOTE: --hold-unloaded {hold.url},{hold.model} (PLAN-bench-hold-unloaded): the pre-unload "
+                     f"and the watcher wrap the measurement; the key is read from {hold.keyfile} and sent as "
+                     f"the {HOLD.KEY_HEADER} header from the file - never on a command line, never in a log; "
+                     f"at the end nothing is reloaded (the caller does that)")
     python = python or sys.executable
     if mod is not None:
         try:
@@ -670,17 +695,29 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
             lines.append(f"REFUSE [{name}]: {why}")
         if refusals:
             return False, lines
+        if hold is not None:
+            hold.start()                    # the pre-unload, then the watcher (PLAN-bench-hold-unloaded)
         try:
             ok, detail, measure = mod.run(inp, runner=runner or command_runner, out=Path(out) if out else None,
                                           cfg_path=cfg_path, python=python)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             return False, [f"FAIL [{gate}]: {e}"]
+        finally:
+            if hold is not None:
+                hold.stop()                 # nothing is reloaded here - the caller does that
         verdict = "PASS" if ok else "FAIL"
         result = {"gate": gate, "host": host, "verdict": verdict, "engine": eng, "rule": mod.RULE,
                   "config": {"path": str(cfg_path), "sha256": config_hash(cfg_path)},
                   "build_dir": str(bdir), "tree_stamp": tree or "",
                   "checks": [{"name": n, "ok": o, "detail": d} for n, o, d in checks],
                   "notes": notes, "arms": arms or None, "dry_run": dry_run, "measure": measure}
+        if hold is not None:
+            result["hold_unloaded"] = hold.summary()
+            if hold.disturbed():
+                lines.append(f"NOTE: hold-unloaded: {hold.model} came back during the measurement and was "
+                             f"re-unloaded - the run is marked \"disturbed\" in the result JSON "
+                             f"(hold_unloaded.events carries each re-unload's time); the verdict may drop or "
+                             f"flag it")
         if out is not None:
             out = Path(out)
             out.mkdir(parents=True, exist_ok=True)
@@ -690,6 +727,9 @@ def run_gate(gate: str, host: str, cfg_path: Path, *, out: Path | None = None, b
         lines.append(f"{verdict}: {gate} on {host} with {cfg_path.name}: {detail}")
         return ok, lines
     # ---------------------------------------------------------------- GS: the checks are the whole gate
+    if hold is not None:
+        lines.append(f"NOTE: --hold-unloaded does not run here - GS has no measurement to hold (the hold wraps "
+                     f"the measuring gates' runs; the plan names G3 and the p3_exit g3 path)")
     if dry_run:
         # PLAN item 3: a --dry-run that only prints the checks - every one with its verdict, nothing measured,
         # nothing written (no result JSON below).
@@ -757,12 +797,19 @@ def main(argv: list) -> int:
                     "(default gate-<gate>-<host>: the line reads \"CLAIM gate-<G>-<host>: <note> <date>\" in "
                     f"{STATUS_FILE}; a caller that holds the cards itself - release_gate.py's claim block - "
                     "names its own)")
+    ap.add_argument("--hold-unloaded", default=None, metavar="URL,MODEL,KEYFILE",
+                    help="keep the fronting llama-swap's MODEL unloaded around the measurement "
+                         "(PLAN-bench-hold-unloaded): POST URL/api/models/unload/MODEL before the measurement, "
+                         "then a watcher re-unloads whenever URL/running lists MODEL - those runs are marked "
+                         "\"disturbed\" in the result JSON; the API key is read from KEYFILE and sent as the "
+                         "x-api-key header from the file (never on a command line, never in a log); at the end "
+                         "nothing is reloaded (the caller does that).  The plan names the G3 and p3_exit paths")
     for mod in GATE_MODULES.values():       # each gate's own options (PLAN item 1's --gate G0|...|G4 surface)
         mod.add_args(ap)
     a = ap.parse_args(argv[1:])
     ok, lines = run_gate(a.gate, a.host, Path(a.config), out=Path(a.out), build_dir=a.build_dir,
                          arms=a.arms, dry_run=a.dry_run, claim_tag_override=a.claim_tag, engine=a.engine,
-                         gate_args=a)
+                         gate_args=a, hold_unloaded=a.hold_unloaded)
     for ln in lines:
         print(ln, flush=True)
     return 0 if ok else 1

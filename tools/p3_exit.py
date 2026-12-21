@@ -25,20 +25,23 @@ Every check is BUILT from what exists, called and never copied:
                 start it unless the host's rules are met.  The arms today's tools do not measure (decode during a
                 65K read, a lone chat at solo speed from every origin, TTFT under load, resume, edits - g3.py's
                 COVERAGE) are reported by the gate itself, never passed silently; the CB2 rows ref/CARD-TESTS.md
-                names stay with the manager until a tool measures them.
+                names stay with the manager until a tool measures them.  --hold-unloaded URL,MODEL,KEYFILE
+                (PLAN-bench-hold-unloaded) rides on this check only: the gate's pre-unload and watcher keep the
+                fronting llama-swap's model unloaded through the measurement (the key from the file, never on a
+                command line), and a run the front reloaded mid-measurement comes back marked "disturbed".
   g3-metrics    the P3 exit's own reads off the BETA's /metrics - never production's (12-19/20: the check read
-                the config's port, 8080, which is production's on the card boxes, and measured the production
-                install - 401 without a key).  The beta server is the kit's own, on the kit's own port
-                (--port, 8091 by default): USED when it already answers on it, STARTED by the check when it
-                does not (the install's own serve/server.py, its config, its own process group - release_gate's
-                _server_up pattern - and stopped again only when the check started it), so the check carries
-                the model steps' card protocol unless --metrics-url names a server elsewhere (then: no pick,
-                no start, no key).  saguaro_grow_stall_total MUST be 0 (the plan's words),
-                saguaro_step_host_seconds_decode / _prefill are recorded (PERF-9's budget is enforced by the
-                step_overhead CI check - the per-step mean needs the engine's step count, which /metrics does
-                not carry), and saguaro_quiet_wait_seconds / saguaro_return_after_give_total are recorded when
-                the build reports them (this tree folds the engine's INFO facts into /metrics' engine section
-                verbatim - serve/metrics.py).
+                 the config's port, 8080, which is production's on the card boxes, and measured the production
+                 install - 401 without a key).  The beta server is the kit's own, on the kit's own port
+                 (--port, 8091 by default): USED when it already answers on it, STARTED by the check when it
+                 does not (the install's own serve/server.py, its config, its own process group - release_gate's
+                 _server_up pattern - and stopped again only when the check started it), so the check carries
+                 the model steps' card protocol unless --metrics-url names a server elsewhere (then: no pick,
+                 no start, no key).  saguaro_grow_stall_total MUST be 0 (the plan's words),
+                 saguaro_step_host_seconds_decode / _prefill are recorded (PERF-9's budget is enforced by the
+                 step_overhead CI check - the per-step mean needs the engine's step count, which /metrics does
+                 not carry), and saguaro_quiet_wait_seconds / saguaro_return_after_give_total are recorded when
+                 the build reports them (this tree folds the engine's INFO facts into /metrics' engine section
+                 verbatim - serve/metrics.py).
   g4            the feature gate - tools/gate/run.py --gate G4 (the behaviour steps, each with its rule tag;
                 mortar-pressure rides on mortar).  ARCH 15.1's G4 row's pictures and drafting are the two steps
                 below (the release gate's own tools); 1M smoke is gm's max_context conversation; exit-within-
@@ -123,6 +126,7 @@ import release_gate as RG          # noqa: E402  (the steps, the protocol and th
 import run as GATERUN              # noqa: E402  (tools/gate/run.py: the clock-state reader and the host facts)
 import mu1_quiet as MQ             # noqa: E402  (the MU-1 quiet-point sampler: the bars and the timing the
                                    #             generated mu1-reconcile scenario names - one source)
+import hold_unloaded as HU         # noqa: E402  (PLAN-bench-hold-unloaded: --hold-unloaded's spec parse)
 
 # The P3 exit's hosts (PLAN-migration's P3 Exit: "GM on all hosts incl. the Mac"): the four card boxes, the
 # release gate's own names.  (win is not in P3's exit - the VM has no GPU passthrough yet.)
@@ -538,9 +542,15 @@ def checks_for(host: str, a) -> list:
         script=_wrap(host, a, "full") + RG._step_long_ctx(a.beta, a))
     add("g1", wrap="full",
         script=_gate_script(host, a, "G1", "", "full"))
+    # PLAN-bench-hold-unloaded: the hold rides on the timing check only - the gate's pre-unload and watcher
+    # keep the fronting swap's model unloaded through the measurement (the KEYFILE's path rides on the command
+    # line; its content never does - the gate reads it on the host and sends it as a header from the file).
+    hold_extra = (f" --hold-unloaded {shlex.quote(a.hold_unloaded)}"
+                  if getattr(a, "hold_unloaded", None) else "")
     if a.g3_baseline:
         add("g3", timing=True, wrap="full",
-            script=_gate_script(host, a, "G3", f" --g3-baseline {shlex.quote(a.g3_baseline)}", "full"))
+            script=_gate_script(host, a, "G3",
+                                f" --g3-baseline {shlex.quote(a.g3_baseline)}{hold_extra}", "full"))
     else:
         add("g3", timing=True, wrap="full",
             notrun=("no --g3-baseline named - PERF-1 is always against the previous release (fix: name the "
@@ -690,6 +700,16 @@ def parse_measured(out: str):
         return {"raw": tail[-2000:]}
 
 
+def mark_disturbed(row: dict, measured) -> dict:
+    """PLAN-bench-hold-unloaded: a check whose gate's result JSON says the fronting server reloaded the model
+    mid-measurement (hold_unloaded.disturbed) carries the results row marked "disturbed" - the verdict can
+    drop or flag it.  Pure."""
+    hu = measured.get("hold_unloaded") if isinstance(measured, dict) else None
+    if isinstance(hu, dict) and hu.get("disturbed"):
+        row["disturbed"] = True
+    return row
+
+
 def host_verdict(results: list) -> str:
     """The host's verdict over its checks' rows: FAIL when any check FAILed; PASS when EVERY check PASSed;
     INCOMPLETE otherwise (a REFUSED / NOT-RUN check without any FAIL - the exit is not proven until every
@@ -788,7 +808,7 @@ def run_host(host: str, a, out_dir: Path, ssh=None) -> tuple:
                 row["detail"] = metrics_detail
             if measured is not None:
                 row["measured"] = measured
-            results.append(row)
+            results.append(mark_disturbed(row, measured))
             print(f"PASS {name} ({host})", flush=True)
         elif rc == RG.AWAY_RC:
             why = out.strip().splitlines()[-1] if out.strip() else "the check refused to run here"
@@ -799,7 +819,7 @@ def run_host(host: str, a, out_dir: Path, ssh=None) -> tuple:
             row = {"name": name, "verdict": "FAIL", "detail": metrics_detail or f"exit {rc}", "tail": tail}
             if measured is not None:
                 row["measured"] = measured
-            results.append(row)
+            results.append(mark_disturbed(row, measured))
             print(f"FAIL {name} ({host}, exit {rc}):\n{tail}", flush=True)
             stopped = name
     doc = write_results(results_path(out_dir, host), host, a, results)
@@ -830,6 +850,13 @@ def main(argv=None) -> int:
     ap.add_argument("--key-file", default=None, metavar="F",
                     help="a file holding the production server's API key for the prod-clear's in-flight wait "
                          "(release_gate's key handling: sent as x-api-key, never printed)")
+    ap.add_argument("--hold-unloaded", default=None, metavar="URL,MODEL,KEYFILE",
+                    help="keep the fronting llama-swap's MODEL unloaded through the g3 timing check "
+                         "(PLAN-bench-hold-unloaded): tools/gate/run.py's --hold-unloaded rides on the g3 "
+                         "check - the pre-unload and the watcher re-unload whenever the front lists the model "
+                         "again, and a run the front reloaded mid-measurement comes back marked \"disturbed\". "
+                         "KEYFILE is a file ON THE HOST holding the front's API key (the gate reads it there "
+                         "and sends it as a header from the file - never on a command line, never in a log)")
     ap.add_argument("--port", type=int, default=8091, help="the gate's own port for the model steps and the "
                                                              "g3-metrics check's beta server (never production's)")
     ap.add_argument("--start-timeout", type=int, default=600, help="the g3-metrics check's wait for the beta "
@@ -857,6 +884,12 @@ def main(argv=None) -> int:
     if a.host not in HOSTS:
         print(f"unknown host {a.host!r}: the P3 exit's hosts are " + ", ".join(HOSTS))
         return 2
+    if a.hold_unloaded:
+        try:
+            HU.parse_spec(a.hold_unloaded)          # the spec refuses here too, before any script is built
+        except ValueError as e:
+            print(f"refused: {e}")
+            return 2
     beta = a.beta.rstrip("/") or "/"
     if beta == RG.PRODUCTION or Path(beta).name == "saguaro":
         print(f"refused: {a.beta} is the production install - the P3 exit only ever touches the beta install "
