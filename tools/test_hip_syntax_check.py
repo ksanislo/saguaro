@@ -1,8 +1,9 @@
 """tools/hip_syntax_check.py's discovery and command shapes, without a compiler: the file list covers engines/qfn
 (the Qwen4 engine's HIP build) beside the src/ + models/ trees, every engines/qfn .cu on disk is either checked or
-listed in QFN_CUDA_ONLY with a reason, the CUDA-only list never goes stale, and the two trees' flag shapes - the
-strata_hip_runtime interface's and strata_mmq's (GGML_USE_HIP) - come out of command() with the engine's defines,
-includes and force-includes.
+listed in QFN_CUDA_ONLY with a reason, the CUDA-only list never goes stale, the models/ walk reaches every family .cu
+on disk with each family's CMake flags (nemochonk's three GPU libraries: the backend define, the MoE define, both),
+and the two trees' flag shapes - the strata_hip_runtime interface's and strata_mmq's (GGML_USE_HIP) - come out of
+command() with the engine's defines, includes and force-includes.
 
     python -m unittest tools.test_hip_syntax_check -v
 """
@@ -59,6 +60,16 @@ class DiscoveryTests(unittest.TestCase):
         self.assertTrue(any(r.startswith("models/") for r in srcs))
         self.assertFalse(any(r.startswith("engines/") and not r.startswith("engines/qfn/") for r in srcs))
 
+    def test_file_list_covers_every_models_cu(self):
+        # (the models/ walk reaches every family .cu on disk - no skip list for the tree: a new family file
+        # is swept the moment it lands, the way the engines/qfn test pins that tree)
+        srcs = set(H.sources([]))
+        cu_on_disk = on_disk("models")
+        self.assertTrue(cu_on_disk, "no models/ .cu on disk - the walk has nothing to cover")
+        for rel in cu_on_disk:
+            self.assertIn(rel, srcs, f"{rel}: the models/ walk misses a .cu on disk")
+        self.assertFalse([r for r in srcs if r.startswith("models/") and r not in cu_on_disk])
+
     def test_explicit_names_bypass_the_skip_list(self):
         # (the brief's FILE arguments compile what they name, as before: a named skipped file is not filtered)
         named = str(REPO / "engines/qfn/src/kernels/cuda/dp4a_mmq.cu")
@@ -86,6 +97,24 @@ class VariantTests(unittest.TestCase):
         for rel in ("engines/qfn/src/kernels/cuda/elementwise.cu", "engines/qfn/src/kernels/cuda/quantize_act.cu"):
             self.assertIn("-ffp-contract=off", H.variants(rel)[0], rel)
         self.assertEqual(H.variants("engines/qfn/src/core/device.cu"), [[]])
+
+    def test_models_walk_takes_each_family_cmake_flags(self):
+        # (models/nemochonk/CMakeLists.txt's three GPU libraries: nemochonk_kernels' GPU sources take the
+        # backend define PUBLIC on the HIP build, nemochonk_moe's moe_gpu.cu the MoE define, nemochonk_mtp
+        # links both - and every family file takes models/ on the include path, its CMakeLists' own)
+        for rel in on_disk("models/nemochonk/kernels"):
+            vs = H.variants(rel)
+            self.assertEqual(len(vs), 1, f"{rel}: expected one compile")
+            self.assertIn("-DNEMOCHONK_BACKEND_HIP=1", vs[0], rel)
+            self.assertIn(f"-I{REPO / 'models'}", vs[0], rel)
+        moe = H.variants("models/nemochonk/moe/moe_gpu.cu")
+        self.assertEqual(len(moe), 1)
+        self.assertIn("-DNEMOCHONK_MOE_GPU=1", moe[0])
+        self.assertNotIn("-DNEMOCHONK_BACKEND_HIP=1", moe[0])   # (the MoE library carries no backend define)
+        mtp = H.variants("models/nemochonk/mtp/mtp.cu")
+        self.assertEqual(len(mtp), 1)
+        self.assertIn("-DNEMOCHONK_BACKEND_HIP=1", mtp[0])
+        self.assertIn("-DNEMOCHONK_MOE_GPU=1", mtp[0])
 
 
 class CommandTests(unittest.TestCase):
@@ -143,6 +172,21 @@ class CommandTests(unittest.TestCase):
         c = self.cmd("src/kernels/cuda/exl3.cu")
         self.assertIn("-DMAYA_USE_HIP=1", c)
         self.assertIn("-include", c)
+
+    def test_models_commands_carry_the_hip_runtime_interface(self):
+        # (maya_hip_runtime's INTERFACE the family's libraries link: the compat shim's include dir and the
+        # cuda_runtime.h force-include, MAYA_USE_HIP; third_party/ggml for the MoE's block layouts rides
+        # the base command too)
+        for rel in ("models/nemochonk/kernels/gdp_chunk.cu", "models/nemochonk/moe/moe_gpu.cu",
+                    "models/nemochonk/mtp/mtp.cu"):
+            c = self.cmd(rel, extra=H.variants(rel)[0])
+            self.assertIn("-DMAYA_USE_HIP=1", c, rel)
+            self.assertIn(f"-I{REPO / 'include' / 'maya' / 'hip_compat'}", c, rel)
+            self.assertIn(f"-I{REPO / 'third_party' / 'ggml'}", c, rel)
+            self.assertIn(f"-I{REPO / 'models'}", c, rel)
+            inc = [c[i + 1] for i, x in enumerate(c) if x == "-include"]
+            self.assertEqual(inc, [str(REPO / "include/maya/hip_compat/cuda_runtime.h")], rel)
+            self.assertEqual(c[-1], str(REPO / rel), rel)
 
 
 if __name__ == "__main__":
