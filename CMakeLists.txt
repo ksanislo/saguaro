@@ -589,6 +589,18 @@ if(MAYA_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(slot_fit_pair_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
   add_test(NAME slot_fit_pair_test COMMAND slot_fit_pair_test)
+  # batch-slots-regrow (PLAN-batch-slots-regrow): the owed-slot book - engines/qfn/src/program/
+  # slot_regrow.hpp - pinned on gpu::fake, the plan's own test: a card that starts short and frees
+  # later places every owed slot one at a time (the foreign grab and the engine's carves both count
+  # against the fake card), the placed-late line is the plan's verbatim, a request waits for room and
+  # is served on a LATE slot, the periodic retry carries the gives that post no event, and a load
+  # that placed everything (or nothing) changes nothing.  CPU only: no GPU, no CUDA, no engine
+  # (the slot_fit_pair_test pattern); the engine-integrated behaviour is proven by the manager's cards.
+  add_executable(slot_regrow_test engines/qfn/tests/core/slot_regrow_test.cpp)
+  target_include_directories(slot_regrow_test PRIVATE
+    engines/qfn/src/program engines/qfn/include src/gpu/fake ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(slot_regrow_test PRIVATE maya_gpu_fake maya_warnings Threads::Threads)
+  add_test(NAME slot_regrow_test COMMAND slot_regrow_test)
   # p3-pause-engine (PLAN-migration P3 item 4; wave C; ref/ARCH-saguaro.md 1.2 + 5.4; SPEC LIFE-8,
   # LIFE-9, SCHED-9, SCHED-9a, MEM-7 steps (8)/(9), DRAFT-3, DET-4; D-001, D-030, D-032): the
   # pause/resume mechanism at the grow path's tail - engines/qfn/src/program/pause_path.hpp -
