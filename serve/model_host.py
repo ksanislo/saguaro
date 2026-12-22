@@ -21,6 +21,7 @@ import threading
 import time
 from pathlib import Path
 
+from serve import logit_bias as bias_api
 from serve.engine_client import EngineClient, _read_frame
 
 __all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host"]
@@ -115,6 +116,22 @@ def _sampling_kv(sampling: dict, stop_ids) -> dict:
     if stop_ids:
         kv["stop"] = ",".join(str(int(s)) for s in stop_ids)
     return kv
+
+
+def _identity_fields(sampling: dict) -> dict:
+    """The request's conversation key, its generation tail and its rank as the bgen's own fields (QE's
+    sampling_keys: _conv_id -> conv=, _gen_tail -> gt=, _rank -> rank=; absent = anonymous, rank 5)."""
+    out = {}
+    cid = sampling.get("_conv_id")
+    if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+        out["conv"] = cid
+    gt = sampling.get("_gen_tail")
+    if isinstance(gt, int) and not isinstance(gt, bool) and gt > 0:
+        out["gt"] = gt
+    rk = sampling.get("_rank")
+    if isinstance(rk, int) and not isinstance(rk, bool) and 0 <= rk <= 9:
+        out["rank"] = rk
+    return out
 
 
 class ModelHostEngine:
@@ -254,6 +271,10 @@ class ModelHostEngine:
         self.reused = None
         fields = {"max_new": int(max_new), "tokens": [int(t) for t in ids],
                   "sampling": _sampling_kv(sampling or {}, self.stop_ids)}
+        fields.update(_identity_fields(sampling or {}))
+        if sampling and bias_api.engine_key(sampling.get("logit_bias")):
+            # (the host's sampler takes no bias yet: a ban the client asked for is refused, never dropped - ERR-2)
+            raise ValueError("logit_bias is not supported by the model host yet")
         if not self.alive():
             raise self._gone()
         with self._intake:
