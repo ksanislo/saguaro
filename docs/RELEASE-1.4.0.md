@@ -38,16 +38,19 @@
 ## Before you update
 
 1. **Back up the session folder.** The saved conversations live in the install's session folder
-   (`var/models/<model>/sessions`, `--session-dir`). Copy it aside before you update - the next item can leave you
-   without the conversations you had.
-2. **A config identity change - or a rollback to 1.3.x - deletes saved conversations.** Every save is bound to the
-   model and config that wrote it. Dropping `--mtp`, changing the model or the config, or rolling back to 1.3.x
-   breaks that binding, and a start removes the files that no longer match (its log names them: "removed a file
-   saved by another model or other settings"). A change that keeps them instead has not landed in this release.
+   (`var/models/<model>/sessions`, `--session-dir`). Copy it aside before you update - a rollback to 1.3.x (the
+   next item) can leave you without the conversations you had.
+2. **A config identity change keeps saved conversations aside instead of deleting them; a rollback to 1.3.x does
+   not.** Every save is bound to the model and config that wrote it. When a 1.4.0 start's identity differs -
+   dropping `--mtp`, changing the model or the config, an older 1.4 build - it moves the saves that no longer match
+   to `<session-dir>/foreign/<identity>/` (a rename, no copy; one line says how many and what changed), and a later
+   start with that identity again moves them back and restores from them. The kept-aside area is capped by age
+   (14 days by default) and size (the folder's own cap by default), oldest first. 1.3.x has no kept-aside area: a
+   rollback to it removes at its next start every save it cannot match.
 3. **Mac: conversations saved by an older Mac build are not continued.** The Metal position fix above gives what the
    Mac engine writes a new identity: saves from a build without the fix hold the wrong positions, so 1.4.0 leaves
-   them on disk - not continued, not counted toward the folder's cap, one start line names them; the folder is safe
-   to clear by hand (its newer saves go too). CUDA, HIP and their saved conversations are unchanged.
+   them where they are - not continued, not restored, not moved to `foreign/`, not counted toward the folder's cap,
+   one start line names them; the folder is safe to clear by hand (its newer saves go too). CUDA, HIP and their saved conversations are unchanged.
 4. **Card holds need `/run/saguaro` on Linux, made once as root.** The holds live in `/run/saguaro/cards.hold.d`
    once root has made `/run/saguaro`; the setup does that when it runs as root, and otherwise prints the step - a
    line `d /run/saguaro 1777 root root -` in `/etc/tmpfiles.d/saguaro.conf`, then
@@ -71,7 +74,7 @@ then restart the server - the update moves the checkout to the ref, rebuilds the
 but never starts a server (the supervisor restarts it). The migrated configs stay as the update left them, their
 `.bak` copies beside them to restore from. What it costs: the saved conversations. 1.3.x removes at its next start
 the saves that do not match the identity it computes - on the Mac that is every save 1.4.0 wrote (the position
-fix's epoch is part of 1.4.0's identity); the same rule removes any save a config identity change orphaned (item 2
+fix's epoch is part of 1.4.0's identity); the same rule removes any save of another identity, and 1.3.x does not look in `foreign/` (item 2
 above). Back the session folder up before you update.
 
 ## Known differences
