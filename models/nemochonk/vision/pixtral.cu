@@ -12,7 +12,8 @@
 //
 // OP ORDER.  Every matmul is one thread per (row, output) accumulating in double over the contraction in the same
 // order as pixtral.cpp's matmul, so a row's value is bit-identical between the two backends.  The attention is one
-// thread per (head, query) with the CPU's two-pass softmax (f32 scores, a double denominator, an f32 weighted sum).  The one per-backend difference is the rms norm's sum of squares: pixtral.cpp sums sequentially, this file
+// thread per (head, query) with the CPU's two-pass softmax (the job's score row recomputed per pass and never
+// staged, f32 dots, a double denominator, an f32 weighted sum).  The one per-backend difference is the rms norm's sum of squares: pixtral.cpp sums sequentially, this file
 // sums with a stride of blockDim.x and then a shared-memory tree - the same order at blockDim.x == 1, and the
 // family's bars (1e-5 f32, the NC BAR's 1.5e-2) absorb the rest, as they do for gdp.cu's and mtp.cu's norms.
 //
@@ -139,37 +140,43 @@ __global__ void add_kernel(float* x, const float* proj, int64_t n) {
     x[gid] += proj[gid];
 }
 
-/// One thread per (head, query): the picture's own patches, the CPU's two-pass softmax.  `scores` is the jobs'
-/// own staging - heads * n floats, job gid at scores + gid * n - so no two threads share a slot and the order
-/// inside a job is the CPU's.
-__global__ void attn_kernel(const float* q, const float* k, const float* v, float* attn, float* scores, int64_t n,
-                            int64_t d, int64_t heads, int64_t hd, float scale) {
+/// The attention's dot: one head's hd entries, f32, ascending - the CPU matmul's contraction order.
+__device__ inline float attn_dot(const float* a, const float* b, int64_t hd) {
+    float dot = 0.0f;
+    for (int64_t i = 0; i < hd; ++i) dot += a[i] * b[i];
+    return dot;
+}
+
+/// One thread per (head, query): the picture's own patches, the CPU's two-pass softmax.  The job's score row is
+/// NEVER STAGED: each pass recomputes the row's dots (the same f32 dots in the same ascending order, so every
+/// value is the staged version's bit for bit - same dot, same scale product, same expf argument).  Staging one
+/// row per concurrent job would need heads * n * n floats (at the public geometry's cap, ~9.4 GB), so the kernel
+/// indexes no score buffer at all and the encode's scratch holds none; the per-job op order is the CPU's: f32
+/// dots, a two-pass softmax with a double denominator, an f32 weighted sum.
+__global__ void attn_kernel(const float* q, const float* k, const float* v, float* attn, int64_t n, int64_t d,
+                            int64_t heads, int64_t hd, float scale) {
     const int64_t gid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= heads * n) return;
     const int64_t hi = gid / n;
     const int64_t qi = gid % n;
     const float* qv = q + qi * d + hi * hd;
-    float* sc = scores + gid * n;
+    // pass 1: the row's maximum
     float mx = -INFINITY;
     for (int64_t ki = 0; ki < n; ++ki) {
-        const float* kv = k + ki * d + hi * hd;
-        float dot = 0.0f;
-        for (int64_t i = 0; i < hd; ++i) dot += qv[i] * kv[i];
-        const float s = dot * scale;
-        sc[ki] = s;
+        const float s = attn_dot(qv, k + ki * d + hi * hd, hd) * scale;
         if (s > mx) mx = s;
     }
+    // pass 2: the denominator, summed in double over the exp of the recomputed dots
     double sum = 0.0;
     for (int64_t ki = 0; ki < n; ++ki) {
-        const float e = expf(sc[ki] - mx);
-        sc[ki] = e;
-        sum += (double) e;
+        sum += (double) expf(attn_dot(qv, k + ki * d + hi * hd, hd) * scale - mx);
     }
     const float inv = sum > 0.0f ? 1.0f / (float) sum : 0.0f;
     float* ov = attn + qi * d + hi * hd;
     for (int64_t i = 0; i < hd; ++i) ov[i] = 0.0f;
+    // pass 3: the weighted sum, accumulated in f32 (the exp recomputed again - deterministic, the same value)
     for (int64_t ki = 0; ki < n; ++ki) {
-        const float p = sc[ki] * inv;
+        const float p = expf(attn_dot(qv, k + ki * d + hi * hd, hd) * scale - mx) * inv;
         const float* vv = v + ki * d + hi * hd;
         for (int64_t i = 0; i < hd; ++i) ov[i] += p * vv[i];
     }
@@ -332,7 +339,7 @@ size_t room_for(const Geo& geo, int width, int height) {
     n_bytes += fl(n * f);                              // gate
     n_bytes += fl(n * f);                              // up
     n_bytes += fl(n * (d / 2) * 2);                    // the rotary's cos and sin
-    n_bytes += fl(geo.n_head * n);                     // the attention's scores
+    // no scores region: the attention kernel recomputes its dots per pass and stages nothing (attn_kernel)
     if (merge > 1) {
         n_bytes += fl(nm * d * merge * merge);         // the merger's unfold
         n_bytes += fl(nm * d);                         // the merger's output
@@ -399,7 +406,6 @@ bool encode_device(const DevWeights& w, const Geo& geo, const float* d_chw, int 
     float* up = bump(static_cast<size_t>(N) * F * sizeof(float));
     float* rope_cos = bump(static_cast<size_t>(N) * (hd / 2) * sizeof(float));
     float* rope_sin = bump(static_cast<size_t>(N) * (hd / 2) * sizeof(float));
-    float* scores = bump(static_cast<size_t>(H) * N * sizeof(float));
     float* merged = nullptr;
     float* feat = nullptr;
     if (merge > 1) {
@@ -444,7 +450,7 @@ bool encode_device(const DevWeights& w, const Geo& geo, const float* d_chw, int 
         gemv_kernel<<<grid(N * D), block, 0, sh>>>(l.wk.data, (int) l.wk.type, h, k, N, D, D, nullptr);
         gemv_kernel<<<grid(N * D), block, 0, sh>>>(l.wv.data, (int) l.wv.type, h, v, N, D, D, nullptr);
         rope2d_kernel<<<grid(N), block, 0, sh>>>(q, k, rope_cos, rope_sin, N, D, H, hd);
-        attn_kernel<<<grid(H * N), block, 0, sh>>>(q, k, v, attn, scores, N, D, H, hd, attn_scale);
+        attn_kernel<<<grid(H * N), block, 0, sh>>>(q, k, v, attn, N, D, H, hd, attn_scale);
         gemv_kernel<<<grid(N * D), block, 0, sh>>>(l.wo.data, (int) l.wo.type, attn, proj, N, D, D, nullptr);
         add_kernel<<<grid(N * D), block, 0, sh>>>(x, proj, N * D);
         rms_norm_rows_kernel<<<dim3(static_cast<unsigned>(N)), kNormBlock, 0, sh>>>(x, l.ffn_norm, h, N, D,
