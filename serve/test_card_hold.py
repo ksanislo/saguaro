@@ -157,6 +157,26 @@ class ReloadAndAsker(unittest.TestCase):
             driver._restart_into(self.svc, target, "switch")
         self.assertTrue((self.d / models.SWITCH_FILE).exists())
 
+    def test_a_hold_taken_in_the_switch_window_cancels_the_switch(self):
+        """Review R4: _restart_into gated, then the restart thread exits 0.5 s later - a hold taken in between made
+        the re-exec refuse and production stayed down.  Now the switch is cancelled and this server stays up."""
+        from serve import driver, models
+        target = self.d / "saguaro-other.json"
+        target.write_text(json.dumps({"gpu": 0, "model_name": "other"}))
+        self.svc.models_root = lambda: self.d
+        (self.d / models.SWITCH_FILE).write_text("{}")
+        self.svc.model_restart = {"to": target.name}
+        CH.take("a test", who="manager", cards="0", for_s=600)
+        out = io.StringIO()
+        with mock.patch.object(driver.os, "_exit") as ex, mock.patch.object(driver.time, "sleep"), \
+                contextlib.redirect_stdout(out):
+            driver._restart_for_models(self.svc, target.name, "switch")
+        ex.assert_not_called()
+        self.assertTrue(self.engine.alive())
+        self.assertIsNone(self.svc.model_restart)
+        self.assertFalse((self.d / models.SWITCH_FILE).exists())
+        self.assertIn("is cancelled", out.getvalue())
+
     def test_the_context_route_answers_503_while_held(self):
         CH.take("a test", who="manager", cards="0", for_s=600)
         httpd = serve(self.svc, port=0)

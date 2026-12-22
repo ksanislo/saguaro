@@ -157,6 +157,17 @@ def _restart_into(svc, p: Path, why: str):
 def _restart_for_models(svc, name: str, why: str):
     time.sleep(0.5)                                  # (the answer to the page goes out first)
     with svc.fifo:                                  # the request in flight finishes first
+        try:                                         # review R4: a hold taken since the request - cancel, stay up
+            p = svc.models_root() / name
+            hold_gate(svc, models.read(p) or {} if p.exists() else None)
+        except CardsHeld as e:
+            try:
+                (svc.models_root() / models.SWITCH_FILE).unlink()
+            except OSError:
+                pass
+            svc.model_restart = None
+            print(f"[saguaro] the switch to {name} is cancelled: {e}", flush=True)
+            return
         print(f"[saguaro] starting again with {name} ..." if why == "switch" else
               f"[saguaro] starting again with {name}'s new engine settings ...", flush=True)
         svc.close_for_restart(f"the server switches to {name}" if why == "switch" else
