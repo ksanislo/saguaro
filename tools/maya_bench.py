@@ -1439,7 +1439,7 @@ def cmake_target_for_program(cmakelists: Path, program: str) -> str | None:
         on = CMAKE_OUTPUT_NAME.search(m.group(2))
         if on and on.group(1) == program:
             return m.group(1)
-    if re.search(r"add_executable\s*\(\s*" + re.escape(program) + r"\b", text):
+    if re.search(r"add_executable\s*\(\s*" + re.escape(program) + r"(?![\w.-])", text):
         return program
     return None
 
@@ -1447,7 +1447,8 @@ def cmake_target_for_program(cmakelists: Path, program: str) -> str | None:
 def other_build_paths(here: Path, exe: Path, build_dir: Path | None = None) -> tuple:
     """(the CMake build folder relative to a checkout, the engine binary's path relative to it) for --compare's other
     checkout.  The build folder is the exe's own folder - every family's engine is built straight into it - except
-    QFN, whose build_dir is given as the folder above: the top project builds engines/qfn as its qfn_engine external
+    QFN on the top project's layout, whose build_dir is given as the folder above (None - the Mac's Metal project or
+    a standalone engines/qfn build - means the exe's own folder, as for the other families): the top project builds engines/qfn as its qfn_engine external
     project into <build>/qfn, so CMakeCache.txt (the settings to copy) and the saguaro-qfn target live one level
     above the exe, and configuring the top project into <build>/qfn itself would leave the other checkout with no
     qfn target at all (found on mortar 11-30: --bench --compare <ref> could not build the other commit's QFN
