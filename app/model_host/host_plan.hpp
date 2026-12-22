@@ -357,10 +357,13 @@ inline std::vector<uint64_t> cache_bytes(const CacheFit& f) {
 // conversations past the card's must and its cache at load; a growth past it makes the family's cache give way
 // (the budget grows by what it gave), a quiet point takes back what the conversations no longer fill. The cache
 // never gives way below its floor (G3: `room` = (slots at load - floor) x slot bytes): past it the allocation is
-// refused (the store parks or the request fails), logged once a card.
+// refused (the store parks or the request fails), logged once a card. A quiet point right after a give-way takes
+// nothing back (G5: a read that grows chunk by chunk would give way and take back once a chunk); the next quiet
+// point with no give-way between takes it.
 struct CardBudget {
     std::vector<int> devs;
     std::vector<uint64_t> state, room, given;
+    std::vector<char> gave;   // a give-way since the last quiet point
     std::vector<char> floor_said;
     std::function<uint64_t(int dev, uint64_t bytes)> give_way, take_back;   // the family's (Model::give_way/take_back)
     uint64_t floor_hits = 0;
@@ -371,6 +374,7 @@ struct CardBudget {
         state.resize(d.size(), 0);
         room.assign(d.size(), 0);
         given.assign(d.size(), 0);
+        gave.assign(d.size(), 0);
         floor_said.assign(d.size(), 0);
         for (size_t i = 0; i < d.size() && i < f.slots.size(); ++i)
             room[i] = f.slots[i] > f.floor[i] ? (uint64_t) (f.slots[i] - f.floor[i]) * f.slot_bytes[i] : 0;
@@ -410,6 +414,7 @@ struct CardBudget {
         const uint64_t got = give_way(dev, want);
         state[k] += got;
         given[k] += got;
+        if (got) gave[k] = 1;
         if (got || failed)
             std::fprintf(stderr, "[host] card %d: the expert cache gave way %.2f MiB for a conversation's %.2f MiB%s\n",
                          dev, (double) got / (1 << 20), (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
@@ -420,6 +425,7 @@ struct CardBudget {
         const int i = index(dev);
         if (i < 0 || !take_back) return 0;
         const size_t k = (size_t) i;
+        if (gave[k]) return gave[k] = 0, 0;   // (a growth under way: the next quiet point)
         if (state[k] <= used) return 0;
         const uint64_t got = take_back(dev, state[k] - used);
         state[k] -= std::min(state[k], got);

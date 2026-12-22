@@ -523,7 +523,18 @@ void budget_floor() {
     CHECK(b.make_room(3, 1250, 900, true) == 300 && cache == 400 && b.floor_hits == 1,
           "floor: a refusal past the floor gives only down to it (cache %llu)", (unsigned long long) cache);
     CHECK(b.make_room(3, 1250, 100, true) == 0 && cache == 400 && b.floor_hits == 2, "floor: at the floor nothing more");
-    CHECK(b.quiet(3, 0) > 0 && cache > 400 && b.make_room(3, 0, 100, true) == 100, "floor: the take-back opens it again");
+    CHECK(b.quiet(3, 0) == 0 && b.quiet(3, 0) > 0 && cache > 400 && b.make_room(3, 0, 100, true) == 100, "floor: the take-back opens it again");
+
+    // G5: a quiet point right after a growth keeps that growth's worth (no give-way / take-back round per step)
+    app::CardBudget h;
+    h.init({3}, {1000}, f);
+    cache = 1000;
+    h.give_way = b.give_way;
+    h.take_back = b.take_back;
+    CHECK(h.make_room(3, 1000, 250, false) == 300, "hysteresis: a growth gives way");
+    CHECK(h.quiet(3, 1100) == 0 && cache == 700, "hysteresis: the quiet point right after a give-way takes nothing");
+    CHECK(h.make_room(3, 1300, 100, false) == 100 && h.quiet(3, 1100) == 0, "hysteresis: nor after the next growth");
+    CHECK(h.quiet(3, 1100) == 300 && cache == 900, "hysteresis: the next quiet point with no growth takes it back");
 }
 }  // namespace
 
