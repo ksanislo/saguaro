@@ -194,8 +194,9 @@ inline bool mmproj_geometry(const maya::GgufFile& f, Geo& geo, std::string& err)
 
 /// The mmproj's weights, checked against the geometry.  The file must outlive the returned Weights (the tensors are
 /// pointers into its mapping).  Throws on a missing tensor, a wrong shape, a type the tower does not read, or a
-/// patch convolution whose shape is not the 2-D one this library computes.
-inline Weights mmproj_weights(const maya::GgufFile& f, const Geo& geo, std::string& err) {
+/// patch convolution whose shape is not the 2-D one this library computes (it throws rather than answering false +
+/// err: the read is all-or-nothing, and the message names the tensor).
+inline Weights mmproj_weights(const maya::GgufFile& f, const Geo& geo) {
     using namespace mmproj_detail;
     Weights w;
 
@@ -320,7 +321,7 @@ inline Mmproj mmproj_open(const std::string& path) {
     m.file = std::make_unique<maya::GgufFile>(path);
     std::string err;
     if (!mmproj_geometry(*m.file, m.geo, err)) throw std::runtime_error(err);
-    m.weights = mmproj_weights(*m.file, m.geo, err);
+    m.weights = mmproj_weights(*m.file, m.geo);
     return m;
 }
 

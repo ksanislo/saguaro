@@ -13,9 +13,14 @@
 // patch merger), each once with F32 weights and once with BF16 weights, so both tail branches and both weight types
 // are covered.
 //
+// The mmproj reader (mmproj.hpp - the plan's core deliverable, "reads the published mmproj GGUF") is included by
+// this TU and exercised against a synthetic CLIP GGUF this file writes: the geometry and weights against what went
+// in, the whole graph over the file's weights against the independent transcription, and the refusals by name.
+//
 // No device, no fixtures, no golden: the tower's goldens (a real mmproj's rows) are the card job's (N1.8), and
 // this test's job is the graph, the preprocessing and the refusals.
 #include "nemochonk/vision/img1.hpp"
+#include "nemochonk/vision/mmproj.hpp"
 #include "nemochonk/vision/model_handoff.hpp"
 #include "nemochonk/vision/pixtral.hpp"
 #include "nemochonk/vision/vit_shared.hpp"
@@ -767,6 +772,337 @@ static void check_handoff() {
     CHECK(!vision.encode_all(pics, outs, err), "handoff: encode_all refuses a picture with no pixels");
 }
 
+// ---------------------------------------------------------------- the mmproj reader (mmproj.hpp), against a synthetic CLIP file
+
+namespace {
+
+// A minimal GGUF v3 writer - metadata KV + tensor directory + 32-byte-aligned tensor data - in the shape maya's
+// reader parses (the MoE parity test's write_gguf shape, plus metadata).  Every value is written raw, little-
+// endian, exactly as the reader's cursor reads it; the KV type ids are maya's MetaType's (U32 4, F32 6, BOOL 7,
+// STRING 8, ARRAY 9).
+struct MmTensor {
+    std::string name;
+    std::vector<uint64_t> shape;   // GGUF order: dim 0 varies fastest
+    uint32_t type;                 // 0 = F32, 30 = BF16, 8 = Q8_0 (a refusal)
+    std::vector<uint8_t> bytes;
+};
+
+class MmWriter {
+    std::vector<uint8_t> kv;
+    size_t n_kv = 0;
+    std::vector<MmTensor> ts;
+
+    static void app(std::vector<uint8_t>& b, const void* p, size_t n) {
+        const uint8_t* q = static_cast<const uint8_t*>(p);
+        b.insert(b.end(), q, q + n);
+    }
+    void key(const std::string& k) {
+        const uint64_t n = k.size();
+        app(kv, &n, 8);
+        app(kv, k.data(), k.size());
+    }
+    void u32(uint32_t v) { app(kv, &v, 4); }
+    void u8(uint8_t v) { app(kv, &v, 1); }
+    void f32(float v) { app(kv, &v, 4); }
+
+public:
+    void kv_u32(const std::string& k, uint32_t v) { key(k); u32(4); u32(v); ++n_kv; }
+    void kv_f32(const std::string& k, float v) { key(k); u32(6); f32(v); ++n_kv; }
+    void kv_bool(const std::string& k, bool v) { key(k); u32(7); u8(v ? 1 : 0); ++n_kv; }
+    void kv_str(const std::string& k, const std::string& v) {
+        key(k);
+        u32(8);
+        const uint64_t n = v.size();
+        app(kv, &n, 8);
+        app(kv, v.data(), v.size());
+        ++n_kv;
+    }
+    void kv_f32_array(const std::string& k, const std::vector<float>& v) {
+        key(k);
+        u32(9);
+        u32(6);
+        const uint64_t n = v.size();
+        app(kv, &n, 8);
+        for (float x : v) f32(x);
+        ++n_kv;
+    }
+    void tensor(const std::string& name, std::vector<uint64_t> shape, uint32_t type, std::vector<uint8_t> bytes) {
+        ts.push_back(MmTensor{std::move(name), std::move(shape), type, std::move(bytes)});
+    }
+    std::string write(const std::string& path) {
+        std::vector<uint8_t> b;
+        const uint32_t magic = 0x46554747u;
+        const uint32_t version = 3;
+        const uint64_t nt = ts.size();
+        app(b, &magic, 4);
+        app(b, &version, 4);
+        app(b, &nt, 8);
+        app(b, &n_kv, 8);
+        app(b, kv.data(), kv.size());
+        uint64_t off = 0;
+        for (const MmTensor& t : ts) {
+            const uint64_t nl = t.name.size();
+            const uint32_t nd = static_cast<uint32_t>(t.shape.size());
+            app(b, &nl, 8);
+            app(b, t.name.data(), t.name.size());
+            app(b, &nd, 4);
+            for (uint64_t d : t.shape) app(b, &d, 8);
+            app(b, &t.type, 4);
+            app(b, &off, 8);
+            off += (t.bytes.size() + 31) / 32 * 32;
+        }
+        b.resize((b.size() + 31) / 32 * 32, 0);
+        for (const MmTensor& t : ts) {
+            app(b, t.bytes.data(), t.bytes.size());
+            b.resize((b.size() + 31) / 32 * 32, 0);
+        }
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) throw std::runtime_error("cannot write " + path);
+        std::fwrite(b.data(), 1, b.size(), f);
+        std::fclose(f);
+        return path;
+    }
+};
+
+inline std::vector<uint8_t> mm_f32(const std::vector<float>& v) {
+    std::vector<uint8_t> b(v.size() * 4);
+    if (!v.empty()) std::memcpy(b.data(), v.data(), b.size());
+    return b;
+}
+
+/// BF16 as the file stores it: the f32's high 16 bits.
+inline std::vector<uint8_t> mm_bf16(const std::vector<float>& v) {
+    std::vector<uint8_t> b(v.size() * 2);
+    for (size_t i = 0; i < v.size(); ++i) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v[i], 4);
+        const uint16_t hi = static_cast<uint16_t>(bits >> 16);
+        std::memcpy(b.data() + 2 * i, &hi, 2);
+    }
+    return b;
+}
+
+/// The expectation's side of the BF16 check: the same high-16-bits definition, computed from the in-memory
+/// original - so the check is the reader's addressing (offset, element, type), not the formula twice.
+inline float mm_bf16_expect(float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    bits = (bits >> 16) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+
+}  // namespace
+
+static void check_mmproj() {
+    const int n_layer = 2, n_embd = 16, n_ff = 32, n_head = 4, patch = 2, merge = 2, n_out = 8, max_side = 64;
+    const int64_t patch_in = 3 * patch * patch;
+
+    Rng rng;
+    auto vals = [&](size_t n) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = (float) rng.next();
+        return v;
+    };
+
+    // the file's contents, all deterministic from the rng above
+    const std::vector<float> patch_conv = vals(static_cast<size_t>(n_embd) * patch_in);   // written as BF16
+    const std::vector<float> ln_pre = vals(n_embd);
+    std::vector<std::vector<float>> an(static_cast<size_t>(n_layer)), fn(an.size());
+    std::vector<std::vector<float>> wq(an.size()), wk(an.size()), wv(an.size()), wo(an.size());
+    std::vector<std::vector<float>> w1(an.size()), w3(an.size()), w2(an.size());
+    for (int i = 0; i < n_layer; ++i) {
+        an[i] = vals(n_embd);
+        fn[i] = vals(n_embd);
+        wq[i] = vals(static_cast<size_t>(n_embd) * n_embd);
+        wk[i] = wq[i];
+        wv[i] = wq[i];
+        wo[i] = wq[i];
+        w1[i] = vals(static_cast<size_t>(n_ff) * n_embd);
+        w3[i] = w1[i];
+        w2[i] = vals(static_cast<size_t>(n_embd) * n_ff);
+    }
+    const std::vector<float> pre_proj = vals(n_embd);
+    const std::vector<float> merger = vals(static_cast<size_t>(n_embd) * merge * merge * n_embd);
+    const std::vector<float> ain = vals(static_cast<size_t>(n_out) * n_embd);
+    const std::vector<float> aout = vals(static_cast<size_t>(n_out) * n_out);
+    const std::vector<float> mean = {0.1f, 0.2f, 0.3f}, stdv = {0.4f, 0.5f, 0.6f};
+
+    struct Opts {
+        const char* arch = "clip";
+        bool drop_patch_key = false;
+        std::vector<uint64_t> pc_shape;
+        uint32_t pc_type = 0;
+        uint32_t wq_type = 0;
+        bool adapter_bias = false;
+        bool bias_missing = false;
+        bool bias_short = false;
+    };
+    auto good_opts = [&]() {
+        Opts o;
+        o.pc_shape = {(uint64_t) patch_in, (uint64_t) n_embd};
+        o.pc_type = 30;   // BF16: the published file's type, and the widening's exercise
+        return o;
+    };
+    auto build = [&](const std::string& path, const Opts& o) {
+        MmWriter w;
+        w.kv_str("general.architecture", o.arch);
+        w.kv_u32("clip.has_vision_encoder", 1);
+        w.kv_u32("clip.vision.embedding_length", n_embd);
+        w.kv_u32("clip.vision.feed_forward_length", n_ff);
+        w.kv_u32("clip.vision.block_count", n_layer);
+        w.kv_u32("clip.vision.attention.head_count", n_head);
+        if (!o.drop_patch_key) w.kv_u32("clip.vision.patch_size", patch);
+        w.kv_u32("nemochonk.vision_encoder.max_image_size", max_side);
+        w.kv_u32("clip.vision.spatial_merge_size", merge);
+        w.kv_u32("clip.vision.projection_dim", n_out);
+        w.kv_u32("nemochonk.vision_encoder.num_channels", 3);
+        w.kv_f32("clip.vision.rope.freq_base", 10000.0f);
+        w.kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+        w.kv_bool("nemochonk.vision_encoder.add_pre_mm_projector_layer_norm", true);
+        w.kv_bool("nemochonk.vision_encoder.adapter_bias", o.adapter_bias);
+        w.kv_bool("nemochonk.vision_encoder.projector_gelu_tanh_approximate", true);
+        w.kv_f32_array("clip.vision.image_mean", mean);
+        w.kv_f32_array("clip.vision.image_std", stdv);
+
+        w.tensor("vision_encoder.patch_conv.weight", o.pc_shape, o.pc_type,
+                 o.pc_type == 30 ? mm_bf16(patch_conv) : mm_f32(patch_conv));
+        w.tensor("vision_encoder.ln_pre.weight", {(uint64_t) n_embd}, 0, mm_f32(ln_pre));
+        for (int i = 0; i < n_layer; ++i) {
+            const std::string p = "vision_encoder.transformer.layers." + std::to_string(i) + ".";
+            w.tensor(p + "attention_norm.weight", {(uint64_t) n_embd}, 0, mm_f32(an[i]));
+            w.tensor(p + "ffn_norm.weight", {(uint64_t) n_embd}, 0, mm_f32(fn[i]));
+            w.tensor(p + "attention.wq.weight", {(uint64_t) n_embd, (uint64_t) n_embd}, o.wq_type, mm_f32(wq[i]));
+            w.tensor(p + "attention.wk.weight", {(uint64_t) n_embd, (uint64_t) n_embd}, 0, mm_f32(wk[i]));
+            w.tensor(p + "attention.wv.weight", {(uint64_t) n_embd, (uint64_t) n_embd}, 0, mm_f32(wv[i]));
+            w.tensor(p + "attention.wo.weight", {(uint64_t) n_embd, (uint64_t) n_embd}, 0, mm_f32(wo[i]));
+            w.tensor(p + "feed_forward.w1.weight", {(uint64_t) n_embd, (uint64_t) n_ff}, 0, mm_f32(w1[i]));
+            w.tensor(p + "feed_forward.w3.weight", {(uint64_t) n_embd, (uint64_t) n_ff}, 0, mm_f32(w3[i]));
+            w.tensor(p + "feed_forward.w2.weight", {(uint64_t) n_ff, (uint64_t) n_embd}, 0, mm_f32(w2[i]));
+        }
+        w.tensor("pre_mm_projector_norm.weight", {(uint64_t) n_embd}, 0, mm_f32(pre_proj));
+        w.tensor("patch_merger.merging_layer.weight", {(uint64_t) (n_embd * merge * merge), (uint64_t) n_embd}, 0,
+                 mm_f32(merger));
+        w.tensor("vision_language_adapter.w_in.weight", {(uint64_t) n_embd, (uint64_t) n_out}, 0, mm_f32(ain));
+        w.tensor("vision_language_adapter.w_out.weight", {(uint64_t) n_out, (uint64_t) n_out}, 0, mm_f32(aout));
+        if (o.adapter_bias && !o.bias_missing) {
+            const size_t bn = o.bias_short ? 3 : static_cast<size_t>(n_out);
+            w.tensor("vision_language_adapter.w_in.bias", {(uint64_t) bn}, 0,
+                     mm_f32(std::vector<float>(bn, 0.125f)));
+            w.tensor("vision_language_adapter.w_out.bias", {(uint64_t) n_out}, 0,
+                     mm_f32(std::vector<float>(static_cast<size_t>(n_out), -0.125f)));
+        }
+        w.write(path);
+    };
+
+    // ---- the good file: geometry, weights, and the whole graph over them
+    const std::string good = "nemochonk-mmproj-synth.gguf";
+    build(good, good_opts());
+    {
+        Mmproj m = mmproj_open(good);   // throws on anything wrong with the file
+        CHECK(m.geo.n_layer == n_layer && m.geo.n_embd == n_embd && m.geo.n_ff == n_ff && m.geo.n_head == n_head,
+              "mmproj: the geometry's counts (%d %d %d %d)", m.geo.n_layer, m.geo.n_embd, m.geo.n_ff, m.geo.n_head);
+        CHECK(m.geo.d_head == n_embd / n_head && m.geo.patch == patch && m.geo.merge == merge &&
+                  m.geo.max_side == max_side && m.geo.n_out == n_out,
+              "mmproj: the geometry's head, patch, merge, cap and projection");
+        CHECK(m.geo.rope_theta == 10000.0f && m.geo.eps == 1e-5f && m.geo.pre_proj_norm && m.geo.gelu_tanh &&
+                  !m.geo.adapter_bias,
+              "mmproj: theta, eps and the three flags");
+        bool mok = true;
+        for (int i = 0; i < 3; ++i) mok = mok && m.geo.mean[i] == mean[i] && m.geo.stdv[i] == stdv[i];
+        CHECK(mok, "mmproj: the mean / std arrays read exactly");
+        CHECK(m.weights.patch_conv.type == WType::BF16 && m.weights.patch_conv.out == n_embd &&
+                  m.weights.patch_conv.in == patch_in,
+              "mmproj: the patch convolution is the file's BF16 [patch_in, n_embd]");
+        bool bf_ok = true;
+        const uint16_t* pc = static_cast<const uint16_t*>(m.weights.patch_conv.data);
+        for (size_t i = 0; i < patch_conv.size(); i += 13) {
+            const uint32_t bits = static_cast<uint32_t>(pc[i]) << 16;
+            float got = 0.0f;
+            std::memcpy(&got, &bits, 4);
+            bf_ok = bf_ok && got == mm_bf16_expect(patch_conv[i]);
+        }
+        CHECK(bf_ok, "mmproj: the BF16 patch convolution widens to the bytes that went in");
+        bool l_ok = m.weights.ln_pre.size() == static_cast<size_t>(n_embd);
+        for (int i = 0; l_ok && i < n_embd; ++i) l_ok = m.weights.ln_pre[i] == ln_pre[i];
+        CHECK(l_ok, "mmproj: ln_pre reads exactly");
+        CHECK(m.weights.layers.size() == static_cast<size_t>(n_layer) &&
+                  m.weights.layers[0].wq.type == WType::F32 && m.weights.layers[0].wq.out == n_embd &&
+                  m.weights.layers[0].w1.in == n_embd && m.weights.layers[0].w1.out == n_ff &&
+                  m.weights.layers[0].w2.in == n_ff && m.weights.layers[0].w2.out == n_embd,
+              "mmproj: the layers' shapes and types");
+        bool q_ok = true;
+        const float* w0 = static_cast<const float*>(m.weights.layers[0].wq.data);
+        for (size_t i = 0; i < wq[0].size(); i += 29) q_ok = q_ok && w0[i] == wq[0][i];
+        CHECK(q_ok, "mmproj: the F32 projections read exactly");
+        CHECK(m.weights.merger.out == n_embd && m.weights.merger.in == n_embd * merge * merge &&
+                  m.weights.adapter_in.out == n_out && m.weights.adapter_in.in == n_embd &&
+                  m.weights.adapter_out.out == n_out && m.weights.adapter_out.in == n_out &&
+                  m.weights.pre_proj.size() == static_cast<size_t>(n_embd),
+              "mmproj: the merger, the adapter and the pre-projector norm");
+
+        // the whole graph over the file's weights, against the independent transcription
+        Tower tower(m.geo);
+        std::string err;
+        CHECK(tower.load(m.weights, err), "mmproj: the file's weights load: %s", err.c_str());
+        std::vector<float> chw(3 * 8 * 8);
+        Rng r2;
+        for (auto& x : chw) x = (float) r2.next();
+        Answer a;
+        CHECK(tower.encode_chw(chw.data(), 8, 8, a, err), "mmproj: encode over the file's weights: %s", err.c_str());
+        std::vector<float> want;
+        ref::encode(m.weights, m.geo, chw.data(), 8, 8, want);
+        CHECK(a.embd.size() == want.size() && a.embd.size() == 4 * static_cast<size_t>(n_out),
+              "mmproj: the rows' size");
+        double worst = 0.0;
+        for (size_t i = 0; i < want.size() && i < a.embd.size(); ++i) {
+            const double d = std::fabs((double) want[i] - (double) a.embd[i]);
+            worst = std::max(worst, d / (std::fabs((double) want[i]) + 1e-6));
+        }
+        CHECK(worst < 2e-5, "mmproj: the graph over the file's weights matches the transcription (worst %.3g)",
+              worst);
+    }
+    std::remove(good.c_str());
+
+    // ---- the refusals, each naming what is wrong
+    auto refused = [&](const std::string& path, const Opts& o, const char* needle) {
+        build(path, o);
+        std::string what;
+        bool threw = false;
+        try {
+            Mmproj m = mmproj_open(path);
+            (void) m;
+        } catch (const std::runtime_error& e) {
+            threw = true;
+            what = e.what();
+        }
+        CHECK(threw && what.find(needle) != std::string::npos, "mmproj: %s refuses naming '%s' (got '%s')",
+              path.c_str(), needle, what.c_str());
+        std::remove(path.c_str());
+    };
+    Opts o = good_opts();
+    o.arch = "qwen4exp";
+    refused("nemochonk-mmproj-synth-arch.gguf", o, "general.architecture");
+    o = good_opts();
+    o.drop_patch_key = true;
+    refused("nemochonk-mmproj-synth-nokey.gguf", o, "carries no vision patch size");
+    o = good_opts();
+    o.pc_shape = {2, 2, 3, static_cast<uint64_t>(n_embd)};
+    refused("nemochonk-mmproj-synth-4d.gguf", o, "4-D");
+    o = good_opts();
+    o.wq_type = 8;
+    refused("nemochonk-mmproj-synth-q8.gguf", o, "Q8_0");
+    o = good_opts();
+    o.adapter_bias = true;
+    o.bias_missing = true;
+    refused("nemochonk-mmproj-synth-nobias.gguf", o, "carries no w_in.bias");
+    o = good_opts();
+    o.adapter_bias = true;
+    o.bias_short = true;
+    refused("nemochonk-mmproj-synth-shortbias.gguf", o, "w_in.bias has 3 values");
+}
+
 static void check_tower_run(int n_layer, int merge, bool bf16, const char* what) {
     Synth s;
     s.build(n_layer, 16, 4, 32, 2, merge, 8, 64);
@@ -837,6 +1173,7 @@ int main() {
     check_img1();
     check_load_refusals();
     check_handoff();
+    check_mmproj();
     check_tower_run(2, 2, false, "merge 2");
     check_tower_run(2, 2, true, "merge 2, bf16");
     check_tower_run(1, 1, false, "merge 1");
