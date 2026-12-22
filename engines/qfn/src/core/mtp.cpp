@@ -2423,7 +2423,7 @@ bool MtpDrafter::host_backed_grow(int64_t end_cell, std::string& err) {
     if (st_.host_gate->backed.load(std::memory_order_relaxed) >= end_cell) return true;
     qsa_host_grow(st_, end_cell);
     if (st_.host_gate->backed.load(std::memory_order_relaxed) < end_cell) {
-        err = "mtp: the drafter host copy cannot cover the round's cells";
+        err = "mtp: the drafter host copy cannot cover the cells it writes (to cell " + std::to_string(end_cell) + ")";
         return false;
     }
     return true;
