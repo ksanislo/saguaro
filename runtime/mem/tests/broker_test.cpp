@@ -212,13 +212,13 @@ int main() {
         check(g_lines.size() == 1, "the partial give still logged one line");
         // a loan that does not cover the shortfall is not the exception
         Broker broker2([&](Where, int) { return free_now; });
-        Loan small;
-        small.lender = Owner::vision;
-        small.borrower = Owner::other;
-        small.dev = 0;
-        small.bytes = 16;
-        small.reclaim = QuietPoint::encode_end;
-        broker2.lend(small);
+        Loan tiny;
+        tiny.lender = Owner::vision;
+        tiny.borrower = Owner::other;
+        tiny.dev = 0;
+        tiny.bytes = 16;
+        tiny.reclaim = QuietPoint::encode_end;
+        broker2.lend(tiny);
         GrowResult g3 = broker2.grow(7, Where::device, 0, 4096);
         check(g3.outcome == GrowOutcome::needs_pause, "a 16-byte loan does not hold a 4096-byte shortfall");
     }

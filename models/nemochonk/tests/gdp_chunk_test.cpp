@@ -224,7 +224,7 @@ static void run_parity(const GdpShapes& sh, int64_t rows, int64_t T, int64_t see
 
 static void test_parity() {
     const GdpShapes tiny{128, 2, 64, 3, 4};
-    const GdpShapes small{16, 3, 8, 3, 4};
+    const GdpShapes small_shapes{16, 3, 8, 3, 4};
     struct Case {
         const char* what;
         GdpShapes sh;
@@ -239,8 +239,8 @@ static void test_parity() {
         {"tiny T=1 rows=1", tiny, 1, 1, 14},
         {"tiny T=15 rows=1 (sub-chunk)", tiny, 1, 15, 15},
         {"tiny T=33 rows=3 (grouped)", tiny, 3, 33, 16},
-        {"small T=40 rows=2", small, 2, 40, 17},
-        {"small T=64 rows=1 (4 full chunks)", small, 1, 64, 18},
+        {"small T=40 rows=2", small_shapes, 2, 40, 17},
+        {"small T=64 rows=1 (4 full chunks)", small_shapes, 1, 64, 18},
     };
     for (const Case& cs : cases) {
         double wc = 0, ws = 0, wo = 0, wso = 0;

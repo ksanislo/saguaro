@@ -10,9 +10,11 @@ macro word with the macro's body - `size_t far = 0` becomes `size_t = 0`.  The i
     python tools/check_win_macros.py [repo]      # exit 1 and the file:line of each offender
 
 The set is the source the Windows build compiles (.github/workflows/windows.yml: the top project's saguaro-qfn -
-engines/qfn as its external project, no test programs - and maya / maya-ds4 / maya-mm3, plus vision-qfn from
-engines/qfn/tools/vision): engines/qfn/src, engines/qfn/include, engines/qfn/tools/vision, src and include.  The
-test-only trees (tests/, engines/qfn/tests/, bench/) are not in it: no Windows build compiles them.
+engines/qfn by add_subdirectory since the one-CMake step, no test programs - and maya / maya-ds4 / maya-mm3, plus
+vision-qfn from engines/qfn/tools/vision; 1.4's runtime/ and models/ link into them): engines/qfn/src,
+engines/qfn/include, engines/qfn/tools/vision, src, include, runtime and models (their tests/ folders with them:
+cheap to keep clean, and a Windows build with tests on compiles them).  The test-only trees (tests/,
+engines/qfn/tests/, bench/) are not in it: no Windows build compiles them.
 
 Two rules, both reading code only - comments and string / character / raw-string literals are stripped first, so
 prose may still say "far" or "small" (the preprocessor does not replace a macro name inside one):
@@ -58,12 +60,12 @@ WORDS = ("far", "near", "pascal", "cdecl", "FAR", "NEAR", "PASCAL", "CDECL", "CO
          "DOMAIN", "SING", "OVERFLOW", "UNDERFLOW", "TLOSS", "PLOSS")
 
 # the source sets the Windows build compiles (windows.yml: saguaro-qfn + maya / maya-ds4 / maya-mm3 + vision-qfn)
-ROOTS = ("engines/qfn/src", "engines/qfn/include", "engines/qfn/tools/vision", "src", "include")
+ROOTS = ("engines/qfn/src", "engines/qfn/include", "engines/qfn/tools/vision", "src", "include", "runtime", "models")
 EXTS = {".h", ".hpp", ".cpp", ".cu", ".cuh", ".inc"}
 # rule 3: the CMake project each source set belongs to (its CMakeLists.txt) - the most specific one wins
 PROJECTS = (("engines/qfn/tools/vision/CMakeLists.txt", ("engines/qfn/tools/vision",)),
             ("engines/qfn/CMakeLists.txt", ("engines/qfn/src", "engines/qfn/include")),
-            ("CMakeLists.txt", ("src", "include")))
+            ("CMakeLists.txt", ("src", "include", "runtime", "models")))
 GLOBAL_NOMINMAX_RE = re.compile(r"if\s*\(\s*WIN32\s*\)[^()]*?add_compile_definitions\s*\(\s*NOMINMAX\s*\)", re.S)
 WINDOWS_H_RE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*<windows\.h>", re.M | re.I)
 NOMINMAX_DEF_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+NOMINMAX\b", re.M)

@@ -759,15 +759,15 @@ int check_gguf_embd(const char* path, int n, cudaStream_t s) {
     for (auto& v : tok) v = (int32_t) (rng() % (uint64_t) V);
     tok[0] = 0; tok[(size_t) n - 1] = (int32_t) (V - 1);
     // the rows the test reads, packed contiguously as a small table (the engine maps the whole one)
-    std::vector<uint8_t> small((size_t) n * rb);
-    for (int i = 0; i < n; ++i) std::memcpy(small.data() + (size_t) i * rb, table + (size_t) tok[(size_t) i] * rb, rb);
+    std::vector<uint8_t> packed((size_t) n * rb);
+    for (int i = 0; i < n; ++i) std::memcpy(packed.data() + (size_t) i * rb, table + (size_t) tok[(size_t) i] * rb, rb);
     std::vector<int32_t> idx((size_t) n);
     for (int i = 0; i < n; ++i) idx[(size_t) i] = n - 1 - i;     // gathered in reverse
     void* dt = nullptr; int32_t* dtok = nullptr; float* dout = nullptr;
-    strata::mem_route::routed_cudaMalloc(&dt, small.size());
+    strata::mem_route::routed_cudaMalloc(&dt, packed.size());
     strata::mem_route::routed_cudaMalloc((void**) &dtok, (size_t) n * 4);
     strata::mem_route::routed_cudaMalloc((void**) &dout, (size_t) n * H * 4);
-    cudaMemcpy(dt, small.data(), small.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dt, packed.data(), packed.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dtok, idx.data(), (size_t) n * 4, cudaMemcpyHostToDevice);
     strata::kernels::iq_embed_rows(type, dt, rb, dtok, n, H, dout, s);
     cudaStreamSynchronize(s);
@@ -776,7 +776,7 @@ int check_gguf_embd(const char* path, int n, cudaStream_t s) {
     const auto* tr = ggml_get_type_traits((ggml_type) type);
     size_t rows_differ = 0, values_differ = 0;
     for (int i = 0; i < n; ++i) {
-        tr->to_float(small.data() + (size_t) idx[(size_t) i] * rb, want.data(), H);
+        tr->to_float(packed.data() + (size_t) idx[(size_t) i] * rb, want.data(), H);
         const size_t d = (size_t) std::count_if(want.begin(), want.end(), [&, k = (size_t) 0](const float& w) mutable {
             return std::memcmp(&w, &got[(size_t) i * H + k++], 4) != 0; });
         values_differ += d;
@@ -785,7 +785,7 @@ int check_gguf_embd(const char* path, int n, cudaStream_t s) {
     strata::kernels::iq_dequant_f32(type, dt, H, dout, s);
     cudaStreamSynchronize(s);
     cudaMemcpy(got.data(), dout, (size_t) H * 4, cudaMemcpyDeviceToHost);
-    tr->to_float(small.data(), want.data(), H);
+    tr->to_float(packed.data(), want.data(), H);
     const bool one = std::memcmp(got.data(), want.data(), (size_t) H * 4) == 0;
     strata::mem_route::routed_cudaFree(dt); strata::mem_route::routed_cudaFree(dtok); strata::mem_route::routed_cudaFree(dout);
     std::printf("%s token_embd (%s, %lld rows): %d random rows gathered on the GPU, %zu rows / %zu values differ from "

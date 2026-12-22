@@ -118,7 +118,7 @@ TopologyFacts eight_card() {
     return t;
 }
 
-bool near(double a, double b) { return std::fabs(a - b) < 1e-12; }
+bool close_to(double a, double b) { return std::fabs(a - b) < 1e-12; }
 
 }  // namespace
 
@@ -156,7 +156,7 @@ int main() {
         CHECK(p.stages[0].layer_begin == 0 && p.stages[0].layer_end == 40);
         CHECK(p.stages[0].tp == 1 && p.stages[0].ep == 1);
         CHECK(p.stages[0].within == CommKind::None && p.stages[0].handoff == CommKind::None);
-        CHECK(near(p.stages[0].cost_ms, 0.0) && near(p.total_cost_ms, 0.0));
+        CHECK(close_to(p.stages[0].cost_ms, 0.0) && close_to(p.total_cost_ms, 0.0));
         CHECK(p.experts.size() == 40 * 8);
         for (const ExpertHome& h : p.experts) {
             CHECK(h.dev == 0 && h.move == CommKind::None);
@@ -183,9 +183,9 @@ int main() {
         // over the pair's 10 GB/s; the hand-off moves the step's bytes once over the 5 GB/s ring.
         const double within = 4096.0 * 20 / (10.0 * 1e9) * 1000.0;          // 0.008192 ms
         const double hand = 4096.0 * 1 / (5.0 * 1e9) * 1000.0;               // 0.0008192 ms
-        CHECK(near(p.stages[0].cost_ms, within + hand));
-        CHECK(near(p.stages[1].cost_ms, within));
-        CHECK(near(p.total_cost_ms, 2 * within + hand));
+        CHECK(close_to(p.stages[0].cost_ms, within + hand));
+        CHECK(close_to(p.stages[1].cost_ms, within));
+        CHECK(close_to(p.total_cost_ms, 2 * within + hand));
         // the expert homes: EP spreads each layer's 8 experts over the pair, over the same P2P link
         CHECK(p.experts.size() == 40 * 8);
         for (const ExpertHome& h : p.experts) {
@@ -196,14 +196,14 @@ int main() {
         const Plan p4 = choose(qwen4(), mangonel(), cfg(4));
         const double within4 = 4096.0 * 4 * 20 / (10.0 * 1e9) * 1000.0;
         const double hand4 = 4096.0 * 4 / (5.0 * 1e9) * 1000.0;
-        CHECK(near(p4.stages[0].cost_ms, within4 + hand4));
-        CHECK(near(p4.total_cost_ms, 2 * within4 + hand4));
+        CHECK(close_to(p4.stages[0].cost_ms, within4 + hand4));
+        CHECK(close_to(p4.total_cost_ms, 2 * within4 + hand4));
         // EP off: the pair tensor-parallelises instead, and the experts shard (no single home)
         ChooseConfig no_ep = cfg();
         no_ep.allow_ep = false;
         const Plan pt = choose(qwen4(), mangonel(), no_ep);
         CHECK(pt.stages[0].tp == 2 && pt.stages[0].ep == 1);
-        CHECK(near(pt.stages[0].cost_ms, within + hand));
+        CHECK(close_to(pt.stages[0].cost_ms, within + hand));
         for (const ExpertHome& h : pt.experts) CHECK(h.dev == -1 && h.move == CommKind::None);
         // a dense model on the same box: TP within the pair, no expert homes at all
         const Plan pd = choose(dense(), mangonel(), cfg());
@@ -214,7 +214,7 @@ int main() {
         capped.tp_cap = 1;
         const Plan pc = choose(dense(), mangonel(), capped);
         CHECK(pc.stages[0].tp == 1 && pc.stages[0].ep == 1);
-        CHECK(near(pc.stages[0].cost_ms, hand));   // width 1: no collective, the hand-off only
+        CHECK(close_to(pc.stages[0].cost_ms, hand));   // width 1: no collective, the hand-off only
     }
 
     // ---- Paul: P40 + 1080 without P2P - the peer-device case ----
@@ -248,8 +248,8 @@ int main() {
         // the cost: the step's activations to the peer and back, per layer, for the 0.45 share
         const double per_layer = static_cast<double>(static_cast<uint64_t>(4096.0 * 1 * kPeerHotShare));
         const double expect = 2.0 * (per_layer * 40) / (kHostBounceDefaultGbs * 1e9) * 1000.0;
-        CHECK(near(p.stages[0].cost_ms, expect));
-        CHECK(near(p.total_cost_ms, expect));
+        CHECK(close_to(p.stages[0].cost_ms, expect));
+        CHECK(close_to(p.total_cost_ms, expect));
     }
 
     // ---- the fake NVLink box: one stage, EP over every card on NVLink ----
@@ -268,8 +268,8 @@ int main() {
         CHECK(p.stages[0].within == CommKind::Nvlink && p.stages[0].handoff == CommKind::None);
         // EP width 4: 2*(4-1)/4 = 1.5 of the step's bytes per layer, over the slowest NVLink pair (25 GB/s)
         const double expect = 4096.0 * 1.5 * 40 / (25.0 * 1e9) * 1000.0;   // 0.0098304 ms
-        CHECK(near(p.stages[0].cost_ms, expect));
-        CHECK(near(p.total_cost_ms, expect));
+        CHECK(close_to(p.stages[0].cost_ms, expect));
+        CHECK(close_to(p.total_cost_ms, expect));
         CHECK(p.experts.size() == 40 * 8);
         for (const ExpertHome& h : p.experts)
             CHECK(h.dev == h.expert % 4 && h.move == CommKind::Nvlink);
@@ -293,7 +293,7 @@ int main() {
         }
         const double within = 4096.0 * 10 / (10.0 * 1e9) * 1000.0;   // 0.004096 ms per stage
         const double hand = 4096.0 / (5.0 * 1e9) * 1000.0;           // 0.0008192 ms per boundary
-        CHECK(near(p.total_cost_ms, 4 * within + 3 * hand));
+        CHECK(close_to(p.total_cost_ms, 4 * within + 3 * hand));
         CHECK(p.experts.size() == 40 * 8);
     }
 
@@ -314,7 +314,7 @@ int main() {
             CHECK(st.tp == 1 && st.ep == 1 && st.within == CommKind::None);
         }
         CHECK(p.stages[0].handoff == CommKind::HostBounce);
-        CHECK(near(p.total_cost_ms, 3 * 4096.0 / (5.0 * 1e9) * 1000.0));
+        CHECK(close_to(p.total_cost_ms, 3 * 4096.0 / (5.0 * 1e9) * 1000.0));
     }
 
     // ---- the mixed default: comparable cards, with or without P2P, layer-split ----
@@ -334,7 +334,7 @@ int main() {
         CHECK(p.stages[0].layer_begin == 0 && p.stages[0].layer_end == 24);
         CHECK(p.stages[1].layer_begin == 24 && p.stages[1].layer_end == 40);
         CHECK(p.stages[0].handoff == CommKind::Peer);   // the pair's own link
-        CHECK(near(p.total_cost_ms, 4096.0 / (10.0 * 1e9) * 1000.0));
+        CHECK(close_to(p.total_cost_ms, 4096.0 / (10.0 * 1e9) * 1000.0));
     }
 
     // ---- the conservative fallback: no row matched, the layer split answers anyway (PLAT-5) ----
@@ -353,14 +353,14 @@ int main() {
         CHECK(p.stages[0].layer_end == 13 && p.stages[1].layer_end == 26 && p.stages[2].layer_end == 40);
         CHECK(p.stages[0].handoff == CommKind::Peer);       // 0 -> 1 has the P2P
         CHECK(p.stages[1].handoff == CommKind::HostBounce); // 1 -> 2 does not
-        CHECK(near(p.total_cost_ms, 4096.0 / (10.0 * 1e9) * 1000.0 + 4096.0 / (5.0 * 1e9) * 1000.0));
+        CHECK(close_to(p.total_cost_ms, 4096.0 / (10.0 * 1e9) * 1000.0 + 4096.0 / (5.0 * 1e9) * 1000.0));
     }
 
     // ---- the edges: no cards, no layers, more stages than layers ----
     {
         const Plan p = choose(qwen4(), TopologyFacts(), cfg());
         CHECK(std::string(p.rule) == kFallbackRuleId);
-        CHECK(p.stages.empty() && p.experts.empty() && near(p.total_cost_ms, 0.0));
+        CHECK(p.stages.empty() && p.experts.empty() && close_to(p.total_cost_ms, 0.0));
         CHECK(!p.notes.empty());
 
         TopologyFacts two = mortar();

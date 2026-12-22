@@ -177,8 +177,8 @@ int64_t plan_lend(const ChunkPlanState& st, int64_t& chunk) {
         // one falls back to the old rule, which takes the largest chunk whose ring clears kRingMin (the
         // value at or below which ring_slots() returns STAGE and streaming is off).
         constexpr int64_t kRingMin = 16;
-        const int64_t small = old_rule();   // 0.1.39's chunk (and its ring for the prompts that fit it)
-        const int64_t ring_max = strata::prefill::Prefill::ring_cap_for(small);
+        const int64_t old_chunk = old_rule();   // 0.1.39's chunk (and its ring for the prompts that fit it)
+        const int64_t ring_max = strata::prefill::Prefill::ring_cap_for(old_chunk);
         const int64_t budget = std::min(st.xcache.slots() - 128, st.kAutoLendPct * st.xcache.slots() / 100);
         // The room is a BYTE budget.  A ring slot is max_blob bytes (`carve` lays out one whole blob each),
         // while these cache slots hold their own layer's blob, which is smaller than max_blob unless the cache
@@ -208,12 +208,12 @@ int64_t plan_lend(const ChunkPlanState& st, int64_t& chunk) {
         int64_t c = scan(ring_max);
         if (c == 0 && ring_max < strata::prefill::Prefill::ring_default_slots()) c = scan(kRingMin);
         // a prompt that fits 0.1.39's chunk keeps 0.1.39's ring (one chunk: the smaller ring only slowed it)
-        if (small >= c) {   // the scan bought nothing: 0.1.39's choice
+        if (old_chunk >= c) {   // the scan bought nothing: 0.1.39's choice
             strata::prefill::Prefill::set_ring_budget(0, 0);
-            if (small > 0) { chunk = small; return slots_for(small); }
+            if (old_chunk > 0) { chunk = old_chunk; return slots_for(old_chunk); }
             return 0;
         }
-        strata::prefill::Prefill::set_ring_budget((int) room_of(c), small);
+        strata::prefill::Prefill::set_ring_budget((int) room_of(c), old_chunk);
         chunk = c;
         return slots_for(c);
     }

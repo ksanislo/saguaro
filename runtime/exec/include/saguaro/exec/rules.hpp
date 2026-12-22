@@ -60,7 +60,7 @@ struct Rule {
     int nvlink;              // kAnyInt / 0 = no NVLink / 1 = every pair NVLink
     int p2p_local;           // kAnyInt / 0 = P2P must cross sockets / 1 = P2P must stay within sockets
     int even_groups;         // kAnyInt / 0 = the sockets must hold uneven card counts / 1 = even, >= 2 each
-    int small;               // kAnyInt / 0 = the smallest card is NOT under the ratio / 1 = it IS (a peer tier)
+    int small_card;               // kAnyInt / 0 = the smallest card is NOT under the ratio / 1 = it IS (a peer tier)
     Mode mode;
 };
 
@@ -100,7 +100,7 @@ inline bool matches(const Rule& r, const TopoSummary& s) {
         const bool even = s.socket_group >= 2;
         if ((r.even_groups != 0) != even) return false;
     }
-    if (r.small != kAnyInt && (r.small != 0) != s.small_card) return false;
+    if (r.small_card != kAnyInt && (r.small_card != 0) != s.small_card) return false;
     return true;
 }
 
