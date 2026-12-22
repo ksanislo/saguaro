@@ -4519,34 +4519,21 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     // that reads the OLD m_commitb_/commitb_/tail_snap_b_ while the host writes the NEW h_commitb_
     // (stage_batch) and spec_spans reads the NEW tail_snap_b_ - the slot's running state would take a
     // stale or zero record, silently.  The single-window graphs bake the sessions' own host bases, which
-    // a re-call does not move, so they stay (host_epoch_ stays valid for them).  The OLD staging and the
-    // OLD arena are freed here too (the re-call used to leak both - the report's open question 5): the
-    // stream settles first - an async commit may still be queued on it - then the graph pairs go, then
-    // the buffers.  (A re-call after a release - the engine's fatal "restart" state - leaves the old
-    // buffers be: the process is ending.)
-    if (h_commitb_ != nullptr && !released_.load()) {
-        (void) cudaStreamSynchronize(cs_);   // never free a buffer a queued graph may still read (drop_host_graphs' own rule)
-        (void) cudaGetLastError();
-        for (auto& kv : exec_bm_)
-            if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
-        for (auto& kv : commit_bm_)
-            if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
-        exec_bm_.clear();
-        commit_bm_.clear();
-        bm_used_.clear();
-        strata::core::host_free_guarded(h_commitb_);   // mapped() never freed a previous mapping; only ~Verifier did
-        h_commitb_ = nullptr;
-        m_commitb_ = nullptr;
-        if (arena_b_) cudaFree(arena_b_);
-        arena_b_ = nullptr;
-        commitb_ = nullptr;
-        tail_snap_b_ = nullptr;
-    }
+    // a re-call does not move, so they stay (host_epoch_ stays valid for them).  (A re-call after a
+    // release - the engine's fatal "restart" state - leaves the old buffers be: the process is ending.)
+    // batch-slots-regrow (the re-review's finding): the NEW staging and arena are allocated into locals
+    // FIRST, and the OLD ones are freed only once the new ones are in hand - a failed allocation under
+    // exactly the memory pressure this feature targets must leave the verifier's OLD staging, arena,
+    // slots_ and slot_sp_ intact, so the old slots keep answering through the whole retry window (a
+    // failed attempt leaves the engine exactly as it was).  On success the stream settles first - an
+    // async commit may still be queued on it - then the batch graph pairs go (the re-call used to leak
+    // the old buffers too - the report's open question 5), then the old buffers.
     // batch-slots-regrow (REVIEW-RESULT finding 2): the per-slot sampling is preserved across the re-call
     // exactly as the bias above is - set_slot_sampling runs once per request at admission (generate.cpp)
     // and sample_rows reads slot_sp_ per window, so a request mid-decode with non-greedy sampling (a
     // temperature above 0, the penalties) keeps it when a late slot joins instead of flipping to greedy.
-    // Slots beyond the old count start at the verifier's default, as at the first init.
+    // Slots beyond the old count start at the verifier's default, as at the first init.  A failed
+    // allocation below swaps the kept figures back, so they are never lost.
     std::vector<strata::kernels::SamplerParams> kept_sp;
     kept_sp.swap(slot_sp_);
 #if defined(SAGUARO_GPU_METAL)
@@ -4562,16 +4549,37 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     cb_ = 2 + (int64_t) max_t_ * (strata::kernels::slot_rope_enabled() ? 4 : 1);
     const int64_t S = (int64_t) slots.size(), CB = cb_;
     const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
+    int32_t* nh = nullptr;
+    int32_t* nm = nullptr;
     void* d = nullptr;
-    if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
+    if (!mapped((size_t) (S * CB * 4 + 16), (void**) &nh, (void**) &nm)) {
+        if (nh != nullptr) strata::core::host_free_guarded(nh);   // mapped() can fail after the alloc (the device-pointer step)
+        slot_sp_.swap(kept_sp);   // the allocation failed: the kept sampling goes back and the verifier stays as it was
         err = "verify: the batch commit staging failed";
         return false;
     }
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
     if (strata::mem_route::routed_cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
+        strata::core::host_free_guarded(nh);
+        slot_sp_.swap(kept_sp);   // as above: a failed re-call leaves the old verifier intact
         err = "verify: the batch buffers do not fit";
         return false;
     }
+    if (h_commitb_ != nullptr && !released_.load()) {
+        (void) cudaStreamSynchronize(cs_);   // never free a buffer a queued graph may still read (drop_host_graphs' own rule)
+        (void) cudaGetLastError();
+        for (auto& kv : exec_bm_)
+            if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+        for (auto& kv : commit_bm_)
+            if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+        exec_bm_.clear();
+        commit_bm_.clear();
+        bm_used_.clear();
+        strata::core::host_free_guarded(h_commitb_);   // mapped() never freed a previous mapping; only ~Verifier did
+        if (arena_b_) cudaFree(arena_b_);
+    }
+    h_commitb_ = nh;
+    m_commitb_ = nm;
     arena_b_ = d;
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
