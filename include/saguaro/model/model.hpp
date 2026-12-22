@@ -114,6 +114,10 @@ struct DevicePlace {
     uint64_t weight_bytes = 0;    // the weights the family uploads to it (dense + the routed experts kept there)
     uint64_t work_bytes = 0;      // the family's own buffers on it at the planned shape (workspace, comm slots)
     uint64_t slack_bytes = 0;     // the device allocator's rounding of those allocations (an estimate)
+    // the kernel library's own scratch on it at the planned shape, with its rounding: the grow-only per-card
+    // buffers kernels allocate on first use (G1: NemoChonk's matmul q8 / round, the MoE quant, the chunked GDP
+    // workspace). Booked in the card's must like work_bytes; 0: none (a family whose kernels allocate nothing).
+    uint64_t scratch_bytes = 0;
     uint64_t host_bytes = 0;      // pinned host memory its stage holds (a hand-off's bounce slots, staging rings)
     // The routed experts as a cache (QFN's --expert-cache auto; the planner's expert tiers): cache_slots experts
     // of cache_slot_bytes each MAY live on this card (all of its blocks'), not in weight_bytes; the host sizes

@@ -109,6 +109,7 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         const NcStageBuffers bufs = stage_buffers(pl, c, g, s, max_T, o.mqa_splits);
         d.work_bytes = carve + bufs.total();
         d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack;   // (the carve: one allocation)
+        d.scratch_bytes = bufs.kernel_scratch;
         d.cache_stream_bytes = kc.stream + kc.stream_slack;   // (only a card short of its experts streams)
         d.cache_stream_fixed_bytes = kc.stream_fixed;
         d.cache_stream_expert_bytes = kc.stream_expert;

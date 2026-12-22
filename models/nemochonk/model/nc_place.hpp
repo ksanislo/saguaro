@@ -522,8 +522,11 @@ inline NcStageCache stage_cache(const NcPlacement& p, const NcCosts& c, int s) {
 // allocation each, every buffer the largest of the card's MoE layers': nc_ops_gpu.cu ActArena) and, on a card holding an attention block,
 // the int8 MQA's gather workspace (nc_ops_gpu.cu mqa_i8: kernels/mqa.hpp ws_layout at its largest shape - a 64-row
 // tile, every one of the indexer's top-k picks - plus the rows' pick counts), reserved at bind (ops::mqa_reserve).
+// kernel_scratch: the kernel library's own grow-only scratch on the card at max_T (mm.cu's q8 / round scratch,
+// moe_gpu.cu's quant scratch, gdp_chunk.cu's workspace), with its rounding - reported apart as
+// DevicePlace::scratch_bytes (G1); 0 until the kernels report their sizes (saguaro/q1-nc-speed fills it).
 struct NcStageBuffers {
-    uint64_t moe_act = 0, mqa_ws = 0, slack = 0;
+    uint64_t moe_act = 0, mqa_ws = 0, slack = 0, kernel_scratch = 0;
     uint64_t total() const { return moe_act + mqa_ws; }
 };
 

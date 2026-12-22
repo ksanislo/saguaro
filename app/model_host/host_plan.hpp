@@ -108,7 +108,7 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
     for (const model::DevicePlace& dp : pl.devices) {
         const int i = index_of(devices, dp.dev);
         if (i < 0) return "the placement names card " + std::to_string(dp.dev) + ", not one of --devices";
-        d.device_must_bytes[(size_t) i] += dp.weight_bytes + dp.work_bytes + dp.slack_bytes;
+        d.device_must_bytes[(size_t) i] += dp.weight_bytes + dp.work_bytes + dp.slack_bytes + dp.scratch_bytes;
         d.weights_must_bytes += dp.weight_bytes;
         d.overhead_host_bytes += dp.host_bytes;
         if (dp.cache_slots > 0 && dp.cache_slot_bytes > 0) {   // the card's expert cache: sized into what is left

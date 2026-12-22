@@ -205,6 +205,7 @@ std::string spec_json(const sm::ModelSpec& s) {
               << ", \"role\": " << jstr(p.devices[i].role) << ", \"layers\": [" << p.devices[i].layers.begin << ", "
               << p.devices[i].layers.end << "], \"weight_bytes\": " << p.devices[i].weight_bytes
               << ", \"work_bytes\": " << p.devices[i].work_bytes << ", \"slack_bytes\": " << p.devices[i].slack_bytes
+              << ", \"scratch_bytes\": " << p.devices[i].scratch_bytes
               << ", \"host_bytes\": " << p.devices[i].host_bytes << ", \"cache_slot_bytes\": "
               << p.devices[i].cache_slot_bytes << ", \"cache_slots\": " << p.devices[i].cache_slots
               << ", \"cache_min_slots\": " << p.devices[i].cache_min_slots << ", \"cache_stream_bytes\": "
@@ -466,9 +467,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         std::fprintf(stderr, "[host] placement %s, logits on %s\n", pl.layout.c_str(),
                      pl.logits_dev < 0 ? "the host" : ("card " + std::to_string(pl.logits_dev)).c_str());
         for (const sm::DevicePlace& d : pl.devices)
-            std::fprintf(stderr, "[host]   card %d (node %d): %s - weights %s, buffers %s, slack %s, pinned host %s\n",
-                         d.dev, d.numa, d.role.c_str(), gib(d.weight_bytes).c_str(), gib(d.work_bytes).c_str(),
-                         gib(d.slack_bytes).c_str(), gib(d.host_bytes).c_str());
+            std::fprintf(stderr, "[host]   card %d (node %d): %s - weights %s, buffers %s, kernel scratch %s, slack %s, "
+                         "pinned host %s\n", d.dev, d.numa, d.role.c_str(), gib(d.weight_bytes).c_str(),
+                         gib(d.work_bytes).c_str(), gib(d.scratch_bytes).c_str(), gib(d.slack_bytes).c_str(),
+                         gib(d.host_bytes).c_str());
         for (const std::string& n : pl.notes) std::fprintf(stderr, "[host]   note: %s\n", n.c_str());
     }
     if (hp.per_card && memory->device_backed()) {

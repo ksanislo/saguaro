@@ -149,6 +149,30 @@ void nemochonk_cases() {
         CHECK(ok.devices.size() == 4 && ok.devices[3].must > ok.devices[0].must,
               "nemochonk four: the head's card carries the logits window and the head");
 
+        // G1: a card's kernel scratch (DevicePlace::scratch_bytes) is booked in its must, that card's alone - and a
+        // card that holds its stage without it but not with it refuses by name
+        {
+            size_t k = 0;
+            for (size_t i = 0; i < ok.devices.size(); ++i)
+                if (ok.devices[i].need > ok.devices[k].need) k = i;
+            const size_t o = (k + 1) % 4;
+            sm::ModelSpec sc = four;
+            sc.placement->devices[k].scratch_bytes = 64ull << 20;
+            const mem::PlanResult with = card_plan(sc, devs, *m, 4096);
+            CHECK(with.devices.size() == 4 && with.devices[k].must == ok.devices[k].must + (64ull << 20) &&
+                      with.devices[o].must == ok.devices[o].must,
+                  "nemochonk four: the kernel scratch booked on its card");
+            const uint64_t margin = (1ull << 30) - ok.devices[k].have;
+            shape(4, (size_t) (ok.devices[k].need + (32ull << 20) + margin));
+            auto fit = mem::make_device_part_memory();
+            const mem::PlanResult a = card_plan(four, devs, *fit, 4096), b = card_plan(sc, devs, *fit, 4096);
+            CHECK(a.valid && !b.valid && b.devices.size() == 4 && !b.devices[k].ok && b.devices[o].ok,
+                  "nemochonk four: the scratch refuses card %zu alone (%d %d)", k, (int) a.valid, (int) b.valid);
+            const std::string r = app::refusal(b, devs);
+            CHECK(r.find("card " + std::to_string(k) + " needs") != std::string::npos, "the scratch's refusal: %s", r.c_str());
+            shape(4, 1ull << 30);
+        }
+
         // a refusal: the same report on 48 MiB cards - a card that does not hold its stage names itself
         shape(4, 48ull << 20);
         auto small = mem::make_device_part_memory();
