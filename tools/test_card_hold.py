@@ -154,6 +154,32 @@ class Logic(Base):
         CH.release(b["token"], env=self.env)
         self.assertFalse(self.held())
 
+    def test_two_takes_at_once_cannot_both_win(self):
+        """Review M1: the check and the write are one step - two tools taking card 0 together, one gets HeldError."""
+        import threading
+        real = CH.live_holds
+
+        def slow(*a, **k):
+            got = real(*a, **k)
+            time.sleep(0.3)                          # (the window between the check and the write)
+            return got
+        results = []
+
+        def one(name):
+            try:
+                CH.take(name, who=name, cards="0", for_s=600, env=self.env)
+                results.append("held")
+            except CH.HeldError:
+                results.append("refused")
+        with mock.patch.object(CH, "live_holds", slow):
+            ts = [threading.Thread(target=one, args=(n,)) for n in ("x", "y")]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        self.assertEqual(sorted(results), ["held", "refused"])
+        self.assertEqual(len(CH.hold_files(self.hdir)), 1)
+
     def test_the_default_paths(self):
         with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "linux"):
             self.assertEqual(CH.hold_dirs({}), [Path("/run/saguaro/cards.hold.d"), Path("/tmp/saguaro/cards.hold.d")])

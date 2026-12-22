@@ -27,6 +27,7 @@ with ProcessHold (release on exit, Ctrl+C and SIGTERM included).  Plain files, n
 from __future__ import annotations
 
 import atexit
+import contextlib
 import datetime as dt
 import json
 import os
@@ -296,6 +297,40 @@ def _write(path: Path, hold: dict) -> None:
         raise
 
 
+@contextlib.contextmanager
+def _dir_lock(d: Path):
+    """The folder's take lock (review M1): a take reads the live holds and writes its own under it, so two tools
+    starting together cannot both see the cards free.  POSIX flock / Windows msvcrt.locking on <dir>/.lock."""
+    d.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(d / ".lock"), os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            import time
+            for _ in range(600):                                    # (60 s: a take holds it for milliseconds)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise OSError(f"the card hold folder {d} stays locked")
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, 0)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def default_who() -> str:
     user = os.environ.get("USER") or os.environ.get("USERNAME") or "someone"
     return f"{user}@{socket.gethostname()}"
@@ -316,9 +351,6 @@ def take(reason: str, *, who: str | None = None, cards="all", until: dt.datetime
     token = token or secrets.token_hex(8)
     if not TOKEN_RE.fullmatch(token):
         raise ValueError(f"the hold token {token!r}: letters, digits, - and _ only (it names the hold's file)")
-    for h in live_holds(env, now)[0]:
-        if h.get("token") != token and covers(h, None if cards == "all" else cards):
-            raise HeldError(refusal_words(h))
     hold = {"who": who or default_who(), "reason": str(reason or "").strip() or "(no reason given)",
             "cards": cards, "set_at": _iso(now), "until": _iso(until), "token": token,
             "pid": int(pid) if pid else None, "host": socket.gethostname()}
@@ -326,7 +358,11 @@ def take(reason: str, *, who: str | None = None, cards="all", until: dt.datetime
     for d in hold_dirs(env):
         p = Path(d) / f"{token}.json"
         try:
-            _write(p, hold)
+            with _dir_lock(Path(d)):
+                for h in live_holds(env, now)[0]:        # (under the lock: the check and the write are one step)
+                    if h.get("token") != token and covers(h, None if cards == "all" else cards):
+                        raise HeldError(refusal_words(h))
+                _write(p, hold)
         except OSError as e:
             errs.append(f"{d}: {e.strerror or e}")
             continue
