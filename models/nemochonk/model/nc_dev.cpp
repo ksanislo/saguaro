@@ -115,6 +115,41 @@ Buf upload(const void* host, size_t bytes) {
     return b;
 }
 #if !NEMOCHONK_MODEL_FAKE
+void* event_new(int dev) {
+    OnDevice on(dev);
+    cudaEvent_t e = nullptr;
+    ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cudaEventCreate");
+    return e;
+}
+void event_free(void* e) {
+    if (e) cudaEventDestroy((cudaEvent_t) e);
+}
+void event_record(void* e) { ck(cudaEventRecord((cudaEvent_t) e, nullptr), "cudaEventRecord"); }
+void stream_wait_event(void* e) { ck(cudaStreamWaitEvent(nullptr, (cudaEvent_t) e, 0), "cudaStreamWaitEvent"); }
+void peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
+    if (bytes) ck(cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, nullptr), "cudaMemcpyPeerAsync");
+}
+void peer_access(int dev, int peer) {
+    int ok = 0;
+    if (cudaDeviceCanAccessPeer(&ok, dev, peer) != cudaSuccess || !ok) {
+        cudaGetLastError();
+        return;
+    }
+    OnDevice on(dev);
+    const cudaError_t e = cudaDeviceEnablePeerAccess(peer, 0);
+    if (e != cudaSuccess) cudaGetLastError();   // already enabled is fine
+}
+#else
+void* event_new(int) { return nullptr; }
+void event_free(void*) {}
+void event_record(void*) {}
+void stream_wait_event(void*) {}
+void peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
+    d2d_peer(dst, dst_dev, src, src_dev, bytes);
+}
+void peer_access(int, int) {}
+#endif
+#if !NEMOCHONK_MODEL_FAKE
 struct Link {
     int src = 0, dst = 0;
     bool bounce = false;
@@ -233,6 +268,14 @@ void h2d_async(void* dst, const void* src, size_t bytes, void*) {
 void stream_sync(void*) {}
 void mem_info(int, size_t* free_b, size_t* total_b) { *free_b = *total_b = 0; }
 Buf upload(const void* host, size_t bytes) { return Buf::borrow(host, bytes); }
+void* event_new(int) { return nullptr; }
+void event_free(void*) {}
+void event_record(void*) {}
+void stream_wait_event(void*) {}
+void peer_async(void* dst, int, const void* src, int, size_t bytes) {
+    if (bytes) std::memmove(dst, src, bytes);
+}
+void peer_access(int, int) {}
 Link* link_new(int, int, bool, size_t) { return nullptr; }
 void link_free(Link*) {}
 void link_move(Link*, void*, const void*, size_t) {}

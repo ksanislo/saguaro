@@ -34,6 +34,13 @@ struct MatOut {
     int64_t ldy = 0;
 };
 void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows);
+// the pair split's gather: segment i's T rows of `rows_i` floats, packed one segment after another in `stage`, into
+// y_i + t * ldy_i (up to 8 segments)
+struct ScatterSeg {
+    float* y = nullptr;
+    int64_t ldy = 0, rows = 0;
+};
+void scatter_segs(const float* stage, const ScatterSeg* segs, int n, int64_t T);
 
 // ---- the element ops
 void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps);

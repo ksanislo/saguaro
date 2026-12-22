@@ -11,6 +11,7 @@
 #include "nemochonk/kernels/hc.hpp"
 #include "nemochonk/kernels/mm.hpp"
 #include "nemochonk/model/nc_spec.hpp"
+#include "nemochonk/model/nc_split.hpp"
 #include "nemochonk/moe/moe.hpp"
 #include "nemochonk/moe/moe_cpu_lane.hpp"
 
@@ -48,6 +49,9 @@ struct NcModel::Weights {
         ops::Mat up, down;                        // dense FFN
         ops::MoeLayerPtr moe;
         int expert_li = -1;                       // the residency's layer (N1.3), -1 = the experts on the card
+        // the pair split (nc_split.hpp): the projections' rows over this stage's card and its P2P partner; set,
+        // the Mats above keep the full shapes and no rows (w null)
+        std::unique_ptr<NcSplit> sp_in, sp_o, sp_up, sp_down;
         ops::Mat eh;                              // MTP
         const float *enorm = nullptr, *hnorm = nullptr, *shn = nullptr;
     };
@@ -341,6 +345,62 @@ sm::Status NcModel::bind(const BindInput& in) {
             return m;
         };
 
+        // rows [r0, r1) of a matrix onto the current card
+        auto mat_rows = [&](const std::string& n, int64_t r0, int64_t r1, int stage) -> ops::Mat {
+            const maya::TensorInfo& t = info(n);
+            ops::Mat m;
+            m.type = t.type;
+            m.in = (int64_t) t.shape.at(0);
+            m.out = r1 - r0;
+            const size_t rb = moe::row_bytes(t.type, (size_t) m.in);
+            W.bufs.push_back(dev::upload(static_cast<const uint8_t*>(file.tensor_data(t)) + (size_t) r0 * rb,
+                                         rb * (size_t) m.out));
+            stages_[(size_t) stage].weights += W.bufs.back().size();
+            m.w = W.bufs.back().get();
+            return m;
+        };
+        // the pair partner of a stage: the other card of its P2P pair when that card is a stage too
+        auto far_stage = [&](int si) -> int {
+            if (!dev::on_device() || (std::getenv("NEMOCHONK_PAIR_SPLIT") && std::getenv("NEMOCHONK_PAIR_SPLIT")[0] == '0'))
+                return -1;
+            const int lo = si & ~1, hi = lo + 1;
+            if (hi >= (int) place_.stages.size()) return -1;
+            return place_.stages[(size_t) lo].handoff == saguaro::exec::CommKind::Peer ? (si == lo ? hi : lo) : -1;
+        };
+        const size_t split_T = (size_t) std::max(opt_.max_chunk, opt_.max_rows * opt_.max_width);
+        // a group of weights over one input split by rows between the stage's card and its partner
+        auto split = [&](const std::vector<std::string>& names, int stage, int fs) -> std::unique_ptr<NcSplit> {
+            std::vector<ops::Mat> own, far;
+            int64_t in = 0;
+            for (const std::string& n : names) {
+                const maya::TensorInfo& t = info(n);
+                if (t.type != moe::kTypeQ8_0) throw std::runtime_error(n + ": the pair split takes Q8_0 rows");
+                in = (int64_t) t.shape.at(0);
+                const int64_t out = numel(t) / in, cut = out / 2;
+                own.push_back(mat_rows(n, 0, cut, stage));
+                dev::OnDevice onf(place_.stages[(size_t) fs].dev);
+                far.push_back(mat_rows(n, cut, out, fs));
+            }
+            auto sp = std::make_unique<NcSplit>();
+            sp->init(place_.stages[(size_t) stage].dev, place_.stages[(size_t) fs].dev, std::move(own), std::move(far),
+                     in, (int64_t) split_T);
+            return sp;
+        };
+        auto shape_only = [&](const std::string& n) -> ops::Mat {
+            const maya::TensorInfo& t = info(n);
+            ops::Mat m;
+            m.type = t.type;
+            m.in = (int64_t) t.shape.at(0);
+            m.out = numel(t) / m.in;
+            return m;
+        };
+        if (dev::on_device())
+            for (size_t a = 0; a < place_.stages.size(); a += 2)
+                if (far_stage((int) a) >= 0) {
+                    dev::peer_access(place_.stages[a].dev, place_.stages[a + 1].dev);
+                    dev::peer_access(place_.stages[a + 1].dev, place_.stages[a].dev);
+                }
+
         {
             const maya::TensorInfo& e = info("token_embd.weight");
             W.emb = tdata("token_embd.weight");
@@ -417,22 +477,39 @@ sm::Status NcModel::bind(const BindInput& in) {
                 B.attn_mix = vec(p + "hc_attn_mix.weight");
             }
             B.attn_norm = vec(p + "attn_norm.weight");
-            B.q = mat(p + "attn_q.weight");
-            B.kk = mat(p + "attn_k.weight");
-            B.v = mat(p + "attn_v.weight");
-            B.o = mat(p + "attn_output.weight");
+            const int fs = b.mtp ? -1 : far_stage(up_stage);
+            if (fs >= 0) {
+                if (b.mixer == 'g')
+                    B.sp_in = split({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight", p + "ssm_beta.weight",
+                                     p + "ssm_alpha.weight", p + "attn_gate.weight"},
+                                    up_stage, fs);
+                else
+                    B.sp_in = split({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight",
+                                     p + "indexer.attn_k.weight", p + "indexer.proj.weight"},
+                                    up_stage, fs);
+                B.sp_o = split({p + "attn_output.weight"}, up_stage, fs);
+                B.q = shape_only(p + "attn_q.weight");
+                B.kk = shape_only(p + "attn_k.weight");
+                B.v = shape_only(p + "attn_v.weight");
+                B.o = shape_only(p + "attn_output.weight");
+            } else {
+                B.q = mat(p + "attn_q.weight");
+                B.kk = mat(p + "attn_k.weight");
+                B.v = mat(p + "attn_v.weight");
+                B.o = mat(p + "attn_output.weight");
+            }
             if (b.mixer == 'g') {
-                B.gate = mat(p + "attn_gate.weight");
-                B.alpha = mat(p + "ssm_alpha.weight");
-                B.beta = mat(p + "ssm_beta.weight");
+                B.gate = fs >= 0 ? shape_only(p + "attn_gate.weight") : mat(p + "attn_gate.weight");
+                B.alpha = fs >= 0 ? shape_only(p + "ssm_alpha.weight") : mat(p + "ssm_alpha.weight");
+                B.beta = fs >= 0 ? shape_only(p + "ssm_beta.weight") : mat(p + "ssm_beta.weight");
                 B.conv_w = vec(p + "ssm_conv1d.weight");
                 B.ssm_a = vec(p + "ssm_a.weight");
                 B.dt_bias = vec(p + "ssm_dt.bias");
                 B.ssm_norm = vec(p + "ssm_norm.weight");
             } else {
                 B.iq = mat(p + "indexer.attn_q_b.weight");
-                B.ik = mat(p + "indexer.attn_k.weight");
-                B.iw = mat(p + "indexer.proj.weight");
+                B.ik = fs >= 0 ? shape_only(p + "indexer.attn_k.weight") : mat(p + "indexer.attn_k.weight");
+                B.iw = fs >= 0 ? shape_only(p + "indexer.proj.weight") : mat(p + "indexer.proj.weight");
                 B.qn_w = vec(p + "indexer.q_norm.weight");
                 B.qn_b = vec(p + "indexer.q_norm.bias");
                 B.kn_w = vec(p + "indexer.k_norm.weight");
@@ -446,8 +523,15 @@ sm::Status NcModel::bind(const BindInput& in) {
                 B.ffn_mix = vec(p + "hc_ffn_mix.weight");
             }
             if (b.ffn == 'd') {
-                B.up = mat(p + "ffn_up.weight");
-                B.down = mat(p + "ffn_down.weight");
+                if (fs >= 0) {
+                    B.sp_up = split({p + "ffn_up.weight"}, up_stage, fs);
+                    B.sp_down = split({p + "ffn_down.weight"}, up_stage, fs);
+                    B.up = shape_only(p + "ffn_up.weight");
+                    B.down = shape_only(p + "ffn_down.weight");
+                } else {
+                    B.up = mat(p + "ffn_up.weight");
+                    B.down = mat(p + "ffn_down.weight");
+                }
                 continue;
             }
             if (!b.mtp) B.moe_read = vec(p + "hc_moe_read.weight");
@@ -616,9 +700,15 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
     float* alpha = f(G_ALPHA, (size_t) T * h);
     float* gate = f(G_GATE, (size_t) T * hv);
     {   // the six projections of `in` in one grouped matmul, q / k / v straight into the conv's qkv rows
-        const ops::MatOut outs[6] = {{&B.q, qkv, C},        {&B.kk, qkv + hd, C}, {&B.v, qkv + hd + rhd, C},
-                                     {&B.beta, beta, 0},    {&B.alpha, alpha, 0}, {&B.gate, gate, 0}};
-        ops::matmul_multi(outs, 6, in, T);
+        if (B.sp_in) {
+            float* const ys[6] = {qkv, qkv + hd, qkv + hd + rhd, beta, alpha, gate};
+            const int64_t ld[6] = {C, C, C, 0, 0, 0};
+            B.sp_in->run(in, ys, ld, T);
+        } else {
+            const ops::MatOut outs[6] = {{&B.q, qkv, C},     {&B.kk, qkv + hd, C}, {&B.v, qkv + hd + rhd, C},
+                                         {&B.beta, beta, 0}, {&B.alpha, alpha, 0}, {&B.gate, gate, 0}};
+            ops::matmul_multi(outs, 6, in, T);
+        }
     }
 
     // the rows' states, batched (one row: in place)
@@ -694,12 +784,21 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
     float* normed = f(G_NORMED, (size_t) T * hv);
     k::gdp_silu_inplace(gate, (int64_t) T * hv, nullptr);
     k::gdp_out_norm(o, gate, B.ssm_norm, normed, T, s, geo_.eps, nullptr);
+    auto o_proj = [&](float* dst) {
+        if (B.sp_o) {
+            float* const ys[1] = {dst};
+            const int64_t ld[1] = {0};
+            B.sp_o->run(normed, ys, ld, T);
+        } else {
+            ops::matmul(B.o, normed, dst, T);
+        }
+    };
     if (!perm) {
-        ops::matmul(B.o, normed, y, T);
+        o_proj(y);
         return;
     }
     float* po = f(S_POUT, (size_t) T * E);
-    ops::matmul(B.o, normed, po, T);
+    o_proj(po);
     for (int ri = 0; ri < R; ++ri)
         dev::copy2d(y + (size_t) ri * w * E, (size_t) E * 4, po + (size_t) ri * E, (size_t) R * E * 4, (size_t) E * 4,
                     (size_t) w);
@@ -725,8 +824,14 @@ void NcModel::attn_layer(int blk, int a, const float* cur, float* y, const std::
     int* picks = static_cast<int*>(raw(A_PICKS, (size_t) T * topk * sizeof(int)));
     float* margin = f(A_MARGIN, (size_t) T);
     {
-        const ops::MatOut outs[5] = {{&B.q, q, 0}, {&B.kk, kk, 0}, {&B.v, vv, 0}, {&B.ik, ik0, 0}, {&B.iw, iw, 0}};
-        ops::matmul_multi(outs, 5, cur, T);
+        if (B.sp_in) {
+            float* const ys[5] = {q, kk, vv, ik0, iw};
+            const int64_t ld[5] = {0, 0, 0, 0, 0};
+            B.sp_in->run(cur, ys, ld, T);
+        } else {
+            const ops::MatOut outs[5] = {{&B.q, q, 0}, {&B.kk, kk, 0}, {&B.v, vv, 0}, {&B.ik, ik0, 0}, {&B.iw, iw, 0}};
+            ops::matmul_multi(outs, 5, cur, T);
+        }
     }
     ops::layer_norm_rows(ik0, B.kn_w, B.kn_b, ik, T, idim, geo_.dsa_eps);
     ops::layer_norm_rows(cur, B.qn_w, B.qn_b, xq, T, E, geo_.dsa_eps);
@@ -798,7 +903,13 @@ void NcModel::attn_layer(int blk, int a, const float* cur, float* y, const std::
             host_tier_attn(st, q + (size_t) off * nh * hd, picks + (size_t) off * topk, n0, n, mc,
                            o + (size_t) off * nh * hd);
     }
-    ops::matmul(B.o, o, y, T);
+    if (B.sp_o) {
+        float* const ys[1] = {y};
+        const int64_t ld[1] = {0};
+        B.sp_o->run(o, ys, ld, T);
+    } else {
+        ops::matmul(B.o, o, y, T);
+    }
 }
 
 // N1.4: the picks' rows of a tiered kv part gathered into one compact buffer a tile of tokens - the host tier's
@@ -1272,9 +1383,20 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
             ops::moe_run(*B.moe, fin, sh, (size_t) T, y);
         } else {
             float* up = f(S_UP, (size_t) T * B.up.out);
-            ops::matmul(B.up, fin, up, T);
+            const int64_t ld0[1] = {0};
+            if (B.sp_up) {
+                float* const ys[1] = {up};
+                B.sp_up->run(fin, ys, ld0, T);
+            } else {
+                ops::matmul(B.up, fin, up, T);
+            }
             k::ffn_relu2_clamp(up, (size_t) T * B.up.out, 16.0f, nullptr);
-            ops::matmul(B.down, up, y, T);
+            if (B.sp_down) {
+                float* const ys[1] = {y};
+                B.sp_down->run(up, ys, ld0, T);
+            } else {
+                ops::matmul(B.down, up, y, T);
+            }
         }
         k::hc_write(mid, B.ffn_mix, B.ffn_write, y, streams, T, S, E, nullptr);
         if (tap_) {

@@ -134,6 +134,37 @@ void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
     }
 }
 
+struct ScatterArgs {
+    float* y[8];
+    int64_t ldy[8], rows[8], off[9];   // off: each segment's first float of the stage
+    int n;
+    int64_t T;
+};
+__global__ void scatter_segs_kernel(const float* stage, const ScatterArgs a) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.off[a.n]) return;
+    int s = 0;
+    while (s + 1 < a.n && i >= a.off[s + 1]) ++s;
+    const int64_t j = i - a.off[s], t = j / a.rows[s], c = j % a.rows[s];
+    a.y[s][t * a.ldy[s] + c] = stage[i];
+}
+
+void scatter_segs(const float* stage, const ScatterSeg* segs, int n, int64_t T) {
+    if (n <= 0 || T <= 0) return;
+    if (n > 8) throw std::runtime_error("nemochonk model: scatter_segs takes 8 segments");
+    ScatterArgs a{};
+    a.n = n;
+    a.T = T;
+    for (int i = 0; i < n; ++i) {
+        a.y[i] = segs[i].y;
+        a.ldy[i] = segs[i].ldy;
+        a.rows[i] = segs[i].rows;
+        a.off[i + 1] = a.off[i] + T * segs[i].rows;
+    }
+    scatter_segs_kernel<<<blocks_for(a.off[n], 256), 256>>>(stage, a);
+    ck("scatter_segs");
+}
+
 void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps) {
     if (rows > 0) mtp::mtp_rms_norm_launch(x, y, w, rows, n, eps, nullptr);
 }

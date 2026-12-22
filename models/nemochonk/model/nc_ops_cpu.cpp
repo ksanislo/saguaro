@@ -82,6 +82,14 @@ void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
     }
 }
 
+void scatter_segs(const float* stage, const ScatterSeg* segs, int n, int64_t T) {
+    for (int i = 0; i < n; ++i) {
+        for (int64_t t = 0; t < T; ++t)
+            std::memcpy(segs[i].y + t * segs[i].ldy, stage + t * segs[i].rows, (size_t) segs[i].rows * 4);
+        stage += T * segs[i].rows;
+    }
+}
+
 void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps) {
     for (int64_t r = 0; r < rows; ++r) mtp::mtp_rms_norm(x + r * n, y + r * n, w, n, eps);
 }

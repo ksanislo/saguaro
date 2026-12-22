@@ -58,6 +58,15 @@ Link* link_new(int src_dev, int dst_dev, bool bounce, size_t chunk_bytes);
 void link_free(Link* l);
 void link_move(Link* l, void* dst, const void* src, size_t bytes);
 
+// Events and peer copies on the current card's null stream (the pair split's ordering, nc_split.hpp); the CPU
+// build and gpu::fake: null events, synchronous copies
+void* event_new(int dev);
+void event_free(void* e);
+void event_record(void* e);        // on the current card's null stream
+void stream_wait_event(void* e);   // the current card's null stream waits for e
+void peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes);
+void peer_access(int dev, int peer);   // dev may read / write peer's memory (a no-op where it cannot)
+
 // Switch the current card for a scope (a no-op when dev < 0).
 class OnDevice {
 public:
