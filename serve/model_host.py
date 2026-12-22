@@ -68,14 +68,24 @@ def host_args(cfg: dict) -> list[str]:
 
 
 def _pack_sample(path: Path) -> str:
-    """A pack file's content key: its size and a hash of its first and last MiB (conv::Store's file_sample)."""
+    """A pack file's content key: its size and a hash of its whole GGUF metadata block (the header and every key up to
+    the tensor table's end - the tokenizer's tokens, merges and template are all in it, past any first MiB: F10),
+    and of its last MiB."""
     import hashlib
+    from gguf_reader import GGUFFile
     size = path.stat().st_size
+    end = GGUFFile(path).header_end
     h = hashlib.sha256(str(size).encode())
     with open(path, "rb") as f:
-        h.update(f.read(1 << 20))
-        if size > 1 << 20:
-            f.seek(max(1 << 20, size - (1 << 20)))
+        left = end
+        while left > 0:
+            b = f.read(min(left, 16 << 20))
+            if not b:
+                break
+            h.update(b)
+            left -= len(b)
+        if size > end + (1 << 20):
+            f.seek(size - (1 << 20))
             h.update(f.read(1 << 20))
     return h.hexdigest()[:16]
 

@@ -83,6 +83,22 @@ class TekkenNum3(unittest.TestCase):
             self.assertEqual(len(list((var / "tokenizers").iterdir())), 1, "no temporary folder left")
 
 
+class CacheKeyAndRace(unittest.TestCase):
+    def test_the_key_covers_the_whole_metadata(self):
+        # F10: the content key hashes the GGUF's whole metadata block - a change past its first MiB (a re-export's
+        # vocabulary, same file size) is a different key, so the stale tokenizer is not reused
+        from serve import model_host
+        with tempfile.TemporaryDirectory() as d:
+            def pad(name, c):
+                w = GGUFWriter()
+                w.add("general.architecture", "nemochonk")
+                w.add("general.pad", "a" * (3 << 19) + c + "a" * (3 << 19))
+                return w.write(pathlib.Path(d) / name)
+            a, b = pad("a.gguf", "x"), pad("b.gguf", "y")
+            self.assertEqual(a.stat().st_size, b.stat().st_size)
+            self.assertNotEqual(model_host._pack_sample(a), model_host._pack_sample(b))
+
+
 class ChatPath(unittest.TestCase):
     def test_bos_and_eos_render(self):
         # F3: the server renders a GGUF tokenizer's chat template with the pack's own bos_token / eos_token (the
