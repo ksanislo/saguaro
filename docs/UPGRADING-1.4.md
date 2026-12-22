@@ -12,8 +12,28 @@ Roll back at any point with:
 ./saguaro.sh --update --ref v1.3.13
 ```
 
-The update moves the checkout to the ref, rebuilds the engines and starts again from the 1.3.13 code; the
-migrated configs stay as the update left them, their `.bak` copies beside them to restore from.
+The update moves the checkout to the ref, rebuilds the engines and migrates the configs; it never starts a server
+(the supervisor restarts it), so restart the install after the update and it runs from the 1.3.13 code. The migrated
+configs stay as the update left them, their `.bak` copies beside them to restore from. What a rollback costs: the
+saved conversations - [Saved conversations](#saved-conversations), below.
+
+## Saved conversations
+
+Back up the session folder before you update. The saved conversations live in the install's session folder
+(`var/models/<model>/sessions`, `--session-dir`), and an update or a rollback can leave it without them:
+
+- **A config identity change deletes the saves that no longer match.** Every save is bound to the model and config
+  that wrote it. Dropping `--mtp`, changing the model or the config, or rolling back to 1.3.x breaks that binding,
+  and a start removes the files that no longer match - its log names them: "removed a file saved by another model or
+  other settings". A change that keeps them instead has not landed in this release.
+- **The Metal position fix retires the Mac's older saves.** Saves from a Mac build without the fix hold the wrong
+  token positions (reply tokens were at the wrong positions with `--vision` and parallel chats, wrong since 1.3.4),
+  so 1.4.0 leaves them on disk - not continued, not counted toward the folder's cap, one start line names them; the
+  folder is safe to clear by hand (its newer saves go too). CUDA, HIP and their saved conversations are unchanged.
+- **A rollback to 1.3.x costs the saves that do not match its identity.** 1.3.x removes at its next start the saves
+  it cannot match - on the Mac that is every save 1.4.0 wrote (the position fix's epoch is part of 1.4.0's
+  identity); the same rule removes any save a config identity change orphaned. This is why the session folder's
+  backup comes first.
 
 ## What the update does
 
