@@ -207,16 +207,28 @@ public:
         window_cap_ = INT64_MAX;   // a refusal while it ran says nothing about the cards at its restore
     }
     // The VRAM again, the same bytes (the parts' pointers change: the caller takes parts() anew).
+    // Transactional: every region is allocated before any copy; a card that refuses one throws with the
+    // conversation still parked, intact, so a later restore() can retry.
     void restore() {
         if (!parked()) return;
+        std::vector<void*> fresh(views_.size(), nullptr);
         for (size_t i = 0; i < views_.size(); ++i) {
-            PartRegion& r = views_[i].vram;
+            fresh[i] = try_dev((size_t) parked_[i].bytes, parts_[i].dev);
+            if (!fresh[i]) {
+                for (size_t j = 0; j < i; ++j)
+                    if (fresh[j]) mem_.dev_free(fresh[j], parts_[j].dev);
+                throw std::runtime_error("glimmer kv tier: " + std::to_string(parked_[i].bytes) + " B on card " +
+                                         std::to_string(parts_[i].dev) + " refused at the restore");
+            }
+        }
+        for (size_t i = 0; i < views_.size(); ++i) {
             Parked& pk = parked_[i];
-            r.base = alloc(pk.bytes, parts_[i].dev);
-            if (pk.bytes) mem_.copy(r.base, pk.blob, pk.bytes, 1);
+            views_[i].vram.base = fresh[i];
+            if (pk.bytes && pk.blob) mem_.copy(fresh[i], pk.blob, pk.bytes, 1);
             if (pk.blob) mem_.host_free(pk.blob);
         }
         parked_.clear();
+        window_cap_ = INT64_MAX;
     }
 
     int64_t spills() const { return spills_; }

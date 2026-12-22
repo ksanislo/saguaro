@@ -412,6 +412,47 @@ int main() {
                         (long long) capped, (long long) t.vram_cells(), (long long) t2.vram_cells());
         }
 
+        // ---- H. (review F4) a restore a card refuses: nothing allocated is kept, the conversation stays parked
+        //      with its bytes, and a later restore brings them back
+        {
+            std::vector<sg::GlmTierPart> parts(2);
+            for (int i = 0; i < 2; ++i) {
+                parts[(size_t) i].dev = 1 + i;
+                parts[(size_t) i].bytes_per_cell = 16;
+                parts[(size_t) i].blocks = 2;
+            }
+            bool refuse = false;
+            sg::GlmTierMem mem = fake_mem();
+            mem.dev_alloc = [&refuse](size_t b, int dev) -> void* {
+                if (refuse && dev == 2) return nullptr;
+                void* p = nullptr;
+                return fk::malloc_device(&p, b, dev) == fk::kSuccess ? p : nullptr;
+            };
+            sg::GlmTierConfig c;
+            c.max_context = 256;
+            c.start_cells = 32;
+            sg::GlmKvTier t(parts, c, mem);
+            CHECK(t.reserve(40).empty(), "the window holds 40 positions");
+            for (const sm::PartView& v : t.parts())
+                for (uint64_t k = 0; k < v.vram.bytes; ++k) ((uint8_t*) v.vram.base)[k] = (uint8_t) (k * 3 + 1);
+            const auto before = snapshot(t);
+            t.park();
+            const size_t f1 = free_vram(1);
+            refuse = true;
+            bool threw = false;
+            try {
+                t.restore();
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            CHECK(threw && t.parked() && free_vram(1) == f1,
+                  "a refused restore throws, stays parked, keeps no VRAM (card 1 free %zu -> %zu)", f1, free_vram(1));
+            refuse = false;
+            t.restore();
+            CHECK(!t.parked() && snapshot(t) == before, "the next restore brings every byte back");
+            std::printf("H. a refused restore: %s, then restored bitwise\n", threw ? "thrown, still parked" : "NOT THROWN");
+        }
+
         // ---- C / D. the model across the window edge, park / restore
         {
             const Golden g(fixture("tiny-glimmer.full.gld"));
