@@ -93,7 +93,9 @@ def _pack_sample(path: Path) -> str:
 def gguf_tokenizer_dir(pack, var_dir) -> Path:
     """The pack's tokenizer folder built from the GGUF itself ("tokenizer": "gguf"): tools/strata_tokenizer.py's
     extract() (vocab.json, merges.txt, token_type.json, tokenizer.json with the pre-tokenizer, the GGUF's
-    chat_template.jinja) written once under <var_dir>/tokenizers/<pack stem>-<content key>/tokenizer, then reused."""
+    chat_template.jinja) written once under <var_dir>/tokenizers/<pack stem>-<content key>/tokenizer, then reused.
+    Two starts at once each extract into their own temporary folder and rename it into place; the folder in place is
+    only ever a finished one (a rename), so the second's rename fails onto it and that start uses it (F9)."""
     pack = Path(pack)
     out = Path(var_dir) / "tokenizers" / f"{pack.stem}-{_pack_sample(pack)}"
     tdir = out / "tokenizer"
@@ -103,12 +105,16 @@ def gguf_tokenizer_dir(pack, var_dir) -> Path:
     import strata_tokenizer as ST
     tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
     shutil.rmtree(tmp, ignore_errors=True)
-    ST.extract(str(pack), str(tmp))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    if not (tdir / "vocab.json").is_file():   # (another start may have finished it first)
-        shutil.rmtree(out, ignore_errors=True)
-        os.replace(tmp, out)
-    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        ST.extract(str(pack), str(tmp))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.rename(tmp, out)   # (fails onto a folder another start put there first)
+        except OSError:
+            if not (tdir / "vocab.json").is_file():
+                raise
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     return tdir
 
 

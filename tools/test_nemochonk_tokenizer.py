@@ -98,6 +98,44 @@ class CacheKeyAndRace(unittest.TestCase):
             self.assertEqual(a.stat().st_size, b.stat().st_size)
             self.assertNotEqual(model_host._pack_sample(a), model_host._pack_sample(b))
 
+    def test_two_starts_at_once(self):
+        # F9: a start whose extraction fails leaves no temporary folder; one that finds the folder already put in
+        # place by another start (between its check and its rename) uses that one, and deletes nothing of it
+        from serve import model_host
+        import strata_tokenizer as ST
+        with tempfile.TemporaryDirectory() as d:
+            pack = gguf(pathlib.Path(d) / "NemoChonk-tiny.gguf")
+            var = pathlib.Path(d) / "var"
+            real = ST.extract
+
+            def broken(gguf_path, out_dir, chat_template=None):
+                (pathlib.Path(out_dir) / "tokenizer").mkdir(parents=True)
+                raise RuntimeError("extraction failed")
+            ST.extract = broken
+            try:
+                with self.assertRaises(RuntimeError):
+                    model_host.gguf_tokenizer_dir(pack, var)
+            finally:
+                ST.extract = real
+            self.assertEqual([p.name for p in (var / "tokenizers").iterdir()] if (var / "tokenizers").exists() else [],
+                             [], "the failed start's temporary folder is gone")
+            other = {}
+
+            def racing(gguf_path, out_dir, chat_template=None):
+                cfg = real(gguf_path, out_dir, chat_template)
+                final = pathlib.Path(out_dir).with_name(pathlib.Path(out_dir).name.split(".")[0])
+                if not final.exists():   # (the other start finishes first)
+                    real(gguf_path, str(final), chat_template)
+                    other["stamp"] = (final / "tokenizer" / "vocab.json").stat().st_ino
+                return cfg
+            ST.extract = racing
+            try:
+                tdir = model_host.gguf_tokenizer_dir(pack, var)
+            finally:
+                ST.extract = real
+            self.assertEqual((tdir / "vocab.json").stat().st_ino, other["stamp"], "the other start's folder kept")
+            self.assertEqual(len(list((var / "tokenizers").iterdir())), 1, "no temporary folder left")
+
 
 class ChatPath(unittest.TestCase):
     def test_bos_and_eos_render(self):
