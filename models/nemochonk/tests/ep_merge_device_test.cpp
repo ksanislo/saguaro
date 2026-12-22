@@ -18,16 +18,16 @@ int main() {
     const std::vector<int32_t> ids = {0, 1, 2, 3};
     dev::Buf row(64);   // any card address: the tables are read for null only
     const uint8_t* r = row.as<const uint8_t>();
-    const std::vector<const uint8_t*> up = {r, nullptr, nullptr, nullptr}, far = {nullptr, r, nullptr, r};
+    const std::vector<const uint8_t*> up = {r, nullptr, nullptr, nullptr}, far_tab = {nullptr, r, nullptr, r};
     std::vector<float> slots(items * lat), far_slots(items * lat);
     for (int i = 0; i < items * lat; ++i) slots[i] = (float) i, far_slots[i] = 1000.0f + (float) i;
     dev::Buf d_slots(slots.size() * 4), d_far(far_slots.size() * 4), d_ids(ids.size() * 4), d_up(up.size() * sizeof(void*)),
-        d_fu(far.size() * sizeof(void*));
+        d_fu(far_tab.size() * sizeof(void*));
     dev::h2d(d_slots.get(), slots.data(), slots.size() * 4);
     dev::h2d(d_far.get(), far_slots.data(), far_slots.size() * 4);
     dev::h2d(d_ids.get(), ids.data(), ids.size() * 4);
     dev::h2d(d_up.get(), up.data(), up.size() * sizeof(void*));
-    dev::h2d(d_fu.get(), far.data(), far.size() * sizeof(void*));
+    dev::h2d(d_fu.get(), far_tab.data(), far_tab.size() * sizeof(void*));
     ops::ep_merge(d_slots.as<float>(), d_far.as<const float>(), d_ids.as<const int32_t>(),
                   d_up.as<const uint8_t* const>(), d_fu.as<const uint8_t* const>(), items, lat);
     dev::sync();
