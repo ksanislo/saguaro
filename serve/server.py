@@ -561,8 +561,8 @@ class FairLock:
     holder can see that someone is waiting (`waiting()`, the fair slices).  acquire/release/with as threading.Lock.
 
     With an engine that runs several conversations at once (READY ... multi=<n>) it has n places: a request takes
-    one (`units=1`), and what needs the engine to itself - an image encode, a context reload, an update - takes them
-    all (the default, and `with`).  Places go in arrival order: a waiter for all of them holds back the ones behind
+    one (`units=1`), and what needs the engine to itself - a context reload, an update, an image encode on an engine
+    without slot_admit / VLEND - takes them all (the default, and `with`).  Places go in arrival order: a waiter for all of them holds back the ones behind
     it, so it is not starved.
 
     Entries carry a priority (`enqueue(units, priority)`, `acquire(priority=...)`, high 2 / normal 1 / low 0,

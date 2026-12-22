@@ -26,8 +26,11 @@ class VisionLifecycle:
         """The image turn's start for an elastic QFN encoder that is not running.  With a lending engine (VLEND) the
         caller holds its own FIFO place only: CUDA0's expert cache keeps elastic_mib free at its next quiet moment
         while the batch slots decode, then the encoder starts.  Without one the caller holds every FIFO place (no
-        conversation decodes, the engine takes the VRAM command between requests).  If the cache cannot shrink (an
-        engine that neither lends nor has --vram-elastic), the encoder starts anyway, as a resident one would."""
+        conversation decodes, the engine takes the VRAM command between requests) - except on a slot_admit engine,
+        whose caller holds its own place only, so the command can meet decoding slots and be refused ("not while
+        batch slots are decoding"; the refusal path starts the encoder anyway - an on-card look is owed).  If the
+        cache cannot shrink (an engine that neither lends nor has --vram-elastic), the encoder starts anyway, as a
+        resident one would."""
         from serve.server import LendTimeout
 
         v = self.service.vision
