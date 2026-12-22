@@ -141,11 +141,16 @@ int EngineServer::take_slot(std::optional<int32_t> asked) {
         live_.insert(*asked);
         return *asked;
     }
-    int s = 0;
-    while (live_.count(s)) ++s;
-    if (s > 65535) return -1;
-    live_.insert(s);
-    return s;
+    // in turn, not the lowest free: a freed handle is placed again only after every other one was, so a late
+    // bstop of its last request (sent before that consumer read its bdone) cannot reach the next request on it
+    for (int k = 0; k < kHandles; ++k) {
+        const int s = (next_ + k) % kHandles;
+        if (live_.count(s)) continue;
+        live_.insert(s);
+        next_ = (s + 1) % kHandles;
+        return s;
+    }
+    return -1;
 }
 
 void EngineServer::reader(sched::HostLoop& loop) {

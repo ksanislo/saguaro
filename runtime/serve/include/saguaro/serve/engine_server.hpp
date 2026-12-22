@@ -74,11 +74,13 @@ public:
 
 private:
     void reader(sched::HostLoop& loop);
+    static constexpr int kHandles = 256;   // the handles the driver routes (serve/model_host.py MAX_SLOTS)
     int take_slot(std::optional<int32_t> asked);
 
     FrameIO& io_;
     std::mutex smu_;
     std::set<int> live_;          // the handles in flight (taken at intake, given back at bdone)
+    int next_ = 0;                // the next handle to hand out (in turn over kHandles)
     std::atomic<bool> ended_{false};
     std::string why_ = "quit";
 };
