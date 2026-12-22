@@ -85,7 +85,10 @@ move, the build-stamp target renames, and IK2's lt-picks copy into `var/`.
 All six engines keep conversations on disk so a returning chat is not re-read. All write under temporary names
 first, all are capped (session_cap.hpp folder caps, LRU eviction, disk floors), all bind an **identity string**
 to the file that names the engine version and the model's geometry - a mismatch means "foreign, damaged or not
-mine" and the file is ignored, never migrated.
+mine" and the file is ignored, never read. QFN's session dir goes further since foreign-saves-keep (1.4): a
+foreign *save* is not deleted but moved to `foreign/<identity>/` under the session dir (a rename, no copy) and
+moved back when a start carries that identity again; the kept-aside area is capped by age (14 days) and size
+(the folder's own cap), oldest first. The other engines' folders delete what they do not read.
 
 | file:line | what | engines | suggested 1.4 handling |
 |---|---|---|---|
@@ -93,8 +96,8 @@ mine" and the file is ignored, never migrated.
 | engines/qfn/src/core/session_log.cpp:1,63,398,441 | QFN session log: format **v3** (`kVersion = 3`), 64 B header + A/B commit slots; a wrong version is refused ("unsupported version") | qfn | Keep - the only place a version *number* is checked on read |
 | engines/qfn/include/strata/core/session_log.hpp:20 | `kSessionLogExt = ".sessionlog"` (vs `.session` for v1/v2) | qfn | Extension carries the version - keep, but declare the ext->version map once |
 | engines/qfn/include/strata/core/conversation_file.hpp:27-37,74,86-111 | `SessionFileIdentity` (model + config fingerprints); "a file is bound to one engine version"; `session_model_fingerprint` = role, size, first+last MiB of every input | qfn | Identity-by-sampling is sound; 1.4 should make the binding a declared handshake field, not a file-internal string |
-| engines/qfn/src/core/conversation_file.cpp:960; src/program/generate.cpp:11637-11674 | the identity's config digest includes `engine` (the engine version) and every resolved input (CLI, pack files, MTP) | qfn | Every engine bump drops all sessions **by design** - keep the behaviour, declare it |
-| engines/qfn/src/core/session_dir.cpp:70,156-161 | the session dir is a folder, one file per conversation (`.session`), stale `.<name>.<hex>.tmp` files reclaimed at scan | qfn | Keep |
+| engines/qfn/src/core/conversation_file.cpp:960; src/program/generate.cpp:11637-11674 | the identity's config digest includes `engine` (the engine version) and every resolved input (CLI, pack files, MTP) | qfn | An engine bump no longer drops the sessions: foreign-saves-keep (1.4) moves them to `foreign/<identity>/` and restores them when the identity returns (docs/USING.md "Saved conversations") |
+| engines/qfn/src/core/session_dir.cpp | the session dir is a folder, one file per conversation (`.session`), stale `.<name>.<hex>.tmp` files reclaimed at scan; foreign saves kept aside under `foreign/<identity>/` (age + size caps, oldest first) | qfn | Keep |
 | serve/qfn_engine.py:245-253 | the server sweeps session dirs' stale `*.tmp` (a /proc scan for open files) | qfn | Keep; belongs to the platform layer's state folder in 1.4 |
 | saguaro.py:10563,10619,11253 | setup points QFN at `<install>/var/sessions` (`--session-dir`) | qfn | Path convention - setup14 covers the absolute-path problem |
 | src/core/glm_fast_path.cu:9914,10258,10354 | GLM slot: magic `MAYALST2` (v2), background writer (`slot_save_bg`) | glm | Magic-only (the "2" is in the magic) - keep |
@@ -184,7 +187,7 @@ What drops a file, and what already migrates it:
 
 | file:line | invalidation / migration | engines | suggested 1.4 handling |
 |---|---|---|---|
-| conversation_file.hpp:74; conversation_file.cpp:960 | QFN sessions bind the **engine version** in the config digest: every engine bump drops every session, by design | qfn | Keep the behaviour; declare it in the handshake so the server can say "sessions reset" instead of letting files vanish |
+| conversation_file.hpp:74; conversation_file.cpp:960 | QFN sessions bind the **engine version** in the config digest, so an engine bump changes identity | qfn | An engine bump no longer drops the sessions: foreign-saves-keep (1.4) moves them to `foreign/<identity>/` and restores them when the identity returns (docs/USING.md "Saved conversations") |
 | session_log.cpp:441 | session log v3: a wrong version number is refused on read | qfn | The only numeric version check in the repo's state files - keep |
 | generate.cpp:1466; ds4_model.cu:12568; mm3_model.cu:5008; hy4_model.cu:12143 | the line engines' identity strings carry fmt/kv8/geo/mtp/rows/layers: a geometry or flag change invalidates | glm, ds4, mm3, hy4 | Six hand-rolled schemes -> one declared identity schema in 1.4 |
 | hy4_conv.hpp:27-31 | HY4 conv1 (1.2.6) is **not read** - dropped, not migrated | hy4 | Precedent: session state may be dropped across a major; packs and user data may not |

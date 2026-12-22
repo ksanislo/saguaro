@@ -109,6 +109,14 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   Conversations saved by a Mac build without this fix hold the wrong positions: they are not continued (left on disk,
   not counted toward the folder's cap, one start line names them; the folder can be cleared by hand). CUDA, HIP and
   their saved conversations are unchanged.
+- **Saved conversations are no longer deleted just because the identity changed (Qwen engines).** A save is bound
+  to the model and settings it was written with; a start whose identity differs - a config or model change,
+  dropping `--mtp`, a rollback to an older build - used to delete every such save (on a Mac with 37 conversations
+  / 61 GB, all of them at one start). Each is now moved to `foreign/<identity>/` under the session folder (a
+  rename, no copy), with one line saying how many were kept aside and what changed, and a later start with that
+  identity again (the rollback back, `--mtp` re-added) moves them back and restores from them as usual. The
+  kept-aside area is capped by age (14 days by default) and size (the session folder's own cap by default),
+  oldest first. The folder's own age and LRU rules are unchanged.
 - **Holding your GPUs for other work.** `./saguaro.sh --hold-cards "<reason>" [--cards 0,1] [--for 2h | --until
   HH:MM] [--who NAME]` (`--hold-status`, `--release-cards`) keeps Saguaro off the cards: while the hold lasts every
   start that would use a held card refuses before it touches a GPU - one line on stderr, exit 75 - so behind
