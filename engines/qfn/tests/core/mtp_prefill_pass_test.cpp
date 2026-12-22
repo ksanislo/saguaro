@@ -11,7 +11,9 @@
 //   2. the report's case fails without the pass's prepare (the old loop: the last chunk replays the dead alias);
 //   3. a remap landing between a group's capture and its launch (another thread's give-back) is re-captured;
 //   4. a capture joining a stale set keeps its stamp (a round capture after the remap must not vouch for the
-//      prefill graphs), and a drop re-stamps.
+//      prefill graphs), and a drop re-stamps;
+//   6-7. review S1: a refused grow or a refused launch skips the pass and the request is answered.
+// It tests the header MtpDrafter::prefill drives, not mtp.cpp's wiring of it (no GPU-less MtpDrafter).
 #include "strata/core/mtp_prefill_pass.hpp"
 
 #include <cstdint>
@@ -40,9 +42,10 @@ struct Pool {
     uint64_t alias = 0;   // the device base the kernels must use now (0: nothing registered)
     uint64_t next = 0x1000;
     int64_t backed = 0;
+    int64_t cap = 0;   // SAGUARO_KV_HOST_MIB's model: a grow past it is refused (0: none)
     void grow(int64_t cells) {
         const int64_t target = (cells + kStep - 1) / kStep * kStep;
-        if (target <= backed) return;
+        if (target <= backed || (cap > 0 && target > cap)) return;
         core::host_gate_lock(gate);
         const bool moved = alias != 0;
         alias = next;
@@ -60,6 +63,7 @@ struct Drafter {
     uint64_t stamp = core::kHostEpochNone;
     int bad_alias = 0, bad_cells = 0, launches = 0, captures = 0;
     std::function<void()> after_capture;   // test 3: a give-back right after a capture
+    bool storm = false;                    // test 6: a give-back after EVERY capture (every gated try loses)
     explicit Drafter(Pool& p) : pool(p) {}
     uint64_t now() const { return core::host_epoch_fold_step(core::kHostEpochFoldSeed, core::host_gate_epoch(pool.gate)); }
     bool stale() const { return core::host_graph_stale(stamp, now()); }
@@ -77,6 +81,7 @@ struct Drafter {
             after_capture = nullptr;
             f();
         }
+        if (storm) pool.grow(pool.backed + 1);
         return true;
     }
     bool prepare(int64_t end_cell) {   // MtpDrafter::prefill's prepare: host_graphs_prepare(grow, stale, drop)
@@ -187,6 +192,26 @@ int main() {
             [](auto&& f) { f(); }, [] { return false; }, [](int) { return true; },
             [&](int64_t, int) { ++d.launches; return true; }, [](int64_t, int) { return true; });
         check(r == pass::Result::kOk && !prepared && d.launches == 0, "a chunk wholly before the window does nothing");
+    }
+    {   // 6. review S1: the copy cannot be backed (a cap / RAM refusal) -> the pass is skipped, the request goes on
+        Pool pool;
+        Drafter d(pool);
+        pool.grow(kStep);
+        pool.cap = kStep;
+        for (int T = 1; T <= kMaxT; ++T) d.capture(T);
+        const pass::Result r = d.chunk(6357, 28672, 0);
+        check(r == pass::Result::kSkipped && d.launches == 0, "a refused grow: nothing launched past the registration");
+        check(pass::request_continues(r), "... and the request is answered (drafting skipped for those cells)");
+    }
+    {   // 7. review S1: every gated try loses to a give-back -> refused, the request goes on
+        Pool pool;
+        Drafter d(pool);
+        pool.grow(kStep);
+        d.storm = true;
+        const pass::Result r = d.chunk(16, 100, 0);
+        check(r == pass::Result::kRefused && d.bad_alias == 0, "a give-back storm: refused, no dead alias replayed");
+        check(pass::request_continues(r), "... and the request is answered");
+        check(!pass::request_continues(pass::Result::kFailed), "a CUDA failure still ends the request");
     }
     if (g_fail != 0) {
         std::printf("FAIL: %d check(s)\n", g_fail);

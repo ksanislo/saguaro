@@ -2287,10 +2287,17 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         f();
     };
     const auto stale = [&] { return host_graphs_stale(); };
+    // #31 review S1: a pass the drafter's copy cannot back, or that lost every gate race, is skipped (the drafter
+    // misses those cells: fewer accepted drafts) and the request goes on; only a CUDA failure ends it
     const auto refused = [&](mtp_prefill_pass::Result r) {
-        if (r == mtp_prefill_pass::Result::kRefused && err.empty())
-            err = "mtp prefill: the drafter's host K/V copy kept moving under the prompt pass";
-        return false;
+        if (!mtp_prefill_pass::request_continues(r)) return false;
+        if (!pass_skip_said_)
+            std::fprintf(stderr, "saguaro mtp: the drafter's prompt pass from cell %lld was skipped (%s); the answer is "
+                                 "unchanged, drafts there are fewer (said once)\n", (long long) cell0,
+                         err.empty() ? "its host K/V copy kept moving" : err.c_str());
+        pass_skip_said_ = true;
+        err.clear();
+        return true;
     };
     if (!per_group_sync && n > 0) {
         if (pf_cap_ < n * per_row) {
@@ -2339,7 +2346,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 return true;
             },
             [](int64_t, int) { return true; });
-        if (pr != mtp_prefill_pass::Result::kOk) return refused(pr);
+        if (pr != mtp_prefill_pass::Result::kOk && !refused(pr)) return false;
         if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
             (void) cudaStreamQuery(cs_);
             ms_prefill += ms_since(t0);
@@ -2380,7 +2387,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             }
             return true;
         });
-    if (pr != mtp_prefill_pass::Result::kOk) return refused(pr);
+    if (pr != mtp_prefill_pass::Result::kOk && !refused(pr)) return false;
     ms_prefill += ms_since(t0);
     return true;
 }
