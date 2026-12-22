@@ -196,8 +196,9 @@ int main(int argc, char** argv) {
 
     std::vector<float> last((size_t) V);
     t0 = now();
-    // the host tier: the read in pieces within half the window (the arena spills between them)
-    const int64_t piece = kv_window > 0 ? std::max<int64_t>(1, std::min<int64_t>(opt.max_chunk, kv_window / 2 - 1))
+    // the host tier: the read in pieces within half the window (the arena spills between them); the chunks of a
+    // piece go out with no host wait, so the stages' cards pipeline them
+    const int64_t piece = kv_window > 0 ? std::max<int64_t>(1, kv_window / 2 - 1)
                                         : (int64_t) prompt.size();
     std::ofstream lout;
     if (!logits_path.empty()) lout.open(logits_path, std::ios::binary);
