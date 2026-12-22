@@ -1,0 +1,86 @@
+"""tools/test_nemochonk_tokenizer.py - NemoChonk's GGUF tokenizer (tokenizer.ggml.pre = "tekken-num3"), checked without
+the model, and the server's "tokenizer": "gguf" path (serve/model_host.py gguf_tokenizer_dir).
+
+    python -m unittest tools.test_nemochonk_tokenizer
+
+The release's GGUF carries a byte-level BPE vocabulary with llama.cpp's `tekken-num3` pre-tokenizer (Tekken's Split,
+numbers in right-aligned groups of three; ignore_merges).  A small synthetic GGUF with that name, the Mistral marks as
+CONTROL tokens and a chat template goes through from_gguf, extract()'s tokenizer/ pack, from_dir and
+gguf_tokenizer_dir's one-time extraction.  (The real pack was checked against llama.cpp's own llama-tokenize, 59b7165,
+CPU-only: 17 strings, ids identical.)
+"""
+from __future__ import annotations
+
+import pathlib
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from gguf_writer import GGUFWriter  # noqa: E402
+from strata_tokenizer import BYTE_TO_UNICODE, TEKKEN_PRE, Tokenizer  # noqa: E402
+
+MARKS = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"]
+WORDS = ["Hello", "12", "123"]
+MERGES = ["H e", "He l", "Hel l", "Hell o", "1 2", "12 3"]
+CHAIN = ["He", "Hel", "Hell"]
+TEMPLATE = "{{- bos_token -}}{%- for m in messages -%}[INST]{{ m.content }}[/INST]{%- endfor -%}"
+
+
+def gguf(path) -> pathlib.Path:
+    tokens = MARKS + list(BYTE_TO_UNICODE.values()) + CHAIN + WORDS
+    types = [3] * len(MARKS) + [1] * (256 + len(CHAIN) + len(WORDS))
+    w = GGUFWriter()
+    w.add("general.architecture", "nemochonk")
+    w.add("tokenizer.ggml.model", "gpt2")
+    w.add("tokenizer.ggml.pre", "tekken-num3")
+    w.add("tokenizer.ggml.tokens", tokens)
+    w.add("tokenizer.ggml.merges", MERGES)
+    w.add("tokenizer.ggml.token_type", types, "array:u32")
+    w.add("tokenizer.ggml.bos_token_id", 1, "u32")
+    w.add("tokenizer.ggml.eos_token_id", 2, "u32")
+    w.add("tokenizer.chat_template", TEMPLATE)
+    return w.write(path)
+
+
+class TekkenNum3(unittest.TestCase):
+    def test_the_gguf_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            tk = Tokenizer.from_gguf(gguf(pathlib.Path(d) / "nc.gguf"))
+            self.assertEqual(tk.pre, "tekken-num3")
+            self.assertIn("tekken-num3", TEKKEN_PRE)
+            self.assertTrue(tk.ignore_merges)
+            ids = {t: i for i, t in enumerate(tk.tokens)}
+            self.assertEqual(tk.encode("Hello"), [ids["Hello"]])
+            # digit runs in right-aligned groups of three: 12345 -> 12 | 345, 123 one piece
+            pieces = [tk.tokens[i] for i in tk.encode("12345")]
+            self.assertEqual("".join(pieces), "12345")
+            self.assertEqual(pieces[0], "12")
+            self.assertEqual(tk.encode("123"), [ids["123"]])
+            self.assertEqual(tk.encode("[INST]Hello[/INST]", parse_special=True),
+                             [ids["[INST]"], ids["Hello"], ids["[/INST]"]])
+            for s in ["Hello 12345 and 1234567", "CamelCase iPhone", "a\n\nb", "x" * 3000]:
+                self.assertEqual(tk.decode(tk.encode(s)), s)
+
+    def test_the_server_path(self):
+        from serve import model_host
+        with tempfile.TemporaryDirectory() as d:
+            pack = gguf(pathlib.Path(d) / "NemoChonk-tiny.gguf")
+            var = pathlib.Path(d) / "var"
+            tdir = model_host.gguf_tokenizer_dir(pack, var)
+            for f in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja"):
+                self.assertTrue((tdir / f).is_file(), f)
+            self.assertEqual((tdir / "chat_template.jinja").read_text(), TEMPLATE)
+            tk = Tokenizer.from_dir(tdir)
+            self.assertEqual(tk.pre, "tekken-num3")
+            self.assertEqual(tk.encode("Hello 12345"), Tokenizer.from_gguf(pack).encode("Hello 12345"))
+            stamp = (tdir / "vocab.json").stat().st_mtime_ns
+            self.assertEqual(model_host.gguf_tokenizer_dir(pack, var), tdir, "the second start reuses it")
+            self.assertEqual((tdir / "vocab.json").stat().st_mtime_ns, stamp)
+            self.assertEqual(len(list((var / "tokenizers").iterdir())), 1, "no temporary folder left")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12734,6 +12734,11 @@ def main() -> int:
         ap.error(f"port {a.port} is already in use - is Saguaro (or another server) already running? "
                  f"Close it, or start this one with a different --port")
     load_state.port = httpd.server_address[1]
+    if kind == "host" and cfg.get("tokenizer") == "gguf":   # (the pack's own tokenizer and template, from its GGUF)
+        try:
+            cfg["tokenizer"] = str(model_host.gguf_tokenizer_dir(cfg["pack"], VAR_DIR))
+        except Exception as e:  # noqa: BLE001 - named: the pack carries no tokenizer this reader knows
+            ap.error(f"the pack's tokenizer could not be read from {cfg.get('pack')}: {e}")
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
     tok = ByteTokenizer()
@@ -12862,7 +12867,14 @@ def main() -> int:
         elif kind == "host":
             vision = None
             sampling_defaults = sampling_defaults_from_config(cfg) if "sampling" in cfg else {}
-            stop_ids = sorted({i for s_ in (IM_END, "<|endoftext|>") for i in tok.encode(s_, parse_special=True)[-1:]})
+            # the stops: the pack tokenizer's own end ids (a GGUF-built one names them by their GGUF keys - NemoChonk's
+            # </s>, Glimmer's <|end_of_text|> / <|eot|>), and <|im_end|> / <|endoftext|> where each is one token of
+            # the vocabulary (a text spelling of several tokens is no stop)
+            sid = getattr(tok, "special_ids", None) or {}
+            stop_ids = sorted({int(sid[k]) for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "eos")
+                               if isinstance(sid.get(k), int)} |
+                              {e[0] for s_ in (IM_END, "<|endoftext|>")
+                               for e in [tok.encode(s_, parse_special=True)] if len(e) == 1})
             turn = tok.encode("<|im_start|>", parse_special=True)
             engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=child_env(cfg),
                                                died=EngineDied, overflow=ContextOverflow,
