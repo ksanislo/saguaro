@@ -300,6 +300,7 @@ finish() {   # the EXIT path: the port, then every session folder (idempotent: t
     cleanup
     sessions_cleanup_all
 }
+card_hold_take "minp_sweep.sh" "card test minp_sweep.sh"   # (PLAN card-hold: production stays off the cards)
 trap finish EXIT
 trap 'finish; exit 130' INT
 trap 'finish; exit 143' TERM

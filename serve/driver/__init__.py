@@ -128,7 +128,25 @@ def _restart_busy(svc):
         raise ValueError("Saguaro is reloading or updating; try again when it is done")
 
 
+class CardsHeld(ValueError):
+    """A card hold (tools/card_hold.py) covers the cards a switch / reload would start on: the change is refused up
+    front with a 503 - production keeps running, nothing is stopped for a start that would only refuse (review
+    H2.3)."""
+
+
+def hold_gate(svc, cfg=None):
+    """CardsHeld when a live card hold covers `cfg`'s cards (the running config's when None).  Only a production
+    server checks (svc.card_hold_cfg is set in main for a real engine; in-process test servers have None)."""
+    if getattr(svc, "card_hold_cfg", None) is None:
+        return
+    from serve.server import card_hold_check
+    why = card_hold_check(svc.card_hold_cfg if cfg is None else (cfg or {}))
+    if why:
+        raise CardsHeld(f"not now - {why}; the model running stays as it is")
+
+
 def _restart_into(svc, p: Path, why: str):
+    hold_gate(svc, models.read(p) or {})          # (review H2.3: before the note and the exit, not after)
     _, port = getattr(svc, "listen", None) or ("127.0.0.1", None)
     note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time()}
     (svc.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")
@@ -139,6 +157,17 @@ def _restart_into(svc, p: Path, why: str):
 def _restart_for_models(svc, name: str, why: str):
     time.sleep(0.5)                                  # (the answer to the page goes out first)
     with svc.fifo:                                  # the request in flight finishes first
+        try:                                         # review R4: a hold taken since the request - cancel, stay up
+            p = svc.models_root() / name
+            hold_gate(svc, models.read(p) or {} if p.exists() else None)
+        except CardsHeld as e:
+            try:
+                (svc.models_root() / models.SWITCH_FILE).unlink()
+            except OSError:
+                pass
+            svc.model_restart = None
+            print(f"[saguaro] the switch to {name} is cancelled: {e}", flush=True)
+            return
         print(f"[saguaro] starting again with {name} ..." if why == "switch" else
               f"[saguaro] starting again with {name}'s new engine settings ...", flush=True)
         svc.close_for_restart(f"the server switches to {name}" if why == "switch" else

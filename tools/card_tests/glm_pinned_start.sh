@@ -65,6 +65,7 @@ cleanup() {
     for p in $(port_pids); do kill "$p" 2>/dev/null; done
     true
 }
+card_hold_take "glm_pinned_start.sh" "card test glm_pinned_start.sh"   # (PLAN card-hold: production stays off the cards)
 trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2

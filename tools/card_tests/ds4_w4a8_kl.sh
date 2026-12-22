@@ -101,6 +101,7 @@ cleanup() {   # on exit the port is ours again: kill the server and whatever sti
     for p in $(port_pids); do kill "$p" 2>/dev/null; done
     true
 }
+card_hold_take "ds4_w4a8_kl.sh" "card test ds4_w4a8_kl.sh"   # (PLAN card-hold: production stays off the cards)
 trap cleanup EXIT
 
 say() { printf '\n== %s\n' "$*"; }

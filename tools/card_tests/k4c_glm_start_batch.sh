@@ -96,6 +96,7 @@ port_pids() {   # whatever still holds the port (an engine child can outlive the
     lsof -nP -t -i "TCP:$PORT" -s TCP:LISTEN 2>/dev/null
     true
 }
+card_hold_take "k4c_glm_start_batch.sh" "card test k4c_glm_start_batch.sh"   # (PLAN card-hold: production stays off the cards)
 trap cleanup EXIT
 
 # ---- the test copies: the plan's config surgery, per arm ---------------------------------------------

@@ -89,6 +89,7 @@ from serve.families import glimmer, qwen, qwen4  # noqa: E402  (serve/families/:
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
+import card_hold  # noqa: E402  tools/card_hold.py: a test's card hold refuses this server's engine starts (PLAN card-hold)
 import settings_schema  # noqa: E402  tools/settings_schema.py: the settings schema and its validator (P2a; CFG-1)
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
@@ -4671,6 +4672,9 @@ class Service:
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
+        self.card_hold_cfg = None                        # (PLAN card-hold: the config whose GPUs a hold is checked
+                                                         #  against before a start again - main() sets it; None: no check)
+        self.asker_pending = None                        # (the load's "who asked" line waits for the first request)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self._start_failure = None                       # (F2: (monotonic, why) of the last failed start: the
                                                          #  back-off and the 503's reason read it, ensure_engine)
@@ -5042,6 +5046,20 @@ class Service:
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
         return driver.close_for_restart(self, why)   # (serve/driver/: the stop before an update)
 
+    def _card_hold_gate(self):
+        """EngineDied with the holder's words when a live card hold covers this server's cards (PLAN card-hold)."""
+        if self.card_hold_cfg is not None:
+            why = card_hold_check(self.card_hold_cfg)
+            if why:
+                print(f"[saguaro] the model is not loaded again {asked_by()}: {why}", flush=True)
+                raise EngineDied(f"the model is not loaded: {why}")
+
+    def restart_engine(self):
+        """Every engine start after the first passes here (review H2.2): the idle-unload reload, the restart after
+        a death mid-request, the context reload - the card hold first, then engine.restart()."""
+        self._card_hold_gate()
+        self.engine.restart()
+
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
         earlier request (issue #27) instead of failing every request.  With --parallel several requests hold a place
@@ -5059,19 +5077,24 @@ class Service:
             if fail is not None and time.monotonic() - fail[0] < START_RETRY_S:
                 left = START_RETRY_S - (time.monotonic() - fail[0])
                 raise EngineDied(f"the engine did not start ({fail[1]}); trying again in about {left:.0f} s")
+            # PLAN card-hold: a test holds the cards (./saguaro.sh --hold-cards, a test tool's own hold) - no start,
+            # a 503 with the holder's words at once (the hold's end is the test's; a request waiting on it would
+            # only sit there).  Before the card-room check: the test's own memory is no reason to wait.
+            self._card_hold_gate()
             # MEM-9 (the unloaded clause) / D-038: the card's free memory against the load's plan need.  Not enough
             # because a foreign process holds it: no load is attempted (the game wins) - CardInUse, and the request
             # waits (heartbeats, the reason) until the memory frees and the load starts by itself.
             self._check_card_room()
             if self.unloaded:
-                print("[saguaro] loading the model again after an idle unload (a minute or so) ...", flush=True)
+                print(f"[saguaro] loading the model again after an idle unload {asked_by()} (a minute or so) ...",
+                      flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
                 words = f"exit code {code}" if code is not None else "exit code not reported yet: it is still ending"
                 print(f"[saguaro] the engine had stopped ({words}); starting it again "
                       "(a minute or two) ...", flush=True)
             try:
-                self.engine.restart()
+                self.restart_engine()
             except RuntimeError as e:                    # (F2: the line driver's EngineStartFailed and the QFN
                 why = " ".join(str(e).split())           #  driver's EngineDied / EngineStuck are all
                 self._start_failure = (time.monotonic(), why)   # RuntimeErrors: one clean 503 with the reason,
@@ -5497,6 +5520,8 @@ class Service:
             return self.turbo_info()
         p = Path(self.config_path)
         self._restart_busy()
+        if os.environ.get("SAGUARO_RESTART_ON_UPDATE"):
+            driver.hold_gate(self)                   # (review H2.3: before Turbo's settings are written)
         out = models.turbo_enable(p) if on else models.turbo_disable(p)
         self.fifo.set_one(models.turbo_one_at_a_time(models.read(p) or {}))
         restarts = bool(out["changed"] and os.environ.get("SAGUARO_RESTART_ON_UPDATE"))
@@ -7593,7 +7618,7 @@ class Service:
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
                 print("[saguaro] the engine had stopped; starting it again (a minute or two) ...", flush=True)
-                self.engine.restart()
+                self.restart_engine()
             cur, left = list(ids) + produced, max_new - len(produced)
             smp = self._resumed_sampling(sampling, produced, len(ids))   # (the thinking budget counts from where it got to;
                                                                           #  the reply's boundary is the original prompt's end)
@@ -9479,6 +9504,8 @@ def make_handler(svc: Service):
                     if self._mapi_gate(manage=True):
                         self._mapi_delete(req)
                 elif path in ("/api/chat", "/api/generate"):
+                    note_asker(svc, self.headers, self.client_address[0] if self.client_address else None,
+                               req.get("model"))
                     self._mapi_chat(path.rsplit("/", 1)[1], req)
             except RecursionError:                 # (R7: deeply nested JSON, as in do_POST; this path also runs
                 if self.answer_started:            #  under do_DELETE, outside that handler's try)
@@ -9638,6 +9665,8 @@ def make_handler(svc: Service):
                                               f"(it runs {svc.model}): start it with that model")
                 try:
                     svc.switch_model(hit["file"])
+                except driver.CardsHeld as e:
+                    return self._refuse_model(path, name, 503, str(e))
                 except ValueError as e:
                     return self._refuse_model(path, name, 409, str(e))
                 self._switch_log("Models page" if load else ("Ollama /api" if plain else "OpenAI load-by-name"),
@@ -10383,6 +10412,9 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("the request body must be a JSON object")
+                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+                    note_asker(svc, self.headers, self.client_address[0] if self.client_address else None,
+                               req.get("model"))
                 if path == "/api/tokens":                    # the context meter: a prompt's size, nothing run
                     self._json(200, svc.count_tokens(req))
                     return
@@ -10673,6 +10705,9 @@ def make_handler(svc: Service):
                 req = json.loads(body or b"{}")
                 n = int(req.get("max_context")) if isinstance(req, dict) else 0
                 reload = svc.set_context(n)
+            except driver.CardsHeld as e:
+                self._err(errors.MODEL_LOADING, str(e), retry_after=60)
+                return
             except (TypeError, ValueError) as e:
                 self._err(errors.INVALID_REQUEST, str(e))
                 return
@@ -10733,6 +10768,9 @@ def make_handler(svc: Service):
                     out = svc.delete_leftover(req.get("path"))
                 else:
                     out = svc.model_settings(req.get("file"), req.get("settings") or {}, bool(req.get("dry_run")))
+            except driver.CardsHeld as e:
+                self._err(errors.MODEL_LOADING, str(e), retry_after=60)
+                return
             except (TypeError, ValueError, OSError) as e:
                 self._err(errors.INVALID_REQUEST, str(e))
                 return
@@ -10749,6 +10787,9 @@ def make_handler(svc: Service):
                 if not isinstance(req, dict) or not isinstance(req.get("on"), bool):
                     raise ValueError('send {"on": true} or {"on": false}')
                 out = svc.set_turbo(req["on"])
+            except driver.CardsHeld as e:
+                self._err(errors.MODEL_LOADING, str(e), retry_after=60)
+                return
             except (TypeError, ValueError, OSError) as e:
                 self._err(errors.INVALID_REQUEST, str(e))
                 return
@@ -12627,6 +12668,50 @@ def _qfn_engine_class():
     return QfnEngine
 
 
+def card_hold_check(cfg: dict) -> str | None:
+    """The card hold's question for a start of this config (tools/card_hold.py): the refusal line when a live hold
+    covers its GPUs and this process is not the holder's own (SAGUARO_HOLD_TOKEN), else None; an ignored hold
+    (expired, its process gone, unreadable) is said in one line."""
+    why, notes = card_hold.check_start(card_hold.cards_of_config(cfg))
+    for n in notes:
+        print(f"[saguaro] ({n})", flush=True)
+    return why
+
+
+_ASKER = threading.local()   # (PLAN card-hold item 4: the request this handler thread serves, in words)
+
+
+def note_asker(svc, headers, client: str | None, model) -> None:
+    """A model request arrived: remember who sent it for this thread (a start again after an idle unload names it),
+    and the first one after the load gets the load's "who asked" line (under llama-swap the request that started
+    this server - llama-swap holds it until the load is done, then passes it through)."""
+    _ASKER.words = f"for model {model!r} " + card_hold.asker_words(headers, client) if model else \
+        card_hold.asker_words(headers, client)
+    pending, svc.asker_pending = getattr(svc, "asker_pending", None), None
+    if pending:
+        print(f"[saguaro] {pending}: {_ASKER.words}", flush=True)
+
+
+def asked_by() -> str:
+    """"(asked by a request for model 'x' from 10.0.0.5 (User-Agent ...))" - the current thread's request, or ""."""
+    words = getattr(_ASKER, "words", "")
+    return f"(asked by a request {words})" if words else ""
+
+
+def card_hold_refused(cfg: dict, why: str) -> int:
+    """A start the card hold refuses: the line on stderr (a supervisor's log - llama-swap reports the load failed at
+    once) and in the run's log, exit EXIT_HELD; nothing touched a GPU and no engine started."""
+    line = f"[saguaro] does not start: {why}"
+    print(line, file=sys.stderr, flush=True)
+    if cfg.get("log"):
+        try:
+            with open(cfg["log"], "a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
+        except OSError:
+            pass
+    return card_hold.EXIT_HELD
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock"], default=None,
@@ -12691,6 +12776,10 @@ def main() -> int:
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")
+    if kind != "mock":                                  # the card hold (PLAN card-hold): before ANY GPU work
+        why = card_hold_check(cfg)
+        if why:
+            return card_hold_refused(cfg, why)
     apply_server_env(cfg)
     if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [saguaro] line, in the log too)
         sys.stdout = StampedStdout(sys.stdout)
@@ -12938,6 +13027,13 @@ def main() -> int:
     if maya_quants.family_of(cfg) == "ik2":             # (saguaro-ik2 closes no thinking at a budget)
         svc.think_budget = 0
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
+    if kind != "mock":
+        svc.card_hold_cfg = cfg                         # (PLAN card-hold: a start again checks the hold too)
+        try:
+            svc.engine.start_gate = svc._card_hold_gate  # (review R3: and before each retry of a restart)
+        except AttributeError:
+            pass
+        svc.asker_pending = "the first request since the load"   # (the load's "who asked" line: on its first request)
     if svc.think_budget:
         print(f"[saguaro] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
     elif svc.think_end_id is not None:
