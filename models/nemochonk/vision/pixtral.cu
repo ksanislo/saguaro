@@ -1,7 +1,11 @@
 // models/nemochonk/vision/pixtral.cu - NemoChonk's Pixtral tower on the device, ONE source for CUDA (nvcc) and
 // HIP (hipcc): plain FP32, no WMMA, no arch-specific feature, wave32-safe (32-thread blocks; the norms' reduction
 // is a shared-memory tree that degenerates to the CPU's sequential order at blockDim.x == 1, the family's trick -
-// tests/device compiles this file as C++ one thread at a time and gets pixtral.cpp's arithmetic bit for bit).
+// the one tests/device's dsa.cu / mqa.cu arms exploit by compiling those files as C++ one thread at a time.  This
+// file has no such arm and does not claim one: its kernels sit in an anonymous namespace and its launches are in
+// line, so that pattern would need the launches split out (kernels/dsa_launch.cu's way) and the kernels exposed by
+// a device header.  The arithmetic's check against pixtral.cpp is the device-parity test the manager owes on a
+// card (REPORT's owed list), not a tree-side harness.)
 //
 // THE SAME GRAPH AS pixtral.cpp, STEP FOR STEP.  The patch pack, the patch convolution and its pre-norm, the 2-D
 // rotary, the 30 blocks (pre-norm, q / k / v, the rotary, the full bidirectional attention, the out projection and
@@ -41,7 +45,8 @@ constexpr int kNormBlock = 256;   // the rms norm's block; the shared tree is si
 
 /// A launch-error check: false when the last launch failed (the caller turns that into a refusal).  Kernel-execution
 /// errors are not this function's to see; the family's rule is that the launches themselves are checked here and the
-/// arithmetic is checked against pixtral.cpp by the tests.
+/// arithmetic is checked against pixtral.cpp by the device-parity test (owed to the card job; REPORT's owed list -
+/// no tree-side harness runs this file's kernels).
 bool check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
