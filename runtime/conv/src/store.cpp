@@ -451,7 +451,7 @@ bool Store::read_file(const std::string& path, Record& r, bool header_only, std:
     r.hint = (int64_t) hint;
     auto ints = [&](std::vector<int32_t>& v) {
         uint64_t k = 0;
-        if (!get_u64(in, k) || k > left() / 4 || (int64_t) k > cfg_.max_cells) return false;
+        if (!get_u64(in, k) || k > left() / 4) return false;
         v.resize(k);
         return (bool) in.read(reinterpret_cast<char*>(v.data()), (std::streamsize) (k * 4));
     };
@@ -489,7 +489,7 @@ int Store::load_dir() {
     if (cfg_.dir.empty()) return 0;
     std::error_code ec;
     if (!fs::is_directory(cfg_.dir, ec)) return 0;
-    int n = 0;
+    int n = 0, longer = 0;
     std::vector<fs::path> stale;
     for (const auto& e : fs::directory_iterator(cfg_.dir, ec)) {
         if (e.path().extension() == ".part" && e.path().stem().extension() == ".sgcv") stale.push_back(e.path());
@@ -502,6 +502,11 @@ int Store::load_dir() {
             delete r;
             continue;
         }
+        if ((int64_t) r->fed.size() + 1 > cfg_.max_cells) {   // saved under a larger context: kept, not indexed
+            ++longer;                                          // (a restart at that context finds it again)
+            delete r;
+            continue;
+        }
         r->id = next_id_++;
         r->tier = Tier::file;
         r->file = e.path().string();
@@ -510,6 +515,9 @@ int Store::load_dir() {
         ++n;
     }
     for (const fs::path& f : stale) fs::remove(f, ec);   // a save that never finished
+    if (longer)
+        std::fprintf(stderr, "[host] %d saved conversations in %s are longer than this context (%lld): kept, not "
+                     "served\n", longer, cfg_.dir.c_str(), (long long) cfg_.max_cells);
     return n;
 }
 

@@ -62,11 +62,11 @@ def run(engine, ids, n, sampling=None, cancel=None):
 
 @unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
 class HostEngineTest(unittest.TestCase):
-    def engine(self, **kw):
+    def engine(self, turn_token=None, **kw):
         cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 2, "draft": 3}
         cfg.update(kw)
         self.log = Path(tempfile.mkdtemp()) / "host.log"
-        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log))
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log), turn_token=turn_token)
         self.addCleanup(e.close)
         return e
 
@@ -159,6 +159,22 @@ class HostEngineTest(unittest.TestCase):
             self.assertEqual(run(e2, nxt, 4), toy_greedy(nxt, 4))
             self.assertEqual(e2.last["reused"], len(p1) + len(reply) - 1, how)
 
+    def test_placement_timeout_stops_cleanly(self):
+        # F14: a placement that times out ends the host by quit (its exit save runs, exit 0), never SIGKILL first
+        class Died(RuntimeError):
+            pass
+        d = tempfile.mkdtemp()
+        cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 1, "session_dir": d}
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), died=Died)
+        self.addCleanup(e.close)
+        p1 = list(range(3, 40))
+        run(e, p1, 8)
+        e.PLACE_S = 1e-6                     # (no bplace comes back that fast)
+        with self.assertRaises(Died):
+            run(e, p1 + [1, 2], 4)
+        self.assertEqual(e.proc.returncode, 0)
+        self.assertTrue(any(Path(d).glob("*.sgcv")))
+
     def test_slow_consumer_keeps_its_own_tokens(self):
         # F1: the host frees a handle at its bdone; a consumer that has not read its tail yet must not share a queue
         # with the next request placed there (QE's per-placement queue)
@@ -171,6 +187,35 @@ class HostEngineTest(unittest.TestCase):
         rest = [t for t in g if t is not None]
         self.assertEqual([first] + rest, toy_greedy(p1, 6))
         self.assertEqual(out2, toy_greedy(p2, 30))
+
+    def test_slow_consumer_across_a_handle_wrap(self):
+        # F1 / F2 with the handles coming round: a consumer holds its reply while 300 other requests pass (all 256
+        # handles placed again) - its tail and bdone stay its own, and nobody else reads them
+        e = self.engine(draft=0)
+        p1 = list(range(10, 40))
+        g = e.generate(p1, 6, {}, threading.Event())
+        first = next(t for t in g if t is not None)
+        time.sleep(0.3)
+        bad = 0
+        for i in range(300):
+            p = [(i + j) % 200 for j in range(5)]
+            bad += run(e, p, 3) != toy_greedy(p, 3)
+        rest = [t for t in g if t is not None]
+        self.assertEqual(bad, 0)
+        self.assertEqual([first] + rest, toy_greedy(p1, 6))
+
+    def test_turn_token_rerendered_turn(self):
+        # F5 with a turn token: the previous turn re-rendered without the generation prompt's <think> reuses the
+        # history up to its last turn start; a regenerate reuses up to the prompt's last turn start
+        e = self.engine(parallel=1, turn_token=248)
+        u = [248, 1] + list(range(10, 60)) + [249, 10]
+        p1 = u + [248, 2, 3, 4]                              # the assistant header + <think>
+        r = run(e, p1, 8)
+        p2 = u + [248, 2] + r + [249, 10] + [248, 1, 7, 7, 249, 10] + [248, 2, 3, 4]
+        self.assertEqual(run(e, p2, 6), toy_greedy(p2, 6))
+        self.assertEqual(e.last["reused"], len(u))
+        self.assertEqual(run(e, p2, 6), toy_greedy(p2, 6))
+        self.assertEqual(e.last["reused"], len(p2) - 4)
 
     def test_late_stop_spares_the_next_request(self):
         # F2: a request that leaves after its bdone is out (before reading it) sends no bstop the host would apply
@@ -240,8 +285,9 @@ class HostServerTest(unittest.TestCase):
         (cls.dir / "cfg.json").write_text(json.dumps(cfg))
         cls.port = free_port()
         env = dict(os.environ, SAGUARO_SERVER_LOG="0")
+        cls.log_f = open(cls.dir / "server.log", "wb")
         cls.proc = subprocess.Popen([sys.executable, str(ROOT / "serve/server.py"), "--config", str(cls.dir / "cfg.json"),
-                                     "--port", str(cls.port)], stdout=open(cls.dir / "server.log", "wb"),
+                                     "--port", str(cls.port)], stdout=cls.log_f,
                                     stderr=subprocess.STDOUT, env=env, cwd=str(ROOT))
         end = time.time() + 60
         while time.time() < end:
@@ -267,6 +313,7 @@ class HostServerTest(unittest.TestCase):
                 cls.proc.wait(30)
             except subprocess.TimeoutExpired:
                 cls.proc.kill()
+        cls.log_f.close()
 
     def test_pack_without_tokenizer_refused(self):
         # F16: a host config that does not say "tokenizer": "bytes" needs the pack's tokenizer (vocab.json) - never
