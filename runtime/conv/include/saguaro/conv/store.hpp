@@ -91,7 +91,8 @@ public:
     Match match(std::span<const int32_t> prompt, int64_t hint) const;
     // A new conversation on the device tier at the initial capacity; null with `err` when the memory is not there.
     Record* create(int64_t hint, std::string& err);
-    // Back onto the device tier (from host or file). False with `err` (the record is then dropped).
+    // Back onto the device tier (from host or file). False with `err`: a file that does not read is dropped; a
+    // memory shortage leaves the record on its tier.
     bool make_resident(Record& r, std::string& err);
     // Every per-cell part able to hold positions [0, need). False when need > max_cells or the memory is short.
     bool ensure_cells(Record& r, int64_t need, std::string& err);

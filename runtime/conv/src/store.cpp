@@ -293,32 +293,35 @@ bool Store::park(Record& r, std::string& err) {
 bool Store::make_resident(Record& r, std::string& err) {
     if (r.tier == Tier::device) return true;
     const auto t0 = std::chrono::steady_clock::now();
+    const Tier was = r.tier;
     std::vector<std::vector<uint8_t>> bytes;
-    if (r.tier == Tier::file) {
-        Record tmp;
-        if (!read_file(r.file, tmp, false, &bytes, err)) {
-            drop(r);
-            return false;
-        }
+    Record tmp;
+    if (was == Tier::file && !read_file(r.file, tmp, false, &bytes, err)) {
+        drop(r);   // a file that does not read is gone for good (D-013)
+        return false;
+    }
+    const std::vector<std::vector<uint8_t>>& src = was == Tier::file ? bytes : r.parked;
+    int64_t cells = cfg_.initial_cells;
+    while (cells < (int64_t) r.fed.size() + 1 && cells < cfg_.max_cells) cells = std::min(cells * 2, cfg_.max_cells);
+    // the memory first: a shortage leaves the record on its tier (its file or its parked bytes kept) - the request
+    // reads anew, and the conversation is still there for the next one
+    if (!alloc_views(r, cells, err)) return false;
+    if (!fill_views(r, src, err)) {
+        free_views(r);
+        r.tier = was;
+        return false;
+    }
+    uint64_t n = 0;
+    for (const auto& x : src) n += x.size();
+    if (was == Tier::file) {
         ++stats_.loads;
         r.ckpt_tokens = std::move(tmp.ckpt_tokens);   // the file's checkpoint comes back with it
         r.ckpt_fixed = std::move(tmp.ckpt_fixed);
         std::error_code ec;
-        fs::remove(r.file, ec);   // the conversation lives in memory again; the exit save writes it anew
+        fs::remove(r.file, ec);   // the conversation lives in memory again; the next save writes it anew
         r.file.clear();
-    } else {
-        bytes = std::move(r.parked);
-        r.parked.clear();
     }
-    int64_t cells = cfg_.initial_cells;
-    while (cells < (int64_t) r.fed.size() + 1 && cells < cfg_.max_cells) cells = std::min(cells * 2, cfg_.max_cells);
-    if (!alloc_views(r, cells, err) || !fill_views(r, bytes, err)) {
-        free_views(r);
-        drop(r);
-        return false;
-    }
-    uint64_t n = 0;
-    for (const auto& x : bytes) n += x.size();
+    r.parked.clear();
     ++stats_.restores;
     stats_.restore_bytes += n;
     stats_.restore_ms += ms_since(t0);

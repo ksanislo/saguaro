@@ -265,6 +265,52 @@ void cases(bool device) {
         CHECK(r.ev.s[0].toks == toy::toy_greedy(t2, 6));
         std::filesystem::remove_all(dir);
     }
+    {   // F6: a memory shortage while a saved conversation comes back keeps it (file and parked bytes)
+        const std::string dir = (std::filesystem::temp_directory_path() /
+                                 ("host_loop_test-sh-" + std::to_string(::getpid()) + (device ? "-d" : "-h"))).string();
+        std::filesystem::remove_all(dir);
+        std::vector<int32_t> next[2];
+        {
+            Rig r(device, 1, 0, 4, 4, dir);
+            r.submit(0, p1, 8);
+            r.run();
+            next[0] = cat(cat(p1, r.ev.s[0].toks), prompt_of(12, 3));
+            r.store->save_all();
+        }
+        {
+            Rig r(device, 1, 0, 4, 4, dir);   // the file tier
+            r.mem->short_ = true;
+            r.submit(0, next[0], 4);
+            r.run();
+            CHECK(r.ev.s[0].finish == "error");   // nothing allocates: the request fails, the conversation stays
+            r.mem->short_ = false;
+            CHECK(r.store->records().size() == 1 && r.store->records()[0]->tier == conv::Tier::file);
+            r.submit(1, next[0], 4);
+            r.run();
+            CHECK(r.ev.s[1].reused == (int64_t) next[0].size() - 3 - 1);
+            CHECK(r.ev.s[1].toks == toy::toy_greedy(next[0], 4));
+        }
+        {
+            Rig r(device, 1, 0, /*resident=*/1, 4, "");   // the host tier: a parked conversation
+            r.submit(0, p1, 8);
+            r.run();
+            next[0] = cat(cat(p1, r.ev.s[0].toks), prompt_of(13, 3));
+            r.submit(1, p2, 8);
+            r.run();
+            next[1] = cat(cat(p2, r.ev.s[1].toks), prompt_of(14, 3));
+            r.submit(2, next[1], 2);   // p2 resident, p1 parked
+            r.run();
+            r.mem->bad_copies = 1;     // p1's bytes do not go back: the record stays parked
+            r.submit(3, next[0], 4);
+            r.run();
+            CHECK(r.ev.s[3].reused == 0);
+            r.submit(4, next[0], 4);
+            r.run();
+            CHECK(r.ev.s[4].reused == (int64_t) next[0].size() - 3 - 1);
+            CHECK(r.ev.s[4].toks == toy::toy_greedy(next[0], 4));
+        }
+        std::filesystem::remove_all(dir);
+    }
     {   // sampled, seeded: repeats; stop ends the reply; a bad prompt fails alone
         Rig a(device, 2, 3), b(device, 2, 3);
         a.submit(0, p1, 25, -1, 0.8, 1234);

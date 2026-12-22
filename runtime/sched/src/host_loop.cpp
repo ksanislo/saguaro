@@ -197,11 +197,16 @@ void HostLoop::admit() {
         std::string err;
         conv::Match mt = store_.match(r.req.prompt, r.req.hint);
         conv::Record* rec = mt.rec;
-        if (rec && !store_.make_resident(*rec, err)) {
-            std::fprintf(stderr, "[host] slot %d: the conversation could not come back (%s) - read anew\n", slot,
-                         err.c_str());
-            rec = nullptr;
-            mt = conv::Match{};
+        if (rec && rec->tier != conv::Tier::device) {
+            rec->busy = true;      // (settle never moves a busy record)
+            store_.settle();       // room first: an idle conversation past the resident count parks
+            rec->busy = false;
+            if (!store_.make_resident(*rec, err)) {
+                std::fprintf(stderr, "[host] slot %d: the conversation could not come back (%s) - read anew\n",
+                             slot, err.c_str());
+                rec = nullptr;     // (a shortage left it on its tier; a bad file dropped it)
+                mt = conv::Match{};
+            }
         }
         if (rec && mt.from_ckpt && !store_.restore_checkpoint(*rec, err)) {
             std::fprintf(stderr, "[host] slot %d: %s - read anew\n", slot, err.c_str());
