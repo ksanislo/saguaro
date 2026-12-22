@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <string>
 
 using namespace nemochonk::model;
@@ -319,12 +320,92 @@ static void head_split() {
     CHECK(head_on(c, 0, 1) == c.head, "split over one stage: the whole head");
 }
 
+// price()'s split groups as bind cuts them: the tiny pack's block 0 projections retyped Q8_0 split, the other
+// blocks' (BF16: bind keeps them whole) not; the far rows' bytes are each weight's rows past out / 2
+static void split_prices() {
+    loader::Loaded L = loader::load(nemochonk::ref::fixture("tiny-mx.blk.gguf"), "", "", "");
+    std::vector<std::unique_ptr<maya::TensorInfo>> keep;
+    for (auto& [n, t] : L.tensors)
+        if (n.rfind("blk.0.", 0) == 0 && n.find("_exps") == std::string::npos) {
+            keep.push_back(std::make_unique<maya::TensorInfo>(*t));
+            keep.back()->type = nemochonk::moe::kTypeQ8_0;
+            t = keep.back().get();
+        }
+    const NcCosts c = price(L);
+    const NcBlockCost& b0 = c.blocks[0];
+    std::vector<std::vector<const char*>> groups;
+    if (b0.mixer == 'g')
+        groups = {{"attn_q.weight", "attn_k.weight", "attn_v.weight", "ssm_beta.weight", "ssm_alpha.weight", "attn_gate.weight"},
+                  {"attn_output.weight"}};
+    else
+        groups = {{"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.attn_k.weight", "indexer.proj.weight"},
+                  {"attn_output.weight"}};
+    if (b0.ffn == 'd') groups.push_back({"ffn_up.weight"}), groups.push_back({"ffn_down.weight"});
+    uint64_t want = 0;
+    for (const auto& gr : groups)
+        for (const char* n : gr) {
+            const maya::TensorInfo& t = *L.tensors.at(std::string("blk.0.") + n);
+            const uint64_t in = t.shape[0], out = t.elements() / in;
+            want += nemochonk::moe::row_bytes(nemochonk::moe::kTypeQ8_0, (size_t) in) * (out - out / 2);
+        }
+    CHECK(want > 0 && b0.split_far == want, "block 0's far rows: %llu B, want %llu", (unsigned long long) b0.split_far,
+          (unsigned long long) want);
+    CHECK(b0.sp_in > 0 && b0.sp_far_rows > 0 && b0.sp_own_rows > 0, "block 0's widest group");
+    for (size_t i = 1; i < c.blocks.size(); ++i)
+        CHECK(c.blocks[i].split_far == 0, "block %d (BF16 / MTP): whole on its card", c.blocks[i].block);
+}
+
+// the pair split (NcCosts::pair_split): each stage books its own blocks less their far rows and its partner's far
+// rows - an uneven pair (the two stages' splits differ) books each card what bind puts on it; the sum is the same
+static void pair_split() {
+    NcCosts c = nano();
+    for (NcBlockCost& b : c.blocks)
+        if (!b.mtp) b.split_far = (b.block % 3 + 1) * 10000000ull, b.sp_in = 3072, b.sp_far_rows = 4096 + b.block,
+                    b.sp_own_rows = 4096;
+    const ex::TopologyFacts t = mangonel();
+    loader::Geometry g;
+    g.dim = 3072;
+    g.n_stream = 3;
+    g.n_experts = 512;
+    g.topk = 10;
+    g.latent = 768;
+    g.expert_hidden = 4096;
+    NcPlaceOpts o;
+    o.cpus_per_node = {20, 20};
+    NcPlacement p;
+    CHECK(place(c, choose_plan(c, g, t), t, o, &p).empty() && p.n() == 4, "place");
+    CHECK(pair_partner(p, 0) == 1 && pair_partner(p, 1) == 0 && pair_partner(p, 2) == 3 && pair_partner(p, 3) == 2,
+          "the pairs: stages 0-1 and 2-3 over P2P");
+    std::vector<uint64_t> plain(4), own(4, 0);
+    for (int s = 0; s < 4; ++s) plain[(size_t) s] = stage_need(p, c, s).dense;
+    for (const NcBlockCost& b : c.blocks)
+        if (!b.mtp) own[(size_t) p.stage_of_block(b.block)] += b.split_far;
+    CHECK(own[0] != own[1] && own[2] != own[3], "an uneven split: %llu vs %llu", (unsigned long long) own[0],
+          (unsigned long long) own[1]);
+    CHECK(stage_split_pool_bytes(p, c, 0, 512) == 0 && stage_ep_bytes(p, c, g, 0, 512) == 0, "off: no staging booked");
+    c.pair_split = c.ep = true;
+    uint64_t sum = 0, sum_plain = 0;
+    for (int s = 0; s < 4; ++s) {
+        const uint64_t d = stage_need(p, c, s).dense, want = plain[(size_t) s] - own[(size_t) s] + own[(size_t) pair_partner(p, s)];
+        CHECK(d == want, "stage %d books %llu, bind holds %llu", s, (unsigned long long) d, (unsigned long long) want);
+        CHECK(stage_split_pool_bytes(p, c, s, 512) > 0 && stage_ep_bytes(p, c, g, s, 512) > 0, "stage %d: the staging booked", s);
+        sum += d;
+        sum_plain += plain[(size_t) s];
+    }
+    CHECK(sum == sum_plain, "the split moves bytes, adds none");
+    // the EP buffers at a 512 chunk: the far side's work list + latent + hidden rows + slots, the owner's slots
+    const nemochonk::moe::ActSizes A = nemochonk::moe::act_sizes(3072, 512, 10, 768, 4096, 512);
+    CHECK(stage_ep_bytes(p, c, g, 0, 512) >= 3 * A.ids + 2 * A.offsets + A.latent + A.a + 2 * A.slots, "EP: both roles");
+}
+
 int main() {
     try {
         prices();
         exec_rows();
         need_cut();
         head_split();
+        pair_split();
+        split_prices();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception %s\n", e.what());
         ++g_fail;

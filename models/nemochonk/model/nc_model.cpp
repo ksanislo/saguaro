@@ -227,6 +227,8 @@ sm::Status NcModel::bind(const BindInput& in) {
         const loader::Geometry& g = loaded_->geo;
         costs_ = price(*loaded_, mtp_loaded_.get());
         costs_.head_split = head_split_on(costs_.head_type);
+        costs_.pair_split = pair_split_on();
+        costs_.ep = ep_on();
         if (!have_place_) {
             // exec's plan when the runtime handed one (its cards in stage order, the cut priced by bytes), else
             // the config's device set as describe() placed it (place_config: one card for one device)
@@ -374,13 +376,7 @@ sm::Status NcModel::bind(const BindInput& in) {
             return m;
         };
         // the pair partner of a stage: the other card of its P2P pair when that card is a stage too
-        auto far_stage = [&](int si) -> int {
-            if (!dev::on_device() || (std::getenv("NEMOCHONK_PAIR_SPLIT") && std::getenv("NEMOCHONK_PAIR_SPLIT")[0] == '0'))
-                return -1;
-            const int lo = si & ~1, hi = lo + 1;
-            if (hi >= (int) place_.stages.size()) return -1;
-            return place_.stages[(size_t) lo].handoff == saguaro::exec::CommKind::Peer ? (si == lo ? hi : lo) : -1;
-        };
+        auto far_stage = [&](int si) -> int { return pair_split_on() ? pair_partner(place_, si) : -1; };
         const size_t split_T = (size_t) std::max(opt_.max_chunk, opt_.max_rows * opt_.max_width);
         // a group of weights over one input split by rows between the stage's card and its partner
         auto split = [&](const std::vector<std::string>& names, int stage, int fs) -> std::unique_ptr<NcSplit> {
@@ -448,6 +444,15 @@ sm::Status NcModel::bind(const BindInput& in) {
                     stages_[(size_t) si].weights += W.bufs.back().size() + hp.h.size() + hp.lg.size();
                     W.head_parts.push_back(std::move(hp));
                 }
+                // the parts' logits tiles back on the head's caller (the last stage, the drafter's too), reserved
+                // now as describe() books them (head_tiles)
+                const int hd = place_.head_dev();
+                for (Weights::HeadPart& hp : W.head_parts)
+                    if (hp.dev != hd && hd >= 0 && hd < 16) {
+                        dev::OnDevice onh(hd);
+                        hp.back[hd] = dev::Buf((size_t) kHeadTile * (size_t) hp.m.out * 4);
+                        stages_.back().weights += hp.back[hd].size();
+                    }
                 W.head.type = ht.type;
                 W.head.in = hin;
                 W.head.out = hout;
@@ -615,9 +620,8 @@ sm::Status NcModel::bind(const BindInput& in) {
                 el.map_down = Lm.down;
                 el.cache = card_ok;
                 {
-                    const int fsm = far_stage(up_stage);
-                    const char* ep = std::getenv("NEMOCHONK_EP");
-                    if (fsm >= 0 && !(ep && ep[0] == '0')) el.far_dev = place_.stages[(size_t) fsm].dev;
+                    const int fsm = ep_on() ? pair_partner(place_, up_stage) : -1;
+                    if (fsm >= 0) el.far_dev = place_.stages[(size_t) fsm].dev;
                 }
                 B.expert_li = experts_->add_layer(el);
             }
@@ -627,6 +631,14 @@ sm::Status NcModel::bind(const BindInput& in) {
         if (experts_) {
             experts_->build(opt_.res, cfg_.pack);
             for (size_t si = 0; si < stages_.size(); ++si) stages_[si].weights += experts_->vram_bytes(stages_[si].dev);
+            // EP's work buffers for every pair EP was planned on (on or not after build: a take_back may turn it on),
+            // reserved now as describe() books them (stage_ep_bytes)
+            for (const Weights::Blk& B : w_->blk)
+                if (B.moe && B.expert_li >= 0 && experts_->layer(B.expert_li).ep_dev >= 0) {
+                    const NcExperts::Layer& el = experts_->layer(B.expert_li);
+                    dev::OnDevice on(el.dev);
+                    ops::moe_ep_reserve(*B.moe, el.dev, el.ep_dev);
+                }
         }
         // the int8 MQA's workspace, reserved now on every card holding an attention block (nc_place.hpp
         // stage_buffers books it): a first long read allocates nothing past the plan
@@ -1352,7 +1364,7 @@ void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) 
         if (experts_->ep(li))
             ops::moe_experts_ep(*B.moe, (size_t) T, experts_->up_tab(li), experts_->down_tab(li),
                                 experts_->layer(li).dev, experts_->layer(li).far_dev, experts_->far_up_tab(li),
-                                experts_->far_down_tab(li));
+                                experts_->far_down_tab(li), experts_->far_up_on_owner(li));
         else
             ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(li), experts_->down_tab(li));
     };
@@ -1494,6 +1506,16 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
             m.win_n = r.n;
         }
     }
+}
+
+bool NcModel::pair_split_on() {
+    const char* e = std::getenv("NEMOCHONK_PAIR_SPLIT");
+    return dev::on_device() && !(e && e[0] == '0');
+}
+
+bool NcModel::ep_on() {
+    const char* e = std::getenv("NEMOCHONK_EP");
+    return pair_split_on() && !(e && e[0] == '0');
 }
 
 bool NcModel::head_split_on(uint32_t head_type) {

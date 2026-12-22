@@ -155,6 +155,10 @@ public:
     // the card build splits output.weight by vocab rows over every stage when its type has the card's mat path
     // (NEMOCHONK_HEAD_ONE=1: on the last card); price()'s callers set NcCosts::head_split from it
     static bool head_split_on(uint32_t head_type);
+    // the card build's pair split of each P2P pair's projections (NEMOCHONK_PAIR_SPLIT=0: off) and expert
+    // parallel over the pair (NEMOCHONK_EP=0: off; needs the pair split's pairing); NcCosts::pair_split / ep
+    static bool pair_split_on();
+    static bool ep_on();
 
 private:
     sm::Status begin(Row& r, const sm::SeqView& sv, int n);

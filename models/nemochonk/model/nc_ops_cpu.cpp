@@ -278,7 +278,7 @@ void moe_experts(MoeLayer& M, size_t T, const uint8_t* const* up_tab, const uint
 }
 
 void moe_experts_ep(MoeLayer& M, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab, int, int,
-                    const uint8_t* const* far_up, const uint8_t* const* far_down) {
+                    const uint8_t* const* far_up, const uint8_t* const* far_down, const uint8_t* const*) {
     // (host memory is every "card's": the pair's two tables merged, the owner's row where it has one - the card
     // build's ep_merge order - so the fake-card host runs the same layout the cards do)
     const size_t ne = M.L.p.experts;
@@ -290,6 +290,15 @@ void moe_experts_ep(MoeLayer& M, size_t T, const uint8_t* const* up_tab, const u
     }
     moe_experts(M, T, up.data(), dn.data());
 }
+
+void ep_merge(float* slots, const float* far_slots, const int32_t* ids, const uint8_t* const* up_tab,
+              const uint8_t* const* far_up_own, int64_t items, int lat) {
+    for (int64_t i = 0; i < items; ++i)
+        if (ids[i] >= 0 && !up_tab[ids[i]] && far_up_own[ids[i]])
+            std::memcpy(slots + i * lat, far_slots + i * lat, (size_t) lat * 4);
+}
+
+void moe_ep_reserve(MoeLayer&, int, int) {}   // (the CPU twin runs the merged tables: no buffers)
 
 void moe_back(MoeLayer& M, const float* x, size_t T, float* y) {
     const moe::Layer& L = M.L;
