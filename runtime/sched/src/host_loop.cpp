@@ -210,7 +210,6 @@ void HostLoop::admit() {
         }
         if (rec && mt.from_ckpt && !store_.restore_checkpoint(*rec, err)) {
             std::fprintf(stderr, "[host] slot %d: %s - read anew\n", slot, err.c_str());
-            rec->fed.clear();
             mt.reuse = 0;
         }
         if (!rec) {
@@ -225,7 +224,11 @@ void HostLoop::admit() {
         rec->busy = true;
         rec->hint = r.req.hint ? r.req.hint : rec->hint;
         store_.touch(*rec);
-        if (mt.reuse == 0) rec->fed.clear();   // pos 0: the model starts over (model.hpp's SeqView contract)
+        if (mt.reuse == 0) {   // pos 0: the model starts over (model.hpp's SeqView contract)
+            rec->fed.clear();
+            rec->ckpt_tokens.clear();   // (the read from 0 rewrites the cells the checkpoint stood on: it goes)
+            rec->ckpt_fixed.clear();
+        }
         r.used = true;
         r.rec = rec;
         r.reused = (int64_t) rec->fed.size();
