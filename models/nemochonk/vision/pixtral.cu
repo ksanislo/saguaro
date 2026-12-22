@@ -360,6 +360,13 @@ bool encode_device(const DevWeights& w, const Geo& geo, const float* d_chw, int 
         err = "pixtral: encode_device needs pixels and a rows buffer";
         return false;
     }
+    // the public entry point guards itself the way the CPU path does (Tower::load): a hand-built DevWeights with a
+    // geometry the tower cannot run, or with fewer layers than the geometry indexes, is refused here - not an
+    // out-of-bounds w.layers[il] or a zero factor dividing by zero below
+    if (!geo.valid()) {
+        err = "pixtral: encode_device's geometry is not one the tower runs";
+        return false;
+    }
     const int factor = geo.factor();
     if (width % factor != 0 || height % factor != 0 || width > geo.max_side || height > geo.max_side) {
         err = "pixtral: encode_device wants sides that are multiples of " + std::to_string(factor) + " and at most " +
@@ -368,6 +375,11 @@ bool encode_device(const DevWeights& w, const Geo& geo, const float* d_chw, int 
     }
     if (w.layers.empty() || w.patch_conv.nil()) {
         err = "pixtral: encode_device has no weights";
+        return false;
+    }
+    if (static_cast<int>(w.layers.size()) < geo.n_layer) {
+        err = "pixtral: encode_device's weights carry " + std::to_string(w.layers.size()) +
+              " layers, the geometry says " + std::to_string(geo.n_layer);
         return false;
     }
     const size_t scratch = room_for(geo, width, height);
