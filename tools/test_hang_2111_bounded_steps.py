@@ -97,6 +97,17 @@ class TheGrowIsBounded(unittest.TestCase):
         self.assertNotIn("host_pieces(p, i, pages)", self.grow)
 
 
+class TheGrowCovers(unittest.TestCase):
+    # grow-524k (v1.4.0-beta.15, mortar's grow-ctx): a true qsa_host_grow means backed for `cells` - the fits
+    # lay the read's loan out from it - so the bounded steps repeat until the ask is covered
+    def test_grow_repeats_its_bounded_steps_until_covered(self):
+        layer = LAYER.read_text(encoding="utf-8")
+        wrapper = _body(layer, "bool qsa_host_grow(", "static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {")
+        self.assertIn("if (!qsa_host_grow_step(st, cells)) return false;", wrapper)
+        self.assertIn("kv_host_grow_covers(now, need_pages, max_pages)", wrapper)
+        self.assertIn("qsa_host_backed_cells(st)", wrapper)
+
+
 class TheTrimIsBounded(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
