@@ -39,7 +39,7 @@
 
 1. **Saved conversations are a cache.** Each save is bound to the model, the config and the build that wrote it
    (`var/models/<model>/sessions`, `--session-dir`). A change that changes that identity - another model or quant,
-   a config change such as dropping `--mtp`, another build, the update to 1.4.0 itself where the identity moved, or a
+   a config change such as dropping `--mtp`, another engine build (an update can be one), or a
    rollback - starts the conversations fresh: the old files are removed at the next start. Copy the folder aside
    first if you want them back after a rollback.
 2. **Mac: conversations saved by an older Mac build are not continued.** The Metal position fix above gives what the
