@@ -328,6 +328,7 @@ NEUTRAL: frozenset[str] = frozenset({
     "SAGUARO_KV_HOST_ELASTIC",
     "SAGUARO_KV_HOST_MIB",
     "SAGUARO_KV_HOST_PIN_STEP_MIB",   # (hang-2111: the host K/V pin/release step size - timing, not numerics)
+    "SAGUARO_KV_HOST_PREFIX",   # (#31 repro: the host copies' registration mode - memory mapping, not numerics)
        "SAGUARO_KV_HOST_REGISTER",
     "SAGUARO_KV_HOST_STEP",
     "SAGUARO_KV_INT8_ROT",

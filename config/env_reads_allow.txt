@@ -188,6 +188,7 @@ engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_ARENA
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_ELASTIC
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_MIB
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_PIN_STEP_MIB
+engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_PREFIX
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_REGISTER
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_HOST_STEP
 engines/qfn/src/core/layer.cpp	SAGUARO_KV_MAIN_OFF
