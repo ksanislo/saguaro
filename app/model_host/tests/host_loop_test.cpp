@@ -90,7 +90,7 @@ struct Rig {
     Rec ev;
     std::unique_ptr<sched::HostLoop> loop;
     Rig(bool device, int rows, int draft, int resident = 4, int keep = 64, std::string dir = "", int chunk = 7,
-        int32_t turn = -1) {
+        int32_t turn = -1, int64_t max_cells = toy::kContext) {
         mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         spec = toy::describe(cfg);
@@ -98,7 +98,7 @@ struct Rig {
         model->bind({});
         conv::StoreConfig sc;
         sc.initial_cells = 16;   // small: the conversations grow
-        sc.max_cells = toy::kContext;
+        sc.max_cells = max_cells;
         sc.resident = resident;
         sc.keep = keep;
         sc.dir = dir;
@@ -419,6 +419,33 @@ void cases(bool device) {
         r.run();
         CHECK(r.ev.s[0].error.empty() && r.ev.s[0].finish == "length");
         CHECK(r.ev.s[0].toks == toy::toy_greedy(edge, (int) r.ev.s[0].toks.size()));
+    }
+    {   // F10 nit: a file saved under a larger context is kept (not served) by a host with a smaller one
+        const std::string dir = (std::filesystem::temp_directory_path() /
+                                 ("host_loop_test-ctx-" + std::to_string(::getpid()) + (device ? "-d" : "-h"))).string();
+        std::filesystem::remove_all(dir);
+        const auto big = prompt_of(23, 300);
+        std::vector<int32_t> next;
+        {
+            Rig r(device, 1, 0, 4, 4, dir);
+            r.submit(0, big, 8);
+            r.run();
+            next = cat(cat(big, r.ev.s[0].toks), prompt_of(24, 3));
+            r.store->save_all();
+        }
+        {
+            Rig r(device, 1, 0, 4, 4, dir, 7, -1, /*max_cells=*/256);
+            CHECK(r.store->records().empty());
+        }
+        size_t files = 0;
+        for (const auto& e : std::filesystem::directory_iterator(dir)) files += e.path().extension() == ".sgcv";
+        CHECK(files == 1);
+        Rig r(device, 1, 0, 4, 4, dir);
+        CHECK(r.store->records().size() == 1);
+        r.submit(0, next, 4);
+        r.run();
+        CHECK(r.ev.s[0].reused == (int64_t) next.size() - 4);
+        std::filesystem::remove_all(dir);
     }
     {   // F9: the identity names the pack by content - the same name with other bytes is another identity
         const std::filesystem::path f = std::filesystem::temp_directory_path() /
