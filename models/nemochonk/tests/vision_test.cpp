@@ -444,14 +444,14 @@ static void check_area_resize() {
     for (size_t i = 0; id_ok && i < out.size(); ++i) id_ok = out[i] == (float) src[i];
     CHECK(id_ok, "an identity resize is the widen");
     // the INTER_AREA zoom-in rule at exactly 2x: every source pixel duplicated into its 2 x 2 block
-    std::vector<uint8_t> small(2 * 2 * 3);
-    for (size_t i = 0; i < small.size(); ++i) small[i] = (uint8_t) (i * 7);
-    resize_area_f32(small.data(), 2, 2, 4, 4, out);
+    std::vector<uint8_t> small_pic(2 * 2 * 3);
+    for (size_t i = 0; i < small_pic.size(); ++i) small_pic[i] = (uint8_t) (i * 7);
+    resize_area_f32(small_pic.data(), 2, 2, 4, 4, out);
     bool up_ok = out.size() == 4 * 4 * 3;
     for (int dy = 0; dy < 4 && up_ok; ++dy) {
         for (int dx = 0; dx < 4 && up_ok; ++dx) {
             for (int c = 0; c < 3; ++c) {
-                const float want = (float) small[((dy / 2) * 2 + (dx / 2)) * 3 + c];
+                const float want = (float) small_pic[((dy / 2) * 2 + (dx / 2)) * 3 + c];
                 up_ok = out[static_cast<size_t>((dy * 4 + dx) * 3 + c)] == want;
             }
         }

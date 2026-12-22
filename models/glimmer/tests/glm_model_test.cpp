@@ -563,8 +563,8 @@ int main(int argc, char** argv) {
                 Conv cs(32, short_ctx->spec(), CELLS);
                 CHECK(!read(*short_ctx, cs, 0, all.subspan(0, 9), nullptr).ok, "a read past max_context is refused");
             }
-            std::vector<float> small((size_t) V);
-            ss::LogitsWindow w{small.data(), 1, 1, (int) V - 1, ss::Where::kHost};
+            std::vector<float> small_row((size_t) V);
+            ss::LogitsWindow w{small_row.data(), 1, 1, (int) V - 1, ss::Where::kHost};
             sm::ReadCtx bad;
             bad.logits = &w;
             CHECK(!m->prefill(c.view(0), all.subspan(0, 1), bad).ok, "a window of the wrong vocab is refused");

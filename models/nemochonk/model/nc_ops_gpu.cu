@@ -670,10 +670,10 @@ void ep_release() {
             F = EpFar{};
         }
 }
-EpFar& ep_far(int own, int far, const moe::Plan& P) {
+EpFar& ep_far(int own, int far_dev, const moe::Plan& P) {
     auto& f = ep_far_;
-    if (own < 0 || own >= 16 || far < 0 || far >= 16) throw std::runtime_error("nemochonk model: EP card past 16");
-    EpFar& F = f[own][far];
+    if (own < 0 || own >= 16 || far_dev < 0 || far_dev >= 16) throw std::runtime_error("nemochonk model: EP card past 16");
+    EpFar& F = f[own][far_dev];
     auto grow = [](float*& p, size_t& have, size_t want) {
         if (have >= want) return;
         if (p) cudaFree(p);
@@ -687,7 +687,7 @@ EpFar& ep_far(int own, int far, const moe::Plan& P) {
             throw std::runtime_error("nemochonk model: EP buffers");
     };
     {
-        dev::OnDevice on(far);
+        dev::OnDevice on(far_dev);
         if (F.ids < P.ids || F.ne < P.offsets) {
             const size_t ni = std::max(F.ids, P.ids), nn = std::max(F.ne, P.offsets);
             growi(F.B.ids, ni);
@@ -702,7 +702,7 @@ EpFar& ep_far(int own, int far, const moe::Plan& P) {
         size_t sl = F.slots;
         grow(F.B.slots, sl, P.slots);
         F.slots = sl;
-        if (!F.ev_b) F.ev_b = dev::event_new(far);
+        if (!F.ev_b) F.ev_b = dev::event_new(far_dev);
     }
     dev::OnDevice on(own);
     if (F.stage.size() < P.slots) F.stage = dev::Buf(P.slots);

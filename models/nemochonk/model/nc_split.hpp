@@ -26,12 +26,12 @@ public:
         dev::event_free(ev_y_);
     }
 
-    // own (on own_dev) and far (on far_dev): weight i's two row ranges; in the inputs' width
-    void init(int own_dev, int far_dev, std::vector<ops::Mat> own, std::vector<ops::Mat> far, int64_t in,
+    // own (on own_dev) and far_m (on far_dev): weight i's two row ranges; in the inputs' width
+    void init(int own_dev, int far_dev, std::vector<ops::Mat> own, std::vector<ops::Mat> far_m, int64_t in,
               int64_t max_T) {
-        if (own.size() != far.size() || own.empty() || own.size() > 8)
+        if (own.size() != far_m.size() || own.empty() || own.size() > 8)
             throw std::runtime_error("nemochonk split: 1..8 weights, two parts each");
-        own_dev_ = own_dev, far_dev_ = far_dev, own_ = std::move(own), far_ = std::move(far), in_ = in, max_T_ = max_T;
+        own_dev_ = own_dev, far_dev_ = far_dev, own_ = std::move(own), far_ = std::move(far_m), in_ = in, max_T_ = max_T;
         far_rows_ = own_rows_ = 0;
         for (const ops::Mat& m : far_) far_rows_ += m.out;
         for (const ops::Mat& m : own_) own_rows_ += m.out;
