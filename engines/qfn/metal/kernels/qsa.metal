@@ -5,7 +5,8 @@
 //   qsa_prep    per token t (cell pos0 + t): q heads rms_norm * q_norm, NEOX RoPE on 64 dims -> qcur;
 //               k rms_norm * k_norm, RoPE -> int8 KV append (fp16 scale per 64 = fp16(amax/127), rint, clamp);
 //               v -> int8 append; indexer q rms_norm * iq_norm, RoPE -> qidx.  The indexer KEYS (last
-//               threadgroup, all window tokens in order): raw tail [cell % 4]; on a block completion
+//               threadgroup, all window tokens in order): raw tail [cell % 4], or with `hold` (a window of more than
+//               one row) tail row 4 + t until the commit moves the kept rows (qsa_tail.hpp); on a block completion
 //               pooled[b] = rope(rms_norm(mean of the block's 4 raw keys) * ik_norm, pos of the block's first cell);
 //               cell 0 also sets dead = rms_norm(raw) * ik_norm (the tail block's key).
 //   qsa_score   per token, block b <= n_bid: sum over the 4 indexer heads of relu(qidx . key_b); key_b = pooled[b],
