@@ -2268,6 +2268,37 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     // the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
     const bool per_group_sync = prefill_per_group_sync();
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
+    // #31: the prefill graphs bake st_.host like the rounds do.  Grow the registration over the chunk's cells and
+    // drop graphs a prefix remap staled BEFORE the first replay, then launch each group inside the pool's gate
+    // (mtp_prefill_pass.hpp); an unchecked replay wrote through a dead alias on a card in prefix mode.
+    const auto prepare = [&](int64_t end_cell) {
+        return strata::core::host_graphs_prepare([&] { return host_backed_grow(end_cell, err); },
+                                                 [&] { return host_graphs_stale(); },
+                                                 [&] {
+                                                     std::fprintf(stderr, "saguaro mtp: the drafter's host K/V copy moved "
+                                                                          "(a prefix remap): its graphs are captured again "
+                                                                          "before the prompt pass at cell %lld\n",
+                                                                  (long long) cell0);
+                                                     drop_host_graphs();
+                                                 });
+    };
+    const auto hold = [&](auto&& f) {
+        strata::core::HostGateGuard hg(st_.host_gate);
+        f();
+    };
+    const auto stale = [&] { return host_graphs_stale(); };
+    // #31 review S1: a pass the drafter's copy cannot back, or that lost every gate race, is skipped (the drafter
+    // misses those cells: fewer accepted drafts) and the request goes on; only a CUDA failure ends it
+    const auto refused = [&](mtp_prefill_pass::Result r) {
+        if (!mtp_prefill_pass::request_continues(r)) return false;
+        if (!pass_skip_said_)
+            std::fprintf(stderr, "saguaro mtp: the drafter's prompt pass from cell %lld was skipped (%s); the answer is "
+                                 "unchanged, drafts there are fewer (said once)\n", (long long) cell0,
+                         err.empty() ? "its host K/V copy kept moving" : err.c_str());
+        pass_skip_said_ = true;
+        err.clear();
+        return true;
+    };
     if (!per_group_sync && n > 0) {
         if (pf_cap_ < n * per_row) {
             if (pf_dev_) cudaFree(pf_dev_);
@@ -2283,15 +2314,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         int32_t* tk = rec.data();
         int32_t* stp = tk + n;
         int32_t* ps = stp + 4 * n;
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t cell = cell0 + i;
-            tk[i] = next_tokens[i];
-            stp[i * 4 + 0] = (int32_t) cell;
-            stp[i * 4 + 1] = (int32_t) (cell + 1);
-            stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
-            stp[i * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
-        }
+        mtp_prefill_pass::fill_records(tk, stp, ps, n, cell0, next_tokens, NHp, rope_off());   // (#31 review: + rope_off)
         if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
             err = "mtp prefill: the input records upload failed";
             return false;
@@ -2299,20 +2322,23 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         const int32_t* d_tk = pf_dev_;
         const int32_t* d_stp = d_tk + n;
         const int32_t* d_ps = d_stp + 4 * n;
-        for (int64_t c = 0; c < n; c += max_t_) {
-            const int T = (int) std::min<int64_t>(max_t_, n - c);
-            if (cell0 + c + T <= first_needed) continue;
-            if (!capture_prefill_dev(T, err)) return false;
-            if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
-                                cs_) != cudaSuccess ||
-                cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
-                err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
-                return false;
-            }
-        }
+        const mtp_prefill_pass::Result pr = mtp_prefill_pass::run(
+            n, cell0, max_t_, first_needed, kHostRecaptureTries, prepare, [&](int T) { return capture_prefill_dev(T, err); },
+            hold, stale, [&](int T) { drop_host_graphs(); return capture_prefill_dev(T, err); },
+            [&](int64_t c, int T) {
+                if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                    cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                    cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                    cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                    cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
+                    err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                return true;
+            },
+            [](int64_t, int) { return true; });
+        if (pr != mtp_prefill_pass::Result::kOk && !refused(pr)) return false;
         if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
             (void) cudaStreamQuery(cs_);
             ms_prefill += ms_since(t0);
@@ -2325,27 +2351,28 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         ms_prefill += ms_since(t0);
         return true;
     }
-    for (int64_t c = 0; c < n; c += max_t_) {
-        const int T = (int) std::min<int64_t>(max_t_, n - c);
-        if (cell0 + c + T <= first_needed) continue;
-        if (!capture_prefill(T, err)) return false;
-        for (int t = 0; t < T; ++t) {
-            const int64_t cell = cell0 + c + t;
-            h_tok_[t] = next_tokens[c + t];
-            h_step_[t * 4 + 0] = (int32_t) cell;
-            h_step_[t * 4 + 1] = (int32_t) (cell + 1);
-            h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / 4);
-            h_step_[t * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell + rope_off();
-        }
-        if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
-                            cs_) != cudaSuccess ||
-            cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess ||
-            cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-    }
+    const mtp_prefill_pass::Result pr = mtp_prefill_pass::run(
+        n, cell0, max_t_, first_needed, kHostRecaptureTries, prepare, [&](int T) { return capture_prefill(T, err); },
+        hold, stale, [&](int T) { drop_host_graphs(); return capture_prefill(T, err); },
+        [&](int64_t c, int T) {
+            // (the previous group's sync has run: the mapped staging is free)
+            mtp_prefill_pass::fill_records(h_tok_, h_step_, h_pos_, T, cell0 + c, next_tokens + c, g_->n_head, rope_off());
+            if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float),
+                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+                cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess) {
+                err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            return true;
+        },
+        [&](int64_t, int) {   // (outside the gate: a guard never spans a synchronize)
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            return true;
+        });
+    if (pr != mtp_prefill_pass::Result::kOk && !refused(pr)) return false;
     ms_prefill += ms_since(t0);
     return true;
 }
@@ -2390,7 +2417,7 @@ bool MtpDrafter::host_backed_grow(int64_t end_cell, std::string& err) {
     if (st_.host_gate->backed.load(std::memory_order_relaxed) >= end_cell) return true;
     qsa_host_grow(st_, end_cell);
     if (st_.host_gate->backed.load(std::memory_order_relaxed) < end_cell) {
-        err = "mtp: the drafter host copy cannot cover the round's cells";
+        err = "mtp: the drafter host copy cannot cover the cells it writes (to cell " + std::to_string(end_cell) + ")";
         return false;
     }
     return true;
@@ -2415,7 +2442,7 @@ void MtpDrafter::drop_host_graphs() {
         round_exec_c_[t] = step_exec_[t] = step_exec_c_[t] = nullptr;
         roundf_exec_[t] = nullptr;
     }
-    host_epoch_stamp();
+    host_epoch_ = host_epoch_now();   // (nothing captured is left: the fresh fold, not stamp_on_capture's keep)
 }
 
 bool MtpDrafter::host_graphs_current(int64_t end_cell, std::string& err) {
