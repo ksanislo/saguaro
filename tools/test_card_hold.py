@@ -282,6 +282,15 @@ time.sleep(60)
 """
 
 
+class Docs(unittest.TestCase):
+    def test_the_documented_unit_does_not_retry_a_held_start(self):
+        """Review M3: Restart=on-failure retried a refused start (exit 75) into systemd's start limit - the unit
+        failed for good; the unit SETUP.md gives carries RestartPreventExitStatus=<EXIT_HELD>."""
+        unit = (ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8").split("\n[Service]\n", 1)[1].split("```", 1)[0]
+        self.assertIn("Restart=on-failure", unit)
+        self.assertIn(f"RestartPreventExitStatus={CH.EXIT_HELD}", unit)
+
+
 class Tools(Base):
     def holder(self):
         p = subprocess.Popen([sys.executable, "-c", HOLDER, str(ROOT / "tools")], stdout=subprocess.PIPE,

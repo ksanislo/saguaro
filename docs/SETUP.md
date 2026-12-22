@@ -279,6 +279,7 @@ WorkingDirectory=/path/to/saguaro
 ExecStart=/path/to/saguaro/saguaro.sh --config /path/to/saguaro/saguaro-<model>.json
 Restart=on-failure
 RestartSec=30
+RestartPreventExitStatus=75
 TimeoutStartSec=3600
 TimeoutStopSec=600
 LimitMEMLOCK=infinity
@@ -287,6 +288,11 @@ LimitMEMLOCK=infinity
 WantedBy=multi-user.target
 ```
 
+- **A card hold is no failure.** While someone holds the GPUs (`./saguaro.sh --hold-cards`, a test tool's own hold -
+  [USING.md](USING.md#holding-your-gpus-for-other-work)) a start exits at once with code 75.
+  `RestartPreventExitStatus=75` keeps systemd from retrying into its start limit, which would leave the unit
+  `failed` for good. Start it again when the hold ends: `sudo systemctl start <unit>`, or let the test tool do it
+  (the release gate starts mortar's `saguaro` unit again at its end).
 - **Memory-lock limit.** The engine page-locks its expert RAM tier (`mlock`), and a plain account may lock far less
   than that (`ulimit -l`: 64 KiB on older distros, 8 MiB on newer systemd), so without this line the tier's cold tail
   stays pageable and the kernel may swap cold experts out (the engine says `mlock failed (raise ulimit -l)` at
