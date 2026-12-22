@@ -458,6 +458,31 @@ void cases(bool device) {
             }
         }
     }
+    {   // F13: no memory for the logits window: the loop says it is not ready and runs nothing
+        auto gm = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+        const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+        auto model = toy::make(sm::ModelConfig{});
+        model->bind({});
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = toy::kContext;
+        for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+        conv::Store store(spec, *gm, sc);
+        Rec ev;
+        sched::HostConfig hc;
+        hc.head_dev = gm->device_backed() ? 0 : -1;
+        gm->short_ = true;
+        sched::HostLoop loop(*model, spec, store, *gm, hc, ev);
+        gm->short_ = false;
+        CHECK(!loop.ready());
+        sched::Submit sub;
+        sub.slot = 0;
+        sub.prompt = p1;
+        sub.max_new = 4;
+        loop.submit(std::move(sub));
+        CHECK(!loop.step());
+        CHECK(ev.s[0].toks.empty());
+    }
     {   // sampled, seeded: repeats; stop ends the reply; a bad prompt fails alone
         Rig a(device, 2, 3), b(device, 2, 3);
         a.submit(0, p1, 25, -1, 0.8, 1234);

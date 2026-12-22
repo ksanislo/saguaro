@@ -100,6 +100,7 @@ public:
     void run();                // until quit()
     bool step();               // one turn; false when there was nothing to do
     bool idle() const;         // no row, nothing queued
+    bool ready() const { return window_ != nullptr; }   // false: the logits window did not allocate (the load fails)
     const LoopStats& stats() const { return stats_; }
     int vocab() const { return vocab_; }
 

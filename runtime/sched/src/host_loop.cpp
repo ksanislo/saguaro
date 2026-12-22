@@ -94,6 +94,7 @@ void HostLoop::run() {
 // ---- the loop's turn (ARCH 2.2)
 
 bool HostLoop::step() {
+    if (!window_) return false;   // (not ready: the load failed - host_main says so and ends)
     const auto t0 = Clock::now();
     drain();
     admit();

@@ -310,6 +310,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     hc.chunk = a.chunk;
     hc.head_dev = memory->device_backed() ? dev : -1;
     sched::HostLoop loop(*model, spec, store, *memory, hc, es);
+    if (!loop.ready()) {
+        es.fatal("no memory for the logits window (" + std::to_string(a.parallel) + " rows x " +
+                 std::to_string(1 + a.draft) + " cells x " + std::to_string(spec.info.vocab) + " floats) after the load");
+        return 1;
+    }
     // a service stop: the rows end, the exit save runs (the gate: no quit() once the loop is gone)
     auto gate = std::make_shared<std::pair<std::mutex, sched::HostLoop*>>();
     gate->second = &loop;
