@@ -367,6 +367,26 @@ void cases(bool device) {
             std::filesystem::remove_all(dir);
         }
     }
+    {   // F4: near the context's end drafting gives "length", never an error - a row near its end beside a long
+        // one (whose drafts widen the step), and a prompt one short of the context with drafting on
+        for (int L = 1005; L <= 1012; ++L) {
+            Rig r(device, 2, 3);
+            const auto far = prompt_of(16, 30), near = prompt_of(L, L);
+            r.submit(0, far, 900);
+            r.submit(1, near, 100);
+            r.run();
+            CHECK(r.ev.s[1].error.empty() && r.ev.s[1].finish == "length");
+            const auto ref = toy::toy_greedy(near, 100);
+            CHECK(!r.ev.s[1].toks.empty() && std::equal(r.ev.s[1].toks.begin(), r.ev.s[1].toks.end(), ref.begin()));
+            CHECK(r.ev.s[0].error.empty());
+        }
+        Rig r(device, 1, 3);
+        const auto edge = prompt_of(17, toy::kContext - 3);
+        r.submit(0, edge, 10);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].finish == "length");
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(edge, (int) r.ev.s[0].toks.size()));
+    }
     {   // sampled, seeded: repeats; stop ends the reply; a bad prompt fails alone
         Rig a(device, 2, 3), b(device, 2, 3);
         a.submit(0, p1, 25, -1, 0.8, 1234);

@@ -248,7 +248,8 @@ bool HostLoop::read_one(Row& r) {
     const int64_t n = std::min<int64_t>(cfg_.chunk, total - pos);
     if (n <= 0) return false;
     std::string err;
-    if (!store_.ensure_cells(*r.rec, pos + n + max_width_, err)) {
+    // (the decode's room past the prompt, clamped to the context: admission let the prompt in, so its read fits)
+    if (!store_.ensure_cells(*r.rec, std::min(pos + n + max_width_, store_.config().max_cells), err)) {
         fail(r, err, false);
         return true;
     }
@@ -331,14 +332,20 @@ bool HostLoop::decode_all() {
     // the drafts (DRAFT-1: every row's proposals, then ONE verify step over all rows - SCHED-1)
     std::vector<int> nd((size_t) R, 0), want((size_t) R, 0);
     std::vector<int32_t> dtok((size_t) R * (size_t) std::max(1, cfg_.max_draft), 0);
+    // the step's width fits every row's room to the context (one W for all rows): near one row's end the step
+    // drafts less, and that row ends with "length" (emit), never an error
+    const int64_t max_cells = store_.config().max_cells;
+    int64_t room = max_cells;
+    for (Row* r : live) room = std::min(room, max_cells - (int64_t) r->rec->fed.size());
     if (drafter_) {
         std::vector<model::spec::DraftReq> reqs;
         std::vector<int> idx;
         for (int i = 0; i < R; ++i) {
             Row& r = *live[(size_t) i];
-            const int left = (int) std::min<int64_t>(cfg_.max_draft, r.req.max_new - r.produced - 1);
+            const int left = (int) std::min<int64_t>({(int64_t) cfg_.max_draft, r.req.max_new - r.produced - 1, room - 1});
             if (left <= 0) continue;
-            if (!store_.ensure_cells(*r.rec, (int64_t) r.rec->fed.size() + max_width_ + 1, err)) continue;
+            if (!store_.ensure_cells(*r.rec, std::min((int64_t) r.rec->fed.size() + max_width_ + 1, max_cells), err))
+                continue;
             model::spec::DraftReq q;
             q.row.conv = r.rec->id;
             q.row.pos = (int64_t) r.rec->fed.size();
@@ -377,7 +384,7 @@ bool HostLoop::decode_all() {
     std::vector<int32_t> tokens((size_t) R * (size_t) W);
     for (int i = 0; i < R; ++i) {
         Row& r = *live[(size_t) i];
-        if (!store_.ensure_cells(*r.rec, (int64_t) r.rec->fed.size() + W + 1, err)) {
+        if (!store_.ensure_cells(*r.rec, std::min((int64_t) r.rec->fed.size() + W + 1, max_cells), err)) {
             fail(r, err, false);
             return true;   // the rest step at the next turn
         }
