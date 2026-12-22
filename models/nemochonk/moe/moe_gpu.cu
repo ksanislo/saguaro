@@ -691,7 +691,208 @@ __global__ void __launch_bounds__(kThreads) acc_norm_kernel(const AccNormArgs a)
         a.routed[(size_t)t * a.lat + i] = shacc[i] * sinv * a.norm[i];
 }
 
+// ---- the tiled rows x picks form of the Q8_0 / MXFP4 matmuls (the dense layers and the grouped experts): a
+// block owns 128 output rows of one weight (a layer's, or one expert's) and walks its picks 16 at a time; the
+// rows' 8-block slabs and the picks' pre-quantised codes are staged in shared, each row block decoded once and
+// dotted with every pick.  Per (pick, row) the numbers are qrow_dot_d's: the exact int block dot times
+// (ad * ws) added in f32 in block order, then the epilogue - the same bits as dense_kernel / expert_kernel.
+__device__ __forceinline__ int nc_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    for (int i = 0; i < 4; ++i) c += (int) (int8_t) (a >> (8 * i)) * (int) (int8_t) (b >> (8 * i));
+    return c;
+#endif
+}
+
+// a row of n values quantised to Q8_0 codes, a warp a 32-block (q8_block_d, the kernels' own rule)
+__global__ void quant_rows_kernel(const float* __restrict__ x, int8_t* __restrict__ codes, float* __restrict__ d,
+                                  size_t nblocks) {
+    const size_t b = (size_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (b < nblocks) q8_block_d(x + b * 32, codes + b * 32, d + b, threadIdx.x & 31);
+}
+
+struct TileArgs {
+    const uint8_t* w;              // dense: the rows; experts: the layer's contiguous experts (w_e bytes each)
+    const uint8_t* const* tab;     // experts: the residency's per-expert rows (null = not on this card)
+    size_t w_row, w_e;
+    int in, out;
+    const int8_t* codes;           // the picks' activations as Q8_0 codes (in a row) and scales (in / 32 a row)
+    const float* scales;
+    int mode;                      // 0 dense (pick q = row q), 1 expert up (src t, dst t k + j), 2 expert down (t k + j)
+    int T, k;
+    const int32_t* offsets;
+    const int32_t* items_t;
+    const int32_t* items_j;
+    float* y;                      // dst rows of `out`
+    const float* add;              // EPI 2
+    float clamp;
+};
+constexpr int kTO = 128, kSB = 8, kIT = 16;
+
+template <uint32_t WT, int EPI>
+__global__ void __launch_bounds__(kTO) tile_kernel(const TileArgs a) {
+    constexpr int BB = WT == kTypeMXFP4 ? 17 : 34;
+    constexpr int RSW = ((kSB * BB + 3) / 4) | 1;   // a row's slab in words, odd: the rows' reads spread over the banks
+    __shared__ uint32_t wsh[kTO * RSW];
+    __shared__ int32_t csh[kIT][kSB * 8];
+    __shared__ float dsh[kIT][kSB];
+    const int tid = threadIdx.x;
+    const uint8_t* wb = a.w;
+    int lo = 0, hi = a.T;
+    if (a.mode != 0) {
+        const int e = blockIdx.x;
+        lo = a.offsets[e];
+        hi = a.offsets[e + 1];
+        if (hi == lo) return;
+        wb = a.tab ? a.tab[e] : a.w + (size_t) e * a.w_e;
+        if (!wb) return;   // the lane's expert
+    }
+    {
+        const int cnt = hi - lo, zs = (int) gridDim.z, z = (int) blockIdx.z;
+        const int l2 = lo + (int) ((int64_t) z * cnt / zs), h2 = lo + (int) ((int64_t) (z + 1) * cnt / zs);
+        lo = l2, hi = h2;
+    }
+    const int o0 = (int) blockIdx.y * kTO, o = o0 + tid, nb = a.in / 32;
+    const uint8_t* wsb = reinterpret_cast<const uint8_t*>(wsh);
+    for (int q0 = lo; q0 < hi; q0 += kIT) {
+        const int nq = hi - q0 < kIT ? hi - q0 : kIT;
+        float acc[kIT];
+#pragma unroll
+        for (int q = 0; q < kIT; ++q) acc[q] = 0.0f;
+        for (int b0 = 0; b0 < nb; b0 += kSB) {
+            const int sb = nb - b0 < kSB ? nb - b0 : kSB, bytes = sb * BB;
+            __syncthreads();
+            for (int e = tid; e < kTO * bytes; e += kTO) {
+                const int r = e / bytes, c = e % bytes;
+                reinterpret_cast<uint8_t*>(wsh)[r * RSW * 4 + c] =
+                    o0 + r < a.out ? wb[(size_t) (o0 + r) * a.w_row + (size_t) b0 * BB + c] : 0;
+            }
+            for (int e = tid; e < nq * sb * 8; e += kTO) {
+                const int qq = e / (sb * 8), wd = e % (sb * 8), it = q0 + qq;
+                const int src = a.mode == 1 ? a.items_t[it] : a.mode == 2 ? a.items_t[it] * a.k + a.items_j[it] : it;
+                csh[qq][wd] = reinterpret_cast<const int32_t*>(a.codes + (size_t) src * a.in + (size_t) b0 * 32)[wd];
+            }
+            for (int e = tid; e < nq * sb; e += kTO) {
+                const int qq = e / sb, bb = e % sb, it = q0 + qq;
+                const int src = a.mode == 1 ? a.items_t[it] : a.mode == 2 ? a.items_t[it] * a.k + a.items_j[it] : it;
+                dsh[qq][bb] = a.scales[(size_t) src * nb + b0 + bb];
+            }
+            __syncthreads();
+            if (o < a.out) {
+                for (int bb = 0; bb < sb; ++bb) {
+                    const uint8_t* bp = wsb + tid * RSW * 4 + bb * BB;
+                    int wv[8];
+                    float ws;
+                    if (WT == kTypeMXFP4) {
+                        ws = e8m0_half_d(bp[0]);
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {   // values 4w.. from the low nibbles, 16 + 4w.. from the high
+                            uint32_t lo4 = 0, hi4 = 0;
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const uint8_t cb = bp[1 + 4 * w + i];
+                                lo4 |= (uint32_t) (uint8_t) kvalues_fp4[cb & 15] << (8 * i);
+                                hi4 |= (uint32_t) (uint8_t) kvalues_fp4[cb >> 4] << (8 * i);
+                            }
+                            wv[w] = (int) lo4;
+                            wv[w + 4] = (int) hi4;
+                        }
+                    } else {
+                        ws = f16_d((uint16_t) (bp[0] | ((uint16_t) bp[1] << 8)));
+#pragma unroll
+                        for (int w = 0; w < 8; ++w)
+                            wv[w] = (int) ((uint32_t) bp[2 + 4 * w] | ((uint32_t) bp[3 + 4 * w] << 8) |
+                                           ((uint32_t) bp[4 + 4 * w] << 16) | ((uint32_t) bp[5 + 4 * w] << 24));
+                    }
+#pragma unroll
+                    for (int q = 0; q < kIT; ++q) {
+                        if (q < nq) {
+                            int dot = 0;
+#pragma unroll
+                            for (int w = 0; w < 8; ++w) dot = nc_dp4a(wv[w], csh[q][bb * 8 + w], dot);
+                            acc[q] += (float) dot * (dsh[q][bb] * ws);
+                        }
+                    }
+                }
+            }
+        }
+        if (o < a.out) {
+#pragma unroll
+            for (int q = 0; q < kIT; ++q) {
+                if (q >= nq) break;
+                const int it = q0 + q;
+                const int dst = a.mode == 0 ? it : a.items_t[it] * a.k + a.items_j[it];
+                float v = acc[q];
+                if (EPI == 1) v = relu2_d(v, a.clamp);
+                if (EPI == 2) v = a.add[(size_t) dst * a.out + o] + v;
+                a.y[(size_t) dst * a.out + o] = v;
+            }
+        }
+    }
+}
+
+// the pre-quantised activations, a grow-only buffer per (thread, card)
+struct QuantScratch {
+    int8_t* codes = nullptr;
+    float* d = nullptr;
+    size_t n = 0;
+    ~QuantScratch() {
+        if (codes) cudaFree(codes);
+        if (d) cudaFree(d);
+    }
+};
+QuantScratch* quant_scratch(size_t n) {
+    static thread_local QuantScratch qs[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    QuantScratch& q = qs[dev];
+    if (q.n < n) {
+        if (q.codes) cudaFree(q.codes);
+        if (q.d) cudaFree(q.d);
+        q.codes = nullptr, q.d = nullptr, q.n = 0;
+        if (cudaMalloc(reinterpret_cast<void**>(&q.codes), n) != cudaSuccess ||
+            cudaMalloc(reinterpret_cast<void**>(&q.d), n / 32 * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            if (q.codes) cudaFree(q.codes);
+            q.codes = nullptr;
+            q.d = nullptr;
+            return nullptr;
+        }
+        q.n = n;
+    }
+    return &q;
+}
+
+// x (rows, in) quantised into the scratch; null when the scratch is refused (the caller keeps its old kernel)
+QuantScratch* quant_rows(const float* x, size_t rows, size_t in, cudaStream_t s) {
+    QuantScratch* q = quant_scratch(rows * in);
+    if (!q) return nullptr;
+    const size_t nblocks = rows * in / 32;
+    quant_rows_kernel<<<(unsigned) ((nblocks + 7) / 8), 256, 0, s>>>(x, q->codes, q->d, nblocks);
+    return q;
+}
+
+template <uint32_t WT>
+void launch_tile(int epi, const TileArgs& a, dim3 grid, cudaStream_t s) {
+    if (epi == 0) tile_kernel<WT, 0><<<grid, kTO, 0, s>>>(a);
+    else if (epi == 1) tile_kernel<WT, 1><<<grid, kTO, 0, s>>>(a);
+    else tile_kernel<WT, 2><<<grid, kTO, 0, s>>>(a);
+}
+
 void launch_dense(uint32_t wt, int epi, const DenseArgs& a, size_t T, cudaStream_t s) {
+    if (wt == kTypeQ8_0 && a.in % 32 == 0) {
+        if (QuantScratch* q = quant_rows(a.x, T, (size_t) a.in, s)) {
+            TileArgs ta{a.w, nullptr, a.w_row, 0, a.in, a.out, q->codes, q->d, 0, (int) T, 0, nullptr, nullptr,
+                        nullptr, a.y, a.add, a.clamp};
+            launch_tile<kTypeQ8_0>(epi, ta,
+                                   dim3(1u, (unsigned) ((a.out + kTO - 1) / kTO), (unsigned) ((T + kIT - 1) / kIT)), s);
+            return;
+        }
+    }
     const size_t sh = wt == kTypeQ8_0 ? (size_t)a.in + (size_t)(a.in / 32) * 4 : 0;
     const unsigned grid = (unsigned)T, thr = (unsigned) moe_shape().threads;   // N0.11: the load-time shape
     if (wt == kTypeF32) {
@@ -786,7 +987,34 @@ void moe_gpu_experts(const Buffers& B, const Layer& L, size_t T, cudaStream_t s,
         throw std::runtime_error("nemochonk moe: the Q8_K types (Q2_K / IQ3_S / IQ3_XXS / IQ2_XXS / IQ2_XS / "
                                  "IQ2_S / IQ1_S) need their contraction a multiple of 256");
 
-    // 5. the grouped experts
+    // 5. the grouped experts: the tiled form for the MXFP4 / Q8_0 experts (the latent quantised once a token,
+    // the up's activations once a pick), expert_kernel for the rest
+    auto tiled = [](uint32_t t) { return t == kTypeMXFP4 || t == kTypeQ8_0; };
+    if (tiled(L.t_up) && tiled(L.t_down)) {
+        QuantScratch* ql = quant_rows(B.latent, T, lat, s);
+        if (ql) {
+            const TileArgs tu{B.up, up_tab, row_bytes(L.t_up, lat), (size_t) fexp * row_bytes(L.t_up, lat), (int) lat,
+                              (int) fexp, ql->codes, ql->d, 1, (int) T, (int) k, B.offsets, B.items_t, B.items_j,
+                              B.a, nullptr, L.p.clamp};
+            const dim3 gu((unsigned) ne, (unsigned) ((fexp + kTO - 1) / kTO), 1u);
+            if (L.t_up == kTypeMXFP4) launch_tile<kTypeMXFP4>(1, tu, gu, s);
+            else launch_tile<kTypeQ8_0>(1, tu, gu, s);
+            // the picks' activations (a lane pick's row is quantised too and never read)
+            QuantScratch* qa = quant_rows(B.a, T * k, fexp, s);
+            if (qa) {
+                const TileArgs td{B.down, down_tab, row_bytes(L.t_down, fexp), (size_t) lat * row_bytes(L.t_down, fexp),
+                                  (int) fexp, (int) lat, qa->codes, qa->d, 2, (int) T, (int) k, B.offsets, B.items_t,
+                                  B.items_j, B.slots, nullptr, 0.0f};
+                const dim3 gd((unsigned) ne, (unsigned) ((lat + kTO - 1) / kTO), 1u);
+                if (L.t_down == kTypeMXFP4) launch_tile<kTypeMXFP4>(0, td, gd, s);
+                else launch_tile<kTypeQ8_0>(0, td, gd, s);
+                const cudaError_t err = cudaGetLastError();
+                if (err != cudaSuccess)
+                    throw std::runtime_error(std::string("nemochonk moe launch: ") + cudaGetErrorString(err));
+                return;
+            }
+        }
+    }
     const ExpertArgs ea{B.up, B.down, (size_t)fexp * row_bytes(L.t_up, lat), (size_t)lat * row_bytes(L.t_down, fexp),
                         B.latent, B.counts, B.offsets, B.items_t, B.items_j, B.a, B.slots, (int)lat, (int)fexp,
                         (int)k, L.p.clamp, up_tab, down_tab};
