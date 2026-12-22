@@ -940,11 +940,11 @@ __global__ void __launch_bounds__(128) gdp_chunk_sm75_scan_kernel(float* __restr
         uint32_t dh[kGdpChunkM / 8][2], dl[kGdpChunkM / 8][2], eh[kGdpChunkM / 8][2], el[kGdpChunkM / 8][2];
         float id, idd;
         {
-            float dec[kGdpChunkM / 8][2];
+            float dec[kGdpChunkM / 8][2];   // update mu = 8nt + 2q4 + e decays from its token mu / r
 #pragma unroll
             for (int nt = 0; nt < kGdpChunkM / 8; ++nt)
 #pragma unroll
-                for (int e = 0; e < 2; ++e) dec[nt][e] = expf(glast - sgam[8 * nt + 2 * q4 + e]);
+                for (int e = 0; e < 2; ++e) dec[nt][e] = expf(glast - sgam[(8 * nt + 2 * q4 + e) / kGdpChunkR]);
             float m = 0.0f, mm = 0.0f;
 #pragma unroll
             for (int nt = 0; nt < kGdpChunkM / 8; ++nt)

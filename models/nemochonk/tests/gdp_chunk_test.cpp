@@ -136,7 +136,7 @@ struct PrefillBufs {
 
 // chunked prefill vs the step kernel over the same tokens: per-token o and the final state
 static void run_parity(const GdpShapes& sh, int64_t rows, int64_t T, int64_t seed, double& wc, double& ws,
-                       double& wo64, double& ws64) {
+                       double& wo64, double& ws64, GdpChunkTier tier = GdpChunkTier::Fma) {
     std::mt19937 rng((unsigned) seed);
     std::vector<std::vector<TokenIn>> toks((size_t) T, std::vector<TokenIn>((size_t) rows));
     for (int64_t t = 0; t < T; ++t)
@@ -190,7 +190,7 @@ static void run_parity(const GdpShapes& sh, int64_t rows, int64_t T, int64_t see
     // the chunked prefill under test
     std::vector<float> s_ch = states;
     gdp_chunk_prefill(s_ch.data(), bufs.q.data(), bufs.k.data(), bufs.v.data(), bufs.decay.data(),
-                      bufs.beta.data(), bufs.o.data(), sh, rows, T, GdpChunkTier::Fma, nullptr);
+                      bufs.beta.data(), bufs.o.data(), sh, rows, T, tier, nullptr);
 
     // vs the step kernel
     wc = 0, ws = 0;
@@ -411,6 +411,51 @@ static void test_delta_product() {
                 wdt, wst);
 }
 
+// every tier the build has, on the family's pinned shape (the TC tiers' only one): the same inputs as
+// test_parity's, several chunks and the boundaries, against the step kernel and the f64 recurrence.
+// The state carried across chunks is what a wrong TC tier gets wrong (the Sm75 decay index, nc-gdp-tc-
+// dense-fix), so most cases run 3+ chunks.  The CPU build has the Fma tier only; the TC tiers stage
+// through FP16, so their bars are FP16-level: Sm75's hi/lo split near f32, Wmma's plain f16 operands
+// ~1e-3 (QFN's wmma variant).
+static void test_tiers() {
+    const GdpShapes tiny{128, 2, 64, 3, 4};
+    struct Case {
+        const char* what;
+        int64_t rows, T;
+        unsigned seed;
+    };
+    const Case cases[] = {
+        {"T=40 rows=1 (16+16+8)", 1, 40, 31},  {"T=64 rows=1 (4 full chunks)", 1, 64, 32},
+        {"T=17 rows=1 (16+1)", 1, 17, 33},     {"T=1 rows=1", 1, 1, 34},
+        {"T=15 rows=1 (sub-chunk)", 1, 15, 35}, {"T=100 rows=3 (grouped, 7 chunks)", 3, 100, 36},
+    };
+    struct Tier {
+        GdpChunkTier t;
+        const char* name;
+        double bar;
+    };
+    const Tier tiers[] = {
+        {GdpChunkTier::Fma, "Fma", 1e-5},
+        {GdpChunkTier::Wmma, "Wmma", 5e-3},
+        {GdpChunkTier::Sm75, "Sm75", 1e-4},
+        {GdpChunkTier::HipWmma, "HipWmma", 5e-3},
+    };
+    for (const Tier& tr : tiers) {
+        if (gdp_chunk_tile_max(tr.t) == 0) continue;   // the build lacks it
+        double tw = 0;
+        for (const Case& cs : cases) {
+            double wc = 0, ws = 0, wo = 0, wso = 0;
+            run_parity(tiny, cs.rows, cs.T, cs.seed, wc, ws, wo, wso, tr.t);
+            CHECK(wc <= tr.bar && ws <= tr.bar && wo <= tr.bar && wso <= tr.bar,
+                  "tier %s %s: past %.0e: vs step o %.3g state %.3g; vs f64 o %.3g state %.3g", tr.name,
+                  cs.what, tr.bar, wc, ws, wo, wso);
+            tw = std::fmax(tw, std::fmax(std::fmax(wc, ws), std::fmax(wo, wso)));
+        }
+        std::printf("  tier %s: %zu cases, worst rel %.3g (bar %.0e)\n", tr.name, sizeof(cases) / sizeof(cases[0]),
+                    tw, tr.bar);
+    }
+}
+
 // the no-op contract: a tier the build lacks, a geometry past the arrays, rows / T <= 0 - the state
 // untouched, no crash (gdp.hpp's guard contract, for the chunk API)
 static void test_edges() {
@@ -447,6 +492,7 @@ int main() {
         test_parity();
         test_rows();
         test_delta_product();
+        test_tiers();
         test_edges();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
