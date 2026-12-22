@@ -32,10 +32,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   drafter's prompt preparation (qsa_prep) could run beside the K and V GEMVs and write the drafter's K/V cells
   from half-prepared values, so the drafts and their probabilities varied between starts and the greedy answer
   varied with them; qsa_prep now sits behind a barrier. The main model's windows were bit-identical throughout.
-- **Mac: conversations saved before the position fix are not continued.** Their K/V holds wrong rotations, so a
-  save an earlier build made is retired: left on disk, never offered, never counted toward the session folder's
-  cap, and not deleted (the folder is safe to clear by hand - its newer saves go too). CUDA and HIP saves are
-  untouched: their identity is unchanged, and a test pins the fingerprint.
+- **Mac: conversations saved before the position fix are not continued - they are deleted at the first start.**
+  Their K/V holds wrong rotations, so a save an earlier build made cannot be continued, and a save is a cache:
+  it is deleted at the first start after the update, not left on disk - the conversation starts fresh. CUDA and
+  HIP saves are untouched: their identity is unchanged, and a test pins the fingerprint.
 - **The drafter no longer crashes a long request on the Windows P40 (issue #31).** On a card that cannot use a
   registered page's host address the K/V host copies run in prefix mode: a grow re-registers the array's prefix
   and the device alias moves. The drafter's prompt pass kept replaying graphs captured through the old alias -

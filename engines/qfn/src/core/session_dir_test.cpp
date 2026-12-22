@@ -296,8 +296,10 @@ int main() {
         sd.open();
         check(sd.files() == 0 && session_files(dir) == 0, "foreign files are deleted");
     }
-    // saves of a retired identity (Metal: before the position fix): kept on disk, never offered, never evicted, said
-    // once; a new save beside them works and a truly foreign file still goes
+    // saves of a retired identity (Metal: before the position fix) are DELETED at open (D-060: saves are a cache -
+    // a save this build cannot continue is deleted, never kept aside): the folder's deleted-bytes counter counts
+    // them, the cap counts their room as free; a direct read/write of such a file is still refused (belt and
+    // braces) - checked on copies made before the open()
     for (const bool append : {false, true}) {
         if (append && !session_log_supported()) continue;
         const fs::path dr = fs::temp_directory_path() / ("strata-sessiondir-retired-" + std::to_string(
@@ -329,68 +331,71 @@ int main() {
         for (const auto& n : old)   // far past the age limit
             fs::last_write_time(dr / n, fs::file_time_type::clock::now() - std::chrono::hours(24 * 365));
         const uint64_t old_bytes = folder_bytes(dr);
+        // copies for the refusal checks below: the originals are deleted at the open() below (D-060)
+        const fs::path copies = fs::temp_directory_path() / ("strata-sessiondir-retired-copies-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(copies);
+        for (const auto& n : old) fs::copy_file(dr / n, copies / n);
         // a file of neither identity, written elsewhere (an open() of its own would delete the two)
         const std::string foreign = "00000000000000ff.session";
         size_t b = 0;
         std::string err;
         check(session_file_write((dr / foreign).string(), conv(tokens(720000, 500), 42), {id.model, 0x99}, b, err), "retired: a foreign file");
 
-        std::vector<std::string> said;
-        std::mutex said_mu;
+        std::vector<std::string> events, logged;
+        std::mutex ev_mu;
         SessionDir::Options o = opts(dr, {id.model, id.config ^ 0xf00d, id.config});
         o.id_yarn = {id.model, o.id.config ^ yarn, id.config ^ yarn};
         o.append = append;
-        o.log = [&](const std::string& m) { std::lock_guard<std::mutex> lk(said_mu); said.push_back(m); };
-        auto lines = [&] {
-            std::lock_guard<std::mutex> lk(said_mu);
-            size_t n = 0;
-            for (const auto& m : said) n += m.find("left alone: 2 conversation file(s)") == 0;
-            return n;
+        o.log = [&](const std::string& m) { std::lock_guard<std::mutex> lk(ev_mu); logged.push_back(m); };
+        o.event = [&](const std::string& m) { std::lock_guard<std::mutex> lk(ev_mu); events.push_back(m); };
+        size_t retired_n = 0, drop_n = 0;
+        uint64_t retired_b = 0;
+        auto count_drops = [&] {   // (the folder's deleted-bytes counter: open()'s deletions of the old identity)
+            std::lock_guard<std::mutex> lk(ev_mu);
+            retired_n = 0; retired_b = 0; drop_n = 0;
+            for (const auto& m : events) {
+                if (m.find("sess_event=deleted ") != 0 || m.find("sess_why=retired") == std::string::npos) continue;
+                ++retired_n;
+                const size_t q = m.find("sess_bytes=");
+                retired_b += q == std::string::npos ? 0 : std::strtoull(m.c_str() + q + 11, nullptr, 10);
+            }
+            for (const auto& m : logged)
+                drop_n += m.find("(saved by an earlier build with wrong positions: it cannot be continued)") != std::string::npos;
         };
         auto same = old_ids; same.push_back(1);
         int64_t t = 0;
-        std::string first;
         {
-            o.max_bytes = old_bytes;   // (the retired two alone would fill it)
+            o.max_bytes = old_bytes;   // (the retired two alone would fill it: they are deleted, the folder starts empty)
             SessionDir sd(o);
             sd.open();
-            check(sd.files() == 0 && names() == old, "retired: kept, not indexed; the foreign file is deleted");
-            check(lines() == 1, "retired: one line for the lot");
-            check(!sd.fetch(same, {}, false, 0, t), "retired: not offered");
+            check(sd.files() == 0 && names().empty(), "retired: the old saves and the foreign file are gone at open");
+            count_drops();
+            check(retired_n == 2 && retired_b == old_bytes, "retired: the deleted-bytes counter counts the two saves");
+            check(drop_n == 2, "retired: one drop line per save");
+            check(!sd.fetch(same, {}, false, 0, t), "retired: nothing offered from the deleted saves");
             sd.write(std::make_shared<SavedConversation>(conv(old_ids, 43)));   // the same conversation, read again
             sd.flush();
-            check(sd.files() == 1 && names().size() == 3, "retired: a new save of the conversation lands beside them under the cap");
+            check(sd.files() == 1 && names().size() == 1, "retired: the new save lands in the emptied folder");
             const auto got = sd.fetch(same, {}, false, 0, t);
             check(got && got->live.ids == old_ids && t == (int64_t) old_ids.size() && got->live.gdn == bytes_of(513, 43),
                   "retired: the new save is the one restored");
         }
-        const uint64_t one = folder_bytes(dr) - old_bytes;
-        o.max_bytes = one + one / 2;   // room for one new save
-        o.max_files = 1;
+        // the cap counts the deleted saves' room as free: the disk's own room with the folder's bytes alone on top
+        // (the deleted saves hold nothing - a real disk's free count would carry their bytes back)
         {
-            SessionDir sd(o);
-            sd.open();
-            check(sd.files() == 1 && lines() == 2, "retired: a restart finds the new save and says the line again");
-            sd.write(std::make_shared<SavedConversation>(conv(tokens(730000, 2000), 44)));
-            sd.flush();
-            auto now = names();
-            check(sd.files() == 1 && now.size() == 3 && std::includes(now.begin(), now.end(), old.begin(), old.end()),
-                  "retired: over the caps the new saves rotate, the retired ones stay");
-        }
-        // the disk's free space is real: with none above the reserve nothing new is written, and still nothing retired goes
-        {
+            const uint64_t one = folder_bytes(dr);   // (the new save: the folder's only file now)
             SessionDir::Options full = o;
-            full.max_bytes = 0;
+            full.max_bytes = 0;   // (no fixed cap: the disk's own room)
             full.keep_free_bytes = 1ull << 30;
             full.disk_space = [](uint64_t& f, uint64_t& total) { f = 1ull << 30; total = 1ull << 40; return true; };
             SessionDir sd(full);
             sd.open();
-            const uint64_t cap = sd.cap_bytes();
-            check(cap == folder_bytes(dr) - old_bytes, "retired: the disk cap counts no room for deleting them");
+            check(sd.files() == 1 && sd.cap_bytes() == one, "retired: the cap counts the deleted saves' room as free");
         }
-        // a write aimed at one is refused, and the file stays as it was
+        // a direct read/write of such a file is still refused (belt and braces), on the copies made before the open()
         for (const auto& n : old) {
-            const std::string p = (dr / n).string();
+            const std::string p = (copies / n).string();
             const auto size = fs::file_size(p);
             const SessionFileIdentity& as = session_file_retired(p, o.id) ? o.id : o.id_yarn;
             SessionLogStats ls;
@@ -404,6 +409,7 @@ int main() {
             check(!session_file_read(p, as, x, b, err) && fs::file_size(p) == size, "retired: a direct read is refused, the file unchanged");
         }
         fs::remove_all(dr);
+        fs::remove_all(copies);
     }
     // a layer split: v2 files through the folder
     {

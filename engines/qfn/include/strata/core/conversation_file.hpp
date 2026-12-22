@@ -27,7 +27,8 @@ namespace strata::core {
 struct SessionFileIdentity {
     uint64_t model = 0, config = 0;
     // the config of files an earlier build wrote whose K/V must not be continued (0: none).  They never read as `config`
-    // (it differs), a write never replaces one (session_file_retired) and the session dir leaves them on disk.
+    // (it differs), a write never replaces one (session_file_retired) and the session dir deletes them at its first
+    // start (D-060: saves are a cache - a save this build cannot continue is deleted, never kept aside).
     uint64_t retired = 0;
 };
 

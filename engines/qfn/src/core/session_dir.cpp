@@ -213,7 +213,6 @@ void SessionDir::open() {
     std::error_code ec;
     fs::create_directories(o_.dir, ec);
     std::vector<std::pair<fs::file_time_type, Entry>> found;
-    uint64_t retired_bytes = 0;
     // a temporary file an interrupted write left (conversation_file.cpp / session_log.cpp: ".<name>.<hex>.tmp") is from
     // an earlier run - this engine has written nothing yet: it counted toward the cap and was never cleaned
     const fs::file_time_type started = fs::file_time_type::clock::now();
@@ -244,9 +243,13 @@ void SessionDir::open() {
         e.path = de.path().string();
         e.log = log;
         if (session_file_retired(e.path, o_.id) || session_file_retired(e.path, o_.id_yarn)) {
-            retired_bytes += disk_bytes_of(e.path);
+            // D-060: a save this build cannot continue is deleted, never kept aside - saves are a cache
+            say("drop " + e.path + " (saved by an earlier build with wrong positions: it cannot be continued)");
+            const uint64_t sz = disk_bytes_of(e.path);
+            std::error_code rc;
+            fs::remove(de.path(), rc);
             std::lock_guard<std::mutex> lk(mu_);
-            retired_.insert(de.path().filename().string());
+            note_locked("deleted", 0, rc ? 0 : sz, 0, "retired");
             continue;
         }
         std::string err;
@@ -276,10 +279,6 @@ void SessionDir::open() {
         f.second.seq = ++seq_;
         entries_.push_back(std::move(f.second));
     }
-    if (!retired_.empty())
-        say("left alone: " + std::to_string(retired_.size()) + " conversation file(s), " + std::to_string(retired_bytes >> 20) +
-            " MiB, saved by an earlier build with wrong token positions: not continued, not deleted, not counted "
-            "toward the cap; the folder is safe to clear by hand (its newer saves go too)");
     enforce_caps_locked();
     const Usage u = usage_locked();
     uint64_t total = 0;
@@ -1433,7 +1432,6 @@ SessionDir::Usage SessionDir::usage_locked() const {
         std::error_code fc;
         if (!de.is_regular_file(fc)) continue;
         const std::string name = de.path().filename().string();
-        if (retired_.count(name)) continue;
         const uint64_t n = disk_bytes_of(de.path().string());
         u.total += n;
         by_name[name] = n;
