@@ -89,23 +89,23 @@ size_t mm_row_bytes(MmWeight w, size_t in) {
 
 void mm_round_act(const float* x, float* y, size_t rows, size_t in, MmAct act, void* stream) {
     const size_t n = rows * in;
+    if (n == 0) return;
     if (act == MmAct::None) {
-        if (x != y && n > 0)
-            mm_round_el_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0,
-                                 (cudaStream_t) stream>>>(x, y, n, 0);
-        return;
-    }
-    if (act == MmAct::BF16) {
-        if (n == 0) return;
+        if (x == y) return;
+        mm_round_el_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
+            x, y, n, 0);
+    } else if (act == MmAct::BF16) {
         mm_round_el_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
             x, y, n, 1);
-        return;
+    } else {
+        if (in % 32 != 0) return;   // the contract: Q8_0 needs whole blocks per row
+        const size_t nblocks = n / 32, warps = kThreads / 32;
+        mm_round_q8_kernel<<<(unsigned) ((nblocks + warps - 1) / warps), kThreads, 0, (cudaStream_t) stream>>>(
+            x, y, nblocks);
     }
-    if (in % 32 != 0) return;   // the contract: Q8_0 needs whole blocks per row
-    if (n == 0) return;
-    const size_t nblocks = n / 32, warps = kThreads / 32;
-    mm_round_q8_kernel<<<(unsigned) ((nblocks + warps - 1) / warps), kThreads, 0, (cudaStream_t) stream>>>(
-        x, y, nblocks);
+    // a null stream is the tree's synchronous convention (the caller reads y next)
+    check("mm_round_act");
+    sync("mm_round_act", stream);
 }
 
 void mm(const void* W, MmWeight w, const float* x, float* y, size_t rows, size_t out_dim, size_t in_dim,
