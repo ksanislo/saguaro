@@ -65,7 +65,10 @@ public:
     // The once-per-episode still-short warning (optional; the engine's hook prefixes WARNING).  The
     // book warns at the first failed attempt and stays quiet until a slot is placed again - the
     // load's WARNING lines already said the shortfall, this says the retry is running (the 47
-    // minutes of silence are the incident, not the fix).
+    // minutes of silence are the incident, not the fix).  The text names no cause on purpose: a
+    // failed attempt is either the memory not being there or the gate saying a read is beside the
+    // slots (generate.cpp's regrow_ok), and the book cannot tell them apart from the hook's -1 -
+    // the re-review's nit: "while the memory is held" misnamed the gate-blocked case.
     std::function<void(const std::string&)> warn;
 
     // The periodic fallback's pace while short (the plan: "every 10 s while short").
@@ -112,7 +115,7 @@ public:
                     char buf[192];
                     std::snprintf(buf, sizeof buf,
                                   "--batch: still short: %d of %d slot%s placed; retrying every %.0f s "
-                                  "while the memory is held (warn and go on: D-041)",
+                                  "until it fits (warn and go on: D-041)",
                                   placed_, wanted_, placed_ == 1 ? "" : "s", retry_s);
                     warn(buf);
                 }
