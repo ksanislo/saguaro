@@ -21,6 +21,7 @@
 #include "platform/mac_facts.hpp"   // MU-5: the arena-budget rule, moved here from engine/arena_budget.h (runtime/mem/platform/)
 #include "ctx_check.h"   // metal-ctx-check-1311: the load-time context check's pure arithmetic
 #include "stream.h"
+#include "qsa_tail.hpp"
 #include "kv_grow.hpp"   // PERF-9 on the Mac: the K/V growth on the mem thread, its pure half
 #include "saguaro/mem/mem_worker.hpp"   // (the mem thread: MemWorker)
 #include "../../tests/coop_probe.h"
@@ -32,6 +33,7 @@
 #include "saguaro/mem/reconcile.hpp"   // MU-1 (the P3 exit): the footprint reconcile the engine reports
 #include "strata/core/session.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "platform/mac/mac_memory.hpp"   // MU-5: the macOS samplers' one copy (the window's copies deleted)
@@ -89,7 +91,9 @@ struct MoeArgs {
     uint32_t gu_row, d_row, n_embd, n_ff, n_tok, topk, n_expert, gx_gu, gx_dn, pad;
 };
 struct GdnArgs { uint32_t h_k, h_v, channels, commit; float eps; uint32_t plane; };
-struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; uint32_t row0; };   // (row0: qsa_merge's first row)
+// row0: qsa_merge's first row; mrope0: the cell of the M-RoPE table's first row; hold: qsa_prep keeps the rows' raw
+// indexer keys beside the tail until the verdict (tail_commit)
+struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; uint32_t row0, mrope0, hold; };
 struct GlueArgs { uint32_t n, n_tok, n_embd, topk; };
 struct ArgArgs { uint32_t n_vocab, parts; };
 // the routed gate/up's i-quant grids from constant memory (QUANT_CTAB, function constant 23 of quant.metal): bitwise
@@ -508,6 +512,7 @@ private:
     std::vector<float> ple_hist_;    // NG_HIST x hc_dim normalized rows, row-fastest
     bool ple_on_ = false;
     int last_T_ = 0;
+    int64_t last_pos0_ = 0;   // (the window's first cell: commit's tail_commit)
     int head_rows_ = 0;              // the rows of lm_ the last window's head wrote (logits_row)
     double last_gpu_ms_ = 0;
     int last_n_disp_ = 0;
@@ -598,10 +603,31 @@ private:
                           : (const uint16_t*) ((const uint8_t*) W_.ptr + T("blk.1.ple_conv1d.weight").offset);
     }
     bool mrope_on() const { return g_mrope_host != nullptr; }
-    void mrope_sync(int64_t c0, int64_t n) {
-        if (!mrope_on()) return;
-        const int64_t a = std::max<int64_t>(0, c0 & ~(int64_t) 3), b = std::min<int64_t>(max_cells_, c0 + n);
-        if (b > a) std::memcpy(mrope_.as<int32_t>() + a * 3, g_mrope_host + a * 3, (size_t) (b - a) * 12);
+    // the rows of cells c0 .. c0 + n - 1 and of c0's block start (a pooled key turns at its block's first cell).  bix: the
+    // batch slot whose conversation they are (its own positions, SlotRope); -1: the table the server fills per request
+    void mrope_fill(int32_t* dst, int64_t c0, int64_t n, int bix) const {
+        const int64_t a = c0 & ~(int64_t) 3, b = std::min<int64_t>(max_cells_, c0 + n);
+        if (bix < 0 || !strata::kernels::slot_rope_enabled()) {
+            if (b > a) std::memcpy(dst, g_mrope_host + a * 3, (size_t) (b - a) * 12);
+            return;
+        }
+        const auto rr = strata::kernels::slot_rope_get(bix);
+        for (int64_t c = a; c < b; ++c, dst += 3) {
+            if (rr) rr->at(c, dst);
+            else dst[0] = dst[1] = dst[2] = (int32_t) c;
+        }
+    }
+    void mrope_sync(int64_t c0, int64_t n, int bix = -1) {
+        if (mrope_on()) mrope_fill(mrope_.as<int32_t>() + (c0 & ~(int64_t) 3) * 3, c0, n, bix);
+    }
+    // a batch window's rows: two slots may hold the same cells at different positions, so each group has its own
+    // stretch (at its row0), whose first row is the group's block start (QsaArgs.mrope0)
+    mtl::Buffer mropeb_;
+    static constexpr size_t kMropebRow = 12 * (MAXT + 3);
+    int bix_of(const Slot* x) const {
+        for (size_t i = 0; i < bslot_.size(); ++i)
+            if (bslot_[i] == x) return (int) i;
+        return -1;
     }
     mtl::Constants qsa_c() const { return mrope_on() ? mtl::Constants().b(24, true) : mtl::Constants(); }
     std::string qsa_k() const { return mrope_on() ? "qsa_prep#mrope" : "qsa_prep"; }
@@ -725,7 +751,7 @@ Window::Slot* Window::slot_alloc(strata::core::SessionState* ss) {
             x->vq.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256, saguaro::mem::Owner::kv));
             x->ksc.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4, saguaro::mem::Owner::kv));
             x->vsc.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4, saguaro::mem::Owner::kv));
-            x->tail.push_back(A(4 * 4 * 128, saguaro::mem::Owner::kv));
+            x->tail.push_back(A(tail_bytes(MAXT), saguaro::mem::Owner::kv));
             x->dead.push_back(A(4 * 128, saguaro::mem::Owner::kv));
             x->pooled.push_back(cx_->alloc_lazy(4 * (size_t) MB * 128, saguaro::mem::Owner::kv));   // (kv_resize keeps these four at the capacity)
         }
@@ -822,6 +848,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     zL_ = A(4 * (size_t) NGDN * MAXT * ZV); ydump_ = A(4 * MAXT * ZV);
     keyn_ = A(4 * MAXT * HCD); qn_ = A(4 * MAXT * HCD); gated_ = A(4 * MAXT * HCD); normW_ = A(4 * MAXT * HCD);
     mrope_ = cx_->alloc_lazy(12 * (size_t) (MAXC + 16));
+    mropeb_ = A(kMropebRow * MAXT);
     auto act = [&](int n) { Act a; a.n = n; a.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16)); return a; };
     XA_ = act(N); XF_ = act(N); XY_ = act(ZV); XQ_ = act(QW); XH_ = act(NFF); XE_ = act(N);
     {   // Gyro (native_experts.txt v5 + hadamard.txt): the rotation's signs and the rotated gate/up input
@@ -1131,7 +1158,8 @@ void Window::layer_g(std::vector<mtl::Dispatch>& ds, int l, int ntok, const std:
             if (rec_) rec_->push_back({(int) ds.size() - 1, kind});
             if (recg_) recg_->push_back((int) k);
         };
-        QsaArgs a{(uint32_t) pos0, 0, (uint32_t) G.s->cap, (uint32_t) gn, eps_, 0};
+        const bool own = G.bix >= 0;   // (a batch window's group: its own positions)
+        QsaArgs a{(uint32_t) pos0, 0, (uint32_t) G.s->cap, (uint32_t) gn, eps_, 0, own ? (uint32_t) pos0 & ~3u : 0u, gn > 1 ? 1u : 0u};
         mtl::Dispatch d;
         d.p = P(lqsa_, "qsa_prep", qsa_c(), qsa_k());
         d.args = {mtl::Arg::B(qfull_, r * QG * 4), mtl::Arg::B(kcur_, r * 512 * 4), mtl::Arg::B(vcur_, r * 512 * 4),
@@ -1141,7 +1169,7 @@ void Window::layer_g(std::vector<mtl::Dispatch>& ds, int l, int ntok, const std:
                   mtl::Arg::B(cs_), mtl::Arg::B(qcur_, r * QW * 4), mtl::Arg::B(qidx_, r * 512 * 4), mtl::Arg::B(G.s->kq[(size_t) qi]),
                   mtl::Arg::B(G.s->vq[(size_t) qi]), mtl::Arg::B(G.s->ksc[(size_t) qi]), mtl::Arg::B(G.s->vsc[(size_t) qi]),
                   mtl::Arg::B(G.s->tail[(size_t) qi]), mtl::Arg::B(G.s->dead[(size_t) qi]), mtl::Arg::B(G.s->pooled[(size_t) qi]),
-                  mtl::Arg::V(a), mtl::Arg::B(mrope_)};
+                  mtl::Arg::V(a), own ? mtl::Arg::B(mropeb_, r * kMropebRow) : mtl::Arg::B(mrope_)};
         d.grid[0] = qprep();
         d.grid[1] = gn;
         d.tg[0] = 256;
@@ -1516,7 +1544,8 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         Cached& c = hit->second;
         for (const auto& [i, kind] : c.qsa) {
             mtl::Dispatch& d = c.ds[(size_t) i];
-            QsaArgs a{(uint32_t) pos0, 0, (uint32_t) s_->cap, (uint32_t) (kind == 1 ? MAXT : Tn), eps_};
+            QsaArgs a{(uint32_t) pos0, 0, (uint32_t) s_->cap, (uint32_t) (kind == 1 ? MAXT : Tn), eps_, 0, 0,
+                      Tn > 1 ? 1u : 0u};
             // the QsaArgs: the dispatch's last inline argument (qsa_prep has the M-RoPE table bound after it)
             mtl::Arg* qa = nullptr;
             for (auto& g : d.args)
@@ -1806,6 +1835,7 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
     last_head_ = head;
     for (int t = 0; t < Tn; ++t) out[t] = head ? tokout_.as<int32_t>()[t] : -1;
     last_T_ = Tn;
+    last_pos0_ = pos0;
     head_rows_ = head ? Tn : 0;
     for (int t = 0; t < Tn; ++t) last_tokens_[t] = tokens[t];
     static const bool trace = std::getenv("SAGUARO_METAL_TRACE") != nullptr;
@@ -1880,7 +1910,7 @@ void Window::reset() {
     }
     zero(s_->pleHist, 4 * 9 * HCD);
     for (size_t j = 0; j < s_->tail.size(); ++j) {
-        zero(s_->tail[j], 4 * 4 * 128);
+        zero(s_->tail[j], tail_bytes(MAXT));
         zero(s_->dead[j], 4 * 128);
     }
     {   // the draft layer's indexer tail and dead keys: this slot's own set (mtp_load gave every slot one)
@@ -2017,6 +2047,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         kv_fit(g.pos0 + g.n + 1);
         s_ = was;
         flush_fold(g.s);
+        if (mrope_on()) mrope_fill(mropeb_.as<int32_t>() + (size_t) g.row0 * kMropebRow / 4, g.pos0, g.n, g.bix);
     }
     const double t0 = now_ms();
     const ModelTensor& te = T("token_embd.weight");
@@ -2069,7 +2100,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
             const Grp& g = gs[(size_t) cw->qsa_grp[q]];
             mtl::Dispatch& d = cw->ds[(size_t) i];
             QsaArgs a{(uint32_t) g.pos0, 0, (uint32_t) g.s->cap, (uint32_t) (kind == 1 ? MAXT : g.n), eps_,
-                      kind == 1 ? (uint32_t) g.row0 : 0u};
+                      kind == 1 ? (uint32_t) g.row0 : 0u, (uint32_t) g.pos0 & ~3u, g.n > 1 ? 1u : 0u};
             mtl::Arg* qa = nullptr;
             for (auto& x : d.args)
                 if (!x.bytes.empty()) qa = &x;
@@ -2151,6 +2182,7 @@ bool Window::commit_rows(const int* keep, std::string& err) {
             g.s->pend_fold = n;
             g.s->fold_row0 = g.row0;
             g.s->pend_fold_hp = g.s->hp;
+            for (mtl::Buffer& b : g.s->tail) tail_commit(b.as<float>(), g.pos0, n);
         }
     }
     last_groups_.clear();
@@ -2162,8 +2194,9 @@ bool Window::commit(int n_keep, std::string& err) {
     using namespace strata::kernels;
     if (last_T_ > 1) {
         // the GDN layers: the kept prefix folded into the state (gdn_step over n_keep tokens from the window's own
-        // inputs, with commit; bitwise the window's trajectory).  K/V and indexer cells past the prefix are rewritten
-        // when those positions run again, before anything reads them.
+        // inputs, with commit; bitwise the window's trajectory).  K/V and pooled cells past the prefix are rewritten
+        // when those positions run again, before anything reads them; the kept rows' raw keys enter the indexer tail here.
+        for (mtl::Buffer& b : s_->tail) tail_commit(b.as<float>(), last_pos0_, n_keep);
         static const bool lazy = !(std::getenv("SAGUARO_METAL_LAZY_FOLD") && std::string(std::getenv("SAGUARO_METAL_LAZY_FOLD")) == "0");
         int nf = n_keep;
         if (partial_) {
@@ -2814,7 +2847,7 @@ bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* 
     const size_t r0 = (size_t) row0 * HC * N * 4;
     kv_job_wrote(s_, p);
     kv_fit(std::min<int64_t>(max_cells_, p + a + max_steps + 2));
-    mrope_sync(p, a + max_steps + 1);
+    mrope_sync(p, a + max_steps + 1, bix_of(s_));
     int n = 0;
     int32_t tok = tokens[a];
     if (chain_ && max_steps > 0) {
@@ -4490,6 +4523,24 @@ void mrope_table_set(const int32_t* device_table) {
         device_table ? (const int32_t*) strata::gpu::host_view(device_table) : nullptr;
 }
 const int32_t* mrope_table() { return strata::metal_engine::g_mrope_dev; }
+// --vision with --batch: each slot's own positions (native_rope.cu's, for the Metal window and its slot drafters)
+namespace {
+std::mutex slot_rope_mu;
+std::vector<std::shared_ptr<const SlotRope>> slot_ropes;
+std::atomic<bool> slot_rope_on{false};
+}  // namespace
+void slot_rope_enable(bool on) { slot_rope_on.store(on, std::memory_order_relaxed); }
+bool slot_rope_enabled() { return slot_rope_on.load(std::memory_order_relaxed); }
+void slot_rope_set(int slot, std::shared_ptr<const SlotRope> r) {
+    if (slot < 0) return;
+    std::lock_guard<std::mutex> lk(slot_rope_mu);
+    if ((size_t) slot >= slot_ropes.size()) slot_ropes.resize((size_t) slot + 1);
+    slot_ropes[(size_t) slot] = std::move(r);
+}
+std::shared_ptr<const SlotRope> slot_rope_get(int slot) {
+    std::lock_guard<std::mutex> lk(slot_rope_mu);
+    return slot >= 0 && (size_t) slot < slot_ropes.size() ? slot_ropes[(size_t) slot] : nullptr;
+}
 }  // namespace strata::kernels
 namespace strata::metal_engine {
 

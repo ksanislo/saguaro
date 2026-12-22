@@ -63,10 +63,6 @@ void rope_table_set(const float*, const float*, int, const RopeScaling&, int) {}
 void rope_table_force(bool) {}
 MropeScope::MropeScope(const int32_t*) {}
 MropeScope::~MropeScope() {}
-void slot_rope_enable(bool) {}
-bool slot_rope_enabled() { return false; }
-void slot_rope_set(int, std::shared_ptr<const SlotRope>) {}
-std::shared_ptr<const SlotRope> slot_rope_get(int) { return nullptr; }
 
 // ---- SAGUARO_YARN_ELASTIC's re-rotation: CUDA / HIP only
 void build_rope_table_range(int, const RopeScaling&, int, int, float*, float*) { missing("strata::kernels::build_rope_table_range"); }

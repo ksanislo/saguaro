@@ -6,6 +6,7 @@
 //   qsa_parity --bench [P]  GPU time of the window's kernels at context P, 1 and 3 tokens
 #include "mtl_rt.h"
 #include "ref_quant.h"
+#include "../src/engine/qsa_tail.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -17,7 +18,7 @@
 
 namespace {
 constexpr int QH = 24, QKV = 2, QD = 256, IH = 4, ID = 128, BUDGET = 2051, CH = 64, NCH = (BUDGET + CH - 1) / CH;
-struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; };
+struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; uint32_t row0 = 0, mrope0 = 0, hold = 0; };
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 struct Err {
     double se = 0, sr = 0;
@@ -47,13 +48,13 @@ int main(int argc, char** argv) {
                   pmerge = cx.pipeline(lib, v2 ? "qsa_merge2" : "qsa_merge");
     const int MB = MAXC / 4 + 2;
     // per-cell inputs for every cell (context + window)
-    const int NC = P + MAXT;
+    const int NC = P + 4 * MAXT;
     mtl::Buffer qfull = cx.alloc(4 * (size_t)NC * QH * 2 * QD), kc = cx.alloc(4 * (size_t)NC * QKV * QD),
                 vc = cx.alloc(4 * (size_t)NC * QKV * QD), iq = cx.alloc(4 * (size_t)NC * IH * ID),
                 ik = cx.alloc(4 * (size_t)NC * ID), qn = cx.alloc(4 * QD), kn = cx.alloc(4 * QD), iqn = cx.alloc(4 * ID),
                 ikn = cx.alloc(4 * ID), cs = cx.alloc(8 * (size_t)(MAXC + 16) * 32), qcur = cx.alloc(4 * MAXT * QH * QD),
                 qidx = cx.alloc(4 * MAXT * IH * ID), kq = cx.alloc((size_t)MAXC * QKV * QD), vq = cx.alloc((size_t)MAXC * QKV * QD),
-                ksc = cx.alloc(2 * (size_t)MAXC * QKV * 4), vsc = cx.alloc(2 * (size_t)MAXC * QKV * 4), tail = cx.alloc(4 * 4 * ID),
+                ksc = cx.alloc(2 * (size_t)MAXC * QKV * 4), vsc = cx.alloc(2 * (size_t)MAXC * QKV * 4), tail = cx.alloc(strata::metal_engine::tail_bytes(MAXT)),
                 dead = cx.alloc(4 * ID), pooled = cx.alloc(4 * (size_t)MB * ID), scores = cx.alloc(4 * (size_t)MAXT * MB),
                 ids = cx.alloc(4 * MAXT * BUDGET), part = cx.alloc(4 * (size_t)MAXT * 2 * NCH * QH * (QD + 2)),
                 xp = cx.alloc(4 * (4 * MAXT * QH * QD + MAXT * QH * QD / 16));
@@ -83,8 +84,11 @@ int main(int argc, char** argv) {
             cs.as<float>()[(p * 32 + i) * 2] = (float)std::cos(th);
             cs.as<float>()[(p * 32 + i) * 2 + 1] = (float)std::sin(th);
         }
-    auto prep = [&](uint32_t pos0, int nt) {
+    // own: the M-RoPE rows bound from the window's block start on, as a batch window binds its group's
+    auto prep = [&](uint32_t pos0, int nt, bool hold = false, bool own = false) {
         QsaArgs a{pos0, pos_base, (uint32_t)MAXC, (uint32_t)nt, 1e-6f};
+        a.hold = hold ? 1 : 0;
+        a.mrope0 = own ? pos0 & ~3u : 0;
         mtl::Dispatch d;
         d.p = &pprep;
         d.args = {mtl::Arg::B(qfull, 4 * (size_t)pos0 * QH * 2 * QD), mtl::Arg::B(kc, 4 * (size_t)pos0 * QKV * QD),
@@ -92,7 +96,7 @@ int main(int argc, char** argv) {
                   mtl::Arg::B(ik, 4 * (size_t)pos0 * ID), mtl::Arg::B(qn), mtl::Arg::B(kn), mtl::Arg::B(iqn),
                   mtl::Arg::B(ikn), mtl::Arg::B(cs), mtl::Arg::B(qcur), mtl::Arg::B(qidx), mtl::Arg::B(kq),
                   mtl::Arg::B(vq), mtl::Arg::B(ksc), mtl::Arg::B(vsc), mtl::Arg::B(tail), mtl::Arg::B(dead),
-                  mtl::Arg::B(pooled), mtl::Arg::V(a), mtl::Arg::B(mtab)};
+                  mtl::Arg::B(pooled), mtl::Arg::V(a), mtl::Arg::B(mtab, (size_t)a.mrope0 * 12)};
         d.grid[0] = 33;
         d.grid[1] = nt;
         d.tg[0] = 256;
@@ -159,12 +163,55 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    // ---- the verify window against one-token calls, bit for bit: every width, from every place in a block, with a
+    // rejected suffix (other keys) run again one token at a time - the rows, the K/V cells, the pooled keys, the tail
+    bool wok = true;
+    {
+        auto copy = [](const mtl::Buffer& b) { return std::vector<uint8_t>((uint8_t*)b.ptr, (uint8_t*)b.ptr + b.bytes); };
+        auto put = [](mtl::Buffer& b, const std::vector<uint8_t>& v) { std::memcpy(b.ptr, v.data(), v.size()); };
+        std::vector<mtl::Buffer*> st = {&kq, &vq, &ksc, &vsc, &tail, &dead, &pooled};
+        std::vector<std::vector<uint8_t>> s0;
+        for (auto* b : st) s0.push_back(copy(*b));
+        const std::vector<uint8_t> ik0 = copy(ik);
+        const size_t qb = 4 * (size_t)QH * QD, ib = 4 * (size_t)IH * ID;
+        for (int at = 0; at < 4; ++at)
+            for (int nt = 2; nt <= MAXT; ++nt)
+                for (int keep = 1; keep <= nt; ++keep) {
+                    const int pw = P + at, end = pw + nt + 4;
+                    auto start = [&] {
+                        for (size_t i = 0; i < st.size(); ++i) put(*st[i], s0[i]);
+                        for (int p = P; p < pw; ++p) cx.run({prep(p, 1)});
+                    };
+                    start();
+                    std::vector<uint8_t> q1, i1;
+                    for (int p = pw; p < end; ++p) {
+                        cx.run({prep(p, 1)});
+                        q1.insert(q1.end(), (uint8_t*)qcur.ptr, (uint8_t*)qcur.ptr + qb);
+                        i1.insert(i1.end(), (uint8_t*)qidx.ptr, (uint8_t*)qidx.ptr + ib);
+                    }
+                    std::vector<std::vector<uint8_t>> want;
+                    for (auto* b : st) want.push_back(copy(*b));
+                    start();
+                    for (int i = (pw + keep) * ID; i < (pw + nt) * ID; ++i) ik.as<float>()[i] += 1.0f;
+                    cx.run({prep(pw, nt, true, true)});
+                    put(ik, ik0);
+                    bool ok = !std::memcmp(qcur.ptr, q1.data(), qb * nt) && !std::memcmp(qidx.ptr, i1.data(), ib * nt);
+                    strata::metal_engine::tail_commit(tail.as<float>(), pw, keep);
+                    for (int p = pw + keep; p < end; ++p) cx.run({prep(p, 1)});
+                    for (size_t i = 0; i < st.size(); ++i)
+                        ok = ok && !std::memcmp(st[i]->ptr, want[i].data(), st[i] == &tail ? 4 * 4 * ID : want[i].size());
+                    if (!ok && wok) std::printf("window: cell %d, %d rows, %d kept: not the one-token calls' bits\n", pw, nt, keep);
+                    wok = wok && ok;
+                }
+        std::printf("window of 2-8 rows, any accepted prefix = one-token calls bitwise  %s\n", wok ? "PASS" : "FAIL");
+        for (size_t i = 0; i < st.size(); ++i) put(*st[i], s0[i]);
+    }
     const int NT = 3;
     std::vector<mtl::Dispatch> ds;
     window(P, NT, ds);
     // stage by stage, re-reading GPU state in between
     cx.run({ds[0]});
-    int fails = 0;
+    int fails = wok ? 0 : 1;
     // ---- prep: qcur, qidx, the window cells' KV codes and the pooled keys vs CPU
     {
         Err eq, ei, ekv, ep;
