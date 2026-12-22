@@ -159,8 +159,12 @@ class ModelHostEngine:
 
     def _start(self):
         log = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
-        self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-                                     env=self.env, bufsize=0)
+        try:
+            self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                                         env=self.env, bufsize=0)
+        finally:
+            if log is not subprocess.DEVNULL:
+                log.close()                            # (the child holds its own copy)
         self.client = EngineClient(self.proc, mode="frame")
         try:
             self.hello = self.client.handshake({})
