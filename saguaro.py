@@ -13673,10 +13673,12 @@ def set_up_qwen4_mac(a, prev: dict, pc: dict) -> Path | None:
     # growing K/V: every step must keep them (UD-Q4_K_XL drafting with two layers' experts on the CPU wrote 44.9 tok/s for 48.0).
     # D-056: on the Mac MTP drafting is OFF by default until a determinism fix lands - --drafting on is the explicit ask
     # that turns it back on (the old rule - the catalog's flag, every expert on the GPU - only decides whether it can run at all)
+    asked_on = getattr(a, "drafting", None) == "on" or (not getattr(a, "drafting", None) and
+                                                         getattr(a, "no_speed_calibration", False))
     if getattr(a, "drafting", None) == "measure":
         warn("--drafting measure: the Mac does not measure MTP drafting - it stays off until a determinism fix lands "
              "(--drafting on drafts)")
-    draft = getattr(a, "drafting", None) == "on" and bool(e.get("drafting")) and f["where"] == "vram" and \
+    draft = asked_on and bool(e.get("drafting")) and f["where"] == "vram" and \
         f.get("full_spill_gib", 0.0) == 0 and not qwen4_mtp_separate(m, q)
     # the engine streams the experts that do not fit (or a shard 1 bigger than one Metal buffer) from the SSD
     arena = qwen4_compiled_metal_arena_gib(ws[0], ram, pics) if stream else None
@@ -13705,7 +13707,7 @@ def set_up_qwen4_mac(a, prev: dict, pc: dict) -> Path | None:
     elif budget is not None:
         budget = None   # (all of it: a dedicated box, nothing to write)
     if stream:   # (streamed, the MTP block's experts stay in memory: M2 Max UD-IQ3_XXS 4 GB arena 31.7 tok/s drafted, 16.9 not)
-        draft = getattr(a, "drafting", None) == "on" and bool(e.get("drafting")) and not qwen4_mtp_separate(m, q)
+        draft = asked_on and bool(e.get("drafting")) and not qwen4_mtp_separate(m, q)
     models = models_folder(a, inst)
     d = qwen4_dir(a, models, m, q)
     ok(f"model folder: {d}")

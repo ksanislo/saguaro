@@ -1501,6 +1501,12 @@ class Metal(unittest.TestCase):
         self.assertNotIn("--mtp", cfg["args"])
         self.assertIn("--drafting measure: the Mac does not measure MTP drafting", out)
 
+    def test_compiled_path_no_speed_calibration_drafts_as_drafting_on(self):
+        """--no-speed-calibration is "the same as --drafting on" (its help) on a Mac too."""
+        with tempfile.TemporaryDirectory() as t:
+            cfg, _, s1, _ = self.compiled_cfg(Path(t), "ud-iq3_xxs", 262144, no_speed_calibration=True)
+        self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(s1))
+
     def test_compiled_path_drafting_on(self):
         """--drafting on is the explicit ask that turns MTP drafting back on (D-056): the compiled Mac config writes
         --mtp <shard 1> - resident (UD-IQ3_XXS) and streamed (UD-Q4_K_XL, the MTP block's experts staying in memory) -
