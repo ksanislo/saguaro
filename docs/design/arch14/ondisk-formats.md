@@ -187,7 +187,7 @@ What drops a file, and what already migrates it:
 
 | file:line | invalidation / migration | engines | suggested 1.4 handling |
 |---|---|---|---|
-| conversation_file.hpp:74; conversation_file.cpp:960 | QFN sessions bind the **engine version** in the config digest: every engine bump drops every session, by design | qfn | Keep the behaviour; declare it in the handshake so the server can say "sessions reset" instead of letting files vanish |
+| conversation_file.hpp:74; conversation_file.cpp:960 | QFN sessions bind the **engine version** in the config digest, so an engine bump changes identity | qfn | An engine bump no longer drops the sessions: foreign-saves-keep (1.4) moves them to `foreign/<identity>/` and restores them when the identity returns (docs/USING.md "Saved conversations") |
 | session_log.cpp:441 | session log v3: a wrong version number is refused on read | qfn | The only numeric version check in the repo's state files - keep |
 | generate.cpp:1466; ds4_model.cu:12568; mm3_model.cu:5008; hy4_model.cu:12143 | the line engines' identity strings carry fmt/kv8/geo/mtp/rows/layers: a geometry or flag change invalidates | glm, ds4, mm3, hy4 | Six hand-rolled schemes -> one declared identity schema in 1.4 |
 | hy4_conv.hpp:27-31 | HY4 conv1 (1.2.6) is **not read** - dropped, not migrated | hy4 | Precedent: session state may be dropped across a major; packs and user data may not |
