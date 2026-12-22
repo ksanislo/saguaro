@@ -367,7 +367,8 @@ bool HostLoop::decode_all() {
     std::vector<int> nd((size_t) R, 0), want((size_t) R, 0);
     std::vector<int32_t> dtok((size_t) R * (size_t) std::max(1, cfg_.max_draft), 0);
     // the step's width fits every row's room to the context (one W for all rows): near one row's end the step
-    // drafts less, and that row ends with "length" (emit), never an error
+    // drafts less, and that row ends with "length" (emit), never an error. KNOWN COST: one row near its end
+    // trims (or turns off) drafting for EVERY row of that step; a per-row width is the follow-up if it matters
     const int64_t max_cells = store_.config().max_cells;
     int64_t room = max_cells;
     for (Row* r : live) room = std::min(room, max_cells - (int64_t) r->rec->fed.size());
@@ -505,6 +506,8 @@ void HostLoop::end_lost(const std::string& msg) {
     quit();
 }
 
+// KNOWN COST: the save is synchronous on the sched thread - a request that arrives during a large one waits for
+// it. QFN writes in the background; a session writer thread (over parked bytes) is the follow-up.
 double HostLoop::save_idle() {
     if (store_.config().dir.empty() || cfg_.save_delay_s < 0) return -1;
     const auto now = Clock::now();
