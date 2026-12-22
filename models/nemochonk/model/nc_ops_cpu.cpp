@@ -67,6 +67,14 @@ void matmul(const Mat& m, const float* x, float* y, int64_t rows) {
 }
 
 
+namespace {
+dev::Buf multi_stage[16];
+}
+
+void release_scratch() {
+    for (dev::Buf& b : multi_stage) b = dev::Buf();
+}
+
 void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
     if (rows <= 0) return;
     
@@ -76,7 +84,7 @@ void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
             matmul(m, x, outs[i].y, rows);
             continue;
         }
-        static dev::Buf tb[16];   // a grow-only staging a card (the calls on one card are ordered)
+        dev::Buf* tb = multi_stage;   // a grow-only staging a card (the calls on one card are ordered)
         dev::Buf& t = tb[std::max(0, std::min(15, dev::current_device()))];
         if (t.size() < (size_t) rows * (size_t) m.out * 4) t = dev::Buf((size_t) rows * (size_t) m.out * 4);
         matmul(m, x, t.as<float>(), rows);
@@ -174,6 +182,7 @@ void moe_run(MoeLayer& L, const float* x, const float* routed, size_t T, float* 
 size_t moe_device_bytes(const MoeLayer&) { return 0; }
 
 const moe::Layer& moe_layer(const MoeLayer& L) { return L.L; }
+bool moe_routes_on_card() { return false; }
 bool moe_experts_on_card_ok(uint32_t, uint32_t) { return true; }
 
 // moe_forward's lines, split at the experts (the same operations in the same order: the bits are its bits)

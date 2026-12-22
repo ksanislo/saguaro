@@ -34,6 +34,8 @@ struct MatOut {
     int64_t ldy = 0;
 };
 void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows);
+// frees the ops' grow-only staging on every card (the model's destructor: nothing of it outlives the model)
+void release_scratch();
 // the pair split's gather: segment i's T rows of `rows_i` floats, packed one segment after another in `stage`, into
 // y_i + t * ldy_i (up to 8 segments)
 struct ScatterSeg {
@@ -114,5 +116,7 @@ void moe_experts_ep(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const u
                     int far_dev, const uint8_t* const* far_up, const uint8_t* const* far_down);
 // the backend's card computes these expert types (the CPU build: all; a card build: not F32 / BF16)
 bool moe_experts_on_card_ok(uint32_t t_up, uint32_t t_down);
+// moe_front with no host copies keeps the picks for moe_experts (the card build; the CPU core needs them on host)
+bool moe_routes_on_card();
 
 }  // namespace nemochonk::model::ops

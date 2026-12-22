@@ -149,7 +149,10 @@ NcModel::NcModel(sm::ModelConfig cfg, NcOptions opt, const NcPlacement* placemen
         have_place_ = true;
     }
 }
-NcModel::~NcModel() = default;
+NcModel::~NcModel() {   // the grow-only staging the ops and the pair split keep a card (cudaFree waits)
+    NcSplit::release();
+    ops::release_scratch();
+}
 
 float* NcModel::f(int slot, size_t n) { return static_cast<float*>(raw(slot, n * sizeof(float))); }
 // The planned carve (nc_scratch.hpp): a slot past its plan is a shape the bind did not plan - refused by name,
@@ -375,9 +378,10 @@ sm::Status NcModel::bind(const BindInput& in) {
         auto split = [&](const std::vector<std::string>& names, int stage, int fs) -> std::unique_ptr<NcSplit> {
             std::vector<ops::Mat> own, far;
             int64_t in = 0;
+            for (const std::string& n : names)   // the grouped GEMV's type (others: the stage's card alone)
+                if (info(n).type != moe::kTypeQ8_0) return nullptr;
             for (const std::string& n : names) {
                 const maya::TensorInfo& t = info(n);
-                if (t.type != moe::kTypeQ8_0) throw std::runtime_error(n + ": the pair split takes Q8_0 rows");
                 in = (int64_t) t.shape.at(0);
                 const int64_t out = numel(t) / in, cut = out / 2;
                 own.push_back(mat_rows(n, 0, cut, stage));
@@ -481,6 +485,8 @@ sm::Status NcModel::bind(const BindInput& in) {
             }
             B.attn_norm = vec(p + "attn_norm.weight");
             const int fs = b.mtp ? -1 : far_stage(up_stage);
+            // a weight split between the pair (sp set: the Mat keeps the shape, no rows) or whole on the stage's card
+            auto mat_or = [&](const std::string& n, bool sp) { return sp ? shape_only(n) : mat(n); };
             if (fs >= 0) {
                 if (b.mixer == 'g')
                     B.sp_in = split({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight", p + "ssm_beta.weight",
@@ -491,28 +497,24 @@ sm::Status NcModel::bind(const BindInput& in) {
                                      p + "indexer.attn_k.weight", p + "indexer.proj.weight"},
                                     up_stage, fs);
                 B.sp_o = split({p + "attn_output.weight"}, up_stage, fs);
-                B.q = shape_only(p + "attn_q.weight");
-                B.kk = shape_only(p + "attn_k.weight");
-                B.v = shape_only(p + "attn_v.weight");
-                B.o = shape_only(p + "attn_output.weight");
-            } else {
-                B.q = mat(p + "attn_q.weight");
-                B.kk = mat(p + "attn_k.weight");
-                B.v = mat(p + "attn_v.weight");
-                B.o = mat(p + "attn_output.weight");
             }
+            const bool si = B.sp_in != nullptr;
+            B.q = mat_or(p + "attn_q.weight", si);
+            B.kk = mat_or(p + "attn_k.weight", si);
+            B.v = mat_or(p + "attn_v.weight", si);
+            B.o = mat_or(p + "attn_output.weight", B.sp_o != nullptr);
             if (b.mixer == 'g') {
-                B.gate = fs >= 0 ? shape_only(p + "attn_gate.weight") : mat(p + "attn_gate.weight");
-                B.alpha = fs >= 0 ? shape_only(p + "ssm_alpha.weight") : mat(p + "ssm_alpha.weight");
-                B.beta = fs >= 0 ? shape_only(p + "ssm_beta.weight") : mat(p + "ssm_beta.weight");
+                B.gate = mat_or(p + "attn_gate.weight", si);
+                B.alpha = mat_or(p + "ssm_alpha.weight", si);
+                B.beta = mat_or(p + "ssm_beta.weight", si);
                 B.conv_w = vec(p + "ssm_conv1d.weight");
                 B.ssm_a = vec(p + "ssm_a.weight");
                 B.dt_bias = vec(p + "ssm_dt.bias");
                 B.ssm_norm = vec(p + "ssm_norm.weight");
             } else {
                 B.iq = mat(p + "indexer.attn_q_b.weight");
-                B.ik = fs >= 0 ? shape_only(p + "indexer.attn_k.weight") : mat(p + "indexer.attn_k.weight");
-                B.iw = fs >= 0 ? shape_only(p + "indexer.proj.weight") : mat(p + "indexer.proj.weight");
+                B.ik = mat_or(p + "indexer.attn_k.weight", si);
+                B.iw = mat_or(p + "indexer.proj.weight", si);
                 B.qn_w = vec(p + "indexer.q_norm.weight");
                 B.qn_b = vec(p + "indexer.q_norm.bias");
                 B.kn_w = vec(p + "indexer.k_norm.weight");
@@ -529,12 +531,9 @@ sm::Status NcModel::bind(const BindInput& in) {
                 if (fs >= 0) {
                     B.sp_up = split({p + "ffn_up.weight"}, up_stage, fs);
                     B.sp_down = split({p + "ffn_down.weight"}, up_stage, fs);
-                    B.up = shape_only(p + "ffn_up.weight");
-                    B.down = shape_only(p + "ffn_down.weight");
-                } else {
-                    B.up = mat(p + "ffn_up.weight");
-                    B.down = mat(p + "ffn_down.weight");
                 }
+                B.up = mat_or(p + "ffn_up.weight", B.sp_up != nullptr);
+                B.down = mat_or(p + "ffn_down.weight", B.sp_down != nullptr);
                 continue;
             }
             if (!b.mtp) B.moe_read = vec(p + "hc_moe_read.weight");
@@ -1134,7 +1133,7 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     j.stream_tab = nullptr;
     j.on_card = false;
     // QFN's step: routing on the card, no host round trip, when every expert of the layer is in VRAM (any T)
-    if (dev::on_device() && !tap_ && experts_->layer(B.expert_li).cache &&
+    if (dev::on_device() && ops::moe_routes_on_card() && !tap_ && experts_->layer(B.expert_li).cache &&
         experts_->layer_resident(B.expert_li)) {
         ops::moe_front(*B.moe, sh, (size_t) T, nullptr, nullptr);
         j.on_card = true;

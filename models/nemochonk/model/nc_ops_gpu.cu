@@ -112,6 +112,16 @@ void matmul(const Mat& m, const float* x, float* y, int64_t rows) {
 }
 
 
+namespace {
+dev::Buf multi_stage[16];
+}
+
+namespace { struct EpFar; void ep_release(); }
+void release_scratch() {
+    for (dev::Buf& b : multi_stage) b = dev::Buf();
+    ep_release();
+}
+
 void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
     if (rows <= 0) return;
     bool same = n <= k::kMmSegMax;
@@ -128,7 +138,7 @@ void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
             matmul(m, x, outs[i].y, rows);
             continue;
         }
-        static dev::Buf tb[16];   // a grow-only staging a card (the calls on one card are ordered)
+        dev::Buf* tb = multi_stage;   // a grow-only staging a card (the calls on one card are ordered)
         dev::Buf& t = tb[std::max(0, std::min(15, dev::current_device()))];
         if (t.size() < (size_t) rows * (size_t) m.out * 4) t = dev::Buf((size_t) rows * (size_t) m.out * 4);
         matmul(m, x, t.as<float>(), rows);
@@ -313,6 +323,7 @@ void moe_run(MoeLayer& L, const float* x, const float* routed, size_t T, float* 
 size_t moe_device_bytes(const MoeLayer& L) { return L.P.total; }
 
 const moe::Layer& moe_layer(const MoeLayer& L) { return L.L; }
+bool moe_routes_on_card() { return true; }
 bool moe_experts_on_card_ok(uint32_t t_up, uint32_t t_down) { return moe::moe_gpu_expert_types(t_up, t_down); }
 
 void moe_front(MoeLayer& L, const float* routed, size_t T, int32_t* ids_h, float* latent_h) {
@@ -346,8 +357,19 @@ struct EpFar {   // a far card's work buffers (shared by every EP layer it helps
     void* ev_a = nullptr;
     void* ev_b = nullptr;
 };
+EpFar ep_far_[16][16];
+void ep_release() {
+    for (auto& row : ep_far_)
+        for (EpFar& F : row) {
+            moe::moe_buffers_free(F.B, nullptr);
+            F.stage = dev::Buf();
+            dev::event_free(F.ev_a);
+            dev::event_free(F.ev_b);
+            F = EpFar{};
+        }
+}
 EpFar& ep_far(int own, int far, const moe::Plan& P) {
-    static EpFar f[16][16];
+    auto& f = ep_far_;
     if (own < 0 || own >= 16 || far < 0 || far >= 16) throw std::runtime_error("nemochonk model: EP card past 16");
     EpFar& F = f[own][far];
     auto grow = [](float*& p, size_t& have, size_t want) {

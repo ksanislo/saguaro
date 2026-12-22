@@ -86,11 +86,19 @@ public:
     }
     static constexpr int64_t kDirectRows = 8;   // k::mm_q8_multi's rows
 
+    static void release() {
+        for (auto& r : pools())
+            for (dev::Buf& b : r) b = dev::Buf();
+    }
+
 private:
-    static float* pool(int devi, int role, size_t bytes) {
+    static dev::Buf (&pools())[16][4] {
         static dev::Buf b[16][4];
+        return b;
+    }
+    static float* pool(int devi, int role, size_t bytes) {
         if (devi < 0 || devi >= 16) throw std::runtime_error("nemochonk split: card index past the pools");
-        dev::Buf& p = b[devi][role];
+        dev::Buf& p = pools()[devi][role];
         if (p.size() < bytes) {
             dev::OnDevice on(devi);
             p = dev::Buf(bytes);
