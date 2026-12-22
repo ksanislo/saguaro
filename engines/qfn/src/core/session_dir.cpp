@@ -365,7 +365,7 @@ void SessionDir::open() {
     }
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     if (kept_aside) {
-        const char* what = what_model && what_config ? "model and config fingerprints changed"
+        const char* what = what_model && what_config ? "model and/or config fingerprints changed"
                          : what_config ? "config fingerprint changed"
                                        : "model fingerprint changed";
         say(std::to_string(kept_aside) + " saved conversation" + (kept_aside == 1 ? "" : "s") +
@@ -1695,13 +1695,18 @@ void SessionDir::cap_foreign_locked() {
     // (the events carry the why the server's event text already knows - "foreign"; the engine's own lines above
     //  say which cap removed them)
     if (gone_age) {
+        const auto age_h = o_.foreign_max_age.count();
+        const std::string age_s = (age_h >= 24 && age_h % 24 == 0) ? std::to_string(age_h / 24) + " days"
+                                                                   : std::to_string(age_h) + " hours";
         say(std::to_string(gone_age) + " kept-aside saved conversation" + (gone_age == 1 ? "" : "s") + " removed (older than " +
-            std::to_string(o_.foreign_max_age.count() / 24) + " days)");
+            age_s + ")");
         note_locked("deleted", 0, gone_age_bytes, 0, "foreign");
     }
     if (gone_size) {
         const std::string cap_s = cap >= (1ull << 30) ? std::to_string(cap >> 30) + " GiB"
-                                                        : std::to_string(cap >> 20) + " MiB";
+                                                        : cap >= (1ull << 20) ? std::to_string(cap >> 20) + " MiB"
+                                                        : cap >= (1ull << 10) ? std::to_string(cap >> 10) + " KiB"
+                                                        : std::to_string(cap) + " bytes";
         say(std::to_string(gone_size) + " kept-aside saved conversation" + (gone_size == 1 ? "" : "s") + " removed (over the "
             "kept-aside cap of " + cap_s + ")");
         note_locked("deleted", 0, gone_size_bytes, 0, "foreign");
