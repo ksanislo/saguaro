@@ -282,6 +282,13 @@ KEY_PINS = {
         "vision": K("vision"),
         "vision_off": K("vision"),
     },
+    "serve/model_host.py": {                  # (the model host's driver: the descriptor its command line is built
+        "devices": X(DESC),                   #  from - the generic host's settings move into settings.toml with
+        "engine": X(DESC),                    #  the host's P6 entry, a follow-up)
+        "exe": X(VISION_EXE),
+        "family": X(IDENTITY),
+        "pack": X(DESC),
+    },
     "serve/qfn_engine.py": {
         "arch": X(DESC),
         "args": X(ENGINE_ARGS),
