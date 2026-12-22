@@ -1,10 +1,14 @@
 """tools/test_check_win_macros.py - the Windows-macro guard (tools/check_win_macros.py, GitHub #31) must fail on a
 reintroduced SDK macro word used as an identifier, leave prose and longer names alone, and hold the NOMINMAX rule;
-and the tree itself must be clean.  Mini repos in a temporary folder; no compiler, no GPU.
+win-far-small-14's review N2 (winsock2.h / ole2.h pull windows.h in; the qualified `::min(` / `::max(` the
+numeric_limits<T>::max() form is) and N4 (the lines the Windows build never compiles - `#undef`, `#if 0`,
+`#ifndef _WIN32`, the Metal guards, the Metal tree - are no offenders) must hold too; and the tree itself must be
+clean.  Mini repos in a temporary folder under the ignored scratch/; no compiler, no GPU.
 
     python -m unittest tools.test_check_win_macros
 """
 import io
+import shutil
 import sys
 import tempfile
 import unittest
@@ -20,8 +24,11 @@ GLOBAL = "if(WIN32)\n  add_compile_definitions(NOMINMAX)\nendif()\n"
 
 class WinMacros(unittest.TestCase):
     def repo(self, files, top_cmake=GLOBAL, qfn_cmake=GLOBAL):
-        d = Path(tempfile.mkdtemp(prefix="win-macros-"))
-        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        # temp trees stay under the worktree's git-ignored scratch/ (the house rule), never the system temp
+        scratch = REPO / "scratch"
+        scratch.mkdir(exist_ok=True)
+        d = Path(tempfile.mkdtemp(prefix="win-macros-", dir=str(scratch)))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         (d / "engines/qfn").mkdir(parents=True)
         (d / "CMakeLists.txt").write_text(top_cmake)
         (d / "engines/qfn/CMakeLists.txt").write_text(qfn_cmake)
@@ -88,11 +95,101 @@ class WinMacros(unittest.TestCase):
         self.assertIn("#ifndef NOMINMAX", got[0][2])
 
     def test_the_forms_that_survive_min_max(self):
-        root = self.repo({"src/z.cpp": "#include <windows.h>\nint a = (std::min)(1, 2);\nint b = std::max<int>(1, 2);\n"},
+        root = self.repo({"src/z.cpp": "#include <windows.h>\nint a = (std::min)(1, 2);\nint b = std::max<int>(1, 2);\n"
+                                       "int c = (std::numeric_limits<int>::max)();\n"},
                          top_cmake="")
         self.assertEqual([w for _, _, w in self.offenders(root)],
                          ["<windows.h> without NOMINMAX: its CMake project does not set it for every target, so this "
                           "file must define it before the include"])
+
+    def test_winsock2_and_ole2_pull_windows_h_in(self):
+        # N2: the two headers that include <windows.h> themselves reach the rule the same way - the include is
+        # the offender (naming the header), and the bare / qualified min-max calls with it
+        for hdr in ("winsock2", "ole2"):
+            root = self.repo({"src/w.cpp": f"#include <{hdr}.h>\n"
+                                           "int a = std::min(1, 2);\n"
+                                           "int m = std::numeric_limits<int>::max();\n"}, top_cmake="")
+            got = self.offenders(root)
+            self.assertEqual([(p, line) for p, line, _ in got],
+                             [("src/w.cpp", 1), ("src/w.cpp", 2), ("src/w.cpp", 3)], got)
+            self.assertIn(f"<{hdr}.h> pulls <windows.h> in", got[0][2])
+            self.assertIn("std::min(", got[1][2])
+            self.assertIn("::max(", got[2][2])
+            # the file's own NOMINMAX before the include: the reach is covered, the calls are not offenders
+            root = self.repo({"src/w.cpp": f"#ifndef NOMINMAX\n#define NOMINMAX\n#endif\n#include <{hdr}.h>\n"
+                                           "int a = std::min(1, 2);\n"}, top_cmake="")
+            self.assertEqual(self.offenders(root), [])
+
+    def test_the_qualified_min_max_is_caught(self):
+        # N2: any qualified `::min(` / `::max(` - the numeric_limits<T>::max() form and a namespace's own - in a
+        # TU that gets windows.h without NOMINMAX; with the project's NOMINMAX the rule stays dormant
+        root = self.repo({"src/q.cpp": "#include <windows.h>\n"
+                                       "int a = std::numeric_limits<int>::max();\n"
+                                       "int b = my::min(1, 2);\n"}, top_cmake="")
+        got = self.offenders(root)
+        self.assertEqual([(p, line) for p, line, _ in got],
+                         [("src/q.cpp", 1), ("src/q.cpp", 2), ("src/q.cpp", 3)], got)
+        self.assertIn("bare `::max(`", got[1][2])
+        self.assertIn("bare `my::min(`", got[2][2])
+        self.assertEqual(self.offenders(self.repo({"src/q.cpp": "#include <windows.h>\n"
+                                       "int a = std::numeric_limits<int>::max();\n"})), [])
+
+    def test_undef_lines_are_the_macros_removal_not_a_use(self):
+        # N4: `#undef small` takes the macro away - the word after it is no identifier use; a real use still fails
+        root = self.repo({"src/u.cpp": "#undef small\n#undef far\nint small = 1;\n"})
+        got = self.offenders(root)
+        self.assertEqual([(p, line) for p, line, _ in got], [("src/u.cpp", 3)], got)
+
+    def test_if0_blocks_are_dead_code(self):
+        # N4: the dead branch of `#if 0` compiles nowhere - its words and its windows.h are no offenders
+        root = self.repo({"src/d.cpp": "#if 0\n"
+                                       "int small = 1;\n"
+                                       "#include <windows.h>\n"
+                                       "int a = std::min(1, 2);\n"
+                                       "#endif\n"
+                                       "int near = 2;\n"}, top_cmake="")
+        got = self.offenders(root)
+        self.assertEqual([(p, line) for p, line, _ in got], [("src/d.cpp", 6)], got)
+
+    def test_notwin32_blocks_are_not_windows_code(self):
+        # N4: `#ifndef _WIN32` holds the non-Windows branch; its `#else` is the Windows one and is scanned;
+        # `#if !defined(_WIN32)` is the same block; nesting is tracked per `#endif`
+        root = self.repo({"src/n.cpp": "#ifndef _WIN32\n"
+                                       "int small = 1;\n"
+                                       "#ifdef FOO\n"
+                                       "int far = 2;\n"
+                                       "#endif\n"
+                                       "#else\n"
+                                       "int near = 3;\n"
+                                       "#endif\n"
+                                       "int pascal = 4;\n"})
+        got = self.offenders(root)
+        self.assertEqual([(p, line) for p, line, _ in got],
+                         [("src/n.cpp", 7), ("src/n.cpp", 9)], got)
+        root = self.repo({"src/n2.cpp": "#if !defined(_WIN32)\nint small = 1;\n#endif\n"})
+        self.assertEqual(self.offenders(root), [])
+
+    def test_metal_guard_blocks_are_not_windows_code(self):
+        # N4: the Windows build never defines SAGUARO_GPU_METAL - the Metal-only branch is no offender, its
+        # `#else` is; a file wholly under the guard (step_metal.hpp's shape) is blanked whole
+        root = self.repo({"src/m.cpp": "#if defined(SAGUARO_GPU_METAL)\n"
+                                       "int small = 1;\n"
+                                       "#else\n"
+                                       "int near = 2;\n"
+                                       "#endif\n"
+                                       "#ifdef SAGUARO_GPU_METAL\n"
+                                       "int far = 3;\n"
+                                       "#endif\n"})
+        got = self.offenders(root)
+        self.assertEqual([(p, line) for p, line, _ in got], [("src/m.cpp", 4)], got)
+        root = self.repo({"src/m2.cpp": "#if defined(SAGUARO_GPU_METAL)\nint small = 1;\n#endif\n"})
+        self.assertEqual(self.offenders(root), [])
+
+    def test_the_metal_tree_is_not_scanned(self):
+        # N4: engines/qfn/metal/ is the Mac build's own - never in the Windows scan set - and .mm is no EXT
+        root = self.repo({"engines/qfn/metal/src/x.cpp": "int small = 0;\n",
+                          "engines/qfn/src/y.mm": "int far = 0;\n"})
+        self.assertEqual(self.offenders(root), [])
 
     def test_main_exit_code(self):
         bad = self.repo({"src/a.hpp": "struct S { int near; };\n"})
