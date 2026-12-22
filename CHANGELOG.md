@@ -93,13 +93,14 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   The prompt pass now captures them again after the copy moves. If the copy cannot be grown it skips drafting for
   those cells instead of failing the request. The drafter's prompt pass on CUDA also uses the YaRN position offset
   past 262K, so drafts accept as often as below it.
-- **Mac: MTP drafting is off by default until a determinism fix lands.** Qwen4's Mac setup no longer writes `--mtp`
-  (the model file's MTP block, one draft a step) unless `--drafting on` asks for it; the setup line and the Models
-  page's Drafting row say so. A config an earlier setup wrote keeps its `--mtp` until the setup runs again. CUDA,
-  HIP and the PC configs draft as before. One cause is already fixed: the Metal drafter wrote its K/V cells for the
-  prompt and a round's catch-up rows while its K and V projections were still running (Qwen4-35B-A3B's NextN block
-  only), so the drafts, the window shapes and with them the greedy answer changed from one fresh start to the next;
-  the cells are now written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not affected.
+- **Mac: MTP drafting is off by default until its determinism is verified.** Qwen4's Mac setup no longer writes
+  `--mtp` (the model file's MTP block, one draft a step) unless `--drafting on` asks for it (`--drafting measure` says
+  it stays off); the setup line and the Models page's Drafting row say so. A config an earlier setup wrote keeps its
+  `--mtp` until the setup runs again. CUDA, HIP and the PC configs draft as before. One cause is fixed in this
+  release, the default stays off until the rest is checked: the Metal drafter wrote its K/V cells for the prompt and a
+  round's catch-up rows while its K and V projections were still running (Qwen4-35B-A3B's NextN block only), so the
+  drafts, the window shapes and with them the greedy answer changed from one fresh start to the next; the cells are
+  now written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not affected.
 - **Holding your GPUs for other work.** `./saguaro.sh --hold-cards "<reason>" [--cards 0,1] [--for 2h | --until
   HH:MM] [--who NAME]` (`--hold-status`, `--release-cards`) keeps Saguaro off the cards: while the hold lasts every
   start that would use a held card refuses before it touches a GPU - one line on stderr, exit 75 - so behind
@@ -622,24 +623,6 @@ on every host, not release candidates.
   it; either `=0` keeps its own launch, the same output. Default on for a Pascal card. Measured by the contributor
   on 2 x P40 with every expert in VRAM: +1.7 % - our single-P40 box cannot resolve that either, so the number is
   the contributor's.
-
-### Saguaro 1.4 beta (unreleased)
-
-- **Removed: thirteen setting names, each behaviour pinned to what the code already did by default** (the
-  p6-names classification's delete classes, reviewed in ref/DELETIONS-FOR-KEN.md). The four whose values did
-  something: `SAGUARO_GLM_KDA_GRAPH` - GLM-5.3-Flash's decode graphs are pinned to the compiled default, on in
-  NVIDIA builds unless `SAGUARO_GLM_DEFER_CPU` is set, off in AMD/HIP builds (the live GLM profile's `=0` is
-  not read any more, so its graphs turn ON: measured flat on T4, 14.8-16.5 tok/s both arms, the same logits bit
-  for bit - the exact card check against the live `=0` before release is owed to the release manager); `SAGUARO_GLM_CPU_PIN` -
-  the CPU lane's pinning is the auto behaviour only, on Linux hosts with two NUMA nodes or more and left to the
-  OS elsewhere, the fewer-than-4-free-cores guard stays; `SAGUARO_GLM_MULTI_BOUNDARY` - the multi-conversation
-  tier-boundary cadence is pinned to 32; `SAGUARO_SM75_Q8G_ROWS` - the Turing Q8G kernel's rows per warp are
-  pinned to 2 (the tests' and benchmarks' force path stays). The nine read nowhere
-  (`SAGUARO_ALLOWED_HOSTS`, `SAGUARO_DROP_CACHE_ON_EXIT`, `SAGUARO_KEEP_EMPTY_TURNS`, `SAGUARO_NO_PRESET`,
-  `SAGUARO_OFFLINE`, `SAGUARO_OWNER_ATTEST_KEY`, `SAGUARO_REPLICA_START`, `SAGUARO_REPLY_REUSE`,
-  `SAGUARO_TELEMETRY_KEY`) lost their doc rows; the start's cache hint no longer tells you to set
-  `SAGUARO_DROP_CACHE_ON_EXIT`. A config or a shell still carrying any deleted name gets one start line naming
-  it ("... is no longer read: ...") instead of the setting going silently nowhere.
 
 ### Saguaro 1.3.10 (2026-12-16)
 
