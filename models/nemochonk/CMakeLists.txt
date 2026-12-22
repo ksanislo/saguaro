@@ -102,6 +102,10 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     set_source_files_properties(model/nc_ops_gpu.cu PROPERTIES LANGUAGE HIP)
     target_link_libraries(nemochonk_model PRIVATE maya_hip_runtime)
   endif()
+  if(TARGET maya_mmq AND MAYA_ENABLE_CUDA)   # QFN's prompt MMQ (llama.cpp mmq.cuh, int8 tensor cores) for the Q8_0 rows
+    target_link_libraries(nemochonk_model PRIVATE maya_mmq)
+    target_compile_definitions(nemochonk_model PRIVATE NEMOCHONK_MMQ=1)
+  endif()
 endif()
 
 # the Model alone on one conversation - the owed card checks' entry (G1 / G2's logits / the 32K smoke)
