@@ -58,15 +58,33 @@ struct Rec : sched::Events {
     void failed(int slot, const std::string& m) override { s[slot].error = m; }
 };
 
+// The seat's memory with switches: `short_` refuses every allocation (a transient shortage), `bad_copies` fails
+// that many of the next copies.
+struct Gate final : mem::PartMemory {
+    std::unique_ptr<mem::PartMemory> m;
+    bool short_ = false;
+    int bad_copies = 0;
+    explicit Gate(std::unique_ptr<mem::PartMemory> x) : m(std::move(x)) {}
+    void* alloc(int dev, size_t bytes) override { return short_ ? nullptr : m->alloc(dev, bytes); }
+    void release(void* p, int dev) override { m->release(p, dev); }
+    bool copy(void* d, int dd, const void* s, int sd, size_t n) override {
+        if (bad_copies > 0) return --bad_copies, false;
+        return m->copy(d, dd, s, sd, n);
+    }
+    bool device_backed() const override { return m->device_backed(); }
+    void mem_info(int dev, size_t* f, size_t* t) override { m->mem_info(dev, f, t); }
+    const char* name() const override { return m->name(); }
+};
+
 struct Rig {
-    std::unique_ptr<mem::PartMemory> mem;
+    std::unique_ptr<Gate> mem;
     sm::ModelSpec spec;
     std::unique_ptr<sm::Model> model;
     std::unique_ptr<conv::Store> store;
     Rec ev;
     std::unique_ptr<sched::HostLoop> loop;
     Rig(bool device, int rows, int draft, int resident = 4, int keep = 64, std::string dir = "", int chunk = 7) {
-        mem = device ? mem::make_device_part_memory() : mem::make_host_part_memory();
+        mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         spec = toy::describe(cfg);
         model = toy::make(cfg);
@@ -223,6 +241,28 @@ void cases(bool device) {
         CHECK(r.ev.s[0].reused == (int64_t) next.size() - 4 - 1);
         CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 10));
         CHECK(r.store->stats().loads == 1);
+        std::filesystem::remove_all(dir);
+    }
+    {   // F3: the reply-start checkpoint survives a restart (an edited reply after it reuses the checkpoint)
+        const std::string dir = (std::filesystem::temp_directory_path() /
+                                 ("host_loop_test-ck-" + std::to_string(::getpid()) + (device ? "-d" : "-h"))).string();
+        std::filesystem::remove_all(dir);
+        std::vector<int32_t> reply;
+        {
+            Rig r(device, 1, 0, 4, 4, dir);
+            r.submit(0, p1, 8);
+            r.run();
+            reply = r.ev.s[0].toks;
+            r.store->save_all();
+        }
+        Rig r(device, 1, 0, 4, 4, dir);
+        reply[1] = (reply[1] + 3) % toy::kVocab;
+        const auto t2 = cat(cat(p1, reply), prompt_of(11, 3));
+        r.submit(0, t2, 6);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].reused == (int64_t) p1.size());
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(t2, 6));
         std::filesystem::remove_all(dir);
     }
     {   // sampled, seeded: repeats; stop ends the reply; a bad prompt fails alone

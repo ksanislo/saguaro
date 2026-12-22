@@ -301,6 +301,8 @@ bool Store::make_resident(Record& r, std::string& err) {
             return false;
         }
         ++stats_.loads;
+        r.ckpt_tokens = std::move(tmp.ckpt_tokens);   // the file's checkpoint comes back with it
+        r.ckpt_fixed = std::move(tmp.ckpt_fixed);
         std::error_code ec;
         fs::remove(r.file, ec);   // the conversation lives in memory again; the exit save writes it anew
         r.file.clear();
