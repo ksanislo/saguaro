@@ -112,6 +112,13 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   meets the build's `-DNOMINMAX` as a redefinition). Nothing else changes: no behaviour, no setting. One log line
   reads differently: Inkling's Pascal kernel launch error now says `ik2::k::pascal60::<kernel>: launch failed`
   (was `ik2::k::pascal::`) - adjust a grep or alert that keys on the old text.
+- **P40 (Pascal): saguaro-qfn reads its prompts and decodes about 5 % faster again (issue #30; from beta.2).** Since
+  beta.2 the Qwen engine joins the top build as a subdirectory and so inherited the top's Pascal `-Xptxas -dlcm=ca`
+  flag - the L1 caching of global loads #212 measured for the Maya engines' decode GEMVs; 1.3.x built the engine as
+  an ExternalProject and never got it. On two P40s the flag alone cost QFN ~5 %, decode and prompt reads alike, the
+  answers the same. The flag is now a per-target option of the Maya engines' targets and of nothing else; a
+  build-tree check (`tools/check_qfn_dlcm.py`, run by the CI build matrix after each leg's configure) holds a Pascal
+  configure to it. An sm_75-and-newer configure carried no flag before and carries none now.
 
 **Upgrading from 1.3.x** - the full list, with every old name and its new one, is
 [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md):
