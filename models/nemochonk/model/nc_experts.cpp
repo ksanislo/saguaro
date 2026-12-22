@@ -149,6 +149,7 @@ void NcExperts::put(int li, int e, int s) {
     P.owner[(size_t) s] = {li, e};
     slot_of_[(size_t) li][(size_t) e] = s;
     dirty_[(size_t) li] = 1;
+    ++st_.uploads;
 }
 
 void NcExperts::evict(int li, int e) {
@@ -392,7 +393,11 @@ size_t NcExperts::ram_bytes() const {
 size_t NcExperts::give_vram(int dev, size_t want) {
     std::lock_guard<std::mutex> g(mu_);
     size_t got = 0;
-    if (want) ep_off(dev);   // (an EP pool short of a chunk: the far card's misses would never run - H1)
+    bool any = false;   // (only a give-way that takes a chunk turns EP off: got 0 records none, so no take_back)
+    for (const auto& P : pools_)
+        if (P->dev == dev)
+            for (const auto& c : P->chunks) any |= c.get() != nullptr;
+    if (want && any) ep_off(dev);   // (an EP pool short of a chunk: the far card's misses would never run - H1)
     for (auto& P : pools_) {
         if (P->dev != dev) continue;
         while (got < want && !P->chunks.empty()) {
@@ -521,8 +526,7 @@ void NcExperts::ep_off(int dev) {
         if (li < far_.size()) far_[li].assign(far_[li].size(), 0);
         dirty_[li] = 1;
     }
-    for (auto& P : pools_)
-        if (in(P->dev)) fill_free(*P);
+    // no uploads here (a conversation's allocation is waiting): the lane serves the misses, quiet()'s refill fills
 }
 
 bool NcExperts::ep_on(int dev) {

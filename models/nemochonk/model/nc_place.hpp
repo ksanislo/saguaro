@@ -61,6 +61,10 @@ struct NcBlockCost {
     // the pair split (nc_model.cpp bind's split groups, all Q8_0: the input projections, attn_output, the dense
     // FFN): the rows past each weight's out/2 live on the pair partner; the widest group's input / far / own rows
     uint64_t split_far = 0;
+    // the split's two uploads' rounding over the whole one's: own_slack on the block's stage (upload_slack(own) -
+    // upload_slack(whole), may be < 0), far_slack on the partner (upload_slack(far))
+    int64_t split_own_slack = 0;
+    uint64_t split_far_slack = 0;
     int64_t sp_in = 0, sp_far_rows = 0, sp_own_rows = 0;
 };
 
@@ -184,19 +188,24 @@ inline NcCosts price(const loader::Loaded& L, const loader::MtpLoaded* M = nullp
         if (bc.mtp) continue;
         const std::string pf = "blk." + std::to_string(bc.block) + ".";
         auto group = [&](std::initializer_list<const char*> names) {
-            int64_t in = 0, fr = 0, orr = 0;
-            uint64_t far_b = 0;
+            int64_t in = 0, fr = 0, orr = 0, own_sl = 0;
+            uint64_t far_b = 0, far_sl = 0;
             for (const char* n : names) {
                 const auto it = L.tensors.find(pf + n);
                 if (it == L.tensors.end() || it->second->type != moe::kTypeQ8_0 || it->second->shape.empty()) return;
                 const maya::TensorInfo& t = *it->second;
                 in = (int64_t) t.shape[0];
                 const int64_t out = in ? (int64_t) (t.elements() / (uint64_t) in) : 0, cut = out / 2;
-                far_b += moe::row_bytes(t.type, (size_t) in) * (uint64_t) (out - cut);
+                const uint64_t rb = moe::row_bytes(t.type, (size_t) in), whole = rb * (uint64_t) out;
+                far_b += rb * (uint64_t) (out - cut);
+                own_sl += (int64_t) upload_slack(rb * (uint64_t) cut) - (int64_t) upload_slack(whole);
+                far_sl += upload_slack(rb * (uint64_t) (out - cut));
                 fr += out - cut;
                 orr += cut;
             }
             bc.split_far += far_b;
+            bc.split_own_slack += own_sl;
+            bc.split_far_slack += far_sl;
             bc.sp_in = std::max(bc.sp_in, in);
             bc.sp_far_rows = std::max(bc.sp_far_rows, fr);
             bc.sp_own_rows = std::max(bc.sp_own_rows, orr);
@@ -571,8 +580,8 @@ inline NcStageNeed stage_need(const NcPlacement& p, const NcCosts& c, int s) {
         for (const NcBlockCost& b : c.blocks) {
             if (b.mtp) continue;
             const int sb = p.stage_of_block(b.block);
-            if (sb == s) n.dense -= b.split_far;
-            else if (sb == fs) n.dense += b.split_far;
+            if (sb == s) n.dense -= b.split_far, n.slack = (uint64_t) ((int64_t) n.slack + b.split_own_slack);
+            else if (sb == fs) n.dense += b.split_far, n.slack += b.split_far_slack;
         }
     return n;
 }

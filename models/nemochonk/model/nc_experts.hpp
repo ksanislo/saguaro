@@ -39,6 +39,7 @@ struct ResidencyOpts {
 
 struct ExpertStats {
     uint64_t vram_hits = 0, lane_ram = 0, lane_file = 0, refills = 0, evictions = 0, gave_vram = 0, gave_ram = 0, took_vram = 0;
+    uint64_t uploads = 0;   // experts copied into a slot (put)
 };
 
 class NcExperts {
