@@ -543,7 +543,7 @@ class Family(unittest.TestCase):
         self.assertNotIn("nemochonk", Q.MODEL_DEFAULTS)   # (the server's host start keeps NemoChonk's defaults empty)
 
     def test_host_family_to_defaults_row(self):
-        # (review F5) one explicit map: glimmer -> its row, nemochonk -> "mistral5" (no row yet: none), any other
+        # (review F5) one explicit map: glimmer -> its row, nemochonk -> "mistral5" (none without that row), any other
         # family -> none - never another family's row by fallback (family_of's "glm")
         host = {"engine": "model-host", "exe": "/saguaro/bin/saguaro-model", "pack": "/models/x.gguf"}
         self.assertEqual(server.host_sampling_defaults({**host, "family": "glimmer"}),
@@ -558,6 +558,15 @@ class Family(unittest.TestCase):
         with mock.patch.dict(server.maya_quants.MODEL_DEFAULTS, {"mistral5": ({"temperature": 0.15}, "high")}):
             self.assertEqual(server.host_sampling_defaults({**host, "family": "nemochonk"}), {"temperature": 0.15})
         self.assertEqual(server.host_sampling_defaults({"exe": "/x/saguaro-qfn", "family": "glimmer"}), {})
+
+    def test_nemochonk_host_gets_the_mistral5_row(self):
+        # int-nc-14's MODEL_DEFAULTS row "mistral5" is what a NemoChonk model-host config starts with (the real row)
+        host = {"engine": "model-host", "exe": "/saguaro/bin/saguaro-model", "pack": "/models/x.gguf",
+                "family": "nemochonk"}
+        self.assertIn("mistral5", server.maya_quants.MODEL_DEFAULTS)
+        self.assertEqual(server.host_sampling_defaults(host),
+                         {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
+        self.assertEqual(server.host_sampling_defaults(host), dict(server.maya_quants.MODEL_DEFAULTS["mistral5"][0]))
 
 
 if __name__ == "__main__":
