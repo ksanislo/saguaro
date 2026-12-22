@@ -233,11 +233,17 @@ done
 wait "$LOW_PID" || fail "the low request failed (see $DIR/resp_L.json): prompt too long for this config?"
 grep -qE 'finish' "$DIR/resp_L.json" 2>/dev/null || fail "the low request did not answer"
 [ "$(count "$MARK_L" 'prompt read paused')" -eq "$CUT_N" ] || fail "not exactly $CUT_N pause lines"
-mapfile -t REUSED < <(serve_lines "$MARK_L" \
+# (bash 3.2 - the Mac's /bin/bash - has no mapfile/readarray: the lines go into the array by index,
+#  as layer_pause.sh does)
+REUSED=()
+_n=0
+while IFS= read -r _line || [ -n "$_line" ]; do REUSED[$_n]="$_line"; _n=$((_n + 1)); done < <(serve_lines "$MARK_L" \
     | grep -oE "prompt read continued: [0-9,]+ of [0-9,]+ tokens reused" \
     | sed -E 's/^prompt read continued: ([0-9,]+) of .*$/\1/' | tr -d ',')
 [ "${#REUSED[@]}" -eq "$CUT_N" ] || fail "continue lines without figures: ${REUSED[*]:-none}"
-mapfile -t PAUSED_AT < <(serve_lines "$MARK_L" \
+PAUSED_AT=()
+_n=0
+while IFS= read -r _line || [ -n "$_line" ]; do PAUSED_AT[$_n]="$_line"; _n=$((_n + 1)); done < <(serve_lines "$MARK_L" \
     | grep -oE "prompt read paused at [0-9,]+ of" \
     | sed -E 's/^prompt read paused at ([0-9,]+) of$/\1/' | tr -d ',')
 [ "${#PAUSED_AT[@]}" -eq "$CUT_N" ] || fail "pause lines without positions: ${PAUSED_AT[*]:-none}"
