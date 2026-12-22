@@ -276,6 +276,18 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME glm_vision_test COMMAND glm_vision_test)
   set_tests_properties(glm_vision_test PROPERTIES LABELS glimmer TIMEOUT 300)
 
+  # Review S1: the split-K decode with more splits than positions at gqa 4 / 8 - an empty split writes its gqa
+  # rows only (a canary tail past the partials), the answer against an f64 softmax.  No fixtures; on a card
+  # build the device kernels run it (the TC path where the card has matrix cores).
+  add_executable(glm_decode_split_test tests/glm_decode_split_test.cpp)
+  target_link_libraries(glm_decode_split_test PRIVATE glimmer_model maya_warnings)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    target_link_libraries(glm_decode_split_test PRIVATE ${_maya_gpu_runtime_target})
+  endif()
+  add_test(NAME glm_decode_split_test COMMAND glm_decode_split_test)
+  set_tests_properties(glm_decode_split_test PROPERTIES LABELS glimmer)
+
+
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
     # the tiny GGUFs (sha256-checked) + the 2-block slice + the goldens = committed llama.cpp seams +
