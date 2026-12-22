@@ -645,11 +645,12 @@ void moe_experts(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint
 }
 
 namespace {
-// the owner's slots take the far card's rows where the owner's table has no expert
+// the owner's slots take the far card's rows where the owner's table has no expert and the far table has it (a
+// pick neither holds - a miss the CPU lane ran into slots - keeps the lane's row)
 __global__ void ep_merge_kernel(float* slots, const float* far_slots, const int32_t* ids,
-                                const uint8_t* const* up_tab, int64_t items, int lat) {
+                                const uint8_t* const* up_tab, const uint8_t* const* far_up_own, int64_t items, int lat) {
     const int64_t i = blockIdx.x;
-    if (i >= items || up_tab[ids[i]]) return;
+    if (i >= items || ids[i] < 0 || up_tab[ids[i]] || !far_up_own[ids[i]]) return;
     for (int c = threadIdx.x; c < lat; c += blockDim.x) slots[i * lat + c] = far_slots[i * lat + c];
 }
 struct EpFar {   // a far card's work buffers (shared by every EP layer it helps: its stream orders them)
@@ -681,7 +682,8 @@ EpFar& ep_far(int own, int far_dev, const moe::Plan& P) {
             throw std::runtime_error("nemochonk model: EP buffers");
         have = want;
     };
-    auto growi = [](int32_t*& p, size_t want) {
+    auto growi = [](int32_t*& p, size_t have, size_t want) {
+        if (p && have >= want) return;
         if (p) cudaFree(p);
         if (cudaMalloc(reinterpret_cast<void**>(&p), want) != cudaSuccess)
             throw std::runtime_error("nemochonk model: EP buffers");
@@ -690,11 +692,11 @@ EpFar& ep_far(int own, int far_dev, const moe::Plan& P) {
         dev::OnDevice on(far_dev);
         if (F.ids < P.ids || F.ne < P.offsets) {
             const size_t ni = std::max(F.ids, P.ids), nn = std::max(F.ne, P.offsets);
-            growi(F.B.ids, ni);
-            growi(F.B.items_t, ni);
-            growi(F.B.items_j, ni);
-            growi(F.B.counts, nn);
-            growi(F.B.offsets, nn);
+            growi(F.B.ids, F.ids, ni);
+            growi(F.B.items_t, F.ids, ni);
+            growi(F.B.items_j, F.ids, ni);
+            growi(F.B.counts, F.ne, nn);
+            growi(F.B.offsets, F.ne, nn);
             F.ids = ni, F.ne = nn;
         }
         grow(F.B.latent, F.latent, P.latent);
@@ -711,8 +713,20 @@ EpFar& ep_far(int own, int far_dev, const moe::Plan& P) {
 }
 }  // namespace
 
+void moe_ep_reserve(MoeLayer& L, int own_dev, int far_dev) {
+    ep_far(own_dev, far_dev, L.P);
+}
+
+void ep_merge(float* slots, const float* far_slots, const int32_t* ids, const uint8_t* const* up_tab,
+              const uint8_t* const* far_up_own, int64_t items, int lat) {
+    if (items <= 0) return;
+    ep_merge_kernel<<<(unsigned) items, 128>>>(slots, far_slots, ids, up_tab, far_up_own, items, lat);
+    ck("ep_merge");
+}
+
 void moe_experts_ep(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab, int own_dev,
-                    int far_dev, const uint8_t* const* far_up, const uint8_t* const* far_down) {
+                    int far_dev, const uint8_t* const* far_up, const uint8_t* const* far_down,
+                    const uint8_t* const* far_up_own) {
     const size_t k = L.L.p.top_k, lat = L.L.p.latent, items = T * k;
     EpFar& F = ep_far(own_dev, far_dev, L.P);
     const moe::Buffers B = bufs(L);
@@ -734,9 +748,7 @@ void moe_experts_ep(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const u
     }
     moe::moe_gpu_experts(B, L.L, T, nullptr, up_tab, down_tab);
     dev::stream_wait_event(F.ev_b);
-    ep_merge_kernel<<<(unsigned) items, 128>>>(B.slots, F.stage.as<const float>(), B.ids, up_tab, (int64_t) items,
-                                               (int) lat);
-    ck("moe_experts_ep");
+    ep_merge(B.slots, F.stage.as<const float>(), B.ids, up_tab, far_up_own, (int64_t) items, (int) lat);
 }
 
 void moe_back(MoeLayer& L, const float* x, size_t T, float* y) {

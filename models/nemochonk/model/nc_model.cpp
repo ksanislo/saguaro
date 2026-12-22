@@ -1352,7 +1352,7 @@ void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) 
         if (experts_->ep(li))
             ops::moe_experts_ep(*B.moe, (size_t) T, experts_->up_tab(li), experts_->down_tab(li),
                                 experts_->layer(li).dev, experts_->layer(li).far_dev, experts_->far_up_tab(li),
-                                experts_->far_down_tab(li));
+                                experts_->far_down_tab(li), experts_->far_up_on_owner(li));
         else
             ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(li), experts_->down_tab(li));
     };

@@ -55,6 +55,9 @@ public:
         // expert parallel within a P2P pair (DS4_EP's pairing): half the layer's experts (alternate by heat) live on
         // this card instead of `dev`; only when every expert fits in VRAM (build() drops it otherwise)
         int far_dev = -1;
+        // the pair partner EP was planned with (add_layer's far_dev): a give-way on either card of the pair turns EP
+        // off (far_dev -1, every expert its owner's); take_vram turns it back on once both pools hold all again
+        int ep_dev = -1;
     };
 
     NcExperts();
@@ -75,6 +78,7 @@ public:
     bool ep(int li) const { return L_[(size_t) li].far_dev >= 0; }
     const uint8_t* const* far_up_tab(int li) const;
     const uint8_t* const* far_down_tab(int li) const;
+    const uint8_t* const* far_up_on_owner(int li) const;   // far_up_tab's up half, on the owner's card
     int dev_of(int li, int e) const {
         return !far_.empty() && !far_[(size_t) li].empty() && far_[(size_t) li][(size_t) e] ? L_[(size_t) li].far_dev
                                                                                              : L_[(size_t) li].dev;
@@ -119,6 +123,11 @@ private:
     void publish(int li);   // the layer's pointer tables to its card
     void put(int li, int e, int slot);
     void evict(int li, int e);
+    // expert parallel off / on for the pair `dev` is in (mu_ held); on only when every expert of the pair's
+    // layers fits the two pools' allocated slots again - the experts that change card move, the rest stay
+    void ep_off(int dev);
+    bool ep_on(int dev);
+    void fill_free(Pool& P);   // the pool's free slots: the hottest misses of the layers it serves, no eviction
     double heat(int li, int e) const { return use_[(size_t) li][(size_t) e]; }
 
     std::vector<Layer> L_;
@@ -129,6 +138,7 @@ private:
     std::vector<std::vector<const uint8_t*>> tab_h_;          // host mirrors of the tables (up | down)
     std::vector<dev::Buf> tab_d_;                             // the tables on the cards
     std::vector<dev::Buf> tab_fd_;                            // expert parallel: the far card's tables
+    std::vector<dev::Buf> tab_fo_;                            // expert parallel: the far up table, on the owner
     std::vector<std::vector<char>> far_;                      // (layer, expert) -> lives on the far card
     std::vector<int> dirty_;
     std::unique_ptr<Gw> gw_;

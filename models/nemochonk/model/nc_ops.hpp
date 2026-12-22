@@ -131,10 +131,17 @@ const moe::Layer& moe_layer(const MoeLayer& L);
 // expert parallel within a P2P pair (DS4_EP's split, src/ds4/ds4_model.cu ep_*: the partner computes its share of
 // the picks on its own card and the owner takes the result): after moe_front on the owner (the current card), the
 // picks and the latent go to `far_dev` over P2P, the far card runs the experts its tables hold into its own slot
-// buffer, the rows come back, and the owner's slots take them where its own table has none.  Every expert is in
-// one of the two tables (the residency keeps EP layers fully resident).  Event-ordered, no host wait.
+// buffer, the rows come back, and the owner's slots take them where its own table has none and the far table has
+// one (`far_up_own`: the far up table's copy on the owner) - a pick neither card holds keeps the slot the CPU lane
+// wrote.  Event-ordered, no host wait.
 void moe_experts_ep(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab, int own_dev,
-                    int far_dev, const uint8_t* const* far_up, const uint8_t* const* far_down);
+                    int far_dev, const uint8_t* const* far_up, const uint8_t* const* far_down,
+                    const uint8_t* const* far_up_own);
+// the merge alone (the device test's entry): slots[i] = far_slots[i] where !up_tab[ids[i]] && far_up_own[ids[i]]
+void ep_merge(float* slots, const float* far_slots, const int32_t* ids, const uint8_t* const* up_tab,
+              const uint8_t* const* far_up_own, int64_t items, int lat);
+// EP's work buffers for the pair (own, far) at the layer's planned rows, reserved at bind (no step allocates)
+void moe_ep_reserve(MoeLayer& L, int own_dev, int far_dev);
 // the backend's card computes these expert types (the CPU build: all; a card build: not F32 / BF16)
 bool moe_experts_on_card_ok(uint32_t t_up, uint32_t t_down);
 // moe_front with no host copies keeps the picks for moe_experts (the card build; the CPU core needs them on host)

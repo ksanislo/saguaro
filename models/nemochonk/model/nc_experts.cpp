@@ -81,6 +81,7 @@ std::vector<mem::Evictable*> NcExperts::evictables() { return {&gw_->ram, &gw_->
 
 int NcExperts::add_layer(const Layer& L) {
     L_.push_back(L);
+    L_.back().ep_dev = L.far_dev;
     return (int) L_.size() - 1;
 }
 
@@ -93,6 +94,10 @@ NcExperts::Pool& NcExperts::pool(int dev) {
 const uint8_t* const* NcExperts::far_up_tab(int li) const { return tab_fd_[(size_t) li].as<const uint8_t* const>(); }
 const uint8_t* const* NcExperts::far_down_tab(int li) const {
     return tab_fd_[(size_t) li].as<const uint8_t* const>() + L_[(size_t) li].n;
+}
+
+const uint8_t* const* NcExperts::far_up_on_owner(int li) const {
+    return tab_fo_[(size_t) li].as<const uint8_t* const>();
 }
 
 const uint8_t* const* NcExperts::up_tab(int li) const { return tab_d_[(size_t) li].as<const uint8_t* const>(); }
@@ -124,6 +129,10 @@ void NcExperts::publish(int li) {
         dev::OnDevice on(L.far_dev);
         if (tab_fd_[(size_t) li].size() < hf.size() * sizeof(void*)) tab_fd_[(size_t) li] = dev::Buf(hf.size() * sizeof(void*));
         dev::h2d(tab_fd_[(size_t) li].get(), hf.data(), hf.size() * sizeof(void*));
+        // (the far table's up half again on the owner: the merge keeps the owner's slot where neither card has the row)
+        dev::OnDevice ono(L.dev);
+        if (tab_fo_[(size_t) li].size() < L.n * sizeof(void*)) tab_fo_[(size_t) li] = dev::Buf(L.n * sizeof(void*));
+        dev::h2d(tab_fo_[(size_t) li].get(), hf.data(), L.n * sizeof(void*));
     }
     dirty_[(size_t) li] = 0;
 }
@@ -165,6 +174,8 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
     tab_d_.resize(nl);
     tab_fd_.clear();
     tab_fd_.resize(nl);
+    tab_fo_.clear();
+    tab_fo_.resize(nl);
     dirty_.assign(nl, 1);
     for (size_t li = 0; li < nl; ++li) {
         slot_of_[li].assign(L_[li].n, -1);
@@ -381,6 +392,7 @@ size_t NcExperts::ram_bytes() const {
 size_t NcExperts::give_vram(int dev, size_t want) {
     std::lock_guard<std::mutex> g(mu_);
     size_t got = 0;
+    if (want) ep_off(dev);   // (an EP pool short of a chunk: the far card's misses would never run - H1)
     for (auto& P : pools_) {
         if (P->dev != dev) continue;
         while (got < want && !P->chunks.empty()) {
@@ -418,10 +430,12 @@ size_t NcExperts::give_vram(int dev, size_t want) {
     return got;
 }
 
-int64_t NcExperts::cacheable(int dev) const {
+int64_t NcExperts::cacheable(int dev) const {   // (with EP: the experts its pool serves, the partner's share too)
+    std::lock_guard<std::mutex> g(mu_);
     int64_t n = 0;
-    for (const Layer& L : L_)
-        if (L.dev == dev && L.cache) n += (int64_t) L.n;
+    for (size_t li = 0; li < L_.size(); ++li)
+        if (L_[li].cache)
+            for (size_t e = 0; e < L_[li].n; ++e) n += dev_of((int) li, (int) e) == dev;
     return n;
 }
 
@@ -464,7 +478,114 @@ size_t NcExperts::take_vram(int dev, size_t want) {
         }
     }
     st_.took_vram += got;
+    if (got && ep_on(dev))
+        for (size_t li = 0; li < L_.size(); ++li)
+            if (dirty_[li]) publish((int) li);
     return got;
+}
+
+void NcExperts::fill_free(Pool& P) {
+    struct C {
+        double h;
+        int li, e;
+    };
+    std::vector<C> miss;
+    for (size_t li = 0; li < L_.size(); ++li) {
+        if (!L_[li].cache) continue;
+        for (size_t e = 0; e < L_[li].n; ++e)
+            if (slot_of_[li][e] < 0 && dev_of((int) li, (int) e) == P.dev) miss.push_back({use_[li][e], (int) li, (int) e});
+    }
+    std::stable_sort(miss.begin(), miss.end(), [](const C& a, const C& b) { return a.h > b.h; });
+    for (const C& m : miss) {
+        if (P.free.empty()) break;
+        const int s = P.free.back();
+        P.free.pop_back();
+        put(m.li, m.e, s);
+    }
+}
+
+void NcExperts::ep_off(int dev) {
+    std::vector<int> pair;
+    for (const Layer& L : L_)
+        if (L.far_dev >= 0 && (L.dev == dev || L.far_dev == dev))
+            for (int d : {L.dev, L.far_dev})
+                if (std::find(pair.begin(), pair.end(), d) == pair.end()) pair.push_back(d);
+    if (pair.empty()) return;
+    auto in = [&](int d) { return std::find(pair.begin(), pair.end(), d) != pair.end(); };
+    for (size_t li = 0; li < L_.size(); ++li) {
+        Layer& L = L_[li];
+        if (L.far_dev < 0 || !in(L.dev)) continue;
+        for (size_t e = 0; e < L.n; ++e)   // (the far card's experts leave it; their owner's pool takes them below)
+            if (dev_of((int) li, (int) e) != L.dev) evict((int) li, (int) e);
+        L.far_dev = -1;
+        if (li < far_.size()) far_[li].assign(far_[li].size(), 0);
+        dirty_[li] = 1;
+    }
+    for (auto& P : pools_)
+        if (in(P->dev)) fill_free(*P);
+}
+
+bool NcExperts::ep_on(int dev) {
+    std::vector<size_t> cand;
+    for (size_t li = 0; li < L_.size(); ++li) {
+        const Layer& L = L_[li];
+        if (L.ep_dev >= 0 && L.far_dev < 0 && L.cache && (L.dev == dev || L.ep_dev == dev)) cand.push_back(li);
+    }
+    if (cand.empty()) return false;
+    std::vector<int> pair;
+    for (size_t li : cand)
+        for (int d : {L_[li].dev, L_[li].ep_dev})
+            if (std::find(pair.begin(), pair.end(), d) == pair.end()) pair.push_back(d);
+    auto in = [&](int d) { return std::find(pair.begin(), pair.end(), d) != pair.end(); };
+    for (size_t li = 0; li < L_.size(); ++li)   // (the partner's own layers too: the pair goes back as a whole)
+        if (L_[li].ep_dev >= 0 && L_[li].far_dev < 0 && L_[li].cache && in(L_[li].dev) &&
+            std::find(cand.begin(), cand.end(), li) == cand.end())
+            cand.push_back(li);
+    // the assignment build() made: by heat rank, the odd ranks to the partner
+    std::vector<std::vector<char>> nf(L_.size());
+    for (size_t li : cand) {
+        std::vector<int> rk(L_[li].n);
+        for (size_t e = 0; e < rk.size(); ++e) rk[e] = (int) e;
+        std::stable_sort(rk.begin(), rk.end(), [&](int a, int b) { return use_[li][(size_t) a] > use_[li][(size_t) b]; });
+        nf[li].assign(L_[li].n, 0);
+        for (size_t r = 1; r < rk.size(); r += 2) nf[li][(size_t) rk[r]] = 1;
+    }
+    auto target = [&](size_t li, size_t e) {
+        return !nf[li].empty() ? (nf[li][e] ? L_[li].ep_dev : L_[li].dev) : dev_of((int) li, (int) e);
+    };
+    for (int d : pair) {   // every card's experts under the assignment against its allocated slots
+        int64_t need = 0, have = 0;
+        for (size_t li = 0; li < L_.size(); ++li)
+            if (L_[li].cache)
+                for (size_t e = 0; e < L_[li].n; ++e) need += target(li, e) == d;
+        bool whole = false;
+        for (const auto& P : pools_)
+            if (P->dev == d && P->slot_bytes) {
+                whole = true;
+                for (size_t c = 0; c < P->chunks.size(); ++c) {
+                    if (!P->chunks[c].get()) whole = false;
+                    else have += (int64_t) (P->chunks[c].size() / P->slot_bytes);
+                }
+            }
+        if (!whole || need > have) return false;
+    }
+    for (size_t li : cand)   // the experts that change card leave their old pool first (evict reads dev_of)
+        for (size_t e = 0; e < L_[li].n; ++e)
+            if (slot_of_[li][e] >= 0 && target(li, e) != dev_of((int) li, (int) e)) evict((int) li, (int) e);
+    if (far_.size() < L_.size()) far_.resize(L_.size());
+    for (size_t li : cand) {
+        far_[li] = nf[li];
+        L_[li].far_dev = L_[li].ep_dev;
+        dirty_[li] = 1;
+    }
+    for (auto& P : pools_)
+        if (in(P->dev)) fill_free(*P);
+    bool all = true;
+    for (size_t li = 0; li < L_.size(); ++li)
+        if (L_[li].cache)
+            for (int sl : slot_of_[li]) all &= sl >= 0;
+    all_resident_ = all;
+    return true;
 }
 
 size_t NcExperts::give_ram(size_t want) {

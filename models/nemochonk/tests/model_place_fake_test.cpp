@@ -456,6 +456,48 @@ int main() {
                   sk.message.c_str());
         }
 
+        // ---- H1: expert parallel on a P2P pair (cards 0, 1), every expert resident; a give-way on card 1 turns EP
+        // off for the pair (the far card's misses would never run), the greedy stays the single card's; take_back
+        // regrows the pool and turns EP back on, every expert resident again
+        {
+            NcPlacement p;
+            CHECK(place(costs, row_plan(NcLayout::layer_split, {0, 1}), mangonel(), NcPlaceOpts{}, &p).empty() &&
+                      p.n() == 2 && p.stages[0].handoff == ex::CommKind::Peer,
+                  "2 cards over P2P");
+            NcOptions o;
+            o.residency = true;
+            NcModel m(cfg, o, &p);
+            CHECK(m.bind({}).ok, "EP: bind");
+            NcExperts& X = *m.experts();
+            auto n_ep = [&] {
+                int n = 0;
+                for (size_t li = 0; li < X.n_layers(); ++li) n += X.ep((int) li);
+                return n;
+            };
+            auto all_in = [&] {
+                bool all = true;
+                for (size_t li = 0; li < X.n_layers(); ++li) all &= X.layer_resident((int) li);
+                return all;
+            };
+            CHECK(n_ep() > 0 && all_in(), "EP on at bind, every expert resident (%d EP layers)", n_ep());
+            CHECK(X.cacheable(0) == X.resident(0) && X.cacheable(1) == X.resident(1),
+                  "cacheable counts the pool's experts, the partner's share too: %lld/%lld, %lld/%lld",
+                  (long long) X.cacheable(0), (long long) X.resident(0), (long long) X.cacheable(1),
+                  (long long) X.resident(1));
+            CHECK(same(script(m, tok, "EP"), ref), "EP: the single-card logits");
+            const uint64_t gave = m.give_way(1, X.slot_bytes(1));
+            CHECK(gave > 0, "card 1 gave a chunk");
+            CHECK(n_ep() == 0, "a give-way on a card of the pair turns EP off (%d EP layers left)", n_ep());
+            for (size_t li = 0; li < X.n_layers(); ++li)
+                for (size_t e = 0; e < X.layer((int) li).n; ++e)
+                    CHECK(X.dev_of((int) li, (int) e) == X.layer((int) li).dev, "layer %zu expert %zu back to its owner", li, e);
+            CHECK(same(script(m, tok, "EP given way"), ref), "after the give-way: the single-card logits");
+            const uint64_t took = m.take_back(1, gave + (64ull << 20));
+            for (int i = 0; i < 64 && m.refill_experts() > 0; ++i) {}
+            CHECK(took > 0 && n_ep() > 0 && all_in(), "take_back: EP on again, every expert resident (%d EP layers)", n_ep());
+            CHECK(same(script(m, tok, "EP taken back"), ref), "after take_back: the single-card logits");
+        }
+
         // ---- a step past the planned scratch is refused, never grown
         {
             NcOptions o;
