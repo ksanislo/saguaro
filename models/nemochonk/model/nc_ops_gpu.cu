@@ -56,6 +56,11 @@ __global__ void key_store_kernel(std::int8_t* code, float* scale, const float* i
     if (r < rows) dsa::quant_key(ik + r * dim, dim, code + r * dim, scale + r);
 }
 
+__global__ void np_kernel(int* np, int n0, int T, int topk) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < T) np[t] = min(n0 + t + 1, topk);
+}
+
 __global__ void conv_seq_kernel(const float* seq, const float* kW, float* out, int64_t T, int64_t C, int64_t K) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * C) return;
@@ -186,10 +191,8 @@ void mqa_i8(const float* q, const std::int8_t* code, long long cs, const float* 
     if (splits < 1) splits = 1;
     const int tile = std::min(T, 64);
     const int np_max = std::min(n0 + T, c.topk);
-    std::vector<int> np((size_t) T);
-    for (int t = 0; t < T; ++t) np[(size_t) t] = std::min(n0 + t + 1, c.topk);
     int* dnp = static_cast<int*>(scratch(0).need((size_t) T * sizeof(int)));
-    dev::h2d(dnp, np.data(), (size_t) T * sizeof(int));
+    np_kernel<<<blocks_for(T, 128), 128>>>(dnp, n0, T, c.topk);   // on the card: no host copy on the step
     const mqa::Layout L = mqa::ws_layout(tile, c.heads, c.dim, np_max, splits);
     char* ws = static_cast<char*>(scratch(1).need(L.bytes));
     float* gathered = reinterpret_cast<float*>(ws);
@@ -260,8 +263,8 @@ void moe_front(MoeLayer& L, const float* routed, size_t T, int32_t* ids_h, float
     if (T > L.max_T) throw std::runtime_error("nemochonk model: an MoE step past its planned rows");
     dev::d2d(L.B.routed_in, routed, T * L.L.p.dim * sizeof(float));
     moe::moe_gpu_front(L.B, L.L, T, nullptr);
-    dev::d2h(ids_h, L.B.ids, T * L.L.p.top_k * 4);
-    dev::d2h(latent_h, L.B.latent, T * L.L.p.latent * 4);
+    if (ids_h) dev::d2h(ids_h, L.B.ids, T * L.L.p.top_k * 4);   // null: the picks stay on the card (a decode step)
+    if (latent_h) dev::d2h(latent_h, L.B.latent, T * L.L.p.latent * 4);
 }
 
 void moe_put_slots(MoeLayer& L, size_t T, const float* slots_h) {

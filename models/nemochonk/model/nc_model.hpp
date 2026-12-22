@@ -159,6 +159,8 @@ private:
     // the head over n rows of h into the caller's logits: in place when they live on this stage's card or the
     // host, else through the stage's S_LOG tiles and a copy to the window's card (a layer split's window)
     void head_into(const float* h, float* out, int n);
+    void head_mm(const float* h, float* lg, int n);
+    static constexpr int kHeadTile = 32;
     void host_tier_attn(const AttnSlot& st, const float* q, const int* picks, int n0, int n, const mqa::Config& mc,
                         float* o);
     std::vector<int> ht_picks_, ht_map_, ht_pairs_;   // the host tier's tile staging (the step's own thread)

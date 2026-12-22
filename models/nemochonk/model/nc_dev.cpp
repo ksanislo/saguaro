@@ -50,6 +50,15 @@ void copy2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t wid
     ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice, nullptr), "copy2d");
 }
 void sync() { ck(cudaDeviceSynchronize(), "sync"); }
+void copy2d_any(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height) {
+    if (!width || !height) return;
+#if NEMOCHONK_MODEL_FAKE
+    for (size_t r = 0; r < height; ++r)
+        d2d_peer(static_cast<char*>(dst) + r * dpitch, -1, static_cast<const char*>(src) + r * spitch, -1, width);
+#else
+    ck(cudaMemcpy2D(dst, dpitch, src, spitch, width, height, cudaMemcpyDefault), "copy2d_any");
+#endif
+}
 int device_count() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
@@ -105,6 +114,80 @@ Buf upload(const void* host, size_t bytes) {
     h2d(b.get(), host, bytes);
     return b;
 }
+#if !NEMOCHONK_MODEL_FAKE
+struct Link {
+    int src = 0, dst = 0;
+    bool bounce = false;
+    size_t chunk = 0;
+    cudaEvent_t on_src[2] = {}, on_dst[2] = {};   // per slot: the sender's copy out, the receiver's copy in
+    bool used[2] = {false, false};
+    void* pin[2] = {};
+    int next = 0;
+};
+Link* link_new(int src_dev, int dst_dev, bool bounce, size_t chunk_bytes) {
+    Link* l = new Link;
+    l->src = src_dev, l->dst = dst_dev, l->bounce = bounce, l->chunk = chunk_bytes;
+    for (int i = 0; i < 2; ++i) {
+        {
+            OnDevice on(src_dev);
+            ck(cudaEventCreateWithFlags(&l->on_src[i], cudaEventDisableTiming), "cudaEventCreate");
+        }
+        {
+            OnDevice on(dst_dev);
+            ck(cudaEventCreateWithFlags(&l->on_dst[i], cudaEventDisableTiming), "cudaEventCreate");
+        }
+        if (bounce) l->pin[i] = host_pinned(chunk_bytes);
+    }
+    return l;
+}
+void link_free(Link* l) {
+    if (!l) return;
+    for (int i = 0; i < 2; ++i) {
+        if (l->on_src[i]) cudaEventDestroy(l->on_src[i]);
+        if (l->on_dst[i]) cudaEventDestroy(l->on_dst[i]);
+        free_pinned(l->pin[i]);
+    }
+    delete l;
+}
+void link_move(Link* l, void* dst, const void* src, size_t bytes) {
+    const int prev = current_device();
+    if (!l->bounce) {
+        const int i = l->next;
+        l->next ^= 1;
+        set_device(l->src);
+        ck(cudaEventRecord(l->on_src[i], nullptr), "cudaEventRecord");
+        set_device(l->dst);
+        ck(cudaStreamWaitEvent(nullptr, l->on_src[i], 0), "cudaStreamWaitEvent");
+        ck(cudaMemcpyPeerAsync(dst, l->dst, src, l->src, bytes, nullptr), "cudaMemcpyPeerAsync");
+        ck(cudaEventRecord(l->on_dst[i], nullptr), "cudaEventRecord");
+        set_device(l->src);   // the sender's next writes to `src` after the copy read it
+        ck(cudaStreamWaitEvent(nullptr, l->on_dst[i], 0), "cudaStreamWaitEvent");
+        set_device(prev);
+        return;
+    }
+    for (size_t off = 0; off < bytes; off += l->chunk) {
+        const size_t len = bytes - off < l->chunk ? bytes - off : l->chunk;
+        const int i = l->next;
+        l->next ^= 1;
+        set_device(l->src);
+        if (l->used[i]) ck(cudaStreamWaitEvent(nullptr, l->on_dst[i], 0), "cudaStreamWaitEvent");   // slot drained
+        ck(cudaMemcpyAsync(l->pin[i], static_cast<const char*>(src) + off, len, cudaMemcpyDeviceToHost, nullptr),
+           "d2h (bounce)");
+        ck(cudaEventRecord(l->on_src[i], nullptr), "cudaEventRecord");
+        set_device(l->dst);
+        ck(cudaStreamWaitEvent(nullptr, l->on_src[i], 0), "cudaStreamWaitEvent");
+        ck(cudaMemcpyAsync(static_cast<char*>(dst) + off, l->pin[i], len, cudaMemcpyHostToDevice, nullptr),
+           "h2d (bounce)");
+        ck(cudaEventRecord(l->on_dst[i], nullptr), "cudaEventRecord");
+        l->used[i] = true;
+    }
+    set_device(prev);
+}
+#else
+Link* link_new(int, int, bool, size_t) { return nullptr; }
+void link_free(Link*) {}
+void link_move(Link*, void*, const void*, size_t) {}
+#endif
 #else
 bool on_device() { return false; }
 void* alloc(size_t bytes) {
@@ -130,6 +213,9 @@ void copy2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t wid
         std::memmove(static_cast<char*>(dst) + r * dpitch, static_cast<const char*>(src) + r * spitch, width);
 }
 void sync() {}
+void copy2d_any(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height) {
+    copy2d(dst, dpitch, src, spitch, width, height);
+}
 int device_count() { return 1; }
 void set_device(int) {}
 int current_device() { return 0; }
@@ -147,6 +233,9 @@ void h2d_async(void* dst, const void* src, size_t bytes, void*) {
 void stream_sync(void*) {}
 void mem_info(int, size_t* free_b, size_t* total_b) { *free_b = *total_b = 0; }
 Buf upload(const void* host, size_t bytes) { return Buf::borrow(host, bytes); }
+Link* link_new(int, int, bool, size_t) { return nullptr; }
+void link_free(Link*) {}
+void link_move(Link*, void*, const void*, size_t) {}
 #endif
 
 void Buf::grow(size_t bytes) {

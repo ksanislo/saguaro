@@ -23,6 +23,8 @@ void d2d(void* dst, const void* src, size_t bytes);
 // height rows of width bytes, rows dpitch / spitch apart (device to device)
 void copy2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height);
 void sync();
+// a 2-D copy between any two places (cards or host; cudaMemcpyDefault), synchronous
+void copy2d_any(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height);
 
 // ---- several cards (N1.2's placement): the card the next allocations and launches go to (cudaSetDevice /
 // hipSetDevice; a no-op on the CPU build, gpu::fake's set_device under the fake), the visible count, and the
@@ -45,6 +47,16 @@ void h2d_async(void* dst, const void* src, size_t bytes, void* stream);
 void stream_sync(void* stream);
 // The device's free / total bytes (cudaMemGetInfo on `dev`; the CPU build answers 0 / 0).
 void mem_info(int dev, size_t* free_b, size_t* total_b);
+
+// The stage hand-off without a host wait (QFN's prompt pipeline / decode step: the copy ordered between the two
+// cards' streams by events): peer copies on the receiving card's stream, the host bounce through pinned slots
+// (device -> slot on the sender's stream, slot -> device on the receiver's).  The sender waits for the copy
+// before it reuses its buffer, the receiver's later work is ordered after it.  null on the CPU build and under
+// gpu::fake (the caller keeps its synchronous copies).
+struct Link;
+Link* link_new(int src_dev, int dst_dev, bool bounce, size_t chunk_bytes);
+void link_free(Link* l);
+void link_move(Link* l, void* dst, const void* src, size_t bytes);
 
 // Switch the current card for a scope (a no-op when dev < 0).
 class OnDevice {
