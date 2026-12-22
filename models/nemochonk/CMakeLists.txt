@@ -295,7 +295,7 @@ if(MAYA_BUILD_TESTS)
   # with the device memory seat (no kernel runs off card): the round trip of every part's bytes through device
   # memory, the views' binding rules, the layout's sizes against section 3's arithmetic
   add_executable(nemochonk_model_state_fake_test tests/model_state_fake_test.cpp model/nc_state.cpp model/nc_dev.cpp)
-  target_compile_definitions(nemochonk_model_state_fake_test PRIVATE NEMOCHONK_MODEL_GPU=1)
+  target_compile_definitions(nemochonk_model_state_fake_test PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
   target_include_directories(nemochonk_model_state_fake_test PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/fake/compat
                                                                      ${PROJECT_SOURCE_DIR}/src/gpu/fake
                                                                      ${PROJECT_SOURCE_DIR}/models

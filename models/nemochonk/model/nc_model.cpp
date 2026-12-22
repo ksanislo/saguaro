@@ -65,7 +65,10 @@ struct NcModel::Weights {
         int64_t row0 = 0;
         ops::Mat m;
         dev::Buf h, lg;   // the broadcast h tile and the part's logits tile (kHeadTile rows)
+        dev::Buf back[16];   // on the calling stage's card (index): the part's logits tile back
+        void* ev = nullptr;  // on dev: the part's tile is back
     };
+    void* head_ev[16] = {};  // on each calling card: its h tile is ready
     std::vector<HeadPart> head_parts;
     const float *head_read = nullptr, *out_norm = nullptr;
     const uint8_t* emb = nullptr;
@@ -1435,32 +1438,50 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
 // the head over n rows of h (on the current stage's card) into lg (any card or the host): the split parts each
 // take h's tile over the link and write their vocab columns of lg
 void NcModel::head_mm(const float* h, float* lg, int n) {
-    const Weights& W = *w_;
+    Weights& W = *w_;
     if (W.head_parts.empty()) {
         ops::matmul(W.head, h, lg, n);
         return;
     }
     const int64_t E = geo_.E, V = geo_.V;
     const int sd = stages_[(size_t) cur_].dev;
-    dev::sync();   // h is complete on its card before the parts read it
-    for (int i0 = 0; i0 < n; i0 += kHeadTile) {
-        const int nn = std::min(kHeadTile, n - i0);
-        for (const Weights::HeadPart& p : W.head_parts) {
-            dev::OnDevice on(p.dev);
-            const float* src = h + (size_t) i0 * E;
-            if (p.dev != sd) {
-                dev::d2d_peer(p.h.get(), p.dev, src, sd, (size_t) nn * E * 4);
-                src = p.h.as<const float>();
-            }
-            ops::matmul(p.m, src, p.lg.as<float>(), nn);
-        }
-        for (const Weights::HeadPart& p : W.head_parts) {
-            dev::OnDevice on(p.dev);
-            dev::copy2d_any(lg + (size_t) i0 * V + p.row0, (size_t) V * 4, p.lg.get(), (size_t) p.m.out * 4,
-                            (size_t) p.m.out * 4, (size_t) nn);
+    if (sd < 0 || sd >= 16) throw std::runtime_error("nemochonk: head card past 16");
+    // event-ordered over the cards' null streams (no host wait): each part reads the h tile over P2P / the
+    // driver's bounce, computes its vocab rows, sends them back; the calling card scatters them into lg
+    if (!W.head_ev[sd]) W.head_ev[sd] = dev::event_new(sd);
+    for (Weights::HeadPart& p : W.head_parts) {
+        if (p.dev != sd && !p.ev) p.ev = dev::event_new(p.dev);
+        if (p.dev != sd && !p.back[sd].get()) {
+            dev::OnDevice on(sd);
+            p.back[sd] = dev::Buf((size_t) kHeadTile * (size_t) p.m.out * 4);
         }
     }
-    dev::OnDevice on(sd);
+    for (int i0 = 0; i0 < n; i0 += kHeadTile) {
+        const int nn = std::min(kHeadTile, n - i0);
+        const float* src = h + (size_t) i0 * E;
+        dev::event_record(W.head_ev[sd]);
+        for (Weights::HeadPart& p : W.head_parts) {
+            if (p.dev == sd) continue;
+            dev::OnDevice on(p.dev);
+            dev::stream_wait_event(W.head_ev[sd]);
+            dev::peer_async(p.h.get(), p.dev, src, sd, (size_t) nn * E * 4);
+            ops::matmul(p.m, p.h.as<const float>(), p.lg.as<float>(), nn);
+            dev::peer_async(p.back[sd].get(), sd, p.lg.get(), p.dev, (size_t) nn * p.m.out * 4);
+            dev::event_record(p.ev);
+        }
+        for (Weights::HeadPart& p : W.head_parts) {
+            if (p.dev != sd) continue;
+            ops::matmul(p.m, src, p.lg.as<float>(), nn);
+            const ops::ScatterSeg sg{lg + (size_t) i0 * V + p.row0, V, p.m.out};
+            ops::scatter_segs(p.lg.as<const float>(), &sg, 1, nn);
+        }
+        for (Weights::HeadPart& p : W.head_parts) {
+            if (p.dev == sd) continue;
+            dev::stream_wait_event(p.ev);
+            const ops::ScatterSeg sg{lg + (size_t) i0 * V + p.row0, V, p.m.out};
+            ops::scatter_segs(p.back[sd].as<const float>(), &sg, 1, nn);
+        }
+    }
 }
 
 void NcModel::head_into(const float* h, float* out, int n) {
