@@ -80,6 +80,17 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   Q5_K / Q6_K register kernels, PR #25) defaults to off now: those kernels carry the old grouped kernel's values -
   faster on a P40, but not token-identical - and `p40_expert = true` restores them; with the setting off,
   `sm61_grp_kernel` takes those calls with `row_dot`'s bits.
+- **A long prompt with MTP drafting no longer fails on a card that cannot use registered host pages (#31; a P40
+  on Windows with `--kv-resident`).** After a conversation's K/V host copy grew, the drafter replayed its prompt
+  graphs through the old, unregistered address: "mtp prefill: an illegal memory access" at the last prompt chunk.
+  The prompt pass now captures them again after the copy moves. If the copy cannot be grown it skips drafting for
+  those cells instead of failing the request. The drafter's prompt pass on CUDA also uses the YaRN position offset
+  past 262K, so drafts accept as often as below it.
+- **Mac: MTP drafting on Qwen4-35B-A3B is repeatable.** The Metal drafter wrote its K/V cells for the prompt and a
+  round's catch-up rows while its K and V projections were still running (the NextN block only), so the drafts,
+  the accepted counts, the window shapes and with them the greedy answer changed from one fresh start to the
+  next. The cells are now written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not
+  affected.
 
 **Upgrading from 1.3.x** - the full list, with every old name and its new one, is
 [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md):
