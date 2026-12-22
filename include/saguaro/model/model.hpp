@@ -178,7 +178,10 @@ struct ResidencyView {};
 // One conversation's row in a call (ARCH 3's SeqView - "all explicit"). `pos` is the position of the
 // row's FIRST token in this call: a prefill chunk's tokens sit at pos .. pos + n - 1, a decode row's
 // cells at pos .. pos + width - 1 (cell 0 the last sampled token, cells 1.. the drafts). The model keeps
-// no depth of its own: everything at or past `pos` in the row's state is the call's to overwrite.
+// no depth of its own: everything at or past `pos` in the row's state is the call's to overwrite. A family's
+// own per-cell slot below `pos` may be rewritten too when each call rewrites it from its own tokens (NemoChonk's
+// MTP slot writes cell pos - 1, nc_model.cpp:499): the cells the RUNTIME relies on - [0, pos) as the history -
+// must come out of a call as they went in, whatever positions it was sent.
 // A family whose state is recurrent may refuse a `pos` it cannot serve (NemoChonk: only 0, the state's
 // length, or a position inside its last decode window); the host (runtime/sched) only ever sends those:
 // 0, the conversation's history length, or its reply-start checkpoint (the fixed parts restored first).
@@ -249,7 +252,9 @@ struct DraftReq {
 // The proposals: `tokens` and `q` are [reqs x stride]; `n[i]` the drafts written for request i. `q` holds
 // each drafted token's draft probability (rejection sampling's q, D-010; single-token q). It may be empty
 // when the method is exact match. A drafter whose method needs the full q distribution writes `q_window`
-// (a second runtime-owned window, ARCH 3.1's drafting note) when it is non-null.
+// (a second runtime-owned window, ARCH 3.1's drafting note) when it is non-null. The host verifies drafts as
+// point masses today (the sampler's qbuf null: exact for a greedy draft chain, which both families' MTP heads
+// are); a sampling drafter needs its `q` passed to the verify - the host's follow-up when one exists.
 struct DraftOut {
     std::span<int32_t> tokens;
     std::span<float> q;
@@ -299,6 +304,8 @@ public:
     virtual Status prefill(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) = 0;
 
     // THE shared step: any number of rows (1 + draft tokens each); sched only (SCHED-1).
+    // Both calls return with their logits COMPLETE in the window: the host copies and samples them at once (a
+    // family that launches on its own non-blocking stream synchronizes it before returning).
     virtual Status decode(const Step& step, StepOut& out) = 0;
 
     // MTP / DSpark / DFlash heads live with the model; valid after bind(), owned by the model.
