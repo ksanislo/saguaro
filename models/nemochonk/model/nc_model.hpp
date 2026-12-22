@@ -133,6 +133,8 @@ public:
     NcExperts* experts() { return experts_.get(); }
     int refill_experts() { return experts_ ? experts_->refill() : 0; }
     void quiet() override;
+    uint64_t give_way(int dev, uint64_t bytes) override;
+    uint64_t take_back(int dev, uint64_t bytes) override;
     // the seams of a pass, named as the goldens name them (attn_norm-<b>, mixer_out-<b>, ffn_out-<b>, l_out-<b>,
     // result_norm): the debugging entry G2's bisection uses; pointers are the backend's, n floats
     using Tap = std::function<void(const std::string& name, const float* p, size_t n)>;

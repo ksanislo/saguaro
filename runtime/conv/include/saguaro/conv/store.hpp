@@ -45,6 +45,7 @@
 #include <chrono>
 #include <cstdint>
 #include <span>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -68,6 +69,10 @@ struct StoreConfig {
     // window / 2: a slide keeps [need - window / 2, need) on the card.
     int64_t window_cells = 0;
     int64_t host_step_cells = 32768;   // the host region's first size and its growth unit (kv_host_growth's step)
+    // Book as used (the host's give-way, model::Model::give_way): called before every card allocation of `bytes`
+    // on `dev` (failed false), and once more when one fails, before its retry (failed true) - the host makes the
+    // room (the family's expert cache gives way). Empty: none.
+    std::function<void(int dev, size_t bytes, bool failed)> make_room;
 };
 
 struct Record {
@@ -140,12 +145,15 @@ public:
     std::vector<Record*> records();
     const StoreStats& stats() const { return stats_; }
     uint64_t device_bytes(const Record& r) const;   // its regions' bytes (device tier)
+    uint64_t card_bytes(int dev) const;   // every device-tier record's per-cell regions on card `dev` (the fixed
+                                          // parts are the plan's must: one set a row, not grown)
     const model::ModelSpec& spec() const { return spec_; }
     const StoreConfig& config() const { return cfg_; }
     void touch(Record& r) { r.stamp = ++tick_; }
 
 private:
     bool alloc_views(Record& r, int64_t cells, std::string& err);
+    void* dev_alloc(int dev, size_t bytes);
     bool windowed(size_t i) const;
     bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);
     bool slide(Record& r, int64_t need, std::string& err);

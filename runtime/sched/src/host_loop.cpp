@@ -85,6 +85,7 @@ void HostLoop::run() {
             lk.unlock();
             if (quiet_due) {   // the loop went idle: the family's quiet point (Model::quiet - a cache settles)
                 quiet_due = false;
+                if (cfg_.on_quiet) cfg_.on_quiet();
                 m_.quiet();
             }
             const double due = save_idle();

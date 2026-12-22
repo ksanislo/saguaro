@@ -34,6 +34,11 @@ struct NcExperts::Pool {
     std::vector<dev::Buf> chunks;
     std::vector<std::pair<int, int>> owner;   // slot -> (layer, expert), (-1, -1) free
     std::vector<int> free;
+    int64_t cap = 0;   // the build's slots (the chunks past a give-way regrow to it)
+    // chunk c's bytes: kChunk slots, the last one only its cap's (a cap of 16 allocates 16 slots, not 32)
+    size_t chunk_bytes(size_t c) const {
+        return (size_t) std::min<int64_t>(kChunk, cap - (int64_t) c * kChunk) * slot_bytes;
+    }
     char* at(int s) const { return chunks[(size_t) s / kChunk].as<char>() + (size_t) (s % kChunk) * slot_bytes; }
 };
 
@@ -177,7 +182,8 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
             continue;
         }
         dev::OnDevice on(d);
-        for (int64_t s = 0; s < cap; s += kChunk) P->chunks.emplace_back(P->slot_bytes * (size_t) kChunk);
+        P->cap = cap;
+        for (int64_t s = 0; s < cap; s += kChunk) P->chunks.emplace_back(P->chunk_bytes((size_t) (s / kChunk)));
         P->owner.assign(P->chunks.size() * kChunk, {-1, -1});
         for (int64_t s = (int64_t) P->owner.size() - 1; s >= 0; --s)
             if (s >= cap) P->owner[(size_t) s] = {-2, -2};   // past the cap: not a slot
@@ -346,18 +352,48 @@ size_t NcExperts::give_vram(int dev, size_t want) {
             P->free.erase(std::remove_if(P->free.begin(), P->free.end(),
                                          [&](int s) { return (size_t) s / kChunk == best; }),
                           P->free.end());
+            got += P->chunks[best].size();
             P->chunks[best] = dev::Buf();
-            got += P->slot_bytes * kChunk;
         }
-        // the freed chunks stay as empty entries (slot numbers keep their chunk)
-        size_t live = 0;
-        for (const auto& c : P->chunks) live += c.get() ? 1 : 0;
-        if (live == 0) P->chunks.clear(), P->owner.clear(), P->free.clear();
+        // the freed chunks stay as empty entries (slot numbers keep their chunk; take_vram regrows them)
     }
     st_.gave_vram += got;
     all_resident_ = false;
     for (size_t li = 0; li < L_.size(); ++li)
         if (dirty_[li]) publish((int) li);
+    return got;
+}
+
+size_t NcExperts::slot_bytes(int dev) const {
+    for (const auto& P : pools_)
+        if (P->dev == dev) return P->slot_bytes;
+    return 0;
+}
+
+size_t NcExperts::take_vram(int dev, size_t want) {
+    std::lock_guard<std::mutex> g(mu_);
+    size_t got = 0;
+    for (auto& P : pools_) {
+        if (P->dev != dev || !P->slot_bytes) continue;
+        dev::OnDevice on(dev);
+        for (size_t c = 0; c < P->chunks.size(); ++c) {
+            const size_t cb = P->chunk_bytes(c);
+            if (P->chunks[c].get() || got + cb > want) continue;
+            try {
+                P->chunks[c] = dev::Buf(cb);
+            } catch (const std::exception&) {
+                break;   // (the card had less than it said: the rest stays given)
+            }
+            for (int s = 0; s < kChunk; ++s) {
+                const int slot = (int) (c * kChunk + (size_t) s);
+                if ((int64_t) slot >= P->cap) continue;
+                P->owner[(size_t) slot] = {-1, -1};
+                P->free.push_back(slot);
+            }
+            got += cb;
+        }
+    }
+    st_.took_vram += got;
     return got;
 }
 

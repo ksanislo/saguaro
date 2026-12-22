@@ -623,6 +623,55 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertGreaterEqual(booked, slots + cache[t]["cache_stream_bytes"], err)
         self.assertLess(booked, slots + cache[t]["cache_stream_bytes"] + cache[t]["cache_slot_bytes"], err)
 
+    def test_book_as_used_the_cache_gives_way(self):
+        # book as used (QFN's give-way): the conversations start at --cells and grow; cards sized to hold every
+        # expert beside the state at load (not at the full context) start with every expert in VRAM, the plan
+        # names how many give way at the full context (checked against the floor there), and a read that grows
+        # a conversation makes the cache give way - the answer the all-on-card reference's, within the booking
+        flags = {"max_context": 1024, "cells": 64}
+        def lines(kib):
+            _, err = self.fake_json("plan", 2, {"MODEL_HOST_TEST_FAKE_KIB": str(kib)}, **flags)
+            return err
+        plan, _ = self.fake_json("plan", 2, **flags)
+        lo, hi = plan["devices"][1]["need_bytes"] // 1024 - 2048, plan["devices"][1]["need_bytes"] // 1024 + 4096
+        margin_kib = ((1024 << 20) - plan["devices"][0]["have_bytes"]) // 1024
+        lo, hi = lo + margin_kib, hi + margin_kib
+        full = re.compile(r"card 1: expert cache (\d+) of \1 slots at load")
+        self.assertTrue(full.search(lines(hi)), lines(hi))
+        while hi - lo > 1:   # the least room where card 1 holds every expert at load
+            mid = (lo + hi) // 2
+            lo, hi = (lo, mid) if full.search(lines(mid)) else (mid, hi)
+        err = lines(hi)
+        m = re.search(r"card 1: expert cache (\d+) of \1 slots at load.*at the full context (\d+) give way \((\d+) left\)",
+                      err)
+        self.assertTrue(m, err)
+        self.assertGreater(int(m.group(2)), 0)
+        self.log = Path(tempfile.mkdtemp()) / "host.log"
+        cfg = {"engine": "model-host", "exe": FAKE, "pack": FAKE_PACK, "devices": [0, 1], "numa": [0, 0],
+               "p2p": [[0, 1]], "parallel": 2, "draft": 0, **flags}
+        env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="2", MODEL_HOST_TEST_FAKE_KIB=str(hi))
+        h = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log), env=env)
+        self.addCleanup(h.close)
+        long = [(i * 31 + 5) % 240 for i in range(900)]
+        self.assertEqual(run(h, long, 8), fake_reference(long, 8), "a read that grows the state past the load's")
+        self.assertEqual(run(h, self.P1, 16), fake_reference(self.P1, 16), "a second conversation beside it")
+        h.close()
+        log = self.log.read_text()
+        self.assertRegex(log, r"card 1: the expert cache gave way [\d.]+ MiB")
+        self.assertNotIn("PAST THE PLAN", log)
+        # the room back: one conversation kept (the grown one dropped for the next), the quiet point takes it back
+        self.log = Path(tempfile.mkdtemp()) / "host.log"
+        h = model_host.ModelHostEngine(dict(cfg, keep=1), stop_ids=(), log_path=str(self.log), env=env)
+        self.addCleanup(h.close)
+        self.assertEqual(run(h, long, 8), fake_reference(long, 8))
+        self.assertEqual(run(h, self.P1, 16), fake_reference(self.P1, 16))
+        time.sleep(1.0)
+        self.assertEqual(run(h, self.P2, 16), fake_reference(self.P2, 16), "after the cache took the room back")
+        h.close()
+        log = self.log.read_text()
+        self.assertRegex(log, r"card 1: the expert cache took back [\d.]+ MiB", log)
+        self.assertNotIn("PAST THE PLAN", log)
+
     def test_window_regenerate_and_edit_after_a_slide(self):
         # F1: a reply longer than half the window slides it past the reply-start checkpoint; a regenerate (the
         # same prompt) and an edited reply roll back below the slide - the window comes back from the host tier

@@ -37,7 +37,7 @@ struct ResidencyOpts {
 };
 
 struct ExpertStats {
-    uint64_t vram_hits = 0, lane_ram = 0, lane_file = 0, refills = 0, evictions = 0, gave_vram = 0, gave_ram = 0;
+    uint64_t vram_hits = 0, lane_ram = 0, lane_file = 0, refills = 0, evictions = 0, gave_vram = 0, gave_ram = 0, took_vram = 0;
 };
 
 class NcExperts {
@@ -78,6 +78,9 @@ public:
     size_t vram_bytes(int dev) const;
     size_t ram_bytes() const;
     size_t give_vram(int dev, size_t want);
+    // the card's given chunks back, up to `want` bytes and the build's cap (refill() then fills them); the bytes
+    size_t take_vram(int dev, size_t want);
+    size_t slot_bytes(int dev) const;   // one slot of the card's pool (0: none)
     size_t give_ram(size_t want);
     std::vector<saguaro::mem::Evictable*> evictables();
 

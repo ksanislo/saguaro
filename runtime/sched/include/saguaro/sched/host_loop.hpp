@@ -23,6 +23,7 @@
 #include "saguaro/model/model.hpp"
 #include "saguaro/sample/sampler.hpp"
 
+#include <functional>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -44,6 +45,7 @@ struct HostConfig {
                                 // delay), while the loop has nothing else to do; < 0: only at exit
     int32_t turn_token = -1; // the turn-start id (<|im_start|>): the reply-start checkpoint stands before the
                              // prompt's last one (QFN's held_prefix); -1: one token before the prompt's end
+    std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
 };
 
 // One request (the wire's bgen). `slot` is the request's handle on the wire (batch_token's flags), chosen by

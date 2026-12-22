@@ -367,6 +367,14 @@ public:
     // A quiet point: no row in flight (the host calls it when its loop goes idle). A family with a cache to
     // settle (NemoChonk's expert refill) does it here, off every step's path.
     virtual void quiet() {}
+
+    // Book as used (QFN's give-way, engines/qfn/src/program/generate.cpp's resident budget): the conversations start
+    // small and grow; a card short of room for a growth asks the family to give `bytes` of VRAM on `dev` back from
+    // what it can (NemoChonk: its expert cache, coldest chunks first - those experts fall to the CPU lane); the bytes
+    // freed. take_back: at a quiet point the card has `bytes` free past its reserve again - the family may take up
+    // to that back (its cache regrown to at most the load's size); the bytes taken. Both between steps only.
+    virtual uint64_t give_way(int /*dev*/, uint64_t /*bytes*/) { return 0; }
+    virtual uint64_t take_back(int /*dev*/, uint64_t /*bytes*/) { return 0; }
 };
 
 // ---- the family registry (ARCH 3's register_family; models/<family>/register.cpp) ------------------------

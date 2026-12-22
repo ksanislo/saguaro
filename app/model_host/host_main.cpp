@@ -255,15 +255,21 @@ struct HostPlan {
     std::string why;
     CacheFit cache;   // the expert cache per card (a family that reports one)
     bool ok() const { return plan.valid && cache.why.empty(); }
+    // (the window rule compares the caches at the full context: what is left once the conversations have grown)
     int64_t slots() const {
         int64_t n = 0;
-        for (int64_t v : cache.slots) n += v;
+        for (int64_t v : cache.full) n += v;
         return n;
     }
     bool all_cached() const {
-        for (size_t i = 0; i < cache.slots.size(); ++i)
-            if (cache.slots[i] < cache.all[i]) return false;
+        for (size_t i = 0; i < cache.full.size(); ++i)
+            if (cache.full[i] < cache.all[i]) return false;
         return true;
+    }
+    bool gives_way() const {   // some card's cache shrinks before the full context
+        for (size_t i = 0; i < cache.full.size(); ++i)
+            if (cache.full[i] < cache.slots[i]) return true;
+        return false;
     }
 };
 
@@ -279,7 +285,10 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         h.per_card = true;
         const uint64_t ram = (uint64_t) sysconf(_SC_PHYS_PAGES) * (uint64_t) sysconf(_SC_PAGE_SIZE);
         h.plan = mem::plan(card_facts(a.devices, memory, ram), d, pc);
-        h.cache = cache_fit(spec, a.devices, h.plan);
+        // book as used: the conversations start at the Store's first size (initial_cells) and grow; the cache at
+        // load is sized past that, the floor checked at the full context
+        const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
+        h.cache = cache_fit(spec, a.devices, h.plan, load_state_bytes(spec, a.devices, a.parallel, cells0));
         return h;
     }
     if (a.devices.size() != 1) {
@@ -475,9 +484,13 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     }
     // the cache the plan sized (a card that holds every expert: -1, the family's all-on-card default)
     if (hp.cache.any && memory->device_backed()) {
+        // (a cache that gives way later is a residency from the load on: every card with experts gets its count)
         cfg.cache_slots.assign(a.devices.size(), -1);
         for (size_t i = 0; i < a.devices.size(); ++i)
-            if (hp.cache.slot_bytes[i] && hp.cache.slots[i] < hp.cache.all[i]) cfg.cache_slots[i] = hp.cache.slots[i];
+            if (hp.cache.slot_bytes[i] && (hp.cache.slots[i] < hp.cache.all[i] || hp.gives_way()))
+                // (a card that holds all its experts: whole chunks past them, the family caps at its experts)
+                cfg.cache_slots[i] = hp.cache.slots[i] < hp.cache.all[i] ? hp.cache.slots[i]
+                                                                         : (hp.cache.all[i] + 31) / 32 * 32;
     }
     std::unique_ptr<sm::Model> model = fam->factory(cfg);
     if (!model) {
@@ -501,7 +514,40 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     sc.dir = a.session_dir;
     sc.identity = conv::spec_identity(spec, a.pack);
     sc.part_dev = part_devices(spec, a.devices);
+    // book as used (QFN's give-way against its resident budget): each card's state budget is what the plan left past
+    // its must and the cache at load; a growth past it makes the family's cache give way (the budget grows by what
+    // it gave), and at a quiet point a budget the conversations no longer fill is taken back (HostConfig::on_quiet).
+    // A card allocation that fails anyway gives way its size (the card's own word over the plan's).
+    struct Budget {
+        conv::Store* store = nullptr;
+        std::vector<uint64_t> state;   // per card
+    };
+    auto budget = std::make_shared<Budget>();
+    const bool book_as_used = hp.per_card && memory->device_backed() && hp.cache.any && hp.gives_way();
+    if (book_as_used) {
+        const std::vector<uint64_t> cb = cache_bytes(hp.cache);
+        for (size_t i = 0; i < a.devices.size() && i < mp.devices.size(); ++i) {
+            const uint64_t taken = mp.devices[i].must + (i < cb.size() ? cb[i] : 0);
+            budget->state.push_back(mp.devices[i].capacity > taken ? mp.devices[i].capacity - taken : 0);
+        }
+        sm::Model* mdl = model.get();
+        const std::vector<int> devs = a.devices;
+        sc.make_room = [mdl, devs, budget](int dev, size_t bytes, bool failed) {
+            const int i = index_of(devs, dev);
+            if (i < 0 || !budget->store) return;
+            uint64_t& b = budget->state[(size_t) i];
+            const uint64_t used = budget->store->card_bytes(dev);
+            const uint64_t want = failed ? (uint64_t) bytes : used + bytes > b ? used + bytes - b : 0;
+            if (!want) return;
+            const uint64_t got = mdl->give_way(dev, want);
+            b += got;
+            if (got || failed)
+                std::fprintf(stderr, "[host] card %d: the expert cache gave way %.2f MiB for a conversation's %.2f MiB%s\n",
+                         dev, (double) got / (1 << 20), (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
+        };
+    }
     conv::Store store(spec, *memory, sc);
+    budget->store = &store;
     const int found = store.load_dir();
     if (found) std::fprintf(stderr, "[host] %d saved conversations in %s\n", found, a.session_dir.c_str());
     sched::HostConfig hc;
@@ -511,6 +557,22 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     hc.max_draft = a.draft;
     hc.chunk = a.chunk;
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
+    if (book_as_used) {
+        sm::Model* mdl = model.get();
+        const std::vector<int> devs = a.devices;
+        hc.on_quiet = [mdl, devs, budget] {
+            for (size_t i = 0; i < devs.size(); ++i) {
+                uint64_t& b = budget->state[i];
+                const uint64_t used = budget->store->card_bytes(devs[i]);
+                if (b <= used) continue;
+                const uint64_t got = mdl->take_back(devs[i], b - used);
+                b -= std::min(b, got);
+                if (got)
+                    std::fprintf(stderr, "[host] card %d: the expert cache took back %.2f MiB\n", devs[i],
+                                 (double) got / (1 << 20));
+            }
+        };
+    }
     sched::HostLoop loop(*model, spec, store, *memory, hc, es);
     if (!loop.ready()) {
         es.fatal("no memory for the logits window (" + std::to_string(a.parallel) + " rows x " +

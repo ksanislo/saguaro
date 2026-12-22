@@ -138,6 +138,19 @@ uint64_t Store::device_bytes(const Record& r) const {
     return n;
 }
 
+uint64_t Store::card_bytes(int dev) const {
+    uint64_t n = 0;
+    for (const Record* r : recs_) {
+        if (r->tier != Tier::device) continue;
+        for (size_t i = 0; i < r->views.size(); ++i) {
+            if (!per_cell(spec_.state[i])) continue;
+            const model::PartRegion& g = primary(spec_.state[i], r->views[i]);
+            if (g.dev == dev) n += g.bytes;
+        }
+    }
+    return n;
+}
+
 Match Store::match(std::span<const int32_t> prompt, int64_t hint) const {
     Match best;
     bool best_hint = false;
@@ -166,6 +179,15 @@ Match Store::match(std::span<const int32_t> prompt, int64_t hint) const {
     return best;
 }
 
+// A card allocation through the host's make_room (book as used): the room asked first, and once more on a refusal.
+void* Store::dev_alloc(int dev, size_t bytes) {
+    if (dev < 0 || !cfg_.make_room) return mem_.alloc(dev, bytes);
+    cfg_.make_room(dev, bytes, false);
+    if (void* b = mem_.alloc(dev, bytes)) return b;
+    cfg_.make_room(dev, bytes, true);
+    return mem_.alloc(dev, bytes);
+}
+
 bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
     r.views.assign(spec_.state.size(), model::PartView{});
     for (size_t i = 0; i < spec_.state.size(); ++i) {
@@ -173,7 +195,7 @@ bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
         const int dev = p.tiers == model::Tier::host ? -1 : cfg_.part_dev[i];
         const int64_t pc = windowed(i) ? std::min(cells, cfg_.window_cells) : cells;   // (the window's cap)
         const size_t bytes = per_cell(p) ? (size_t) pc * p.bytes_per_cell : (size_t) p.fixed_bytes;
-        void* b = mem_.alloc(dev, bytes);
+        void* b = dev_alloc(dev, bytes);
         if (!b) {
             err = "conv: no memory for part " + p.name + " (" + std::to_string(bytes) + " bytes on " +
                   (dev < 0 ? std::string("the host") : "device " + std::to_string(dev)) + ")";
@@ -261,7 +283,7 @@ bool Store::slide(Record& r, int64_t need, std::string& err) {
             return false;
         }
         if (mv < c) {   // the window's rest moves down (a fresh region: a device copy may not overlap itself)
-            void* b = mem_.alloc(v.vram.dev, v.vram.bytes);
+            void* b = dev_alloc(v.vram.dev, v.vram.bytes);
             model::PartRegion fresh{b, v.vram.bytes, c, v.vram.dev};
             if (!b || !copy_cells(mem_, p, fresh, 0, v.vram, mv, c - mv)) {
                 if (b) mem_.release(b, v.vram.dev);
@@ -311,7 +333,7 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
         const int64_t want = windowed(i) ? std::min(cells, cfg_.window_cells) : cells;
         if (want <= reg.cells) continue;
         const size_t bytes = (size_t) want * p.bytes_per_cell;
-        void* b = mem_.alloc(reg.dev, bytes);
+        void* b = dev_alloc(reg.dev, bytes);
         const model::PartRegion fresh{b, bytes, want, reg.dev};
         if (!b || !copy_cells(mem_, p, fresh, 0, reg, 0, reg.cells)) {
             if (b) mem_.release(b, reg.dev);

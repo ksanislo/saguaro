@@ -1470,4 +1470,25 @@ void NcModel::quiet() {
     if (experts_) experts_->refill();   // the residency's quiet point: the hottest misses into the coldest slots
 }
 
+// book as used: the expert cache gives way to a conversation's growth (whole 32-slot chunks, coldest first:
+// NcExperts::give_vram, the rank-7 give-way QFN's planner orders after the RAM tier) and takes the room back at a
+// quiet point (take_vram, then refill() fills the regrown slots hottest first)
+// (in the plan's units: a slot as describe() booked it, its bytes + its share of a chunk's rounding - nc_spec.hpp's
+// cache_slot_bytes - so the host's budget moves by what it booked for the slots)
+uint64_t NcModel::give_way(int dev, uint64_t bytes) {
+    const size_t sb = experts_ ? experts_->slot_bytes(dev) : 0;
+    if (!sb) return 0;
+    const uint64_t booked = sb + (2ull << 20) / kExpertChunk;
+    const size_t got = experts_->give_vram(dev, (size_t) ((bytes + booked - 1) / booked * sb));
+    return got / sb * booked;
+}
+
+uint64_t NcModel::take_back(int dev, uint64_t bytes) {
+    const size_t sb = experts_ ? experts_->slot_bytes(dev) : 0;
+    if (!sb) return 0;
+    const uint64_t booked = sb + (2ull << 20) / kExpertChunk;
+    const size_t got = experts_->take_vram(dev, (size_t) (bytes / booked * sb));   // (quiet()'s refill fills them)
+    return got / sb * booked;
+}
+
 }  // namespace nemochonk::model
