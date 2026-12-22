@@ -26,6 +26,39 @@ struct Mat {
 };
 bool mat_supported(uint32_t type);   // F32 / BF16 / Q8_0 everywhere (mm.hpp); the CPU build also every moe.hpp type
 void matmul(const Mat& m, const float* x, float* y, int64_t rows);
+// several weights over one input (rows ldy apart in y; 0: out): one launch and one activation rounding where the
+// backend groups them (Q8_0 decode rows on a card), else matmul by matmul
+struct MatOut {
+    const Mat* m = nullptr;
+    float* y = nullptr;
+    int64_t ldy = 0;
+};
+void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows);
+// frees the ops' grow-only staging on every card (the model's destructor: nothing of it outlives the model)
+void release_scratch();
+// the kernels' activation scratch a card needs, reserved at bind so no step allocates (a captured step cannot):
+// the largest shapes the card's layers run
+struct KernelScratchShape {
+    int64_t rows = 0;                  // tokens a pass (max_chunk, max_rows x max_width)
+    int64_t mm_in = 0, mm_out = 0;     // the largest dense product's in / out
+    int64_t moe_in = 0, moe_items = 0; // the MoE inputs' width (gate / latent); the picks' rows x expert width
+    int64_t gdp_rh = 0;                // the chunked scan's rows x heads (0: no GDP layer on the card)
+    int gdp_tier = 0;
+    int mqa_heads = 0, mqa_dim = 0, mqa_topk = 0;   // the sparse attention (0: none on the card)
+    void merge(const KernelScratchShape& o);
+};
+size_t nc_kernel_scratch_bytes(int dev, const KernelScratchShape& s);
+// allocates them on `dev` for the calling host thread (the buffers are per thread); idempotent, cheap when held
+bool kernel_scratch_reserve(int dev, const KernelScratchShape& s);
+// the pair split's gather: segment i's T rows of `rows_i` floats, packed one segment after another in `stage`, into
+// y_i + t * ldy_i (up to 8 segments)
+struct ScatterSeg {
+    float* y = nullptr;
+    int64_t ldy = 0, rows = 0;
+};
+void scatter_segs(const float* stage, const ScatterSeg* segs, int n, int64_t T);
+// out[r] = the first index of row r's largest value (rows of V floats, `out` int32 on the rows' side)
+void argmax_rows(const float* x, int64_t V, int64_t rows, int32_t* out);
 
 // ---- the element ops
 void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps);
@@ -95,7 +128,16 @@ void moe_put_slots(MoeLayer& L, size_t T, const float* slots_h);
 void moe_experts(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab);
 void moe_back(MoeLayer& L, const float* x, size_t T, float* y);
 const moe::Layer& moe_layer(const MoeLayer& L);
+// expert parallel within a P2P pair (DS4_EP's split, src/ds4/ds4_model.cu ep_*: the partner computes its share of
+// the picks on its own card and the owner takes the result): after moe_front on the owner (the current card), the
+// picks and the latent go to `far_dev` over P2P, the far card runs the experts its tables hold into its own slot
+// buffer, the rows come back, and the owner's slots take them where its own table has none.  Every expert is in
+// one of the two tables (the residency keeps EP layers fully resident).  Event-ordered, no host wait.
+void moe_experts_ep(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab, int own_dev,
+                    int far_dev, const uint8_t* const* far_up, const uint8_t* const* far_down);
 // the backend's card computes these expert types (the CPU build: all; a card build: not F32 / BF16)
 bool moe_experts_on_card_ok(uint32_t t_up, uint32_t t_down);
+// moe_front with no host copies keeps the picks for moe_experts (the card build; the CPU core needs them on host)
+bool moe_routes_on_card();
 
 }  // namespace nemochonk::model::ops

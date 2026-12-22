@@ -111,8 +111,9 @@ public:
     // ---- the family's own entries
     // a read with every position's logits (n x vocab, host) - G2's entry: the KL run reads every prompt
     // position - and, with mtp_logits, the MTP head's logits of the entries the read made (host)
+    // keep (ascending absolute positions): only those rows' logits, in that order - the head runs on them alone
     sm::Status prefill_logits(const sm::SeqView& row, std::span<const int32_t> chunk, std::vector<float>& logits,
-                              std::vector<float>* mtp_logits = nullptr);
+                              std::vector<float>* mtp_logits = nullptr, const std::vector<int64_t>* keep = nullptr);
     // the drafter's chain for one row, greedy (the ModelDrafter's propose() runs this per request); logits,
     // when given, gets depth x vocab (host)
     sm::Status draft(const sm::SeqView& row, int32_t anchor, int depth, std::vector<int32_t>& tokens,
@@ -126,6 +127,8 @@ public:
     const std::vector<int>& part_devs() const { return part_devs_; }
     std::vector<uint64_t> stage_weight_bytes() const;
     uint64_t stage_scratch_bytes(int s) const { return stages_.at((size_t) s).plan.total; }
+    // the kernels' fixed scratch a stage's card holds (reserved at bind; grows nothing during a step)
+    size_t kernel_scratch_bytes(int s) const { return stages_.at((size_t) s).kscratch; }
     const NcCosts& costs() const { return costs_; }
     // the hand-offs' bytes so far (the layer split's traffic)
     size_t handoff_bytes() const;
@@ -162,6 +165,8 @@ private:
     // the head over n rows of h into the caller's logits: in place when they live on this stage's card or the
     // host, else through the stage's S_LOG tiles and a copy to the window's card (a layer split's window)
     void head_into(const float* h, float* out, int n);
+    void head_mm(const float* h, float* lg, int n);
+    static constexpr int kHeadTile = 32;
     void host_tier_attn(const AttnSlot& st, const float* q, const int* picks, int n0, int n, const mqa::Config& mc,
                         float* o);
     std::vector<int> ht_picks_, ht_map_, ht_pairs_;   // the host tier's tile staging (the step's own thread)
@@ -181,7 +186,11 @@ private:
         char* base = nullptr;
         uint64_t weights = 0;
         const float *zero_mix = nullptr, *ones = nullptr;
+        ops::KernelScratchShape ks;   // the kernels' scratch shapes of the card's layers (reserved at bind)
+        size_t kscratch = 0;
     };
+    void reserve_kernel_scratch();   // this host thread's kernel scratch on every stage card (cheap when held)
+    uint64_t kscratch_gen_ = 0;
 
     sm::ModelConfig cfg_;
     NcOptions opt_;
@@ -199,6 +208,7 @@ private:
     std::vector<StageRt> stages_;
     std::vector<std::unique_ptr<NcHandoff>> handoffs_;
     int cur_ = 0;
+    dev::Buf argmax_d_;   // the drafter's pick on its card
     std::unique_ptr<NcExperts> experts_;
     std::vector<int32_t> host_tokens_;
     bool bound_ = false;

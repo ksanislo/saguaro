@@ -67,6 +67,50 @@ void matmul(const Mat& m, const float* x, float* y, int64_t rows) {
     moe::dense_mm(m.type, static_cast<const uint8_t*>(m.w), (size_t) m.in, (size_t) m.out, x, y, (size_t) rows);
 }
 
+
+namespace {
+dev::Buf multi_stage[16];
+}
+
+void release_scratch() {
+    for (dev::Buf& b : multi_stage) b = dev::Buf();
+}
+
+void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
+    if (rows <= 0) return;
+    
+    for (int i = 0; i < n; ++i) {
+        const Mat& m = *outs[i].m;
+        if (!outs[i].ldy || outs[i].ldy == m.out) {
+            matmul(m, x, outs[i].y, rows);
+            continue;
+        }
+        dev::Buf* tb = multi_stage;   // a grow-only staging a card (the calls on one card are ordered)
+        dev::Buf& t = tb[std::max(0, std::min(15, dev::current_device()))];
+        if (t.size() < (size_t) rows * (size_t) m.out * 4) t = dev::Buf((size_t) rows * (size_t) m.out * 4);
+        matmul(m, x, t.as<float>(), rows);
+        dev::copy2d(outs[i].y, (size_t) outs[i].ldy * 4, t.get(), (size_t) m.out * 4, (size_t) m.out * 4, (size_t) rows);
+    }
+}
+
+void argmax_rows(const float* x, int64_t V, int64_t rows, int32_t* out) {
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* v = x + r * V;
+        int64_t b = 0;
+        for (int64_t i = 1; i < V; ++i)
+            if (v[i] > v[b]) b = i;
+        out[r] = (int32_t) b;
+    }
+}
+
+void scatter_segs(const float* stage, const ScatterSeg* segs, int n, int64_t T) {
+    for (int i = 0; i < n; ++i) {
+        for (int64_t t = 0; t < T; ++t)
+            std::memcpy(segs[i].y + t * segs[i].ldy, stage + t * segs[i].rows, (size_t) segs[i].rows * 4);
+        stage += T * segs[i].rows;
+    }
+}
+
 void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps) {
     for (int64_t r = 0; r < rows; ++r) mtp::mtp_rms_norm(x + r * n, y + r * n, w, n, eps);
 }
@@ -188,6 +232,7 @@ void moe_run(MoeLayer& L, const float* x, const float* routed, size_t T, float* 
 size_t moe_device_bytes(const MoeLayer&) { return 0; }
 
 const moe::Layer& moe_layer(const MoeLayer& L) { return L.L; }
+bool moe_routes_on_card() { return false; }
 bool moe_experts_on_card_ok(uint32_t, uint32_t) { return true; }
 
 // moe_forward's lines, split at the experts (the same operations in the same order: the bits are its bits)
@@ -238,6 +283,11 @@ void moe_experts(MoeLayer& M, size_t T, const uint8_t* const* up_tab, const uint
     }
 }
 
+void moe_experts_ep(MoeLayer&, size_t, const uint8_t* const*, const uint8_t* const*, int, int, const uint8_t* const*,
+                    const uint8_t* const*) {
+    throw std::runtime_error("nemochonk model: expert parallel is a card build's");
+}
+
 void moe_back(MoeLayer& M, const float* x, size_t T, float* y) {
     const moe::Layer& L = M.L;
     const moe::LayerParams& p = L.p;
@@ -257,5 +307,16 @@ void moe_back(MoeLayer& M, const float* x, size_t T, float* y) {
     moe::dense_mm(L.t_lat_up, L.lat_up, lat, dim, R.routed.data(), ly.data(), T);
     for (size_t i = 0; i < T * dim; ++i) y[i] = sh[i] + ly[i];
 }
+
+void KernelScratchShape::merge(const KernelScratchShape& o) {
+    rows = std::max(rows, o.rows), mm_in = std::max(mm_in, o.mm_in), mm_out = std::max(mm_out, o.mm_out);
+    moe_in = std::max(moe_in, o.moe_in), moe_items = std::max(moe_items, o.moe_items);
+    if (o.gdp_rh > gdp_rh) gdp_rh = o.gdp_rh, gdp_tier = o.gdp_tier;
+    mqa_heads = std::max(mqa_heads, o.mqa_heads), mqa_dim = std::max(mqa_dim, o.mqa_dim);
+    mqa_topk = std::max(mqa_topk, o.mqa_topk);
+}
+// the CPU backend's kernels take host memory as they go: no card scratch
+size_t nc_kernel_scratch_bytes(int, const KernelScratchShape&) { return 0; }
+bool kernel_scratch_reserve(int, const KernelScratchShape&) { return true; }
 
 }  // namespace nemochonk::model::ops

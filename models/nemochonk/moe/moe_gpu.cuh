@@ -28,5 +28,9 @@ void moe_gpu_experts(const Buffers& B, const Layer& L, size_t T, cudaStream_t s,
 void moe_gpu_back(const Buffers& B, const Layer& L, size_t T, cudaStream_t s);
 // the expert types moe_gpu_experts runs (F32 / BF16 experts are the CPU core's: the Model runs them on the lane)
 bool moe_gpu_expert_types(uint32_t t_up, uint32_t t_down);
+// the activation codes' scratch on the current card (grow-only, per host thread): n_in = the inputs' rows x in
+// (the latent, the gate's input), n_items = the picks' rows x the expert width; the bytes, and allocated now
+size_t moe_gpu_scratch_bytes(size_t n_in, size_t n_items);
+bool moe_gpu_scratch_reserve(size_t n_in, size_t n_items);
 
 }  // namespace nemochonk::moe

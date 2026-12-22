@@ -102,6 +102,10 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     set_source_files_properties(model/nc_ops_gpu.cu PROPERTIES LANGUAGE HIP)
     target_link_libraries(nemochonk_model PRIVATE maya_hip_runtime)
   endif()
+  if(TARGET maya_mmq AND MAYA_ENABLE_CUDA)   # QFN's prompt MMQ (llama.cpp mmq.cuh, int8 tensor cores) for the Q8_0 rows
+    target_link_libraries(nemochonk_model PRIVATE maya_mmq)
+    target_compile_definitions(nemochonk_model PRIVATE NEMOCHONK_MMQ=1)
+  endif()
 endif()
 
 # the Model alone on one conversation - the owed card checks' entry (G1 / G2's logits / the 32K smoke)
@@ -296,7 +300,7 @@ if(MAYA_BUILD_TESTS)
   # with the device memory seat (no kernel runs off card): the round trip of every part's bytes through device
   # memory, the views' binding rules, the layout's sizes against section 3's arithmetic
   add_executable(nemochonk_model_state_fake_test tests/model_state_fake_test.cpp model/nc_state.cpp model/nc_dev.cpp)
-  target_compile_definitions(nemochonk_model_state_fake_test PRIVATE NEMOCHONK_MODEL_GPU=1)
+  target_compile_definitions(nemochonk_model_state_fake_test PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
   target_include_directories(nemochonk_model_state_fake_test PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/fake/compat
                                                                      ${PROJECT_SOURCE_DIR}/src/gpu/fake
                                                                      ${PROJECT_SOURCE_DIR}/models
@@ -308,3 +312,11 @@ if(MAYA_BUILD_TESTS)
   # N0.5: the device kernels' bodies on the CPU (their own subdirectory: it compiles kernels/dsa.cu as C++)
   add_subdirectory(tests/device)
 endif()
+
+# the kernel tests hand the GPU entries host vectors (read through the driver's HMM): a null-stream call no
+# longer waits for its kernels (the model orders them on the stream), so these run with the debug host sync
+foreach(_t nemochonk_gdp_test nemochonk_dense_test nemochonk_gdp_chunk_test nemochonk_gdp_fixture_test nemochonk_dense_fixture_test nemochonk_gdp_chunk_fixture_test)
+  if(TEST ${_t})
+    set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT NEMOCHONK_SYNC=1)
+  endif()
+endforeach()

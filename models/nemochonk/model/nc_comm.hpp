@@ -55,7 +55,8 @@ public:
     NcHandoff() = default;
     NcHandoff(saguaro::exec::CommKind kind, int src_dev, int dst_dev, size_t chunk_bytes = 8u << 20, size_t slots = 2)
         : kind_(kind), src_(src_dev), dst_(dst_dev), chunk_(chunk_bytes) {
-        if (kind_ == saguaro::exec::CommKind::HostBounce)
+        link_ = dev::link_new(src_dev, dst_dev, kind_ == saguaro::exec::CommKind::HostBounce, chunk_);
+        if (kind_ == saguaro::exec::CommKind::HostBounce && !link_)
             for (size_t i = 0; i < slots; ++i) {
                 void* p = nullptr;
                 if (nc_device_api().host_pin(&p, chunk_)) throw std::runtime_error("nemochonk hand-off: no pinned slot");
@@ -65,6 +66,7 @@ public:
     NcHandoff(const NcHandoff&) = delete;
     NcHandoff& operator=(const NcHandoff&) = delete;
     ~NcHandoff() {
+        dev::link_free(link_);
         for (void* p : slots_) nc_device_api().host_unpin(p);
     }
 
@@ -75,6 +77,7 @@ public:
     void move(void* dst, const void* src, size_t bytes) {
         namespace ex = saguaro::exec;
         moved_ += bytes;
+        if (link_) return dev::link_move(link_, dst, src, bytes);
         NcDeviceApi& api = nc_device_api();
         if (kind_ != ex::CommKind::HostBounce) {
             if (api.copy(dst, dst_, src, src_, bytes, ex::CopyKind::DeviceToDevice, nullptr))
@@ -97,6 +100,7 @@ private:
     size_t chunk_ = 8u << 20;
     std::vector<void*> slots_;
     size_t moved_ = 0;
+    dev::Link* link_ = nullptr;
 };
 
 }  // namespace nemochonk::model

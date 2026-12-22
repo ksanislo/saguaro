@@ -18,6 +18,7 @@
 //   det     E1; answer_reserve 32768 (the table's family row, else the plan's compiled value)
 #pragma once
 
+#include "nemochonk/kernels/gdp_chunk.hpp"
 #include "nemochonk/loader/gguf_loader.hpp"
 #include "nemochonk/model/nc_model.hpp"   // NcOptions (the factory's planned shape), part_devices()
 #include "nemochonk/model/nc_place.hpp"
@@ -33,6 +34,44 @@
 #include <string_view>
 
 namespace nemochonk::model {
+
+// The kernels' scratch a stage's card reserves at bind (NcModel::reserve_kernel_scratch), booked from the geometry:
+// every dense product's widest input / output, the MoE inputs and picks, the GDP scan's workspace, the MQA workspace
+// - an upper bound of the shape bind measures from the bound matrices (ops::nc_kernel_scratch_bytes sizes both).
+inline size_t stage_kernel_scratch(const NcPlacement& p, const NcCosts& c, const loader::Geometry& g, int s,
+                                   size_t max_T) {
+    ops::KernelScratchShape k;
+    k.rows = (int64_t) max_T;
+    const int64_t shexp = g.expert_hidden * std::max<int64_t>(1, g.n_shared);
+    for (int64_t w : {g.dim, g.n_heads * g.head_dim, g.gdp_v_heads * g.gdp_v_dim, g.hidden_dim, shexp, g.latent})
+        k.mm_in = std::max(k.mm_in, w);
+    for (int64_t w : {g.n_heads * g.head_dim, g.dim, g.hidden_dim, shexp, g.gdp_channels(), g.latent,
+                      g.gdp_qk_heads * g.gdp_v_dim})
+        k.mm_out = std::max(k.mm_out, w);
+    bool moe = false, gdp = false, attn = false;
+    for (const NcBlockCost& bc : c.blocks) {
+        const int sb = p.stage_of_block(bc.mtp ? p.n_trunk : bc.block);
+        moe |= bc.n_experts > 0 && (sb == s || (sb ^ 1) == s);   // (EP: the pair partner runs picks too)
+        if (sb != s) continue;
+        gdp |= bc.mixer == 'g';
+        attn |= bc.mixer != 'g';
+    }
+    if (moe) {
+        k.moe_in = std::max(g.dim, g.latent);
+        k.moe_items = (int64_t) max_T * g.topk * g.expert_hidden;
+    }
+    size_t gdp_ws = 0;
+    if (gdp) {   // the tier is the card's (gdp_chunk_path at bind): the largest workspace any tier takes
+        k.gdp_rh = g.gdp_qk_heads;
+        for (int t : {(int) kernels::GdpChunkTier::Fma, (int) kernels::GdpChunkTier::Sm75}) {
+            ops::KernelScratchShape kt = k;
+            kt.gdp_tier = t;
+            gdp_ws = std::max(gdp_ws, ops::nc_kernel_scratch_bytes(p.stages[(size_t) s].dev, kt));
+        }
+    }
+    if (attn) k.mqa_heads = (int) g.n_heads, k.mqa_dim = (int) g.head_dim, k.mqa_topk = (int) g.idx_topk;
+    return std::max(gdp_ws, ops::nc_kernel_scratch_bytes(p.stages[(size_t) s].dev, k));
+}
 
 namespace sm = saguaro::model;
 
@@ -109,7 +148,7 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         const NcStageBuffers bufs = stage_buffers(pl, c, g, s, max_T, o.mqa_splits);
         d.work_bytes = carve + bufs.total();
         d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack;   // (the carve: one allocation)
-        d.scratch_bytes = bufs.kernel_scratch;
+        d.scratch_bytes = bufs.kernel_scratch + stage_kernel_scratch(pl, c, g, s, max_T);
         d.cache_stream_bytes = kc.stream + kc.stream_slack;   // (only a card short of its experts streams)
         d.cache_stream_fixed_bytes = kc.stream_fixed;
         d.cache_stream_expert_bytes = kc.stream_expert;

@@ -29,8 +29,10 @@ void check(const char* what) {
     }
 }
 
+// the null stream orders every launch already; a host sync after each call is a debugging aid (NEMOCHONK_SYNC=1)
 void sync(const char* what, void* stream) {
-    if (stream == nullptr) {
+    static const bool dbg = std::getenv("NEMOCHONK_SYNC") != nullptr;
+    if (stream == nullptr && dbg) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
             std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));

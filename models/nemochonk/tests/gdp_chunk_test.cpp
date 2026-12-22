@@ -189,8 +189,9 @@ static void run_parity(const GdpShapes& sh, int64_t rows, int64_t T, int64_t see
 
     // the chunked prefill under test
     std::vector<float> s_ch = states;
-    gdp_chunk_prefill(s_ch.data(), bufs.q.data(), bufs.k.data(), bufs.v.data(), bufs.decay.data(),
-                      bufs.beta.data(), bufs.o.data(), sh, rows, T, tier, nullptr);
+    const bool ran = gdp_chunk_prefill(s_ch.data(), bufs.q.data(), bufs.k.data(), bufs.v.data(),
+                                       bufs.decay.data(), bufs.beta.data(), bufs.o.data(), sh, rows, T, tier, nullptr);
+    CHECK(ran, "the chunked prefill declined a supported call");
 
     // vs the step kernel
     wc = 0, ws = 0;
@@ -464,24 +465,26 @@ static void test_edges() {
     const int64_t S = gdp_state_elems(sh);
     std::vector<float> state(S, 7.0f);
     const std::vector<float> state0 = state;
-    gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, sh, 1, 4,
-                      GdpChunkTier::Wmma, nullptr);   // a CUDA tier: the CPU build lacks it
-    gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, sh, 0, 4,
-                      GdpChunkTier::Fma, nullptr);
-    gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, sh, 1, 0,
-                      GdpChunkTier::Fma, nullptr);
-    gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, sh, 1, -3,
-                      GdpChunkTier::Fma, nullptr);
+    int refused = 0;
+    refused += !gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, sh, 1, 4,
+                                  GdpChunkTier::Wmma, nullptr);   // a CUDA tier: the CPU build lacks it
+    refused += !gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, sh, 0, 4,
+                                  GdpChunkTier::Fma, nullptr);
+    refused += !gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, sh, 1, 0,
+                                  GdpChunkTier::Fma, nullptr);
+    refused += !gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, sh, 1, -3,
+                                  GdpChunkTier::Fma, nullptr);
     GdpShapes bigd = sh;
     bigd.d = kGdpChunkD + 1;   // past the column array
-    gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, bigd, 1, 4,
-                      GdpChunkTier::Fma, nullptr);
+    refused += !gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, bigd, 1, 4,
+                                  GdpChunkTier::Fma, nullptr);
     GdpShapes bigr = sh;
     bigr.r = kGdpChunkR + 1;   // past the delta array
-    gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, bigr, 1, 4,
-                      GdpChunkTier::Fma, nullptr);
+    refused += !gdp_chunk_prefill(state.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, bigr, 1, 4,
+                                  GdpChunkTier::Fma, nullptr);
     CHECK(std::equal(state.begin(), state.end(), state0.begin()),
           "edges: a refused call changed the state");
+    CHECK(refused == 6, "edges: %d of 6 refused calls returned false", refused);
     CHECK(gdp_chunk_tile_max(GdpChunkTier::Fma) == kGdpChunkCH, "edges: the Fma tier's tile max");
     std::printf("  edges: refused calls are no-ops; Fma tile max %lld\n",
                 (long long) gdp_chunk_tile_max(GdpChunkTier::Fma));

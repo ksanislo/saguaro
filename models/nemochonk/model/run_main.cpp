@@ -8,6 +8,9 @@
 //   --tokens    whitespace-separated token ids (the prompt)
 //   --mtp       the MTP block's own GGUF (the release's two-file layout), when the pack carries none
 //   --logits    every prompt position's f32 logits, row-major (positions x vocab) - G2's KL input
+//   --dump-positions <file>  only the listed positions' rows (whitespace-separated, in the listed order) into the
+//               --logits / --dump-logits file, after an int32 vocab, int32 rows header (nc_g2.py's / p100_kl's bin);
+//               only those rows are held in memory and the head runs on them alone
 //   --decode    N greedy tokens after the prompt; --draft D drafts D tokens a step with the MTP head and verifies
 //               them in one decode step (greedy acceptance), printing the acceptance
 //   --f32-ref   the f32 reference store (tests only; never a serving format)
@@ -23,8 +26,12 @@
 //   --kv-window N          the DSA K/V host tier on: N kv cells a part in VRAM, the rest in a host reserve of
 //                          --max-context cells (default --cells); --key-step N the index keys' growth step
 //   --park                 park the conversation after the read and restore it into a fresh arena
+//   --chats N              after the solo decode: N conversations (the prompt read into each) decoding together,
+//                          one row each a step (greedy, no drafts), --decode N steps
 #include "nemochonk/model/nc_model.hpp"
+#include "nemochonk/model/nc_ops.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <sstream>
@@ -52,9 +59,9 @@ static std::vector<int> ints(const std::string& s) {
 }
 
 int main(int argc, char** argv) {
-    std::string pack, mtp_pack, tokens_path, logits_path, layout = "single", save_profile;
+    std::string pack, mtp_pack, tokens_path, logits_path, layout = "single", save_profile, positions_path;
     int64_t cells = 0, kv_window = 0, max_context = 0, key_step = 4096;
-    int decode_n = 0, draft = 0, refill = 0;
+    int decode_n = 0, draft = 0, refill = 0, chats = 1;
     bool park = false;
     std::vector<int> devices{0}, numa, cuts;
     std::vector<std::pair<int, int>> p2p;
@@ -71,7 +78,8 @@ int main(int argc, char** argv) {
         if (a == "--pack") pack = next();
         else if (a == "--mtp") mtp_pack = next();
         else if (a == "--tokens") tokens_path = next();
-        else if (a == "--logits") logits_path = next();
+        else if (a == "--logits" || a == "--dump-logits") logits_path = next();
+        else if (a == "--dump-positions") positions_path = next();
         else if (a == "--cells") cells = std::stoll(next());
         else if (a == "--chunk") opt.max_chunk = std::stoi(next());
         else if (a == "--decode") decode_n = std::stoi(next());
@@ -96,6 +104,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") max_context = std::stoll(next());
         else if (a == "--key-step") key_step = std::stoll(next());
         else if (a == "--park") park = true;
+        else if (a == "--chats") chats = std::stoi(next());
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
@@ -194,11 +203,34 @@ int main(int argc, char** argv) {
 
     std::vector<float> last((size_t) V);
     t0 = now();
-    // the host tier: the read in pieces within half the window (the arena spills between them)
-    const int64_t piece = kv_window > 0 ? std::max<int64_t>(1, std::min<int64_t>(opt.max_chunk, kv_window / 2 - 1))
+    // the host tier: the read in pieces within half the window (the arena spills between them); the chunks of a
+    // piece go out with no host wait, so the stages' cards pipeline them
+    const int64_t piece = kv_window > 0 ? std::max<int64_t>(1, kv_window / 2 - 1)
                                         : (int64_t) prompt.size();
     std::ofstream lout;
     if (!logits_path.empty()) lout.open(logits_path, std::ios::binary);
+    std::vector<int64_t> listed, keep;   // --dump-positions: the listed order; the kept rows ascending (+ the last)
+    std::vector<float> kept;             // the kept rows' logits, in keep's order
+    if (!positions_path.empty()) {
+        if (logits_path.empty()) {
+            std::fprintf(stderr, "--dump-positions needs --logits / --dump-logits <out>\n");
+            return 2;
+        }
+        std::ifstream in(positions_path);
+        long long v;
+        while (in >> v) {
+            if (v < 0 || v >= (long long) prompt.size()) {
+                std::fprintf(stderr, "--dump-positions: position %lld outside the %zu-token prompt\n", v,
+                             prompt.size());
+                return 2;
+            }
+            listed.push_back((int64_t) v);
+        }
+        keep = listed;
+        keep.push_back((int64_t) prompt.size() - 1);
+        std::sort(keep.begin(), keep.end());
+        keep.erase(std::unique(keep.begin(), keep.end()), keep.end());
+    }
     dev::Buf lb((size_t) V * 4);
     for (int64_t p0 = 0; p0 < (int64_t) prompt.size() && st.ok; p0 += piece) {
         const int64_t n = std::min<int64_t>(piece, (int64_t) prompt.size() - p0);
@@ -206,7 +238,13 @@ int main(int argc, char** argv) {
         sv.kv = arena->kv();
         sv.pos = p0;
         const std::span<const int32_t> ch(prompt.data() + p0, (size_t) n);
-        if (!logits_path.empty()) {
+        if (!keep.empty()) {
+            std::vector<float> lg;
+            st = m.prefill_logits(sv, ch, lg, nullptr, &keep);
+            if (st.ok) kept.insert(kept.end(), lg.begin(), lg.end());
+            if (st.ok && p0 + n == (int64_t) prompt.size())
+                std::memcpy(last.data(), kept.data() + kept.size() - (size_t) V, (size_t) V * 4);
+        } else if (!logits_path.empty()) {
             std::vector<float> lg;
             st = m.prefill_logits(sv, ch, lg);
             if (st.ok) {
@@ -223,6 +261,20 @@ int main(int argc, char** argv) {
             st = m.prefill(sv, ch, ctx);
             dev::d2h(last.data(), lb.get(), (size_t) V * 4);
         }
+    }
+    if (st.ok && !keep.empty()) {   // the listed rows in the listed order
+        if (kept.size() != keep.size() * (size_t) V) {
+            std::fprintf(stderr, "--dump-positions: %zu rows made, %zu kept\n", kept.size() / (size_t) V, keep.size());
+            return 1;
+        }
+        const int32_t hdr[2] = {(int32_t) V, (int32_t) listed.size()};
+        lout.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+        for (int64_t q : listed) {
+            const size_t r = (size_t) (std::lower_bound(keep.begin(), keep.end(), q) - keep.begin());
+            lout.write(reinterpret_cast<const char*>(kept.data() + r * (size_t) V), (std::streamsize) V * 4);
+        }
+        lout.close();
+        std::printf("dumped %zu listed positions' logits (%zu rows kept)\n", listed.size(), keep.size());
     }
     if (st.ok && park) {
         const double tp = now();
@@ -253,7 +305,8 @@ int main(int argc, char** argv) {
     std::vector<int32_t> out_tokens;
     size_t drafted = 0, accepted = 0, steps = 0;
     dev::Buf wb((size_t) opt.max_width * V * 4);
-    std::vector<float> wh((size_t) opt.max_width * V);
+    dev::Buf pick_d((size_t) std::max(opt.max_width, chats) * 4 + 256);
+    std::vector<int32_t> picks((size_t) std::max(opt.max_width, chats));
     t0 = now();
     while ((int) out_tokens.size() < decode_n) {
         std::vector<int32_t> toks{next}, d;
@@ -284,19 +337,24 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "decode: %s\n", st.message.c_str());
             return 1;
         }
-        dev::d2h(wh.data(), wb.get(), (size_t) w * V * 4);
+        // the cells' picks on the card (w ints back, not w x 1 MB of logits)
+        {
+            dev::OnDevice on(std::max(0, dev::ptr_device(wb.get())));   // on the window's card
+            ops::argmax_rows(wb.as<float>(), V, w, pick_d.as<int32_t>());
+        }
+        dev::d2h(picks.data(), pick_d.get(), (size_t) w * 4);
         ++steps;
         // greedy acceptance: cell c's argmax is the token after toks[c]
         out_tokens.push_back(next);
         int c = 0;
-        while (c + 1 < w && argmax(wh.data() + (size_t) c * V) == toks[(size_t) c + 1]) {
+        while (c + 1 < w && picks[(size_t) c] == toks[(size_t) c + 1]) {
             ++c;
             out_tokens.push_back(toks[(size_t) c]);
         }
         drafted += (size_t) (w - 1);
         accepted += (size_t) c;
         pos += c + 1;
-        next = argmax(wh.data() + (size_t) c * V);
+        next = picks[(size_t) c];
         if (refill > 0 && m.experts()) m.refill_experts();   // the step end: the residency's quiet point
     }
     dev::sync();
@@ -317,5 +375,79 @@ int main(int argc, char** argv) {
     std::printf("\ntokens:");
     for (int32_t t : out_tokens) std::printf(" %d", t);
     std::printf("\n");
+    if (chats > 1 && decode_n > 0) {   // N conversations a step
+        std::vector<std::unique_ptr<PartArena>> ar;
+        std::vector<sm::SeqView> svs;
+        std::vector<int32_t> nx;
+        std::vector<int64_t> ps;
+        dev::Buf lb1((size_t) V * 4);
+        for (int c = 0; c < chats; ++c) {
+            ar.push_back(std::make_unique<PartArena>());
+            make_arena(*ar.back());
+            sm::SeqView v;
+            v.conv = (uint64_t) (100 + c);
+            for (int64_t p0 = 0; p0 < (int64_t) prompt.size(); p0 += piece) {
+                const int64_t n = std::min<int64_t>(piece, (int64_t) prompt.size() - p0);
+                ar.back()->ensure(m.layout(), p0 + n);
+                v.kv = ar.back()->kv();
+                v.pos = p0;
+                saguaro::sample::LogitsWindow lw;
+                lw.rows = lb1.as<float>();
+                lw.n_rows = 1;
+                lw.vocab = V;
+                sm::ReadCtx ctx;
+                ctx.logits = &lw;
+                st = m.prefill(v, std::span<const int32_t>(prompt.data() + p0, (size_t) n), ctx);
+                if (!st.ok) {
+                    std::fprintf(stderr, "chat %d read: %s\n", c, st.message.c_str());
+                    return 1;
+                }
+            }
+            std::vector<float> l1((size_t) V);
+            dev::d2h(l1.data(), lb1.get(), (size_t) V * 4);
+            svs.push_back(v);
+            nx.push_back(argmax(l1.data()));
+            ps.push_back((int64_t) prompt.size());
+        }
+        dev::Buf wbn((size_t) chats * V * 4);
+        dev::Buf pick_n((size_t) chats * 4 + 256);   // beside the window (the same card)
+        dev::sync();
+        const double tc = now();
+        for (int step = 0; step < decode_n; ++step) {
+            std::vector<sm::SeqView> rows;
+            for (int c = 0; c < chats; ++c) {
+                ar[(size_t) c]->ensure(m.layout(), ps[(size_t) c] + 2);
+                svs[(size_t) c].kv = ar[(size_t) c]->kv();
+                svs[(size_t) c].pos = ps[(size_t) c];
+                rows.push_back(svs[(size_t) c]);
+            }
+            sm::HandleSet hs;
+            sm::Step s{rows, nx, sm::StepShape{chats, 1}, sm::ScratchView{}, hs};
+            sm::StepOut so;
+            so.logits.rows = wbn.as<float>();
+            so.logits.n_rows = chats;
+            so.logits.width = 1;
+            so.logits.vocab = V;
+            so.logits.where = dev::on_device() ? saguaro::sample::Where::kDevice : saguaro::sample::Where::kHost;
+            st = m.decode(s, so);
+            if (!st.ok) {
+                std::fprintf(stderr, "chats decode: %s\n", st.message.c_str());
+                return 1;
+            }
+            {
+                dev::OnDevice on(std::max(0, dev::ptr_device(wbn.get())));
+                ops::argmax_rows(wbn.as<float>(), V, chats, pick_n.as<int32_t>());
+            }
+            dev::d2h(picks.data(), pick_n.get(), (size_t) chats * 4);
+            for (int c = 0; c < chats; ++c) {
+                nx[(size_t) c] = picks[(size_t) c];
+                ++ps[(size_t) c];
+            }
+        }
+        dev::sync();
+        const double tdc = now() - tc;
+        std::printf("%d chats: %d steps in %.2f s: %.1f tok/s together, %.1f a chat\n", chats, decode_n, tdc,
+                    chats * decode_n / std::max(tdc, 1e-9), decode_n / std::max(tdc, 1e-9));
+    }
     return 0;
 }
