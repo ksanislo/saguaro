@@ -64,6 +64,12 @@ struct NcCosts {
     uint64_t head = 0;                 // output.weight + output_norm + hc_head_read (the last stage's)
     uint64_t embedding = 0;            // token_embd (host RAM - never a card's, section 4)
     uint64_t head_slack = 0;           // the head's uploads' rounding
+    // output.weight alone (its type, rows): the card build splits it by vocab rows over every stage (nc_model.cpp
+    // head_parts) when head_split is set - the caller's, from NcModel::head_split_on (price() cannot know the build)
+    uint64_t head_w = 0;
+    int64_t head_in = 0, head_rows = 0;
+    uint32_t head_type = UINT32_MAX;
+    bool head_split = false;
     int n_trunk = 0;
     uint64_t trunk_bytes() const {
         uint64_t s = 0;
@@ -87,6 +93,33 @@ inline uint64_t tensor_bytes(const maya::TensorInfo& t) {
 inline uint64_t upload_slack(uint64_t bytes) {
     const uint64_t g = bytes >= (1ull << 20) ? (2ull << 20) : 512;
     return (bytes + g - 1) / g * g - bytes;
+}
+
+// The head's bytes on stage s of n: all of it on the last, or - split - each stage's vocab rows of output.weight
+// (nc_model.cpp's cut: rows * s / n ..) and the rest of the head on the last; `slack` its uploads' rounding.
+inline uint64_t head_on(const NcCosts& c, int s, int n, uint64_t* slack = nullptr) {
+    const bool split = c.head_split && n > 1 && c.head_rows > 0;
+    if (!split) {
+        if (slack) *slack = s == n - 1 ? c.head_slack : 0;
+        return s == n - 1 ? c.head : 0;
+    }
+    const int64_t r0 = c.head_rows * s / n, r1 = c.head_rows * (s + 1) / n;
+    const uint64_t part = c.head_w / (uint64_t) c.head_rows * (uint64_t) (r1 - r0);
+    const uint64_t rest = s == n - 1 ? c.head - c.head_w : 0;
+    if (slack) *slack = upload_slack(part) + (s == n - 1 ? c.head_slack - upload_slack(c.head_w) : 0);
+    return part + rest;
+}
+
+// The split head's tiles (nc_model.cpp Weights::HeadPart, kHeadTile rows): each stage its h tile and logits tile, the
+// last (the head's caller) the other parts' logits tiles back.  0 unsplit.
+inline uint64_t head_tiles(const NcCosts& c, int s, int n, int tile) {
+    if (!c.head_split || n <= 1 || c.head_rows <= 0) return 0;
+    const uint64_t t = (uint64_t) tile * 4;
+    auto out = [&](int i) { return (uint64_t) (c.head_rows * (i + 1) / n - c.head_rows * i / n); };
+    uint64_t b = t * (uint64_t) c.head_in + t * out(s);
+    if (s == n - 1)
+        for (int i = 0; i + 1 < n; ++i) b += t * out(i);
+    return b;
 }
 
 inline NcCosts price(const loader::Loaded& L, const loader::MtpLoaded* M = nullptr) {
@@ -130,6 +163,12 @@ inline NcCosts price(const loader::Loaded& L, const loader::MtpLoaded* M = nullp
         } else {
             c.head += bytes;
             c.head_slack += upload_slack(bytes);
+            if (name == "output.weight" && !ti->shape.empty()) {
+                c.head_w = bytes;
+                c.head_type = ti->type;
+                c.head_in = (int64_t) ti->shape[0];
+                c.head_rows = c.head_in ? (int64_t) (ti->elements() / (uint64_t) c.head_in) : 0;
+            }
         }
     };
     for (const auto& [name, ti] : L.tensors) add(name, ti);
@@ -241,13 +280,18 @@ inline std::vector<int> cut_by_need(const NcCosts& c, const std::vector<uint64_t
     for (const NcBlockCost& b : c.blocks)
         if (!b.mtp && b.block >= 0 && b.block < nb) pre[(size_t) b.block + 1] = (double) (b.dense + b.experts) + bal(b.block);
     for (int i = 0; i < nb; ++i) pre[(size_t) i + 1] += pre[(size_t) i];
-    double tail = (double) (c.head + c.head_slack);
+    double tail = 0;   // (the MTP block on the last card; the head by head_on)
     for (const NcBlockCost& b : c.blocks)
         if (b.mtp) tail += (double) (b.dense + b.experts) + bal(nb);
+    std::vector<double> head((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        uint64_t sl = 0;
+        head[(size_t) i] = (double) head_on(c, i, n, &sl) + (double) sl;
+    }
     bool any_room = false;
     for (uint64_t r : rooms) any_room |= r > 0;
     auto over = [&](int card, int b0, int b1) {
-        double need = pre[(size_t) b1] - pre[(size_t) b0] + (card == n - 1 ? tail : 0.0) +
+        double need = pre[(size_t) b1] - pre[(size_t) b0] + (card == n - 1 ? tail : 0.0) + head[(size_t) card] +
                       (card < (int) extra.size() ? (double) extra[(size_t) card] : 0.0);
         return need - (any_room ? (double) rooms[(size_t) card] : 0.0);
     };
@@ -471,7 +515,9 @@ inline NcStageNeed stage_need(const NcPlacement& p, const NcCosts& c, int s) {
             n.expert_bytes = std::max(n.expert_bytes, b.expert_bytes);
         }
     }
-    if (s == p.n() - 1) n.dense += c.head, n.slack += c.head_slack;
+    uint64_t hs = 0;
+    n.dense += head_on(c, s, p.n(), &hs);
+    n.slack += hs;
     return n;
 }
 

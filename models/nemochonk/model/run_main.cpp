@@ -158,7 +158,8 @@ int main(int argc, char** argv) {
             M = loader::load_mtp(mtp_pack, L.geo);
             L.geo = loader::with_mtp_block(L.geo);
         }
-        const NcCosts costs = price(L, M ? &*M : nullptr);
+        NcCosts costs = price(L, M ? &*M : nullptr);
+        costs.head_split = NcModel::head_split_on(costs.head_type);
         ex::Plan plan;
         if (layout == "exec") plan = choose_plan(costs, L.geo, topo);
         else if (layout == "layer-split") plan = row_plan(NcLayout::layer_split, devices);

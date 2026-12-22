@@ -151,6 +151,11 @@ public:
         int off = 0, n = 0;
     };
 
+    static constexpr int kHeadTile = 32;
+    // the card build splits output.weight by vocab rows over every stage when its type has the card's mat path
+    // (NEMOCHONK_HEAD_ONE=1: on the last card); price()'s callers set NcCosts::head_split from it
+    static bool head_split_on(uint32_t head_type);
+
 private:
     sm::Status begin(Row& r, const sm::SeqView& sv, int n);
     void pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool window, float* logits,
@@ -166,7 +171,6 @@ private:
     // host, else through the stage's S_LOG tiles and a copy to the window's card (a layer split's window)
     void head_into(const float* h, float* out, int n);
     void head_mm(const float* h, float* lg, int n);
-    static constexpr int kHeadTile = 32;
     void host_tier_attn(const AttnSlot& st, const float* q, const int* picks, int n0, int n, const mqa::Config& mc,
                         float* o);
     std::vector<int> ht_picks_, ht_map_, ht_pairs_;   // the host tier's tile staging (the step's own thread)

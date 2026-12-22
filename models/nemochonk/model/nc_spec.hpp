@@ -148,7 +148,8 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         const NcStageBuffers bufs = stage_buffers(pl, c, g, s, max_T, o.mqa_splits);
         d.work_bytes = carve + bufs.total();
         d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack;   // (the carve: one allocation)
-        d.scratch_bytes = bufs.kernel_scratch + stage_kernel_scratch(pl, c, g, s, max_T);
+        d.scratch_bytes = bufs.kernel_scratch + stage_kernel_scratch(pl, c, g, s, max_T) +
+                          head_tiles(c, s, pl.n(), NcModel::kHeadTile);
         d.cache_stream_bytes = kc.stream + kc.stream_slack;   // (only a card short of its experts streams)
         d.cache_stream_fixed_bytes = kc.stream_fixed;
         d.cache_stream_expert_bytes = kc.stream_expert;
@@ -231,7 +232,8 @@ inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
         }
         // the placement over the config's device set (bind() places with the same function); a set the family
         // cannot place on reports a placement with no card and the reason
-        const NcCosts costs = price(L, M ? &*M : nullptr);
+        NcCosts costs = price(L, M ? &*M : nullptr);
+        costs.head_split = NcModel::head_split_on(costs.head_type);   // (bind's split)
         NcPlacement pl;
         const std::string why = place_config(cfg, costs, L.geo, &pl, serving_balance(cfg, L.geo));
         sm::ModelSpec s = describe_loaded(L, cfg.drafter, cfg.drafter || cfg.lookup, why.empty() ? &pl : nullptr);

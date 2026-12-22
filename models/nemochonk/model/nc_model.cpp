@@ -226,6 +226,7 @@ sm::Status NcModel::bind(const BindInput& in) {
         }
         const loader::Geometry& g = loaded_->geo;
         costs_ = price(*loaded_, mtp_loaded_.get());
+        costs_.head_split = head_split_on(costs_.head_type);
         if (!have_place_) {
             // exec's plan when the runtime handed one (its cards in stage order, the cut priced by bytes), else
             // the config's device set as describe() placed it (place_config: one card for one device)
@@ -383,7 +384,7 @@ sm::Status NcModel::bind(const BindInput& in) {
         const size_t split_T = (size_t) std::max(opt_.max_chunk, opt_.max_rows * opt_.max_width);
         // a group of weights over one input split by rows between the stage's card and its partner
         auto split = [&](const std::vector<std::string>& names, int stage, int fs) -> std::unique_ptr<NcSplit> {
-            std::vector<ops::Mat> own, far;
+            std::vector<ops::Mat> own, far_rows;
             int64_t in = 0;
             for (const std::string& n : names)   // the grouped GEMV's type (others: the stage's card alone)
                 if (info(n).type != moe::kTypeQ8_0) return nullptr;
@@ -393,10 +394,10 @@ sm::Status NcModel::bind(const BindInput& in) {
                 const int64_t out = numel(t) / in, cut = out / 2;
                 own.push_back(mat_rows(n, 0, cut, stage));
                 dev::OnDevice onf(place_.stages[(size_t) fs].dev);
-                far.push_back(mat_rows(n, cut, out, fs));
+                far_rows.push_back(mat_rows(n, cut, out, fs));
             }
             auto sp = std::make_unique<NcSplit>();
-            sp->init(place_.stages[(size_t) stage].dev, place_.stages[(size_t) fs].dev, std::move(own), std::move(far),
+            sp->init(place_.stages[(size_t) stage].dev, place_.stages[(size_t) fs].dev, std::move(own), std::move(far_rows),
                      in, (int64_t) split_T);
             return sp;
         };
@@ -428,7 +429,7 @@ sm::Status NcModel::bind(const BindInput& in) {
             const maya::TensorInfo& ht = info("output.weight");
             const int64_t hin = (int64_t) ht.shape.at(0), hout = numel(ht) / hin;
             const int ns = (int) stages_.size();
-            if (dev::on_device() && ns > 1 && ops::mat_supported(ht.type) && !std::getenv("NEMOCHONK_HEAD_ONE")) {
+            if (ns > 1 && head_split_on(ht.type)) {
                 const size_t rb = moe::row_bytes(ht.type, (size_t) hin);
                 for (int si = 0; si < ns; ++si) {
                     Weights::HeadPart hp;
@@ -1493,6 +1494,10 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
             m.win_n = r.n;
         }
     }
+}
+
+bool NcModel::head_split_on(uint32_t head_type) {
+    return dev::on_device() && ops::mat_supported(head_type) && !std::getenv("NEMOCHONK_HEAD_ONE");
 }
 
 // the head over n rows of h (on the current stage's card) into lg (any card or the host): the split parts each

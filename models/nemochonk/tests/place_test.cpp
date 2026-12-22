@@ -284,11 +284,47 @@ static void need_cut() {
             CHECK(p.stages[(size_t) i].b1 == by_need[(size_t) i] && p.stages[(size_t) i].dev == i, "stage %d", i);
 }
 
+// the card build's split head (NcCosts::head_split): output.weight's vocab rows on every stage, the rest of the head
+// and the logits tiles back on the last; the stages' sum is the head; the need cut sees each card's part
+static void head_split() {
+    NcCosts c = nano();
+    c.head_w = 131072ull * 3264;   // (Q8_0 rows of 3072; the norm + hc_head_read stay on the last)
+    c.head = c.head_w + 6000000ull;
+    c.head_in = 3072;
+    c.head_rows = 131072;
+    c.head_type = 8;
+    const ex::TopologyFacts t = mangonel();
+    loader::Geometry g;
+    g.dim = 3072;
+    g.n_stream = 3;
+    g.n_experts = 512;
+    NcPlaceOpts o;
+    o.cpus_per_node = {20, 20};
+    NcPlacement p;
+    CHECK(place(c, choose_plan(c, g, t), t, o, &p).empty() && p.n() == 4, "place unsplit");
+    uint64_t sum = 0, last_one = 0;
+    for (int s = 0; s < 4; ++s) sum += head_on(c, s, 4);
+    last_one = stage_need(p, c, 3).dense;
+    CHECK(sum == c.head && head_on(c, 0, 4) == 0, "unsplit: the head on the last card");
+    CHECK(head_tiles(c, 0, 4, 32) == 0, "unsplit: no tiles");
+    c.head_split = true;
+    sum = 0;
+    for (int s = 0; s < 4; ++s) sum += head_on(c, s, 4);
+    CHECK(sum <= c.head && c.head - sum < 4096, "split: the stages hold the head (%llu of %llu)",
+          (unsigned long long) sum, (unsigned long long) c.head);
+    CHECK(head_on(c, 0, 4) == c.head_w / 4 && head_on(c, 3, 4) == c.head_w / 4 + 6000000ull, "split: a quarter each");
+    CHECK(stage_need(p, c, 3).dense == last_one - c.head_w * 3 / 4, "split: the last card's need drops by 3/4 of the head");
+    CHECK(head_tiles(c, 0, 4, 32) == 32ull * 4 * (3072 + 32768) &&
+              head_tiles(c, 3, 4, 32) == 32ull * 4 * (3072 + 4 * 32768), "split: the tiles, the last card's backs");
+    CHECK(head_on(c, 0, 1) == c.head, "split over one stage: the whole head");
+}
+
 int main() {
     try {
         prices();
         exec_rows();
         need_cut();
+        head_split();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception %s\n", e.what());
         ++g_fail;
