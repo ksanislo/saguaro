@@ -85,7 +85,11 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   llama-swap a load fails at once instead of filling cards another job is using, and a server that unloaded at
   idle does not load again (a 503 naming the hold). The release gate, `--bench`, the bench-hold-unloaded path (its
   re-unload watcher is gone) and the card tests take the hold for their run and give it back at the end; a run that
-  dies ends its hold with it. Production's start logs who asked for it (model, address, User-Agent / X-Title).
+  dies ends its hold with it. Each hold is its own file (two tests on different cards hold side by side), no hold
+  lasts past 24 h, and while one covers the cards the server neither restarts its engine nor switches models (a 503
+  instead). `tools/card_hold.py guard -- CMD` puts the same hold in front of non-Saguaro starts (llama-swap's
+  llama.cpp profiles). Under systemd, `RestartPreventExitStatus=75` (docs/SETUP.md). Production's start logs who
+  asked for it (model, address, User-Agent / X-Title).
   [docs/USING.md](docs/USING.md#holding-your-gpus-for-other-work).
 
 **Upgrading from 1.3.x** - the full list, with every old name and its new one, is

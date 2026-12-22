@@ -65,23 +65,47 @@ To keep Saguaro off your cards for a while (a game, a benchmark, another program
 While the hold lasts, every Saguaro start on the machine that would use a held card refuses at once, before it
 touches a GPU: one line on stderr (`cards held for testing by <who> until <HH:MM>: <reason>`), exit code 75. That
 counts for starts a model switcher makes too - behind llama-swap the load fails in a second with that line instead
-of filling the cards. A server already running keeps running (stop or unload it first); one that unloaded itself
-after its idle time does not load again for a request while the cards are held (the request gets a 503 that names
-the hold). The hold ends at its time (`--for`, default 2 h; `--until`), with `--release-cards`, or - when a tool
-took it for its own run - when that process ends, a killed one too. An ended, expired or unreadable hold is
-ignored and the start says so in its log.
+of filling the cards. A server already running keeps running (stop or unload it first). While the cards are held
+it does not start its engine again - not after its idle unload, not after the engine died, not for a context
+reload - and it refuses a model switch or a settings restart up front: each request gets a 503 that names the hold,
+and the model running stays as it is. The hold ends at its time (`--for`, default 2 h; `--until`; never more than
+24 h), with `--release-cards`, or - when a tool took it for its own run - when that process ends, a killed one too.
+An ended, expired or unreadable hold is ignored, and the start says so in its log.
+
+Each hold is its own file, so two tests on different cards hold side by side and each ends only its own;
+`--release-cards` without a token ends them all.
 
 `--who NAME` says who holds them (default: user@host). The last line `--hold-cards` prints,
 `SAGUARO_HOLD_TOKEN=...`, is for a script: Saguaro starts run with that variable set pass its own hold. Saguaro's
 own test tools (the release gate, `--bench`, the card tests) take the hold themselves and give it back when they
 end.
 
-Where the hold is kept: Linux `/run/saguaro/cards.hold` (a folder root makes once - a line
-`d /run/saguaro 1777 root root -` in `/etc/tmpfiles.d/saguaro.conf`; without it `/tmp/saguaro/cards.hold`, which
-every start also reads), macOS `/tmp/saguaro/cards.hold`, Windows `%ProgramData%\Saguaro\cards.hold`.
-`SAGUARO_HOLD_FILE` names another file (every start and every holder must then see the same value). When production
-does start, its log names who asked for it: the first request since the load, with its model, address and
-`User-Agent` / `X-Title`.
+**Other programs a model switcher starts** (llama-swap's llama.cpp profiles, say) pass the same hold with
+`tools/card_hold.py guard`: it runs the command only when no hold covers its cards, and otherwise exits 75 with the
+hold's line:
+
+    /bin/sh -c "exec python3 /path/to/saguaro/tools/card_hold.py guard --cards 3 -- env CUDA_VISIBLE_DEVICES=3 llama-server ..."
+
+`--cards` names the GPUs (nvidia-smi's numbers), `--config X` takes them from a Saguaro config, and with neither
+it reads `CUDA_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` (unset: all GPUs). `card_hold.py check` gives the same
+answer as an exit code for a shell line - put it before anything that touches the cards, such as a clock lock:
+`python3 tools/card_hold.py check --config X || exit 75; <clock lock>; exec ./saguaro.sh --config X`.
+
+**Under systemd**, give the unit `RestartPreventExitStatus=75` ([SETUP.md](SETUP.md)) so a held start is not
+retried until systemd gives the unit up.
+
+Where the holds are kept (`<token>.json`, one per hold):
+- Linux: `/run/saguaro/cards.hold.d` once root has made `/run/saguaro`. The setup does that when it runs as root,
+  and otherwise prints the step: a line `d /run/saguaro 1777 root root -` in `/etc/tmpfiles.d/saguaro.conf`, then
+  `sudo systemd-tmpfiles --create /etc/tmpfiles.d/saguaro.conf`. Until then they are in `/tmp/saguaro/cards.hold.d`,
+  where only your own holds and root's count.
+- macOS: `/tmp/saguaro/cards.hold.d`.
+- Windows: `%ProgramData%\Saguaro\cards.hold.d`.
+
+`SAGUARO_HOLD_DIR` names another folder; every start and every holder must then see the same value.
+
+When production does start, its log names who asked for it: the first request since the load, with its model,
+address and `User-Agent` / `X-Title`.
 
 ## The HTTP API: every route
 
