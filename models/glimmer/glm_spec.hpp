@@ -341,4 +341,132 @@ inline ModelSpec describe_placed(const gl::Pack& p, const GlmPlacement& pl, cons
     return s;
 }
 
+// ---- the host's route (ModelConfig: the device set, its facts, the layout) ------------------------------------
+
+// The config's cards with the host's facts, in the config's order (a card the facts do not name: no NUMA node, no
+// VRAM figure).
+inline exec::TopologyFacts config_topology(const ModelConfig& cfg) {
+    exec::TopologyFacts t;
+    t.links = cfg.topology.links;
+    const std::vector<int> devs = cfg.devices.empty() ? std::vector<int>{0} : cfg.devices;
+    for (int d : devs) {
+        exec::DeviceFact f{d, "", 0, -1, 0, 0};
+        for (const exec::DeviceFact& x : cfg.topology.devices)
+            if (x.id == d) f = x;
+        t.devices.push_back(f);
+    }
+    return t;
+}
+
+// The FFN cut's alignment for the pack (the down projection's block, glm_place.hpp's ffn_align).
+inline int64_t pack_ffn_align(const gl::Pack& p) {
+    int be = 0, bb = 0;
+    maya::block_geometry(p.model.tensors.at("blk.0.ffn_down.weight")->type, be, bb);
+    return ffn_align(be);
+}
+
+// describe() and bind() place with this one function, so the parts' cards describe() reports are the ones bind()
+// binds.  One device: the one-card plan.  Several: cfg.layout "exec" (the default: exec::choose's answer for the
+// dense family - TP inside the socket groups, stages across them), "layer-split" (a stage a card, the listed
+// order, layers by VRAM), "single" (the first card), or a layout row of glm_layout_rows() (mangonel-tp2x2, ...).
+// The CPU slice's rows (a row with a cpu_share) need the planner's share and are refused here by name.
+inline std::string place_config(const ModelConfig& cfg, const gl::Pack& pack, bool drafter, GlmPlacement* out) {
+    const gl::Geometry& g = pack.geo;
+    const exec::TopologyFacts topo = config_topology(cfg);
+    const std::string lay = cfg.layout.empty() ? (topo.devices.size() > 1 ? "exec" : "single") : cfg.layout;
+    exec::Plan plan;
+    GlmPlaceOpts o;
+    o.ffn_align = pack_ffn_align(pack);
+    o.drafter = drafter;
+    auto one = [&](int d) {
+        exec::StagePlan st;
+        st.devs = {d};
+        st.layer_end = (int) g.n_layer;
+        plan.stages.push_back(st);
+        plan.rule = "one-card";
+    };
+    if (lay == "single" || topo.devices.size() == 1) {
+        one(topo.devices[0].id);
+    } else if (lay == "exec") {
+        plan = choose_plan(topo, g);
+    } else if (lay == "layer-split") {
+        GlmLayoutRow row{"layer-split", "any", GlmLayout::layer_split, 1, (int) topo.devices.size(), 0.0, true, false, ""};
+        plan = row_plan(row, topo, g);
+    } else if (const GlmLayoutRow* row = find_layout_row(lay)) {
+        if (row->cpu_share > 0)
+            return "layout " + lay + " takes a CPU slice (its share is the planner's plan_cpu_rows, not wired to the host)";
+        plan = row_plan(*row, topo, g);
+        o.row = row->id;
+    } else {
+        return "no Glimmer layout '" + lay + "' (single, layer-split, exec, or a row of glm_layout_rows)";
+    }
+    if (plan.stages.empty())
+        return "layout " + lay + " has no plan on these cards" + (plan.notes.empty() ? "" : ": " + plan.notes.front());
+    return place(g, plan, o, out);
+}
+
+// The placement as the runtime's report (model.hpp's Placement): a member a card - its weights (glm_place.hpp's
+// device_need from the dominant type, scaled to the pack's exact trunk + head bytes; the drafter's on its card),
+// its TP receive slots and its workspace at the bind's planned slots (max(16, parallel x 16): glm_model.cpp's
+// grow), the logits window on the last stage's first card (head_into's window).
+inline Placement placement_report(const gl::Pack& p, const GlmPlacement& pl, int parallel) {
+    const gl::Geometry& g = p.geo;
+    const gl::Quant uniform = gl::quant_for(p.model.dominant);
+    const GlmTypes t{uniform, uniform, uniform, uniform, uniform, uniform};
+    const GlmKvBytes kv = kv_bytes(g, 0, 0);
+    const gl::ModelSpec ls = gl::describe(g, uniform, &p.model.tensor_types, p.has_drafter ? &p.dgeo : nullptr,
+                                          p.has_drafter ? gl::quant_for(p.drafter.dominant) : gl::Quant{},
+                                          p.has_drafter ? &p.drafter.tensor_types : nullptr);
+    const int64_t slots = std::max<int64_t>(16, (int64_t) std::max(1, parallel) * 16);
+    const uint64_t drafter_bytes = p.has_drafter ? (uint64_t) std::max<int64_t>(0, ls.drafter_total) : 0;
+    // the estimate's scale: the pack's exact trunk + head bytes over the dominant-type figure of the whole model on
+    // one card (Q4_K_M mixes Q6_K rows in; a TP member's replicated K/V heads keep their own bytes)
+    double scale = 1.0;
+    {
+        exec::Plan one;
+        exec::StagePlan st;
+        st.devs = {0};
+        st.layer_end = (int) g.n_layer;
+        one.stages.push_back(st);
+        GlmPlaceOpts o;
+        o.ffn_align = pack_ffn_align(p);
+        GlmPlacement solo;
+        const uint64_t exact = (uint64_t) std::max<int64_t>(0, ls.per_layer) * (uint64_t) g.n_layer +
+                               (uint64_t) std::max<int64_t>(0, ls.head_bytes);
+        if (place(g, one, o, &solo).empty()) {
+            const uint64_t est = device_need(solo, 0, g, t, kv, 0, 0, 0).weights;
+            if (est > 0 && exact > 0) scale = (double) exact / (double) est;
+        }
+    }
+    const uint64_t per_slot =
+        per_slot_bytes(g, p.has_drafter ? (int64_t) p.dgeo.target_layers.size() : 0, !f32_path(p));
+    Placement r;
+    r.layout = std::string(layout_name(pl.layout)) + " (" + pl.row + ")";
+    for (int mi = 0; mi < pl.n(); ++mi) {
+        const GlmMember& m = pl.members[(size_t) mi];
+        const GlmDeviceNeed d = device_need(pl, mi, g, t, kv, drafter_bytes, 0, slots);
+        const uint64_t own = mi == pl.drafter_member ? drafter_bytes + (m.v_n < g.vocab ? rows_bytes(t.head, g.embd, g.vocab) : 0) : 0;
+        DevicePlace dp;
+        dp.dev = m.dev;
+        dp.layers = LayerRange{(int) m.layer_begin, (int) m.layer_end};
+        dp.role = "stage " + std::to_string(m.stage) + " layers " + std::to_string(m.layer_begin) + "-" +
+                  std::to_string(m.layer_end) + (m.tp > 1 ? " tp " + std::to_string(m.rank) + "/" + std::to_string(m.tp) : "") +
+                  (m.v_n > 0 ? " + head" : "") + (mi == pl.drafter_member ? " + drafter" : "");
+        dp.weight_bytes = (uint64_t) ((double) (d.weights - own) * scale) + own;
+        dp.work_bytes = d.comm + per_slot * (uint64_t) slots;
+        r.devices.push_back(dp);
+    }
+    r.logits_dev = pl.members[(size_t) pl.stages.back().members.front()].dev;
+    return r;
+}
+
+// The parts' cards under a placement (describe_placed's order: [kv_global m, kv_local m] a member, drafter_kv on the
+// drafter's card; one member: glm_spec.hpp's kPart* on its card).
+inline void place_parts(ModelSpec& s, const GlmPlacement& pl) {
+    for (size_t i = 0; i < s.state.size(); ++i) {
+        const int mi = pl.n() == 1 ? 0 : (int) i < 2 * pl.n() ? (int) i / 2 : std::max(0, pl.drafter_member);
+        s.state[i].dev = s.state[i].tiers == Tier::host ? -1 : pl.members[(size_t) mi].dev;
+    }
+}
+
 }  // namespace saguaro::model::glimmer

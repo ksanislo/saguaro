@@ -13,11 +13,26 @@ namespace saguaro::model::glimmer {
 ModelSpec describe_config(const ModelConfig& cfg) {
     try {
         const ::glimmer::loader::Pack p = ::glimmer::loader::load_pack(cfg.pack, "", "");
-        ModelSpec s = describe(p);
-        if (!cfg.drafter && s.state.size() > (size_t) kPartDrafter) {
-            s.caps.drafts.clear();
-            s.state.resize((size_t) kPartDrafter);
+        // the placement over the config's device set (bind() places with the same place_config): the parts per
+        // member on their cards, the per-card report; a set the family cannot place on reports a placement with
+        // no card and the reason
+        GlmPlacement pl;
+        const bool with_drafter = cfg.drafter && p.has_drafter;
+        const std::string why = place_config(cfg, p, with_drafter, &pl);
+        if (!why.empty()) {
+            ModelSpec s = describe(p);
+            if (!cfg.drafter && s.state.size() > (size_t) kPartDrafter) {
+                s.caps.drafts.clear();
+                s.state.resize((size_t) kPartDrafter);
+            }
+            s.placement = Placement{};
+            s.placement->layout = "none";
+            s.placement->notes.push_back("glimmer: " + why);
+            return s;
         }
+        ModelSpec s = describe_placed(p, pl, {}, cfg.drafter);
+        place_parts(s, pl);
+        s.placement = placement_report(p, pl, cfg.parallel);
         return s;
     } catch (...) {
         return empty_spec();

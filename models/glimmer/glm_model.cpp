@@ -685,24 +685,17 @@ struct GlimmerModel::Impl {
         quant_path = !f32_path(pack);
         const bool with_drafter = pack.has_drafter && cfg.drafter;
 
-        // the placement: the caller's, or exec's plan, or one card
+        // the placement: the caller's, or exec's plan, or the config's device set as describe() placed it
+        // (place_config: one card for one device)
         if (!have_placement) {
-            exec::Plan plan;
             if (in.exec) {
-                plan = *in.exec;
-            } else {
-                exec::StagePlan st;
-                st.devs = {cfg.devices.empty() ? 0 : cfg.devices[0]};
-                st.layer_end = (int) n_layer;
-                plan.stages.push_back(st);
-                plan.rule = "one-card";
+                GlmPlaceOpts o;
+                o.ffn_align = pack_ffn_align(pack);
+                o.drafter = with_drafter;
+                if (const std::string e = place(g, *in.exec, o, &placement); !e.empty()) throw std::runtime_error(e);
+            } else if (const std::string e = place_config(cfg, pack, with_drafter, &placement); !e.empty()) {
+                throw std::runtime_error(e);
             }
-            GlmPlaceOpts o;
-            int be = 0, bb = 0;
-            maya::block_geometry(pack.model.tensors.at("blk.0.ffn_down.weight")->type, be, bb);
-            o.ffn_align = ffn_align(be);
-            o.drafter = with_drafter;
-            if (const std::string e = place(g, plan, o, &placement); !e.empty()) throw std::runtime_error(e);
             have_placement = true;
         }
         if (placement.drafter_member >= 0 && !with_drafter) placement.drafter_member = -1;
