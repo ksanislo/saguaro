@@ -1491,28 +1491,19 @@ class Metal(unittest.TestCase):
             self.assertNotIn("--mtp", c["args"])
         self.assertIn("drafting: off", out)
 
-    def test_compiled_path_resetup_keeps_an_old_mtp(self):
-        """--drafting off over a config that drafted keeps --mtp and writes --mtp-max-t 1 - the drafter is in the saved
-        conversations' identity, so dropping it drops every save; the default (drafting) after that drops the cap; a
-        new setup with --drafting off writes neither."""
+    def test_compiled_path_drafting_off_drops_an_old_mtp(self):
+        """--drafting off over a config that drafted drops its --mtp (saved conversations are a cache: the drafter's
+        memory is not kept to protect them); the default after that drafts again."""
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             on, _, s1, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
             off, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="off")
-            again, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="off")
             back, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
-        self.assertNotIn("--mtp-max-t", on["args"])
-        for cfg in (off, again):
-            self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(s1))
-            self.assertEqual(cfg["args"][cfg["args"].index("--mtp-max-t") + 1], "1")
-            self.assertEqual(cfg["args"].count("--mtp"), 1)
-        self.assertIn("--mtp-max-t 1", out)
-        self.assertIn("--mtp", back["args"])
-        self.assertNotIn("--mtp-max-t", back["args"])
-        with tempfile.TemporaryDirectory() as t:
-            fresh, _, _, _ = self.compiled_cfg(Path(t), "ud-iq3_xxs", 262144, drafting="off")
-        self.assertNotIn("--mtp", fresh["args"])
-        self.assertNotIn("--mtp-max-t", fresh["args"])
+        self.assertEqual(on["args"][on["args"].index("--mtp") + 1], str(s1))
+        self.assertNotIn("--mtp", off["args"])
+        self.assertNotIn("--mtp-max-t", off["args"])
+        self.assertIn("drafting: off", out)
+        self.assertEqual(back["args"][back["args"].index("--mtp") + 1], str(s1))
 
     def test_compiled_path_drafting_measure_drafts(self):
         """--drafting measure on a Mac drafts (the Mac does not measure MTP drafting) and says so in one line."""

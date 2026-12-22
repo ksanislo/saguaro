@@ -71,8 +71,8 @@ and runs it resident on the GPU beside the engine (about 1.2 GB, up to 1024 pict
 draft a step from the MTP block inside the model file (`blk.40`). On an M2 Max 32 GB, UD-IQ3_XXS: 54.5-62.4 tokens/s on
 prose, code and thinking against 54.6 undrafted; streamed with a 4 GB arena, 31.7 against 16.9. Since 1.4.0's position
 and drafter-race fixes a verify window's rows are the one-token calls' bits at every width: drafted text matched the
-undrafted text on 54 of 54 checks, the same over 5 fresh starts. `--drafting off` at setup leaves the drafts out: over a config that drafted it keeps `--mtp` with
-`--mtp-max-t 1`, so the install's saved conversations still match. A quant whose file has no MTP block (its own
+undrafted text on 54 of 54 checks, the same over 5 fresh starts. `--drafting off` at setup leaves it out (a
+config that drafted loses its `--mtp`, and with it the saved conversations' identity: they start fresh). A quant whose file has no MTP block (its own
 drafter file) stays undrafted.
 
 **Answers at once (Qwen4):** the setup asks how many conversations decode together, 1 to 3 (default 2, or the value
