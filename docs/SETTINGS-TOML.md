@@ -84,9 +84,9 @@ CTX-1, CTX-2, ERR-8, ERR-12); its runtime lands with the migration. The release 
 missing pieces until then.
 
 - The CTX-3 planner checks, at setup and at load, that the guarantee physically exists in the machine's VRAM and RAM.
-  A config that fails stops the load with the numbers: need vs have per device and host, the largest term. It also
-  gives a suggested valid config: a lower context, fewer guaranteed conversations, or both. The planner is not in the
-  current build yet; the stop is owed when it lands.
+  A config that fails is reported with the numbers - need vs have per device and host, the largest term - and the
+  load goes on: a WARNING, never a refusal. It also gives a suggested valid config: a lower context, fewer
+  guaranteed conversations, or both. The planner is not in the current build yet; the warning is owed when it lands.
 - There is no way past the check: `force_config` is withdrawn (D-041, [UPGRADING-1.4.md](UPGRADING-1.4.md)).
   Over-allocation is reported, never forced; a config still naming the key loads with one warning and the key ignored.
 - While running, memory pressure never refuses a request. The model gives memory back in a fixed order, and a request

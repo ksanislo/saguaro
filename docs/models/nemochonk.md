@@ -56,7 +56,6 @@ card's default is decided - unsloth's UD-IQ2_XXS.
 
 | File | From | Size | What it is |
 | --- | --- | ---: | --- |
-| MXFP4+BF16 | ggml-org | 59.9 GB | the release bytes: MXFP4 experts, BF16 everything else - setup's primary |
 | Q2_K | ggml-org | 44.2 GB | the small file: Q2_K experts beside MXFP4 ones. (ggml-org no longer publishes an IQ2_M; this is its small file now.) |
 | UD-Q4_K_XL | unsloth | 53.38 GB | two shards; despite the name, as published it has the MXFP4 file's composition (MXFP4 experts, Q8_0 dense, no Q4_K tensor) |
 | UD-IQ2_XXS | unsloth | 26.76 GB | the smallest file - the Tesla P40's default at 256K |
@@ -118,8 +117,8 @@ cards once it ships:
 
 | PC | Nano | Flash |
 | --- | --- | --- |
-| Four 16 GB cards (a Tesla T4 box) | every published layout fits with all experts resident (MXFP4+BF16: ~54 GiB across the cards); no expert leaves VRAM at one to two conversations | fits only as RAM-tier + card-cache - its experts alone are 215.6 GB in MXFP4 |
-| One 16 GB card (an RX 9070 XT) | MXFP4+BF16 or the community IQ3_S+Q8, ~75-90% of the experts on the CPU's AVX-512 lane, the rest on the card; a game wins the PC back | streams from the SSD, with a warning |
+| Four 16 GB cards (a Tesla T4 box) | every published layout fits with all experts resident; no expert leaves VRAM at one to two conversations | fits only as RAM-tier + card-cache - its experts alone are 215.6 GB in MXFP4 |
+| One 16 GB card (an RX 9070 XT) | the community IQ3_S+Q8 or a larger file, ~75-90% of the experts on the CPU's AVX-512 lane, the rest on the card; a game wins the PC back | streams from the SSD, with a warning |
 | A Tesla P40 (24 GB) | unsloth UD-IQ2_XXS at 256K; the bigger files load with a loud warning, never refused | streams from the SSD, with a warning |
 | A Mac (32 GB) | the small file, supported with a warning and never the Mac default; the Metal kernels are planned inside metal-unify | streams (IQ1_S the least), with a warning, never the default |
 
