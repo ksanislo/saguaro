@@ -4,6 +4,7 @@
 #ifdef NEMOCHONK_MOE_GPU
 
 #include "nemochonk/moe/moe_buffers.hpp"
+#include "nemochonk/moe/moe_act.hpp"
 
 #include <cstring>
 #include <stdexcept>
@@ -28,25 +29,26 @@ Plan moe_plan(const Layer& L, size_t T) {
     P.w_down = row_bytes(L.t_down, fexp) * lat * ne;
     P.bias = ne * 4;
     P.routed_norm = lat * 4;
-    P.x = T * dim * 4;
-    P.routed_in = T * dim * 4;
-    P.logits = T * ne * 4;
-    P.probs = T * ne * 4;
-    P.sel = T * ne * 4;
-    P.ids = T * k * 4;
-    P.weights = T * k * 4;
-    P.latent = T * lat * 4;
-    P.acc = T * lat * 4;
-    P.routed = T * lat * 4;
-    P.a = T * k * fexp * 4;
-    P.slots = T * k * lat * 4;
-    P.shared_inter = T * fexp * 4;
-    P.shared = T * dim * 4;
-    P.y = T * dim * 4;
-    P.counts = ne * 4;
-    P.offsets = (ne + 1) * 4;
-    P.items_t = T * k * 4;
-    P.items_j = T * k * 4;
+    const ActSizes A = act_sizes(dim, ne, k, lat, fexp, T);   // (moe_act.hpp: the placement report books the same)
+    P.x = A.x;
+    P.routed_in = A.routed_in;
+    P.logits = A.logits;
+    P.probs = A.probs;
+    P.sel = A.sel;
+    P.ids = A.ids;
+    P.weights = A.weights;
+    P.latent = A.latent;
+    P.acc = A.acc;
+    P.routed = A.routed;
+    P.a = A.a;
+    P.slots = A.slots;
+    P.shared_inter = A.shared_inter;
+    P.shared = A.shared;
+    P.y = A.y;
+    P.counts = A.counts;
+    P.offsets = A.offsets;
+    P.items_t = A.items_t;
+    P.items_j = A.items_j;
     P.total = P.w_gate + P.w_lat_down + P.w_lat_up + P.w_sh_up + P.w_sh_down + P.w_up + P.w_down + P.bias +
               P.routed_norm + P.x + P.routed_in + P.logits + P.probs + P.sel + P.ids + P.weights + P.latent +
               P.acc + P.routed + P.a + P.slots + P.shared_inter + P.shared + P.y + P.counts + P.offsets +

@@ -3,12 +3,14 @@
 // dsa.cpp's index_scores / index_picks, mqa.cpp's mqa_decode, mtp.hpp's per-head core and rms norm row,
 // dsa.hpp's layer_norm and quantizers, and moe.hpp's moe_forward.  The parity tests' backend.
 #include "nemochonk/model/nc_ops.hpp"
+#include "nemochonk/model/nc_dev.hpp"
 
 #include "nemochonk/kernels/dsa.hpp"
 #include "nemochonk/kernels/gdp.hpp"
 #include "nemochonk/kernels/mm.hpp"
 #include "nemochonk/kernels/mqa.hpp"
 #include "nemochonk/moe/moe.hpp"
+#include "nemochonk/moe/moe_act.hpp"
 #include "nemochonk/mtp/mtp.hpp"
 
 #include <algorithm>
@@ -115,6 +117,32 @@ void mqa_i8(const float* q, const std::int8_t* code, long long cs, const float* 
     else mqa::mqa_prefill(q, code, cs, scale, ss, picks, c.topk, np.data(), T, c, 64, out);
 }
 
+// The fake-card build holds the card build's device buffers (the MQA workspace here, the MoE layers' activations in
+// moe_make) on its fake cards, so the cards' allocated bytes are the card build's; the CPU build holds none.
+#if NEMOCHONK_MODEL_FAKE
+namespace {
+std::vector<dev::Buf>& held(int d) {
+    static std::vector<dev::Buf> h[16];
+    if (d < 0 || d >= 16) throw std::runtime_error("nemochonk model: card index past the ops scratch table");
+    return h[d];
+}
+}  // namespace
+void mqa_reserve(int heads, int dim, int topk, int splits, size_t max_T) {
+    if (topk <= 0) return;
+    std::vector<dev::Buf>& h = held(dev::current_device());
+    h.clear();
+    h.emplace_back(max_T * sizeof(int));
+    h.emplace_back(mqa::ws_layout(64, heads, dim, topk, std::max(1, splits)).bytes);
+}
+void scratch_release() {
+    const int d = dev::current_device();
+    if (d >= 0 && d < 16) held(d).clear();
+}
+#else
+void mqa_reserve(int, int, int, int, size_t) {}
+void scratch_release() {}
+#endif
+
 void attn_f32(const float* q, const float* K, const float* V, const int* picks, int T, int heads, int head_dim,
               int topk, float* out) {
     const double sq = std::sqrt((double) head_dim);
@@ -128,13 +156,22 @@ struct MoeLayer {
     moe::Layer L;
     moe::MoeResult R;
     std::vector<float> slots;   // (T, k, latent): the split run's
+#if NEMOCHONK_MODEL_FAKE
+    std::vector<dev::Buf> act;   // the card build's activation buffers (moe_act.hpp), held on the fake card
+#endif
 };
 void MoeLayerDeleter::operator()(MoeLayer* p) const { delete p; }
 
 MoeLayerPtr moe_make(const moe::Layer& host, size_t max_T, bool) {
-    (void) max_T;
     MoeLayerPtr p(new MoeLayer);
     p->L = host;
+#if NEMOCHONK_MODEL_FAKE
+    const moe::ActSizes A = moe::act_sizes(host.p.dim, host.p.experts, host.p.top_k, host.p.latent, host.p.ffn, max_T);
+    for (int i = 0; i < moe::ActSizes::kBuffers; ++i)
+        if (A.at(i)) p->act.emplace_back(A.at(i));
+#else
+    (void) max_T;
+#endif
     return p;
 }
 

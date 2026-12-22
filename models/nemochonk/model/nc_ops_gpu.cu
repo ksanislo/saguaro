@@ -206,6 +206,18 @@ void mqa_i8(const float* q, const std::int8_t* code, long long cs, const float* 
     ck("mqa_i8");
 }
 
+void scratch_release() {
+    const int d = dev::current_device();
+    if (d < 0 || d >= kMaxCards) return;
+    for (int i = 0; i < 3; ++i) scratch(i).b = dev::Buf();
+}
+
+void mqa_reserve(int heads, int dim, int topk, int splits, size_t max_T) {
+    if (topk <= 0) return;
+    scratch(0).need(max_T * sizeof(int));
+    scratch(1).need(mqa::ws_layout(64, heads, dim, topk, std::max(1, splits)).bytes);
+}
+
 void attn_f32(const float* q, const float* K, const float* V, const int* picks, int T, int heads, int head_dim,
               int topk, float* out) {
     mtp::mtp_attn_launch(q, K, V, picks, T, heads, head_dim, topk, out, nullptr);

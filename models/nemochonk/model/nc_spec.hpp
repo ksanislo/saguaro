@@ -97,10 +97,12 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         d.role = "stage " + std::to_string(s) + " blocks " + std::to_string(st.b0) + "-" + std::to_string(st.b1) +
                  (last ? " + head" + std::string(g.has_mtp ? " + mtp" : "") : "");
         d.weight_bytes = need.dense + need.experts;
-        d.work_bytes = plan_scratch(g, stage_shape(g, st.b0, st.b1, last, std::max(o.max_chunk, o.max_rows * o.max_width),
-                                                   o.max_rows, ctx, o.score_budget))
-                           .total;
-        d.slack_bytes = need.slack + upload_slack(d.work_bytes);   // (the scratch carve: one allocation)
+        const size_t max_T = (size_t) std::max(o.max_chunk, o.max_rows * o.max_width);
+        const uint64_t carve =
+            plan_scratch(g, stage_shape(g, st.b0, st.b1, last, (int) max_T, o.max_rows, ctx, o.score_budget)).total;
+        const NcStageBuffers bufs = stage_buffers(pl, c, g, s, max_T, o.mqa_splits);
+        d.work_bytes = carve + bufs.total();
+        d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack;   // (the scratch carve: one allocation)
         // the hand-off to the next stage across sockets bounces through pinned host slots (nc_comm.hpp's NcHandoff:
         // 2 x 8 MiB); a peer copy holds none
         if (!last && st.handoff == ex::CommKind::HostBounce) d.host_bytes = 2ull * (8ull << 20);

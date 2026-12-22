@@ -188,6 +188,42 @@ inline std::string card_lines(const mem::PlanResult& r, const std::vector<int>& 
     return o;
 }
 
+// What each card holds now against what the plan booked for it (the device seat): `base` its bytes in use before the
+// load; at bind (no conversation yet) the family's allocation against the card's must, later against must + the
+// per-cell state at the context. A card past its booking says so: the plan missed an allocation.
+inline std::vector<uint64_t> cards_in_use(const std::vector<int>& devices, mem::PartMemory& memory) {
+    std::vector<uint64_t> u;
+    for (int d : devices) {
+        size_t fr = 0, tot = 0;
+        memory.mem_info(d, &fr, &tot);
+        u.push_back(tot > fr ? (uint64_t) (tot - fr) : 0);
+    }
+    return u;
+}
+
+inline std::string card_use_lines(const mem::PlanResult& r, const std::vector<int>& devices, mem::PartMemory& memory,
+                                  const std::vector<uint64_t>& base, bool at_bind, bool* over = nullptr) {
+    const std::vector<uint64_t> now = cards_in_use(devices, memory);
+    auto mib = [](uint64_t b) {
+        char t[32];
+        std::snprintf(t, sizeof t, "%.1f MiB", (double) b / (1 << 20));
+        return std::string(t);
+    };
+    std::string o;
+    for (size_t i = 0; i < r.devices.size() && i < devices.size() && i < base.size(); ++i) {
+        const uint64_t used = now[i] > base[i] ? now[i] - base[i] : 0;
+        const uint64_t booked = at_bind ? r.devices[i].must : r.devices[i].need;
+        o += "[host] card " + std::to_string(devices[i]) + ": allocated " + mib(used) + (at_bind ? " at bind" : "") +
+             " of " + mib(booked) + " booked" + (at_bind ? " (must)" : " (must + per-cell state at the context)");
+        if (used > booked) {
+            o += " - PAST THE PLAN by " + mib(used - booked);
+            if (over) *over = true;
+        }
+        o += "\n";
+    }
+    return o;
+}
+
 // The refusal's words for an invalid plan: the card that does not fit, by how much, and the planner's suggestions.
 inline std::string refusal(const mem::PlanResult& r, const std::vector<int>& devices) {
     std::string why;

@@ -25,6 +25,8 @@
 #pragma once
 
 #include "nemochonk/loader/gguf_loader.hpp"
+#include "nemochonk/kernels/mqa.hpp"
+#include "nemochonk/moe/moe_act.hpp"
 #include "nemochonk/moe/moe_types.hpp"
 #include "saguaro/exec/choose.hpp"
 #include "saguaro/exec/comm.hpp"
@@ -54,6 +56,7 @@ struct NcBlockCost {
     int n_experts = 0;           // 0: no routed MoE in the block
     uint64_t expert_bytes = 0;   // one expert: its up rows + its down rows
     uint64_t slack = 0;          // the device allocator's rounding of its tensors' uploads (one allocation each)
+    uint64_t moe_ffn = 0;        // an expert's hidden width (ffn_up_exps' second dimension); 0: no routed MoE
 };
 
 struct NcCosts {
@@ -116,6 +119,8 @@ inline NcCosts price(const loader::Loaded& L, const loader::MtpLoaded* M = nullp
             bc->slack += upload_slack(bytes);
             if (name.find("_exps.weight") != std::string::npos) {
                 bc->experts += bytes;
+                if (name.find("ffn_up_exps.weight") != std::string::npos && ti->shape.size() > 1)
+                    bc->moe_ffn = ti->shape[1];
                 bc->n_experts = (int) g.n_experts;
             } else {
                 bc->dense += bytes;
@@ -408,6 +413,42 @@ inline NcStageNeed stage_need(const NcPlacement& p, const NcCosts& c, int s) {
     }
     if (s == p.n() - 1) n.dense += c.head, n.slack += c.head_slack;
     return n;
+}
+
+// The card's buffers bind() allocates beside the scratch carve, at the factory's row cap max_T (NcModel's
+// max(max_chunk, max_rows x max_width)): every MoE layer's activation buffers (moe_act.hpp, one allocation each;
+// moe_make allocates them whether the experts are on the card or not) and, on a card holding an attention block,
+// the int8 MQA's gather workspace (nc_ops_gpu.cu mqa_i8: kernels/mqa.hpp ws_layout at its largest shape - a 64-row
+// tile, every one of the indexer's top-k picks - plus the rows' pick counts), reserved at bind (ops::mqa_reserve).
+struct NcStageBuffers {
+    uint64_t moe_act = 0, mqa_ws = 0, slack = 0;
+    uint64_t total() const { return moe_act + mqa_ws; }
+};
+
+inline uint64_t mqa_ws_bytes(const loader::Geometry& g, int splits) {
+    return mqa::ws_layout(64, (int) g.n_heads, (int) g.head_dim, (int) g.idx_topk, std::max(1, splits)).bytes;
+}
+
+inline NcStageBuffers stage_buffers(const NcPlacement& p, const NcCosts& c, const loader::Geometry& g, int s,
+                                    size_t max_T, int mqa_splits) {
+    NcStageBuffers b;
+    bool attn = false;
+    for (const NcBlockCost& bc : c.blocks) {
+        if (p.stage_of_block(bc.mtp ? p.n_trunk : bc.block) != s) continue;
+        attn |= bc.mixer != 'g';
+        if (bc.n_experts <= 0 || bc.moe_ffn == 0) continue;
+        const moe::ActSizes A = moe::act_sizes((size_t) g.dim, (size_t) g.n_experts, (size_t) g.topk,
+                                               (size_t) g.latent, (size_t) bc.moe_ffn, max_T);
+        b.moe_act += A.total();
+        for (int i = 0; i < moe::ActSizes::kBuffers; ++i)
+            if (A.at(i)) b.slack += upload_slack(A.at(i));
+    }
+    if (attn && g.idx_topk > 0) {
+        const uint64_t ws = mqa_ws_bytes(g, mqa_splits), np = (uint64_t) max_T * sizeof(int);
+        b.mqa_ws = ws + np;
+        b.slack += upload_slack(ws) + upload_slack(np);
+    }
+    return b;
 }
 
 inline std::string to_string(const NcPlacement& p) {

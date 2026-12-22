@@ -131,7 +131,12 @@ NcModel::NcModel(sm::ModelConfig cfg, NcOptions opt, const NcPlacement* placemen
         have_place_ = true;
     }
 }
-NcModel::~NcModel() = default;
+NcModel::~NcModel() {
+    for (const auto& st : stages_) {   // the ops scratch of every card the model held (the MQA workspace's reserve)
+        dev::OnDevice on(st.dev);
+        ops::scratch_release();
+    }
+}
 
 float* NcModel::f(int slot, size_t n) { return static_cast<float*>(raw(slot, n * sizeof(float))); }
 // The planned carve (nc_scratch.hpp): a slot past its plan is a shape the bind did not plan - refused by name,
@@ -460,6 +465,15 @@ sm::Status NcModel::bind(const BindInput& in) {
         if (experts_) {
             experts_->build(opt_.res, cfg_.pack);
             for (size_t si = 0; si < stages_.size(); ++si) stages_[si].weights += experts_->vram_bytes(stages_[si].dev);
+        }
+        // the int8 MQA's workspace, reserved now on every card holding an attention block (nc_place.hpp
+        // stage_buffers books it): a first long read allocates nothing past the plan
+        for (size_t si = 0; si < stages_.size(); ++si) {
+            bool attn = false;
+            for (const loader::Block& b : g.blocks) attn |= b.mixer != 'g' && place_.stage_of_block(b.index) == (int) si;
+            if (!attn) continue;
+            dev::OnDevice on(stages_[si].dev);
+            ops::mqa_reserve(geo_.nh, geo_.hd, geo_.topk, opt_.mqa_splits, max_T);
         }
         if (mtp_on_) drafter_ = std::make_unique<NcDrafter>(*this);
         bound_ = true;

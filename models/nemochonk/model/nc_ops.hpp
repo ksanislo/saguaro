@@ -64,6 +64,11 @@ void mqa_i8(const float* q, const std::int8_t* code, long long code_stride, cons
             long long scale_stride, const int* picks, int n0, int T, const mqa::Config& c, int splits, float* out);
 void attn_f32(const float* q, const float* K, const float* V, const int* picks, int T, int heads, int head_dim,
               int topk, float* out);
+// mqa_i8's workspace on the current card at its largest shape (a 64-row tile, all topk picks; nc_place.hpp
+// stage_buffers books it): bind() reserves it, so a first long read allocates nothing
+void mqa_reserve(int heads, int dim, int topk, int splits, size_t max_T);
+// the current card's ops scratch released (the model leaving the card: ~NcModel)
+void scratch_release();
 
 // ---- the MoE layer (N0.7's library: the CPU core, or moe_gpu.cu over the layer's device buffer plan)
 struct MoeLayer;

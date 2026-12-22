@@ -450,11 +450,14 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
         es.fatal("the family's factory built no model");
         return 1;
     }
+    const bool check_use = hp.per_card && memory->device_backed();
+    const std::vector<uint64_t> use0 = check_use ? cards_in_use(a.devices, *memory) : std::vector<uint64_t>{};
     const sm::Status bs = model->bind(sm::Model::BindInput{&mp, nullptr});
     if (!bs.ok) {
         es.fatal("bind: " + bs.message);
         return 1;
     }
+    if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true).c_str());
     conv::StoreConfig sc;
     sc.initial_cells = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
     sc.max_cells = ctx;
@@ -503,6 +506,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
         gate->second = nullptr;
     }
     store.save_all();
+    if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, false).c_str());
     const sched::LoopStats& ls = loop.stats();
     const conv::StoreStats& ss = store.stats();
     std::fprintf(stderr,

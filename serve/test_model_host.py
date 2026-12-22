@@ -534,6 +534,22 @@ class HostFakeCardsTest(unittest.TestCase):
         e2 = self.engine(cards=2, parallel=1, resident=1, session_dir=sdir)
         self.assertEqual(run(e2, h[0], 10), fake_reference(h[0], 10), "2 cards, after a restart")
 
+    def test_cards_hold_what_the_plan_booked(self):
+        # every card's allocation (the fake cards count it as the card build allocates: the weights, the scratch
+        # carve, each MoE layer's activation buffers, the MQA workspace, the state, the logits window) stays within
+        # what the plan booked for it - at bind, and after a long read and two answers
+        long = [(i * 29 + 3) % 240 for i in range(900)]
+        for cards in (2, 4):
+            e = self.engine(cards=cards)
+            self.assertEqual(run(e, long, 8), fake_reference(long, 8), f"{cards} cards: the long read")
+            run(e, self.P2, 8)
+            e.close()
+            log = self.log.read_text()
+            for c in range(cards):
+                self.assertRegex(log, rf"card {c}: allocated [0-9.]+ MiB at bind of [0-9.]+ MiB booked \(must\)")
+                self.assertRegex(log, rf"card {c}: allocated [0-9.]+ MiB of [0-9.]+ MiB booked \(must \+")
+            self.assertNotIn("PAST THE PLAN", log)
+
     def test_kv_window(self):
         # the K/V window (--kv-window, QFN's --kv-resident): 24 cells on the cards, the rest in the host tier - the
         # read chunks shrink to the window's half, the window slides while the prompt and the answer run, and the
