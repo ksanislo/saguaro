@@ -14,7 +14,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -310,6 +313,59 @@ void cases(bool device) {
             CHECK(r.ev.s[4].toks == toy::toy_greedy(next[0], 4));
         }
         std::filesystem::remove_all(dir);
+    }
+    {   // F10: a corrupt session file (a huge blob length; a blob shorter than its part) is refused, never
+        // allocated or restored: the request reads anew
+        for (int how = 0; how < 2; ++how) {
+            const std::string dir = (std::filesystem::temp_directory_path() /
+                                     ("host_loop_test-bad-" + std::to_string(::getpid()) + (device ? "-d" : "-h"))).string();
+            std::filesystem::remove_all(dir);
+            std::vector<int32_t> next;
+            {
+                Rig r(device, 1, 0, 4, 4, dir);
+                r.submit(0, p1, 8);
+                r.run();
+                next = cat(cat(p1, r.ev.s[0].toks), prompt_of(15, 3));
+                r.store->save_all();
+            }
+            std::filesystem::path f;
+            for (const auto& e : std::filesystem::directory_iterator(dir)) f = e.path();
+            std::vector<char> b;
+            {
+                std::ifstream in(f, std::ios::binary);
+                b.assign(std::istreambuf_iterator<char>(in), {});
+            }
+            auto u64 = [&](size_t at) {
+                uint64_t v;
+                std::memcpy(&v, b.data() + at, 8);
+                return v;
+            };
+            size_t at = 8;
+            at += 8 + u64(at);              // identity
+            at += 8;                        // hint
+            at += 8 + 4 * u64(at);          // fed
+            at += 8 + 4 * u64(at);          // ckpt tokens
+            at += 8;                        // the parts' count; `at` is the first blob's length
+            if (how == 0) {
+                const uint64_t huge = 1ull << 62;
+                std::memcpy(b.data() + at, &huge, 8);
+            } else {
+                const uint64_t m = u64(at) - 4;
+                std::memcpy(b.data() + at, &m, 8);
+                b.erase(b.begin() + (std::ptrdiff_t) (at + 8 + m), b.begin() + (std::ptrdiff_t) (at + 8 + m + 4));
+            }
+            {
+                std::ofstream o(f, std::ios::binary | std::ios::trunc);
+                o.write(b.data(), (std::streamsize) b.size());
+            }
+            Rig r(device, 1, 0, 4, 4, dir);
+            r.submit(0, next, 5);
+            r.run();
+            CHECK(r.ev.s[0].error.empty());
+            CHECK(r.ev.s[0].reused == 0);
+            CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 5));
+            std::filesystem::remove_all(dir);
+        }
     }
     {   // sampled, seeded: repeats; stop ends the reply; a bad prompt fails alone
         Rig a(device, 2, 3), b(device, 2, 3);
