@@ -2314,15 +2314,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         int32_t* tk = rec.data();
         int32_t* stp = tk + n;
         int32_t* ps = stp + 4 * n;
-        for (int64_t i = 0; i < n; ++i) {
-            const int64_t cell = cell0 + i;
-            tk[i] = next_tokens[i];
-            stp[i * 4 + 0] = (int32_t) cell;
-            stp[i * 4 + 1] = (int32_t) (cell + 1);
-            stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
-            stp[i * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
-        }
+        mtp_prefill_pass::fill_records(tk, stp, ps, n, cell0, next_tokens, NHp, rope_off());   // (#31 review: + rope_off)
         if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
             err = "mtp prefill: the input records upload failed";
             return false;
@@ -2363,15 +2355,8 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         n, cell0, max_t_, first_needed, kHostRecaptureTries, prepare, [&](int T) { return capture_prefill(T, err); },
         hold, stale, [&](int T) { drop_host_graphs(); return capture_prefill(T, err); },
         [&](int64_t c, int T) {
-            for (int t = 0; t < T; ++t) {   // (the previous group's sync has run: the mapped staging is free)
-                const int64_t cell = cell0 + c + t;
-                h_tok_[t] = next_tokens[c + t];
-                h_step_[t * 4 + 0] = (int32_t) cell;
-                h_step_[t * 4 + 1] = (int32_t) (cell + 1);
-                h_step_[t * 4 + 2] = (int32_t) ((cell + 1) / 4);
-                h_step_[t * 4 + 3] = (int32_t) (cell + 1);
-                for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell + rope_off();
-            }
+            // (the previous group's sync has run: the mapped staging is free)
+            mtp_prefill_pass::fill_records(h_tok_, h_step_, h_pos_, T, cell0 + c, next_tokens + c, g_->n_head, rope_off());
             if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess) {
