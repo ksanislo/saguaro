@@ -861,6 +861,19 @@ class HostGlimmerConfigTest(unittest.TestCase):
         self.assertEqual(got["named"][0], 2, "the config's second file is the drafter")
         self.assertEqual(got["named"][1], got["alone"][1], "drafting answers as the plain decode does")
 
+    def test_a_stray_mtp_file_is_not_the_drafter(self):
+        # (review NIT) the host's mtp-<pack name> fallback is NemoChonk's rule; Glimmer finds its drafter by its
+        # own dflash-* name, so an mtp-<name> beside a Glimmer pack is never handed to it
+        pack = self.alone()
+        shutil.copy(Path(GLM_PACK).with_name("tiny-dflash.gguf"), pack.with_name("mtp-" + pack.name))
+        cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": str(pack), "family": "glimmer", "parallel": 1,
+               "draft": 2, "max_context": 2048}
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(Path(tempfile.mkdtemp()) / "host.log"))
+        try:
+            self.assertEqual(e.info.get("draft"), 0, "a stray mtp-<name> is not Glimmer's drafter")
+        finally:
+            e.close()
+
     def test_the_setup_s_host_config_loads(self):
         # (review F6) the config the setup writes (tools/glimmer/setup.py host_config) for the tiny pack + its
         # drafter: the host plans it, loads it with the drafter as its second file, and answers
