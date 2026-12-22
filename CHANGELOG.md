@@ -23,9 +23,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 - **The Windows build compiles again (issue #31).** Two internal names - `far` and `small` - are macros in the
   Windows SDK's own headers, and the Windows CUDA build stopped with six errors where the engine used them as
-  identifiers. Every such name in the code the Windows build compiles is renamed, and a check
-  (`tools/check_win_macros.py`) now fails on any of the SDK's macro words used as an identifier, so it cannot come
-  back. Nothing else changes: no behaviour, no setting, no card time.
+  identifiers. Every such name in the code the Windows build compiles is renamed (Inkling's `pascal` kernels'
+  namespace too, which the AMD Windows build would have hit next), the whole build sets `NOMINMAX` on Windows, and
+  a check (`tools/check_win_macros.py`, run on every push) now fails on any of the SDK's macro words used as an
+  identifier, so it cannot come back. Nothing else changes: no behaviour, no setting.
 
 ### Saguaro 1.3.13 (2026-12-20)
 
