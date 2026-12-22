@@ -84,7 +84,7 @@ class ChatTemplate:
         # OutputParser reads); reasoning_effort low / medium / high / xhigh, the default xhigh and "thinking off"
         # low (Q13, llama.cpp #35191)
         self.glimmer = "<atem:function_calls>" in self.source and "reasoning_effort_map" in self.source
-        # NemoChonk (tools/mistral5/chat_template.jinja, the pack's own Mistral-style template): the
+        # NemoChonk (tools/mistral5/chat_template.jinja, the published GGUF's own Mistral-style template): the
         # [SYSTEM_PROMPT] blocks, [INST] turns, the assistant's reasoning inside [THINK] ... [/THINK], tool calls
         # as [TOOL_CALLS]name[ARGS]{json} (Mistral5Rewriter - serve/mistral5_encoding.py - turns them into what
         # OutputParser reads, markers inside the arguments' JSON strings included); reasoning_effort low / high /
@@ -113,8 +113,8 @@ class ChatTemplate:
         self.keeps_thinking = self.qwen and ("preserve_thinking is undefined or preserve_thinking is true" in self.source
                                              or self.qwen4)
         if self.mistral5 and "[THINK]" in self.source:
-            # (its template keeps a past turn's reasoning: the aggregation pass renders a reasoning /
-            # reasoning_content field as a leading [THINK] chunk, the history goes back as the model wrote it)
+            # (its template keeps a past turn's reasoning: it renders a past turn's reasoning_content as
+            # [THINK] ... [/THINK] ahead of the turn, the history goes back as the model wrote it)
             self.keeps_thinking = True
         # ERNIE-5.5-Flash (tools/ds4/ernie55_chat_template.jinja): rendered by baidu's own renderer
         # (serve/ernie55_encoding.py); <ernie:think> reasoning, tool calls in <ernie:tool_call> invoke blocks
@@ -294,6 +294,9 @@ class ChatTemplate:
                 kwargs["reasoning_effort"] = mistral5_encoding.OFF_EFFORT
             elif level is not None:
                 kwargs["reasoning_effort"] = mistral5_encoding.effort_for(level)
+            rf = kwargs.pop("response_format", None)   # (its template takes the schema itself, not a
+            if rf is not None:                         #  response_format: the conversion is the server's)
+                kwargs["json_schema"] = mistral5_encoding.json_schema_of(rf)
             kwargs.setdefault("bos_token", mistral5_encoding.BOS)   # (its template writes them itself)
             kwargs.setdefault("eos_token", mistral5_encoding.EOS)
             # (its template reads tool.function: the server's flat tools go back into OpenAI's form)
@@ -691,8 +694,9 @@ def openai_to_messages(req: dict, deepseek: bool = False,
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  inkling (ChatTemplate.inkling):
     the tool call ids and a tool message's name do (its template names a tool result by them).  glimmer
     (ChatTemplate.glimmer): the same - its template looks a result's tool up by the call's id when it has no name.
-    mistral5 (ChatTemplate.mistral5): the ids too (its template matches results to calls by tool_call_id or
-    call_id) and response_format reaches its template as its own [MODEL_SETTINGS]."""
+    mistral5 (ChatTemplate.mistral5): the ids too (its template matches results to calls by tool_call_id) and
+    response_format reaches its template as its own [MODEL_SETTINGS] - the conversion to the template's
+    json_schema is ChatTemplate.render's (its template takes the schema itself)."""
     check_messages(req)
     if deepseek:
         from serve.ds41_encoding import _tool_name_for_encoding, tools_from_openai_format
