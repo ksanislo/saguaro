@@ -41,6 +41,16 @@ import nc_g3                            # noqa: E402
 import nc_parity as NCP                 # noqa: E402  (pick_read - the 64K read's own log line)
 import g4 as G4MOD                      # noqa: E402
 
+# (The tools suite's discover imports this module into a longer-lived process: the :37 entry and the
+#  nc_* modules' own inserts put tools/nemochonk on sys.path, where the family helper gguf.py shadows
+#  the real gguf package for every test module imported afterwards - test_iq_pack's probe takes it for
+#  the real thing and errors the module, and test_maya_own_quants' guard passes on it and then fails
+#  the packer subprocess. The nc modules never import siblings lazily (checked: nc_cards, nc_g3,
+#  nc_parity, nc_g4), so the entry is dropped here, once the imports above are done; the modules
+#  themselves stay cached and the generated scripts run in fresh interpreters either way.)
+_HERE = str(Path(__file__).resolve().parent)
+sys.path[:] = [p for p in sys.path if p != _HERE]
+
 
 def a_obj(**over):
     """The harness's argument shape with defaults the generated scripts read."""
