@@ -18,6 +18,8 @@
 #include <deque>
 #include <set>
 #include <thread>
+#include <atomic>
+#include <mutex>
 #include <exception>
 #include <stdexcept>
 
@@ -890,6 +892,12 @@ void NcModel::mtp_entries(std::vector<Row>& rows, const int32_t* tokens, const f
 namespace {
 bool lane_rows(uint32_t t) { return t == moe::kTypeMXFP4 || moe::act_q8_K(t); }
 
+// the lane's worker threads: half the host's (the other half is the mixer's and the rest of the box's)
+int lane_threads() {
+    static const int n = std::max(1, (int) std::thread::hardware_concurrency() / 2);
+    return n;
+}
+
 // one pick on the lane: the up with its relu^2 clamp, the down into the slot (moe_cpu_lane's rows - bit for bit
 // the core's - for its types, the core's own rows for Q8_0)
 void lane_pick(const moe::Layer& L, const uint8_t* up, const uint8_t* dn, const float* x, float* slot) {
@@ -934,14 +942,69 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     if (!j.any_lane) return;
     auto work = [this, li, &L, &j, k, lat, T] {
         try {
-            std::vector<uint8_t> stage;
+            // the lane's picks grouped by expert: each expert's rows read once, its picks up to kMaxN a call, the
+            // experts spread over worker threads (every pick writes its own slot - the same numbers as one by one)
+            std::vector<std::vector<int>> by_e(L.p.experts);
+            std::vector<int> order;
             for (size_t i = 0; i < (size_t) T * k; ++i) {
                 const int e = j.ids[i];
                 if (experts_->in_vram(li, e)) continue;
-                const uint8_t *up = nullptr, *dn = nullptr;
-                experts_->host_rows(li, e, stage, &up, &dn);
-                lane_pick(L, up, dn, j.latent.data() + (i / k) * lat, j.slots.data() + i * lat);
+                if (by_e[(size_t) e].empty()) order.push_back(e);
+                by_e[(size_t) e].push_back((int) i);
             }
+            std::atomic<size_t> next{0};
+            std::mutex emu;
+            std::exception_ptr werr;
+            const bool rows = lane_rows(L.t_up) && lane_rows(L.t_down);
+            const size_t fexp = L.p.ffn;
+            auto worker = [&] {
+                try {
+                    std::vector<uint8_t> stage;
+                    const size_t nb = std::max(moe::act_blocks(L.t_up, lat), moe::act_blocks(L.t_down, fexp)) + 1;
+                    std::vector<int8_t> ac((size_t) moe::lane::kMaxN * std::max(lat, fexp));
+                    std::vector<float> ad((size_t) moe::lane::kMaxN * nb), a((size_t) moe::lane::kMaxN * fexp);
+                    for (size_t oi; (oi = next.fetch_add(1)) < order.size();) {
+                        const int e = order[oi];
+                        const uint8_t *up = nullptr, *dn = nullptr;
+                        experts_->host_rows(li, e, stage, &up, &dn);
+                        const std::vector<int>& its = by_e[(size_t) e];
+                        if (!rows) {
+                            for (int i : its)
+                                lane_pick(L, up, dn, j.latent.data() + (i / k) * lat, j.slots.data() + (size_t) i * lat);
+                            continue;
+                        }
+                        for (size_t g0 = 0; g0 < its.size(); g0 += moe::lane::kMaxN) {
+                            const int nt = (int) std::min<size_t>(moe::lane::kMaxN, its.size() - g0);
+                            const int8_t* ap[moe::lane::kMaxN];
+                            const float* dp[moe::lane::kMaxN];
+                            float* yp[moe::lane::kMaxN];
+                            for (int q = 0; q < nt; ++q) {
+                                const int i = its[g0 + (size_t) q];
+                                int8_t* c = ac.data() + (size_t) q * std::max(lat, fexp);
+                                float* d = ad.data() + (size_t) q * nb;
+                                moe::act_quant(L.t_up, j.latent.data() + (size_t) (i / k) * lat, lat, c, d);
+                                ap[q] = c, dp[q] = d, yp[q] = a.data() + (size_t) q * fexp;
+                            }
+                            moe::lane::up(L.t_up, up, lat, fexp, ap, dp, nt, yp, L.p.clamp, 0, (int) fexp);
+                            for (int q = 0; q < nt; ++q) {
+                                moe::act_quant(L.t_down, yp[q], fexp, const_cast<int8_t*>(ap[q]),
+                                               const_cast<float*>(dp[q]));
+                                yp[q] = j.slots.data() + (size_t) its[g0 + (size_t) q] * lat;
+                            }
+                            moe::lane::down(L.t_down, dn, fexp, lat, ap, dp, nt, yp, 0, (int) lat);
+                        }
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> g(emu);
+                    if (!werr) werr = std::current_exception();
+                }
+            };
+            const int nw = (int) std::min<size_t>(order.size(), (size_t) lane_threads());
+            std::vector<std::thread> pool;
+            for (int w = 1; w < nw; ++w) pool.emplace_back(worker);
+            worker();
+            for (auto& t : pool) t.join();
+            if (werr) std::rethrow_exception(werr);
         } catch (...) {
             j.err = std::current_exception();
         }
