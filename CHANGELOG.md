@@ -101,6 +101,14 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   round's catch-up rows while its K and V projections were still running (Qwen4-35B-A3B's NextN block only), so the
   drafts, the window shapes and with them the greedy answer changed from one fresh start to the next; the cells are
   now written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not affected.
+- **Mac: reply tokens at the right positions with `--vision` and parallel chats** (wrong since 1.3.4). With `--vision`
+  a batch window never wrote its rows' positions, so the last row of each window (every reply token with drafting off)
+  was rotated as position 0; and a rejected draft past a block's end replaced a kept indexer key. Metal now uses the
+  per-slot positions and the held-back indexer keys CUDA's windows use: a verify window's rows are the one-token
+  calls' bits at every width, so drafted answers are repeatable and equal the undrafted ones on the prompts compared.
+  Conversations saved by a Mac build without this fix hold the wrong positions: they are not continued (left on disk,
+  not counted toward the folder's cap, one start line names them; the folder can be cleared by hand). CUDA, HIP and
+  their saved conversations are unchanged.
 - **Holding your GPUs for other work.** `./saguaro.sh --hold-cards "<reason>" [--cards 0,1] [--for 2h | --until
   HH:MM] [--who NAME]` (`--hold-status`, `--release-cards`) keeps Saguaro off the cards: while the hold lasts every
   start that would use a held card refuses before it touches a GPU - one line on stderr, exit 75 - so behind

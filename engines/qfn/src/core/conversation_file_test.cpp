@@ -204,6 +204,17 @@ int main() {
         check(session_file_write(again.string(), original, id, written, error), "second write");
         check(slurp(again) == slurp(good), "format is deterministic");
     }
+    // the Metal-only `retired` identity field is never written: a file saved with one is byte-identical to one saved
+    // without (CUDA/HIP keep retired = 0), and a retired = 0 identity calls no file retired, its own or another's
+    {
+        const fs::path with = dir / "with-retired.bin";
+        const SessionFileIdentity rid{id.model, id.config, 0x0123456789abcdefull};
+        check(session_file_write(with.string(), original, rid, written, error), "retired: write with a retired config");
+        check(slurp(with) == slurp(good), "retired: the field does not enter the file");
+        check(!session_file_retired(good.string(), id), "retired: a zero retired field retires nothing");
+        const SessionFileIdentity old_cfg{id.model, 0x0123456789abcdefull, 0};
+        check(!session_file_retired(good.string(), old_cfg), "retired: zero is not a wildcard");
+    }
     // the looped adapter's execution-mode key: a 16-byte LOOPKEY1 trailer at the end of the payload when the image
     // carries one (loop_key != 0), consumed on read; a stock image (loop_key == 0) is byte-identical to before
     {
