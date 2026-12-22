@@ -3,6 +3,7 @@
 // part memory over the same fake; Glimmer's CPU build beside it for --describe / --plan), the CPU build's multi-card end-to-end engine (serve/test_model_host.py).
 //   MODEL_HOST_TEST_FAKE_CARDS  the fake cards (default 2)
 //   MODEL_HOST_TEST_FAKE_MIB    each card's VRAM in MiB (default 1024)
+//   MODEL_HOST_TEST_FAKE_KIB    each card's VRAM in KiB (wins over _MIB: a test that sizes a card to a plan's bytes)
 #include "../host_main.hpp"
 #include "gpu_fake.hpp"
 #include "glimmer/glm_model.hpp"
@@ -16,6 +17,7 @@ int main(int argc, char** argv) {
     const char* mib = std::getenv("MODEL_HOST_TEST_FAKE_MIB");
     fc.device_count = cards ? std::atoi(cards) : 2;
     fc.vram_bytes = (size_t) (mib ? std::atoll(mib) : 1024) << 20;
+    if (const char* kib = std::getenv("MODEL_HOST_TEST_FAKE_KIB")) fc.vram_bytes = (size_t) std::atoll(kib) << 10;
     fc.numa_nodes = 2;
     maya::gpu::fake::configure(fc);
     nemochonk::model::register_nemochonk();

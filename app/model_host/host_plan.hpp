@@ -107,6 +107,11 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
         d.device_must_bytes[(size_t) i] += dp.weight_bytes + dp.work_bytes + dp.slack_bytes;
         d.weights_must_bytes += dp.weight_bytes;
         d.overhead_host_bytes += dp.host_bytes;
+        if (dp.cache_slots > 0 && dp.cache_slot_bytes > 0) {   // the card's expert cache: sized into what is left
+            if (d.device_expert_bytes.empty()) d.device_expert_bytes.assign(devices.size(), 0);
+            d.device_expert_bytes[(size_t) i] += (uint64_t) dp.cache_slots * dp.cache_slot_bytes;
+            d.expert_bytes += (uint64_t) dp.cache_slots * dp.cache_slot_bytes;
+        }
     }
     const bool windowing = window > 0 && (ctx <= 0 || window < ctx);
     const uint64_t R = (uint64_t) std::max(1, rows);
@@ -188,6 +193,53 @@ inline std::string card_lines(const mem::PlanResult& r, const std::vector<int>& 
     return o;
 }
 
+// The expert cache per card (DevicePlace::cache_*): the slots the plan's room past each card's need holds (QFN's
+// --expert-cache auto: the cache is what the card has left), against the family's floor. One entry per `devices`
+// entry (0 where the card reports no cache); `why` names the cards below their floor (the plan otherwise valid).
+struct CacheFit {
+    std::vector<int64_t> slots, all, floor;
+    std::vector<uint64_t> slot_bytes;
+    bool any = false;
+    std::string why;
+};
+
+inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& devices, const mem::PlanResult& r) {
+    CacheFit f;
+    f.slots.assign(devices.size(), 0);
+    f.all.assign(devices.size(), 0);
+    f.floor.assign(devices.size(), 0);
+    f.slot_bytes.assign(devices.size(), 0);
+    if (!s.placement) return f;
+    for (const model::DevicePlace& dp : s.placement->devices) {
+        const int i = index_of(devices, dp.dev);
+        if (i < 0 || dp.cache_slots <= 0 || dp.cache_slot_bytes == 0) continue;
+        f.any = true;
+        f.all[(size_t) i] += dp.cache_slots;
+        f.floor[(size_t) i] += dp.cache_min_slots;
+        f.slot_bytes[(size_t) i] = std::max<uint64_t>(f.slot_bytes[(size_t) i], dp.cache_slot_bytes);
+    }
+    for (size_t i = 0; i < devices.size() && i < r.devices.size(); ++i) {
+        if (!f.slot_bytes[i]) continue;
+        f.slots[i] = std::min<int64_t>(f.all[i], (int64_t) (r.devices[i].expert_vram / f.slot_bytes[i]));
+        if (r.valid && f.slots[i] < f.floor[i])
+            f.why += std::string(f.why.empty() ? "" : "; ") + "card " + std::to_string(devices[i]) + " holds " +
+                     std::to_string(f.slots[i]) + " expert slots past its need, its floor is " +
+                     std::to_string(f.floor[i]) + " (" + gib((uint64_t) (f.floor[i] - f.slots[i]) * f.slot_bytes[i]) +
+                     " short)";
+    }
+    return f;
+}
+
+inline std::string cache_lines(const CacheFit& f, const std::vector<int>& devices) {
+    std::string o;
+    for (size_t i = 0; i < devices.size() && i < f.slots.size(); ++i)
+        if (f.slot_bytes[i])
+            o += "card " + std::to_string(devices[i]) + ": expert cache " + std::to_string(f.slots[i]) + " of " +
+                 std::to_string(f.all[i]) + " slots (" + gib((uint64_t) f.slots[i] * f.slot_bytes[i]) + ", floor " +
+                 std::to_string(f.floor[i]) + "); the rest from host RAM\n";
+    return o;
+}
+
 // What each card holds now against what the plan booked for it (the device seat): `base` its bytes in use before the
 // load; at bind (no conversation yet) the family's allocation against the card's must, later against must + the
 // per-cell state at the context. A card past its booking says so: the plan missed an allocation.
@@ -201,8 +253,15 @@ inline std::vector<uint64_t> cards_in_use(const std::vector<int>& devices, mem::
     return u;
 }
 
+inline std::vector<uint64_t> cache_bytes(const CacheFit& f) {
+    std::vector<uint64_t> b(f.slots.size(), 0);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = (uint64_t) f.slots[i] * f.slot_bytes[i];
+    return b;
+}
+
 inline std::string card_use_lines(const mem::PlanResult& r, const std::vector<int>& devices, mem::PartMemory& memory,
-                                  const std::vector<uint64_t>& base, bool at_bind, bool* over = nullptr) {
+                                  const std::vector<uint64_t>& base, bool at_bind,
+                                  const std::vector<uint64_t>& cache = {}, bool* over = nullptr) {
     const std::vector<uint64_t> now = cards_in_use(devices, memory);
     auto mib = [](uint64_t b) {
         char t[32];
@@ -212,9 +271,9 @@ inline std::string card_use_lines(const mem::PlanResult& r, const std::vector<in
     std::string o;
     for (size_t i = 0; i < r.devices.size() && i < devices.size() && i < base.size(); ++i) {
         const uint64_t used = now[i] > base[i] ? now[i] - base[i] : 0;
-        const uint64_t booked = at_bind ? r.devices[i].must : r.devices[i].need;
+        const uint64_t booked = (at_bind ? r.devices[i].must : r.devices[i].need) + (i < cache.size() ? cache[i] : 0);
         o += "[host] card " + std::to_string(devices[i]) + ": allocated " + mib(used) + (at_bind ? " at bind" : "") +
-             " of " + mib(booked) + " booked" + (at_bind ? " (must)" : " (must + per-cell state at the context)");
+             " of " + mib(booked) + " booked" + (at_bind ? " (must + expert cache)" : " (must + per-cell state at the context + expert cache)");
         if (used > booked) {
             o += " - PAST THE PLAN by " + mib(used - booked);
             if (over) *over = true;

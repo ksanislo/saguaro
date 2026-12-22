@@ -96,16 +96,23 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         d.layers = sm::LayerRange{st.b0, st.b1};
         d.role = "stage " + std::to_string(s) + " blocks " + std::to_string(st.b0) + "-" + std::to_string(st.b1) +
                  (last ? " + head" + std::string(g.has_mtp ? " + mtp" : "") : "");
-        d.weight_bytes = need.dense + need.experts;
+        // the trunk's routed experts as the card's cache (stage_cache: the host sizes the slots into what is left);
+        // the stream stage the residency's reads use, booked with it
+        const NcStageCache kc = stage_cache(pl, c, s);
+        d.weight_bytes = need.dense + need.experts - kc.experts;
+        d.cache_slot_bytes = kc.slot_bytes + (2ull << 20) / kExpertChunk;   // (a chunk's 2 MiB rounding, a slot's share)
+        d.cache_slots = kc.slots;
+        d.cache_min_slots = (kc.slots + kCacheFloorDiv - 1) / kCacheFloorDiv;
         const size_t max_T = (size_t) std::max(o.max_chunk, o.max_rows * o.max_width);
         const uint64_t carve =
             plan_scratch(g, stage_shape(g, st.b0, st.b1, last, (int) max_T, o.max_rows, ctx, o.score_budget)).total;
         const NcStageBuffers bufs = stage_buffers(pl, c, g, s, max_T, o.mqa_splits);
-        d.work_bytes = carve + bufs.total();
-        d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack;   // (the scratch carve: one allocation)
+        d.work_bytes = carve + bufs.total() + kc.stream;
+        d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack + kc.stream_slack;   // (the carve: one allocation)
         // the hand-off to the next stage across sockets bounces through pinned host slots (nc_comm.hpp's NcHandoff:
         // 2 x 8 MiB); a peer copy holds none
         if (!last && st.handoff == ex::CommKind::HostBounce) d.host_bytes = 2ull * (8ull << 20);
+        d.host_bytes += kc.pin;
         r.devices.push_back(d);
     }
     r.logits_dev = pl.head_dev();

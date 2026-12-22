@@ -69,8 +69,10 @@ bool HostLoop::idle() const {
 }
 
 void HostLoop::run() {
+    bool quiet_due = false;   // work ran since the family's last quiet point
     for (;;) {
         const bool worked = step();
+        quiet_due = quiet_due || worked;
         std::unique_lock lk(mu_);
         if (quit_) {
             bool any = !queue_.empty();
@@ -81,6 +83,10 @@ void HostLoop::run() {
             // nothing to do: the turn saves that are due (QFN persists each turn; here only while idle, so a
             // save never stalls a running row), then a wait until the next is due or work comes
             lk.unlock();
+            if (quiet_due) {   // the loop went idle: the family's quiet point (Model::quiet - a cache settles)
+                quiet_due = false;
+                m_.quiet();
+            }
             const double due = save_idle();
             lk.lock();
             if (due == 0) continue;

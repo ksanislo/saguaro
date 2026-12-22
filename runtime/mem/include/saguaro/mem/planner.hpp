@@ -130,6 +130,10 @@ struct ModelDemand {
     // device_pinned_bytes_per_token (the card's node line, CTX-3a). Empty: none.
     std::vector<uint64_t> device_window_bytes_per_token;
     std::vector<uint64_t> device_pinned_bytes_per_token;
+    // The routed experts each card's cache may hold (a family's DevicePlace::cache_slots x cache_slot_bytes):
+    // sized into the card's own room after its need (DeviceLine::expert_vram), never a validity term. Set, they
+    // replace expert_bytes' even sizing. Empty: none.
+    std::vector<uint64_t> device_expert_bytes;
 };
 
 /// The config (ARCH 4's settings keys the planner reads; P2a's settings.toml validates them before this).
@@ -147,6 +151,7 @@ struct PlanConfig {
 struct DeviceLine {
     int id = 0;
     uint64_t capacity = 0, must = 0, guarantee = 0, need = 0, have = 0;
+    uint64_t expert_vram = 0;   // the card's expert cache: its room past the need, up to its experts (device_expert_bytes)
     bool ok = false;
 };
 
@@ -444,6 +449,15 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
 
     // ---- the experts, sized into what is left (a cache, never a validity term)
     r.expert_vram = std::min(demand.expert_bytes, vram_room);
+    if (!demand.device_expert_bytes.empty()) {   // each card's own experts into its own room
+        r.expert_vram = 0;
+        for (size_t d = 0; d < n_devices; ++d) {
+            DeviceLine& dl = r.devices[d];
+            const uint64_t want = d < demand.device_expert_bytes.size() ? demand.device_expert_bytes[d] : 0;
+            dl.expert_vram = std::min(want, sub_sat(dl.capacity, dl.need));
+            r.expert_vram += dl.expert_vram;
+        }
+    }
     const uint64_t pinned_left = sub_sat(r.host_pinned_capacity, r.kv_pinned);
     r.expert_ram = std::min(sub_sat(demand.expert_bytes, r.expert_vram), pinned_left);
     r.expert_ssd = sub_sat(sub_sat(demand.expert_bytes, r.expert_vram), r.expert_ram);
@@ -803,7 +817,7 @@ inline std::string to_json(const PlanResult& r) {
     for (size_t i = 0; i < r.devices.size(); ++i) {
         const DeviceLine& d = r.devices[i];
         s << (i ? "," : "") << "{\"id\":" << d.id << ",\"need_bytes\":" << d.need << ",\"have_bytes\":" << d.have
-          << ",\"ok\":" << (d.ok ? "true" : "false") << "}";
+          << ",\"expert_vram_bytes\":" << d.expert_vram << ",\"ok\":" << (d.ok ? "true" : "false") << "}";
     }
     s << "],\"nodes\":[";
     for (size_t i = 0; i < r.nodes.size(); ++i) {

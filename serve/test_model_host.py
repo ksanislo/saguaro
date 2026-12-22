@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import socket
+import re
 import subprocess
 import sys
 import tempfile
@@ -546,9 +547,57 @@ class HostFakeCardsTest(unittest.TestCase):
             e.close()
             log = self.log.read_text()
             for c in range(cards):
-                self.assertRegex(log, rf"card {c}: allocated [0-9.]+ MiB at bind of [0-9.]+ MiB booked \(must\)")
+                self.assertRegex(log, rf"card {c}: allocated [0-9.]+ MiB at bind of [0-9.]+ MiB booked \(must")
                 self.assertRegex(log, rf"card {c}: allocated [0-9.]+ MiB of [0-9.]+ MiB booked \(must \+")
             self.assertNotIn("PAST THE PLAN", log)
+
+    def fake_json(self, mode, cards, env_extra=None, **flags):
+        args = [FAKE, "--pack", FAKE_PACK, "--devices", ",".join(str(c) for c in range(cards)), "--numa",
+                ",".join(str(c // 2) for c in range(cards)), "--p2p", "0-1", "--parallel", "2", "--max-context", "4096",
+                f"--{mode}"]
+        for k, v in flags.items():
+            args += [f"--{k.replace('_', '-')}", str(v)]
+        env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS=str(cards), **(env_extra or {}))
+        out = subprocess.run(args, capture_output=True, text=True, env=env, timeout=120)
+        return json.loads(out.stdout) if out.stdout.strip() else None, out.stderr
+
+    def test_expert_cache_sized_from_the_room(self):
+        # the routed experts are a cache (QFN's --expert-cache auto): the plan books the dense weights, buffers and
+        # state, and each card's slots are what it has left; cards sized to hold half their experts answer as the
+        # all-on-card reference (the residency's lane computes the rest from host RAM, bit for bit), the slots
+        # are named per card, the allocation stays within the booking; below the floor the host refuses by card
+        spec, _ = self.fake_json("describe", 2)
+        cache = {d["dev"]: d for d in spec["placement"]["devices"]}
+        self.assertTrue(all(d["cache_slots"] > 0 and d["cache_min_slots"] > 0 for d in cache.values()))
+        plan, _ = self.fake_json("plan", 2)
+        margin = (1024 << 20) - plan["devices"][0]["have_bytes"]
+        t = max(range(2), key=lambda c: plan["devices"][c]["need_bytes"])   # (the cards are one size: the fuller one)
+        def kib(frac):
+            exp = cache[t]["cache_slots"] * cache[t]["cache_slot_bytes"]
+            return str((margin + plan["devices"][t]["need_bytes"] + int(exp * frac)) // 1024 + 1)
+        _, err = self.fake_json("plan", 2, {"MODEL_HOST_TEST_FAKE_KIB": kib(0.5)})
+        m = re.search(rf"card {t}: expert cache (\d+) of (\d+) slots", err)
+        self.assertTrue(m, err)
+        self.assertLess(int(m.group(1)), int(m.group(2)), err)
+        self.assertGreaterEqual(int(m.group(1)), cache[t]["cache_min_slots"])
+        ref = fake_reference(self.P1, 32)
+        env_kib = kib(0.5)
+        self.log = Path(tempfile.mkdtemp()) / "host.log"
+        cfg = {"engine": "model-host", "exe": FAKE, "pack": FAKE_PACK, "devices": [0, 1], "numa": [0, 0],
+               "p2p": [[0, 1]], "parallel": 2, "draft": 0, "max_context": 4096}
+        env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="2", MODEL_HOST_TEST_FAKE_KIB=env_kib)
+        h = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log), env=env)
+        self.addCleanup(h.close)
+        self.assertEqual(run(h, self.P1, 32), ref, "half the experts cached: greedy")
+        long = [(i * 29 + 3) % 240 for i in range(300)]
+        self.assertEqual(run(h, long, 8), fake_reference(long, 8), "half cached: a read past the stream width")
+        h.close()
+        log = self.log.read_text()
+        m = re.search(rf"card {t}: expert cache (\d+) of (\d+) slots", log)
+        self.assertTrue(m and int(m.group(1)) < int(m.group(2)), log)   # (the residency ran: the card short of some)
+        self.assertNotIn("PAST THE PLAN", log)
+        _, err = self.fake_json("plan", 2, {"MODEL_HOST_TEST_FAKE_KIB": kib(0.02)})
+        self.assertRegex(err, r"card \d holds \d+ expert slots past its need, its floor is \d+")
 
     def test_kv_window(self):
         # the K/V window (--kv-window, QFN's --kv-resident): 24 cells on the cards, the rest in the host tier - the

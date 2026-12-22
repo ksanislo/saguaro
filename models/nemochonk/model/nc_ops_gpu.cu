@@ -12,6 +12,7 @@
 #include "nemochonk/kernels/mqa_device.hpp"
 #include "nemochonk/model/nc_dev.hpp"
 #include "nemochonk/moe/moe_buffers.hpp"
+#include "nemochonk/moe/moe_act.hpp"
 #include "nemochonk/moe/moe_gpu.cuh"
 #include "nemochonk/mtp/mtp.hpp"
 
@@ -75,6 +76,23 @@ struct Scratch {
     }
 };
 constexpr int kMaxCards = 16;
+// One set of MoE activation buffers a card, shared by every MoE layer on it (QFN allocates its MoE hit scratch
+// once for the layer walk, generate.cpp R4.2c, not a layer each): a card's stage walks its layers one after
+// another on its stream, and a layer writes its x / routed_in before it reads anything else. Each buffer is the
+// largest any of the card's layers asked for (moe_act.hpp; the placement report books one set a card).
+struct ActArena {
+    dev::Buf b[moe::ActSizes::kBuffers];
+};
+ActArena& act_arena(int d) {
+    static ActArena a[kMaxCards];
+    if (d < 0 || d >= kMaxCards) throw std::runtime_error("nemochonk model: card index past the MoE arena table");
+    return a[d];
+}
+void act_grow(int d, const moe::ActSizes& A) {
+    ActArena& a = act_arena(d);
+    for (int i = 0; i < moe::ActSizes::kBuffers; ++i)
+        if (a.b[i].size() < A.at(i)) a.b[i] = dev::Buf(A.at(i));
+}
 Scratch& scratch(int slot) {
     static Scratch s[kMaxCards][3];
     const int d = dev::current_device();
@@ -210,6 +228,7 @@ void scratch_release() {
     const int d = dev::current_device();
     if (d < 0 || d >= kMaxCards) return;
     for (int i = 0; i < 3; ++i) scratch(i).b = dev::Buf();
+    act_arena(d) = ActArena{};
 }
 
 void mqa_reserve(int heads, int dim, int topk, int splits, size_t max_T) {
@@ -227,9 +246,36 @@ void attn_f32(const float* q, const float* K, const float* V, const int* picks, 
 struct MoeLayer {
     moe::Layer L;
     moe::Plan P;
-    moe::Buffers B;
+    moe::Buffers B;   // the layer's weights; its activation pointers stay null (the card's ActArena holds them)
     size_t max_T = 0;
+    int dev = 0;
 };
+
+// the layer's buffers with the card's activations in (the order of moe_act.hpp ActSizes::at)
+static moe::Buffers bufs(const MoeLayer& L) {
+    moe::Buffers B = L.B;
+    ActArena& a = act_arena(L.dev);
+    B.x = a.b[0].as<float>();
+    B.routed_in = a.b[1].as<float>();
+    B.logits = a.b[2].as<float>();
+    B.probs = a.b[3].as<float>();
+    B.sel = a.b[4].as<float>();
+    B.ids = a.b[5].as<int32_t>();
+    B.weights = a.b[6].as<float>();
+    B.latent = a.b[7].as<float>();
+    B.acc = a.b[8].as<float>();
+    B.routed = a.b[9].as<float>();
+    B.a = a.b[10].as<float>();
+    B.slots = a.b[11].as<float>();
+    B.shared_inter = a.b[12].as<float>();
+    B.shared = a.b[13].as<float>();
+    B.y = a.b[14].as<float>();
+    B.counts = a.b[15].as<int32_t>();
+    B.offsets = a.b[16].as<int32_t>();
+    B.items_t = a.b[17].as<int32_t>();
+    B.items_j = a.b[18].as<int32_t>();
+    return B;
+}
 void MoeLayerDeleter::operator()(MoeLayer* p) const {
     if (!p) return;
     moe::moe_buffers_free(p->B, nullptr);
@@ -242,14 +288,22 @@ MoeLayerPtr moe_make(const moe::Layer& host_in, size_t max_T, bool experts_on_ca
     p->L = host;
     p->max_T = max_T;
     p->P = moe::moe_plan(host, max_T);
+    p->dev = dev::current_device();
     if (!experts_on_card) {   // the residency's tables hold the experts (N1.3)
         p->P.total -= p->P.w_up + p->P.w_down;
         p->P.w_up = p->P.w_down = 0;
         host.up = host.down = nullptr;
     }
-    moe::moe_buffers_alloc(p->B, p->P, nullptr);
-    const std::vector<float> zx(max_T * host.p.dim, 0.0f);
-    moe::moe_buffers_upload(p->B, host, zx.data(), zx.data(), p->P, nullptr);
+    // the weights the layer's own; the activations the card's arena (moe_device_bytes: the weights only)
+    const moe::ActSizes A = moe::act_sizes(host.p.dim, host.p.experts, host.p.top_k, host.p.latent, host.p.ffn, max_T);
+    moe::Plan W = p->P;
+    W.x = W.routed_in = W.logits = W.probs = W.sel = W.ids = W.weights = W.latent = W.acc = W.routed = W.a = W.slots =
+        W.shared_inter = W.shared = W.y = W.counts = W.offsets = W.items_t = W.items_j = 0;
+    W.total = p->P.total - A.total();
+    moe::moe_buffers_alloc(p->B, W, nullptr);
+    moe::moe_buffers_upload(p->B, host, nullptr, nullptr, W, nullptr);
+    act_grow(p->dev, A);
+    p->P.total = W.total;
     return p;
 }
 
@@ -257,10 +311,11 @@ void moe_run(MoeLayer& L, const float* x, const float* routed, size_t T, float* 
     if (T == 0) return;
     if (T > L.max_T) throw std::runtime_error("nemochonk model: an MoE step past its planned rows");
     const size_t bytes = T * L.L.p.dim * sizeof(float);
-    dev::d2d(L.B.x, x, bytes);
-    dev::d2d(L.B.routed_in, routed, bytes);
-    moe::moe_gpu_run(L.B, L.L, T, nullptr);
-    dev::d2d(y, L.B.y, bytes);
+    moe::Buffers B = bufs(L);
+    dev::d2d(B.x, x, bytes);
+    dev::d2d(B.routed_in, routed, bytes);
+    moe::moe_gpu_run(B, L.L, T, nullptr);
+    dev::d2d(y, B.y, bytes);
 }
 
 size_t moe_device_bytes(const MoeLayer& L) { return L.P.total; }
@@ -270,25 +325,28 @@ bool moe_experts_on_card_ok(uint32_t t_up, uint32_t t_down) { return moe::moe_gp
 
 void moe_front(MoeLayer& L, const float* routed, size_t T, int32_t* ids_h, float* latent_h) {
     if (T > L.max_T) throw std::runtime_error("nemochonk model: an MoE step past its planned rows");
-    dev::d2d(L.B.routed_in, routed, T * L.L.p.dim * sizeof(float));
-    moe::moe_gpu_front(L.B, L.L, T, nullptr);
-    dev::d2h(ids_h, L.B.ids, T * L.L.p.top_k * 4);
-    dev::d2h(latent_h, L.B.latent, T * L.L.p.latent * 4);
+    moe::Buffers B = bufs(L);
+    dev::d2d(B.routed_in, routed, T * L.L.p.dim * sizeof(float));
+    moe::moe_gpu_front(B, L.L, T, nullptr);
+    dev::d2h(ids_h, B.ids, T * L.L.p.top_k * 4);
+    dev::d2h(latent_h, B.latent, T * L.L.p.latent * 4);
 }
 
 void moe_put_slots(MoeLayer& L, size_t T, const float* slots_h) {
-    dev::h2d(L.B.slots, slots_h, T * L.L.p.top_k * L.L.p.latent * 4);
+    dev::h2d(bufs(L).slots, slots_h, T * L.L.p.top_k * L.L.p.latent * 4);
 }
 
 void moe_experts(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab) {
-    moe::moe_gpu_experts(L.B, L.L, T, nullptr, up_tab, down_tab);
+    moe::Buffers B = bufs(L);
+    moe::moe_gpu_experts(B, L.L, T, nullptr, up_tab, down_tab);
 }
 
 void moe_back(MoeLayer& L, const float* x, size_t T, float* y) {
     const size_t bytes = T * L.L.p.dim * sizeof(float);
-    dev::d2d(L.B.x, x, bytes);
-    moe::moe_gpu_back(L.B, L.L, T, nullptr);
-    dev::d2d(y, L.B.y, bytes);
+    moe::Buffers B = bufs(L);
+    dev::d2d(B.x, x, bytes);
+    moe::moe_gpu_back(B, L.L, T, nullptr);
+    dev::d2d(y, B.y, bytes);
 }
 
 }  // namespace nemochonk::model::ops

@@ -16,7 +16,7 @@ namespace nemochonk::model {
 namespace mem = saguaro::mem;
 
 namespace {
-constexpr int kChunk = 32;   // slots an allocation (give-way returns whole chunks)
+constexpr int kChunk = kExpertChunk;
 
 bool pread_all(int fd, uint8_t* dst, size_t n, uint64_t off) {   // QFN's pread_full
     while (n) {
@@ -167,7 +167,10 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
                 total += (int64_t) L.n;
             }
         P->slot_bytes = (P->slot_bytes + 255) & ~(size_t) 255;
-        const int64_t cap = o.vram_experts < 0 ? total : std::min<int64_t>(o.vram_experts, total);
+        int64_t want = o.vram_experts;
+        for (const auto& [card, n] : o.vram_per_card)
+            if (card == d) want = n;
+        const int64_t cap = want < 0 ? total : std::min<int64_t>(want, total);
         if (cap < total) all_resident_ = false;
         if (P->slot_bytes == 0) {   // only lane layers on this card
             pools_.push_back(std::move(P));

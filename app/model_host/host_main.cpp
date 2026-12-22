@@ -204,7 +204,9 @@ std::string spec_json(const sm::ModelSpec& s) {
               << ", \"role\": " << jstr(p.devices[i].role) << ", \"layers\": [" << p.devices[i].layers.begin << ", "
               << p.devices[i].layers.end << "], \"weight_bytes\": " << p.devices[i].weight_bytes
               << ", \"work_bytes\": " << p.devices[i].work_bytes << ", \"slack_bytes\": " << p.devices[i].slack_bytes
-              << ", \"host_bytes\": " << p.devices[i].host_bytes << "}";
+              << ", \"host_bytes\": " << p.devices[i].host_bytes << ", \"cache_slot_bytes\": "
+              << p.devices[i].cache_slot_bytes << ", \"cache_slots\": " << p.devices[i].cache_slots
+              << ", \"cache_min_slots\": " << p.devices[i].cache_min_slots << "}";
         o << "], \"notes\": [";
         for (size_t i = 0; i < p.notes.size(); ++i) o << (i ? ", " : "") << jstr(p.notes[i]);
         o << "]}";
@@ -250,6 +252,18 @@ struct HostPlan {
     mem::PlanResult plan;
     bool per_card = false;
     std::string why;
+    CacheFit cache;   // the expert cache per card (a family that reports one)
+    bool ok() const { return plan.valid && cache.why.empty(); }
+    int64_t slots() const {
+        int64_t n = 0;
+        for (int64_t v : cache.slots) n += v;
+        return n;
+    }
+    bool all_cached() const {
+        for (size_t i = 0; i < cache.slots.size(); ++i)
+            if (cache.slots[i] < cache.all[i]) return false;
+        return true;
+    }
 };
 
 HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::PartMemory& memory) {
@@ -264,6 +278,7 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         h.per_card = true;
         const uint64_t ram = (uint64_t) sysconf(_SC_PHYS_PAGES) * (uint64_t) sysconf(_SC_PAGE_SIZE);
         h.plan = mem::plan(card_facts(a.devices, memory, ram), d, pc);
+        h.cache = cache_fit(spec, a.devices, h.plan);
         return h;
     }
     if (a.devices.size() != 1) {
@@ -281,15 +296,20 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
 // this one is the host's own, and it never changes a config that fits.
 constexpr int64_t kAutoWindow = 32768;
 
+// With an expert cache (DevicePlace::cache_slots) the window is also taken when every card's experts do not fit
+// beside the whole context's K/V and the window leaves more expert slots (the context's VRAM goes to experts; the
+// old K/V is read from the host tier) - also the host's own rule.
 void resolve_window(Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::PartMemory& memory) {
     if (a.kv_window >= 0) return;
     a.kv_window = 0;
     if (!spec.caps.kv_host_tier || !spec.placement || kAutoWindow >= ctx || !memory.device_backed()) return;
     const HostPlan full = host_plan(a, spec, ctx, memory);
-    if (!full.why.empty() || !full.per_card || full.plan.valid) return;
+    if (!full.why.empty() || !full.per_card) return;
+    if (full.ok() && full.all_cached()) return;
     a.kv_window = kAutoWindow;
     const HostPlan win = host_plan(a, spec, ctx, memory);
-    if (!win.why.empty() || !win.plan.valid) a.kv_window = 0;   // (the window does not save it: refuse as before)
+    const bool better = win.why.empty() && win.ok() && (!full.ok() || win.slots() > full.slots());
+    if (!better) a.kv_window = 0;   // (the window does not help: the whole context in VRAM, or refuse as before)
 }
 
 wire::Value vint(int64_t i) {
@@ -366,7 +386,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
                                      "device build\n", memory->name());
             } else if (hp.per_card) {
                 std::fprintf(stderr, "%s", card_lines(hp.plan, a.devices).c_str());
+                if (hp.plan.valid) std::fprintf(stderr, "%s", cache_lines(hp.cache, a.devices).c_str());
                 if (!hp.plan.valid) std::fprintf(stderr, "saguaro-model: %s\n", refusal(hp.plan, a.devices).c_str());
+                else if (!hp.cache.why.empty()) std::fprintf(stderr, "saguaro-model: %s\n", hp.cache.why.c_str());
             }
         }
         std::fwrite(out.data(), 1, out.size(), stdout);
@@ -439,11 +461,22 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
             es.fatal("the cards do not hold the model: " + refusal(mp, a.devices));
             return 1;
         }
+        if (hp.cache.any) std::fprintf(stderr, "%s", cache_lines(hp.cache, a.devices).c_str());
+        if (!hp.cache.why.empty()) {
+            es.fatal("the cards do not hold the expert cache's floor: " + hp.cache.why);
+            return 1;
+        }
     } else if (hp.per_card) {
         std::fprintf(stderr, "[host] the %s seat: the per-card lines are not checked\n", memory->name());
     } else if (!mp.valid) {
         std::fprintf(stderr, "[host] the memory plan is short (%s) - loading anyway, the family binds its own weights\n",
                      mp.largest_term.c_str());
+    }
+    // the cache the plan sized (a card that holds every expert: -1, the family's all-on-card default)
+    if (hp.cache.any && memory->device_backed()) {
+        cfg.cache_slots.assign(a.devices.size(), -1);
+        for (size_t i = 0; i < a.devices.size(); ++i)
+            if (hp.cache.slot_bytes[i] && hp.cache.slots[i] < hp.cache.all[i]) cfg.cache_slots[i] = hp.cache.slots[i];
     }
     std::unique_ptr<sm::Model> model = fam->factory(cfg);
     if (!model) {
@@ -457,7 +490,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
         es.fatal("bind: " + bs.message);
         return 1;
     }
-    if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true).c_str());
+    if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, true, cache_bytes(hp.cache)).c_str());
     conv::StoreConfig sc;
     sc.initial_cells = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
     sc.max_cells = ctx;
@@ -506,7 +539,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
         gate->second = nullptr;
     }
     store.save_all();
-    if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, false).c_str());
+    if (check_use) std::fprintf(stderr, "%s", card_use_lines(mp, a.devices, *memory, use0, false, cache_bytes(hp.cache)).c_str());
     const sched::LoopStats& ls = loop.stats();
     const conv::StoreStats& ss = store.stats();
     std::fprintf(stderr,

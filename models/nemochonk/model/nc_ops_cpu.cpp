@@ -127,6 +127,11 @@ std::vector<dev::Buf>& held(int d) {
     return h[d];
 }
 }  // namespace
+static std::vector<dev::Buf>& act_held(int d) {
+    static std::vector<dev::Buf> h[16];
+    if (d < 0 || d >= 16) throw std::runtime_error("nemochonk model: card index past the MoE arena table");
+    return h[d];
+}
 void mqa_reserve(int heads, int dim, int topk, int splits, size_t max_T) {
     if (topk <= 0) return;
     std::vector<dev::Buf>& h = held(dev::current_device());
@@ -136,7 +141,7 @@ void mqa_reserve(int heads, int dim, int topk, int splits, size_t max_T) {
 }
 void scratch_release() {
     const int d = dev::current_device();
-    if (d >= 0 && d < 16) held(d).clear();
+    if (d >= 0 && d < 16) held(d).clear(), act_held(d).clear();
 }
 #else
 void mqa_reserve(int, int, int, int, size_t) {}
@@ -156,19 +161,18 @@ struct MoeLayer {
     moe::Layer L;
     moe::MoeResult R;
     std::vector<float> slots;   // (T, k, latent): the split run's
-#if NEMOCHONK_MODEL_FAKE
-    std::vector<dev::Buf> act;   // the card build's activation buffers (moe_act.hpp), held on the fake card
-#endif
 };
 void MoeLayerDeleter::operator()(MoeLayer* p) const { delete p; }
 
 MoeLayerPtr moe_make(const moe::Layer& host, size_t max_T, bool) {
     MoeLayerPtr p(new MoeLayer);
     p->L = host;
-#if NEMOCHONK_MODEL_FAKE
+#if NEMOCHONK_MODEL_FAKE   // the card build's one activation set a card (nc_ops_gpu.cu ActArena), on the fake card
     const moe::ActSizes A = moe::act_sizes(host.p.dim, host.p.experts, host.p.top_k, host.p.latent, host.p.ffn, max_T);
+    std::vector<dev::Buf>& a = act_held(dev::current_device());
+    a.resize(moe::ActSizes::kBuffers);
     for (int i = 0; i < moe::ActSizes::kBuffers; ++i)
-        if (A.at(i)) p->act.emplace_back(A.at(i));
+        if (a[(size_t) i].size() < A.at(i)) a[(size_t) i] = dev::Buf(A.at(i));
 #else
     (void) max_T;
 #endif

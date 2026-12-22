@@ -415,9 +415,45 @@ inline NcStageNeed stage_need(const NcPlacement& p, const NcCosts& c, int s) {
     return n;
 }
 
+// ---- the routed experts as a cache (QFN's --expert-cache auto: the expert VRAM is what the card has left, the rest
+// served from RAM): a card's trunk MoE blocks' experts are cache_slots slots of the largest expert (nc_experts.cpp's
+// Pool: 256 B aligned); the MTP block's stay fixed weights (nc_model.cpp keeps them on its card). The floor (one
+// eighth of the card's experts) and the stream stage's cap (a read's non-resident experts streamed a layer, past
+// it the CPU lane; two stage buffers + their tables, a pinned ring of kStreamPinSlots) are this family's own
+// numbers - QFN sizes its cache from what is left but has no floor; invented, to be measured on the cards.
+constexpr int kStreamCap = 64;
+constexpr int kStreamPinSlots = 8;
+constexpr int kCacheFloorDiv = 8;
+
+struct NcStageCache {
+    uint64_t slot_bytes = 0;     // one slot
+    int64_t slots = 0;           // every cacheable expert of the stage's blocks
+    uint64_t experts = 0;        // their bytes (out of the stage's fixed weights)
+    uint64_t stream = 0, stream_slack = 0, pin = 0;
+    int max_n = 0;               // the widest layer's experts (the stage tables)
+};
+
+inline NcStageCache stage_cache(const NcPlacement& p, const NcCosts& c, int s) {
+    NcStageCache k;
+    for (const NcBlockCost& b : c.blocks) {
+        if (b.mtp || b.n_experts <= 0 || p.stage_of_block(b.block) != s) continue;
+        k.slot_bytes = std::max(k.slot_bytes, b.expert_bytes);
+        k.slots += b.n_experts;
+        k.experts += b.experts;
+        k.max_n = std::max(k.max_n, b.n_experts);
+    }
+    if (!k.slots) return k;
+    k.slot_bytes = (k.slot_bytes + 255) & ~(uint64_t) 255;
+    const uint64_t stage = (uint64_t) kStreamCap * k.slot_bytes, tab = 2ull * (uint64_t) k.max_n * sizeof(void*);
+    k.stream = 2 * (stage + tab);
+    k.stream_slack = 2 * (upload_slack(stage) + upload_slack(tab));
+    k.pin = (uint64_t) kStreamPinSlots * k.slot_bytes;
+    return k;
+}
+
 // The card's buffers bind() allocates beside the scratch carve, at the factory's row cap max_T (NcModel's
-// max(max_chunk, max_rows x max_width)): every MoE layer's activation buffers (moe_act.hpp, one allocation each;
-// moe_make allocates them whether the experts are on the card or not) and, on a card holding an attention block,
+// max(max_chunk, max_rows x max_width)): the card's one set of MoE activation buffers (moe_act.hpp, one
+// allocation each, every buffer the largest of the card's MoE layers': nc_ops_gpu.cu ActArena) and, on a card holding an attention block,
 // the int8 MQA's gather workspace (nc_ops_gpu.cu mqa_i8: kernels/mqa.hpp ws_layout at its largest shape - a 64-row
 // tile, every one of the indexer's top-k picks - plus the rows' pick counts), reserved at bind (ops::mqa_reserve).
 struct NcStageBuffers {
@@ -433,16 +469,17 @@ inline NcStageBuffers stage_buffers(const NcPlacement& p, const NcCosts& c, cons
                                     size_t max_T, int mqa_splits) {
     NcStageBuffers b;
     bool attn = false;
+    size_t act[moe::ActSizes::kBuffers] = {};   // one set a card: each buffer the largest of its layers' (ActArena)
     for (const NcBlockCost& bc : c.blocks) {
         if (p.stage_of_block(bc.mtp ? p.n_trunk : bc.block) != s) continue;
         attn |= bc.mixer != 'g';
         if (bc.n_experts <= 0 || bc.moe_ffn == 0) continue;
         const moe::ActSizes A = moe::act_sizes((size_t) g.dim, (size_t) g.n_experts, (size_t) g.topk,
                                                (size_t) g.latent, (size_t) bc.moe_ffn, max_T);
-        b.moe_act += A.total();
-        for (int i = 0; i < moe::ActSizes::kBuffers; ++i)
-            if (A.at(i)) b.slack += upload_slack(A.at(i));
+        for (int i = 0; i < moe::ActSizes::kBuffers; ++i) act[i] = std::max(act[i], A.at(i));
     }
+    for (int i = 0; i < moe::ActSizes::kBuffers; ++i)
+        if (act[i]) b.moe_act += act[i], b.slack += upload_slack(act[i]);
     if (attn && g.idx_topk > 0) {
         const uint64_t ws = mqa_ws_bytes(g, mqa_splits), np = (uint64_t) max_T * sizeof(int);
         b.mqa_ws = ws + np;

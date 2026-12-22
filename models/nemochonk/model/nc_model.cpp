@@ -939,7 +939,7 @@ bool lane_rows(uint32_t t) { return t == moe::kTypeMXFP4 || moe::act_q8_K(t); }
 // a read this wide streams its non-resident experts to the card (invented threshold: QFN streams every routed
 // expert on a layer split; a decode step's few picks stay on the lane)
 constexpr int kStreamMinRows = 64;
-constexpr int kPinSlots = 8;   // the pinned ring's experts (two halves of 4: one filling while one copies)
+constexpr int kPinSlots = kStreamPinSlots;   // the pinned ring's experts (two halves of 4: one filling while one copies)
 
 NcStreamStage& stream_stage(int dev) {
     static std::mutex mu;
@@ -1084,6 +1084,7 @@ bool NcModel::stream_in(int li, int T, MoeJob& j) {
                 order.push_back(e);
             }
     }
+    if (opt_.res.stream_cap >= 0 && (int64_t) order.size() > opt_.res.stream_cap) return false;   // (the booked stage)
     const size_t ee = EL.up_e + EL.down_e;
     NcStreamStage& ss = stream_stage(EL.dev);
     const int b = ss.turn;
@@ -1436,6 +1437,31 @@ sm::Status NcModel::draft(const sm::SeqView& row, int32_t anchor, int depth, std
 
 // ------------------------------------------------------------------------------------------- the registry
 sm::ModelSpec describe_config(const sm::ModelConfig& cfg) { return describe(cfg); }
-std::unique_ptr<sm::Model> make_model(const sm::ModelConfig& cfg) { return std::make_unique<NcModel>(cfg); }
+// The host's sized expert cache (ModelConfig::cache_slots, one entry per cfg.devices entry; -1 every slot): a
+// card short of its experts turns the residency on with that card's slots, the read's streamed experts capped at
+// the stage the placement booked (nc_place.hpp kStreamCap).
+NcOptions options_of(const sm::ModelConfig& cfg) {
+    NcOptions o;
+    bool partial = false;
+    for (size_t i = 0; i < cfg.cache_slots.size() && i < cfg.devices.size(); ++i)
+        if (cfg.cache_slots[i] >= 0) {
+            partial = true;
+            // (whole chunks: the pool allocates kExpertChunk slots at a time)
+            o.res.vram_per_card.emplace_back(cfg.devices[i], cfg.cache_slots[i] / kExpertChunk * kExpertChunk);
+        }
+    if (partial) {
+        o.residency = true;
+        o.res.stream_cap = kStreamCap;
+    }
+    return o;
+}
+
+std::unique_ptr<sm::Model> make_model(const sm::ModelConfig& cfg) {
+    return std::make_unique<NcModel>(cfg, options_of(cfg));
+}
+
+void NcModel::quiet() {
+    if (experts_) experts_->refill();   // the residency's quiet point: the hottest misses into the coldest slots
+}
 
 }  // namespace nemochonk::model

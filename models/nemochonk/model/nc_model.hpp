@@ -132,6 +132,7 @@ public:
     // N1.3's residency (null without NcOptions::residency); refill() at a quiet point (the runtime's step end)
     NcExperts* experts() { return experts_.get(); }
     int refill_experts() { return experts_ ? experts_->refill() : 0; }
+    void quiet() override;
     // the seams of a pass, named as the goldens name them (attn_norm-<b>, mixer_out-<b>, ffn_out-<b>, l_out-<b>,
     // result_norm): the debugging entry G2's bisection uses; pointers are the backend's, n floats
     using Tap = std::function<void(const std::string& name, const float* p, size_t n)>;
@@ -203,6 +204,7 @@ private:
 
 // The family's registry entries (register.cpp): describe() and the factory over the default options.
 sm::ModelSpec describe_config(const sm::ModelConfig& cfg);
+NcOptions options_of(const sm::ModelConfig& cfg);
 std::unique_ptr<sm::Model> make_model(const sm::ModelConfig& cfg);
 void register_nemochonk();
 

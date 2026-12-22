@@ -115,6 +115,13 @@ struct DevicePlace {
     uint64_t work_bytes = 0;      // the family's own buffers on it at the planned shape (workspace, comm slots)
     uint64_t slack_bytes = 0;     // the device allocator's rounding of those allocations (an estimate)
     uint64_t host_bytes = 0;      // pinned host memory its stage holds (a hand-off's bounce slots, staging rings)
+    // The routed experts as a cache (QFN's --expert-cache auto; the planner's expert tiers): cache_slots experts
+    // of cache_slot_bytes each MAY live on this card (all of its blocks'), not in weight_bytes; the host sizes
+    // the slots into what the card has left (ModelConfig::cache_slots) and refuses below cache_min_slots - the
+    // rest the family serves from host RAM / the file. 0 slots: no cache (every routed expert in weight_bytes).
+    uint64_t cache_slot_bytes = 0;
+    int64_t cache_slots = 0;
+    int64_t cache_min_slots = 0;
 };
 
 struct Placement {
@@ -353,6 +360,10 @@ public:
     // MTP / DSpark / DFlash heads live with the model; valid after bind(), owned by the model.
     virtual spec::ModelDrafter* drafter() { return nullptr; }
     virtual vision::Tower* tower() { return nullptr; }
+
+    // A quiet point: no row in flight (the host calls it when its loop goes idle). A family with a cache to
+    // settle (NemoChonk's expert refill) does it here, off every step's path.
+    virtual void quiet() {}
 };
 
 // ---- the family registry (ARCH 3's register_family; models/<family>/register.cpp) ------------------------
@@ -372,6 +383,9 @@ struct ModelConfig {
     std::string layout;           // the family's layout row, or "exec" (exec::choose); empty: the family's default
     int tp = 1;                   // the tensor-parallel width of a group
     int parallel = 1;             // the conversations held at once (G)
+    // the expert VRAM slots the host sized per card (DevicePlace::cache_slots), one entry per `devices` entry
+    // (-1: every slot the card reports); empty: the family's default (every expert on its card)
+    std::vector<int64_t> cache_slots;
     bool drafter = true;          // the family's drafter on (DS4: the DSpark blocks)
     bool lookup = false;          // prompt-lookup drafting
     bool vision = true;           // the vision tower, when the pack has one

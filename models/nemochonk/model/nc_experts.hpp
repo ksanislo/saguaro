@@ -19,13 +19,19 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nemochonk::model {
 
+inline constexpr int kExpertChunk = 32;   // VRAM slots an allocation (give-way returns whole chunks)
+
 struct ResidencyOpts {
     int64_t vram_experts = -1;   // VRAM cache slots per card over its blocks; -1 = every expert of its blocks
     int64_t ram_experts = -1;    // RAM-tier copies over all blocks; -1 = every expert not in VRAM, 0 = file tier only
+    // per card (card, slots): the host's sized cache (ModelConfig::cache_slots); a card not named takes vram_experts
+    std::vector<std::pair<int, int64_t>> vram_per_card;
+    int64_t stream_cap = -1;     // a read's streamed experts a layer at most (-1: any; past it the CPU lane)
     int refill_swaps = 64;       // refill()'s bound a call
     std::string profile;         // the warm profile: read at build(), written by save_profile()
 };
