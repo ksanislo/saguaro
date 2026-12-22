@@ -88,7 +88,7 @@ sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a
 from serve import admin, auth, driver, ds4_vision, errors, expert_counters, families, file_cache, gpu_map, hy4_vision, logctx, loop_guard, mem_ledger, mm3_vision, model_api, model_pull, models, ranks, savings, turbo_live, turn_record, vision_scale  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402  (batch-logit-bias: the slot's count bound)
 from serve.gpu_map import nvml_pids  # noqa: E402  (P11 server split: moved to gpu_map.py)
-from serve.families import glimmer, mistral5, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's v15 piece)
+from serve.families import glimmer, mistral5, qwen, qwen4  # noqa: E402  (serve/families/: the Qwen family's think close, Qwen4's segment tokenizing, Glimmer's ATEM piece, NemoChonk's piece)
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
@@ -4722,8 +4722,8 @@ class Service:
                             # turn, so it is not a stop
                             (sum((_special_ids(s) for s in glimmer.stops()), [])
                              if getattr(template, "glimmer", False) else []) +
-                            # NemoChonk ends a turn with its EOS (<|end_of_text|>); the turn marks are stops
-                            # where the vocabulary has them as single tokens (<|user|> above is one)
+                            # NemoChonk ends a turn with its EOS (</s>) - the mark its template writes after every
+                            # assistant turn ([/INST] closes the user turn inside the prompt, never the answer)
                             (sum((_special_ids(s) for s in mistral5.stops()), [])
                              if getattr(template, "mistral5", False) else []))
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (SAGUARO_DS4_RESTORE_POINTS)
@@ -4741,8 +4741,10 @@ class Service:
         self.think_budget = 0
         # (MiniMax-M3.1 closes its reasoning with </mm:think>; its vocabulary may hold a plain "</think>" too)
         # (Hy4-flash with its suffixed </think:..>, which the pack's tokenizer names </think> in what the server reads)
+        # (NemoChonk with [/THINK] - its template's own reasoning close)
         end = _special_ids("</mm:think>") if getattr(template, "minimax", False) else \
             _special_ids("</ernie:think>") if getattr(template, "ernie", False) else \
+            _special_ids("[/THINK]") if getattr(template, "mistral5", False) else \
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
             if getattr(template, "hy4", False) else _special_ids("</think>")
         self.think_end_id = end[0] if end else None
@@ -6749,8 +6751,8 @@ class Service:
                 # the <atem:function_calls> block (with no name, the model names the tool itself)
                 prefill = glimmer.force_prefill(force or "")
             elif getattr(self.template, "mistral5", False):
-                # NemoChonk: a call is a [TOOL_CALLS]name[ARGS] line; the opening goes in the prompt and the
-                # model writes the JSON object after it (with no name, the model names the tool itself)
+                # NemoChonk: a call is [TOOL_CALLS]name[ARGS] and the model writes the JSON object after it
+                # (with no name, the model names the tool itself); the opening goes in the prompt
                 prefill = mistral5.force_prefill(force or "")
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
@@ -6991,7 +6993,7 @@ class Service:
         # (Inkling 2's hidden thinking: the answer starts in the reasoning, as with thinking on - run() hides it)
         # (Muse Glimmer always thinks - "thinking off" is effort low, Q13 / llama.cpp #35191 - so its parser is
         # always in the reasoning state: the to=self channel is the reasoning, the other channels the answer.
-        # NemoChonk the same: its v15 template's efforts are low / high / max and "thinking off" is low)
+        # NemoChonk the same: its template's efforts are low / high / max and "thinking off" is low)
         thinking = kwargs.get("enable_thinking", True) is not False or given.get("_prefill") == IK2_HIDDEN_THINK \
             or getattr(self.template, "glimmer", False) or getattr(self.template, "mistral5", False)
         if thinking and self.think_end_id is not None:
@@ -7177,6 +7179,8 @@ class Service:
             call_end = f"</{dsml_token}{tool_calls_block_name}>"
         elif getattr(self.template, "hy4", False):   # (Hy4-flash: the end of its wrapper, after the last call's own)
             call_end = "</tool_calls%s>" % self.template.hy4_tag
+        elif getattr(self.template, "mistral5", False):   # (NemoChonk: a call's block ends at the turn's EOS -
+            call_end = "</s>"                              #  the template writes </s> after the assistant turn)
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",

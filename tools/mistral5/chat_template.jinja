@@ -1,131 +1,102 @@
-{%- set tools = tools | default(none) -%}
-{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
-{%- set reasoning_effort = reasoning_effort | default('high', true) -%}
-{%- set reasoning_effort_map = {'low': 1024, 'high': 8192, 'max': 32768} -%}
-{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
-    {{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: low, high, max.') -}}
-{%- endif -%}
-
-{#- NemoChonk (Mistral 5 Nano)'s v15 chat template.
-
-    The prompt: a "[SYSTEM_PROMPT]" block (the first system / developer message, then the tools and their
-    calling instructions, then the reasoning effort), then the turns - <|system|> / <|user|> / <|assistant|> /
-    <|tool|> each opening with its mark, the assistant's reasoning inside <|think|> ... <|/think|>, its tool
-    calls as "[TOOL_CALLS]name[ARGS]{json}" lines - and the generation prompt, "<|assistant|>".
-
-    A tool call is one line: [TOOL_CALLS], the function's name, [ARGS], one JSON object of its arguments.
-    Several calls are several such lines.  The arguments are a mapping here (the jinja sandbox has no JSON
-    parser, as in every template of this family).
-
-    "<|" is broken in caller-supplied text so it cannot be tokenized as one of the <|...|> marks; the
-    media placeholders <|image|> / <|video|> are the vision path's to swap (N1.6).  No BOS in the text:
-    the engine adds the vocabulary's <|begin_of_text|> itself. -#}
-{%- macro esc(value) -%}
-    {{- value | string | replace('<|', '< |') -}}
-{%- endmacro -%}
-
-{%- macro render_content(content) -%}
-    {%- if content is string -%}
-        {{- esc(content) -}}
-    {%- elif content is not none -%}
-        {%- for part in content -%}
-            {%- set part_type = part.get('type', '') -%}
-            {%- if part_type in ['image', 'input_image', 'image_url'] -%}
-                {{- '<|image|>' -}}
-            {%- elif part_type in ['video', 'input_video', 'video_url'] -%}
-                {{- '<|video|>' -}}
-            {%- elif part_type in ['text', 'input_text', 'output_text'] -%}
-                {{- esc(part.get('text', '')) -}}
+{%- macro content(message, state) -%}
+    {%- set state.sep = '\n\n' if state.text else '' -%}
+    {%- if message.content is string and message.content -%}
+        {{- state.sep + message.content -}}
+        {%- set state.text = true -%}
+    {%- elif message.content -%}
+        {%- for part in message.content -%}
+            {%- if part.type == 'text' -%}
+                {%- if part.text -%}
+                    {{- state.sep + part.text -}}
+                    {%- set state.sep = '' -%}
+                    {%- set state.text = true -%}
+                {%- endif -%}
+            {%- elif part.type in ['image', 'image_url'] and message.role in ['user', 'tool'] -%}
+                {{- '[IMG]' -}}
+                {%- set state.sep = '' -%}
+                {%- set state.text = false -%}
+            {%- elif part.type == 'thinking' and message.role == 'assistant' -%}
+                {{- '[THINK]' + part.thinking -}}
+                {%- set state.sep = '' -%}
+                {%- set state.text = false -%}
+                {%- if part.closed is not defined or part.closed -%}
+                    {{- '[/THINK]' -}}
+                {%- endif -%}
+            {%- else -%}
+                {{- raise_exception('Unsupported content for ' + message.role) -}}
             {%- endif -%}
         {%- endfor -%}
     {%- endif -%}
 {%- endmacro -%}
 
-{%- macro tool_line(tool) -%}
-    {%- set fn = tool.function if tool.function is defined else tool -%}
-    {%- set params = fn.parameters if fn.parameters is defined and fn.parameters else {'type': 'object', 'properties': {}} -%}
-    {{- '{"name": ' ~ (fn.name | tojson) -}}
-    {{- ', "description": ' ~ ((fn.description if fn.description is defined else '') | default('', true) | tojson) -}}
-    {{- ', "parameters": ' ~ (params | tojson) ~ '}' -}}
-{%- endmacro -%}
-
-{%- set ns = namespace(instructions=none, rest=messages) -%}
-{%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
-    {%- set ns.instructions = render_content(messages[0]['content']) -%}
-    {%- set ns.rest = messages[1:] -%}
-{%- endif -%}
-{{- '[SYSTEM_PROMPT]\n' -}}
-{%- if ns.instructions -%}
-    {{- ns.instructions ~ '\n\n' -}}
-{%- endif -%}
-{%- if tools -%}
-    {{- '[AVAILABLE_TOOLS]\n' -}}
-    {%- for tool in tools -%}
-        {{- esc(tool_line(tool)) ~ '\n' -}}
-    {%- endfor -%}
-    {{- '\nTo call a tool, write one line per call:\n[TOOL_CALLS]tool_name[ARGS]{"parameter": "value"}\nThe arguments are one JSON object. To call several tools, write one such line per call.\n\n' -}}
-{%- endif -%}
-{{- 'Reasoning effort: ' ~ reasoning_effort ~ '.\n\n' -}}
-{%- for message in ns.rest -%}
-    {%- set role = message['role'] -%}
-    {%- if role in ['system', 'developer'] -%}
-        {{- '<|system|>\n' -}}
-        {{- render_content(message['content']) -}}
-        {{- '\n' -}}
-    {%- elif role == 'user' -%}
-        {{- '<|user|>\n' -}}
-        {{- render_content(message['content']) -}}
-        {{- '\n' -}}
-    {%- elif role == 'tool' -%}
-        {%- set tname = message.get('name') -%}
-        {%- if not tname -%}
-            {%- set tcid = message.get('tool_call_id') -%}
-            {%- set tns = namespace(name='') -%}
-            {%- for m in messages -%}
-                {%- if m.get('tool_calls') -%}
-                    {%- for tc in m['tool_calls'] -%}
-                        {%- if tcid is not none and tc.id is defined and tc.id == tcid -%}
-                            {%- set tns.name = tc.function.name -%}
-                        {%- endif -%}
-                    {%- endfor -%}
-                {%- endif -%}
-            {%- endfor -%}
-            {%- set tname = tns.name -%}
-        {%- endif -%}
-        {%- if not tname -%}
-            {{- raise_exception('tool message has no name and no matching tool_call_id') -}}
-        {%- endif -%}
-        {{- '<|tool|>\n' -}}
-        {{- esc(tname) -}}
-        {{- '\n' -}}
-        {{- render_content(message['content']) -}}
-        {{- '\n' -}}
-    {%- elif role == 'assistant' -%}
-        {{- '<|assistant|>\n' -}}
-        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') -%}
-        {%- if reasoning -%}
-            {{- '<|think|>\n' -}}
-            {{- esc(reasoning) -}}
-            {{- '\n<|/think|>\n' -}}
-        {%- endif -%}
-        {%- set body = render_content(message.get('content')) -%}
-        {%- if body -%}
-            {{- body -}}
-            {{- '\n' -}}
-        {%- endif -%}
-        {%- for tc in message.get('tool_calls') or [] -%}
-            {%- set args = tc.function.arguments -%}
-            {%- if args is not mapping -%}
-                {{- raise_exception('This chat template requires tool_call.function.arguments to be a dict (mapping). The jinja sandbox has no JSON parser, so deserialize the arguments string before calling apply_chat_template.') -}}
+{{- bos_token -}}
+{%- set ns = namespace(first_user=true, calls=[], results=[], text=false) -%}
+{%- for message in messages -%}
+    {%- set first = loop.first or messages[loop.index0 - 1].role != message.role -%}
+    {%- set last = loop.last or messages[loop.index].role != message.role -%}
+    {%- if first or message.role == 'system' -%}
+        {%- set ns.text = false -%}
+    {%- endif -%}
+    {%- if message.role == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' + content(message, ns) + '[/SYSTEM_PROMPT]' -}}
+    {%- elif message.role == 'user' -%}
+        {%- if ns.first_user -%}
+            {%- set ns.first_user = false -%}
+            {%- if tools -%}
+                {{- '[AVAILABLE_TOOLS][' -}}
+                {%- for tool in tools -%}
+                    {%- set fn = tool.function -%}
+                    {%- set spec = {'name': fn.name, 'description': fn.description or '', 'parameters': fn.parameters or {}} -%}
+                    {{- {'type': 'function', 'function': spec} | tojson -}}
+                    {%- if not loop.last %}{{ ', ' }}{% endif -%}
+                {%- endfor -%}
+                {{- '][/AVAILABLE_TOOLS]' -}}
             {%- endif -%}
-            {{- '[TOOL_CALLS]' -}}
-            {{- esc(tc.function.name) -}}
-            {{- '[ARGS]' -}}
-            {{- esc(args | tojson) -}}
-            {{- '\n' -}}
-        {%- endfor -%}
+            {%- set effort = reasoning_effort | default('high', true) -%}
+            {%- if effort not in ['low', 'high', 'max'] -%}
+                {{- raise_exception('reasoning_effort must be low, high or max') -}}
+            {%- endif -%}
+            {%- set settings = {'reasoning_effort': effort} -%}
+            {%- if json_schema is defined and json_schema is not none -%}
+                {%- set settings = {'json_schema': json_schema, 'reasoning_effort': effort} -%}
+            {%- endif -%}
+            {{- '[MODEL_SETTINGS]' + (settings | tojson) + '[/MODEL_SETTINGS]' -}}
+        {%- endif -%}
+        {%- if first %}{{ '[INST]' }}{% endif -%}
+        {{- content(message, ns) -}}
+        {%- if last %}{{ '[/INST]' }}{% endif -%}
+    {%- elif message.role == 'assistant' -%}
+        {%- if message.reasoning_content -%}
+            {{- '[THINK]' + message.reasoning_content + '[/THINK]' -}}
+            {%- set ns.text = false -%}
+        {%- endif -%}
+        {{- content(message, ns) -}}
+        {%- if first %}{% set ns.calls = [] %}{% endif -%}
+        {%- set ns.calls = ns.calls + (message.tool_calls or []) -%}
+        {%- if last -%}
+            {%- for call in ns.calls -%}
+                {%- set args = call.function.arguments or {} -%}
+                {{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' -}}
+                {{- args if args is string else args | tojson -}}
+            {%- endfor -%}
+            {%- if not message.prefix %}{{ eos_token }}{% endif -%}
+        {%- endif -%}
+    {%- elif message.role == 'tool' -%}
+        {%- set ns.results = ns.results + [message] -%}
+        {%- if last -%}
+            {%- set ids = ns.calls | map(attribute='id') | list -%}
+            {%- for id in ids if id -%}
+                {%- for result in ns.results if result.tool_call_id == id -%}
+                    {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
+                {%- endfor -%}
+            {%- endfor -%}
+            {%- for result in ns.results if not result.tool_call_id or result.tool_call_id not in ids -%}
+                {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
+            {%- endfor -%}
+            {%- set ns.results = [] -%}
+            {%- set ns.calls = [] -%}
+        {%- endif -%}
+    {%- else -%}
+        {{- raise_exception('Unsupported role: ' + message.role) -}}
     {%- endif -%}
 {%- endfor -%}
-{%- if add_generation_prompt -%}
-    {{- '<|assistant|>\n' -}}
-{%- endif -%}

@@ -9,7 +9,7 @@ the whole path serve uses with a small synthetic vocabulary written from the pub
 - the GGUF's tokenizer.ggml.tokens / .merges / .token_type and its bos / eos ids - and through both of the
 tokenizer's sources: the model folder's tekken.json (from_tekken, the Split regex traveling with the vocab
 as tiktoken carries it) and the GGUF (from_gguf, tokenizer.ggml.pre = "tekken"), plus extract()'s
-tokenizer/ pack (from_dir).  The v15 template's marks are CONTROL tokens (type 3): single tokens with
+tokenizer/ pack (from_dir).  The template's marks are CONTROL tokens (type 3): single tokens with
 parse_special, text without.  And the plan's corpus round trips, with the 30K one-class runs (#27783).
 """
 from __future__ import annotations
@@ -28,8 +28,9 @@ from strata_tokenizer import BYTE_TO_UNICODE, TEKKEN_PATTERN, Tokenizer, extract
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PUBLIC = ROOT / "tools" / "mistral5" / "chat_template.jinja"
-MARKS = ["<|begin_of_text|>", "<|end_of_text|>", "<|system|>", "<|user|>", "<|assistant|>", "<|tool|>",
-         "<|think|>", "<|/think|>", "[TOOL_CALLS]", "[ARGS]", "<|image|>", "<|video|>"]
+MARKS = ["<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
+         "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]", "[ARGS]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]",
+         "[/MODEL_SETTINGS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"]
 WORDS = ["hello", "Ġworld", "Ġ123", "nemochonk"]
 CHAIN = ["Ġh", "Ġhe", "Ġhel", "Ġhell", "Ġhello"]     # (a merge chain: every step in the vocabulary, as a trained
 MERGES = ["Ġ h", "Ġh e", "Ġhe l", "Ġhel l", "Ġhell o"]  #  BPE vocabulary has its intermediates)
@@ -48,7 +49,7 @@ def tekken_json(path) -> pathlib.Path:
     tokens, types = vocab()
     doc = {"model": "gpt2", "pre": "tekken", "pattern": TEKKEN_PATTERN, "tokens": tokens, "merges": MERGES,
            "token_type": types,
-           "special_ids": {"bos": tokens.index("<|begin_of_text|>"), "eos": tokens.index("<|end_of_text|>")}}
+           "special_ids": {"bos": tokens.index("<s>"), "eos": tokens.index("</s>")}}
     pathlib.Path(path).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     return pathlib.Path(path)
 
@@ -62,7 +63,7 @@ def gguf(path) -> pathlib.Path:
     w.add("tokenizer.ggml.tokens", tokens)
     w.add("tokenizer.ggml.merges", MERGES)
     w.add("tokenizer.ggml.token_type", types, "array:u32")
-    for name, mark in (("bos", "<|begin_of_text|>"), ("eos", "<|end_of_text|>")):
+    for name, mark in (("bos", "<s>"), ("eos", "</s>")):
         w.add(f"tokenizer.ggml.{name}_token_id", tokens.index(mark), "u32")
     return w.write(path)
 
@@ -75,7 +76,7 @@ class FromTekkenJson(unittest.TestCase):
             self.assertEqual(tk._re.pattern, TEKKEN_PATTERN)
             self.assertFalse(tk.ignore_merges)          # (Tekken merges by rank: no ignore_merges)
             self.assertFalse(tk._nfc)
-            self.assertEqual(tk.special_ids["eos"], tk.ids["<|end_of_text|>"])
+            self.assertEqual(tk.special_ids["eos"], tk.ids["</s>"])
             self.assertEqual(tk.encode(" hello", parse_special=True), [tk.ids["Ġhello"]])
             self.assertEqual([tk.tokens[i] for i in tk.encode(" hellp", parse_special=True)], ["Ġhell", "p"])
 
@@ -108,7 +109,7 @@ class FromGGUF(unittest.TestCase):
             self.assertEqual(tk.pre, "tekken")
             self.assertEqual(tk._re.pattern, TEKKEN_PATTERN)
             self.assertFalse(tk.ignore_merges)
-            self.assertEqual(tk.special_ids["tokenizer.ggml.eos_token_id"], tk.ids["<|end_of_text|>"])
+            self.assertEqual(tk.special_ids["tokenizer.ggml.eos_token_id"], tk.ids["</s>"])
             self.assertEqual(tk.encode(" hello", parse_special=True), [tk.ids["Ġhello"]])
 
 
@@ -131,13 +132,13 @@ class PackPath(unittest.TestCase):
                          PUBLIC.read_text(encoding="utf-8"))
 
     def test_the_marks(self):
-        text = "<|user|>\nWeather?\n<|assistant|>\n<|think|>\nlook it up\n<|/think|>\n[TOOL_CALLS]get_weather"
+        text = "[INST]\nWeather?\n[/INST][THINK]\nlook it up\n[/THINK][TOOL_CALLS]get_weather"
         ids = self.tk.encode(text, parse_special=True)
-        self.assertEqual(ids[0], self.tk.ids["<|user|>"])         # (the marks are single tokens ...)
+        self.assertEqual(ids[0], self.tk.ids["[INST]"])             # (the marks are single tokens ...)
         self.assertIn(self.tk.ids["[TOOL_CALLS]"], ids)
         self.assertEqual(self.tk.decode(ids), text)
         plain = self.tk.encode(text)                               # (... with parse_special: CONTROL, type 3)
-        self.assertNotIn(self.tk.ids["<|user|>"], plain)
+        self.assertNotIn(self.tk.ids["[INST]"], plain)
         self.assertEqual(self.tk.decode(plain), text)
 
     def test_corpus(self):
@@ -145,7 +146,7 @@ class PackPath(unittest.TestCase):
                   "UTF-8: héllo, combining é", "tabs\tand\nnewlines\r\n  spaces   ",
                   "emoji 👍🏽 and CJK 你好世界", "x = f(a)->b; // done",
                   "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}",
-                  "<|think|>reasoning<|/think|>answer"]:
+                  "[THINK]reasoning[/THINK]answer"]:
             with self.subTest(s=s):
                 self.assertEqual(self.tk.decode(self.tk.encode(s)), s)
 
