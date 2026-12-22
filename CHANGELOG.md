@@ -84,7 +84,10 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   identifiers. Every such name in the code the Windows build compiles is renamed (Inkling's `pascal` kernels'
   namespace too, which the AMD Windows build would have hit next), the whole build sets `NOMINMAX` on Windows, and
   a check (`tools/check_win_macros.py`, run on every push) now fails on any of the SDK's macro words used as an
-  identifier, so it cannot come back. Nothing else changes: no behaviour, no setting.
+  identifier, so it cannot come back (and on a file's own `#define NOMINMAX` without an `#ifndef` around it, which
+  meets the build's `-DNOMINMAX` as a redefinition). Nothing else changes: no behaviour, no setting. One log line
+  reads differently: Inkling's Pascal kernel launch error now says `ik2::k::pascal60::<kernel>: launch failed`
+  (was `ik2::k::pascal::`) - adjust a grep or alert that keys on the old text.
 
 **Upgrading from 1.3.x** - the full list, with every old name and its new one, is
 [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md):
