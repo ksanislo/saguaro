@@ -679,6 +679,29 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertRegex(log, r"card 1: the expert cache took back [\d.]+ MiB", log)
         self.assertNotIn("PAST THE PLAN", log)
 
+    def test_more_residents_than_rows_park_on_a_full_card(self):
+        # F5: --resident keeps more idle conversations on the cards than the plan's rows book; on cards sized to
+        # the plan a new conversation's state does not fit beside them - the idle ones park (least recent first)
+        # and the request answers, as the all-room reference
+        flags = {"max_context": 1024}
+        plan, _ = self.fake_json("plan", 2, **flags)
+        margin = (1024 << 20) - plan["devices"][0]["have_bytes"]
+        kib = max(margin + d["need_bytes"] + d["expert_vram_bytes"] for d in plan["devices"]) // 1024 + 1
+        self.log = Path(tempfile.mkdtemp()) / "host.log"
+        cfg = {"engine": "model-host", "exe": FAKE, "pack": FAKE_PACK, "devices": [0, 1], "numa": [0, 0],
+               "p2p": [[0, 1]], "parallel": 2, "draft": 0, "resident": 12, "keep": 32, **flags}
+        env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="2", MODEL_HOST_TEST_FAKE_KIB=str(kib))
+        h = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log), env=env)
+        self.addCleanup(h.close)
+        for i in range(10):
+            p = [(i * 17 + j * 5 + 1) % 240 for j in range(40)]
+            self.assertEqual(run(h, p, 6), fake_reference(p, 6), f"conversation {i}")
+        h.close()
+        log = self.log.read_text()
+        m = re.search(r"(\d+) parked on a full card", log)
+        self.assertTrue(m and int(m.group(1)) > 0, log)
+        self.assertNotIn("PAST THE PLAN", log)
+
     def test_window_regenerate_and_edit_after_a_slide(self):
         # F1: a reply longer than half the window slides it past the reply-start checkpoint; a regenerate (the
         # same prompt) and an edited reply roll back below the slide - the window comes back from the host tier

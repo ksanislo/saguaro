@@ -179,13 +179,40 @@ Match Store::match(std::span<const int32_t> prompt, int64_t hint) const {
     return best;
 }
 
-// A card allocation through the host's make_room (book as used): the room asked first, and once more on a refusal.
-void* Store::dev_alloc(int dev, size_t bytes) {
-    if (dev < 0 || !cfg_.make_room) return mem_.alloc(dev, bytes);
-    cfg_.make_room(dev, bytes, false);
+// A card allocation within the host's budget (F5, book as used): past it the idle device conversations park, least
+// recently used first (never `self`, the one allocating) - --resident may keep more of them on the cards than the
+// plan's rows - and what is still short the host's make_room gives (the family's expert cache). A card that refuses
+// anyway gets make_room once more, then the same parking, retried after each.
+Record* Store::lru_idle_device(const Record* self) const {
+    Record* v = nullptr;
+    for (Record* x : recs_)
+        if (x != self && !x->busy && x->tier == Tier::device && (!v || x->stamp < v->stamp)) v = x;
+    return v;
+}
+
+bool Store::park_for_room(const Record* self) {
+    Record* v = lru_idle_device(self);
+    if (!v) return false;
+    std::string err;
+    if (!park(*v, err)) drop(*v);
+    ++stats_.short_parks;
+    return true;
+}
+
+void* Store::dev_alloc(int dev, size_t bytes, const Record* self) {
+    if (dev < 0) return mem_.alloc(dev, bytes);
+    if (cfg_.shortfall)
+        while (cfg_.shortfall(dev, bytes) > 0 && park_for_room(self)) {
+        }
+    if (cfg_.make_room) cfg_.make_room(dev, bytes, false);
     if (void* b = mem_.alloc(dev, bytes)) return b;
-    cfg_.make_room(dev, bytes, true);
-    return mem_.alloc(dev, bytes);
+    if (cfg_.make_room) {
+        cfg_.make_room(dev, bytes, true);
+        if (void* b = mem_.alloc(dev, bytes)) return b;
+    }
+    while (park_for_room(self))
+        if (void* b = mem_.alloc(dev, bytes)) return b;
+    return nullptr;
 }
 
 bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
@@ -195,7 +222,7 @@ bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
         const int dev = p.tiers == model::Tier::host ? -1 : cfg_.part_dev[i];
         const int64_t pc = windowed(i) ? std::min(cells, cfg_.window_cells) : cells;   // (the window's cap)
         const size_t bytes = per_cell(p) ? (size_t) pc * p.bytes_per_cell : (size_t) p.fixed_bytes;
-        void* b = dev_alloc(dev, bytes);
+        void* b = dev_alloc(dev, bytes, &r);
         if (!b) {
             err = "conv: no memory for part " + p.name + " (" + std::to_string(bytes) + " bytes on " +
                   (dev < 0 ? std::string("the host") : "device " + std::to_string(dev)) + ")";
@@ -330,7 +357,7 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
         const int64_t want = windowed(i) ? std::min(cells, cfg_.window_cells) : cells;
         if (want <= reg.cells) continue;
         const size_t bytes = (size_t) want * p.bytes_per_cell;
-        void* b = dev_alloc(reg.dev, bytes);
+        void* b = dev_alloc(reg.dev, bytes, &r);
         const model::PartRegion fresh{b, bytes, want, reg.dev};
         if (!b || !copy_cells(mem_, p, fresh, 0, reg, 0, reg.cells)) {
             if (b) mem_.release(b, reg.dev);

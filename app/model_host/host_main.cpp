@@ -529,13 +529,25 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
         std::vector<uint64_t> state;   // per card
     };
     auto budget = std::make_shared<Budget>();
-    const bool book_as_used = hp.per_card && memory->device_backed() && hp.cache.any && hp.gives_way();
-    if (book_as_used) {
+    // (F5: the budget stands on every per-card plan - conversations past it park first, the idle ones --resident
+    // kept beyond the plan's rows; the cache gives way only where it was sized to)
+    const bool budgeted = hp.per_card && memory->device_backed() && mp.valid;
+    const bool book_as_used = budgeted && hp.cache.any && hp.gives_way();
+    if (budgeted) {
         const std::vector<uint64_t> cb = cache_bytes(hp.cache);
         for (size_t i = 0; i < a.devices.size() && i < mp.devices.size(); ++i) {
             const uint64_t taken = mp.devices[i].must + (i < cb.size() ? cb[i] : 0);
             budget->state.push_back(mp.devices[i].capacity > taken ? mp.devices[i].capacity - taken : 0);
         }
+        const std::vector<int> devs = a.devices;
+        sc.shortfall = [devs, budget](int dev, size_t bytes) -> uint64_t {
+            const int i = index_of(devs, dev);
+            if (i < 0 || !budget->store) return 0;
+            const uint64_t used = budget->store->card_bytes(dev), b = budget->state[(size_t) i];
+            return used + bytes > b ? used + bytes - b : 0;
+        };
+    }
+    if (book_as_used) {
         sm::Model* mdl = model.get();
         const std::vector<int> devs = a.devices;
         sc.make_room = [mdl, devs, budget](int dev, size_t bytes, bool failed) {
@@ -613,12 +625,14 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     const conv::StoreStats& ss = store.stats();
     std::fprintf(stderr,
                  "[host] ended (%s): %llu steps (%llu row-steps, at most %d rows), %llu tokens, drafts %llu / %llu, "
-                 "reads %llu tokens; conversations: %llu parked, %llu restored, %llu saved, %llu loaded, %llu dropped\n",
+                 "reads %llu tokens; conversations: %llu parked, %llu restored, %llu saved, %llu loaded, %llu dropped, "
+                 "%llu parked on a full card\n",
                  why.c_str(), (unsigned long long) ls.steps, (unsigned long long) ls.step_rows, ls.max_rows_seen,
                  (unsigned long long) ls.tokens, (unsigned long long) ls.drafts_accepted,
                  (unsigned long long) ls.drafts_offered, (unsigned long long) ls.prefill_tokens,
                  (unsigned long long) ss.parks, (unsigned long long) ss.restores, (unsigned long long) ss.saves,
-                 (unsigned long long) ss.loads, (unsigned long long) ss.drops);
+                 (unsigned long long) ss.loads, (unsigned long long) ss.drops,
+                 (unsigned long long) ss.short_parks);
     return 0;
 }
 

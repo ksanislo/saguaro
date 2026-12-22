@@ -73,6 +73,10 @@ struct StoreConfig {
     // on `dev` (failed false), and once more when one fails, before its retry (failed true) - the host makes the
     // room (the family's expert cache gives way). Empty: none.
     std::function<void(int dev, size_t bytes, bool failed)> make_room;
+    // The host's state budget per card (F5): how far `bytes` more on `dev` would run past what the plan left the
+    // conversations there (0: within it). Past it the idle device conversations park first (least recent first),
+    // then make_room. Empty: no budget (only a refused allocation parks).
+    std::function<uint64_t(int dev, size_t bytes)> shortfall;
 };
 
 struct Record {
@@ -101,6 +105,7 @@ struct Match {
 
 struct StoreStats {
     uint64_t parks = 0, restores = 0, saves = 0, loads = 0, drops = 0, grows = 0, unslides = 0;
+    uint64_t short_parks = 0;   // idle conversations parked because a card refused an allocation (dev_alloc)
     uint64_t park_bytes = 0, restore_bytes = 0;
     double park_ms = 0, restore_ms = 0;
 };
@@ -153,7 +158,9 @@ public:
 
 private:
     bool alloc_views(Record& r, int64_t cells, std::string& err);
-    void* dev_alloc(int dev, size_t bytes);
+    void* dev_alloc(int dev, size_t bytes, const Record* self);
+    Record* lru_idle_device(const Record* self) const;
+    bool park_for_room(const Record* self);
     bool windowed(size_t i) const;
     bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);
     bool slide(Record& r, int64_t need, std::string& err);
