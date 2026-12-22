@@ -153,9 +153,12 @@ public:
         if (parked()) return "the conversation is parked";
         if (upto > cfg_.max_context)
             return "position " + std::to_string(upto) + " is past the context " + std::to_string(cfg_.max_context);
+        // a window with no cells retries its first growth once per reserve (a refusal returns, never spins)
+        if (first_global() && vram_cells() == 0) window_cap_ = INT64_MAX;
         while (first_global() && addressable() < upto) {
             const int64_t vc = vram_cells();
-            if (vc < std::min(cfg_.window_cells, window_cap_)) {
+            if (window_limit() <= 0) return "the VRAM window has no cells";
+            if (vc < window_limit()) {
                 // the window grows: double (to the window's most; at the context's end exactly what it needs)
                 int64_t want = std::min({cfg_.window_cells, window_cap_, std::max<int64_t>(2 * vc, 1)});
                 want = std::min(want, cfg_.max_context - split());
@@ -169,6 +172,7 @@ public:
             } else {
                 // the window is full: the oldest chunk moves to the host, the window slides
                 const int64_t c = std::min(cfg_.chunk_cells, vc);
+                if (c <= 0) return "the VRAM window has no cells";
                 if (!host_room(c)) return "the host tier's next cells were refused";
                 for (size_t i = 0; i < parts_.size(); ++i)
                     if (parts_[i].bytes_per_cell) spill(i, c);

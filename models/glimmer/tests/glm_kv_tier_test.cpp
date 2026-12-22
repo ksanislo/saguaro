@@ -310,6 +310,37 @@ int main() {
                         (long long) t.vram_cells(), (long long) t.spills(), w2.c_str());
         }
 
+        // ---- F. (review F2) a window whose first cells a card refuses: every reserve names the refusal, none
+        //      spins; once the card has room the next reserve grows it
+        {
+            std::vector<sg::GlmTierPart> parts(2);
+            for (int i = 0; i < 2; ++i) {
+                parts[(size_t) i].dev = 1 + i;
+                parts[(size_t) i].bytes_per_cell = 16;
+                parts[(size_t) i].blocks = 2;
+            }
+            bool refuse = true;
+            sg::GlmTierMem mem = fake_mem();
+            mem.dev_alloc = [&refuse](size_t b, int dev) -> void* {   // card 2: no cells at all while refusing
+                if (refuse && dev == 2 && b > 1) return nullptr;
+                void* p = nullptr;
+                return fk::malloc_device(&p, b, dev) == fk::kSuccess ? p : nullptr;
+            };
+            sg::GlmTierConfig c;
+            c.max_context = 256;
+            c.start_cells = 0;
+            c.window_cells = 64;
+            sg::GlmKvTier t(parts, c, mem);
+            const std::string w1 = t.reserve(8);
+            const std::string w2 = t.reserve(8);
+            CHECK(!w1.empty() && !w2.empty() && t.vram_cells() == 0,
+                  "first cells refused: every reserve names it (%s / %s)", w1.c_str(), w2.c_str());
+            refuse = false;
+            CHECK(t.reserve(8).empty() && t.addressable() >= 8, "the card has room again: the window grows (%lld)",
+                  (long long) t.addressable());
+            std::printf("F. first cells refused: \"%s\", then grown to %lld cells\n", w2.c_str(), (long long) t.vram_cells());
+        }
+
         // ---- C / D. the model across the window edge, park / restore
         {
             const Golden g(fixture("tiny-glimmer.full.gld"));
