@@ -393,7 +393,11 @@ size_t NcExperts::ram_bytes() const {
 size_t NcExperts::give_vram(int dev, size_t want) {
     std::lock_guard<std::mutex> g(mu_);
     size_t got = 0;
-    if (want) ep_off(dev);   // (an EP pool short of a chunk: the far card's misses would never run - H1)
+    bool any = false;   // (only a give-way that takes a chunk turns EP off: got 0 records none, so no take_back)
+    for (const auto& P : pools_)
+        if (P->dev == dev)
+            for (const auto& c : P->chunks) any |= c.get() != nullptr;
+    if (want && any) ep_off(dev);   // (an EP pool short of a chunk: the far card's misses would never run - H1)
     for (auto& P : pools_) {
         if (P->dev != dev) continue;
         while (got < want && !P->chunks.empty()) {
