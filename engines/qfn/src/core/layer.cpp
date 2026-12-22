@@ -768,7 +768,8 @@ bool host_elastic_on() {
         if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) { (void) cudaGetLastError(); return false; }
         // #31 repro switch: the prefix mode a card that cannot use a registered page's host address takes (the Windows
         // P40), on a card that can; its re-registrations come back at the same address here, so each one is counted as
-        // a moved alias (the epoch bumps and every graph that baked a base must re-capture, as on that card)
+        // a moved alias (the epoch bumps and every graph that baked a base must re-capture, as on that card).  It
+        // cannot reproduce the P40's fault (the old address stays valid here): the re-capture's log lines show the fix
         if (const char* f = std::getenv("SAGUARO_KV_HOST_PREFIX"); f != nullptr && f[0] == '1') {
             std::fprintf(stderr, "saguaro: KV streaming: SAGUARO_KV_HOST_PREFIX=1: the host copies grow as one registered "
                                  "prefix per array (P124e), every re-registration counted as a moved alias\n");
