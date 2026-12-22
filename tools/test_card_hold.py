@@ -254,6 +254,25 @@ class Logic(Base):
         self.assertEqual(sorted(results), ["held", "refused"])
         self.assertEqual(len(CH.hold_files(self.hdir)), 1)
 
+    def test_release_all_reports_a_hold_it_cannot_remove(self):
+        """Review R1: --release-cards without a token died on another account's file in the sticky folder; it
+        ends what it can and says how to end the rest."""
+        a = CH.take("mine", who="me", cards="0", for_s=600, env=self.env)
+        b = CH.take("theirs", who="other", cards="1", for_s=600, env=self.env)
+        real = Path.unlink
+
+        def unlink(self_, *k, **kw):
+            if self_.name == f"{b['token']}.json":
+                raise PermissionError(1, "Operation not permitted")
+            return real(self_, *k, **kw)
+        with mock.patch.object(Path, "unlink", unlink):
+            gone = CH.release(None, env=self.env)
+        by = {g["who"]: g for g in gone}
+        self.assertNotIn("_error", by["me"])
+        self.assertIn("sudo rm", by["other"]["_error"])
+        self.assertEqual([p.name for p in CH.hold_files(self.hdir)], [f"{b['token']}.json"])
+        del a
+
     def test_the_default_paths(self):
         with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "linux"):
             with mock.patch.object(CH, "RUN_DIR", self.d / "run-saguaro"):          # (no /run/saguaro: /tmp)

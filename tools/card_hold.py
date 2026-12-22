@@ -509,7 +509,8 @@ def take(reason: str, *, who: str | None = None, cards="all", until: dt.datetime
 
 def release(token: str | None = None, env=None) -> list[dict]:
     """Remove the hold(s): with a token only the one carrying it (a tool never ends someone else's hold), without
-    one every hold file (the CLI's --release-cards: a person's explicit act).  -> the holds removed."""
+    one every hold file (the CLI's --release-cards: a person's explicit act).  -> the holds removed, and those that
+    could not be (another account's) with "_error" saying how."""
     gone = []
     for p in [f for d in hold_dirs(env) for f in hold_files(d)]:
         try:
@@ -523,11 +524,18 @@ def release(token: str | None = None, env=None) -> list[dict]:
             h = {}
         if token is not None and h.get("token") != token:
             continue
+        h["_path"] = str(p)
         try:
             p.unlink()
         except FileNotFoundError:
             continue
-        h["_path"] = str(p)
+        except OSError as e:                  # (review R1: another account's hold in the shared folder)
+            try:
+                uid = p.stat().st_uid
+            except OSError:
+                uid = "?"
+            h["_error"] = (f"{h.get('who') or '?'}'s hold belongs to uid {uid} ({e.strerror or e}): "
+                           f"sudo rm {p}")
         gone.append(h)
     return gone
 
@@ -694,9 +702,14 @@ def main(argv=None) -> int:
         print("\n".join(status_lines()))
         return 0
     if a.cmd_name == "release":
+        rc = 0
         for h in release(a.token):
-            print(f"card hold ended: {h.get('who') or '?'} - {h['_path']}", file=sys.stderr)
-        return 0
+            if h.get("_error"):
+                print(f"card hold NOT ended: {h['_error']}", file=sys.stderr)
+                rc = 1
+            else:
+                print(f"card hold ended: {h.get('who') or '?'} - {h['_path']}", file=sys.stderr)
+        return rc
     try:
         h = take(a.reason, who=a.who, cards=a.cards, for_s=parse_for(a.for_) if a.for_ else None,
                  until=parse_until(a.until) if a.until else None, pid=a.pid, token=a.token)

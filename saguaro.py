@@ -7857,9 +7857,14 @@ def card_hold_cli(a, ap) -> int:
         gone = CH.release(a.hold_token)
         if not gone:
             say("no card hold to end" + (" with that token" if a.hold_token else "") + ".")
+        rc = 0
         for h in gone:
-            say(f"card hold ended: {h.get('who') or '?'} ({h.get('reason') or 'no reason'}) - {h['_path']}")
-        return 0
+            if h.get("_error"):
+                warn(f"card hold NOT ended: {h['_error']}")
+                rc = 1
+            else:
+                say(f"card hold ended: {h.get('who') or '?'} ({h.get('reason') or 'no reason'}) - {h['_path']}")
+        return rc
     if a.until is not None and a.hold_for is not None:
         ap.error("--until and --for: one or the other")
     try:
