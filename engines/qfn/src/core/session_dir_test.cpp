@@ -494,7 +494,8 @@ int main() {
         fs::create_directories(dr);
         auto names = [&] {
             std::set<std::string> n;
-            for (const auto& e : fs::directory_iterator(dr)) n.insert(e.path().filename().string());
+            for (const auto& e : fs::directory_iterator(dr))
+                if (e.is_regular_file()) n.insert(e.path().filename().string());   // (foreign/ is the kept-aside area)
             return n;
         };
         const uint64_t yarn = 0x9e3779b97f4a7c15ull;
@@ -543,7 +544,14 @@ int main() {
             o.max_bytes = old_bytes;   // (the retired two alone would fill it)
             SessionDir sd(o);
             sd.open();
-            check(sd.files() == 0 && names() == old, "retired: kept, not indexed; the foreign file is deleted");
+            check(sd.files() == 0 && names() == old, "retired: kept, not indexed, not moved; the foreign file leaves the folder");
+            // foreign-saves-keep: the file of another identity is kept aside, the retired ones are not (they stay put)
+            bool aside = false, retired_aside = false;
+            for (const auto& e : fs::recursive_directory_iterator(dr / "foreign")) {
+                aside = aside || e.path().filename() == foreign;
+                retired_aside = retired_aside || old.count(e.path().filename().string()) > 0;
+            }
+            check(aside && !retired_aside, "retired: the foreign file is kept aside in foreign/, no retired save goes there");
             check(lines() == 1, "retired: one line for the lot");
             check(!sd.fetch(same, {}, false, 0, t), "retired: not offered");
             sd.write(std::make_shared<SavedConversation>(conv(old_ids, 43)));   // the same conversation, read again
