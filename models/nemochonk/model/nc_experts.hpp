@@ -32,6 +32,7 @@ struct ResidencyOpts {
     // per card (card, slots): the host's sized cache (ModelConfig::cache_slots); a card not named takes vram_experts
     std::vector<std::pair<int, int64_t>> vram_per_card;
     int64_t stream_cap = -1;     // a read's streamed experts a layer at most (-1: any; past it the CPU lane)
+    std::vector<std::pair<int, int64_t>> stream_per_card;   // (card, cap): the host's sized stage, over stream_cap
     int refill_swaps = 64;       // refill()'s bound a call
     std::string profile;         // the warm profile: read at build(), written by save_profile()
 };
@@ -81,6 +82,8 @@ public:
     // the card's given chunks back, up to `want` bytes and the build's cap (refill() then fills them); the bytes
     size_t take_vram(int dev, size_t want);
     size_t slot_bytes(int dev) const;   // one slot of the card's pool (0: none)
+    int64_t cacheable(int dev) const;   // the card's experts the cache could hold (its cache layers')
+    int64_t live_slots(int dev) const;  // the card's slots in allocated chunks (filled or free)
     size_t give_ram(size_t want);
     std::vector<saguaro::mem::Evictable*> evictables();
 

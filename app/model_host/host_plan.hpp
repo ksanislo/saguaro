@@ -196,11 +196,14 @@ inline std::string card_lines(const mem::PlanResult& r, const std::vector<int>& 
 // The expert cache per card (DevicePlace::cache_*): the slots the plan's room past each card's need holds (QFN's
 // --expert-cache auto: the cache is what the card has left), against the family's floor. One entry per `devices`
 // entry (0 where the card reports no cache); `why` names the cards below their floor (the plan otherwise valid).
+inline constexpr int64_t kStreamMinWidth = 8;   // the narrowest stream stage the host books (CacheFit)
+
 struct CacheFit {
     // slots: at load (the conversations' state at its first size - book as used); full: with every conversation at
     // the context (what the floor is checked against; slots - full experts give way by then)
     std::vector<int64_t> slots, all, floor, full;
     std::vector<uint64_t> slot_bytes, stream;   // stream: the stage a short card holds beside its slots (0: none)
+    std::vector<int64_t> width;                 // the stage's width booked (0: none, -1: the family's whole stage)
     bool any = false;
     std::string why;
 };
@@ -231,7 +234,9 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
     f.floor.assign(devices.size(), 0);
     f.slot_bytes.assign(devices.size(), 0);
     f.stream.assign(devices.size(), 0);
-    std::vector<uint64_t> stream(devices.size(), 0);
+    f.width.assign(devices.size(), 0);
+    std::vector<uint64_t> stream(devices.size(), 0), st_fixed(devices.size(), 0), st_expert(devices.size(), 0);
+    std::vector<int64_t> st_width(devices.size(), 0), st_turns(devices.size(), 0);
     if (!s.placement) return f;
     for (const model::DevicePlace& dp : s.placement->devices) {
         const int i = index_of(devices, dp.dev);
@@ -241,6 +246,10 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
         f.floor[(size_t) i] += dp.cache_min_slots;
         f.slot_bytes[(size_t) i] = std::max<uint64_t>(f.slot_bytes[(size_t) i], dp.cache_slot_bytes);
         stream[(size_t) i] += dp.cache_stream_bytes;
+        st_fixed[(size_t) i] += dp.cache_stream_fixed_bytes;
+        st_expert[(size_t) i] = std::max(st_expert[(size_t) i], dp.cache_stream_expert_bytes);
+        st_width[(size_t) i] = std::max(st_width[(size_t) i], dp.cache_stream_width);
+        st_turns[(size_t) i] = std::max<int64_t>(st_turns[(size_t) i], dp.cache_stream_turns);
     }
     for (size_t i = 0; i < devices.size() && i < r.devices.size(); ++i) {
         if (!f.slot_bytes[i]) continue;
@@ -250,11 +259,20 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
             return std::min<int64_t>(f.all[i], (int64_t) (room / f.slot_bytes[i]));
         };
         // a card short of its experts at the full context books the stream stage first (from load: it streams once
-        // its cache gives way), the slots in what is left
+        // its cache gives way), the slots in what is left - the stage only as wide as the card's shortfall (the
+        // most misses one layer can have; at least kStreamMinWidth, at most the family's width): a layer's misses
+        // past it run on the CPU lane, so the width costs speed, never an answer
         f.full[i] = slots_in(l.need, 0);
         if (f.full[i] < f.all[i]) {
-            f.stream[i] = stream[i];
-            f.full[i] = slots_in(l.need, stream[i]);
+            if (st_expert[i] && st_width[i] > 0) {
+                f.width[i] = std::min<int64_t>(st_width[i], std::max<int64_t>(kStreamMinWidth, f.all[i] - f.full[i]));
+                const uint64_t turn = (uint64_t) f.width[i] * st_expert[i];
+                f.stream[i] = st_fixed[i] + (uint64_t) std::max<int64_t>(1, st_turns[i]) * (turn + alloc_slack(turn));
+            } else {
+                f.width[i] = -1;
+                f.stream[i] = stream[i];
+            }
+            f.full[i] = slots_in(l.need, f.stream[i]);
         }
         const uint64_t at_load = i < load_state.size() ? std::min(l.need, l.must + load_state[i]) : l.need;
         f.slots[i] = std::max(f.full[i], slots_in(at_load, f.stream[i]));
@@ -278,7 +296,9 @@ inline std::string cache_lines(const CacheFit& f, const std::vector<int>& device
                  (f.full[i] < f.slots[i] ? "; at the full context " + std::to_string(f.slots[i] - f.full[i]) +
                                                " give way (" + std::to_string(f.full[i]) + " left)"
                   : f.full[i] == f.all[i] ? std::string() : "; the same at the full context") +
-                 (f.stream[i] ? ", a stream stage of " + gib(f.stream[i]) : std::string()) + "\n";
+                 (f.stream[i] ? ", a stream stage of " + gib(f.stream[i]) +
+                                    (f.width[i] > 0 ? " (" + std::to_string(f.width[i]) + " wide)" : std::string())
+                              : std::string()) + "\n";
     return o;
 }
 

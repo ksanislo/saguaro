@@ -125,7 +125,7 @@ private:
 
 // ------------------------------------------------------------------------------------------------- set up
 NcModel::NcModel(sm::ModelConfig cfg, NcOptions opt, const NcPlacement* placement)
-    : cfg_(std::move(cfg)), opt_(opt) {
+    : cfg_(std::move(cfg)), opt_(opt), stream_w_(opt.res.stream_per_card) {
     if (placement) {
         place_ = *placement;
         have_place_ = true;
@@ -1084,7 +1084,8 @@ bool NcModel::stream_in(int li, int T, MoeJob& j) {
                 order.push_back(e);
             }
     }
-    if (opt_.res.stream_cap >= 0 && (int64_t) order.size() > opt_.res.stream_cap) return false;   // (the booked stage)
+    const int64_t cap = stream_cap(EL.dev);
+    if (cap >= 0 && (int64_t) order.size() > cap) return false;   // (the booked stage; past it the CPU lane)
     const size_t ee = EL.up_e + EL.down_e;
     NcStreamStage& ss = stream_stage(EL.dev);
     const int b = ss.turn;
@@ -1446,12 +1447,14 @@ NcOptions options_of(const sm::ModelConfig& cfg) {
     for (size_t i = 0; i < cfg.cache_slots.size() && i < cfg.devices.size(); ++i)
         if (cfg.cache_slots[i] >= 0) {
             partial = true;
-            // (whole chunks: the pool allocates kExpertChunk slots at a time)
-            o.res.vram_per_card.emplace_back(cfg.devices[i], cfg.cache_slots[i] / kExpertChunk * kExpertChunk);
+            // (the pool's last chunk holds only the cap's slots: any count)
+            o.res.vram_per_card.emplace_back(cfg.devices[i], cfg.cache_slots[i]);
         }
     if (partial) {
         o.residency = true;
         o.res.stream_cap = kStreamCap;
+        for (size_t i = 0; i < cfg.stream_width.size() && i < cfg.devices.size(); ++i)
+            if (cfg.stream_width[i] >= 0) o.res.stream_per_card.emplace_back(cfg.devices[i], cfg.stream_width[i]);
     }
     return o;
 }
@@ -1475,20 +1478,66 @@ void NcModel::quiet() {
 // quiet point (take_vram, then refill() fills the regrown slots hottest first)
 // (in the plan's units: a slot as describe() booked it, its bytes + its share of a chunk's rounding - nc_spec.hpp's
 // cache_slot_bytes - so the host's budget moves by what it booked for the slots)
+// The stream stage the host sized to the card's shortfall widens with it (the most misses one layer can have, at
+// most kStreamCap): a give-way that leaves the card shorter than its stage gives the widening too, and returns
+// the rest (the stage itself grows in stream_in, on the next read that streams that many).
+int64_t NcModel::stream_cap(int dev) const {
+    for (const auto& [d, w] : stream_w_)
+        if (d == dev) return w;
+    return opt_.res.stream_cap;
+}
+
 uint64_t NcModel::give_way(int dev, uint64_t bytes) {
     const size_t sb = experts_ ? experts_->slot_bytes(dev) : 0;
     if (!sb) return 0;
     const uint64_t booked = sb + (2ull << 20) / kExpertChunk;
-    const size_t got = experts_->give_vram(dev, (size_t) ((bytes + booked - 1) / booked * sb));
-    return got / sb * booked;
+    std::pair<int, int64_t>* sw = nullptr;
+    for (auto& x : stream_w_)
+        if (x.first == dev) sw = &x;
+    const int64_t short_now = experts_->cacheable(dev) - experts_->live_slots(dev);
+    // (one more chunk short widens the stage by up to its slots; two turns of a slot per width, their rounding)
+    const int64_t w_next = sw ? std::min<int64_t>(kStreamCap, std::max<int64_t>(sw->second, short_now + kExpertChunk)) : 0;
+    const uint64_t widen = sw && w_next > sw->second ? (uint64_t) (w_next - sw->second) * 2 * sb + 2 * (2ull << 20) : 0;
+    const size_t got = experts_->give_vram(dev, (size_t) ((bytes + widen + booked - 1) / booked * sb));
+    const uint64_t gave = got / sb * booked;
+    if (!sw || !got) return gave;
+    const int64_t w = std::min<int64_t>(kStreamCap, std::max<int64_t>(sw->second, experts_->cacheable(dev) -
+                                                                                     experts_->live_slots(dev)));
+    const uint64_t used = (uint64_t) (w - sw->second) * 2 * sb;
+    sw->second = w;
+    return gave > used ? gave - used : 0;
 }
 
+// the given chunks back (take_vram; quiet()'s refill fills them, a bounded number a call), and the stage narrows
+// again to what the card is still short (its buffers released, regrown on the next read that streams)
 uint64_t NcModel::take_back(int dev, uint64_t bytes) {
     const size_t sb = experts_ ? experts_->slot_bytes(dev) : 0;
     if (!sb) return 0;
     const uint64_t booked = sb + (2ull << 20) / kExpertChunk;
-    const size_t got = experts_->take_vram(dev, (size_t) (bytes / booked * sb));   // (quiet()'s refill fills them)
-    return got / sb * booked;
+    std::pair<int, int64_t>* sw = nullptr;
+    int64_t base = -1;
+    for (auto& x : stream_w_)
+        if (x.first == dev) sw = &x;
+    for (const auto& x : opt_.res.stream_per_card)
+        if (x.first == dev) base = x.second;
+    const uint64_t widened = sw && sw->second > base ? (uint64_t) (sw->second - base) * 2 * sb : 0;
+    const size_t got = experts_->take_vram(dev, (size_t) ((bytes + widened) / booked * sb));
+    uint64_t took = got / sb * booked;
+    if (sw && got) {
+        const int64_t w = std::min<int64_t>(sw->second, std::max<int64_t>(base, experts_->cacheable(dev) -
+                                                                                   experts_->live_slots(dev)));
+        if (w < sw->second) {
+            const uint64_t freed = (uint64_t) (sw->second - w) * 2 * sb;
+            sw->second = w;
+            dev::OnDevice on(dev);
+            dev::sync();
+            NcStreamStage& ss = stream_stage(dev);
+            ss.stage[0] = dev::Buf();
+            ss.stage[1] = dev::Buf();
+            took = took > freed ? took - freed : 0;
+        }
+    }
+    return took;
 }
 
 }  // namespace nemochonk::model

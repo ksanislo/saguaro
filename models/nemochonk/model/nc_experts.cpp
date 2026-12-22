@@ -364,6 +364,22 @@ size_t NcExperts::give_vram(int dev, size_t want) {
     return got;
 }
 
+int64_t NcExperts::cacheable(int dev) const {
+    int64_t n = 0;
+    for (const Layer& L : L_)
+        if (L.dev == dev && L.cache) n += (int64_t) L.n;
+    return n;
+}
+
+int64_t NcExperts::live_slots(int dev) const {
+    std::lock_guard<std::mutex> g(mu_);
+    int64_t n = 0;
+    for (const auto& P : pools_)
+        if (P->dev == dev && P->slot_bytes)
+            for (const auto& c : P->chunks) n += (int64_t) (c.size() / P->slot_bytes);
+    return n;
+}
+
 size_t NcExperts::slot_bytes(int dev) const {
     for (const auto& P : pools_)
         if (P->dev == dev) return P->slot_bytes;

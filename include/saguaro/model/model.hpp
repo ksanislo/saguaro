@@ -125,6 +125,13 @@ struct DevicePlace {
     // the VRAM a card whose cache is SHORT of its experts also holds (the stage a read's misses stream into); a card
     // that holds every one of its experts holds none of it (the planner books it only on a short card)
     uint64_t cache_stream_bytes = 0;
+    // the stage by its width (the misses of one layer a step it streams; past it the CPU lane computes them): a
+    // width of W holds cache_stream_fixed_bytes + cache_stream_turns allocations of W x cache_stream_expert_bytes
+    // (each with the allocator's rounding), W at most cache_stream_width (the width cache_stream_bytes is at). The
+    // host sizes it to the card's shortfall (0 per-expert: the whole stage).
+    uint64_t cache_stream_fixed_bytes = 0, cache_stream_expert_bytes = 0;
+    int64_t cache_stream_width = 0;
+    int cache_stream_turns = 0;
 };
 
 struct Placement {
@@ -397,6 +404,7 @@ struct ModelConfig {
     // the expert VRAM slots the host sized per card (DevicePlace::cache_slots), one entry per `devices` entry
     // (-1: every slot the card reports); empty: the family's default (every expert on its card)
     std::vector<int64_t> cache_slots;
+    std::vector<int64_t> stream_width;   // per cfg.devices entry: the stream stage's width the host booked (-1: the family's)
     bool drafter = true;          // the family's drafter on (DS4: the DSpark blocks)
     bool lookup = false;          // prompt-lookup drafting
     bool vision = true;           // the vision tower, when the pack has one

@@ -207,7 +207,10 @@ std::string spec_json(const sm::ModelSpec& s) {
               << ", \"host_bytes\": " << p.devices[i].host_bytes << ", \"cache_slot_bytes\": "
               << p.devices[i].cache_slot_bytes << ", \"cache_slots\": " << p.devices[i].cache_slots
               << ", \"cache_min_slots\": " << p.devices[i].cache_min_slots << ", \"cache_stream_bytes\": "
-              << p.devices[i].cache_stream_bytes << "}";
+              << p.devices[i].cache_stream_bytes << ", \"cache_stream_fixed_bytes\": " << p.devices[i].cache_stream_fixed_bytes
+              << ", \"cache_stream_expert_bytes\": " << p.devices[i].cache_stream_expert_bytes
+              << ", \"cache_stream_width\": " << p.devices[i].cache_stream_width << ", \"cache_stream_turns\": "
+              << p.devices[i].cache_stream_turns << "}";
         o << "], \"notes\": [";
         for (size_t i = 0; i < p.notes.size(); ++i) o << (i ? ", " : "") << jstr(p.notes[i]);
         o << "]}";
@@ -491,6 +494,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
                 // (a card that holds all its experts: whole chunks past them, the family caps at its experts)
                 cfg.cache_slots[i] = hp.cache.slots[i] < hp.cache.all[i] ? hp.cache.slots[i]
                                                                          : (hp.cache.all[i] + 31) / 32 * 32;
+        cfg.stream_width.assign(a.devices.size(), -1);
+        for (size_t i = 0; i < a.devices.size(); ++i)
+            if (hp.cache.width[i] > 0) cfg.stream_width[i] = hp.cache.width[i];
     }
     std::unique_ptr<sm::Model> model = fam->factory(cfg);
     if (!model) {

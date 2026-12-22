@@ -110,6 +110,10 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         d.work_bytes = carve + bufs.total();
         d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack;   // (the carve: one allocation)
         d.cache_stream_bytes = kc.stream + kc.stream_slack;   // (only a card short of its experts streams)
+        d.cache_stream_fixed_bytes = kc.stream_fixed;
+        d.cache_stream_expert_bytes = kc.stream_expert;
+        d.cache_stream_width = kc.width;
+        d.cache_stream_turns = 2;
         // the hand-off to the next stage across sockets bounces through pinned host slots (nc_comm.hpp's NcHandoff:
         // 2 x 8 MiB); a peer copy holds none
         if (!last && st.handoff == ex::CommKind::HostBounce) d.host_bytes = 2ull * (8ull << 20);

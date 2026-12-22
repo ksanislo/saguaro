@@ -616,12 +616,19 @@ class HostFakeCardsTest(unittest.TestCase):
         exp = cache[t]["cache_slots"] * cache[t]["cache_slot_bytes"]
         kib = str((margin + plan["devices"][t]["need_bytes"] + cache[t]["cache_stream_bytes"] + exp // 2) // 1024 + 1)
         plan, err = self.fake_json("plan", 2, {"MODEL_HOST_TEST_FAKE_KIB": kib})
-        m = re.search(rf"card {t}: expert cache (\d+) of (\d+) slots .*a stream stage of", err)
+        m = re.search(rf"card {t}: expert cache (\d+) of (\d+) slots .*a stream stage of [\d.]+ GiB \((\d+) wide\)", err)
         self.assertTrue(m, err)
+        # the stage only as wide as the card's shortfall (at least 8, at most the family's width)
+        c = cache[t]
+        w = int(m.group(3))
+        self.assertTrue(8 <= w <= c["cache_stream_width"], err)
+        turn = w * c["cache_stream_expert_bytes"]
+        stage = c["cache_stream_fixed_bytes"] + c["cache_stream_turns"] * (turn + (-turn) % (2 << 20 if turn >= 1 << 20 else 512))
+        self.assertLessEqual(stage, c["cache_stream_bytes"])
         booked = plan["devices"][t]["expert_vram_bytes"]
-        slots = int(m.group(1)) * cache[t]["cache_slot_bytes"]
-        self.assertGreaterEqual(booked, slots + cache[t]["cache_stream_bytes"], err)
-        self.assertLess(booked, slots + cache[t]["cache_stream_bytes"] + cache[t]["cache_slot_bytes"], err)
+        slots = int(m.group(1)) * c["cache_slot_bytes"]
+        self.assertGreaterEqual(booked, slots + stage, err)
+        self.assertLess(booked, slots + stage + c["cache_slot_bytes"], err)
 
     def test_book_as_used_the_cache_gives_way(self):
         # book as used (QFN's give-way): the conversations start at --cells and grow; cards sized to hold every

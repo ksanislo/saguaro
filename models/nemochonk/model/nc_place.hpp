@@ -490,6 +490,8 @@ struct NcStageCache {
     int64_t slots = 0;           // every cacheable expert of the stage's blocks
     uint64_t experts = 0;        // their bytes (out of the stage's fixed weights)
     uint64_t stream = 0, stream_slack = 0, pin = 0;
+    uint64_t stream_fixed = 0, stream_expert = 0;   // the stage by width: fixed + W x expert (both turns, rounding)
+    int width = 0;                                  // the widest stage (min(kStreamCap, max_n))
     int max_n = 0;               // the widest layer's experts (the stage tables)
 };
 
@@ -509,6 +511,9 @@ inline NcStageCache stage_cache(const NcPlacement& p, const NcCosts& c, int s) {
     k.stream = 2 * (stage + tab);
     k.stream_slack = 2 * (upload_slack(stage) + upload_slack(tab));
     k.pin = (uint64_t) kStreamPinSlots * k.slot_bytes;
+    k.width = std::min(kStreamCap, k.max_n);
+    k.stream_expert = k.slot_bytes;                     // (one turn's; the stage has two: stream_in's ss.turn)
+    k.stream_fixed = 2 * (tab + upload_slack(tab));
     return k;
 }
 

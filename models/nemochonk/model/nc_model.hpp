@@ -135,6 +135,7 @@ public:
     void quiet() override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
+    int64_t stream_cap(int dev) const;   // a layer's streamed misses a step at most on `dev` (-1: any)
     // the seams of a pass, named as the goldens name them (attn_norm-<b>, mixer_out-<b>, ffn_out-<b>, l_out-<b>,
     // result_norm): the debugging entry G2's bisection uses; pointers are the backend's, n floats
     using Tap = std::function<void(const std::string& name, const float* p, size_t n)>;
@@ -184,6 +185,7 @@ private:
 
     sm::ModelConfig cfg_;
     NcOptions opt_;
+    std::vector<std::pair<int, int64_t>> stream_w_;   // the stream stage's width per card (opt_.res.stream_per_card)
     Geo geo_;
     StateLayout layout_;
     std::unique_ptr<loader::Loaded> loaded_;
