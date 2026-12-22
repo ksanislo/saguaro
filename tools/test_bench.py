@@ -159,7 +159,7 @@ def _fake_port_answer(body: bytes, code: int = 200):
     return urlopen
 
 
-def _run_real_plain_bench(root, health=None, anyway=False, out_dir=None, starts=None, compare=None):
+def _run_real_plain_bench(root, health=None, anyway=False, out_dir=None, starts=None, compare=None, env_dir=None):
     """Runs the REAL maya.bench (saguaro.py's --bench orchestrator) as a plain run (no --compare, no
     --bench-parallel) over a temp root.  Faked: the health probe (urlopen answers OSError - no server running -
     or `health`, the fake port's /health answer: _fake_port_answer), the tokenizer (sys.modules'
@@ -168,7 +168,8 @@ def _run_real_plain_bench(root, health=None, anyway=False, out_dir=None, starts=
     name for bench_text's line: its platform.processor() shells out to `uname -p` on a cold cache - a probe in
     disguise like the barred ones, and the run must not depend on test order to warm it), the GPU locks
     (MB.take_locks / release_locks, and the asked flags), MB.run_session, MB.summarize, MB.commit_of (git).
-    `out_dir`: --bench-out (defect 2).  `compare`: a --compare run instead - maya.bench_compare is a recorder
+    `out_dir`: --bench-out (defect 2); `env_dir`: SAGUARO_BENCH_DIR for the run (unset when None - a value in
+    the test's own env never redirects the run).  `compare`: a --compare run instead - maya.bench_compare is a recorder
     here (the A/B itself is tools/test_maya_bench_compare.py's) returning a fixed line / record / runs.
     `starts` (a list, optional): every session's start tuple (cmd, env, cwd, the engine log's path) - what
     run_session, or with `compare` the recorder exercising bench()'s start lambda for both sides' tags, gets.
@@ -194,7 +195,11 @@ def _run_real_plain_bench(root, health=None, anyway=False, out_dir=None, starts=
             starts.append(start({}, [], {}, "-other"))     # (... and the other build's log path)
         return ["line"], ["record"], {"this": [], "other": []}
 
+    env = {k: v for k, v in os.environ.items() if k != "SAGUARO_BENCH_DIR"}
+    if env_dir is not None:
+        env["SAGUARO_BENCH_DIR"] = str(env_dir)
     with _no_subprocess(), \
+            patch.dict(os.environ, env, clear=True), \
             patch.object(maya, "ROOT", root), \
             patch.object(maya, "select_build_backend"), \
             patch("urllib.request.urlopen",
@@ -1697,11 +1702,18 @@ class BenchOutRedirectsTheFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root, out = Path(d) / "install", Path(d) / "env-out"
             root.mkdir()
-            with patch.dict(os.environ, {"SAGUARO_BENCH_DIR": str(out)}):
-                recorded, ret = _run_real_plain_bench(root)
+            recorded, ret = _run_real_plain_bench(root, env_dir=out)
             self.assertEqual(ret, 0)
             self.assertTrue((out / "saguaro-bench.txt").exists())
             self.assertFalse((root / "saguaro-bench.txt").exists())
+
+    def test_bench_out_naming_a_file_is_a_named_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a-file"
+            f.write_text("x")
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+                maya.bench(Path(d) / "cfg.json", "9.9.9", out_dir=f)
+            self.assertIn("--bench-out", out.getvalue())
 
     def test_compare_s_engine_logs_go_under_bench_out_too(self):
         with tempfile.TemporaryDirectory() as d:

@@ -8516,7 +8516,10 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
         fail("--bench-smoke runs this build alone", "leave --compare out")
     out_dir = MB.bench_out_dir(out_dir)            # (defect 2: --bench-out / SAGUARO_BENCH_DIR - the run's files
     if out_dir is not None:                        #  and the throwaway conversations go beside each other,
-        out_dir.mkdir(parents=True, exist_ok=True)  #  not into the Saguaro folder being benchmarked
+        try:                                       #  not into the Saguaro folder being benchmarked
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            fail(f"--bench-out {out_dir} cannot be a folder: {e.strerror or e}", "name a folder (new or existing)")
     else:
         out_dir = ROOT
     cfg = read_json(cfg_path)
