@@ -31,11 +31,9 @@ from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import ByteTokenizer, LoadState, MockEngine, Service, serve_loading, take_over  # noqa: E402
 from serve.test_dashboard import PAGE_STUBS, ROOT  # noqa: E402  (the Node stubs for the page's modules)
 
-NOTE = ROOT / models_mod.LAST_GOOD      # what loaded last; a real start records it in the repo's state folder
 # the loading gate's answer since PLAN-p5-errors-envelope: the one envelope of serve/errors.py, ERR-7
 LOADING = {"error": {"message": "the model is loading", "type": "server_error",
                      "code": "model_loading", "saguaro_code": "ERR-7"}}
-SWITCH = ROOT / models_mod.SWITCH_FILE  # and the failed page's button leaves this note for saguaro.py
 
 
 def req(base, method, path, body=None, headers=None, timeout=5):
@@ -376,27 +374,20 @@ sys.exit(S.main())
 
 
 class RealStart(unittest.TestCase):
-    """serve.server.main() as a child process: the start order, the failed load's three lives, the button."""
+    """serve.server.main() as a child process: the start order, the failed load's three lives, the button.
 
-    @classmethod
-    def setUpClass(cls):
-        cls.saved = {}
-        for p in (NOTE, SWITCH):
-            cls.saved[p] = p.read_bytes() if p.is_file() else None
-
-    @classmethod
-    def tearDownClass(cls):
-        for p, was in cls.saved.items():
-            if was is None:
-                p.unlink(missing_ok=True)
-            else:
-                p.write_bytes(was)
+    The notes (models_mod.LAST_GOOD, models_mod.SWITCH_FILE) live in the test's own temp folder, not the repo's
+    state folder: SAGUARO_NOTES_DIR points the child's serve.server at it (serve/server.py's notes_dir), so a
+    module running beside this one - which reads or unlinks the repo's own notes - cannot change what these
+    tests see.  Production never sets the variable: the notes stay where they were."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.tmpd = Path(self.tmp.name)
         self.wrapper = self.tmpd / "wrapper.py"
         self.wrapper.write_text(WRAPPER, encoding="utf-8")
+        self.note = self.tmpd / models_mod.LAST_GOOD        # what a real start records (the child's notes_dir)
+        self.switch = self.tmpd / models_mod.SWITCH_FILE    # the failed page's button leaves it for saguaro.py
         self.procs = []
 
     def tearDown(self):
@@ -404,8 +395,6 @@ class RealStart(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
                 wait_gone(p, 10)
-        NOTE.unlink(missing_ok=True)
-        SWITCH.unlink(missing_ok=True)
         self.tmp.cleanup()
 
     def start(self, mode, env=None, exit_on_fail=False):
@@ -418,7 +407,7 @@ class RealStart(unittest.TestCase):
         #  wrapper's --port flag draws, tee'd into the config's log by design - must not displace the
         #  engine-log line /health's "line" tracks here; the note itself is pinned by tools/test_settings_mapping.py)
         e = dict(os.environ, W20_ROOT=str(ROOT), W20_CFG=str(self.cfg), W20_PORT=str(port), W20_MODE=mode,
-                 SAGUARO_SERVER_LOG="0")
+                 SAGUARO_SERVER_LOG="0", SAGUARO_NOTES_DIR=str(self.tmpd))
         e.pop("SAGUARO_SUPERVISOR", None)
         e.pop("SAGUARO_RESTART_ON_UPDATE", None)
         if exit_on_fail:
@@ -463,7 +452,7 @@ class RealStart(unittest.TestCase):
                       {"model": "W20 Fake 9B", "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 200)
         self.assertIn("mock engine", json.loads(b)["choices"][0]["message"]["content"])
-        note = json.loads(NOTE.read_text(encoding="utf-8"))    # (a load that worked is remembered)
+        note = json.loads(self.note.read_text(encoding="utf-8"))   # (a load that worked is remembered)
         self.assertEqual((Path(note["config"]).resolve(), note["model"]), (self.cfg.resolve(), "W20 Fake 9B"))
         p.send_signal(15)                                      # (SIGTERM as a supervisor's stop)
         self.assertIn(wait_gone(p, 20), (0, 143, -15))
@@ -481,7 +470,7 @@ class RealStart(unittest.TestCase):
     def test_a_failed_load_stands_with_the_error_and_offers_the_last_config(self):
         good = self.tmpd / "maya-good.json"
         good.write_text('{"model_name": "W20 Good 9B"}', encoding="utf-8")
-        NOTE.write_text(json.dumps({"config": str(good), "time": time.time(), "model": "x"}), encoding="utf-8")
+        self.note.write_text(json.dumps({"config": str(good), "time": time.time(), "model": "x"}), encoding="utf-8")
         p, port, _ = self.start("broken")
         h = self.wait_health(port, lambda c, b: b.get("status") == "failed")
         self.assertEqual(h["error"], "fake engine died: out of memory")
@@ -504,7 +493,7 @@ class RealStart(unittest.TestCase):
     def test_a_failed_load_ends_under_llama_swap_once_its_health_saw_it(self):
         good = self.tmpd / "maya-good.json"
         good.write_text('{"model_name": "x"}', encoding="utf-8")
-        NOTE.write_text(json.dumps({"config": str(good), "time": time.time(), "model": "x"}), encoding="utf-8")
+        self.note.write_text(json.dumps({"config": str(good), "time": time.time(), "model": "x"}), encoding="utf-8")
         p, port, _ = self.start("broken", {"SAGUARO_SUPERVISOR": "llama-swap"})
         t0 = time.time()
         h = self.wait_health(port, lambda c, b: b.get("status") == "failed", timeout=30)
@@ -515,13 +504,13 @@ class RealStart(unittest.TestCase):
     def test_the_button_starts_the_last_config_that_worked(self):
         good = self.tmpd / "maya-good.json"
         good.write_text('{"model_name": "x"}', encoding="utf-8")
-        NOTE.write_text(json.dumps({"config": str(good), "time": time.time(), "model": "x"}), encoding="utf-8")
+        self.note.write_text(json.dumps({"config": str(good), "time": time.time(), "model": "x"}), encoding="utf-8")
         p, port, _ = self.start("broken", {"SAGUARO_RESTART_ON_UPDATE": "1"})
         self.wait_health(port, lambda c, b: b.get("status") == "failed")
         s, _, b = req(f"http://127.0.0.1:{port}", "POST", "/api/last-good/start", {})
         self.assertEqual((s, json.loads(b)), (200, {"starting": good.name}))
         self.assertEqual(wait_gone(p), SV.RESTART_EXIT)        # (saguaro.py reads the note and starts again)
-        note = json.loads(SWITCH.read_text(encoding="utf-8"))
+        note = json.loads(self.switch.read_text(encoding="utf-8"))
         self.assertEqual((note["config"], note["why"], note["port"]), (str(good), "switch", port))
 
 
