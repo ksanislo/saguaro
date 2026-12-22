@@ -531,7 +531,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     // A card allocation that fails anyway gives way its size (the card's own word over the plan's).
     struct Budget {
         conv::Store* store = nullptr;
-        std::vector<uint64_t> state;   // per card
+        CardBudget cards;
     };
     auto budget = std::make_shared<Budget>();
     // (F5: the budget stands on every per-card plan - conversations past it park first, the idle ones --resident
@@ -540,33 +540,22 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     const bool book_as_used = budgeted && hp.cache.any && hp.gives_way();
     if (budgeted) {
         const std::vector<uint64_t> cb = cache_bytes(hp.cache);
+        std::vector<uint64_t> st;
         for (size_t i = 0; i < a.devices.size() && i < mp.devices.size(); ++i) {
             const uint64_t taken = mp.devices[i].must + (i < cb.size() ? cb[i] : 0);
-            budget->state.push_back(mp.devices[i].capacity > taken ? mp.devices[i].capacity - taken : 0);
+            st.push_back(mp.devices[i].capacity > taken ? mp.devices[i].capacity - taken : 0);
         }
-        const std::vector<int> devs = a.devices;
-        sc.shortfall = [devs, budget](int dev, size_t bytes) -> uint64_t {
-            const int i = index_of(devs, dev);
-            if (i < 0 || !budget->store) return 0;
-            const uint64_t used = budget->store->card_bytes(dev), b = budget->state[(size_t) i];
-            return used + bytes > b ? used + bytes - b : 0;
+        budget->cards.init(a.devices, st, hp.cache);
+        sc.shortfall = [budget](int dev, size_t bytes) -> uint64_t {
+            return budget->store ? budget->cards.shortfall(dev, budget->store->card_bytes(dev), bytes) : 0;
         };
     }
     if (book_as_used) {
         sm::Model* mdl = model.get();
-        const std::vector<int> devs = a.devices;
-        sc.make_room = [mdl, devs, budget](int dev, size_t bytes, bool failed) {
-            const int i = index_of(devs, dev);
-            if (i < 0 || !budget->store) return;
-            uint64_t& b = budget->state[(size_t) i];
-            const uint64_t used = budget->store->card_bytes(dev);
-            const uint64_t want = failed ? (uint64_t) bytes : used + bytes > b ? used + bytes - b : 0;
-            if (!want) return;
-            const uint64_t got = mdl->give_way(dev, want);
-            b += got;
-            if (got || failed)
-                std::fprintf(stderr, "[host] card %d: the expert cache gave way %.2f MiB for a conversation's %.2f MiB%s\n",
-                         dev, (double) got / (1 << 20), (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
+        budget->cards.give_way = [mdl](int dev, uint64_t b) { return mdl->give_way(dev, b); };
+        budget->cards.take_back = [mdl](int dev, uint64_t b) { return mdl->take_back(dev, b); };
+        sc.make_room = [budget](int dev, size_t bytes, bool failed) {
+            if (budget->store) budget->cards.make_room(dev, budget->store->card_bytes(dev), bytes, failed);
         };
     }
     conv::Store store(spec, *memory, sc);
@@ -580,22 +569,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.max_draft = a.draft;
     hc.chunk = a.chunk;
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
-    if (book_as_used) {
-        sm::Model* mdl = model.get();
-        const std::vector<int> devs = a.devices;
-        hc.on_quiet = [mdl, devs, budget] {
-            for (size_t i = 0; i < devs.size(); ++i) {
-                uint64_t& b = budget->state[i];
-                const uint64_t used = budget->store->card_bytes(devs[i]);
-                if (b <= used) continue;
-                const uint64_t got = mdl->take_back(devs[i], b - used);
-                b -= std::min(b, got);
-                if (got)
-                    std::fprintf(stderr, "[host] card %d: the expert cache took back %.2f MiB\n", devs[i],
-                                 (double) got / (1 << 20));
-            }
+    if (book_as_used)
+        hc.on_quiet = [budget] {
+            for (int d : budget->cards.devs) budget->cards.quiet(d, budget->store->card_bytes(d));
         };
-    }
     sched::HostLoop loop(*model, spec, store, *memory, hc, es);
     if (!loop.ready()) {
         es.fatal("no memory for the logits window (" + std::to_string(a.parallel) + " rows x " +

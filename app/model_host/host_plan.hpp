@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -351,6 +352,88 @@ inline std::vector<uint64_t> cache_bytes(const CacheFit& f) {
     for (size_t i = 0; i < b.size(); ++i) b[i] = (uint64_t) f.slots[i] * f.slot_bytes[i] + f.stream[i];
     return b;
 }
+
+// Book as used, per card (QFN's give-way against its resident budget): `state` is what the plan left the
+// conversations past the card's must and its cache at load; a growth past it makes the family's cache give way
+// (the budget grows by what it gave), a quiet point takes back what the conversations no longer fill. The cache
+// never gives way below its floor (G3: `room` = (slots at load - floor) x slot bytes): past it the allocation is
+// refused (the store parks or the request fails), logged once a card.
+struct CardBudget {
+    std::vector<int> devs;
+    std::vector<uint64_t> state, room, given;
+    std::vector<char> floor_said;
+    std::function<uint64_t(int dev, uint64_t bytes)> give_way, take_back;   // the family's (Model::give_way/take_back)
+    uint64_t floor_hits = 0;
+
+    void init(const std::vector<int>& d, const std::vector<uint64_t>& st, const CacheFit& f) {
+        devs = d;
+        state = st;
+        state.resize(d.size(), 0);
+        room.assign(d.size(), 0);
+        given.assign(d.size(), 0);
+        floor_said.assign(d.size(), 0);
+        for (size_t i = 0; i < d.size() && i < f.slots.size(); ++i)
+            room[i] = f.slots[i] > f.floor[i] ? (uint64_t) (f.slots[i] - f.floor[i]) * f.slot_bytes[i] : 0;
+        slot.assign(d.size(), 0);
+        for (size_t i = 0; i < d.size() && i < f.slot_bytes.size(); ++i) slot[i] = f.slot_bytes[i];
+    }
+    int index(int dev) const {
+        for (size_t i = 0; i < devs.size(); ++i)
+            if (devs[i] == dev) return (int) i;
+        return -1;
+    }
+    uint64_t shortfall(int dev, uint64_t used, uint64_t bytes) const {
+        const int i = index(dev);
+        if (i < 0) return 0;
+        const uint64_t b = state[(size_t) i];
+        return used + bytes > b ? used + bytes - b : 0;
+    }
+    // `bytes` more on `dev` beside `used`: the cache gives way what the budget is short (failed: the card refused
+    // it, `bytes` itself), at most down to its floor; the bytes it gave
+    uint64_t make_room(int dev, uint64_t used, uint64_t bytes, bool failed) {
+        const int i = index(dev);
+        if (i < 0 || !give_way) return 0;
+        const size_t k = (size_t) i;
+        uint64_t want = failed ? bytes : shortfall(dev, used, bytes);
+        if (!want) return 0;
+        const uint64_t left = room[k] > given[k] ? room[k] - given[k] : 0;
+        const uint64_t cap = slot[k] ? left / slot[k] * slot[k] : left;   // (whole slots: the family rounds up)
+        if (want > cap) {
+            ++floor_hits;
+            if (!floor_said[k])
+                std::fprintf(stderr, "[host] card %d: the expert cache is at its floor - a conversation's %.2f MiB is "
+                             "refused past it (it parks, or the request fails)\n", dev, (double) bytes / (1 << 20));
+            floor_said[k] = 1;
+            want = cap;
+            if (!want) return 0;
+        }
+        const uint64_t got = give_way(dev, want);
+        state[k] += got;
+        given[k] += got;
+        if (got || failed)
+            std::fprintf(stderr, "[host] card %d: the expert cache gave way %.2f MiB for a conversation's %.2f MiB%s\n",
+                         dev, (double) got / (1 << 20), (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
+        return got;
+    }
+    // a quiet point: the budget the conversations no longer fill back to the cache; the bytes it took
+    uint64_t quiet(int dev, uint64_t used) {
+        const int i = index(dev);
+        if (i < 0 || !take_back) return 0;
+        const size_t k = (size_t) i;
+        if (state[k] <= used) return 0;
+        const uint64_t got = take_back(dev, state[k] - used);
+        state[k] -= std::min(state[k], got);
+        given[k] -= std::min(given[k], got);
+        if (got) {
+            floor_said[k] = 0;
+            std::fprintf(stderr, "[host] card %d: the expert cache took back %.2f MiB\n", dev, (double) got / (1 << 20));
+        }
+        return got;
+    }
+
+private:
+    std::vector<uint64_t> slot;
+};
 
 inline std::string card_use_lines(const mem::PlanResult& r, const std::vector<int>& devices, mem::PartMemory& memory,
                                   const std::vector<uint64_t>& base, bool at_bind,

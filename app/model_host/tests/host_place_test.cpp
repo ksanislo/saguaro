@@ -490,11 +490,39 @@ void park_keeps_the_host_tier() {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }
+// G3: the cache gives way at most down to its floor - a refusal past it gives what is left (whole slots), is
+// counted and said once, and a quiet point's take-back opens the floor again
+void budget_floor() {
+    app::CacheFit f;
+    f.slots = {10};
+    f.floor = {4};
+    f.slot_bytes = {100};
+    app::CardBudget b;
+    b.init({3}, {1000}, f);
+    uint64_t cache = 10 * 100, asked = 0;
+    b.give_way = [&](int, uint64_t want) {
+        asked += want;
+        const uint64_t n = std::min<uint64_t>(cache, (want + 99) / 100 * 100);
+        cache -= n;
+        return n;
+    };
+    b.take_back = [&](int, uint64_t want) {
+        const uint64_t n = std::min<uint64_t>(want / 100 * 100, 1000 - cache);
+        cache += n;
+        return n;
+    };
+    CHECK(b.make_room(3, 1000, 250, false) == 300 && cache == 700, "floor: a growth gives way whole slots");
+    CHECK(b.make_room(3, 1250, 900, true) == 300 && cache == 400 && b.floor_hits == 1,
+          "floor: a refusal past the floor gives only down to it (cache %llu)", (unsigned long long) cache);
+    CHECK(b.make_room(3, 1250, 100, true) == 0 && cache == 400 && b.floor_hits == 2, "floor: at the floor nothing more");
+    CHECK(b.quiet(3, 0) > 0 && cache > 400 && b.make_room(3, 0, 100, true) == 100, "floor: the take-back opens it again");
+}
 }  // namespace
 
 int main() {
     try {
         slide_in_place();
+        budget_floor();
         park_keeps_the_host_tier();
         nemochonk_cases();
         glimmer_cases();
