@@ -8974,7 +8974,7 @@ void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_dow
                   float* y, cudaStream_t s, const int* cls, int want) {
     if (S <= 0) return;
 #ifdef SAGUARO_IK2_PASCAL
-    if (pascal::experts_on() && pascal::down(blob, S, ty_down, off_down, h, C, F, y, cls, want, s)) return;
+    if (pascal60::experts_on() && pascal60::down(blob, S, ty_down, off_down, h, C, F, y, cls, want, s)) return;
 #endif
     if (S <= 4) launch_experts_down<4, 2>(blob, S, ty_down, off_down, h, C, F, y, cls, want, s);
     else launch_experts_down<4, 4>(blob, S, ty_down, off_down, h, C, F, y, cls, want, s);
@@ -9072,8 +9072,8 @@ void experts_gate_up_swiglu_rows(const uint8_t* const* blob, const int* tok, int
                                  float ucap, uint16_t* h, const int* orow, int h_ld, cudaStream_t s) {
     if (S <= 0) return;
 #ifdef SAGUARO_IK2_PASCAL
-    if (pascal::experts_on() &&
-        pascal::gate_up_swiglu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld, nullptr, 0, s))
+    if (pascal60::experts_on() &&
+        pascal60::gate_up_swiglu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld, nullptr, 0, s))
         return;
 #endif
     if (S <= 8) launch_experts_gate_up_swiglu<4, 2>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s, orow, h_ld);
@@ -9085,8 +9085,8 @@ void experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, int S, i
                             uint16_t* h, cudaStream_t s, const int* cls, int want) {
     if (S <= 0) return;
 #ifdef SAGUARO_IK2_PASCAL
-    if (pascal::experts_on() &&
-        pascal::gate_up_swiglu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, nullptr, 0, cls, want, s))
+    if (pascal60::experts_on() &&
+        pascal60::gate_up_swiglu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, nullptr, 0, cls, want, s))
         return;
 #endif
     if (S <= 8) launch_experts_gate_up_swiglu<4, 2>(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, s, nullptr, 0, cls, want);
@@ -9455,7 +9455,7 @@ void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* 
         std::abort();
     }
 #ifdef SAGUARO_IK2_PASCAL
-    if (pascal::q8_on() && pascal::mv_q8p_conv(q, d, N, K, x, y, c0, c1, a0, a1, s)) return;
+    if (pascal60::q8_on() && pascal60::mv_q8p_conv(q, d, N, K, x, y, c0, c1, a0, a1, s)) return;
 #endif
     mv_q8p_kernel<4><<<(unsigned) ((N + 3) / 4), 128, 0, s>>>(q, d, N, K, x, y, c0, c1, a0, a1);
     check("mv_q8p");
@@ -9529,8 +9529,8 @@ void attn_decode_f16_at(const float* q, const float* r, const float* sink, const
                         int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, const float* proj,
                         int d_rel, int extent, int window, float* scratch, float* out, cudaStream_t s) {
 #ifdef SAGUARO_IK2_PASCAL
-    if (!(pascal::attn_on() &&
-          pascal::attn_split_f16(q, r, kc, vc, kv_cap, H, Hkv, pos, P, qk_scale, proj, d_rel, window, extent, scratch, s)))
+    if (!(pascal60::attn_on() &&
+          pascal60::attn_split_f16(q, r, kc, vc, kv_cap, H, Hkv, pos, P, qk_scale, proj, d_rel, window, extent, scratch, s)))
 #endif
     attn_split_kernel<uint16_t><<<dim3(H, P), 128, 0, s>>>(q, r, kc, vc, kv_cap, H, Hkv, 0, 0, 0, qk_scale, proj,
                                                             d_rel, extent, window, scratch, pos);
@@ -9543,8 +9543,8 @@ void attn_decode_rows_f16(const float* q, int q_ld, const float* r, int r_ld, co
                           const float* proj, int d_rel, int extent, int window, int R, float* scratch, float* out,
                           cudaStream_t s) {
 #ifdef SAGUARO_IK2_PASCAL
-    if (pascal::attn_rows_on() &&
-        pascal::attn_split_rows_f16(q, q_ld, r, r_ld, kc, vc, kv_cap, H, Hkv, pos, P, qk_scale, proj, d_rel, window,
+    if (pascal60::attn_rows_on() &&
+        pascal60::attn_split_rows_f16(q, q_ld, r, r_ld, kc, vc, kv_cap, H, Hkv, pos, P, qk_scale, proj, d_rel, window,
                                     extent, R, scratch, s)) {
         attn_combine_kernel<<<dim3((unsigned) H, (unsigned) R), 128, 0, s>>>(sink, scratch, H, P, 1.0f, out);
         check("attn_decode_rows_f16 (combine)");

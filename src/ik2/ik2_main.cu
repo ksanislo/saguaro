@@ -33,7 +33,7 @@
 #include "ik2_lane_tune.hpp"   // (the lane's size trial's decisions: the CPU unit test reads them too)
 #include "ik2_off.cuh"
 #ifdef SAGUARO_IK2_PASCAL
-#include "ik2_pascal.cuh"  // (Pascal's paths: token-path and verify-window kernels, k::arch_class 60; k::pascal::prompt_on() gates the prompt's dense GEMM route)
+#include "ik2_pascal.cuh"  // (Pascal's paths: token-path and verify-window kernels, k::arch_class 60; k::pascal60::prompt_on() gates the prompt's dense GEMM route)
 #endif
 #include "ik2_tier.hpp"  // (the VRAM tier's order: upstream v1.1.85, two_setup's cand-sort)
 #include "ik2_plan.hpp"   // (the load-time sizing decision as helpers: the committed start step vs the ceiling)
@@ -579,7 +579,7 @@ constexpr int kPascalSgemmMinT = 512;        // tokens from which Sgemm's rate b
 constexpr size_t kPascalW32Max = 20000000;   // the largest tile the route upcasts (the fused q|k|v|r|gate[|sink]:
                                              // 8600 x 2304); a larger one stays on gemm16
 bool pascal_route(int N, int Kd, int T) {
-    return k::pascal::prompt_on() && T >= kPascalSgemmMinT && (size_t) N * Kd <= kPascalW32Max;
+    return k::pascal60::prompt_on() && T >= kPascalSgemmMinT && (size_t) N * Kd <= kPascalW32Max;
 }
 // Y [T][N] (ldy) = X [T][K] . W [N][K]^T through the upcasts, F32 sums: gemm16's layout, and the same operand values
 // (the upcast is exact - k::to_f32), so the difference from gemm16 is the kernel's sum order alone
@@ -7759,18 +7759,18 @@ bool win_by_picks(const Layer& Ly) {
 // off_down; F rows of gate | up at blob, up at eb0) - on device d's pick arrays set (set 0 whole, 1 parts)
 #ifdef SAGUARO_IK2_PASCAL
 // (Pascal: the window's rows with the one-token kernels' sums - a group's weights read once for its members
-//  (k::pascal::*_block).  Each half taken where the one-token path's dispatch runs the pascal kernels for it
+//  (k::pascal60::*_block).  Each half taken where the one-token path's dispatch runs the pascal kernels for it
 //  (experts_on, and Q8's own switch); gu / down left as they are otherwise: the caller runs the generic window
 //  kernels - the one-token path's where those are the bit-exact ones)
 static void win_experts_pascal(const Layer& Ly, const Config& c, const uint8_t* const* blob, const int* n,
                                const int* tok, const int* row, int S, size_t eb0, int F, const float* x,
                                const float* sg, const float* su, uint16_t* h16, size_t off_down, const uint16_t* hin,
                                int Cy, float* y32, cudaStream_t s, bool& gu, bool& down) {
-    if (!k::pascal::block_on() || !k::pascal::experts_on()) return;
-    if (gu && k::pascal::gate_up_swiglu_block(blob, n, tok, row, S, Ly.ty[0], Ly.ty[1], eb0, x, c.C, F, sg, su,
+    if (!k::pascal60::block_on() || !k::pascal60::experts_on()) return;
+    if (gu && k::pascal60::gate_up_swiglu_block(blob, n, tok, row, S, Ly.ty[0], Ly.ty[1], eb0, x, c.C, F, sg, su,
                                               c.gate_cap, c.up_cap, h16, s))
         gu = false;
-    if (down && k::pascal::down_block(blob, n, row, S, Ly.ty[2], off_down, hin, Cy, c.F, y32, s))
+    if (down && k::pascal60::down_block(blob, n, row, S, Ly.ty[2], off_down, hin, Cy, c.F, y32, s))
         down = false;
 }
 #else
@@ -8289,25 +8289,25 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             //  the gates as a token's: every query attn_decode_f16_at's to the bit.  The token at a time below where
             //  it does not take the case (SAGUARO_IK2_PASCAL_BLOCK / _ATTN = 0, another KV format))
             if (!toks && !mma && !g_kv_q4 && !g_kv_fp8 && (size_t) T * c.H * P * 130 <= W.lg_cap &&
-                k::pascal::block_on() && k::pascal::attn_on()) {
+                k::pascal60::block_on() && k::pascal60::attn_on()) {
                 k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T,
                                         c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding,
                                         c.alpha, c.n_floor, wcap, nullptr, g_s, Ly.sink16, W.xq, C, W.sink);
                 // (SAGUARO_IK2_ATTN_ROWS=1 (bl37, off by default until the card batch's A/B): the window's rows'
                 //  attention in one pass instead - every row's K and V above, so each key's K and V is read once for
-                //  all the T rows that may see it (the rows' union of key ranges split, k::pascal::attn_split_rows_f16)
+                //  all the T rows that may see it (the rows' union of key ranges split, k::pascal60::attn_split_rows_f16)
                 //  and one combine over the rows joins the partials; the answers near-exact, not this path's to the
                 //  bit - KL is the bar.  T above 4 (the rows kernel's bound), the shapes, or the switch off: the
                 //  block kernel below, as ever - the two share this gate and the prep above, same inputs, same W.o)
                 bool took = false;
-                if (T <= 4 && k::pascal::attn_rows_on() &&
-                    k::pascal::attn_split_rows_f16(q_p, q_ld, r_p, r_ld, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, P,
+                if (T <= 4 && k::pascal60::attn_rows_on() &&
+                    k::pascal60::attn_split_rows_f16(q_p, q_ld, r_p, r_ld, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, P,
                                                    qk_scale, Ly.rel_proj, c.d_rel, window, extent, T, W.lg, g_s)) {
                     k::attn_combine_rows(W.sink, W.lg, c.H, P, T, W.o, g_s);
                     took = true;
                 }
                 if (!took &&
-                    k::pascal::attn_split_f16_block(q_p, q_ld, r_p, r_ld, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, P,
+                    k::pascal60::attn_split_f16_block(q_p, q_ld, r_p, r_ld, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, P,
                                                     qk_scale, Ly.rel_proj, c.d_rel, window, extent, W.lg, W.sink, W.o,
                                                     g_s))
                     took = true;
@@ -12607,7 +12607,7 @@ int main(int argc, char** argv) {
     // window's experts and attention go through each class's token kernels (Volta: experts_block_*'s mma.m8n8k4 twins,
     // the attention a token at a time; Turing: Ampere's window kernels on its mma16816), checked to the bit - so it
     // drafts there as on Ampere, and --drafting auto measures whether it is the faster one.  Pascal (sm_6x) has its
-    // own window kernels too (k::pascal::*_block: a group's weights read once for its members, the one-token sums'
+    // own window kernels too (k::pascal60::*_block: a group's weights read once for its members, the one-token sums'
     // order kept) on a machine of real Pascals only - SAGUARO_IK2_PASCAL_BLOCK=0: drafting off, as before them.
     {
         int cls = 80;
@@ -12616,7 +12616,7 @@ int main(int argc, char** argv) {
             use_dev(d);
             cls = std::min(cls, k::arch_class());
 #ifdef SAGUARO_IK2_PASCAL
-            p60 = p60 && k::pascal::gpu_here();
+            p60 = p60 && k::pascal60::gpu_here();
 #endif
         }
         use_dev(0);
@@ -12630,8 +12630,8 @@ int main(int argc, char** argv) {
         //  Volta and Turing: their own window kernels, the token path's to the bit.  No Pascal kernels in this build:
         //  the switch reads off, so the window goes off on Pascal as it did before them)
 #ifdef SAGUARO_IK2_PASCAL
-        const bool pascal_block = ik2block::keep_block_pascal(cls, p60, g_block_exact, k::pascal::block_on());
-        const bool win_off = ik2block::window_off(cls, p60, g_block_exact, k::pascal::block_on());
+        const bool pascal_block = ik2block::keep_block_pascal(cls, p60, g_block_exact, k::pascal60::block_on());
+        const bool win_off = ik2block::window_off(cls, p60, g_block_exact, k::pascal60::block_on());
 #else
         const bool pascal_block = ik2block::keep_block_pascal(cls, p60, g_block_exact, false);
         const bool win_off = ik2block::window_off(cls, p60, g_block_exact, false);

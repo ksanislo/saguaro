@@ -38,6 +38,11 @@ endif()
 # the older -DSTRATA_X spelling of the build options still works (as MAYA_X, with a deprecation note)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/maya_old_names.cmake)
 add_compile_definitions(MAYA_VERSION="${PROJECT_VERSION}")
+# windows.h's min / max macros break std::min / std::max wherever it comes before them, and the include order
+# cannot be relied on: NOMINMAX for every target, as engines/qfn sets it (tools/check_win_macros.py checks both)
+if(WIN32)
+  add_compile_definitions(NOMINMAX)
+endif()
 # The engine build stamp (PLAN-build-stamp-1310 item 1): saguaro.py hashes every input of the engine target it is
 # building - the sources, the headers, the included .cu, the CMake files, the compile options and the toolkit version
 # (tools/build_stamp.py) - and hands the digest here.  It is compiled into the engine and printed on its first load
