@@ -49,6 +49,10 @@ jobs:
       #  strata::mem_route and left the expiring allowlist in P2; the tools discover below runs the lint's own test too)
       - name: No raw allocation under engines/ outside the ledger's boundary (CPU only)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/lint/raw_alloc.py'
+      # (#31: the Windows SDK's macros - far, small, pascal, ERROR ... - replace an identifier of that name in a Windows
+      #  build; no runner here compiles for Windows on every push, so tools/check_win_macros.py reads the sources)
+      - name: No Windows SDK macro word used as an identifier in the Windows-compiled sources (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/check_win_macros.py'
       # (the tools discover below picks this up too; the own step so a docs gap names itself in the run log)
       - name: Every setting serve/ and saguaro.py reads is on docs/SETTINGS.md (CPU only)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/test_settings_doc.py'
