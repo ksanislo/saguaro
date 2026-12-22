@@ -29,8 +29,6 @@ from serve.server import (EngineDied, EngineStartFailed, LoadState, StrataEngine
 from serve.test_dashboard import PAGE_STUBS, ROOT  # noqa: E402  (the Node stubs for the page's modules)
 from serve.test_starting import real_wait_s, req, wait_gone  # noqa: E402
 
-NOTE = ROOT / models_mod.LAST_GOOD
-SWITCH = ROOT / models_mod.SWITCH_FILE
 
 
 def dying_engine(d: Path, code: int, lines) -> Path:
@@ -301,16 +299,14 @@ sys.exit(S.main())
         self.wrapper = self.d / "wrapper.py"
         self.wrapper.write_text(self.WRAPPER, encoding="utf-8")
         self.procs = []
-        for p in (NOTE, SWITCH):
-            p.unlink(missing_ok=True)
+        # the server's notes (last-good, the switch note) go to the test's folder (SAGUARO_NOTES_DIR), not the repo's
+        self.switch = self.d / models_mod.SWITCH_FILE
 
     def tearDown(self):
         for p in self.procs:
             if p.poll() is None:
                 p.kill()
                 wait_gone(p, 10)
-        for p in (NOTE, SWITCH):
-            p.unlink(missing_ok=True)
         self.tmp.cleanup()
 
     def start(self, env=None):
@@ -322,7 +318,8 @@ sys.exit(S.main())
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        e = dict(os.environ, W20_ROOT=str(ROOT), W20_CFG=str(self.cfg), W20_PORT=str(port))
+        e = dict(os.environ, W20_ROOT=str(ROOT), W20_CFG=str(self.cfg), W20_PORT=str(port),
+                 SAGUARO_NOTES_DIR=str(self.d))
         e.pop("SAGUARO_SUPERVISOR", None)
         e.pop("SAGUARO_RESTART_ON_UPDATE", None)
         e.update(env or {})
@@ -363,7 +360,7 @@ sys.exit(S.main())
         s, _, b = req(base, "POST", "/api/load-again", {})
         self.assertEqual((s, json.loads(b)), (200, {"starting": self.cfg.name}))
         self.assertEqual(wait_gone(p), 76)                             # (RESTART_EXIT: saguaro.py reads the note)
-        note = json.loads(SWITCH.read_text(encoding="utf-8"))
+        note = json.loads(self.switch.read_text(encoding="utf-8"))
         self.assertEqual((Path(note["config"]).resolve(), note["why"]), (self.cfg.resolve(), "load again"))
 
 

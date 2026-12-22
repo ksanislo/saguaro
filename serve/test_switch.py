@@ -29,7 +29,6 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import models as models_mod  # noqa: E402  (LAST_GOOD: the note a successful mock start records)
 from serve.server import LoadState, serve_loading  # noqa: E402
 from serve.test_dashboard import PAGE_STUBS, ROOT  # noqa: E402  (the Node stubs for the page's modules)
 from serve.test_starting import LOADING, WRAPPER, free_port, real_wait_s, req, wait_gone  # noqa: E402  (the mock-engine child
@@ -118,13 +117,12 @@ class SwitchStart(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
                 wait_gone(p, 10)
-        (ROOT / models_mod.LAST_GOOD).unlink(missing_ok=True)
         self.tmp.cleanup()
 
     def start(self):
         port = free_port()
         e = dict(os.environ, W20_ROOT=str(ROOT), W20_CFG=str(self.cfg), W20_PORT=str(port),
-                 W20_MODE="slow", W20_SLOW="2", SAGUARO_SWITCH="1")
+                 W20_MODE="slow", W20_SLOW="2", SAGUARO_SWITCH="1", SAGUARO_NOTES_DIR=str(self.tmpd))
         e.pop("SAGUARO_SUPERVISOR", None)
         p = subprocess.Popen([sys.executable, str(self.wrapper)], env=e, cwd=str(ROOT),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
