@@ -12304,9 +12304,9 @@ class _VlenLines(queue.Queue):
     go to `vram_cb` the same way - they are neither a token line nor an answer to the `VRAM <mib>` command, whose
     own answer carries no dev= and still reaches the driver."""
 
-    def __init__(self, vlen: queue.Queue, info: dict | None = None, vram_cb=None):
+    def __init__(self, vlen: queue.Queue, info: dict | None = None, vram_cb=None, grow_cb=None):
         super().__init__()
-        self.vlen, self.info, self.vram_cb = vlen, info, vram_cb
+        self.vlen, self.info, self.vram_cb, self.grow_cb = vlen, info, vram_cb, grow_cb
 
     def put(self, item, block: bool = True, timeout: float | None = None):
         if isinstance(item, str) and item.startswith("VRAM ") and " dev=" in item:
@@ -12321,6 +12321,13 @@ class _VlenLines(queue.Queue):
             for kv in item.split()[1:]:
                 k, _, v = kv.partition("=")
                 self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+            if self.grow_cb is not None:
+                # batch-slots-regrow (PLAN-batch-slots-regrow): the folded facts go to the engine - an INFO
+                # batch_slots=N that grew means the engine placed an owed slot late, and the driver's slot
+                # tables grow with it (this queue swallows the INFO line before the dispatch sees it, so the
+                # standalone driver's _pump_dispatch hook and this one are the two paths, and both ride the
+                # engine's _grow_slots)
+                self.grow_cb(self.info)
             return
         super().put(item, block, timeout)
 
@@ -12418,7 +12425,7 @@ def _qfn_engine_class():
             if getattr(self, "vlen_lines", None) is None:
                 self.vlen_lines = queue.Queue()
             if not isinstance(self.lines, _VlenLines):
-                wrapped = _VlenLines(self.vlen_lines, self.info, self._vram_follow)
+                wrapped = _VlenLines(self.vlen_lines, self.info, self._vram_follow, self._slots_grow)
                 while True:                              # (whatever the driver queued between start and here)
                     try:
                         wrapped.put_nowait(self.lines.get_nowait())
@@ -12440,6 +12447,16 @@ def _qfn_engine_class():
                 self.vram = [part if v.get("dev") == part["dev"] else v for v in self.vram]
             else:
                 self.vram = self.vram + [part]
+
+        def _slots_grow(self, info) -> None:
+            """batch-slots-regrow (PLAN-batch-slots-regrow): the engine's joined INFO facts (its _VlenLines
+            calls this after every fold): an INFO batch_slots=N that grew means the engine placed an owed
+            --batch slot late - the slot tables grow with it and the room waiters wake onto the new slot
+            (the engine's own line: it never refused or stopped over the shortfall, D-041/D-044).  The
+            standalone driver's _pump_dispatch hooks the same grow for its own INFO path."""
+            n = info.get("batch_slots")
+            if isinstance(n, int) and n > self.batch:
+                self._grow_slots(n)
 
         def vision_lend(self, mib: int, timeout: float = 45.0) -> dict:
             """`VLEND <mib>` (the engine's INFO says vision_lend=1): CUDA0 lends the picture encoder that much VRAM -

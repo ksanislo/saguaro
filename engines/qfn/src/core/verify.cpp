@@ -4467,20 +4467,82 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return false;
         }
     }
-    // batch-logit-bias: one bias per slot, none until set_slot_logit_bias (sized here, never resized while windows run)
+    // batch-slots-regrow (REVIEW-RESULT finding 1): a deferred window's commit inputs live in the batch
+    // arena (arena_holds_) and its commit graph reads the commit staging - and the re-call below replaces
+    // both.  With one pending, the attempt fails here instead (the book keeps the debt and retries at its
+    // own pace; a request is never refused for it, D-041/D-044) rather than free them under the window.
+    if (!dwin_.empty()) {
+        err = "verify: a deferred window's commit is still in flight - the batch buffers cannot be re-allocated";
+        return false;
+    }
+    // batch-logit-bias: one bias per slot, none until set_slot_logit_bias (sized here, never resized while windows run).
+    // batch-slots-regrow (PLAN-batch-slots-regrow): init_slots runs AGAIN when a late slot joins the batch -
+    // the owed-slot book's placement re-inits the verifier with the grown session list - so the bias the
+    // admission set for the slots already there is PRESERVED across the re-call (the host figures, their
+    // generations and the applied-rows counters): a request mid-decode with a bias keeps it (the next
+    // window's upload - sample_rows, dev == nullptr after the re-size - re-uploads the kept figure), and
+    // the slot's end line still says the rows its bias applied to.  So is the sampling (slot_sp_, below:
+    // set once per request at admission, read per window - a request mid-decode with non-greedy sampling
+    // keeps it).  Slots beyond the old count start with none / the verifier's default, as at the first
+    // init.  The re-call runs between windows on the serve thread (the book's pace):
+    // no window of this verifier is in flight, and a pipelined stage's odd windows read their own buffers.
+    // (The commit staging and the batch arena are re-allocated here as at the first init; the re-call
+    // frees the OLD staging and arena and drops the batch graphs captured against them - the review's
+    // finding 1, below.)
+    std::vector<std::vector<float>> kept_bias;
+    std::vector<uint32_t> kept_bias_gen;
+    kept_bias.swap(slot_bias_);
+    kept_bias_gen.swap(slot_bias_gen_);
     for (float* p : slot_bias_dev_)
         if (p) cudaFree(p);
     slot_bias_.assign(slots.size(), {});
     slot_bias_gen_.assign(slots.size(), 0);
+    for (size_t i = 0; i < std::min(kept_bias.size(), slots.size()); ++i) {
+        slot_bias_[i] = std::move(kept_bias[i]);
+        slot_bias_gen_[i] = kept_bias_gen[i];
+    }
     slot_bias_dev_gen_.assign(slots.size(), 0);
     slot_bias_dev_.assign(slots.size(), nullptr);
+    std::vector<uint64_t> kept_rows;
+    if (slot_bias_rows_ != nullptr) {
+        kept_rows.resize(slot_bias_rows_n_);
+        for (size_t i = 0; i < slot_bias_rows_n_; ++i)
+            kept_rows[i] = slot_bias_rows_[i].load(std::memory_order_relaxed);
+    }
     slot_bias_rows_.reset(new std::atomic<uint64_t>[slots.size()]);
     slot_bias_rows_n_ = slots.size();
-    for (size_t i = 0; i < slots.size(); ++i) slot_bias_rows_[i].store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < slots.size(); ++i)
+        slot_bias_rows_[i].store(i < kept_rows.size() ? kept_rows[i] : 0, std::memory_order_relaxed);
+    // batch-slots-regrow (REVIEW-RESULT finding 1 + its nit): this is a RE-call - the late slot's
+    // placement re-inits after a first init_slots.  The staging and the arena below are re-allocated, so
+    // the graphs captured against the OLD buffers must not survive: their bkey (rows, S, hbase) is
+    // unchanged across a re-call, and a later window reusing a pre-regrow layout would replay a graph
+    // that reads the OLD m_commitb_/commitb_/tail_snap_b_ while the host writes the NEW h_commitb_
+    // (stage_batch) and spec_spans reads the NEW tail_snap_b_ - the slot's running state would take a
+    // stale or zero record, silently.  The single-window graphs bake the sessions' own host bases, which
+    // a re-call does not move, so they stay (host_epoch_ stays valid for them).  (A re-call after a
+    // release - the engine's fatal "restart" state - leaves the old buffers be: the process is ending.)
+    // batch-slots-regrow (the re-review's finding): the NEW staging and arena are allocated into locals
+    // FIRST, and the OLD ones are freed only once the new ones are in hand - a failed allocation under
+    // exactly the memory pressure this feature targets must leave the verifier's OLD staging, arena,
+    // slots_ and slot_sp_ intact, so the old slots keep answering through the whole retry window (a
+    // failed attempt leaves the engine exactly as it was).  On success the stream settles first - an
+    // async commit may still be queued on it - then the batch graph pairs go (the re-call used to leak
+    // the old buffers too - the report's open question 5), then the old buffers.
+    // batch-slots-regrow (REVIEW-RESULT finding 2): the per-slot sampling is preserved across the re-call
+    // exactly as the bias above is - set_slot_sampling runs once per request at admission (generate.cpp)
+    // and sample_rows reads slot_sp_ per window, so a request mid-decode with non-greedy sampling (a
+    // temperature above 0, the penalties) keeps it when a late slot joins instead of flipping to greedy.
+    // Slots beyond the old count start at the verifier's default, as at the first init.  A failed
+    // allocation below swaps the kept figures back, so they are never lost.
+    std::vector<strata::kernels::SamplerParams> kept_sp;
+    kept_sp.swap(slot_sp_);
 #if defined(SAGUARO_GPU_METAL)
     // the window keeps a slot per session (its own K/V and running state): no device staging here
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);
+    for (size_t i = 0; i < std::min(kept_sp.size(), slots.size()); ++i)
+        slot_sp_[i] = kept_sp[i];
     return strata::core::model_step().window_init_slots(metal_, slots, err);
 #endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
@@ -4488,21 +4550,44 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     cb_ = 2 + (int64_t) max_t_ * (strata::kernels::slot_rope_enabled() ? 4 : 1);
     const int64_t S = (int64_t) slots.size(), CB = cb_;
     const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
+    int32_t* nh = nullptr;
+    int32_t* nm = nullptr;
     void* d = nullptr;
-    if (!mapped((size_t) (S * CB * 4 + 16), (void**) &h_commitb_, (void**) &m_commitb_)) {
+    if (!mapped((size_t) (S * CB * 4 + 16), (void**) &nh, (void**) &nm)) {
+        if (nh != nullptr) strata::core::host_free_guarded(nh);   // mapped() can fail after the alloc (the device-pointer step)
+        slot_sp_.swap(kept_sp);   // the allocation failed: the kept sampling goes back and the verifier stays as it was
         err = "verify: the batch commit staging failed";
         return false;
     }
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
     if (strata::mem_route::routed_cudaMalloc(&d, a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4) != cudaSuccess) {
+        strata::core::host_free_guarded(nh);
+        slot_sp_.swap(kept_sp);   // as above: a failed re-call leaves the old verifier intact
         err = "verify: the batch buffers do not fit";
         return false;
     }
+    if (h_commitb_ != nullptr && !released_.load()) {
+        (void) cudaStreamSynchronize(cs_);   // never free a buffer a queued graph may still read (drop_host_graphs' own rule)
+        (void) cudaGetLastError();
+        for (auto& kv : exec_bm_)
+            if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+        for (auto& kv : commit_bm_)
+            if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+        exec_bm_.clear();
+        commit_bm_.clear();
+        bm_used_.clear();
+        strata::core::host_free_guarded(h_commitb_);   // mapped() never freed a previous mapping; only ~Verifier did
+        if (arena_b_) cudaFree(arena_b_);
+    }
+    h_commitb_ = nh;
+    m_commitb_ = nm;
     arena_b_ = d;
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
+    for (size_t i = 0; i < std::min(kept_sp.size(), slots.size()); ++i)
+        slot_sp_[i] = kept_sp[i];
     std::fprintf(stderr, "saguaro verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
     return true;

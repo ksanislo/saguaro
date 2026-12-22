@@ -1417,6 +1417,29 @@ class StrataEngine:
         """One INFO fact before READY (the handshake's INFO lines): an int when it is one."""
         self.info[key] = int(value) if value.lstrip("-").isdigit() else value
 
+    def _grow_slots(self, n):
+        """batch-slots-regrow (PLAN-batch-slots-regrow): the engine placed an owed --batch slot late -
+        its INFO batch_slots=N line (the slot the load's memory shortfall owed, placed as the memory
+        freed; the engine never refused or stopped over it, D-041/D-044).  The slot tables grow with
+        the engine's batch, IN PLACE (the pump's captures hold these very lists - a rebinding would
+        orphan them), and the room waiters wake onto the new slot: a request that waited for room can
+        now be placed there (the engine's BPLACE answers it).  Both INFO paths ride this: this file's
+        _pump_dispatch (the standalone driver) and serve/server.py's _VlenLines folding (the shared
+        server's driver, whose queue swallows the INFO lines before the dispatch sees them)."""
+        with self.slot_cv:
+            old = self.batch
+            if n <= old:
+                return
+            self.slot_q.extend(queue.Queue() for _ in range(n - old))
+            self.slot_busy.extend([False] * (n - old))
+            self.slot_held.extend([] for _ in range(n - old))
+            self.slot_live.extend([None] * (n - old))
+            self.slot_conv.extend([None] * (n - old))
+            self.batch = n
+            self.slot_cv.notify_all()
+        print(f"[saguaro] parallel requests: the engine placed a late batch slot ({old} -> {n}); "
+              f"a request waiting for room can use it", flush=True)
+
     def _ready_line(self, line):
         """One line the handshake reads up to READY (EngineClient.wait_ready's per-line hook): the base keeps
         none of them - the INFO facts ride on_info, the session notes never reach here, and the rest is the
@@ -1474,6 +1497,11 @@ class StrataEngine:
             for kv in line.split()[1:]:
                 k, _, v = kv.partition("=")
                 self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+            # batch-slots-regrow: INFO batch_slots=N grew (the engine placed an owed slot late) - the
+            # slot tables grow with it and the room waiters wake onto the new slot
+            grew = self.info.get("batch_slots")
+            if isinstance(grew, int) and grew > self.batch:
+                self._grow_slots(grew)
             return True
         if line.startswith("BSTAT"):
             sample = parse_batch_window_sample(line)

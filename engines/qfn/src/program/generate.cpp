@@ -197,6 +197,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "evict_ple_cache.hpp"   // p3-evict-ple-pagecache: the PLE rows (rank 4) + the weight page cache (rank 2) as Evictables; evict_registry() hands them to the Broker
 #include "slot_fit_card.hpp"   // q1-fix-140b4-pair: one card's slot fit (the floor give) + the admission's device ask
 #include "grow_path.hpp"   // p3-grow-path (PLAN steps 2-4): the glue - ClaimBook + Broker + the slot-fit decision, wired into slot_admit_fit / slot_grow_or_end
+#include "slot_regrow.hpp"   // batch-slots-regrow (PLAN-batch-slots-regrow): the owed-slot book - a --batch that placed fewer slots at load than it asked for places the rest late, as the memory frees (mangonel 12-20: 1 of 16 slots for 47 minutes)
 #include "strata/program/grow_wait.hpp"   // 1.3.11 (grow-or-wait-1311): the grow-short decision - wait, never end for memory
 #include "strata/program/eidle_park.hpp"
 #include "strata/program/split_rules.hpp"
@@ -6419,7 +6420,15 @@ int main(int argc, char** argv) {
     // Without --serve the slots keep today's pinned-whole copies (the CLI path is byte-identical).
     strata::core::qsa_set_host_elastic_slots(o.serve && o.batch > 0);
     uint64_t slot_bytes0 = 0, slot_budget0 = 0;   // CUDA0's: each slot session's carve, and the elastic slots' budget
+    // batch-slots-regrow (PLAN-batch-slots-regrow): what --batch asked for, and whether the load's
+    // shortfall was the memory's (the carves' refusing and the slot budget's running out - OWED, placed
+    // late by the book down where the serve loop's state exists) or the window's (slots_in_windows'
+    // clamp - the window's rows-per-group limit, NOT the memory's, and NOT owed).  Both are read once
+    // there; the book is fed there, not here (the debt outlives this block, the book does not).
+    int batch_wanted0 = 0;
+    bool window_clamped = false;
     if (o.batch > 0) {
+        batch_wanted0 = o.batch;
         bslot_ss.resize(1 + stages.size());
         // SAGUARO_BATCH_SLOT_RECLAIM (read once; off by default until the manager card A/B - Strata PR 8765): the
         // slot sessions that are NOT kept - the ones a later stage could not carve, the ones a batch window holds
@@ -6628,6 +6637,8 @@ int main(int argc, char** argv) {
                 for (auto& v : bslot_ss) v.resize((size_t) n);
                 for (size_t k = 0; k < bslot_ss.size(); ++k) if ((int) slot_buf[k].size() > n) slot_drop(k, (size_t) n);
                 fit = n;
+                window_clamped = true;   // (batch-slots-regrow: the clamp is the window's limit, not the memory's -
+                                         //  the clamped slots are not owed, and the book is fed nothing below)
             }
             o.batch = fit;
             strata::sched::resolve_groups_auto(groups_auto);   // (the slots that fit may not be the ones asked for)
@@ -17584,6 +17595,219 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             floor_said[k] = 1;
         };
+        // batch-slots-regrow (PLAN-batch-slots-regrow): the owed-slot book and the engine's half of the
+        // placement.  The load placed `batch_wanted0` asked-for slots but the memory cut it to `o.batch`
+        // (the fit before the window clamp - `window_clamped` says the clamp bit, and the clamped slots are
+        // the window's limit, not owed): the rest are OWED (D-041/D-044 - the load's WARNING lines said the
+        // shortfall, the requests are never refused for it, the engine never stops over it).  The book
+        // (slot_regrow.hpp - the plan's ask, read first: QFN has NO late-placement design to port, this is
+        // the first; it reuses only the memory runtime's free event - the pressure CLEAR below - and the
+        // park tick's ~1 Hz pace) paces the retries: the CLEAR makes an attempt due at once, a failure
+        // backs off retry_s (10 - the plan's periodic fallback for the gives that post no event) and warns
+        // once per episode, and each success logs the plan's line and grows the engine's tables by the one
+        // slot - ONE SLOT SESSION PER CARD AT A TIME, the plan's rule.  The grouped mode is left out: the
+        // group arithmetic (gmem/grp_of, the window's rows per group) is built for the load's slot count
+        // and a late slot would break it - the debt stands unbooked there (the REPORT says so).
+        strata::program::SlotRegrow slot_regrow;
+        // the two late hooks, set once the serve-side per-slot tables exist (below the admission vectors):
+        // regrow_ok gates the attempt (a grow resizes the tables the admission reads' threads index - the
+        // gate is the engine's own "a read is beside the slots" predicate, and the serve thread launches
+        // the reads, so a clean gate means no read can start until the grow is done), regrow_grown does
+        // the bookkeeping the place hook cannot see from up here.
+        std::function<bool()> regrow_ok;
+        std::function<void(int)> regrow_grown;
+        slot_regrow.place = [&]() -> int {
+            if (regrow_ok && !regrow_ok()) return -1;   // a read is beside the slots: the book retries at its own pace
+            const int slot = (int) bs.size();   // the next slot index in the engine's tables
+            std::string err;
+            std::vector<void*> carves(bslot_ss.size(), nullptr);        // this attempt's carves
+            std::vector<uint64_t> carve_bytes(bslot_ss.size(), 0);
+            // a failed attempt leaves the engine exactly as it was: the sessions out, the carves given
+            // back whole (the retry runs every retry_s - a stranded carve per attempt would be a leak)
+            auto undo = [&]() {
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    if (carves[k] == nullptr) continue;
+                    if (!bslot_ss[k].empty()) bslot_ss[k].pop_back();
+                    const strata::core::OnDevice on_k(eslot_dev(k));
+#if defined(SAGUARO_GPU_METAL)
+                    munmap(carves[k], (size_t) carve_bytes[k]);
+#else
+                    if (spec.weights_mapped_own_residency) strata::core::release_untouched_carve(carves[k], carve_bytes[k]);
+                    else (void) cudaFree(carves[k]);
+#endif
+                    carves[k] = nullptr;
+                }
+            };
+            // phase 1: the slot's sessions, one per stage - the load loop's carve + init + zero (6510's
+            // shape), the elastic slot's budget + first cells (6573's shape, for the one slot: the budget's
+            // chunks are real physical memory, so a card with none free refuses here and the book retries)
+            // and the host K/V's first cells pinned (6970's loop).  The budget chunks a failed attempt
+            // added stay in the budget's free pool - reusable by the give path and the later attempts, and
+            // bounded by the owed count (there is no un-add; the report says so).
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                const int dev = eslot_dev(k);
+                const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
+                const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
+                const strata::core::OnDevice on_k(dev);
+                const strata::core::SessionState& stage_ss = k == 0 ? ss : stages[k - 1]->ss;
+                const strata::core::QsaState* rope =
+                    g.n_qsa_layers() > 0 ? &stage_ss.qsa_states[stage_ss.qsa_primary()] : nullptr;
+                const int slot_kind = elastic_slots_mode() == 0 ? 0
+                                    : elastic_slots_mode() == 2 && strata::core::vmm_available(dev) ? 2 : 1;
+                const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, slot_kind);
+                carve_bytes[k] = bytes;
+                auto u = std::make_unique<strata::core::SessionState>();
+                void* buf = nullptr;
+                cudaError_t slot_alloc;
+                {   // (P124e's accounting: the late carve is named like the load's)
+                    const strata::core::DeviceNote dn("each --batch slot's session state (one carve, merged over the slots)", bytes);
+                    slot_alloc = strata::core::carve_session_state(spec, bytes, &buf);
+                }
+                if (slot_alloc != cudaSuccess ||
+                    strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, slot_kind, rope) == 0) {
+                    (void) cudaGetLastError();
+#if defined(SAGUARO_GPU_METAL)
+                    if (buf != nullptr) munmap(buf, bytes);
+#else
+                    if (buf != nullptr) {
+                        if (spec.weights_mapped_own_residency) strata::core::release_untouched_carve(buf, bytes);
+                        else (void) cudaFree(buf);
+                    }
+#endif
+                    undo();
+                    return -1;
+                }
+                if (slot_kind == 0) strata::core::session_zero(*u, g, nullptr, nullptr);
+                bslot_ss[k].push_back(std::move(u));
+                carves[k] = buf;
+                strata::core::SessionState& own = *bslot_ss[k].back();
+                if (own.slot_cells >= 0) {   // elastic (the load's 6547's test)
+                    const uint64_t full = std::min<uint64_t>((uint64_t) 1024 << 20, strata::core::session_slot_reserved(own));
+                    (void) strata::core::qsa_slot_budget_add(dev, full);
+                    if (!strata::core::session_slot_fit(own, 1, false)) { undo(); return -1; }
+                    // SAGUARO_KV_HOST_ELASTIC: the first cells of its host K/V copy pinned as at load
+                    if (strata::core::session_host_elastic(own) && !strata::core::session_host_fit(own, 1)) {
+                        std::fprintf(stderr, "saguaro serve: --batch late slot %d: no RAM to pin the first cells of its K/V copy\n", slot);
+                        undo();
+                        return -1;
+                    }
+                }
+                if (slot_kind != 0) strata::core::session_zero(own, g, nullptr, nullptr);   // (the load's 6584: after the fit)
+            }
+            (void) strata::core::device_sync();
+            // phase 2: the verifier's slot lists grow with the session (init_slots re-calls: the bias the
+            // admission set for the slots already there is preserved there - verify.cpp's note)
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                std::vector<strata::core::SessionState*> ptrs;
+                for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
+                strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
+                const strata::core::OnDevice on_k(eslot_dev(k));
+                if (!vk.init_slots(ptrs, err)) {
+                    std::fprintf(stderr, "saguaro serve: --batch late slot %d: the verifier's slot list does not re-init: %s\n",
+                                 slot, err.c_str());
+                    undo();
+                    return -1;
+                }
+            }
+            // phase 3: the slot's MTP drafter, as at load (6914's loop + 12090's bind + 12128's graphs):
+            // the LAST stage's slot session's context and RoPE table, the first stage's for its PLE history,
+            // the residual rows buffer on the drafter's device.  A failure here undoes the whole placement
+            // (the drafter out, the rows freed with their unique_ptr, the sessions out).
+            if (batch_mtp) {
+                auto d = std::make_unique<strata::core::MtpDrafter>();
+                if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) slot],
+                             strata::program::batch_groups::slot_drafter_rows(spec_pipe ? (int) strata::kernels::kVerifyMaxT : o.spec,
+                                                                              strata::kernels::kVerifyMaxT),
+                             err, o.mtp_window, &mtp)) {
+                    std::fprintf(stderr, "saguaro serve: --batch late slot %d: the MTP drafter does not load: %s%s\n",
+                                 slot, err.c_str(), vram_free_note().c_str());
+                    undo();
+                    return -1;
+                }
+                d->set_max_drafts(std::max({plan_limits.mtp_alone, plan_limits.mtp_shared, spec_pipe ? spec_chain : 0}));
+                d->set_ple_session(bslot_ss[0][(size_t) slot].get());
+                strata::core::SessionState& owner = *bslot_ss.back()[(size_t) slot];
+                if (d->kv_state().host_elastic >= 0) {
+                    owner.host_follow = &d->kv_state();
+                    if (!strata::core::qsa_host_grow(d->kv_state(), std::max<int64_t>(owner.slot_cells, 1))) {
+                        std::fprintf(stderr, "saguaro serve: --batch late slot %d: no RAM to pin for its K/V copy\n", slot);
+                        undo();
+                        return -1;
+                    }
+                }
+                slot_mtp.push_back(std::move(d));
+                float* r = nullptr;
+                const size_t rows = fast_lane_max > 0 ? std::max<size_t>((size_t) o.spec, strata::kernels::kVerifyMaxT) : (size_t) o.spec;
+                const size_t rbytes = rows * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
+                if (strata::mem_route::routed_cudaMalloc((void**) &r, rbytes) != cudaSuccess) {
+                    std::fprintf(stderr, "saguaro serve: --batch late slot %d: the MTP residual buffer does not fit%s\n",
+                                 slot, vram_free_note().c_str());
+                    slot_mtp.pop_back();
+                    undo();
+                    return -1;
+                }
+                slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
+                {
+                    const strata::core::OnDevice on_slot_mtp(mtp.device());
+                    slot_mtp[(size_t) slot]->set_rope_slot(slot);
+                    if (!slot_mtp[(size_t) slot]->bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
+                                                       r, err, &mtp)) {
+                        std::fprintf(stderr, "saguaro serve: --batch late slot %d: %s%s\n", slot, err.c_str(),
+                                     vram_free_note().c_str());
+                        slot_mtp_rows.pop_back();
+                        slot_mtp.pop_back();
+                        undo();
+                        return -1;
+                    }
+                }
+                if (!slot_mtp[(size_t) slot]->prepare_rounds(o.spec, err) ||
+                    (!grouped && fast_lane_max > 0 && !slot_mtp[(size_t) slot]->reserve_prefill(strata::kernels::kVerifyMaxT, err))) {
+                    std::fprintf(stderr, "saguaro serve: --batch late slot %d: %s\n", slot, err.c_str());
+                    slot_mtp_rows.pop_back();
+                    slot_mtp.pop_back();
+                    undo();
+                    return -1;
+                }
+            }
+            // phase 4: the engine's tables - the batch grows by the one slot (a fresh BSlot, every field
+            // its default: a slot that has answered nothing).  idle_vram needs no resize: its accessors are
+            // bounds-checked and a slot never seen answers to its own t0 - right for a slot born now.
+            o.batch += 1;
+            bs.resize((size_t) o.batch);
+            slot_used.resize((size_t) o.batch, 0);
+            slot_skip_live.resize((size_t) o.batch, 0);
+            turn_slot.resize((size_t) o.batch);
+            // batch-slots-regrow (REVIEW-RESULT finding 3): the folder's holds were wired once at setup
+            // (the loop over turn_slot where sdir is made), before this hook grew the table - the new
+            // slot's hold must be wired here too, or its queued write-behind turn save is dropped on a
+            // switch (TurnHold::reset lands it only with a dir; without one the save is lost - and the
+            // comment on TurnHold says those saves are the conversation's only copy).  sdir null (the
+            // folder off) leaves the hold's dir null, as at setup.
+            turn_slot[(size_t) slot].dir = sdir.get();
+            slot_text.resize(slot_text.size() + 1,
+                             strata::program::window_plan::SlotText(std::max(1, o.suffix_draft)));
+            slot_text.back().drafter().set_burst_edit(burst_edit);
+            // phase 5: the serve-side tables below (the admission vectors, the idle and KV-print tables) -
+            // the late hook, set once they exist
+            if (regrow_grown) regrow_grown(slot);
+            // the driver's carrier (serve/qfn_engine.py folds it: the slot tables grow, the room waiters wake)
+            strata::platform::protocol_printf("INFO batch_slots=%d\n", o.batch);
+            return slot;
+        };
+        slot_regrow.log_line = [](const std::string& line) {
+            std::fprintf(stderr, "saguaro serve: %s\n", line.c_str());
+            std::fflush(stderr);
+        };
+        slot_regrow.warn = [](const std::string& line) {
+            std::fprintf(stderr, "saguaro serve: WARNING: %s\n", line.c_str());
+            std::fflush(stderr);
+        };
+        // the load's debt: what --batch asked for against what the memory placed (the fit before the
+        // window clamp - `window_clamped` says the clamp bit, and the clamped slots are the window's
+        // limit, not owed).  A load that placed no slot (--batch off, or not one fits) books nothing:
+        // that is the engine's refusal/warning territory (the fit < 1 lines above), not a regrow.
+        if (!grouped && !window_clamped && o.batch >= 1)
+            slot_regrow.note_load(batch_wanted0, o.batch);
         // p3-foreign-pressure (MEM-9): one drain of the pressure thread's asks on card k, on the same quiet
         // settles giveway_step ran on (about once a second, never while a read or a loan holds the card - the
         // settle's own may_give gate).  A device ask: the Broker's table gives through the compiled ranks (the
@@ -17632,6 +17856,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             if (cleared) {
                 pbrokers[k]->regrow();   // (K/V first, then experts - D-008; the card's cache maps its holes back)
+                slot_regrow.note_freed();   // (batch-slots-regrow: the card is the engine's again - the owed
+                                            //  slots' next attempt is due at once, not at the retry_s)
                 if (fp_dev[k].pressed) {   // (M1: THIS card's press stands no more - the reset the qe4 code did every round)
                     fp_dev[k].pressed = false;
                     fp_recompute();        // (N4: the ORs follow the cards - another card's press keeps them up)
@@ -23828,6 +24054,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 session_identity_state.ckpt_usage.hour_at = at;
             }
             foreign_host_tick();   // p3-foreign-pressure item A: the host-RAM give order runs with or without the conversation cache
+            // batch-slots-regrow: the owed slots' drive - the book paces it (the pressure clear makes an
+            // attempt due at once, a failure backs it off retry_s), one slot session per call at most, and
+            // it runs with or without the conversation cache (the return below is after it)
+            slot_regrow.step(park_clock());
 #if defined(SAGUARO_GPU_METAL)
             foreign_unified_tick();   // MU-2: the unified asks (macOS pressure -> the arena's give / regrow) at the same pace
             metal_facts_tick(now);    // the P3 exit: the ledger's report and the step facts for /metrics
@@ -24103,6 +24333,36 @@ vs.d_skip_usage = gs.d_skip_usage;
         struct KvPrint { int64_t upto = 0; size_t tokens = 0; std::vector<uint64_t> fp; };
         KvPrint kvp_main;
         std::vector<KvPrint> kvp_slot(bs.size());
+        // batch-slots-regrow: the two late hooks the place hook (up above, before the serve loop's state
+        // was whole) could not see from there.  regrow_ok is the engine's own "a read is beside the slots"
+        // predicate (slot_waits' shape at its declaration): the grow resizes the admission vectors the
+        // reads' threads index, and the serve thread launches the reads - so a clean gate here means no
+        // read can start until the grow is done, and a resize never races one.  regrow_grown grows the
+        // tables the place hook's phase 4 cannot reach from up there: everything below the admission
+        // vectors' declaration.  Both are set before the serve loop's first park tick can run.
+        regrow_ok = [&]() {
+            if (grouped) return false;   // (the debt is unbooked in grouped mode - belt and braces)
+            if (adm_reading != -1) return false;
+            for (size_t b = 0; b < adm_queued.size(); ++b)
+                if (adm_queued[b] || adm_paused[b] || adm_stop_of[b] != nullptr) return false;
+            return true;
+        };
+        regrow_grown = [&](int slot) {
+            (void) slot;
+            grow_waits.resize(grow_waits.size() + 1);
+            rows_ev.resize(rows_ev.size() + 1, nullptr);   // (the window's event is created on demand - the 19267's shape)
+            grp_of.resize(grp_of.size() + 1, -1);
+            adm_queued.resize(adm_queued.size() + 1, 0);
+            adm_cancel.resize(adm_cancel.size() + 1, 0);
+            adm_paused.resize(adm_paused.size() + 1, 0);
+            adm_queued_len.resize(adm_queued_len.size() + 1, 0);
+            adm_queued_prio.resize(adm_queued_prio.size() + 1, -1);
+            adm_queued_at.resize(adm_queued_at.size() + 1);
+            adm_stop_of.resize(adm_stop_of.size() + 1, nullptr);
+            adm_mtp_ready.resize(adm_mtp_ready.size() + 1, 0);
+            eidle_seen.resize(eidle_seen.size() + 1);
+            kvp_slot.resize(kvp_slot.size() + 1);
+        };
         auto kv_fingerprint = [&](int slot, int64_t upto) -> std::vector<uint64_t> {   // slot -1: the main session
             std::vector<uint64_t> out;
             const int64_t idx_block = strata::kernels::qsa_real_shapes().idx_block;
