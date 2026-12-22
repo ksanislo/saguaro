@@ -243,7 +243,9 @@ def render(messages, tools=None, add_generation_prompt: bool = False,
             ns["calls"] += message.get("tool_calls") or []
             if last:
                 for call in ns["calls"]:
-                    fn = call.get("function") or {}
+                    fn = call.get("function")
+                    if not isinstance(fn, dict):   # (the jinja fails on it too - an UndefinedError; say what is missing)
+                        raise Mistral5TemplateError("a tool call needs its `function` (name and arguments)")
                     args = fn.get("arguments") or {}      # (the template's `or {}`: an empty one is {})
                     if not isinstance(args, str):
                         args = _tojson(args)

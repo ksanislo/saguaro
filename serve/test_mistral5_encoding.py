@@ -291,6 +291,28 @@ class Template(unittest.TestCase):
         with self.assertRaises(M.Mistral5TemplateError):
             M.render([{"role": "user", "content": "Hi"}], reasoning_effort="ultra")
 
+    def test_tool_call_without_function(self):
+        # (review nit N4: a call without `function` is the caller's error - the jinja fails with an UndefinedError,
+        #  the port with its own clear error instead of rendering an empty name)
+        msgs = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "a"}]},
+                {"role": "tool", "tool_call_id": "a", "content": "ok"}]
+        with self.assertRaises(M.Mistral5TemplateError) as ctx:
+            M.render(msgs)
+        self.assertIn("function", str(ctx.exception))
+
+    def test_response_format_refusals(self):
+        # (review nit N3: json_schema_of is the only place a bad response_format is refused - the template takes none)
+        with self.assertRaises(M.Mistral5TemplateError) as ctx:
+            M.json_schema_of({"type": "xml"})
+        self.assertIn("must be one of text, json_object or json_schema", str(ctx.exception))
+        for bad in ({"type": "json_schema"}, {"type": "json_schema", "json_schema": {"name": "x"}},
+                    {"type": "json_schema", "json_schema": "s"}):
+            with self.assertRaises(M.Mistral5TemplateError) as ctx:
+                M.json_schema_of(bad)
+            self.assertIn("must define the schema", str(ctx.exception))
+        self.assertIsNone(M.json_schema_of({"type": "text"}))
+        self.assertIsNone(M.json_schema_of(None))
+
     def test_tool_without_function(self):
         # (review nit N2: the template reads tool.function - a tool without one is the caller's error, and the
         #  two sides fail differently: the jinja through an UndefinedError when it tojsons the undefined name,
