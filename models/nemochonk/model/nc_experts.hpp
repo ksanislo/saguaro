@@ -45,6 +45,9 @@ public:
         const uint8_t* map_up = nullptr;     // the mapped tensors (the file tier's source when no fd)
         const uint8_t* map_down = nullptr;
         bool cache = true;   // false: never in VRAM (the card has no rows for the type) - the lane only
+        // expert parallel within a P2P pair (DS4_EP's pairing): half the layer's experts (alternate by heat) live on
+        // this card instead of `dev`; only when every expert fits in VRAM (build() drops it otherwise)
+        int far_dev = -1;
     };
 
     NcExperts();
@@ -61,6 +64,14 @@ public:
     const uint8_t* const* up_tab(int li) const;
     const uint8_t* const* down_tab(int li) const;
     bool in_vram(int li, int e) const { return slot_of_[(size_t) li][(size_t) e] >= 0; }
+    // expert parallel (Layer::far_dev kept by build()): the far card's tables (null where the expert is the owner's)
+    bool ep(int li) const { return L_[(size_t) li].far_dev >= 0; }
+    const uint8_t* const* far_up_tab(int li) const;
+    const uint8_t* const* far_down_tab(int li) const;
+    int dev_of(int li, int e) const {
+        return !far_.empty() && !far_[(size_t) li].empty() && far_[(size_t) li][(size_t) e] ? L_[(size_t) li].far_dev
+                                                                                             : L_[(size_t) li].dev;
+    }
     bool layer_resident(int li) const {   // every expert of the layer in VRAM (a decode step's picks stay on the card)
         for (int s : slot_of_[(size_t) li])
             if (s < 0) return false;
@@ -105,6 +116,8 @@ private:
     std::vector<std::unique_ptr<Pool>> pools_;
     std::vector<std::vector<const uint8_t*>> tab_h_;          // host mirrors of the tables (up | down)
     std::vector<dev::Buf> tab_d_;                             // the tables on the cards
+    std::vector<dev::Buf> tab_fd_;                            // expert parallel: the far card's tables
+    std::vector<std::vector<char>> far_;                      // (layer, expert) -> lives on the far card
     std::vector<int> dirty_;
     std::unique_ptr<Gw> gw_;
     ResidencyOpts o_;

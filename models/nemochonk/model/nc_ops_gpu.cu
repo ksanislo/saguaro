@@ -128,7 +128,9 @@ void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
             matmul(m, x, outs[i].y, rows);
             continue;
         }
-        dev::Buf t((size_t) rows * (size_t) m.out * 4);
+        static dev::Buf tb[16];   // a grow-only staging a card (the calls on one card are ordered)
+        dev::Buf& t = tb[std::max(0, std::min(15, dev::current_device()))];
+        if (t.size() < (size_t) rows * (size_t) m.out * 4) t = dev::Buf((size_t) rows * (size_t) m.out * 4);
         matmul(m, x, t.as<float>(), rows);
         dev::copy2d(outs[i].y, (size_t) outs[i].ldy * 4, t.get(), (size_t) m.out * 4, (size_t) m.out * 4, (size_t) rows);
     }
@@ -327,6 +329,89 @@ void moe_put_slots(MoeLayer& L, size_t T, const float* slots_h) {
 
 void moe_experts(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab) {
     moe::moe_gpu_experts(L.B, L.L, T, nullptr, up_tab, down_tab);
+}
+
+namespace {
+// the owner's slots take the far card's rows where the owner's table has no expert
+__global__ void ep_merge_kernel(float* slots, const float* far_slots, const int32_t* ids,
+                                const uint8_t* const* up_tab, int64_t items, int lat) {
+    const int64_t i = blockIdx.x;
+    if (i >= items || up_tab[ids[i]]) return;
+    for (int c = threadIdx.x; c < lat; c += blockDim.x) slots[i * lat + c] = far_slots[i * lat + c];
+}
+struct EpFar {   // a far card's work buffers (shared by every EP layer it helps: its stream orders them)
+    moe::Buffers B;
+    size_t ids = 0, latent = 0, slots = 0, a = 0, ne = 0;
+    dev::Buf stage;   // on the owner: the far rows back
+    void* ev_a = nullptr;
+    void* ev_b = nullptr;
+};
+EpFar& ep_far(int own, int far, const moe::Plan& P) {
+    static EpFar f[16][16];
+    if (own < 0 || own >= 16 || far < 0 || far >= 16) throw std::runtime_error("nemochonk model: EP card past 16");
+    EpFar& F = f[own][far];
+    auto grow = [](float*& p, size_t& have, size_t want) {
+        if (have >= want) return;
+        if (p) cudaFree(p);
+        if (cudaMalloc(reinterpret_cast<void**>(&p), want) != cudaSuccess)
+            throw std::runtime_error("nemochonk model: EP buffers");
+        have = want;
+    };
+    auto growi = [](int32_t*& p, size_t want) {
+        if (p) cudaFree(p);
+        if (cudaMalloc(reinterpret_cast<void**>(&p), want) != cudaSuccess)
+            throw std::runtime_error("nemochonk model: EP buffers");
+    };
+    {
+        dev::OnDevice on(far);
+        if (F.ids < P.ids || F.ne < P.offsets) {
+            const size_t ni = std::max(F.ids, P.ids), nn = std::max(F.ne, P.offsets);
+            growi(F.B.ids, ni);
+            growi(F.B.items_t, ni);
+            growi(F.B.items_j, ni);
+            growi(F.B.counts, nn);
+            growi(F.B.offsets, nn);
+            F.ids = ni, F.ne = nn;
+        }
+        grow(F.B.latent, F.latent, P.latent);
+        grow(F.B.a, F.a, P.a);
+        size_t sl = F.slots;
+        grow(F.B.slots, sl, P.slots);
+        F.slots = sl;
+        if (!F.ev_b) F.ev_b = dev::event_new(far);
+    }
+    dev::OnDevice on(own);
+    if (F.stage.size() < P.slots) F.stage = dev::Buf(P.slots);
+    if (!F.ev_a) F.ev_a = dev::event_new(own);
+    return F;
+}
+}  // namespace
+
+void moe_experts_ep(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab, int own_dev,
+                    int far_dev, const uint8_t* const* far_up, const uint8_t* const* far_down) {
+    const size_t k = L.L.p.top_k, lat = L.L.p.latent, items = T * k;
+    EpFar& F = ep_far(own_dev, far_dev, L.P);
+    dev::event_record(F.ev_a);
+    {
+        dev::OnDevice on(far_dev);
+        dev::stream_wait_event(F.ev_a);
+        dev::peer_async(F.B.ids, far_dev, L.B.ids, own_dev, items * 4);
+        dev::peer_async(F.B.latent, far_dev, L.B.latent, own_dev, T * lat * 4);
+        if (items > 64) {   // the tiled form's work list (moe_gpu_front's; the decode GEMVs read ids)
+            dev::peer_async(F.B.items_t, far_dev, L.B.items_t, own_dev, items * 4);
+            dev::peer_async(F.B.items_j, far_dev, L.B.items_j, own_dev, items * 4);
+            dev::peer_async(F.B.counts, far_dev, L.B.counts, own_dev, L.P.counts);
+            dev::peer_async(F.B.offsets, far_dev, L.B.offsets, own_dev, L.P.offsets);
+        }
+        moe::moe_gpu_experts(F.B, L.L, T, nullptr, far_up, far_down);
+        dev::peer_async(F.stage.get(), own_dev, F.B.slots, far_dev, items * lat * 4);
+        dev::event_record(F.ev_b);
+    }
+    moe::moe_gpu_experts(L.B, L.L, T, nullptr, up_tab, down_tab);
+    dev::stream_wait_event(F.ev_b);
+    ep_merge_kernel<<<(unsigned) items, 128>>>(L.B.slots, F.stage.as<const float>(), L.B.ids, up_tab, (int64_t) items,
+                                               (int) lat);
+    ck("moe_experts_ep");
 }
 
 void moe_back(MoeLayer& L, const float* x, size_t T, float* y) {

@@ -587,6 +587,11 @@ sm::Status NcModel::bind(const BindInput& in) {
                 el.map_up = Lm.up;
                 el.map_down = Lm.down;
                 el.cache = card_ok;
+                {
+                    const int fsm = far_stage(up_stage);
+                    const char* ep = std::getenv("NEMOCHONK_EP");
+                    if (fsm >= 0 && !(ep && ep[0] == '0')) el.far_dev = place_.stages[(size_t) fsm].dev;
+                }
                 B.expert_li = experts_->add_layer(el);
             }
         }
@@ -1295,8 +1300,17 @@ void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) 
     const Weights::Blk& B = w_->blk[(size_t) blk];
     if (j.lane.joinable()) j.lane.join();
     if (j.err) std::rethrow_exception(j.err);
+    const int li = B.expert_li;
+    auto experts = [&] {
+        if (experts_->ep(li))
+            ops::moe_experts_ep(*B.moe, (size_t) T, experts_->up_tab(li), experts_->down_tab(li),
+                                experts_->layer(li).dev, experts_->layer(li).far_dev, experts_->far_up_tab(li),
+                                experts_->far_down_tab(li));
+        else
+            ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(li), experts_->down_tab(li));
+    };
     if (j.on_card) {
-        ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(B.expert_li), experts_->down_tab(B.expert_li));
+        experts();
         ops::moe_back(*B.moe, fin, (size_t) T, y);
         return;
     }
@@ -1308,7 +1322,7 @@ void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) 
     }
     if (j.any_lane) ops::moe_put_slots(*B.moe, (size_t) T, j.slots.data());
     if (experts_->layer(B.expert_li).cache)   // a lane-only layer (no card rows for its type) has none here
-        ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(B.expert_li), experts_->down_tab(B.expert_li));
+        experts();
     ops::moe_back(*B.moe, fin, (size_t) T, y);
 }
 

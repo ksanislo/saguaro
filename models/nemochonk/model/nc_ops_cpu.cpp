@@ -76,7 +76,9 @@ void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
             matmul(m, x, outs[i].y, rows);
             continue;
         }
-        dev::Buf t((size_t) rows * (size_t) m.out * 4);
+        static dev::Buf tb[16];   // a grow-only staging a card (the calls on one card are ordered)
+        dev::Buf& t = tb[std::max(0, std::min(15, dev::current_device()))];
+        if (t.size() < (size_t) rows * (size_t) m.out * 4) t = dev::Buf((size_t) rows * (size_t) m.out * 4);
         matmul(m, x, t.as<float>(), rows);
         dev::copy2d(outs[i].y, (size_t) outs[i].ldy * 4, t.get(), (size_t) m.out * 4, (size_t) m.out * 4, (size_t) rows);
     }
@@ -220,6 +222,11 @@ void moe_experts(MoeLayer& M, size_t T, const uint8_t* const* up_tab, const uint
                 moe::expert_down(L.t_down, dn_e, fexp, lat, a.data(), M.slots.data() + (t * k + j) * lat);
             }
     }
+}
+
+void moe_experts_ep(MoeLayer&, size_t, const uint8_t* const*, const uint8_t* const*, int, int, const uint8_t* const*,
+                    const uint8_t* const*) {
+    throw std::runtime_error("nemochonk model: expert parallel is a card build's");
 }
 
 void moe_back(MoeLayer& M, const float* x, size_t T, float* y) {

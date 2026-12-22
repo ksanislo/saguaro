@@ -85,6 +85,11 @@ NcExperts::Pool& NcExperts::pool(int dev) {
     throw std::runtime_error("nemochonk experts: no cache on card " + std::to_string(dev));
 }
 
+const uint8_t* const* NcExperts::far_up_tab(int li) const { return tab_fd_[(size_t) li].as<const uint8_t* const>(); }
+const uint8_t* const* NcExperts::far_down_tab(int li) const {
+    return tab_fd_[(size_t) li].as<const uint8_t* const>() + L_[(size_t) li].n;
+}
+
 const uint8_t* const* NcExperts::up_tab(int li) const { return tab_d_[(size_t) li].as<const uint8_t* const>(); }
 const uint8_t* const* NcExperts::down_tab(int li) const {
     return tab_d_[(size_t) li].as<const uint8_t* const>() + L_[(size_t) li].n;
@@ -94,28 +99,37 @@ void NcExperts::publish(int li) {
     const Layer& L = L_[(size_t) li];
     std::vector<const uint8_t*>& h = tab_h_[(size_t) li];
     h.assign(2 * L.n, nullptr);
+    std::vector<const uint8_t*> hf(L.far_dev >= 0 ? 2 * L.n : 0, nullptr);
     if (!slot_of_[(size_t) li].empty()) {
-        Pool& P = pool(L.dev);
         for (size_t e = 0; e < L.n; ++e) {
             const int s = slot_of_[(size_t) li][e];
             if (s < 0) continue;
-            h[e] = reinterpret_cast<const uint8_t*>(P.at(s));
-            h[L.n + e] = h[e] + L.up_e;
+            const int d = dev_of(li, (int) e);
+            std::vector<const uint8_t*>& t = d == L.dev ? h : hf;
+            t[e] = reinterpret_cast<const uint8_t*>(pool(d).at(s));
+            t[L.n + e] = t[e] + L.up_e;
         }
     }
-    dev::OnDevice on(L.dev);
-    if (tab_d_[(size_t) li].size() < h.size() * sizeof(void*)) tab_d_[(size_t) li] = dev::Buf(h.size() * sizeof(void*));
-    dev::h2d(tab_d_[(size_t) li].get(), h.data(), h.size() * sizeof(void*));
+    {
+        dev::OnDevice on(L.dev);
+        if (tab_d_[(size_t) li].size() < h.size() * sizeof(void*)) tab_d_[(size_t) li] = dev::Buf(h.size() * sizeof(void*));
+        dev::h2d(tab_d_[(size_t) li].get(), h.data(), h.size() * sizeof(void*));
+    }
+    if (L.far_dev >= 0) {
+        dev::OnDevice on(L.far_dev);
+        if (tab_fd_[(size_t) li].size() < hf.size() * sizeof(void*)) tab_fd_[(size_t) li] = dev::Buf(hf.size() * sizeof(void*));
+        dev::h2d(tab_fd_[(size_t) li].get(), hf.data(), hf.size() * sizeof(void*));
+    }
     dirty_[(size_t) li] = 0;
 }
 
 void NcExperts::put(int li, int e, int s) {
     const Layer& L = L_[(size_t) li];
-    Pool& P = pool(L.dev);
+    Pool& P = pool(dev_of(li, e));
     const auto& r = ram_[(size_t) li][(size_t) e];
     const uint8_t* up = r.empty() ? L.map_up + (size_t) e * L.up_e : r.data();
     const uint8_t* dn = r.empty() ? L.map_down + (size_t) e * L.down_e : r.data() + L.up_e;
-    dev::OnDevice on(L.dev);
+    dev::OnDevice on(P.dev);
     dev::h2d(P.at(s), up, L.up_e);
     dev::h2d(P.at(s) + L.up_e, dn, L.down_e);
     P.owner[(size_t) s] = {li, e};
@@ -126,7 +140,7 @@ void NcExperts::put(int li, int e, int s) {
 void NcExperts::evict(int li, int e) {
     const int s = slot_of_[(size_t) li][(size_t) e];
     if (s < 0) return;
-    Pool& P = pool(L_[(size_t) li].dev);
+    Pool& P = pool(dev_of(li, e));
     P.owner[(size_t) s] = {-1, -1};
     P.free.push_back(s);
     slot_of_[(size_t) li][(size_t) e] = -1;
@@ -144,6 +158,8 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
     tab_h_.assign(nl, {});
     tab_d_.clear();
     tab_d_.resize(nl);
+    tab_fd_.clear();
+    tab_fd_.resize(nl);
     dirty_.assign(nl, 1);
     for (size_t li = 0; li < nl; ++li) {
         slot_of_[li].assign(L_[li].n, -1);
@@ -151,21 +167,53 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
         use_[li].assign(L_[li].n, 0.0);
     }
     if (!o.profile.empty()) load_profile(o.profile);
+    // expert parallel: each EP layer's experts by heat rank, the odd ranks to the far card
+    auto assign_far = [&] {
+        far_.assign(nl, {});
+        for (size_t li = 0; li < nl; ++li) {
+            if (L_[li].far_dev < 0 || !L_[li].cache) {
+                L_[li].far_dev = -1;
+                continue;
+            }
+            std::vector<int> rk(L_[li].n);
+            for (size_t e = 0; e < rk.size(); ++e) rk[e] = (int) e;
+            std::stable_sort(rk.begin(), rk.end(), [&](int a, int b) { return use_[li][(size_t) a] > use_[li][(size_t) b]; });
+            far_[li].assign(L_[li].n, 0);
+            for (size_t r = 1; r < rk.size(); r += 2) far_[li][(size_t) rk[r]] = 1;
+        }
+    };
+    assign_far();
+    auto dev_total = [&](int d, size_t* slot_bytes) {
+        int64_t total = 0;
+        for (size_t li = 0; li < nl; ++li) {
+            const Layer& L = L_[li];
+            if (!L.cache || (L.dev != d && L.far_dev != d)) continue;
+            int64_t c = 0;
+            for (size_t e = 0; e < L.n; ++e) c += dev_of((int) li, (int) e) == d;
+            if (c && slot_bytes) *slot_bytes = std::max(*slot_bytes, L.up_e + L.down_e);
+            total += c;
+        }
+        return total;
+    };
     // the cards' pools
     pools_.clear();
     std::vector<int> devs;
     for (const Layer& L : L_)
-        if (std::find(devs.begin(), devs.end(), L.dev) == devs.end()) devs.push_back(L.dev);
+        for (int d : {L.dev, L.far_dev})
+            if (d >= 0 && std::find(devs.begin(), devs.end(), d) == devs.end()) devs.push_back(d);
+    {   // EP only with every expert in VRAM (a miss's lane would not reach the far card's experts)
+        bool fits = true;
+        for (int d : devs) fits &= o.vram_experts < 0 || o.vram_experts >= dev_total(d, nullptr);
+        if (!fits) {
+            for (Layer& L : L_) L.far_dev = -1;
+            assign_far();
+        }
+    }
     all_resident_ = true;
     for (int d : devs) {
         auto P = std::make_unique<Pool>();
         P->dev = d;
-        int64_t total = 0;
-        for (const Layer& L : L_)
-            if (L.dev == d && L.cache) {
-                P->slot_bytes = std::max(P->slot_bytes, L.up_e + L.down_e);
-                total += (int64_t) L.n;
-            }
+        const int64_t total = dev_total(d, &P->slot_bytes);
         P->slot_bytes = (P->slot_bytes + 255) & ~(size_t) 255;
         const int64_t cap = o.vram_experts < 0 ? total : std::min<int64_t>(o.vram_experts, total);
         if (cap < total) all_resident_ = false;
@@ -196,8 +244,9 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
     for (auto& P : pools_) {
         std::vector<C> v;
         for (size_t li = 0; li < nl; ++li)
-            if (L_[li].dev == P->dev && L_[li].cache)
-                for (size_t e = 0; e < L_[li].n; ++e) v.push_back({use_[li][e], (int) e, (int) li});
+            if (L_[li].cache)
+                for (size_t e = 0; e < L_[li].n; ++e)
+                    if (dev_of((int) li, (int) e) == P->dev) v.push_back({use_[li][e], (int) e, (int) li});
         order(v);
         for (const C& c : v) {
             if (P->free.empty()) break;
@@ -269,7 +318,7 @@ int NcExperts::refill() {
         };
         std::vector<C> miss, res;
         for (size_t li = 0; li < L_.size(); ++li) {
-            if (L_[li].dev != P->dev || !L_[li].cache) continue;
+            if (L_[li].dev != P->dev || !L_[li].cache || L_[li].far_dev >= 0) continue;   // EP layers: all resident
             for (size_t e = 0; e < L_[li].n; ++e) {
                 const double h = use_[li][e];
                 if (slot_of_[li][e] >= 0) res.push_back({h, (int) li, (int) e});
@@ -383,8 +432,7 @@ size_t NcExperts::give_ram(size_t want) {
 int64_t NcExperts::resident(int dev) const {
     int64_t n = 0;
     for (size_t li = 0; li < L_.size(); ++li)
-        if (L_[li].dev == dev)
-            for (int s : slot_of_[li]) n += s >= 0;
+        for (size_t e = 0; e < L_[li].n; ++e) n += slot_of_[li][e] >= 0 && dev_of((int) li, (int) e) == dev;
     return n;
 }
 

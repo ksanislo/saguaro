@@ -105,6 +105,13 @@ void moe_put_slots(MoeLayer& L, size_t T, const float* slots_h);
 void moe_experts(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab);
 void moe_back(MoeLayer& L, const float* x, size_t T, float* y);
 const moe::Layer& moe_layer(const MoeLayer& L);
+// expert parallel within a P2P pair (DS4_EP's split, src/ds4/ds4_model.cu ep_*: the partner computes its share of
+// the picks on its own card and the owner takes the result): after moe_front on the owner (the current card), the
+// picks and the latent go to `far_dev` over P2P, the far card runs the experts its tables hold into its own slot
+// buffer, the rows come back, and the owner's slots take them where its own table has none.  Every expert is in
+// one of the two tables (the residency keeps EP layers fully resident).  Event-ordered, no host wait.
+void moe_experts_ep(MoeLayer& L, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab, int own_dev,
+                    int far_dev, const uint8_t* const* far_up, const uint8_t* const* far_down);
 // the backend's card computes these expert types (the CPU build: all; a card build: not F32 / BF16)
 bool moe_experts_on_card_ok(uint32_t t_up, uint32_t t_down);
 
