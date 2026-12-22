@@ -125,8 +125,15 @@ place() {   # the count of experts the engine said it keeps in VRAM ("3072", "12
     sed -ne 's/.*resident: every expert in VRAM (\([0-9]*\) copied.*/\1/p; s/.*offload: \([0-9]*\) of [0-9]* experts in VRAM.*/\1/p' "$1" | tail -1
 }
 
-declare -A PLACEMENT KVGI GROWRES GROWABLE TIERGAVE SWITCHRES PARKED
+# bash 3.2 - the Mac's /bin/bash - has no associative arrays (declare -A): the per-context figures live in
+# plain scalars.  The loop's last context's end in the plain ones (the side-by-side's BIG); the first context's
+# (SMALL) are captured here, and the grow block's three reset each round, so a context whose grow block did not
+# run reads the side-by-side's defaults from them (GROWRES / SWITCHRES "-", PARKED "no" - the unset keys' values).
+FIRST_CTX=$(echo "$CONTEXTS" | cut -d" " -f1)
+PLACEMENT=- KVGI=- PLACEMENT_S=- KVGI_S=-
+GROWABLE=no TIERGAVE=no GROWRES=- SWITCHRES=- PARKED=no
 for CTX in $CONTEXTS; do
+    GROWRES=- SWITCHRES=- PARKED=no
     wait_free_port
     SESS=$OUT/sessions-$CTX; LOG=$OUT/engine-$CTX.log; SRV=$OUT/server-$CTX.log; CFG=$OUT/config-$CTX.json
     mkdir -p "$SESS"
@@ -176,11 +183,12 @@ import json, sys
 d = json.load(sys.stdin)
 print(f"context: {d.get('context')}")
 PYEOF
-    PLACEMENT[$CTX]=$(place "$LOG")
-    [ -n "${PLACEMENT[$CTX]}" ] || PLACEMENT[$CTX]=-
-    KVGI[$CTX]=$(sed -ne 's/.*kv cache: .*(\([0-9.]*\) GiB VRAM.*/\1/p' "$LOG" | tail -1)
-    [ -n "${KVGI[$CTX]}" ] || KVGI[$CTX]=-
-    grep -q "commits the chunks it writes and runs to the ceiling" "$LOG" 2>/dev/null && GROWABLE[$CTX]=yes || GROWABLE[$CTX]=no
+    PLACEMENT=$(place "$LOG")
+    [ -n "$PLACEMENT" ] || PLACEMENT=-
+    KVGI=$(sed -ne 's/.*kv cache: .*(\([0-9.]*\) GiB VRAM.*/\1/p' "$LOG" | tail -1)
+    [ -n "$KVGI" ] || KVGI=-
+    grep -q "commits the chunks it writes and runs to the ceiling" "$LOG" 2>/dev/null && GROWABLE=yes || GROWABLE=no
+    if [ "$CTX" = "$FIRST_CTX" ]; then PLACEMENT_S=$PLACEMENT; KVGI_S=$KVGI; fi
 
     say "--max-context $CTX: a $READ-token read (inside the committed start step)"
     read_prompt "$OUT/read-$CTX.json" "$READ" 16
@@ -188,8 +196,8 @@ PYEOF
     if [ "$GROW" -gt 0 ] 2>/dev/null && [ "$GROW" -lt "$CTX" ]; then
         say "--max-context $CTX: a $GROW-token read (past the 32768 start step - the K / V must grow into its chunks)"
         read_prompt "$OUT/grow-$CTX.json" "$GROW" 16
-        GROWRES[$CTX]=$(ask "$OUT/grow-$CTX.json")
-        echo "${GROWRES[$CTX]}"
+        GROWRES=$(ask "$OUT/grow-$CTX.json")
+        echo "$GROWRES"
         say "--max-context $CTX: a conversation switch (the grown one must be set aside, not crash the engine)"
         "$PY" - "$OUT/switch-$CTX.json" <<'PYEOF'   # (the round-5 review's item (a): a prompt sharing no token
 import json, sys                                      #  with the reference conversation - the park fires here,
@@ -197,11 +205,11 @@ json.dump({"model": "m", "temperature": 0, "max_tokens": 4,   #  and its rows le
            "messages": [{"role": "user", "content": "Reply with the single word: ok"}]},
           open(sys.argv[1], "w", encoding="utf-8"), ensure_ascii=False)
 PYEOF
-        SWITCHRES[$CTX]=$(ask "$OUT/switch-$CTX.json")
-        echo "${SWITCHRES[$CTX]}"
-        grep -q "set aside" "$LOG" 2>/dev/null && PARKED[$CTX]=yes || PARKED[$CTX]=no
+        SWITCHRES=$(ask "$OUT/switch-$CTX.json")
+        echo "$SWITCHRES"
+        grep -q "set aside" "$LOG" 2>/dev/null && PARKED=yes || PARKED=no
     fi
-    if [ "$CTX" != "$(echo "$CONTEXTS" | cut -d" " -f1)" ]; then
+    if [ "$CTX" != "$FIRST_CTX" ]; then
         say "--max-context $CTX: asking past the committed context (what the first stretch beyond the commit answers with)"
         COMMIT=$(sed -ne 's/.*laid out for the first \([0-9]*\) positions.*/\1/p' "$LOG" | tail -1)
         if [ -n "$COMMIT" ]; then
@@ -214,7 +222,7 @@ PYEOF
     say "--max-context $CTX: the give-back and the expert tier's give-way (a4 / b4, from the engine log)"
     GB=$(grep -E "kv: gave back|expert tier gave way" "$LOG" 2>/dev/null | tail -3 || true)
     if [ -n "$GB" ]; then printf '%s\n' "$GB"; else echo "  (none: nothing was given back and the tier did not give way on this context)"; fi
-    grep -qE "expert tier gave way" "$LOG" 2>/dev/null && TIERGAVE[$CTX]=yes || TIERGAVE[$CTX]=no
+    grep -qE "expert tier gave way" "$LOG" 2>/dev/null && TIERGAVE=yes || TIERGAVE=no
     say "--max-context $CTX: stopping the test copy"
     kill "$SRV_PID" 2>/dev/null || true   # (the merge review's nit: under set -eu a copy that died early must
     for p in $(port_pids); do kill "$p" 2>/dev/null || true; done   # not take the script down with it at the stop)
@@ -223,10 +231,10 @@ done
 
 say "the two contexts side by side"
 SMALL=$(echo "$CONTEXTS" | cut -d" " -f1); BIG=$(echo "$CONTEXTS" | tr " " "\n" | tail -1)
-S=${PLACEMENT[$SMALL]:--}; B=${PLACEMENT[$BIG]:--}
-KS=${KVGI[$SMALL]:--}; KB=${KVGI[$BIG]:--}
-GR=${GROWRES[$BIG]:--}; GROWS=${GROWABLE[$BIG]:-no}; TG=${TIERGAVE[$BIG]:-no}
-SW=${SWITCHRES[$BIG]:--}; PK=${PARKED[$BIG]:-no}
+S=$PLACEMENT_S; B=${PLACEMENT:--}
+KS=$KVGI_S; KB=${KVGI:--}
+GR=${GROWRES:--}; GROWS=${GROWABLE:-no}; TG=${TIERGAVE:-no}
+SW=${SWITCHRES:--}; PK=${PARKED:-no}
 echo "  experts in VRAM: $SMALL -> $S, $BIG -> $B"
 echo "  K / V laid out:  $SMALL -> $KS GiB, $BIG -> $KB GiB (the ceiling must cost ~0 until used)"
 echo "  the $BIG growth read of $GROW tokens: $GR (the $BIG start advertises growth: $GROWS)"

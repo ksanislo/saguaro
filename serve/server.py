@@ -11474,10 +11474,19 @@ class LoadState:
                                             "created": int(self.t0), "status": {"value": "loading"}}]}
 
 
+def notes_dir() -> Path:
+    """Where the server's notes go (the last-good and switch notes, models.py's names): the repo's own root -
+    saguaro.py's folder, where the configs live - by default, the path as ever.  SAGUARO_NOTES_DIR moves them
+    (the tests: a module running beside a start test then cannot change what it sees, the same pattern as
+    tools/card_hold.py's SAGUARO_HOLD_DIR); production never sets it."""
+    d = os.environ.get("SAGUARO_NOTES_DIR")
+    return Path(d) if d else ROOT
+
+
 def last_good_note_path() -> Path:
     """Where "the config that loaded successfully last" is noted: the server's state folder, the one holding
     models.py's SWITCH_FILE note (saguaro.py's folder, where the maya-*.json configs live)."""
-    return ROOT / models.LAST_GOOD
+    return notes_dir() / models.LAST_GOOD
 
 
 def read_last_good() -> dict | None:
@@ -11552,8 +11561,9 @@ def start_last_good(state: LoadState) -> dict:
     if not os.environ.get("SAGUARO_RESTART_ON_UPDATE"):
         raise ValueError("this server was not started by saguaro.sh or START-SAGUARO.bat, so it cannot start "
                          f"again by itself: start the one that worked: python saguaro.py --config {lg['path']}")
-    (ROOT / models.SWITCH_FILE).write_text(json.dumps({"config": lg["path"], "port": state.port,
-                                                       "why": "switch", "time": time.time()}), encoding="utf-8")
+    (notes_dir() / models.SWITCH_FILE).write_text(json.dumps({"config": lg["path"], "port": state.port,
+                                                              "why": "switch", "time": time.time()}),
+                                                 encoding="utf-8")
     print(f"[saguaro] starting again with {lg['config']} (the last config that worked) ...", flush=True)
     threading.Thread(target=_restart_after_answer, daemon=True).start()
     return lg
@@ -11575,8 +11585,9 @@ def start_again(state: LoadState) -> dict:
     if not os.environ.get("SAGUARO_RESTART_ON_UPDATE"):
         raise ValueError("this server was not started by saguaro.sh or START-SAGUARO.bat, so it cannot start "
                          f"again by itself: start it again: python saguaro.py --config {p}")
-    (ROOT / models.SWITCH_FILE).write_text(json.dumps({"config": str(p), "port": state.port,
-                                                       "why": "load again", "time": time.time()}), encoding="utf-8")
+    (notes_dir() / models.SWITCH_FILE).write_text(json.dumps({"config": str(p), "port": state.port,
+                                                              "why": "load again", "time": time.time()}),
+                                                 encoding="utf-8")
     print(f"[saguaro] starting again with {p.name} (load again after the crash) ...", flush=True)
     threading.Thread(target=_restart_after_answer, daemon=True).start()
     return {"config": p.name, "path": str(p)}

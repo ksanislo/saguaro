@@ -37,6 +37,8 @@ ANY_NAME = re.compile(rf"[\"']({NAME})[\"']")
 TEST_ONLY = {
     "SAGUARO_MOCK_RELOAD_S": "mock engine only: the fake reload's wait in serve/test_*.py's mock runs",
     "SAGUARO_MOCK_TOK_S": "mock engine only: the fake engine's token rate in serve/test_*.py's mock runs",
+    "SAGUARO_NOTES_DIR": "test only: serve/test_starting.py's RealStart child points the last-good / switch "
+                         "notes at its temp folder (the SAGUARO_HOLD_DIR pattern, tools/card_hold.py)",
 }
 
 # the engines' checked list: user-facing engine settings the C++ code reads and docs/SETTINGS.md carries,

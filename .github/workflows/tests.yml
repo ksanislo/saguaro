@@ -153,9 +153,9 @@ jobs:
       - name: Build the CPU test programs
         run: |
           cmake --build "$RUNNER_TEMP/build"
-          # the ten EXCLUDE_FROM_ALL test programs are not in `all`; built by name (the block's own comment:
+          # the eleven EXCLUDE_FROM_ALL test programs are not in `all`; built by name (the block's own comment:
           # "a build without the suite builds it by name")
-          cmake --build "$RUNNER_TEMP/build" --target ds4_engram_reader_test ds4_multi_attn_plan_test ds4_prompt_mem_test ds4_cpu_prepare_rows_test ds4_cpu_prepare_stub_test hipblaslt_table_list_test env_report_test env_switch_test idle_gate_test granule_arena_test
+          cmake --build "$RUNNER_TEMP/build" --target ds4_engram_reader_test ds4_multi_attn_plan_test ds4_prompt_mem_test ds4_cpu_prepare_rows_test ds4_cpu_prepare_stub_test hipblaslt_table_list_test env_report_test env_switch_test idle_gate_test glm_live_pf_test granule_arena_test
       - name: PERF-9 step overhead budget (Release-only seat, CPU only)
         # the hot-path budget's micro-benchmark (tests/perf/step_overhead.cpp; SPEC PERF-9,
         # ref/ARCH-saguaro.md 2.4): its CMake seat exists only for Release builds, and this job

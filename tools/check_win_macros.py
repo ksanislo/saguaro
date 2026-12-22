@@ -46,6 +46,21 @@ prose may still say "far" or "small" (the preprocessor does not replace a macro 
    3b. A file's own `#define NOMINMAX` sits inside `#ifndef NOMINMAX` ... `#endif`: the projects pass -DNOMINMAX on
    WIN32, and an unguarded define meets it as a redefinition (C4005 / -Wmacro-redefined - an error under /WX).
 
+N2 (win-far-small-14's review): rule 2's "windows.h is in reach" reads the two headers that pull windows.h in
+themselves too - <winsock2.h> and <ole2.h> - and the offender is any QUALIFIED `::min(` / `::max(`, the
+`std::numeric_limits<T>::max()` form included (the SDK's function-like max(a,b) macro expands the `max` token
+wherever it is followed by `(`, qualified or not: `numeric_limits<int>::max()` broke the same way `std::max(`
+does; `(std::max)(a,b)` and `std::max<T>(a,b)` still survive, as before).
+
+N4 (the same review): the rules read code the Windows build compiles only.  Lines it never compiles are blanked
+before the scan (line numbers kept): `#undef X` lines (the word after one is the macro's removal, not its use),
+the dead branch of `#if 0`, the non-Windows branch of `#ifndef _WIN32` / `#if !defined(_WIN32)`, the Metal-only
+branch of `#ifdef SAGUARO_GPU_METAL` / `#if defined(SAGUARO_GPU_METAL)` (the Windows build never defines that
+one), and anything inside those - an `#else` / `#elif` at the depth such a block opened re-enables the rest (its
+branch is the Windows build's).  Comments and literals are blanked first, so a `#if 0` inside one is no
+directive.  The Metal tree (engines/qfn/metal/) is never in the scan set (ROOTS below; a test pins it), and the
+`.mm` sources are not in EXTS: Mac-only files are not Windows code.
+
 No compiler, no GPU, no card time: it reads the sources.  Exit code 0 clean, 1 an offender.
 """
 from __future__ import annotations
@@ -61,7 +76,9 @@ WORDS = ("far", "near", "pascal", "cdecl", "FAR", "NEAR", "PASCAL", "CDECL", "CO
          "ERROR", "OPAQUE", "TRANSPARENT", "ABSOLUTE", "RELATIVE", "DIFFERENCE", "IGNORE",
          "DOMAIN", "SING", "OVERFLOW", "UNDERFLOW", "TLOSS", "PLOSS")
 
-# the source sets the Windows build compiles (windows.yml: saguaro-qfn + maya / maya-ds4 / maya-mm3 + vision-qfn)
+# the source sets the Windows build compiles (windows.yml: saguaro-qfn + maya / maya-ds4 / maya-mm3 + vision-qfn).
+# N4: the Metal tree (engines/qfn/metal/) is never in it - the Mac build's own sources, no Windows build reads
+# them (a test pins that) - and EXTS carries no `.mm`: the Mac-only files are not Windows code.
 ROOTS = ("engines/qfn/src", "engines/qfn/include", "engines/qfn/tools/vision", "src", "include", "runtime", "models")
 EXTS = {".h", ".hpp", ".cpp", ".cu", ".cuh", ".inc"}
 # rule 3: the CMake project each source set belongs to (its CMakeLists.txt) - the most specific one wins
@@ -70,15 +87,35 @@ PROJECTS = (("engines/qfn/tools/vision/CMakeLists.txt", ("engines/qfn/tools/visi
             ("CMakeLists.txt", ("src", "include", "runtime", "models")))
 GLOBAL_NOMINMAX_RE = re.compile(r"if\s*\(\s*WIN32\s*\)[^()]*?add_compile_definitions\s*\(\s*NOMINMAX\s*\)", re.S)
 WINDOWS_H_RE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*<windows\.h>", re.M | re.I)
+# N2: the two headers that pull windows.h in themselves (winsock2.h for the socket types, ole2.h for the COM
+# base - both include <windows.h> before any of their own declarations)
+WINDOWS_PULLERS_RE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*<(winsock2|ole2)\.h>", re.M | re.I)
 NOMINMAX_DEF_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+NOMINMAX\b", re.M)
 NOMINMAX_IFNDEF_RE = re.compile(r"^[ \t]*#[ \t]*ifndef[ \t]+NOMINMAX\b")
 
 WORD_RE = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(map(re.escape, WORDS)) + r")(?![A-Za-z0-9_])")
-# rule 2: `std::min(` / `std::max(` with the `(` right after the name, and no `(` before `std` (the
-# parenthesised (std::min)(...) form); `std::min<T>(` never matches - the name is not followed by `(`
-STD_MINMAX_RE = re.compile(r"(?<!\()std::(min|max)\s*\(")
+# rule 2 (N2): a QUALIFIED `::min(` / `::max(` - the `(` right after the name, and no `(` before the qualifier
+# (the parenthesised (std::min)(...) form); `std::min<T>(` never matches - the name is not followed by `(`.
+# The qualifier is kept for the message: `std::max(` reads as before, `numeric_limits<int>::max()` as `::max(`.
+# N2's scan is two-stage (a `((?:[A-Za-z_]\w*)?::)` qualifier group backtracks over every identifier run -
+# seconds on generate.cpp): a literal `::` first, then the name; the qualifier and the (std::min)(...) guard
+# are read off the match
+COLON_COLON_RE = re.compile(r"::")
+MINMAX_HEAD_RE = re.compile(r"(min|max)\s*\(")
 RAW_STRING_RE = re.compile(r'R"([^\\ ()\t]*)\(')
 NEXT_RE = re.compile(r'[/R"\']')
+# N4: the lines the Windows build never compiles - `#undef X` (the macro's removal), the dead branch of `#if 0`,
+# the non-Windows branch of `#ifndef _WIN32` / `#if !defined(_WIN32)`, the Metal-only branch of the
+# SAGUARO_GPU_METAL guards (the Windows build never defines it) - and anything inside those
+IF0_RE = re.compile(r"^[ \t]*#[ \t]*if[ \t]+0\b")
+NOT_WIN32_RE = re.compile(r"^[ \t]*#[ \t]*ifndef[ \t]+_WIN32\b|"
+                          r"^[ \t]*#[ \t]*if[ \t]+!defined[ \t]*\([ \t]*_WIN32[ \t]*\)[ \t]*$")
+METAL_RE = re.compile(r"^[ \t]*#[ \t]*ifdef[ \t]+SAGUARO_GPU_METAL\b|"
+                      r"^[ \t]*#[ \t]*if[ \t]+defined[ \t]*\([ \t]*SAGUARO_GPU_METAL[ \t]*\)[ \t]*$")
+IF_RE = re.compile(r"^[ \t]*#[ \t]*if[a-z]*\b")   # (#if, #ifdef, #ifndef - the stack tracks every one)
+ELSE_IF_RE = re.compile(r"^[ \t]*#[ \t]*el(?:se|if)\b")
+ENDIF_RE = re.compile(r"^[ \t]*#[ \t]*endif\b")
+UNDEF_RE = re.compile(r"^[ \t]*#[ \t]*undef\b")
 
 
 def code_spans(text: str):
@@ -141,31 +178,118 @@ def line_of(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
+# the gap blanker's table: every ASCII character but the newline becomes a space (C-speed, per gap).  Non-ASCII
+# stays: the walk below only ever reacts to an ASCII `#` at a line's start, and the word / min-max rules match
+# ASCII only - a non-ASCII character inside a comment or a literal can be neither a directive nor a match.
+_GAP_TABLE = str.maketrans({i: " " for i in range(128) if i != 10})
+
+
+def blank_gaps(text: str, spans) -> str:
+    """The text with everything outside `spans` (comments, string / character / raw-string literals) blanked to
+    spaces, newlines kept - the same length and line structure, so a position maps to the file's own line."""
+    out = []
+    prev = 0
+    for (s, e) in spans:
+        out.append(text[prev:s].translate(_GAP_TABLE))
+        out.append(text[s:e])
+        prev = e
+    out.append(text[prev:].translate(_GAP_TABLE))
+    return "".join(out)
+
+
+def blank_dead(text: str) -> str:
+    """The text with the lines the Windows build never compiles blanked (N4): `#undef` lines, the dead branch of
+    `#if 0`, the non-Windows branch of `#ifndef _WIN32` / `#if !defined(_WIN32)`, the Metal-only branch of
+    `#ifdef SAGUARO_GPU_METAL` / `#if defined(SAGUARO_GPU_METAL)`, and anything inside those.  An `#else` /
+    `#elif` at the depth such a block opened re-enables the rest (its branch is the live one for the Windows
+    build); nested conditionals are tracked, so each `#endif` closes its own.  Comments and literals are already
+    blanked by the caller, so a `#if 0` inside one is no directive.  A blanked line becomes spaces of its own
+    length, so the result keeps the input's length and every position maps to the same line."""
+    out = []
+    stack = []                       # one entry per open #if-family line: is its current branch dead?
+    for line in text.split("\n"):
+        dead = any(stack)
+        head = line.lstrip(" \t")
+        if head[:1] != "#":          # (the common case: no directive on this line)
+            out.append(" " * len(line) if dead else line)
+            continue
+        if UNDEF_RE.match(line):
+            out.append(" " * len(line))
+        elif IF_RE.match(line):
+            stack.append(bool(IF0_RE.match(line) or NOT_WIN32_RE.match(line) or METAL_RE.match(line)))
+            out.append(" " * len(line) if any(stack) else line)
+        elif ELSE_IF_RE.match(line):
+            if stack and stack[-1]:
+                stack[-1] = False    # (the else / elif branch: the one a #if 0 / non-Windows / Metal guard does
+                                     #  not take - live code for the Windows build; an unknown condition's branches
+                                     #  stay scanned, as before - no false negatives)
+            out.append(" " * len(line) if any(stack) else line)
+        elif ENDIF_RE.match(line):
+            if stack:
+                stack.pop()
+            out.append(" " * len(line) if any(stack) else line)
+        else:
+            out.append(" " * len(line) if dead else line)
+    return "\n".join(out)
+
+
+def qualified_minmax(code: str):
+    """The (position, qualifier, name) of every qualified `::min(` / `::max(` in `code` (N2): the `(` right after
+    the name (whitespace allowed), and no `(` before the qualifier - the parenthesised (std::min)(...) form's
+    guard, as before.  The qualifier is the identifier run ending at the `::` (empty for `numeric_limits<int>::max(`,
+    whose `::` follows a `>`).  Two-stage over one regex: a literal `::` first - the qualifier group of a single
+    regex backtracks over every identifier run and costs seconds on generate.cpp."""
+    out = []
+    for m in COLON_COLON_RE.finditer(code):
+        nm = MINMAX_HEAD_RE.match(code, m.end())
+        if not nm:
+            continue
+        q = m.start()
+        while q > 0 and (code[q - 1].isalnum() or code[q - 1] == "_"):
+            q -= 1
+        if q > 0 and code[q - 1] == "(":
+            continue
+        out.append((m.start(), code[q:m.start()], nm.group(1)))
+    return out
+
+
 def scan_file(path: Path, text: str, global_nominmax: bool = False):
     """The offenders of one source file: (line, what) list.  `global_nominmax`: its CMake project sets NOMINMAX for
-    every target on WIN32 (rule 3)."""
+    every target on WIN32 (rule 3).  Comments, literals and the lines the Windows build never compiles (N4) are
+    blanked first - same length, so the offenders' line numbers are the file's own."""
     offenders = []
-    win = WINDOWS_H_RE.search(text)
-    if win and not global_nominmax and not NOMINMAX_DEF_RE.search(text, 0, win.start()):
-        offenders.append((line_of(text, win.start()), "<windows.h> without NOMINMAX: its CMake project does not set it "
-                                                      "for every target, so this file must define it before the include"))
-    lines = text.split("\n")
-    for m in NOMINMAX_DEF_RE.finditer(text):                  # rule 3b: the define guarded
-        ln = line_of(text, m.start())
+    spans, _ = code_spans(text)
+    code = blank_dead(blank_gaps(text, spans))
+    win = WINDOWS_H_RE.search(code)
+    puller = None
+    if win is None:
+        puller = WINDOWS_PULLERS_RE.search(code)
+        win = puller
+    if win and not global_nominmax and not NOMINMAX_DEF_RE.search(code, 0, win.start()):
+        if puller:
+            offenders.append((line_of(text, win.start()),
+                              f"<{puller.group(1)}.h> pulls <windows.h> in, and this file has no NOMINMAX: its "
+                              f"CMake project does not set it for every target, so the file must define NOMINMAX "
+                              f"before the include"))
+        else:
+            offenders.append((line_of(text, win.start()), "<windows.h> without NOMINMAX: its CMake project does not "
+                                                          "set it for every target, so this file must define it "
+                                                          "before the include"))
+    lines = code.split("\n")
+    for m in NOMINMAX_DEF_RE.finditer(code):              # rule 3b: the define guarded
+        ln = line_of(code, m.start())
         prev = next((x for x in reversed(lines[:ln - 1]) if x.strip()), "")
         if not NOMINMAX_IFNDEF_RE.match(prev):
             offenders.append((ln, "`#define NOMINMAX` without `#ifndef NOMINMAX` around it: the build's -DNOMINMAX "
                                   "makes it a redefinition"))
-    spans, _ = code_spans(text)
-    for (s, e) in spans:
-        chunk = text[s:e]
-        for m in WORD_RE.finditer(chunk):
-            offenders.append((line_of(text, s + m.start()), f"`{m.group(1)}` as an identifier"))
-        # rule 2 only where windows.h is in reach and NOMINMAX is not set in this file
-        if win and not global_nominmax and "NOMINMAX" not in text:
-            for m in STD_MINMAX_RE.finditer(chunk):
-                offenders.append((line_of(text, s + m.start()),
-                                  f"bare `std::{m.group(1)}(` with <windows.h> and no NOMINMAX"))
+    for m in WORD_RE.finditer(code):                      # rule 1: the code spans, dead lines blanked
+        offenders.append((line_of(text, m.start()), f"`{m.group(1)}` as an identifier"))
+    # rule 2 (N2) only where windows.h is in reach (itself or via winsock2.h / ole2.h) and NOMINMAX is not set
+    if win and not global_nominmax and "NOMINMAX" not in code:
+        for pos, qual, fn in qualified_minmax(code):
+            offenders.append((line_of(text, pos),
+                              f"bare `{qual}::{fn}(` with <windows.h> in reach and no NOMINMAX "
+                              f"(numeric_limits<T>::max() included: the SDK's max(a,b) expands the token)"))
     offenders.sort()
     return offenders
 
