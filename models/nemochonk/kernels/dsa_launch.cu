@@ -8,11 +8,40 @@
 
 namespace nemochonk::dsa {
 
+namespace {
+// a block a row, f32 block sums (dsa.cu's one-thread-a-row kernel took ~350 us a decode call)
+__device__ float block_sum(float v, float* part) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        v = threadIdx.x < (blockDim.x >> 5) ? part[threadIdx.x] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (threadIdx.x == 0) part[32] = v;
+    }
+    __syncthreads();
+    const float r = part[32];
+    __syncthreads();
+    return r;
+}
+__global__ void layer_norm_rows_kernel(const float* x, const float* w, const float* b, int n, float eps, float* y) {
+    __shared__ float part[33];
+    const float* xr = x + (size_t) blockIdx.x * n;
+    float* yr = y + (size_t) blockIdx.x * n;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i];
+    const float mean = block_sum(s, part) / (float) n;
+    float v = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) v += (xr[i] - mean) * (xr[i] - mean);
+    const float inv = 1.0f / sqrtf(block_sum(v, part) / (float) n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = (xr[i] - mean) * inv * w[i] + b[i];
+}
+}  // namespace
+
 void layer_norm_device(const float* x, const float* w, const float* b, int n, float eps, int rows, float* y,
                        cudaStream_t s) {
     if (rows <= 0 || n <= 0) return;
-    const int blocks = (rows + 255) / 256;
-    layer_norm_kernel<<<blocks, 256, 0, s>>>(x, w, b, n, eps, rows, y);
+    layer_norm_rows_kernel<<<rows, n >= 1024 ? 256 : 128, 0, s>>>(x, w, b, n, eps, y);
 }
 
 void index_scores_f32_device(const float* iq, const float* ik, const float* iw, int n0, int T, int n, int heads,

@@ -19,7 +19,7 @@
 namespace nemochonk::kernels {
 namespace {
 
-constexpr int kReadThreads = 32;   // one warp per row: wave32 on every target
+constexpr int kReadThreads = 512;   // a block a row (a decode step has one row: a lone warp sat ~180 us on it)
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -48,16 +48,23 @@ __global__ void hc_read_norm_kernel(const float* streams, const float* w, const 
     const int64_t row = blockIdx.x;
     const float* srow = streams + row * S * E;
     float* orow = out + row * E;
-    double acc = 0.0;
+    float acc = 0.0f;   // f32 sums (the G2 KL bar, not bit parity, is NemoChonk's gate)
     for (int64_t e = threadIdx.x; e < E; e += blockDim.x) {
         const float s = hc_read_at(srow, w, (size_t) S, (size_t) E, (size_t) e);
-        acc += (double) s * (double) s;
+        acc += s * s;
     }
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
-    __shared__ double ssum;
-    if (threadIdx.x == 0) ssum = acc;
+    __shared__ float part[32];
+    __shared__ float ssum;
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = acc;
     __syncthreads();
-    const float mean = (float) (ssum / (double) E);
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < (blockDim.x >> 5) ? part[threadIdx.x] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (threadIdx.x == 0) ssum = v;
+    }
+    __syncthreads();
+    const float mean = ssum / (float) E;
     const float inv = 1.0f / sqrtf(mean + eps);
     for (int64_t e = threadIdx.x; e < E; e += blockDim.x) {
         const float s = hc_read_at(srow, w, (size_t) S, (size_t) E, (size_t) e);

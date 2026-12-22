@@ -126,8 +126,39 @@ void event_free(void* e) {
 }
 void event_record(void* e) { ck(cudaEventRecord((cudaEvent_t) e, nullptr), "cudaEventRecord"); }
 void stream_wait_event(void* e) { ck(cudaStreamWaitEvent(nullptr, (cudaEvent_t) e, 0), "cudaStreamWaitEvent"); }
+namespace {
+// a card's copy stream (non-blocking): a peer copy on the legacy null stream is a barrier on both cards' null
+// streams (measured: never two cards busy at once); on this stream, ordered by events, the two cards run beside it
+struct CopyRing {
+    cudaStream_t s = nullptr;
+    cudaEvent_t a[16] = {}, b[16] = {};
+    int next = 0;
+};
+CopyRing& copy_ring() {
+    static CopyRing r[16];
+    const int d = current_device();
+    if (d < 0 || d >= 16) throw std::runtime_error("nemochonk dev: card index past 16");
+    CopyRing& R = r[d];
+    if (!R.s) {
+        ck(cudaStreamCreateWithFlags(&R.s, cudaStreamNonBlocking), "cudaStreamCreate");
+        for (int i = 0; i < 16; ++i) {
+            ck(cudaEventCreateWithFlags(&R.a[i], cudaEventDisableTiming), "cudaEventCreate");
+            ck(cudaEventCreateWithFlags(&R.b[i], cudaEventDisableTiming), "cudaEventCreate");
+        }
+    }
+    return R;
+}
+}  // namespace
 void peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
-    if (bytes) ck(cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, nullptr), "cudaMemcpyPeerAsync");
+    if (!bytes) return;
+    CopyRing& R = copy_ring();
+    const int i = R.next;
+    R.next = (R.next + 1) % 16;
+    ck(cudaEventRecord(R.a[i], nullptr), "cudaEventRecord");
+    ck(cudaStreamWaitEvent(R.s, R.a[i], 0), "cudaStreamWaitEvent");
+    ck(cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, R.s), "cudaMemcpyPeerAsync");
+    ck(cudaEventRecord(R.b[i], R.s), "cudaEventRecord");
+    ck(cudaStreamWaitEvent(nullptr, R.b[i], 0), "cudaStreamWaitEvent");
 }
 void peer_access(int dev, int peer) {
     int ok = 0;
@@ -193,7 +224,7 @@ void link_move(Link* l, void* dst, const void* src, size_t bytes) {
         ck(cudaEventRecord(l->on_src[i], nullptr), "cudaEventRecord");
         set_device(l->dst);
         ck(cudaStreamWaitEvent(nullptr, l->on_src[i], 0), "cudaStreamWaitEvent");
-        ck(cudaMemcpyPeerAsync(dst, l->dst, src, l->src, bytes, nullptr), "cudaMemcpyPeerAsync");
+        peer_async(dst, l->dst, src, l->src, bytes);
         ck(cudaEventRecord(l->on_dst[i], nullptr), "cudaEventRecord");
         set_device(l->src);   // the sender's next writes to `src` after the copy read it
         ck(cudaStreamWaitEvent(nullptr, l->on_dst[i], 0), "cudaStreamWaitEvent");
