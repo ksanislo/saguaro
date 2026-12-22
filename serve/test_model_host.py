@@ -599,6 +599,26 @@ class HostFakeCardsTest(unittest.TestCase):
         _, err = self.fake_json("plan", 2, {"MODEL_HOST_TEST_FAKE_KIB": kib(0.02)})
         self.assertRegex(err, r"card \d holds \d+ expert slots past its need, its floor is \d+")
 
+    def test_window_regenerate_and_edit_after_a_slide(self):
+        # F1: a reply longer than half the window slides it past the reply-start checkpoint; a regenerate (the
+        # same prompt) and an edited reply roll back below the slide - the window comes back from the host tier
+        # (Store::unslide) and both answer as a fresh read of the same prompt, reusing what they can
+        # (the edit's read resumes at the checkpoint in the window's 10-token chunks: the reference is the same
+        # turns with every cell in VRAM and the same chunks - a fresh read cuts its GDP chunks elsewhere, and the
+        # tiny model's chunked scan rounds differently at other cuts)
+        out = {}
+        for name, kw in (("window", {"kv_window": 24, "cells": 8}), ("vram", {"chunk": 10})):
+            e = self.engine(cards=2, parallel=1, **kw)
+            r = run(e, self.P1, 30)
+            self.assertEqual(r, fake_reference(self.P1, 30))
+            self.assertEqual(run(e, self.P1, 6), fake_reference(self.P1, 6), f"{name}: regenerate after the slide")
+            self.assertGreater(e.last["reused"], 0)
+            edited = self.P1 + [(r[0] + 1) % 240] + r[1:] + [7, 8]
+            out[name] = run(e, edited, 6)
+            self.assertGreater(e.last["reused"], 0, f"{name}: the edit reuses the checkpoint")
+            e.close()
+        self.assertEqual(out["window"], out["vram"], "an edited reply after the slide")
+
     def test_kv_window(self):
         # the K/V window (--kv-window, QFN's --kv-resident): 24 cells on the cards, the rest in the host tier - the
         # read chunks shrink to the window's half, the window slides while the prompt and the answer run, and the
@@ -673,6 +693,22 @@ class HostGlimmerCardsTest(unittest.TestCase):
         self.assertIn("K/V window 32 cells", log)
         tp, _ = self.answer(devices=[0, 1, 2, 3], numa=[0, 0, 1, 1], p2p=[[0, 1], [2, 3]], cells=16, kv_window=32)
         self.assertEqual(tp, one, "TP2 x 2, window 32")
+
+    def test_window_regenerate_after_a_slide(self):
+        # F1 on Glimmer's block-major kv_global: a 40-token reply past half a 32-cell window, then the same prompt
+        # again - the window comes back over the checkpoint run by run and the answer is the first one's
+        for devs in ([0], [0, 1, 2, 3]):
+            extra = {"numa": [0, 0, 1, 1], "p2p": [[0, 1], [2, 3]]} if len(devs) == 4 else {}
+            cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": GLM_PACK, "parallel": 1, "draft": 0,
+                   "max_context": 2048, "devices": devs, "cells": 16, "kv_window": 32, **extra}
+            e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(Path(tempfile.mkdtemp()) / "host.log"))
+            try:
+                first = run(e, self.P, 40)
+                again = run(e, self.P, 40)
+                self.assertGreater(e.last["reused"], 0)
+            finally:
+                e.close()
+            self.assertEqual(again, first, f"{devs}: the regenerate after the slide")
 
 
 if __name__ == "__main__":

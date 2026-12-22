@@ -95,7 +95,7 @@ struct Match {
 };
 
 struct StoreStats {
-    uint64_t parks = 0, restores = 0, saves = 0, loads = 0, drops = 0, grows = 0;
+    uint64_t parks = 0, restores = 0, saves = 0, loads = 0, drops = 0, grows = 0, unslides = 0;
     uint64_t park_bytes = 0, restore_bytes = 0;
     double park_ms = 0, restore_ms = 0;
 };
@@ -120,6 +120,12 @@ public:
     bool checkpoint(Record& r, std::span<const int32_t> prompt, std::string& err);
     // Roll the fixed parts back to the checkpoint (the caller then reads from ckpt_tokens.size()).
     bool restore_checkpoint(Record& r, std::string& err);
+    // The next write at `pos` (a reuse that rolled back: a checkpoint restore, a shorter match): every windowed
+    // part that slid past it brings [max(0, pos - window / 2), pos) back onto the card from its host tier, so
+    // the write lands in VRAM again (QFN keeps the host copy authoritative and re-stages a page that left the
+    // resident window as a miss: engines/qfn/src/kernels/cuda/kv_stream.cu's resolve). In place: the window's
+    // cells at or past `pos` are stale anyway.
+    bool unslide(Record& r, int64_t pos, std::string& err);
     bool park(Record& r, std::string& err);   // device -> host
     // -> file (the record stays on its tier); a record whose file is current (not dirty) is not written again
     bool save(Record& r, std::string& err);

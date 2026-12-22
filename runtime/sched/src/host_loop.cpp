@@ -228,6 +228,11 @@ void HostLoop::admit() {
             std::fprintf(stderr, "[host] slot %d: %s - read anew\n", slot, err.c_str());
             mt.reuse = 0;
         }
+        // a reuse that rolled back below the K/V window's slide: the window comes back over the next write
+        if (rec && mt.reuse > 0 && !store_.unslide(*rec, (int64_t) rec->fed.size(), err)) {
+            std::fprintf(stderr, "[host] slot %d: %s - read anew\n", slot, err.c_str());
+            mt.reuse = 0;
+        }
         if (!rec) {
             store_.settle();   // room first: an idle conversation past the resident count parks
             rec = store_.create(r.req.hint, err);

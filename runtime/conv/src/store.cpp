@@ -439,6 +439,25 @@ bool Store::restore_checkpoint(Record& r, std::string& err) {
     return true;
 }
 
+bool Store::unslide(Record& r, int64_t pos, std::string& err) {
+    bool moved = false;
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        if (!windowed(i)) continue;
+        model::PartView& v = r.views[i];
+        if (v.split <= pos) continue;
+        const model::StatePart& p = spec_.state[i];
+        const int64_t ns = std::max<int64_t>(0, pos - v.vram.cells / 2);
+        if (pos > ns && !copy_cells(mem_, p, v.vram, 0, v.host, ns, pos - ns)) {
+            err = "conv: the window of part " + p.name + " could not come back from the host tier";
+            return false;
+        }
+        v.split = ns;
+        moved = true;
+    }
+    if (moved) recount(r), ++stats_.unslides;
+    return true;
+}
+
 bool Store::park(Record& r, std::string& err) {
     if (r.tier != Tier::device) return true;
     const auto t0 = std::chrono::steady_clock::now();
