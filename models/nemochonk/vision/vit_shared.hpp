@@ -16,10 +16,12 @@
 // WHAT IS *NOT* HERE, on purpose:
 //   - the geometry and the tensor names (pixtral.hpp, mmproj.hpp) - the two towers read different mmproj files with
 //     different key schemes, and the geometry is a parameter of every op below, not a constant of it;
-//   - the resize policy.  The area resize below is Mistral's (Pixtral's image processor resizes with an area / box
-//     average, capped at the model's max side, then ceil'd to a multiple of patch x merge).  Another family's tower
-//     may resize with a Lanczos or a bilinear filter instead; that is a policy, not an op, and it stays with the
-//     tower that owns it until a second family asks for this one;
+//   - the resize policy's other filters.  The area resize below IS here - section 5 carries the whole
+//     area-resize machinery (round_half_even, target_size, build_area_axis, resize_area_f32) - and it is Mistral's
+//     (Pixtral's image processor resizes with an area / box average, capped at the model's max side, then ceil'd to
+//     a multiple of patch x merge).  What is not here is any other filter: another family's tower may resize with a
+//     Lanczos or a bilinear one instead, and that filter is a policy, not an op - it stays with the tower that owns
+//     it until a second family asks for this one;
 //   - the attention itself.  Every ViT block's attention is a softmax over the picture's own patches, but the tile
 //     shape, the K/V store and the rows dimension differ per family (NemoChonk's trunk has no K/V store at all for
 //     the vision pass); the tower owns it.
