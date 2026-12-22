@@ -68,7 +68,40 @@ def hold_dirs(env=None) -> list[Path]:
         return [base / "Saguaro" / HOLD_DIR_NAME]
     if sys.platform == "darwin":
         return [Path("/tmp/saguaro") / HOLD_DIR_NAME]
-    return [Path("/run/saguaro") / HOLD_DIR_NAME, Path("/tmp/saguaro") / HOLD_DIR_NAME]
+    # (review L2: /tmp only where /run/saguaro is not set up - one folder, never a squattable second one beside it)
+    return [RUN_DIR / HOLD_DIR_NAME] if RUN_DIR.is_dir() else [Path("/tmp/saguaro") / HOLD_DIR_NAME]
+
+
+RUN_DIR = Path("/run/saguaro")
+TMPFILES_CONF = Path("/etc/tmpfiles.d/saguaro.conf")
+TMPFILES_LINE = "d /run/saguaro 1777 root root -"
+
+
+def folder_setup_lines() -> list[str]:
+    """Linux: the one root step that makes /run/saguaro (tmpfiles.d keeps it across reboots), as commands - empty
+    when it is there (or not Linux).  The setup runs them as root, else prints them."""
+    if os.name == "nt" or sys.platform != "linux" or RUN_DIR.is_dir():
+        return []
+    return [f"echo '{TMPFILES_LINE}' | sudo tee {TMPFILES_CONF}", f"sudo systemd-tmpfiles --create {TMPFILES_CONF}"]
+
+
+def _trusted_owner(path: Path, st=None) -> bool:
+    """POSIX: a hold counts when root or this user wrote it, or it sits in a root-made sticky folder (the setup's
+    /run/saguaro: only the box's own accounts write there) - a hold another account planted in a /tmp folder does
+    not stop production (review L2).  Root trusts every hold.  Windows: %ProgramData% (no check)."""
+    if os.name == "nt" or not hasattr(os, "getuid"):
+        return True
+    me = os.getuid()
+    if me == 0:
+        return True
+    try:
+        st = st or (path.stat() if path.exists() else path.parent.stat())
+        if st.st_uid in (0, me):
+            return True
+        base = path.parent.parent.stat()                          # (/run/saguaro, above cards.hold.d)
+        return base.st_uid == 0 and bool(base.st_mode & 0o1000)
+    except OSError:
+        return False
 
 
 def hold_files(d: Path) -> list[Path]:
@@ -274,11 +307,16 @@ def read_one(path: Path, now: dt.datetime | None = None) -> tuple[dict | None, s
     (None, None) when there is no file."""
     now = now or _now()
     try:
+        st = Path(path).stat()
         text = Path(path).read_text(encoding="utf-8")
     except FileNotFoundError:
         return None, None
     except OSError as e:
         return None, f"the card hold {path} cannot be read ({e.strerror or e}) - ignored"
+    if not _trusted_owner(Path(path), st):
+        return None, (f"the card hold {path} belongs to another account (uid {st.st_uid}), not you or root, in a "
+                      "folder anyone can write - ignored; the setup's /run/saguaro makes every local account's "
+                      "hold count")
     try:
         hold = json.loads(text)
         if not isinstance(hold, dict):
@@ -367,8 +405,17 @@ def _write(path: Path, hold: dict) -> None:
 def _dir_lock(d: Path):
     """The folder's take lock (review M1): a take reads the live holds and writes its own under it, so two tools
     starting together cannot both see the cards free.  POSIX flock / Windows msvcrt.locking on <dir>/.lock."""
-    d.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(d / ".lock"), os.O_RDWR | os.O_CREAT, 0o666)
+    if not d.is_dir():
+        d.mkdir(parents=True, exist_ok=True)
+        if d.parent == RUN_DIR:
+            try:
+                os.chmod(d, 0o1777)                               # (every local account adds its own hold here)
+            except OSError:
+                pass
+    if not _trusted_owner(d / HOLD_DIR_NAME):             # (the folder as a file in it would be: same rule)
+        raise OSError(f"the card hold folder {d} belongs to another account (uid {d.stat().st_uid}) in a folder "
+                      "anyone can write - not used")
+    fd = os.open(str(d / ".lock"), (os.O_RDWR if os.name == "nt" else os.O_RDONLY) | os.O_CREAT, 0o666)
     try:
         if os.name == "nt":
             import msvcrt

@@ -132,6 +132,32 @@ class Logic(Base):
         with self.assertRaises(ValueError):
             CH.take("long", who="me", for_s=25 * 3600, env=dict(self.env, **{CH.DIR_ENV: str(self.d / "x")}))
 
+    @unittest.skipIf(os.name == "nt" or os.getuid() == 0, "POSIX, not root")
+    def test_a_hold_another_account_planted_does_not_count(self):
+        """Review L2: in a folder anyone can write, a hold owned by another account (not root) is ignored; in a
+        root-made sticky folder (the setup's /run/saguaro) every local account's hold counts."""
+        self.write()
+        other = os.stat(self.file)
+        fake = os.stat_result((other.st_mode, other.st_ino, other.st_dev, other.st_nlink, os.getuid() + 4242,
+                               other.st_gid, other.st_size, int(time.time()), int(time.time()), int(time.time())))
+        with mock.patch.object(CH.Path, "stat", lambda self_, *a, **k: fake if self_ == self.file
+                               else os.stat(self_)):
+            why, notes = CH.check_start([0], env=self.env, now=at(19))
+        self.assertIsNone(why)
+        self.assertIn("another account", notes[0])
+        sticky = os.stat_result((0o41777, 1, 1, 1, 0, 0, 0, 0, 0, 0))             # root, 1777
+        with mock.patch.object(CH.Path, "stat", lambda self_, *a, **k: fake if self_ == self.file
+                               else sticky if self_ == self.d else os.stat(self_)):
+            self.assertIsNotNone(CH.check_start([0], env=self.env, now=at(19))[0])
+
+    def test_the_folder_setup_step(self):
+        with mock.patch.object(CH.sys, "platform", "linux"), mock.patch.object(CH, "RUN_DIR", self.d / "nope"):
+            lines = CH.folder_setup_lines()
+        self.assertEqual(lines, ["echo 'd /run/saguaro 1777 root root -' | sudo tee /etc/tmpfiles.d/saguaro.conf",
+                                 "sudo systemd-tmpfiles --create /etc/tmpfiles.d/saguaro.conf"])
+        with mock.patch.object(CH, "RUN_DIR", self.d):
+            self.assertEqual(CH.folder_setup_lines(), [])
+
     def test_parse_for_and_until(self):
         self.assertEqual(CH.parse_for("2h"), 7200)
         self.assertEqual(CH.parse_for("90m"), 5400)
@@ -213,7 +239,10 @@ class Logic(Base):
 
     def test_the_default_paths(self):
         with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "linux"):
-            self.assertEqual(CH.hold_dirs({}), [Path("/run/saguaro/cards.hold.d"), Path("/tmp/saguaro/cards.hold.d")])
+            with mock.patch.object(CH, "RUN_DIR", self.d / "run-saguaro"):          # (no /run/saguaro: /tmp)
+                self.assertEqual(CH.hold_dirs({}), [Path("/tmp/saguaro/cards.hold.d")])
+                (self.d / "run-saguaro").mkdir()                                   # (set up: it alone, review L2)
+                self.assertEqual(CH.hold_dirs({}), [self.d / "run-saguaro" / "cards.hold.d"])
         with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "darwin"):
             self.assertEqual(CH.hold_dirs({}), [Path("/tmp/saguaro/cards.hold.d")])
         self.assertEqual(CH.hold_dirs(self.env), [self.hdir])

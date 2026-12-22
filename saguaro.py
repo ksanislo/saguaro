@@ -7880,6 +7880,24 @@ def card_hold_cli(a, ap) -> int:
     return 0
 
 
+def card_hold_folder_step() -> None:
+    """The setup's part of the card hold (review L2): Linux's /run/saguaro, which tmpfiles.d keeps across reboots -
+    made here when the setup runs as root, else the one root step said (until then holds live in /tmp/saguaro)."""
+    lines = CH.folder_setup_lines()
+    if not lines:
+        return
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            CH.TMPFILES_CONF.write_text(CH.TMPFILES_LINE + "\n", encoding="utf-8")
+            subprocess.run(["systemd-tmpfiles", "--create", str(CH.TMPFILES_CONF)], check=False)
+            ok(f"card holds: {CH.RUN_DIR} made ({CH.TMPFILES_CONF})")
+            return
+        except OSError as e:
+            warn(f"card holds: {CH.TMPFILES_CONF} could not be written ({e})")
+    warn("card holds (./saguaro.sh --hold-cards) live in /tmp/saguaro until root makes /run/saguaro once: "
+         + "; ".join(lines))
+
+
 def card_hold_refusal(cfg_path: Path) -> str | None:
     """A production start's card-hold check, before any GPU work (PLAN card-hold): the refusal line when a live
     hold covers the config's cards, else None; the holds it ignored (expired, ended) are said in one line each."""
@@ -9021,6 +9039,7 @@ def _set_up(a, prev: dict) -> Path | None:
     prev = setup_prev_for(a, family, prev)
     os_prep_check(a, prev)                        # (D-020: the OS prepares for dedicated mode before anything is
                                                   #  built - the memlock / lock-pages / wired-limit room, or stop)
+    card_hold_folder_step()
     if family == "deepseek":
         return set_up_ds4(a, prev)
     if family == "ernie":                              # (ERNIE-5.5-Flash on the same saguaro-ds4: its own steps)
