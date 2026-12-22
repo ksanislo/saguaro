@@ -75,7 +75,8 @@ inline uint64_t tensor_bytes(const maya::TensorInfo& t) {
     return rb ? (uint64_t) rb * rows : t.elements() * 4;
 }
 
-inline NcCosts price(const loader::Loaded& L) {
+// The two-file layout: M (load_mtp's) prices the MTP block from its own file (L.geo carries the block already).
+inline NcCosts price(const loader::Loaded& L, const loader::MtpLoaded* M = nullptr) {
     NcCosts c;
     const loader::Geometry& g = L.geo;
     c.n_trunk = g.n_trunk();
@@ -95,13 +96,13 @@ inline NcCosts price(const loader::Loaded& L) {
             if (bc.block == idx) return &bc;
         return nullptr;
     };
-    for (const auto& [name, ti] : L.tensors) {
-        if (!ti) continue;
+    auto add = [&](const std::string& name, const maya::TensorInfo* ti) {
+        if (!ti) return;
         const uint64_t bytes = tensor_bytes(*ti);
         if (name.rfind("blk.", 0) == 0) {
             const size_t dot = name.find('.', 4);
             NcBlockCost* bc = dot == std::string::npos ? nullptr : find(std::stoi(name.substr(4, dot - 4)));
-            if (!bc) continue;
+            if (!bc) return;
             if (name.find("_exps.weight") != std::string::npos) {
                 bc->experts += bytes;
                 bc->n_experts = (int) g.n_experts;
@@ -113,7 +114,10 @@ inline NcCosts price(const loader::Loaded& L) {
         } else {
             c.head += bytes;
         }
-    }
+    };
+    for (const auto& [name, ti] : L.tensors) add(name, ti);
+    if (M)
+        for (const auto& [name, ti] : M->tensors) add(name, ti);
     for (NcBlockCost& bc : c.blocks)
         if (bc.n_experts > 0) bc.expert_bytes = bc.experts / (uint64_t) bc.n_experts;
     return c;

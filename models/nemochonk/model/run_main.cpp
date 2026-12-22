@@ -2,10 +2,11 @@
 // entry (N1.1's owed G1 / G2 / 32K smoke; N1.8's harness grows from it).  Not an engine: no server, no runtime -
 // the parts live in nc_state.hpp's stand-in arena.
 //
-//   nemochonk_model_run --pack <gguf> --tokens <file> [--cells N] [--chunk N] [--logits <out.f32>]
+//   nemochonk_model_run --pack <gguf> --tokens <file> [--mtp <gguf>] [--cells N] [--chunk N] [--logits <out.f32>]
 //                       [--decode N] [--draft D] [--f32-ref]
 //
 //   --tokens    whitespace-separated token ids (the prompt)
+//   --mtp       the MTP block's own GGUF (the release's two-file layout), when the pack carries none
 //   --logits    every prompt position's f32 logits, row-major (positions x vocab) - G2's KL input
 //   --decode    N greedy tokens after the prompt; --draft D drafts D tokens a step with the MTP head and verifies
 //               them in one decode step (greedy acceptance), printing the acceptance
@@ -22,6 +23,7 @@
 //   --kv-window N          the DSA K/V host tier on: N kv cells a part in VRAM, the rest in a host reserve of
 //                          --max-context cells (default --cells); --key-step N the index keys' growth step
 //   --park                 park the conversation after the read and restore it into a fresh arena
+#include <optional>
 #include "nemochonk/model/nc_model.hpp"
 
 #include <chrono>
@@ -50,7 +52,7 @@ static std::vector<int> ints(const std::string& s) {
 }
 
 int main(int argc, char** argv) {
-    std::string pack, tokens_path, logits_path, layout = "single", save_profile;
+    std::string pack, mtp_pack, tokens_path, logits_path, layout = "single", save_profile;
     int64_t cells = 0, kv_window = 0, max_context = 0, key_step = 4096;
     int decode_n = 0, draft = 0, refill = 0;
     bool park = false;
@@ -67,6 +69,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--pack") pack = next();
+        else if (a == "--mtp") mtp_pack = next();
         else if (a == "--tokens") tokens_path = next();
         else if (a == "--logits") logits_path = next();
         else if (a == "--cells") cells = std::stoll(next());
@@ -99,8 +102,8 @@ int main(int argc, char** argv) {
         }
     }
     if (pack.empty() || tokens_path.empty()) {
-        std::fprintf(stderr, "usage: nemochonk_model_run --pack <gguf> --tokens <file> [--cells N] [--chunk N] "
-                             "[--logits <out.f32>] [--decode N] [--draft D] [--f32-ref]\n");
+        std::fprintf(stderr, "usage: nemochonk_model_run --pack <gguf> --tokens <file> [--mtp <gguf>] [--cells N] "
+                             "[--chunk N] [--logits <out.f32>] [--decode N] [--draft D] [--f32-ref]\n");
         return 2;
     }
     std::vector<int32_t> prompt;
@@ -116,6 +119,7 @@ int main(int argc, char** argv) {
     opt.max_width = 1 + std::max(draft, 3);
     sm::ModelConfig cfg;
     cfg.pack = pack;
+    cfg.mtp_pack = mtp_pack;
     cfg.drafter = true;
     // the placement: the facts from the flags and the cards' free VRAM (the rooms the cut prices against)
     namespace ex = saguaro::exec;
@@ -139,8 +143,13 @@ int main(int argc, char** argv) {
     }
     NcPlacement place_out;
     {
-        const loader::Loaded L = loader::load(pack, "", "", "");
-        const NcCosts costs = price(L);
+        loader::Loaded L = loader::load(pack, "", "", "");
+        std::optional<loader::MtpLoaded> M;
+        if (!L.geo.has_mtp && !mtp_pack.empty()) {
+            M = loader::load_mtp(mtp_pack, L.geo);
+            L.geo = loader::with_mtp_block(L.geo);
+        }
+        const NcCosts costs = price(L, M ? &*M : nullptr);
         ex::Plan plan;
         if (layout == "exec") plan = choose_plan(costs, L.geo, topo);
         else if (layout == "layer-split") plan = row_plan(NcLayout::layer_split, devices);

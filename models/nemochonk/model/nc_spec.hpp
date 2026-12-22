@@ -18,6 +18,7 @@
 //   det     E1; answer_reserve 32768 (the table's family row, else the plan's compiled value)
 #pragma once
 
+#include <optional>
 #include "nemochonk/loader/gguf_loader.hpp"
 #include "nemochonk/model/nc_model.hpp"   // NcOptions (the factory's planned shape), part_devices()
 #include "nemochonk/model/nc_place.hpp"
@@ -158,13 +159,21 @@ inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true
     return s;
 }
 
-// ARCH 3's describe(): the pack is the GGUF (a single shard; the loader names a split file's refusal).
+// ARCH 3's describe(): the pack is the GGUF (a single shard; the loader names a split file's refusal). The
+// two-file layout: a pack without the MTP block plus mtp_pack declares the MTP block too (the reader checks
+// the second file's tensors; the declaration counts them like the one file's).
 inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
     try {
-        const loader::Loaded L = loader::load(cfg.pack, "", "", "");
+        loader::Loaded L = loader::load(cfg.pack, "", "", "");
+        std::optional<loader::MtpLoaded> M;
+        if (!L.geo.has_mtp && !cfg.mtp_pack.empty()) {
+            M = loader::load_mtp(cfg.mtp_pack, L.geo);
+            L.geo = loader::with_mtp_block(L.geo);
+            for (const auto& kv : M->tensor_types) L.tensor_types[kv.first] = kv.second;
+        }
         // the placement over the config's device set (bind() places with the same function); a set the family
         // cannot place on reports a placement with no card and the reason
-        const NcCosts costs = price(L);
+        const NcCosts costs = price(L, M ? &*M : nullptr);
         NcPlacement pl;
         const std::string why = place_config(cfg, costs, L.geo, &pl);
         sm::ModelSpec s = describe_loaded(L, cfg.drafter, cfg.drafter || cfg.lookup, why.empty() ? &pl : nullptr);
