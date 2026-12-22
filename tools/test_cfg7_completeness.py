@@ -177,6 +177,7 @@ FLAG_PINS = {
         "--bench": X(ACTION),
         "--bench-anyway": X(ACTION),
         "--bench-lock-ok": X(ACTION),
+        "--bench-out": X(ACTION),
         "--bench-parallel": X(ACTION),
         "--bench-rounds": X(ACTION),
         "--bench-smoke": X(ACTION),
