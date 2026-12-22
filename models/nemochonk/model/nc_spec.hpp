@@ -19,6 +19,9 @@
 #pragma once
 
 #include "nemochonk/loader/gguf_loader.hpp"
+#include "nemochonk/model/nc_model.hpp"   // NcOptions (the factory's planned shape), part_devices()
+#include "nemochonk/model/nc_place.hpp"
+#include "nemochonk/model/nc_scratch.hpp"
 #include "nemochonk/model/nc_state.hpp"
 #include "saguaro/config/tuning_table_generated.hpp"
 #include "saguaro/model/model.hpp"
@@ -74,7 +77,37 @@ inline uint64_t per_slot_bytes(const loader::Geometry& g) {
     return (uint64_t) f32 * 4;
 }
 
-inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true, bool windows = true) {
+// The placement as the runtime's report (model.hpp's Placement): a stage a card - its blocks' dense weights and
+// routed experts (all of them on the card: NcOptions::residency off, the factory's default), the head and the MTP
+// block on the last; its scratch carve at the factory's planned shape (NcOptions' max_chunk / max_rows x max_width /
+// score_budget, the context), as bind() carves it.  The parts' cards: part_devices().
+inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, const loader::Geometry& g, int64_t ctx) {
+    const NcOptions o;
+    sm::Placement r;
+    r.layout = std::string(layout_name(pl.layout)) + " (" + pl.row + ")";
+    for (int s = 0; s < pl.n(); ++s) {
+        const NcStage& st = pl.stages[(size_t) s];
+        const bool last = s + 1 == pl.n();
+        const NcStageNeed need = stage_need(pl, c, s);
+        sm::DevicePlace d;
+        d.dev = st.dev;
+        d.numa = st.numa;
+        d.layers = sm::LayerRange{st.b0, st.b1};
+        d.role = "stage " + std::to_string(s) + " blocks " + std::to_string(st.b0) + "-" + std::to_string(st.b1) +
+                 (last ? " + head" + std::string(g.has_mtp ? " + mtp" : "") : "");
+        d.weight_bytes = need.dense + need.experts;
+        d.work_bytes = plan_scratch(g, stage_shape(g, st.b0, st.b1, last, std::max(o.max_chunk, o.max_rows * o.max_width),
+                                                   o.max_rows, ctx, o.score_budget))
+                           .total;
+        r.devices.push_back(d);
+    }
+    r.logits_dev = pl.head_dev();
+    r.notes = pl.notes;
+    return r;
+}
+
+inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true, bool windows = true,
+                                     const NcPlacement* placed = nullptr) {
     const loader::Geometry& g = L.geo;
     const loader::ModelSpec ls = loader::describe(g, L.expert, L.dense, L.metadata_only ? nullptr : &L.tensor_types);
     sm::ModelSpec s = empty_spec();
@@ -114,6 +147,10 @@ inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true
     // the state parts: nc_state.hpp's layout, one part per block (a layer split places each on its card)
     const StateLayout lay = make_layout(g, false, false, mtp_on && ls.mtp, windows, 1 + kMaxDraftDepth);
     s.state = state_parts(lay);
+    if (placed) {
+        const std::vector<int> devs = part_devices(lay, *placed);
+        for (size_t i = 0; i < s.state.size(); ++i) s.state[i].dev = devs[i];
+    }
     const uint64_t slot = per_slot_bytes(g);
     s.scratch = [slot](const sm::StepShape& sh) { return slot * (uint64_t) std::max(1, sh.rows) * (uint64_t) std::max(1, sh.width); };
     s.det = sm::DeterminismClass::E1;
@@ -125,8 +162,20 @@ inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true
 inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
     try {
         const loader::Loaded L = loader::load(cfg.pack, "", "", "");
-        sm::ModelSpec s = describe_loaded(L, cfg.drafter, cfg.drafter || cfg.lookup);
+        // the placement over the config's device set (bind() places with the same function); a set the family
+        // cannot place on reports a placement with no card and the reason
+        const NcCosts costs = price(L);
+        NcPlacement pl;
+        const std::string why = place_config(cfg, costs, L.geo, &pl);
+        sm::ModelSpec s = describe_loaded(L, cfg.drafter, cfg.drafter || cfg.lookup, why.empty() ? &pl : nullptr);
         if (!cfg.drafter) s.caps.drafts.clear();   // the drafter off: its parts left the layout above
+        if (why.empty()) {
+            s.placement = placement_report(pl, costs, L.geo, cfg.max_context > 0 ? cfg.max_context : L.geo.context);
+        } else {
+            s.placement = sm::Placement{};
+            s.placement->layout = "none";
+            s.placement->notes.push_back("nemochonk: " + why);
+        }
         return s;
     } catch (const std::exception&) {
         return empty_spec();

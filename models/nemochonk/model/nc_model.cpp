@@ -164,19 +164,16 @@ sm::Status NcModel::bind(const BindInput& in) {
         costs_ = price(*loaded_);
         if (!have_place_) {
             // exec's plan when the runtime handed one (its cards in stage order, the cut priced by bytes), else
-            // one card
-            ex::TopologyFacts topo;
-            ex::Plan plan;
+            // the config's device set as describe() placed it (place_config: one card for one device)
+            std::string why;
             if (in.exec && !in.exec->stages.empty()) {
-                plan = *in.exec;
-                for (const ex::StagePlan& st : plan.stages)
+                ex::TopologyFacts topo;
+                for (const ex::StagePlan& st : in.exec->stages)
                     for (int d : st.devs) topo.devices.push_back(ex::DeviceFact{d, "", 0, -1, 0, 0});
+                why = place(costs_, *in.exec, topo, NcPlaceOpts{}, &place_);
             } else {
-                const int d0 = cfg_.devices.empty() ? 0 : cfg_.devices[0];
-                plan = row_plan(NcLayout::single, {d0});
-                topo.devices.push_back(ex::DeviceFact{d0, "", 0, -1, 0, 0});
+                why = place_config(cfg_, costs_, g, &place_);
             }
-            const std::string why = place(costs_, plan, topo, NcPlaceOpts{}, &place_);
             if (!why.empty()) return sm::Status::fail("nemochonk bind: " + why);
         }
         if (place_.n_trunk != g.n_trunk() || place_.stages.empty() || place_.stages.back().b1 != g.n_trunk())
@@ -222,19 +219,9 @@ sm::Status NcModel::bind(const BindInput& in) {
             StageRt& rt = stages_[si];
             const NcStage& ps = place_.stages[si];
             rt.dev = ps.dev;
-            ScratchShape sh;
-            sh.T = std::max(opt_.max_chunk, opt_.max_rows * opt_.max_width);
-            sh.R = opt_.max_rows;
-            sh.ctx = ctx;
-            sh.score_budget = opt_.score_budget;
-            sh.last = si + 1 == place_.stages.size();
-            sh.gdp = sh.dsa = sh.moe = false;
-            for (const loader::Block& b : g.blocks) {
-                if (b.mtp || b.index < ps.b0 || b.index >= ps.b1) continue;
-                sh.gdp |= b.mixer == 'g';
-                sh.dsa |= b.mixer == 'd';
-                sh.moe |= b.ffn == 'm';
-            }
+            const ScratchShape sh = stage_shape(g, ps.b0, ps.b1, si + 1 == place_.stages.size(),
+                                                std::max(opt_.max_chunk, opt_.max_rows * opt_.max_width), opt_.max_rows,
+                                                ctx, opt_.score_budget);
             rt.plan = plan_scratch(g, sh);
             dev::OnDevice on(rt.dev);
             rt.own = dev::Buf(rt.plan.total);

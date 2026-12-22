@@ -129,4 +129,24 @@ inline ScratchPlan plan_scratch(const loader::Geometry& g, const ScratchShape& s
     return p;
 }
 
+// One stage's planned shape: the trunk blocks [b0, b1) pick the slot groups (bind() and describe()'s per-card
+// report plan the same carve).
+inline ScratchShape stage_shape(const loader::Geometry& g, int b0, int b1, bool last, int64_t T, int64_t R, int64_t ctx,
+                                int64_t score_budget) {
+    ScratchShape sh;
+    sh.T = T;
+    sh.R = R;
+    sh.ctx = ctx;
+    sh.score_budget = score_budget;
+    sh.last = last;
+    sh.gdp = sh.dsa = sh.moe = false;
+    for (const loader::Block& b : g.blocks) {
+        if (b.mtp || b.index < b0 || b.index >= b1) continue;
+        sh.gdp |= b.mixer == 'g';
+        sh.dsa |= b.mixer == 'd';
+        sh.moe |= b.ffn == 'm';
+    }
+    return sh;
+}
+
 }  // namespace nemochonk::model

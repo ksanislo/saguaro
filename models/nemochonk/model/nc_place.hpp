@@ -28,6 +28,7 @@
 #include "nemochonk/moe/moe_types.hpp"
 #include "saguaro/exec/choose.hpp"
 #include "saguaro/exec/comm.hpp"
+#include "saguaro/model/model.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -332,6 +333,39 @@ inline ex::Plan row_plan(NcLayout l, const std::vector<int>& devs) {
         p.stages.push_back(st);
     }
     return p;
+}
+
+// The host's route (ModelConfig: the device set, its facts, the layout): describe() and bind() place with this one
+// function, so the parts' cards describe() reports are the cards bind() binds them on.  One device: the single
+// layout on it (the factory's shape before placements were reported).  Several: cfg.layout "exec" (the default:
+// exec::choose on the host's facts, TP and EP off - choose_plan), "layer-split" (the cards in the listed order) or
+// "single" (the first card only); the cut priced by bytes against each card's VRAM figure (equal shares when the
+// facts carry none).  A card the facts do not name gets no NUMA node and no VRAM figure.
+inline ex::TopologyFacts config_topology(const saguaro::model::ModelConfig& cfg) {
+    ex::TopologyFacts t;
+    t.links = cfg.topology.links;
+    const std::vector<int> devs = cfg.devices.empty() ? std::vector<int>{0} : cfg.devices;
+    for (int d : devs) {
+        ex::DeviceFact f{d, "", 0, -1, 0, 0};
+        for (const ex::DeviceFact& x : cfg.topology.devices)
+            if (x.id == d) f = x;
+        t.devices.push_back(f);
+    }
+    return t;
+}
+
+inline std::string place_config(const saguaro::model::ModelConfig& cfg, const NcCosts& c, const loader::Geometry& g,
+                                NcPlacement* out) {
+    const ex::TopologyFacts topo = config_topology(cfg);
+    std::vector<int> devs;
+    for (const ex::DeviceFact& d : topo.devices) devs.push_back(d.id);
+    const std::string lay = cfg.layout.empty() ? (devs.size() > 1 ? "exec" : "single") : cfg.layout;
+    ex::Plan plan;
+    if (lay == "single" || devs.size() == 1) plan = row_plan(NcLayout::single, {devs[0]});
+    else if (lay == "layer-split") plan = row_plan(NcLayout::layer_split, devs);
+    else if (lay == "exec") plan = choose_plan(c, g, topo);
+    else return "no NemoChonk layout '" + lay + "' (single, layer-split, exec)";
+    return place(c, plan, topo, NcPlaceOpts{}, out);
 }
 
 // ---- the per-card memory -------------------------------------------------------------------------------

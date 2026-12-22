@@ -250,7 +250,8 @@ if(MAYA_BUILD_TESTS)
     set_tests_properties(nemochonk_model_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
     # N1.2: the placement, pure - the pack's prices, exec::choose's rows mapped to the family's stages, the cut
     add_executable(nemochonk_place_test tests/place_test.cpp)
-    target_link_libraries(nemochonk_place_test PRIVATE nemochonk_ref maya_artifact maya_exec_comm maya_warnings)
+    target_link_libraries(nemochonk_place_test PRIVATE nemochonk_ref maya_artifact maya_exec_comm maya_mem_planner maya_sample
+                                                    maya_warnings)
     target_include_directories(nemochonk_place_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                                             ${PROJECT_SOURCE_DIR}/third_party/ggml)
     # G1's bisection: a read's seams against the golden's (a debugging entry, run by hand on a card)
