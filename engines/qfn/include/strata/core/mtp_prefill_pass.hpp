@@ -24,7 +24,14 @@
 
 namespace strata::core::mtp_prefill_pass {
 
-enum class Result { kOk, kFailed, kRefused };
+/// kSkipped: prepare could not back the chunk's cells (a SAGUARO_KV_HOST_MIB cap, a RAM / driver refusal) - nothing
+/// launched.  kRefused: every gated try lost to a give-back.  kFailed: a capture or launch failed (a CUDA error).
+enum class Result { kOk, kFailed, kRefused, kSkipped };
+
+/// #31 review S1 (degrade, don't stop): a skipped or refused pass leaves the drafter without those cells' K/V - lower
+/// acceptance, and its rounds refuse to draft while the copy stays short - but the target answers the request as
+/// before; only a CUDA failure ends it.
+inline bool request_continues(Result r) { return r != Result::kFailed; }
 
 /// The pass over a chunk of `n` rows from `cell0`, groups of up to `max_t` rows; groups wholly before
 /// `first_needed` are elided (mtp_prefill_elision.hpp).
@@ -39,7 +46,7 @@ template <class Prepare, class Capture, class Hold, class Stale, class Recapture
 inline Result run(int64_t n, int64_t cell0, int max_t, int64_t first_needed, int tries, Prepare&& prepare,
                   Capture&& capture, Hold&& hold, Stale&& stale, Recapture&& recapture, Launch&& launch, After&& after) {
     if (n <= 0 || max_t < 1 || cell0 + n <= first_needed) return Result::kOk;   // (nothing the window reaches)
-    if (!prepare(cell0 + n)) return Result::kFailed;
+    if (!prepare(cell0 + n)) return Result::kSkipped;
     for (int64_t c = 0; c < n; c += max_t) {
         const int T = (int) std::min<int64_t>(max_t, n - c);
         if (cell0 + c + T <= first_needed) continue;

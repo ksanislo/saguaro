@@ -317,6 +317,7 @@ private:
     // than replay onto a dead mapping, and a round grows the registration under its window first
     // (host_backed_grow). Launches cross the pool's reader gate for the enqueue (host_gate.hpp).
     uint64_t host_epoch_ = 0;
+    bool pass_skip_said_ = false;   // #31 review S1: a skipped prompt pass is logged once
     // Review #12 nit 8: a one-state FOLD, not the raw pool epoch - the raw epoch starts at 0, the never-stamped
     // sentinel, so graphs captured before the pool's first bump were never found stale after it. The fold is
     // the seed with no pool (a pool appearing later is a change too) and never kHostEpochNone.
