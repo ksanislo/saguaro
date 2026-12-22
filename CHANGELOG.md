@@ -86,11 +86,13 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   The prompt pass now captures them again after the copy moves. If the copy cannot be grown it skips drafting for
   those cells instead of failing the request. The drafter's prompt pass on CUDA also uses the YaRN position offset
   past 262K, so drafts accept as often as below it.
-- **Mac: MTP drafting on Qwen4-35B-A3B is repeatable.** The Metal drafter wrote its K/V cells for the prompt and a
-  round's catch-up rows while its K and V projections were still running (the NextN block only), so the drafts,
-  the accepted counts, the window shapes and with them the greedy answer changed from one fresh start to the
-  next. The cells are now written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not
-  affected.
+- **Mac: MTP drafting is off by default until a determinism fix lands.** Qwen4's Mac setup no longer writes `--mtp`
+  (the model file's MTP block, one draft a step) unless `--drafting on` asks for it; the setup line and the Models
+  page's Drafting row say so. A config an earlier setup wrote keeps its `--mtp` until the setup runs again. CUDA,
+  HIP and the PC configs draft as before. One cause is already fixed: the Metal drafter wrote its K/V cells for the
+  prompt and a round's catch-up rows while its K and V projections were still running (Qwen4-35B-A3B's NextN block
+  only), so the drafts, the window shapes and with them the greedy answer changed from one fresh start to the next;
+  the cells are now written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not affected.
 - **Holding your GPUs for other work.** `./saguaro.sh --hold-cards "<reason>" [--cards 0,1] [--for 2h | --until
   HH:MM] [--who NAME]` (`--hold-status`, `--release-cards`) keeps Saguaro off the cards: while the hold lasts every
   start that would use a held card refuses before it touches a GPU - one line on stderr, exit 75 - so behind

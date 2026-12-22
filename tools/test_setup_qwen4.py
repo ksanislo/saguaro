@@ -1379,9 +1379,9 @@ class Metal(unittest.TestCase):
 
     def test_compiled_path_config(self):
         """Qwen4-35B-A3B on a Mac: saguaro-qfn (built as QFN_TARGET), QFN's pack of shard 1
-        and its Metal arguments (the PLE shard, an expert profile for the --spec window, every expert resident), drafting
-        with shard 1's MTP block (--mtp <shard 1>, one draft in --spec 2's window), no pictures; the installer record
-        names the path and the engine."""
+        and its Metal arguments (the PLE shard, an expert profile for the --spec window, every expert resident), MTP
+        drafting OFF by default (D-056, until a determinism fix lands: no --mtp, and the setup line says the Mac's
+        default is off), no pictures; the installer record names the path and the engine."""
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             cfg, out, s1, s2 = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
@@ -1400,8 +1400,9 @@ class Metal(unittest.TestCase):
             self.assertEqual(prof.read_bytes()[:4], b"STRP")
             import struct
             self.assertEqual(struct.unpack("<5I", prof.read_bytes()[4:24])[:3], (1, 40, 256))
-            self.assertEqual(a[a.index("--mtp") + 1], str(s1))
-            self.assertIn("drafting: one MTP draft a step", out)
+            self.assertNotIn("--mtp", a)
+            self.assertIn("drafting: off (the Mac's default until a determinism fix lands", out)
+            self.assertIn("--drafting on", out)
             for flag in ("--vision", "--kv", "--mtp-max-t"):
                 self.assertNotIn(flag, a)
             self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0")
@@ -1432,7 +1433,7 @@ class Metal(unittest.TestCase):
             nobuild, out4, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 131072, mmproj=mm)
         self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn")
         self.assertEqual(cfg["args"][-1], "--vision")
-        self.assertEqual(cfg["args"][-3:-1], ["--mtp", str(s1)])     # (IQ3_XXS at 128K drafts with pictures on)
+        self.assertNotIn("--mtp", cfg["args"])                       # (D-056: MTP drafting off by default, pictures on or off)
         self.assertNotIn("--beside-gib", cfg["args"])
         self.assertEqual(cfg["vision"], {"exe": str(t / "vision-qfn"), "mmproj": str(mm), "model": str(s1), "gpu": True,
                                          "max_tokens": 1024, "no_pad_resize": True, "min_tokens": 64})
@@ -1458,7 +1459,7 @@ class Metal(unittest.TestCase):
     def test_compiled_path_pictures_memory(self):
         """32 GB, UD-IQ3_XXS: saguaro-qfn holds ~19.3 GiB from its start at any context (its K/V starts at 32K
         cells and grows with the conversation), so the reader's 1.2 fits the 24.96 GiB working set: 1M with pictures,
-        resident and drafted, is recommended; --no-vision recommends 1M too."""
+        resident, is recommended; --no-vision recommends 1M too."""
         self.assertAlmostEqual(maya.qwen4_compiled_metal_gib("35b-a3b", "ud-iq3_xxs"), 19.3, places=1)
         self.assertAlmostEqual(maya.qwen4_compiled_metal_kv_gib(1048576), 13.9, places=1)
         with tempfile.TemporaryDirectory() as t:
@@ -1471,29 +1472,49 @@ class Metal(unittest.TestCase):
         self.assertEqual(Path(rec["exe"]).name, "saguaro-qfn")
         self.assertEqual((ctx(rec), rec["args"][-1]), ("1048576", "--vision"))
         self.assertIn("vision", rec)
-        self.assertIn("--mtp", rec["args"])
+        self.assertNotIn("--mtp", rec["args"])                   # (D-056: off by default, even where drafting would run)
         self.assertEqual(rec["env"]["SAGUARO_METAL_STREAM"], "0")
         self.assertNotIn("pictures: off", out)
         self.assertIn("1M (recommended) - the int8 K/V grows with each conversation", out)
         self.assertEqual(ctx(text), "1048576")
 
     def test_compiled_path_drafting_off(self):
-        """--drafting off, or a quant whose file has no MTP block: the compiled Mac config writes no --mtp."""
+        """D-056: the Mac's DEFAULT - no --drafting at all - writes no --mtp; --drafting off and a quant whose file
+        has no MTP block (its own drafter file) write none too, the last even when --drafting on asks."""
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
-            cfg, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="off")
+            cfg, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
+            cfg0, out0, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="off")
             with mock.patch.object(maya, "qwen4_mtp_separate", return_value=True):
-                cfg2, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
+                cfg2, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="on")
         self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn")
         self.assertNotIn("--mtp", cfg["args"])
+        self.assertNotIn("--mtp", cfg0["args"])
         self.assertNotIn("--mtp", cfg2["args"])
         self.assertIn("drafting: off", out)
+        self.assertIn("drafting: off", out0)
+
+    def test_compiled_path_drafting_on(self):
+        """--drafting on is the explicit ask that turns MTP drafting back on (D-056): the compiled Mac config writes
+        --mtp <shard 1> - resident (UD-IQ3_XXS) and streamed (UD-Q4_K_XL, the MTP block's experts staying in memory) -
+        and the setup line names the draft again."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, out, s1, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="on")
+            st, outs, st1, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072, drafting="on")
+        self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn")
+        self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(s1))
+        self.assertEqual(st["args"][st["args"].index("--mtp") + 1], str(st1))
+        self.assertEqual(st["env"]["SAGUARO_METAL_STREAM"], "1")
+        for o in (out, outs):
+            self.assertIn("drafting: one MTP draft a step", o)
 
     def test_compiled_path_streams(self):
         """Experts that do not all fit (UD-Q4_K_XL on 32 GB, its shard 1 bigger than one Metal buffer): saguaro-qfn
         streams them from the SSD (SAGUARO_METAL_STREAM=1) into an arena of Metal's share, held to the RAM macOS's keep
         and the spare leave, less what it holds beside it - the same at every context; it learns the routing into its
-        expert profile and drafts with shard 1's MTP block; a setup again writes the engine's choice, keeps an arena set
+        expert profile and drafts with shard 1's MTP block when --drafting on asks (D-056: off by default); a setup
+        again writes the engine's choice, keeps an arena set
         by hand; an arena under QWEN4_COMPILED_METAL_ARENA_MIN_GIB: the pictures go off when that leaves the room
         (32 GB, UD-Q4_K_XL beside a big reader), else the setup stops (16 GB)."""
         ram_room = 32 - 7.0 - maya.QWEN4_COMPILED_METAL_RAM_SPARE_GIB
@@ -1507,7 +1528,7 @@ class Metal(unittest.TestCase):
         self.assertFalse(st("35b-a3b", "ud-q4_k_xl", 0.85 * 48, 48))
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
-            cfg, out, s1, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072)
+            cfg, out, s1, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072, drafting="on")
             a = cfg["args"]
             prof = a[a.index("--expert-profile") + 1]
             self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn")
@@ -1572,20 +1593,21 @@ class Metal(unittest.TestCase):
             self.assertIn("SAGUARO_METAL_ARENA_GB", cfg["env"])
 
     def test_compiled_path_drafts_at_1m(self):
-        """--context 1048576 keeps --mtp as 256K does (every expert on the GPU, resident or in its arena);
-        UD-IQ3_XXS stays resident at 1M (its K/V grows with the conversation), UD-Q4_K_XL streams at both."""
+        """--drafting on keeps --mtp at --context 1048576 as 256K does (every expert on the GPU, resident or in its
+        arena); D-056: the default stays off at both contexts; UD-IQ3_XXS stays resident at 1M (its K/V grows with the
+        conversation), UD-Q4_K_XL streams at both."""
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             for q, ctx in (("ud-iq3_xxs", 262144), ("ud-iq3_xxs", 1048576), ("ud-q4_k_xl", 1048576)):
-                cfg, out, s1, _ = self.compiled_cfg(t, q, ctx, no_vision=True)
+                cfg, out, s1, _ = self.compiled_cfg(t, q, ctx, no_vision=True, drafting="on")
                 a = cfg["args"]
                 self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn", (q, ctx))
                 self.assertEqual(a[a.index("--mtp") + 1], str(s1), (q, ctx))
                 self.assertIn("drafting: one MTP draft a step", out)
                 self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0" if q == "ud-iq3_xxs" else "1")
+                dflt, _, _, _ = self.compiled_cfg(t, q, ctx, no_vision=True)   # (the default: no --mtp at any context)
+                self.assertNotIn("--mtp", dflt["args"], (q, ctx))
             self.assertGreaterEqual(float(cfg["env"]["SAGUARO_METAL_ARENA_GB"]), maya.QWEN4_COMPILED_METAL_ARENA_MIN_GIB)
-            cfg, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 1048576, no_vision=True, drafting="off")
-            self.assertNotIn("--mtp", cfg["args"])
 
     def test_compiled_path_state_is_the_installs(self):
         """Two installs on one models folder (production and its beta): Qwen4's sessions and expert profile
