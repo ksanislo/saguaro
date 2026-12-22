@@ -103,6 +103,15 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   llama.cpp profiles). Under systemd, `RestartPreventExitStatus=75` (docs/SETUP.md). Production's start logs who
   asked for it (model, address, User-Agent / X-Title).
   [docs/USING.md](docs/USING.md#holding-your-gpus-for-other-work).
+- **The Windows build compiles again (issue #31, as in 1.3.14).** Two internal names - `far` and `small` - are macros
+  in the Windows SDK's own headers, and the Windows CUDA build stopped with six errors where the engine used them as
+  identifiers. Every such name in the code the Windows build compiles is renamed (Inkling's `pascal` kernels'
+  namespace too, which the AMD Windows build would have hit next), the whole build sets `NOMINMAX` on Windows, and
+  a check (`tools/check_win_macros.py`, run on every push) now fails on any of the SDK's macro words used as an
+  identifier, so it cannot come back (and on a file's own `#define NOMINMAX` without an `#ifndef` around it, which
+  meets the build's `-DNOMINMAX` as a redefinition). Nothing else changes: no behaviour, no setting. One log line
+  reads differently: Inkling's Pascal kernel launch error now says `ik2::k::pascal60::<kernel>: launch failed`
+  (was `ik2::k::pascal::`) - adjust a grep or alert that keys on the old text.
 
 **Upgrading from 1.3.x** - the full list, with every old name and its new one, is
 [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md):

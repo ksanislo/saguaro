@@ -33,14 +33,14 @@ int main() {
     // 1. a registration beyond the ceiling is refused, one inside it works and is charged
     {
         void* big = std::malloc(160u << 20);
-        void* small = std::malloc(8u << 20);
+        void* fit = std::malloc(8u << 20);
         CHECK(pin_register(big, 160u << 20, cudaHostRegisterPortable) == cudaErrorMemoryAllocation);
-        CHECK(pin_register(small, 8u << 20, cudaHostRegisterPortable) == cudaSuccess);
+        CHECK(pin_register(fit, 8u << 20, cudaHostRegisterPortable) == cudaSuccess);
         CHECK(pin_detail::st().sim_used == (8u << 20));
-        CHECK(pin_unregister(small) == cudaSuccess);
+        CHECK(pin_unregister(fit) == cudaSuccess);
         CHECK(pin_detail::st().sim_used == 0);
         std::free(big);
-        std::free(small);
+        std::free(fit);
     }
     // 2. without a reserve a refused guarded allocation stays refused
     {

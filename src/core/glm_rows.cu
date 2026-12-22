@@ -595,7 +595,7 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
     if (attn) gf::mla_q_abs(S->q, qd, Ly.k_b, g.n_head, g.qk_nope, g.kv_lora, n, S->aq, ad, s);
     gf::DsaSelectRows sr;   // (with the rows' attention: the rows' selections in one launch, then each one resolved)
     int n_sr = 0;
-    const bool small = attn && rows_small_on();   // (SAGUARO_GLM_ROWS_SMALL: the rows' scores in one launch too)
+    const bool rows_small = attn && rows_small_on();   // (SAGUARO_GLM_ROWS_SMALL: the rows' scores in one launch too)
     gf::DsaScoreRows sc;
     int n_sc = 0;
     // P125i (GLM memory report, row J, review fix 1/2): the ascore carve holds a sub-batch grid of pools a row; rows
@@ -630,7 +630,7 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
         if (attn)
             score = pool_done > S->ascore_n ? S->ascore_x + (size_t) i * (size_t) S->ascore_xn
                                             : S->ascore + (size_t) i * (size_t) S->ascore_n;
-        if (pool_done > 0 && !all && small) {
+        if (pool_done > 0 && !all && rows_small) {
             sc.iq[n_sc] = rows(S->iq, (int64_t) g.idx_heads * g.idx_key, i);
             sc.pooled[n_sc] = pooled;
             sc.iw[n_sc] = rows(S->iw, g.idx_heads, i);
@@ -679,7 +679,7 @@ bool Glm5Model::rows_dsa(int il, RowSeq* rw, int n, std::string& err) {
             while (i + len < n && run0[i + len] == i) ++len;
             const int cnt = (int) ((len - 1) * nsm) + a_nsel[i + len - 1];
             const KvStream* K = rw[i].kv;
-            const bool batch_it = small && kv_streamed(K, il) && n_kr < gf::kKvResolveRowsMax &&
+            const bool batch_it = rows_small && kv_streamed(K, il) && n_kr < gf::kKvResolveRowsMax &&
                                   (n_kr == 0 || (K->row_bytes == kr_row && K->page == kr_page));
             if (batch_it) {
                 kr.m[n_kr] = K->map[(size_t) il];

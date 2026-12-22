@@ -592,14 +592,14 @@ void scenario_no_refusal_outcome() {
 // stay do not fit); an over-allocated context warns and flags (D-041), it does not stop.
 void scenario_impossible_config() {
     // ARCH 5.2's own example: 8 x 1M needing ~100 GB on an 8 GB GPU + 16 GB RAM box
-    MachineFacts small;
-    small.devices.push_back({8 * GIB, 0});
-    small.ram_bytes = 16 * GIB;
-    small.node_bytes = {16 * GIB};
+    MachineFacts small_box;
+    small_box.devices.push_back({8 * GIB, 0});
+    small_box.ram_bytes = 16 * GIB;
+    small_box.node_bytes = {16 * GIB};
     ModelDemand big;
     big.weights_must_bytes = 20 * GIB;   // the weights alone do not fit an 8 GB card
     big.kv_bytes_per_token = 10560;
-    const PlanResult r = plan(small, big, paul_config(1048576, 8));
+    const PlanResult r = plan(small_box, big, paul_config(1048576, 8));
     check(!r.valid, "the impossible config is invalid (CTX-3)");
     check(r.shortfall > 0 && !r.largest_term.empty(), "the verdict carries the shortfall and the largest term");
     check(!r.devices.empty() && !r.devices[0].ok, "the failing line is named per device");

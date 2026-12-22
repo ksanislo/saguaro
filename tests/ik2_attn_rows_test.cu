@@ -158,7 +158,7 @@ int main() {
     CU(cudaGetDeviceProperties(&p, 0));
     std::printf("ik2_attn_rows_test on %s (sm_%d%d)\n", p.name, p.major, p.minor);
 #ifdef SAGUARO_IK2_PASCAL
-    const bool rows_ran = k::pascal::attn_rows_on();
+    const bool rows_ran = k::pascal60::attn_rows_on();
     std::printf(rows_ran ? "--   the rows kernel runs (a Pascal GPU, SAGUARO_IK2_ATTN_ROWS=1)\n"
                          : "--   the rows kernel does not run here: both sides are the per-row path (the plumbing)\n");
 #endif
@@ -180,13 +180,13 @@ int main() {
         int* dpos = dev(std::vector<int>{0});
         float* dscr = dev_n<float>((size_t) 4 * H * 16 * 130);
         expect_true("rows: H != 3 x Hkv refused",
-                    !k::pascal::attn_split_rows_f16(dq, H * D, dr, H * d_rel, dkc, dvc, 0, H + 1, Hkv, dpos, 16, qk,
+                    !k::pascal60::attn_split_rows_f16(dq, H * D, dr, H * d_rel, dkc, dvc, 0, H + 1, Hkv, dpos, 16, qk,
                                                     dpj, d_rel, 1024, extent, 1, dscr, 0));
         expect_true("rows: R 5 refused",
-                    !k::pascal::attn_split_rows_f16(dq, H * D, dr, H * d_rel, dkc, dvc, 0, H, Hkv, dpos, 16, qk, dpj,
+                    !k::pascal60::attn_split_rows_f16(dq, H * D, dr, H * d_rel, dkc, dvc, 0, H, Hkv, dpos, 16, qk, dpj,
                                                     d_rel, 1024, extent, 5, dscr, 0));
         expect_true("rows: d_rel 33 refused",
-                    !k::pascal::attn_split_rows_f16(dq, H * D, dr, H * d_rel, dkc, dvc, 0, H, Hkv, dpos, 16, qk, dpj,
+                    !k::pascal60::attn_split_rows_f16(dq, H * D, dr, H * d_rel, dkc, dvc, 0, H, Hkv, dpos, 16, qk, dpj,
                                                     33, 1024, extent, 1, dscr, 0));
         for (void* v : {(void*) dq, (void*) dr, (void*) dpj, (void*) dkc, (void*) dvc, (void*) dpos, (void*) dscr})
             CU(cudaFree(v));

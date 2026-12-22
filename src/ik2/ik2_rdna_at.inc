@@ -103,7 +103,7 @@ attn_flash_rdna_g_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* 
         __syncthreads();
         // does this wave's rows see any key of the tile, and is any distance within the bias's extent?
         const bool any = !(kt > qpos0 + wi + 15 || kt + kRfBN - 1 < qpos0 + wi - window + 1) && wi < Tq;
-        const bool near = qpos0 + wi - (kt + kRfBN - 1) < extent;
+        const bool in_extent = qpos0 + wi - (kt + kRfBN - 1) < extent;
         if (!any) continue;
         // the tile's bias values (the table's value at the distance; a lane out of the extent: the row's first, unused)
         float bv[kRfBN / 16][8];
@@ -111,7 +111,7 @@ attn_flash_rdna_g_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* 
         for (int j = 0; j < kRfBN / 16; ++j)
 #pragma unroll
             for (int i = 0; i < 8; ++i) bv[j][i] = 0.0f;
-        if (near) {
+        if (in_extent) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int ia = wi + wmma_row(i, hi), qa = qpos0 + ia;
@@ -140,7 +140,7 @@ attn_flash_rdna_g_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* 
             for (int j = 0; j < kRfBN / 16; ++j) {
                 const int kp = kt + 16 * j + ln, dist = qa - kp;
                 float v = s[j][i] * sc;
-                if (near && ia < Tq && dist >= 0 && dist < extent) v = __builtin_fmaf(bv[j][i], kLog2e, v);
+                if (in_extent && ia < Tq && dist >= 0 && dist < extent) v = __builtin_fmaf(bv[j][i], kLog2e, v);
                 v = (dist < 0 || kp < qa - window + 1 || ia >= Tq) ? -INFINITY : v;
                 s[j][i] = v;
                 mxi = fmaxf(mxi, v);

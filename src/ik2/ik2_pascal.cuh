@@ -11,7 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace ik2::k::pascal {
+namespace ik2::k::pascal60 {
 
 /// the Pascal paths on this GPU (arch_class 60) and their switches (read once)
 bool experts_on();
@@ -75,4 +75,4 @@ bool attn_split_rows_f16(const float* q, int q_ld, const float* r, int r_ld, con
                          int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, const float* proj,
                          int d_rel, int window, int extent, int R, float* part, cudaStream_t s);
 
-}  // namespace ik2::k::pascal
+}  // namespace ik2::k::pascal60

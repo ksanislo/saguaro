@@ -534,7 +534,7 @@ void attn_decode_f16_at(const float* q, const float* r, const float* sink, const
                         int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, const float* proj,
                         int d_rel, int extent, int window, float* scratch, float* out, cudaStream_t s);
 /// attn_decode_f16_at of a verify window's R rows (1 .. 4) in one pass - SAGUARO_IK2_ATTN_ROWS on a Pascal GPU:
-/// every key's K and V read once for the R x G queries that may see it (k::pascal::attn_split_rows_f16), partials in
+/// every key's K and V read once for the R x G queries that may see it (k::pascal60::attn_split_rows_f16), partials in
 /// the rows' [R][H][P][130] and one combine over the rows (grid H, R).  q / r's rows at q_ld / r_ld floats' stride,
 /// sink [R][H], out [R][H][128], scratch: R x H x P x 130 floats, pos_d[t] the device position of row t.  Where the
 /// rows kernel does not take the case, R calls of attn_decode_f16_at - today's per-row path.

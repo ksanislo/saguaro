@@ -67,8 +67,8 @@ int main() {
         check(park::plan(four, parked, 90 * G, gave, storm, lim, true, true).empty(),
               "and the conversations keep their room: a tier that gave the whole ask leaves every park in place");
         // the same storm with a small tier: the tier exhausts and the shortfall takes on-disk parks, oldest first
-        const uint64_t small = giveback::tier_give_bytes(5 * G, need, 0);
-        check(small == 5 * G && said(park::plan(four, parked, 90 * G, small, storm, lim, true, true)) ==
+        const uint64_t gave_5g = giveback::tier_give_bytes(5 * G, need, 0);
+        check(gave_5g == 5 * G && said(park::plan(four, parked, 90 * G, gave_5g, storm, lim, true, true)) ==
                                  "1d:pressure 3d:pressure ",
               "a tier without room gives all of it and only the rest may take parks (on disk, oldest first)");
     }

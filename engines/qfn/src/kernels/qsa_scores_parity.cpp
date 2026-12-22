@@ -28,10 +28,10 @@ bool check(Case c) {
     const int64_t D = s.idx_dim, H = s.idx_n_head, max_blocks = c.ctx / s.idx_block + 2;
     std::mt19937 rng(91731 + (unsigned) c.ctx + 7 * (unsigned) c.queries + 101 * (unsigned) c.mode);
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::uniform_int_distribution<int> small(-3, 3), expo(-20, 20), coin(0, 9);
+    std::uniform_int_distribution<int> tiny(-3, 3), expo(-20, 20), coin(0, 9);
     auto value = [&] {
         if (c.mode == 1) return coin(rng) == 0 ? 0.f : std::ldexp(nd(rng), expo(rng));
-        if (c.mode == 2) return (float) small(rng);
+        if (c.mode == 2) return (float) tiny(rng);
         return nd(rng);
     };
     std::vector<float> pooled((size_t) (max_blocks * D)), dead((size_t) D), q((size_t) (c.queries * H * D));

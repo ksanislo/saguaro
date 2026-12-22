@@ -21,6 +21,9 @@
 #endif
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX   // (std::min / std::max in the headers after it - check_win_macros.py)
+#endif
 #include <windows.h>
 #else
 #include <sys/mman.h>

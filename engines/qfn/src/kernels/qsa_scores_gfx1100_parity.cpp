@@ -50,12 +50,12 @@ void check(Case c) {
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     std::mt19937 rng(91731 + (unsigned)c.context + 7*(unsigned)nq + 101*c.mode);
     std::normal_distribution<float> nd(0, 1);
-    std::uniform_int_distribution<int> expo(-20, 20), small(-3, 3);
+    std::uniform_int_distribution<int> expo(-20, 20), tiny(-3, 3);
     uint64_t sequence = 0;
     auto value = [&]() -> float {
         ++sequence;
         if (c.mode == 1) return sequence % 11 == 0 ? 0.f : std::ldexp(nd(rng), expo(rng));
-        if (c.mode == 2) return (float)small(rng);
+        if (c.mode == 2) return (float)tiny(rng);
         if (c.mode == 3) return sequence % 2 ? 0.f : -0.f;
         if (c.mode == 4) {
             if (sequence % 23 == 0) return std::numeric_limits<float>::quiet_NaN();

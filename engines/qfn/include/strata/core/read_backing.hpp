@@ -108,10 +108,10 @@ inline bool read_failure_fatal(bool refusal, bool device_sick) {
 /// boundary for the next lend, bounded and no deadlock - but with the largest need first the common
 /// single-stage case never starves a held read for a whole run, as picking by the largest prompt could.
 inline size_t run_far_read(const std::vector<int64_t>& needs) {
-    size_t far = 0;
+    size_t pick = 0;   // (`far`: windef.h's macro on a Windows build - #31)
     for (size_t i = 1; i < needs.size(); ++i)
-        if (needs[i] > needs[far]) far = i;
-    return far;
+        if (needs[i] > needs[pick]) pick = i;
+    return pick;
 }
 
 /// P124q step 3 (manager 07:53, the 07:49 hang): must the refusal path leave NO device wait pending
