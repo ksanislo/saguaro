@@ -132,6 +132,65 @@ class HostEngineTest(unittest.TestCase):
         self.assertEqual(e2.last["reused"], len(h[0]) - 3)
 
 
+    def test_slow_consumer_keeps_its_own_tokens(self):
+        # F1: the host frees a handle at its bdone; a consumer that has not read its tail yet must not share a queue
+        # with the next request placed there (QE's per-placement queue)
+        e = self.engine()
+        p1, p2 = list(range(10, 40)), list(range(100, 117))
+        g = e.generate(p1, 6, {}, threading.Event())
+        first = next(t for t in g if t is not None)
+        time.sleep(0.5)                      # the host ends p1 and frees its handle; its tail waits unread
+        out2 = run(e, p2, 30)
+        rest = [t for t in g if t is not None]
+        self.assertEqual([first] + rest, toy_greedy(p1, 6))
+        self.assertEqual(out2, toy_greedy(p2, 30))
+
+    def test_late_stop_spares_the_next_request(self):
+        # F2: a request that leaves after its bdone is out (before reading it) sends no bstop the host would apply
+        # to the next request on that handle
+        e = self.engine(pack="toy-slow")
+        p1, p2 = list(range(10, 40)), list(range(100, 117))
+        g = e.generate(p1, 4, {}, threading.Event())
+        next(t for t in g if t is not None)
+        time.sleep(0.5)                      # p1 is done on the host; its consumer has not read the bdone
+        res = {}
+
+        def second():
+            res["out"] = run(e, p2, 150)
+            res["finish"] = e.last["finish"]
+        th = threading.Thread(target=second)
+        th.start()
+        time.sleep(0.15)                     # p2 placed and decoding
+        g.close()                            # p1 leaves early
+        th.join(60)
+        self.assertEqual(res.get("finish"), "length")
+        self.assertEqual(res.get("out"), toy_greedy(p2, 150))
+
+    def test_refusals_carry_their_kind(self):
+        # F7: the host's context refusal is the server's ContextOverflow kind; a dead host is the server's
+        # EngineDied, and restart() brings it back
+        class Died(RuntimeError):
+            pass
+
+        class Overflow(ValueError):
+            pass
+        cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 1}
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), died=Died, overflow=Overflow)
+        self.addCleanup(e.close)
+        with self.assertRaises(Overflow) as cm:
+            run(e, [5] * (e.max_context + 4), 4)
+        self.assertIn(f"maximum context length is {e.max_context}", str(cm.exception))
+        self.assertEqual(run(e, [5, 6], 4), toy_greedy([5, 6], 4))
+        self.assertTrue(e.alive())
+        e.proc.kill()
+        e.proc.wait()
+        with self.assertRaises(Died):
+            run(e, [5, 6], 4)
+        self.assertFalse(e.alive())
+        e.restart()                          # the Service's restart of a dead host
+        self.assertEqual(run(e, [5, 6], 4), toy_greedy([5, 6], 4))
+
+
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
