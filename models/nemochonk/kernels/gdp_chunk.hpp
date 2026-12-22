@@ -60,6 +60,7 @@
 #include "nemochonk/kernels/gdp.hpp"
 
 #include <cstdint>
+#include <cstddef>
 #include <initializer_list>
 
 // The tile / workspace size helpers are read by the launch sites and the gate test (host) AND by the
