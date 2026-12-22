@@ -40,6 +40,8 @@ struct HostConfig {
     int chunk = 512;         // prompt tokens a prefill call
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9
+    int32_t turn_token = -1; // the turn-start id (<|im_start|>): the reply-start checkpoint stands before the
+                             // prompt's last one (QFN's held_prefix); -1: one token before the prompt's end
 };
 
 // One request (the wire's bgen). `slot` is the request's handle on the wire (batch_token's flags), chosen by
@@ -105,6 +107,7 @@ private:
         conv::Record* rec = nullptr;
         Phase phase = Phase::reading;
         int64_t reused = 0;
+        int64_t ckpt_at = -1;       // the read's checkpoint position (-1: none this read)
         int32_t pending = 0;        // the last sampled token, not yet in the state
         int64_t produced = 0;
         int64_t accepted = 0, offered = 0;

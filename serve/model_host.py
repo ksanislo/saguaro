@@ -141,10 +141,15 @@ class ModelHostEngine:
     PLACE_S = 120.0        # the bplace answer's wait
     DRAIN_S = 60.0         # an early leave's drain to its bdone
 
-    def __init__(self, cfg: dict, stop_ids=(), log_path=None, env=None, died=RuntimeError, overflow=ValueError):
+    def __init__(self, cfg: dict, stop_ids=(), log_path=None, env=None, died=RuntimeError, overflow=ValueError,
+                 turn_token=None):
         """`died` / `overflow`: the server's EngineDied / ContextOverflow (serve/server.py passes its own; the request
-        path catches them by name, as QFN's driver's deaths are re-cast there - _as_death)."""
+        path catches them by name, as QFN's driver's deaths are re-cast there - _as_death).  `turn_token`: the
+        tokenizer's turn-start id (<|im_start|>): the host keeps a read's reply-start checkpoint before the prompt's
+        last one (QFN's held_prefix)."""
         self.args = host_args(cfg)
+        if isinstance(turn_token, int) and turn_token >= 0:
+            self.args += ["--turn-token", str(turn_token)]
         self.stop_ids = [int(s) for s in stop_ids]
         self.log_path, self.env = log_path, env
         self.Died, self.Overflow = died, overflow

@@ -40,6 +40,7 @@ struct Args {
     std::vector<int> devices{0};
     int parallel = 2, chunk = 512, draft = 0, resident = 4, keep = 64;
     int64_t max_context = 0, cells = 0;
+    int turn_token = -1;
 };
 
 std::vector<int> ints(const std::string& s) {
@@ -76,6 +77,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--max-context") a.max_context = std::atoll(next().c_str());
         else if (k == "--chunk") a.chunk = std::atoi(next().c_str());
         else if (k == "--draft") a.draft = std::atoi(next().c_str());
+        else if (k == "--turn-token") a.turn_token = std::atoi(next().c_str());
         else if (k == "--cells") a.cells = std::atoll(next().c_str());
         else if (k == "--session-dir") a.session_dir = next();
         else if (k == "--resident") a.resident = std::atoi(next().c_str());
@@ -296,6 +298,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     if (found) std::fprintf(stderr, "[host] %d saved conversations in %s\n", found, a.session_dir.c_str());
     sched::HostConfig hc;
     hc.rows = a.parallel;
+    hc.turn_token = a.turn_token;
     hc.max_draft = a.draft;
     hc.chunk = a.chunk;
     hc.head_dev = memory->device_backed() ? dev : -1;

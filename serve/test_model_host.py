@@ -107,6 +107,9 @@ class HostEngineTest(unittest.TestCase):
         self.assertEqual(run(e, nxt, 9), toy_greedy(nxt, 9))
         self.assertEqual(e.last["reused"], len(p1) + len(reply) - 1)
         self.assertEqual(e.last["mode"], "continue")
+        # a regenerate (the same prompt again): the reply-start checkpoint serves all but its last token
+        run(e, nxt, 9, {"temperature": 0.7, "seed": 5})
+        self.assertEqual(e.last["reused"], len(nxt) - 1)
         # sampled + seeded: repeats
         s = {"temperature": 0.8, "seed": 42}
         self.assertEqual(run(e, p2, 20, s), run(e, p2, 20, s))

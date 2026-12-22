@@ -12862,8 +12862,10 @@ def main() -> int:
             vision = None
             sampling_defaults = sampling_defaults_from_config(cfg) if "sampling" in cfg else {}
             stop_ids = sorted({i for s_ in (IM_END, "<|endoftext|>") for i in tok.encode(s_, parse_special=True)[-1:]})
+            turn = tok.encode("<|im_start|>", parse_special=True)
             engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=child_env(cfg),
-                                               died=EngineDied, overflow=ContextOverflow)
+                                               died=EngineDied, overflow=ContextOverflow,
+                                               turn_token=turn[0] if len(turn) == 1 else None)
             print(f"[saguaro] model host: {engine.family} ({engine.info.get('model')}), "
                   f"{engine.multi} rows, context {engine.max_context}, drafts {engine.info.get('draft')}", flush=True)
         elif kind == "batch":

@@ -86,7 +86,8 @@ struct Rig {
     std::unique_ptr<conv::Store> store;
     Rec ev;
     std::unique_ptr<sched::HostLoop> loop;
-    Rig(bool device, int rows, int draft, int resident = 4, int keep = 64, std::string dir = "", int chunk = 7) {
+    Rig(bool device, int rows, int draft, int resident = 4, int keep = 64, std::string dir = "", int chunk = 7,
+        int32_t turn = -1) {
         mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         spec = toy::describe(cfg);
@@ -106,6 +107,7 @@ struct Rig {
         hc.rows = rows;
         hc.max_draft = draft;
         hc.chunk = chunk;
+        hc.turn_token = turn;
         hc.head_dev = mem->device_backed() ? 0 : -1;
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
     }
@@ -200,9 +202,36 @@ void cases(bool device) {
         const auto t3 = cat(cat(t2, edited), prompt_of(5, 4));
         r.submit(2, t3, 12);
         r.run();
-        CHECK(r.ev.s[2].reused == (int64_t) t2.size());
+        CHECK(r.ev.s[2].reused == (int64_t) t2.size() - 1);   // the checkpoint: one before the prompt's end
         CHECK(r.ev.s[2].toks == toy::toy_greedy(t3, 12));
         CHECK(r.ev.s[2].error.empty());
+    }
+    {   // F5: the checkpoint before the prompt's last turn start - a next turn whose template re-renders the
+        // previous reply's header reuses the history up to it; a regenerate reuses all but the last token
+        const int32_t T = 250;
+        Rig r(device, 1, 3, 4, 64, "", 7, T);
+        const auto sys = prompt_of(20, 40), u1 = prompt_of(21, 9), u2 = prompt_of(22, 6);
+        const auto turn1 = cat(cat(cat(cat(sys, {T}), u1), {T, 65, 66}), {});   // ... <T> assistant <think>
+        r.submit(0, turn1, 10);
+        r.run();
+        const auto reply = r.ev.s[0].toks;
+        // the next request renders turn 1's reply without the <think> (66) its generation prompt had
+        const auto turn2 = cat(cat(cat(cat(cat(cat(sys, {T}), u1), {T, 65}), reply), cat({T}, u2)), {T, 65, 66});
+        r.submit(1, turn2, 8);
+        r.run();
+        CHECK(r.ev.s[1].reused == (int64_t) (sys.size() + 1 + u1.size()));   // up to turn 1's last <T>
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(turn2, 8));
+        r.submit(2, turn2, 8);   // a regenerate: the same prompt again
+        r.run();
+        CHECK(r.ev.s[2].reused == (int64_t) turn2.size() - 3);   // up to its last <T>
+        CHECK(r.ev.s[2].toks == toy::toy_greedy(turn2, 8));
+        Rig q(device, 1, 3);   // no turn token: a regenerate reuses all but the prompt's last token
+        q.submit(0, p2, 6);
+        q.run();
+        q.submit(1, p2, 6, -1, 0.9, 7);
+        q.run();
+        CHECK(q.ev.s[1].reused == (int64_t) p2.size() - 1);
+        CHECK(q.ev.s[1].error.empty() && q.ev.s[1].toks.size() == 6);
     }
     {   // park + restore: resident 1, two conversations taking turns
         Rig r(device, 1, 2, /*resident=*/1);
@@ -264,7 +293,7 @@ void cases(bool device) {
         r.submit(0, t2, 6);
         r.run();
         CHECK(r.ev.s[0].error.empty());
-        CHECK(r.ev.s[0].reused == (int64_t) p1.size());
+        CHECK(r.ev.s[0].reused == (int64_t) p1.size() - 1);
         CHECK(r.ev.s[0].toks == toy::toy_greedy(t2, 6));
         std::filesystem::remove_all(dir);
     }
@@ -307,10 +336,11 @@ void cases(bool device) {
             r.submit(3, next[0], 4);
             r.run();
             CHECK(r.ev.s[3].reused == 0);
-            r.submit(4, next[0], 4);
-            r.run();
-            CHECK(r.ev.s[4].reused == (int64_t) next[0].size() - 3 - 1);
-            CHECK(r.ev.s[4].toks == toy::toy_greedy(next[0], 4));
+            CHECK(r.store->records().size() == 3);   // p1's parked record stays beside the one read anew
+            bool kept = false;
+            for (conv::Record* x : r.store->records())
+                kept |= x->tier == conv::Tier::host && x->fed.size() == next[0].size() - 4;
+            CHECK(kept);
         }
         std::filesystem::remove_all(dir);
     }

@@ -233,6 +233,25 @@ void HostLoop::admit() {
         r.rec = rec;
         r.reused = (int64_t) rec->fed.size();
         r.phase = Phase::reading;
+        // the reply-start checkpoint: before the prompt's last turn start (QFN's held_prefix,
+        // conv_identity.hpp:189-202 - the next turn re-renders the history up to there, but not the reply's
+        // header or the reply), else one token before the end (a regenerate, the same prompt again, reuses all
+        // but its last token); none when the state already serves past it or holds that checkpoint
+        {
+            const auto& pr = r.req.prompt;
+            const int64_t total = (int64_t) pr.size();
+            int64_t k = -1;
+            if (cfg_.turn_token >= 0)
+                for (int64_t i = total - 1; i >= 1; --i)
+                    if (pr[(size_t) i] == cfg_.turn_token) {
+                        k = i;
+                        break;
+                    }
+            if (k < r.reused) k = total - 1;
+            const bool held = (int64_t) rec->ckpt_tokens.size() == k &&
+                              std::equal(rec->ckpt_tokens.begin(), rec->ckpt_tokens.end(), pr.begin());
+            r.ckpt_at = k >= 1 && k >= r.reused && !held ? k : -1;
+        }
         if (r.req.params.seed == 0 && !sample::greedy_request(r.req.params))
             r.req.params.seed = 0x9E3779B97F4A7C15ull ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
         ++stats_.admitted;
@@ -245,9 +264,15 @@ void HostLoop::admit() {
 bool HostLoop::read_one(Row& r) {
     const int64_t total = (int64_t) r.req.prompt.size();
     const int64_t pos = (int64_t) r.rec->fed.size();
-    const int64_t n = std::min<int64_t>(cfg_.chunk, total - pos);
-    if (n <= 0) return false;
     std::string err;
+    if (pos == r.ckpt_at) {   // the read stands at its checkpoint: the fixed parts' bytes now
+        if (!store_.checkpoint(*r.rec, std::span<const int32_t>(r.req.prompt.data(), (size_t) pos), err))
+            std::fprintf(stderr, "[host] slot %d: %s (no reply-start checkpoint this turn)\n", r.req.slot, err.c_str());
+        r.ckpt_at = -1;
+    }
+    int64_t n = std::min<int64_t>(cfg_.chunk, total - pos);
+    if (r.ckpt_at > pos) n = std::min(n, r.ckpt_at - pos);   // (a chunk ends at the checkpoint)
+    if (n <= 0) return false;
     // (the decode's room past the prompt, clamped to the context: admission let the prompt in, so its read fits)
     if (!store_.ensure_cells(*r.rec, std::min(pos + n + max_width_, store_.config().max_cells), err)) {
         fail(r, err, false);
@@ -277,9 +302,7 @@ bool HostLoop::read_one(Row& r) {
     const auto now = Clock::now();
     ev_.read_progress(r.req.slot, pos + n, total, ms_between(r.t_admit, now), pos + n - r.reused);
     if (!last) return true;
-    // the read's end: the reply-start checkpoint, then the first token from the read's last logits
-    if (!store_.checkpoint(*r.rec, r.req.prompt, err))
-        std::fprintf(stderr, "[host] slot %d: %s (no reply-start checkpoint this turn)\n", r.req.slot, err.c_str());
+    // the read's end: the first token from the read's last logits
     ev_.read_done(r.req.slot, total, r.reused, ms_between(r.t_admit, now), ms_between(r.t_submit, r.t_admit));
     const float* host = window_host(1, 1);
     sample::LogitsWindow hw;
