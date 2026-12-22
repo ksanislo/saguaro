@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,10 @@ struct NcBlockCost {
     uint64_t expert_bytes = 0;   // one expert: its up rows + its down rows
     uint64_t slack = 0;          // the device allocator's rounding of its tensors' uploads (one allocation each)
     uint64_t moe_ffn = 0;        // an expert's hidden width (ffn_up_exps' second dimension); 0: no routed MoE
+    // the pair split (nc_model.cpp bind's split groups, all Q8_0: the input projections, attn_output, the dense
+    // FFN): the rows past each weight's out/2 live on the pair partner; the widest group's input / far / own rows
+    uint64_t split_far = 0;
+    int64_t sp_in = 0, sp_far_rows = 0, sp_own_rows = 0;
 };
 
 struct NcCosts {
@@ -70,6 +75,9 @@ struct NcCosts {
     int64_t head_in = 0, head_rows = 0;
     uint32_t head_type = UINT32_MAX;
     bool head_split = false;
+    // the card build's pair split and expert parallel over each P2P pair's two stages (pair_partner): the
+    // caller's, from NcModel::pair_split_on / ep_on
+    bool pair_split = false, ep = false;
     int n_trunk = 0;
     uint64_t trunk_bytes() const {
         uint64_t s = 0;
@@ -172,6 +180,38 @@ inline NcCosts price(const loader::Loaded& L, const loader::MtpLoaded* M = nullp
         }
     };
     for (const auto& [name, ti] : L.tensors) add(name, ti);
+    for (NcBlockCost& bc : c.blocks) {   // the pair split's groups, as bind cuts them
+        if (bc.mtp) continue;
+        const std::string pf = "blk." + std::to_string(bc.block) + ".";
+        auto group = [&](std::initializer_list<const char*> names) {
+            int64_t in = 0, fr = 0, orr = 0;
+            uint64_t far_b = 0;
+            for (const char* n : names) {
+                const auto it = L.tensors.find(pf + n);
+                if (it == L.tensors.end() || it->second->type != moe::kTypeQ8_0 || it->second->shape.empty()) return;
+                const maya::TensorInfo& t = *it->second;
+                in = (int64_t) t.shape[0];
+                const int64_t out = in ? (int64_t) (t.elements() / (uint64_t) in) : 0, cut = out / 2;
+                far_b += moe::row_bytes(t.type, (size_t) in) * (uint64_t) (out - cut);
+                fr += out - cut;
+                orr += cut;
+            }
+            bc.split_far += far_b;
+            bc.sp_in = std::max(bc.sp_in, in);
+            bc.sp_far_rows = std::max(bc.sp_far_rows, fr);
+            bc.sp_own_rows = std::max(bc.sp_own_rows, orr);
+        };
+        if (bc.mixer == 'g')
+            group({"attn_q.weight", "attn_k.weight", "attn_v.weight", "ssm_beta.weight", "ssm_alpha.weight",
+                   "attn_gate.weight"});
+        else
+            group({"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.attn_k.weight", "indexer.proj.weight"});
+        group({"attn_output.weight"});
+        if (bc.ffn == 'd') {
+            group({"ffn_up.weight"});
+            group({"ffn_down.weight"});
+        }
+    }
     if (M)
         for (const auto& [name, ti] : M->tensors) add(name, ti);
     for (NcBlockCost& bc : c.blocks)
@@ -503,6 +543,14 @@ struct NcStageNeed {
     uint64_t slack = 0;          // its uploads' rounding (NcBlockCost::slack, the head's on the last)
 };
 
+// The pair partner of stage s (bind's pair split and EP): the other stage of its P2P pair - stages 2k and 2k+1
+// when the hand-off between them is a peer copy - else -1.
+inline int pair_partner(const NcPlacement& p, int s) {
+    const int lo = s & ~1, hi = lo + 1;
+    if (s < 0 || hi >= p.n()) return -1;
+    return p.stages[(size_t) lo].handoff == ex::CommKind::Peer ? (s == lo ? hi : lo) : -1;
+}
+
 inline NcStageNeed stage_need(const NcPlacement& p, const NcCosts& c, int s) {
     NcStageNeed n;
     for (const NcBlockCost& b : c.blocks) {
@@ -518,6 +566,55 @@ inline NcStageNeed stage_need(const NcPlacement& p, const NcCosts& c, int s) {
     uint64_t hs = 0;
     n.dense += head_on(c, s, p.n(), &hs);
     n.slack += hs;
+    const int fs = c.pair_split ? pair_partner(p, s) : -1;
+    if (fs >= 0)   // (the split rows: its own blocks' far rows on the partner, the partner's on this card)
+        for (const NcBlockCost& b : c.blocks) {
+            if (b.mtp) continue;
+            const int sb = p.stage_of_block(b.block);
+            if (sb == s) n.dense -= b.split_far;
+            else if (sb == fs) n.dense += b.split_far;
+        }
+    return n;
+}
+
+// The pair split's staging (nc_split.hpp: four roles a card, grown at bind): as the partner of the pair's other
+// stage its input and far rows, as the owner of its own splits their far rows back and its own rows.
+inline uint64_t stage_split_pool_bytes(const NcPlacement& p, const NcCosts& c, int s, size_t max_T) {
+    const int fs = c.pair_split ? pair_partner(p, s) : -1;
+    if (fs < 0) return 0;
+    int64_t in_f = 0, fr_f = 0, fr_o = 0, or_o = 0;
+    for (const NcBlockCost& b : c.blocks) {
+        if (b.mtp || !b.split_far) continue;
+        const int sb = p.stage_of_block(b.block);
+        if (sb == fs) in_f = std::max(in_f, b.sp_in), fr_f = std::max(fr_f, b.sp_far_rows);
+        if (sb == s) fr_o = std::max(fr_o, b.sp_far_rows), or_o = std::max(or_o, b.sp_own_rows);
+    }
+    uint64_t n = 0;
+    for (int64_t rows : {in_f, fr_f, fr_o, or_o}) {
+        const uint64_t b = (uint64_t) rows * max_T * 4;
+        n += b + upload_slack(b);
+    }
+    return n;
+}
+
+// Expert parallel's work buffers (nc_ops_gpu.cu ep_far, reserved at bind for every pair EP was planned on): on the
+// far card the picks' work list, the latent, the expert hidden rows and the slots; on the owner the slots back.
+inline uint64_t stage_ep_bytes(const NcPlacement& p, const NcCosts& c, const loader::Geometry& g, int s, size_t max_T) {
+    const int fs = c.ep ? pair_partner(p, s) : -1;
+    if (fs < 0) return 0;
+    bool own = false, far_side = false;
+    for (const NcBlockCost& b : c.blocks) {
+        if (b.mtp || b.n_experts <= 0) continue;
+        const int sb = p.stage_of_block(b.block);
+        own |= sb == s;
+        far_side |= sb == fs;
+    }
+    const moe::ActSizes A = moe::act_sizes((size_t) g.dim, (size_t) g.n_experts, (size_t) g.topk, (size_t) g.latent,
+                                           (size_t) g.expert_hidden, max_T);
+    auto one = [](size_t b) { return (uint64_t) b + upload_slack(b); };
+    uint64_t n = 0;
+    if (far_side) n += 3 * one(A.ids) + 2 * one(A.offsets) + one(A.latent) + one(A.a) + one(A.slots);
+    if (own) n += one(A.slots);
     return n;
 }
 
