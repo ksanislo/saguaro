@@ -242,6 +242,40 @@ void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
     }
 }
 
+__global__ void argmax_rows_kernel(const float* x, int64_t V, int32_t* out) {
+    const float* v = x + (int64_t) blockIdx.x * V;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int64_t i = threadIdx.x; i < V; i += blockDim.x)
+        if (v[i] > bv) bv = v[i], bi = (int) i;   // ascending i: the first of a tie kept
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+    }
+    const int w = threadIdx.x / 32, l = threadIdx.x % 32;
+    if (l == 0) sv[w] = bv, si[w] = bi;
+    __syncthreads();
+    if (w == 0) {
+        bv = l < (int) (blockDim.x / 32) ? sv[l] : -INFINITY;
+        bi = l < (int) (blockDim.x / 32) ? si[l] : 0x7fffffff;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+        }
+        if (l == 0) out[blockIdx.x] = bi == 0x7fffffff ? 0 : bi;
+    }
+}
+
+void argmax_rows(const float* x, int64_t V, int64_t rows, int32_t* out) {
+    if (rows <= 0) return;
+    argmax_rows_kernel<<<(unsigned) rows, 1024>>>(x, V, out);
+    ck("argmax_rows");
+}
+
 struct ScatterArgs {
     float* y[8];
     int64_t ldy[8], rows[8], off[9];   // off: each segment's first float of the stage

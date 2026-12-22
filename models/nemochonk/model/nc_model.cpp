@@ -1671,10 +1671,18 @@ sm::Status NcModel::draft(const sm::SeqView& row, int32_t anchor, int depth, std
             rows[0].n = 1;
             mtp_block(emb, hin, rows, 1, mh);
             head_mm(mh, lg, 1);
-            dev::d2h(lh.data(), lg, (size_t) V * 4);
             int best = 0;
-            for (int i = 1; i < V; ++i)
-                if (lh[(size_t) i] > lh[(size_t) best]) best = i;
+            if (q || logits || !dev::on_device()) {
+                dev::d2h(lh.data(), lg, (size_t) V * 4);
+                for (int i = 1; i < V; ++i)
+                    if (lh[(size_t) i] > lh[(size_t) best]) best = i;
+            } else {   // the pick on the card: 4 bytes back, not the 1 MB row
+                if (!argmax_d_.get()) argmax_d_ = dev::Buf(256);   // on the drafter's card (the last stage's)
+                ops::argmax_rows(lg, V, 1, argmax_d_.as<int32_t>());
+                int32_t b = 0;
+                dev::d2h(&b, argmax_d_.get(), 4);
+                best = b;
+            }
             tokens.push_back(best);
             if (q) {   // the draft's probability only when asked (262K exps on the host: ~2.6 ms a token)
                 double z = 0;

@@ -43,6 +43,8 @@ struct ScatterSeg {
     int64_t ldy = 0, rows = 0;
 };
 void scatter_segs(const float* stage, const ScatterSeg* segs, int n, int64_t T);
+// out[r] = the first index of row r's largest value (rows of V floats, `out` int32 on the rows' side)
+void argmax_rows(const float* x, int64_t V, int64_t rows, int32_t* out);
 
 // ---- the element ops
 void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps);

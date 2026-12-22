@@ -29,6 +29,7 @@
 //   --chats N              after the solo decode: N conversations (the prompt read into each) decoding together,
 //                          one row each a step (greedy, no drafts), --decode N steps
 #include "nemochonk/model/nc_model.hpp"
+#include "nemochonk/model/nc_ops.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -298,7 +299,8 @@ int main(int argc, char** argv) {
     std::vector<int32_t> out_tokens;
     size_t drafted = 0, accepted = 0, steps = 0;
     dev::Buf wb((size_t) opt.max_width * V * 4);
-    std::vector<float> wh((size_t) opt.max_width * V);
+    dev::Buf pick_d((size_t) std::max(opt.max_width, chats) * 4 + 256);
+    std::vector<int32_t> picks((size_t) std::max(opt.max_width, chats));
     t0 = now();
     while ((int) out_tokens.size() < decode_n) {
         std::vector<int32_t> toks{next}, d;
@@ -329,19 +331,24 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "decode: %s\n", st.message.c_str());
             return 1;
         }
-        dev::d2h(wh.data(), wb.get(), (size_t) w * V * 4);
+        // the cells' picks on the card (w ints back, not w x 1 MB of logits)
+        {
+            dev::OnDevice on(std::max(0, dev::ptr_device(wb.get())));   // on the window's card
+            ops::argmax_rows(wb.as<float>(), V, w, pick_d.as<int32_t>());
+        }
+        dev::d2h(picks.data(), pick_d.get(), (size_t) w * 4);
         ++steps;
         // greedy acceptance: cell c's argmax is the token after toks[c]
         out_tokens.push_back(next);
         int c = 0;
-        while (c + 1 < w && argmax(wh.data() + (size_t) c * V) == toks[(size_t) c + 1]) {
+        while (c + 1 < w && picks[(size_t) c] == toks[(size_t) c + 1]) {
             ++c;
             out_tokens.push_back(toks[(size_t) c]);
         }
         drafted += (size_t) (w - 1);
         accepted += (size_t) c;
         pos += c + 1;
-        next = argmax(wh.data() + (size_t) c * V);
+        next = picks[(size_t) c];
         if (refill > 0 && m.experts()) m.refill_experts();   // the step end: the residency's quiet point
     }
     dev::sync();
@@ -397,7 +404,7 @@ int main(int argc, char** argv) {
             ps.push_back((int64_t) prompt.size());
         }
         dev::Buf wbn((size_t) chats * V * 4);
-        std::vector<float> whn((size_t) chats * V);
+        dev::Buf pick_n((size_t) chats * 4 + 256);   // beside the window (the same card)
         dev::sync();
         const double tc = now();
         for (int step = 0; step < decode_n; ++step) {
@@ -421,9 +428,13 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "chats decode: %s\n", st.message.c_str());
                 return 1;
             }
-            dev::d2h(whn.data(), wbn.get(), whn.size() * 4);
+            {
+                dev::OnDevice on(std::max(0, dev::ptr_device(wbn.get())));
+                ops::argmax_rows(wbn.as<float>(), V, chats, pick_n.as<int32_t>());
+            }
+            dev::d2h(picks.data(), pick_n.get(), (size_t) chats * 4);
             for (int c = 0; c < chats; ++c) {
-                nx[(size_t) c] = argmax(whn.data() + (size_t) c * V);
+                nx[(size_t) c] = picks[(size_t) c];
                 ++ps[(size_t) c];
             }
         }

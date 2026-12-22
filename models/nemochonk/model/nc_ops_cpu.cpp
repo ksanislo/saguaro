@@ -92,6 +92,16 @@ void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
     }
 }
 
+void argmax_rows(const float* x, int64_t V, int64_t rows, int32_t* out) {
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* v = x + r * V;
+        int64_t b = 0;
+        for (int64_t i = 1; i < V; ++i)
+            if (v[i] > v[b]) b = i;
+        out[r] = (int32_t) b;
+    }
+}
+
 void scatter_segs(const float* stage, const ScatterSeg* segs, int n, int64_t T) {
     for (int i = 0; i < n; ++i) {
         for (int64_t t = 0; t < T; ++t)

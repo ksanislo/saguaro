@@ -197,6 +197,7 @@ private:
     std::vector<StageRt> stages_;
     std::vector<std::unique_ptr<NcHandoff>> handoffs_;
     int cur_ = 0;
+    dev::Buf argmax_d_;   // the drafter's pick on its card
     std::unique_ptr<NcExperts> experts_;
     std::vector<int32_t> host_tokens_;
     bool bound_ = false;
