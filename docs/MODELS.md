@@ -381,7 +381,8 @@ no quant needs them.
 [Piggy12/Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) (Apache-2.0, 0.7 GB, pinned and
 sha256-checked) into `<model folder>/DMTP`: the MTP block proposes the first draft and DMTP's 5-layer block drafter the
 next six in one pass, a verify window of 8; the Models page's Drafting switches between it, MTP and none. One
-conversation at a time (with `parallel` above 1 or a Mac the MTP drafts); a layer split runs DMTP too - every stage
+conversation at a time (with `parallel` above 1 the MTP drafts; on a Mac MTP drafting is off by default - METAL.md);
+a layer split runs DMTP too - every stage
 captures the taps its layers produce and they are gathered to the drafter's card, the last stage's - falling back to
 the MTP's own window where a stage cannot reach that card peer to peer. Drafting never changes
 the tokens: the verify window decides every one. The drafter's own reference (`tools/qwen4_dmtp/dmtp_ref.py`) on greedy
