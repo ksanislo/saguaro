@@ -661,12 +661,14 @@ def asker_words(headers, client: str | None) -> str:
 # ------------------------------------------------------------------------------------------- the scripts' CLI
 def main(argv=None) -> int:
     """python tools/card_hold.py take --reason R [--who W] [--cards 0,1] [--for 2h | --until HH:MM] [--pid N]
-    (prints the token alone on stdout: a script exports it as SAGUARO_HOLD_TOKEN) | release [--token T] | status.
+    (prints the token alone on stdout: a script exports it as SAGUARO_HOLD_TOKEN) | release [--token T] | status |
+    check [--cards N | --config X] (exit 0 free, 75 held) | guard [--cards N | --config X] -- CMD... (exec CMD when
+    free: a supervisor's non-Saguaro start, e.g. llama-swap's llama-server profiles).
     The shell card tests' helper (tools/card_tests/health.sh card_hold_take) - stdlib only, no Saguaro import;
     the user's CLI is ./saguaro.sh --hold-cards."""
     import argparse
     ap = argparse.ArgumentParser(prog="card_hold.py", description="the card hold (PLAN card-hold)")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd_name", required=True)
     t = sub.add_parser("take")
     t.add_argument("--reason", required=True)
     t.add_argument("--who")
@@ -679,11 +681,19 @@ def main(argv=None) -> int:
     r = sub.add_parser("release")
     r.add_argument("--token")
     sub.add_parser("status")
+    for name in ("check", "guard"):
+        c = sub.add_parser(name)
+        c.add_argument("--cards", help="the GPUs this start uses (default: CUDA_VISIBLE_DEVICES's, else all)")
+        c.add_argument("--config", help="a Saguaro run config: its \"gpu\" names the cards")
+        if name == "guard":
+            c.add_argument("cmd", nargs=argparse.REMAINDER, help="-- the command to run when no hold covers it")
     a = ap.parse_args(argv)
-    if a.cmd == "status":
+    if a.cmd_name in ("check", "guard"):
+        return _check_or_guard(a)
+    if a.cmd_name == "status":
         print("\n".join(status_lines()))
         return 0
-    if a.cmd == "release":
+    if a.cmd_name == "release":
         for h in release(a.token):
             print(f"card hold ended: {h.get('who') or '?'} - {h['_path']}", file=sys.stderr)
         return 0
@@ -697,6 +707,60 @@ def main(argv=None) -> int:
           f"({h['reason']}) - {h['_path']}", file=sys.stderr)
     print(h["token"])
     return 0
+
+
+def start_cards(cards_arg=None, config=None, env=None):
+    """The cards a non-Saguaro start uses: --cards, a config's "gpu", CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES
+    when they are plain numbers, else None (all)."""
+    env = os.environ if env is None else env
+    if cards_arg:
+        c = parse_cards(cards_arg)
+        return None if c == "all" else c
+    if config:
+        try:
+            return cards_of_config(json.loads(Path(config).read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return None
+    for name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+        v = (env.get(name) or "").strip()
+        if v and re.fullmatch(r"\d+(,\d+)*", v):
+            return parse_cards(v)
+    return None
+
+
+def _check_or_guard(a) -> int:
+    """check: exit 0 when no live hold covers the start's cards, else EXIT_HELD with the refusal on stderr (a
+    shell line's `card_hold.py check --config X || exit 75` before a clock lock or a server).  guard: the same,
+    then exec's the command after `--` (review H2.1: a llama-server or any other program a supervisor starts
+    passes the same hold Saguaro's starts do)."""
+    cmd = list(getattr(a, "cmd", None) or [])
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if a.cmd_name == "guard" and not cmd:
+        print("card_hold.py guard: the command to run goes after --", file=sys.stderr)
+        return 2
+    try:
+        cards = start_cards(a.cards, a.config)
+    except ValueError as e:
+        print(f"card_hold.py: {e}", file=sys.stderr)
+        return 2
+    why, notes = check_start(cards)
+    for n in notes:
+        print(f"[card hold] {n}", file=sys.stderr)
+    if why:
+        print(f"does not start: {why}", file=sys.stderr, flush=True)
+        return EXIT_HELD
+    if a.cmd_name == "check":
+        return 0
+    sys.stdout.flush()
+    if os.name == "nt":
+        import subprocess
+        return subprocess.call(cmd)
+    try:
+        os.execvp(cmd[0], cmd)
+    except OSError as e:
+        print(f"card_hold.py guard: {cmd[0]}: {e.strerror or e}", file=sys.stderr)
+        return 127
 
 
 if __name__ == "__main__":

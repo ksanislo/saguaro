@@ -334,6 +334,33 @@ class Tools(Base):
             h.cover(None)
             self.assertEqual(self.only()["cards"], "all")
 
+    def test_guard_and_check_for_starts_that_are_not_saguaro(self):
+        """Review H2.1: `card_hold.py guard --cards N -- CMD` refuses (75, the line on stderr, CMD never runs) while
+        a hold covers N and exec's CMD otherwise; `check` is the same answer for a shell line."""
+        env = dict(os.environ, **self.env)
+        env.pop(CH.TOKEN_ENV, None)
+        marker = self.d / "ran"
+        cmd = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x'); raise SystemExit(7)"]
+        tool = [sys.executable, str(ROOT / "tools" / "card_hold.py")]
+        run = lambda *a, **k: subprocess.run(tool + list(a), capture_output=True, text=True,  # noqa: E731
+                                             env=dict(env, **k), timeout=60)
+        CH.take("a test", who="tester", cards="3", for_s=600, env=self.env)
+        r = run("guard", "--cards", "3", "--", *cmd)
+        self.assertEqual(r.returncode, CH.EXIT_HELD, r.stderr)
+        self.assertIn("does not start: cards held for testing by tester", r.stderr)
+        self.assertFalse(marker.exists())
+        r = run("guard", "--", *cmd, CUDA_VISIBLE_DEVICES="3")               # (the cards from the env)
+        self.assertEqual(r.returncode, CH.EXIT_HELD)
+        r = run("guard", "--cards", "1", "--", *cmd)                         # (another card: it runs, exec'd)
+        self.assertEqual(r.returncode, 7, r.stderr)
+        self.assertTrue(marker.exists())
+        cfg = self.d / "c.json"
+        cfg.write_text(json.dumps({"gpu": [2, 3]}))
+        self.assertEqual(run("check", "--config", str(cfg)).returncode, CH.EXIT_HELD)
+        cfg.write_text(json.dumps({"gpu": 0}))
+        self.assertEqual(run("check", "--config", str(cfg)).returncode, 0)
+        self.assertEqual(run("check").returncode, CH.EXIT_HELD)              # (no cards named: all)
+
     def test_the_module_cli(self):
         env = dict(os.environ, **self.env)
         env.pop(CH.TOKEN_ENV, None)
