@@ -1,8 +1,9 @@
 """serve/families/mistral5.py - NemoChonk's piece of serve/families/, beside serve/mistral5_encoding.py.
 
 The chat format itself lives in serve/mistral5_encoding.py: the pack's own Mistral-style template (the pin at
-tools/mistral5/chat_template.jinja - the model's own file, carried since v1.2.23 - ported to Python and checked
-against the jinja case for case by serve/test_mistral5_encoding.py), the streaming answer parser
+tools/mistral5/chat_template.jinja - the published GGUF's own tokenizer.chat_template key, the manager's read
+off the pack; ported to Python and checked against the jinja case for case by
+serve/test_mistral5_encoding.py), the streaming answer parser
 (Mistral5Rewriter, with Basalt #3201's in-string marker rule), and the family's own numbers - the stops (the
 EOS), the model card's sampling (temperature 1.0, top_p 1.0, min_p 0.005), the reasoning efforts (low / high /
 max, the default high, "thinking off" low) and answer_reserve 32K.  What is NemoChonk's alone on the server's
@@ -18,7 +19,7 @@ from serve import mistral5_encoding as M
 
 FAMILY = "mistral5"
 NAME = "NemoChonk-Nano-95B-A7B-Preview"     # the model's own name (mistralai/NemoChonk-Nano-95B-A7B-Preview)
-TEMPLATE = "tools/mistral5/chat_template.jinja"   # the pack's own template (the README says so)
+TEMPLATE = "tools/mistral5/chat_template.jinja"   # the pack's own template (the GGUF's chat_template key; the README says so)
 # The fixture's ids (tools/test_mistral5_tokenizer.py's vocabulary, the real template's marks after the byte
 # alphabet and the merge chain - MARKS, in the order they sit there): the release's GGUF replaces them (its own
 # vocabulary names [THINK] / [/THINK] tokens 34 / 35); the server resolves the marks through the loaded
