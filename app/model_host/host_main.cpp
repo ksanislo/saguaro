@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -40,12 +41,12 @@ struct ArchFamily {
 constexpr ArchFamily kArchFamily[] = {{"nemochonk", "nemochonk"}, {"muse-glimmer", "glimmer"}};
 
 struct Args {
-    std::string family, pack, session_dir, mode = "serve", layout;
+    std::string family, pack, session_dir, mode = "serve", layout, mtp;
     std::vector<int> devices{0}, numa;
     std::vector<std::pair<int, int>> p2p;
     bool p2p_given = false;
     int parallel = 2, chunk = 512, draft = 0, resident = 4, keep = 64;
-    int64_t max_context = 0, cells = 0;
+    int64_t max_context = 0, cells = 0, kv_window = -1;   // -1: auto (resolve_window)
     int turn_token = -1;
     double save_delay = 120;
 };
@@ -61,9 +62,10 @@ std::vector<int> ints(const std::string& s) {
 
 int usage() {
     std::fprintf(stderr,
-                 "usage: saguaro-model --pack <gguf> [--family <name>] [--devices 0] [--parallel N] "
+                 "usage: saguaro-model --pack <gguf> [--mtp <gguf>] [--family <name>] [--devices 0] [--parallel N] "
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
-                 "[--keep N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] [--describe | --plan | --serve]\n");
+                 "[--keep N] [--kv-window N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] "
+                 "[--describe | --plan | --serve]\n");
     return 2;
 }
 
@@ -79,6 +81,7 @@ bool parse(int argc, char** argv, Args& a) {
         };
         if (k == "--family") a.family = next();
         else if (k == "--pack") a.pack = next();
+        else if (k == "--mtp") a.mtp = next();
         else if (k == "--devices") a.devices = ints(next());
         else if (k == "--numa") a.numa = ints(next());
         else if (k == "--layout") a.layout = next();
@@ -103,6 +106,13 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--turn-token") a.turn_token = std::atoi(next().c_str());
         else if (k == "--save-delay") a.save_delay = std::atof(next().c_str());
         else if (k == "--cells") a.cells = std::atoll(next().c_str());
+        else if (k == "--kv-window") {
+            a.kv_window = std::atoll(next().c_str());
+            if (a.kv_window < 0) {
+                std::fprintf(stderr, "saguaro-model: --kv-window takes the VRAM window's cells (0: all in VRAM)\n");
+                return false;
+            }
+        }
         else if (k == "--session-dir") a.session_dir = next();
         else if (k == "--resident") a.resident = std::atoi(next().c_str());
         else if (k == "--keep") a.keep = std::atoi(next().c_str());
@@ -193,7 +203,8 @@ std::string spec_json(const sm::ModelSpec& s) {
             o << (i ? ", " : "") << "{\"dev\": " << p.devices[i].dev << ", \"numa\": " << p.devices[i].numa
               << ", \"role\": " << jstr(p.devices[i].role) << ", \"layers\": [" << p.devices[i].layers.begin << ", "
               << p.devices[i].layers.end << "], \"weight_bytes\": " << p.devices[i].weight_bytes
-              << ", \"work_bytes\": " << p.devices[i].work_bytes << "}";
+              << ", \"work_bytes\": " << p.devices[i].work_bytes << ", \"slack_bytes\": " << p.devices[i].slack_bytes
+              << ", \"host_bytes\": " << p.devices[i].host_bytes << "}";
         o << "], \"notes\": [";
         for (size_t i = 0; i < p.notes.size(); ++i) o << (i ? ", " : "") << jstr(p.notes[i]);
         o << "]}";
@@ -248,7 +259,7 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
     pc.parallel = (uint64_t) a.parallel;
     if (spec.placement) {
         mem::ModelDemand d;
-        h.why = card_demand(spec, a.devices, a.parallel, 1 + a.draft, &d);
+        h.why = card_demand(spec, a.devices, a.parallel, 1 + a.draft, &d, ctx, a.kv_window);
         if (!h.why.empty()) return h;
         h.per_card = true;
         const uint64_t ram = (uint64_t) sysconf(_SC_PHYS_PAGES) * (uint64_t) sysconf(_SC_PAGE_SIZE);
@@ -262,6 +273,23 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
     }
     h.plan = mem::plan(facts_of(a.devices, memory), demand_of(spec, a.parallel, 1 + a.draft), pc);
     return h;
+}
+
+// The K/V window when --kv-window is not given: none (every cell in VRAM) when that plan holds; else, for a family
+// with a host tier (caps.kv_host_tier), kAutoWindow cells when that plan holds - the long context costs VRAM only
+// for the window, the rest is host RAM.  QFN has no automatic rule (its setup writes --kv-resident into the config);
+// this one is the host's own, and it never changes a config that fits.
+constexpr int64_t kAutoWindow = 32768;
+
+void resolve_window(Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::PartMemory& memory) {
+    if (a.kv_window >= 0) return;
+    a.kv_window = 0;
+    if (!spec.caps.kv_host_tier || !spec.placement || kAutoWindow >= ctx || !memory.device_backed()) return;
+    const HostPlan full = host_plan(a, spec, ctx, memory);
+    if (!full.why.empty() || !full.per_card || full.plan.valid) return;
+    a.kv_window = kAutoWindow;
+    const HostPlan win = host_plan(a, spec, ctx, memory);
+    if (!win.why.empty() || !win.plan.valid) a.kv_window = 0;   // (the window does not save it: refuse as before)
 }
 
 wire::Value vint(int64_t i) {
@@ -295,6 +323,15 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     std::unique_ptr<mem::PartMemory> memory = memory_factory();
     sm::ModelConfig cfg;
     cfg.pack = a.pack;
+    // the release's separate MTP file (ModelConfig::mtp_pack): --mtp, else mtp-<the pack's file name> beside it
+    // when present (a family whose pack carries its MTP block ignores it)
+    cfg.mtp_pack = a.mtp;
+    if (cfg.mtp_pack.empty()) {
+        const std::filesystem::path pp(a.pack);
+        const std::filesystem::path side = pp.parent_path() / ("mtp-" + pp.filename().string());
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(side, ec)) cfg.mtp_pack = side.string();
+    }
     cfg.max_context = a.max_context;
     cfg.devices = a.devices;
     cfg.parallel = a.parallel;
@@ -313,8 +350,12 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
         if (a.mode == "describe") {
             out = spec_json(spec) + "\n";
         } else {
-            const HostPlan hp =
-                host_plan(a, spec, a.max_context > 0 ? a.max_context : spec.info.trained_context, *memory);
+            const int64_t pctx = a.max_context > 0 ? a.max_context : spec.info.trained_context;
+            resolve_window(a, spec, pctx, *memory);
+            if (a.kv_window > 0 && a.kv_window < pctx)
+                std::fprintf(stderr, "saguaro-model: K/V window %lld cells on the cards, the rest in the host tier\n",
+                             (long long) a.kv_window);
+            const HostPlan hp = host_plan(a, spec, pctx, *memory);
             if (!hp.why.empty()) {
                 std::fprintf(stderr, "saguaro-model: %s\n", hp.why.c_str());
                 return 1;
@@ -352,6 +393,28 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     std::fprintf(stderr, "[host] %s (%s): vocab %lld, context %lld, %zu state parts, %d rows, draft %d\n",
                  fam_name.c_str(), spec.info.name.c_str(), (long long) spec.info.vocab, (long long) ctx,
                  spec.state.size(), a.parallel, a.draft);
+    // the K/V window (QFN's --kv-resident): the per-cell Tier::both parts keep --kv-window cells on the card, the
+    // older ones in the host tier; a call's span (the read chunk + the draft width) stays within window / 2
+    resolve_window(a, spec, ctx, *memory);
+    if (a.kv_window > 0 && a.kv_window < ctx) {
+        if (!spec.caps.kv_host_tier) {
+            es.fatal("family '" + fam_name + "' has no host tier for its state (--kv-window needs caps.kv_host_tier)");
+            return 1;
+        }
+        const int64_t span = a.kv_window / 2 - (1 + a.draft) - 1;
+        if (span < 1) {
+            es.fatal("--kv-window " + std::to_string(a.kv_window) + " is too small for draft " + std::to_string(a.draft) +
+                     " (at least " + std::to_string(2 * (a.draft + 3)) + ")");
+            return 1;
+        }
+        if (a.chunk > span) {
+            std::fprintf(stderr, "[host] --chunk %d -> %lld: a read chunk stays within the K/V window's half\n", a.chunk,
+                         (long long) span);
+            a.chunk = (int) span;
+        }
+        std::fprintf(stderr, "[host] K/V window %lld cells on the card, the rest in the host tier (context %lld)\n",
+                     (long long) a.kv_window, (long long) ctx);
+    }
     // the placement (the family's, over --devices and the facts) and the per-card plan, checked before any load:
     // a card that does not hold its share refuses the load by name (QFN: the split is priced before load)
     const HostPlan hp = host_plan(a, spec, ctx, *memory);
@@ -365,8 +428,9 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
         std::fprintf(stderr, "[host] placement %s, logits on %s\n", pl.layout.c_str(),
                      pl.logits_dev < 0 ? "the host" : ("card " + std::to_string(pl.logits_dev)).c_str());
         for (const sm::DevicePlace& d : pl.devices)
-            std::fprintf(stderr, "[host]   card %d (node %d): %s - weights %s, buffers %s\n", d.dev, d.numa,
-                         d.role.c_str(), gib(d.weight_bytes).c_str(), gib(d.work_bytes).c_str());
+            std::fprintf(stderr, "[host]   card %d (node %d): %s - weights %s, buffers %s, slack %s, pinned host %s\n",
+                         d.dev, d.numa, d.role.c_str(), gib(d.weight_bytes).c_str(), gib(d.work_bytes).c_str(),
+                         gib(d.slack_bytes).c_str(), gib(d.host_bytes).c_str());
         for (const std::string& n : pl.notes) std::fprintf(stderr, "[host]   note: %s\n", n.c_str());
     }
     if (hp.per_card && memory->device_backed()) {
@@ -394,6 +458,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     conv::StoreConfig sc;
     sc.initial_cells = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
     sc.max_cells = ctx;
+    sc.window_cells = a.kv_window;
     sc.resident = a.resident;
     sc.keep = a.keep;
     sc.dir = a.session_dir;

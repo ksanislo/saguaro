@@ -534,6 +534,30 @@ class HostFakeCardsTest(unittest.TestCase):
         e2 = self.engine(cards=2, parallel=1, resident=1, session_dir=sdir)
         self.assertEqual(run(e2, h[0], 10), fake_reference(h[0], 10), "2 cards, after a restart")
 
+    def test_kv_window(self):
+        # the K/V window (--kv-window, QFN's --kv-resident): 24 cells on the cards, the rest in the host tier - the
+        # read chunks shrink to the window's half, the window slides while the prompt and the answer run, and the
+        # stream is the reference's; drafting and a park / restore across the slide too
+        ref1 = fake_reference(self.P1, 32)
+        e = self.engine(cards=2, kv_window=24, cells=8)
+        self.assertEqual(run(e, self.P1, 32), ref1, "2 cards, window 24: greedy")
+        log = self.log.read_text()
+        self.assertIn("K/V window 24 cells", log)
+        self.assertIn("a read chunk stays within the K/V window's half", log)
+        e.close()
+        d = self.engine(cards=2, kv_window=24, cells=8, draft=3)
+        self.assertEqual(run(d, self.P1, 32), fake_reference(self.P1, 32, draft=3), "window 24: drafting")
+        d.close()
+        p = self.engine(cards=2, kv_window=24, cells=8, parallel=1, resident=1)
+        h = [list(self.P1), list(self.P2)]
+        for turn in range(2):
+            for c in range(2):
+                r = run(p, h[c], 10)
+                self.assertEqual(r, fake_reference(h[c], 10), f"window 24: turn {turn} conversation {c}")
+                h[c] = h[c] + r + [7, 8, 9]
+        p.close()
+        self.assertRegex(self.log.read_text(), r"[1-9]\d* parked, [1-9]\d* restored")
+
     def test_small_card_refuses(self):
         with self.assertRaises(RuntimeError) as cm:
             self.engine(cards=2, mib=40)
@@ -571,6 +595,19 @@ class HostGlimmerCardsTest(unittest.TestCase):
         tp, log = self.answer(devices=[0, 1, 2, 3], numa=[0, 0, 1, 1], p2p=[[0, 1], [2, 3]])
         self.assertEqual(tp, one, "exec's TP2 x 2 over four")
         self.assertIn("tp-stages", log)
+
+    def test_growth_and_window_equal_one_card(self):
+        # kv_global is block-major (a run a (layer, side)): the store grows it run by run - a conversation that
+        # outgrows its first cells mid-read answers as one that never grew (it did not, before the runs), and
+        # the K/V window slides it into the host tier the same way, on one card and on exec's TP2 x 2
+        one, _ = self.answer(devices=[0])
+        grown, _ = self.answer(devices=[0], cells=16, chunk=8)
+        self.assertEqual(grown, one, "grown from 16 cells in 8-token chunks")
+        win, log = self.answer(devices=[0], cells=16, kv_window=32)
+        self.assertEqual(win, one, "window 32")
+        self.assertIn("K/V window 32 cells", log)
+        tp, _ = self.answer(devices=[0, 1, 2, 3], numa=[0, 0, 1, 1], p2p=[[0, 1], [2, 3]], cells=16, kv_window=32)
+        self.assertEqual(tp, one, "TP2 x 2, window 32")
 
 
 if __name__ == "__main__":

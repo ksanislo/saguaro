@@ -9,9 +9,14 @@ every request is a bgen the HOST places (D-003), answered by bplace with its slo
 bstop and drains to its bdone before the slot's queue is used again (QE's "STOP + drain to this slice's DONE").
 
 A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
-"numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay"
-become the host's flags.
+"numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay",
+"kv_window", "mtp_pack" become the host's flags.
 "tokenizer": "bytes" serves a pack without a tokenizer (the test packs): ByteIdTokenizer below.
+"tokenizer": "gguf" builds it from the pack itself (tokenizer.ggml.* + tokenizer.chat_template): gguf_tokenizer_dir
+writes tools/strata_tokenizer.py's tokenizer/ folder once into the server's var folder, keyed by the pack's content
+sample, and the server reads that as any pack's tokenizer folder.  "tokenizer": "<dir>" names a folder as before.
+"kv_window" (the VRAM window of the K/V, in cells; --kv-window) keeps the newest cells on the cards and the rest in
+the host tier, so a 1M context costs VRAM only for what a conversation uses (QFN's --kv-resident).
 """
 from __future__ import annotations
 
@@ -25,7 +30,7 @@ from pathlib import Path
 from serve import logit_bias as bias_api
 from serve.engine_client import EngineClient, _read_frame
 
-__all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host"]
+__all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "gguf_tokenizer_dir"]
 
 MAX_SLOTS = 256
 
@@ -40,6 +45,8 @@ def host_args(cfg: dict) -> list[str]:
     args = [str(cfg["exe"]), "--serve", "--pack", str(cfg["pack"])]
     if cfg.get("family"):
         args += ["--family", str(cfg["family"])]
+    if cfg.get("mtp_pack"):            # the release's separate MTP GGUF (absent: mtp-<pack name> beside the pack)
+        args += ["--mtp", str(cfg["mtp_pack"])]
     devs = cfg.get("devices")
     if devs is not None:
         args += ["--devices", ",".join(str(d) for d in (devs if isinstance(devs, list) else [devs]))]
@@ -53,10 +60,46 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--layout", str(cfg["layout"])]
     for key, flag in (("parallel", "--parallel"), ("max_context", "--max-context"), ("draft", "--draft"),
                       ("chunk", "--chunk"), ("cells", "--cells"), ("session_dir", "--session-dir"),
-                      ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay")):
+                      ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay"),
+                      ("kv_window", "--kv-window")):
         if cfg.get(key) is not None:
             args += [flag, str(cfg[key])]
     return args
+
+
+def _pack_sample(path: Path) -> str:
+    """A pack file's content key: its size and a hash of its first and last MiB (conv::Store's file_sample)."""
+    import hashlib
+    size = path.stat().st_size
+    h = hashlib.sha256(str(size).encode())
+    with open(path, "rb") as f:
+        h.update(f.read(1 << 20))
+        if size > 1 << 20:
+            f.seek(max(1 << 20, size - (1 << 20)))
+            h.update(f.read(1 << 20))
+    return h.hexdigest()[:16]
+
+
+def gguf_tokenizer_dir(pack, var_dir) -> Path:
+    """The pack's tokenizer folder built from the GGUF itself ("tokenizer": "gguf"): tools/strata_tokenizer.py's
+    extract() (vocab.json, merges.txt, token_type.json, tokenizer.json with the pre-tokenizer, the GGUF's
+    chat_template.jinja) written once under <var_dir>/tokenizers/<pack stem>-<content key>/tokenizer, then reused."""
+    pack = Path(pack)
+    out = Path(var_dir) / "tokenizers" / f"{pack.stem}-{_pack_sample(pack)}"
+    tdir = out / "tokenizer"
+    if (tdir / "vocab.json").is_file() and (tdir / "tokenizer.json").is_file():
+        return tdir
+    import shutil
+    import strata_tokenizer as ST
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    ST.extract(str(pack), str(tmp))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not (tdir / "vocab.json").is_file():   # (another start may have finished it first)
+        shutil.rmtree(out, ignore_errors=True)
+        os.replace(tmp, out)
+    shutil.rmtree(tmp, ignore_errors=True)
+    return tdir
 
 
 class ByteIdTokenizer:

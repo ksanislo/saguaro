@@ -27,7 +27,14 @@
 //
 // THE LAYOUT RULE the Store relies on (model.hpp's PartView): a per-cell region is position-major - position p's
 // bytes_per_cell bytes at (p - region start) * bytes_per_cell - so the Store grows a region and parks it by its
-// [0, used) prefix. A fixed part is moved whole.
+// [0, used) prefix (run by run for a part of several runs, StatePart::blocks). A fixed part is moved whole.
+//
+// THE WINDOW (StoreConfig::window_cells; QFN's KV streaming - --kv-resident's newest cells on the card, the
+// rest on the host, engines/qfn/src/program/generate.cpp plan_demand + include/strata/core/kv_host_growth.hpp):
+// a per-cell Tier::both part keeps at most window_cells positions in its VRAM region; past them the oldest
+// cells move to its host region ([0, split)), which grows in host_step_cells steps by doubling - context not
+// in use costs nothing. The slide keeps [need - window / 2, need) on the card (the family's PartArena::ensure
+// rule, models/nemochonk/model/nc_state.cpp). The other per-cell parts (VRAM-only) grow to the context.
 //
 // One owner: the sched thread (ARCH 2.1). No locks.
 #pragma once
@@ -55,6 +62,12 @@ struct StoreConfig {
     std::string dir;               // the session dir (empty: no files)
     std::string identity;          // the model's identity (family + pack + state layout): a file of another drops
     std::vector<int> part_dev;     // each part's device (the plan's; -1 for a host part)
+    // The VRAM window of the per-cell Tier::both parts (QFN's --kv-resident: the newest cells on the card, the
+    // older ones in a host region that grows with the conversation - kv_host_growth.hpp's start + doubling).
+    // 0 (or >= max_cells): every cell in VRAM. A call's span (a read chunk + the draft width) must stay within
+    // window / 2: a slide keeps [need - window / 2, need) on the card.
+    int64_t window_cells = 0;
+    int64_t host_step_cells = 32768;   // the host region's first size and its growth unit (kv_host_growth's step)
 };
 
 struct Record {
@@ -127,6 +140,10 @@ public:
 
 private:
     bool alloc_views(Record& r, int64_t cells, std::string& err);
+    bool windowed(size_t i) const;
+    bool host_reserve(Record& r, size_t i, int64_t cells, std::string& err);
+    bool slide(Record& r, int64_t need, std::string& err);
+    void recount(Record& r);
     void free_views(Record& r);
     std::vector<std::vector<uint8_t>> bytes_of(const Record& r, std::string& err) const;
     bool fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err);

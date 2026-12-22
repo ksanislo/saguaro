@@ -44,6 +44,23 @@ model::PartRegion& primary(const model::StatePart& p, model::PartView& v) {
     return p.tiers == model::Tier::host ? v.host : v.vram;
 }
 
+int64_t runs(const model::StatePart& p) { return std::max(1, p.blocks); }
+size_t run_bytes(const model::StatePart& p) { return (size_t) (p.bytes_per_cell / (uint64_t) runs(p)); }
+
+// Cells [src_off, src_off + n) of every run of `src` to cells [dst_off, ...) of `dst` (each region's runs at its
+// own cells' stride - a region grown or a window slid keeps the family's run layout).
+bool copy_cells(mem::PartMemory& m, const model::StatePart& p, const model::PartRegion& dst, int64_t dst_off,
+                const model::PartRegion& src, int64_t src_off, int64_t n) {
+    if (n <= 0) return true;
+    const size_t rb = run_bytes(p);
+    for (int64_t b = 0; b < runs(p); ++b) {
+        char* d = static_cast<char*>(dst.base) + (size_t) (b * dst.cells + dst_off) * rb;
+        const char* x = static_cast<const char*>(src.base) + (size_t) (b * src.cells + src_off) * rb;
+        if (!m.copy(d, dst.dev, x, src.dev, (size_t) n * rb)) return false;
+    }
+    return true;
+}
+
 void put_u64(std::ofstream& o, uint64_t v) { o.write(reinterpret_cast<const char*>(&v), 8); }
 bool get_u64(std::ifstream& in, uint64_t& v) { return (bool) in.read(reinterpret_cast<char*>(&v), 8); }
 
@@ -87,7 +104,7 @@ std::string spec_identity(const model::ModelSpec& spec, const std::string& pack)
     }
     for (const model::StatePart& p : spec.state)
         s += "|" + p.name + ":" + std::to_string(p.bytes_per_cell) + ":" + std::to_string(p.fixed_bytes) + ":" +
-             std::to_string((int) p.tiers);
+             std::to_string((int) p.tiers) + (p.blocks > 1 ? ":b" + std::to_string(p.blocks) : "");
     return s;
 }
 
@@ -154,7 +171,8 @@ bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
     for (size_t i = 0; i < spec_.state.size(); ++i) {
         const model::StatePart& p = spec_.state[i];
         const int dev = p.tiers == model::Tier::host ? -1 : cfg_.part_dev[i];
-        const size_t bytes = per_cell(p) ? (size_t) cells * p.bytes_per_cell : (size_t) p.fixed_bytes;
+        const int64_t pc = windowed(i) ? std::min(cells, cfg_.window_cells) : cells;   // (the window's cap)
+        const size_t bytes = per_cell(p) ? (size_t) pc * p.bytes_per_cell : (size_t) p.fixed_bytes;
         void* b = mem_.alloc(dev, bytes);
         if (!b) {
             err = "conv: no memory for part " + p.name + " (" + std::to_string(bytes) + " bytes on " +
@@ -166,12 +184,12 @@ bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
         model::PartRegion& reg = primary(p, v);
         reg.base = b;
         reg.bytes = bytes;
-        reg.cells = per_cell(p) ? cells : 0;
+        reg.cells = per_cell(p) ? pc : 0;
         reg.dev = dev;
         if (per_cell(p) && p.tiers == model::Tier::host) v.split = cells;   // a host-only part: all of it below split
     }
-    r.cells = cells;
     r.tier = Tier::device;
+    recount(r);
     return true;
 }
 
@@ -180,9 +198,82 @@ void Store::free_views(Record& r) {
         model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
         if (reg.base) mem_.release(reg.base, reg.dev);
         reg = model::PartRegion{};
+        model::PartRegion& h = r.views[i].host;   // a windowed part's host region
+        if (windowed(i) && h.base) mem_.release_pinned(h.base);
+        if (windowed(i)) h = model::PartRegion{}, r.views[i].split = 0;
     }
     r.views.clear();
     r.cells = 0;
+}
+
+bool Store::windowed(size_t i) const {
+    const model::StatePart& p = spec_.state[i];
+    return per_cell(p) && p.tiers == model::Tier::both && cfg_.window_cells > 0 && cfg_.window_cells < cfg_.max_cells;
+}
+
+// The positions every per-cell part holds: the least of each one's (split + its VRAM cells).
+void Store::recount(Record& r) {
+    int64_t c = -1;
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        const model::StatePart& p = spec_.state[i];
+        if (!per_cell(p)) continue;
+        const int64_t h = r.views[i].split + r.views[i].vram.cells;   // (a host-only part: split = its cells)
+        c = c < 0 ? h : std::min(c, h);
+    }
+    r.cells = c < 0 ? cfg_.max_cells : c;
+}
+
+// A windowed part's host region able to hold `cells` positions: host_step_cells, doubling, capped at the context
+// (kv_host_growth.hpp's start + steps); the runs re-strided into the larger region.
+bool Store::host_reserve(Record& r, size_t i, int64_t cells, std::string& err) {
+    model::PartRegion& h = r.views[i].host;
+    if (cells <= h.cells) return true;
+    const model::StatePart& p = spec_.state[i];
+    int64_t nc = std::max<int64_t>(h.cells, std::max<int64_t>(1, cfg_.host_step_cells));
+    while (nc < cells) nc *= 2;
+    nc = std::min(nc, cfg_.max_cells);
+    const size_t bytes = (size_t) nc * p.bytes_per_cell;
+    void* b = mem_.alloc_pinned(bytes);
+    model::PartRegion fresh{b, bytes, nc, -1};
+    if (!b || !copy_cells(mem_, p, fresh, 0, h, 0, r.views[i].split)) {
+        if (b) mem_.release_pinned(b);
+        err = "conv: no host memory for part " + p.name + "'s host tier (" + std::to_string(bytes) + " bytes)";
+        return false;
+    }
+    if (h.base) mem_.release_pinned(h.base);
+    h = fresh;
+    return true;
+}
+
+// Before a call that ends at `need`: every windowed part whose window ends below it slides - its oldest cells
+// to the host region, so [need - window / 2, need) sits on the card (nc_state.cpp's PartArena::ensure).
+bool Store::slide(Record& r, int64_t need, std::string& err) {
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        if (!windowed(i)) continue;
+        const model::StatePart& p = spec_.state[i];
+        model::PartView& v = r.views[i];
+        const int64_t c = v.vram.cells;
+        if (need <= v.split + c) continue;
+        const int64_t ns = need - c / 2, mv = ns - v.split;
+        if (!host_reserve(r, i, ns, err)) return false;
+        if (!copy_cells(mem_, p, v.host, v.split, v.vram, 0, std::min(mv, c))) {
+            err = "conv: the slide of part " + p.name + " to the host failed";
+            return false;
+        }
+        if (mv < c) {   // the window's rest moves down (a fresh region: a device copy may not overlap itself)
+            void* b = mem_.alloc(v.vram.dev, v.vram.bytes);
+            model::PartRegion fresh{b, v.vram.bytes, c, v.vram.dev};
+            if (!b || !copy_cells(mem_, p, fresh, 0, v.vram, mv, c - mv)) {
+                if (b) mem_.release(b, v.vram.dev);
+                err = "conv: no memory to slide part " + p.name + "'s window";
+                return false;
+            }
+            mem_.release(v.vram.base, v.vram.dev);
+            v.vram = fresh;
+        }
+        v.split = ns;
+    }
+    return true;
 }
 
 Record* Store::create(int64_t hint, std::string& err) {
@@ -205,36 +296,40 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
               std::to_string(cfg_.max_cells);
         return false;
     }
-    int64_t cells = std::max<int64_t>(r.cells, 1);
+    int64_t cells = std::max<int64_t>(1, cfg_.initial_cells);
     while (cells < need) cells *= 2;
     cells = std::min(cells, cfg_.max_cells);
-    // every per-cell part grows to the same capacity (a family binds a slot's parts at their common cells)
-    std::vector<model::PartRegion> fresh(spec_.state.size());
-    for (size_t i = 0; i < spec_.state.size(); ++i) {
-        const model::StatePart& p = spec_.state[i];
-        if (!per_cell(p)) continue;
-        const model::PartRegion& old = primary(p, r.views[i]);
-        const size_t bytes = (size_t) cells * p.bytes_per_cell;
-        void* b = mem_.alloc(old.dev, bytes);
-        if (!b || !mem_.copy(b, old.dev, old.base, old.dev, old.bytes)) {
-            if (b) mem_.release(b, old.dev);
-            for (model::PartRegion& f : fresh)
-                if (f.base) mem_.release(f.base, f.dev);
-            err = "conv: no memory to grow part " + p.name + " to " + std::to_string(cells) + " positions";
-            return false;
-        }
-        fresh[i] = model::PartRegion{b, bytes, cells, old.dev};
-    }
+    // every per-cell part grows to the same capacity (a family binds a slot's parts at their common cells); a
+    // windowed part's VRAM region to at most the window, then it slides.  One part at a time (a new region, the
+    // copy, the old freed): the transient is one part's old region, not the whole state's (the plan counts it);
+    // a part that cannot grow leaves the ones before it grown - harmless, the record holds the least of them
+    bool grew = false;
     for (size_t i = 0; i < spec_.state.size(); ++i) {
         const model::StatePart& p = spec_.state[i];
         if (!per_cell(p)) continue;
         model::PartRegion& reg = primary(p, r.views[i]);
+        const int64_t want = windowed(i) ? std::min(cells, cfg_.window_cells) : cells;
+        if (want <= reg.cells) continue;
+        const size_t bytes = (size_t) want * p.bytes_per_cell;
+        void* b = mem_.alloc(reg.dev, bytes);
+        const model::PartRegion fresh{b, bytes, want, reg.dev};
+        if (!b || !copy_cells(mem_, p, fresh, 0, reg, 0, reg.cells)) {
+            if (b) mem_.release(b, reg.dev);
+            recount(r);
+            err = "conv: no memory to grow part " + p.name + " to " + std::to_string(want) + " positions";
+            return false;
+        }
         mem_.release(reg.base, reg.dev);
-        reg = fresh[i];
-        if (p.tiers == model::Tier::host) r.views[i].split = cells;
+        reg = fresh;
+        if (p.tiers == model::Tier::host) r.views[i].split = reg.cells;
+        grew = true;
     }
-    r.cells = cells;
-    ++stats_.grows;
+    if (!slide(r, need, err)) {
+        recount(r);
+        return false;
+    }
+    recount(r);
+    if (grew) ++stats_.grows;
     return true;
 }
 
@@ -242,11 +337,23 @@ std::vector<std::vector<uint8_t>> Store::bytes_of(const Record& r, std::string& 
     std::vector<std::vector<uint8_t>> out(spec_.state.size());
     const int64_t used = (int64_t) r.fed.size();
     for (size_t i = 0; i < spec_.state.size(); ++i) {
-        const model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
-        const size_t n = std::min<size_t>(part_bytes(i, used), reg.bytes);
-        out[i].resize(n);
-        if (n && !mem_.copy(out[i].data(), -1, reg.base, reg.dev, n)) {
-            err = "conv: the copy of part " + spec_.state[i].name + " to the host failed";
+        const model::StatePart& p = spec_.state[i];
+        const model::PartView& v = r.views[i];
+        const model::PartRegion& reg = primary(p, v);
+        bool ok = true;
+        if (per_cell(p) && p.tiers != model::Tier::host) {
+            // [0, used) run by run: the host tier's cells below split, the VRAM region's from split
+            const int64_t u = std::min<int64_t>(used, v.split + reg.cells), h = std::min(v.split, u);
+            out[i].resize((size_t) u * p.bytes_per_cell);
+            const model::PartRegion dst{out[i].data(), out[i].size(), u, -1};
+            ok = copy_cells(mem_, p, dst, 0, v.host, 0, h) && copy_cells(mem_, p, dst, h, reg, 0, u - h);
+        } else {
+            const size_t n = std::min<size_t>(part_bytes(i, used), reg.bytes);
+            out[i].resize(n);
+            ok = !n || mem_.copy(out[i].data(), -1, reg.base, reg.dev, n);
+        }
+        if (!ok) {
+            err = "conv: the copy of part " + p.name + " to the host failed";
             out.clear();
             return out;
         }
@@ -260,14 +367,38 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
               std::to_string(spec_.state.size());
         return false;
     }
-    for (size_t i = 0; i < bytes.size(); ++i) {
-        const model::PartRegion& reg = primary(spec_.state[i], r.views[i]);
-        if (bytes[i].size() > reg.bytes) {
-            err = "conv: part " + spec_.state[i].name + " is larger than its region";
-            return false;
+    // a windowed conversation longer than its window comes back slid: its oldest cells in the host tier
+    const int64_t used = (int64_t) r.fed.size();
+    for (size_t i = 0; i < bytes.size(); ++i)
+        if (windowed(i) && used + 1 > r.views[i].vram.cells) {
+            const int64_t ns = std::max<int64_t>(0, used + 1 - r.views[i].vram.cells / 2);
+            if (!host_reserve(r, i, ns, err)) return false;
+            r.views[i].split = ns;
         }
-        if (!bytes[i].empty() && !mem_.copy(reg.base, reg.dev, bytes[i].data(), -1, bytes[i].size())) {
-            err = "conv: the copy of part " + spec_.state[i].name + " to its region failed";
+    recount(r);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        const model::StatePart& p = spec_.state[i];
+        const model::PartView& v = r.views[i];
+        const model::PartRegion& reg = primary(p, v);
+        bool ok = true;
+        if (per_cell(p) && p.tiers != model::Tier::host) {
+            const int64_t u = (int64_t) (bytes[i].size() / std::max<uint64_t>(1, p.bytes_per_cell));
+            if ((uint64_t) u * p.bytes_per_cell != bytes[i].size() || u > v.split + reg.cells) {
+                err = "conv: part " + p.name + " is larger than its region";
+                return false;
+            }
+            const int64_t h = std::min(v.split, u);
+            const model::PartRegion src{const_cast<uint8_t*>(bytes[i].data()), bytes[i].size(), u, -1};
+            ok = copy_cells(mem_, p, v.host, 0, src, 0, h) && copy_cells(mem_, p, reg, 0, src, h, u - h);
+        } else {
+            if (bytes[i].size() > reg.bytes) {
+                err = "conv: part " + p.name + " is larger than its region";
+                return false;
+            }
+            ok = bytes[i].empty() || mem_.copy(reg.base, reg.dev, bytes[i].data(), -1, bytes[i].size());
+        }
+        if (!ok) {
+            err = "conv: the copy of part " + p.name + " to its region failed";
             return false;
         }
     }

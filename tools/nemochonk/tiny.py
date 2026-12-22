@@ -121,15 +121,17 @@ def write_mtp(path, names_map: str = "blk", layout: str = "mx", geo: Geometry | 
               seed: int = SEED) -> pathlib.Path:
     """The second file of the two-file layout: the MTP block's tensors alone, under either name map, and no
     metadata (the Model's reader maps the names; it does not read the geometry). The bytes are write()'s for
-    those tensors."""
+    those tensors.  names_map "nextn": the release's self-contained nextn file (blk names, plus copies of the
+    trunk's token_embd.weight and output.weight, as mtp-NemoChonk-*.gguf carries them)."""
     geo = geo or tiny()
     vals = _values(geo, seed)
     w = gguf.Writer()
     for s in names.specs(geo):
-        if s.block < 0 or not geo.blocks[s.block].mtp:
+        shared = names_map == "nextn" and s.block < 0 and s.blk in ("token_embd.weight", "output.weight")
+        if not shared and (s.block < 0 or not geo.blocks[s.block].mtp):
             continue
         v, mx = vals[s.blk]
-        name = s.blk if names_map == "blk" else names.orig_name(geo, s)
+        name = s.blk if names_map in ("blk", "nextn") else names.orig_name(geo, s)
         _add_tensor(w, s, v, mx, name, layout)
     return w.write(path)
 

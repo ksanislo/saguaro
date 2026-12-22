@@ -144,6 +144,7 @@
  "min_index_margin": 0.0045833587646484375,
  "split_sha256": {
   "tiny-mx.mtp.blk.gguf": "1e64a70aa67cf558ffc176b189d5d2b2fa498f89fbc2a75e7442665c48231ba6",
+  "tiny-mx.mtp.nextn.gguf": "86321a3c8b453e6745f58ae1941ba947591baf9133667968c415b3762f2d1db5",
   "tiny-mx.mtp.orig.gguf": "e0cf1f9e3988014b4ee32f35bab9786cb9a2a50ec368d59a1629273224630fdd",
   "tiny-mx.trunk.gguf": "a7018c55a39b6eb05ef36a2d44584cc45a308c57a0291a1069ae17cbd83f8974"
  },

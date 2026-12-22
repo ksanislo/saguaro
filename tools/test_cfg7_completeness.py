@@ -291,6 +291,7 @@ KEY_PINS = {
         "numa": X(DESC),
         "p2p": X(DESC),
         "pack": X(DESC),
+        "mtp_pack": X(DESC),
     },
     "serve/qfn_engine.py": {
         "arch": X(DESC),
@@ -369,6 +370,7 @@ KEY_PINS = {
         "model_name": X(IDENTITY),
         "no_flash_attn": K("vision.no_flash_attn"),
         "no_pad_resize": K("vision.no_pad_resize"),
+        "pack": X(DESC),
         "pin_model": K("pin_model"),
         "priority": K("priority"),
         "priority_idle_s": K("priority_idle_s"),

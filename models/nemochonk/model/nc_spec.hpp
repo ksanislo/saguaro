@@ -18,7 +18,6 @@
 //   det     E1; answer_reserve 32768 (the table's family row, else the plan's compiled value)
 #pragma once
 
-#include <optional>
 #include "nemochonk/loader/gguf_loader.hpp"
 #include "nemochonk/model/nc_model.hpp"   // NcOptions (the factory's planned shape), part_devices()
 #include "nemochonk/model/nc_place.hpp"
@@ -29,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -100,6 +100,10 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         d.work_bytes = plan_scratch(g, stage_shape(g, st.b0, st.b1, last, std::max(o.max_chunk, o.max_rows * o.max_width),
                                                    o.max_rows, ctx, o.score_budget))
                            .total;
+        d.slack_bytes = need.slack + upload_slack(d.work_bytes);   // (the scratch carve: one allocation)
+        // the hand-off to the next stage across sockets bounces through pinned host slots (nc_comm.hpp's NcHandoff:
+        // 2 x 8 MiB); a peer copy holds none
+        if (!last && st.handoff == ex::CommKind::HostBounce) d.host_bytes = 2ull * (8ull << 20);
         r.devices.push_back(d);
     }
     r.logits_dev = pl.head_dev();

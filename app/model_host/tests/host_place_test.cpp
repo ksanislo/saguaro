@@ -245,6 +245,127 @@ void toy_cases() {
     CHECK(!app::card_demand(s, {0, 1}, 2, 1, &d).empty(), "no placement: no per-card demand");
 }
 
+
+// ---- the store's runs and the K/V window (StoreConfig::window_cells), on the host seat: a block-major part (2 runs)
+// grows, slides and parks run by run; a windowed part keeps the newest cells in its VRAM region and the rest in its
+// host region; a VRAM-only part grows to the context; every position's bytes survive growth, slides and a park
+uint8_t pat(size_t part, int64_t p, int64_t run, size_t i) { return (uint8_t) (part * 131 + p * 7 + run * 59 + i * 3); }
+
+uint8_t* cell_at(const sm::StatePart& sp, const sm::PartView& v, int64_t p, int64_t run) {
+    const size_t rb = (size_t) (sp.bytes_per_cell / (uint64_t) std::max(1, sp.blocks));
+    if (p < v.split) return static_cast<uint8_t*>(v.host.base) + (size_t) (run * v.host.cells + p) * rb;
+    return static_cast<uint8_t*>(v.vram.base) + (size_t) (run * v.vram.cells + p - v.split) * rb;
+}
+
+void write_cells(const sm::ModelSpec& s, const conv::Record& r, int64_t p0, int64_t p1) {
+    for (size_t k = 0; k < s.state.size(); ++k) {
+        const sm::StatePart& sp = s.state[k];
+        if (!sp.bytes_per_cell) continue;
+        const size_t rb = (size_t) (sp.bytes_per_cell / (uint64_t) std::max(1, sp.blocks));
+        for (int64_t p = p0; p < p1; ++p)
+            for (int64_t b = 0; b < std::max(1, sp.blocks); ++b)
+                for (size_t i = 0; i < rb; ++i) cell_at(sp, r.views[k], p, b)[i] = pat(k, p, b, i);
+    }
+}
+
+int bad_cells(const sm::ModelSpec& s, const conv::Record& r, int64_t p1) {
+    int bad = 0;
+    for (size_t k = 0; k < s.state.size(); ++k) {
+        const sm::StatePart& sp = s.state[k];
+        if (!sp.bytes_per_cell) continue;
+        const size_t rb = (size_t) (sp.bytes_per_cell / (uint64_t) std::max(1, sp.blocks));
+        for (int64_t p = 0; p < p1; ++p)
+            for (int64_t b = 0; b < std::max(1, sp.blocks); ++b)
+                for (size_t i = 0; i < rb; ++i) bad += cell_at(sp, r.views[k], p, b)[i] != pat(k, p, b, i);
+    }
+    return bad;
+}
+
+void window_cases() {
+    sm::ModelSpec s;
+    s.info.family = "window-test";
+    sm::StatePart kv{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2};   // block-major: 2 runs of 4 B a cell
+    sm::StatePart keys{"keys", sm::Tier::vram, 4, 0, {}, {}, 0, 1};
+    sm::StatePart fixed{"fixed", sm::Tier::vram, 0, 64, {}, {}, 0, 1};
+    s.state = {kv, keys, fixed};
+    auto hm = mem::make_host_part_memory();
+    for (int64_t window : {int64_t(0), int64_t(64)}) {
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = 1024;
+        sc.window_cells = window;
+        sc.host_step_cells = 32;
+        sc.part_dev = {0, 0, 0};
+        conv::Store store(s, *hm, sc);
+        std::string err;
+        conv::Record* r = store.create(1, err);
+        CHECK(r != nullptr, "window %lld: create (%s)", (long long) window, err.c_str());
+        if (!r) continue;
+        int64_t pos = 0;
+        bool ok = true;
+        for (int64_t need : {int64_t(10), int64_t(40), int64_t(70), int64_t(130), int64_t(300), int64_t(1000)}) {
+            ok &= store.ensure_cells(*r, need + 4, err);
+            write_cells(s, *r, pos, need);
+            pos = need;
+            ok &= bad_cells(s, *r, pos) == 0;
+            if (window > 0) {
+                ok &= r->views[0].vram.cells <= window && r->views[0].split + r->views[0].vram.cells >= need + 4;
+                ok &= r->views[0].split == 0 || r->views[0].host.cells >= r->views[0].split;
+            }
+        }
+        CHECK(ok, "window %lld: every position's bytes kept through growth and slides (%s)", (long long) window,
+              err.c_str());
+        if (window > 0) {
+            CHECK(r->views[0].split > 0 && r->views[0].vram.cells == window,
+                  "window: the K/V slid (split %lld, VRAM cells %lld)", (long long) r->views[0].split,
+                  (long long) r->views[0].vram.cells);
+            CHECK(r->views[1].split == 0 && r->views[1].vram.cells >= 1000, "window: the VRAM-only part grew to %lld",
+                  (long long) r->views[1].vram.cells);
+        }
+        r->fed.assign((size_t) pos, 7);
+        CHECK(store.park(*r, err) && r->tier == conv::Tier::host, "window %lld: parks", (long long) window);
+        CHECK(store.make_resident(*r, err), "window %lld: comes back (%s)", (long long) window, err.c_str());
+        CHECK(bad_cells(s, *r, pos) == 0, "window %lld: every position's bytes after park + restore", (long long) window);
+        if (window > 0)
+            CHECK(r->views[0].split > 0 && r->views[0].vram.cells <= window, "window: restored slid (split %lld)",
+                  (long long) r->views[0].split);
+        ok = store.ensure_cells(*r, pos + 24, err);
+        write_cells(s, *r, pos, pos + 20);
+        CHECK(ok && bad_cells(s, *r, pos + 20) == 0, "window %lld: decodes on after the restore", (long long) window);
+    }
+
+    // the plan: a windowed part's VRAM is the window, its K/V the host tier's; the VRAM-only part at the context
+    // (a 16M context on 512 MiB cards: every cell in VRAM does not fit, the window does)
+    shape(4, 512ull << 20);
+    auto dm = mem::make_device_part_memory();
+    sm::ModelSpec ps = s;
+    ps.info.vocab = 16;
+    ps.placement = sm::Placement{};
+    ps.placement->layout = "single";
+    ps.placement->devices.push_back(sm::DevicePlace{0, 0, "stage 0", {}, 1 << 20, 1 << 20, 0, 0});
+    ps.placement->logits_dev = 0;
+    for (sm::StatePart& p : ps.state) p.dev = 0;
+    const int64_t ctx = 1 << 24;
+    mem::ModelDemand full, win;
+    CHECK(app::card_demand(ps, {0}, 2, 1, &full, ctx, 0).empty() &&
+              app::card_demand(ps, {0}, 2, 1, &win, ctx, 4096).empty(),
+          "window plan: demands");
+    mem::PlanConfig pc;
+    pc.max_context = (uint64_t) ctx;
+    pc.parallel = 2;
+    const mem::PlanResult a = mem::plan(app::card_facts({0}, *dm, 64ull << 30), full, pc);
+    const mem::PlanResult b = mem::plan(app::card_facts({0}, *dm, 64ull << 30), win, pc);
+    CHECK(a.devices.size() == 1 && a.devices[0].guarantee == 2ull * ctx * 12,
+          "window plan: all in VRAM books 2 x 16M x 12 B (%llu)",
+          (unsigned long long) (a.devices.empty() ? 0 : a.devices[0].guarantee));
+    CHECK(b.devices.size() == 1 && b.devices[0].guarantee == 2ull * ctx * 4 + 2ull * 4096 * 8,
+          "window plan: the VRAM-only part at 16M + the K/V's window (%llu)",
+          (unsigned long long) (b.devices.empty() ? 0 : b.devices[0].guarantee));
+    CHECK(b.kv_pinned == 2ull * ctx * 8 && b.pinned_need == b.kv_pinned,
+          "window plan: the K/V's whole context against host RAM (%llu)", (unsigned long long) b.kv_pinned);
+    CHECK(!a.valid && b.valid, "window plan: 16M fits a 512 MiB card only with the window (%d, %d)", (int) a.valid,
+          (int) b.valid);
+}
 }  // namespace
 
 int main() {
@@ -252,6 +373,7 @@ int main() {
         nemochonk_cases();
         glimmer_cases();
         toy_cases();
+        window_cases();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         ++g_fail;

@@ -142,6 +142,9 @@ int main() {
              one, "blk");
         same(run_pack(tok, fixture("tiny-mx.trunk.gguf"), fixture("tiny-mx.mtp.orig.gguf"), true, "two-file/orig"),
              one, "orig");
+        // the release's self-contained nextn file (blk names + copies of token_embd / output): the same
+        same(run_pack(tok, fixture("tiny-mx.trunk.gguf"), fixture("tiny-mx.mtp.nextn.gguf"), true, "two-file/nextn"),
+             one, "nextn");
         // a pack that carries the MTP block keeps it: mtp_pack is ignored
         same(run_pack(tok, fixture("tiny-mx.blk.gguf"), fixture("tiny-mx.mtp.blk.gguf"), true, "pack-wins"), one,
              "pack-wins");
@@ -195,8 +198,8 @@ int main() {
         bad.mtp_pack = fixture("tiny-mx.blk.gguf");   // the full pack is not the MTP block's alone
         NcModel m3(bad);
         st = m3.bind({});
-        CHECK(!st.ok && st.message.find("not an MTP tensor") != std::string::npos, "the full pack as MTP file: %s",
-              st.message.c_str());
+        CHECK(!st.ok && st.message.find("tiny-mx.blk.gguf") != std::string::npos, "the full pack as MTP file: %s",
+              st.message.c_str());   // (its shared tensors pass as the nextn file's copies; its trunk blocks do not)
         bad.mtp_pack = fixture("tiny-mx.trunk.gguf");   // the trunk is not the MTP block's alone (its globals first)
         NcModel m4(bad);
         st = m4.bind({});

@@ -931,6 +931,15 @@ inline MtpLoaded load_mtp(const std::string& path, const Geometry& trunk) {
                 }
             if (kind.empty() && t.name.rfind("mtp_layers.0.", 0) == 0) kind = kind_of(t.name.substr(13));
             if (kind.empty()) throw std::runtime_error("unknown release tensor name " + t.name + " in " + path);
+        } else if (t.name == "output.weight" || t.name == "token_embd.weight" || t.name == "output_norm.weight") {
+            // a self-contained nextn GGUF (the release's mtp-<model>.gguf, llama.cpp's layout) repeats the trunk's
+            // shared tensors: the Model reads them from the main pack, so the copy only has to be the trunk's shape
+            const std::vector<uint64_t> want_shape = t.name == "output_norm.weight"
+                ? std::vector<uint64_t>{(uint64_t) trunk.dim}
+                : std::vector<uint64_t>{(uint64_t) trunk.dim, (uint64_t) trunk.vocab_size};
+            if (strip_ones(t.shape) != want_shape)
+                throw std::runtime_error("the MTP file's " + t.name + " is not the trunk's shape in " + path);
+            continue;
         } else {
             throw std::runtime_error("not an MTP tensor: " + t.name + " in " + path);
         }

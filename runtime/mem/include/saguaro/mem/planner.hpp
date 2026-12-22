@@ -124,6 +124,12 @@ struct ModelDemand {
     // VRAM); kv_bytes_per_token then counts only the host tier's per-cell bytes (the pinned total).
     std::vector<uint64_t> device_must_bytes;
     std::vector<uint64_t> device_kv_bytes_per_token;
+    // The windowed parts on each card (the host's StoreConfig::window_cells - QFN's --kv-resident): their VRAM
+    // is slots x min(kv_resident_cells, cells) x this (the resident window, as kv_window above); their whole
+    // K/V is in the host tier - in kv_bytes_per_token (the pinned total) and, per card, in
+    // device_pinned_bytes_per_token (the card's node line, CTX-3a). Empty: none.
+    std::vector<uint64_t> device_window_bytes_per_token;
+    std::vector<uint64_t> device_pinned_bytes_per_token;
 };
 
 /// The config (ARCH 4's settings keys the planner reads; P2a's settings.toml validates them before this).
@@ -380,7 +386,26 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
     if (demand.device_kv_bytes_per_token.size() == n_devices)
         for (size_t d = 0; d < n_devices; ++d)
             window_split[d] = r.kv_slots * r.kv_cells * demand.device_kv_bytes_per_token[d];
-    const auto pinned_split = planner_detail::even_split(r.kv_pinned, n_devices);
+    if (demand.device_window_bytes_per_token.size() == n_devices) {
+        // the resident window of the windowed parts (0 resident cells: the window is the whole context)
+        const uint64_t wc = demand.kv_resident_cells > 0 ? window_cells : r.kv_cells;
+        uint64_t win = 0;
+        for (size_t d = 0; d < n_devices; ++d) {
+            const uint64_t w = r.kv_slots * wc * demand.device_window_bytes_per_token[d];
+            window_split[d] = (demand.device_kv_bytes_per_token.size() == n_devices ? window_split[d] : 0) + w;
+            win += w;
+        }
+        r.kv_window = win;
+    }
+    auto pinned_split = planner_detail::even_split(r.kv_pinned, n_devices);
+    if (demand.device_pinned_bytes_per_token.size() == n_devices) {
+        uint64_t named = 0;
+        for (size_t d = 0; d < n_devices; ++d) {
+            pinned_split[d] = r.kv_slots * r.kv_cells * demand.device_pinned_bytes_per_token[d];
+            named += pinned_split[d];
+        }
+        if (n_devices) pinned_split[0] += sub_sat(r.kv_pinned, named);   // a host part on no card: the first's node
+    }
     r.devices.resize(n_devices);
     bool ok = true;
     uint64_t vram_room = 0;

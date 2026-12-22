@@ -93,6 +93,10 @@ struct StatePart {
     LayerRange layers;
     NumaAffinity numa;              // the host share's placement (CTX-3a)
     int dev = kAnyDevice;           // the card its region is allocated on (the placement's; see above)
+    // A per-cell region's runs: `blocks` position-major runs of bytes_per_cell / blocks bytes a cell, run b at
+    // b x region cells x that (a family's block-major layout, e.g. one run per (layer, K/V side)). 1: the region
+    // is one position-major run. The runtime grows, windows, parks and saves a region run by run.
+    int blocks = 1;
 };
 
 // ---- the family's placement report (ARCH 6: the family places its stages on the cards the host names, from
@@ -109,6 +113,8 @@ struct DevicePlace {
     LayerRange layers;            // the layers it runs
     uint64_t weight_bytes = 0;    // the weights the family uploads to it (dense + the routed experts kept there)
     uint64_t work_bytes = 0;      // the family's own buffers on it at the planned shape (workspace, comm slots)
+    uint64_t slack_bytes = 0;     // the device allocator's rounding of those allocations (an estimate)
+    uint64_t host_bytes = 0;      // pinned host memory its stage holds (a hand-off's bounce slots, staging rings)
 };
 
 struct Placement {
@@ -187,10 +193,13 @@ struct PartRegion {
 // One state part of one conversation, in the order of ModelSpec::state. A part is either fixed
 // (bytes_per_cell 0: one region of >= fixed_bytes, in `vram` - or `host` for a host-only part) or per cell
 // (fixed_bytes 0): positions [0, split) live in `host` (the host tier; caps.kv_host_tier), positions
-// [split, split + vram.cells) in `vram`. The layout inside a region is the family's (its spec header names
-// it), with ONE rule the runtime relies on: a per-cell region is position-major - position p's bytes_per_cell
-// bytes at (p - the region's first position) * bytes_per_cell - so the runtime grows a region and parks or
-// saves it by its [0, used) prefix (runtime/conv's Store). A fixed part is moved whole.
+// [split, split + vram.cells) in `vram`; host.cells is the host region's capacity (>= split). The layout inside
+// a region is the family's (its spec header names it), with ONE rule the runtime relies on: a per-cell region
+// is StatePart::blocks position-major runs - position p's bytes of run b at (b x region cells + p - the region's
+// first position) x bytes_per_cell / blocks - so the runtime grows a region, slides its VRAM window (the oldest
+// cells to the host region, split up) and parks or saves it by its [0, used) prefix run by run (runtime/conv's
+// Store). The window slides only for a Tier::both part, and only when the host runs one (StoreConfig::window_cells).
+// A fixed part is moved whole.
 struct PartView {
     PartRegion vram;
     PartRegion host;

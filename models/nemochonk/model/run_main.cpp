@@ -23,7 +23,6 @@
 //   --kv-window N          the DSA K/V host tier on: N kv cells a part in VRAM, the rest in a host reserve of
 //                          --max-context cells (default --cells); --key-step N the index keys' growth step
 //   --park                 park the conversation after the read and restore it into a fresh arena
-#include <optional>
 #include "nemochonk/model/nc_model.hpp"
 
 #include <chrono>
@@ -32,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 

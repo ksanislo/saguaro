@@ -53,12 +53,14 @@ struct NcBlockCost {
     uint64_t experts = 0;        // the routed experts (both projections, all of them)
     int n_experts = 0;           // 0: no routed MoE in the block
     uint64_t expert_bytes = 0;   // one expert: its up rows + its down rows
+    uint64_t slack = 0;          // the device allocator's rounding of its tensors' uploads (one allocation each)
 };
 
 struct NcCosts {
     std::vector<NcBlockCost> blocks;   // GGUF block order; the MTP block (if any) last
     uint64_t head = 0;                 // output.weight + output_norm + hc_head_read (the last stage's)
     uint64_t embedding = 0;            // token_embd (host RAM - never a card's, section 4)
+    uint64_t head_slack = 0;           // the head's uploads' rounding
     int n_trunk = 0;
     uint64_t trunk_bytes() const {
         uint64_t s = 0;
@@ -76,6 +78,14 @@ inline uint64_t tensor_bytes(const maya::TensorInfo& t) {
 }
 
 // The two-file layout: M (load_mtp's) prices the MTP block from its own file (L.geo carries the block already).
+// One upload's rounding by the device allocator (a tensor = one dev::upload = one cudaMalloc / hipMalloc): a large
+// allocation takes whole 2 MiB pages, a small one shares a pooled page (its 512 B alignment). An estimate; the host
+// counts its state allocations the same way (app/model_host/host_plan.hpp alloc_slack).
+inline uint64_t upload_slack(uint64_t bytes) {
+    const uint64_t g = bytes >= (1ull << 20) ? (2ull << 20) : 512;
+    return (bytes + g - 1) / g * g - bytes;
+}
+
 inline NcCosts price(const loader::Loaded& L, const loader::MtpLoaded* M = nullptr) {
     NcCosts c;
     const loader::Geometry& g = L.geo;
@@ -103,6 +113,7 @@ inline NcCosts price(const loader::Loaded& L, const loader::MtpLoaded* M = nullp
             const size_t dot = name.find('.', 4);
             NcBlockCost* bc = dot == std::string::npos ? nullptr : find(std::stoi(name.substr(4, dot - 4)));
             if (!bc) return;
+            bc->slack += upload_slack(bytes);
             if (name.find("_exps.weight") != std::string::npos) {
                 bc->experts += bytes;
                 bc->n_experts = (int) g.n_experts;
@@ -113,6 +124,7 @@ inline NcCosts price(const loader::Loaded& L, const loader::MtpLoaded* M = nullp
             c.embedding += bytes;
         } else {
             c.head += bytes;
+            c.head_slack += upload_slack(bytes);
         }
     };
     for (const auto& [name, ti] : L.tensors) add(name, ti);
@@ -379,6 +391,7 @@ struct NcStageNeed {
     uint64_t experts = 0;   // all of the stage's routed experts
     int moe_layers = 0;
     uint64_t expert_bytes = 0;   // one expert (the largest of the stage's layers)
+    uint64_t slack = 0;          // its uploads' rounding (NcBlockCost::slack, the head's on the last)
 };
 
 inline NcStageNeed stage_need(const NcPlacement& p, const NcCosts& c, int s) {
@@ -387,12 +400,13 @@ inline NcStageNeed stage_need(const NcPlacement& p, const NcCosts& c, int s) {
         if (p.stage_of_block(b.mtp ? p.n_trunk : b.block) != s) continue;
         n.dense += b.dense;
         n.experts += b.experts;
+        n.slack += b.slack;
         if (b.n_experts > 0) {
             ++n.moe_layers;
             n.expert_bytes = std::max(n.expert_bytes, b.expert_bytes);
         }
     }
-    if (s == p.n() - 1) n.dense += c.head;
+    if (s == p.n() - 1) n.dense += c.head, n.slack += c.head_slack;
     return n;
 }
 

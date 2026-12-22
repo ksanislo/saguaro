@@ -39,7 +39,7 @@ TINY_FILES = {"tiny-f32.blk.gguf": ("f32", "blk"), "tiny-mx.blk.gguf": ("mx", "b
               "tiny-mx.orig.gguf": ("mx", "orig")}
 # the two-file layout's fixtures (nc-mtp-second-file): the main pack without the MTP block and the MTP block's
 # own GGUF under either name map; the manifest pins their sha256 under "split_sha256"
-SPLIT_FILES = ("tiny-mx.trunk.gguf", "tiny-mx.mtp.blk.gguf", "tiny-mx.mtp.orig.gguf")
+SPLIT_FILES = ("tiny-mx.trunk.gguf", "tiny-mx.mtp.blk.gguf", "tiny-mx.mtp.orig.gguf", "tiny-mx.mtp.nextn.gguf")
 
 
 def write_split(out: pathlib.Path) -> dict:
@@ -48,6 +48,7 @@ def write_split(out: pathlib.Path) -> dict:
     tiny.write_trunk(out / "tiny-mx.trunk.gguf")
     tiny.write_mtp(out / "tiny-mx.mtp.blk.gguf", "blk")
     tiny.write_mtp(out / "tiny-mx.mtp.orig.gguf", "orig")
+    tiny.write_mtp(out / "tiny-mx.mtp.nextn.gguf", "nextn")
     return {fn: tiny.sha256(out / fn) for fn in SPLIT_FILES}
 
 

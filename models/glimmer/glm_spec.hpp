@@ -242,6 +242,7 @@ inline ModelSpec describe(const gl::Pack& p, const KvOverride& kv_override = {})
             kv.tiers = Tier::both;   // vram, then the host tier (GL1.3)
             kv.bytes_per_cell = (uint64_t) global_bytes_per_cell(g, f.global);
             kv.fixed_bytes = 0;
+            kv.blocks = std::max<int>(1, 2 * (int) g.n_global());   // block-major: one run a (global layer, side)
             kv.layers = LayerRange{0, (int) ls.layers};
             kv.numa = NumaAffinity{};   // -1: the runtime places it on the node of its device (CTX-3a)
             s.state.push_back(kv);
@@ -328,6 +329,9 @@ inline ModelSpec describe_placed(const gl::Pack& p, const GlmPlacement& pl, cons
         StatePart kv = s.state[(size_t) kPartGlobal];
         kv.name = "kv_global@" + std::to_string(mi);
         kv.bytes_per_cell = (uint64_t) member_global_bpc(p.geo, m, f.global);
+        int ng = 0;
+        for (int64_t il = m.layer_begin; il < m.layer_end; ++il) ng += p.geo.is_swa[(size_t) il] ? 0 : 1;
+        kv.blocks = std::max(1, 2 * ng);
         kv.layers = LayerRange{(int) m.layer_begin, (int) m.layer_end};
         st.push_back(kv);
         StatePart kl = s.state[(size_t) kPartLocal];

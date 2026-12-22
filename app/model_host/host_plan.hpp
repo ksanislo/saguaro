@@ -77,11 +77,23 @@ inline int index_of(const std::vector<int>& devices, int dev) {
     return -1;
 }
 
+// The device allocator's rounding of one allocation (cudaMalloc / hipMalloc: a large one takes whole 2 MiB pages,
+// a small one shares a pooled page - counted at its 512 B alignment).  An estimate of the driver's behaviour.
+inline uint64_t alloc_slack(uint64_t bytes) {
+    const uint64_t g = bytes >= (1ull << 20) ? (2ull << 20) : 512;
+    return (bytes + g - 1) / g * g - bytes;
+}
+
 // The planner's demand from a placement, one line per card of `devices` (MachineFacts' order).  `rows` x `width`:
-// the step's shape (the logits window: rows x width x vocab f32 on the head's card).  Empty string, or why the
-// placement does not fit the set (a card outside it, a part on no card of it, no card at all).
+// the step's shape (the logits window: rows x width x vocab f32 on the head's card).  `ctx` the context,
+// `window` the Store's VRAM window of the per-cell Tier::both parts (StoreConfig::window_cells; 0 or >= ctx: all
+// in VRAM): a windowed part's VRAM is rows x window cells on its card, its whole K/V in the host tier (QFN's
+// --kv-resident planning, engines/qfn/src/program/generate.cpp plan_demand: kv_resident_cells + the pinned total).
+// Per card beside the family's report: each state allocation's rounding, and the growth's transient (the Store
+// grows a part by a new region, the copy, then the old one freed: the largest part's half at the context).
+// Empty string, or why the placement does not fit the set (a card outside it, a part on no card of it, no card).
 inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>& devices, int rows, int width,
-                               mem::ModelDemand* out) {
+                               mem::ModelDemand* out, int64_t ctx = 0, int64_t window = 0) {
     mem::ModelDemand d;
     if (!s.placement) return "the family reports no placement";
     const model::Placement& pl = *s.placement;
@@ -92,23 +104,45 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
     for (const model::DevicePlace& dp : pl.devices) {
         const int i = index_of(devices, dp.dev);
         if (i < 0) return "the placement names card " + std::to_string(dp.dev) + ", not one of --devices";
-        d.device_must_bytes[(size_t) i] += dp.weight_bytes + dp.work_bytes;
+        d.device_must_bytes[(size_t) i] += dp.weight_bytes + dp.work_bytes + dp.slack_bytes;
         d.weights_must_bytes += dp.weight_bytes;
+        d.overhead_host_bytes += dp.host_bytes;
     }
+    const bool windowing = window > 0 && (ctx <= 0 || window < ctx);
+    const uint64_t R = (uint64_t) std::max(1, rows);
+    const uint64_t cells = (uint64_t) std::max<int64_t>(1, ctx);
+    if (windowing) {
+        d.kv_resident_cells = (uint64_t) window;
+        d.device_window_bytes_per_token.assign(devices.size(), 0);
+        d.device_pinned_bytes_per_token.assign(devices.size(), 0);
+    }
+    std::vector<uint64_t> transient(devices.size(), 0);
     const std::vector<int> pdev = part_devices(s, devices);
     for (size_t k = 0; k < s.state.size(); ++k) {
         const model::StatePart& p = s.state[k];
         if (pdev[k] < 0) {   // the host tier: per cell in the pinned total, fixed in the host's overhead
             d.kv_bytes_per_token += p.bytes_per_cell;
-            d.overhead_host_bytes += p.fixed_bytes * (uint64_t) std::max(1, rows);
+            d.overhead_host_bytes += p.fixed_bytes * R;
             continue;
         }
         const int i = index_of(devices, pdev[k]);
         if (i < 0)
             return "state part " + p.name + " is placed on card " + std::to_string(pdev[k]) + ", not one of --devices";
-        d.device_kv_bytes_per_token[(size_t) i] += p.bytes_per_cell;
-        d.device_must_bytes[(size_t) i] += p.fixed_bytes * (uint64_t) std::max(1, rows);
+        const bool win = windowing && p.bytes_per_cell > 0 && p.tiers == model::Tier::both;
+        uint64_t full = p.fixed_bytes;   // the region's size at the context (the window's for a windowed part)
+        if (win) {
+            d.device_window_bytes_per_token[(size_t) i] += p.bytes_per_cell;
+            d.device_pinned_bytes_per_token[(size_t) i] += p.bytes_per_cell;
+            d.kv_bytes_per_token += p.bytes_per_cell;
+            full = (uint64_t) window * p.bytes_per_cell;
+        } else if (p.bytes_per_cell > 0) {
+            d.device_kv_bytes_per_token[(size_t) i] += p.bytes_per_cell;
+            full = cells * p.bytes_per_cell;
+        }
+        d.device_must_bytes[(size_t) i] += p.fixed_bytes * R + alloc_slack(full) * R;
+        if (p.bytes_per_cell > 0) transient[(size_t) i] = std::max(transient[(size_t) i], (full + 1) / 2);
     }
+    for (size_t i = 0; i < devices.size(); ++i) d.device_must_bytes[i] += transient[i];
     if (pl.logits_dev >= 0) {
         const int i = index_of(devices, pl.logits_dev);
         if (i < 0)
@@ -147,7 +181,7 @@ inline std::string card_lines(const mem::PlanResult& r, const std::vector<int>& 
     std::string o;
     for (size_t i = 0; i < r.devices.size() && i < devices.size(); ++i) {
         const mem::DeviceLine& l = r.devices[i];
-        o += "card " + std::to_string(devices[i]) + ": must " + gib(l.must) + " + state at the full context " +
+        o += "card " + std::to_string(devices[i]) + ": must " + gib(l.must) + " + per-cell state at the context " +
              gib(l.guarantee) + " = " + gib(l.need) + " of " + gib(l.have) + " room" +
              (l.ok ? "" : " - SHORT by " + gib(l.need - l.have)) + "\n";
     }
@@ -161,7 +195,7 @@ inline std::string refusal(const mem::PlanResult& r, const std::vector<int>& dev
         const mem::DeviceLine& l = r.devices[i];
         if (l.ok) continue;
         why += std::string(why.empty() ? "" : "; ") + "card " + std::to_string(devices[i]) + " needs " + gib(l.need) +
-               " (weights + buffers + fixed state " + gib(l.must) + ", per-cell state at the full context " +
+               " (weights + buffers + fixed state + slack " + gib(l.must) + ", per-cell state at the context " +
                gib(l.guarantee) + "), it has " + gib(l.have);
     }
     if (why.empty()) why = "the plan is short on " + r.largest_term + " by " + gib(r.shortfall);

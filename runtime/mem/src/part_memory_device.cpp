@@ -39,6 +39,15 @@ public:
         cudaSetDevice(dev);
         be_->free_device(p);
     }
+    void* alloc_pinned(size_t bytes) override {
+        void* p = nullptr;
+        if (be_->alloc_host(bytes ? bytes : 1, true, &p) != BackendError::ok || p == nullptr) return nullptr;
+        std::memset(p, 0, bytes ? bytes : 1);
+        return p;
+    }
+    void release_pinned(void* p) override {
+        if (p != nullptr) be_->free_host(p);
+    }
     bool copy(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) override {
         if (bytes == 0) return true;
         if (dst_dev < 0 && src_dev < 0) {

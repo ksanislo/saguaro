@@ -26,6 +26,10 @@ public:
     // `bytes` zeroed bytes on `dev` (-1: host). nullptr when the memory is not there.
     virtual void* alloc(int dev, size_t bytes) = 0;
     virtual void release(void* p, int dev) = 0;
+    // A host tier's region (StoreConfig::window_cells): host memory the cards read in place - pinned on a card
+    // seat (QFN pins its streamed host K/V as it grows), plain host memory otherwise. Zeroed; a region of dev -1.
+    virtual void* alloc_pinned(size_t bytes) { return alloc(-1, bytes); }
+    virtual void release_pinned(void* p) { release(p, -1); }
     // A blocking copy of `bytes` between two regions (either side may be host, -1, or a device).
     virtual bool copy(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) = 0;
     // True when a device region is device memory (the logits window then needs a copy to the host).
