@@ -552,7 +552,7 @@ def main() -> int:
     ap.add_argument("--build-dir", default=str(REPO / "scratch" / "hip-syntax"),
                     help="the configure's folder (wiped each run); its stand-ins and temp files live under it")
     a = ap.parse_args()
-    rocm, ggml, work = Path(a.rocm), Path(a.ggml), Path(a.build_dir)
+    rocm, ggml, work = Path(a.rocm).absolute(), Path(a.ggml).absolute(), Path(a.build_dir).absolute()
     work.mkdir(parents=True, exist_ok=True)
 
     bad = scan_missing_gpu_runtime_links(REPO)
