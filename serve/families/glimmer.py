@@ -49,3 +49,50 @@ def sampling() -> dict:
 def effort_for(level) -> str:
     """A client's reasoning level -> the template's reasoning_effort (Q13); see serve.glimmer_encoding.effort_for."""
     return G.effort_for(level)
+
+
+# ---- GL1.5: the pictures and the video (ref/PLAN-glimmer.md's GL1.5 row; DECISIONS Q9 a+c, Q10) ---------------
+#
+# The tower is EXTERNAL (D-012): llama.cpp's mtmd at the pin setup.py names, which carries
+# PROJECTOR_TYPE_MUSE_GLIMMER and its own preprocessor.  The server's part is the policy around it, and
+# these are the family's numbers - the same ones models/glimmer/vision/glm_vision.hpp carries in C++
+# (Limits), one place each.  Q9: nothing of the tower is resident and nothing is reserved at load; the
+# activations alone are a loan, counted while an encode runs (D-031), and the place an encode runs at is
+# chosen per encode from the free VRAM at that moment.
+
+PATCH = 14                          # the tower's patch side, pixels
+MERGE = 2                           # the pixel-shuffle downsample after the ViT
+TOKENS_PER_PICTURE = 4096           # mtmd: set_limit_image_tokens(1, 4096) - what a picture's span carries
+VIDEO_FPS = 2.0                     # the plan's video rule (mtmd-helper's default is 4.0)
+VIDEO_MAX_FRAMES = 600              # the plan's video rule: past it the tail is dropped, not refused
+VIDEO_TOKENS_PER_FRAME = 256        # the plan's video rule: a frame's span, a sixteenth of a picture's
+
+
+def tower_cell() -> int:
+    """The pixel side of one image token on the tower's grid: patch x merge (the 28)."""
+    return PATCH * MERGE
+
+
+def tower_max_pixels() -> int:
+    """The tower's maximum input as a pixel budget: 4,096 tokens of 28 x 28 pixels.  This is what
+    serve/vision_scale.py's tower_max_pixels() computes from TOKENS_PER_PICTURE and the tower's cell, and
+    what the server scales every picture down to before an encode, so the encoder's worst case is known."""
+    return TOKENS_PER_PICTURE * tower_cell() * tower_cell()
+
+
+def video_frames(seconds: float) -> int:
+    """A video's frames at the family's fps, at most VIDEO_MAX_FRAMES (mtmd-helper reads duration x fps,
+    rounded).  A video longer than video_max_seconds() is read to its 600th frame; the rest is dropped."""
+    if not seconds or seconds <= 0:
+        return 0
+    return min(VIDEO_MAX_FRAMES, int(seconds * VIDEO_FPS + 0.5))
+
+
+def video_tokens(seconds: float) -> int:
+    """What a video's frames carry in the prompt: the frames x the frame's span."""
+    return video_frames(seconds) * VIDEO_TOKENS_PER_FRAME
+
+
+def video_max_seconds() -> float:
+    """The longest video read whole: the frame cap at the family's fps (300 s)."""
+    return VIDEO_MAX_FRAMES / VIDEO_FPS

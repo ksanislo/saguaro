@@ -1,7 +1,9 @@
 """GGUF v3 read/write for the Muse Glimmer fixtures: typed metadata kept as written, tensors as raw bytes, the
 writer streams so a real-weight slice never sits in memory whole. Copied from tools/nemochonk/gguf.py (the same
 generic reader/writer); the tiny models are F32 and a real Q4_K slice copies tensor bytes untouched. GL0.1b adds
-q4_k_decode - a vectorised, bit-equal port of llama.cpp's dequantize_row_q4_K - so ref.py reads a real Q4_K slice."""
+q4_k_decode - a vectorised, bit-equal port of llama.cpp's dequantize_row_q4_K - so ref.py reads a real Q4_K slice;
+gl0-q4k-dequant adds q6_k_decode, the same port of dequantize_row_q6_K, so a Q4_K_M-style slice that keeps the
+sensitive tensors at Q6_K decodes through the same path."""
 from __future__ import annotations
 
 import dataclasses
@@ -269,6 +271,36 @@ def q4_k_decode(raw: bytes, n: int) -> np.ndarray:
     return out.reshape(-1)[:n]
 
 
+def q6_k_decode(raw: bytes, n: int) -> np.ndarray:
+    """dequantize_row_q6_K (llama.cpp 3cf03257's ggml-quants.c, MIT), vectorised and bit-equal to it: a block is
+    ql[128] (the low 4 bits of each of the 256 quants) + qh[64] (the top 2 bits) + 16 SIGNED int8 scales + fp16 d;
+    the 16 sub-blocks of 16 take one int8 scale each, and the value is (code - 32) * (d * scale) - the -32 an
+    integer bias on the 6-bit code (0..63 -> -32..31), the scale read signed so a negative scale is a sign flip,
+    and the two multiplies in float32 left-associated (d*scale first, then * code), as the C does. The code of
+    element p is the low nibble of ql (p's half's 32-byte run) or its high nibble, OR-ed with the 2 bits of
+    qh[p's half] that the quad takes - the four quads of a 64-byte ql run land at strides of 32, which works out
+    to consecutive 16-element groups sharing one scale (group p//16 uses scale p//16)."""
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 210)
+    d = b[:, 208:210].copy().view(np.float16).reshape(-1).astype(np.float32)
+    sc = b[:, 192:208].view(np.int8).astype(np.float32)          # SIGNED scales
+    scales = d[:, None] * sc                                      # fl(d * sc), the leftmost multiply
+    ql = b[:, 0:128]
+    qh = b[:, 128:192]
+    codes = np.empty((b.shape[0], 256), np.uint8)
+    for half in range(2):                                         # the C's n = 0 and n = 128 halves
+        qlb = ql[:, half * 64:(half + 1) * 64]
+        qhb = qh[:, half * 32:(half + 1) * 32]
+        # (nibble source, qh bit offset) per quad: low nibbles of ql[0:32]/ql[32:64], then their high nibbles,
+        # each OR-ed with 2 bits of the SAME qh byte (bits 0-1, 2-3, 4-5, 6-7)
+        quads = [(qlb[:, 0:32] & 0x0F, 0), (qlb[:, 32:64] & 0x0F, 2),
+                 (qlb[:, 0:32] >> 4, 4), (qlb[:, 32:64] >> 4, 6)]
+        for qidx, (nib, sh) in enumerate(quads):
+            seg = nib | (((qhb >> sh) & 0x03) << 4)
+            codes[:, half * 128 + qidx * 32: half * 128 + qidx * 32 + 32] = seg
+    v = (codes.astype(np.int32) - 32).astype(np.float32)          # the -32 is inside the integer
+    return (v.reshape(-1, 16, 16) * scales[:, :, None]).reshape(-1)[:n]
+
+
 def decode(type_name: str, raw: bytes, shape) -> np.ndarray:
     """Raw tensor bytes -> float32 array in numpy order (reversed GGUF shape)."""
     n = int(np.prod(shape))
@@ -284,6 +316,8 @@ def decode(type_name: str, raw: bytes, shape) -> np.ndarray:
         v = q8_0_decode(raw, n)
     elif type_name == "Q4_K":
         v = q4_k_decode(raw, n)
+    elif type_name == "Q6_K":
+        v = q6_k_decode(raw, n)
     elif type_name == "I32":
         return np.frombuffer(raw, dtype="<i4", count=n).reshape(list(reversed(shape))).copy()
     else:

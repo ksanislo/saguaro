@@ -147,6 +147,13 @@ if(NOT MSVC AND NOT _maya_clang_cl)
   target_compile_options(glimmer_cpu_slice PRIVATE -ffp-contract=off)
 endif()
 
+# GL1.5: the family's vision process side (vision/glm_vision.hpp + tower.hpp) - the vision::Tower seat's
+# stub, the two ports of the pinned mtmd, the video's frame plan, the loan and the per-encode place, the
+# IMG1 / SVE1 files.  Host code only: no ggml, no device, no fixtures.
+add_library(glimmer_vision vision/glm_vision.cpp)
+target_include_directories(glimmer_vision PUBLIC ${PROJECT_SOURCE_DIR}/models)
+target_link_libraries(glimmer_vision PRIVATE maya_warnings)
+
 if(MAYA_BUILD_TESTS)
   # GL1.2's placement arithmetic (glm_place.hpp): the real 30B geometry on exec's fake topologies - the
   # layout rows per host, the block-aligned cuts, the CPU share, the fit at 256K / 1M, the vision route.
@@ -248,6 +255,26 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_prefill_decode_test PRIVATE glimmer_ref maya_kernels_cpu maya_warnings)
   add_test(NAME glm_prefill_decode_test COMMAND glm_prefill_decode_test)
   set_tests_properties(glm_prefill_decode_test PROPERTIES LABELS glimmer TIMEOUT 300)
+
+  # GL0.10's synthetic kernel test: the per-token INT8 activation entries (act_i8 format, the integer
+  # and dequant gemv / mmq paths, the fused entries), no fixtures needed
+  add_executable(glimmer_act_int8_test tests/act_int8_test.cpp)
+  target_link_libraries(glimmer_act_int8_test PRIVATE glimmer_linear)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    target_link_libraries(glimmer_act_int8_test PRIVATE ${_maya_gpu_runtime_target})
+  endif()
+  add_test(NAME glimmer_act_int8_test COMMAND glimmer_act_int8_test)
+  set_tests_properties(glimmer_act_int8_test PROPERTIES LABELS glimmer)
+
+  # GL1.5: the family's vision process side - the vision::Tower seat's stub, the two ports of the pinned
+  # mtmd (the picture's grid under the 4,096-token cap and the graph's host inputs), the video's frame
+  # plan (2 fps, 600 frames, 256 tokens a frame), the accumulation's width per arch (GR5), the encode's
+  # loan (Q9 / D-031) and the per-encode place (R1), the IMG1 / SVE1 files, and the encode itself on a
+  # synthetic tower.  Host code only: no ggml, no device, no fixtures - it runs in every build.
+  add_executable(glm_vision_test tests/glm_vision_test.cpp)
+  target_link_libraries(glm_vision_test PRIVATE glimmer_vision maya_warnings)
+  add_test(NAME glm_vision_test COMMAND glm_vision_test)
+  set_tests_properties(glm_vision_test PROPERTIES LABELS glimmer TIMEOUT 300)
 
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
@@ -381,11 +408,23 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glimmer_cpu_slice_test COMMAND glimmer_cpu_slice_test)
     set_tests_properties(glimmer_cpu_slice_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
                      LABELS glimmer)
+
+    # GL0.10's fixture test: the per-token INT8 activation path's GEMV / MMQ variants on the tiny model and
+    # the 2-block slice, against the goldens (format bar) and an independent float model (tight bar)
+    add_executable(glimmer_act_int8_fixture_test tests/act_int8_fixture_test.cpp)
+    target_link_libraries(glimmer_act_int8_fixture_test PRIVATE glimmer_ref glimmer_linear)
+    if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+      target_link_libraries(glimmer_act_int8_fixture_test PRIVATE ${_maya_gpu_runtime_target})
+    endif()
+    add_test(NAME glimmer_act_int8_fixture_test COMMAND glimmer_act_int8_fixture_test)
+    set_tests_properties(glimmer_act_int8_fixture_test PROPERTIES FIXTURES_REQUIRED glimmer_fixtures
+                         LABELS glimmer)
   else()
     message(WARNING "glimmer: python3 not found - glimmer_fixtures, glimmer_ref_test, glimmer_loader_test, "
                     "glimmer_loader_py, glm_attn_ref_test, glm_prefill_ref_test, "
                     "glimmer_linear_fixture_test, glimmer_head_fixture_test, glimmer_dflash2_fixture_test, "
-                    "glimmer_cpu_slice_test, glimmer_spec_test and glimmer_model_test are NOT registered")
+                    "glimmer_cpu_slice_test, glimmer_act_int8_fixture_test, glimmer_spec_test and "
+                    "glimmer_model_test are NOT registered")
   endif()
   # The synthetic half of the CPU slice's tests (tiers bit-identical, the split) needs no fixtures, so it
   # is also registered on its own for a build without python3.

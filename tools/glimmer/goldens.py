@@ -19,9 +19,10 @@ input embeddings extracted (the taps), the drafter's injection + noise block + t
 tiny trunk's tokens (the mask token the caller names - the tiny vocab has no <mask>), and commits the drafter's
 result_norm / result_output / lattice seams, the proposals and the round's parameters (tiny-dflash.llama.gld).
 ref.py's DFlashModel reproduces them from the trunk's own seams: the f32 seams within the bar, the proposed block
-exactly. `run --ref`
-needs weights gguf.decode can read (F32/F16/BF16/Q8_0/Q4_K/MXFP4/I32) - since GL0.1b a real Q4_K slice decodes
-too (gguf.q4_k_decode, bit-equal to llama.cpp's dequantize_row_q4_K).
+exactly. `run --ref` needs weights gguf.decode can read (F32/F16/BF16/Q8_0/Q4_K/Q6_K/MXFP4/I32) - since GL0.1b a
+real Q4_K slice decodes too (gguf.q4_k_decode, bit-equal to llama.cpp's dequantize_row_q4_K), and since
+gl0-q4k-dequant a Q4_K_M-style slice that keeps the sensitive tensors at Q6_K decodes too (gguf.q6_k_decode, the
+same port of dequantize_row_q6_K).
 
 `real` makes the real slice's goldens (GL0.1b): llama.cpp CPU twice on the slice, the two runs bit-equal, the
 golden + the fixed token ids + the manifest written beside them (NVMe, not in git); `check-real` compares
