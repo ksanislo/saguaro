@@ -282,9 +282,21 @@ inline Weights mmproj_weights(const maya::GgufFile& f, const Geo& geo, std::stri
     const maya::TensorInfo* ao = find("vision_language_adapter.w_out.weight");
     w.adapter_out = as_mat(*ao, base(ao), geo.n_out, geo.n_out, "vision_language_adapter.w_out.weight");
     if (const maya::TensorInfo* b = f.find("vision_language_adapter.w_in.bias")) {
+        // the element count is checked like every norm's: matmul (and the device adapter's gemv) reads bias[o] for
+        // o < n_out, so a short bias is an OOB read, not a surprise
+        if (b->elements() != static_cast<uint64_t>(geo.n_out)) {
+            throw std::runtime_error("mmproj: vision_language_adapter.w_in.bias has " +
+                                     std::to_string(b->elements()) + " values, expected " +
+                                     std::to_string(geo.n_out));
+        }
         w.adapter_b_in = widen(*b, base(b));
     }
     if (const maya::TensorInfo* b = f.find("vision_language_adapter.w_out.bias")) {
+        if (b->elements() != static_cast<uint64_t>(geo.n_out)) {
+            throw std::runtime_error("mmproj: vision_language_adapter.w_out.bias has " +
+                                     std::to_string(b->elements()) + " values, expected " +
+                                     std::to_string(geo.n_out));
+        }
         w.adapter_b_out = widen(*b, base(b));
     }
     if (geo.adapter_bias && (w.adapter_b_in.empty() || w.adapter_b_out.empty())) {
