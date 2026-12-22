@@ -156,8 +156,11 @@ directly") and `serve/server.py` is the shared server, so those are the two file
 3. **CUDA build** (compile only, never run - no card here): the setup's own configure line (tools/build.py
    --print) with -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc (13.1.115), sm_75,
    -DMAYA_BUILD_TESTS=ON, ggml at the pin - 232/232 targets, `qfn/saguaro-qfn` linked (117,769,304
-   bytes), **0 errors**. The 7 warnings are the pre-existing set int-14o recorded (layer.cpp x5,
-   conversation_file.cpp x2); none is in a file this branch touched (scratch/logs/cuda-build.log).
+    bytes), **0 errors**. The 7 warnings are the pre-existing set int-14o recorded (layer.cpp x5,
+    conversation_file.cpp x2); none is introduced by this branch.  (Review nit, fixed here: "none is in
+    a file this branch touched" was imprecise - force-recompiling the branch's own translation units
+    surfaces three unused-variable warnings in verify.cpp - 1478, 1485, 4229 - all three byte-identical
+    in base 44f97cb49: pre-existing, not new, but in a touched file.)
 4. **Serve tests** (the driver's half): py_compile clean on both edited files, and the modules covering
    the changed paths pass one at a time against the venv python with the cards hidden -
    test_engine_stopped / test_line_pause / test_park_budget (28), test_batch_admit_fallback (14),
@@ -208,7 +211,9 @@ directly") and `serve/server.py` is the shared server, so those are the two file
    later attempts, bounded by the owed count - harmless, said here because it is not nothing.
 5. **init_slots re-init re-allocates the commit staging and the batch arena** without freeing the old
    arena (verify.cpp): bounded by the owed count's re-inits (a few hundred KB each on the incident's
-   shape), a deliberate non-fix for a one-shot-per-slot operation.
+   shape), a deliberate non-fix for a one-shot-per-slot operation.  (Superseded by the FIX-FIRST pass:
+   the re-call now frees the OLD staging - the pinned host mapping included - and the OLD arena, and
+   drops the batch graphs captured against them; FIX-REPORT.md, finding 1.)
 6. **idle_vram is not grown** (bounds-checked accessors, t0 fallback - correct for a slot born now). If
    the eviction ranking ever needs a late slot's idle history, IdleVram (evict_conversations.hpp) needs a
    grow method.
