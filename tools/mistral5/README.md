@@ -1,21 +1,22 @@
-# NemoChonk's v15 chat template and the Tekken tokenizer
+# NemoChonk's chat template and the Tekken tokenizer
 
-`chat_template.jinja` is the v15 template: the header block (`[SYSTEM_PROMPT]`, the tools and their calling
-instructions, `Reasoning effort: low | high | max`), the turns (`<|system|>` / `<|user|>` / `<|assistant|>` /
-`<|tool|>`), the assistant's reasoning inside `<|think|> ... <|/think|>`, and its tool calls as
-`[TOOL_CALLS]name[ARGS]{json}` lines - one line per call.  `serve/mistral5_encoding.py` renders it in Python;
+`chat_template.jinja` is the pack's own template (Mistral-style): the bos mark (`<s>`), `[SYSTEM_PROMPT]`
+blocks, `[AVAILABLE_TOOLS]` with the tools' JSON and `[MODEL_SETTINGS]{"json_schema": ..., "reasoning_effort":
+...}` before the first `[INST]` turn, the assistant's reasoning inside `[THINK] ... [/THINK]`, its tool calls
+as `[TOOL_CALLS]name[ARGS]{json}` (several calls written whole, one after another), `[TOOL_RESULTS]` for tool
+messages, and the EOS (`</s>`) after every assistant turn.  `serve/mistral5_encoding.py` renders it in Python;
 `serve/test_mistral5_encoding.py` checks the port against this jinja case for case.
 
-**Provenance (read this).** The model's own files were not in this worktree when this family was written
-(N1.5 runs beside N0, and the release's repo is not vendored here): this template is authored to the published
-spec - PLAN-nemochonk.md's N1.5 row (the Tekken tokenizer, Mistral's v15 template, reasoning effort
-low/high/max, the [TOOL_CALLS]/[ARGS] tool calls, the sampling defaults) and the model card's format as the
-plan describes it - and it is pinned here as the port's reference.  When setup (N1.7) downloads the release,
-the model's own `chat_template.jinja` and `tekken.json` replace these: the loader reads whatever the model
-folder carries (`Tokenizer.from_tekken`, `--chat-template` below), and the port is re-checked against the real
-jinja (the parity test takes the pin's path as its argument).  The Tekken vocabulary's real ids replace the
-fixture's (serve/families/mistral5.py's SPECIALS names the fixture's; the server resolves the marks through
-the loaded tokenizer either way).
+**Provenance (read this).**  This is the model's own template, not an authored stand-in: it is the
+`chat_template.jinja` the NemoChonk server family has carried since v1.2.23 (commit 00d97d20a,
+`tools/nemochonk/chat_template.jinja`, blob a28f9322efc2068139b8991bcb2a11739262261a, identical through
+v1.2.29), wired there as the pack's official template.  It replaced the v15-spec pin this family was first
+written against (PLAN-nc-chat-format: the pack's real template is Mistral-style - `[INST] / [THINK] /
+[TOOL_CALLS] ... [ARGS]` - and the pin's detection would not fire on it).  The byte-identity against the
+published GGUF's `tokenizer.chat_template` key is a follow-up to check against the pack (the pack at
+/opt/llm is outside this worktree).  The fixture's tokenizer ids still stand as fixture ids: the release's
+GGUF vocabulary replaces them (the server resolves the marks through the loaded tokenizer either way;
+`[THINK]` / `[/THINK]` are single tokens 34 / 35 in the pack's own vocabulary).
 
 A tokenizer folder for `saguaro-mistral5` takes this template:
 

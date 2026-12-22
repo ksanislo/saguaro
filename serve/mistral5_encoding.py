@@ -1,28 +1,31 @@
-"""serve/mistral5_encoding.py - NemoChonk (Mistral 5 Nano)'s v15 chat format: the prompt renderer, the
-streaming answer parser, and the family's own numbers (PLAN-nc-n1-5-server-family, N1.5).
+"""serve/mistral5_encoding.py - NemoChonk (Mistral 5 Nano)'s chat format: the prompt renderer, the streaming
+answer parser, and the family's own numbers (PLAN-nc-chat-format: the pack's own Mistral-style template).
 
-The prompt: Mistral's v15 chat template (the pin at tools/mistral5/chat_template.jinja - authored to the
-published spec, the model's own file not in this worktree; serve/test_mistral5_encoding.py checks the port
-against the jinja case for case) rendered in Python, so the server can check it against the jinja and the
-engine can read it without Jinja.  A prompt is a "[SYSTEM_PROMPT]" block (the first system / developer
-message, then [AVAILABLE_TOOLS] with each tool's JSON line and the calling instructions, then "Reasoning
-effort: low / high / max"), then the turns - <|system|> / <|user|> / <|assistant|> / <|tool|> each opening
-with its mark - the assistant's reasoning inside <|think|> ... <|/think|>, its tool calls as
-"[TOOL_CALLS]name[ARGS]{json}" lines (one line per call).  No BOS in the text: the engine adds the
-vocabulary's <|begin_of_text|> itself.
+The prompt: the pack's own chat template (the pin at tools/mistral5/chat_template.jinja - the model's own
+file, carried since v1.2.23; serve/test_mistral5_encoding.py checks the port against the jinja case for case)
+rendered in Python, so the server can check it against the jinja and the engine can read it without Jinja.
+A prompt begins with the bos mark (<s>); before the first [INST] turn come [AVAILABLE_TOOLS] with the tools'
+JSON and [MODEL_SETTINGS]{"json_schema": ..., "reasoning_effort": ...}; then the turns - [SYSTEM_PROMPT] ...
+[/SYSTEM_PROMPT], [INST] ... [/INST], the assistant's reasoning inside [THINK] ... [/THINK], its tool calls as
+[TOOL_CALLS]name[ARGS]{json} (several calls written whole, one after another) and [TOOL_RESULTS] ...
+[/TOOL_RESULTS] - with the EOS (</s>) after every assistant turn.  Consecutive same-role messages join (their
+texts with a blank line between), a tool group's results are matched to the preceding assistant's calls by
+their ids and sorted into call order, and the template's own refusals (the role order, an unknown effort, a
+result with no call behind it) raise through Mistral5TemplateError in the template's own words.
 
-The answer: `Mistral5Rewriter` reads the model's stream as it arrives - <|think|> ... <|/think|> is the
-reasoning (the parser is in its reasoning state to start: NemoChonk always thinks, "thinking off" is effort
-low), a "[TOOL_CALLS]" line closes the reasoning and opens a call, which becomes GLM-form tool-call markup
-for OutputParser - however the stream is cut.  The arguments are one JSON object the scanner reads character
-by character with its string state tracked, so a [TOOL_CALLS] or [ARGS] written inside one of the arguments'
+The answer: `Mistral5Rewriter` reads the model's stream as it arrives - [THINK] ... [/THINK] is the reasoning
+(the parser is in its reasoning state to start: NemoChonk always thinks, "thinking off" is effort low), a
+"[TOOL_CALLS]" mark closes the reasoning and opens a call, which becomes GLM-form tool-call markup for
+OutputParser - however the stream is cut.  The arguments are one JSON object the scanner reads character by
+character with its string state tracked, so a [TOOL_CALLS] or [ARGS] written inside one of the arguments'
 strings is the argument's text and never a mark - Basalt #3201's bug, the in-string marker.
 
-The numbers: the stops (the EOS, <|end_of_text|> - the turn's end), the model card's sampling (temperature
-1.0, top_p 1.0, min_p 0.005 - the plan's N1.5 row), the reasoning efforts (low / high / max, the default
-high, "thinking off" low - there is no "off"), answer_reserve 32K (the plan's ModelSpec: the tokens a
-reasoning run leaves for the answer) and the tokenizer's pre-tokenizer name (`tekken`, through
-tools/strata_tokenizer.py).
+The numbers: the stops (the EOS, </s> - the mark the template writes after every assistant turn; [/INST]
+closes the user turn inside the prompt and is never the model's turn end, and the vocabulary has no
+single-token <|im_end|>-style turn end), the model card's sampling (temperature 1.0, top_p 1.0, min_p 0.005
+- the plan's N1.5 row), the reasoning efforts (low / high / max, the default high, "thinking off" low - there
+is no "off"), answer_reserve 32K (the plan's ModelSpec: the tokens a reasoning run leaves for the answer) and
+the tokenizer's pre-tokenizer name (`tekken`, through tools/strata_tokenizer.py).
 
 CPU only; no GPU, no engine, no card.
 """
@@ -31,25 +34,31 @@ from __future__ import annotations
 import json
 import re
 
-# ---------------------------------------------------------------- the vocabulary's marks
-THINK_OPEN, THINK_CLOSE = "<|think|>", "<|/think|>"
+# ---------------------------------------------------------------- the template's marks
+THINK_OPEN, THINK_CLOSE = "[THINK]", "[/THINK]"
 CALLS, ARGS = "[TOOL_CALLS]", "[ARGS]"
-SYSTEM_MARK, USER_MARK, ASSISTANT_MARK, TOOL_MARK = "<|system|>", "<|user|>", "<|assistant|>", "<|tool|>"
-IMAGE_MARK, VIDEO_MARK = "<|image|>", "<|video|>"      # the template's media placeholders (N1.6's vision path swaps them)
+SYSTEM_OPEN, SYSTEM_CLOSE = "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"
+TOOLS_OPEN, TOOLS_CLOSE = "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]"
+SETTINGS_OPEN, SETTINGS_CLOSE = "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"
+INST_OPEN, INST_CLOSE = "[INST]", "[/INST]"
+RESULTS_OPEN, RESULTS_CLOSE = "[TOOL_RESULTS]", "[/TOOL_RESULTS]"
+IMAGE_MARK = "[IMG]"                       # the template's media placeholder (N1.6's vision path swaps it)
+BOS, EOS = "<s>", "</s>"                   # the bos / eos the template writes (the pack's vocabulary names them)
 
 # The marks the scanner holds while they may still be arriving whole
 _TEXT_MARKS = (THINK_OPEN, THINK_CLOSE, CALLS)
 _NAME_MARKS = (ARGS, THINK_OPEN, THINK_CLOSE, CALLS)
 _WS = " \t\r\n"
-_NAME_MAX = 256                 # a function's name is one line and never this long: past it, off shape
+_NAME_MAX = 256                 # a function's name is one word and never this long: past it, off shape
 _STR = re.compile(r'"(?:[^"\\]|\\.)*"')   # a complete JSON string (a key, or a value's start)
 
-# The ids that end generation: the EOS.  <|user|> and the other turn marks are stops where the vocabulary has
-# them as single tokens (the server's stop_ids carries them the way it carries GLM's); the family adds the EOS.
-STOP_TOKENS = ("<|end_of_text|>",)
+# The ids that end generation: the EOS - the mark the template writes after every assistant turn.  [/INST]
+# closes the user turn inside the prompt (never the model's answer), and the vocabulary has no single-token
+# <|im_end|>-style turn end, so the EOS is the turn's end (the family's precedent, v1.2.29: it stopped there).
+STOP_TOKENS = ("</s>",)
 
-# ---------------------------------------------------------------- the reasoning efforts
-EFFORT = {"low": 1024, "high": 8192, "max": 32768}   # the template's reasoning_effort_map
+# The template's reasoning_effort names (it writes the name into [MODEL_SETTINGS]; there is no budget map)
+EFFORTS = ("low", "high", "max")
 DEFAULT_EFFORT = "high"
 OFF_EFFORT = "low"             # "thinking off" = low; there is no "off" (the model always thinks a little)
 ANSWER_RESERVE = 32768         # the plan's ModelSpec: the tokens a reasoning run leaves for the answer
@@ -58,6 +67,12 @@ ANSWER_RESERVE = 32768         # the plan's ModelSpec: the tokens a reasoning ru
 SAMPLING = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
 
 PRE_TOKENIZER = "tekken"       # the GGUF's tokenizer.ggml.pre (tools/strata_tokenizer.py knows it)
+
+# The template's message order (its allowed_next): a role the next message may not follow is a refusal
+_ALLOWED_NEXT = {"system": ["user", "assistant", "system"],
+                 "user": ["assistant", "system", "user"],
+                 "assistant": ["assistant", "user", "tool"],
+                 "tool": ["assistant", "tool", "user"]}
 
 # ---------------------------------------------------------------- the answer's markup (what OutputParser reads)
 THINK_END = "</think>"
@@ -76,38 +91,191 @@ def _tojson(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _esc(value) -> str:
-    return str(value).replace("<|", "< |")
-
-
-def _render_content(content) -> str:
+def _render_content(content, context_name, supported_types_desc, support_thinking, support_images) -> str:
+    """The template's render_content macro: a string as it is, a list of chunks block by block (a thinking
+    chunk's marks, an image's [IMG]), and nothing else - an empty content or an unsupported chunk is the
+    template's refusal.  With images, one trailing image preceded only by text blocks goes first."""
     if isinstance(content, str):
-        return _esc(content)
-    if content is None:
+        return content
+    if content:
+        blocks, img, texts, valid = content, None, [], True
+        if support_images:
+            for block in content:
+                kind = block.get("type")
+                if kind == "text":
+                    if block.get("text"):
+                        if img is not None:
+                            valid = False
+                        else:
+                            texts.append(block)
+                elif kind in ("image", "image_url") and img is None:
+                    img = block
+                else:
+                    valid = False
+            if valid and img is not None and texts:
+                blocks = [img] + texts
+        out = []
+        for block in blocks:
+            kind = block.get("type")
+            if kind == "text":
+                out.append(block.get("text") or "")
+            elif support_thinking and kind == "thinking":
+                out.append(THINK_OPEN + (block.get("thinking") or ""))
+                if block.get("closed", True):
+                    out.append(THINK_CLOSE)
+            elif support_images and kind in ("image", "image_url"):
+                out.append(IMAGE_MARK)
+            else:
+                raise Mistral5TemplateError("Only " + supported_types_desc + " chunks are supported in "
+                                            + context_name + ".")
+        return "".join(out)
+    raise Mistral5TemplateError(context_name + " must have non-empty content.")
+
+
+def _available_tools(tools) -> str:
+    """The template's [AVAILABLE_TOOLS] block: each tool as {'type', 'function': {name, description,
+    parameters}} - an absent description the empty string, an absent schema the empty object - through the
+    server's tojson.  (The template reads tool['function']: a tool without one is the caller's error.)"""
+    if not tools:
         return ""
-    out = []
-    for part in content:
-        if not isinstance(part, dict):
-            continue
-        kind = part.get("type", "")
-        if kind in ("image", "input_image", "image_url"):
-            out.append(IMAGE_MARK)
-        elif kind in ("video", "input_video", "video_url"):
-            out.append(VIDEO_MARK)
-        elif kind in ("text", "input_text", "output_text"):
-            out.append(_esc(part.get("text", "")))
-    return "".join(out)
+    entries = []
+    for tool in tools:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if not isinstance(fn, dict):
+            raise Mistral5TemplateError("A tool must carry its function (the template reads tool['function'])")
+        description, parameters = fn.get("description"), fn.get("parameters")
+        entries.append({"type": tool.get("type", "function"),
+                        "function": {"name": fn.get("name"),
+                                     "description": "" if description is None else description,
+                                     "parameters": {} if parameters is None else parameters}})
+    return TOOLS_OPEN + _tojson(entries) + TOOLS_CLOSE
 
 
-def _tool_line(tool) -> str:
-    """One tool's JSON line, as the training renderer prints it: name, description and parameters (an absent or
-    empty schema the explicit empty object, so the model always sees the shape)."""
-    fn = (tool.get("function") if isinstance(tool, dict) and isinstance(tool.get("function"), dict) else tool)
-    if not isinstance(fn, dict):
-        fn = {}
-    params = fn.get("parameters") or {"type": "object", "properties": {}}
-    return ('{"name": ' + _tojson(fn.get("name")) + ', "description": ' + _tojson(fn.get("description") or "")
-            + ', "parameters": ' + _tojson(params) + '}')
+def _json_schema_of(response_format):
+    """The template's response_format reading: json_object's anyOf, a json_schema's own schema; an unknown
+    type or a schemaless json_schema is the template's refusal."""
+    if not isinstance(response_format, dict):
+        return None
+    kind = response_format.get("type", "text")
+    if kind not in ("text", "json_object", "json_schema"):
+        raise Mistral5TemplateError("Response format type must be one of text, json_object or json_schema, got "
+                                    + str(kind) + ".")
+    if kind == "json_schema":
+        spec = response_format.get("json_schema")
+        if not isinstance(spec, dict) or spec.get("schema") is None:
+            raise Mistral5TemplateError("Response format `json_schema` must define the schema")
+        return spec["schema"]
+    if kind == "json_object":
+        return {"anyOf": [{"type": "object"}, {"type": "array"}]}
+    return None
+
+
+def _aggregate(messages) -> list[dict]:
+    """The template's aggregation pass: consecutive same-role messages join into one (a system message is
+    always its own group), `developer` reads as `system`, an assistant's `reasoning` / `reasoning_content`
+    becomes a leading thinking chunk, a group's texts join with a blank line, and a tool group's results are
+    matched to the preceding assistant's calls by their ids and sorted into call order.  The role order is
+    the template's (its allowed_next); anything else is its refusal, in its own words."""
+    out, group, role, pending = [], [], None, []
+    for message in list(messages) + [{"role": "__sentinel__"}]:
+        if message.get("role") == "developer":
+            message = {"role": "system", "content": message.get("content")}
+        if message.get("role") != role or message.get("role") == "system":
+            if role == "tool":
+                results = []
+                for msg in group:
+                    tool_id = msg.get("tool_call_id") or msg.get("call_id")
+                    if not tool_id:
+                        raise Mistral5TemplateError("Tool message must have a call_id or tool_call_id.")
+                    results.append({"id": tool_id, "kind": 1, "msg": msg})
+                cur_id, cur_idx, cur_seen, matched = None, None, False, []
+                for item in sorted(pending + results, key=lambda it: it["id"]):
+                    if item["id"] != cur_id:
+                        cur_id, cur_idx, cur_seen = item["id"], None, False
+                    if item["kind"] == 0:
+                        if cur_idx is None:
+                            cur_idx = item["idx"]
+                    else:
+                        if cur_seen:
+                            raise Mistral5TemplateError("Duplicate tool call id in tool results")
+                        if cur_idx is None:
+                            raise Mistral5TemplateError("Unexpected tool call id in tool results")
+                        cur_seen = True
+                        matched.append({"idx": cur_idx, "msg": item["msg"]})
+                out += [it["msg"] for it in sorted(matched, key=lambda it: it["idx"])]
+                pending = []
+            elif role is not None:
+                texts, chunks, non_text, calls = [], [], False, []
+                for msg in group:
+                    reasoning = msg.get("reasoning_content") if msg.get("reasoning_content") is not None \
+                        else msg.get("reasoning")
+                    if reasoning is not None and reasoning != "":
+                        content = msg.get("content")
+                        if content is not None and not isinstance(content, str):
+                            for block in content:
+                                if isinstance(block, dict) and block.get("type") == "thinking":
+                                    raise Mistral5TemplateError(
+                                        "Message cannot have both thinking chunks in content and a top-level "
+                                        "`reasoning` or `reasoning_content` field.")
+                        think = {"type": "thinking", "thinking": reasoning}
+                        if isinstance(content, str) and content != "":
+                            content = [think, {"type": "text", "text": content}]
+                        elif content is not None and len(content) > 0:
+                            content = [think] + list(content)
+                        else:
+                            content = [think]
+                        if msg.get("tool_calls") is not None:
+                            msg = {"role": msg.get("role"), "content": content,
+                                   "tool_calls": msg["tool_calls"]}
+                        else:
+                            msg = {"role": msg.get("role"), "content": content}
+                    if isinstance(msg.get("content"), str):
+                        if msg["content"]:
+                            texts.append(msg["content"])
+                    elif msg.get("content") is not None:
+                        msg_text = []
+                        for block in msg["content"]:
+                            if block.get("type") == "text":
+                                if block.get("text"):
+                                    msg_text.append(block["text"])
+                            else:
+                                if msg_text:
+                                    texts.append("".join(msg_text))
+                                    msg_text = []
+                                if texts:
+                                    chunks.append({"type": "text", "text": "\n\n".join(texts)})
+                                    texts = []
+                                chunks.append(block)
+                                non_text = True
+                        if msg_text:
+                            texts.append("".join(msg_text))
+                    if msg.get("tool_calls") is not None:
+                        calls += list(msg["tool_calls"])
+                if non_text:
+                    if texts:
+                        chunks.append({"type": "text", "text": "\n\n".join(texts)})
+                    merged = chunks
+                else:
+                    merged = "\n\n".join(texts)
+                if calls:
+                    out.append({"role": role, "content": merged, "tool_calls": calls})
+                else:
+                    out.append({"role": role, "content": merged})
+                if role == "assistant" and message.get("role") == "tool":
+                    pending = [{"id": tc["id"], "kind": 0, "idx": idx}
+                               for idx, tc in enumerate(calls) if tc.get("id")]
+            if message.get("role") != "__sentinel__":
+                if role is None:
+                    if message.get("role") not in ("user", "system", "assistant"):
+                        raise Mistral5TemplateError("Conversation must start with a user, system or assistant "
+                                                    "message, got " + str(message.get("role")) + ".")
+                elif message.get("role") not in _ALLOWED_NEXT[role]:
+                    raise Mistral5TemplateError("Unexpected role '" + str(message.get("role")) + "' after role '"
+                                                + str(role) + "'")
+                group, role = [message], message.get("role")
+        else:
+            group = group + [message]
+    return out
 
 
 def effort_for(level) -> str:
@@ -118,7 +286,7 @@ def effort_for(level) -> str:
         return OFF_EFFORT
     if isinstance(level, str):
         low = level.strip().lower()
-        if low in EFFORT:
+        if low in EFFORTS:
             return low
         if low in ("maximum", "xhigh"):
             return "max"
@@ -129,92 +297,95 @@ def effort_for(level) -> str:
 
 def force_prefill(name: str = "") -> str:
     """A required tool call's opening, as the template writes one: [TOOL_CALLS], the tool's name and [ARGS]
-    when there is one (the model writes the JSON object after it); with no name (any tool) the marker alone
-    and the model names the tool itself."""
+    (the model writes the JSON object after it); with no name (any tool) the marker alone and the model names
+    the tool itself."""
     return CALLS + name + (ARGS if name else "")
 
 
 def render(messages, tools=None, add_generation_prompt: bool = False,
-           reasoning_effort=DEFAULT_EFFORT) -> str:
-    """NemoChonk's v15 chat template, rendered as the pinned jinja (tools/mistral5/chat_template.jinja)
-    renders it.  `tools`: OpenAI function tools (wrapped or flat); a tool call's `function.arguments` must be
-    a dict (the jinja refuses a JSON string, and so does this)."""
-    if not reasoning_effort:
+           reasoning_effort=DEFAULT_EFFORT, response_format=None,
+           bos_token=BOS, eos_token=EOS) -> str:
+    """NemoChonk's chat template, rendered as the pinned jinja (tools/mistral5/chat_template.jinja - the pack's
+    own) renders it.  `tools`: OpenAI function tools, each carrying its `function` (the server's flat tools are
+    wrapped back before they get here); a tool call's `function.arguments` is a mapping or a JSON string (the
+    template writes a string as it is, an empty one as {}, a mapping through tojson).  `add_generation_prompt`
+    is the template's to ignore: its prompt ends where the last turn ends - the generation point is the
+    [/INST] that follows.  `response_format`: OpenAI's (json_object / json_schema), written into
+    [MODEL_SETTINGS] as its json_schema."""
+    if not messages:
+        raise Mistral5TemplateError("Conversation must have at least one message")
+    if len(messages) == 1 and messages[0].get("role") not in ("user", "system", "developer"):
+        raise Mistral5TemplateError("Conversation must start with a user message or system message")
+    if reasoning_effort is None:
         reasoning_effort = DEFAULT_EFFORT
-    if not (isinstance(reasoning_effort, str) and reasoning_effort in EFFORT):
-        raise Mistral5TemplateError("Unsupported reasoning_effort: " + str(reasoning_effort)
-                                    + ". Expected one of: low, high, max.")
-    out = ["[SYSTEM_PROMPT]\n"]
-    instructions, rest = None, messages
-    if messages and messages[0].get("role") in ("system", "developer"):
-        instructions = _render_content(messages[0].get("content"))
-        rest = messages[1:]
-    if instructions:
-        out.append(instructions + "\n\n")
-    if tools:
-        out.append("[AVAILABLE_TOOLS]\n")
-        for tool in tools:
-            out.append(_esc(_tool_line(tool)) + "\n")
-        out.append('\nTo call a tool, write one line per call:\n'
-                   + CALLS + 'tool_name' + ARGS + '{"parameter": "value"}\n'
-                   "The arguments are one JSON object. To call several tools, write one such line per call.\n\n")
-    out.append("Reasoning effort: " + str(reasoning_effort) + ".\n\n")
-    for message in rest:
+    if not (isinstance(reasoning_effort, str) and reasoning_effort in EFFORTS):
+        raise Mistral5TemplateError('reasoning_effort must be one of "low", "high", or "max"')
+    schema = _json_schema_of(response_format)
+    parts = (['"json_schema": ' + _tojson(schema)] if schema is not None else []) \
+        + ['"reasoning_effort": "' + str(reasoning_effort) + '"']
+    settings = SETTINGS_OPEN + "{" + ", ".join(parts) + "}" + SETTINGS_CLOSE
+    available = _available_tools(tools)
+    out = [bos_token or ""]
+    emitted = False
+    for message in _aggregate(messages):
         role = message["role"]
-        if role in ("system", "developer"):
-            out.append(SYSTEM_MARK + "\n" + _render_content(message.get("content")) + "\n")
-        elif role == "user":
-            out.append(USER_MARK + "\n" + _render_content(message.get("content")) + "\n")
-        elif role == "tool":
-            tname = message.get("name")
-            if not tname:
-                tcid = message.get("tool_call_id")
-                tname = ""
-                for m in messages:
-                    for tc in (m.get("tool_calls") or []):
-                        if tcid is not None and tc.get("id") == tcid:
-                            tname = (tc.get("function") or {}).get("name") or ""
-            if not tname:
-                raise Mistral5TemplateError("tool message has no name and no matching tool_call_id")
-            out.append(TOOL_MARK + "\n" + _esc(tname) + "\n" + _render_content(message.get("content")) + "\n")
+        if role == "user":
+            if not emitted:
+                out.append(available)
+                out.append(settings)
+                emitted = True
+            out.append(INST_OPEN)
+            out.append(_render_content(message.get("content"), "user message content",
+                                       "text, image and image_url", False, True))
+            out.append(INST_CLOSE)
         elif role == "assistant":
-            out.append(ASSISTANT_MARK + "\n")
-            reasoning = message.get("reasoning_content") or message.get("reasoning")
-            if reasoning:
-                out.append(THINK_OPEN + "\n" + _esc(reasoning) + "\n" + THINK_CLOSE + "\n")
-            body = _render_content(message.get("content"))
-            if body:
-                out.append(body + "\n")
-            for tc in message.get("tool_calls") or []:
+            content, calls = message.get("content"), message.get("tool_calls")
+            if (content is None or content == "" or len(content) == 0) and not calls:
+                raise Mistral5TemplateError("Assistant message must have a string or a list of chunks in content "
+                                            "or a list of tool calls.")
+            if content:
+                out.append(_render_content(content, "assistant message contents", "text and thinking",
+                                           True, False))
+            for tc in calls or []:
                 fn = tc.get("function") or {}
                 args = fn.get("arguments")
-                if not isinstance(args, dict):
-                    raise Mistral5TemplateError(
-                        "This chat template requires tool_call.function.arguments to be a dict (mapping). The jinja "
-                        "sandbox has no JSON parser, so deserialize the arguments string before calling "
-                        "apply_chat_template.")
-                out.append(CALLS + _esc(fn.get("name") or "") + ARGS + _esc(_tojson(args)) + "\n")
-    if add_generation_prompt:
-        out.append(ASSISTANT_MARK + "\n")
+                if not isinstance(args, str):
+                    args = _tojson(args)
+                elif args == "":
+                    args = "{}"
+                out.append(CALLS + str(fn.get("name") or "") + ARGS + args)
+            out.append(eos_token or "")
+        elif role == "tool":
+            out.append(RESULTS_OPEN)
+            out.append(_render_content(message.get("content"), "tool message contents", "text and image",
+                                       False, True))
+            out.append(RESULTS_CLOSE)
+        elif role == "system":
+            out.append(SYSTEM_OPEN)
+            out.append(_render_content(message.get("content"), "system message contents", "text", False, False))
+            out.append(SYSTEM_CLOSE)
+        else:
+            raise Mistral5TemplateError("Only user, assistant, system and tool roles are supported, got "
+                                        + str(role) + ".")
     return "".join(out)
 
 
 # ---------------------------------------------------------------- the streaming answer parser
 class Mistral5Rewriter:
-    """NemoChonk's v15 output rewritten, as it streams, into what OutputParser reads (the DeepSeek / MiniMax /
-    Inkling / Glimmer path: GLM's tool-call form with JSON values).  The model reasons inside <|think|> ...
-    <|/think|> (the parser starts in its reasoning state - NemoChonk always thinks, "thinking off" is effort
-    low), and writes a tool call as one line: [TOOL_CALLS], the function's name, [ARGS], one JSON object of
-    its arguments - which becomes `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>`:
+    """NemoChonk's output rewritten, as it streams, into what OutputParser reads (the DeepSeek / MiniMax /
+    Inkling / Glimmer path: GLM's tool-call form with JSON values).  The model reasons inside [THINK] ...
+    [/THINK] (the parser starts in its reasoning state - NemoChonk always thinks, "thinking off" is effort
+    low), and writes a tool call as [TOOL_CALLS], the function's name, [ARGS], one JSON object of its
+    arguments - which becomes `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value>...</tool_call>`:
     the call is announced (`<tool_call>NAME`) when the object's opening brace is there, a string parameter
     streams piece by piece as it is written (OutputParser's jstr path, DsmlRewriter's rule), any other value
     goes whole once it is complete, and the object is read character by character with its string state
     tracked - so a [TOOL_CALLS] or [ARGS] written inside one of the arguments' strings is the argument's text
-    and never a mark (Basalt #3201's bug).  Several calls are several such lines: the whitespace between a
-    finished call and the next marker is structure (dropped before another call, the answer's before prose).
-    A mark split across deltas is held until it is whole; off-shape call text goes out as the answer's as it
-    is consumed (the announced call closed with what streamed); a call that is open at the end is left open
-    for OutputParser.finish, which ends it the way it ends any model's."""
+    and never a mark (Basalt #3201's bug).  Several calls are written whole, one after another: the
+    whitespace between a finished call and the next marker is structure (dropped before another call, the
+    answer's before prose).  A mark split across deltas is held until it is whole; off-shape call text goes
+    out as the answer's as it is consumed (the announced call closed with what streamed); a call that is open
+    at the end is left open for OutputParser.finish, which ends it the way it ends any model's."""
 
     def __init__(self):
         self.buf = ""
@@ -254,9 +425,14 @@ class Mistral5Rewriter:
             # a partial mark held at the end was never a whole one: it stays in (the protocol's, not the answer's)
             held = self._hold(self.buf, _TEXT_MARKS)
             out.append(self.buf[:len(self.buf) - held])
-        elif self.mode == "args":
-            pass                    # (the announced call is OutputParser.finish's to end; the held pieces are the call's)
-        # (name: a partial call is protocol, not the answer - it stays in.  ws: the held break is trailing.)
+        elif self.mode == "name":
+            # (a call that never reached its [ARGS]: what the model wrote after the marker is the answer's -
+            # the marker goes out with it; with nothing written there, the marker was the server's own prefill
+            # and the answer stays empty)
+            if self.buf:
+                out.append(CALLS + self.name + self.buf)
+        # (args: the announced call is OutputParser.finish's to end; the held pieces are the call's.
+        #  ws: the held break is trailing.)
         self.buf = ""
         return self._safe("".join(out))
 
@@ -277,9 +453,10 @@ class Mistral5Rewriter:
                 out += self._mark(m)
                 continue
             if self.mode == "name":
+                # (the template writes the call whole - name then [ARGS], no line between - so a mark, not a
+                # newline, is what ends the name; anything else there is off shape)
                 i, m = self._first_mark(_NAME_MARKS)
-                nl = self.buf.find("\n")
-                if i >= 0 and (nl < 0 or i <= nl):
+                if i >= 0:
                     if m == ARGS:
                         name, self.buf = self.buf[:i].strip(), self.buf[i + len(ARGS):]
                         if not name:
@@ -289,10 +466,6 @@ class Mistral5Rewriter:
                         continue
                     out += self._break_call(CALLS + self.buf[:i])
                     self.buf = self.buf[i:]                     # (the mark: re-read in the text state)
-                    continue
-                if nl >= 0:
-                    out += self._break_call(CALLS + self.buf[:nl])
-                    self.buf = self.buf[nl:]                    # (the newline: the text state reads it)
                     continue
                 if len(self.buf) > _NAME_MAX:
                     out += self._break_call(CALLS + self.buf)

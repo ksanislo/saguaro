@@ -1,19 +1,18 @@
-"""serve/test_mistral5_encoding.py - NemoChonk (Mistral 5 Nano) in the frontend and the server: Mistral's v15
-chat template detected and rendered at every level a client names (low / high / max by the template's own
-names, the default high, "thinking off" low - there is no "off"), the port at serve/mistral5_encoding.py
-rendering exactly what the pinned jinja renders - the [SYSTEM_PROMPT] header, the tools and their calling
-instructions, every effort, multi-message turns, media, the late system turn, and its own refusals in its own
-words - the answers (<|think|> reasoning, [TOOL_CALLS]name[ARGS]{json} calls) read into reasoning, answer and
-tool calls however the stream is cut, with Basalt #3201's in-string markers read as the argument's text, a
-required call's prefill opened in the prompt with the body read from the stream, tool_choice none leaving the
-prompt tool-free, the end of turn a stop, and the family's own numbers (the stops, the model card's sampling,
-the efforts) where the server's branches reach through.
+"""serve/test_mistral5_encoding.py - NemoChonk (Mistral 5 Nano) in the frontend and the server: the pack's own
+Mistral-style chat template (the pin at tools/mistral5/chat_template.jinja) detected and rendered at every level
+a client names (low / high / max by the template's own names, the default high, "thinking off" low - there is no
+"off"), the port at serve/mistral5_encoding.py rendering exactly what the jinja renders - the [SYSTEM_PROMPT]
+blocks, the tools and [MODEL_SETTINGS], every effort, multi-message turns, media, the tool round matched by call
+id, and its own refusals in its own words - the answers ([THINK] reasoning, [TOOL_CALLS]name[ARGS]{json} calls)
+read into reasoning, answer and tool calls however the stream is cut, with Basalt #3201's in-string markers read
+as the argument's text, a required call's prefill opened in the prompt with the body read from the stream,
+tool_choice none leaving the prompt tool-free, the end of turn (the EOS) a stop, and the family's own numbers
+(the stops, the model card's sampling, the efforts) where the server's branches reach through.
 
     python -m unittest serve.test_mistral5_encoding
 
-Offline, no GPU: the template is tools/mistral5/chat_template.jinja (the pin - authored to the published
-spec, its README says so), the tokenizer a small stand-in with the template's marks as single tokens, the
-engine a scripted one.
+Offline, no GPU: the template is the pack's own (tools/mistral5/README.md says so), the tokenizer a small
+stand-in with the template's marks as single tokens, the engine a scripted one.
 """
 from __future__ import annotations
 
@@ -32,16 +31,17 @@ from serve.server import ByteTokenizer, Service
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = ROOT / "tools" / "mistral5" / "chat_template.jinja"
-PUBLIC_SHA256 = "8a731f597bcac465af105334c782462e495ebeaf44a270ceb01aef87c31a2ab7"
-MARKS = ["<|begin_of_text|>", "<|end_of_text|>", "<|system|>", "<|user|>", "<|assistant|>", "<|tool|>",
-         "<|think|>", "<|/think|>", "[TOOL_CALLS]", "[ARGS]", "<|image|>", "<|video|>"]
+PUBLIC_SHA256 = "2ad40121a3faf537e7c3e74cce0317d1695849261b2669f344a0ca12941303a0"
+MARKS = ["<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
+         "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]", "[ARGS]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]",
+         "[/MODEL_SETTINGS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"]
 TOOLS = [{"type": "function", "function": {
     "name": "get_weather", "description": "The weather of a city.",
     "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
                    "required": ["city"]}}}]
 ASK = [{"role": "user", "content": "Weather in Paris?"}]
 TOOL_ROUND_ARGS = {"city": "Paris & \"x\" <y>", "days": 2, "opts": {"a": [1, {"b": None}]},
-                    "flag": True}
+                     "flag": True}
 
 
 def public() -> ChatTemplate:
@@ -49,7 +49,7 @@ def public() -> ChatTemplate:
 
 
 def call_line(name="get_weather", args=None) -> str:
-    """A tool call line as the model writes it."""
+    """A tool call as the model writes it."""
     return "[TOOL_CALLS]" + name + "[ARGS]" + json.dumps(args if args is not None else {"city": "Paris"},
                                                          ensure_ascii=False)
 
@@ -58,7 +58,7 @@ class Mistral5Tok(ByteTokenizer):
     """ByteTokenizer with the template's marks as one token each; its eos the end of text."""
     SPECIALS = ByteTokenizer.SPECIALS + MARKS
     special_tokens = {s: 256 + k for k, s in enumerate(SPECIALS)}
-    special_ids = {"eos": special_tokens["<|end_of_text|>"]}
+    special_ids = {"eos": special_tokens["</s>"]}
 
 
 class Scripted:
@@ -74,7 +74,7 @@ class Scripted:
         self.prompts.append(list(ids))
         self.sampling.append(dict(sampling or {}))
         text = self.scripts[min(len(self.prompts), len(self.scripts)) - 1]
-        for t in (self.tok.encode(text, parse_special=True) + [self.tok.special_tokens["<|end_of_text|>"]])[:max_new]:
+        for t in (self.tok.encode(text, parse_special=True) + [self.tok.special_tokens["</s>"]])[:max_new]:
             yield t
 
 
@@ -100,15 +100,12 @@ def answer(svc, req):
 
 
 # ---------------------------------------------------------------- the template: the port at the pinned jinja
-# (the model's own jinja was not in this worktree - the pin is authored to the published spec, tools/mistral5/
-# README.md - so the cases below are this tree's own, over the ground the plan names: tools, multi-message,
-# every effort level)
+# (the cases below are this tree's own, over the ground the plan names: the template's own marks and its
+# refusals, tools, multi-message, every effort level, the tool round matched by call id)
 PARITY = {
     "plain": ([{"role": "user", "content": "Hello"}], None, {}),
     "system": ([{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}], None, {}),
     "tools": ([{"role": "user", "content": "Weather?"}], TOOLS, {}),
-    "flat tool": ([{"role": "user", "content": "x"}],
-                  [{"name": "flat", "description": "A flat tool.", "parameters": {"type": "object"}}], {}),
     "empty params": ([{"role": "user", "content": "x"}],
                      [{"type": "function", "function": {"name": "noop"}}], {}),
     "tool round": ([{"role": "user", "content": "Weather?"},
@@ -116,14 +113,36 @@ PARITY = {
                      "tool_calls": [{"id": "c1", "function": {"name": "get_weather",
                                                               "arguments": TOOL_ROUND_ARGS}}]},
                     {"role": "tool", "tool_call_id": "c1", "content": "21C"}], TOOLS, {}),
-    "tool round named": ([{"role": "user", "content": "Weather?"},
+    "tool round by call_id": ([{"role": "user", "content": "x"},
+                               {"role": "assistant", "content": None, "tool_calls": [
+                                   {"id": "c1", "function": {"name": "get_weather",
+                                                             "arguments": {"city": "Paris"}}}]},
+                               {"role": "tool", "call_id": "c1", "content": "21C"}], TOOLS, {}),
+    "tool round no id": ([{"role": "user", "content": "x"},
                           {"role": "assistant", "content": None, "tool_calls": [
-                              {"id": "c1", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]},
+                              {"id": "c1", "function": {"name": "get_weather",
+                                                        "arguments": {"city": "Paris"}}}]},
                           {"role": "tool", "name": "get_weather", "content": "21C"}], TOOLS, {}),
-    "tool round by name": ([{"role": "user", "content": "Weather?"},
-                            {"role": "assistant", "content": "", "tool_calls": [
-                                {"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]},
-                            {"role": "tool", "name": "get_weather", "content": "21C"}], TOOLS, {}),
+    "tool round sorted": ([{"role": "user", "content": "x"},
+                           {"role": "assistant", "content": None, "tool_calls": [
+                               {"id": "c1", "function": {"name": "a", "arguments": {}}},
+                               {"id": "c2", "function": {"name": "b", "arguments": {}}}]},
+                           {"role": "tool", "tool_call_id": "c2", "content": "second"},
+                           {"role": "tool", "tool_call_id": "c1", "content": "first"}], TOOLS, {}),
+    "tool round duplicate": ([{"role": "user", "content": "x"},
+                              {"role": "assistant", "content": None, "tool_calls": [
+                                  {"id": "c1", "function": {"name": "a", "arguments": {}}}]},
+                              {"role": "tool", "tool_call_id": "c1", "content": "one"},
+                              {"role": "tool", "tool_call_id": "c1", "content": "two"}], TOOLS, {}),
+    "tool round unknown id": ([{"role": "user", "content": "x"},
+                               {"role": "assistant", "content": None, "tool_calls": [
+                                   {"id": "c1", "function": {"name": "a", "arguments": {}}}]},
+                               {"role": "tool", "tool_call_id": "c9", "content": "one"}], TOOLS, {}),
+    "calls only": ([{"role": "user", "content": "x"},
+                    {"role": "assistant", "content": None, "tool_calls": [
+                        {"id": "c1", "function": {"name": "a", "arguments": {}}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "done"},
+                    {"role": "assistant", "content": "it is done"}], TOOLS, {}),
     "multi turn": ([{"role": "user", "content": "Hi"},
                     {"role": "assistant", "content": "Hello! ", "reasoning_content": " thinking \n"},
                     {"role": "user", "content": "And now?"}], None, {}),
@@ -132,7 +151,7 @@ PARITY = {
                          {"role": "assistant", "content": "part two"}], None, {}),
     "late system": ([{"role": "user", "content": "q"}, {"role": "system", "content": "dev note"},
                      {"role": "user", "content": "x"}], None, {}),
-    "control seq": ([{"role": "user", "content": "say <|user|> and <|image|> and <|video|> and [TOOL_CALLS]"}],
+    "control seq": ([{"role": "user", "content": "say [INST] and [TOOL_CALLS] and [THINK] and [IMG]"}],
                     None, {}),
     "effort low": ([{"role": "user", "content": "Hi"}], None, {"reasoning_effort": "low"}),
     "effort high": ([{"role": "user", "content": "Hi"}], None, {"reasoning_effort": "high"}),
@@ -141,15 +160,48 @@ PARITY = {
     "developer": ([{"role": "developer", "content": "dev instructions"}, {"role": "user", "content": "Hi"}],
                   None, {}),
     "media": ([{"role": "user", "content": [{"type": "text", "text": "what?"},
-                                            {"type": "image_url", "image_url": {"url": "http://x/p.png"}},
-                                            {"type": "video_url", "video_url": {"url": "http://x/v.mp4"}}]}],
+                                             {"type": "image_url", "image_url": {"url": "http://x/p.png"}}]}],
               None, {}),
+    "media reordered": ([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://x/p.png"}},
+                                                       {"type": "text", "text": "what?"}]}],
+                        None, {}),
+    "video refused": ([{"role": "user", "content": [{"type": "text", "text": "x"},
+                                                     {"type": "video_url", "video_url": {"url": "v"}}]}],
+                      None, {}),
+    "assistant thinking chunk": ([{"role": "user", "content": "x"},
+                                  {"role": "assistant", "content": [{"type": "thinking", "thinking": "hmm"},
+                                                                     {"type": "text", "text": "hi"}]}],
+                                 None, {}),
+    "assistant thinking and reasoning": ([{"role": "user", "content": "x"},
+                                          {"role": "assistant", "content": [{"type": "thinking", "thinking": "hmm"}],
+                                           "reasoning_content": "also"}],
+                                         None, {}),
+    "empty user": ([{"role": "user", "content": ""}], None, {}),
+    "empty assistant": ([{"role": "user", "content": "x"}, {"role": "assistant", "content": ""}], None, {}),
+    "single assistant": ([{"role": "assistant", "content": "x"}], None, {}),
+    "empty messages": ([], None, {}),
     "bad effort": ([{"role": "user", "content": "Hi"}], None, {"reasoning_effort": "ultra"}),
-    "tool no name": ([{"role": "user", "content": "x"}, {"role": "tool", "content": "result"}], TOOLS, {}),
+    "tool no call": ([{"role": "user", "content": "x"}, {"role": "tool", "content": "result"}], TOOLS, {}),
     "args string": ([{"role": "user", "content": "x"},
                      {"role": "assistant", "content": "", "tool_calls": [
                          {"id": "c1", "function": {"name": "get_weather",
                                                    "arguments": "{\"city\": \"Paris\"}"}}]}], TOOLS, {}),
+    "args empty": ([{"role": "user", "content": "x"},
+                    {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": "c1", "function": {"name": "get_weather", "arguments": ""}}]}], TOOLS, {}),
+    "args unicode": ([{"role": "user", "content": "x"},
+                      {"role": "assistant", "content": "", "tool_calls": [
+                          {"id": "c1", "function": {"name": "get_weather",
+                                                    "arguments": {"city": "café ✓"}}}]}], TOOLS, {}),
+    "response_format json_object": ([{"role": "user", "content": "Hi"}], None,
+                                    {"response_format": {"type": "json_object"}}),
+    "response_format json_schema": ([{"role": "user", "content": "Hi"}], None,
+                                    {"response_format": {"type": "json_schema",
+                                                         "json_schema": {"schema": {"type": "object"}}}}),
+    "response_format bad type": ([{"role": "user", "content": "Hi"}], None,
+                                 {"response_format": {"type": "xml"}}),
+    "response_format schemaless": ([{"role": "user", "content": "Hi"}], None,
+                                   {"response_format": {"type": "json_schema"}}),
 }
 
 
@@ -161,6 +213,7 @@ class Template(unittest.TestCase):
     def test_detected(self):
         t = public()
         self.assertTrue(t.mistral5)
+        self.assertTrue(t.keeps_thinking)      # (its template keeps a past turn's reasoning)
         self.assertFalse(t.glimmer or t.inkling or t.minimax or t.deepseek or t.glm_effort or t.forced_thinking)
 
     def test_other_templates_are_not(self):
@@ -173,21 +226,22 @@ class Template(unittest.TestCase):
         # low / high / max by the template's own names; the default high; "thinking off" is low (there is no
         # "off"); medium and xhigh reach the template by the server's map; auto is the model's own default
         t = public()
-        self.assertIn("Reasoning effort: high.", t.render(ASK))          # (nothing named: the template's default)
+        self.assertIn('"reasoning_effort": "high"', t.render(ASK))     # (nothing named: the template's default)
         for word, said in ((None, "high"), ("auto", "high"), ("none", "low"), (False, "low"), ("low", "low"),
                            ("medium", "high"), ("high", "high"), ("xhigh", "max"), ("max", "max")):
             with self.subTest(word=word):
                 out = t.render(ASK, **effort_kwargs(word))
-                self.assertIn("Reasoning effort: " + said + ".", out)
+                self.assertIn('"reasoning_effort": "' + said + '"', out)
 
     def test_port_parity(self):
-        # the Python port renders what the pinned jinja renders, case for case - its refusals in its own words
+        # the Python port renders what the jinja renders, case for case - its refusals in its own words
         # (the jinja raises through raise_exception, the port through Mistral5TemplateError: same message)
         t = public()
         for name, (messages, tools, kw) in PARITY.items():
             with self.subTest(case=name):
                 try:
-                    j = t.template.render(messages=messages, tools=tools, add_generation_prompt=True, **kw)
+                    j = t.template.render(messages=messages, tools=tools, add_generation_prompt=True,
+                                          bos_token="<s>", eos_token="</s>", **kw)
                     jexc = None
                 except Exception as e:      # noqa: BLE001 - the point is the message, not the class
                     j, jexc = None, str(e)
@@ -209,16 +263,23 @@ class Template(unittest.TestCase):
 
 # ---------------------------------------------------------------- the answer: however the stream is cut
 PARSER = {
-    "reasoning+answer": ("<|think|>Let me think.<|/think|>Hi there!", "Let me think.", "Hi there!", []),
-    "reasoning+call": ("<|think|>Need weather.<|/think|>" + call_line(), "Need weather.", "",
+    "reasoning+answer": ("[THINK]Let me think.[/THINK]Hi there!", "Let me think.", "Hi there!", []),
+    "reasoning+call": ("[THINK]Need weather.[/THINK]" + call_line(), "Need weather.", "",
                        [("get_weather", {"city": "Paris"})]),
+    "call alone": (call_line(), "", "", [("get_weather", {"city": "Paris"})]),
     "two calls": (call_line("a", {}) + "\n" + call_line("get_weather", {"city": "Rome", "days": 3}), "", "",
                   [("a", {}), ("get_weather", {"city": "Rome", "days": 3})]),
+    "two calls together": (call_line("a", {}) + call_line("get_weather", {"city": "Rome"}), "", "",
+                           [("a", {}), ("get_weather", {"city": "Rome"})]),
+    "call then think then answer": (call_line() + "[THINK]more[/THINK]after", "more", "after",
+                                    [("get_weather", {"city": "Paris"})]),
     # Basalt #3201's bug: the marks written inside the arguments' JSON strings are the argument's text
     "marker in string": (call_line("get_weather", {"city": "[TOOL_CALLS] Paris [ARGS]"}), "", "",
                          [("get_weather", {"city": "[TOOL_CALLS] Paris [ARGS]"})]),
     "marker in a nested string": (call_line("get_weather", {"opts": {"q": "[ARGS][TOOL_CALLS]"}}), "", "",
                                   [("get_weather", {"opts": {"q": "[ARGS][TOOL_CALLS]"}})]),
+    "think mark in string": (call_line("get_weather", {"city": "[THINK]x[/THINK]"}), "", "",
+                             [("get_weather", {"city": "[THINK]x[/THINK]"})]),
     # a string value's quotes, newlines and marks escape as they stream, so the call's arguments are the value
     "escaped string": (call_line("get_weather", {"city": 'line1\nline2 "quoted" <not|a|mark>'}), "", "",
                        [("get_weather", {"city": 'line1\nline2 "quoted" <not|a|mark>'})]),
@@ -226,11 +287,13 @@ PARSER = {
     "json values": (call_line("get_weather", {"days": 3, "flag": True, "none": None, "opts": {"a": [1, 2]}}),
                     "", "", [("get_weather", {"days": 3, "flag": True, "none": None, "opts": {"a": [1, 2]}})]),
     # a think block after an answer part reopens the reasoning in the same answer
-    "think reopen": ("<|think|>one<|/think|>answer<|think|>two<|/think|>done", "onetwo", "answerdone", []),
+    "think reopen": ("[THINK]one[/THINK]answer[THINK]two[/THINK]done", "onetwo", "answerdone", []),
     # off shape: the text that is not a call goes out as the answer's, and the stream resyncs
     "off shape": ("[TOOL_CALLS]not a call at all\nreal answer", "",
                   "[TOOL_CALLS]not a call at all\nreal answer", []),
-    "prose": ("<|think|>thinking<|/think|>Just words.", "thinking", "Just words.", []),
+    "off shape mid-stream": ("[TOOL_CALLS]weather[THINK]plan[/THINK]answer", "plan",
+                             "[TOOL_CALLS]weatheranswer", []),
+    "prose": ("[THINK]thinking[/THINK]Just words.", "thinking", "Just words.", []),
 }
 
 
@@ -268,7 +331,7 @@ class Parser(unittest.TestCase):
     def test_a_call_cut_off_by_max_tokens(self):
         # (the answer cut inside a streamed call: the pieces a client has are the call's, closed by OutputParser's
         # finish the way it ends any model's - the final event carries no parsed arguments: OutputParser's own way)
-        text = "<|think|>x<|/think|>[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Pa"
+        text = "[THINK]x[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Pa"
         for step in (1, 5, 1000):
             with self.subTest(step=step):
                 p = OutputParser(thinking=True, tools=[t["function"] for t in TOOLS], stream_tools=True,
@@ -282,9 +345,9 @@ class Parser(unittest.TestCase):
                 self.assertEqual([e.call.name for e in events if e.kind == "tool_call"], ["get_weather"])
 
     def test_reasoning_never_reaches_the_answer(self):
-        # (the plan's rule: <|think|> ... <|/think|> is the reasoning whatever the cut; a think block between
+        # (the plan's rule: [THINK] ... [/THINK] is the reasoning whatever the cut; a think block between
         # answer parts is still the reasoning, and the answer is the text outside the blocks alone)
-        text = "<|think|>secret plan<|/think|>working<|think|>more planning<|/think|>done"
+        text = "[THINK]secret plan[/THINK]working[THINK]more planning[/THINK]done"
         for step in (1, 3, 7, 1000):
             with self.subTest(step=step):
                 reasoning, content, _ = self.feed(text, step)
@@ -297,34 +360,39 @@ class Parser(unittest.TestCase):
 class Serving(unittest.TestCase):
     def test_stop(self):
         svc, _, tok = service("x")
-        eos = tok.special_tokens["<|end_of_text|>"]
+        eos = tok.special_tokens["</s>"]
         self.assertIn(eos, svc.stop_ids)
         self.assertEqual(svc.eos_ids, {eos})
+        self.assertNotIn(tok.special_tokens["[/INST]"], svc.stop_ids)   # ([/INST] closes the prompt's turn only)
+
+    def test_think_end(self):
+        svc, _, tok = service("x")
+        self.assertEqual(svc.think_end_id, tok.special_tokens["[/THINK]"])
 
     def test_thinking_and_answer(self):
-        svc, eng, tok = service("<|think|>Thinking.<|/think|>Hello.")
+        svc, eng, tok = service("[THINK]Thinking.[/THINK]Hello.")
         got = answer(svc, {"messages": ASK})
         self.assertEqual((got["reasoning"], got["content"], got["calls"]), ("Thinking.", "Hello.", []))
-        self.assertTrue(tok.decode(eng.prompts[0]).endswith("<|assistant|>\n"))
+        self.assertTrue(tok.decode(eng.prompts[0]).endswith("[/INST]"))
 
     def test_effort(self):
-        svc, eng, tok = service("<|think|>ok<|/think|>Hi.")
+        svc, eng, tok = service("[THINK]ok[/THINK]Hi.")
         answer(svc, {"messages": ASK})                                    # (nothing named: the default high)
         for word in ("low", "medium", "high", "xhigh", "max"):
             answer(svc, {"messages": ASK, "reasoning_effort": word})
         answer(svc, {"messages": ASK, "chat_template_kwargs": {"enable_thinking": False}})   # (thinking off: low)
         said = [tok.decode(p) for p in eng.prompts]
         for text, level in zip(said, ("high", "low", "high", "high", "max", "max", "low")):
-            self.assertIn("Reasoning effort: " + level + ".", text)
+            self.assertIn('"reasoning_effort": "' + level + '"', text)
 
     def test_default_effort(self):
-        svc, eng, _ = service("<|think|>ok<|/think|>Hi.")
+        svc, eng, _ = service("[THINK]ok[/THINK]Hi.")
         svc.default_effort = "high"                    # (the run config's level: maya_quants' mistral5 row)
         answer(svc, {"messages": ASK})
-        self.assertIn("Reasoning effort: high.", eng.tok.decode(eng.prompts[0]))
+        self.assertIn('"reasoning_effort": "high"', eng.tok.decode(eng.prompts[0]))
 
     def test_tool_call(self):
-        svc, _, _ = service("<|think|>Look it up.<|/think|>" + call_line())
+        svc, _, _ = service("[THINK]Look it up.[/THINK]" + call_line())
         got = answer(svc, {"messages": ASK, "tools": TOOLS})
         self.assertEqual(got["calls"], [("get_weather", {"city": "Paris"})])
         self.assertEqual(got["reasoning"], "Look it up.")
@@ -337,7 +405,7 @@ class Serving(unittest.TestCase):
         self.assertEqual(got["calls"], [("get_weather", {"city": "[TOOL_CALLS] Paris [ARGS]"})])
 
     def test_required_call_named(self):
-        # (the prefill opens the call line in the prompt; the model writes the JSON object)
+        # (the prefill opens the call in the prompt; the model writes the JSON object)
         svc, eng, tok = service(json.dumps({"city": "Rome"}))
         got = answer(svc, {"messages": ASK, "tools": TOOLS,
                            "tool_choice": {"type": "function", "function": {"name": "get_weather"}}})
@@ -361,14 +429,23 @@ class Serving(unittest.TestCase):
 
     def test_tool_choice_none(self):
         # (none leaves the prompt tool-free - the model cannot call, and nothing is forced)
-        svc, eng, tok = service("<|think|>none<|/think|>I cannot call tools.")
+        svc, eng, tok = service("[THINK]none[/THINK]I cannot call tools.")
         got = answer(svc, {"messages": ASK, "tools": TOOLS, "tool_choice": "none"})
         self.assertEqual(got["content"], "I cannot call tools.")
         self.assertEqual(got["calls"], [])
         self.assertNotIn("get_weather", tok.decode(eng.prompts[0]))
 
+    def test_response_format(self):
+        # (a client's response_format reaches the template as its own [MODEL_SETTINGS], not a note in the prompt:
+        # json_object with a schema goes in the template's json_schema form)
+        svc, eng, tok = service("[THINK]ok[/THINK]{\"a\": 1}")
+        answer(svc, {"messages": ASK, "response_format": {"type": "json_object", "schema": {"type": "object"}}})
+        text = tok.decode(eng.prompts[0])
+        self.assertIn('"json_schema": {"type": "object"}', text)
+        self.assertIn('"reasoning_effort": "high"', text)
+
     def test_tool_round_trip(self):
-        # (the adapters keep a call's id and a result's name: the template names the result by them)
+        # (the adapter keeps a call's id and a result's id: the template matches the result to the call by it)
         call = {"id": "c1", "type": "function", "function": {"name": "get_weather",
                                                              "arguments": '{"city": "Paris"}'}}
         req = {"messages": ASK + [{"role": "assistant", "content": None, "tool_calls": [call]},
@@ -378,7 +455,20 @@ class Serving(unittest.TestCase):
         self.assertEqual(msgs[1]["tool_calls"][0]["id"], "c1")
         self.assertEqual(msgs[2]["tool_call_id"], "c1")
         prompt = public().render(msgs, tools=tools, **kw)
-        self.assertIn("<|tool|>\nget_weather\n21C", prompt)
+        self.assertIn("[TOOL_CALLS]get_weather[ARGS]", prompt)
+        self.assertIn("[TOOL_RESULTS]21C[/TOOL_RESULTS]", prompt)
+
+    def test_tool_round_trip_call_id(self):
+        # (a client that spells the result's id call_id - Anthropic's name for it - reaches the template too)
+        req = {"messages": ASK + [{"role": "assistant", "content": None, "tool_calls": [
+                                      {"id": "c1", "type": "function",
+                                       "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
+                                  {"role": "tool", "call_id": "c1", "content": "21C"}],
+               "tools": TOOLS}
+        msgs, tools, kw = openai_to_messages(req, mistral5=True)
+        self.assertEqual(msgs[2]["tool_call_id"], "c1")
+        prompt = public().render(msgs, tools=tools, **kw)
+        self.assertIn("[TOOL_RESULTS]21C[/TOOL_RESULTS]", prompt)
 
     def test_anthropic_round_trip(self):
         req = {"max_tokens": 100, "tools": [{"name": "get_weather", "description": "Weather.",
@@ -392,7 +482,7 @@ class Serving(unittest.TestCase):
         self.assertEqual(msgs[1]["tool_calls"][0]["id"], "toolu_1")
         self.assertEqual(msgs[2]["tool_call_id"], "toolu_1")
         prompt = public().render(msgs, tools=tools, **kw)
-        self.assertIn("<|tool|>\nget_weather\n21C", prompt)
+        self.assertIn("[TOOL_RESULTS]21C[/TOOL_RESULTS]", prompt)
 
 
 class ServingHttp(unittest.TestCase):
@@ -425,16 +515,18 @@ class Family(unittest.TestCase):
     def test_the_pins(self):
         self.assertEqual((ROOT / family.TEMPLATE).resolve(), PUBLIC)
         self.assertEqual(hashlib.sha256(PUBLIC.read_bytes().replace(b"\r\n", b"\n")).hexdigest(), PUBLIC_SHA256)
-        # (the fixture's ids - tools/test_mistral5_tokenizer.py's vocabulary; the release's GGUF replaces them)
+        # (the fixture's ids - tools/test_mistral5_tokenizer.py's vocabulary, MARKS in its order; the release's
+        # GGUF replaces them - its own vocabulary names [THINK] / [/THINK] tokens 34 / 35)
         self.assertEqual(family.SPECIALS["bos"], 265)
         self.assertEqual(family.SPECIALS["eos"], 266)
-        self.assertEqual(family.SPECIALS["user"], 268)
-        self.assertEqual(family.SPECIALS["think"], 271)
         self.assertEqual(family.SPECIALS["tool_calls"], 273)
-        self.assertEqual(family.SPECIALS["args"], 274)
+        self.assertEqual(family.SPECIALS["image"], 274)
+        self.assertEqual(family.SPECIALS["args"], 275)
+        self.assertEqual(family.SPECIALS["think"], 276)
+        self.assertEqual(family.SPECIALS["think_end"], 277)
 
     def test_the_numbers(self):
-        self.assertEqual(family.stops(), ("<|end_of_text|>",))
+        self.assertEqual(family.stops(), ("</s>",))
         self.assertEqual(family.sampling(), {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005})
         self.assertEqual(family.effort_for(None), "low")         # ("thinking off" is low; there is no "off")
         self.assertEqual(family.effort_for("low"), "low")
