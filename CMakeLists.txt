@@ -3403,8 +3403,9 @@ endif()
 # on its kernels.  Nor do the model families' libraries below, nor the test programs.  A global CMAKE_CUDA_FLAGS
 # append - what beta.2's add_subdirectory of engines/qfn turned into a leak - reached every CUDA target of this
 # build and every sub-build; docs/design/arch14/arch14-kernel-libs.md heads the per-target property for this.
-# The option carries the flag string the append used to carry, so a Maya target's compile line on a Pascal build
-# is byte the same as before (the genex keeps it off the HIP pass and off every C++ file).
+# The option carries the flag string the append used to carry, so a Maya target compiles on a Pascal build with
+# the same flags as before (after the gencode flags now, not before them - the same code); the genex keeps it off
+# the HIP pass and off every C++ file.
 if(_maya_pascal_dlcm)
   foreach(_t maya_core maya_kernels maya_engine maya_prefill maya maya-ds4 maya-mm3 maya-hy4
              ik2_kernels saguaro-ik2 saguaro-ling maya_mmq)
