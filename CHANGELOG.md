@@ -21,6 +21,34 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.14 (unreleased)
 
+- **Mac: reply tokens are at the right positions again with `--vision` and several chats at once (wrong since
+  1.3.4).** A batch window's rows never wrote their positions into the M-RoPE table - only the slot's drafter
+  did, one cell short - so the window's last row (every row with drafting off) turned its query, key and indexer
+  query by position 0, and the window's raw indexer keys written straight into the 4-cell tail let rejected
+  drafts replace kept cells' keys, so the block's pooled key came out wrong. Each row now carries its own
+  positions - the per-slot positions CUDA's batch windows use - and the keys wait beside the tail until the
+  verdict's commit moves the kept ones.
+- **Mac: the drafter's answers no longer change from one fresh start to the next.** On the NextN path the
+  drafter's prompt preparation (qsa_prep) could run beside the K and V GEMVs and write the drafter's K/V cells
+  from half-prepared values, so the drafts and their probabilities varied between starts and the greedy answer
+  varied with them; qsa_prep now sits behind a barrier. The main model's windows were bit-identical throughout.
+- **Mac: conversations saved before the position fix are not continued.** Their K/V holds wrong rotations, so a
+  save an earlier build made is retired: left on disk, never offered, never counted toward the session folder's
+  cap, and not deleted (the folder is safe to clear by hand - its newer saves go too). CUDA and HIP saves are
+  untouched: their identity is unchanged, and a test pins the fingerprint.
+- **The drafter no longer crashes a long request on the Windows P40 (issue #31).** On a card that cannot use a
+  registered page's host address the K/V host copies run in prefix mode: a grow re-registers the array's prefix
+  and the device alias moves. The drafter's prompt pass kept replaying graphs captured through the old alias -
+  "an illegal memory access was encountered" on the last chunk of a long prompt (seen at 28,672 of 35,030
+  tokens). The pass now re-captures after a remap, and a pass the host copy cannot back is skipped rather than
+  failing the request (the target answers as before, with fewer drafts there). The drafter's prompt records also
+  carry the YaRN level past 262K (draft acceptance only - the target's output was never affected), and a new
+  `SAGUARO_KV_HOST_PREFIX=1` forces prefix mode on any card (the Linux repro of the P40's path).
+- **The two batch switches together no longer give wrong text (issue #32).** With `SAGUARO_BATCH_SELF_COMMIT=1`
+  and `SAGUARO_BATCH_GDN_GROUPS=1`, a verify window that keeps its own rows ran the grouped GDN recurrence
+  without writing its rows' recurrent state, so those slots' later windows read the pre-window state and the
+  answer went wrong. The grouped call now takes the same keep counts the per-slot call passes; each switch alone
+  is unchanged, and the parity harness gains a keep-window case (its run is on a card).
 - **The Windows build compiles again (issue #31).** Two internal names - `far` and `small` - are macros in the
   Windows SDK's own headers, and the Windows CUDA build stopped with six errors where the engine used them as
   identifiers. Every such name in the code the Windows build compiles is renamed (Inkling's `pascal` kernels'
