@@ -149,6 +149,7 @@ void NcExperts::put(int li, int e, int s) {
     P.owner[(size_t) s] = {li, e};
     slot_of_[(size_t) li][(size_t) e] = s;
     dirty_[(size_t) li] = 1;
+    ++st_.uploads;
 }
 
 void NcExperts::evict(int li, int e) {
@@ -521,8 +522,7 @@ void NcExperts::ep_off(int dev) {
         if (li < far_.size()) far_[li].assign(far_[li].size(), 0);
         dirty_[li] = 1;
     }
-    for (auto& P : pools_)
-        if (in(P->dev)) fill_free(*P);
+    // no uploads here (a conversation's allocation is waiting): the lane serves the misses, quiet()'s refill fills
 }
 
 bool NcExperts::ep_on(int dev) {

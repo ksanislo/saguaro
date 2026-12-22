@@ -485,13 +485,18 @@ int main() {
                   (long long) X.cacheable(0), (long long) X.resident(0), (long long) X.cacheable(1),
                   (long long) X.resident(1));
             CHECK(same(script(m, tok, "EP"), ref), "EP: the single-card logits");
+            const uint64_t up0 = X.stats().uploads;
             const uint64_t gave = m.give_way(1, X.slot_bytes(1));
             CHECK(gave > 0, "card 1 gave a chunk");
+            CHECK(X.stats().uploads == up0, "the give-way copies no expert (%llu uploads inside it)",
+                  (unsigned long long) (X.stats().uploads - up0));
             CHECK(n_ep() == 0, "a give-way on a card of the pair turns EP off (%d EP layers left)", n_ep());
             for (size_t li = 0; li < X.n_layers(); ++li)
                 for (size_t e = 0; e < X.layer((int) li).n; ++e)
                     CHECK(X.dev_of((int) li, (int) e) == X.layer((int) li).dev, "layer %zu expert %zu back to its owner", li, e);
             CHECK(same(script(m, tok, "EP given way"), ref), "after the give-way: the single-card logits");
+            CHECK(m.refill_experts() > 0 && X.stats().uploads > up0, "quiet()'s refill fills the owners' slots");
+            CHECK(same(script(m, tok, "EP given way, refilled"), ref), "after the refill: the single-card logits");
             const uint64_t took = m.take_back(1, gave + (64ull << 20));
             for (int i = 0; i < 64 && m.refill_experts() > 0; ++i) {}
             CHECK(took > 0 && n_ep() > 0 && all_in(), "take_back: EP on again, every expert resident (%d EP layers)", n_ep());
