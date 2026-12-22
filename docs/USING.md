@@ -54,6 +54,35 @@ Back to the [README](../README.md).
   drafter; DeepSeek's kept conversations, expert loading and Engram read-ahead; MiniMax's thinking levels:
   [MODELS.md](MODELS.md).
 
+## Holding your GPUs for other work
+
+To keep Saguaro off your cards for a while (a game, a benchmark, another program's test), hold them:
+
+    ./saguaro.sh --hold-cards "benchmarking ComfyUI" --for 2h          # or --until 19:30; --cards 0,1 for some only
+    ./saguaro.sh --hold-status
+    ./saguaro.sh --release-cards
+
+While the hold lasts, every Saguaro start on the machine that would use a held card refuses at once, before it
+touches a GPU: one line on stderr (`cards held for testing by <who> until <HH:MM>: <reason>`), exit code 75. That
+counts for starts a model switcher makes too - behind llama-swap the load fails in a second with that line instead
+of filling the cards. A server already running keeps running (stop or unload it first); one that unloaded itself
+after its idle time does not load again for a request while the cards are held (the request gets a 503 that names
+the hold). The hold ends at its time (`--for`, default 2 h; `--until`), with `--release-cards`, or - when a tool
+took it for its own run - when that process ends, a killed one too. An ended, expired or unreadable hold is
+ignored and the start says so in its log.
+
+`--who NAME` says who holds them (default: user@host). The last line `--hold-cards` prints,
+`SAGUARO_HOLD_TOKEN=...`, is for a script: Saguaro starts run with that variable set pass its own hold. Saguaro's
+own test tools (the release gate, `--bench`, the card tests) take the hold themselves and give it back when they
+end.
+
+Where the hold is kept: Linux `/run/saguaro/cards.hold` (a folder root makes once - a line
+`d /run/saguaro 1777 root root -` in `/etc/tmpfiles.d/saguaro.conf`; without it `/tmp/saguaro/cards.hold`, which
+every start also reads), macOS `/tmp/saguaro/cards.hold`, Windows `%ProgramData%\Saguaro\cards.hold`.
+`SAGUARO_HOLD_FILE` names another file (every start and every holder must then see the same value). When production
+does start, its log names who asked for it: the first request since the load, with its model, address and
+`User-Agent` / `X-Title`.
+
 ## The HTTP API: every route
 
 One server (serve/server.py) answers on one port - 8080 by default, `--port` for another. With an `api_key`

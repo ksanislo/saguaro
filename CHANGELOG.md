@@ -79,6 +79,14 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   Q5_K / Q6_K register kernels, PR #25) defaults to off now: those kernels carry the old grouped kernel's values -
   faster on a P40, but not token-identical - and `p40_expert = true` restores them; with the setting off,
   `sm61_grp_kernel` takes those calls with `row_dot`'s bits.
+- **Holding your GPUs for other work.** `./saguaro.sh --hold-cards "<reason>" [--cards 0,1] [--for 2h | --until
+  HH:MM] [--who NAME]` (`--hold-status`, `--release-cards`) keeps Saguaro off the cards: while the hold lasts every
+  start that would use a held card refuses before it touches a GPU - one line on stderr, exit 75 - so behind
+  llama-swap a load fails at once instead of filling cards another job is using, and a server that unloaded at
+  idle does not load again (a 503 naming the hold). The release gate, `--bench`, the bench-hold-unloaded path (its
+  re-unload watcher is gone) and the card tests take the hold for their run and give it back at the end; a run that
+  dies ends its hold with it. Production's start logs who asked for it (model, address, User-Agent / X-Title).
+  [docs/USING.md](docs/USING.md#holding-your-gpus-for-other-work).
 
 **Upgrading from 1.3.x** - the full list, with every old name and its new one, is
 [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md):

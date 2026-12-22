@@ -89,6 +89,7 @@ from serve.families import glimmer, qwen, qwen4  # noqa: E402  (serve/families/:
 from serve.httpserver import BadBody, Server, _backlog  # noqa: E402  (P11 server split F: Server, BadBody and _backlog moved to serve/httpserver.py - ARCH-16's "serve/http.py" line, renamed off http.py so it stops shadowing the stdlib http package when the server runs as a script)
 from serve import queues as srv_queue  # noqa: E402  (P11 server split part D: serve/queues.py - rank order, heartbeats; the plan's serve/queue.py name would shadow the stdlib queue for the file's script runs)
 import build_stamp  # noqa: E402  tools/build_stamp.py: the engine build stamp /health shows (PLAN-build-stamp-1310)
+import card_hold  # noqa: E402  tools/card_hold.py: a test's card hold refuses this server's engine starts (PLAN card-hold)
 import settings_schema  # noqa: E402  tools/settings_schema.py: the settings schema and its validator (P2a; CFG-1)
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
@@ -4671,6 +4672,9 @@ class Service:
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
+        self.card_hold_cfg = None                        # (PLAN card-hold: the config whose GPUs a hold is checked
+                                                         #  against before a start again - main() sets it; None: no check)
+        self.asker_pending = None                        # (the load's "who asked" line waits for the first request)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self._start_failure = None                       # (F2: (monotonic, why) of the last failed start: the
                                                          #  back-off and the 503's reason read it, ensure_engine)
@@ -5059,12 +5063,21 @@ class Service:
             if fail is not None and time.monotonic() - fail[0] < START_RETRY_S:
                 left = START_RETRY_S - (time.monotonic() - fail[0])
                 raise EngineDied(f"the engine did not start ({fail[1]}); trying again in about {left:.0f} s")
+            # PLAN card-hold: a test holds the cards (./saguaro.sh --hold-cards, a test tool's own hold) - no start,
+            # a 503 with the holder's words at once (the hold's end is the test's; a request waiting on it would
+            # only sit there)
+            if self.card_hold_cfg is not None:
+                why = card_hold_check(self.card_hold_cfg)
+                if why:
+                    print(f"[saguaro] the model is not loaded again {asked_by()}: {why}", flush=True)
+                    raise EngineDied(f"the model is not loaded: {why}")
             # MEM-9 (the unloaded clause) / D-038: the card's free memory against the load's plan need.  Not enough
             # because a foreign process holds it: no load is attempted (the game wins) - CardInUse, and the request
             # waits (heartbeats, the reason) until the memory frees and the load starts by itself.
             self._check_card_room()
             if self.unloaded:
-                print("[saguaro] loading the model again after an idle unload (a minute or so) ...", flush=True)
+                print(f"[saguaro] loading the model again after an idle unload {asked_by()} (a minute or so) ...",
+                      flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
                 words = f"exit code {code}" if code is not None else "exit code not reported yet: it is still ending"
@@ -9479,6 +9492,8 @@ def make_handler(svc: Service):
                     if self._mapi_gate(manage=True):
                         self._mapi_delete(req)
                 elif path in ("/api/chat", "/api/generate"):
+                    note_asker(svc, self.headers, self.client_address[0] if self.client_address else None,
+                               req.get("model"))
                     self._mapi_chat(path.rsplit("/", 1)[1], req)
             except RecursionError:                 # (R7: deeply nested JSON, as in do_POST; this path also runs
                 if self.answer_started:            #  under do_DELETE, outside that handler's try)
@@ -10383,6 +10398,9 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("the request body must be a JSON object")
+                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+                    note_asker(svc, self.headers, self.client_address[0] if self.client_address else None,
+                               req.get("model"))
                 if path == "/api/tokens":                    # the context meter: a prompt's size, nothing run
                     self._json(200, svc.count_tokens(req))
                     return
@@ -12627,6 +12645,50 @@ def _qfn_engine_class():
     return QfnEngine
 
 
+def card_hold_check(cfg: dict) -> str | None:
+    """The card hold's question for a start of this config (tools/card_hold.py): the refusal line when a live hold
+    covers its GPUs and this process is not the holder's own (SAGUARO_HOLD_TOKEN), else None; an ignored hold
+    (expired, its process gone, unreadable) is said in one line."""
+    why, notes = card_hold.check_start(card_hold.cards_of_config(cfg))
+    for n in notes:
+        print(f"[saguaro] ({n})", flush=True)
+    return why
+
+
+_ASKER = threading.local()   # (PLAN card-hold item 4: the request this handler thread serves, in words)
+
+
+def note_asker(svc, headers, client: str | None, model) -> None:
+    """A model request arrived: remember who sent it for this thread (a start again after an idle unload names it),
+    and the first one after the load gets the load's "who asked" line (under llama-swap the request that started
+    this server - llama-swap holds it until the load is done, then passes it through)."""
+    _ASKER.words = f"for model {model!r} " + card_hold.asker_words(headers, client) if model else \
+        card_hold.asker_words(headers, client)
+    pending, svc.asker_pending = getattr(svc, "asker_pending", None), None
+    if pending:
+        print(f"[saguaro] {pending}: {_ASKER.words}", flush=True)
+
+
+def asked_by() -> str:
+    """"(asked by a request for model 'x' from 10.0.0.5 (User-Agent ...))" - the current thread's request, or ""."""
+    words = getattr(_ASKER, "words", "")
+    return f"(asked by a request {words})" if words else ""
+
+
+def card_hold_refused(cfg: dict, why: str) -> int:
+    """A start the card hold refuses: the line on stderr (a supervisor's log - llama-swap reports the load failed at
+    once) and in the run's log, exit EXIT_HELD; nothing touched a GPU and no engine started."""
+    line = f"[saguaro] does not start: {why}"
+    print(line, file=sys.stderr, flush=True)
+    if cfg.get("log"):
+        try:
+            with open(cfg["log"], "a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
+        except OSError:
+            pass
+    return card_hold.EXIT_HELD
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock"], default=None,
@@ -12691,6 +12753,10 @@ def main() -> int:
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")
+    if kind != "mock":                                  # the card hold (PLAN card-hold): before ANY GPU work
+        why = card_hold_check(cfg)
+        if why:
+            return card_hold_refused(cfg, why)
     apply_server_env(cfg)
     if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [saguaro] line, in the log too)
         sys.stdout = StampedStdout(sys.stdout)
@@ -12938,6 +13004,9 @@ def main() -> int:
     if maya_quants.family_of(cfg) == "ik2":             # (saguaro-ik2 closes no thinking at a budget)
         svc.think_budget = 0
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
+    if kind != "mock":
+        svc.card_hold_cfg = cfg                         # (PLAN card-hold: a start again checks the hold too)
+        svc.asker_pending = "the first request since the load"   # (the load's "who asked" line: on its first request)
     if svc.think_budget:
         print(f"[saguaro] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
     elif svc.think_end_id is not None:

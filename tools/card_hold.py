@@ -1,0 +1,516 @@
+"""tools/card_hold.py - a real card hold (PLAN card-hold, Ken 12-21): while a test has the GPUs, the production start
+path refuses to start, instead of loading into the test's cards.
+
+The hold is one small JSON file (HOLD_NAME in the platform's runtime folder, hold_paths()):
+
+    {"who": "release-gate", "reason": "the 1.4.0-rc1 gate", "cards": "all" | [0, 1],
+     "set_at": "2026-12-21T18:30:00-08:00", "until": "2026-12-21T20:45:00-08:00",
+     "token": "...", "pid": 12345, "host": "mangonel"}
+
+  * The production start (saguaro.sh --config ... -> saguaro.py's start, and serve/server.py's main and its
+    reload after an idle unload) calls check_start(cards) BEFORE any GPU / CUDA / HIP / Metal work and before the
+    engine binary starts: a live hold covering its cards -> the start ends at once with refusal_words() on stderr
+    and EXIT_HELD.  Under llama-swap that is a load that fails within a second ("upstream command exited
+    prematurely"), nothing touches VRAM.
+  * A hold is live while now < until AND, when it names a pid, that process still runs: a test that crashed (even
+    SIGKILL) gives the cards back at once, and an expiry caps every hold - a stuck test never strands production.
+    An expired / dead-pid / unreadable hold is ignored, and the start says so in one line.
+  * The holder's own starts pass: a process whose environment carries TOKEN_ENV = the hold's token (the test
+    tools put it into their children's environment) is the test, not production.
+  * cards: "all", or the GPU numbers (nvidia-smi's) the test uses; a start whose cards are not known (a config
+    naming no "gpu") counts as using all of them.
+
+The CLI is ./saguaro.sh --hold-cards / --release-cards / --hold-status (saguaro.py); the test tools take a hold
+with ProcessHold (release on exit, Ctrl+C and SIGTERM included).  Plain files, no GPU, no network.
+"""
+from __future__ import annotations
+
+import atexit
+import datetime as dt
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+HOLD_NAME = "cards.hold"
+FILE_ENV = "SAGUARO_HOLD_FILE"     # one path instead of the platform's folders (tests; an unusual box)
+TOKEN_ENV = "SAGUARO_HOLD_TOKEN"   # the holder's own processes: their starts pass the hold
+EXIT_HELD = 75                     # EX_TEMPFAIL: "try again later" - a supervisor reports it as a failed start
+MARGIN_S = 15 * 60                 # the tools' default expiry: their own timeout + this
+DEFAULT_FOR_S = 2 * 3600           # the CLI's expiry when neither --until nor --for is given
+
+
+class HeldError(RuntimeError):
+    """A hold could not be taken: another live hold has the cards (its words are the message)."""
+
+
+# ------------------------------------------------------------------------------------------- where the file is
+def hold_paths(env=None) -> list[Path]:
+    """Every place a hold can be, in the order a writer tries them.  SAGUARO_HOLD_FILE: that one only.  Linux:
+    /run/saguaro/cards.hold (tmpfs, gone at reboot; the folder needs root once - docs/RUNBOOK.md's tmpfiles line),
+    then /tmp/saguaro/cards.hold where /run/saguaro cannot be made.  macOS: /tmp/saguaro (the shared /private/tmp,
+    not the per-user $TMPDIR).  Windows: %ProgramData%\\Saguaro\\cards.hold (every account's)."""
+    env = os.environ if env is None else env
+    if env.get("SAGUARO_HOLD_FILE"):                              # (FILE_ENV)
+        return [Path(env.get("SAGUARO_HOLD_FILE"))]
+    if os.name == "nt":
+        base = Path(env.get("ProgramData") or env.get("ALLUSERSPROFILE") or r"C:\ProgramData")
+        return [base / "Saguaro" / HOLD_NAME]
+    if sys.platform == "darwin":
+        return [Path("/tmp/saguaro") / HOLD_NAME]
+    return [Path("/run/saguaro") / HOLD_NAME, Path("/tmp/saguaro") / HOLD_NAME]
+
+
+# ------------------------------------------------------------------------------------------- time words
+def _now() -> dt.datetime:
+    return dt.datetime.now().astimezone()
+
+
+def _iso(t: dt.datetime) -> str:
+    return t.astimezone().isoformat(timespec="seconds")
+
+
+def _parse_time(s) -> dt.datetime | None:
+    try:
+        t = dt.datetime.fromisoformat(str(s))
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else t.astimezone()
+
+
+def clock_words(t: dt.datetime) -> str:
+    """"19:30 PST" - the local clock and its zone (a bare time is ambiguous across the hosts' zones)."""
+    t = t.astimezone()
+    return f"{t:%H:%M} {t.tzname() or ''}".strip()
+
+
+def parse_for(s: str) -> float:
+    """"2h", "90m", "45s", "1h30m", "3600" -> seconds; ValueError with the accepted forms."""
+    text = str(s).strip().lower()
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        return float(text)
+    m = re.fullmatch(r"(?:(\d+(?:\.\d+)?)h)?\s*(?:(\d+(?:\.\d+)?)m(?:in)?)?\s*(?:(\d+(?:\.\d+)?)s)?", text)
+    if not text or not m or not any(m.groups()):
+        raise ValueError(f"--for {s!r}: a length like 2h, 90m, 1h30m or 3600 (seconds)")
+    h, mi, se = (float(x) if x else 0.0 for x in m.groups())
+    return h * 3600 + mi * 60 + se
+
+
+def parse_until(s: str, now: dt.datetime | None = None) -> dt.datetime:
+    """"HH:MM" -> the next time the local clock shows it (today, else tomorrow); a full ISO time as written."""
+    now = now or _now()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(s).strip())
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2))
+        if h > 23 or mi > 59:
+            raise ValueError(f"--until {s!r}: an HH:MM time of day (00:00 - 23:59)")
+        t = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+        return t if t > now else t + dt.timedelta(days=1)
+    t = _parse_time(s)
+    if t is None:
+        raise ValueError(f"--until {s!r}: HH:MM (local time) or an ISO time like 2026-12-21T19:30-08:00")
+    return t
+
+
+# ------------------------------------------------------------------------------------------- the cards
+def parse_cards(s) -> str | list[int]:
+    """"all" / None -> "all"; "0,1" or [0, 1] -> [0, 1]; ValueError on anything else."""
+    if s is None or (isinstance(s, str) and s.strip().lower() in ("", "all")):
+        return "all"
+    items = s if isinstance(s, (list, tuple)) else str(s).split(",")
+    try:
+        out = sorted({int(str(x).strip()) for x in items if str(x).strip() != ""})
+    except ValueError:
+        raise ValueError(f"--cards {s!r}: GPU numbers as nvidia-smi shows them, e.g. 0,1 - or all") from None
+    if not out or any(c < 0 for c in out):
+        raise ValueError(f"--cards {s!r}: GPU numbers as nvidia-smi shows them, e.g. 0,1 - or all")
+    return out
+
+
+def cards_of_config(cfg: dict) -> list[int] | None:
+    """The GPUs a run config starts on (its "gpu": 2, [0, 2] or "0,2"); None when it names none - such a start
+    counts as using every card."""
+    g = (cfg or {}).get("gpu")
+    if g is None or g == "" or isinstance(g, bool):
+        return None
+    try:
+        return parse_cards(g if isinstance(g, (list, tuple)) else str(g))
+    except ValueError:
+        return None
+
+
+def covers(hold: dict, cards) -> bool:
+    """Does the hold cover a start on `cards` (None: unknown = all)?"""
+    held = hold.get("cards", "all")
+    if held == "all" or cards is None or cards == "all":
+        return True
+    try:
+        return bool(set(int(c) for c in held) & set(int(c) for c in cards))
+    except (TypeError, ValueError):
+        return True                       # (a hold whose card list cannot be read holds them all)
+
+
+def covers_all(held, cards) -> bool:
+    """Does a hold on `held` cover EVERY card in `cards` (not just one of them)?"""
+    if held == "all":
+        return True
+    if cards in (None, "all"):
+        return False
+    return set(int(c) for c in cards) <= set(int(c) for c in held)
+
+
+def cards_words(cards) -> str:
+    return "all GPUs" if cards in (None, "all") else ("GPU " if len(cards) == 1 else "GPUs ") + ",".join(map(str, cards))
+
+
+# ------------------------------------------------------------------------------------------- the process check
+def pid_alive(pid) -> bool:
+    """Does process `pid` still run on this machine?  (Windows: OpenProcess - os.kill(pid, 0) would END it there.)"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.windll.kernel32                              # type: ignore[attr-defined]
+        h = k32.OpenProcess(0x1000, False, pid)                   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+        k32.CloseHandle(h)
+        return bool(ok) and code.value == 259                     # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True                                               # (another user's process: it runs)
+    except OSError:
+        return False
+    return True
+
+
+# ------------------------------------------------------------------------------------------- reading
+def read_one(path: Path, now: dt.datetime | None = None) -> tuple[dict | None, str | None]:
+    """One hold file -> (the live hold, None) or (None, why it is not one: expired, its process gone, garbage) or
+    (None, None) when there is no file."""
+    now = now or _now()
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:
+        return None, f"the card hold {path} cannot be read ({e.strerror or e}) - ignored"
+    try:
+        hold = json.loads(text)
+        if not isinstance(hold, dict):
+            raise ValueError("not an object")
+    except ValueError:
+        return None, f"the card hold {path} is not a hold (unreadable JSON) - ignored; remove it"
+    until = _parse_time(hold.get("until"))
+    if until is None:
+        return None, f"the card hold {path} names no valid 'until' - ignored (every hold must end); remove it"
+    who = hold.get("who") or "?"
+    if now >= until:
+        return None, f"the card hold by {who} expired at {clock_words(until)} - ignored"
+    pid = hold.get("pid")
+    if pid not in (None, "") and str(hold.get("host") or socket.gethostname()) == socket.gethostname() \
+            and not pid_alive(pid):
+        return None, f"the card hold by {who} is over: its process {pid} has ended - ignored"
+    hold["_path"] = str(path)
+    return hold, None
+
+
+def live_holds(env=None, now=None) -> tuple[list[dict], list[str]]:
+    """Every live hold in hold_paths(), and the notes on the files that are not live ones."""
+    holds, notes = [], []
+    for p in hold_paths(env):
+        h, note = read_one(p, now)
+        if h is not None:
+            holds.append(h)
+        if note:
+            notes.append(note)
+    return holds, notes
+
+
+def refusal_words(hold: dict) -> str:
+    """The one line a refused start prints: "cards held for testing by <who> until <HH:MM>: <reason>"."""
+    until = _parse_time(hold.get("until"))
+    return (f"cards held for testing by {hold.get('who') or '?'} until "
+            f"{clock_words(until) if until else '?'}: {hold.get('reason') or '(no reason given)'} "
+            f"({cards_words(hold.get('cards', 'all'))}; the hold: {hold.get('_path')}; "
+            f"./saguaro.sh --hold-status shows it, --release-cards ends it)")
+
+
+def check_start(cards, env=None, now=None) -> tuple[str | None, list[str]]:
+    """The production start's question: (refusal line or None, notes).  A live hold covering `cards` refuses -
+    unless this process's environment carries that hold's token (the test's own start).  Notes: the expired /
+    ended / unreadable holds that were ignored (the start logs them)."""
+    env = os.environ if env is None else env
+    holds, notes = live_holds(env, now)
+    mine = env.get("SAGUARO_HOLD_TOKEN") or ""                    # (TOKEN_ENV)
+    for h in holds:
+        if mine and h.get("token") == mine:
+            continue
+        if covers(h, cards):
+            return refusal_words(h), notes
+    return None, notes
+
+
+# ------------------------------------------------------------------------------------------- writing
+def _write(path: Path, hold: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".cards.hold.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(hold, f, indent=1)
+            f.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)            # (atomic: a reader sees the old hold or the new one, never half)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def default_who() -> str:
+    user = os.environ.get("USER") or os.environ.get("USERNAME") or "someone"
+    return f"{user}@{socket.gethostname()}"
+
+
+def take(reason: str, *, who: str | None = None, cards="all", until: dt.datetime | None = None,
+         for_s: float | None = None, token: str | None = None, pid: int | None = None, env=None,
+         now: dt.datetime | None = None) -> dict:
+    """Write a hold and return it (its "token" is what the holder's own starts carry in SAGUARO_HOLD_TOKEN).
+    A live hold by another token on overlapping cards -> HeldError with its words; the same token -> the hold
+    is renewed (a nested tool of the same run).  No folder of hold_paths() writable -> OSError with the fix."""
+    now = now or _now()
+    if until is None:
+        until = now + dt.timedelta(seconds=DEFAULT_FOR_S if for_s is None else max(1.0, float(for_s)))
+    if until <= now:
+        raise ValueError(f"the hold would end at {clock_words(until)}, which is not in the future")
+    cards = parse_cards(cards)
+    token = token or secrets.token_hex(8)
+    for h in live_holds(env, now)[0]:
+        if h.get("token") != token and covers(h, None if cards == "all" else cards):
+            raise HeldError(refusal_words(h))
+    hold = {"who": who or default_who(), "reason": str(reason or "").strip() or "(no reason given)",
+            "cards": cards, "set_at": _iso(now), "until": _iso(until), "token": token,
+            "pid": int(pid) if pid else None, "host": socket.gethostname()}
+    errs = []
+    for p in hold_paths(env):
+        try:
+            _write(p, hold)
+        except OSError as e:
+            errs.append(f"{p.parent}: {e.strerror or e}")
+            continue
+        hold["_path"] = str(p)
+        return hold
+    raise OSError("no folder for the card hold can be written (" + "; ".join(errs) + ") - fix: "
+                  "sudo install -d -m 1777 /run/saguaro (docs/RUNBOOK.md: the tmpfiles.d line keeps it), "
+                  f"or set {FILE_ENV} to a file every Saguaro start on this machine can read")
+
+
+def release(token: str | None = None, env=None) -> list[dict]:
+    """Remove the hold(s): with a token only the one carrying it (a tool never ends someone else's hold), without
+    one every hold file (the CLI's --release-cards: a person's explicit act).  -> the holds removed."""
+    gone = []
+    for p in hold_paths(env):
+        try:
+            text = p.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        try:
+            h = json.loads(text)
+            h = h if isinstance(h, dict) else {}
+        except ValueError:
+            h = {}
+        if token is not None and h.get("token") != token:
+            continue
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            continue
+        h["_path"] = str(p)
+        gone.append(h)
+    return gone
+
+
+def status_lines(env=None, now=None) -> list[str]:
+    """--hold-status: each live hold in words (with its token, for a hand-run test inside it), and the notes."""
+    holds, notes = live_holds(env, now)
+    if not holds:
+        lines = ["no card hold: production starts normally (looked at " +
+                 ", ".join(str(p) for p in hold_paths(env)) + ")"]
+    else:
+        lines = []
+        for h in holds:
+            lines.append(refusal_words(h))
+            lines.append(f"  set at {h.get('set_at')}" + (f" by process {h['pid']}" if h.get("pid") else "") +
+                         f"; a test inside it runs with {TOKEN_ENV}={h.get('token')}")
+    return lines + [f"note: {n}" for n in notes]
+
+
+# ------------------------------------------------------------------------------------------- a tool's own hold
+class ProcessHold:
+    """A test tool's hold for as long as this process runs: take() writes it with this pid (so a crash, even a
+    SIGKILL, ends it at once) and an expiry of the tool's own timeout + 15 min (none known: DEFAULT_FOR_S + 15
+    min), puts its token into os.environ (the tool's children - its test servers - pass the hold), and release()
+    runs at exit, on Ctrl+C and on SIGTERM.  A hold the environment already names (a parent tool's: release_gate
+    -> a card test) is used as it is and never released here.  Taking is idempotent per instance."""
+
+    def __init__(self, who: str, reason: str, *, cards="all", timeout_s: float | None = None, env=None):
+        self.who, self.reason, self.cards, self.timeout_s = who, reason, cards, timeout_s
+        self.env = os.environ if env is None else env
+        self.hold: dict | None = None
+        self.inherited = False
+        self._lock = threading.Lock()
+
+    def take(self) -> dict:
+        with self._lock:
+            if self.hold is not None:
+                return self.hold
+            mine = self.env.get("SAGUARO_HOLD_TOKEN")             # (TOKEN_ENV: a parent run's hold)
+            if mine:
+                for h in live_holds(self.env)[0]:
+                    if h.get("token") == mine:
+                        self.hold, self.inherited = h, True     # (the parent run's hold covers this one)
+                        return h
+            span = (self.timeout_s if self.timeout_s is not None else DEFAULT_FOR_S) + MARGIN_S
+            self.hold = take(self.reason, who=self.who, cards=self.cards, for_s=span, pid=os.getpid(),
+                             env=self.env)
+            self.env[TOKEN_ENV] = self.hold["token"]
+            atexit.register(self.release)
+            _install_signal_release()
+            _ACTIVE.append(self)
+            return self.hold
+
+    def cover(self, cards) -> dict:
+        """Take the hold, or widen this process's own hold to `cards` too (a second test server on other GPUs):
+        the same token, the union of the cards, the same expiry rule."""
+        h = self.take()
+        cards = parse_cards(cards) if cards is not None else "all"
+        with self._lock:
+            if self.inherited or covers_all(h.get("cards", "all"), cards):
+                return h
+            union = "all" if cards == "all" else sorted(set(h["cards"]) | set(cards))
+            span = (self.timeout_s if self.timeout_s is not None else DEFAULT_FOR_S) + MARGIN_S
+            self.hold = take(self.reason, who=self.who, cards=union, for_s=span, pid=os.getpid(),
+                             token=h["token"], env=self.env)
+            return self.hold
+
+    def release(self) -> None:
+        with self._lock:
+            if self.hold is None or self.inherited:
+                return
+            release(self.hold["token"], env=self.env)
+            if self.env.get(TOKEN_ENV) == self.hold["token"]:
+                self.env.pop(TOKEN_ENV, None)
+            self.hold = None
+
+
+_ACTIVE: list[ProcessHold] = []
+_SIGNALS_SET = False
+
+
+def _install_signal_release() -> None:
+    """SIGTERM / SIGHUP end the process through SystemExit, so atexit releases the hold (Ctrl+C's
+    KeyboardInterrupt does that already).  A handler the tool set itself is kept and called after the release."""
+    global _SIGNALS_SET
+    if _SIGNALS_SET or threading.current_thread() is not threading.main_thread():
+        return
+    _SIGNALS_SET = True
+    for name in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            prev = signal.getsignal(sig)
+        except (OSError, ValueError):
+            continue
+        if prev is signal.SIG_IGN:
+            continue
+
+        def on_signal(signum, frame, prev=prev):
+            for h in list(_ACTIVE):
+                h.release()
+            if callable(prev):
+                prev(signum, frame)
+            raise SystemExit(128 + signum)
+        try:
+            signal.signal(sig, on_signal)
+        except (OSError, ValueError):
+            pass
+
+
+# ------------------------------------------------------------------------------------------- who asked
+def asker_words(headers, client: str | None) -> str:
+    """The request a start serves first, in words: "model X from 10.0.0.5 (User-Agent ..., X-Title ...)" - the
+    log's answer to "who made production start" (llama-swap passes the request through, with X-Forwarded-For)."""
+    def h(name):
+        try:
+            v = headers.get(name) if headers is not None else None
+        except Exception:
+            v = None
+        return " ".join(str(v).split())[:120] if v else ""
+    fwd = h("X-Forwarded-For").split(",")[0].strip()
+    who = fwd or client or "?"
+    extra = [f"{n} {h(n)!r}" for n in ("User-Agent", "X-Title", "HTTP-Referer") if h(n)]
+    return f"from {who}" + (f" via {client}" if fwd and client and fwd != client else "") + \
+        (f" ({', '.join(extra)})" if extra else "")
+
+
+# ------------------------------------------------------------------------------------------- the scripts' CLI
+def main(argv=None) -> int:
+    """python tools/card_hold.py take --reason R [--who W] [--cards 0,1] [--for 2h | --until HH:MM] [--pid N]
+    (prints the token alone on stdout: a script exports it as SAGUARO_HOLD_TOKEN) | release [--token T] | status.
+    The shell card tests' helper (tools/card_tests/health.sh card_hold_take) - stdlib only, no Saguaro import;
+    the user's CLI is ./saguaro.sh --hold-cards."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="card_hold.py", description="the card hold (PLAN card-hold)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("take")
+    t.add_argument("--reason", required=True)
+    t.add_argument("--who")
+    t.add_argument("--cards", default="all")
+    g = t.add_mutually_exclusive_group()
+    g.add_argument("--for", dest="for_", metavar="LENGTH")
+    g.add_argument("--until")
+    t.add_argument("--pid", type=int, help="the hold ends with this process (a script: $$)")
+    t.add_argument("--token")
+    r = sub.add_parser("release")
+    r.add_argument("--token")
+    sub.add_parser("status")
+    a = ap.parse_args(argv)
+    if a.cmd == "status":
+        print("\n".join(status_lines()))
+        return 0
+    if a.cmd == "release":
+        for h in release(a.token):
+            print(f"card hold ended: {h.get('who') or '?'} - {h['_path']}", file=sys.stderr)
+        return 0
+    try:
+        h = take(a.reason, who=a.who, cards=a.cards, for_s=parse_for(a.for_) if a.for_ else None,
+                 until=parse_until(a.until) if a.until else None, pid=a.pid, token=a.token)
+    except (ValueError, HeldError, OSError) as e:
+        print(f"could not hold the cards: {e}", file=sys.stderr)
+        return 1
+    print(f"cards held: {cards_words(h['cards'])} for {h['who']} until {clock_words(_parse_time(h['until']))} "
+          f"({h['reason']}) - {h['_path']}", file=sys.stderr)
+    print(h["token"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

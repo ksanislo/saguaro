@@ -1,0 +1,147 @@
+"""serve/test_card_hold.py - the server's side of the card hold (PLAN card-hold): serve/server.py's main refuses a
+start the hold covers BEFORE any GPU work and before its engine runs (exit 75, the line on stderr and in the log -
+what llama-swap reports as a failed load), lets the holder's own start and a start on other cards through, the
+start again after an idle unload refuses the same way (a 503 with the holder's words, the engine not started),
+and the load's first request is logged with who sent it.  The hold lives in a temporary file; the engine is a
+script that only writes a marker - no GPU, no model.
+
+    python -m unittest serve.test_card_hold
+"""
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+import card_hold as CH  # noqa: E402
+from serve.server import ByteTokenizer, ChatTemplate, EngineDied, Service, serve  # noqa: E402
+from serve.test_server import LifecycleEngine  # noqa: E402
+
+CTX = 4096
+
+
+class StartRefusal(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="card-hold-serve-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
+        self.hold = self.d / "cards.hold"
+        self.marker = self.d / "engine-ran"
+        eng = self.d / "fake-engine.py"                 # the "engine": proof it ran, nothing else
+        eng.write_text(f"#!{sys.executable}\nopen({str(self.marker)!r}, 'w').write('ran')\n")
+        eng.chmod(0o755)
+        self.log = self.d / "engine.log"
+        self.cfg = self.d / "saguaro-test.json"
+        self.cfg.write_text(json.dumps({"exe": str(eng), "args": [], "gpu": 1, "model_name": "test",
+                                        "log": str(self.log), "tokenizer": str(self.d / "no-tokenizer")}))
+
+    def start(self, token=None):
+        env = dict(os.environ, **{CH.FILE_ENV: str(self.hold)})
+        env.pop(CH.TOKEN_ENV, None)
+        if token:
+            env[CH.TOKEN_ENV] = token
+        return subprocess.run([sys.executable, "-m", "serve.server", "--config", str(self.cfg), "--port", "0"],
+                              cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120)
+
+    def test_a_held_start_ends_at_once_before_the_engine(self):
+        CH.take("Q6 A/B", who="manager", cards="0,1", for_s=600, env={CH.FILE_ENV: str(self.hold)})
+        t0 = time.monotonic()
+        r = self.start()
+        self.assertEqual(r.returncode, CH.EXIT_HELD, r.stdout + r.stderr)
+        self.assertLess(time.monotonic() - t0, 60)
+        self.assertIn("[saguaro] does not start: cards held for testing by manager until", r.stderr)
+        self.assertIn(": Q6 A/B", r.stderr)
+        self.assertIn("does not start: cards held for testing by manager", self.log.read_text())
+        self.assertFalse(self.marker.exists())          # the engine never ran
+        self.assertNotIn("loading", r.stdout)           # nor did the load begin
+
+    def test_the_holders_own_start_and_a_start_on_other_cards_go_past_it(self):
+        h = CH.take("test", who="manager", cards="1", for_s=600, env={CH.FILE_ENV: str(self.hold)})
+        for token, gpu in ((h["token"], 1), (None, 2)):
+            cfg = json.loads(self.cfg.read_text())
+            cfg["gpu"] = gpu
+            self.cfg.write_text(json.dumps(cfg))
+            r = self.start(token)
+            # past the hold, the next check stops it: this test's config has no tokenizer
+            self.assertNotEqual(r.returncode, CH.EXIT_HELD, r.stderr)
+            self.assertNotIn("cards held", r.stderr)
+            self.assertIn("tokenizer is missing", r.stderr)
+
+    def test_an_expired_hold_is_ignored_and_said(self):
+        self.hold.write_text(json.dumps({"who": "old test", "reason": "x", "cards": "all",
+                                         "until": "2020-01-01T00:00:00+00:00", "token": "t"}))
+        r = self.start()
+        self.assertNotEqual(r.returncode, CH.EXIT_HELD)
+        self.assertIn("the card hold by old test expired", r.stdout)
+
+
+class ReloadAndAsker(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="card-hold-svc-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
+        env = mock.patch.dict(os.environ, {CH.FILE_ENV: str(self.d / "cards.hold")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(CH.TOKEN_ENV, None)
+        self.tok = ByteTokenizer()
+        self.engine = LifecycleEngine(self.tok, "</think>\n\nok", max_context=CTX)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.card_hold_cfg = {"gpu": 0}
+
+    def test_a_start_again_after_an_idle_unload_refuses_while_held(self):
+        self.assertEqual(self.svc.unload(), "unloaded")
+        h = CH.take("a test", who="manager", cards="0", for_s=600)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(EngineDied) as cm:
+            self.svc.ensure_engine()
+        self.assertIn("cards held for testing by manager", str(cm.exception))
+        self.assertEqual(self.engine.restarts, 0)       # nothing started
+        self.assertIn("the model is not loaded again", out.getvalue())
+        CH.release(h["token"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.svc.ensure_engine()                    # the hold over: the next request loads it
+        self.assertEqual(self.engine.restarts, 1)
+
+    def test_no_check_without_a_production_config(self):
+        self.svc.card_hold_cfg = None                   # (an in-process server - the tests')
+        self.svc.unload()
+        CH.take("a test", who="manager", for_s=600)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.svc.ensure_engine()
+        self.assertEqual(self.engine.restarts, 1)
+
+    def test_the_first_request_after_the_load_is_logged_with_who_sent_it(self):
+        self.svc.asker_pending = "the first request since the load"
+        httpd = serve(self.svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions"
+        body = json.dumps({"model": "Qwen4-test", "messages": [{"role": "user", "content": "hi"}],
+                           "max_tokens": 4}).encode()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for _ in range(2):
+                req = urllib.request.Request(url, data=body, headers={
+                    "Content-Type": "application/json", "User-Agent": "opencode/9", "X-Title": "agent 3",
+                    "X-Forwarded-For": "192.168.41.10"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    r.read()
+        lines = [ln for ln in out.getvalue().splitlines() if "the first request since the load" in ln]
+        self.assertEqual(len(lines), 1, out.getvalue())   # once, the first one
+        self.assertIn("for model 'Qwen4-test' from 192.168.41.10 via 127.0.0.1", lines[0])
+        self.assertIn("User-Agent 'opencode/9'", lines[0])
+        self.assertIn("X-Title 'agent 3'", lines[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

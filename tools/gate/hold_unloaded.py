@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""tools/gate/hold_unloaded.py - PLAN-bench-hold-unloaded: keep a fronting llama-swap from reloading the model
-mid-measurement (12-20: a client request reloaded production Qwen4 on mangonel two minutes into a Q6_K A/B; every
-run then failed on "1.75 GiB free").  The gate's --hold-unloaded URL,MODEL,KEYFILE uses this:
+"""tools/gate/hold_unloaded.py - PLAN-bench-hold-unloaded, made a real hold by PLAN card-hold: keep a fronting
+llama-swap from reloading the model mid-measurement (12-20: a client request reloaded production Qwen4 on mangonel
+two minutes into a Q6_K A/B; every run then failed on "1.75 GiB free").  The gate's --hold-unloaded
+URL,MODEL,KEYFILE uses this:
 
-  * before the measurement, POST <URL>/api/models/unload/<MODEL> once (the pre-unload);
-  * while it runs, a watcher thread polls <URL>/api/models/running every `interval` seconds and repeats the
-    unload whenever the running list names MODEL - each re-unload logged with its time (those runs are marked
-    "disturbed" in the gate's result JSON so the verdict can drop or flag them);
-  * at the end nothing is reloaded (the caller does that): stop() only ends the watcher.
+  * before the measurement, POST <URL>/api/models/unload/<MODEL> once (the pre-unload), and take the CARD HOLD
+    (tools/card_hold.py): for as long as the measurement runs, a production start on this box - llama-swap
+    starting the model again for a client - refuses at once (a load that fails in a second) instead of loading
+    into the measurement's cards.  The measurement's own servers pass it: the hold's token rides in their
+    environment.  The hold ends with this process (a crash too) - it is never left behind;
+  * no watcher (12-21: unloading again and again is not a hold - Ken): at the end ONE read of the running list -
+    the model there (a production older than the card hold, which does not read it) is logged with its time, the
+    run is marked "disturbed" in the gate's result JSON so the verdict can drop or flag it, and it is unloaded;
+  * at the end nothing is reloaded (the caller does that): stop() releases the hold.
 
 The API key is read from KEYFILE here and sent as the x-api-key header FROM THE FILE - never on a command line,
 never in a URL, never in a log line or the result JSON (the release_gate key handling's rule; the keyfile's PATH
@@ -28,14 +33,18 @@ llama-swap.
 from __future__ import annotations
 
 import re
+import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import card_hold as CH  # noqa: E402  (PLAN card-hold: the hold production's start path reads)
+
 KEY_HEADER = "x-api-key"          # the repo's key header (release_gate.py / p3_exit.py's _metrics_script)
 REQUEST_TIMEOUT = 10.0            # seconds per request (the unload / the running read)
-INTERVAL_DEFAULT = 5.0            # the watcher's poll interval, seconds
+INTERVAL_DEFAULT = 5.0            # (the old watcher's poll seconds: accepted, unused since PLAN card-hold)
 
 
 def parse_spec(spec: str) -> dict:
@@ -76,13 +85,14 @@ def _urllib_request(url: str, headers: dict, method: str = "GET", timeout: float
 
 
 class UnloadHold:
-    """One model held unloaded around a measurement: the pre-unload, the watcher that re-unloads whenever the
-    running list names the model again, and the event log the result JSON's "disturbed" flag reads.  `request`
-    substitutes the transport (tests pass a fake); `clock` the time source; `log` a callable for the per-event
-    line (the key is never in it).  The watcher is a daemon thread; stop() joins it and NOTHING is reloaded."""
+    """One model held unloaded around a measurement: the card hold (production's starts refuse while it lasts),
+    the pre-unload, the end's one read of the running list, and the event log the result JSON's "disturbed" flag
+    reads.  `request` substitutes the transport (tests pass a fake); `clock` the time source; `log` a callable for
+    the per-event line (the key is never in it); `env` the environment the card hold reads and puts its token in
+    (tests pass their own, with SAGUARO_HOLD_FILE).  Nothing is reloaded."""
 
     def __init__(self, spec: dict, *, interval: float = INTERVAL_DEFAULT, request=None, clock=time.time,
-                 log=None):
+                 log=None, cards="all", env=None):
         self.url = str(spec["url"])
         self.model = str(spec["model"])
         self.keyfile = str(spec["keyfile"])
@@ -93,8 +103,11 @@ class UnloadHold:
         self._log = log
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._thread = None
+        self._thread = None                        # (kept for callers that read it: no watcher thread any more)
         self.events: list = []
+        self.cards = cards                         # (the card hold's GPUs: the gate's config's, else all)
+        self.card_hold = CH.ProcessHold("gate --hold-unloaded", f"a gate measurement with {self.model} held "
+                                        f"unloaded", cards=cards, env=env)
 
     # -------------------------------------------------------------------------------- the requests
     def _headers(self) -> dict:
@@ -145,33 +158,34 @@ class UnloadHold:
         pat = re.compile(r"(?<![\w.-])" + re.escape(self.model) + r"(?![\w.-])")
         return bool(pat.search(body or ""))
 
-    # -------------------------------------------------------------------------------- the watcher
+    # -------------------------------------------------------------------------------- the hold
     def start(self) -> bool:
-        """The pre-unload, then the watcher thread: POST the unload BEFORE the measurement, then poll every
-        `interval` seconds and re-unload whenever the running list names the model.  -> the pre-unload's ok."""
-        ok = self.unload("pre")
-        self._thread = threading.Thread(target=self._watch, name=f"hold-unloaded-{self.model}", daemon=True)
-        self._thread.start()
-        return ok
-
-    def _watch(self):
-        while not self._stop.wait(self.interval):
-            if self.running():
-                self.unload("watch")
+        """The card hold, then the pre-unload: production's next start refuses from here on, so the unload stays
+        an unload.  -> the pre-unload's ok.  A hold someone else has on these cards: CH.HeldError (not ours)."""
+        h = self.card_hold.take()
+        self._record("card-hold", True, f"{h.get('_path')} until {h.get('until')}")
+        return self.unload("pre")
 
     def stop(self):
-        """End the watcher and wait for it.  Nothing is reloaded here - at the end nothing is reloaded, the
-        caller does that (the plan's rule: the measurement's box keeps whatever state the hold left)."""
+        """The end: one read of the running list (the model there = a production that does not read the hold:
+        "running[end]", the run is disturbed, and it is unloaded once), then the hold is released.  Nothing is
+        reloaded here - the caller does that.  Idempotent."""
+        if self._stop.is_set():
+            return
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=self.interval + REQUEST_TIMEOUT + 5)
+        try:
+            if self.running():
+                self._record("running[end]", False, "the model is loaded at the end of the measurement")
+                self.unload("end")
+        finally:
+            self.card_hold.release()
 
     # -------------------------------------------------------------------------------- the record
     def disturbed(self) -> bool:
-        """True when the model came back during the measurement (any watch-phase re-unload - a successful one
-        proves the reload, a failed one still saw it running): those runs are marked "disturbed"."""
+        """True when the model came back during the measurement (the end's read found it loaded): those runs are
+        marked "disturbed"."""
         with self._lock:
-            return any(ev["action"].startswith("unload[watch]") for ev in self.events)
+            return any(ev["action"].startswith(("running[end]", "unload[watch]")) for ev in self.events)
 
     def summary(self) -> dict:
         """The result JSON's "hold_unloaded" record: the spec (the keyfile's PATH - its content never), the

@@ -12,12 +12,15 @@ What is pinned, per the plan's asks:
     allowed (a server that takes no key, no header sent);
   * the pre-unload: start() POSTs <URL>/api/models/unload/<MODEL> with the key as the x-api-key HEADER from the
     file - the key is never in the URL, never in a log line, never in an event or the summary;
-  * the watcher: when the running list names the model again, the next poll re-unloads it and logs the
-    re-unload with its time; disturbed() then says so (the result JSON's flag); with the model staying off, no
-    re-unload ever happens and disturbed() stays False;
+  * the card hold (PLAN card-hold): start() takes it before the pre-unload - while it lasts a production start
+    (tools/card_hold.check_start) refuses, the measurement's own (the token in its environment) passes - and
+    stop() releases it; no watcher polls during the run;
+  * the end: one read of the running list - the model there is logged with its time, unloaded once, and
+    disturbed() says so (the result JSON's flag); with the model staying off nothing more is sent and disturbed()
+    stays False;
   * an unreadable running list (server down / non-2xx) is unknown, never a crash and never a false "not
     running";
-  * stop() ends the watcher and NOTHING is reloaded (the caller does that);
+  * stop() releases the hold and NOTHING is reloaded (the caller does that);
   * the summary carries the spec (the keyfile's PATH, never its content), the disturbed flag and the events.
 
     /opt/llm/saguaro/.venv/bin/python tools/gate/test_hold_unloaded.py    (or python3; stdlib only)"""
@@ -32,6 +35,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -114,6 +118,12 @@ class HoldTest(unittest.TestCase):
         self.keyfile = WORK / "key"
         self.keyfile.write_text(KEY + "\n")
         self.logs = []
+        # the card hold in this test's own file - never the box's (a live hold there would refuse production)
+        self.hold_file = WORK / "cards.hold"
+        env = mock.patch.dict(os.environ, {HU.CH.FILE_ENV: str(self.hold_file)})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(HU.CH.TOKEN_ENV, None)
 
     def tearDown(self):
         shutil.rmtree(WORK, ignore_errors=True)
@@ -187,7 +197,7 @@ class HoldTest(unittest.TestCase):
         swap.reload()
         hold = self.make_hold(swap)
         hold.start()
-        self.assertTrue(self.wait_for(lambda: hold.events))
+        swap.reload()
         hold.stop()
         everything = (json.dumps(hold.summary()) + "\n".join(self.logs)
                       + json.dumps([r["path"] + json.dumps(r["body"]) for r in swap.requests]))
@@ -204,21 +214,47 @@ class HoldTest(unittest.TestCase):
         swap.reload()
         self.assertTrue(hold.start())
         self.assertFalse(swap.loaded)
-        self.assertEqual(hold.events[0]["action"], "unload[pre]")
+        self.assertEqual([e["action"] for e in hold.events], ["card-hold", "unload[pre]"])
 
-    # -------------------------------------------------------------------------------- the watcher
-    def test_the_watcher_re_unloads_when_the_model_comes_back_and_marks_the_run_disturbed(self):
+    # -------------------------------------------------------------------------------- the card hold
+    def test_start_takes_the_card_hold_and_stop_releases_it(self):
+        swap = FakeSwap()
+        self.addCleanup(swap.stop)
+        hold = self.make_hold(swap, cards=[0, 1])
+        hold.start()
+        self.assertEqual(hold.events[0]["action"], "card-hold")      # the hold first, then the unload
+        self.assertEqual(hold.events[1]["action"], "unload[pre]")
+        prod = {HU.CH.FILE_ENV: str(self.hold_file)}                  # a production start: no token
+        why, _ = HU.CH.check_start([1], env=prod)
+        self.assertIn("cards held for testing by gate --hold-unloaded", why)
+        self.assertIsNone(HU.CH.check_start([2], env=prod)[0])        # another card: not held
+        self.assertIsNone(HU.CH.check_start([0], env=dict(os.environ))[0])   # the run's own servers pass
+        hold.stop()
+        self.assertFalse(self.hold_file.exists())
+        self.assertIsNone(HU.CH.check_start([1], env=prod)[0])
+        self.assertNotIn(HU.CH.TOKEN_ENV, os.environ)
+
+    def test_no_watcher_polls_during_the_run(self):
+        swap = FakeSwap()
+        self.addCleanup(swap.stop)
+        hold = self.make_hold(swap)
+        hold.start()
+        n = len(swap.requests)
+        time.sleep(0.3)                             # the old watcher polled every 0.05 s here
+        self.assertEqual(len(swap.requests), n)
+
+    def test_a_model_loaded_at_the_end_marks_the_run_disturbed_and_is_unloaded(self):
         swap = FakeSwap()
         self.addCleanup(swap.stop)
         hold = self.make_hold(swap)
         hold.start()
         self.assertFalse(swap.loaded)
-        swap.reload()                               # the 12-20 incident: a client request reloads it mid-run
-        self.assertTrue(self.wait_for(lambda: not swap.loaded and hold.disturbed()))
-        watch = [e for e in hold.events if e["action"] == "unload[watch]"]
-        self.assertTrue(watch)
-        self.assertTrue(all(e["ok"] for e in watch))
-        self.assertTrue(all("t" in e for e in watch))     # each re-unload logged with its time
+        swap.reload()                               # a production that does not read the hold came back
+        hold.stop()
+        self.assertFalse(swap.loaded)
+        ends = [e for e in hold.events if e["action"] in ("running[end]", "unload[end]")]
+        self.assertEqual([e["action"] for e in ends], ["running[end]", "unload[end]"])
+        self.assertTrue(all("t" in e for e in ends))      # logged with its time
         self.assertTrue(hold.disturbed())
         self.assertTrue(any("hold-unloaded" in ln and MODEL in ln for ln in self.logs))
 
@@ -227,20 +263,18 @@ class HoldTest(unittest.TestCase):
         self.addCleanup(swap.stop)
         hold = self.make_hold(swap)
         hold.start()
-        time.sleep(0.3)                             # several polls, the model stays off
         hold.stop()
         self.assertFalse(hold.disturbed())
-        self.assertEqual([e for e in hold.events if e["action"] == "unload[watch]"], [])
+        self.assertEqual([e for e in hold.events if e["action"].endswith("[end]")], [])
 
     def test_an_unreachable_server_is_logged_never_fatal(self):
         hold = HU.UnloadHold(self.spec("http://127.0.0.1:1"), interval=0.05, log=self.logs.append)
         self.addCleanup(hold.stop)
         self.assertFalse(hold.start())              # the pre-unload failed: logged, the run may go on
-        time.sleep(0.2)                             # the watcher polls a dead port without dying
-        hold.stop()
+        hold.stop()                                 # the end's read of a dead port: unknown, no crash
         self.assertFalse(hold.disturbed())
-        self.assertEqual(hold.events[0]["action"], "unload[pre]")
-        self.assertFalse(hold.events[0]["ok"])
+        self.assertEqual(hold.events[1]["action"], "unload[pre]")
+        self.assertFalse(hold.events[1]["ok"])
 
     def test_stop_reloads_nothing(self):
         swap = FakeSwap()
@@ -249,9 +283,19 @@ class HoldTest(unittest.TestCase):
         hold.start()
         hold.stop()
         n = len(swap.requests)
+        hold.stop()                                 # idempotent
         time.sleep(0.2)
-        self.assertEqual(len(swap.requests), n)     # the watcher is gone: no further request
+        self.assertEqual(len(swap.requests), n)     # no further request
         self.assertFalse(swap.loaded)               # and nothing was reloaded on the way out
+
+    def test_a_hold_someone_else_has_refuses_the_start(self):
+        swap = FakeSwap()
+        self.addCleanup(swap.stop)
+        HU.CH.take("another test", who="someone", pid=os.getpid(), env={HU.CH.FILE_ENV: str(self.hold_file)})
+        hold = self.make_hold(swap)
+        with self.assertRaises(HU.CH.HeldError):
+            hold.start()
+        self.assertEqual(swap.requests, [])         # nothing unloaded for a run that does not have the cards
 
     # -------------------------------------------------------------------------------- the record
     def test_the_summary_carries_the_spec_the_flag_and_the_events(self):
@@ -260,8 +304,8 @@ class HoldTest(unittest.TestCase):
         hold = self.make_hold(swap)
         hold.start()
         swap.reload()
-        self.assertTrue(self.wait_for(hold.disturbed))
         hold.stop()
+        self.assertTrue(hold.disturbed())
         s = hold.summary()
         self.assertEqual(s["url"], swap.url)
         self.assertEqual(s["model"], MODEL)

@@ -116,6 +116,7 @@ for _ in $(seq 1 60); do             # start only on a free port: a held one mea
 done
 [ -z "$(port_pids)" ] || { echo "port $PORT is still held by $(port_pids | tr '\n' ' ') - stop the server on it first"; exit 1; }
 
+card_hold_take "mortar_pressure.sh" "card test mortar_pressure.sh"   # (PLAN card-hold: production stays off the cards)
 # ---- start the server --------------------------------------------------------------------------------------
 nohup "$PYTHON" -m serve.server --config "$CFG_T" --port "$PORT" >"$SERVE_LOG" 2>&1 &
 echo $! > "$DIR/serve.pid"

@@ -1,0 +1,277 @@
+"""tools/test_card_hold.py - the card hold (PLAN card-hold, tools/card_hold.py): the hold logic (live, expired, its
+process gone, other cards, garbage, the holder's token), take / release, the CLI (./saguaro.sh --hold-cards /
+--release-cards / --hold-status and tools/card_hold.py's own), the start path's refusal in saguaro.py before any
+GPU work, and a tool's ProcessHold - released at exit, on SIGTERM, and ended at once by a killed run.  Every hold
+lives in a temporary file (SAGUARO_HOLD_FILE): the box's own is never touched.  No GPU.
+
+    python -m unittest tools.test_card_hold
+"""
+import datetime as dt
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import card_hold as CH  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def at(h, m=0):
+    return dt.datetime(2026, 12, 21, h, m, tzinfo=dt.timezone(dt.timedelta(hours=-8)))
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="card-hold-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
+        self.file = self.d / "cards.hold"
+        self.env = {CH.FILE_ENV: str(self.file)}
+
+    def write(self, **h):
+        hold = {"who": "tester", "reason": "a test", "cards": "all", "set_at": at(18).isoformat(),
+                "until": at(20).isoformat(), "token": "tok", "pid": None}
+        hold.update(h)
+        self.file.write_text(json.dumps(hold))
+
+
+class Logic(Base):
+    def test_no_file_no_hold(self):
+        self.assertEqual(CH.check_start([0], env=self.env, now=at(19)), (None, []))
+
+    def test_a_live_hold_refuses_with_who_until_and_why(self):
+        self.write()
+        why, notes = CH.check_start([0], env=self.env, now=at(19))
+        self.assertTrue(why.startswith("cards held for testing by tester until 20:00"), why)
+        self.assertIn(": a test", why)
+        self.assertEqual(notes, [])
+
+    def test_an_expired_hold_is_ignored_and_said(self):
+        self.write()
+        why, notes = CH.check_start([0], env=self.env, now=at(20, 1))
+        self.assertIsNone(why)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("expired at 20:00", notes[0])
+
+    def test_other_cards_are_not_held_and_unknown_cards_are(self):
+        self.write(cards=[0, 1])
+        self.assertIsNotNone(CH.check_start([1, 2], env=self.env, now=at(19))[0])
+        self.assertIsNone(CH.check_start([2, 3], env=self.env, now=at(19))[0])
+        self.assertIsNotNone(CH.check_start(None, env=self.env, now=at(19))[0])   # a config naming no GPU
+
+    def test_garbage_is_ignored_and_said(self):
+        for text in ("not json", "[1, 2]", json.dumps({"who": "x"}), json.dumps({"until": "soon"})):
+            self.file.write_text(text)
+            why, notes = CH.check_start([0], env=self.env, now=at(19))
+            self.assertIsNone(why, text)
+            self.assertEqual(len(notes), 1, text)
+            self.assertIn("ignored", notes[0])
+
+    def test_the_holders_token_passes(self):
+        self.write(token="abc")
+        self.assertIsNone(CH.check_start([0], env=dict(self.env, SAGUARO_HOLD_TOKEN="abc"), now=at(19))[0])
+        self.assertIsNotNone(CH.check_start([0], env=dict(self.env, SAGUARO_HOLD_TOKEN="other"), now=at(19))[0])
+
+    def test_a_hold_whose_process_ended_is_over(self):
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        self.write(pid=p.pid, host=socket.gethostname())
+        why, notes = CH.check_start([0], env=self.env, now=at(19))
+        self.assertIsNone(why)
+        self.assertIn("has ended", notes[0])
+        self.write(pid=os.getpid())                   # this process runs: the hold holds
+        self.assertIsNotNone(CH.check_start([0], env=self.env, now=at(19))[0])
+
+    def test_parse_for_and_until(self):
+        self.assertEqual(CH.parse_for("2h"), 7200)
+        self.assertEqual(CH.parse_for("90m"), 5400)
+        self.assertEqual(CH.parse_for("1h30m"), 5400)
+        self.assertEqual(CH.parse_for("45s"), 45)
+        self.assertEqual(CH.parse_for("3600"), 3600)
+        for bad in ("", "soon", "2d", "-1h"):
+            with self.assertRaises(ValueError):
+                CH.parse_for(bad)
+        self.assertEqual(CH.parse_until("19:30", now=at(18)), at(19, 30))
+        self.assertEqual(CH.parse_until("17:00", now=at(18)), at(17) + dt.timedelta(days=1))   # tomorrow's
+        with self.assertRaises(ValueError):
+            CH.parse_until("25:00", now=at(18))
+
+    def test_cards(self):
+        self.assertEqual(CH.parse_cards(None), "all")
+        self.assertEqual(CH.parse_cards("all"), "all")
+        self.assertEqual(CH.parse_cards("1, 0"), [0, 1])
+        with self.assertRaises(ValueError):
+            CH.parse_cards("x")
+        self.assertEqual(CH.cards_of_config({"gpu": 2}), [2])
+        self.assertEqual(CH.cards_of_config({"gpu": "0,2"}), [0, 2])
+        self.assertEqual(CH.cards_of_config({"gpu": [3, 1]}), [1, 3])
+        self.assertIsNone(CH.cards_of_config({}))
+
+    def test_take_release_and_a_second_holder(self):
+        h = CH.take("first", who="a", cards="0", for_s=600, env=self.env)
+        self.assertEqual(json.loads(self.file.read_text())["cards"], [0])
+        with self.assertRaises(CH.HeldError) as cm:          # someone else, the same card
+            CH.take("second", who="b", cards="0,1", env=self.env)
+        self.assertIn("by a until", str(cm.exception))
+        CH.take("renew", who="a", cards="0", token=h["token"], env=self.env)   # the same token renews
+        self.assertEqual(CH.release("not-the-token", env=self.env), [])        # a tool never ends another's
+        self.assertTrue(self.file.exists())
+        self.assertEqual([g["who"] for g in CH.release(h["token"], env=self.env)], ["a"])
+        self.assertFalse(self.file.exists())
+
+    def test_the_default_paths(self):
+        with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "linux"):
+            self.assertEqual(CH.hold_paths({}), [Path("/run/saguaro/cards.hold"), Path("/tmp/saguaro/cards.hold")])
+        with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "darwin"):
+            self.assertEqual(CH.hold_paths({}), [Path("/tmp/saguaro/cards.hold")])
+        self.assertEqual(CH.hold_paths(self.env), [self.file])
+
+    def test_asker_words(self):
+        w = CH.asker_words({"User-Agent": "opencode/1.0", "X-Title": "my agent", "X-Forwarded-For": "10.0.0.5"},
+                           "127.0.0.1")
+        self.assertEqual(w, "from 10.0.0.5 via 127.0.0.1 (User-Agent 'opencode/1.0', X-Title 'my agent')")
+        self.assertEqual(CH.asker_words({}, "192.168.1.2"), "from 192.168.1.2")
+
+
+HOLDER = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import card_hold as CH
+h = CH.ProcessHold("holder", "a test run", cards="all", timeout_s=60)
+h.take()
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+class Tools(Base):
+    def holder(self):
+        p = subprocess.Popen([sys.executable, "-c", HOLDER, str(ROOT / "tools")], stdout=subprocess.PIPE,
+                             env=dict(os.environ, **self.env), text=True)
+        self.addCleanup(lambda: (p.kill(), p.wait(), p.stdout.close()))
+        self.assertEqual(p.stdout.readline().strip(), "held")
+        return p
+
+    def test_a_killed_run_ends_its_hold_at_once(self):
+        p = self.holder()
+        self.assertIsNotNone(CH.check_start([0], env=self.env)[0])
+        p.send_signal(signal.SIGKILL)
+        p.wait()
+        why, notes = CH.check_start([0], env=self.env)
+        self.assertIsNone(why)                        # no atexit ran - the pid check ends it
+        self.assertIn("has ended", notes[0])
+
+    @unittest.skipIf(os.name == "nt", "SIGTERM")
+    def test_sigterm_releases_the_hold(self):
+        p = self.holder()
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=20)
+        self.assertFalse(self.file.exists())
+
+    def test_the_expiry_is_the_timeout_plus_15_minutes(self):
+        with mock.patch.dict(os.environ, self.env):
+            os.environ.pop(CH.TOKEN_ENV, None)
+            h = CH.ProcessHold("tool", "why", timeout_s=600)
+            got = h.take()
+            self.addCleanup(h.release)
+            span = (CH._parse_time(got["until"]) - CH._parse_time(got["set_at"])).total_seconds()
+            self.assertAlmostEqual(span, 600 + 15 * 60, delta=2)
+            self.assertEqual(got["pid"], os.getpid())
+            self.assertEqual(os.environ[CH.TOKEN_ENV], got["token"])   # the tool's children pass
+            inner = CH.ProcessHold("nested", "inner")                 # a nested tool uses the parent's hold
+            self.assertEqual(inner.take()["token"], got["token"])
+            inner.release()
+            self.assertTrue(self.file.exists())                       # ... and never releases it
+            h.release()
+            self.assertFalse(self.file.exists())
+
+    def test_cover_widens_the_runs_own_hold(self):
+        with mock.patch.dict(os.environ, self.env):
+            os.environ.pop(CH.TOKEN_ENV, None)
+            h = CH.ProcessHold("tool", "why", cards=[0])
+            self.addCleanup(h.release)
+            h.take()
+            h.cover([2])
+            self.assertEqual(json.loads(self.file.read_text())["cards"], [0, 2])
+            h.cover(None)
+            self.assertEqual(json.loads(self.file.read_text())["cards"], "all")
+
+    def test_the_module_cli(self):
+        env = dict(os.environ, **self.env)
+        env.pop(CH.TOKEN_ENV, None)
+        run = lambda *a: subprocess.run([sys.executable, str(ROOT / "tools" / "card_hold.py"), *a],  # noqa: E731
+                                        capture_output=True, text=True, env=env, timeout=60)
+        r = run("take", "--reason", "shell test", "--who", "sh", "--cards", "1", "--for", "10m")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tok = r.stdout.strip()
+        self.assertEqual(json.loads(self.file.read_text())["token"], tok)
+        r2 = run("take", "--reason", "another", "--who", "sh2")
+        self.assertEqual(r2.returncode, 1)
+        self.assertIn("could not hold the cards: cards held for testing by sh", r2.stderr)
+        self.assertIn("cards held for testing by sh", run("status").stdout)
+        run("release", "--token", tok)
+        self.assertFalse(self.file.exists())
+
+
+class SaguaroCli(Base):
+    """./saguaro.sh's --hold-cards / --release-cards / --hold-status and its production start's refusal (saguaro.py
+    run with this Python: the flags return before the venv hop)."""
+
+    def saguaro(self, *args, extra_env=None):
+        env = dict(os.environ, **self.env, SAGUARO_SH="1", **(extra_env or {}))
+        env.pop(CH.TOKEN_ENV, None)
+        return subprocess.run([sys.executable, str(ROOT / "saguaro.py"), *args], capture_output=True, text=True,
+                              env=env, cwd=str(ROOT), timeout=120)
+
+    def test_hold_status_release(self):
+        r = self.saguaro("--hold-cards", "Q6 A/B", "--cards", "0,1", "--for", "2h", "--who", "manager")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("cards held: GPUs 0,1 for manager until", r.stdout)
+        tok = r.stdout.strip().splitlines()[-1]
+        self.assertTrue(tok.startswith(CH.TOKEN_ENV + "="), tok)
+        h = json.loads(self.file.read_text())
+        self.assertEqual((h["who"], h["reason"], h["cards"]), ("manager", "Q6 A/B", [0, 1]))
+        span = (CH._parse_time(h["until"]) - CH._parse_time(h["set_at"])).total_seconds()
+        self.assertAlmostEqual(span, 7200, delta=5)
+        st = self.saguaro("--hold-status")
+        self.assertIn("cards held for testing by manager", st.stdout)
+        again = self.saguaro("--hold-cards", "mine", "--cards", "1")
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("cards held for testing by manager", again.stderr)
+        rel = self.saguaro("--release-cards")
+        self.assertIn("card hold ended: manager", rel.stdout)
+        self.assertFalse(self.file.exists())
+        self.assertIn("no card hold", self.saguaro("--hold-status").stdout)
+
+    def test_bad_flags(self):
+        self.assertNotEqual(self.saguaro("--cards", "0").returncode, 0)          # without --hold-cards
+        r = self.saguaro("--hold-cards", "x", "--until", "12:00", "--for", "1h")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("one or the other", r.stderr)
+        self.assertFalse(self.file.exists())
+
+    def test_a_held_production_start_refuses_before_any_gpu_work(self):
+        cfg = self.d / "saguaro-test.json"
+        marker = self.d / "engine-ran"
+        cfg.write_text(json.dumps({"exe": str(self.d / "nothing"), "args": [], "gpu": 1,
+                                   "model_name": "test", "port": 18999}))
+        CH.take("a test", who="tester", cards="1", for_s=600, env=self.env)
+        t0 = time.monotonic()
+        r = self.saguaro("--config", str(cfg), "--yes", "--plain")
+        self.assertEqual(r.returncode, CH.EXIT_HELD, r.stdout + r.stderr)
+        self.assertLess(time.monotonic() - t0, 60)
+        self.assertIn("Saguaro does not start: cards held for testing by tester until", r.stderr)
+        self.assertFalse(marker.exists())
+        self.assertNotIn("nvidia-smi", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -31,3 +31,17 @@ health_status() {   # $1: the port -> prints "ready", "loading" or "failed"; not
         echo loading
     fi
 }
+
+# The card hold (PLAN card-hold): the test holds the cards for as long as THIS script runs - every production start
+# on the box (llama-swap's, systemd's) refuses at once instead of loading into them; the hold ends with the
+# script's process (however it ends - a kill -9 too) or after CARD_HOLD_FOR (default 6h), whichever is first.  The
+# token goes into the environment, so the script's own test servers pass the hold.  A hold someone else has: the
+# script stops here (their cards).  Call once, after PYTHON is set:   card_hold_take "<who>" "<reason>" [cards]
+_CARD_HOLD_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/card_hold.py"
+card_hold_take() {
+    local tok
+    if [ -n "${SAGUARO_HOLD_TOKEN:-}" ]; then return 0; fi   # (a parent run's hold already covers this one)
+    tok=$("${PYTHON:-python3}" "$_CARD_HOLD_PY" take --who "$1" --reason "$2" --cards "${3:-all}" \
+          --for "${CARD_HOLD_FOR:-6h}" --pid $$) || { echo "the cards are not this test's - stopping" >&2; exit 1; }
+    export SAGUARO_HOLD_TOKEN="$tok"
+}

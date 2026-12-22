@@ -47,11 +47,13 @@ import unittest
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import run as G  # noqa: E402
 import build_stamp as BS  # noqa: E402  (run.py put tools/ on the path)
+import hold_unloaded as HOLD  # noqa: E402  (its CH: the card hold the --hold-unloaded runs take)
 
 ROOT = HERE.parents[1]
 THIS = "this-tree"            # write_build: the stamp the checkout's tree compiles (the stock build's record)
@@ -863,9 +865,10 @@ class G1HostRule(unittest.TestCase):
 
 class HoldWiring(unittest.TestCase):
     """PLAN-bench-hold-unloaded step 2: the --hold-unloaded wiring of run_gate.  The fronting server is the
-    FAKE HTTP server of tools/gate/test_hold_unloaded.py (127.0.0.1, no card, no real llama-swap): the
-    pre-unload and the watcher wrap the measuring gates' run, a reloaded model mid-measurement marks the run
-    "disturbed" in the result JSON, a quiet run is not, and a malformed spec refuses BEFORE anything runs."""
+    FAKE HTTP server of tools/gate/test_hold_unloaded.py (127.0.0.1, no card, no real llama-swap): the card
+    hold (PLAN card-hold: a production start refuses while the measurement runs) and the pre-unload wrap the
+    measuring gates' run, a model loaded at the end marks the run "disturbed" in the result JSON, a quiet run is
+    not, and a malformed spec refuses BEFORE anything runs.  The hold lives in this test's own file."""
 
     def setUp(self):
         if WORK.exists():
@@ -882,6 +885,11 @@ class HoldWiring(unittest.TestCase):
         from test_hold_unloaded import KEY
         self.keyfile = WORK / "key"
         self.keyfile.write_text(KEY + "\n")         # the fake front's own key
+        self.hold_file = WORK / "cards.hold"        # (the card hold: this test's file, never the box's)
+        env = mock.patch.dict(os.environ, {HOLD.CH.FILE_ENV: str(self.hold_file)})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(HOLD.CH.TOKEN_ENV, None)
 
     def tearDown(self):
         shutil.rmtree(WORK, ignore_errors=True)
@@ -916,13 +924,15 @@ class HoldWiring(unittest.TestCase):
         from test_hold_unloaded import FakeSwap
         swap = FakeSwap()
         self.addCleanup(swap.stop)
-        import time as _t
+        held = []
 
-        def reload_and_wait():
-            swap.reload()                           # the 12-20 incident, mid-measurement
-            _t.sleep(0.4)                           # the watcher's poll catches it
+        def reload_during():
+            # mid-measurement: a production start refuses (the card hold), the measurement's own passes
+            held.append(HOLD.CH.check_start(None, env={HOLD.CH.FILE_ENV: str(self.hold_file)})[0])
+            held.append(HOLD.CH.check_start(None)[0])
+            swap.reload()                           # a production that does not read the hold came back
 
-        run, calls = self.runner(on_call=reload_and_wait)
+        run, calls = self.runner(on_call=reload_during)
         out = WORK / "out"
         ok, lines = G.run_gate("G3", "somebox", self.make_config(), out=out, build_dir=str(self.build),
                                status_path=self.status, tree=self.tree, runner=run, gate_args=self.g3_args(),
@@ -935,10 +945,13 @@ class HoldWiring(unittest.TestCase):
         self.assertEqual(hu["keyfile"], str(self.keyfile))
         self.assertTrue(hu["disturbed"])
         self.assertTrue(any(e["action"] == "unload[pre]" for e in hu["events"]))
-        self.assertTrue(any(e["action"] == "unload[watch]" for e in hu["events"]))
-        self.assertTrue(all("t" in e for e in hu["events"]))     # each re-unload logged with its time
+        self.assertTrue(any(e["action"] == "running[end]" for e in hu["events"]))
+        self.assertTrue(all("t" in e for e in hu["events"]))     # each event logged with its time
         self.assertTrue(any("disturbed" in ln for ln in lines))
-        self.assertFalse(swap.loaded)               # the watcher left it unloaded; nothing reloaded it
+        self.assertFalse(swap.loaded)               # the end unloaded it; nothing reloaded it
+        self.assertIn("cards held for testing by gate --hold-unloaded", held[0])
+        self.assertIsNone(held[1])
+        self.assertFalse(self.hold_file.exists())   # released at the end
 
     def test_a_quiet_g3_run_is_not_disturbed(self):
         from test_hold_unloaded import FakeSwap
@@ -953,7 +966,7 @@ class HoldWiring(unittest.TestCase):
         result = json.loads((out / f"gate-G3-somebox-{G.config_hash(self.make_config())}.json").read_text())
         hu = result["hold_unloaded"]
         self.assertFalse(hu["disturbed"])
-        self.assertFalse(any(e["action"] == "unload[watch]" for e in hu["events"]))
+        self.assertFalse(any(e["action"] == "running[end]" for e in hu["events"]))
         self.assertFalse(any("disturbed" in ln for ln in lines))
 
     def test_a_malformed_spec_or_a_missing_keyfile_refuses_before_anything_runs(self):
@@ -982,7 +995,8 @@ class HoldWiring(unittest.TestCase):
         self.assertTrue(ok, lines)
         self.assertTrue(any("hold-unloaded" in ln for ln in lines))
         self.assertEqual(calls, [])
-        self.assertEqual(swap.requests, [])            # no pre-unload, no watcher: the hold runs only for real
+        self.assertEqual(swap.requests, [])            # no pre-unload: the hold runs only for real
+        self.assertFalse(self.hold_file.exists())      # and no card hold
         self.assertFalse((WORK / "out-dry").exists())
 
 

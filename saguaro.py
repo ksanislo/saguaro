@@ -131,6 +131,7 @@ import build_stamp as BS  # noqa: E402  the engine build stamp (PLAN-build-stamp
 #  engine target is built from, compiled into it, written to build/<target>.stamp, and --update's clean-rebuild rule
 import stamp as ST  # noqa: E402  per-object freshness (PLAN-p1-bld5-freshness, SPEC BLD-5): the TU hashes, the
 #  link manifest beside an engine and verify - --update's object-by-object check on a stamp-current engine
+import card_hold as CH  # noqa: E402  the card hold (PLAN card-hold): a test's hold refuses production's starts
 import os_prep as OP  # noqa: E402  OS preparation for dedicated mode (D-020, P11 item 5): the memlock limit and
 #  its limits.conf / unit-drop-in fixes (Linux), the lock-pages right and the VS clang component (D-021, Windows),
 #  the wired-memory limit (Mac) - pure verdicts, tools/test_os_prep.py's fake-OS tests
@@ -7843,10 +7844,65 @@ def server_command(cfg_path: Path, a) -> tuple:
     return cmd, env, info
 
 
+def card_hold_cli(a, ap) -> int:
+    """--hold-cards / --release-cards / --hold-status (PLAN card-hold): the hold file tools/card_hold.py reads at
+    every production start.  The token line is for a script: its own tests run with it and pass the hold."""
+    if sum(bool(x) for x in (a.hold_cards is not None, a.release_cards, a.hold_status)) > 1:
+        ap.error("--hold-cards, --release-cards and --hold-status go one at a time")
+    if a.hold_status:
+        for line in CH.status_lines():
+            say(line)
+        return 0
+    if a.release_cards:
+        gone = CH.release(a.hold_token)
+        if not gone:
+            say("no card hold to end" + (" with that token" if a.hold_token else "") + ".")
+        for h in gone:
+            say(f"card hold ended: {h.get('who') or '?'} ({h.get('reason') or 'no reason'}) - {h['_path']}")
+        return 0
+    if a.until is not None and a.hold_for is not None:
+        ap.error("--until and --for: one or the other")
+    try:
+        until = CH.parse_until(a.until) if a.until is not None else None
+        for_s = CH.parse_for(a.hold_for) if a.hold_for is not None else None
+        h = CH.take(a.hold_cards, who=a.who, cards=a.cards, until=until, for_s=for_s, token=a.hold_token,
+                    pid=a.hold_pid)
+    except ValueError as e:
+        ap.error(str(e))
+    except (CH.HeldError, OSError) as e:
+        print(f"could not hold the cards: {e}", file=sys.stderr)
+        return 1
+    until = CH._parse_time(h["until"])
+    say(f"cards held: {CH.cards_words(h['cards'])} for {h['who']} until {CH.clock_words(until)} "
+        f"({h['reason']}) - {h['_path']}. Every Saguaro start on this machine refuses until then, a supervisor's "
+        f"too; {ME} --release-cards ends it." + (f" It also ends with process {h['pid']}." if h.get("pid") else ""))
+    say(f"{CH.TOKEN_ENV}={h['token']}")       # (the last line: a script's own starts run with it and pass the hold)
+    return 0
+
+
+def card_hold_refusal(cfg_path: Path) -> str | None:
+    """A production start's card-hold check, before any GPU work (PLAN card-hold): the refusal line when a live
+    hold covers the config's cards, else None; the holds it ignored (expired, ended) are said in one line each."""
+    try:
+        cards = CH.cards_of_config(read_json(cfg_path))
+    except (OSError, ValueError):
+        cards = None
+    why, notes = CH.check_start(cards)
+    for n in notes:
+        say(f"  ({n})")
+    return why
+
+
 def start(cfg_path: Path, a) -> int:
     """Saguaro's server for an installed config: on a screen of its own in a terminal (tools/setup_tui.py: its
     dashboard - the Monitor's numbers from the engine - and its log), else in the terminal as it prints.  --allow /
-    --idle-unload given with a start are written into the config first (kept, as a setup keeps them)."""
+    --idle-unload given with a start are written into the config first (kept, as a setup keeps them).  A card hold
+    (./saguaro.sh --hold-cards) refuses the start first: one line on stderr, exit 75, nothing touches a GPU - under
+    llama-swap a load that fails at once."""
+    why = card_hold_refusal(cfg_path)
+    if why:
+        print(f"Saguaro does not start: {why}", file=sys.stderr, flush=True)
+        return CH.EXIT_HELD
     apply_server_flags(a, cfg_path)
     if setup_screen(a, asks=False):
         import setup_tui
@@ -7907,6 +7963,9 @@ def stop_signals() -> None:
 def serve_on_screen(cfg_path: Path, a) -> int:
     """Saguaro's server on the setup's screen (setup.UI): its exit code; one it did not choose stops there, with the
     last line its engine logged in this start (mostly the reason: "saguaro generate: pack: out of memory")."""
+    why = card_hold_refusal(cfg_path)                 # (the setup's own start: a card hold stops it here too)
+    if why:
+        fail(f"Saguaro does not start: {why}", f"{ME} starts it once the hold ends ({ME} --hold-status shows it)")
     cmd, env, info = server_command(cfg_path, a)
     log = Path(info["log"]) if info.get("log") else None
     seen = log.stat().st_size if log is not None and log.is_file() else 0
@@ -8481,6 +8540,29 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
              "wait for it (its page says \"loading\") or stop it, then run --bench again")
     except OSError:
         pass
+    # PLAN card-hold: the bench holds its cards for as long as it runs - a supervisor's production start on this
+    # box (llama-swap reloading the model for a client) refuses at once instead of loading into the measurement;
+    # the hold ends with this process (Ctrl+C, a crash) or at the wait + 15 min + a bench's longest run
+    hold = CH.ProcessHold("saguaro --bench", f"--bench of {cfg_path.name}" + (f" against {compare}" if compare else ""),
+                          cards=CH.cards_of_config(cfg) or "all",
+                          timeout_s=wait_min * 60 + 4 * 3600 * max(1, rounds if compare else 1))
+    try:
+        hold.take()
+    except CH.HeldError as e:
+        fail(f"the cards are held for other work: {e}", "wait for that hold to end, then run --bench again")
+    except OSError as e:
+        warn(f"the bench runs without a card hold ({e}): a supervisor may start production beside it")
+    try:
+        return _bench_held(cfg_path, cfg, version, compare, rounds, wait_min, lock_ok, tokens_file, text_ref,
+                           smoke, parallel, anyway)
+    finally:
+        hold.release()                             # (the bench's end ends it; an exit or a signal does too)
+
+
+def _bench_held(cfg_path, cfg, version, compare, rounds, wait_min, lock_ok, tokens_file, text_ref, smoke, parallel,
+                anyway) -> int:
+    """bench() past its checks, with the card hold taken."""
+    import socket
     sys.path.insert(0, str(ROOT))
     import serve.server as SV                      # the server's own engine command and environment
     import strata_tokenizer as ST
@@ -16286,7 +16368,26 @@ def main() -> int:
                          "ref: it checks out and updates the same way)")
     ap.add_argument("--configs-dir", type=Path, metavar="DIR",
                     help="with --update: also rebuild the engines of the configs in DIR (a supervisor's own folder)")
+    # the card hold (PLAN card-hold): while a test has the GPUs, a production start refuses at once (tools/card_hold.py)
+    ap.add_argument("--hold-cards", metavar="REASON",
+                    help="hold the GPUs for other work (a test, a game): until the hold ends, every Saguaro start on "
+                         "this machine - a supervisor's (llama-swap, systemd) included - refuses at once instead of "
+                         "loading; with --cards, --until / --for, --who")
+    ap.add_argument("--cards", metavar="N,M", help="with --hold-cards: the GPUs held (nvidia-smi's numbers; default all)")
+    ap.add_argument("--until", metavar="HH:MM", help="with --hold-cards: when the hold ends (local time; default in 2 h)")
+    ap.add_argument("--for", dest="hold_for", metavar="LENGTH", help="with --hold-cards: how long it lasts, e.g. 2h or 90m")
+    ap.add_argument("--who", metavar="NAME", help="with --hold-cards: the name a refused start shows (default user@host)")
+    ap.add_argument("--hold-token", metavar="TOKEN", help=argparse.SUPPRESS)   # (a script's own token: its tests pass)
+    ap.add_argument("--hold-pid", type=int, metavar="PID", help=argparse.SUPPRESS)   # (the hold ends with that process)
+    ap.add_argument("--release-cards", action="store_true",
+                    help="end the card hold (with --hold-token: only the hold that carries it)")
+    ap.add_argument("--hold-status", action="store_true", help="show the card hold, if there is one")
     a = ap.parse_args()
+    if a.hold_cards is not None or a.release_cards or a.hold_status:
+        return card_hold_cli(a, ap)
+    for flag, v in (("--cards", a.cards), ("--until", a.until), ("--for", a.hold_for), ("--who", a.who)):
+        if v is not None:
+            ap.error(f"{flag} goes with --hold-cards")
     if a.configs_dir is not None and not a.update:
         ap.error("--configs-dir goes with --update")
     if a.update and a.setup:

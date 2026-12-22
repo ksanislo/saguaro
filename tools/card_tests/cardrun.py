@@ -51,6 +51,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import card_hold as CH  # noqa: E402  (PLAN card-hold: the run holds the cards while its test servers run)
 
 # the family's saved-conversation folder, by engine (src/hy4/hy4_main.cpp, src/mm3/mm3_main.cpp,
 # src/ik2/ik2_main.cu, src/ds4/ds4_main.cpp); QFN takes a --session-dir argument instead.
@@ -444,6 +446,20 @@ def log_mark(path: Path) -> int:
         return 0
 
 
+_HOLD = None
+
+
+def card_hold_for(cfg: dict):
+    """This run's card hold (tools/card_hold.py ProcessHold), widened to the config's GPUs: taken by the first test
+    server, kept across the run's restarts and arms, released when the tool exits (Ctrl+C / SIGTERM too).  A hold
+    someone else has on these cards: HeldError (the tool stops - they are not its cards)."""
+    global _HOLD
+    if _HOLD is None:
+        _HOLD = CH.ProcessHold(f"card test {Path(sys.argv[0]).name}", f"card test {Path(sys.argv[0]).name}",
+                               cards=CH.cards_of_config(cfg) or "all")
+    return _HOLD.cover(CH.cards_of_config(cfg))
+
+
 class CardServer:
     """One test copy of a config, running on one port, with everything it writes under `out`."""
 
@@ -465,6 +481,10 @@ class CardServer:
         kv = kv_streaming_guard(json.loads(self.cfg_path.read_text()).get("args") or [])
         if kv:
             raise RuntimeError(kv)
+        # PLAN card-hold: the cards are this run's while it lasts - production's starts on the box refuse at once
+        # (the hold ends with this process, a crash included); this server passes it (the token rides in the
+        # environment it inherits)
+        card_hold_for(json.loads(self.cfg_path.read_text()))
         if self.serve_mark is None:      # the FIRST start of this run; restart() keeps the mark, so a
             self.serve_mark = log_mark(self.serve_log)        # check that spans the restart still sees
             self.engine_mark = log_mark(self.engine_log)      # its own save line and its own read-back

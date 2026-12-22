@@ -570,6 +570,7 @@ def _prod_wrap(host: str, ref: str, a, name: str = "", scan: bool = False) -> st
             + _restore_block(host)
             + (_tmp_leftover_block() if scan else "")
             + _hold_block(host, a)
+            + _card_hold_block(host, a, name)
             + _stop_block(host, a)
             + (_paul_recheck(beta) if host == "paul" else "")
             + _cards_wait_block(host, beta)
@@ -587,6 +588,38 @@ def _claim_block(ref: str) -> str:
             + f'echo "$GATE_CLAIM" >> {STATUS_FILE}\n')
 
 
+def _card_hold_block(host: str, a, name: str = "") -> str:
+    """PLAN card-hold: the card hold for the step, taken BEFORE production is stopped - from then on every
+    production start on the host (llama-swap loading the model for a client, a restarted service) refuses at once
+    instead of loading into the step's cards.  The beta install's own tools/card_hold.py writes it; it ends with
+    this step's script ($$ - a killed step too), at its expiry (the gate's longest waits + 15 min), or in
+    gate_restore; the step's own server passes it (SAGUARO_HOLD_TOKEN, exported).  Paul's box: GPU 1 only (GPU 0
+    is his own).  A hold someone else has: the step fails (the cards are theirs) and the trap restores.  A beta
+    without the helper (an older ref): a NOTE, the step runs as before."""
+    beta = shlex.quote(a.beta)
+    cards = "1" if host == "paul" else "all"
+    span = (int(getattr(a, "start_timeout", 600) or 600) + int(getattr(a, "longctx_timeout", 3600) or 3600)
+            + 2 * 3600 + 15 * 60)
+    why = shlex.quote(f"the release gate's {name or 'model'} step")
+    return ("# the card hold (PLAN card-hold): production's starts on this host refuse while the step runs\n"
+            f"GATE_HOLD_PY={beta}/.venv/bin/python\n"
+            f"GATE_HOLD_CH={beta}/tools/card_hold.py\n"
+            'if [ -f "$GATE_HOLD_CH" ]; then\n'
+            f'  GATE_HOLD_TOKEN=$("$GATE_HOLD_PY" "$GATE_HOLD_CH" take --who release-gate --reason {why}'
+            f' --cards {cards} --for {span}s --pid $$) || {{ echo "FAIL: the cards are held for other work (above)"; exit 1; }}\n'
+            '  export SAGUARO_HOLD_TOKEN="$GATE_HOLD_TOKEN"\n'
+            'else\n'
+            '  echo "NOTE: no tools/card_hold.py in the beta install: the step runs without a card hold"\n'
+            'fi\n')
+
+
+def _card_hold_release() -> str:
+    """gate_restore's part: our card hold out again (by its token - never someone else's)."""
+    return ('  if [ -n "${GATE_HOLD_TOKEN:-}" ]; then\n'
+            '    "$GATE_HOLD_PY" "$GATE_HOLD_CH" release --token "$GATE_HOLD_TOKEN" 2>/dev/null || true\n'
+            '  fi\n')
+
+
 def _claim_release() -> str:
     """Our CLAIM line out again (the claim.sh pattern: the exact line, through a temp file)."""
     return (f'grep -vxF "$GATE_CLAIM" {STATUS_FILE} > {STATUS_FILE}.gate.$$ 2>/dev/null\n'
@@ -601,17 +634,20 @@ def _restore_block(host: str) -> str:
     if host == "mangonel":
         return ("gate_restore() {\n"
                 "  rm -f /tmp/mangonel.hold\n"
+                + _card_hold_release()
                 + _claim_release() + "}\n"
                 "trap gate_restore EXIT\n")
     if host == "mortar":
         return ("gate_restore() {\n"
                 "  rm -f /tmp/mortar.hold\n"
+                + _card_hold_release() +
                 '  if [ "$GATE_WAS_ACTIVE" = 1 ]; then\n'
                 '    sudo -n systemctl start saguaro 2>/dev/null || echo "NOTE: the saguaro service was not started again"\n'
                 "  fi\n"
                 + _claim_release() + "}\n"
                 "trap gate_restore EXIT\n")
     return ("gate_restore() {\n"
+            + _card_hold_release()
             + _claim_release() + "}\n"
             "trap gate_restore EXIT\n")
 

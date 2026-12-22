@@ -18,6 +18,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -595,6 +596,61 @@ class ProdClear(unittest.TestCase):
         self.assertIn("rm -f /tmp/mangonel.hold", s)
         self.assertLess(s.index(RG.MANGONEL_UNLOAD), s.index("served_smoke.py"))
         self.assertLess(s.index("trap gate_restore EXIT"), s.index("served_smoke.py"))
+
+    def test_every_host_takes_the_card_hold_before_production_stops_and_gives_it_back(self):
+        for host in ("mangonel", "mortar", "paul"):
+            s = steps(host=host)["served-smoke"]
+            take = s.index("card_hold.py")
+            self.assertIn("take --who release-gate", s, host)
+            self.assertIn('export SAGUARO_HOLD_TOKEN="$GATE_HOLD_TOKEN"', s, host)
+            self.assertIn('release --token "$GATE_HOLD_TOKEN"', s, host)       # (gate_restore: ours only)
+            self.assertLess(s.index("trap gate_restore EXIT"), take, host)
+            self.assertLess(take, s.index("served_smoke.py"), host)
+            self.assertIn("--pid $$", s, host)                                 # (a killed step ends it)
+        self.assertLess(steps()["served-smoke"].index("card_hold.py"), steps()["served-smoke"].index(RG.MANGONEL_UNLOAD))
+        self.assertIn("--cards 1 ", steps(host="paul")["served-smoke"])          # (GPU 0 is Paul's own)
+        self.assertIn("--cards all ", steps(host="mortar")["served-smoke"])
+
+    def test_the_card_hold_block_runs(self):
+        """The block and gate_restore's part under bash, against this tree's tools/card_hold.py in a fake beta: the
+        hold is written with the step's pid, the token exported, a second holder refused, the restore ends it."""
+        import shutil
+        import subprocess
+        import tempfile
+        d = Path(tempfile.mkdtemp(prefix="rg-card-hold-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "beta" / ".venv" / "bin").mkdir(parents=True)
+        (d / "beta" / "tools").mkdir()
+        (d / "beta" / ".venv" / "bin" / "python").symlink_to(sys.executable)
+        (d / "beta" / "tools" / "card_hold.py").symlink_to(Path(RG.__file__).resolve().parent / "card_hold.py")
+        a = knobs()
+        a.beta = str(d / "beta")
+        hold = d / "cards.hold"
+        script = ("set -u\n" + RG._card_hold_block("mangonel", a, "served-smoke")
+                  + 'echo "token=$SAGUARO_HOLD_TOKEN"\n'
+                  + 'echo "<<"; cat "$SAGUARO_HOLD_FILE"; echo; echo ">>"\n'
+                  + "gate_restore() {\n" + RG._card_hold_release() + "}\n"
+                  + "gate_restore\n"
+                  + 'test -e "$SAGUARO_HOLD_FILE" && echo STILL || echo GONE\n')
+        env = dict(os.environ, SAGUARO_HOLD_FILE=str(hold))
+        env.pop("SAGUARO_HOLD_TOKEN", None)
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        tok = r.stdout.split("token=", 1)[1].split()[0]
+        h = json.loads(r.stdout.split("<<", 1)[1].split(">>", 1)[0])
+        self.assertEqual((h["who"], h["token"], h["cards"]), ("release-gate", tok, "all"))
+        self.assertIn("served-smoke", h["reason"])
+        self.assertTrue(r.stdout.rstrip().endswith("GONE"))
+        # someone else holds the cards: the step fails at the block, before production is touched
+        sys.path.insert(0, str(Path(RG.__file__).resolve().parent))
+        import card_hold as CH
+        CH.take("another test", who="someone", pid=os.getpid(), env={"SAGUARO_HOLD_FILE": str(hold)})
+        r = subprocess.run(["bash", "-c", "set -u\n" + RG._card_hold_block("mangonel", a) + "echo PAST\n"],
+                           capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAIL: the cards are held for other work", r.stdout)
+        self.assertIn("cards held for testing by someone", r.stderr)
+        self.assertNotIn("PAST", r.stdout)
 
     def test_mortar_stops_saguaro_only_if_it_was_active(self):
         s = steps(host="mortar")["served-smoke"]

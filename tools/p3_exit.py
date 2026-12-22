@@ -26,9 +26,10 @@ Every check is BUILT from what exists, called and never copied:
                 65K read, a lone chat at solo speed from every origin, TTFT under load, resume, edits - g3.py's
                 COVERAGE) are reported by the gate itself, never passed silently; the CB2 rows ref/CARD-TESTS.md
                 names stay with the manager until a tool measures them.  --hold-unloaded URL,MODEL,KEYFILE
-                (PLAN-bench-hold-unloaded) rides on this check only: the gate's pre-unload and watcher keep the
-                fronting llama-swap's model unloaded through the measurement (the key from the file, never on a
-                command line), and a run the front reloaded mid-measurement comes back marked "disturbed".
+                (PLAN-bench-hold-unloaded) rides on this check only: the gate's card hold (PLAN card-hold:
+                production's starts refuse while it runs) and pre-unload keep the fronting llama-swap's model off
+                the cards through the measurement (the key from the file, never on a command line), and a run
+                whose model was loaded at the end comes back marked "disturbed".
   g3-metrics    the P3 exit's own reads off the BETA's /metrics - never production's (12-19/20: the check read
                  the config's port, 8080, which is production's on the card boxes, and measured the production
                  install - 401 without a key).  The beta server is the kit's own, on the kit's own port
@@ -189,7 +190,8 @@ def _wrap(host: str, a, kind: str) -> str:
     if kind == "claim" or host == "mac":
         return claim + restore
     beta = shlex.quote(a.beta)
-    return (claim + restore + RG._hold_block(host, a) + RG._stop_block(host, a)
+    return (claim + restore + RG._hold_block(host, a) + RG._card_hold_block(host, a, "P3 exit")
+            + RG._stop_block(host, a)
             + (RG._paul_recheck(beta) if host == "paul" else "")
             # mangonel: llama-swap's cmdStop unlocks the clocks when production unloads - lock them again
             + ('sudo -n llm-gpu-clocks lock >/dev/null 2>&1 || true\n' if host == "mangonel" else "")
@@ -542,8 +544,8 @@ def checks_for(host: str, a) -> list:
         script=_wrap(host, a, "full") + RG._step_long_ctx(a.beta, a))
     add("g1", wrap="full",
         script=_gate_script(host, a, "G1", "", "full"))
-    # PLAN-bench-hold-unloaded: the hold rides on the timing check only - the gate's pre-unload and watcher
-    # keep the fronting swap's model unloaded through the measurement (the KEYFILE's path rides on the command
+    # PLAN-bench-hold-unloaded: the hold rides on the timing check only - the gate's card hold and pre-unload
+    # keep the fronting swap's model off the cards through the measurement (the KEYFILE's path rides on the command
     # line; its content never does - the gate reads it on the host and sends it as a header from the file).
     hold_extra = (f" --hold-unloaded {shlex.quote(a.hold_unloaded)}"
                   if getattr(a, "hold_unloaded", None) else "")
@@ -853,8 +855,8 @@ def main(argv=None) -> int:
     ap.add_argument("--hold-unloaded", default=None, metavar="URL,MODEL,KEYFILE",
                     help="keep the fronting llama-swap's MODEL unloaded through the g3 timing check "
                          "(PLAN-bench-hold-unloaded): tools/gate/run.py's --hold-unloaded rides on the g3 "
-                         "check - the pre-unload and the watcher re-unload whenever the front lists the model "
-                         "again, and a run the front reloaded mid-measurement comes back marked \"disturbed\". "
+                         "check - the card hold (production's starts refuse while it runs) and the pre-unload, "
+                         "and a run whose model was loaded at the end comes back marked \"disturbed\". "
                          "KEYFILE is a file ON THE HOST holding the front's API key (the gate reads it there "
                          "and sends it as a header from the file - never on a command line, never in a log)")
     ap.add_argument("--port", type=int, default=8091, help="the gate's own port for the model steps and the "

@@ -129,6 +129,8 @@ start_server() {   # (also used for phase C's fresh engine: the same config, an 
         --config "$CFG_T" --port "$PORT" >>"$SERVE_LOG" 2>&1 &
     echo $! > "$DIR/serve.pid"
 }
+. "$(dirname "${BASH_SOURCE[0]}")/health.sh"   # (card_hold_take: PLAN card-hold)
+card_hold_take "layer_pause.sh" "card test layer_pause.sh"   # (PLAN card-hold: production stays off the cards)
 start_server
 trap cleanup EXIT
 echo "server pid $(server_pid) on :$PORT, log $SERVE_LOG (loading the model ...)"

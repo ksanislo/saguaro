@@ -1092,6 +1092,7 @@ finish() {   # the EXIT path: the clocks this run took on, then the port, then e
     cleanup
     sessions_cleanup_all
 }
+card_hold_take "p40_sweep.sh" "card test p40_sweep.sh"   # (PLAN card-hold: production stays off the cards)
 trap finish EXIT
 trap 'finish; exit 130' INT     # Ctrl-C: the server on the port dies and its session folder goes with it
 trap 'finish; exit 143' TERM
