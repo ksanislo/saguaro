@@ -226,7 +226,10 @@ inline int32_t round_half_even(double x) {
 }
 
 /// A picture's target sides: the long side capped at max_side (aspect kept, round-half-even), then each side
-/// ceil'd to a multiple of factor (= patch x merge).  {0, 0} for sides the tower cannot read.
+/// ceil'd to a multiple of factor (= patch x merge).  {0, 0} for sides the tower cannot read.  A cap that is not
+/// a multiple of the factor: the ceil'd side lands on the largest multiple the cap admits, never above it (the
+/// published geometry's cap is exact - 1540 = 55 * 28 - and never reaches this; a geometry whose max_side is not
+/// a multiple of its factor gets sides it can read, which encode_chw then accepts).
 inline void target_size(int32_t width, int32_t height, int32_t factor, int32_t max_side, int32_t& out_w,
                         int32_t& out_h) {
     out_w = 0;
@@ -242,8 +245,9 @@ inline void target_size(int32_t width, int32_t height, int32_t factor, int32_t m
     }
     const int32_t ncols = (w - 1) / factor + 1;
     const int32_t nrows = (h - 1) / factor + 1;
-    out_w = ncols * factor;
-    out_h = nrows * factor;
+    const int32_t cap_mult = (max_side / factor) * factor;   // the largest multiple of factor the cap admits (>= factor)
+    out_w = std::min(ncols * factor, cap_mult);
+    out_h = std::min(nrows * factor, cap_mult);
 }
 
 /// One axis of the area resize: the taps (source index, weight) each destination pixel averages over.

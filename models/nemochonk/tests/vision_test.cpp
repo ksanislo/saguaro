@@ -386,6 +386,12 @@ static void check_target_size() {
     // a square over the cap stays square
     target_size(2000, 2000, 28, 1540, w, h);
     CHECK(w == 1540 && h == 1540, "a square stays a square: got %d x %d", w, h);
+    // a cap that is not a multiple of the factor: the ceil'd side lands on the largest multiple the cap admits
+    // (2000 x 100 -> capped 1550 x 78 -> ceils would pass the cap -> 1540 x 84, sides encode_chw accepts)
+    target_size(2000, 100, 28, 1550, w, h);
+    CHECK(w == 1540 && h == 84, "an inexact cap clamps to its largest multiple: got %d x %d", w, h);
+    target_size(1545, 10, 28, 1550, w, h);
+    CHECK(w == 1540 && h == 28, "an under-cap side still clamps: got %d x %d", w, h);
     // the tower cannot read
     target_size(0, 10, 28, 1540, w, h);
     CHECK(w == 0 && h == 0, "no picture");
