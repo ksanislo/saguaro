@@ -1,0 +1,24 @@
+// app/model_host/tests/fake_main.cpp - `saguaro-model-fake`: the model host over NemoChonk on gpu::fake's cards (the
+// family's sources compiled against the fake - nemochonk_model_place_fake_test's build - and the device seat of the
+// part memory over the same fake; Glimmer's CPU build beside it for --describe / --plan), the CPU build's multi-card end-to-end engine (serve/test_model_host.py).
+//   MODEL_HOST_TEST_FAKE_CARDS  the fake cards (default 2)
+//   MODEL_HOST_TEST_FAKE_MIB    each card's VRAM in MiB (default 1024)
+#include "../host_main.hpp"
+#include "gpu_fake.hpp"
+#include "glimmer/glm_model.hpp"
+#include "nemochonk/model/nc_model.hpp"
+
+#include <cstdlib>
+
+int main(int argc, char** argv) {
+    maya::gpu::fake::Config fc;
+    const char* cards = std::getenv("MODEL_HOST_TEST_FAKE_CARDS");
+    const char* mib = std::getenv("MODEL_HOST_TEST_FAKE_MIB");
+    fc.device_count = cards ? std::atoi(cards) : 2;
+    fc.vram_bytes = (size_t) (mib ? std::atoll(mib) : 1024) << 20;
+    fc.numa_nodes = 2;
+    maya::gpu::fake::configure(fc);
+    nemochonk::model::register_nemochonk();
+    saguaro::model::glimmer::register_glimmer();   // its CPU build: --describe / --plan on the fake cards
+    return saguaro::app::host_main(argc, argv, &saguaro::mem::make_device_part_memory);
+}

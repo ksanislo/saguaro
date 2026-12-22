@@ -3460,12 +3460,43 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(host_loop_test PRIVATE saguaro_host saguaro_toy_family maya_gpu_fake maya_warnings)
   add_test(NAME host_loop_test COMMAND host_loop_test)
   set_tests_properties(host_loop_test PROPERTIES TIMEOUT 120 LABELS host)
+  # the device set: the families' placement reports, the per-card plan, a refusal, the parts on their cards (gpu::fake)
+  add_executable(host_place_test app/model_host/tests/host_place_test.cpp runtime/mem/src/part_memory_device.cpp
+                                 runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(host_place_test PRIVATE src/gpu/fake/compat src/gpu/fake)
+  target_link_libraries(host_place_test PRIVATE saguaro_host saguaro_toy_family nemochonk_model nemochonk_ref
+                                               glimmer_model glimmer_ref maya_gpu_fake maya_warnings)
+  add_test(NAME host_place_test COMMAND host_place_test)
+  set_tests_properties(host_place_test PROPERTIES TIMEOUT 120 LABELS host
+                       FIXTURES_REQUIRED "nemochonk_fixtures;glimmer_fixtures")
+  if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
+    # `saguaro-model-fake`: the host over NemoChonk on gpu::fake's cards (the family compiled against the fake, as
+    # nemochonk_model_place_fake_test is) - the multi-card end-to-end test's engine (serve/test_model_host.py)
+    add_executable(saguaro-model-fake app/model_host/tests/fake_main.cpp runtime/mem/src/part_memory_device.cpp
+                   runtime/mem/src/backend_cuda.cpp models/nemochonk/model/nc_dev.cpp models/nemochonk/model/nc_state.cpp
+                   models/nemochonk/model/nc_model.cpp models/nemochonk/model/nc_experts.cpp
+                   models/nemochonk/model/nc_ops_cpu.cpp models/nemochonk/model/register.cpp)
+    target_compile_definitions(saguaro-model-fake PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
+    target_include_directories(saguaro-model-fake PRIVATE src/gpu/fake/compat src/gpu/fake ${CMAKE_CURRENT_SOURCE_DIR}/models
+                               ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+    target_link_libraries(saguaro-model-fake PRIVATE saguaro_host maya_gpu_fake glimmer_model nemochonk_mtp nemochonk_kernels nemochonk_moe
+                          maya_artifact maya_sample maya_mem_planner maya_exec_comm maya_warnings)
+  endif()
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     add_test(NAME host_e2e_py COMMAND ${Python3_EXECUTABLE} -m unittest serve.test_model_host
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(host_e2e_py PROPERTIES TIMEOUT 300 LABELS host
                          ENVIRONMENT "MODEL_HOST_TEST_TOY=$<TARGET_FILE:saguaro-model-toy>")
+    if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
+      # NemoChonk TINY on two (and four) gpu::fake cards through the host + its driver: greedy equals one card's
+      # + Glimmer TINY over two and four (host-seat) cards: the layer split and exec's TP2 x 2 equal one card
+      add_test(NAME host_fake_cards_py COMMAND ${Python3_EXECUTABLE} -m unittest serve.test_model_host.HostFakeCardsTest
+               serve.test_model_host.HostGlimmerCardsTest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(host_fake_cards_py PROPERTIES TIMEOUT 600 LABELS host
+                           FIXTURES_REQUIRED "nemochonk_fixtures;glimmer_fixtures"
+                           ENVIRONMENT "MODEL_HOST_TEST_FAKE=$<TARGET_FILE:saguaro-model-fake>;MODEL_HOST_TEST_FAKE_PACK=${PROJECT_BINARY_DIR}/nemochonk-fixtures/tiny-mx.blk.gguf;MODEL_HOST_TEST_NC_RUN=$<TARGET_FILE:nemochonk_model_run>;MODEL_HOST_TEST_GLM_BIN=$<TARGET_FILE:saguaro-model>;MODEL_HOST_TEST_GLM_PACK=${PROJECT_BINARY_DIR}/glimmer-fixtures/tiny-glimmer.gguf")
+    endif()
   endif()
 endif()
 

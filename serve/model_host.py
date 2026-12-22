@@ -9,7 +9,7 @@ every request is a bgen the HOST places (D-003), answered by bplace with its slo
 bstop and drains to its bdone before the slot's queue is used again (QE's "STOP + drain to this slice's DONE").
 
 A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
-"parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep" become the host's flags.
+"numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep" become the host's flags.
 "tokenizer": "bytes" serves a pack without a tokenizer (the test packs): ByteIdTokenizer below.
 """
 from __future__ import annotations
@@ -41,6 +41,14 @@ def host_args(cfg: dict) -> list[str]:
     devs = cfg.get("devices")
     if devs is not None:
         args += ["--devices", ",".join(str(d) for d in (devs if isinstance(devs, list) else [devs]))]
+    numa = cfg.get("numa")             # the cards' NUMA nodes, one per device (absent: the host's probe)
+    if numa is not None:
+        args += ["--numa", ",".join(str(n) for n in (numa if isinstance(numa, list) else [numa]))]
+    p2p = cfg.get("p2p")               # the P2P pairs [[0, 1], [2, 3]] ([] = none; absent: the host's probe)
+    if p2p is not None:
+        args += ["--p2p", ",".join(f"{int(a)}-{int(b)}" for a, b in p2p) or "none"]
+    if cfg.get("layout"):              # the family's layout row, or "exec" (absent: the family's default)
+        args += ["--layout", str(cfg["layout"])]
     for key, flag in (("parallel", "--parallel"), ("max_context", "--max-context"), ("draft", "--draft"),
                       ("chunk", "--chunk"), ("cells", "--cells"), ("session_dir", "--session-dir"),
                       ("resident", "--resident"), ("keep", "--keep")):

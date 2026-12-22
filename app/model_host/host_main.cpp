@@ -1,5 +1,6 @@
 // app/model_host/host_main.cpp - `saguaro-model` (host_main.hpp has the usage).
 #include "host_main.hpp"
+#include "host_plan.hpp"
 
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/platform/protocol_out.hpp"
@@ -36,8 +37,10 @@ struct ArchFamily {
 constexpr ArchFamily kArchFamily[] = {{"nemochonk", "nemochonk"}, {"muse-glimmer", "glimmer"}};
 
 struct Args {
-    std::string family, pack, session_dir, mode = "serve";
-    std::vector<int> devices{0};
+    std::string family, pack, session_dir, mode = "serve", layout;
+    std::vector<int> devices{0}, numa;
+    std::vector<std::pair<int, int>> p2p;
+    bool p2p_given = false;
     int parallel = 2, chunk = 512, draft = 0, resident = 4, keep = 64;
     int64_t max_context = 0, cells = 0;
 };
@@ -55,7 +58,7 @@ int usage() {
     std::fprintf(stderr,
                  "usage: saguaro-model --pack <gguf> [--family <name>] [--devices 0] [--parallel N] "
                  "[--max-context N] [--chunk N] [--draft D] [--cells N] [--session-dir D] [--resident N] "
-                 "[--keep N] [--describe | --plan | --serve]\n");
+                 "[--keep N] [--numa 0,0,1,1] [--p2p 0-1,2-3|none] [--layout <row>] [--describe | --plan | --serve]\n");
     return 2;
 }
 
@@ -72,6 +75,22 @@ bool parse(int argc, char** argv, Args& a) {
         if (k == "--family") a.family = next();
         else if (k == "--pack") a.pack = next();
         else if (k == "--devices") a.devices = ints(next());
+        else if (k == "--numa") a.numa = ints(next());
+        else if (k == "--layout") a.layout = next();
+        else if (k == "--p2p") {
+            a.p2p_given = true;
+            std::stringstream ss(next());
+            std::string x;
+            while (std::getline(ss, x, ',')) {
+                const size_t dash = x.find('-');
+                if (x == "none" || x.empty()) continue;
+                if (dash == std::string::npos) {
+                    std::fprintf(stderr, "saguaro-model: --p2p takes pairs a-b (or none), not %s\n", x.c_str());
+                    return false;
+                }
+                a.p2p.push_back({std::atoi(x.substr(0, dash).c_str()), std::atoi(x.substr(dash + 1).c_str())});
+            }
+        }
         else if (k == "--parallel") a.parallel = std::atoi(next().c_str());
         else if (k == "--max-context") a.max_context = std::atoll(next().c_str());
         else if (k == "--chunk") a.chunk = std::atoi(next().c_str());
@@ -88,6 +107,14 @@ bool parse(int argc, char** argv, Args& a) {
             std::fprintf(stderr, "saguaro-model: unknown argument %s\n", k.c_str());
             return false;
         }
+    }
+    if (a.devices.empty()) {
+        std::fprintf(stderr, "saguaro-model: --devices names no card\n");
+        return false;
+    }
+    if (!a.numa.empty() && a.numa.size() != a.devices.size()) {
+        std::fprintf(stderr, "saguaro-model: --numa names %zu nodes for %zu devices\n", a.numa.size(), a.devices.size());
+        return false;
     }
     return !a.pack.empty();
 }
@@ -149,8 +176,22 @@ std::string spec_json(const sm::ModelSpec& s) {
         o << (i ? ", " : "") << "{\"name\": " << jstr(s.state[i].name) << ", \"tiers\": \""
           << tier_name(s.state[i].tiers) << "\", \"bytes_per_cell\": " << s.state[i].bytes_per_cell
           << ", \"fixed_bytes\": " << s.state[i].fixed_bytes << ", \"layers\": [" << s.state[i].layers.begin
-          << ", " << s.state[i].layers.end << "]}";
-    o << "]}";
+          << ", " << s.state[i].layers.end << "], \"dev\": " << s.state[i].dev << "}";
+    o << "]";
+    if (s.placement) {
+        const sm::Placement& p = *s.placement;
+        o << ", \"placement\": {\"layout\": " << jstr(p.layout) << ", \"logits_dev\": " << p.logits_dev
+          << ", \"devices\": [";
+        for (size_t i = 0; i < p.devices.size(); ++i)
+            o << (i ? ", " : "") << "{\"dev\": " << p.devices[i].dev << ", \"numa\": " << p.devices[i].numa
+              << ", \"role\": " << jstr(p.devices[i].role) << ", \"layers\": [" << p.devices[i].layers.begin << ", "
+              << p.devices[i].layers.end << "], \"weight_bytes\": " << p.devices[i].weight_bytes
+              << ", \"work_bytes\": " << p.devices[i].work_bytes << "}";
+        o << "], \"notes\": [";
+        for (size_t i = 0; i < p.notes.size(); ++i) o << (i ? ", " : "") << jstr(p.notes[i]);
+        o << "]}";
+    }
+    o << "}";
     return o.str();
 }
 
@@ -182,6 +223,38 @@ mem::MachineFacts facts_of(const std::vector<int>& devs, mem::PartMemory& memory
     }
     f.ram_bytes = (uint64_t) sysconf(_SC_PHYS_PAGES) * (uint64_t) sysconf(_SC_PAGE_SIZE);
     return f;
+}
+
+// The memory plan for the spec: per card from the family's placement (host_plan.hpp), or - a family that places
+// nothing, one card - the pooled demand above.  `why`: the set cannot carry the family at all (no placement for
+// several cards, a placement outside the set); the plan's verdict is the caller's.
+struct HostPlan {
+    mem::PlanResult plan;
+    bool per_card = false;
+    std::string why;
+};
+
+HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::PartMemory& memory) {
+    HostPlan h;
+    mem::PlanConfig pc;
+    pc.max_context = (uint64_t) ctx;
+    pc.parallel = (uint64_t) a.parallel;
+    if (spec.placement) {
+        mem::ModelDemand d;
+        h.why = card_demand(spec, a.devices, a.parallel, 1 + a.draft, &d);
+        if (!h.why.empty()) return h;
+        h.per_card = true;
+        const uint64_t ram = (uint64_t) sysconf(_SC_PHYS_PAGES) * (uint64_t) sysconf(_SC_PAGE_SIZE);
+        h.plan = mem::plan(card_facts(a.devices, memory, ram), d, pc);
+        return h;
+    }
+    if (a.devices.size() != 1) {
+        h.why = "family '" + spec.info.family + "' reports no placement, so it serves one card (--devices names " +
+                std::to_string(a.devices.size()) + ")";
+        return h;
+    }
+    h.plan = mem::plan(facts_of(a.devices, memory), demand_of(spec, a.parallel, 1 + a.draft), pc);
+    return h;
 }
 
 wire::Value vint(int64_t i) {
@@ -219,6 +292,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     cfg.parallel = a.parallel;
     cfg.drafter = true;   // the drafter's parts are in the layout either way (DRAFT-3); --draft 0 offers none
     cfg.vision = false;
+    cfg.topology = topology_of(a.devices, a.numa, a.p2p, a.p2p_given, *memory);
+    cfg.layout = a.layout;
 
     if (a.mode != "serve") {
         if (!fam) {
@@ -230,10 +305,20 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
         if (a.mode == "describe") {
             out = spec_json(spec) + "\n";
         } else {
-            mem::PlanConfig pc;
-            pc.max_context = (uint64_t) (a.max_context > 0 ? a.max_context : spec.info.trained_context);
-            pc.parallel = (uint64_t) a.parallel;
-            out = mem::to_json(mem::plan(facts_of(a.devices, *memory), demand_of(spec, a.parallel, 1 + a.draft), pc)) + "\n";
+            const HostPlan hp =
+                host_plan(a, spec, a.max_context > 0 ? a.max_context : spec.info.trained_context, *memory);
+            if (!hp.why.empty()) {
+                std::fprintf(stderr, "saguaro-model: %s\n", hp.why.c_str());
+                return 1;
+            }
+            out = mem::to_json(hp.plan) + "\n";
+            if (hp.per_card && !memory->device_backed()) {
+                std::fprintf(stderr, "saguaro-model: the %s seat knows no card's memory - the per-card lines need the "
+                                     "device build\n", memory->name());
+            } else if (hp.per_card) {
+                std::fprintf(stderr, "%s", card_lines(hp.plan, a.devices).c_str());
+                if (!hp.plan.valid) std::fprintf(stderr, "saguaro-model: %s\n", refusal(hp.plan, a.devices).c_str());
+            }
         }
         std::fwrite(out.data(), 1, out.size(), stdout);
         return 0;
@@ -254,30 +339,45 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
         es.fatal(err);
         return 1;
     }
-    if (a.devices.size() != 1) {
-        // the parts' devices come from the family's placement, which the interface does not report yet
-        es.fatal("the model host serves one device today (--devices names " + std::to_string(a.devices.size()) + ")");
-        return 1;
-    }
     const sm::ModelSpec spec = fam->describe(cfg);
     const int64_t ctx = a.max_context > 0 ? a.max_context : spec.info.trained_context;
     std::fprintf(stderr, "[host] %s (%s): vocab %lld, context %lld, %zu state parts, %d rows, draft %d\n",
                  fam_name.c_str(), spec.info.name.c_str(), (long long) spec.info.vocab, (long long) ctx,
                  spec.state.size(), a.parallel, a.draft);
+    // the placement (the family's, over --devices and the facts) and the per-card plan, checked before any load:
+    // a card that does not hold its share refuses the load by name (QFN: the split is priced before load)
+    const HostPlan hp = host_plan(a, spec, ctx, *memory);
+    if (!hp.why.empty()) {
+        es.fatal(hp.why);
+        return 1;
+    }
+    const mem::PlanResult& mp = hp.plan;
+    if (spec.placement) {
+        const sm::Placement& pl = *spec.placement;
+        std::fprintf(stderr, "[host] placement %s, logits on %s\n", pl.layout.c_str(),
+                     pl.logits_dev < 0 ? "the host" : ("card " + std::to_string(pl.logits_dev)).c_str());
+        for (const sm::DevicePlace& d : pl.devices)
+            std::fprintf(stderr, "[host]   card %d (node %d): %s - weights %s, buffers %s\n", d.dev, d.numa,
+                         d.role.c_str(), gib(d.weight_bytes).c_str(), gib(d.work_bytes).c_str());
+        for (const std::string& n : pl.notes) std::fprintf(stderr, "[host]   note: %s\n", n.c_str());
+    }
+    if (hp.per_card && memory->device_backed()) {
+        std::fprintf(stderr, "%s", card_lines(mp, a.devices).c_str());
+        if (!mp.valid) {
+            es.fatal("the cards do not hold the model: " + refusal(mp, a.devices));
+            return 1;
+        }
+    } else if (hp.per_card) {
+        std::fprintf(stderr, "[host] the %s seat: the per-card lines are not checked\n", memory->name());
+    } else if (!mp.valid) {
+        std::fprintf(stderr, "[host] the memory plan is short (%s) - loading anyway, the family binds its own weights\n",
+                     mp.largest_term.c_str());
+    }
     std::unique_ptr<sm::Model> model = fam->factory(cfg);
     if (!model) {
         es.fatal("the family's factory built no model");
         return 1;
     }
-    const int dev = a.devices[0];
-    // one device: the family's own one-card placement on cfg.devices[0] (bind's exec plan stays null; exec::choose
-    // over several cards waits for the parts' devices to come back from the family - follow-up)
-    const mem::PlanResult mp =
-        mem::plan(facts_of(a.devices, *memory), demand_of(spec, a.parallel, 1 + a.draft),
-                  mem::PlanConfig{(uint64_t) ctx, (uint64_t) a.parallel});
-    if (!mp.valid)
-        std::fprintf(stderr, "[host] the memory plan is short (%s) - loading anyway, the family binds its own weights\n",
-                     mp.largest_term.c_str());
     const sm::Status bs = model->bind(sm::Model::BindInput{&mp, nullptr});
     if (!bs.ok) {
         es.fatal("bind: " + bs.message);
@@ -290,7 +390,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     sc.keep = a.keep;
     sc.dir = a.session_dir;
     sc.identity = conv::spec_identity(spec, a.pack);
-    for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : dev);
+    sc.part_dev = part_devices(spec, a.devices);
     conv::Store store(spec, *memory, sc);
     const int found = store.load_dir();
     if (found) std::fprintf(stderr, "[host] %d saved conversations in %s\n", found, a.session_dir.c_str());
@@ -298,7 +398,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     hc.rows = a.parallel;
     hc.max_draft = a.draft;
     hc.chunk = a.chunk;
-    hc.head_dev = memory->device_backed() ? dev : -1;
+    hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
     sched::HostLoop loop(*model, spec, store, *memory, hc, es);
     wire::Kv info;
     info["family"] = vstr(fam_name);

@@ -287,6 +287,9 @@ KEY_PINS = {
         "engine": X(DESC),                    #  the host's P6 entry, a follow-up)
         "exe": X(VISION_EXE),
         "family": X(IDENTITY),
+        "layout": X(DESC),
+        "numa": X(DESC),
+        "p2p": X(DESC),
         "pack": X(DESC),
     },
     "serve/qfn_engine.py": {

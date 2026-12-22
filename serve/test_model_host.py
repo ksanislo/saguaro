@@ -304,5 +304,125 @@ class HostNemoChonkTest(unittest.TestCase):
         self.assertEqual(e2.last["reused"], len(h[0]) - 4)
 
 
+# ---- NemoChonk TINY on gpu::fake's cards (CPU build; ctest's host_fake_cards_py sets MODEL_HOST_TEST_FAKE = the built
+# saguaro-model-fake, MODEL_HOST_TEST_FAKE_PACK = the tiny pack, MODEL_HOST_TEST_NC_RUN = nemochonk_model_run): the
+# layer split over two and four fake cards through the host and its driver - greedy equals one card's and
+# nemochonk_model_run's, two at once, drafting, park / restore, the session dir; a card too small refuses by name.
+FAKE = os.environ.get("MODEL_HOST_TEST_FAKE")
+FAKE_PACK = os.environ.get("MODEL_HOST_TEST_FAKE_PACK")
+
+
+def fake_reference(prompt, n, draft=0):
+    with tempfile.NamedTemporaryFile("w", suffix=".tok", delete=False) as f:
+        f.write(" ".join(str(t) for t in prompt))
+    args = [NC_RUN, "--pack", FAKE_PACK, "--tokens", f.name, "--decode", str(n)]
+    if draft:
+        args += ["--draft", str(draft)]
+    out = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    os.unlink(f.name)
+    if out.returncode:
+        raise RuntimeError(out.stderr[-2000:])
+    line = next(x for x in out.stdout.splitlines() if x.startswith("tokens:"))
+    return [int(t) for t in line.split()[1:]]
+
+
+@unittest.skipUnless(FAKE and FAKE_PACK and NC_RUN and Path(FAKE).exists(),
+                     "no fake-card run asked (MODEL_HOST_TEST_FAKE / _FAKE_PACK / _NC_RUN)")
+class HostFakeCardsTest(unittest.TestCase):
+    P1 = [(i * 37 + 11) % 240 for i in range(48)]
+    P2 = [(i * 53 + 5) % 240 for i in range(29)]
+
+    def engine(self, cards=2, mib=1024, **kw):
+        cfg = {"engine": "model-host", "exe": FAKE, "pack": FAKE_PACK, "devices": list(range(cards)),
+               "numa": [d // 2 for d in range(cards)], "p2p": [[0, 1], [2, 3]], "parallel": 2, "draft": 0,
+               "max_context": 4096}
+        cfg.update(kw)
+        self.log = Path(tempfile.mkdtemp()) / "host.log"
+        env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS=str(max(cards, 1)), MODEL_HOST_TEST_FAKE_MIB=str(mib))
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(self.log), env=env)
+        self.addCleanup(e.close)
+        return e
+
+    def test_split_greedy_two_draft(self):
+        ref1, ref2 = fake_reference(self.P1, 32), fake_reference(self.P2, 32)
+        one = self.engine(cards=1)
+        self.assertEqual(run(one, self.P1, 32), ref1, "one fake card vs nemochonk_model_run")
+        one.close()
+        for cards in (2, 4):
+            e = self.engine(cards=cards)
+            log = self.log.read_text()
+            self.assertIn("layer-split", log)
+            for c in range(cards):
+                self.assertIn(f"card {c} (node {c // 2})", log)
+            self.assertEqual(run(e, self.P1, 32), ref1, f"{cards} cards: solo greedy")
+            out = {}
+            th = [threading.Thread(target=lambda k, p: out.__setitem__(k, run(e, p, 32)), args=(k, p))
+                  for k, p in ((1, self.P1), (2, self.P2))]
+            for t in th:
+                t.start()
+            for t in th:
+                t.join(240)
+            self.assertEqual(out.get(1), ref1, f"{cards} cards: row 1 of two")
+            self.assertEqual(out.get(2), ref2, f"{cards} cards: row 2 of two")
+            e.close()
+        d = self.engine(cards=2, draft=3)
+        self.assertEqual(run(d, self.P1, 32), fake_reference(self.P1, 32, draft=3), "2 cards: drafting vs --draft 3")
+        self.assertGreater(d.last["drafts_offered"] or 0, 0)   # the tiny pack's MTP head accepts none (the reference: 0 / 96)
+
+    def test_split_park_restore_save(self):
+        sdir = tempfile.mkdtemp()
+        e = self.engine(cards=2, parallel=1, resident=1, session_dir=sdir)
+        h = [list(self.P1), list(self.P2)]
+        for turn in range(2):
+            for c in range(2):
+                r = run(e, h[c], 10)
+                self.assertEqual(r, fake_reference(h[c], 10), f"turn {turn} conversation {c}")
+                if turn:
+                    self.assertGreater(e.last["reused"], 0)
+                h[c] = h[c] + r + [7, 8, 9]
+        e.close()
+        self.assertRegex(self.log.read_text(), r"[1-9]\d* parked, [1-9]\d* restored")
+        e2 = self.engine(cards=2, parallel=1, resident=1, session_dir=sdir)
+        self.assertEqual(run(e2, h[0], 10), fake_reference(h[0], 10), "2 cards, after a restart")
+
+    def test_small_card_refuses(self):
+        with self.assertRaises(RuntimeError) as cm:
+            self.engine(cards=2, mib=40)
+        msg = str(cm.exception)
+        self.assertIn("the cards do not hold the model", msg)
+        self.assertRegex(msg, r"card [01] needs")
+        self.assertIn("SHORT", self.log.read_text())
+
+
+# ---- Glimmer TINY over several (host-seat) cards on the CPU build: MODEL_HOST_TEST_GLM_BIN = the CPU saguaro-model,
+# MODEL_HOST_TEST_GLM_PACK = the tiny pack.  The layer split and exec's TP2 x 2 answer as one card does.
+GLM_BIN = os.environ.get("MODEL_HOST_TEST_GLM_BIN")
+GLM_PACK = os.environ.get("MODEL_HOST_TEST_GLM_PACK")
+
+
+@unittest.skipUnless(GLM_BIN and GLM_PACK and Path(GLM_BIN).exists(), "no CPU Glimmer run asked (MODEL_HOST_TEST_GLM_*)")
+class HostGlimmerCardsTest(unittest.TestCase):
+    P = [(i * 37 + 11) % 200 for i in range(40)]
+
+    def answer(self, **kw):
+        cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": GLM_PACK, "parallel": 2, "draft": 0,
+               "max_context": 2048, **kw}
+        log = Path(tempfile.mkdtemp()) / "host.log"
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(log))
+        try:
+            return run(e, self.P, 24), log.read_text()
+        finally:
+            e.close()
+
+    def test_split_and_tp_equal_one_card(self):
+        one, _ = self.answer(devices=[0])
+        split, log = self.answer(devices=[0, 1], layout="layer-split")
+        self.assertEqual(split, one, "layer split over two")
+        self.assertIn("layer-split", log)
+        tp, log = self.answer(devices=[0, 1, 2, 3], numa=[0, 0, 1, 1], p2p=[[0, 1], [2, 3]])
+        self.assertEqual(tp, one, "exec's TP2 x 2 over four")
+        self.assertIn("tp-stages", log)
+
+
 if __name__ == "__main__":
     unittest.main()

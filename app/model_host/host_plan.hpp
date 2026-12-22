@@ -1,0 +1,178 @@
+// app/model_host/host_plan.hpp - the model host's device set: the topology facts the families place against, each
+// state part's card, and the per-card memory plan from the family's placement report (include/saguaro/model/
+// model.hpp's Placement) checked by runtime/mem's planner, card by card.
+//
+// QFN's shape (engines/qfn: the layer split's stages priced from the pack before load - src/exec/split_search.cpp -
+// and the load refused by the card that does not hold its stage, the K/V of a stage's layers on the stage's card):
+// the family places, the host checks every card's line before anything is allocated - the weights and buffers the
+// family reports for the card, the fixed state of the guaranteed conversations whose parts live there, the per-cell
+// state at the full context on that card, the logits window on the head's card.  Pure: no allocation, no device.
+#pragma once
+
+#include "saguaro/exec/facts.hpp"
+#include "saguaro/mem/part_memory.hpp"
+#include "saguaro/mem/planner.hpp"
+#include "saguaro/model/model.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace saguaro::app {
+
+// Per card, beside what the family reports: the CUDA/HIP context's allocator slack and the kernel libraries'
+// workspaces the families do not count (a named overhead, the planner's overhead_device).
+inline constexpr uint64_t kCardMarginBytes = 256ull << 20;
+
+// The P2P figure a flag or the probe's yes stands for (GB/s): exec's pick reads only "> 0" (the pair has P2P);
+// run_main's value, a PCIe 3.0 x16 peer copy.
+inline constexpr double kPeerGbs = 10.0;
+
+// The facts for `devices` (in their order): VRAM from the memory seat's total, the NUMA node and the P2P pairs from
+// the flags when given (`numa`: one node per device; `p2p`: device-id pairs), else the seat's probe.
+inline exec::TopologyFacts topology_of(const std::vector<int>& devices, const std::vector<int>& numa,
+                                       const std::vector<std::pair<int, int>>& p2p, bool p2p_given,
+                                       mem::PartMemory& memory) {
+    exec::TopologyFacts t;
+    int maxd = 0;
+    for (int d : devices) maxd = std::max(maxd, d);
+    t.links.p2p_gbs.assign((size_t) maxd + 1, std::vector<double>((size_t) maxd + 1, 0.0));
+    for (size_t i = 0; i < devices.size(); ++i) {
+        exec::DeviceFact f;
+        f.id = devices[i];
+        size_t fr = 0, tot = 0;
+        memory.mem_info(devices[i], &fr, &tot);
+        f.vram_bytes = tot;
+        f.numa_node = i < numa.size() ? numa[i] : memory.numa_node(devices[i]);
+        t.devices.push_back(f);
+    }
+    if (p2p_given) {
+        for (auto [a, b] : p2p)
+            if (a >= 0 && b >= 0 && a <= maxd && b <= maxd && a != b)
+                t.links.p2p_gbs[(size_t) a][(size_t) b] = t.links.p2p_gbs[(size_t) b][(size_t) a] = kPeerGbs;
+    } else {
+        for (int a : devices)
+            for (int b : devices)
+                if (a != b && memory.can_access_peer(a, b)) t.links.p2p_gbs[(size_t) a][(size_t) b] = kPeerGbs;
+    }
+    return t;
+}
+
+// Each state part's card on the host's set: -1 a host part, the family's card, or the set's first card for a family
+// that places nothing (model::kAnyDevice).
+inline std::vector<int> part_devices(const model::ModelSpec& s, const std::vector<int>& devices) {
+    std::vector<int> d;
+    for (const model::StatePart& p : s.state)
+        d.push_back(p.tiers == model::Tier::host ? -1 : p.dev == model::kAnyDevice ? devices.at(0) : p.dev);
+    return d;
+}
+
+// The card's index in `devices` (-1: not in the set).
+inline int index_of(const std::vector<int>& devices, int dev) {
+    for (size_t i = 0; i < devices.size(); ++i)
+        if (devices[i] == dev) return (int) i;
+    return -1;
+}
+
+// The planner's demand from a placement, one line per card of `devices` (MachineFacts' order).  `rows` x `width`:
+// the step's shape (the logits window: rows x width x vocab f32 on the head's card).  Empty string, or why the
+// placement does not fit the set (a card outside it, a part on no card of it, no card at all).
+inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>& devices, int rows, int width,
+                               mem::ModelDemand* out) {
+    mem::ModelDemand d;
+    if (!s.placement) return "the family reports no placement";
+    const model::Placement& pl = *s.placement;
+    if (pl.devices.empty())
+        return pl.notes.empty() ? std::string("the family placed nothing on these cards") : pl.notes.front();
+    d.device_must_bytes.assign(devices.size(), 0);
+    d.device_kv_bytes_per_token.assign(devices.size(), 0);
+    for (const model::DevicePlace& dp : pl.devices) {
+        const int i = index_of(devices, dp.dev);
+        if (i < 0) return "the placement names card " + std::to_string(dp.dev) + ", not one of --devices";
+        d.device_must_bytes[(size_t) i] += dp.weight_bytes + dp.work_bytes;
+        d.weights_must_bytes += dp.weight_bytes;
+    }
+    const std::vector<int> pdev = part_devices(s, devices);
+    for (size_t k = 0; k < s.state.size(); ++k) {
+        const model::StatePart& p = s.state[k];
+        if (pdev[k] < 0) {   // the host tier: per cell in the pinned total, fixed in the host's overhead
+            d.kv_bytes_per_token += p.bytes_per_cell;
+            d.overhead_host_bytes += p.fixed_bytes * (uint64_t) std::max(1, rows);
+            continue;
+        }
+        const int i = index_of(devices, pdev[k]);
+        if (i < 0)
+            return "state part " + p.name + " is placed on card " + std::to_string(pdev[k]) + ", not one of --devices";
+        d.device_kv_bytes_per_token[(size_t) i] += p.bytes_per_cell;
+        d.device_must_bytes[(size_t) i] += p.fixed_bytes * (uint64_t) std::max(1, rows);
+    }
+    if (pl.logits_dev >= 0) {
+        const int i = index_of(devices, pl.logits_dev);
+        if (i < 0)
+            return "the logits window is placed on card " + std::to_string(pl.logits_dev) + ", not one of --devices";
+        d.device_must_bytes[(size_t) i] += (uint64_t) std::max(1, rows) * (uint64_t) std::max(1, width) *
+                                           (uint64_t) std::max<int64_t>(1, s.info.vocab) * 4;
+    }
+    d.overhead_device_bytes = kCardMarginBytes;
+    *out = std::move(d);
+    return {};
+}
+
+// The machine's facts for the per-card check: each card's FREE bytes (what this process can still take - another
+// program's allocations included), the host's RAM.
+inline mem::MachineFacts card_facts(const std::vector<int>& devices, mem::PartMemory& memory, uint64_t ram_bytes) {
+    mem::MachineFacts f;
+    for (int d : devices) {
+        size_t fr = 0, tot = 0;
+        memory.mem_info(d, &fr, &tot);
+        mem::DeviceFact df;
+        df.vram_bytes = fr;
+        f.devices.push_back(df);
+    }
+    f.ram_bytes = ram_bytes;
+    return f;
+}
+
+inline std::string gib(uint64_t b) {
+    char s[32];
+    std::snprintf(s, sizeof s, "%.2f GiB", (double) b / (double) (1ull << 30));
+    return s;
+}
+
+// The per-card lines, one a card.
+inline std::string card_lines(const mem::PlanResult& r, const std::vector<int>& devices) {
+    std::string o;
+    for (size_t i = 0; i < r.devices.size() && i < devices.size(); ++i) {
+        const mem::DeviceLine& l = r.devices[i];
+        o += "card " + std::to_string(devices[i]) + ": must " + gib(l.must) + " + state at the full context " +
+             gib(l.guarantee) + " = " + gib(l.need) + " of " + gib(l.have) + " room" +
+             (l.ok ? "" : " - SHORT by " + gib(l.need - l.have)) + "\n";
+    }
+    return o;
+}
+
+// The refusal's words for an invalid plan: the card that does not fit, by how much, and the planner's suggestions.
+inline std::string refusal(const mem::PlanResult& r, const std::vector<int>& devices) {
+    std::string why;
+    for (size_t i = 0; i < r.devices.size() && i < devices.size(); ++i) {
+        const mem::DeviceLine& l = r.devices[i];
+        if (l.ok) continue;
+        why += std::string(why.empty() ? "" : "; ") + "card " + std::to_string(devices[i]) + " needs " + gib(l.need) +
+               " (weights + buffers + fixed state " + gib(l.must) + ", per-cell state at the full context " +
+               gib(l.guarantee) + "), it has " + gib(l.have);
+    }
+    if (why.empty()) why = "the plan is short on " + r.largest_term + " by " + gib(r.shortfall);
+    if (r.suggestions.max_context > 0)
+        why += "; at --parallel " + std::to_string(r.g) + " a --max-context up to " +
+               std::to_string(r.suggestions.max_context) + " fits";
+    if (r.suggestions.max_g > 0 && r.suggestions.max_g < r.g)
+        why += "; at this context --parallel " + std::to_string(r.suggestions.max_g) + " fits";
+    if (r.suggestions.max_context == 0 && r.suggestions.max_g == 0)
+        why += "; no context fits: the weights alone are past a card - more cards, or a smaller quant";
+    return why;
+}
+
+}  // namespace saguaro::app
