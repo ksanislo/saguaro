@@ -195,7 +195,9 @@ int main() {
         bad.mtp_pack = fixture("tiny-mx.blk.gguf");   // the full pack is not the MTP block's alone
         NcModel m3(bad);
         st = m3.bind({});
-        CHECK(!st.ok && st.message.find("not an MTP tensor") != std::string::npos, "the full pack as MTP file: %s",
+        CHECK(!st.ok && (st.message.find("not an MTP tensor") != std::string::npos ||
+                         st.message.find("two block indices") != std::string::npos),
+              "the full pack as MTP file: %s",
               st.message.c_str());
         bad.mtp_pack = fixture("tiny-mx.trunk.gguf");   // the trunk is not the MTP block's alone (its globals first)
         NcModel m4(bad);

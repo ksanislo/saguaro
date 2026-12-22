@@ -931,6 +931,8 @@ inline MtpLoaded load_mtp(const std::string& path, const Geometry& trunk) {
                 }
             if (kind.empty() && t.name.rfind("mtp_layers.0.", 0) == 0) kind = kind_of(t.name.substr(13));
             if (kind.empty()) throw std::runtime_error("unknown release tensor name " + t.name + " in " + path);
+        } else if (t.name == "output.weight" || t.name == "token_embd.weight" || t.name == "output_norm.weight") {
+            continue;   // the release's MTP file repeats the trunk's head / embedding: the main pack's are read
         } else {
             throw std::runtime_error("not an MTP tensor: " + t.name + " in " + path);
         }
