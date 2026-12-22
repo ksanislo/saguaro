@@ -26,7 +26,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   identifiers. Every such name in the code the Windows build compiles is renamed (Inkling's `pascal` kernels'
   namespace too, which the AMD Windows build would have hit next), the whole build sets `NOMINMAX` on Windows, and
   a check (`tools/check_win_macros.py`, run on every push) now fails on any of the SDK's macro words used as an
-  identifier, so it cannot come back. Nothing else changes: no behaviour, no setting.
+  identifier, so it cannot come back (and on a file's own `#define NOMINMAX` without an `#ifndef` around it, which
+  meets the build's `-DNOMINMAX` as a redefinition). Nothing else changes: no behaviour, no setting. One log line
+  reads differently: Inkling's Pascal kernel launch error now says `ik2::k::pascal60::<kernel>: launch failed`
+  (was `ik2::k::pascal::`) - adjust a grep or alert that keys on the old text.
 
 ### Saguaro 1.3.13 (2026-12-20)
 
