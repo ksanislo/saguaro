@@ -3,7 +3,7 @@
 //
 //   saguaro-model --pack <gguf> [--family <name>] [--devices 0] [--parallel N] [--max-context N] [--chunk N]
 //                 [--draft D] [--cells N] [--session-dir D] [--resident N] [--keep N]
-//                 [--describe | --plan | --serve] [--turn-token ID]
+//                 [--describe | --plan | --serve] [--turn-token ID] [--save-delay S]
 //
 // --family: the registry's name; absent, the pack's general.architecture picks it (kArchFamily below).
 // --describe: the family's ModelSpec as JSON on stdout (QFN's --describe: the facts, no load).
@@ -12,6 +12,9 @@
 // --serve (the default): the wire 3 session on stdin / stdout (runtime/serve's EngineServer).
 // --turn-token: the tokenizer's turn-start id (<|im_start|>; the server passes it): a read keeps its reply-start
 //         checkpoint at the prompt's last one (QFN's held_prefix); absent, one token before the prompt's end.
+// --save-delay: a conversation idle S seconds is saved to the session dir while the host has nothing else to do
+//         (QFN's turn-save delay, default 120; < 0: only at exit). SIGTERM / SIGINT end the session cleanly (the
+//         exit save runs).
 //
 // The composition root (ARCH 0's app layer): the only code that names both the runtime and the families.
 #pragma once

@@ -77,8 +77,17 @@ void HostLoop::run() {
             for (const Row& r : rows_) any = any || r.used;
             if (!any && in_submit_.empty()) break;
         }
-        if (!worked && in_submit_.empty() && in_cancel_.empty() && !quit_)
-            cv_.wait(lk, [&] { return !in_submit_.empty() || !in_cancel_.empty() || quit_; });
+        if (!worked && in_submit_.empty() && in_cancel_.empty() && !quit_) {
+            // nothing to do: the turn saves that are due (QFN persists each turn; here only while idle, so a
+            // save never stalls a running row), then a wait until the next is due or work comes
+            lk.unlock();
+            const double due = save_idle();
+            lk.lock();
+            if (due == 0) continue;
+            auto ready = [&] { return !in_submit_.empty() || !in_cancel_.empty() || quit_; };
+            if (due > 0) cv_.wait_for(lk, std::chrono::duration<double>(due), ready);
+            else cv_.wait(lk, ready);
+        }
     }
 }
 
@@ -474,11 +483,33 @@ bool HostLoop::decode_all() {
     return true;
 }
 
+double HostLoop::save_idle() {
+    if (store_.config().dir.empty() || cfg_.save_delay_s < 0) return -1;
+    const auto now = Clock::now();
+    double next = -1;
+    for (conv::Record* rec : store_.records()) {
+        if (rec->busy || !rec->dirty || rec->tier == conv::Tier::file || rec->fed.empty()) continue;
+        const double left = cfg_.save_delay_s - std::chrono::duration<double>(now - rec->idle_at).count();
+        if (left <= 0) {
+            std::string err;
+            if (!store_.save(*rec, err)) {
+                std::fprintf(stderr, "[host] turn save: %s\n", err.c_str());
+                rec->idle_at = now;   // (tried again after another delay; the exit save tries too)
+            }
+            return 0;
+        }
+        next = next < 0 ? left : std::min(next, left);
+    }
+    return next;
+}
+
 void HostLoop::finish(Row& r, const char* why) {
     if (!r.used) return;
     const double ms = r.t_first.time_since_epoch().count() ? ms_between(r.t_first, Clock::now()) : 0.0;
     if (r.rec) {
         r.rec->busy = false;
+        r.rec->dirty = true;
+        r.rec->idle_at = Clock::now();
         store_.touch(*r.rec);
     }
     r.used = false;
@@ -495,6 +526,8 @@ void HostLoop::fail(Row& r, const std::string& msg, bool drop_conv) {
     r.rec = nullptr;
     if (rec) {
         rec->busy = false;
+        rec->dirty = true;
+        rec->idle_at = Clock::now();
         if (drop_conv) store_.drop(*rec);
     }
     r.used = false;

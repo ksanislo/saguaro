@@ -35,6 +35,7 @@
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/model/model.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -69,6 +70,8 @@ struct Record {
     std::vector<model::PartView> views;            // device tier
     std::vector<std::vector<uint8_t>> parked;      // host tier: each part's bytes
     std::string file;                // file tier (and the last save's path)
+    bool dirty = false;              // the state changed since `file` was written (a save writes it anew)
+    std::chrono::steady_clock::time_point idle_at{};   // its last turn's end (the turn save's clock)
 };
 
 struct Match {
@@ -105,7 +108,8 @@ public:
     // Roll the fixed parts back to the checkpoint (the caller then reads from ckpt_tokens.size()).
     bool restore_checkpoint(Record& r, std::string& err);
     bool park(Record& r, std::string& err);   // device -> host
-    bool save(Record& r, std::string& err);   // -> file (the record stays on its tier)
+    // -> file (the record stays on its tier); a record whose file is current (not dirty) is not written again
+    bool save(Record& r, std::string& err);
     void drop(Record& r);
     // After a turn: the LRU idle records past `resident` park, past `keep` are saved (with a dir) or dropped.
     void settle();

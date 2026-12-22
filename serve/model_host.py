@@ -9,7 +9,8 @@ every request is a bgen the HOST places (D-003), answered by bplace with its slo
 bstop and drains to its bdone before the slot's queue is used again (QE's "STOP + drain to this slice's DONE").
 
 A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
-"parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep" become the host's flags.
+"parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay" become the
+host's flags.
 "tokenizer": "bytes" serves a pack without a tokenizer (the test packs): ByteIdTokenizer below.
 """
 from __future__ import annotations
@@ -44,7 +45,7 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--devices", ",".join(str(d) for d in (devs if isinstance(devs, list) else [devs]))]
     for key, flag in (("parallel", "--parallel"), ("max_context", "--max-context"), ("draft", "--draft"),
                       ("chunk", "--chunk"), ("cells", "--cells"), ("session_dir", "--session-dir"),
-                      ("resident", "--resident"), ("keep", "--keep")):
+                      ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay")):
         if cfg.get(key) is not None:
             args += [flag, str(cfg[key])]
     return args

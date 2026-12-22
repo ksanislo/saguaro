@@ -317,9 +317,7 @@ bool Store::make_resident(Record& r, std::string& err) {
         ++stats_.loads;
         r.ckpt_tokens = std::move(tmp.ckpt_tokens);   // the file's checkpoint comes back with it
         r.ckpt_fixed = std::move(tmp.ckpt_fixed);
-        std::error_code ec;
-        fs::remove(r.file, ec);   // the conversation lives in memory again; the next save writes it anew
-        r.file.clear();
+        r.dirty = false;   // (the file stays until a save replaces it: a crash before then keeps this turn's start)
     }
     r.parked.clear();
     ++stats_.restores;
@@ -343,6 +341,7 @@ bool Store::save(Record& r, std::string& err) {
         return true;
     }
     std::error_code ec;
+    if (!r.dirty && !r.file.empty() && fs::exists(r.file, ec)) return true;   // (its file is current)
     fs::create_directories(cfg_.dir, ec);
     char name[64];
     std::snprintf(name, sizeof name, "conv-%016llx.sgcv",
@@ -384,6 +383,7 @@ bool Store::save(Record& r, std::string& err) {
     }
     if (!r.file.empty() && r.file != path) fs::remove(r.file, ec);
     r.file = path;
+    r.dirty = false;
     ++stats_.saves;
     return true;
 }

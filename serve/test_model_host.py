@@ -135,6 +135,30 @@ class HostEngineTest(unittest.TestCase):
         self.assertEqual(e2.last["reused"], len(h[0]) - 3)
 
 
+    def test_stop_signal_and_turn_save_keep_conversations(self):
+        # F8: a SIGTERM ends the host cleanly (its exit save runs); a turn is saved once idle (--save-delay), so
+        # even a kill -9 after it keeps the conversation
+        import signal
+        for how in ("term", "kill"):
+            d = tempfile.mkdtemp()
+            e = self.engine(parallel=1, session_dir=d, save_delay=(0 if how == "kill" else 600))
+            p1 = list(range(3, 40))
+            reply = run(e, p1, 8)
+            if how == "term":
+                e.proc.send_signal(signal.SIGTERM)
+                self.assertEqual(e.proc.wait(timeout=30), 0)
+            else:
+                end = time.monotonic() + 10
+                while not any(Path(d).glob("*.sgcv")) and time.monotonic() < end:
+                    time.sleep(0.05)
+                e.proc.kill()
+                e.proc.wait(timeout=30)
+            self.assertTrue(any(Path(d).glob("*.sgcv")), how)
+            e2 = self.engine(parallel=1, session_dir=d)
+            nxt = p1 + reply + [5, 6]
+            self.assertEqual(run(e2, nxt, 4), toy_greedy(nxt, 4))
+            self.assertEqual(e2.last["reused"], len(p1) + len(reply) - 1, how)
+
     def test_slow_consumer_keeps_its_own_tokens(self):
         # F1: the host frees a handle at its bdone; a consumer that has not read its tail yet must not share a queue
         # with the next request placed there (QE's per-placement queue)
