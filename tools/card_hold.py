@@ -384,6 +384,23 @@ def check_start(cards, env=None, now=None) -> tuple[str | None, list[str]]:
 
 
 # ------------------------------------------------------------------------------------------- writing
+_WINDOWS = os.name == "nt"
+
+
+def _replace(tmp, path, tries: int = 40) -> None:
+    """os.replace, tried again for ~2 s on Windows while a reader has the old file open (a sharing violation is a
+    PermissionError there - review L4)."""
+    import time
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if not _WINDOWS or i == tries - 1:
+                raise
+            time.sleep(0.05)
+
+
 def _write(path: Path, hold: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".tmp.", suffix=".part", dir=str(path.parent))
@@ -392,7 +409,7 @@ def _write(path: Path, hold: dict) -> None:
             json.dump(hold, f, indent=1)
             f.write("\n")
         os.chmod(tmp, 0o644)
-        os.replace(tmp, path)            # (atomic: a reader sees the old hold or the new one, never half)
+        _replace(tmp, path)              # (atomic: a reader sees the old hold or the new one, never half)
     except BaseException:
         try:
             os.unlink(tmp)

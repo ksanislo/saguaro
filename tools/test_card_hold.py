@@ -158,6 +158,23 @@ class Logic(Base):
         with mock.patch.object(CH, "RUN_DIR", self.d):
             self.assertEqual(CH.folder_setup_lines(), [])
 
+    def test_windows_tries_the_replace_again_while_a_reader_has_the_file(self):
+        """Review L4: a sharing violation (PermissionError) on Windows is a reader's moment, not a failed take."""
+        real, fails = os.replace, [2]
+
+        def flaky(a, b):
+            if fails[0]:
+                fails[0] -= 1
+                raise PermissionError(13, "sharing violation")
+            return real(a, b)
+        with mock.patch.object(CH, "_WINDOWS", True), mock.patch.object(CH.os, "replace", flaky):
+            h = CH.take("w", who="w", for_s=600, env=self.env)
+        self.assertEqual(self.only()["token"], h["token"])
+        fails[0] = 1
+        with mock.patch.object(CH, "_WINDOWS", False), mock.patch.object(CH.os, "replace", flaky):
+            with self.assertRaises(OSError):         # (elsewhere it is a real error at once; take says why)
+                CH.take("w2", who="w", token=h["token"], for_s=600, env=self.env)
+
     def test_parse_for_and_until(self):
         self.assertEqual(CH.parse_for("2h"), 7200)
         self.assertEqual(CH.parse_for("90m"), 5400)
