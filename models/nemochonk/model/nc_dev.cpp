@@ -61,6 +61,14 @@ int current_device() {
     ck(cudaGetDevice(&d), "cudaGetDevice");
     return d;
 }
+int ptr_device(const void* p) {
+    cudaPointerAttributes a{};
+    if (!p || cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    return a.type == cudaMemoryTypeDevice ? a.device : -1;
+}
 void d2d_peer(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
     (void) dst_dev;
     (void) src_dev;
@@ -113,6 +121,7 @@ void sync() {}
 int device_count() { return 1; }
 void set_device(int) {}
 int current_device() { return 0; }
+int ptr_device(const void*) { return -1; }
 void d2d_peer(void* dst, int, const void* src, int, size_t bytes) {
     if (bytes) std::memmove(dst, src, bytes);
 }

@@ -1055,6 +1055,26 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
     }
 }
 
+void NcModel::head_into(const float* h, float* out, int n) {
+    if (n <= 0) return;
+    const int od = dev::ptr_device(out), sd = stages_[(size_t) cur_].dev;
+    if (od < 0 || od == sd) {
+        ops::matmul(w_->head, h, out, n);
+        return;
+    }
+    // the window is on another card (a layer split ends on the last stage's): the head on this card would write
+    // through a pointer it cannot reach - the illegal access the 4-card read hit
+    const int64_t V = geo_.V;
+    const int lt = (int) (stages_[(size_t) cur_].plan.cap[S_LOG] / (size_t) (V * 4));
+    if (lt < 1) throw std::runtime_error("nemochonk: the last stage has no logits rows planned");
+    float* lg = f(S_LOG, (size_t) lt * V);
+    for (int i0 = 0; i0 < n; i0 += lt) {
+        const int nn = std::min(lt, n - i0);
+        ops::matmul(w_->head, h + (size_t) i0 * geo_.E, lg, nn);
+        dev::d2d_peer(out + (size_t) i0 * V, od, lg, sd, (size_t) nn * V * 4);
+    }
+}
+
 // ----------------------------------------------------------------------------------------------- the calls
 sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) {
     if (!bound_) return sm::Status::fail("nemochonk: prefill before bind");
@@ -1072,8 +1092,7 @@ sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chu
             rows[0].off = 0;
             pass(rows, chunk.data() + done, n, false, nullptr, false, nullptr);
             if (done + (size_t) n == chunk.size() && ctx.logits && ctx.logits->rows)
-                ops::matmul(w_->head, f(S_H, 0) + (size_t) (n - 1) * geo_.E, const_cast<float*>(ctx.logits->rows),
-                            1);
+                head_into(f(S_H, 0) + (size_t) (n - 1) * geo_.E, const_cast<float*>(ctx.logits->rows), 1);
         }
         return {};
     } catch (const std::exception& e) {
@@ -1150,10 +1169,9 @@ sm::Status NcModel::decode(const sm::Step& step, sm::StepOut& out) {
         pass(rows, step.tokens.data(), T, window, nullptr, false, nullptr);
         const float* h = f(S_H, 0);
         if (lw.width == w) {
-            ops::matmul(w_->head, h, const_cast<float*>(lw.rows), T);
+            head_into(h, const_cast<float*>(lw.rows), T);
         } else {
-            for (int r = 0; r < R; ++r)
-                ops::matmul(w_->head, h + (size_t) r * w * geo_.E, const_cast<float*>(lw.cell_at(r, 0)), w);
+            for (int r = 0; r < R; ++r) head_into(h + (size_t) r * w * geo_.E, const_cast<float*>(lw.cell_at(r, 0)), w);
         }
         return {};
     } catch (const std::exception& e) {

@@ -32,6 +32,8 @@ void sync();
 int device_count();
 void set_device(int dev);
 int current_device();
+// The card a device pointer lives on; -1 for host memory, managed memory or a pointer the runtime does not know.
+int ptr_device(const void* p);
 void d2d_peer(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes);
 void* host_pinned(size_t bytes);   // throws on failure
 void free_pinned(void* p);
