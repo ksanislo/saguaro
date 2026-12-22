@@ -892,6 +892,48 @@ QuantScratch* quant_rows(const float* x, size_t rows, size_t in, cudaStream_t s)
     return q;
 }
 
+// the F32 dense rows (the router's gate) tiled: 128 outputs x 16 tokens a block, 32-wide k slabs of W and x in
+// shared, each thread one output's double sums in ascending k - dense_kernel<F32>'s order, the same bits
+template <int EPI, int TR>
+__global__ void __launch_bounds__(kTO) tile_f32_kernel(const DenseArgs a, int T) {
+    __shared__ double ws[kTO][33];   // staged as doubles: the inner loop is one double FMA a product
+    __shared__ double xs[TR][32];
+    const int tid = threadIdx.x;
+    const int o0 = (int) blockIdx.x * kTO, t0 = (int) blockIdx.y * TR, o = o0 + tid;
+    double acc[TR];
+#pragma unroll
+    for (int r = 0; r < TR; ++r) acc[r] = 0.0;
+    for (int k0 = 0; k0 < a.in; k0 += 32) {
+        const int kn = a.in - k0 < 32 ? a.in - k0 : 32;
+        __syncthreads();
+        for (int e = tid; e < kTO * 32; e += kTO) {
+            const int oo = e / 32, kk = e % 32;
+            ws[oo][kk] = (o0 + oo < a.out && kk < kn)
+                             ? (double) reinterpret_cast<const float*>(a.w + (size_t) (o0 + oo) * a.w_row)[k0 + kk]
+                             : 0.0;
+        }
+        for (int e = tid; e < TR * 32; e += kTO) {
+            const int rr = e / 32, kk = e % 32;
+            xs[rr][kk] = (t0 + rr < T && kk < kn) ? (double) a.x[(size_t) (t0 + rr) * a.in + k0 + kk] : 0.0;
+        }
+        __syncthreads();
+        for (int kk = 0; kk < kn; ++kk) {
+            const double w = ws[tid][kk];
+#pragma unroll
+            for (int r = 0; r < TR; ++r) acc[r] += w * xs[r][kk];
+        }
+    }
+    if (o >= a.out) return;
+#pragma unroll
+    for (int r = 0; r < TR; ++r) {
+        if (t0 + r >= T) break;
+        float v = (float) acc[r];
+        if (EPI == 1) v = relu2_d(v, a.clamp);
+        if (EPI == 2) v = a.add[(size_t) (t0 + r) * a.out + o] + v;
+        a.y[(size_t) (t0 + r) * a.out + o] = v;
+    }
+}
+
 template <uint32_t WT>
 void launch_tile(int epi, const TileArgs& a, dim3 grid, cudaStream_t s) {
     if (epi == 0) tile_kernel<WT, 0><<<grid, kTO, 0, s>>>(a);
@@ -900,6 +942,21 @@ void launch_tile(int epi, const TileArgs& a, dim3 grid, cudaStream_t s) {
 }
 
 void launch_dense(uint32_t wt, int epi, const DenseArgs& a, size_t T, cudaStream_t s) {
+    if (wt == kTypeF32) {
+        const unsigned gx = (unsigned) ((a.out + kTO - 1) / kTO);
+        if (T >= 16) {
+            const dim3 g(gx, (unsigned) ((T + 15) / 16));
+            if (epi == 0) tile_f32_kernel<0, 16><<<g, kTO, 0, s>>>(a, (int) T);
+            else if (epi == 1) tile_f32_kernel<1, 16><<<g, kTO, 0, s>>>(a, (int) T);
+            else tile_f32_kernel<2, 16><<<g, kTO, 0, s>>>(a, (int) T);
+        } else {
+            const dim3 g(gx, (unsigned) T);
+            if (epi == 0) tile_f32_kernel<0, 1><<<g, kTO, 0, s>>>(a, (int) T);
+            else if (epi == 1) tile_f32_kernel<1, 1><<<g, kTO, 0, s>>>(a, (int) T);
+            else tile_f32_kernel<2, 1><<<g, kTO, 0, s>>>(a, (int) T);
+        }
+        return;
+    }
     if (wt == kTypeQ8_0 && a.in % 32 == 0) {
         if (QuantScratch* q = quant_rows(a.x, T, (size_t) a.in, s)) {
             TileArgs ta{a.w, nullptr, a.w_row, 0, a.in, a.out, q->codes, q->d, 0, (int) T, 0, nullptr, nullptr,

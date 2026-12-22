@@ -78,8 +78,8 @@ constexpr int kTileO = 128, kTileK = 32;
 template <int TR>
 __global__ void __launch_bounds__(kTileO) mm_tiled_kernel(const char* W, int wtype, const float* xr, float* y,
                                                           int64_t rows, int64_t out_dim, int64_t in_dim, int64_t rb) {
-    __shared__ float ws[kTileO][kTileK + 1];
-    __shared__ float xs[TR][kTileK];
+    __shared__ double ws[kTileO][kTileK + 1];   // staged as doubles: one double FMA a product in the loop
+    __shared__ double xs[TR][kTileK];
     const int tid = threadIdx.x;
     const int64_t o0 = (int64_t) blockIdx.x * kTileO, r0 = (int64_t) blockIdx.y * TR;
     const int64_t o = o0 + tid;
@@ -94,17 +94,17 @@ __global__ void __launch_bounds__(kTileO) mm_tiled_kernel(const char* W, int wty
             const int oo = e / kTileK, kk = e % kTileK;
             float w = 0.0f;
             if (o0 + oo < out_dim && kk < kn) w = mm_deq(W + (o0 + oo) * rb, wt, (size_t) (k0 + kk));
-            ws[oo][kk] = w;
+            ws[oo][kk] = (double) w;
         }
         for (int e = tid; e < TR * kTileK; e += kTileO) {
             const int rr = e / kTileK, kk = e % kTileK;
-            xs[rr][kk] = (r0 + rr < rows && kk < kn) ? xr[(r0 + rr) * in_dim + k0 + kk] : 0.0f;
+            xs[rr][kk] = (r0 + rr < rows && kk < kn) ? (double) xr[(r0 + rr) * in_dim + k0 + kk] : 0.0;
         }
         __syncthreads();
         for (int kk = 0; kk < kn; ++kk) {
-            const double w = (double) ws[tid][kk];
+            const double w = ws[tid][kk];
 #pragma unroll
-            for (int r = 0; r < TR; ++r) acc[r] += w * (double) xs[r][kk];
+            for (int r = 0; r < TR; ++r) acc[r] += w * xs[r][kk];
         }
     }
     if (o >= out_dim) return;
@@ -147,7 +147,7 @@ __global__ void __launch_bounds__(kQO) mm_q8_tiled_kernel(const uint8_t* W, cons
                                                           int64_t rb) {
     __shared__ uint32_t wsh[kQO * kQRSW];
     __shared__ int32_t csh[kQR][kQS * 8];
-    __shared__ float dsh[kQR][kQS];
+    __shared__ double dsh[kQR][kQS];   // the rows' scales as doubles (converted once a slab)
     const int tid = threadIdx.x;
     const int64_t o0 = (int64_t) blockIdx.x * kQO, r0 = (int64_t) blockIdx.y * kQR, o = o0 + tid;
     const int nr = rows - r0 < kQR ? (int) (rows - r0) : kQR;
@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(kQO) mm_q8_tiled_kernel(const uint8_t* W, cons
         }
         for (int e = tid; e < nr * sb; e += kQO) {
             const int rr = e / sb, bb = e % sb;
-            dsh[rr][bb] = dh[(r0 + rr) * nb + b0 + bb];
+            dsh[rr][bb] = (double) dh[(r0 + rr) * nb + b0 + bb];
         }
         __syncthreads();
         if (o < out_dim) {
@@ -203,7 +203,7 @@ __global__ void __launch_bounds__(kQO) mm_q8_tiled_kernel(const uint8_t* W, cons
                         int dot = 0;
 #pragma unroll
                         for (int w = 0; w < 8; ++w) dot = mm_dp4a(wv[w], csh[r][bb * 8 + w], dot);
-                        acc[r] += (double) dot * (dw * (double) dsh[r][bb]);
+                        acc[r] += (double) dot * (dw * dsh[r][bb]);
                     }
                 }
             }
