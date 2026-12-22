@@ -565,7 +565,6 @@ bool save_core(const std::string& path, const SavedConversation& image, const st
     auto fail_errno = [&](const char* what, int e) { return fail(errno_kind(e), std::string(what) + ": " + std::strerror(e)); };
     auto fault = [&](const char* step) { return options.fault ? options.fault(step) : 0; };
     if (image.live.ids.empty()) return fail(SessionError::invalid, "nothing to save");
-    if (session_file_retired(path, id)) return fail(SessionError::invalid, path + " " + kRetiredRefusal);
     const std::vector<Ref> refs = refs_of(plan);
     bool delta = false;
     for (const Ref& r : refs) delta = delta || r.from > 0;

@@ -27,7 +27,7 @@ namespace strata::core {
 struct SessionFileIdentity {
     uint64_t model = 0, config = 0;
     // the config of files an earlier build wrote whose K/V must not be continued (0: none).  They never read as `config`
-    // (it differs), a write never replaces one (session_file_retired) and the session dir leaves them on disk.
+    // (it differs), and the session dir removes them at open (session_file_retired tells them by their header).
     uint64_t retired = 0;
 };
 
@@ -353,7 +353,6 @@ bool session_file_peek(const std::string& path, const SessionFileIdentity& id, S
 // `path` holds a save (.session or .sessionlog: the identity sits at the same place) of `id.retired`.  Header only, so
 // a retired file damaged further in still counts as one.
 bool session_file_retired(const std::string& path, const SessionFileIdentity& id);
-inline constexpr const char* kRetiredRefusal = "holds a save of an earlier build, which is kept: save under another name";
 
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC

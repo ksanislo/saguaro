@@ -28,7 +28,6 @@
 #include <optional>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
 namespace strata::core {
@@ -358,9 +357,7 @@ private:
     void touch_locked(Entry& e);
     void note_locked(const char* what, uint64_t tokens, uint64_t bytes, double ms, const char* why);
     void state_locked();
-    // the folder's size on disk: every regular file in it (temporary and foreign files too) but the retired ones, and
-    // each entry's part.  Retired saves never go, so counting them would push the new ones out; the disk's free space
-    // (session_dir_cap, min_free_bytes) sees them as what they are, space taken by something else.
+    // the folder's size on disk: every regular file in it (temporary and foreign files too), and each entry's part
     struct Usage {
         uint64_t total = 0;
         std::vector<uint64_t> entry;           // entries_[i]'s file
@@ -391,7 +388,6 @@ private:
     std::deque<Job> jobs_;
     std::deque<SessionTurnJob> turn_jobs_;
     std::vector<std::weak_ptr<SessionTurnTrack>> tracks_;   // the live conversations' tracks: their files stay
-    std::unordered_set<std::string> retired_;   // file names: an earlier build's saves (SessionFileIdentity::retired)
     uint64_t cap_bytes_ = 0;
     bool cap_said_ = false;
     bool turn_busy_ = false;

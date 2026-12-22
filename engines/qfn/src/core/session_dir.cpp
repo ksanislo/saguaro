@@ -213,6 +213,7 @@ void SessionDir::open() {
     fs::create_directories(o_.dir, ec);
     std::vector<std::pair<fs::file_time_type, Entry>> found;
     uint64_t retired_bytes = 0;
+    size_t retired_n = 0;
     // a temporary file an interrupted write left (conversation_file.cpp / session_log.cpp: ".<name>.<hex>.tmp") is from
     // an earlier run - this engine has written nothing yet: it counted toward the cap and was never cleaned
     const fs::file_time_type started = fs::file_time_type::clock::now();
@@ -242,10 +243,17 @@ void SessionDir::open() {
         Entry e;
         e.path = de.path().string();
         e.log = log;
+        // a Mac save from before the position fix (its K/V holds wrong rotations): never continued - a cache, so it
+        // goes like any save of another identity, counted in one line instead of one per file
         if (session_file_retired(e.path, o_.id) || session_file_retired(e.path, o_.id_yarn)) {
-            retired_bytes += disk_bytes_of(e.path);
-            std::lock_guard<std::mutex> lk(mu_);
-            retired_.insert(de.path().filename().string());
+            const uint64_t sz = disk_bytes_of(e.path);
+            std::error_code rc;
+            if (fs::remove(de.path(), rc) && !rc) {
+                ++retired_n;
+                retired_bytes += sz;
+                std::lock_guard<std::mutex> lk(mu_);
+                note_locked("deleted", 0, sz, 0, "foreign");
+            }
             continue;
         }
         std::string err;
@@ -275,10 +283,9 @@ void SessionDir::open() {
         f.second.seq = ++seq_;
         entries_.push_back(std::move(f.second));
     }
-    if (!retired_.empty())
-        say("left alone: " + std::to_string(retired_.size()) + " conversation file(s), " + std::to_string(retired_bytes >> 20) +
-            " MiB, saved by an earlier build with wrong token positions: not continued, not deleted, not counted "
-            "toward the cap; the folder is safe to clear by hand (its newer saves go too)");
+    if (retired_n)
+        say("removed " + std::to_string(retired_n) + " conversation file(s), " + std::to_string(retired_bytes >> 20) +
+            " MiB, saved by an earlier build with wrong token positions (not continued)");
     enforce_caps_locked();
     const Usage u = usage_locked();
     uint64_t total = 0;
@@ -1444,7 +1451,6 @@ SessionDir::Usage SessionDir::usage_locked() const {
         std::error_code fc;
         if (!de.is_regular_file(fc)) continue;
         const std::string name = de.path().filename().string();
-        if (retired_.count(name)) continue;
         const uint64_t n = disk_bytes_of(de.path().string());
         u.total += n;
         by_name[name] = n;

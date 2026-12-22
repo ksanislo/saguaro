@@ -1243,8 +1243,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
                 const std::vector<std::vector<SessionKvSource>>* stage_sources, const SessionFileIdentity& id,
                 size_t& bytes, std::string& error, const SessionWriteOptions& opt, SessionStatus& st) {
     st = {};
-    st.error = SessionError::invalid;   // refusals before any write
-    if (session_file_retired(path, id)) { error = "session file: " + path + " " + kRetiredRefusal; return false; }
+    st.error = SessionError::invalid;   // refusals before any disk access
     // a split image keeps each stage's checkpoint parts in its stage image (conversation_checkpoints_split)
     if (has_stage_parts(image)) { error = "session file: checkpoint stage parts must be split into the stage images"; return false; }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
