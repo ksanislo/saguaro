@@ -4,11 +4,18 @@
 //
 //   llama_ref <model.gguf> <out.gld> --tokens 1,2,3 [--threads N] [--ubatch N]
 //   llama_ref --check-dflash <target.gguf> <drafter.gguf> [--threads N]
+//   llama_ref --dflash-golden <target.gguf> <drafter.gguf> <out.gld> --tokens 1,2,3 --mask M [--threads N]
 //
 // Single sequence, positions 0..T-1 (llama_batch_get_one), flash attention off, F32 KV: the graph runs the plain
 // CPU path the numpy reference mirrors. Seams come from the cb dump; the head chain is walked from result_output's
 // src pointers (scale(cap) -> tanh -> scale(1/cap) -> scale(logit_scale) -> head mm).
+//
+// --dflash-golden (GL0.7): the trunk prefills with its target layers' input embeddings extracted (the taps),
+// the drafter's context injects them at the committed positions, then decodes the noise block [anchor, mask *
+// (block - 1)] and the walk over the selector lattice runs - speculative.cpp's dflash2 path transcribed. The
+// drafter's cb-named seams (result_norm, result_output, dflash2_lattice) are captured under a "dflash." prefix.
 #include "llama.h"
+#include "llama-ext.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -51,6 +58,30 @@ static void put_tensor(const std::string& name, const struct ggml_tensor* t) {
     g_out[name] = std::move(r);
 }
 
+static void put_i32(const std::string& name, const int32_t* p, std::vector<uint64_t> dims) {
+    size_t n = 1;
+    for (auto d : dims) n *= d;
+    Rec r{1, dims, std::vector<char>(n * 4)};
+    memcpy(r.data.data(), p, n * 4);
+    g_out[name] = std::move(r);
+}
+
+// The dflash-golden mode prefixes every captured seam with "dflash." (the trunk's and the drafter's graphs
+// name their final norms alike) and captures only the drafter's three named output nodes.
+static std::string g_prefix;
+
+static bool keep_dflash_node(const char* name) {
+    // the drafter's whole cb surface (the injection path's and the block's), so a parity mismatch can be
+    // localized seam by seam; make() commits the focused subset
+    static const char* prefixes[] = {"result_norm", "result_output", "dflash2_lattice", "inp_noise_embd",
+                                     "inp_g_embeddings", "noise_norm", "attn_conv_in", "attn_conv_out",
+                                     "ffn_inp", "ffn_norm", "ffn_conv_in", "ffn_out", "ffn_conv_out",
+                                     "l_out", "Kcur_injected", "Vcur_injected", "Qcur", "Kcur", "Vcur"};
+    for (const char* p : prefixes)
+        if (strncmp(name, p, strlen(p)) == 0) return true;
+    return false;
+}
+
 static bool keep_node(const char* name) {
     static const char* prefixes[] = {"embd_norm", "attn_norm-", "attn_gate_proj-", "Qcur_normed-", "Kcur_normed-",
                                      "Qcur_rope-", "Kcur_rope-", "attn_out-", "attn_gate_sig-", "attn_gated-",
@@ -76,6 +107,7 @@ static bool is_anon(const struct ggml_tensor* t) { return strncmp(t->name, "node
 static bool eval_cb(struct ggml_tensor* t, bool ask, void*) {
     if (ask) {
         if (is_anon(t)) {
+            if (!g_prefix.empty()) return false;   // the dflash mode captures named nodes only
             if (t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[0]->name[0] &&
                 strcmp(t->src[0]->name, "output.weight") == 0) {
                 g_head_mm = t;
@@ -89,7 +121,15 @@ static bool eval_cb(struct ggml_tensor* t, bool ask, void*) {
             }
             return false;
         }
-        return keep_node(t->name);
+        return g_prefix.empty() ? keep_node(t->name) : keep_dflash_node(t->name);
+    }
+    if (!g_prefix.empty()) {
+        if (!is_anon(t)) {
+            std::string n = t->name;
+            if (n == "dflash2_lattice") n = "lattice";   // the golden's seam name for the packed rows
+            put_tensor(g_prefix + n, t);
+        }
+        return true;
     }
     if (t == g_head_mm) { put_tensor("logits_head", t); return true; }
     if (t == g_head_scaled) { put_tensor("logits_scaled", t); return true; }
@@ -115,7 +155,7 @@ static void write_gld(const char* path) {
     fclose(f);
 }
 
-static llama_context_params base_cparams(int n_tok, int ubatch, int threads) {
+static llama_context_params base_cparams(int n_tok, int ubatch, int threads, bool with_cb = true) {
     auto cp = llama_context_default_params();
     cp.n_ctx = (uint32_t)std::max(4096, n_tok);
     cp.n_batch = (uint32_t)n_tok;
@@ -129,7 +169,7 @@ static llama_context_params base_cparams(int n_tok, int ubatch, int threads) {
     cp.rope_freq_scale = 1.0f;
     cp.yarn_ext_factor = 0.0f;
     cp.yarn_attn_factor = 1.0f;
-    cp.cb_eval = eval_cb;
+    if (with_cb) cp.cb_eval = eval_cb;
     return cp;
 }
 
@@ -184,7 +224,149 @@ static int check_dflash(const char* target_path, const char* dflash_path, int th
     return 0;
 }
 
+// The DFlash-2 golden (GL0.7): the trunk prefills with its target layers' input embeddings extracted (the
+// taps - muse-glimmer.cpp registers t_layer_inp[il] = inpL, the residual stream entering the layer), the
+// drafter's context injects them at the committed positions, then decodes the noise block [anchor, mask *
+// (block - 1)] at positions T .. T + block - 1.  The walk over the selector lattice is speculative.cpp's
+// dflash2 path transcribed: the predecessor of position i is the token position i - 1 picked, position 1
+// reads the anchor's degenerate column, ties to the first max.  Records: the trunk tokens, the drafter's
+// result_norm / result_output / lattice seams (cb-dumped under "dflash."), the proposals and the round's
+// parameters (the mask token included - the tiny vocab has no <mask>, so the caller names one).
+static int dflash_golden(const char* target_path, const char* dflash_path, const char* out_path,
+                         const std::vector<llama_token>& toks, int mask_tok, int threads) {
+    const int T = (int)toks.size();
+    llama_backend_init();
+    auto mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    llama_model* tm = llama_model_load_from_file(target_path, mp);
+    if (!tm) { fprintf(stderr, "target model load failed\n"); return 1; }
+    llama_context* tc = llama_init_from_model(tm, base_cparams(T + 32, 0, threads, false));
+    if (!tc) { fprintf(stderr, "target context creation failed\n"); return 1; }
+    llama_model* dm = llama_model_load_from_file(dflash_path, mp);
+    if (!dm) { fprintf(stderr, "dflash model load failed\n"); return 1; }
+
+    const int32_t* tlayer_ids = llama_model_target_layer_ids(dm);
+    const uint32_t n_tlayer = llama_model_target_layer_ids_n(dm);
+    const int top_k = llama_model_dflash_selector_top_k(dm);
+    const int n_embd_dec = llama_model_n_embd(dm);
+    const int n_embd_tgt = llama_model_n_embd(tm);
+    if (n_tlayer == 0 || top_k <= 0) { fprintf(stderr, "the drafter names no target layers / selector\n"); return 1; }
+    char buf[64] = {};
+    int block_size = 16;
+    if (llama_model_meta_val_str(dm, "dflash.block_size", buf, sizeof(buf)) >= 0) block_size = std::atoi(buf);
+    bool causal = false;
+    if (llama_model_meta_val_str(dm, "dflash.attention.causal", buf, sizeof(buf)) >= 0)
+        causal = std::strcmp(buf, "true") == 0;
+    const int n_embd_enc = (int)n_tlayer * n_embd_tgt;
+
+    for (uint32_t k = 0; k < n_tlayer; ++k) llama_set_embeddings_layer_inp(tc, (uint32_t)tlayer_ids[k], true);
+
+    llama_batch b = llama_batch_get_one((llama_token*)toks.data(), T);
+    if (llama_decode(tc, b) != 0) { fprintf(stderr, "trunk decode failed\n"); return 1; }
+
+    std::vector<float> taps((size_t)T * n_embd_enc);
+    for (uint32_t k = 0; k < n_tlayer; ++k) {
+        const float* src = llama_get_embeddings_layer_inp(tc, (uint32_t)tlayer_ids[k]);
+        if (!src) { fprintf(stderr, "target layer %d input not extracted\n", tlayer_ids[k]); return 1; }
+        for (int i = 0; i < T; ++i)
+            memcpy(&taps[(size_t)i * n_embd_enc + (size_t)k * n_embd_tgt],
+                   src + (size_t)i * n_embd_tgt, (size_t)n_embd_tgt * 4);
+    }
+
+    g_prefix = "dflash.";
+    auto cp = base_cparams(T + block_size + 8, 0, threads, true);
+    cp.ctx_other = tc;
+    llama_context* dc = llama_init_from_model(dm, cp);
+    if (!dc) { fprintf(stderr, "dflash context creation failed\n"); return 1; }
+    llama_set_embeddings_nextn(dc, true, /*masked*/ false);
+    llama_set_causal_attn(dc, causal);
+
+    // the committed rows' features into the drafter's cache, at the target positions
+    {
+        llama_batch ib = llama_batch_init(T, n_embd_enc, 1);
+        ib.n_tokens = T;
+        memcpy(ib.embd, taps.data(), (size_t)T * n_embd_enc * 4);
+        for (int i = 0; i < T; ++i) {
+            ib.pos[i] = i;
+            ib.n_seq_id[i] = 1;
+            ib.seq_id[i][0] = 0;
+            ib.logits[i] = 0;
+        }
+        if (llama_decode(dc, ib) != 0) { fprintf(stderr, "inject decode failed\n"); return 1; }
+        llama_batch_free(ib);
+    }
+
+    // the noise block: the anchor (the last committed token) then the masks
+    const int anchor = toks[T - 1];
+    const int pos0 = T;
+    {
+        llama_batch nb = llama_batch_init(block_size, 0, 1);
+        nb.n_tokens = block_size;
+        for (int i = 0; i < block_size; ++i) {
+            nb.token[i] = i == 0 ? (llama_token)anchor : (llama_token)mask_tok;
+            nb.pos[i] = pos0 + i;
+            nb.n_seq_id[i] = 1;
+            nb.seq_id[i][0] = 0;
+            nb.logits[i] = 0;
+        }
+        if (llama_decode(dc, nb) != 0) { fprintf(stderr, "block decode failed\n"); return 1; }
+        llama_batch_free(nb);
+    }
+
+    const float* lattice = llama_get_embeddings_nextn(dc);
+    if (!lattice) { fprintf(stderr, "the selector produced no lattice\n"); return 1; }
+    std::vector<int32_t> proposals((size_t)block_size - 1, -1);
+    int32_t predecessor = 0;
+    for (int i = 1; i < block_size; ++i) {
+        const float* row = lattice + (size_t)i * n_embd_dec;
+        const float* scores = row + top_k + (size_t)predecessor * top_k;
+        int pick = 0;
+        for (int k = 1; k < top_k; ++k)
+            if (scores[k] > scores[pick]) pick = k;
+        predecessor = pick;
+        proposals[(size_t)i - 1] = row[pick];
+    }
+
+    put_i32("dflash.tokens", (const int32_t*)toks.data(), {(uint64_t)T});
+    put_i32("dflash.proposals", proposals.data(), {(uint64_t)(block_size - 1)});
+    put_i32("dflash.mask", &mask_tok, {1});
+    put_i32("dflash.anchor", &anchor, {1});
+    put_i32("dflash.pos0", &pos0, {1});
+    put_i32("dflash.block_size", &block_size, {1});
+    put_i32("dflash.top_k", &top_k, {1});
+    const int causal_i = causal ? 1 : 0;
+    put_i32("dflash.causal", &causal_i, {1});
+    put_i32("dflash.target_layers", tlayer_ids, {n_tlayer});
+    write_gld(out_path);
+
+    llama_free(dc);
+    llama_model_free(dm);
+    llama_free(tc);
+    llama_model_free(tm);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && strcmp(argv[1], "--dflash-golden") == 0) {
+        if (argc < 6) {
+            fprintf(stderr,
+                    "usage: %s --dflash-golden target.gguf drafter.gguf out.gld --tokens a,b,c --mask M [--threads N]\n",
+                    argv[0]);
+            return 2;
+        }
+        std::vector<llama_token> toks;
+        int mask = -1, threads = 1;
+        for (int i = 5; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--tokens" && i + 1 < argc) {
+                for (char* s = strtok(argv[++i], ","); s; s = strtok(nullptr, ",")) toks.push_back((llama_token)atoi(s));
+            } else if (a == "--mask" && i + 1 < argc) mask = atoi(argv[++i]);
+            else if (a == "--threads" && i + 1 < argc) threads = atoi(argv[++i]);
+            else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
+        }
+        if ((int)toks.size() < 2 || mask < 0) { fprintf(stderr, "need at least 2 tokens and --mask M\n"); return 2; }
+        return dflash_golden(argv[2], argv[3], argv[4], toks, mask, threads);
+    }
     if (argc >= 2 && strcmp(argv[1], "--check-dflash") == 0) {
         if (argc < 4) { fprintf(stderr, "usage: %s --check-dflash target.gguf drafter.gguf [--threads N]\n", argv[0]); return 2; }
         int threads = 1;

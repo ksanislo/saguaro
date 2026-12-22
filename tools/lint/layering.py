@@ -46,11 +46,14 @@ from pathlib import Path
 # C++ layers, top to bottom; a file may include its own layer or one below.
 # ARCH-saguaro.md section 0 is the source; the mapping of the tree's
 # directories is this table (see the module docstring for the rationale).
-CPP_LAYER_ORDER = ("tests", "families", "runtime", "kernels", "platform", "artifact")
+CPP_LAYER_ORDER = ("tests", "app", "families", "runtime", "kernels", "platform", "artifact")
 
 # Path prefixes, first match wins (most specific first).
 CPP_DIR_RULES = (
     ("tests/", "tests"),
+    ("app/model_host/tests/", "tests"),
+    ("app/", "app"),           # (the composition root: the program that names the runtime and the families)
+    ("models/", "families"),
     ("bench/", "tests"),
     ("engines/qfn/tests/", "tests"),
     ("engines/qfn/bench/", "tests"),

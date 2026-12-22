@@ -193,6 +193,34 @@ inline constexpr GdpChunkTier gdp_chunk_path_of_hip(const char* gcn, int wmma_ok
     return GdpChunkTier::Fma;
 }
 
+// ---- the launch shapes (N0.11's gfx1201 tuning pass).  The tier stays the caller's (gdp_chunk_prefill's
+// parameter, gdp_chunk_path()'s device pick); a shape is the Fma tier's three launch knobs - the WMMA
+// tiers run their one shape (the 128-thread / v-32-split tile is the WMMA fragment's).  One choice per
+// process, resolved at load (CFG-2: no env knobs): the card batch walks the table, times each shape and
+// leaves the winner selected.  kkt_block must be >= kGdpChunkM (the kkt kernel stages a row per thread);
+// the table holds that.
+struct GdpChunkShape {
+    int scan_block;   ///< the Fma scan's threads (the grid covers v with them)
+    int kkt_block;    ///< the Fma kkt's threads (64 or 128: the staging uses kGdpChunkM of them)
+    int seg;          ///< chunks per launch segment (the workspace's size; 16 or 32)
+};
+inline constexpr GdpChunkShape kGdpChunkShapes[] = {
+    {64, 128, 32},   // 0: N0.4's launches - the library's default
+    {32, 128, 32},   // 1: the narrow scan - one wave a block, the grid's v split matches the WMMA tier's
+    {64, 64, 16},    // 2: the small segment - half the workspace, twice the launches
+};
+inline constexpr int kGdpChunkNSHapes = 3;
+inline int& gdp_chunk_shape_slot() {
+    static int s = 0;
+    return s;
+}
+inline void gdp_chunk_set_shape(int i) {
+    gdp_chunk_shape_slot() = (i >= 0 && i < kGdpChunkNSHapes) ? i : 0;
+}
+inline const GdpChunkShape& gdp_chunk_shape() {
+    return kGdpChunkShapes[gdp_chunk_shape_slot()];
+}
+
 /// The chunked WY prefill: T tokens of `rows` conversations through the chunk-serial scan, the state
 /// updated in place, o[t] the per-token core.  `tier` picks the implementation (gdp_chunk_tile_max
 /// says what the build has; gdp_chunk_path() the best the current device takes).  Pointer space

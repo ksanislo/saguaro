@@ -30,13 +30,16 @@ talks to it over stdin/stdout; `MockEngine` is a scripted stand-in that makes ev
 from __future__ import annotations
 
 def engine_kind(cfg: dict) -> str | None:
-    """The driver a config needs: "batch" for a Qwen3.8-Flash-Next config - its engine is the QFN batch binary
+    """The driver a config needs: "host" for a family served by the model host (serve/model_host.py: "engine":
+    "model-host" or an exe named saguaro-model), "batch" for a Qwen3.8-Flash-Next config - its engine is the QFN batch binary
     (engines/qfn: saguaro-qfn, driven by serve/qfn_engine.py's batch protocol) - and "line" for every
     other engine config (today's maya engine, the one-token-at-a-time line protocol - saguaro-hy4, saguaro-ik2
     and saguaro-ling among them: Ling-3.2-air's engine speaks the same GEN/DONE line protocol and answers one
     request at a time); None with no config.  The signal is the engine binary (only the batch driver's name ends
     in qfn), or the model: a Qwen4 config ("arch": "qwen4exp") speaks the batch protocol whatever its engine is called
     (a 1.3.x config's saguaro-qfn-qwen4, before the start moves it to saguaro-qfn)."""
+    if model_host.is_model_host(cfg):                   # (the generic model host: a family with a Model, wire 3)
+        return "host"
     exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     if exe.endswith(".exe"):
         exe = exe[:-4]
@@ -213,6 +216,7 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
 import config_names  # noqa: E402  (tools/) the config name family: saguaro-<model>.json, the old maya- one found too
+from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
 import turbo_registry  # noqa: E402  (tools/) the Turbo registry (PLAN-p6-turbo): the lossy modes, the model's
@@ -12819,11 +12823,19 @@ def main() -> int:
         ap.error(f"port {a.port} is already in use - is Saguaro (or another server) already running? "
                  f"Close it, or start this one with a different --port")
     load_state.port = httpd.server_address[1]
+    if kind == "host" and cfg.get("tokenizer") == "gguf":   # (the pack's own tokenizer and template, from its GGUF)
+        try:
+            cfg["tokenizer"] = str(model_host.gguf_tokenizer_dir(cfg["pack"], VAR_DIR))
+        except Exception as e:  # noqa: BLE001 - named: the pack carries no tokenizer this reader knows
+            ap.error(f"the pack's tokenizer could not be read from {cfg.get('pack')}: {e}")
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
     tok = ByteTokenizer()
+    if kind == "host" and cfg.get("tokenizer") == "bytes":   # (a test pack without a tokenizer: bytes in its vocab)
+        tok = model_host.ByteIdTokenizer()
     tpath = Path(a.tokenizer)
-    if kind in ("line", "batch") and not (tpath / "vocab.json").exists():
+    if (kind in ("line", "batch") or (kind == "host" and cfg.get("tokenizer") != "bytes")) \
+            and not (tpath / "vocab.json").exists():   # (a host pack's tokens are never bytes unless it says so)
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     try:                                                    # the load (issue #20): if it fails, the port keeps
         if (tpath / "vocab.json").exists():                 #  answering with the failed page instead of dying
@@ -12941,6 +12953,23 @@ def main() -> int:
                     print("[saguaro] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
                           "runs on the CPU", flush=True)
                     vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+        elif kind == "host":
+            vision = None
+            sampling_defaults = sampling_defaults_from_config(cfg) if "sampling" in cfg else {}
+            # the stops: the pack tokenizer's own end ids (a GGUF-built one names them by their GGUF keys - NemoChonk's
+            # </s>, Glimmer's <|end_of_text|> / <|eot|>), and <|im_end|> / <|endoftext|> where each is one token of
+            # the vocabulary (a text spelling of several tokens is no stop)
+            sid = getattr(tok, "special_ids", None) or {}
+            stop_ids = sorted({int(sid[k]) for k in ("tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "eos")
+                               if isinstance(sid.get(k), int)} |
+                              {e[0] for s_ in (IM_END, "<|endoftext|>")
+                               for e in [tok.encode(s_, parse_special=True)] if len(e) == 1})
+            turn = tok.encode("<|im_start|>", parse_special=True)
+            engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=child_env(cfg),
+                                               died=EngineDied, overflow=ContextOverflow,
+                                               turn_token=turn[0] if len(turn) == 1 else None)
+            print(f"[saguaro] model host: {engine.family} ({engine.info.get('model')}), "
+                  f"{engine.multi} rows, context {engine.max_context}, drafts {engine.info.get('draft')}", flush=True)
         elif kind == "batch":
             engine, vision, sampling_defaults = start_qfn(cfg, tok, a.config,
                                                           Path(a.config).resolve().with_name("vision-memory.json"))
@@ -12977,7 +13006,10 @@ def main() -> int:
     # 137 -> 6 ms a render), so the server uses the copy shipped here (serve/glm5_chat_template.jinja) for a GLM-5
     # pack.  SAGUARO_PACK_TEMPLATE=1 keeps the pack's own.
     tpl = chat_template_path(tpath)
-    svc = Service(engine, tok, ChatTemplate(tpl),
+    chat = ChatTemplate(tpl)
+    if kind == "host":   # (the generic host: the pack's template gets its own <s> / </s> - frontend's set_special_tokens)
+        chat.set_special_tokens(tok)
+    svc = Service(engine, tok, chat,
                   model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
@@ -13099,7 +13131,8 @@ def main() -> int:
     svc.engine_stale = engine_stale_note(ROOT, cfg)
     if svc.engine_stale and supervisor:
         print(f"[saguaro] !!! ENGINE STALE: {svc.engine_stale}", flush=True)
-    svc.engine_kind = "qfn" if kind == "batch" else (maya_quants.family_of(cfg) if cfg else "mock")
+    svc.engine_kind = "qfn" if kind == "batch" else (f"host:{engine.family}" if kind == "host" else
+                                                      maya_quants.family_of(cfg) if cfg else "mock")
     svc.model_label = cfg.get("label") or (maya_quants.config_label(cfg)   # (configs of every release: their installer record)
                                           if (cfg.get("installer") or {}).get("written") else None)   # (else the id)
     svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)

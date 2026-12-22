@@ -165,7 +165,7 @@ void mx_rows_n(const uint8_t* wrow, size_t rb, int nb, int r0, int r1, const int
 
 void guard(int t, uint32_t wt, size_t in, size_t out, int nt, int r0, int r1) {
     if (t < 0 || t >= kTiers) throw std::runtime_error("nemochonk cpu lane: bad tier");
-    if (wt != kTypeMXFP4 && wt != kTypeQ2_K && wt != kTypeIQ3_S)
+    if (wt != kTypeMXFP4 && !act_q8_K(wt))   // MXFP4, and every Q8_K-activation K-quant / IQ type (N1.3)
         throw std::runtime_error("nemochonk cpu lane: the expert type is the CPU core's (F32 / F16 / BF16 / Q8_0)");
     if (in == 0 || out == 0) throw std::runtime_error("nemochonk cpu lane: empty geometry");
     if (wt == kTypeMXFP4 ? in % 32 != 0 : in % 256 != 0)
@@ -179,7 +179,7 @@ void rows_tier(int t, uint32_t wt, const uint8_t* wrow, size_t in, size_t out, c
     guard(t, wt, in, out, nt, r0, r1);
     if (!tier_ok(t)) t = kScalar;   // (the bits are the same either way)
     const size_t rb = row_bytes(wt, in);
-    if (act_q8_K(wt)) {   // Q2_K / IQ3_S: the core's qrow_dot on every tier, vector rows a follow-up
+    if (act_q8_K(wt)) {   // the K-quants / IQ types: the core's qrow_dot on every tier, vector rows a follow-up
         for (int r = r0; r < r1; ++r) {
             const uint8_t* p = wrow + (size_t) r * rb;
             for (int i = 0; i < nt; ++i) {

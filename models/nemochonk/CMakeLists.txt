@@ -79,6 +79,35 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   endif()
 endif()
 
+# N1.1: the family's Model (ARCH 3's plug-in): model/nc_model.cpp the bind / prefill / decode / MTP draft over the
+# N0 libraries, model/nc_state.cpp the state parts' layout and views, model/nc_dev.cpp the memory seat,
+# model/register.cpp the registry entry; the composite ops one implementation per build - model/nc_ops_cpu.cpp
+# (the parity tests' backend) or model/nc_ops_gpu.cu (CUDA / HIP single source).
+set(NEMOCHONK_MODEL_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/register.cpp)
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  list(APPEND NEMOCHONK_MODEL_SRC model/nc_ops_gpu.cu)
+else()
+  list(APPEND NEMOCHONK_MODEL_SRC model/nc_ops_cpu.cpp)
+endif()
+add_library(nemochonk_model STATIC ${NEMOCHONK_MODEL_SRC})
+target_include_directories(nemochonk_model PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                                                  ${PROJECT_SOURCE_DIR}/third_party/ggml)
+target_link_libraries(nemochonk_model PUBLIC nemochonk_mtp nemochonk_kernels nemochonk_moe maya_artifact maya_sample
+                                             maya_mem_planner maya_exec_comm maya_warnings)
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  target_compile_definitions(nemochonk_model PUBLIC NEMOCHONK_MODEL_GPU=1)
+  target_include_directories(nemochonk_model PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(nemochonk_model PUBLIC ${_maya_gpu_runtime_target})
+  if(MAYA_ENABLE_HIP)   # (the root's HIP GLOB covers src/ bench/ tests/ only)
+    set_source_files_properties(model/nc_ops_gpu.cu PROPERTIES LANGUAGE HIP)
+    target_link_libraries(nemochonk_model PRIVATE maya_hip_runtime)
+  endif()
+endif()
+
+# the Model alone on one conversation - the owed card checks' entry (G1 / G2's logits / the 32K smoke)
+add_executable(nemochonk_model_run model/run_main.cpp)
+target_link_libraries(nemochonk_model_run PRIVATE nemochonk_model)
+
 if(MAYA_BUILD_TESTS)
   # N0.3's kernel tests: the synthetic ones (rollback by update count, the rows dimension, the element
   # ops) need no fixtures; the golden-parity ones read the tiny goldens like nemochonk_ref_test does.
@@ -212,13 +241,70 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(nemochonk_moe_cpu_lane_test PRIVATE nemochonk_moe nemochonk_ref maya_warnings)
     add_test(NAME nemochonk_moe_cpu_lane_test COMMAND nemochonk_moe_cpu_lane_test)
     set_tests_properties(nemochonk_moe_cpu_lane_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+
+    # N1.1: the Model end to end on the tiny goldens (prefill / decode / a 1-draft verify step / the MTP head,
+    # the f32 reference store at the f32 bar and the int8 store, both name schemes, the parts' save / restore)
+    add_executable(nemochonk_model_test tests/model_test.cpp)
+    target_link_libraries(nemochonk_model_test PRIVATE nemochonk_model nemochonk_ref maya_warnings)
+    add_test(NAME nemochonk_model_test COMMAND nemochonk_model_test)
+    set_tests_properties(nemochonk_model_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # N1.2: the placement, pure - the pack's prices, exec::choose's rows mapped to the family's stages, the cut
+    add_executable(nemochonk_place_test tests/place_test.cpp)
+    target_link_libraries(nemochonk_place_test PRIVATE nemochonk_ref maya_artifact maya_exec_comm maya_mem_planner maya_sample
+                                                    maya_warnings)
+    target_include_directories(nemochonk_place_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
+                                                            ${PROJECT_SOURCE_DIR}/third_party/ggml)
+    # G1's bisection: a read's seams against the golden's (a debugging entry, run by hand on a card)
+    add_executable(nemochonk_model_seams tests/model_seams.cpp)
+    target_link_libraries(nemochonk_model_seams PRIVATE nemochonk_model nemochonk_ref)
+    add_test(NAME nemochonk_place_test COMMAND nemochonk_place_test)
+    set_tests_properties(nemochonk_place_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # N1.2-N1.4: the Model on gpu::fake's cards - the host kernels over the fake's device memory (host memory
+    # underneath), the Model's memory seat on the fake's per-card allocator: the CPU build only (a card build's
+    # kernel libraries read real device memory)
+    if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
+      set(NEMOCHONK_MODEL_FAKE_SRC model/nc_dev.cpp model/nc_state.cpp model/nc_model.cpp model/nc_experts.cpp model/nc_ops_cpu.cpp)
+      add_executable(nemochonk_model_place_fake_test tests/model_place_fake_test.cpp ${NEMOCHONK_MODEL_FAKE_SRC})
+      target_compile_definitions(nemochonk_model_place_fake_test PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
+      target_include_directories(nemochonk_model_place_fake_test PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/fake/compat
+                                 ${PROJECT_SOURCE_DIR}/src/gpu/fake ${PROJECT_SOURCE_DIR}/models
+                                 ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/third_party/ggml)
+      target_link_libraries(nemochonk_model_place_fake_test PRIVATE maya_gpu_fake nemochonk_mtp nemochonk_kernels
+                            nemochonk_moe nemochonk_ref maya_artifact maya_sample maya_mem_planner maya_exec_comm
+                            maya_warnings)
+      add_test(NAME nemochonk_model_place_fake_test COMMAND nemochonk_model_place_fake_test)
+      set_tests_properties(nemochonk_model_place_fake_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
+                           LABELS nemochonk)
+    endif()
+    # nc-mtp-second-file: the two-file layout on the tiny goldens - the main pack without the MTP block + the
+    # MTP block's own GGUF (either name map) give the one-file pack's logits, entries, greedy stream and drafts
+    # bit for bit; the drafter-off arm, the pack-carries-the-MTP arm, the declaration and the refusals
+    add_executable(nemochonk_model_mtp_split_test tests/model_mtp_split_test.cpp)
+    target_link_libraries(nemochonk_model_mtp_split_test PRIVATE nemochonk_model nemochonk_ref maya_warnings)
+    add_test(NAME nemochonk_model_mtp_split_test COMMAND nemochonk_model_mtp_split_test)
+    set_tests_properties(nemochonk_model_mtp_split_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
+                     LABELS nemochonk)
   else()
     message(WARNING "nemochonk: python3 not found - nemochonk_fixtures, nemochonk_ref_test, "
                     "nemochonk_loader_test, nemochonk_loader_py, nemochonk_gdp_fixture_test, "
                     "nemochonk_dense_fixture_test, nemochonk_gdp_chunk_fixture_test, nemochonk_dsa_test, "
                     "nemochonk_mqa_test, nemochonk_moe_parity_test, nemochonk_moe_fake_test, "
-                    "nemochonk_mtp_parity_test, nemochonk_mtp_chain_test and nemochonk_moe_cpu_lane_test are NOT registered")
+                    "nemochonk_mtp_parity_test, nemochonk_mtp_chain_test, nemochonk_moe_cpu_lane_test, "
+                    "nemochonk_model_test and nemochonk_model_mtp_split_test are NOT registered")
   endif()
+  # N1.1: the state parts on gpu::fake - the compat shim first, the parts' layout / views / arena compiled in
+  # with the device memory seat (no kernel runs off card): the round trip of every part's bytes through device
+  # memory, the views' binding rules, the layout's sizes against section 3's arithmetic
+  add_executable(nemochonk_model_state_fake_test tests/model_state_fake_test.cpp model/nc_state.cpp model/nc_dev.cpp)
+  target_compile_definitions(nemochonk_model_state_fake_test PRIVATE NEMOCHONK_MODEL_GPU=1)
+  target_include_directories(nemochonk_model_state_fake_test PRIVATE ${PROJECT_SOURCE_DIR}/src/gpu/fake/compat
+                                                                     ${PROJECT_SOURCE_DIR}/src/gpu/fake
+                                                                     ${PROJECT_SOURCE_DIR}/models
+                                                                     ${PROJECT_SOURCE_DIR}/include)
+  target_link_libraries(nemochonk_model_state_fake_test PRIVATE maya_gpu_fake maya_artifact maya_sample
+                                                                maya_mem_planner maya_exec_choose maya_warnings)
+  add_test(NAME nemochonk_model_state_fake_test COMMAND nemochonk_model_state_fake_test)
+  set_tests_properties(nemochonk_model_state_fake_test PROPERTIES LABELS nemochonk)
   # N0.5: the device kernels' bodies on the CPU (their own subdirectory: it compiles kernels/dsa.cu as C++)
   add_subdirectory(tests/device)
 endif()

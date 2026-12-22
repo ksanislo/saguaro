@@ -96,6 +96,21 @@ GLM_PATTERN = (
 )
 
 
+# `tekken-num3` (NemoChonk's GGUF: tokenizer.ggml.pre): Tekken's Split with numbers in right-aligned groups of three -
+# llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 (MIT; /data/llm/llama.cpp-qwen4 59b7165), written
+# here in the tokenizer.json form that comment gives (the `regex` module reads the \p classes llama.cpp's std::regex
+# rewrite works around).  llama.cpp sets ignore_merges and add_bos for it.
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+TEKKEN_PRE = ("tekken-num3",)
+
 # The `deepseek3` pre-tokenizer (DeepSeek-V3 .. V4.1's tokenizer.json, llama.cpp's LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM):
 # THREE Split stages with behavior "Isolated", each applied to every piece the one before produced - digit runs of at
 # most 3, then runs of CJK ideographs / kana, then the word pattern - and the text between a stage's matches stays a
@@ -191,6 +206,8 @@ def pre_pattern(pre: str) -> str:
         return GLM_PATTERN
     if pre == "bailingmoe2":
         return BAILINGMOE2_PATTERN
+    if pre in TEKKEN_PRE:
+        return TEKKEN_NUM3_PATTERN
     return QWEN35_PATTERN
 
 
@@ -217,13 +234,14 @@ class Tokenizer:
         self.pre = pre
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
-        if pre not in ("qwen35", "qwen4", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2", "ernie5") + O200K:
+        if pre not in ("qwen35", "qwen4", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2",
+                       "ernie5") + O200K + TEKKEN_PRE:
             raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, qwen4, glm4, glm5, deepseek3, "
-                             "minimax, hy_v4, ernie5, gpt-4o, inkling, inkling2" % pre)
+                             "minimax, hy_v4, ernie5, gpt-4o, inkling, inkling2, tekken-num3" % pre)
         # glm4/glm5 set ignore_merges: an exact vocab hit emits the whole pre-token piece.  `gpt-4o` (Inkling 2's: its
         # tokenizer.json's one Split with GPT-4o's o200k regex - MINIMAX_PATTERN - and no normalizer, its BPE with
         # ignore_merges; also named "inkling": O200K) the same
-        self.ignore_merges = pre in ("glm4", "glm5") + O200K + QWEN4_PRE
+        self.ignore_merges = pre in ("glm4", "glm5") + O200K + QWEN4_PRE + TEKKEN_PRE
         self.token_types = token_types
         self.special_ids = special_ids or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -550,6 +568,8 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
         "ignore_merges": tk.ignore_merges,
         "pre_pattern": MINIMAX_PATTERN if tk.pre in ("minimax",) + O200K else pre_pattern(tk.pre),
         "pre_pattern_source": ("GPT-4o's o200k Split, as the model's tokenizer.json gives it" if tk.pre in O200K else
+                               "llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 (tokenizer.json form, "
+                               "ignore_merges)" if tk.pre in TEKKEN_PRE else
                                "llama.cpp PR 33626 src/llama-vocab.cpp (qwen4: LLAMA_VOCAB_PRE_TYPE_QWEN35 + "
                                "ignore_merges)" if tk.pre in QWEN4_PRE else
                                ".ref/llama.cpp src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4; "

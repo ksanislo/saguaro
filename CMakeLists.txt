@@ -1114,6 +1114,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/glm_kda.cu
                           src/kernels/cuda/glm_ffn.cu
                           src/kernels/cuda/glm_dsa.cu
+                          src/kernels/cuda/glimmer_linear.cu
                           src/kernels/cuda/elementwise.cu
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
@@ -1122,6 +1123,8 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/cuda/native_router.cu
                           src/kernels/cuda/native_rope.cu
                           src/kernels/cuda/native_flash_attn.cu
+                          src/kernels/cuda/glimmer_attn.cu
+                          src/kernels/cuda/glimmer_prefill.cu
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
@@ -2902,7 +2905,9 @@ if(MAYA_BUILD_TESTS)
 endif()
 
 set(_maya_cpu_sources src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp
-                        src/kernels/cpu/exl3_ref.cpp)
+                        src/kernels/cpu/exl3_ref.cpp src/kernels/cpu/glimmer_attn.cpp
+                        src/kernels/cpu/glimmer_linear.cpp
+                        src/kernels/cpu/glimmer_prefill.cpp)
 if(MAYA_CPU_X86)
   list(APPEND _maya_cpu_sources src/kernels/cpu/expert.cpp src/kernels/cpu/q2_avx2.cpp
        src/kernels/cpu/exl3_cpu.cpp)
@@ -3357,6 +3362,12 @@ if(MAYA_BUILD_TESTS)
     message(STATUS "maya: pack/full/experts.bin absent - the expert parity test is NOT registered")
   endif()
 
+  # GL0.4-shared: the five shared rows' CPU backend against the frozen family-local version (GL0.4 as
+  # delivered), bitwise entry for entry - the move's pin (no GPU)
+  add_executable(glimmer_linear_parity src/kernels/glimmer_linear_parity.cpp)
+  target_link_libraries(glimmer_linear_parity PRIVATE maya_kernels_cpu maya_warnings)
+  add_test(NAME glimmer_linear_parity COMMAND glimmer_linear_parity)
+
   add_executable(pool_test src/kernels/cpu/pool_test.cpp)
   target_link_libraries(pool_test PRIVATE maya_kernels_cpu)
   add_test(NAME pool_test COMMAND pool_test --selftest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -3364,6 +3375,23 @@ if(MAYA_BUILD_TESTS)
   add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
   target_link_libraries(pool_stress PRIVATE maya_kernels_cpu)
   add_test(NAME pool_stress COMMAND pool_stress 20)
+  # the shared attention-decode kernels' CPU backend (GL0.3a) against a naive reference written from the
+  # layout and order documents: synthetic, no fixtures, no GPU - and CPU-only in every build (it links
+  # maya_kernels_cpu alone, so a GPU build runs it unchanged; the device kernels' parity is the family's
+  # golden test on the card, the manager's)
+  add_executable(glimmer_attn_parity src/kernels/glimmer_attn_parity.cpp)
+  target_link_libraries(glimmer_attn_parity PRIVATE maya_kernels_cpu maya_warnings)
+  add_test(NAME glimmer_attn_parity COMMAND glimmer_attn_parity)
+  set_tests_properties(glimmer_attn_parity PROPERTIES TIMEOUT 120)
+  # the shared attention-PREFILL kernels' CPU backend (GL0.3b) against a naive reference written from
+  # ref.py's mask and order documents: the causal + sliding-window mask at the plan's chunk numbers and
+  # prompt lengths across the window edge, on all three shared formats - synthetic, no fixtures, no GPU,
+  # and CPU-only in every build (it links maya_kernels_cpu alone, so a GPU build runs it unchanged; the
+  # device kernels' parity is the family's golden test on the card, the manager's)
+  add_executable(glimmer_prefill_parity src/kernels/glimmer_prefill_parity.cpp)
+  target_link_libraries(glimmer_prefill_parity PRIVATE maya_kernels_cpu maya_warnings)
+  add_test(NAME glimmer_prefill_parity COMMAND glimmer_prefill_parity)
+  set_tests_properties(glimmer_prefill_parity PROPERTIES TIMEOUT 600)
   # the EXL3 CPU lane's tiers on random experts: a band's compute speed, and an expert's time on T threads from DRAM
   # in the engine's jobs (what the start-up timing compares with a copy over PCIe) - a benchmark, not a test
   if(MAYA_CPU_X86)
@@ -3418,6 +3446,89 @@ endif()
 add_subdirectory(models/nemochonk)
 # Muse Glimmer: the family's GL0.1 reference fixtures and their ctest
 add_subdirectory(models/glimmer)
+
+# The model host (PLAN-migration P4 item 3 / MU-6; ref/ARCH-saguaro.md 1-3): `saguaro-model` serves any family
+# registered on include/saguaro/model/model.hpp over wire 3. saguaro_wire: the generated codec + the handshake
+# (runtime/wire, from wire/schema.toml); saguaro_host: the conversation store (runtime/conv), the step loop
+# (runtime/sched), the wire session (runtime/serve), the host seat of the part memory; the device seat
+# (part_memory_device.cpp + mem's backend_cuda.cpp, MEM-1) is compiled into the GPU program.
+find_package(Threads REQUIRED)
+add_library(saguaro_wire STATIC runtime/wire/wire_gen.cpp runtime/wire/handshake.cpp)
+target_include_directories(saguaro_wire PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wire)
+target_link_libraries(saguaro_wire PRIVATE maya_warnings)
+add_library(saguaro_host STATIC runtime/conv/src/store.cpp runtime/sched/src/host_loop.cpp
+                                runtime/serve/src/engine_server.cpp runtime/mem/src/part_memory_host.cpp
+                                app/model_host/host_main.cpp)
+target_include_directories(saguaro_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/conv/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/serve/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(saguaro_host PUBLIC saguaro_wire maya_sample maya_mem_planner maya_exec_choose maya_artifact
+                                          Threads::Threads PRIVATE maya_warnings)
+add_executable(saguaro-model app/model_host/main.cpp)
+target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model maya_warnings)
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+  target_sources(saguaro-model PRIVATE runtime/mem/src/part_memory_device.cpp runtime/mem/src/backend_cuda.cpp)
+  target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_DEVICE=1)
+  target_include_directories(saguaro-model PRIVATE ${_maya_gpu_include_directories})
+  target_link_libraries(saguaro-model PRIVATE ${_maya_gpu_runtime_target})
+  if(MAYA_ENABLE_HIP)
+    target_link_libraries(saguaro-model PRIVATE maya_hip_runtime)
+    target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_HIP=1)
+  endif()
+endif()
+if(MAYA_BUILD_TESTS)
+  # the toy family (app/model_host/tests): the loop's CPU tests, on the host seat and on the device seat over
+  # gpu::fake, and `saguaro-model-toy` for the server's end-to-end test (serve/test_model_host.py)
+  add_library(saguaro_toy_family STATIC app/model_host/tests/toy_family.cpp)
+  target_include_directories(saguaro_toy_family PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(saguaro_toy_family PUBLIC maya_sample maya_mem_planner maya_exec_choose PRIVATE maya_warnings)
+  add_executable(saguaro-model-toy app/model_host/tests/toy_main.cpp)
+  target_link_libraries(saguaro-model-toy PRIVATE saguaro_host saguaro_toy_family maya_warnings)
+  add_executable(host_loop_test app/model_host/tests/host_loop_test.cpp runtime/mem/src/part_memory_device.cpp
+                                runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(host_loop_test PRIVATE src/gpu/fake/compat src/gpu/fake)
+  target_link_libraries(host_loop_test PRIVATE saguaro_host saguaro_toy_family maya_gpu_fake maya_warnings)
+  add_test(NAME host_loop_test COMMAND host_loop_test)
+  set_tests_properties(host_loop_test PROPERTIES TIMEOUT 120 LABELS host)
+  # the device set: the families' placement reports, the per-card plan, a refusal, the parts on their cards (gpu::fake)
+  add_executable(host_place_test app/model_host/tests/host_place_test.cpp runtime/mem/src/part_memory_device.cpp
+                                 runtime/mem/src/backend_cuda.cpp)
+  target_include_directories(host_place_test PRIVATE src/gpu/fake/compat src/gpu/fake)
+  target_link_libraries(host_place_test PRIVATE saguaro_host saguaro_toy_family nemochonk_model nemochonk_ref
+                                               glimmer_model glimmer_ref maya_gpu_fake maya_warnings)
+  add_test(NAME host_place_test COMMAND host_place_test)
+  set_tests_properties(host_place_test PROPERTIES TIMEOUT 120 LABELS host
+                       FIXTURES_REQUIRED "nemochonk_fixtures;glimmer_fixtures")
+  if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
+    # `saguaro-model-fake`: the host over NemoChonk on gpu::fake's cards (the family compiled against the fake, as
+    # nemochonk_model_place_fake_test is) - the multi-card end-to-end test's engine (serve/test_model_host.py)
+    add_executable(saguaro-model-fake app/model_host/tests/fake_main.cpp runtime/mem/src/part_memory_device.cpp
+                   runtime/mem/src/backend_cuda.cpp models/nemochonk/model/nc_dev.cpp models/nemochonk/model/nc_state.cpp
+                   models/nemochonk/model/nc_model.cpp models/nemochonk/model/nc_experts.cpp
+                   models/nemochonk/model/nc_ops_cpu.cpp models/nemochonk/model/register.cpp)
+    target_compile_definitions(saguaro-model-fake PRIVATE NEMOCHONK_MODEL_GPU=1 NEMOCHONK_MODEL_FAKE=1)
+    target_include_directories(saguaro-model-fake PRIVATE src/gpu/fake/compat src/gpu/fake ${CMAKE_CURRENT_SOURCE_DIR}/models
+                               ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
+    target_link_libraries(saguaro-model-fake PRIVATE saguaro_host maya_gpu_fake glimmer_model nemochonk_mtp nemochonk_kernels nemochonk_moe
+                          maya_artifact maya_sample maya_mem_planner maya_exec_comm maya_warnings)
+  endif()
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME host_e2e_py COMMAND ${Python3_EXECUTABLE} -m unittest serve.test_model_host
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(host_e2e_py PROPERTIES TIMEOUT 300 LABELS host
+                         ENVIRONMENT "MODEL_HOST_TEST_TOY=$<TARGET_FILE:saguaro-model-toy>")
+    if(NOT (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
+      # NemoChonk TINY on two (and four) gpu::fake cards through the host + its driver: greedy equals one card's
+      # + Glimmer TINY over two and four (host-seat) cards: the layer split and exec's TP2 x 2 equal one card
+      add_test(NAME host_fake_cards_py COMMAND ${Python3_EXECUTABLE} -m unittest serve.test_model_host.HostFakeCardsTest
+               serve.test_model_host.HostGlimmerCardsTest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(host_fake_cards_py PROPERTIES TIMEOUT 600 LABELS host
+                           FIXTURES_REQUIRED "nemochonk_fixtures;glimmer_fixtures"
+                           ENVIRONMENT "MODEL_HOST_TEST_FAKE=$<TARGET_FILE:saguaro-model-fake>;MODEL_HOST_TEST_FAKE_PACK=${PROJECT_BINARY_DIR}/nemochonk-fixtures/tiny-mx.blk.gguf;MODEL_HOST_TEST_NC_RUN=$<TARGET_FILE:nemochonk_model_run>;MODEL_HOST_TEST_GLM_BIN=$<TARGET_FILE:saguaro-model>;MODEL_HOST_TEST_GLM_PACK=${PROJECT_BINARY_DIR}/glimmer-fixtures/tiny-glimmer.gguf")
+    endif()
+  endif()
+endif()
 
 if(MAYA_BUILD_TESTS)
   # Model-level checks may be absent from source distributions.

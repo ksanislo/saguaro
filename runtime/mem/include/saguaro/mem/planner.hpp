@@ -117,6 +117,23 @@ struct ModelDemand {
     uint64_t overhead_device_bytes = 0; // named overheads per card (constants: activations + reserve today)
     uint64_t overhead_host_bytes = 0;   // named overheads on the host (the server and its buffers)
     uint64_t vision_loan_bytes = 0;     // D-031: the tower's peak loan, counted inside the guarantee (0 until MEM-13)
+    // A family's own placement (include/saguaro/model/model.hpp's Placement), one entry per card in
+    // MachineFacts::devices' order. Empty: the even split above (a placement P2 does not model). Set, each card's
+    // line is its own: must = device_must_bytes[d] (its weights, its buffers, its fixed state for the guaranteed
+    // conversations), guarantee = slots x cells x device_kv_bytes_per_token[d] (its per-cell state, all of it in
+    // VRAM); kv_bytes_per_token then counts only the host tier's per-cell bytes (the pinned total).
+    std::vector<uint64_t> device_must_bytes;
+    std::vector<uint64_t> device_kv_bytes_per_token;
+    // The windowed parts on each card (the host's StoreConfig::window_cells - QFN's --kv-resident): their VRAM
+    // is slots x min(kv_resident_cells, cells) x this (the resident window, as kv_window above); their whole
+    // K/V is in the host tier - in kv_bytes_per_token (the pinned total) and, per card, in
+    // device_pinned_bytes_per_token (the card's node line, CTX-3a). Empty: none.
+    std::vector<uint64_t> device_window_bytes_per_token;
+    std::vector<uint64_t> device_pinned_bytes_per_token;
+    // The routed experts each card's cache may hold (a family's DevicePlace::cache_slots x cache_slot_bytes):
+    // sized into the card's own room after its need (DeviceLine::expert_vram), never a validity term. Set, they
+    // replace expert_bytes' even sizing. Empty: none.
+    std::vector<uint64_t> device_expert_bytes;
 };
 
 /// The config (ARCH 4's settings keys the planner reads; P2a's settings.toml validates them before this).
@@ -134,6 +151,7 @@ struct PlanConfig {
 struct DeviceLine {
     int id = 0;
     uint64_t capacity = 0, must = 0, guarantee = 0, need = 0, have = 0;
+    uint64_t expert_vram = 0;   // the card's expert cache: its room past the need, up to its experts (device_expert_bytes)
     bool ok = false;
 };
 
@@ -367,9 +385,32 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
     }
 
     // ---- the per-card lines: must = the weights' share (+ the vision loan on card 0, D-031), guar = the window
-    const auto must_split = planner_detail::even_split(demand.weights_must_bytes, n_devices);
-    const auto window_split = planner_detail::even_split(r.kv_window, n_devices);
-    const auto pinned_split = planner_detail::even_split(r.kv_pinned, n_devices);
+    auto must_split = planner_detail::even_split(demand.weights_must_bytes, n_devices);
+    auto window_split = planner_detail::even_split(r.kv_window, n_devices);
+    if (demand.device_must_bytes.size() == n_devices) must_split = demand.device_must_bytes;
+    if (demand.device_kv_bytes_per_token.size() == n_devices)
+        for (size_t d = 0; d < n_devices; ++d)
+            window_split[d] = r.kv_slots * r.kv_cells * demand.device_kv_bytes_per_token[d];
+    if (demand.device_window_bytes_per_token.size() == n_devices) {
+        // the resident window of the windowed parts (0 resident cells: the window is the whole context)
+        const uint64_t wc = demand.kv_resident_cells > 0 ? window_cells : r.kv_cells;
+        uint64_t win = 0;
+        for (size_t d = 0; d < n_devices; ++d) {
+            const uint64_t w = r.kv_slots * wc * demand.device_window_bytes_per_token[d];
+            window_split[d] = (demand.device_kv_bytes_per_token.size() == n_devices ? window_split[d] : 0) + w;
+            win += w;
+        }
+        r.kv_window = win;
+    }
+    auto pinned_split = planner_detail::even_split(r.kv_pinned, n_devices);
+    if (demand.device_pinned_bytes_per_token.size() == n_devices) {
+        uint64_t named = 0;
+        for (size_t d = 0; d < n_devices; ++d) {
+            pinned_split[d] = r.kv_slots * r.kv_cells * demand.device_pinned_bytes_per_token[d];
+            named += pinned_split[d];
+        }
+        if (n_devices) pinned_split[0] += sub_sat(r.kv_pinned, named);   // a host part on no card: the first's node
+    }
     r.devices.resize(n_devices);
     bool ok = true;
     uint64_t vram_room = 0;
@@ -408,6 +449,15 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
 
     // ---- the experts, sized into what is left (a cache, never a validity term)
     r.expert_vram = std::min(demand.expert_bytes, vram_room);
+    if (!demand.device_expert_bytes.empty()) {   // each card's own experts into its own room
+        r.expert_vram = 0;
+        for (size_t d = 0; d < n_devices; ++d) {
+            DeviceLine& dl = r.devices[d];
+            const uint64_t want = d < demand.device_expert_bytes.size() ? demand.device_expert_bytes[d] : 0;
+            dl.expert_vram = std::min(want, sub_sat(dl.capacity, dl.need));
+            r.expert_vram += dl.expert_vram;
+        }
+    }
     const uint64_t pinned_left = sub_sat(r.host_pinned_capacity, r.kv_pinned);
     r.expert_ram = std::min(sub_sat(demand.expert_bytes, r.expert_vram), pinned_left);
     r.expert_ssd = sub_sat(sub_sat(demand.expert_bytes, r.expert_vram), r.expert_ram);
@@ -767,7 +817,7 @@ inline std::string to_json(const PlanResult& r) {
     for (size_t i = 0; i < r.devices.size(); ++i) {
         const DeviceLine& d = r.devices[i];
         s << (i ? "," : "") << "{\"id\":" << d.id << ",\"need_bytes\":" << d.need << ",\"have_bytes\":" << d.have
-          << ",\"ok\":" << (d.ok ? "true" : "false") << "}";
+          << ",\"expert_vram_bytes\":" << d.expert_vram << ",\"ok\":" << (d.ok ? "true" : "false") << "}";
     }
     s << "],\"nodes\":[";
     for (size_t i = 0; i < r.nodes.size(); ++i) {

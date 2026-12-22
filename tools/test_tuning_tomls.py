@@ -1,9 +1,9 @@
 """tools/test_tuning_tomls.py - the tuning/*.toml pins (PLAN-p6-tuning-tomls; ref/PLAN-migration.md
 P6 item 2; ARCH 4, 4.1; SPEC CFG-5; DECISIONS D-005, D-001, D-027).
 
-  * the schema check (tools/tuning_schema.py) is clean for all seven families of the plan's list,
-    and tuning/ carries exactly those seven files;
-  * the class tree: identical in all seven files (emitted from one data set), the CFG-5 25 classes
+  * the schema check (tools/tuning_schema.py) is clean for all eight families (the plan's list's
+    seven plus glimmer, GL0.9's), and tuning/ carries exactly those eight files;
+  * the class tree: identical in all eight files (emitted from one data set), the CFG-5 25 classes
     in the spec's order, the documented cut (nv.c61's fp16, CFG-5's own example) and the three
     ARCH 4.1 adjusters - each equal to the compiled generator's data (tools/gen_tuning_table.py);
     and the capability declarations pinned one by one against the sources they cite (dp4a.hpp's
@@ -52,6 +52,14 @@ from test_gen_tuning_table import CFG5_CLASSES, header_pairs, header_scalars  # 
 
 # PLAN-p6-tuning-tomls.md's family list - the files that must exist.
 PLAN_FAMILIES = ("qfn", "ds4", "glm", "ik2", "hy4", "ling", "mm3")
+
+# GL0.9 (PLAN-gl0-9-tuning.md; DESIGN-glimmer-shared.md's "per-family rows in the registry's
+# tuning/*.toml class tree") adds the Muse Glimmer family's file: the same CFG-5 class tree plus
+# the pass's rows, keyed by capability class.  Its rows are NOT engine switches (CFG-2: no
+# SAGUARO_* knobs) and nothing reads them yet - the same standing as the other families' rows
+# until GL1 wires the planner / the registry pick.
+GLIMMER_FAMILY = "glimmer"
+ALL_TUNING_FILES = PLAN_FAMILIES + (GLIMMER_FAMILY,)
 
 # The families with no arch-default table today (kernel choice is compile-time): no rows, and no
 # source for one to have come from.
@@ -166,21 +174,24 @@ class SchemaTests(unittest.TestCase):
     def test_cli_exit_zero(self):
         self.assertEqual(TS.main([]), 0)
 
-    def test_tuning_dir_holds_exactly_the_seven(self):
+    def test_tuning_dir_holds_the_seven_plus_glimmer(self):
         found = sorted(p.name for p in (ROOT / "tuning").glob("*.toml"))
-        self.assertEqual(found, sorted(f"{f}.toml" for f in PLAN_FAMILIES))
+        self.assertEqual(found, sorted(f"{f}.toml" for f in ALL_TUNING_FILES))
 
     def test_families_are_a_subset_of_the_compiled_table_s(self):
         # ARCH 17's compiled table carries eight families (ERNIE its own); the plan's item names
         # seven.  The seven must be among the compiled table's (the report flags the eighth).
+        # Glimmer is NOT in the compiled table yet - GL1's ModelSpec adds it (ref/PLAN-glimmer.md
+        # section 7); its file is the schema + class tree + the tuning pass's rows until then.
         self.assertTrue(set(PLAN_FAMILIES) <= set(GT.FAMILIES))
+        self.assertNotIn(GLIMMER_FAMILY, GT.FAMILIES)
 
 
 class ClassTreeTests(unittest.TestCase):
     def setUp(self):
-        self.trees = {f: TS.load(f)["class"] for f in PLAN_FAMILIES}
+        self.trees = {f: TS.load(f)["class"] for f in ALL_TUNING_FILES}
 
-    def test_tree_identical_in_all_seven_files(self):
+    def test_tree_identical_in_all_eight_files(self):
         base = self.trees["qfn"]
         for family, tree in self.trees.items():
             self.assertEqual(tree, base, f"tuning/{family}.toml's class tree drifted from qfn's")
@@ -364,6 +375,60 @@ class Ds4RowTests(unittest.TestCase):
                                      f"{arch}: the class differs from the runtime {lookup}/{target} row")
 
 
+class GlimmerRowTests(unittest.TestCase):
+    # GL0.9's rows (PLAN-gl0-9-tuning.md): the tuning pass's initial choices, one row per host,
+    # keyed by capability class - never an exact-cc match (the plan's rule; CFG-5).  The values are
+    # not engine switches (CFG-2), so every row carries an empty off switch, and nothing reads them
+    # yet (the same standing as the other families' rows until GL1 wires them).
+    def setUp(self):
+        self.rows = {r["arch"]: r for r in TS.load(GLIMMER_FAMILY)["row"]}
+        self.class_ids = {c["id"] for c in TS.load(GLIMMER_FAMILY)["class"]}
+
+    def test_three_rows_one_per_host(self):
+        self.assertEqual(sorted(self.rows), ["gfx1201", "sm_61", "x86_64"])
+
+    def test_every_row_is_keyed_by_a_class_never_an_exact_cc(self):
+        for arch, row in self.rows.items():
+            self.assertIn(row["class"], self.class_ids, arch)
+            self.assertEqual(row["off_switch"], "",
+                             f"{arch}: the row carries an off switch - GL0.9's rows are not env "
+                             f"switches (CFG-2)")
+
+    def test_the_plans_three_areas_are_covered(self):
+        # gfx1201: the GEMV's rows / tile + the WMMA chunk; sm_61: the dp4a MMVQ's rows / header
+        # load + the FP32 attention tiles; the 9800X3D: the CPU slice's share.
+        self.assertTrue({"gemv_il_rows", "gemv_rows_per_block", "gemv_tile", "wmma_chunk"}
+                        <= set(self.rows["gfx1201"]["values"]))
+        self.assertTrue({"mmvq_rows_per_block", "mmvq_header_coalesce", "attn_fp32_splits",
+                         "attn_fp32_chunk"} <= set(self.rows["sm_61"]["values"]))
+        self.assertIn("cpu_slice_share", self.rows["x86_64"]["values"])
+        self.assertEqual(self.rows["gfx1201"]["class"], "amd.rdna4")
+        self.assertEqual(self.rows["sm_61"]["class"], "nv.c61")
+        self.assertEqual(self.rows["x86_64"]["class"], "x86.avx512vnni")
+
+    def test_citations_name_files_that_exist(self):
+        for arch, row in self.rows.items():
+            path = cited_path(row)
+            self.assertTrue((ROOT / path).is_file(), f"{arch}: the citation names {path}, which is absent")
+
+    def test_the_value_names_are_new_to_the_migration(self):
+        # GL0.9's names join migrate_live_config's tuning defaults as kernel tuning parameters,
+        # never SAGUARO_* env switches - the two sets must stay disjoint.
+        import migrate_live_config as MC
+        qfn_names = set()
+        for row in TS.load("qfn")["row"]:
+            qfn_names.update(row["values"])
+        for arch, row in self.rows.items():
+            for name in row["values"]:
+                self.assertNotIn(name, qfn_names, f"{arch}: {name} collides with a qfn row value")
+                self.assertFalse(name.startswith("SAGUARO_"),
+                                 f"{arch}: {name} is an env-switch name - CFG-2")
+        defaults = MC.tuning_defaults()
+        for arch, row in self.rows.items():
+            for name in row["values"]:
+                self.assertIn(name, defaults, f"{arch}: {name} is not in the migration's defaults")
+
+
 class NoTableFamilyTests(unittest.TestCase):
     def test_no_rows(self):
         for family in NO_TABLE_FAMILIES:
@@ -390,7 +455,7 @@ class NoBehaviourChangeTests(unittest.TestCase):
         # The root tuning/<family>.toml files, named as such - a comment citing
         # runtime/tuning/<family>.toml (PLAN-p6-arch-rows' compiled rows) is not a name of the
         # root file, so the match must not sit behind a path character.
-        needle = re.compile((r"(?<![\w/.-])tuning/(?:%s)\.toml" % "|".join(PLAN_FAMILIES)).encode())
+        needle = re.compile((r"(?<![\w/.-])tuning/(?:%s)\.toml" % "|".join(ALL_TUNING_FILES)).encode())
         hits = set()
         for tree in ("src", "engines", "serve", "include"):
             for p in (ROOT / tree).rglob("*"):

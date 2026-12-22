@@ -1,6 +1,7 @@
 """GGUF v3 read/write for the Muse Glimmer fixtures: typed metadata kept as written, tensors as raw bytes, the
 writer streams so a real-weight slice never sits in memory whole. Copied from tools/nemochonk/gguf.py (the same
-generic reader/writer); the tiny models are F32 and a real Q4_K slice copies tensor bytes untouched."""
+generic reader/writer); the tiny models are F32 and a real Q4_K slice copies tensor bytes untouched. GL0.1b adds
+q4_k_decode - a vectorised, bit-equal port of llama.cpp's dequantize_row_q4_K - so ref.py reads a real Q4_K slice."""
 from __future__ import annotations
 
 import dataclasses
@@ -243,6 +244,31 @@ def q8_0_decode(raw: bytes, n: int) -> np.ndarray:
     return (q * d).reshape(-1)[:n]
 
 
+def q4_k_decode(raw: bytes, n: int) -> np.ndarray:
+    """dequantize_row_q4_K (llama.cpp 3cf03257's ggml-quants.c, MIT), vectorised and bit-equal to it: a block is
+    fp16 d + fp16 dmin + 12 scale/min bytes + 128 nibble bytes; the 8 sub-blocks of 32 take their 6-bit scale and
+    2-bit min via get_scale_min_k4; the output order is the C function's - per 64 elements the low nibbles of 32
+    bytes (sub-block 2t), then the high nibbles of the same 32 bytes (sub-block 2t+1) - with every product and
+    difference in float32, as the C does."""
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 144)
+    d = b[:, 0:2].copy().view(np.float16).reshape(-1).astype(np.float32)
+    dmin = b[:, 2:4].copy().view(np.float16).reshape(-1).astype(np.float32)
+    s = b[:, 4:16]
+    sc = np.empty((b.shape[0], 8), np.uint8)
+    mn = np.empty((b.shape[0], 8), np.uint8)
+    sc[:, :4], mn[:, :4] = s[:, :4] & 63, s[:, 4:8] & 63          # get_scale_min_k4, j < 4
+    s03, s47, s8_11 = s[:, 0:4], s[:, 4:8], s[:, 8:12]
+    sc[:, 4:] = (s8_11 & 0xF) | ((s03 >> 6) << 4)                 # get_scale_min_k4, j >= 4
+    mn[:, 4:] = (s8_11 >> 4) | ((s47 >> 6) << 4)
+    ds = d[:, None] * sc.astype(np.float32)
+    ms = dmin[:, None] * mn.astype(np.float32)
+    q = b[:, 16:144].reshape(b.shape[0], 4, 32)
+    out = np.empty((b.shape[0], 4, 2, 32), np.float32)
+    out[:, :, 0, :] = ds[:, 0:8:2, None] * (q & 0xF) - ms[:, 0:8:2, None]
+    out[:, :, 1, :] = ds[:, 1:8:2, None] * (q >> 4) - ms[:, 1:8:2, None]
+    return out.reshape(-1)[:n]
+
+
 def decode(type_name: str, raw: bytes, shape) -> np.ndarray:
     """Raw tensor bytes -> float32 array in numpy order (reversed GGUF shape)."""
     n = int(np.prod(shape))
@@ -256,6 +282,8 @@ def decode(type_name: str, raw: bytes, shape) -> np.ndarray:
         v = mxfp4_decode(raw, n)
     elif type_name == "Q8_0":
         v = q8_0_decode(raw, n)
+    elif type_name == "Q4_K":
+        v = q4_k_decode(raw, n)
     elif type_name == "I32":
         return np.frombuffer(raw, dtype="<i4", count=n).reshape(list(reversed(shape))).copy()
     else:

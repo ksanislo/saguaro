@@ -12,22 +12,23 @@ void mqa_gather_device(const std::int8_t* code, long long code_stride, const flo
                        const int* picks, long long picks_stride, const int* np, int tile, int dim, int np_max,
                        float* gathered, cudaStream_t s) {
     if (tile <= 0 || dim <= 0) return;
-    mqa_gather_kernel<<<tile, kMqaBlock, 0, s>>>(code, code_stride, scale, scale_stride, picks, picks_stride, np,
-                                                 dim, np_max, gathered);
+    mqa_gather_kernel<<<tile, (unsigned) mqa_shape().block, 0, s>>>(code, code_stride, scale, scale_stride, picks,
+                                                                    picks_stride, np, dim, np_max, gathered);
 }
 
 void mqa_attn_device(const float* q, const float* gathered, const int* np, int tile, int heads, int dim, float scale,
                      int splits, int np_max, double* partials, double* scratch, cudaStream_t s) {
     if (tile <= 0 || heads <= 0 || dim <= 0 || splits < 1) return;
     const dim3 grid((unsigned) tile, (unsigned) heads, (unsigned) splits);
-    mqa_attn_kernel<<<grid, kMqaBlock, 0, s>>>(q, gathered, np, heads, dim, scale, splits, np_max, partials,
-                                               scratch);
+    mqa_attn_kernel<<<grid, (unsigned) mqa_shape().block, 0, s>>>(q, gathered, np, heads, dim, scale, splits,
+                                                                  np_max, partials, scratch);
 }
 
-void mqa_merge_device(const double* partials, int tile, int splits, int heads, int dim, float* out, cudaStream_t s) {
+void mqa_merge_device(const double* partials, int tile, int splits, int heads, int dim, float* out,
+                      cudaStream_t s) {
     if (tile <= 0 || heads <= 0 || dim <= 0 || splits < 1) return;
     const dim3 grid((unsigned) tile, (unsigned) heads, 1);
-    mqa_merge_kernel<<<grid, kMqaBlock, 0, s>>>(partials, splits, heads, dim, out);
+    mqa_merge_kernel<<<grid, (unsigned) mqa_shape().block, 0, s>>>(partials, splits, heads, dim, out);
 }
 
 }  // namespace nemochonk::mqa

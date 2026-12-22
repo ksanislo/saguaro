@@ -36,6 +36,7 @@ td.log
 /models/*
 !/models/fake/
 !/models/nemochonk/
+!/models/nemochonk/ref/
 !/models/__init__.py
 /packs/
 /mtp/
