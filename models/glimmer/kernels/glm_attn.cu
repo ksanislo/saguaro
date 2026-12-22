@@ -189,10 +189,11 @@ __device__ __forceinline__ float glm_warp_max(float v) {
 
 // ---- the RoPE: one warp per row; a lane takes pairs lane, lane+32, ... and walks theta to them in
 // f32 (ref.py's sequential order - never pos*ts^i), rotating every head's consecutive pair in place.
-// The CPU twin's bits (review S2): each pair's cos / sin is the f64 trig of the f32 theta rounded once
-// (glm_rope_table - cosf / sinf differ by an ulp or two, and take their slow path at 1M positions), and
+// The CPU twin's numerics (review S2 / F1): each pair's cos / sin is the f64 trig of the f32 theta rounded
+// once (glm_rope_table - cosf / sinf differ by an ulp or two, and take their slow path at 1M positions;
+// the device f64 trig is not correctly rounded either, so a value may land 1 f32 ulp from the host's), and
 // the products are rounded on their own before the add (nvcc / hipcc contract them into an FMA; the CPU
-// backend builds -ffp-contract=off) ----
+// backend builds -ffp-contract=off) - the rotation on a cos / sin is the twin's bit for bit ----
 __global__ void glm_rope_kernel(float* __restrict__ x, const int64_t* __restrict__ pos, int64_t rows,
                                 int64_t heads, int64_t hd, float ts) {
     const int64_t row = blockIdx.x;
