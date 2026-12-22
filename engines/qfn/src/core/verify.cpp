@@ -4480,8 +4480,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     // admission set for the slots already there is PRESERVED across the re-call (the host figures, their
     // generations and the applied-rows counters): a request mid-decode with a bias keeps it (the next
     // window's upload - sample_rows, dev == nullptr after the re-size - re-uploads the kept figure), and
-    // the slot's end line still says the rows its bias applied to.  Slots beyond the old count start with
-    // none, as at the first init.  The re-call runs between windows on the serve thread (the book's pace):
+    // the slot's end line still says the rows its bias applied to.  So is the sampling (slot_sp_, below:
+    // set once per request at admission, read per window - a request mid-decode with non-greedy sampling
+    // keeps it).  Slots beyond the old count start with none / the verifier's default, as at the first
+    // init.  The re-call runs between windows on the serve thread (the book's pace):
     // no window of this verifier is in flight, and a pipelined stage's odd windows read their own buffers.
     // (The commit staging and the batch arena are re-allocated here as at the first init; the re-call
     // frees the OLD staging and arena and drops the batch graphs captured against them - the review's
@@ -4540,10 +4542,19 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         commitb_ = nullptr;
         tail_snap_b_ = nullptr;
     }
+    // batch-slots-regrow (REVIEW-RESULT finding 2): the per-slot sampling is preserved across the re-call
+    // exactly as the bias above is - set_slot_sampling runs once per request at admission (generate.cpp)
+    // and sample_rows reads slot_sp_ per window, so a request mid-decode with non-greedy sampling (a
+    // temperature above 0, the penalties) keeps it when a late slot joins instead of flipping to greedy.
+    // Slots beyond the old count start at the verifier's default, as at the first init.
+    std::vector<strata::kernels::SamplerParams> kept_sp;
+    kept_sp.swap(slot_sp_);
 #if defined(SAGUARO_GPU_METAL)
     // the window keeps a slot per session (its own K/V and running state): no device staging here
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);
+    for (size_t i = 0; i < std::min(kept_sp.size(), slots.size()); ++i)
+        slot_sp_[i] = kept_sp[i];
     return strata::metal_engine::window_init_slots(metal_, slots, err);
 #endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
@@ -4566,6 +4577,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     slots_ = slots;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
+    for (size_t i = 0; i < std::min(kept_sp.size(), slots.size()); ++i)
+        slot_sp_[i] = kept_sp[i];
     std::fprintf(stderr, "saguaro verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
     return true;
