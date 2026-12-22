@@ -65,6 +65,24 @@ struct NcModel::MoeJob {
     std::thread lane;
     std::exception_ptr err;
     bool any_lane = false;
+    const uint8_t* const* stream_tab = nullptr;   // the read's streamed tables (up | down) on the card, else null
+};
+
+// A prompt read's non-resident experts streamed to the layer's card instead of the CPU lane (QFN's prefill
+// schedule: engines/qfn/src/prefill/prefill.cpp's routed-expert upload through a pinned ring on a copy stream,
+// the layer split's path there - its CPU share is a one-card option).  Per card: two stage buffers in turn (a
+// layer's experts may still be reading one while the next layer fills the other), their pointer tables, the copy
+// stream and a pinned ring.
+struct NcStreamStage {
+    dev::Buf stage[2], tab[2];
+    int turn = 0;
+    void* stream = nullptr;
+    void* pin = nullptr;
+    size_t pin_bytes = 0;
+    ~NcStreamStage() {
+        dev::stream_free(stream);
+        dev::free_pinned(pin);
+    }
 };
 
 namespace {
@@ -892,6 +910,20 @@ void NcModel::mtp_entries(std::vector<Row>& rows, const int32_t* tokens, const f
 namespace {
 bool lane_rows(uint32_t t) { return t == moe::kTypeMXFP4 || moe::act_q8_K(t); }
 
+// a read this wide streams its non-resident experts to the card (invented threshold: QFN streams every routed
+// expert on a layer split; a decode step's few picks stay on the lane)
+constexpr int kStreamMinRows = 64;
+constexpr int kPinSlots = 8;   // the pinned ring's experts (two halves of 4: one filling while one copies)
+
+NcStreamStage& stream_stage(int dev) {
+    static std::mutex mu;
+    static std::unique_ptr<NcStreamStage> st[16];
+    std::lock_guard<std::mutex> g(mu);
+    if (dev < 0 || dev >= 16) throw std::runtime_error("nemochonk: card index past the stream stages");
+    if (!st[dev]) st[dev] = std::make_unique<NcStreamStage>();
+    return *st[dev];
+}
+
 // the lane's worker threads: half the host's (the other half is the mixer's and the rest of the box's)
 int lane_threads() {
     static const int n = std::max(1, (int) std::thread::hardware_concurrency() / 2);
@@ -925,6 +957,7 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     const Weights::Blk& B = w_->blk[(size_t) blk];
     const moe::Layer& L = ops::moe_layer(*B.moe);
     const size_t k = L.p.top_k, lat = L.p.latent;
+    j.stream_tab = nullptr;
     j.ids.resize((size_t) T * k);
     j.latent.resize((size_t) T * lat);
     j.slots.assign((size_t) T * k * lat, 0.0f);
@@ -940,6 +973,7 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     j.any_lane = false;
     for (int32_t e : j.ids) j.any_lane |= !experts_->in_vram(li, e);
     if (!j.any_lane) return;
+    if (T >= kStreamMinRows && dev::on_device() && experts_->layer(li).cache && stream_in(li, T, j)) return;
     auto work = [this, li, &L, &j, k, lat, T] {
         try {
             // the lane's picks grouped by expert: each expert's rows read once, its picks up to kMaxN a call, the
@@ -1013,10 +1047,85 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     else work();
 }
 
+bool NcModel::stream_in(int li, int T, MoeJob& j) {
+    const NcExperts::Layer& EL = experts_->layer(li);
+    std::vector<int> order;
+    {
+        std::vector<char> seen(EL.n, 0);
+        for (int32_t e : j.ids)
+            if (!experts_->in_vram(li, e) && !seen[(size_t) e]) {
+                seen[(size_t) e] = 1;
+                order.push_back(e);
+            }
+    }
+    const size_t ee = EL.up_e + EL.down_e;
+    NcStreamStage& ss = stream_stage(EL.dev);
+    const int b = ss.turn;
+    try {   // the buffers on the layer's card, grown here (a refused allocation keeps the CPU lane)
+        dev::OnDevice on(EL.dev);
+        if (!ss.stream) ss.stream = dev::stream_new();
+        if (ss.stage[b].size() < order.size() * ee) ss.stage[b] = dev::Buf(order.size() * ee);
+        if (ss.tab[b].size() < 2 * EL.n * sizeof(void*)) ss.tab[b] = dev::Buf(2 * EL.n * sizeof(void*));
+        if (ss.pin_bytes < kPinSlots * ee) {
+            dev::free_pinned(ss.pin);
+            ss.pin = nullptr;
+            ss.pin_bytes = 0;
+            ss.pin = dev::host_pinned(kPinSlots * ee);
+            ss.pin_bytes = kPinSlots * ee;
+        }
+    } catch (const std::exception&) {
+        return false;
+    }
+    ss.turn ^= 1;
+    j.any_lane = false;   // every pick on the card
+    uint8_t* stage = ss.stage[b].as<uint8_t>();
+    uint8_t* tabd = ss.tab[b].as<uint8_t>();
+    j.stream_tab = reinterpret_cast<const uint8_t* const*>(tabd);
+    (void) T;
+    // the copies on a thread beside the mixer: host bytes -> the pinned ring (half by half) -> the stage
+    std::exception_ptr* err = &j.err;
+    j.lane = std::thread([this, li, &EL, &ss, order = std::move(order), stage, tabd, ee, err] {
+        try {
+            dev::OnDevice on(EL.dev);
+            std::vector<const uint8_t*> tab = experts_->host_tab(li);
+            std::vector<uint8_t> fstage;
+            uint8_t* pin = static_cast<uint8_t*>(ss.pin);
+            const int half = kPinSlots / 2;
+            for (size_t q0 = 0, h = 0; q0 < order.size(); q0 += (size_t) half, h ^= 1) {
+                if (q0 >= 2 * (size_t) half) dev::stream_sync(ss.stream);   // this half's last copies landed
+                const size_t nq = std::min<size_t>((size_t) half, order.size() - q0);
+                for (size_t q = 0; q < nq; ++q) {
+                    const int e = order[q0 + q];
+                    const uint8_t *up = nullptr, *dn = nullptr;
+                    experts_->host_rows(li, e, fstage, &up, &dn);
+                    uint8_t* slot = pin + (h * (size_t) half + q) * ee;
+                    std::memcpy(slot, up, EL.up_e);
+                    std::memcpy(slot + EL.up_e, dn, EL.down_e);
+                    uint8_t* dst = stage + (q0 + q) * ee;
+                    dev::h2d_async(dst, slot, ee, ss.stream);
+                    tab[(size_t) e] = dst;
+                    tab[EL.n + (size_t) e] = dst + EL.up_e;
+                }
+            }
+            dev::stream_sync(ss.stream);
+            dev::h2d(tabd, tab.data(), tab.size() * sizeof(void*));
+        } catch (...) {
+            *err = std::current_exception();   // moe_finish rethrows
+        }
+    });
+    return true;
+}
+
 void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) {
     const Weights::Blk& B = w_->blk[(size_t) blk];
     if (j.lane.joinable()) j.lane.join();
     if (j.err) std::rethrow_exception(j.err);
+    if (j.stream_tab) {   // a streamed read: every pick on the card through the read's tables
+        const size_t n = experts_->layer(B.expert_li).n;
+        ops::moe_experts(*B.moe, (size_t) T, j.stream_tab, j.stream_tab + n);
+        ops::moe_back(*B.moe, fin, (size_t) T, y);
+        return;
+    }
     if (j.any_lane) ops::moe_put_slots(*B.moe, (size_t) T, j.slots.data());
     if (experts_->layer(B.expert_li).cache)   // a lane-only layer (no card rows for its type) has none here
         ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(B.expert_li), experts_->down_tab(B.expert_li));

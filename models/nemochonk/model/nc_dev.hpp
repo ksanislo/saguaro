@@ -37,6 +37,12 @@ int ptr_device(const void* p);
 void d2d_peer(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes);
 void* host_pinned(size_t bytes);   // throws on failure
 void free_pinned(void* p);
+// A copy stream that does not wait on the null stream (cudaStreamNonBlocking), host -> device copies on it, and
+// waiting for it (the CPU build: null, memmove, nothing).
+void* stream_new();
+void stream_free(void* s);
+void h2d_async(void* dst, const void* src, size_t bytes, void* stream);
+void stream_sync(void* stream);
 // The device's free / total bytes (cudaMemGetInfo on `dev`; the CPU build answers 0 / 0).
 void mem_info(int dev, size_t* free_b, size_t* total_b);
 

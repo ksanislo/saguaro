@@ -165,6 +165,7 @@ private:
     struct MoeJob;   // nc_model.cpp: one MoE block's split run (residency)
     void moe_start(int blk, const float* sh, int T, MoeJob& j);
     void moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j);
+    bool stream_in(int li, int T, MoeJob& j);   // a read's lane experts streamed to the card; false: the lane
     float* f(int slot, size_t n);
     void* raw(int slot, size_t bytes);
     void to_stage(int s);       // the pass's current stage (its card and its scratch)
