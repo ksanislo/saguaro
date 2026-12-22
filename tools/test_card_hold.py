@@ -6,6 +6,8 @@ lives in a temporary folder (SAGUARO_HOLD_DIR): the box's own is never touched. 
 
     python -m unittest tools.test_card_hold
 """
+import contextlib
+import io
 import datetime as dt
 import json
 import os
@@ -272,6 +274,21 @@ class Logic(Base):
         self.assertIn("sudo rm", by["other"]["_error"])
         self.assertEqual([p.name for p in CH.hold_files(self.hdir)], [f"{b['token']}.json"])
         del a
+
+    def test_a_hold_in_the_tmp_folder_says_whom_it_binds(self):
+        """Review R2: on the /tmp fallback a hold binds only this account's and root's starts: said when it is
+        taken and in --hold-status; a hold elsewhere says nothing."""
+        with mock.patch.object(CH, "TMP_BASE", Path(self.hdir).parent):
+            h = CH.take("tmp", who="me", cards="0", for_s=600, env=self.env)
+            self.assertIn("binds only starts by", CH.fallback_note(h["_path"]))
+            self.assertTrue(any("warning:" in l and "binds only" in l for l in CH.status_lines(self.env)))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.dict(os.environ, self.env):
+                CH.main(["take", "--reason", "cli", "--cards", "1", "--for", "10m"])
+            self.assertIn("warning: this hold is in", err.getvalue())
+        self.assertIsNone(CH.fallback_note(h["_path"]))
+        self.assertFalse(any("warning:" in l for l in CH.status_lines(self.env)))
 
     def test_the_default_paths(self):
         with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "linux"):

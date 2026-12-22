@@ -67,12 +67,31 @@ def hold_dirs(env=None) -> list[Path]:
         base = Path(env.get("ProgramData") or env.get("ALLUSERSPROFILE") or r"C:\ProgramData")
         return [base / "Saguaro" / HOLD_DIR_NAME]
     if sys.platform == "darwin":
-        return [Path("/tmp/saguaro") / HOLD_DIR_NAME]
+        return [TMP_BASE / HOLD_DIR_NAME]
     # (review L2: /tmp only where /run/saguaro is not set up - one folder, never a squattable second one beside it)
-    return [RUN_DIR / HOLD_DIR_NAME] if RUN_DIR.is_dir() else [Path("/tmp/saguaro") / HOLD_DIR_NAME]
+    return [RUN_DIR / HOLD_DIR_NAME] if RUN_DIR.is_dir() else [TMP_BASE / HOLD_DIR_NAME]
 
 
 RUN_DIR = Path("/run/saguaro")
+TMP_BASE = Path("/tmp/saguaro")
+
+
+def fallback_note(path) -> str | None:
+    """Review R2: a hold in the /tmp folder binds only starts by its own account or root (the owner check: the
+    folder is not root's) - said where it is taken and in --hold-status.  None for any other folder."""
+    if os.name == "nt" or path is None:
+        return None
+    p = Path(path)
+    if TMP_BASE != p and TMP_BASE not in p.parents:
+        return None
+    try:
+        import getpass
+        me = getpass.getuser()
+    except Exception:
+        me = "this account"
+    return (f"this hold is in {p.parent if p.suffix else p}: it binds only starts by {me} or root" +
+            ("; the setup's /run/saguaro step makes it bind every account" if sys.platform.startswith("linux")
+             else ""))
 TMPFILES_CONF = Path("/etc/tmpfiles.d/saguaro.conf")
 TMPFILES_LINE = "d /run/saguaro 1777 root root -"
 
@@ -552,6 +571,9 @@ def status_lines(env=None, now=None) -> list[str]:
             lines.append(refusal_words(h))
             lines.append(f"  set at {h.get('set_at')}" + (f" by process {h['pid']}" if h.get("pid") else "") +
                          f"; a test inside it runs with {TOKEN_ENV}={h.get('token')}")
+            fb = fallback_note(h.get("_path"))
+            if fb:
+                lines.append(f"  warning: {fb}")
     return lines + [f"note: {n}" for n in notes]
 
 
@@ -718,6 +740,8 @@ def main(argv=None) -> int:
         return 1
     print(f"cards held: {cards_words(h['cards'])} for {h['who']} until {clock_words(_parse_time(h['until']))} "
           f"({h['reason']}) - {h['_path']}", file=sys.stderr)
+    if fallback_note(h["_path"]):
+        print(f"warning: {fallback_note(h['_path'])}", file=sys.stderr)
     print(h["token"])
     return 0
 

@@ -7881,6 +7881,8 @@ def card_hold_cli(a, ap) -> int:
     say(f"cards held: {CH.cards_words(h['cards'])} for {h['who']} until {CH.clock_words(until)} "
         f"({h['reason']}) - {h['_path']}. Every Saguaro start on this machine refuses until then, a supervisor's "
         f"too; {ME} --release-cards ends it." + (f" It also ends with process {h['pid']}." if h.get("pid") else ""))
+    if CH.fallback_note(h["_path"]):
+        warn(CH.fallback_note(h["_path"]))
     say(f"{CH.TOKEN_ENV}={h['token']}")       # (the last line: a script's own starts run with it and pass the hold)
     return 0
 
