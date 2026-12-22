@@ -520,6 +520,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     sc.dir = a.session_dir;
     sc.identity = conv::spec_identity(spec, a.pack);
     sc.part_dev = part_devices(spec, a.devices);
+    // the conversations held in host RAM (parked + host tiers) within the plan's host room (F8)
+    if (hp.per_card && memory->device_backed() && mp.host_capacity > 0) sc.keep_bytes = mp.host_capacity;
     // book as used (QFN's give-way against its resident budget): each card's state budget is what the plan left past
     // its must and the cache at load; a growth past it makes the family's cache give way (the budget grows by what
     // it gave), and at a quiet point a budget the conversations no longer fill is taken back (HostConfig::on_quiet).

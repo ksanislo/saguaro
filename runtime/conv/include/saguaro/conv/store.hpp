@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <span>
 #include <functional>
+#include <ostream>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,9 @@ struct StoreConfig {
     // conversations there (0: within it). Past it the idle device conversations park first (least recent first),
     // then make_room. Empty: no budget (only a refused allocation parks).
     std::function<uint64_t(int dev, size_t bytes)> shortfall;
+    // The host RAM the conversations held in memory may take (F8: parked bytes + host tiers); past it the LRU idle
+    // one goes to its file or leaves, as past `keep`. 0: no bound.
+    uint64_t keep_bytes = 0;
 };
 
 struct Record {
@@ -90,7 +94,11 @@ struct Record {
     uint64_t stamp = 0;              // the last use (LRU)
     int64_t cells = 0;               // the per-cell regions' capacity (device tier)
     std::vector<model::PartView> views;            // device tier
-    std::vector<std::vector<uint8_t>> parked;      // host tier: each part's bytes
+    std::vector<std::vector<uint8_t>> parked;      // host tier: each part's bytes (a kept part's: its cells past split)
+    // host tier (F8): a windowed part's host region kept through the park - already in RAM, never copied; its
+    // split. Empty / base null: none
+    std::vector<model::PartRegion> kept;
+    std::vector<int64_t> kept_split;
     std::string file;                // file tier (and the last save's path)
     bool dirty = false;              // the state changed since `file` was written (a save writes it anew)
     std::chrono::steady_clock::time_point idle_at{};   // its last turn's end (the turn save's clock)
@@ -167,6 +175,12 @@ private:
     void recount(Record& r);
     void free_views(Record& r);
     std::vector<std::vector<uint8_t>> bytes_of(const Record& r, std::string& err) const;
+    // part i's cells [from, used) (or its fixed bytes) into `out`, run-major
+    bool part_to_host(const Record& r, size_t i, int64_t from, std::vector<uint8_t>& out, std::string& err) const;
+    // the parts in the file format, streamed run by run from the regions (and a parked record's kept host tiers)
+    bool write_parts(std::ostream& o, const Record& r, std::string& err) const;
+    uint64_t host_held(const Record& r) const;   // its bytes in host RAM (parked, kept, its views' host tiers)
+    void release_kept(Record& r);
     bool fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err);
     size_t part_bytes(size_t i, int64_t used) const;
     bool read_file(const std::string& path, Record& r, bool header_only, std::vector<std::vector<uint8_t>>* bytes,

@@ -61,7 +61,7 @@ bool copy_cells(mem::PartMemory& m, const model::StatePart& p, const model::Part
     return true;
 }
 
-void put_u64(std::ofstream& o, uint64_t v) { o.write(reinterpret_cast<const char*>(&v), 8); }
+void put_u64(std::ostream& o, uint64_t v) { o.write(reinterpret_cast<const char*>(&v), 8); }
 bool get_u64(std::ifstream& in, uint64_t& v) { return (bool) in.read(reinterpret_cast<char*>(&v), 8); }
 
 }  // namespace
@@ -379,32 +379,117 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
     return true;
 }
 
+bool Store::part_to_host(const Record& r, size_t i, int64_t from, std::vector<uint8_t>& out, std::string& err) const {
+    const model::StatePart& p = spec_.state[i];
+    const model::PartView& v = r.views[i];
+    const model::PartRegion& reg = primary(p, v);
+    const int64_t used = (int64_t) r.fed.size();
+    bool ok = true;
+    if (per_cell(p) && p.tiers != model::Tier::host) {
+        // [from, used) run by run: the host tier's cells below split, the VRAM region's from split
+        const int64_t u = std::min<int64_t>(used, v.split + reg.cells), h = std::min(v.split, u);
+        const int64_t f = std::min(std::max<int64_t>(0, from), u), hf = std::min(f, h);
+        out.resize((size_t) (u - f) * p.bytes_per_cell);
+        const model::PartRegion dst{out.data(), out.size(), u - f, -1};
+        ok = copy_cells(mem_, p, dst, 0, v.host, hf, h - hf) &&
+             copy_cells(mem_, p, dst, h - hf, reg, std::max<int64_t>(0, f - h), u - std::max(f, h));
+    } else {
+        const size_t n = std::min<size_t>(part_bytes(i, used), reg.bytes);
+        out.resize(n);
+        ok = !n || mem_.copy(out.data(), -1, reg.base, reg.dev, n);
+    }
+    if (!ok) err = "conv: the copy of part " + p.name + " to the host failed";
+    return ok;
+}
+
 std::vector<std::vector<uint8_t>> Store::bytes_of(const Record& r, std::string& err) const {
     std::vector<std::vector<uint8_t>> out(spec_.state.size());
-    const int64_t used = (int64_t) r.fed.size();
-    for (size_t i = 0; i < spec_.state.size(); ++i) {
-        const model::StatePart& p = spec_.state[i];
-        const model::PartView& v = r.views[i];
-        const model::PartRegion& reg = primary(p, v);
-        bool ok = true;
-        if (per_cell(p) && p.tiers != model::Tier::host) {
-            // [0, used) run by run: the host tier's cells below split, the VRAM region's from split
-            const int64_t u = std::min<int64_t>(used, v.split + reg.cells), h = std::min(v.split, u);
-            out[i].resize((size_t) u * p.bytes_per_cell);
-            const model::PartRegion dst{out[i].data(), out[i].size(), u, -1};
-            ok = copy_cells(mem_, p, dst, 0, v.host, 0, h) && copy_cells(mem_, p, dst, h, reg, 0, u - h);
-        } else {
-            const size_t n = std::min<size_t>(part_bytes(i, used), reg.bytes);
-            out[i].resize(n);
-            ok = !n || mem_.copy(out[i].data(), -1, reg.base, reg.dev, n);
-        }
-        if (!ok) {
-            err = "conv: the copy of part " + p.name + " to the host failed";
+    for (size_t i = 0; i < spec_.state.size(); ++i)
+        if (!part_to_host(r, i, 0, out[i], err)) {
             out.clear();
             return out;
         }
-    }
     return out;
+}
+
+// The file's parts (u64 size + bytes each, run-major over the conversation's cells) written from where they lie: a
+// device record's host tier and VRAM region, a parked one's kept host tier and parked bytes - through a bounded
+// staging buffer for device memory, never a whole part's copy (F8: a 1M conversation's host tier is tens of GB).
+bool Store::write_parts(std::ostream& o, const Record& r, std::string& err) const {
+    const int64_t used = (int64_t) r.fed.size();
+    std::vector<uint8_t> stage;
+    auto put = [&](const void* src, int dev, size_t n) {
+        if (dev < 0) {
+            o.write(static_cast<const char*>(src), (std::streamsize) n);
+            return true;
+        }
+        for (size_t at = 0; at < n;) {
+            const size_t k = std::min<size_t>(n - at, 16u << 20);
+            stage.resize(k);
+            if (!mem_.copy(stage.data(), -1, static_cast<const uint8_t*>(src) + at, dev, k)) return false;
+            o.write(reinterpret_cast<const char*>(stage.data()), (std::streamsize) k);
+            at += k;
+        }
+        return true;
+    };
+    put_u64(o, spec_.state.size());
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        const model::StatePart& p = spec_.state[i];
+        const bool kept = r.tier == Tier::host && i < r.kept.size() && r.kept[i].base;
+        if (r.tier == Tier::host && !kept) {
+            put_u64(o, r.parked[i].size());
+            o.write(reinterpret_cast<const char*>(r.parked[i].data()), (std::streamsize) r.parked[i].size());
+            continue;
+        }
+        if (r.tier != Tier::device && !kept) continue;
+        bool ok = true;
+        if (per_cell(p) && p.tiers != model::Tier::host) {
+            // host cells [0, h) then the rest, run by run (copy_cells' layout: run k at k x a region's cells)
+            const model::PartRegion& hr = kept ? r.kept[i] : r.views[i].host;
+            const int64_t split = kept ? r.kept_split[i] : r.views[i].split;
+            const int64_t tail_cells = kept ? (int64_t) (r.parked[i].size() / std::max<uint64_t>(1, p.bytes_per_cell))
+                                            : std::min<int64_t>(used, split + r.views[i].vram.cells) - std::min(split, used);
+            const int64_t h = kept ? split : std::min(split, used), u = h + std::max<int64_t>(0, tail_cells);
+            const size_t rb = run_bytes(p);
+            put_u64(o, (uint64_t) u * p.bytes_per_cell);
+            for (int64_t k = 0; k < runs(p) && ok; ++k) {
+                if (h) ok = put(static_cast<const uint8_t*>(hr.base) + (size_t) (k * hr.cells) * rb, -1, (size_t) h * rb);
+                if (!ok || u == h) continue;
+                if (kept)
+                    ok = put(r.parked[i].data() + (size_t) (k * (u - h)) * rb, -1, (size_t) (u - h) * rb);
+                else {
+                    const model::PartRegion& vr = r.views[i].vram;
+                    ok = put(static_cast<const uint8_t*>(vr.base) + (size_t) (k * vr.cells) * rb, vr.dev,
+                             (size_t) (u - h) * rb);
+                }
+            }
+        } else {
+            const model::PartRegion& reg = primary(p, r.views[i]);
+            const size_t n = std::min<size_t>(part_bytes(i, used), reg.bytes);
+            put_u64(o, n);
+            ok = !n || put(reg.base, reg.dev, n);
+        }
+        if (!ok) {
+            err = "conv: the copy of part " + p.name + " to the file failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t Store::host_held(const Record& r) const {
+    uint64_t n = 0;
+    for (const auto& b : r.parked) n += b.size();
+    for (const auto& k : r.kept) n += k.base ? k.bytes : 0;
+    for (const auto& v : r.views) n += v.host.base ? v.host.bytes : 0;
+    return n;
+}
+
+void Store::release_kept(Record& r) {
+    for (auto& k : r.kept)
+        if (k.base) mem_.release_pinned(k.base), k = model::PartRegion{};
+    r.kept.clear();
+    r.kept_split.clear();
 }
 
 bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err) {
@@ -413,10 +498,19 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
               std::to_string(spec_.state.size());
         return false;
     }
-    // a windowed conversation longer than its window comes back slid: its oldest cells in the host tier
+    // a windowed conversation longer than its window comes back slid: its oldest cells in the host tier (a parked
+    // one's kept host tier back in place, F8 - its bytes are the cells past that split)
     const int64_t used = (int64_t) r.fed.size();
+    std::vector<char> kept(bytes.size(), 0);
+    for (size_t i = 0; i < bytes.size() && i < r.kept.size(); ++i)
+        if (r.kept[i].base) {
+            r.views[i].host = r.kept[i];
+            r.views[i].split = r.kept_split[i];
+            r.kept[i] = model::PartRegion{};
+            kept[i] = 1;
+        }
     for (size_t i = 0; i < bytes.size(); ++i)
-        if (windowed(i) && used + 1 > r.views[i].vram.cells) {
+        if (!kept[i] && windowed(i) && used + 1 > r.views[i].vram.cells) {
             const int64_t ns = std::max<int64_t>(0, used + 1 - r.views[i].vram.cells / 2);
             if (!host_reserve(r, i, ns, err)) return false;
             r.views[i].split = ns;
@@ -428,10 +522,19 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
         const model::PartRegion& reg = primary(p, v);
         bool ok = true;
         if (per_cell(p) && p.tiers != model::Tier::host) {
-            const int64_t u = (int64_t) (bytes[i].size() / std::max<uint64_t>(1, p.bytes_per_cell));
-            if ((uint64_t) u * p.bytes_per_cell != bytes[i].size() || u > v.split + reg.cells) {
+            const int64_t n = (int64_t) (bytes[i].size() / std::max<uint64_t>(1, p.bytes_per_cell));
+            const int64_t u = kept[i] ? v.split + n : n;
+            if ((uint64_t) n * p.bytes_per_cell != bytes[i].size() || u > v.split + reg.cells) {
                 err = "conv: part " + p.name + " is larger than its region";
                 return false;
+            }
+            if (kept[i]) {   // (the host tier is in place: the bytes are the VRAM region's)
+                const model::PartRegion src{const_cast<uint8_t*>(bytes[i].data()), bytes[i].size(), n, -1};
+                if (!copy_cells(mem_, p, reg, 0, src, 0, n)) {
+                    err = "conv: the copy of part " + p.name + " to its region failed";
+                    return false;
+                }
+                continue;
             }
             const int64_t h = std::min(v.split, u);
             const model::PartRegion src{const_cast<uint8_t*>(bytes[i].data()), bytes[i].size(), u, -1};
@@ -507,12 +610,28 @@ bool Store::unslide(Record& r, int64_t pos, std::string& err) {
 bool Store::park(Record& r, std::string& err) {
     if (r.tier != Tier::device) return true;
     const auto t0 = std::chrono::steady_clock::now();
-    std::vector<std::vector<uint8_t>> b = bytes_of(r, err);
-    if (b.empty() && !spec_.state.empty()) return false;
+    // a windowed part's host tier stays where it is (F8: already in RAM - a 1M conversation's is tens of GB): only
+    // its VRAM region's cells come over; every other part as before
+    std::vector<std::vector<uint8_t>> b(spec_.state.size());
+    std::vector<model::PartRegion> kept(spec_.state.size());
+    std::vector<int64_t> kept_split(spec_.state.size(), 0);
+    bool any = false;
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        const model::PartView& v = r.views[i];
+        const bool keep = windowed(i) && v.host.base && v.split > 0 && v.split <= (int64_t) r.fed.size();
+        if (!part_to_host(r, i, keep ? v.split : 0, b[i], err)) return false;
+        if (keep) kept[i] = v.host, kept_split[i] = v.split, any = true;
+    }
     uint64_t n = 0;
     for (const auto& x : b) n += x.size();
+    for (size_t i = 0; i < spec_.state.size(); ++i)
+        if (kept[i].base) r.views[i].host = model::PartRegion{}, r.views[i].split = 0;   // (not freed with the views)
     free_views(r);
     r.parked = std::move(b);
+    if (any) {
+        r.kept = std::move(kept);
+        r.kept_split = std::move(kept_split);
+    }
     r.tier = Tier::host;
     ++stats_.parks;
     stats_.park_bytes += n;
@@ -537,10 +656,16 @@ bool Store::make_resident(Record& r, std::string& err) {
     // reads anew, and the conversation is still there for the next one
     if (!alloc_views(r, cells, err)) return false;
     if (!fill_views(r, src, err)) {
+        if (was == Tier::host)   // (a kept host tier stays the parked record's)
+            for (size_t i = 0; i < r.views.size() && i < r.kept.size(); ++i)
+                if (r.kept_split[i] && !r.kept[i].base && r.views[i].host.base)
+                    r.kept[i] = r.views[i].host, r.views[i].host = model::PartRegion{}, r.views[i].split = 0;
         free_views(r);
         r.tier = was;
         return false;
     }
+    r.kept.clear();
+    r.kept_split.clear();
     uint64_t n = 0;
     for (const auto& x : src) n += x.size();
     if (was == Tier::file) {
@@ -561,15 +686,7 @@ bool Store::save(Record& r, std::string& err) {
         err = "conv: no session dir";
         return false;
     }
-    std::vector<std::vector<uint8_t>> local;
-    const std::vector<std::vector<uint8_t>>* bytes = &r.parked;
-    if (r.tier == Tier::device) {
-        local = bytes_of(r, err);
-        if (local.empty() && !spec_.state.empty()) return false;
-        bytes = &local;
-    } else if (r.tier == Tier::file) {
-        return true;
-    }
+    if (r.tier == Tier::file) return true;
     std::error_code ec;
     if (!r.dirty && !r.file.empty() && fs::exists(r.file, ec)) return true;   // (its file is current)
     fs::create_directories(cfg_.dir, ec);
@@ -588,10 +705,10 @@ bool Store::save(Record& r, std::string& err) {
         o.write(reinterpret_cast<const char*>(r.fed.data()), (std::streamsize) (r.fed.size() * 4));
         put_u64(o, r.ckpt_tokens.size());
         o.write(reinterpret_cast<const char*>(r.ckpt_tokens.data()), (std::streamsize) (r.ckpt_tokens.size() * 4));
-        put_u64(o, bytes->size());
-        for (const auto& b : *bytes) {
-            put_u64(o, b.size());
-            o.write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
+        if (!write_parts(o, r, err)) {
+            o.close();
+            fs::remove(tmp, ec);
+            return false;
         }
         put_u64(o, r.ckpt_fixed.size());
         for (const auto& b : r.ckpt_fixed) {
@@ -720,6 +837,7 @@ int Store::load_dir() {
 void Store::forget(Record& r) {
     recs_.erase(std::remove(recs_.begin(), recs_.end(), &r), recs_.end());
     free_views(r);
+    release_kept(r);
     delete &r;
 }
 
@@ -754,16 +872,19 @@ void Store::settle() {
     // the conversations in memory (device + host) past `keep`: the LRU idle one goes to its file, or leaves
     for (;;) {
         int held = 0;
+        uint64_t bytes = 0;
         Record* v = nullptr;
         for (Record* r : recs_) {
             if (r->tier == Tier::file) continue;
             ++held;
+            bytes += host_held(*r);
             if (!r->busy && (!v || r->stamp < v->stamp)) v = r;
         }
-        if (held <= cfg_.keep || !v) break;
+        if ((held <= cfg_.keep && (!cfg_.keep_bytes || bytes <= cfg_.keep_bytes)) || !v) break;
         std::string err;
         if (!cfg_.dir.empty() && save(*v, err)) {
             free_views(*v);
+            release_kept(*v);
             v->parked.clear();
             v->tier = Tier::file;
         } else {

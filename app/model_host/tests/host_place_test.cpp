@@ -17,6 +17,8 @@
 #include "gpu_fake.hpp"
 
 #include <map>
+#include <unistd.h>
+#include <filesystem>
 #include <cstdio>
 #include <set>
 #include <string>
@@ -383,8 +385,18 @@ struct CountingMemory final : mem::PartMemory {
         if (it != live.end()) now -= it->second, live.erase(it);
         m->release(p, dev);
     }
-    void* alloc_pinned(size_t bytes) override { return m->alloc_pinned(bytes); }
-    void release_pinned(void* p) override { m->release_pinned(p); }
+    uint64_t pinned_now = 0, pinned_peak = 0;
+    std::map<void*, size_t> pinned;
+    void* alloc_pinned(size_t bytes) override {
+        void* p = m->alloc_pinned(bytes);
+        if (p) pinned[p] = bytes, pinned_now += bytes, pinned_peak = std::max(pinned_peak, pinned_now);
+        return p;
+    }
+    void release_pinned(void* p) override {
+        auto it = pinned.find(p);
+        if (it != pinned.end()) pinned_now -= it->second, pinned.erase(it);
+        m->release_pinned(p);
+    }
     bool copy(void* d, int dd, const void* s, int sd, size_t n) override { return m->copy(d, dd, s, sd, n); }
     bool device_backed() const override { return false; }
     void mem_info(int dev, size_t* f, size_t* t) override { m->mem_info(dev, f, t); }
@@ -421,11 +433,69 @@ void slide_in_place() {
     CHECK(cm.peak == before && cm.now == full, "slide: in place - the device peak stays %llu (got %llu, now %llu)",
           (unsigned long long) before, (unsigned long long) cm.peak, (unsigned long long) cm.now);
 }
+// F8: a windowed conversation parks without copying its host tier (it stays in RAM, kept with the record: only the
+// VRAM window's cells come over), comes back with every byte, and saves to a file streamed from the regions that
+// a second store reads back whole
+void park_keeps_the_host_tier() {
+    sm::ModelSpec s;
+    s.info.family = "window-test";
+    s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2}, sm::StatePart{"keys", sm::Tier::vram, 4, 0, {}, {}, 0, 1},
+               sm::StatePart{"fixed", sm::Tier::vram, 0, 64, {}, {}, 0, 1}};
+    const std::string dir = "/tmp/host_place_test_park_" + std::to_string(getpid());
+    CountingMemory cm;
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = 4096;
+    sc.window_cells = 64;
+    sc.host_step_cells = 64;
+    sc.part_dev = {0, 0, 0};
+    sc.dir = dir;
+    sc.identity = "park-test";
+    std::string err;
+    int64_t pos = 0;
+    {
+        conv::Store store(s, cm, sc);
+        conv::Record* r = store.create(1, err);
+        CHECK(r != nullptr, "park: create");
+        if (!r) return;
+        bool ok = true;
+        for (int64_t need : {int64_t(40), int64_t(120), int64_t(400), int64_t(1000)}) {
+            ok &= store.ensure_cells(*r, need + 4, err);
+            write_cells(s, *r, pos, need);
+            pos = need;
+        }
+        r->fed.assign((size_t) pos, 7);
+        CHECK(ok && r->views[0].split > 0, "park: the window slid (%s)", err.c_str());
+        void* host = r->views[0].host.base;
+        const uint64_t pinned = cm.pinned_now, peak = cm.pinned_peak;
+        CHECK(store.park(*r, err) && r->tier == conv::Tier::host, "park: parks (%s)", err.c_str());
+        CHECK(r->kept.size() == 3 && r->kept[0].base == host && cm.pinned_now == pinned && cm.pinned_peak == peak,
+              "park: the host tier kept in place, nothing copied (%llu -> %llu pinned)", (unsigned long long) pinned,
+              (unsigned long long) cm.pinned_now);
+        CHECK(r->parked[0].size() == (size_t) (pos - r->kept_split[0]) * 8, "park: only the window's cells came over");
+        CHECK(store.save(*r, err), "park: saves the parked record (%s)", err.c_str());
+        CHECK(store.make_resident(*r, err) && bad_cells(s, *r, pos) == 0 && r->views[0].host.base == host,
+              "park: back with every byte, the same host tier (%s)", err.c_str());
+        r->dirty = true;
+        CHECK(store.save(*r, err), "park: saves the device record, streamed (%s)", err.c_str());
+    }
+    {
+        conv::Store store(s, cm, sc);
+        CHECK(store.load_dir() == 1, "park: the file reads back");
+        conv::Match m = store.match(std::vector<int32_t>((size_t) pos + 1, 7), 1);
+        const bool res = m.rec && store.make_resident(*m.rec, err);
+        CHECK(res && bad_cells(s, *m.rec, pos) == 0, "park: the file's conversation has every byte (%d %d %d: %s)",
+              (int) !!m.rec, (int) res, res ? bad_cells(s, *m.rec, pos) : -1, err.c_str());
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
 }  // namespace
 
 int main() {
     try {
         slide_in_place();
+        park_keeps_the_host_tier();
         nemochonk_cases();
         glimmer_cases();
         toy_cases();
