@@ -340,6 +340,15 @@ at 100K+ tokens - instead of a disk restore (`off`; `on`/`evict` restore it from
 less than `on` and still restores fast. The folder's size cap stays `--session-dir-gib N` (64; `auto`: the disk
 alone decides); every setting: [SETTINGS.md](SETTINGS.md).
 
+A saved conversation is bound to the model and settings it was written with (its identity: the model fingerprint
+and a config fingerprint). A start whose identity differs - a config or model change, dropping `--mtp`, a rollback
+to an older build - does not delete those saves: each is moved to `foreign/<identity>/` under the session folder
+(a rename, no copy), and one line says how many were kept aside and what changed. A later start with that identity
+again (the rollback back, `--mtp` re-added) moves them back and restores from them as usual. The kept-aside area is
+capped by age (14 days by default) and by size (the session folder's own cap by default), oldest first - a kept-aside
+save past either goes, with a line saying so. The folder's own age and LRU rules are unchanged: a save moved back
+is subject to them like any other.
+
 ### Disk writes
 
 How much the folder writes and how to change it (save-tuning). The baseline is `--session-saves on`: every

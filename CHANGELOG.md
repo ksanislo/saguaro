@@ -91,6 +91,14 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   the accepted counts, the window shapes and with them the greedy answer changed from one fresh start to the
   next. The cells are now written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not
   affected.
+- **Saved conversations are no longer deleted just because the identity changed (Qwen engines).** A save is bound
+  to the model and settings it was written with; a start whose identity differs - a config or model change,
+  dropping `--mtp`, a rollback to an older build - used to delete every such save (on a Mac with 37 conversations
+  / 61 GB, all of them at one start). Each is now moved to `foreign/<identity>/` under the session folder (a
+  rename, no copy), with one line saying how many were kept aside and what changed, and a later start with that
+  identity again (the rollback back, `--mtp` re-added) moves them back and restores from them as usual. The
+  kept-aside area is capped by age (14 days by default) and size (the session folder's own cap by default),
+  oldest first. The folder's own age and LRU rules are unchanged.
 
 **Upgrading from 1.3.x** - the full list, with every old name and its new one, is
 [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md):
