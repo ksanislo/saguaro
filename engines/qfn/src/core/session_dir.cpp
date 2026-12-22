@@ -109,6 +109,56 @@ std::string random_name(const char* ext = ".session") {
     return std::string(b) + ext;
 }
 
+// ---- foreign-saves-keep: a save whose identity differs is moved to <dir>/foreign/<identity>/, not deleted --------
+// The identity a session file was written under, read from its header WITHOUT refusing the file: true when the file
+// is a session file of a known version with a sound header (magic, header checksum, version), and `id` comes back
+// with the identity it carries.  What this refuses (damaged, another format, an unknown version) is not kept aside -
+// such a file goes as before.  Both formats keep the identity in the same header places (conversation_file.cpp:
+// model at 16, config at 24, the header hash over the first 56 bytes; session_log.cpp the same).
+constexpr char kSessMagic[8] = {'S', 'T', 'R', 'S', 'E', 'S', 'S', '\x01'};
+constexpr char kLogMagic[8] = {'S', 'A', 'G', 'S', 'L', 'O', 'G', '\x01'};
+bool session_file_identity_of(const fs::path& p, SessionFileIdentity& id) {
+    uint8_t h[64];
+    std::FILE* f = std::fopen(p.c_str(), "rb");
+    if (!f) return false;
+    struct Close { std::FILE* f; ~Close() { std::fclose(f); } } close_f{f};
+    if (std::fread(h, 1, sizeof h, f) != sizeof h) return false;
+    uint32_t version = 0;
+    std::memcpy(&version, h + 8, 4);
+    const bool log = std::memcmp(h, kLogMagic, 8) == 0;
+    if (!log && std::memcmp(h, kSessMagic, 8) != 0) return false;
+    // (the session file's versions 1 and 2; the session log's is 3 - session_log.cpp's kVersion)
+    if (log ? version != 3 : (version != 1 && version != 2)) return false;
+    uint64_t hh = 0;
+    std::memcpy(&hh, h + 56, 8);
+    if (hh != session_hash64(h, 56, 0)) return false;
+    std::memcpy(&id.model, h + 16, 8);
+    std::memcpy(&id.config, h + 24, 8);
+    return true;
+}
+
+// The kept-aside folder's name for one identity: the two fingerprints in hex.  A folder of any other name is not
+// ours and is left alone.
+std::string foreign_identity_name(const SessionFileIdentity& id) {
+    char b[40];
+    std::snprintf(b, sizeof b, "%016" PRIx64"-%016" PRIx64, id.model, id.config);
+    return b;
+}
+bool foreign_identity_parse(const std::string& s, SessionFileIdentity& id) {
+    if (s.size() != 33 || s[16] != '-') return false;
+    char *e1 = nullptr, *e2 = nullptr;
+    const unsigned long long m = std::strtoull(s.substr(0, 16).c_str(), &e1, 16);
+    const unsigned long long c = std::strtoull(s.substr(17).c_str(), &e2, 16);
+    if (e1 == nullptr || *e1 != '\0' || e2 == nullptr || *e2 != '\0') return false;
+    id.model = m;
+    id.config = c;
+    return true;
+}
+
+bool same_identity(const SessionFileIdentity& a, const SessionFileIdentity& b) {
+    return a.model == b.model && a.config == b.config;
+}
+
 } // namespace
 
 std::string SessionDirCap::why() const {
@@ -211,6 +261,35 @@ bool SessionDir::supersedes(const ConversationCheckpoint& newer_live, const std:
 void SessionDir::open() {
     std::error_code ec;
     fs::create_directories(o_.dir, ec);
+    // foreign-saves-keep: the kept-aside saves of an identity this runtime has again (a rollback, --mtp re-added)
+    // move back into the folder first - a rename per file, so a run that stops mid-move leaves some files in the
+    // folder and the rest in foreign/, and the next open finishes the move (the half-moved set loads either way).
+    const fs::path foreign_root = fs::path(o_.dir) / "foreign";
+    const auto is_runtime_identity = [&](const SessionFileIdentity& fid) {
+        return same_identity(fid, o_.id) || (o_.id_yarn.config != 0 && same_identity(fid, o_.id_yarn));
+    };
+    for (const auto& de : fs::directory_iterator(foreign_root, ec)) {
+        if (!de.is_directory()) continue;
+        SessionFileIdentity fid;
+        if (!foreign_identity_parse(de.path().filename().string(), fid) || !is_runtime_identity(fid)) continue;
+        size_t moved = 0;
+        for (const auto& fe : fs::directory_iterator(de.path(), ec)) {
+            std::error_code mc;
+            if (!fe.is_regular_file(mc) || mc) continue;
+            const fs::path dest = fs::path(o_.dir) / fe.path().filename();
+            if (fs::exists(dest)) continue;   // (a name taken: left for a later open)
+            fs::rename(fe.path(), dest, mc);
+            if (mc) continue;
+            ++moved;
+        }
+        if (moved) {
+            say(std::to_string(moved) + " saved conversation file(s) moved back from foreign/" +
+                de.path().filename().string() + " (its identity is this runtime's again)");
+            std::lock_guard<std::mutex> lk(mu_);
+            note_locked("moved_back", 0, 0, 0, "foreign");
+        }
+        fs::remove(de.path(), ec);   // (only an empty one goes: a failed move leaves its file, and the folder stands for the next open)
+    }
     std::vector<std::pair<fs::file_time_type, Entry>> found;
     // a temporary file an interrupted write left (conversation_file.cpp / session_log.cpp: ".<name>.<hex>.tmp") is from
     // an earlier run - this engine has written nothing yet: it counted toward the cap and was never cleaned
@@ -225,6 +304,7 @@ void SessionDir::open() {
         std::lock_guard<std::mutex> lk(mu_);
         note_locked("deleted", 0, sz, 0, "stray");
     }
+    size_t kept_aside = 0, what_model = 0, what_config = 0;   // foreign-saves-keep: the scan's tally
     for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
         if (de.is_regular_file() && de.path().extension() == kQ36LogExt) {
             const uint64_t sz = disk_bytes_of(de.path().string());
@@ -246,6 +326,27 @@ void SessionDir::open() {
             return log ? session_log_peek(e.path, id, e.peek, err) : session_file_peek(e.path, id, e.peek, err);
         };
         if (!peek(o_.id) && (o_.id_yarn.config == 0 || !peek(o_.id_yarn))) {
+            // foreign-saves-keep: a save of ANOTHER identity is kept aside - moved to foreign/<identity>/ (a rename,
+            // no copy) - instead of deleted.  A file whose identity cannot be read (damaged, another format, an
+            // unknown version) is not kept aside: it goes as before.
+            SessionFileIdentity fid;
+            if (session_file_identity_of(de.path(), fid) && !is_runtime_identity(fid)) {
+                const uint64_t sz = disk_bytes_of(e.path);
+                std::error_code mc;
+                const fs::path dest_dir = foreign_root / foreign_identity_name(fid);
+                fs::create_directories(dest_dir, mc);
+                const fs::path dest = dest_dir / de.path().filename();
+                if (fs::exists(dest)) mc = std::make_error_code(std::errc::file_exists);   // (never overwrite a live file)
+                else fs::rename(de.path(), dest, mc);
+                if (!mc) {
+                    ++kept_aside;
+                    if (fid.model != o_.id.model) ++what_model;
+                    if (fid.config != o_.id.config) ++what_config;
+                    std::lock_guard<std::mutex> lk(mu_);
+                    note_locked("kept_aside", 0, sz, 0, "foreign");
+                    continue;
+                }
+            }
             say("drop " + e.path + " (" + err + ")");
             const uint64_t sz = (uint64_t) fs::file_size(de.path(), ec);
             fs::remove(de.path(), ec);
@@ -263,12 +364,20 @@ void SessionDir::open() {
         found.emplace_back(ft, std::move(e));
     }
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (kept_aside) {
+        const char* what = what_model && what_config ? "model and config fingerprints changed"
+                         : what_config ? "config fingerprint changed"
+                                       : "model fingerprint changed";
+        say(std::to_string(kept_aside) + " saved conversation" + (kept_aside == 1 ? "" : "s") +
+            " kept aside (identity changed: " + what + ")");
+    }
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& f : found) {
         f.second.seq = ++seq_;
         entries_.push_back(std::move(f.second));
     }
     enforce_caps_locked();
+    cap_foreign_locked();   // foreign-saves-keep: the kept-aside area's own caps (after the folder's cap is known)
     const Usage u = usage_locked();
     uint64_t total = 0;
     for (uint64_t b : u.entry) total += b;
@@ -1520,6 +1629,83 @@ void SessionDir::enforce_caps_locked() {
         drop_entry_locked(oldest, "least recently used, over the folder's cap");
     }
     make_room_locked(0, nullptr);
+}
+
+// foreign-saves-keep: the kept-aside area under its caps, oldest file first - age (foreign_max_age), then size
+// (foreign_max_bytes; 0: the folder's own cap as cap_locked just evaluated it).  One line per kind when it deletes.
+void SessionDir::cap_foreign_locked() {
+    const fs::path foreign_root = fs::path(o_.dir) / "foreign";
+    struct Kept {
+        fs::path path;
+        uint64_t bytes = 0;
+        std::chrono::system_clock::time_point used;
+    };
+    std::vector<Kept> kept;
+    std::error_code fec;
+    for (const auto& de : fs::directory_iterator(foreign_root, fec)) {
+        if (!de.is_directory()) continue;
+        for (const auto& fe : fs::directory_iterator(de.path(), fec)) {
+            std::error_code mc;
+            if (!fe.is_regular_file(mc) || mc) continue;
+            Kept k;
+            k.path = fe.path();
+            k.bytes = disk_bytes_of(fe.path().string());
+            const auto mt = fe.last_write_time(mc);
+#if defined(_MSC_VER)   // (MSVC's file_clock has no to_sys: C++20's clock_cast)
+            k.used = mc ? std::chrono::system_clock::now() : std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                           std::chrono::clock_cast<std::chrono::system_clock>(mt));
+#else
+            k.used = mc ? std::chrono::system_clock::now() : std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                           std::chrono::file_clock::to_sys(mt));
+#endif
+            kept.push_back(std::move(k));
+        }
+    }
+    size_t gone_age = 0, gone_size = 0;
+    uint64_t gone_age_bytes = 0, gone_size_bytes = 0;
+    if (o_.foreign_max_age.count() > 0) {
+        const auto cutoff = std::chrono::system_clock::now() - o_.foreign_max_age;
+        for (size_t i = 0; i < kept.size();) {
+            if (kept[i].used >= cutoff) { ++i; continue; }
+            std::error_code rc;
+            fs::remove(kept[i].path, rc);
+            if (rc) { ++i; continue; }
+            gone_age_bytes += kept[i].bytes;
+            ++gone_age;
+            kept.erase(kept.begin() + (std::ptrdiff_t) i);
+        }
+    }
+    const uint64_t cap = o_.foreign_max_bytes ? o_.foreign_max_bytes : cap_bytes_;
+    uint64_t used = 0;
+    for (const Kept& k : kept) used += k.bytes;
+    if (used > cap) {
+        std::sort(kept.begin(), kept.end(), [](const Kept& a, const Kept& b) { return a.used < b.used; });
+        for (Kept& k : kept) {
+            if (used <= cap) break;
+            std::error_code rc;
+            fs::remove(k.path, rc);
+            if (rc) continue;
+            used -= std::min(used, k.bytes);
+            gone_size_bytes += k.bytes;
+            ++gone_size;
+        }
+    }
+    for (const auto& de : fs::directory_iterator(foreign_root, fec))   // (the emptied identity folders go)
+        if (de.is_directory()) fs::remove(de.path(), fec);
+    // (the events carry the why the server's event text already knows - "foreign"; the engine's own lines above
+    //  say which cap removed them)
+    if (gone_age) {
+        say(std::to_string(gone_age) + " kept-aside saved conversation" + (gone_age == 1 ? "" : "s") + " removed (older than " +
+            std::to_string(o_.foreign_max_age.count() / 24) + " days)");
+        note_locked("deleted", 0, gone_age_bytes, 0, "foreign");
+    }
+    if (gone_size) {
+        const std::string cap_s = cap >= (1ull << 30) ? std::to_string(cap >> 30) + " GiB"
+                                                        : std::to_string(cap >> 20) + " MiB";
+        say(std::to_string(gone_size) + " kept-aside saved conversation" + (gone_size == 1 ? "" : "s") + " removed (over the "
+            "kept-aside cap of " + cap_s + ")");
+        note_locked("deleted", 0, gone_size_bytes, 0, "foreign");
+    }
 }
 
 } // namespace strata::core
