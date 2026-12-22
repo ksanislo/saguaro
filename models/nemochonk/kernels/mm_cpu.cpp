@@ -48,6 +48,8 @@ void mm(const void* W, MmWeight w, const float* x, float* y, size_t rows, size_t
     }
 }
 
+bool mm_q8_multi(const MmSeg*, int, const float*, size_t, size_t, void*) { return false; }
+
 void ffn_relu2_clamp(float* x, size_t n, float limit, void* stream) {
     (void) stream;
     for (size_t i = 0; i < n; ++i) x[i] = mm_relu2_clamp_f(x[i], limit);

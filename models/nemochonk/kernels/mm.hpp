@@ -55,6 +55,18 @@ void mm_round_act(const float* x, float* y, size_t rows, size_t in, MmAct act, v
 void mm(const void* W, MmWeight w, const float* x, float* y, size_t rows, size_t out_dim, size_t in_dim,
         void* stream);
 
+/// One weight of a grouped GEMV: y (rows, out_dim; rows ldy floats apart) = x @ W^T.
+struct MmSeg {
+    const void* W = nullptr;
+    float* y = nullptr;
+    size_t out_dim = 0, ldy = 0;
+};
+constexpr int kMmSegMax = 8;
+/// Up to kMmSegMax Q8_0 weights over one input (a decode step's q / k / v / gate ... projections): the activations
+/// quantised once, one launch for all of them.  false: not taken (another backend, too many rows or weights) - the
+/// caller runs mm per weight.
+bool mm_q8_multi(const MmSeg* segs, int n, const float* x, size_t rows, size_t in_dim, void* stream);
+
 /// Squared ReLU with the tanh clamp, in place (ref.py's relu2_clamp: build_relu_clamp + ggml_sqr):
 /// x = tanh(x / limit) * limit, then relu, then x * x.  The family pins limit = 16
 /// (squared_relu_tanh_clamp_scale; geometry.from_params rejects any other value).

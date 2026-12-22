@@ -26,6 +26,14 @@ struct Mat {
 };
 bool mat_supported(uint32_t type);   // F32 / BF16 / Q8_0 everywhere (mm.hpp); the CPU build also every moe.hpp type
 void matmul(const Mat& m, const float* x, float* y, int64_t rows);
+// several weights over one input (rows ldy apart in y; 0: out): one launch and one activation rounding where the
+// backend groups them (Q8_0 decode rows on a card), else matmul by matmul
+struct MatOut {
+    const Mat* m = nullptr;
+    float* y = nullptr;
+    int64_t ldy = 0;
+};
+void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows);
 
 // ---- the element ops
 void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps);

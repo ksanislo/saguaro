@@ -3,6 +3,7 @@
 // dsa.cpp's index_scores / index_picks, mqa.cpp's mqa_decode, mtp.hpp's per-head core and rms norm row,
 // dsa.hpp's layer_norm and quantizers, and moe.hpp's moe_forward.  The parity tests' backend.
 #include "nemochonk/model/nc_ops.hpp"
+#include "nemochonk/model/nc_dev.hpp"
 
 #include "nemochonk/kernels/dsa.hpp"
 #include "nemochonk/kernels/gdp.hpp"
@@ -63,6 +64,22 @@ void matmul(const Mat& m, const float* x, float* y, int64_t rows) {
     if (!moe::type_supported(m.type))
         throw std::runtime_error("nemochonk model: no matmul for ggml type " + std::to_string(m.type));
     moe::dense_mm(m.type, static_cast<const uint8_t*>(m.w), (size_t) m.in, (size_t) m.out, x, y, (size_t) rows);
+}
+
+
+void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
+    if (rows <= 0) return;
+    
+    for (int i = 0; i < n; ++i) {
+        const Mat& m = *outs[i].m;
+        if (!outs[i].ldy || outs[i].ldy == m.out) {
+            matmul(m, x, outs[i].y, rows);
+            continue;
+        }
+        dev::Buf t((size_t) rows * (size_t) m.out * 4);
+        matmul(m, x, t.as<float>(), rows);
+        dev::copy2d(outs[i].y, (size_t) outs[i].ldy * 4, t.get(), (size_t) m.out * 4, (size_t) m.out * 4, (size_t) rows);
+    }
 }
 
 void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps) {

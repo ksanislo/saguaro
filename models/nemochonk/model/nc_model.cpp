@@ -610,17 +610,16 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
                         (size_t) E * 4, (size_t) w);
         in = p;
     }
-    float* qp = f(G_QP, (size_t) T * hd);
-    float* kp = f(G_KP, (size_t) T * rhd);
-    float* vp = f(G_VP, (size_t) T * rhv);
     float* qkv = f(G_QKV, (size_t) T * C);
     float* mix = f(G_MIX, (size_t) T * C);
-    ops::matmul(B.q, in, qp, T);
-    ops::matmul(B.kk, in, kp, T);
-    ops::matmul(B.v, in, vp, T);
-    dev::copy2d(qkv, C * 4, qp, hd * 4, hd * 4, T);
-    dev::copy2d(qkv + hd, C * 4, kp, rhd * 4, rhd * 4, T);
-    dev::copy2d(qkv + hd + rhd, C * 4, vp, rhv * 4, rhv * 4, T);
+    float* beta = f(G_BETA, (size_t) T * r * h);
+    float* alpha = f(G_ALPHA, (size_t) T * h);
+    float* gate = f(G_GATE, (size_t) T * hv);
+    {   // the six projections of `in` in one grouped matmul, q / k / v straight into the conv's qkv rows
+        const ops::MatOut outs[6] = {{&B.q, qkv, C},        {&B.kk, qkv + hd, C}, {&B.v, qkv + hd + rhd, C},
+                                     {&B.beta, beta, 0},    {&B.alpha, alpha, 0}, {&B.gate, gate, 0}};
+        ops::matmul_multi(outs, 6, in, T);
+    }
 
     // the rows' states, batched (one row: in place)
     float *bstate, *bconv;
@@ -667,12 +666,8 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
     dev::copy2d(vv, rhv * 4, mix + hd + rhd, C * 4, rhv * 4, T);
     k::gdp_l2_norm(q, (int64_t) T * h, d, 1e-6, nullptr);
     k::gdp_l2_norm(kk, (int64_t) T * r * h, d, 1e-6, nullptr);
-    float* beta = f(G_BETA, (size_t) T * r * h);
-    float* alpha = f(G_ALPHA, (size_t) T * h);
     float* gg = f(G_GG, (size_t) T * h);
-    ops::matmul(B.beta, in, beta, T);
     k::gdp_beta_gate(beta, (int64_t) T * r * h, nullptr);
-    ops::matmul(B.alpha, in, alpha, T);
     k::gdp_decay_prep(gg, alpha, B.dt_bias, B.ssm_a, T, h, geo_.decay_lo, geo_.decay_floor, nullptr);
 
     float* o = f(G_O, (size_t) T * hv);
@@ -696,9 +691,7 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
             dev::d2d(rows[(size_t) ri].v.gdp[(size_t) gi].state, bstate + ri * ge, ge * 4);
             dev::d2d(rows[(size_t) ri].v.gdp[(size_t) gi].conv, bconv + ri * ce, ce * 4);
         }
-    float* gate = f(G_GATE, (size_t) T * hv);
     float* normed = f(G_NORMED, (size_t) T * hv);
-    ops::matmul(B.gate, in, gate, T);
     k::gdp_silu_inplace(gate, (int64_t) T * hv, nullptr);
     k::gdp_out_norm(o, gate, B.ssm_norm, normed, T, s, geo_.eps, nullptr);
     if (!perm) {
@@ -731,14 +724,13 @@ void NcModel::attn_layer(int blk, int a, const float* cur, float* y, const std::
     float* o = f(A_O, (size_t) T * nh * hd);
     int* picks = static_cast<int*>(raw(A_PICKS, (size_t) T * topk * sizeof(int)));
     float* margin = f(A_MARGIN, (size_t) T);
-    ops::matmul(B.q, cur, q, T);
-    ops::matmul(B.kk, cur, kk, T);
-    ops::matmul(B.v, cur, vv, T);
-    ops::matmul(B.ik, cur, ik0, T);
+    {
+        const ops::MatOut outs[5] = {{&B.q, q, 0}, {&B.kk, kk, 0}, {&B.v, vv, 0}, {&B.ik, ik0, 0}, {&B.iw, iw, 0}};
+        ops::matmul_multi(outs, 5, cur, T);
+    }
     ops::layer_norm_rows(ik0, B.kn_w, B.kn_b, ik, T, idim, geo_.dsa_eps);
     ops::layer_norm_rows(cur, B.qn_w, B.qn_b, xq, T, E, geo_.dsa_eps);
     ops::matmul(B.iq, xq, iq, T);
-    ops::matmul(B.iw, cur, iw, T);
     ops::scale(iw, (float) (1.0 / std::sqrt((double) idim * (double) ih)), (int64_t) T * ih);
 
     mqa::Config mc;

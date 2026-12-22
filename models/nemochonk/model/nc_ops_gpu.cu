@@ -111,6 +111,29 @@ void matmul(const Mat& m, const float* x, float* y, int64_t rows) {
     k::mm(m.w, w, x, y, (size_t) rows, (size_t) m.out, (size_t) m.in, nullptr);
 }
 
+
+void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
+    if (rows <= 0) return;
+    bool same = n <= k::kMmSegMax;
+    for (int i = 0; i < n && same; ++i) same = outs[i].m->type == moe::kTypeQ8_0 && outs[i].m->in == outs[0].m->in;
+    if (same) {
+        k::MmSeg seg[k::kMmSegMax];
+        for (int i = 0; i < n; ++i)
+            seg[i] = {outs[i].m->w, outs[i].y, (size_t) outs[i].m->out, (size_t) (outs[i].ldy ? outs[i].ldy : outs[i].m->out)};
+        if (k::mm_q8_multi(seg, n, x, (size_t) rows, (size_t) outs[0].m->in, nullptr)) return;
+    }
+    for (int i = 0; i < n; ++i) {
+        const Mat& m = *outs[i].m;
+        if (!outs[i].ldy || outs[i].ldy == m.out) {
+            matmul(m, x, outs[i].y, rows);
+            continue;
+        }
+        dev::Buf t((size_t) rows * (size_t) m.out * 4);
+        matmul(m, x, t.as<float>(), rows);
+        dev::copy2d(outs[i].y, (size_t) outs[i].ldy * 4, t.get(), (size_t) m.out * 4, (size_t) m.out * 4, (size_t) rows);
+    }
+}
+
 void rms_norm_rows(const float* x, const float* w, float* y, int64_t rows, int64_t n, float eps) {
     if (rows > 0) mtp::mtp_rms_norm_launch(x, y, w, rows, n, eps, nullptr);
 }
