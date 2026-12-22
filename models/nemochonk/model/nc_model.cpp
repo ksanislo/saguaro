@@ -1518,10 +1518,12 @@ sm::Status NcModel::draft(const sm::SeqView& row, int32_t anchor, int depth, std
             int best = 0;
             for (int i = 1; i < V; ++i)
                 if (lh[(size_t) i] > lh[(size_t) best]) best = i;
-            double z = 0;
-            for (int i = 0; i < V; ++i) z += std::exp((double) lh[(size_t) i] - (double) lh[(size_t) best]);
             tokens.push_back(best);
-            if (q) q->push_back((float) (1.0 / z));
+            if (q) {   // the draft's probability only when asked (262K exps on the host: ~2.6 ms a token)
+                double z = 0;
+                for (int i = 0; i < V; ++i) z += std::exp((double) lh[(size_t) i] - (double) lh[(size_t) best]);
+                q->push_back((float) (1.0 / z));
+            }
             if (logits) logits->insert(logits->end(), lh.begin(), lh.end());
             dev::d2d(hin, mh, (size_t) E * 4);
             tok = best;
