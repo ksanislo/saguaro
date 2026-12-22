@@ -13673,6 +13673,9 @@ def set_up_qwen4_mac(a, prev: dict, pc: dict) -> Path | None:
     # growing K/V: every step must keep them (UD-Q4_K_XL drafting with two layers' experts on the CPU wrote 44.9 tok/s for 48.0).
     # D-056: on the Mac MTP drafting is OFF by default until a determinism fix lands - --drafting on is the explicit ask
     # that turns it back on (the old rule - the catalog's flag, every expert on the GPU - only decides whether it can run at all)
+    if getattr(a, "drafting", None) == "measure":
+        warn("--drafting measure: the Mac does not measure MTP drafting - it stays off until a determinism fix lands "
+             "(--drafting on drafts)")
     draft = getattr(a, "drafting", None) == "on" and bool(e.get("drafting")) and f["where"] == "vram" and \
         f.get("full_spill_gib", 0.0) == 0 and not qwen4_mtp_separate(m, q)
     # the engine streams the experts that do not fit (or a shard 1 bigger than one Metal buffer) from the SSD
@@ -16473,7 +16476,7 @@ def main() -> int:
                     help="the drafter (DFlash2 with --draft dflash2, DeepSeek's DSpark, Inkling 2's own, Qwen4's MTP "
                          "block on a Mac - off by default there until a determinism fix lands): measure = the speed "
                          "calibration keeps it only if it is faster on this PC (the default with --yes; asked "
-                         "otherwise), on = draft with it, off = without it - both skip the measuring")
+                         "otherwise), on = draft with it, off = without it - both skip the measuring; on a Mac only on turns Qwen4's MTP drafting on")
     ap.add_argument("--no-speed-calibration", action="store_true",
                     help="the same as --drafting on: draft with the drafter without measuring it")
     ap.add_argument("--config", type=Path, action="append", default=None, metavar="CONFIG",

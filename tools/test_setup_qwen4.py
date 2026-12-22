@@ -1494,6 +1494,13 @@ class Metal(unittest.TestCase):
         self.assertIn("drafting: off", out)
         self.assertIn("drafting: off", out0)
 
+    def test_compiled_path_drafting_measure_says_it_stays_off(self):
+        """--drafting measure on a Mac drafts nothing (D-056: only --drafting on does) and says so, not silently."""
+        with tempfile.TemporaryDirectory() as t:
+            cfg, out, _, _ = self.compiled_cfg(Path(t), "ud-iq3_xxs", 262144, drafting="measure")
+        self.assertNotIn("--mtp", cfg["args"])
+        self.assertIn("--drafting measure: the Mac does not measure MTP drafting", out)
+
     def test_compiled_path_drafting_on(self):
         """--drafting on is the explicit ask that turns MTP drafting back on (D-056): the compiled Mac config writes
         --mtp <shard 1> - resident (UD-IQ3_XXS) and streamed (UD-Q4_K_XL, the MTP block's experts staying in memory) -
