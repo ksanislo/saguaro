@@ -117,6 +117,12 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   identity again (the rollback back, `--mtp` re-added) moves them back and restores from them as usual. The
   kept-aside area is capped by age (14 days by default) and size (the session folder's own cap by default),
   oldest first. The folder's own age and LRU rules are unchanged.
+- **A picture question no longer waits for a running text answer.** With a long reply streaming, a picture sent
+  after it waited for the reply to end before its picture was even read - its first token came seconds after the
+  answer had finished, and the engine saw the request only then. The picture's encode now takes its own place in
+  the queue and runs beside the decoding slots, the way the batch engine already admits a text read beside a
+  running answer (and the way the elastic encoder's VLEND path already did); one picture is still read at a time,
+  and engines without that admission keep the old whole-engine turn.
 - **Holding your GPUs for other work.** `./saguaro.sh --hold-cards "<reason>" [--cards 0,1] [--for 2h | --until
   HH:MM] [--who NAME]` (`--hold-status`, `--release-cards`) keeps Saguaro off the cards: while the hold lasts every
   start that would use a held card refuses before it touches a GPU - one line on stderr, exit 75 - so behind

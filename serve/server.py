@@ -4686,8 +4686,9 @@ class Service:
         self._plan_need = None                           #  of; its answer in MiB, None when the engine has no --plan)
         self.vision_held = False                         # the elastic QFN encoder holds VRAM the expert cache gave it
         self.last_image_at = 0.0                         # when an image turn last ended (that encoder's idle stop)
-        self._vision_enc = threading.Lock()              # the encode region of an elastic encoder that runs beside
-        #                                                  the batch slots (VLEND): one encode, and the idle stop sees it
+        self._vision_enc = threading.Lock()              # the encode region of an encoder that runs beside the
+        #                                                  batch slots (VLEND, or slot admission): one encode, and
+        #                                                  the idle stop sees it
         self.vision_lifecycle = VisionLifecycle(self)    # P11 server split: vision encoder lifecycle methods
         self.metrics_tracker = MetricsTracker(self)      # P11 server split: metrics and rate tracking methods
         self.updater = Updater(SAGUARO_VERSION)             # About > Updates: a newer release, and updating to it
@@ -6873,20 +6874,24 @@ class Service:
                 # every frame is an independent image: the image's own begin / end markers around its pads
                 iend = self.tok.encode("<|end_of_image|>" if glm else "<|vision_end|>", parse_special=True)[0]
             frame = (start, pad, iend)
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
+            # The encode's turn in the FIFO.  An engine that admits a read beside its running answers gives the
+            # picture's turn its OWN place, like any text request's, and the encode runs beside the decode: a QFN
+            # batch engine's slot admission (its INFO says slot_admit=1 - every admission reads into its slot beside
+            # the decoding slots, the batch driver's own path) and a lending engine (VLEND gives the encoder its room
+            # while the slots decode).  Without that word the engine keeps the old rule - the encode takes every
+            # place, the engine to itself: an encode during a running request left that request stuck at "reading
+            # the prompt" with CPU and GPU busy, for good (reproduced, the GLM era).
             lend = self._vision_lends()
-            # a lending engine (VLEND) gives the room while the batch slots decode, so the encode takes its own place
-            # in the FIFO; the others need the engine to themselves (units=None: every place, as encoding always did)
-            with self._turn([False, False], cancel, units=1 if lend else None):
+            # the batch driver's slot admission, ported to the picture's turn (the Mac 12-22 report: a picture
+            # question's BGEN waited for the running text reply to end - its first token 1.8 s after the reply)
+            beside = lend or bool(getattr(self.engine, "slot_admit", False))
+            with self._turn([False, False], cancel, units=1 if beside else None):
                 if cancel is not None and cancel.is_set():
                     raise ValueError("image preparation was cancelled")
                 self.ensure_engine()                     # (the encoder borrows the engine's memory: it must run)
                 # one encode on the encoder at a time (these requests now run beside each other), and the idle stop
                 # waits for an encode through the very same lock
-                enc_lock = self._vision_enc if lend else contextlib.nullcontext()
+                enc_lock = self._vision_enc if beside else contextlib.nullcontext()
                 with enc_lock:
                     self._vision_up()                    # (an elastic encoder: the cache frees room, then it starts)
                     with self._vision_active():
