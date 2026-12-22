@@ -61,6 +61,14 @@ int current_device() {
     ck(cudaGetDevice(&d), "cudaGetDevice");
     return d;
 }
+int ptr_device(const void* p) {
+    cudaPointerAttributes a{};
+    if (!p || cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        cudaGetLastError();
+        return -1;
+    }
+    return a.type == cudaMemoryTypeDevice ? a.device : -1;
+}
 void d2d_peer(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
     (void) dst_dev;
     (void) src_dev;
@@ -75,6 +83,18 @@ void* host_pinned(size_t bytes) {
 void free_pinned(void* p) {
     if (p) cudaFreeHost(p);
 }
+void* stream_new() {
+    cudaStream_t s = nullptr;
+    ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
+    return s;
+}
+void stream_free(void* s) {
+    if (s) cudaStreamDestroy((cudaStream_t) s);
+}
+void h2d_async(void* dst, const void* src, size_t bytes, void* stream) {
+    if (bytes) ck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream), "h2d_async");
+}
+void stream_sync(void* stream) { ck(cudaStreamSynchronize((cudaStream_t) stream), "cudaStreamSynchronize"); }
 void mem_info(int dev, size_t* free_b, size_t* total_b) {
     OnDevice on(dev);
     *free_b = *total_b = 0;
@@ -113,11 +133,18 @@ void sync() {}
 int device_count() { return 1; }
 void set_device(int) {}
 int current_device() { return 0; }
+int ptr_device(const void*) { return -1; }
 void d2d_peer(void* dst, int, const void* src, int, size_t bytes) {
     if (bytes) std::memmove(dst, src, bytes);
 }
 void* host_pinned(size_t bytes) { return alloc(bytes); }
 void free_pinned(void* p) { std::free(p); }
+void* stream_new() { return nullptr; }
+void stream_free(void*) {}
+void h2d_async(void* dst, const void* src, size_t bytes, void*) {
+    if (bytes) std::memmove(dst, src, bytes);
+}
+void stream_sync(void*) {}
 void mem_info(int, size_t* free_b, size_t* total_b) { *free_b = *total_b = 0; }
 Buf upload(const void* host, size_t bytes) { return Buf::borrow(host, bytes); }
 #endif

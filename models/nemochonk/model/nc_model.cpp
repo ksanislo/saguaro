@@ -20,6 +20,8 @@
 #include <deque>
 #include <set>
 #include <thread>
+#include <atomic>
+#include <mutex>
 #include <exception>
 #include <stdexcept>
 
@@ -65,6 +67,24 @@ struct NcModel::MoeJob {
     std::thread lane;
     std::exception_ptr err;
     bool any_lane = false;
+    const uint8_t* const* stream_tab = nullptr;   // the read's streamed tables (up | down) on the card, else null
+};
+
+// A prompt read's non-resident experts streamed to the layer's card instead of the CPU lane (QFN's prefill
+// schedule: engines/qfn/src/prefill/prefill.cpp's routed-expert upload through a pinned ring on a copy stream,
+// the layer split's path there - its CPU share is a one-card option).  Per card: two stage buffers in turn (a
+// layer's experts may still be reading one while the next layer fills the other), their pointer tables, the copy
+// stream and a pinned ring.
+struct NcStreamStage {
+    dev::Buf stage[2], tab[2];
+    int turn = 0;
+    void* stream = nullptr;
+    void* pin = nullptr;
+    size_t pin_bytes = 0;
+    ~NcStreamStage() {
+        dev::stream_free(stream);
+        dev::free_pinned(pin);
+    }
 };
 
 namespace {
@@ -902,6 +922,26 @@ void NcModel::mtp_entries(std::vector<Row>& rows, const int32_t* tokens, const f
 namespace {
 bool lane_rows(uint32_t t) { return t == moe::kTypeMXFP4 || moe::act_q8_K(t); }
 
+// a read this wide streams its non-resident experts to the card (invented threshold: QFN streams every routed
+// expert on a layer split; a decode step's few picks stay on the lane)
+constexpr int kStreamMinRows = 64;
+constexpr int kPinSlots = 8;   // the pinned ring's experts (two halves of 4: one filling while one copies)
+
+NcStreamStage& stream_stage(int dev) {
+    static std::mutex mu;
+    static std::unique_ptr<NcStreamStage> st[16];
+    std::lock_guard<std::mutex> g(mu);
+    if (dev < 0 || dev >= 16) throw std::runtime_error("nemochonk: card index past the stream stages");
+    if (!st[dev]) st[dev] = std::make_unique<NcStreamStage>();
+    return *st[dev];
+}
+
+// the lane's worker threads: half the host's (the other half is the mixer's and the rest of the box's)
+int lane_threads() {
+    static const int n = std::max(1, (int) std::thread::hardware_concurrency() / 2);
+    return n;
+}
+
 // one pick on the lane: the up with its relu^2 clamp, the down into the slot (moe_cpu_lane's rows - bit for bit
 // the core's - for its types, the core's own rows for Q8_0)
 void lane_pick(const moe::Layer& L, const uint8_t* up, const uint8_t* dn, const float* x, float* slot) {
@@ -929,6 +969,7 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     const Weights::Blk& B = w_->blk[(size_t) blk];
     const moe::Layer& L = ops::moe_layer(*B.moe);
     const size_t k = L.p.top_k, lat = L.p.latent;
+    j.stream_tab = nullptr;
     j.ids.resize((size_t) T * k);
     j.latent.resize((size_t) T * lat);
     j.slots.assign((size_t) T * k * lat, 0.0f);
@@ -944,16 +985,72 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     j.any_lane = false;
     for (int32_t e : j.ids) j.any_lane |= !experts_->in_vram(li, e);
     if (!j.any_lane) return;
+    if (T >= kStreamMinRows && dev::on_device() && experts_->layer(li).cache && stream_in(li, T, j)) return;
     auto work = [this, li, &L, &j, k, lat, T] {
         try {
-            std::vector<uint8_t> stage;
+            // the lane's picks grouped by expert: each expert's rows read once, its picks up to kMaxN a call, the
+            // experts spread over worker threads (every pick writes its own slot - the same numbers as one by one)
+            std::vector<std::vector<int>> by_e(L.p.experts);
+            std::vector<int> order;
             for (size_t i = 0; i < (size_t) T * k; ++i) {
                 const int e = j.ids[i];
                 if (experts_->in_vram(li, e)) continue;
-                const uint8_t *up = nullptr, *dn = nullptr;
-                experts_->host_rows(li, e, stage, &up, &dn);
-                lane_pick(L, up, dn, j.latent.data() + (i / k) * lat, j.slots.data() + i * lat);
+                if (by_e[(size_t) e].empty()) order.push_back(e);
+                by_e[(size_t) e].push_back((int) i);
             }
+            std::atomic<size_t> next{0};
+            std::mutex emu;
+            std::exception_ptr werr;
+            const bool rows = lane_rows(L.t_up) && lane_rows(L.t_down);
+            const size_t fexp = L.p.ffn;
+            auto worker = [&] {
+                try {
+                    std::vector<uint8_t> stage;
+                    const size_t nb = std::max(moe::act_blocks(L.t_up, lat), moe::act_blocks(L.t_down, fexp)) + 1;
+                    std::vector<int8_t> ac((size_t) moe::lane::kMaxN * std::max(lat, fexp));
+                    std::vector<float> ad((size_t) moe::lane::kMaxN * nb), a((size_t) moe::lane::kMaxN * fexp);
+                    for (size_t oi; (oi = next.fetch_add(1)) < order.size();) {
+                        const int e = order[oi];
+                        const uint8_t *up = nullptr, *dn = nullptr;
+                        experts_->host_rows(li, e, stage, &up, &dn);
+                        const std::vector<int>& its = by_e[(size_t) e];
+                        if (!rows) {
+                            for (int i : its)
+                                lane_pick(L, up, dn, j.latent.data() + (i / k) * lat, j.slots.data() + (size_t) i * lat);
+                            continue;
+                        }
+                        for (size_t g0 = 0; g0 < its.size(); g0 += moe::lane::kMaxN) {
+                            const int nt = (int) std::min<size_t>(moe::lane::kMaxN, its.size() - g0);
+                            const int8_t* ap[moe::lane::kMaxN];
+                            const float* dp[moe::lane::kMaxN];
+                            float* yp[moe::lane::kMaxN];
+                            for (int q = 0; q < nt; ++q) {
+                                const int i = its[g0 + (size_t) q];
+                                int8_t* c = ac.data() + (size_t) q * std::max(lat, fexp);
+                                float* d = ad.data() + (size_t) q * nb;
+                                moe::act_quant(L.t_up, j.latent.data() + (size_t) (i / k) * lat, lat, c, d);
+                                ap[q] = c, dp[q] = d, yp[q] = a.data() + (size_t) q * fexp;
+                            }
+                            moe::lane::up(L.t_up, up, lat, fexp, ap, dp, nt, yp, L.p.clamp, 0, (int) fexp);
+                            for (int q = 0; q < nt; ++q) {
+                                moe::act_quant(L.t_down, yp[q], fexp, const_cast<int8_t*>(ap[q]),
+                                               const_cast<float*>(dp[q]));
+                                yp[q] = j.slots.data() + (size_t) its[g0 + (size_t) q] * lat;
+                            }
+                            moe::lane::down(L.t_down, dn, fexp, lat, ap, dp, nt, yp, 0, (int) lat);
+                        }
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> g(emu);
+                    if (!werr) werr = std::current_exception();
+                }
+            };
+            const int nw = (int) std::min<size_t>(order.size(), (size_t) lane_threads());
+            std::vector<std::thread> pool;
+            for (int w = 1; w < nw; ++w) pool.emplace_back(worker);
+            worker();
+            for (auto& t : pool) t.join();
+            if (werr) std::rethrow_exception(werr);
         } catch (...) {
             j.err = std::current_exception();
         }
@@ -962,10 +1059,85 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
     else work();
 }
 
+bool NcModel::stream_in(int li, int T, MoeJob& j) {
+    const NcExperts::Layer& EL = experts_->layer(li);
+    std::vector<int> order;
+    {
+        std::vector<char> seen(EL.n, 0);
+        for (int32_t e : j.ids)
+            if (!experts_->in_vram(li, e) && !seen[(size_t) e]) {
+                seen[(size_t) e] = 1;
+                order.push_back(e);
+            }
+    }
+    const size_t ee = EL.up_e + EL.down_e;
+    NcStreamStage& ss = stream_stage(EL.dev);
+    const int b = ss.turn;
+    try {   // the buffers on the layer's card, grown here (a refused allocation keeps the CPU lane)
+        dev::OnDevice on(EL.dev);
+        if (!ss.stream) ss.stream = dev::stream_new();
+        if (ss.stage[b].size() < order.size() * ee) ss.stage[b] = dev::Buf(order.size() * ee);
+        if (ss.tab[b].size() < 2 * EL.n * sizeof(void*)) ss.tab[b] = dev::Buf(2 * EL.n * sizeof(void*));
+        if (ss.pin_bytes < kPinSlots * ee) {
+            dev::free_pinned(ss.pin);
+            ss.pin = nullptr;
+            ss.pin_bytes = 0;
+            ss.pin = dev::host_pinned(kPinSlots * ee);
+            ss.pin_bytes = kPinSlots * ee;
+        }
+    } catch (const std::exception&) {
+        return false;
+    }
+    ss.turn ^= 1;
+    j.any_lane = false;   // every pick on the card
+    uint8_t* stage = ss.stage[b].as<uint8_t>();
+    uint8_t* tabd = ss.tab[b].as<uint8_t>();
+    j.stream_tab = reinterpret_cast<const uint8_t* const*>(tabd);
+    (void) T;
+    // the copies on a thread beside the mixer: host bytes -> the pinned ring (half by half) -> the stage
+    std::exception_ptr* err = &j.err;
+    j.lane = std::thread([this, li, &EL, &ss, order = std::move(order), stage, tabd, ee, err] {
+        try {
+            dev::OnDevice on(EL.dev);
+            std::vector<const uint8_t*> tab = experts_->host_tab(li);
+            std::vector<uint8_t> fstage;
+            uint8_t* pin = static_cast<uint8_t*>(ss.pin);
+            const int half = kPinSlots / 2;
+            for (size_t q0 = 0, h = 0; q0 < order.size(); q0 += (size_t) half, h ^= 1) {
+                if (q0 >= 2 * (size_t) half) dev::stream_sync(ss.stream);   // this half's last copies landed
+                const size_t nq = std::min<size_t>((size_t) half, order.size() - q0);
+                for (size_t q = 0; q < nq; ++q) {
+                    const int e = order[q0 + q];
+                    const uint8_t *up = nullptr, *dn = nullptr;
+                    experts_->host_rows(li, e, fstage, &up, &dn);
+                    uint8_t* slot = pin + (h * (size_t) half + q) * ee;
+                    std::memcpy(slot, up, EL.up_e);
+                    std::memcpy(slot + EL.up_e, dn, EL.down_e);
+                    uint8_t* dst = stage + (q0 + q) * ee;
+                    dev::h2d_async(dst, slot, ee, ss.stream);
+                    tab[(size_t) e] = dst;
+                    tab[EL.n + (size_t) e] = dst + EL.up_e;
+                }
+            }
+            dev::stream_sync(ss.stream);
+            dev::h2d(tabd, tab.data(), tab.size() * sizeof(void*));
+        } catch (...) {
+            *err = std::current_exception();   // moe_finish rethrows
+        }
+    });
+    return true;
+}
+
 void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) {
     const Weights::Blk& B = w_->blk[(size_t) blk];
     if (j.lane.joinable()) j.lane.join();
     if (j.err) std::rethrow_exception(j.err);
+    if (j.stream_tab) {   // a streamed read: every pick on the card through the read's tables
+        const size_t n = experts_->layer(B.expert_li).n;
+        ops::moe_experts(*B.moe, (size_t) T, j.stream_tab, j.stream_tab + n);
+        ops::moe_back(*B.moe, fin, (size_t) T, y);
+        return;
+    }
     if (j.any_lane) ops::moe_put_slots(*B.moe, (size_t) T, j.slots.data());
     if (experts_->layer(B.expert_li).cache)   // a lane-only layer (no card rows for its type) has none here
         ops::moe_experts(*B.moe, (size_t) T, experts_->up_tab(B.expert_li), experts_->down_tab(B.expert_li));
@@ -1067,6 +1239,26 @@ void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool wi
     }
 }
 
+void NcModel::head_into(const float* h, float* out, int n) {
+    if (n <= 0) return;
+    const int od = dev::ptr_device(out), sd = stages_[(size_t) cur_].dev;
+    if (od < 0 || od == sd) {
+        ops::matmul(w_->head, h, out, n);
+        return;
+    }
+    // the window is on another card (a layer split ends on the last stage's): the head on this card would write
+    // through a pointer it cannot reach - the illegal access the 4-card read hit
+    const int64_t V = geo_.V;
+    const int lt = (int) (stages_[(size_t) cur_].plan.cap[S_LOG] / (size_t) (V * 4));
+    if (lt < 1) throw std::runtime_error("nemochonk: the last stage has no logits rows planned");
+    float* lg = f(S_LOG, (size_t) lt * V);
+    for (int i0 = 0; i0 < n; i0 += lt) {
+        const int nn = std::min(lt, n - i0);
+        ops::matmul(w_->head, h + (size_t) i0 * geo_.E, lg, nn);
+        dev::d2d_peer(out + (size_t) i0 * V, od, lg, sd, (size_t) nn * V * 4);
+    }
+}
+
 // ----------------------------------------------------------------------------------------------- the calls
 sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) {
     if (!bound_) return sm::Status::fail("nemochonk: prefill before bind");
@@ -1084,8 +1276,7 @@ sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chu
             rows[0].off = 0;
             pass(rows, chunk.data() + done, n, false, nullptr, false, nullptr);
             if (done + (size_t) n == chunk.size() && ctx.logits && ctx.logits->rows)
-                ops::matmul(w_->head, f(S_H, 0) + (size_t) (n - 1) * geo_.E, const_cast<float*>(ctx.logits->rows),
-                            1);
+                head_into(f(S_H, 0) + (size_t) (n - 1) * geo_.E, const_cast<float*>(ctx.logits->rows), 1);
         }
         return {};
     } catch (const std::exception& e) {
@@ -1162,10 +1353,9 @@ sm::Status NcModel::decode(const sm::Step& step, sm::StepOut& out) {
         pass(rows, step.tokens.data(), T, window, nullptr, false, nullptr);
         const float* h = f(S_H, 0);
         if (lw.width == w) {
-            ops::matmul(w_->head, h, const_cast<float*>(lw.rows), T);
+            head_into(h, const_cast<float*>(lw.rows), T);
         } else {
-            for (int r = 0; r < R; ++r)
-                ops::matmul(w_->head, h + (size_t) r * w * geo_.E, const_cast<float*>(lw.cell_at(r, 0)), w);
+            for (int r = 0; r < R; ++r) head_into(h + (size_t) r * w * geo_.E, const_cast<float*>(lw.cell_at(r, 0)), w);
         }
         return {};
     } catch (const std::exception& e) {

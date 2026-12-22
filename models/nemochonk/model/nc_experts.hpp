@@ -61,6 +61,8 @@ public:
     const uint8_t* const* up_tab(int li) const;
     const uint8_t* const* down_tab(int li) const;
     bool in_vram(int li, int e) const { return slot_of_[(size_t) li][(size_t) e] >= 0; }
+    // the host mirror of the layer's tables (up | down, n entries each; what up_tab / down_tab hold on the card)
+    const std::vector<const uint8_t*>& host_tab(int li) const { return tab_h_[(size_t) li]; }
     // the expert's host bytes for the lane: the RAM tier's copy, else a file read into `stage` (up then down)
     void host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down);
     void note_use(int li, const int32_t* ids, size_t n);

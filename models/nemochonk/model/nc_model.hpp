@@ -155,6 +155,9 @@ private:
                      float* mtp_logits);
     void mtp_block(const float* emb, const float* hin, const std::vector<Row>& rows, int M, float* mh);
     void embed(const int32_t* tokens, int64_t n, float* out);
+    // the head over n rows of h into the caller's logits: in place when they live on this stage's card or the
+    // host, else through the stage's S_LOG tiles and a copy to the window's card (a layer split's window)
+    void head_into(const float* h, float* out, int n);
     void host_tier_attn(const AttnSlot& st, const float* q, const int* picks, int n0, int n, const mqa::Config& mc,
                         float* o);
     std::vector<int> ht_picks_, ht_map_, ht_pairs_;   // the host tier's tile staging (the step's own thread)
@@ -162,6 +165,7 @@ private:
     struct MoeJob;   // nc_model.cpp: one MoE block's split run (residency)
     void moe_start(int blk, const float* sh, int T, MoeJob& j);
     void moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j);
+    bool stream_in(int li, int T, MoeJob& j);   // a read's lane experts streamed to the card; false: the lane
     float* f(int slot, size_t n);
     void* raw(int slot, size_t bytes);
     void to_stage(int s);       // the pass's current stage (its card and its scratch)
