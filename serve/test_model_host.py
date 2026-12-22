@@ -159,6 +159,22 @@ class HostEngineTest(unittest.TestCase):
             self.assertEqual(run(e2, nxt, 4), toy_greedy(nxt, 4))
             self.assertEqual(e2.last["reused"], len(p1) + len(reply) - 1, how)
 
+    def test_placement_timeout_stops_cleanly(self):
+        # F14: a placement that times out ends the host by quit (its exit save runs, exit 0), never SIGKILL first
+        class Died(RuntimeError):
+            pass
+        d = tempfile.mkdtemp()
+        cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "parallel": 1, "session_dir": d}
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), died=Died)
+        self.addCleanup(e.close)
+        p1 = list(range(3, 40))
+        run(e, p1, 8)
+        e.PLACE_S = 1e-6                     # (no bplace comes back that fast)
+        with self.assertRaises(Died):
+            run(e, p1 + [1, 2], 4)
+        self.assertEqual(e.proc.returncode, 0)
+        self.assertTrue(any(Path(d).glob("*.sgcv")))
+
     def test_slow_consumer_keeps_its_own_tokens(self):
         # F1: the host frees a handle at its bdone; a consumer that has not read its tail yet must not share a queue
         # with the next request placed there (QE's per-placement queue)

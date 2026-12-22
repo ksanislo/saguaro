@@ -141,6 +141,7 @@ class ModelHostEngine:
     QUIET_S = 0.5          # a heartbeat (None) when the slot has been quiet this long
     PLACE_S = 120.0        # the bplace answer's wait
     DRAIN_S = 60.0         # an early leave's drain to its bdone
+    QUIT_S = 15.0          # the stop's grace for quit, then for SIGTERM (QFN's close: SAGUARO_SHUTDOWN_S, 15 s)
 
     def __init__(self, cfg: dict, stop_ids=(), log_path=None, env=None, died=RuntimeError, overflow=ValueError,
                  turn_token=None):
@@ -293,8 +294,8 @@ class ModelHostEngine:
                 placed, q = self._placed.get(timeout=self.PLACE_S)
             except queue.Empty:
                 # (F14: a late bplace would answer the NEXT request and every placement after it: the stream is out
-                #  of step for good - the host is ended, and the next request starts a fresh one)
-                self._kill()
+                #  of step for good - the host is stopped, its exit save kept, and the next request starts a fresh one)
+                self._stop_host()
                 raise self._gone("did not place the request in time") from None
         if placed.get("ok") is False:
             raise ValueError(f"the model host refused the request ({placed.get('reason')})")
@@ -333,6 +334,9 @@ class ModelHostEngine:
                     err = f.get("msg")
                 elif name == "bdone":
                     done = True
+                    if f.get("finish") == "cancel" and not stopped:
+                        # (nobody here asked: the host's own stop ended the request - a death, never a short reply)
+                        raise self._gone("stopped")
                     self.last = dict(stats, generated=int(f.get("produced") or produced), finish=f.get("finish"),
                                      decode_ms=float(f.get("ms") or 0.0),
                                      drafts_accepted=f.get("drafts_accepted"), drafts_offered=f.get("drafts_offered"),
@@ -367,14 +371,32 @@ class ModelHostEngine:
             self.client.cancel_slot(slot)
 
     def close(self):
+        self._stop_host()
+
+    def _stop_host(self):
+        """End the host: quit (its rows end, its exit save runs), then SIGTERM (the same clean stop, for a host whose
+        reader no longer reads), then SIGKILL - QFN's close (qfn_engine.py:3554: STOP + QUIT, SAGUARO_SHUTDOWN_S of
+        grace, then SIGKILL) with the SIGTERM step QFN skips: its engine ignores SIGTERM, the host takes it."""
+        if self.proc is None or self.proc.poll() is not None:
+            self._kill()
+            return
         try:
             self.client.send_message("quit")
         except Exception:
             pass
-        try:
-            self.proc.wait(timeout=30)
-        except Exception:
-            pass
+        for step in ("quit", "term"):
+            try:
+                self.proc.wait(timeout=self.QUIT_S)
+                break
+            except subprocess.TimeoutExpired:
+                if step == "quit":
+                    print("[saguaro] model host: quit did not end it; SIGTERM", flush=True)
+                    try:
+                        self.proc.terminate()
+                    except OSError:
+                        pass
+        if self.proc.poll() is None:
+            print("[saguaro] model host: SIGTERM did not end it; killing it", flush=True)
         self._kill()
 
     def _kill(self):
