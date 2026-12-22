@@ -12,7 +12,8 @@
 //   3. a remap landing between a group's capture and its launch (another thread's give-back) is re-captured;
 //   4. a capture joining a stale set keeps its stamp (a round capture after the remap must not vouch for the
 //      prefill graphs), and a drop re-stamps;
-//   6-7. review S1: a refused grow or a refused launch skips the pass and the request is answered.
+//   6-7. review S1: a refused grow or a refused launch skips the pass and the request is answered;
+//   8. the group records both prefill loops build, positions with rope_off.
 // It tests the header MtpDrafter::prefill drives, not mtp.cpp's wiring of it (no GPU-less MtpDrafter).
 #include "strata/core/mtp_prefill_pass.hpp"
 
@@ -212,6 +213,17 @@ int main() {
         check(r == pass::Result::kRefused && d.bad_alias == 0, "a give-back storm: refused, no dead alias replayed");
         check(pass::request_continues(r), "... and the request is answered");
         check(!pass::request_continues(pass::Result::kFailed), "a CUDA failure still ends the request");
+    }
+    {   // 8. the group records (both prefill loops): cell, cell + 1, (cell + 1) / 4, cell + 1, positions + rope_off
+        int32_t tk[3], st[12], ps[6];
+        const int32_t nxt[3] = {7, 8, 9};
+        pass::fill_records(tk, st, ps, 3, 300000, nxt, 2, 1 << 21);
+        check(tk[0] == 7 && tk[2] == 9 && st[4] == 300001 && st[5] == 300002 && st[6] == 300002 / 4 && st[7] == 300002,
+              "the records: tokens and step rows");
+        check(ps[0] == 300000 + (1 << 21) && ps[5] == 300002 + (1 << 21),
+              "the positions carry rope_off (the YaRN level past 262K; E-4 left it out)");
+        pass::fill_records(tk, st, ps, 1, 5, nxt, 2, 0);
+        check(ps[0] == 5 && ps[1] == 5, "rope_off 0: plain positions");
     }
     if (g_fail != 0) {
         std::printf("FAIL: %d check(s)\n", g_fail);
