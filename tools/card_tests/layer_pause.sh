@@ -58,7 +58,13 @@ case "$OUT" in ""|.|..) echo "--out wants a dedicated folder, not '$OUT'"; exit 
 
 # the tree's own .venv first (the Mac's install is not /opt/llm/saguaro), then the standard install's, then python3
 _ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-PYTHON=${PYTHON:-$(for p in "$_ROOT/.venv/bin/python" /opt/llm/saguaro/.venv/bin/python; do [ -x "$p" ] && { echo "$p"; break; }; done)}
+# (bash 3.2 - the Mac's /bin/bash - cannot parse a brace group inside a $( ) inside a ${:-} default; the plain
+#  if/for is the same pick, and every bash can read it)
+if [ -z "${PYTHON:-}" ]; then
+    for p in "$_ROOT/.venv/bin/python" /opt/llm/saguaro/.venv/bin/python; do
+        if [ -x "$p" ]; then PYTHON=$p; break; fi
+    done
+fi
 PYTHON=${PYTHON:-python3}
 PORT=${PORT:-8092}
 CFG=${CFG:?the card model config JSON (the one the live server uses; it is only read)}
@@ -198,7 +204,10 @@ echo "prompt L: $NTOK tokens (asked for $TOKENS)"
 LO=$(( NTOK / 4 ))
 HI=$(( NTOK * 3 / 4 < NTOK - 2 * CHUNK ? NTOK * 3 / 4 : NTOK - 2 * CHUNK ))
 [ "$HI" -gt "$LO" ] || fail "a $NTOK-token prompt leaves no room for a cut inside the read (CHUNK=$CHUNK): raise TOKENS"
-mapfile -t TARGETS < <("$PYTHON" -c 'import random, sys; lo, hi, n = map(int, sys.argv[1:]); print(*sorted(random.randint(lo, hi) for _ in range(n)), sep="\n")' "$LO" "$HI" "$CUTS")
+# (bash 3.2 - the Mac's /bin/bash - has no mapfile/readarray: the lines go into the array by index)
+TARGETS=()
+_n=0
+while IFS= read -r _line || [ -n "$_line" ]; do TARGETS[$_n]="$_line"; _n=$((_n + 1)); done < <("$PYTHON" -c 'import random, sys; lo, hi, n = map(int, sys.argv[1:]); print(*sorted(random.randint(lo, hi) for _ in range(n)), sep="\n")' "$LO" "$HI" "$CUTS")
 [ "${#TARGETS[@]}" -eq "$CUTS" ] || fail "could not draw the cut positions"
 
 ask() {   # ask <prompt-file> <tag>: the low request; its answer lands in $DIR/resp_<tag>.json
@@ -290,10 +299,12 @@ if [ "$(ecount "$MARK_EL" 'on a thread of its own')" -gt 0 ]; then
 fi
 if [ "$SLOT_READS" = 1 ]; then
     # the engine's own figures (the server's continue line can name a figure before the slot's BRA: see the header)
-    mapfile -t STOPS < <(engine_lines "$MARK_EL" | grep -oE "its read was stopped at [0-9]+ of $NTOK tokens" \
-        | awk '{print $6}')
-    mapfile -t SERVED < <(engine_lines "$MARK_EL" \
-        | grep -oE "takes the request: continue \(hint [0-9]+\), [0-9]+ of $NTOK prompt tokens served" | awk '{print $7}')
+    STOPS=()
+    _n=0
+    while IFS= read -r _line || [ -n "$_line" ]; do STOPS[$_n]="$_line"; _n=$((_n + 1)); done < <(engine_lines "$MARK_EL" | grep -oE "its read was stopped at [0-9]+ of $NTOK tokens" | awk '{print $6}')
+    SERVED=()
+    _n=0
+    while IFS= read -r _line || [ -n "$_line" ]; do SERVED[$_n]="$_line"; _n=$((_n + 1)); done < <(engine_lines "$MARK_EL" | grep -oE "takes the request: continue \(hint [0-9]+\), [0-9]+ of $NTOK prompt tokens served" | awk '{print $7}')
     ADM=$(engine_lines "$MARK_EL" | grep -oE "admitted beside the decoding slots: $NTOK prompt tokens \([0-9]+ reused\)" \
         | tail -1 | grep -oE "\([0-9]+" | tr -d '(')
     echo "   engine: read stopped at ${STOPS[*]:-none}; resumes served ${SERVED[*]:-none}; the answering read reused ${ADM:-none}"
@@ -304,13 +315,14 @@ if [ "$SLOT_READS" = 1 ]; then
         [ "${STOPS[$k]}" -gt 0 ] || fail "a stopped read kept nothing (${STOPS[*]})"
         [ "${SERVED[$k]}" = "${STOPS[$k]}" ] || fail "resume $((k + 1)) was served ${SERVED[$k]} tokens by its slot, the stop kept ${STOPS[$k]}: something was read twice or lost"
     done
-    [ "${ADM:-0}" = "${STOPS[-1]}" ] || fail "the answering read reused ${ADM:-none}, the last stop kept ${STOPS[-1]}"
+    # (bash 3.2 has no negative array subscripts: the last stop is the length-minus-one index)
+    [ "${ADM:-0}" = "${STOPS[$((${#STOPS[@]}-1))]}" ] || fail "the answering read reused ${ADM:-none}, the last stop kept ${STOPS[$((${#STOPS[@]}-1))]}"
     SUM_K=$NTOK; LAST_N=$NTOK
     echo "   every stop kept what it read and its resume reused exactly that"
 else
-mapfile -t REUSED < <(serve_lines "$MARK_L" \
-    | grep -oE "prompt read continued: [0-9,]+ of [0-9,]+ tokens reused" \
-    | sed -E 's/^prompt read continued: ([0-9,]+) of .*$/\1/' | tr -d ',')
+REUSED=()
+_n=0
+while IFS= read -r _line || [ -n "$_line" ]; do REUSED[$_n]="$_line"; _n=$((_n + 1)); done < <(serve_lines "$MARK_L" | grep -oE "prompt read continued: [0-9,]+ of [0-9,]+ tokens reused" | sed -E 's/^prompt read continued: ([0-9,]+) of .*$/\1/' | tr -d ',')
 [ "${#REUSED[@]}" -eq "$CUTS" ] || fail "continue lines without figures: ${REUSED[*]:-none}"
 for r in "${REUSED[@]}"; do
     [ "$r" -gt 0 ] || fail "a resumed read reported 0 reused - the pause was dropped (figures: ${REUSED[*]})"

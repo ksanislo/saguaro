@@ -8414,17 +8414,25 @@ def bench_exe(cfg: dict) -> Path:
 def bench_build_dir(cfg: dict) -> Path | None:
     """--bench --compare: this build's CMake build folder for the other checkout - None (the exe's own folder) for
     every family whose engine is built straight into the build folder; for QFN the folder above the exe when the top
-    project built it: the top project builds engines/qfn into <build>/qfn as its add_subdirectory sub-build
-    (CMakeLists' saguaro-qfn target; it used to be the qfn_engine external project), so the CMakeCache.txt whose
-    settings the other checkout gets and the saguaro-qfn target itself live one level above <build>/qfn/saguaro-qfn
-    - configuring the top project into <build>/qfn itself leaves the other checkout with no qfn target (the 11-30
-    mortar failure: "building <ref> failed").  A STANDALONE engines/qfn build (the P40's build-p40,
-    tools/qfn/build.sh) has no such folder above:
+    project built it, and None whenever the exe's own folder holds the cache - the cache's presence is what says
+    which project built THIS engine.  The top project's layout (Linux CUDA / HIP): <build>/qfn holds the engine,
+    <build> the cache and the saguaro-qfn target one level above it (engines/qfn joins the build as its
+    add_subdirectory sub-build), so the CMakeCache.txt whose settings the other checkout gets and the saguaro-qfn
+    target itself live one level above <build>/qfn/saguaro-qfn - configuring the top project into <build>/qfn
+    itself leaves the other checkout with no qfn target (the 11-30 mortar failure: "building <ref> failed").  A
+    STANDALONE engines/qfn build (the P40's build-p40, tools/qfn/build.sh) has no such folder above:
     its own one holds the cache of the engines/qfn project, and other_root configures that project there (12-01:
-    the P40's --compare could not build the other commit at all)."""
+    the P40's --compare could not build the other commit at all).  The Mac is the same standalone case:
+    engines/qfn/metal's own CMake project configures into build-metal/qfn (the exe's own folder holds its cache),
+    and build-metal/ itself may carry ANOTHER project's cache (maya-metal's, the top project with
+    MAYA_ENABLE_METAL) - taking that one would build the other checkout's TOP project and ask it for
+    saguaro-qfn, a target no version's top project has on Metal ("ninja: unknown target 'saguaro-qfn'", the Mac's
+    1.3.13 baseline, PLAN-g3-baseline-tag-build)."""
     if config_family(cfg) != "qfn":
         return None
     exe = Path(cfg["exe"])
+    if (exe.parent / "CMakeCache.txt").exists():
+        return None                        # (the exe's own folder's cache: its CMake project built this engine)
     return exe.parent.parent if (exe.parent.parent / "CMakeCache.txt").exists() else None
 
 
