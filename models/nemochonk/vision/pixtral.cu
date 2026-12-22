@@ -328,6 +328,7 @@ size_t room_for(const Geo& geo, int width, int height) {
     const int64_t pw = width / ps;
     const int64_t n = ph * pw;
     const int64_t d = geo.n_embd;
+    const int64_t hd = geo.d_head;
     const int64_t f = geo.n_ff;
     const int64_t merge = geo.merge;
     const int64_t nm = (ph / merge) * (pw / merge);
@@ -343,7 +344,7 @@ size_t room_for(const Geo& geo, int width, int height) {
     n_bytes += fl(n * d);                              // proj
     n_bytes += fl(n * f);                              // gate
     n_bytes += fl(n * f);                              // up
-    n_bytes += fl(n * (d / 2) * 2);                    // the rotary's cos and sin
+    n_bytes += fl(n * (hd / 2) * 2);                   // the rotary's cos and sin (the bump's own size: hd / 2 a side)
     // no scores region: the attention kernel recomputes its dots per pass and stages nothing (attn_kernel)
     if (merge > 1) {
         n_bytes += fl(nm * d * merge * merge);         // the merger's unfold
