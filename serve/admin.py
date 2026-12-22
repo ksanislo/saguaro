@@ -37,6 +37,8 @@ def set_context(svc, n: int) -> dict:
     """Reload the engine with an n-token context (the dashboard's Context size), on a thread: after the request in
     flight; new requests get a 503 meanwhile.  A start that fails (the context does not fit) puts the old one back;
     a good one is saved into the run config, so the next start keeps it."""
+    from serve import driver
+    driver.hold_gate(svc)                            # (review H2.2: a reload is a start - not while the cards are held)
     lim = svc.context_limits()
     if not lim["min"] <= n <= lim["max"]:
         raise ValueError(f"the context must be between {lim['min']} and {lim['max']} tokens")
@@ -54,7 +56,7 @@ def _restart_with(svc, n: int):
     if hasattr(svc.engine, "set_context"):
         svc.engine.stop()
         svc.engine.set_context(n)
-        svc.engine.restart()
+        svc.restart_engine()                         # (review H2.2: the card hold first)
     else:                                            # the mock engine: nothing to start
         time.sleep(float(os.environ.get("SAGUARO_MOCK_RELOAD_S", "2")))
         svc.engine.max_context = n
@@ -241,6 +243,9 @@ def model_settings(svc, name, settings, dry_run: bool = False) -> dict:
     running = svc._is_running(p)
     if running:
         svc._restart_busy()
+        if os.environ.get("SAGUARO_RESTART_ON_UPDATE"):
+            from serve import driver
+            driver.hold_gate(svc, new)               # (review H2.3: refused before anything is saved or stopped)
     out = models.save(p, settings)
     restarts = bool(running and out["changed"] and os.environ.get("SAGUARO_RESTART_ON_UPDATE"))
     if restarts:
@@ -262,6 +267,9 @@ def switch_model(svc, name) -> dict:
     if why:
         raise ValueError(f"{p.name} cannot start: {why} - run the setup again to repair it")
     svc._restart_busy()
+    if os.environ.get("SAGUARO_RESTART_ON_UPDATE"):
+        from serve import driver
+        driver.hold_gate(svc, cfg)                   # (review H2.3: the switch would end this server into a refusal)
     if models.own_defaults(p):                       # (its model's own sampling and level, as the setup writes)
         print(f"[saguaro] {p.name}: its model's own sampling and thinking level written into it", flush=True)
     os.utime(p)

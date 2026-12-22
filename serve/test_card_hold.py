@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -112,6 +113,62 @@ class ReloadAndAsker(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.svc.ensure_engine()                    # the hold over: the next request loads it
         self.assertEqual(self.engine.restarts, 1)
+
+    def test_every_start_after_the_first_passes_the_gate(self):
+        """Review H2.2: the restart after a death mid-request and the context reload went straight to
+        engine.restart(); every start is Service.restart_engine now - the hold first."""
+        import re
+        for f in ("serve/server.py", "serve/admin.py", *[str(p.relative_to(ROOT)) for p in (ROOT / "serve" / "driver").glob("*.py")]):
+            text = (ROOT / f).read_text(encoding="utf-8")
+            body = text.split("def restart_engine(self):", 1)
+            calls = [m.start() for m in re.finditer(r"\.engine\.restart\(\)", body[0])]
+            if len(body) > 1:                        # (the one call inside restart_engine itself)
+                calls += [m.start() for m in re.finditer(r"\.engine\.restart\(\)", body[1].split("\n    def ", 1)[1])]
+            self.assertEqual(calls, [], f"{f}: an engine start that skips the card hold")
+        h = CH.take("a test", who="manager", cards="0", for_s=600)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(EngineDied):
+            self.svc.restart_engine()
+        self.assertEqual(self.engine.restarts, 0)
+        CH.release(h["token"])
+
+    def test_a_context_reload_is_refused_up_front(self):
+        from serve import admin, driver
+        CH.take("a test", who="manager", cards="0", for_s=600)
+        with self.assertRaises(driver.CardsHeld) as cm:
+            admin.set_context(self.svc, 8192)
+        self.assertIn("cards held for testing by manager", str(cm.exception))
+        self.assertTrue(self.engine.alive())            # nothing stopped
+        self.assertFalse(getattr(self.svc, "reload", None))
+
+    def test_a_model_switch_is_refused_before_it_takes_production_down(self):
+        """Review H2.3: the switch ended this server into a start that refused - production down; now a 503 first
+        and the model running stays."""
+        from serve import driver, models
+        target = self.d / "saguaro-other.json"
+        target.write_text(json.dumps({"gpu": 0, "model_name": "other"}))
+        self.svc.models_root = lambda: self.d
+        CH.take("a test", who="manager", cards="0", for_s=600)
+        with mock.patch.object(threading, "Thread") as th, self.assertRaises(driver.CardsHeld):
+            driver._restart_into(self.svc, target, "switch")
+        th.assert_not_called()
+        self.assertFalse((self.d / models.SWITCH_FILE).exists())
+        target.write_text(json.dumps({"gpu": 2, "model_name": "other"}))   # (another card: the switch goes on)
+        with mock.patch.object(threading, "Thread"):
+            driver._restart_into(self.svc, target, "switch")
+        self.assertTrue((self.d / models.SWITCH_FILE).exists())
+
+    def test_the_context_route_answers_503_while_held(self):
+        CH.take("a test", who="manager", cards="0", for_s=600)
+        httpd = serve(self.svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        port = httpd.server_address[1]
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/context", data=b'{"max_context": 8192}',
+                                     headers={"Content-Type": "application/json",
+                                              "Origin": f"http://127.0.0.1:{port}"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=30)
+        self.assertEqual(cm.exception.code, 503, cm.exception.read())
 
     def test_no_check_without_a_production_config(self):
         self.svc.card_hold_cfg = None                   # (an in-process server - the tests')

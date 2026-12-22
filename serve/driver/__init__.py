@@ -128,7 +128,25 @@ def _restart_busy(svc):
         raise ValueError("Saguaro is reloading or updating; try again when it is done")
 
 
+class CardsHeld(ValueError):
+    """A card hold (tools/card_hold.py) covers the cards a switch / reload would start on: the change is refused up
+    front with a 503 - production keeps running, nothing is stopped for a start that would only refuse (review
+    H2.3)."""
+
+
+def hold_gate(svc, cfg=None):
+    """CardsHeld when a live card hold covers `cfg`'s cards (the running config's when None).  Only a production
+    server checks (svc.card_hold_cfg is set in main for a real engine; in-process test servers have None)."""
+    if getattr(svc, "card_hold_cfg", None) is None:
+        return
+    from serve.server import card_hold_check
+    why = card_hold_check(svc.card_hold_cfg if cfg is None else (cfg or {}))
+    if why:
+        raise CardsHeld(f"not now - {why}; the model running stays as it is")
+
+
 def _restart_into(svc, p: Path, why: str):
+    hold_gate(svc, models.read(p) or {})          # (review H2.3: before the note and the exit, not after)
     _, port = getattr(svc, "listen", None) or ("127.0.0.1", None)
     note = {"config": str(p.resolve()), "port": port, "why": why, "time": time.time()}
     (svc.models_root() / models.SWITCH_FILE).write_text(json.dumps(note), encoding="utf-8")

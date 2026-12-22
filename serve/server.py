@@ -5046,6 +5046,20 @@ class Service:
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
         return driver.close_for_restart(self, why)   # (serve/driver/: the stop before an update)
 
+    def _card_hold_gate(self):
+        """EngineDied with the holder's words when a live card hold covers this server's cards (PLAN card-hold)."""
+        if self.card_hold_cfg is not None:
+            why = card_hold_check(self.card_hold_cfg)
+            if why:
+                print(f"[saguaro] the model is not loaded again {asked_by()}: {why}", flush=True)
+                raise EngineDied(f"the model is not loaded: {why}")
+
+    def restart_engine(self):
+        """Every engine start after the first passes here (review H2.2): the idle-unload reload, the restart after
+        a death mid-request, the context reload - the card hold first, then engine.restart()."""
+        self._card_hold_gate()
+        self.engine.restart()
+
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
         earlier request (issue #27) instead of failing every request.  With --parallel several requests hold a place
@@ -5065,12 +5079,8 @@ class Service:
                 raise EngineDied(f"the engine did not start ({fail[1]}); trying again in about {left:.0f} s")
             # PLAN card-hold: a test holds the cards (./saguaro.sh --hold-cards, a test tool's own hold) - no start,
             # a 503 with the holder's words at once (the hold's end is the test's; a request waiting on it would
-            # only sit there)
-            if self.card_hold_cfg is not None:
-                why = card_hold_check(self.card_hold_cfg)
-                if why:
-                    print(f"[saguaro] the model is not loaded again {asked_by()}: {why}", flush=True)
-                    raise EngineDied(f"the model is not loaded: {why}")
+            # only sit there).  Before the card-room check: the test's own memory is no reason to wait.
+            self._card_hold_gate()
             # MEM-9 (the unloaded clause) / D-038: the card's free memory against the load's plan need.  Not enough
             # because a foreign process holds it: no load is attempted (the game wins) - CardInUse, and the request
             # waits (heartbeats, the reason) until the memory frees and the load starts by itself.
@@ -5084,7 +5094,7 @@ class Service:
                 print(f"[saguaro] the engine had stopped ({words}); starting it again "
                       "(a minute or two) ...", flush=True)
             try:
-                self.engine.restart()
+                self.restart_engine()
             except RuntimeError as e:                    # (F2: the line driver's EngineStartFailed and the QFN
                 why = " ".join(str(e).split())           #  driver's EngineDied / EngineStuck are all
                 self._start_failure = (time.monotonic(), why)   # RuntimeErrors: one clean 503 with the reason,
@@ -5510,6 +5520,8 @@ class Service:
             return self.turbo_info()
         p = Path(self.config_path)
         self._restart_busy()
+        if os.environ.get("SAGUARO_RESTART_ON_UPDATE"):
+            driver.hold_gate(self)                   # (review H2.3: before Turbo's settings are written)
         out = models.turbo_enable(p) if on else models.turbo_disable(p)
         self.fifo.set_one(models.turbo_one_at_a_time(models.read(p) or {}))
         restarts = bool(out["changed"] and os.environ.get("SAGUARO_RESTART_ON_UPDATE"))
@@ -7606,7 +7618,7 @@ class Service:
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
                 print("[saguaro] the engine had stopped; starting it again (a minute or two) ...", flush=True)
-                self.engine.restart()
+                self.restart_engine()
             cur, left = list(ids) + produced, max_new - len(produced)
             smp = self._resumed_sampling(sampling, produced, len(ids))   # (the thinking budget counts from where it got to;
                                                                           #  the reply's boundary is the original prompt's end)
@@ -9653,6 +9665,8 @@ def make_handler(svc: Service):
                                               f"(it runs {svc.model}): start it with that model")
                 try:
                     svc.switch_model(hit["file"])
+                except driver.CardsHeld as e:
+                    return self._refuse_model(path, name, 503, str(e))
                 except ValueError as e:
                     return self._refuse_model(path, name, 409, str(e))
                 self._switch_log("Models page" if load else ("Ollama /api" if plain else "OpenAI load-by-name"),
@@ -10691,6 +10705,9 @@ def make_handler(svc: Service):
                 req = json.loads(body or b"{}")
                 n = int(req.get("max_context")) if isinstance(req, dict) else 0
                 reload = svc.set_context(n)
+            except driver.CardsHeld as e:
+                self._err(errors.MODEL_LOADING, str(e), retry_after=60)
+                return
             except (TypeError, ValueError) as e:
                 self._err(errors.INVALID_REQUEST, str(e))
                 return
@@ -10751,6 +10768,9 @@ def make_handler(svc: Service):
                     out = svc.delete_leftover(req.get("path"))
                 else:
                     out = svc.model_settings(req.get("file"), req.get("settings") or {}, bool(req.get("dry_run")))
+            except driver.CardsHeld as e:
+                self._err(errors.MODEL_LOADING, str(e), retry_after=60)
+                return
             except (TypeError, ValueError, OSError) as e:
                 self._err(errors.INVALID_REQUEST, str(e))
                 return
@@ -10767,6 +10787,9 @@ def make_handler(svc: Service):
                 if not isinstance(req, dict) or not isinstance(req.get("on"), bool):
                     raise ValueError('send {"on": true} or {"on": false}')
                 out = svc.set_turbo(req["on"])
+            except driver.CardsHeld as e:
+                self._err(errors.MODEL_LOADING, str(e), retry_after=60)
+                return
             except (TypeError, ValueError, OSError) as e:
                 self._err(errors.INVALID_REQUEST, str(e))
                 return
