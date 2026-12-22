@@ -66,7 +66,7 @@ inside a major):
 | `families` | the GGUF archs this build runs (today `--families`, `generate.cpp:3097-3100`) | setup guessing |
 | `env` | the `SAGUARO_*` vars the binary reads, with one-line semantics | mirrored semantics across the boundary (`SAGUARO_REPEATABLE` read the C-atoi way by both sides, `serve/qfn_engine.py:3838-3859`; env-as-restart-state `SAGUARO_RESERVE_RESTARTED`, `serve/server.py:1858-1864`) |
 | `channels` | the side-channel line groups the pump must route (`vlen`, `vram-periodic`, …) | the `_VlenLines` divert |
-| `profiles` | the on-disk format versions this binary reads/writes (Part B's tie-in: `{"expert_profile": 2, "session": 2, "pack_index": 1, "tuning": 2}`) | nothing — today a mismatch is only answered at open(): QFN keeps the save aside instead of letting it vanish (foreign-saves-keep (1.4) moves it to `foreign/<identity>/` and restores it when the identity returns), the other engines' saves still vanish |
+| `profiles` | the on-disk format versions this binary reads/writes (Part B's tie-in: `{"expert_profile": 2, "session": 2, "pack_index": 1, "tuning": 2}`) | nothing — this is how the server says "sessions reset" instead of letting files vanish |
 
 Rule: **the binary's own reply is the only authoritative version source.** BUILD.json and MAYA-BUILD.json
 become advisory (A.4); a stale manifest beside a locally built binary can no longer lie, because the reply
@@ -283,9 +283,7 @@ geometry, `src/ling/ling_restore.hpp:26-27,176-180` — the most complete of the
   after the window the old strings are refused. Because sessions are disposable, the hook's fallback is the
   existing refuse-and-ignore behaviour plus a `NOTE` line, and the handshake's `profiles.session` field lets
   the server print "sessions reset by this engine" instead of letting files vanish silently (the QFN
-  engine-version-bound digest, `engines/qfn/src/core/conversation_file.cpp:960`, keeps its binding, declared —
-  and since foreign-saves-keep (1.4) a mismatched QFN save is moved to `foreign/<identity>/` and restored when
-  the identity returns, not dropped; "vanish silently" is the other engines' behaviour today).
+  engine-version-bound digest, `engines/qfn/src/core/conversation_file.cpp:960`, keeps its behaviour, declared).
 - QFN's session log v3 (`engines/qfn/src/core/session_log.cpp:398,441` — the only numeric version check on
   read in the repo's state files) and the `.session`/`.sessionlog` extension→version map
   (`engines/qfn/include/strata/core/session_log.hpp:20`) stay; the map is declared once.

@@ -2,10 +2,7 @@
 // to it behind the engine's back (a writer thread, after a short delay so a conversation taken back at once is never
 // written), and its files come back into the conversation cache - in the background after the start, newest first,
 // or at once when a request continues one.  Every file is a session file (conversation_file.hpp) bound to this
-// runtime's identity; a file this runtime refuses is deleted - except a save of ANOTHER identity (foreign-saves-keep:
-// a config or model fingerprint change, a dropped --mtp, a rollback), which is moved to <dir>/foreign/<identity>/
-// (a rename, no copy) and moved back when a later start has that identity again; the kept-aside area is capped by
-// age and size, oldest first.  Pure host code: no CUDA.
+// runtime's identity; a file this runtime refuses is deleted.  Pure host code: no CUDA.
 //
 // F10 (parallel restores): a returning conversation's file is read on the folder's own reader pool
 // (submit_fetch / FetchJob) while the serve loop is still on another request, so several returning
@@ -147,12 +144,6 @@ public:
         // use; a file system whose block report lags or compresses (ZFS) is measured through this seam instead
         std::function<uint64_t(const std::string&)> stat_bytes;
         std::chrono::hours max_age{24 * 7};
-        // foreign-saves-keep: the kept-aside area's (<dir>/foreign/) caps, at open, oldest file first: a kept-aside
-        // save older than foreign_max_age goes, and past foreign_max_bytes the oldest go until the area fits.
-        // foreign_max_bytes 0 (the default): the folder's own cap - the one --session-dir-gib and the disk set.
-        // The live area's rules (max_age, max_files, the cap) are untouched: a file moved back is subject to them.
-        std::chrono::hours foreign_max_age{24 * 14};
-        uint64_t foreign_max_bytes = 0;
         uint64_t preload_bytes = 0;            // the background preload stops before this many bytes (0: no preload)
         size_t preload_files = 0;
         std::chrono::milliseconds write_delay{30000};   // a parked image is written this long after it was parked
@@ -199,10 +190,7 @@ public:
     SessionDir(const SessionDir&) = delete;
     SessionDir& operator=(const SessionDir&) = delete;
 
-    // Index the folder (peek): the files this runtime reads; any other *.session file is deleted - a save of
-    // another identity is moved to <dir>/foreign/<identity>/ instead (foreign-saves-keep), and a foreign/<identity>/
-    // whose identity is this runtime's again is moved back first.  The kept-aside area is then capped by age and
-    // size (Options::foreign_max_age / foreign_max_bytes), oldest first.  Starts the writer.
+    // Index the folder (peek): the files this runtime reads; any other *.session file is deleted.  Starts the writer.
     void open();
     // The background preload: newest file first, until preload_bytes / preload_files.
     void start_preload();
@@ -384,9 +372,6 @@ private:
     // evict the least recently used files until the folder plus `need` bytes fits its cap: false when it does not
     bool make_room_locked(uint64_t need, std::string* why);
     void enforce_caps_locked();
-    // foreign-saves-keep: the kept-aside area (<dir>/foreign/) under its caps - age first, then size (the folder's
-    // own cap by default), oldest file first; one line when it deletes.  Under mu_; called from open().
-    void cap_foreign_locked();
     SessionWriteOptions write_options();       // the writes' common options (the free-space floor, make_room)
     int64_t match_image(const SavedConversation& s, const std::vector<int32_t>& ids,
                         const std::vector<ConversationImageKey>& imgs, bool cvec) const;

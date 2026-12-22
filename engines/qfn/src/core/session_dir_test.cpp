@@ -8,7 +8,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -291,199 +290,11 @@ int main() {
         }
         check(pre.size() == 1 && pre[0].live.ids == a2v, "preload: the most recently used file (A, resumed last), within its budget");
     }
-    // foreign-saves-keep: a save of another identity is kept aside (moved to foreign/<identity>/, a rename), not
-    // deleted; a later start with that identity moves it back and restores as usual; the kept-aside area is capped
-    // by age and size, oldest first; a crash mid-move (a half-moved set) still loads; a file whose identity cannot
-    // be read (damaged) is deleted as before.
+    // a file of another identity is deleted at open
     {
-        const fs::path d7 = fs::temp_directory_path() / ("strata-sessiondir-foreign-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
-        fs::create_directories(d7);
-        const auto key_name = [](const SessionFileIdentity& x) {
-            char b[40];
-            std::snprintf(b, sizeof b, "%016" PRIx64"-%016" PRIx64, x.model, x.config);
-            return std::string(b);
-        };
-        auto foreign_files = [&](const fs::path& d) {
-            std::vector<fs::path> v;
-            std::error_code ec;
-            for (const auto& de : fs::recursive_directory_iterator(d / "foreign", ec))
-                if (de.is_regular_file()) v.push_back(de.path());
-            return v;
-        };
-        const SessionFileIdentity other{id.model ^ 1, id.config};          // a model fingerprint change
-        const SessionFileIdentity other2{id.model, id.config ^ 1};         // a config fingerprint change (a dropped --mtp)
-        const SessionFileIdentity other3{id.model ^ 2, id.config ^ 2};     // neither: for the caps, which match nothing
-        std::vector<std::string> lines;
-        auto logged = [&](const std::string& needle) {
-            for (const std::string& l : lines)
-                if (l.find(needle) != std::string::npos) return true;
-            return false;
-        };
-        auto cap_log = [](SessionDir::Options& o, std::vector<std::string>& out) {
-            o.log = [&](const std::string& m) {
-                out.push_back(m);
-                if (std::getenv("SESSION_DIR_TEST_LOG")) std::fprintf(stderr, "  [dir] %s\n", m.c_str());
-            };
-        };
-        const auto conv_a = tokens(700000, 1200), conv_b = tokens(710000, 1200);
-        {   // two saves, then a start of another identity: both are kept aside, with one line saying what changed
-            SessionDir::Options o = opts(d7, id);
-            cap_log(o, lines);
-            SessionDir sd(o);
-            sd.open();
-            sd.write(std::make_shared<SavedConversation>(conv(conv_a, 41)));
-            sd.write(std::make_shared<SavedConversation>(conv(conv_b, 42)));
-            sd.flush();
-            check(session_files(d7) == 2, "foreign: two saves on disk");
-        }
-        {
-            lines.clear();
-            SessionDir::Options o = opts(d7, other);
-            cap_log(o, lines);
-            SessionDir sd(o);
-            sd.open();
-            check(sd.files() == 0 && session_files(d7) == 0, "foreign: nothing is deleted - the folder starts empty");
-            check(foreign_files(d7).size() == 2, "foreign: both saves are in foreign/<identity>/");
-            bool saw_dir = false;
-            for (const auto& de : fs::directory_iterator(d7 / "foreign"))
-                saw_dir = de.path().filename().string() == key_name(id);   // (the identity the saves were written under)
-            check(saw_dir, "foreign: the folder is named by the file's identity");
-            check(logged("2 saved conversations kept aside (identity changed: model fingerprint changed)"),
-                  "foreign: one line says how many were kept and what changed");
-        }
-        {   // the identity is back (a rollback): the saves move back and restore as usual
-            lines.clear();
-            SessionDir::Options o = opts(d7, id);
-            cap_log(o, lines);
-            SessionDir sd(o);
-            sd.open();
-            check(sd.files() == 2 && session_files(d7) == 2 && foreign_files(d7).empty(),
-                  "foreign: a matching identity moves the saves back");
-            check(logged("moved back"), "foreign: the move back is said");
-            int64_t t = 0;
-            auto prompt = conv_a; prompt.push_back(1);   // (the next token: the live state continues it)
-            auto got = sd.fetch(prompt, {}, false, 0, t);
-            check(got && got->live.ids == conv_a && t == (int64_t) conv_a.size(), "foreign: the kept-aside save restores");
-        }
-        {   // a config-only change is kept aside too, and says so
-            lines.clear();
-            SessionDir::Options o = opts(d7, other2);
-            cap_log(o, lines);
-            SessionDir sd(o);
-            sd.open();
-            check(foreign_files(d7).size() == 2 && session_files(d7) == 0, "foreign: a config change keeps the saves aside");
-            check(logged("identity changed: config fingerprint changed"), "foreign: the line names the config change");
-            // and the identity is back: moved back again
-            SessionDir sd2(opts(d7, id));
-            sd2.open();
-            check(sd2.files() == 2 && foreign_files(d7).empty(), "foreign: the config identity coming back moves them back");
-        }
-        {   // the age cap: a kept-aside save older than foreign_max_age goes, oldest first, with a line
-            lines.clear();
-            SessionDir::Options o = opts(d7, other);
-            cap_log(o, lines);
-            SessionDir sd(o);
-            sd.open();   // keeps both aside again (foreign/<the file's identity>/)
-            const auto ff = foreign_files(d7);
-            check(ff.size() == 2, "foreign: kept aside for the age test");
-            // age one of them 20 days: it goes, the fresh one stays
-            fs::last_write_time(ff[0], fs::file_time_type::clock::now() - std::chrono::hours(24 * 20));
-            SessionDir::Options o2 = opts(d7, other3);   // (an identity the foreign folder does not match: the caps run)
-            cap_log(o2, lines);
-            SessionDir sd2(o2);
-            sd2.open();
-            check(foreign_files(d7).size() == 1, "foreign: the age cap removes the older kept-aside save");
-            check(logged("kept-aside saved conversation"), "foreign: the age removal is said");
-            // a newer foreign_max_age keeps what is there
-            lines.clear();
-            SessionDir::Options o3 = opts(d7, other3);
-            o3.foreign_max_age = std::chrono::hours(24 * 30);
-            cap_log(o3, lines);
-            SessionDir sd3(o3);
-            sd3.open();
-            check(foreign_files(d7).size() == 1, "foreign: a longer age cap keeps what it holds");
-        }
-        {   // the size cap: past foreign_max_bytes the oldest kept-aside saves go, with a line
-            const fs::path d8 = fs::temp_directory_path() / ("strata-sessiondir-foreign-cap-" + std::to_string(
-                std::chrono::steady_clock::now().time_since_epoch().count()));
-            fs::create_directories(d8);
-            lines.clear();
-            {
-                SessionDir::Options o = opts(d8, id);
-                cap_log(o, lines);
-                SessionDir sd(o);
-                sd.open();
-                sd.write(std::make_shared<SavedConversation>(conv(conv_a, 43)));
-                sd.flush();
-                sd.write(std::make_shared<SavedConversation>(conv(conv_b, 44)));
-                sd.flush();
-                check(session_files(d8) == 2, "foreign: two saves for the size test");
-            }
-            {   // keep both aside, then a cap between the two files' sizes: the older goes, the newer stays
-                SessionDir::Options o = opts(d8, other);
-                cap_log(o, lines);
-                SessionDir sd(o);
-                sd.open();
-                check(session_files(d8) == 0 && foreign_files(d8).size() == 2, "foreign: both kept aside for the size cap");
-                uint64_t cap = 0;
-                for (const auto& p : foreign_files(d8)) cap = std::max(cap, fs::file_size(p));
-                SessionDir::Options o3 = opts(d8, other3);
-                o3.foreign_max_bytes = cap;   // (the newer file fits under it, the two together do not)
-                cap_log(o3, lines);
-                SessionDir sd3(o3);
-                sd3.open();
-                check(foreign_files(d8).size() == 1, "foreign: the size cap removes the oldest kept-aside save");
-                check(logged("over the kept-aside cap"), "foreign: the size removal is said");
-            }
-            fs::remove_all(d8);
-        }
-        {   // a crash mid-move: a half-moved set still loads (the rename is atomic per file)
-            const fs::path d9 = fs::temp_directory_path() / ("strata-sessiondir-foreign-crash-" + std::to_string(
-                std::chrono::steady_clock::now().time_since_epoch().count()));
-            fs::create_directories(d9);
-            {
-                SessionDir sd(opts(d9, id));
-                sd.open();
-                sd.write(std::make_shared<SavedConversation>(conv(conv_a, 45)));
-                sd.write(std::make_shared<SavedConversation>(conv(conv_b, 46)));
-                sd.flush();
-                check(session_files(d9) == 2, "foreign: two saves for the crash test");
-            }
-            // the state a restore that stopped mid-move leaves (the rename is atomic per file): one file in the
-            // folder, one still in foreign/<identity>/
-            fs::create_directories(d9 / "foreign" / key_name(id));
-            for (const auto& de : fs::directory_iterator(d9)) {
-                if (!de.is_regular_file()) continue;
-                fs::rename(de.path(), d9 / "foreign" / key_name(id) / de.path().filename());
-                break;
-            }
-            check(session_files(d9) == 1 && foreign_files(d9).size() == 1, "foreign: the half-moved set is in place");
-            SessionDir sd(opts(d9, id));
-            sd.open();
-            check(sd.files() == 2 && session_files(d9) == 2 && foreign_files(d9).empty(),
-                  "foreign: the half-moved set loads - the rest moves back and both restore");
-            int64_t t = 0;
-            auto prompt = conv_b; prompt.push_back(1);
-            auto got = sd.fetch(prompt, {}, false, 0, t);
-            check(got && got->live.ids == conv_b && t == (int64_t) conv_b.size(),
-                  "foreign: the half-moved set's conversations restore");
-            fs::remove_all(d9);
-        }
-        {   // a file whose identity cannot be read (damaged) is deleted as before, not kept aside
-            const fs::path d10 = fs::temp_directory_path() / ("strata-sessiondir-foreign-damaged-" + std::to_string(
-                std::chrono::steady_clock::now().time_since_epoch().count()));
-            fs::create_directories(d10);
-            {
-                std::ofstream f(d10 / "deadbeefdeadbeef.session", std::ios::binary);
-                f.write("not a session file at all", 23);
-            }
-            SessionDir sd(opts(d10, id));
-            sd.open();
-            check(session_files(d10) == 0 && foreign_files(d10).empty(), "foreign: a damaged file is deleted, not kept aside");
-            fs::remove_all(d10);
-        }
-        fs::remove_all(d7);
+        SessionDir sd(opts(dir, {id.model ^ 1, id.config}));
+        sd.open();
+        check(sd.files() == 0 && session_files(dir) == 0, "foreign files are deleted");
     }
     // saves of a retired identity (Metal: before the position fix): kept on disk, never offered, never evicted, said
     // once; a new save beside them works and a truly foreign file still goes
@@ -494,8 +305,7 @@ int main() {
         fs::create_directories(dr);
         auto names = [&] {
             std::set<std::string> n;
-            for (const auto& e : fs::directory_iterator(dr))
-                if (e.is_regular_file()) n.insert(e.path().filename().string());   // (foreign/ is the kept-aside area)
+            for (const auto& e : fs::directory_iterator(dr)) n.insert(e.path().filename().string());
             return n;
         };
         const uint64_t yarn = 0x9e3779b97f4a7c15ull;
@@ -544,14 +354,7 @@ int main() {
             o.max_bytes = old_bytes;   // (the retired two alone would fill it)
             SessionDir sd(o);
             sd.open();
-            check(sd.files() == 0 && names() == old, "retired: kept, not indexed, not moved; the foreign file leaves the folder");
-            // foreign-saves-keep: the file of another identity is kept aside, the retired ones are not (they stay put)
-            bool aside = false, retired_aside = false;
-            for (const auto& e : fs::recursive_directory_iterator(dr / "foreign")) {
-                aside = aside || e.path().filename() == foreign;
-                retired_aside = retired_aside || old.count(e.path().filename().string()) > 0;
-            }
-            check(aside && !retired_aside, "retired: the foreign file is kept aside in foreign/, no retired save goes there");
+            check(sd.files() == 0 && names() == old, "retired: kept, not indexed; the foreign file is deleted");
             check(lines() == 1, "retired: one line for the lot");
             check(!sd.fetch(same, {}, false, 0, t), "retired: not offered");
             sd.write(std::make_shared<SavedConversation>(conv(old_ids, 43)));   // the same conversation, read again

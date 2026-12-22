@@ -109,14 +109,6 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   Conversations saved by a Mac build without this fix hold the wrong positions: they are not continued (left on disk,
   not counted toward the folder's cap, one start line names them; the folder can be cleared by hand). CUDA, HIP and
   their saved conversations are unchanged.
-- **Saved conversations are no longer deleted just because the identity changed (Qwen engines).** A save is bound
-  to the model and settings it was written with; a start whose identity differs - a config or model change,
-  dropping `--mtp`, a rollback to an older build - used to delete every such save (on a Mac with 37 conversations
-  / 61 GB, all of them at one start). Each is now moved to `foreign/<identity>/` under the session folder (a
-  rename, no copy), with one line saying how many were kept aside and what changed, and a later start with that
-  identity again (the rollback back, `--mtp` re-added) moves them back and restores from them as usual. The
-  kept-aside area is capped by age (14 days by default) and size (the session folder's own cap by default),
-  oldest first. The folder's own age and LRU rules are unchanged.
 - **A picture question no longer waits for a running text answer.** With a long reply streaming, a picture sent
   after it waited for the reply to end before its picture was even read - its first token came seconds after the
   answer had finished, and the engine saw the request only then. The picture's encode now takes its own place in
