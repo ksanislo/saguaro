@@ -773,6 +773,8 @@ def openai_to_messages(req: dict, deepseek: bool = False,
             out["reasoning_content"] = m["reasoning_content"]
         if (inkling or glimmer) and role == "tool" and m.get("tool_call_id"):   # (the template names a result by it)
             out["tool_call_id"] = m["tool_call_id"]
+        if (inkling or glimmer) and role == "tool" and m.get("name"):   # a tool message's own name: the header it is written with
+            out["name"] = m["name"]
         if mistral5 and role == "tool":                      # (its template matches a result to the call by its id:
             tid = m.get("tool_call_id") or m.get("call_id")  #  tool_call_id, or call_id as Anthropic's name it)
             if tid:
