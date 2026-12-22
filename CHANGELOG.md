@@ -209,6 +209,8 @@ on every host, not release candidates.
 - Saved conversations are a cache again: a save another model, config or build wrote is removed at the next start
   (beta.15 kept such saves aside in `foreign/`); a Mac save from before the position fix is removed the same way.
 - Mac: `--drafting off` on a re-setup drops `--mtp` again (beta.15 kept it with `--mtp-max-t 1` to protect the saves).
+- A conversation grown past ~512K tokens could be refused mid-read ("the K/V staging and the backed context hold 524288 cells"):
+  the host K/V copy now grows in bounded steps until it covers the whole read (wrong since beta.15, CUDA and AMD).
 
 **Fixed since beta.14**
 - NemoChonk Nano and Glimmer run on the new model host (one host for every model family as they move over); NemoChonk keeps every expert in VRAM on 4 x T4 at 1M context, uses the model's own chat template, and its expert-parallel pairs stay correct when long conversations take memory back.
