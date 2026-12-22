@@ -31,7 +31,7 @@ from serve.server import ByteTokenizer, Service
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = ROOT / "tools" / "mistral5" / "chat_template.jinja"
-PUBLIC_SHA256 = "2ad40121a3faf537e7c3e74cce0317d1695849261b2669f344a0ca12941303a0"
+PUBLIC_SHA256 = "4cd6d842cba2a13e460a2049cc8ced4a0dfcae4daf37648e20240170dc368986"   # (the published GGUF's key; the README says so)
 MARKS = ["<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
          "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]", "[ARGS]", "[THINK]", "[/THINK]", "[MODEL_SETTINGS]",
          "[/MODEL_SETTINGS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"]
@@ -193,15 +193,46 @@ PARITY = {
                       {"role": "assistant", "content": "", "tool_calls": [
                           {"id": "c1", "function": {"name": "get_weather",
                                                     "arguments": {"city": "café ✓"}}}]}], TOOLS, {}),
-    "response_format json_object": ([{"role": "user", "content": "Hi"}], None,
-                                    {"response_format": {"type": "json_object"}}),
-    "response_format json_schema": ([{"role": "user", "content": "Hi"}], None,
-                                    {"response_format": {"type": "json_schema",
-                                                         "json_schema": {"schema": {"type": "object"}}}}),
-    "response_format bad type": ([{"role": "user", "content": "Hi"}], None,
-                                 {"response_format": {"type": "xml"}}),
-    "response_format schemaless": ([{"role": "user", "content": "Hi"}], None,
-                                   {"response_format": {"type": "json_schema"}}),
+    # (the published template takes the schema itself - the client's response_format reaches it as json_schema
+    #  through the server's conversion, tested end to end in Serving.test_response_format)
+    "json schema": ([{"role": "user", "content": "Hi"}], None,
+                    {"json_schema": {"type": "object", "properties": {"a": {"type": "integer"}}}}),
+    "json schema none": ([{"role": "user", "content": "Hi"}], None, {"json_schema": None}),
+    "effort empty": ([{"role": "user", "content": "Hi"}], None, {"reasoning_effort": ""}),
+    "empty tools list": ([{"role": "user", "content": "Hi"}], [], {}),
+    # (the template's own state: consecutive same-role messages share one [INST] pair, their texts joined with
+    #  the blank line the content macro's state carries)
+    "consecutive users": ([{"role": "user", "content": "one"}, {"role": "user", "content": "two"}], None, {}),
+    "consecutive users then assistant": ([{"role": "user", "content": "one"},
+                                          {"role": "user", "content": "two"},
+                                          {"role": "assistant", "content": "x"}], None, {}),
+    # (the template's prefix: a prefill continuation's turn ends without the EOS)
+    "prefix": ([{"role": "user", "content": "x"},
+                {"role": "assistant", "content": "partial", "prefix": True}], None, {}),
+    # (a tool run's results: the matched ones in call order, the unmatched and the idless after - the template
+    #  refuses nothing here, unlike the old blob)
+    "tool round image": ([{"role": "user", "content": "x"},
+                          {"role": "assistant", "content": None, "tool_calls": [
+                              {"id": "c1", "function": {"name": "a", "arguments": {}}}]},
+                          {"role": "tool", "tool_call_id": "c1",
+                           "content": [{"type": "text", "text": "see"}, {"type": "image", "image": "x"}]}],
+                         TOOLS, {}),
+    "two tool runs": ([{"role": "user", "content": "x"},
+                       {"role": "assistant", "content": None, "tool_calls": [
+                           {"id": "c1", "function": {"name": "a", "arguments": {}}}]},
+                       {"role": "tool", "tool_call_id": "c1", "content": "r"},
+                       {"role": "assistant", "content": None, "tool_calls": [
+                           {"id": "c2", "function": {"name": "b", "arguments": {}}}]},
+                       {"role": "tool", "tool_call_id": "c2", "content": "r2"}], TOOLS, {}),
+    # (the template's own refusals, in its own words)
+    "assistant image refused": ([{"role": "assistant",
+                                  "content": [{"type": "image_url", "image_url": {"url": "x"}}]}], None, {}),
+    "user thinking refused": ([{"role": "user", "content": [{"type": "thinking", "thinking": "x"}]}], None, {}),
+    "tool thinking refused": ([{"role": "user", "content": "x"},
+                               {"role": "assistant", "content": None, "tool_calls": [
+                                   {"id": "c1", "function": {"name": "a", "arguments": {}}}]},
+                               {"role": "tool", "tool_call_id": "c1",
+                                "content": [{"type": "thinking", "thinking": "x"}]}], TOOLS, {}),
 }
 
 
@@ -259,6 +290,24 @@ class Template(unittest.TestCase):
     def test_port_refusal_is_its_own(self):
         with self.assertRaises(M.Mistral5TemplateError):
             M.render([{"role": "user", "content": "Hi"}], reasoning_effort="ultra")
+
+    def test_tool_without_function(self):
+        # (review nit N2: the template reads tool.function - a tool without one is the caller's error, and the
+        #  two sides fail differently: the jinja through an UndefinedError when it tojsons the undefined name,
+        #  the port through its own clear error.  The template's own refusals match word for word
+        #  (test_port_parity); this caller-error path is the port's to word, and it says what is missing.)
+        with self.assertRaises(M.Mistral5TemplateError) as ctx:
+            M.render([{"role": "user", "content": "Hi"}], tools=[{"type": "function"}])
+        self.assertIn("function", str(ctx.exception))
+        t = public()
+        try:
+            t.template.render(messages=[{"role": "user", "content": "Hi"}], tools=[{"type": "function"}],
+                              add_generation_prompt=True, bos_token="<s>", eos_token="</s>")
+            self.fail("the jinja must fail on a tool without its function")
+        except M.Mistral5TemplateError:
+            self.fail("the jinja fails through its own UndefinedError, not the port's error")
+        except Exception:   # noqa: BLE001 - the point is that it fails; the class is jinja's, not the template's
+            pass
 
 
 # ---------------------------------------------------------------- the answer: however the stream is cut
