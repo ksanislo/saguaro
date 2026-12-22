@@ -381,10 +381,112 @@ void index_picks(const float* score, long long stride, int n0, int T, int topk, 
     ck("index_picks");
 }
 
+namespace {
+// The fused decode attention (flash-decoding over the int8 store; QFN's decode attention reads its K/V once a
+// step - invented here for the one K/V head the 16 query heads share): block (row, group of kHg heads, split), a
+// warp a picked position at a time, each lane 8 of the 256 channels: K dequantized in registers, the kHg dots
+// reduced over the warp, an online softmax per head, V accumulated in registers; the warps merged in shared
+// memory into mqa.hpp's (m, l, o) partial, which mqa_merge combines over the splits.  f32 throughout.
+constexpr int kHg = 4, kMqWarps = 8, kMqDim = 256;
+__global__ void __launch_bounds__(32 * kMqWarps) mqa_flash_kernel(const float* q, const std::int8_t* code,
+                                                                  long long cs, const float* scale, long long ss,
+                                                                  const int* picks, int pstride, const int* np,
+                                                                  int heads, float scl, int splits, double* partials) {
+    __shared__ float qs[kHg][kMqDim];
+    __shared__ float wm[kMqWarps][kHg], wl[kMqWarps][kHg];
+    __shared__ float wo[kMqWarps][kHg][kMqDim];
+    const int row = blockIdx.x, hg = blockIdx.y, sp = blockIdx.z;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int t = threadIdx.x; t < kHg * kMqDim; t += blockDim.x)
+        qs[t / kMqDim][t % kMqDim] = q[((size_t) row * heads + hg * kHg + t / kMqDim) * kMqDim + t % kMqDim];
+    __syncthreads();
+    const int n = np[row];
+    const int lo = (int) ((long long) n * sp / splits), hi = (int) ((long long) n * (sp + 1) / splits);
+    const int d0 = lane * 8, nbk = kMqDim / dsa::kKvBlock;
+    float m[kHg], l[kHg], o[kHg][8];
+#pragma unroll
+    for (int h = 0; h < kHg; ++h) {
+        m[h] = -INFINITY, l[h] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) o[h][j] = 0.0f;
+    }
+    for (int i = lo + warp; i < hi; i += kMqWarps) {
+        const int pos = picks[(size_t) row * pstride + i];
+        const std::int8_t* kc = code + (size_t) pos * cs;
+        const float* sc = scale + (size_t) pos * ss;
+        const int2 kv = *reinterpret_cast<const int2*>(kc + d0);
+        const int2 vv = *reinterpret_cast<const int2*>(kc + kMqDim + d0);
+        const float ks = sc[d0 / dsa::kKvBlock], vs = sc[nbk + d0 / dsa::kKvBlock];
+        float kf[8], vf[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            kf[j] = (float) (signed char) (kv.x >> (8 * j)) * ks, kf[4 + j] = (float) (signed char) (kv.y >> (8 * j)) * ks;
+            vf[j] = (float) (signed char) (vv.x >> (8 * j)) * vs, vf[4 + j] = (float) (signed char) (vv.y >> (8 * j)) * vs;
+        }
+#pragma unroll
+        for (int h = 0; h < kHg; ++h) {
+            float d = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) d += qs[h][d0 + j] * kf[j];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);
+            const float sv = d * scl, mn = fmaxf(m[h], sv);
+            const float corr = __expf(m[h] - mn), p = __expf(sv - mn);
+            l[h] = l[h] * corr + p;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o[h][j] = o[h][j] * corr + p * vf[j];
+            m[h] = mn;
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < kHg; ++h) {
+        if (lane == 0) wm[warp][h] = m[h], wl[warp][h] = l[h];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) wo[warp][h][d0 + j] = o[h][j];
+    }
+    __syncthreads();
+    const size_t w = (size_t) (2 + kMqDim);
+    for (int t = threadIdx.x; t < kHg * kMqDim; t += blockDim.x) {
+        const int h = t / kMqDim, d = t % kMqDim;
+        float M = -INFINITY;
+        for (int k = 0; k < kMqWarps; ++k) M = fmaxf(M, wm[k][h]);
+        float L = 0.0f, O = 0.0f;
+        if (M != -INFINITY)
+            for (int k = 0; k < kMqWarps; ++k) {
+                const float f = wm[k][h] == -INFINITY ? 0.0f : __expf(wm[k][h] - M);
+                L += wl[k][h] * f, O += wo[k][h][d] * f;
+            }
+        double* part = partials + (((size_t) row * heads + hg * kHg + h) * splits + sp) * w;
+        if (d == 0) part[0] = M == -INFINITY ? -HUGE_VAL : (double) M, part[1] = (double) L;
+        part[2 + d] = (double) O;
+    }
+}
+bool mqa_flash_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("NEMOCHONK_MQA_FLASH");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+}  // namespace
+
 void mqa_i8(const float* q, const std::int8_t* code, long long cs, const float* scale, long long ss,
             const int* picks, int n0, int T, const mqa::Config& c, int splits, float* out) {
     if (T <= 0) return;
     if (splits < 1) splits = 1;
+    if (mqa_flash_on() && c.dim == kMqDim && c.heads % kHg == 0 && cs % 8 == 0 && T <= 64) {
+        const int np_max = std::min(n0 + T, c.topk);
+        const int sp = std::max(1, std::min(32, (np_max + 127) / 128));   // ~128 picks a block
+        int* dnp = static_cast<int*>(scratch(0).need((size_t) T * sizeof(int)));
+        np_kernel<<<blocks_for(T, 128), 128>>>(dnp, n0, T, c.topk);
+        double* partials = static_cast<double*>(
+            scratch(1).need((size_t) T * c.heads * sp * (2 + c.dim) * sizeof(double)));
+        mqa_flash_kernel<<<dim3((unsigned) T, (unsigned) (c.heads / kHg), (unsigned) sp), 32 * kMqWarps>>>(
+            q, code, cs, scale, ss, picks, c.topk, dnp, c.heads, c.scale, sp, partials);
+        mqa::mqa_merge_device(partials, T, sp, c.heads, c.dim, out, nullptr);
+        ck("mqa_i8 flash");
+        return;
+    }
     const int tile = std::min(T, 64);
     const int np_max = std::min(n0 + T, c.topk);
     int* dnp = static_cast<int*>(scratch(0).need((size_t) T * sizeof(int)));

@@ -1023,6 +1023,91 @@ __global__ void __launch_bounds__(32 * kGvWarps) gemv_kernel(const GemvArgs a) {
     }
 }
 
+// The experts' decode GEMV, MXFP4 (QFN's MMVQ: several rows a warp for the loads in flight, aligned word loads):
+// a warp RPW consecutive rows of one pick, 4 lanes a 32-block; each lane reads its 4 quant bytes and the block's
+// e8m0 byte as aligned 32-bit words (funnel-shifted out of the 17-byte block), so the row's bytes come in as
+// whole words instead of byte loads.  Same products and order as gemv_kernel: bit-identical output.
+// Modes 1 / 2 only, one activation row an item; w_row and the bases 4-byte aligned (the launcher checks).
+template <int EPI, int RPW>
+__global__ void __launch_bounds__(32 * kGvWarps) gemv_mx_rows_kernel(const GemvArgs a) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int o0 = ((int) blockIdx.x * kGvWarps + warp) * RPW;
+    if (o0 >= a.out) return;
+    const int i = (int) blockIdx.y, e = a.ids[i];
+    const uint8_t* wb = a.tab ? a.tab[e] : a.w + (size_t) e * a.w_e;
+    if (!wb) return;
+    const int nrow = min(RPW, a.out - o0);
+    const int ar = a.mode == 1 ? i / a.k : i;
+    const int nb = a.in / 32, sub = lane & 3;
+    const int8_t* cbase = a.codes + (size_t) ar * a.in;
+    const float* sbase = a.scales + (size_t) ar * nb;
+    float acc[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) acc[r] = 0.0f;
+    for (int b = lane >> 2; b < nb; b += 8) {
+        const float as = sbase[b];
+        const int c0 = *reinterpret_cast<const int*>(cbase + (size_t) b * 32 + 4 * sub);
+        const int c1 = *reinterpret_cast<const int*>(cbase + (size_t) b * 32 + 16 + 4 * sub);
+        const size_t off = (size_t) b * 17, qo = off + 1 + 4 * sub;
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if (r >= nrow) break;
+            const uint8_t* row = wb + (size_t) (o0 + r) * a.w_row;
+            uint32_t q4;
+            if ((qo & ~(size_t) 3) + 8 > a.w_row && o0 + r == a.out - 1) {   // the matrix's last bytes: no over-read
+                const uint8_t* qp = row + qo;
+                q4 = (uint32_t) qp[0] | ((uint32_t) qp[1] << 8) | ((uint32_t) qp[2] << 16) | ((uint32_t) qp[3] << 24);
+            } else {
+                const uint32_t* wp = reinterpret_cast<const uint32_t*>(row + (qo & ~(size_t) 3));
+                q4 = __funnelshift_r(__ldg(wp), __ldg(wp + 1), (unsigned) (qo & 3) * 8);
+            }
+            const uint32_t sw = __ldg(reinterpret_cast<const uint32_t*>(row + (off & ~(size_t) 3)));
+            const float ws = e8m0_half_d((uint8_t) (sw >> ((off & 3) * 8)));
+            const int2 v = fp4_lut(q4);
+            acc[r] += (float) nc_dp4a(v.y, c1, nc_dp4a(v.x, c0, 0)) * (ws * as);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        acc[r] = v;
+    }
+    if (lane != 0) return;
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        if (r >= nrow) break;
+        const int o = o0 + r;
+        float v = acc[r];
+        if (EPI == 1) v = relu2_d(v, a.clamp);
+        if (EPI == 2) v = a.add[(size_t) i * a.out + o] + v;
+        a.y[(size_t) i * a.out + o] = v;
+    }
+}
+
+template <int RPW>
+void launch_mx_rows(int epi, const GemvArgs& a, unsigned items, cudaStream_t s) {
+    const dim3 g((unsigned) ((a.out + kGvWarps * RPW - 1) / (kGvWarps * RPW)), items);
+    if (epi == 0) gemv_mx_rows_kernel<0, RPW><<<g, 32 * kGvWarps, 0, s>>>(a);
+    else if (epi == 1) gemv_mx_rows_kernel<1, RPW><<<g, 32 * kGvWarps, 0, s>>>(a);
+    else gemv_mx_rows_kernel<2, RPW><<<g, 32 * kGvWarps, 0, s>>>(a);
+}
+int g_gv_stage = -1;   // NEMOCHONK_GV_STAGE (0: the per-row kernel; the bench sets it)
+template <uint32_t WT>
+bool launch_stage(int epi, const GemvArgs& a, unsigned items, cudaStream_t s) {
+    if (g_gv_stage < 0) {
+        const char* e = std::getenv("NEMOCHONK_GV_STAGE");
+        g_gv_stage = e ? std::atoi(e) : 1;
+    }
+    if (WT != kTypeMXFP4 || !g_gv_stage || a.mode == 0 || a.w_row % 4 || a.w_e % 4 ||
+        (!a.tab && ((uintptr_t) a.w % 4)))
+        return false;
+    if (a.in <= 1024) launch_mx_rows<4>(epi, a, items, s);   // the up's short rows: 4 a warp
+    else launch_mx_rows<2>(epi, a, items, s);                // the down's 2176-byte rows
+    return true;
+}
+
 template <uint32_t WT, int R>
 void launch_gemv_r(int epi, const GemvArgs& a, dim3 g, cudaStream_t s) {
     if (epi == 0) gemv_kernel<WT, 0, R><<<g, 32 * kGvWarps, 0, s>>>(a);
@@ -1031,6 +1116,7 @@ void launch_gemv_r(int epi, const GemvArgs& a, dim3 g, cudaStream_t s) {
 }
 template <uint32_t WT>
 void launch_gemv(int epi, const GemvArgs& a, unsigned items, cudaStream_t s) {
+    if (launch_stage<WT>(epi, a, items, s)) return;
     const dim3 g((unsigned) ((a.out + kGvWarps - 1) / kGvWarps), items);
     if (a.mode != 0 || a.T <= 1) launch_gemv_r<WT, 1>(epi, a, g, s);
     else if (a.T <= 2) launch_gemv_r<WT, 2>(epi, a, g, s);
