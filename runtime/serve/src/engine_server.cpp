@@ -248,9 +248,11 @@ void EngineServer::done(int slot, int64_t produced, const char* finish, double m
     m.ms = ms;
     m.drafts_accepted = accepted;
     m.drafts_offered = offered;
+    {
+        std::lock_guard lk(smu_);   // free before the bdone: a bgen naming this handle after it is honoured
+        live_.erase(slot);
+    }
     io_.write(wire::encode_bdone(m));
-    std::lock_guard lk(smu_);
-    live_.erase(slot);
 }
 
 void EngineServer::failed(int slot, const std::string& msg) { io_.write(wire::encode_bre(wire::Bre{slot, msg})); }
