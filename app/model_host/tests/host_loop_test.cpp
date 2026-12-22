@@ -417,6 +417,24 @@ void cases(bool device) {
         CHECK(r.ev.s[0].error.empty() && r.ev.s[0].finish == "length");
         CHECK(r.ev.s[0].toks == toy::toy_greedy(edge, (int) r.ev.s[0].toks.size()));
     }
+    {   // F9: the identity names the pack by content - the same name with other bytes is another identity
+        const std::filesystem::path f = std::filesystem::temp_directory_path() /
+                                        ("host_loop_test-pack-" + std::to_string(::getpid()) + ".gguf");
+        const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+        auto put = [&](char c) {
+            std::ofstream o(f, std::ios::binary | std::ios::trunc);
+            std::string body(3u << 20, 'x');
+            body[(3u << 20) - 7] = c;   // in the last MiB
+            o << body;
+        };
+        put('a');
+        const std::string a = conv::spec_identity(spec, f.string());
+        put('b');
+        const std::string b = conv::spec_identity(spec, f.string());
+        CHECK(a != b);
+        CHECK(a == conv::spec_identity(spec, (put('a'), f.string())));
+        std::filesystem::remove(f);
+    }
     {   // sampled, seeded: repeats; stop ends the reply; a bad prompt fails alone
         Rig a(device, 2, 3), b(device, 2, 3);
         a.submit(0, p1, 25, -1, 0.8, 1234);

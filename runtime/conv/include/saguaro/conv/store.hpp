@@ -143,7 +143,8 @@ private:
     StoreStats stats_;
 };
 
-// The identity a session file carries: the family, the pack's name, every part's name and shape.
+// The identity a session file carries: the family, the pack's name and content sample (each file's size, first
+// and last MiB - QFN's session fingerprint), every part's name and shape.
 std::string spec_identity(const model::ModelSpec& spec, const std::string& pack);
 
 }  // namespace saguaro::conv

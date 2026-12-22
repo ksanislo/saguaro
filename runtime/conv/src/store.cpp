@@ -49,8 +49,42 @@ bool get_u64(std::ifstream& in, uint64_t& v) { return (bool) in.read(reinterpret
 
 }  // namespace
 
+// A file's content sample (QFN's session_model_fingerprint, engines/qfn/src/core/conversation_file.cpp:1146):
+// its size, its first and its last MiB - a pack re-quantized or downloaded again under the same name differs.
+static std::string file_sample(const fs::path& f) {
+    std::error_code ec;
+    const uint64_t size = fs::file_size(f, ec);
+    if (ec) return "absent";
+    std::ifstream in(f, std::ios::binary);
+    std::vector<char> buf(1u << 20);
+    const uint64_t head = std::min<uint64_t>(size, buf.size());
+    uint64_t h = fnv(&size, 8);
+    if (!in.read(buf.data(), (std::streamsize) head)) return "unreadable";
+    h = fnv(buf.data(), (size_t) head, h);
+    if (size > buf.size()) {
+        const uint64_t tail = std::min<uint64_t>(size - head, buf.size());
+        in.seekg((std::streamoff) (size - tail));
+        if (!in.read(buf.data(), (std::streamsize) tail)) return "unreadable";
+        h = fnv(buf.data(), (size_t) tail, h);
+    }
+    char out[40];
+    std::snprintf(out, sizeof out, "%llu:%016llx", (unsigned long long) size, (unsigned long long) h);
+    return out;
+}
+
 std::string spec_identity(const model::ModelSpec& spec, const std::string& pack) {
     std::string s = spec.info.family + "|" + fs::path(pack).filename().string() + "|" + spec.info.name;
+    // the pack by content: the file, or a folder's files (name order)
+    std::error_code ec;
+    if (fs::is_directory(pack, ec)) {
+        std::vector<fs::path> files;
+        for (const auto& e : fs::directory_iterator(pack, ec))
+            if (e.is_regular_file(ec)) files.push_back(e.path());
+        std::sort(files.begin(), files.end());
+        for (const fs::path& f : files) s += "|" + f.filename().string() + "=" + file_sample(f);
+    } else {
+        s += "|=" + file_sample(pack);
+    }
     for (const model::StatePart& p : spec.state)
         s += "|" + p.name + ":" + std::to_string(p.bytes_per_cell) + ":" + std::to_string(p.fixed_bytes) + ":" +
              std::to_string((int) p.tiers);
