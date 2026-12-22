@@ -341,6 +341,77 @@ int main() {
             std::printf("F. first cells refused: \"%s\", then grown to %lld cells\n", w2.c_str(), (long long) t.vram_cells());
         }
 
+        // ---- G. (review F3) a refusal that passes: the window grows again after kRegrowSpills slides, and a
+        //      park / restore forgets the refusal - a transient refusal does not shrink a conversation for life
+        {
+            const int64_t blocks = 2, rb = 8, cap_cells = 64;
+            std::vector<sg::GlmTierPart> parts(2);
+            for (int i = 0; i < 2; ++i) {
+                parts[(size_t) i].dev = 1 + i;
+                parts[(size_t) i].bytes_per_cell = (uint64_t) (blocks * rb);
+                parts[(size_t) i].blocks = blocks;
+            }
+            bool refuse = true;
+            const size_t limit = (size_t) cap_cells * (size_t) (blocks * rb);
+            sg::GlmTierMem mem = fake_mem();
+            mem.dev_alloc = [&refuse, limit](size_t b, int dev) -> void* {
+                if (refuse && dev == 2 && b > limit) return nullptr;
+                void* p = nullptr;
+                return fk::malloc_device(&p, b, dev) == fk::kSuccess ? p : nullptr;
+            };
+            sg::GlmTierConfig c;
+            c.max_context = 4096;
+            c.start_cells = 16;
+            c.window_cells = 512;
+            c.chunk_cells = 32;
+            sg::GlmKvTier t(parts, c, mem);
+            auto at = [&](size_t part, int64_t b, int64_t pos) -> uint8_t* {
+                const sm::PartView& v = t.parts()[part];
+                if (pos < v.split) return (uint8_t*) v.host.base + (size_t) (b * v.host.cells + pos) * rb;
+                return (uint8_t*) v.vram.base + (size_t) (b * v.vram.cells + pos - v.split) * rb;
+            };
+            int64_t written = 0;
+            std::string why;
+            auto write_to = [&](int64_t upto) {
+                while (written < upto && why.empty()) {
+                    const int64_t n = std::min<int64_t>(29, upto - written);
+                    why = t.reserve(written + n);
+                    if (!why.empty()) break;
+                    for (size_t part = 0; part < 2; ++part)
+                        for (int64_t p = written; p < written + n; ++p)
+                            for (int64_t b = 0; b < blocks; ++b) at(part, b, p)[0] = (uint8_t) (p * 7 + b + 13 * part);
+                    written += n;
+                }
+            };
+            write_to(200);
+            const int64_t capped = t.window_limit();
+            refuse = false;
+            write_to(2048);
+            int64_t bad = 0;
+            for (size_t part = 0; part < 2; ++part)
+                for (int64_t p = 0; p < written; ++p)
+                    for (int64_t b = 0; b < blocks; ++b) bad += at(part, b, p)[0] != (uint8_t) (p * 7 + b + 13 * part);
+            CHECK(capped == cap_cells, "the refusal caps the window at %lld: %lld", (long long) cap_cells, (long long) capped);
+            CHECK(why.empty() && t.window_limit() == 512 && t.vram_cells() == 512,
+                  "the card has room again: the window grows to its most after the slides (%lld cells, %s)",
+                  (long long) t.vram_cells(), why.c_str());
+            CHECK(bad == 0, "every position reads back through the regrowth (%lld bad)", (long long) bad);
+
+            refuse = true;
+            sg::GlmKvTier t2(parts, c, mem);
+            CHECK(t2.reserve(100).empty() && t2.window_limit() == cap_cells, "a second conversation capped at %lld",
+                  (long long) cap_cells);
+            refuse = false;
+            t2.park();
+            t2.restore();
+            const int64_t vc0 = t2.vram_cells();
+            CHECK(t2.window_limit() == 512 && t2.reserve(t2.addressable() + 1).empty() && t2.vram_cells() > vc0,
+                  "park / restore forgets the refusal: the window grows at once (%lld -> %lld)", (long long) vc0,
+                  (long long) t2.vram_cells());
+            std::printf("G. a refusal that passes: capped %lld, regrown to %lld; after a park / restore %lld\n",
+                        (long long) capped, (long long) t.vram_cells(), (long long) t2.vram_cells());
+        }
+
         // ---- C / D. the model across the window edge, park / restore
         {
             const Golden g(fixture("tiny-glimmer.full.gld"));

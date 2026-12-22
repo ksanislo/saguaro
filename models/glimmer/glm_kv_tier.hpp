@@ -16,8 +16,9 @@
 // The host region grows geometrically.  Growth happens in reserve(upto), called before a step, never
 // inside one (no allocation on the decode path between reserves; a step reads stable pointers).  A growth
 // holds the old and the new window at once (the fit does not budget that transient): every part's new
-// region is allocated before any moves, and a card that refuses one keeps the window it has and slides it
-// from then on - the conversation degrades to a smaller window, it never stops or ends half grown.
+// region is allocated before any moves, and a card that refuses one keeps the window it has and slides it -
+// the conversation degrades to a smaller window, it never stops or ends half grown; the growth is tried
+// again every kRegrowSpills slides and after a park, so a refusal that passes does not shrink it for life.
 //
 // PARK / RESTORE (ARCH 5.8): park() copies every VRAM region (the rings, the window cells in use, the
 // drafter's ring) to host memory and frees the VRAM; restore() allocates it again and copies back - the
@@ -157,6 +158,8 @@ public:
         if (first_global() && vram_cells() == 0) window_cap_ = INT64_MAX;
         while (first_global() && addressable() < upto) {
             const int64_t vc = vram_cells();
+            // a refused growth is retried every kRegrowSpills slides (the card may have room again)
+            if (window_cap_ < cfg_.window_cells && spills_ - cap_spills_ >= kRegrowSpills) window_cap_ = INT64_MAX;
             if (window_limit() <= 0) return "the VRAM window has no cells";
             if (vc < window_limit()) {
                 // the window grows: double (to the window's most; at the context's end exactly what it needs)
@@ -167,6 +170,7 @@ public:
                 // keeps the window it has and slides it instead - every part or none, never half grown
                 if (!grow_all(want)) {
                     window_cap_ = vc;
+                    cap_spills_ = spills_;
                     if (vc <= 0) return "the VRAM window's first cells were refused";
                 }
             } else {
@@ -200,6 +204,7 @@ public:
             }
             parked_.push_back(pk);
         }
+        window_cap_ = INT64_MAX;   // a refusal while it ran says nothing about the cards at its restore
     }
     // The VRAM again, the same bytes (the parts' pointers change: the caller takes parts() anew).
     void restore() {
@@ -336,6 +341,8 @@ private:
     std::vector<Parked> parked_;
     int64_t spills_ = 0;
     int64_t window_cap_ = INT64_MAX;   // the window a card refused to grow past (review S3)
+    int64_t cap_spills_ = 0;           // spills_ at that refusal
+    static constexpr int64_t kRegrowSpills = 8;
 };
 
 }  // namespace saguaro::model::glimmer
