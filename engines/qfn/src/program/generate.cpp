@@ -20164,6 +20164,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (why.empty() && yarn_rows) {   // SAGUARO_YARN_ELASTIC: a YaRN conversation's files under their own identity
                 so.id_yarn = so.id;
                 so.id_yarn.config ^= 0x9e3779b97f4a7c15ull;
+                if (so.id_yarn.retired != 0) so.id_yarn.retired ^= 0x9e3779b97f4a7c15ull;
             }
             // this runtime's bounds, as a parked image holds them: the draft K/V with the last stage (or the only one)
             const size_t n_st = stages.size();

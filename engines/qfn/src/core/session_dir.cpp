@@ -212,6 +212,7 @@ void SessionDir::open() {
     std::error_code ec;
     fs::create_directories(o_.dir, ec);
     std::vector<std::pair<fs::file_time_type, Entry>> found;
+    uint64_t retired_bytes = 0;
     // a temporary file an interrupted write left (conversation_file.cpp / session_log.cpp: ".<name>.<hex>.tmp") is from
     // an earlier run - this engine has written nothing yet: it counted toward the cap and was never cleaned
     const fs::file_time_type started = fs::file_time_type::clock::now();
@@ -241,6 +242,12 @@ void SessionDir::open() {
         Entry e;
         e.path = de.path().string();
         e.log = log;
+        if (session_file_retired(e.path, o_.id) || session_file_retired(e.path, o_.id_yarn)) {
+            retired_bytes += disk_bytes_of(e.path);
+            std::lock_guard<std::mutex> lk(mu_);
+            retired_.insert(de.path().filename().string());
+            continue;
+        }
         std::string err;
         auto peek = [&](const SessionFileIdentity& id) {
             return log ? session_log_peek(e.path, id, e.peek, err) : session_file_peek(e.path, id, e.peek, err);
@@ -268,6 +275,10 @@ void SessionDir::open() {
         f.second.seq = ++seq_;
         entries_.push_back(std::move(f.second));
     }
+    if (!retired_.empty())
+        say("left alone: " + std::to_string(retired_.size()) + " conversation file(s), " + std::to_string(retired_bytes >> 20) +
+            " MiB, saved by an earlier build with wrong token positions: not continued, not deleted, not counted "
+            "toward the cap; the folder is safe to clear by hand (its newer saves go too)");
     enforce_caps_locked();
     const Usage u = usage_locked();
     uint64_t total = 0;
@@ -1432,9 +1443,11 @@ SessionDir::Usage SessionDir::usage_locked() const {
     for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
         std::error_code fc;
         if (!de.is_regular_file(fc)) continue;
+        const std::string name = de.path().filename().string();
+        if (retired_.count(name)) continue;
         const uint64_t n = disk_bytes_of(de.path().string());
         u.total += n;
-        by_name[de.path().filename().string()] = n;
+        by_name[name] = n;
     }
     u.entry.reserve(entries_.size());
     for (const Entry& e : entries_) {

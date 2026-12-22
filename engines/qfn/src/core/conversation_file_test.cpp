@@ -622,6 +622,7 @@ int main() {
         c.switches = {{"SAGUARO_FAST_GDN", 0}};
         const uint64_t base = session_config_fingerprint(c);
         check(session_config_fingerprint(c) == base, "config fingerprint is deterministic");
+        check(base == 0xef0d1863379a8d36ull, "config fingerprint unchanged: a CUDA or HIP runtime's saved files still match");
         auto differs = [&](auto edit) { SessionConfig d = c; edit(d); return session_config_fingerprint(d) != base; };
         check(differs([](SessionConfig& d) { d.engine_version = "0.1.39"; }), "engine version enters the config");
         check(differs([](SessionConfig& d) { d.backend = "hip"; }), "backend enters the config");

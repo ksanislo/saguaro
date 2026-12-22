@@ -109,9 +109,17 @@ bool session_identity(SessionIdentityState& st, strata::core::SessionFileIdentit
             c.switches.push_back({"loop_core_end", (int64_t) lad.core_end});
         }
         st.config_fp = strata::core::session_config_fingerprint(c);
+#if defined(SAGUARO_GPU_METAL)
+        // saves from before the position fix hold K/V with wrong rotations: this build's have their own
+        // identity, the old one is retired (left on disk, never continued)
+        st.retired_fp = *st.config_fp;
+        c.switches.push_back({"metal_rope_epoch", 1});
+        st.config_fp = strata::core::session_config_fingerprint(c);
+#endif
     }
     id.model = *st.model_fp;
     id.config = *st.config_fp;
+    id.retired = st.retired_fp;
     return true;
 }
 

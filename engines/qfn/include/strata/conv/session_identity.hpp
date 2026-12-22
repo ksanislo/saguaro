@@ -166,6 +166,7 @@ struct SessionIdentityState {
     // K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert tier are not in it.
     std::optional<uint64_t> model_fp{};                 ///< the model fingerprint's cache (session_identity fills it once)
     std::optional<uint64_t> config_fp{};                ///< the config fingerprint's cache (session_identity fills it once)
+    uint64_t retired_fp = 0;                            ///< Metal: the config fingerprint of the saves before the position fix (0: none)
     CkptUsage ckpt_usage{};                             ///< the ckpt-usage counters (ckpt_use lines them, park_tick's ckpt_summary prints + resets them)
     Clock::time_point live_since{};                     ///< when `live` was last written (the chain/pin ages; epoch: unknown)
 };
