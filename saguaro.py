@@ -7898,11 +7898,13 @@ def card_hold_folder_step() -> None:
             CH.TMPFILES_CONF.write_text(CH.TMPFILES_LINE + "\n", encoding="utf-8")
             subprocess.run(["systemd-tmpfiles", "--create", str(CH.TMPFILES_CONF)], check=False)
             ok(f"card holds: {CH.RUN_DIR} made ({CH.TMPFILES_CONF})")
+            say(f"  note: {CH.FOLDER_MOVE_NOTE}")
             return
         except OSError as e:
             warn(f"card holds: {CH.TMPFILES_CONF} could not be written ({e})")
     warn("card holds (./saguaro.sh --hold-cards) live in /tmp/saguaro until root makes /run/saguaro once: "
          + "; ".join(lines))
+    say(f"  note: {CH.FOLDER_MOVE_NOTE}")
 
 
 def card_hold_refusal(cfg_path: Path) -> str | None:

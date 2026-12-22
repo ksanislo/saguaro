@@ -453,6 +453,16 @@ class SaguaroCli(Base):
         self.assertFalse(self.held())
         self.assertIn("no card hold", self.saguaro("--hold-status").stdout)
 
+    def test_the_setup_step_says_a_tmp_hold_stops_counting(self):
+        """Review R6: after the setup makes /run/saguaro a hold still in /tmp is not seen any more - the step says so."""
+        code = ("import sys; sys.path[:0] = [%r, %r]\nimport saguaro\n"
+                "saguaro.CH.folder_setup_lines = lambda: ['echo x']\nsaguaro.card_hold_folder_step()"
+                % (str(ROOT), str(ROOT / "tools")))
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(ROOT), timeout=120,
+                           env=dict(os.environ, **self.env))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("stops counting", r.stdout + r.stderr)
+
     def test_bad_flags(self):
         self.assertNotEqual(self.saguaro("--cards", "0").returncode, 0)          # without --hold-cards
         r = self.saguaro("--hold-cards", "x", "--until", "12:00", "--for", "1h")

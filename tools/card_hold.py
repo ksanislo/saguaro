@@ -94,6 +94,9 @@ def fallback_note(path) -> str | None:
              else ""))
 TMPFILES_CONF = Path("/etc/tmpfiles.d/saguaro.conf")
 TMPFILES_LINE = "d /run/saguaro 1777 root root -"
+# (review R6: readers look in one folder only - a hold taken before the step is no longer seen after it)
+FOLDER_MOVE_NOTE = ("once /run/saguaro exists, a hold still live in /tmp/saguaro/cards.hold.d stops counting: "
+                    "take it again (./saguaro.sh --hold-cards) after this step")
 
 
 def folder_setup_lines() -> list[str]:
