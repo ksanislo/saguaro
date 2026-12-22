@@ -71,6 +71,9 @@ public:
     virtual void done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted,
                       int64_t offered) = 0;                                                   // bdone
     virtual void failed(int slot, const std::string& msg) = 0;                                // bre
+    // The device is gone (a sticky error: every later call would fail too) - the session ends (fatal); the
+    // server starts a fresh engine (QFN's EngineFault: the engine ends after the failed step).
+    virtual void lost(const std::string& msg) = 0;                                           // fatal
 };
 
 struct LoopStats {
@@ -131,6 +134,8 @@ private:
     int effective_rank(const Pending& p, Clock::time_point now) const;
     bool emit(Row& r, int32_t tok);   // true when the reply ended at this token
     float* window_host(int rows, int width);
+    bool device_lost();   // after a failed model call: does the head's device still answer a copy?
+    void end_lost(const std::string& msg);
     double save_idle();   // one due turn save (the session dir): 0 when one was written, else the seconds to the
                           // next due one (< 0: none)
 

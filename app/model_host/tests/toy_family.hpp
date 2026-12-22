@@ -35,4 +35,13 @@ saguaro::model::ModelSpec describe(const saguaro::model::ModelConfig& cfg);
 std::unique_ptr<saguaro::model::Model> make(const saguaro::model::ModelConfig& cfg);
 void register_toy();
 
+// Failure injection (the tests'): decode call number `fail_at` (1-based; 0: never) fails; with `lose` it also
+// sets `lost` - a sticky device error the test's memory then reports on every copy.
+struct Faults {
+    int fail_at = 0;
+    bool lose = false;
+    bool lost = false;
+};
+Faults& faults();
+
 }  // namespace toy

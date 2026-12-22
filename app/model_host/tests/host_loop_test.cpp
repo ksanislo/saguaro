@@ -59,6 +59,8 @@ struct Rec : sched::Events {
         s[slot].offered = o;
     }
     void failed(int slot, const std::string& m) override { s[slot].error = m; }
+    std::string lost_msg;
+    void lost(const std::string& m) override { lost_msg = m; }
 };
 
 // The seat's memory with switches: `short_` refuses every allocation (a transient shortage), `bad_copies` fails
@@ -72,6 +74,7 @@ struct Gate final : mem::PartMemory {
     void release(void* p, int dev) override { m->release(p, dev); }
     bool copy(void* d, int dd, const void* s, int sd, size_t n) override {
         if (bad_copies > 0) return --bad_copies, false;
+        if (toy::faults().lost) return false;   // (a sticky device error: nothing answers)
         return m->copy(d, dd, s, sd, n);
     }
     bool device_backed() const override { return m->device_backed(); }
@@ -434,6 +437,26 @@ void cases(bool device) {
         CHECK(a != b);
         CHECK(a == conv::spec_identity(spec, (put('a'), f.string())));
         std::filesystem::remove(f);
+    }
+    {   // F12: a failed step whose device still answers ends its rows only (D-054); one whose device does not
+        // (a sticky error) ends the session (lost -> fatal), every request with it
+        for (int sticky = 0; sticky < 2; ++sticky) {
+            toy::faults() = toy::Faults{3, sticky == 1, false};
+            Rig r(device, 2, 0);
+            r.submit(0, p1, 20);
+            r.submit(1, p2, 20);
+            r.submit(2, prompt_of(30, 5), 5);
+            r.run();
+            toy::faults() = toy::Faults{};
+            CHECK(r.ev.s[0].finish == "error" && r.ev.s[1].finish == "error");
+            if (sticky) {
+                CHECK(!r.ev.lost_msg.empty());
+                CHECK(r.ev.s[2].finish == "error");
+            } else {
+                CHECK(r.ev.lost_msg.empty());
+                CHECK(r.ev.s[2].finish == "length" && r.ev.s[2].toks == toy::toy_greedy(prompt_of(30, 5), 5));
+            }
+        }
     }
     {   // sampled, seeded: repeats; stop ends the reply; a bad prompt fails alone
         Rig a(device, 2, 3), b(device, 2, 3);

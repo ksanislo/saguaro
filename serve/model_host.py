@@ -267,7 +267,7 @@ class ModelHostEngine:
         restarts it), else the request's ValueError."""
         if "does not fit the context" in msg or "positions, the context is" in msg:
             return self.Overflow(f"maximum context length is {self.max_context} tokens; {msg}")
-        if msg.startswith(("prefill:", "decode:")):
+        if msg.startswith(("prefill:", "decode:", "the device failed:")):
             return self.Died(f"the model host failed a step: {msg}")
         return ValueError(f"the model host refused the request: {msg}")
 

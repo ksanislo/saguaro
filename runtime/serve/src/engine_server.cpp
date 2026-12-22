@@ -204,7 +204,7 @@ std::string EngineServer::serve(sched::HostLoop& loop) {
     // the reader ends at EOF or quit; an EOF it is still waiting on comes when the server closes the pipe
     if (ended_) rd.join();
     else rd.detach();
-    return why_;
+    return lost_ ? std::string("the device failed") : why_;
 }
 
 // ---- the events (the sched thread)
@@ -256,5 +256,10 @@ void EngineServer::done(int slot, int64_t produced, const char* finish, double m
 }
 
 void EngineServer::failed(int slot, const std::string& msg) { io_.write(wire::encode_bre(wire::Bre{slot, msg})); }
+
+void EngineServer::lost(const std::string& msg) {
+    lost_ = true;
+    fatal(msg);
+}
 
 }  // namespace saguaro::serve

@@ -305,6 +305,7 @@ bool HostLoop::read_one(Row& r) {
     stats_.prefill_tokens += (uint64_t) n;
     if (!st.ok) {
         fail(r, "prefill: " + st.message, true);
+        if (device_lost()) end_lost("prefill: " + st.message);
         return true;
     }
     r.rec->fed.insert(r.rec->fed.end(), r.req.prompt.begin() + pos, r.req.prompt.begin() + pos + n);
@@ -445,6 +446,7 @@ bool HostLoop::decode_all() {
         // D-054: the step's requests end with the reason; the engine and every other request go on. Their
         // conversations' state is unknown past this step, so they leave the Store.
         for (Row* r : live) fail(*r, "decode: " + st.message, true);
+        if (device_lost()) end_lost("decode: " + st.message);
         return true;
     }
     const float* host = window_host(R, W);
@@ -481,6 +483,25 @@ bool HostLoop::decode_all() {
         if (!ended) r.pending = out[(size_t) a];
     }
     return true;
+}
+
+bool HostLoop::device_lost() {
+    // a sticky device error (an illegal address) fails every later call: one small copy from the logits window
+    // tells it from a step the family refused (D-054: those requests end, the engine goes on)
+    return !window_ || !mem_.copy(window_host_.data(), -1, window_, cfg_.head_dev, sizeof(float));
+}
+
+void HostLoop::end_lost(const std::string& msg) {
+    std::fprintf(stderr, "[host] the device does not answer after a failed step (%s) - the session ends\n", msg.c_str());
+    ev_.lost("the device failed: " + msg);
+    for (Row& r : rows_)
+        if (r.used) fail(r, "the device failed: " + msg, false);
+    for (Pending& p : queue_) {
+        ev_.failed(p.req.slot, "the device failed: " + msg);
+        ev_.done(p.req.slot, 0, "error", 0.0, 0, 0);
+    }
+    queue_.clear();
+    quit();
 }
 
 double HostLoop::save_idle() {

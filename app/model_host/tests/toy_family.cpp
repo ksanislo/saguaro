@@ -155,6 +155,10 @@ public:
             for (int j = i + 1; j < R; ++j)
                 if (s.rows[(size_t) i].conv == s.rows[(size_t) j].conv) return sm::Status::fail("toy: one conversation in two rows");
         if (slow_) std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        if (faults().fail_at > 0 && ++calls_ == faults().fail_at) {
+            faults().lost = faults().lose;
+            return sm::Status::fail("toy: the injected failure");
+        }
         float* base = const_cast<float*>(out.logits.rows);
         for (int r = 0; r < R; ++r) {
             sm::Status st = run(s.rows[(size_t) r], s.tokens.subspan((size_t) r * W, (size_t) W),
@@ -173,6 +177,7 @@ public:
 private:
     ToyDrafter drafter_;
     bool slow_ = false;
+    int calls_ = 0;
     bool bound_ = false;
 };
 
@@ -231,5 +236,10 @@ sm::ModelSpec describe(const sm::ModelConfig& cfg) {
 std::unique_ptr<sm::Model> make(const sm::ModelConfig& cfg) { return std::make_unique<ToyModel>(cfg); }
 
 void register_toy() { sm::register_family("toy", &describe, &make); }
+
+Faults& faults() {
+    static Faults f;
+    return f;
+}
 
 }  // namespace toy
