@@ -230,6 +230,10 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_tp_comm_test PRIVATE glimmer_tp maya_warnings)
   add_test(NAME glm_tp_comm_test COMMAND glm_tp_comm_test)
   set_tests_properties(glm_tp_comm_test PROPERTIES LABELS glimmer TIMEOUT 120)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    # the real backend's launches need a card (it links the runtime statically, so ldd shows none): a GPU test there
+    set_property(TEST glm_tp_comm_test APPEND PROPERTY LABELS gpu)
+  endif()
 
   add_executable(glm_tp_layer_test tests/glm_tp_layer_test.cpp)
   target_link_libraries(glm_tp_layer_test PRIVATE glimmer_tp glimmer_linear maya_warnings)
