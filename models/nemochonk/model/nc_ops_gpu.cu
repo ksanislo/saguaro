@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -116,10 +117,11 @@ namespace {
 dev::Buf multi_stage[16];
 }
 
-namespace { struct EpFar; void ep_release(); }
+namespace { struct EpFar; void ep_release(); void act_release(); }
 void release_scratch() {
     for (dev::Buf& b : multi_stage) b = dev::Buf();
     ep_release();
+    act_release();
 }
 
 void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
@@ -287,8 +289,54 @@ struct MoeLayer {
     moe::Buffers B;
     size_t max_T = 0;
 };
+namespace {
+// the MoE layers' activations, one set a card (the layers of a card run one after another on its null stream:
+// QFN's prompt scratch is shared the same way); keyed by the plan's activation bytes so every set fits its layers
+struct ActSet {
+    int dev = -1;
+    size_t bytes = 0;
+    dev::Buf buf;
+};
+std::vector<ActSet> act_sets_;
+void act_release() { act_sets_.clear(); }
+size_t act_bytes(const moe::Plan& P) {
+    size_t n = 0;
+    for (size_t b : {P.x, P.routed_in, P.logits, P.probs, P.sel, P.ids, P.weights, P.latent, P.acc, P.routed, P.a,
+                     P.slots, P.shared_inter, P.shared, P.y, P.counts, P.offsets, P.items_t, P.items_j})
+        n += (b + 255) & ~(size_t) 255;
+    return n;
+}
+void act_carve(moe::Buffers& B, const moe::Plan& P) {
+    const int d = dev::current_device();
+    const size_t need = act_bytes(P);
+    ActSet* set = nullptr;
+    for (ActSet& a : act_sets_)
+        if (a.dev == d && a.bytes == need) set = &a;
+    if (!set) {
+        act_sets_.push_back(ActSet{d, need, dev::Buf(need)});
+        set = &act_sets_.back();
+    }
+    char* c = set->buf.as<char>();
+    auto take = [&](auto*& f, size_t b) {
+        f = reinterpret_cast<std::remove_reference_t<decltype(f)>>(c);
+        c += (b + 255) & ~(size_t) 255;
+    };
+    take(B.x, P.x), take(B.routed_in, P.routed_in), take(B.logits, P.logits), take(B.probs, P.probs);
+    take(B.sel, P.sel), take(B.ids, P.ids), take(B.weights, P.weights), take(B.latent, P.latent);
+    take(B.acc, P.acc), take(B.routed, P.routed), take(B.a, P.a), take(B.slots, P.slots);
+    take(B.shared_inter, P.shared_inter), take(B.shared, P.shared), take(B.y, P.y), take(B.counts, P.counts);
+    take(B.offsets, P.offsets), take(B.items_t, P.items_t), take(B.items_j, P.items_j);
+}
+void act_forget(moe::Buffers& B) {   // the shared activations are not the layer's to free
+    B.x = B.routed_in = B.logits = B.probs = B.sel = B.weights = B.latent = B.acc = B.routed = B.a = B.slots = nullptr;
+    B.shared_inter = B.shared = B.y = nullptr;
+    B.ids = B.counts = B.offsets = B.items_t = B.items_j = nullptr;
+}
+}  // namespace
+
 void MoeLayerDeleter::operator()(MoeLayer* p) const {
     if (!p) return;
+    act_forget(p->B);
     moe::moe_buffers_free(p->B, nullptr);
     delete p;
 }
@@ -304,7 +352,17 @@ MoeLayerPtr moe_make(const moe::Layer& host_in, size_t max_T, bool experts_on_ca
         p->P.w_up = p->P.w_down = 0;
         host.up = host.down = nullptr;
     }
-    moe::moe_buffers_alloc(p->B, p->P, nullptr);
+    {   // the weights the layer's own; the activations from the card's shared set
+        moe::Plan pw = p->P;
+        pw.x = pw.routed_in = pw.logits = pw.probs = pw.sel = pw.ids = pw.weights = pw.latent = pw.acc = 0;
+        pw.routed = pw.a = pw.slots = pw.shared_inter = pw.shared = pw.y = 0;
+        pw.counts = pw.offsets = pw.items_t = pw.items_j = 0;
+        moe::moe_buffers_alloc(p->B, pw, nullptr);
+        act_carve(p->B, p->P);
+        const moe::Plan& q = p->P;   // the layer's own bytes
+        p->P.total = q.w_gate + q.w_lat_down + q.w_lat_up + q.w_sh_up + q.w_sh_down + q.w_up + q.w_down + q.bias +
+                     q.routed_norm;
+    }
     const std::vector<float> zx(max_T * host.p.dim, 0.0f);
     moe::moe_buffers_upload(p->B, host, zx.data(), zx.data(), p->P, nullptr);
     return p;

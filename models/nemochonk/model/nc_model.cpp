@@ -142,14 +142,23 @@ private:
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------- set up
+namespace {
+std::atomic<int>& live_models() {
+    static std::atomic<int> n{0};
+    return n;
+}
+}  // namespace
+
 NcModel::NcModel(sm::ModelConfig cfg, NcOptions opt, const NcPlacement* placement)
     : cfg_(std::move(cfg)), opt_(opt) {
+    ++live_models();
     if (placement) {
         place_ = *placement;
         have_place_ = true;
     }
 }
-NcModel::~NcModel() {   // the grow-only staging the ops and the pair split keep a card (cudaFree waits)
+NcModel::~NcModel() {   // the grow-only staging the ops and the pair split keep a card, with the last model
+    if (--live_models() > 0) return;
     NcSplit::release();
     ops::release_scratch();
 }

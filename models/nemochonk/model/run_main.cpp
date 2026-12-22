@@ -26,6 +26,8 @@
 //   --kv-window N          the DSA K/V host tier on: N kv cells a part in VRAM, the rest in a host reserve of
 //                          --max-context cells (default --cells); --key-step N the index keys' growth step
 //   --park                 park the conversation after the read and restore it into a fresh arena
+//   --chats N              after the solo decode: N conversations (the prompt read into each) decoding together,
+//                          one row each a step (greedy, no drafts), --decode N steps
 #include "nemochonk/model/nc_model.hpp"
 
 #include <algorithm>
@@ -57,7 +59,7 @@ static std::vector<int> ints(const std::string& s) {
 int main(int argc, char** argv) {
     std::string pack, mtp_pack, tokens_path, logits_path, layout = "single", save_profile, positions_path;
     int64_t cells = 0, kv_window = 0, max_context = 0, key_step = 4096;
-    int decode_n = 0, draft = 0, refill = 0;
+    int decode_n = 0, draft = 0, refill = 0, chats = 1;
     bool park = false;
     std::vector<int> devices{0}, numa, cuts;
     std::vector<std::pair<int, int>> p2p;
@@ -100,6 +102,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") max_context = std::stoll(next());
         else if (a == "--key-step") key_step = std::stoll(next());
         else if (a == "--park") park = true;
+        else if (a == "--chats") chats = std::stoi(next());
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
@@ -358,5 +361,75 @@ int main(int argc, char** argv) {
     std::printf("\ntokens:");
     for (int32_t t : out_tokens) std::printf(" %d", t);
     std::printf("\n");
+    if (chats > 1 && decode_n > 0) {   // N conversations a step
+        std::vector<std::unique_ptr<PartArena>> ar;
+        std::vector<sm::SeqView> svs;
+        std::vector<int32_t> nx;
+        std::vector<int64_t> ps;
+        dev::Buf lb1((size_t) V * 4);
+        for (int c = 0; c < chats; ++c) {
+            ar.push_back(std::make_unique<PartArena>());
+            make_arena(*ar.back());
+            sm::SeqView v;
+            v.conv = (uint64_t) (100 + c);
+            for (int64_t p0 = 0; p0 < (int64_t) prompt.size(); p0 += piece) {
+                const int64_t n = std::min<int64_t>(piece, (int64_t) prompt.size() - p0);
+                ar.back()->ensure(m.layout(), p0 + n);
+                v.kv = ar.back()->kv();
+                v.pos = p0;
+                saguaro::sample::LogitsWindow lw;
+                lw.rows = lb1.as<float>();
+                lw.n_rows = 1;
+                lw.vocab = V;
+                sm::ReadCtx ctx;
+                ctx.logits = &lw;
+                st = m.prefill(v, std::span<const int32_t>(prompt.data() + p0, (size_t) n), ctx);
+                if (!st.ok) {
+                    std::fprintf(stderr, "chat %d read: %s\n", c, st.message.c_str());
+                    return 1;
+                }
+            }
+            std::vector<float> l1((size_t) V);
+            dev::d2h(l1.data(), lb1.get(), (size_t) V * 4);
+            svs.push_back(v);
+            nx.push_back(argmax(l1.data()));
+            ps.push_back((int64_t) prompt.size());
+        }
+        dev::Buf wbn((size_t) chats * V * 4);
+        std::vector<float> whn((size_t) chats * V);
+        dev::sync();
+        const double tc = now();
+        for (int step = 0; step < decode_n; ++step) {
+            std::vector<sm::SeqView> rows;
+            for (int c = 0; c < chats; ++c) {
+                ar[(size_t) c]->ensure(m.layout(), ps[(size_t) c] + 2);
+                svs[(size_t) c].kv = ar[(size_t) c]->kv();
+                svs[(size_t) c].pos = ps[(size_t) c];
+                rows.push_back(svs[(size_t) c]);
+            }
+            sm::HandleSet hs;
+            sm::Step s{rows, nx, sm::StepShape{chats, 1}, sm::ScratchView{}, hs};
+            sm::StepOut so;
+            so.logits.rows = wbn.as<float>();
+            so.logits.n_rows = chats;
+            so.logits.width = 1;
+            so.logits.vocab = V;
+            so.logits.where = dev::on_device() ? saguaro::sample::Where::kDevice : saguaro::sample::Where::kHost;
+            st = m.decode(s, so);
+            if (!st.ok) {
+                std::fprintf(stderr, "chats decode: %s\n", st.message.c_str());
+                return 1;
+            }
+            dev::d2h(whn.data(), wbn.get(), whn.size() * 4);
+            for (int c = 0; c < chats; ++c) {
+                nx[(size_t) c] = argmax(whn.data() + (size_t) c * V);
+                ++ps[(size_t) c];
+            }
+        }
+        dev::sync();
+        const double tdc = now() - tc;
+        std::printf("%d chats: %d steps in %.2f s: %.1f tok/s together, %.1f a chat\n", chats, decode_n, tdc,
+                    chats * decode_n / std::max(tdc, 1e-9), decode_n / std::max(tdc, 1e-9));
+    }
     return 0;
 }
