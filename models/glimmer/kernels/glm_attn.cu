@@ -188,7 +188,11 @@ __device__ __forceinline__ float glm_warp_max(float v) {
 }
 
 // ---- the RoPE: one warp per row; a lane takes pairs lane, lane+32, ... and walks theta to them in
-// f32 (ref.py's sequential order - never pos*ts^i), rotating every head's consecutive pair in place ----
+// f32 (ref.py's sequential order - never pos*ts^i), rotating every head's consecutive pair in place.
+// The CPU twin's bits (review S2): each pair's cos / sin is the f64 trig of the f32 theta rounded once
+// (glm_rope_table - cosf / sinf differ by an ulp or two, and take their slow path at 1M positions), and
+// the products are rounded on their own before the add (nvcc / hipcc contract them into an FMA; the CPU
+// backend builds -ffp-contract=off) ----
 __global__ void glm_rope_kernel(float* __restrict__ x, const int64_t* __restrict__ pos, int64_t rows,
                                 int64_t heads, int64_t hd, float ts) {
     const int64_t row = blockIdx.x;
@@ -200,13 +204,13 @@ __global__ void glm_rope_kernel(float* __restrict__ x, const int64_t* __restrict
     for (int64_t j = 0; lane + 32 * j < npairs; ++j) {
         if (j > 0)
             for (int64_t s = 0; s < 32; ++s) theta = theta * ts;   // the walk's next 32 pairs
-        const float c = cosf(theta), sn = sinf(theta);
+        const float c = (float) cos((double) theta), sn = (float) sin((double) theta);
         const int64_t pair = lane + 32 * j;
         for (int64_t h = 0; h < heads; ++h) {
             float* rh = x + (row * heads + h) * hd;
             const float v0 = rh[2 * pair], v1 = rh[2 * pair + 1];
-            rh[2 * pair] = v0 * c - v1 * sn;
-            rh[2 * pair + 1] = v0 * sn + v1 * c;
+            rh[2 * pair] = __fmul_rn(v0, c) - __fmul_rn(v1, sn);
+            rh[2 * pair + 1] = __fmul_rn(v0, sn) + __fmul_rn(v1, c);
         }
     }
 }

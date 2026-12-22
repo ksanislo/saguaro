@@ -11,8 +11,8 @@
 // The walk's order is the numerics: theta_i is i sequential f32 multiplies of ts (the golden bar's slack
 // does not cover a different association - theta at pos ~ 1M has an ulp of 0.06, and cos of it moves by
 // that).  ts is computed ONCE on the host (glm_rope_theta_scale) and passed to the kernels, so the device
-// walk multiplies the same bits; the device's cosf / sinf replace the f64 cos / sin (the per-backend
-// reduction rule - the CPU twin below keeps ref.py's f64 order and the goldens hold it).
+// walk multiplies the same bits, and takes the same f64 cos / sin rounded once and the products rounded
+// before the add (review S2: both backends land the same bits; glm_rope_bits_test holds it).
 //
 // ref.py rotates the FULL head_dim (its assert: rope_dim == head_dim); head_dim is a multiple of 32 at
 // every geometry this tree carries (64 tiny, 128 real), so a warp's lanes take pairs lane, lane+32, ...
@@ -34,7 +34,7 @@ inline float glm_rope_theta_scale(float base, int64_t head_dim) {
 
 /// One position's cos / sin table, ref.py's order: theta starts at pos (f32-exact below 2^24), each pair
 /// takes (fp32(cos(f64(theta))), fp32(sin(f64(theta)))) and then theta = fp32(theta * ts).  `cos_t` /
-/// `sin_t` take head_dim / 2 floats.  Host-only (the device kernels walk inline with cosf / sinf).
+/// `sin_t` take head_dim / 2 floats.  Host-only (the device kernel walks inline with the same f64 trig).
 inline void glm_rope_table(float* cos_t, float* sin_t, int64_t head_dim, float ts, float pos) {
     float theta = pos;
     for (int64_t i = 0; i < head_dim / 2; ++i) {

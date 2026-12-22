@@ -287,6 +287,15 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME glm_decode_split_test COMMAND glm_decode_split_test)
   set_tests_properties(glm_decode_split_test PROPERTIES LABELS glimmer)
 
+  # Review S2: the trunk's RoPE (glm_rope_step - the device kernel on a card build) bit for bit against the
+  # CPU twin's table and rotation, small positions and near 1M.  No fixtures.
+  add_executable(glm_rope_bits_test tests/glm_rope_bits_test.cpp)
+  target_link_libraries(glm_rope_bits_test PRIVATE glimmer_model maya_warnings)
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    target_link_libraries(glm_rope_bits_test PRIVATE ${_maya_gpu_runtime_target})
+  endif()
+  add_test(NAME glm_rope_bits_test COMMAND glm_rope_bits_test)
+  set_tests_properties(glm_rope_bits_test PROPERTIES LABELS glimmer)
 
   find_program(MAYA_PYTHON3 python3)
   if(MAYA_PYTHON3)
