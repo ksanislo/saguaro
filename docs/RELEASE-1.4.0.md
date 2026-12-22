@@ -49,8 +49,9 @@
    them on disk - not continued, not counted toward the folder's cap, one start line names them; the folder is safe
    to clear by hand (its newer saves go too). CUDA, HIP and their saved conversations are unchanged.
 4. **Mac: MTP drafting is off by default.** Turn it back on with `--drafting on` (`--drafting measure` says it stays
-   off - the Mac does not measure MTP drafting until the determinism fix is checked). A config an earlier setup
-   wrote keeps its `--mtp` until the setup runs again.
+   off - the Mac does not measure MTP drafting until the determinism fix is checked). A config an earlier setup wrote
+   keeps drafting until the setup runs again; the re-setup then keeps its `--mtp` with `--mtp-max-t 1` (drafts off),
+   so the install's saved conversations still match.
 5. **Card holds need `/run/saguaro` on Linux, made once as root.** The holds live in `/run/saguaro/cards.hold.d`
    once root has made `/run/saguaro`; the setup does that when it runs as root, and otherwise prints the step - a
    line `d /run/saguaro 1777 root root -` in `/etc/tmpfiles.d/saguaro.conf`, then

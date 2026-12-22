@@ -13863,11 +13863,19 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     # drafting: --mtp <shard 1> = its blk.40 NextN block, one draft a step in --spec 2's window (M2 Max 32 GB, UD-IQ3_XXS:
     # 54.5-62.4 tok/s on prose, code and thinking against 54.6 undrafted; 2 drafts lose).  D-056: off by default on the Mac
     # until a determinism fix lands; set_up_qwen4_mac's rule writes it only on --drafting on
-    if draft:
+    # a re-setup over a config that drafted keeps --mtp (it is in the saved conversations' identity: dropping it would
+    # drop every save) and turns the drafts off with --mtp-max-t 1 instead; a new setup writes no --mtp
+    old_args = old.get("args") or []
+    keep_mtp = not draft and "--mtp" in old_args[:-1]
+    if draft or keep_mtp:
         args += ["--mtp", str(files[0])]
+    if keep_mtp:
+        args += ["--mtp-max-t", "1"]
     if mmproj is not None:
         args.append("--vision")
     ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else
+                       "off (--mtp-max-t 1: the drafter stays loaded so this install's saved conversations still match)"
+                       if keep_mtp else
                        "off (the Mac's default until a determinism fix lands; --drafting on drafts with the model file's block)") +
        "; pictures: " +
        ("on (the picture tower, mmproj-F16, read on the GPU)" if mmproj is not None else

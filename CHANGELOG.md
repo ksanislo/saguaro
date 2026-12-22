@@ -95,12 +95,13 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   past 262K, so drafts accept as often as below it.
 - **Mac: MTP drafting is off by default until its determinism is verified.** Qwen4's Mac setup no longer writes
   `--mtp` (the model file's MTP block, one draft a step) unless `--drafting on` asks for it (`--drafting measure` says
-  it stays off); the setup line and the Models page's Drafting row say so. A config an earlier setup wrote keeps its
-  `--mtp` until the setup runs again. CUDA, HIP and the PC configs draft as before. One cause is fixed in this
-  release, the default stays off until the rest is checked: the Metal drafter wrote its K/V cells for the prompt and a
-  round's catch-up rows while its K and V projections were still running (Qwen4-35B-A3B's NextN block only), so the
-  drafts, the window shapes and with them the greedy answer changed from one fresh start to the next; the cells are
-  now written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not affected.
+  it stays off); the setup line and the Models page's Drafting row say so. A config an earlier setup wrote keeps
+  drafting until the setup runs again; the re-setup then keeps its `--mtp` with `--mtp-max-t 1` (drafts off) so the
+  saved conversations still match. CUDA, HIP and the PC configs draft as before. One cause is fixed in this release,
+  the default stays off until the rest is checked: the Metal drafter wrote its K/V cells for the prompt and a round's
+  catch-up rows while its K and V projections were still running (Qwen4-35B-A3B's NextN block only), so the drafts,
+  the window shapes and with them the greedy answer changed from one fresh start to the next; the cells are now
+  written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not affected.
 - **Mac: reply tokens at the right positions with `--vision` and parallel chats** (wrong since 1.3.4). With `--vision`
   a batch window never wrote its rows' positions, so the last row of each window (every reply token with drafting off)
   was rotated as position 0; and a rejected draft past a block's end replaced a kept indexer key. Metal now uses the

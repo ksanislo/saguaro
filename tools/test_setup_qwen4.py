@@ -1494,6 +1494,29 @@ class Metal(unittest.TestCase):
         self.assertIn("drafting: off", out)
         self.assertIn("drafting: off", out0)
 
+    def test_compiled_path_resetup_keeps_an_old_mtp(self):
+        """A re-setup over a config that drafted (an earlier setup, or --drafting on) with drafting off keeps --mtp and
+        writes --mtp-max-t 1 - the drafter is in the saved conversations' identity, so dropping it drops every save;
+        a new setup (or one over a config without --mtp) still writes neither."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            on, _, s1, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="on")
+            off, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
+            again, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="off")
+            back, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="on")
+        self.assertNotIn("--mtp-max-t", on["args"])
+        for cfg in (off, again):
+            self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(s1))
+            self.assertEqual(cfg["args"][cfg["args"].index("--mtp-max-t") + 1], "1")
+            self.assertEqual(cfg["args"].count("--mtp"), 1)
+        self.assertIn("--mtp-max-t 1", out)
+        self.assertIn("--mtp", back["args"])
+        self.assertNotIn("--mtp-max-t", back["args"])
+        with tempfile.TemporaryDirectory() as t:
+            fresh, _, _, _ = self.compiled_cfg(Path(t), "ud-iq3_xxs", 262144)
+        self.assertNotIn("--mtp", fresh["args"])
+        self.assertNotIn("--mtp-max-t", fresh["args"])
+
     def test_compiled_path_drafting_measure_says_it_stays_off(self):
         """--drafting measure on a Mac drafts nothing (D-056: only --drafting on does) and says so, not silently."""
         with tempfile.TemporaryDirectory() as t:
@@ -1618,8 +1641,13 @@ class Metal(unittest.TestCase):
                 self.assertEqual(a[a.index("--mtp") + 1], str(s1), (q, ctx))
                 self.assertIn("drafting: one MTP draft a step", out)
                 self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0" if q == "ud-iq3_xxs" else "1")
-                dflt, _, _, _ = self.compiled_cfg(t, q, ctx, no_vision=True)   # (the default: no --mtp at any context)
-                self.assertNotIn("--mtp", dflt["args"], (q, ctx))
+                # (the default is off at any context: over this config, which drafted, the re-setup keeps --mtp and
+                #  turns its drafts off - test_compiled_path_resetup_keeps_an_old_mtp; a fresh folder writes none)
+                dflt, _, _, _ = self.compiled_cfg(t, q, ctx, no_vision=True)
+                self.assertEqual(dflt["args"][dflt["args"].index("--mtp-max-t") + 1], "1", (q, ctx))
+                with tempfile.TemporaryDirectory() as t2:
+                    fresh, _, _, _ = self.compiled_cfg(Path(t2), q, ctx, no_vision=True)
+                self.assertNotIn("--mtp", fresh["args"], (q, ctx))
             self.assertGreaterEqual(float(cfg["env"]["SAGUARO_METAL_ARENA_GB"]), maya.QWEN4_COMPILED_METAL_ARENA_MIN_GIB)
 
     def test_compiled_path_state_is_the_installs(self):
