@@ -268,6 +268,19 @@ class HostServerTest(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 cls.proc.kill()
 
+    def test_pack_without_tokenizer_refused(self):
+        # F16: a host config that does not say "tokenizer": "bytes" needs the pack's tokenizer (vocab.json) - never
+        # a silent fall back to bytes
+        d = Path(tempfile.mkdtemp())
+        cfg = {"engine": "model-host", "exe": TOY, "pack": "toy", "family": "toy", "model_name": "toy-64",
+               "tokenizer": str(d / "no-tokenizer"), "log": str(d / "engine.log")}
+        (d / "cfg.json").write_text(json.dumps(cfg))
+        p = subprocess.run([sys.executable, str(ROOT / "serve/server.py"), "--config", str(d / "cfg.json"),
+                            "--port", str(free_port())], capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, SAGUARO_SERVER_LOG="0"), cwd=str(ROOT))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("tokenizer is missing", p.stderr + p.stdout)
+
     def chat(self, text, stream=False, n=24, early=False):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
         body = {"model": "toy-64", "messages": [{"role": "user", "content": text}], "max_tokens": n,

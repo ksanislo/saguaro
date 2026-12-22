@@ -12740,7 +12740,8 @@ def main() -> int:
     if kind == "host" and cfg.get("tokenizer") == "bytes":   # (a test pack without a tokenizer: bytes in its vocab)
         tok = model_host.ByteIdTokenizer()
     tpath = Path(a.tokenizer)
-    if kind in ("line", "batch") and not (tpath / "vocab.json").exists():
+    if (kind in ("line", "batch") or (kind == "host" and cfg.get("tokenizer") != "bytes")) \
+            and not (tpath / "vocab.json").exists():   # (a host pack's tokens are never bytes unless it says so)
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     try:                                                    # the load (issue #20): if it fails, the port keeps
         if (tpath / "vocab.json").exists():                 #  answering with the failed page instead of dying
