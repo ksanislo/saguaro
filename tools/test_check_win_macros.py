@@ -80,6 +80,13 @@ class WinMacros(unittest.TestCase):
             self.assertIn("without NOMINMAX", got[0][2])
             self.assertIn("std::min(", got[1][2])
 
+    def test_an_unguarded_nominmax_define_fails(self):
+        files = {"src/a.cpp": "#define WIN32_LEAN_AND_MEAN\n#define NOMINMAX\n#include <windows.h>\n",
+                 "src/b.cpp": "#ifndef NOMINMAX\n#define NOMINMAX   // why\n#endif\n#include <windows.h>\n"}
+        got = self.offenders(self.repo(files))
+        self.assertEqual([(p, line) for p, line, _ in got], [("src/a.cpp", 2)], got)
+        self.assertIn("#ifndef NOMINMAX", got[0][2])
+
     def test_the_forms_that_survive_min_max(self):
         root = self.repo({"src/z.cpp": "#include <windows.h>\nint a = (std::min)(1, 2);\nint b = std::max<int>(1, 2);\n"},
                          top_cmake="")
