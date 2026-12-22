@@ -1495,7 +1495,7 @@ void NcModel::head_mm(const float* h, float* lg, int n) {
 void NcModel::head_into(const float* h, float* out, int n) {
     if (n <= 0) return;
     const int od = dev::ptr_device(out), sd = stages_[(size_t) cur_].dev;
-    if (od < 0 || od == sd || !w_->head_parts.empty()) {   // the split head writes any card's window itself
+    if (od < 0 || od == sd) {   // (the split head's parts scatter on this card: a window elsewhere goes the copy way)
         head_mm(h, out, n);
         return;
     }
