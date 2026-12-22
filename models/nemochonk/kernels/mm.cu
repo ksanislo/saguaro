@@ -70,6 +70,79 @@ __global__ void mm_kernel(const char* W, int wtype, const float* x, float* y, in
     y[gid] = mm_dot(W + o * rb, (MmWeight) wtype, x + r * in_dim, (size_t) in_dim, (MmAct) act);
 }
 
+/// The tiled form of mm_kernel, the same numbers: a block owns 128 outputs x TR rows, stages a 32-wide k slab
+/// of the W rows (dequantised exactly as mm_deq does) and of the pre-rounded activations in shared - the W
+/// reads coalesced, each W element used for TR rows - and each thread keeps one output's TR double sums,
+/// accumulated over k in ascending order: mm_dot's op order, so the result is bit-identical to mm_kernel's.
+constexpr int kTileO = 128, kTileK = 32;
+template <int TR>
+__global__ void __launch_bounds__(kTileO) mm_tiled_kernel(const char* W, int wtype, const float* xr, float* y,
+                                                          int64_t rows, int64_t out_dim, int64_t in_dim, int64_t rb) {
+    __shared__ float ws[kTileO][kTileK + 1];
+    __shared__ float xs[TR][kTileK];
+    const int tid = threadIdx.x;
+    const int64_t o0 = (int64_t) blockIdx.x * kTileO, r0 = (int64_t) blockIdx.y * TR;
+    const int64_t o = o0 + tid;
+    double acc[TR];
+#pragma unroll
+    for (int r = 0; r < TR; ++r) acc[r] = 0.0;
+    const MmWeight wt = (MmWeight) wtype;
+    for (int64_t k0 = 0; k0 < in_dim; k0 += kTileK) {
+        const int kn = in_dim - k0 < kTileK ? (int) (in_dim - k0) : kTileK;
+        __syncthreads();
+        for (int e = tid; e < kTileO * kTileK; e += kTileO) {   // k fastest: a W row's slab is contiguous
+            const int oo = e / kTileK, kk = e % kTileK;
+            float w = 0.0f;
+            if (o0 + oo < out_dim && kk < kn) w = mm_deq(W + (o0 + oo) * rb, wt, (size_t) (k0 + kk));
+            ws[oo][kk] = w;
+        }
+        for (int e = tid; e < TR * kTileK; e += kTileO) {
+            const int rr = e / kTileK, kk = e % kTileK;
+            xs[rr][kk] = (r0 + rr < rows && kk < kn) ? xr[(r0 + rr) * in_dim + k0 + kk] : 0.0f;
+        }
+        __syncthreads();
+        for (int kk = 0; kk < kn; ++kk) {
+            const double w = (double) ws[tid][kk];
+#pragma unroll
+            for (int r = 0; r < TR; ++r) acc[r] += w * (double) xs[r][kk];
+        }
+    }
+    if (o >= out_dim) return;
+#pragma unroll
+    for (int r = 0; r < TR; ++r)
+        if (r0 + r < rows) y[(r0 + r) * out_dim + o] = (float) acc[r];
+}
+
+// the pre-rounded activations, a grow-only buffer per (thread, card) - mm's calls on one stream are ordered
+float* round_scratch(size_t n) {
+    struct Buf {
+        float* p = nullptr;
+        size_t n = 0;
+        ~Buf() {
+            if (p) cudaFree(p);
+        }
+    };
+    static thread_local Buf b[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    Buf& s = b[dev];
+    if (s.n < n) {
+        if (s.p) cudaFree(s.p);
+        s.p = nullptr;
+        s.n = 0;
+        if (cudaMalloc(reinterpret_cast<void**>(&s.p), n * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            s.p = nullptr;
+            return nullptr;
+        }
+        s.n = n;
+    }
+    return s.p;
+}
+
 __global__ void ffn_relu2_clamp_kernel(float* x, size_t n, float limit) {
     size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     const size_t stride = (size_t) blockDim.x * gridDim.x;
@@ -114,9 +187,33 @@ void mm(const void* W, MmWeight w, const float* x, float* y, size_t rows, size_t
     const MmAct act = mm_act_of(w);
     if (act == MmAct::Q8_0 && in_dim % 32 != 0) return;   // the contract: whole blocks per row
     const int64_t n = (int64_t) rows * (int64_t) out_dim;
-    mm_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
-        (const char*) W, (int) w, x, y, n, (int64_t) out_dim, (int64_t) in_dim,
-        (int64_t) mm_row_bytes(w, in_dim), (int) act);
+    const int64_t rb = (int64_t) mm_row_bytes(w, in_dim);
+    // the activations rounded once (mm_act_at's values: the rounding is per element / per 32-block), then the
+    // tiled dot; without the scratch the per-thread form (the same bits, ~20x slower)
+    const float* xr = x;
+    if (act != MmAct::None) {
+        float* sc = round_scratch(rows * in_dim);
+        if (sc) {
+            mm_round_act(x, sc, rows, in_dim, act, stream);
+            xr = sc;
+        }
+    }
+    if (xr != x || act == MmAct::None) {
+        const unsigned gx = (unsigned) ((out_dim + kTileO - 1) / kTileO);
+        cudaStream_t cs = (cudaStream_t) stream;
+        if (rows >= 16)
+            mm_tiled_kernel<16><<<dim3(gx, (unsigned) ((rows + 15) / 16)), kTileO, 0, cs>>>(
+                (const char*) W, (int) w, xr, y, (int64_t) rows, (int64_t) out_dim, (int64_t) in_dim, rb);
+        else if (rows >= 4)
+            mm_tiled_kernel<4><<<dim3(gx, (unsigned) ((rows + 3) / 4)), kTileO, 0, cs>>>(
+                (const char*) W, (int) w, xr, y, (int64_t) rows, (int64_t) out_dim, (int64_t) in_dim, rb);
+        else
+            mm_tiled_kernel<1><<<dim3(gx, (unsigned) rows), kTileO, 0, cs>>>(
+                (const char*) W, (int) w, xr, y, (int64_t) rows, (int64_t) out_dim, (int64_t) in_dim, rb);
+    } else {
+        mm_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
+            (const char*) W, (int) w, x, y, n, (int64_t) out_dim, (int64_t) in_dim, rb, (int) act);
+    }
     check("mm");
     sync("mm", stream);
 }
