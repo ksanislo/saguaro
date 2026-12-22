@@ -113,6 +113,126 @@ __global__ void __launch_bounds__(kTileO) mm_tiled_kernel(const char* W, int wty
         if (r0 + r < rows) y[(r0 + r) * out_dim + o] = (float) acc[r];
 }
 
+// ---- the Q8_0 weights' int form: the activations as their Q8_0 codes + f16 scales (mm_round_q8_kernel's
+// values: x_r = code * dh exactly), a block per 128 outputs x 16 rows, the 8-block slabs of the W rows and the
+// rows' codes in shared, the 32-value block's exact int dot (dp4a) times dw * da added in double in block order.
+// Per element the old sum added the exact products w_k x_k in double; a block's sum dw da sum(q_w q_a) is the
+// same real number exactly, so the double sums differ by at most an ulp of double - the f32 result only at a
+// tie 2^-29 wide.
+__global__ void mm_q8_codes_kernel(const float* x, int8_t* codes, float* dh, size_t nblocks) {
+    const size_t b = (size_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    if (b >= nblocks) return;
+    const float v = x[b * 32 + lane];
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float d = nc_f16_to_f32(nc_f32_to_f16(amax / 127.0f));
+    const float id = amax != 0.0f ? 127.0f / amax : 0.0f;
+    codes[b * 32 + lane] = (int8_t) (d != 0.0f ? (int) std::nearbyint(v * id) : 0);
+    if (lane == 0) dh[b] = d;
+}
+
+__device__ __forceinline__ int mm_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    for (int i = 0; i < 4; ++i) c += (int) (int8_t) (a >> (8 * i)) * (int) (int8_t) (b >> (8 * i));
+    return c;
+#endif
+}
+
+constexpr int kQO = 128, kQR = 16, kQS = 8, kQRSW = ((kQS * 34 + 3) / 4) | 1;
+__global__ void __launch_bounds__(kQO) mm_q8_tiled_kernel(const uint8_t* W, const int8_t* codes, const float* dh,
+                                                          float* y, int64_t rows, int64_t out_dim, int64_t in_dim,
+                                                          int64_t rb) {
+    __shared__ uint32_t wsh[kQO * kQRSW];
+    __shared__ int32_t csh[kQR][kQS * 8];
+    __shared__ float dsh[kQR][kQS];
+    const int tid = threadIdx.x;
+    const int64_t o0 = (int64_t) blockIdx.x * kQO, r0 = (int64_t) blockIdx.y * kQR, o = o0 + tid;
+    const int nr = rows - r0 < kQR ? (int) (rows - r0) : kQR;
+    const int nb = (int) (in_dim / 32);
+    double acc[kQR];
+#pragma unroll
+    for (int r = 0; r < kQR; ++r) acc[r] = 0.0;
+    const uint8_t* wsb = reinterpret_cast<const uint8_t*>(wsh);
+    for (int b0 = 0; b0 < nb; b0 += kQS) {
+        const int sb = nb - b0 < kQS ? nb - b0 : kQS, bytes = sb * 34;
+        __syncthreads();
+        for (int e = tid; e < kQO * bytes; e += kQO) {
+            const int r = e / bytes, c = e % bytes;
+            reinterpret_cast<uint8_t*>(wsh)[r * kQRSW * 4 + c] =
+                o0 + r < out_dim ? W[(o0 + r) * rb + (int64_t) b0 * 34 + c] : 0;
+        }
+        for (int e = tid; e < nr * sb * 8; e += kQO) {
+            const int rr = e / (sb * 8), wd = e % (sb * 8);
+            csh[rr][wd] = reinterpret_cast<const int32_t*>(codes + (r0 + rr) * in_dim + (int64_t) b0 * 32)[wd];
+        }
+        for (int e = tid; e < nr * sb; e += kQO) {
+            const int rr = e / sb, bb = e % sb;
+            dsh[rr][bb] = dh[(r0 + rr) * nb + b0 + bb];
+        }
+        __syncthreads();
+        if (o < out_dim) {
+            for (int bb = 0; bb < sb; ++bb) {
+                const uint8_t* bp = wsb + tid * kQRSW * 4 + bb * 34;
+                const double dw = (double) nc_f16_to_f32((uint16_t) (bp[0] | ((uint16_t) bp[1] << 8)));
+                int wv[8];
+#pragma unroll
+                for (int w = 0; w < 8; ++w)
+                    wv[w] = (int) ((uint32_t) bp[2 + 4 * w] | ((uint32_t) bp[3 + 4 * w] << 8) |
+                                   ((uint32_t) bp[4 + 4 * w] << 16) | ((uint32_t) bp[5 + 4 * w] << 24));
+#pragma unroll
+                for (int r = 0; r < kQR; ++r) {
+                    if (r < nr) {
+                        int dot = 0;
+#pragma unroll
+                        for (int w = 0; w < 8; ++w) dot = mm_dp4a(wv[w], csh[r][bb * 8 + w], dot);
+                        acc[r] += (double) dot * (dw * (double) dsh[r][bb]);
+                    }
+                }
+            }
+        }
+    }
+    if (o >= out_dim) return;
+#pragma unroll
+    for (int r = 0; r < kQR; ++r)
+        if (r < nr) y[(r0 + r) * out_dim + o] = (float) acc[r];
+}
+
+struct Q8Scratch {
+    int8_t* c = nullptr;
+    float* d = nullptr;
+    size_t n = 0;
+    ~Q8Scratch() {
+        if (c) cudaFree(c);
+        if (d) cudaFree(d);
+    }
+};
+Q8Scratch* q8_scratch(size_t n) {
+    static thread_local Q8Scratch b[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    Q8Scratch& s = b[dev];
+    if (s.n < n) {
+        if (s.c) cudaFree(s.c);
+        if (s.d) cudaFree(s.d);
+        s.c = nullptr, s.d = nullptr, s.n = 0;
+        if (cudaMalloc(reinterpret_cast<void**>(&s.c), n) != cudaSuccess ||
+            cudaMalloc(reinterpret_cast<void**>(&s.d), n / 32 * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            if (s.c) cudaFree(s.c);
+            s.c = nullptr, s.d = nullptr;
+            return nullptr;
+        }
+        s.n = n;
+    }
+    return &s;
+}
+
 // the pre-rounded activations, a grow-only buffer per (thread, card) - mm's calls on one stream are ordered
 float* round_scratch(size_t n) {
     struct Buf {
@@ -190,6 +310,19 @@ void mm(const void* W, MmWeight w, const float* x, float* y, size_t rows, size_t
     const int64_t rb = (int64_t) mm_row_bytes(w, in_dim);
     // the activations rounded once (mm_act_at's values: the rounding is per element / per 32-block), then the
     // tiled dot; without the scratch the per-thread form (the same bits, ~20x slower)
+    if (w == MmWeight::Q8_0) {
+        if (Q8Scratch* q = q8_scratch(rows * in_dim)) {
+            const size_t nblocks = rows * in_dim / 32;
+            cudaStream_t cs = (cudaStream_t) stream;
+            mm_q8_codes_kernel<<<(unsigned) ((nblocks + 7) / 8), 256, 0, cs>>>(x, q->c, q->d, nblocks);
+            mm_q8_tiled_kernel<<<dim3((unsigned) ((out_dim + kQO - 1) / kQO), (unsigned) ((rows + kQR - 1) / kQR)),
+                                 kQO, 0, cs>>>((const uint8_t*) W, q->c, q->d, y, (int64_t) rows, (int64_t) out_dim,
+                                               (int64_t) in_dim, rb);
+            check("mm");
+            sync("mm", stream);
+            return;
+        }
+    }
     const float* xr = x;
     if (act != MmAct::None) {
         float* sc = round_scratch(rows * in_dim);
