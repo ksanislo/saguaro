@@ -3103,7 +3103,7 @@ void test_window_exact(bool mma) {
 void test_window_launches() {
     const bool mma = k::arch_class() >= 75;   // (Turing on: its window runs Ampere's kernels on its mma16816)
 #ifdef SAGUARO_IK2_PASCAL
-    if (k::pascal::q8_on())   // (Pascal: mv_q8p is ik2_pascal.cu's, the window's mv_q8p_cols not held to it)
+    if (k::pascal60::q8_on())   // (Pascal: mv_q8p is ik2_pascal.cu's, the window's mv_q8p_cols not held to it)
         std::printf("--   mv_q8p_cols = mv_q8p: the verify window (sm_60 class here: drafting off)\n");
     else
 #endif
@@ -3577,7 +3577,7 @@ void test_pascal() {
         auto* dy = dev_n<float>((size_t) S * C);
         const float gcap = 4.0f, ucap = 25.0f;
         std::vector<float> wg((size_t) F * C), wu((size_t) F * C), wd((size_t) C * F);
-        const bool took = k::pascal::gate_up_swiglu(dblobs, dtok, S, ty, ty, eb0, dx, C, F, dsg, dsu, gcap,
+        const bool took = k::pascal60::gate_up_swiglu(dblobs, dtok, S, ty, ty, eb0, dx, C, F, dsg, dsu, gcap,
                                                     ucap, dh, nullptr, 0, nullptr, 0, 0);
         std::snprintf(what, sizeof what, "pascal: gate_up_swiglu takes %s", tn);
         expect_true(what, took);
@@ -3621,7 +3621,7 @@ void test_pascal() {
         for (auto& v : hin) v = f2h_host(frand(3.0f));
         CU(cudaMemcpy(dh, hin.data(), hin.size() * 2, cudaMemcpyHostToDevice));
         std::snprintf(what, sizeof what, "pascal: down takes %s", tn);
-        expect_true(what, k::pascal::down(dblobs, S, ty, eb0 + eb1, dh, C, F, dy, nullptr, 0, 0));
+        expect_true(what, k::pascal60::down(dblobs, S, ty, eb0 + eb1, dh, C, F, dy, nullptr, 0, 0));
         const auto gy = host(dy, (size_t) S * C);
         double scale = 0;
         for (int s = 0; s < S; ++s) {
@@ -3651,7 +3651,7 @@ void test_pascal() {
         uint16_t* dd = dev(d);
         float *dxq = dev(xq), *dyq = dev_n<float>(N);
         expect_true("pascal: mv_q8p_conv takes K 3072",
-                    k::pascal::mv_q8p_conv(dq, dd, N, K, dxq, dyq, k::MvConv{}, k::MvConv{}, k::MvAlt{}, k::MvAlt{}, 0));
+                    k::pascal60::mv_q8p_conv(dq, dd, N, K, dxq, dyq, k::MvConv{}, k::MvConv{}, k::MvAlt{}, k::MvAlt{}, 0));
         std::vector<double> want(N);
         for (int r = 0; r < N; ++r) {
             double a = 0;
@@ -3694,7 +3694,7 @@ void test_pascal() {
     }
 }
 
-// the verify window's kernels (k::pascal::*_block) against the one-token entries' (gate_up_swiglu, down,
+// the verify window's kernels (k::pascal60::*_block) against the one-token entries' (gate_up_swiglu, down,
 // attn_decode_f16_at) at Inkling-2-Mini's sizes, bit for bit: a group's members' rows are the S=1 kernel's rows and a
 // window's queries are the one-token attention's, so the window drafts with the token path's own arithmetic.  Run on
 // a real Pascal GPU with the default switches (as test_pascal); the Q8_0 experts' case needs SAGUARO_IK2_PASCAL_Q8_EXPERTS.
@@ -3768,9 +3768,9 @@ void test_pascal_window() {
                 CU(cudaMemcpy(drow1, &sl, sizeof(sl), cudaMemcpyHostToDevice));
                 CU(cudaMemcpy(dsg1, &sgv, sizeof(sgv), cudaMemcpyHostToDevice));
                 CU(cudaMemcpy(dsu1, &suv, sizeof(suv), cudaMemcpyHostToDevice));
-                took &= k::pascal::gate_up_swiglu(db1, dtok1, 1, ty, ty, eb0, dx, C, F, dsg1, dsu1, gcap, ucap, dh_ref,
+                took &= k::pascal60::gate_up_swiglu(db1, dtok1, 1, ty, ty, eb0, dx, C, F, dsg1, dsu1, gcap, ucap, dh_ref,
                                                   drow1, F, nullptr, 0, 0);
-                took &= k::pascal::down(db1, 1, ty, eb0 + eb1, dh + (size_t) sl * F, C, F, dy_ref + (size_t) sl * C,
+                took &= k::pascal60::down(db1, 1, ty, eb0 + eb1, dh + (size_t) sl * F, C, F, dy_ref + (size_t) sl * C,
                                         nullptr, 0, 0);
             }
         }
@@ -3778,11 +3778,11 @@ void test_pascal_window() {
         expect_true(what, took);
         // the window's kernels: a group's rows in one launch
         std::snprintf(what, sizeof what, "pascal window: gate_up_swiglu_block takes %s", tn);
-        const bool gu_took = k::pascal::gate_up_swiglu_block(dblobs, dng, dtok, drow, G, ty, ty, eb0, dx, C, F, dsg, dsu,
+        const bool gu_took = k::pascal60::gate_up_swiglu_block(dblobs, dng, dtok, drow, G, ty, ty, eb0, dx, C, F, dsg, dsu,
                                                              gcap, ucap, dh_blk, 0);
         expect_true(what, gu_took);
         std::snprintf(what, sizeof what, "pascal window: down_block takes %s", tn);
-        expect_true(what, k::pascal::down_block(dblobs, dng, drow, G, ty, eb0 + eb1, dh, C, F, dy_blk, 0));
+        expect_true(what, k::pascal60::down_block(dblobs, dng, drow, G, ty, eb0 + eb1, dh, C, F, dy_blk, 0));
         const auto h_ref = host(dh_ref, (size_t) S * F), h_blk = host(dh_blk, (size_t) S * F);
         expect_bits(ty == k::kNVFP4 ? "pascal window: gate_up_swiglu_block (FP16 h)" : "pascal window: gate_up_swiglu_block_q8 (FP16 h)",
                     h_blk.data(), h_ref.data(), (size_t) S * F, 2);
@@ -3822,7 +3822,7 @@ void test_pascal_window() {
                                       o_ref + (size_t) t * H * D, 0);
             const char* an = sliding ? "pascal window: attn_split_f16_block (sliding)"
                                      : "pascal window: attn_split_f16_block (full)";
-            expect_true(an, k::pascal::attn_split_f16_block(dq, q_ld, dr, r_ld, dkc, dvc, cap, H, Hkv, dpos, T, P, qk,
+            expect_true(an, k::pascal60::attn_split_f16_block(dq, q_ld, dr, r_ld, dkc, dvc, cap, H, Hkv, dpos, T, P, qk,
                                                             dpj, d_rel, window, extent, scr_blk, dsink, o_blk, 0));
             const auto a_ref = host(o_ref, (size_t) T * H * D), a_blk = host(o_blk, (size_t) T * H * D);
             expect_bits(an, a_blk.data(), a_ref.data(), (size_t) T * H * D, 4);
@@ -3881,7 +3881,7 @@ int main() {
     test_experts_rdna();
 #endif
 #ifdef SAGUARO_IK2_PASCAL
-    if (k::pascal::experts_on() && k::pascal::q8_on() && k::pascal::attn_on()) {
+    if (k::pascal60::experts_on() && k::pascal60::q8_on() && k::pascal60::attn_on()) {
         test_pascal();
         test_pascal_window();   // (a real Pascal GPU: the verify window's kernels against the token path's, to the bit)
     } else std::printf("--   pascal: the sm_6x kernels (sm_%d, class %d here)\n", p.major * 10 + p.minor, k::arch_class());
@@ -3889,7 +3889,7 @@ int main() {
 #ifdef SAGUARO_IK2_PASCAL
     // (Pascal: the verify window runs on ik2_pascal.cu's block kernels - test_pascal_window holds them to the token
     //  path's - not the window's generic kernels, which test_window_exact is for)
-    if (k::pascal::experts_on())
+    if (k::pascal60::experts_on())
         std::printf("--   window_exact: the verify window (Pascal: its own block kernels - test_pascal_window above)\n");
     else
 #endif

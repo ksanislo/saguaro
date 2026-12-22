@@ -17962,7 +17962,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 char x[200];
                 std::snprintf(x, sizeof x, " CUDA%d: %lld resident, %lld differ (first layer %lld expert %lld slot %lld), %lld slots named twice, %lld too small, lo %lld top %lld;",
                               v.dev, (long long) n, (long long) bad, (long long) (first < 0 ? -1 : first / g.n_expert),
-                              (long long) (first < 0 ? -1 : first % g.n_expert),                               (long long) first_slot, (long long) twice,
+                              (long long) (first < 0 ? -1 : first % g.n_expert), (long long) first_slot, (long long) twice,
                               (long long) tight, (long long) v.lo, (long long) v.top);
                 all += x;
             }

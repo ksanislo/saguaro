@@ -62,7 +62,7 @@ __global__ void nvfp4_loads_kernel(const uint8_t* const* blob, size_t eb0, int F
 }
 
 int main() {
-    setenv("SAGUARO_IK2_PASCAL_EXPERTS", "0", 1);   // (k::'s entries: the generic kernels; k::pascal:: called directly)
+    setenv("SAGUARO_IK2_PASCAL_EXPERTS", "0", 1);   // (k::'s entries: the generic kernels; k::pascal60:: called directly)
     setenv("SAGUARO_IK2_PASCAL_Q8", "0", 1);
     const int C = 2304, F = 1152, E = 128, S = 8, NSET = 64, IT = 200;
     const size_t rbg = C / 64 * 36, rbd = F / 64 * 36, eb0 = F * rbg, eb1 = F * rbg, ebd = (size_t) C * rbd;
@@ -292,18 +292,18 @@ int main() {
         const int c = 0;
         // (the same first set for the answers)
         k::experts_gate_up_swiglu(dptrs, dtok, S, k::kNVFP4, k::kNVFP4, eb0, dx, C, F, dsg, dsu, 4.0f, 25.0f, dh0, 0);
-        k::pascal::gate_up_swiglu(dptrs, dtok, S, k::kNVFP4, k::kNVFP4, eb0, dx, C, F, dsg, dsu, 4.0f, 25.0f, dh1,
+        k::pascal60::gate_up_swiglu(dptrs, dtok, S, k::kNVFP4, k::kNVFP4, eb0, dx, C, F, dsg, dsu, 4.0f, 25.0f, dh1,
                                   nullptr, 0, nullptr, 0, 0);
         const double e_gu = maxrel_h(dh0, dh1, (size_t) S * F);
         k::experts_down(dptrs, S, k::kNVFP4, eb0 + eb1, dh0, C, F, dy0, 0);
-        k::pascal::down(dptrs, S, k::kNVFP4, eb0 + eb1, dh0, C, F, dy1, nullptr, 0, 0);
+        k::pascal60::down(dptrs, S, k::kNVFP4, eb0 + eb1, dh0, C, F, dy1, nullptr, 0, 0);
         const double e_dn = maxrel_f(dy0, dy1, (size_t) S * C);
         const float t_gu = timed([&](int i) {
-            k::pascal::gate_up_swiglu(dptrs + i * S, dtok, S, k::kNVFP4, k::kNVFP4, eb0, dx, C, F, dsg, dsu, 4.0f, 25.0f,
+            k::pascal60::gate_up_swiglu(dptrs + i * S, dtok, S, k::kNVFP4, k::kNVFP4, eb0, dx, C, F, dsg, dsu, 4.0f, 25.0f,
                                       dh1, nullptr, 0, nullptr, 0, 0);
         });
         const float t_dn = timed([&](int i) {
-            k::pascal::down(dptrs + i * S, S, k::kNVFP4, eb0 + eb1, dh0, C, F, dy1, nullptr, 0, 0);
+            k::pascal60::down(dptrs + i * S, S, k::kNVFP4, eb0 + eb1, dh0, C, F, dy1, nullptr, 0, 0);
         });
         std::printf("pascal %d gate_up %.1f us %.0f GB/s (x%.2f, err %.1e) | down %.1f us %.0f GB/s (x%.2f, err %.1e)\n",
                     c, t_gu * 1e3, gu_bytes / t_gu / 1e6, t_gu0 / t_gu, e_gu, t_dn * 1e3, dn_bytes / t_dn / 1e6,
@@ -311,20 +311,20 @@ int main() {
         for (size_t j = 0; j < q8s.size(); ++j) {
             auto& m = q8s[j];
             k::mv_q8p(m.q, m.d, m.N, m.K, m.x, m.y0, 0);
-            if (!k::pascal::mv_q8p_conv(m.q, m.d, m.N, m.K, m.x, m.y1, k::MvConv{}, k::MvConv{}, k::MvAlt{}, k::MvAlt{},
+            if (!k::pascal60::mv_q8p_conv(m.q, m.d, m.N, m.K, m.x, m.y1, k::MvConv{}, k::MvConv{}, k::MvAlt{}, k::MvAlt{},
                                         0)) {
                 std::printf("cfg %03d  q8 %dx%d: not taken\n", c, m.N, m.K);
                 continue;
             }
             const double e = maxrel_f(m.y0, m.y1, m.N);
             const float t = timed([&](int) {
-                k::pascal::mv_q8p_conv(m.q, m.d, m.N, m.K, m.x, m.y1, k::MvConv{}, k::MvConv{}, k::MvAlt{}, k::MvAlt{}, 0);
+                k::pascal60::mv_q8p_conv(m.q, m.d, m.N, m.K, m.x, m.y1, k::MvConv{}, k::MvConv{}, k::MvAlt{}, k::MvAlt{}, 0);
             });
             std::printf("pascal %s q8 %dx%d %.1f us %.0f GB/s (x%.2f, err %.1e)\n", getenv("SAGUARO_IK2_PASCAL_Q8_SPLIT") ? "nosplit" : "split  ", m.N, m.K, t * 1e3,
                         (double) m.N * m.K * 1.0625 / t / 1e6, t_q0[j] / t, e);
         }
     }
-    {   // the verify window's kernels (k::pascal::*_block) against the window's generic ones (experts_*_mem): a
+    {   // the verify window's kernels (k::pascal60::*_block) against the window's generic ones (experts_*_mem): a
         // group's weights read once for its members instead of once a row.  Run by hand on a P40.
         const int G = 32, T = 8, S = 256, GM = k::kGroupMax;
         std::vector<const uint8_t*> hblob(G);
@@ -376,15 +376,15 @@ int main() {
         const float t_wdn0 = timed([&](int) {
             k::experts_down_mem(dblob_g, dng, drow_g, G, k::kNVFP4, eb0 + eb1, dh0, C, F, dyw0, 0);
         });
-        const bool b_gu = k::pascal::gate_up_swiglu_block(dblob_g, dng, dtok_g, drow_g, G, k::kNVFP4, k::kNVFP4, eb0,
+        const bool b_gu = k::pascal60::gate_up_swiglu_block(dblob_g, dng, dtok_g, drow_g, G, k::kNVFP4, k::kNVFP4, eb0,
                                                           dxw, C, F, dsgw, dsuw, 4.0f, 25.0f, dhw1, 0);
-        const bool b_dn = k::pascal::down_block(dblob_g, dng, drow_g, G, k::kNVFP4, eb0 + eb1, dh0, C, F, dyw1, 0);
+        const bool b_dn = k::pascal60::down_block(dblob_g, dng, drow_g, G, k::kNVFP4, eb0 + eb1, dh0, C, F, dyw1, 0);
         const float t_wgu = timed([&](int) {
-            k::pascal::gate_up_swiglu_block(dblob_g, dng, dtok_g, drow_g, G, k::kNVFP4, k::kNVFP4, eb0, dxw, C, F, dsgw,
+            k::pascal60::gate_up_swiglu_block(dblob_g, dng, dtok_g, drow_g, G, k::kNVFP4, k::kNVFP4, eb0, dxw, C, F, dsgw,
                                             dsuw, 4.0f, 25.0f, dhw1, 0);
         });
         const float t_wdn = timed([&](int) {
-            k::pascal::down_block(dblob_g, dng, drow_g, G, k::kNVFP4, eb0 + eb1, dh0, C, F, dyw1, 0);
+            k::pascal60::down_block(dblob_g, dng, drow_g, G, k::kNVFP4, eb0 + eb1, dh0, C, F, dyw1, 0);
         });
         std::printf("window generic  gate_up %.1f us %.0f GB/s | down %.1f us %.0f GB/s\n", t_wgu0 * 1e3,
                     w_gu_bytes / t_wgu0 / 1e6, t_wdn0 * 1e3, w_dn_bytes / t_wdn0 / 1e6);
@@ -395,7 +395,7 @@ int main() {
                         (void*) dsuw, (void*) dhw0, (void*) dhw1, (void*) dyw0, (void*) dyw1})
             CU(cudaFree(p));
     }
-    {   // the window's attention (k::pascal::attn_split_f16_block) against attn_decode_f16_at a token at a time
+    {   // the window's attention (k::pascal60::attn_split_f16_block) against attn_decode_f16_at a token at a time
         const int H = 24, Hkv = 8, D = 128, d_rel = 16, extent = 1024, qpos0 = 3000, T = 8;
         const int window = 1 << 30, cap = 0, P = 128, rows = qpos0 + T, q_ld = H * D, r_ld = H * d_rel;
         std::vector<uint16_t> hkc((size_t) rows * Hkv * D), hvc(hkc.size());
@@ -443,10 +443,10 @@ int main() {
                                       cap, H, Hkv, dpos + t, P, qk, dpj, d_rel, extent, window, scr,
                                       o0 + (size_t) t * H * D, 0);
         });
-        const bool b_a = k::pascal::attn_split_f16_block(dqw, q_ld, drw, r_ld, dkc, dvc, cap, H, Hkv, dpos, T, P, qk,
+        const bool b_a = k::pascal60::attn_split_f16_block(dqw, q_ld, drw, r_ld, dkc, dvc, cap, H, Hkv, dpos, T, P, qk,
                                                          dpj, d_rel, window, extent, scr_blk, dsink, o1, 0);
         const float t_a = timed([&](int) {
-            k::pascal::attn_split_f16_block(dqw, q_ld, drw, r_ld, dkc, dvc, cap, H, Hkv, dpos, T, P, qk, dpj, d_rel,
+            k::pascal60::attn_split_f16_block(dqw, q_ld, drw, r_ld, dkc, dvc, cap, H, Hkv, dpos, T, P, qk, dpj, d_rel,
                                             window, extent, scr_blk, dsink, o1, 0);
         });
         std::printf("window attn     per-token %.1f us | block %.1f us (x%.2f, %s)\n", t_a0 * 1e3, t_a * 1e3, t_a0 / t_a,

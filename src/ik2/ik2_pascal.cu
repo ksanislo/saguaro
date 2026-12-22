@@ -22,7 +22,7 @@
 #define IK2P_STUB 0
 #endif
 
-namespace ik2::k::pascal {
+namespace ik2::k::pascal60 {
 
 namespace {
 
@@ -34,7 +34,7 @@ bool env_on(const char* name) {   // (unset or empty: on; else on unless it read
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "ik2::k::pascal::%s: launch failed: %s\n", what, cudaGetErrorString(e));
+        std::fprintf(stderr, "ik2::k::pascal60::%s: launch failed: %s\n", what, cudaGetErrorString(e));
         std::abort();
     }
 }
@@ -1071,4 +1071,4 @@ bool attn_split_rows_f16(const float* q, int q_ld, const float* r, int r_ld, con
     return true;
 }
 
-}  // namespace ik2::k::pascal
+}  // namespace ik2::k::pascal60
