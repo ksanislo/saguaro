@@ -158,7 +158,9 @@ std::pair<int, int> module_warm_current() {
 #include <vector>
 #if defined(_WIN32)
 #include <io.h>
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")

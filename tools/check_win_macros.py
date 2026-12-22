@@ -41,6 +41,8 @@ prose may still say "far" or "small" (the preprocessor does not replace a macro 
    in its CMakeLists.txt - the top project and engines/qfn do) or every file of it that includes <windows.h> defines
    NOMINMAX itself: a header after windows.h with a bare std::min would otherwise break, and the include order is
    not something a reader of one file can see.
+   3b. A file's own `#define NOMINMAX` sits inside `#ifndef NOMINMAX` ... `#endif`: the projects pass -DNOMINMAX on
+   WIN32, and an unguarded define meets it as a redefinition (C4005 / -Wmacro-redefined - an error under /WX).
 
 No compiler, no GPU, no card time: it reads the sources.  Exit code 0 clean, 1 an offender.
 """
@@ -67,6 +69,7 @@ PROJECTS = (("engines/qfn/tools/vision/CMakeLists.txt", ("engines/qfn/tools/visi
 GLOBAL_NOMINMAX_RE = re.compile(r"if\s*\(\s*WIN32\s*\)[^()]*?add_compile_definitions\s*\(\s*NOMINMAX\s*\)", re.S)
 WINDOWS_H_RE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*<windows\.h>", re.M | re.I)
 NOMINMAX_DEF_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+NOMINMAX\b", re.M)
+NOMINMAX_IFNDEF_RE = re.compile(r"^[ \t]*#[ \t]*ifndef[ \t]+NOMINMAX\b")
 
 WORD_RE = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(map(re.escape, WORDS)) + r")(?![A-Za-z0-9_])")
 # rule 2: `std::min(` / `std::max(` with the `(` right after the name, and no `(` before `std` (the
@@ -144,6 +147,13 @@ def scan_file(path: Path, text: str, global_nominmax: bool = False):
     if win and not global_nominmax and not NOMINMAX_DEF_RE.search(text, 0, win.start()):
         offenders.append((line_of(text, win.start()), "<windows.h> without NOMINMAX: its CMake project does not set it "
                                                       "for every target, so this file must define it before the include"))
+    lines = text.split("\n")
+    for m in NOMINMAX_DEF_RE.finditer(text):                  # rule 3b: the define guarded
+        ln = line_of(text, m.start())
+        prev = next((x for x in reversed(lines[:ln - 1]) if x.strip()), "")
+        if not NOMINMAX_IFNDEF_RE.match(prev):
+            offenders.append((ln, "`#define NOMINMAX` without `#ifndef NOMINMAX` around it: the build's -DNOMINMAX "
+                                  "makes it a redefinition"))
     spans, _ = code_spans(text)
     for (s, e) in spans:
         chunk = text[s:e]
