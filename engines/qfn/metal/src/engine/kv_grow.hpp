@@ -79,6 +79,11 @@ inline double kv_copy_cost_update(double ms_per_gb, double copy_ms, double gb) {
     return 0.5 * ms_per_gb + 0.5 * (copy_ms / gb);
 }
 
+// Where a growth's delta starts when a step posts it.  The snapshot's `k0` cells already count the cells that step is
+// about to write (`used` moves before the window runs), so the GPU writes [from, k0) while the mem thread copies them:
+// they are copied again at the landing, like the cells of the windows after it.
+inline int64_t kv_copy_again_from(int64_t from, int64_t k0) { return std::clamp<int64_t>(from, 0, std::max<int64_t>(k0, 0)); }
+
 // The delta a landing copies again, in one buffer's bytes: the cells [from, upto) of a buffer of `unit` bytes per
 // `div` cells (the pooled keys: 512 bytes per 4 cells, plus the 2 blocks the buffers carry), clipped to both sizes.
 struct KvSpan {

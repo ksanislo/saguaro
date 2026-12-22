@@ -412,7 +412,7 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
     for (int64_t c = 0; c < n; c += C) {
         const int nT = (int) std::min<int64_t>(C, n - c);
         if (pos0 + c + nT + 1 >= max_cells_) { err = "metal prompt: the prompt runs past the context"; return false; }
-        kv_fit(pos0 + c + nT + 1);
+        kv_fit(pos0 + c, pos0 + c + nT + 1);
         if (!pc_chunk(tokens + c, nT, pos0 + c, err)) return false;
         if (on_chunk) {
             const double tm0 = now_ms();

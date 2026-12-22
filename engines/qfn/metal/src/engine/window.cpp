@@ -262,8 +262,9 @@ public:
     uint64_t arena_given() const { return st_ ? st_->given_bytes() : 0; }   // MU-2: what the arena has given back
     uint64_t regrow_room() const;    // MU-2: what a regrow may take now (the cap less the footprint and the n-gram reserve)
     // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`; step: 0 decode, 1 prefill,
-    // -1 not a step (the /metrics facts: a step that waits on the growth is a grow stall)
-    void kv_fit(int64_t cells, bool trim = true, int step = 0);
+    // -1 not a step (the /metrics facts: a step that waits on the growth is a grow stall).  from: the first cell the
+    // caller writes next - a growth copying meanwhile, or posted here, copies again from it when it lands
+    void kv_fit(int64_t from, int64_t cells, bool trim = true, int step = 0);
     void kv_pregrow(int64_t cells, int cls);   // PERF-9 on the Mac: a prompt's K/V sized before its first chunk (cls: its class)
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
@@ -645,13 +646,11 @@ private:
     struct KvGrowJob;
     std::unique_ptr<KvGrowJob> kvjob_;
     double kv_copy_ms_per_gb_ = kKvCopyMsPerGbStart;
-    void kv_job_post();                    // the low-water check of the current slot (kv_fit, a decode step)
+    void kv_job_post(int64_t from);        // the low-water check of the current slot (kv_fit, a decode step writing from `from`)
     void kv_job_work(KvGrowJob& j);        // ON THE MEM THREAD: map the new buffers, copy the held cells
     bool kv_job_land(bool wait);           // between windows: the delta, the swap, the old buffers freed
     void kv_job_drop();                    // a give / trim of the slot: the growth's buffers freed unused
-public:
     void kv_job_wrote(const void* slot, int64_t from);   // a write below the copy's start (a rewind, a restore)
-private:
     // (last: destroyed first - it drains a posted job while cx_ still stands)
     std::unique_ptr<saguaro::mem::MemWorker> kvworker_;
 };
@@ -1499,8 +1498,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     s_->mtp_row0 = 0;   // (alone, the drafter reads the window's rows from 0)
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
-    kv_job_wrote(s_, pos0);   // (PERF-9: a posted growth copies these cells again if they are below its snapshot)
-    kv_fit(pos0 + Tn + 1);
+    kv_fit(pos0, pos0 + Tn + 1);
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
     const ModelTensor& te = T("token_embd.weight");
@@ -2043,8 +2041,7 @@ bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64
         g.s->mtp_row0 = g.row0;   // (the slot's drafter reads its rows from here: a batch window's group)
         Slot* was = s_;
         s_ = g.s;
-        kv_job_wrote(s_, g.pos0);
-        kv_fit(g.pos0 + g.n + 1);
+        kv_fit(g.pos0, g.pos0 + g.n + 1);
         s_ = was;
         flush_fold(g.s);
         if (mrope_on()) mrope_fill(mropeb_.as<int32_t>() + (size_t) g.row0 * kMropebRow / 4, g.pos0, g.n, g.bix);
@@ -2786,8 +2783,7 @@ bool Window::mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_t
     const int mi = mtp_slot_of(kv);
     Slot* was = s_;
     if (mi >= 0) s_ = slots_[(size_t) mi].get();
-    kv_job_wrote(s_, cell0);
-    kv_fit(std::min<int64_t>(max_cells_, cell0 + n + 1));
+    kv_fit(cell0, std::min<int64_t>(max_cells_, cell0 + n + 1));
     // the shared table, not the slot's own positions: this runs while the prompt is being read, and the host sets the
     // slot's SlotRope only when that read ends - bix_of(s_) here would be the slot's previous conversation
     mrope_sync(cell0, n);
@@ -2847,8 +2843,7 @@ bool Window::mtp_draft(const strata::core::QsaState* kv, int Tn, const int32_t* 
     if (mi >= 0) s_ = slots_[(size_t) mi].get();
     const int64_t row0 = s_->mtp_row0;
     const size_t r0 = (size_t) row0 * HC * N * 4;
-    kv_job_wrote(s_, p);
-    kv_fit(std::min<int64_t>(max_cells_, p + a + max_steps + 2));
+    kv_fit(p, std::min<int64_t>(max_cells_, p + a + max_steps + 2));
     mrope_sync(p, a + max_steps + 1, bix_of(s_));
     int n = 0;
     int32_t tok = tokens[a];
@@ -3074,8 +3069,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     auto TN = [this](const std::string& n) -> const ModelTensor& { return this->T(n); };
     if (Tn < 1 || Tn > p.MT) { err = "metal prompt: chunk size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal prompt: the chunk runs past the context"; return false; }
-    kv_job_wrote(s_, pos0);
-    kv_fit(pos0 + Tn + 1, true, 1);   // (a prompt chunk: the prefill class)
+    kv_fit(pos0, pos0 + Tn + 1, true, 1);   // (a prompt chunk: the prefill class)
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
     if (s_->pend_fold > 0) {   // the last decode window's commit, still pending
         std::vector<mtl::Dispatch> fd;
@@ -3533,7 +3527,7 @@ struct Window::KvGrowJob {
         mtl::Buffer made;             // the new buffer (made on the mem thread)
     };
     Slot* s = nullptr;
-    int64_t cap = 0, k0 = 0, lo = 0;   // the new capacity; the cells copied ([0, k0)); the lowest cell written since
+    int64_t cap = 0, k0 = 0, lo = 0;   // the new capacity; the cells copied ([0, k0)); the lowest cell written since, or by the step that posted it
     std::vector<Part> parts;
     bool shared = false;               // the RoPE table grows too (the job's capacity is the slots' largest)
     int64_t want = 0, was = 0;
@@ -3546,7 +3540,7 @@ struct Window::KvGrowJob {
     uint64_t copied = 0;
 };
 
-void Window::kv_job_post() {
+void Window::kv_job_post(int64_t from) {
     if (kvjob_ || s_ == nullptr) return;
     const int64_t lw = kv_low_water(s_->used, (double) kv_cell_bytes(), kv_copy_ms_per_gb_, MAXT);
     const int64_t to = kv_grow_target(s_->used, s_->cap, max_cells_, lw, kKvStep);
@@ -3564,7 +3558,7 @@ void Window::kv_job_post() {
     j->s = s_;
     j->cap = to;
     j->k0 = std::min(s_->used, s_->cap);
-    j->lo = j->k0;
+    j->lo = kv_copy_again_from(from, j->k0);
     const size_t MB = (size_t) to / 4 + 2, kb = (size_t) j->k0 / 4 + 2;
     auto part = [&](mtl::Buffer& b, size_t bytes, size_t copy, size_t unit, int div) {
         KvGrowJob::Part x;
@@ -3793,7 +3787,7 @@ void Window::kv_pregrow(int64_t cells, int cls) {
                                                std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
 }
 
-void Window::kv_fit(int64_t cells, bool trim, int step) {
+void Window::kv_fit(int64_t from, int64_t cells, bool trim, int step) {
     const auto t_fit = std::chrono::steady_clock::now();
     struct Bracket {
         int step;
@@ -3804,6 +3798,7 @@ void Window::kv_fit(int64_t cells, bool trim, int step) {
                                           std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
         }
     } bracket{step, t_fit};
+    kv_job_wrote(s_, from);
     if (kvjob_) {   // a posted growth: landed now if it finished (between windows - no wait), waited for if this step needs it
         const KvStepGrow g = kvjob_->s == s_ ? kv_step_grow(cells, s_->cap, kvjob_->cap, [&] {
             std::lock_guard<std::mutex> lk(kvjob_->mu);
@@ -3825,7 +3820,7 @@ void Window::kv_fit(int64_t cells, bool trim, int step) {
     if (cells > s_->cap) kv_resize(std::min<int64_t>(max_cells_, (cells + kKvStep - 1) / kKvStep * kKvStep));
     s_->used = std::max(s_->used, cells);
     if (shrank) arena_regrow("the K/V shrank", true);
-    if (step == 0) kv_job_post();   // a decoding slot under its low-water mark: its growth goes to the mem thread
+    if (step == 0) kv_job_post(from);   // a decoding slot under its low-water mark: its growth goes to the mem thread
 }
 
 // 1.3.11 (Ken 12-13: "the engine should give way for KV when needed, speeds can reduce from more offloading to ram or
@@ -4170,8 +4165,7 @@ void window_kv_reserve(const strata::core::QsaState* st, int64_t cells) {
     const auto* x = g_the_window->slot_of_kv(st);
     if (x == nullptr) return;
     Window::Use u(*g_the_window, x->ss);
-    g_the_window->kv_job_wrote(x, 0);          // (a restore writes every cell: a posted growth copies them again)
-    g_the_window->kv_fit(cells, false, -1);   // (no trim: a save checks it too; a restore, not a step)
+    g_the_window->kv_fit(0, cells, false, -1);   // (from 0: a restore writes every cell; no trim: a save checks it too; not a step)
 }
 // 1.3.11: an idle conversation's K/V gives way (generate.cpp's vram_reclaim on Metal); `ss` null: the solo session's slot
 bool window_kv_short(const strata::core::SessionState* ss, int64_t want, std::string& why) {

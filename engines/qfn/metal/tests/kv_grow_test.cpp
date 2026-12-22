@@ -46,6 +46,9 @@ int main() {
     check(kv_copy_cost_update(160.0, 400.0, 2.0) == 180.0, "the running cost: half the newest copy");
     check(kv_copy_cost_update(160.0, 5.0, 0.001) == 160.0, "a tiny copy says nothing about the cost");
     // ---- the delta ----
+    check(kv_copy_again_from(31059, 31064) == 31059, "the posting window's own cells are copied again");
+    check(kv_copy_again_from(31064, 31064) == 31064 && kv_copy_again_from(40000, 31064) == 31064, "never past the snapshot");
+    check(kv_copy_again_from(-1, 31064) == 0, "never below the first cell");
     KvSpan d = kv_delta_bytes(60000, 61000, 512, 1, 65536ull * 512, 131072ull * 512);
     check(d.begin == 60000ull * 512 && d.end == 61000ull * 512, "a per-cell buffer: the cells written since the copy");
     d = kv_delta_bytes(60001, 61000, 512, 4, (65536 / 4 + 2) * 512ull, (131072 / 4 + 2) * 512ull);
