@@ -15,6 +15,7 @@
 //       bit for bit to the uninterrupted conversation
 //   plus both GGUF name schemes (the orig file's logits equal the blk file's bit for bit), the registry entry and
 //   the refusals (a call off the conversation's depth, a short part list).
+#include "nemochonk/kernels/gdp_chunk.hpp"
 #include "nemochonk/model/nc_model.hpp"
 #include "nemochonk/model/nc_spec.hpp"
 #include "nemochonk/ref/fixture.hpp"
@@ -183,6 +184,27 @@ static void run(const std::string& lay, Store store) {
         }
         if (ml.size() == (size_t) (T - 1) * V) seam(ml.data(), want_mtp.data(), T - 1, "chunk-7 MTP entries");
         else CHECK(false, "%s: chunk-7 MTP logits %zu", tag.c_str(), ml.size());
+    }
+
+    // ---- a chunked scan that declines (a tier the build or card lacks; the same return a failed workspace
+    // allocation gives) takes the step loop: the read equals the gdp_chunk-off read exactly
+    if (lay == "f32" || store == Store::i8) {
+        auto read_with = [&](bool chunk, int tier, std::vector<float>& lg) {
+            NcOptions o = opt;
+            o.gdp_chunk = chunk;
+            o.gdp_tier = tier;
+            NcModel mm(cfg, o);
+            CHECK(mm.bind({}).ok, "%s: bind (gdp tier %d)", tag.c_str(), tier);
+            Conv c;
+            c.id = 5;
+            c.arena.alloc(mm.layout(), 64);
+            return mm.prefill_logits(c.at(0), tok, lg, nullptr).ok;
+        };
+        const int declined = kOnCard ? 99 : (int) nemochonk::kernels::GdpChunkTier::Wmma;
+        std::vector<float> a, b;
+        const bool ok = read_with(true, declined, a) && read_with(false, 0, b);
+        CHECK(ok && a.size() == b.size() && a == b, "%s: a declined chunked scan's read != the step loop's",
+              tag.c_str());
     }
 
     // ---- token-by-token decode

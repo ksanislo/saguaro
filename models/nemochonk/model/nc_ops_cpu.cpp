@@ -268,4 +268,15 @@ void moe_back(MoeLayer& M, const float* x, size_t T, float* y) {
     for (size_t i = 0; i < T * dim; ++i) y[i] = sh[i] + ly[i];
 }
 
+void KernelScratchShape::merge(const KernelScratchShape& o) {
+    rows = std::max(rows, o.rows), mm_in = std::max(mm_in, o.mm_in), mm_out = std::max(mm_out, o.mm_out);
+    moe_in = std::max(moe_in, o.moe_in), moe_items = std::max(moe_items, o.moe_items);
+    if (o.gdp_rh > gdp_rh) gdp_rh = o.gdp_rh, gdp_tier = o.gdp_tier;
+    mqa_heads = std::max(mqa_heads, o.mqa_heads), mqa_dim = std::max(mqa_dim, o.mqa_dim);
+    mqa_topk = std::max(mqa_topk, o.mqa_topk);
+}
+// the CPU backend's kernels take host memory as they go: no card scratch
+size_t nc_kernel_scratch_bytes(int, const KernelScratchShape&) { return 0; }
+bool kernel_scratch_reserve(int, const KernelScratchShape&) { return true; }
+
 }  // namespace nemochonk::model::ops

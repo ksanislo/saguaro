@@ -1400,16 +1400,16 @@ GdpChunkTier gdp_chunk_path() {
     return cached[dev];
 }
 
-void gdp_chunk_prefill(float* state, const float* q, const float* k, const float* vbuf,
+bool gdp_chunk_prefill(float* state, const float* q, const float* k, const float* vbuf,
                        const float* decay, const float* beta, float* o, const GdpShapes& s, int64_t rows,
                        int64_t T, GdpChunkTier tier, void* stream) {
-    if (rows <= 0 || T <= 0 || s.d <= 0 || s.h <= 0 || s.v <= 0 || s.r <= 0) return;
-    if (gdp_chunk_tile_max(tier) == 0) return;   // the build lacks the tier: a no-op, the state untouched
+    if (rows <= 0 || T <= 0 || s.d <= 0 || s.h <= 0 || s.v <= 0 || s.r <= 0) return false;
+    if (gdp_chunk_tile_max(tier) == 0) return false;   // the build lacks the tier: a no-op, the state untouched
     const int64_t d = s.d, h = s.h, v = s.v, r = s.r;
     if (tier == GdpChunkTier::Fma) {
-        if (d > kGdpChunkD || r > kGdpChunkR) return;   // the Fma tier's tiles are made of the bound
+        if (d > kGdpChunkD || r > kGdpChunkR) return false;   // the Fma tier's tiles are made of the bound
     } else if (d != kGdpChunkD || v != kGdpChunkV || r != kGdpChunkR) {
-        return;   // the TC tiers are made of the family's pinned shape
+        return false;   // the TC tiers are made of the family's pinned shape
     }
     const int64_t rh_total = rows * h;
     const float qdiv = (float) std::sqrt((double) d);
@@ -1421,12 +1421,12 @@ void gdp_chunk_prefill(float* state, const float* q, const float* k, const float
         dev = 0;
     }
 #if !defined(__HIPCC__)
-    if (tier == GdpChunkTier::Wmma && !wmma_optin(dev)) return;   // the card refuses the opt-in: no-op
+    if (tier == GdpChunkTier::Wmma && !wmma_optin(dev)) return false;   // the card refuses the opt-in: no-op
 #endif
     Ws& w = ws();
     const size_t chunks_total = (size_t) ((T + kGdpChunkCH - 1) / kGdpChunkCH);
     const size_t seg_chunks = chunks_total < (size_t) shape.seg ? chunks_total : (size_t) shape.seg;
-    if (!w.ensure(seg_chunks * (size_t) rh_total, tier)) return;
+    if (!w.ensure(seg_chunks * (size_t) rh_total, tier)) return false;
     for (int64_t t0 = 0; t0 < T; t0 += (int64_t) shape.seg * kGdpChunkCH) {
         const int64_t left = (T - t0 + kGdpChunkCH - 1) / kGdpChunkCH;
         const int nch = (int) (left < (int64_t) shape.seg ? left : (int64_t) shape.seg);
@@ -1492,6 +1492,28 @@ void gdp_chunk_prefill(float* state, const float* q, const float* k, const float
             break;
         }
     }
+    return true;
+}
+
+namespace {
+size_t ws_slots(int64_t T, int64_t rows_h) {
+    if (T <= 0 || rows_h <= 0) return 0;
+    const size_t chunks = (size_t) ((T + kGdpChunkCH - 1) / kGdpChunkCH), seg = (size_t) gdp_chunk_shape().seg;
+    return (chunks < seg ? chunks : seg) * (size_t) rows_h;
+}
+}  // namespace
+
+size_t gdp_chunk_ws_bytes(int64_t T, int64_t rows_h, GdpChunkTier tier) {
+    const size_t n = ws_slots(T, rows_h);
+    size_t b = n * kGdpChunkCH * sizeof(float);
+    if (tier == GdpChunkTier::Fma) b += n * (size_t) gdp_chunk_ap_elems(kGdpChunkR) * sizeof(float);
+    if (tier == GdpChunkTier::Sm75)
+        b += n * (size_t) gdp_chunk_sm75_tiles() * sizeof(gdp_half) + n * (kGdpChunkCH + 2) * sizeof(float);
+    return b;
+}
+bool gdp_chunk_ws_reserve(int64_t T, int64_t rows_h, GdpChunkTier tier) {
+    const size_t n = ws_slots(T, rows_h);
+    return n == 0 || gdp_chunk_tile_max(tier) == 0 || ws().ensure(n, tier);
 }
 
 }  // namespace nemochonk::kernels

@@ -519,4 +519,7 @@ void ffn_dense(const void* Wup, MmWeight wup, const void* Wdown, MmWeight wdown,
     mm(Wdown, wdown, scratch, y, rows, E, H, stream);
 }
 
+size_t mm_scratch_bytes(size_t n) { return n + n / 32 * sizeof(float) + n * sizeof(float); }
+bool mm_scratch_reserve(size_t n) { return n == 0 || (q8_scratch(n) && round_scratch(n)); }
+
 }  // namespace nemochonk::kernels

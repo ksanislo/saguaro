@@ -127,6 +127,8 @@ public:
     const std::vector<int>& part_devs() const { return part_devs_; }
     std::vector<uint64_t> stage_weight_bytes() const;
     uint64_t stage_scratch_bytes(int s) const { return stages_.at((size_t) s).plan.total; }
+    // the kernels' fixed scratch a stage's card holds (reserved at bind; grows nothing during a step)
+    size_t kernel_scratch_bytes(int s) const { return stages_.at((size_t) s).kscratch; }
     const NcCosts& costs() const { return costs_; }
     // the hand-offs' bytes so far (the layer split's traffic)
     size_t handoff_bytes() const;
@@ -180,7 +182,11 @@ private:
         char* base = nullptr;
         uint64_t weights = 0;
         const float *zero_mix = nullptr, *ones = nullptr;
+        ops::KernelScratchShape ks;   // the kernels' scratch shapes of the card's layers (reserved at bind)
+        size_t kscratch = 0;
     };
+    void reserve_kernel_scratch();   // this host thread's kernel scratch on every stage card (cheap when held)
+    uint64_t kscratch_gen_ = 0;
 
     sm::ModelConfig cfg_;
     NcOptions opt_;

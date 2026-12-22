@@ -78,4 +78,9 @@ void ffn_relu2_clamp(float* x, size_t n, float limit, void* stream);
 void ffn_dense(const void* Wup, MmWeight wup, const void* Wdown, MmWeight wdown, const float* x,
                float* scratch, float* y, size_t rows, size_t E, size_t H, void* stream);
 
+/// The matmuls' activation scratch on the current card (the GPU backends; grow-only, per host thread): the bytes
+/// for products of n = rows x in elements, and that much allocated now (a captured step must not allocate).
+size_t mm_scratch_bytes(size_t n);
+bool mm_scratch_reserve(size_t n);
+
 }  // namespace nemochonk::kernels

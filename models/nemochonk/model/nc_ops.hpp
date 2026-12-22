@@ -36,6 +36,20 @@ struct MatOut {
 void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows);
 // frees the ops' grow-only staging on every card (the model's destructor: nothing of it outlives the model)
 void release_scratch();
+// the kernels' activation scratch a card needs, reserved at bind so no step allocates (a captured step cannot):
+// the largest shapes the card's layers run
+struct KernelScratchShape {
+    int64_t rows = 0;                  // tokens a pass (max_chunk, max_rows x max_width)
+    int64_t mm_in = 0, mm_out = 0;     // the largest dense product's in / out
+    int64_t moe_in = 0, moe_items = 0; // the MoE inputs' width (gate / latent); the picks' rows x expert width
+    int64_t gdp_rh = 0;                // the chunked scan's rows x heads (0: no GDP layer on the card)
+    int gdp_tier = 0;
+    int mqa_heads = 0, mqa_dim = 0, mqa_topk = 0;   // the sparse attention (0: none on the card)
+    void merge(const KernelScratchShape& o);
+};
+size_t nc_kernel_scratch_bytes(int dev, const KernelScratchShape& s);
+// allocates them on `dev` for the calling host thread (the buffers are per thread); idempotent, cheap when held
+bool kernel_scratch_reserve(int dev, const KernelScratchShape& s);
 // the pair split's gather: segment i's T rows of `rows_i` floats, packed one segment after another in `stage`, into
 // y_i + t * ldy_i (up to 8 segments)
 struct ScatterSeg {

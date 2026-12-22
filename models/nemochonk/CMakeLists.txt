@@ -311,3 +311,11 @@ if(MAYA_BUILD_TESTS)
   # N0.5: the device kernels' bodies on the CPU (their own subdirectory: it compiles kernels/dsa.cu as C++)
   add_subdirectory(tests/device)
 endif()
+
+# the kernel tests hand the GPU entries host vectors (read through the driver's HMM): a null-stream call no
+# longer waits for its kernels (the model orders them on the stream), so these run with the debug host sync
+foreach(_t nemochonk_gdp_test nemochonk_dense_test nemochonk_gdp_chunk_test nemochonk_gdp_fixture_test nemochonk_dense_fixture_test nemochonk_gdp_chunk_fixture_test)
+  if(TEST ${_t})
+    set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT NEMOCHONK_SYNC=1)
+  endif()
+endforeach()

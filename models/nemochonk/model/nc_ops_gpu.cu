@@ -8,6 +8,7 @@
 
 #include "nemochonk/kernels/dsa_device.hpp"
 #include "nemochonk/kernels/gdp.hpp"
+#include "nemochonk/kernels/gdp_chunk.hpp"
 #include "nemochonk/kernels/mm.hpp"
 #include "nemochonk/kernels/mqa_device.hpp"
 #include "nemochonk/model/nc_dev.hpp"
@@ -729,6 +730,66 @@ void moe_back(MoeLayer& L, const float* x, size_t T, float* y) {
     dev::d2d(L.B.x, x, bytes);
     moe::moe_gpu_back(L.B, L.L, T, nullptr);
     dev::d2d(y, L.B.y, bytes);
+}
+
+void KernelScratchShape::merge(const KernelScratchShape& o) {
+    rows = std::max(rows, o.rows), mm_in = std::max(mm_in, o.mm_in), mm_out = std::max(mm_out, o.mm_out);
+    moe_in = std::max(moe_in, o.moe_in), moe_items = std::max(moe_items, o.moe_items);
+    if (o.gdp_rh > gdp_rh) gdp_rh = o.gdp_rh, gdp_tier = o.gdp_tier;
+    mqa_heads = std::max(mqa_heads, o.mqa_heads), mqa_dim = std::max(mqa_dim, o.mqa_dim);
+    mqa_topk = std::max(mqa_topk, o.mqa_topk);
+}
+
+namespace {
+size_t mqa_ws_bytes(const KernelScratchShape& s) {
+    if (s.mqa_heads <= 0 || s.mqa_dim <= 0 || s.rows <= 0) return 0;
+    const int T = (int) s.rows, np_max = std::min(T + s.mqa_topk, s.mqa_topk);
+    const int sp = std::max(1, std::min(32, (np_max + 127) / 128));
+    const size_t flash = (size_t) std::min(T, 64) * s.mqa_heads * sp * (2 + s.mqa_dim) * sizeof(double);
+    const size_t tiled = mqa::ws_layout(std::min(T, 64), s.mqa_heads, s.mqa_dim, np_max, 4).bytes;
+    return std::max(flash, tiled);
+}
+}  // namespace
+
+size_t nc_kernel_scratch_bytes(int dev, const KernelScratchShape& s) {
+    (void) dev;
+    const size_t mm_n = (size_t) s.rows * (size_t) s.mm_in;
+    size_t b = k::mm_scratch_bytes(mm_n);
+    b += moe::moe_gpu_scratch_bytes((size_t) s.rows * (size_t) s.moe_in, (size_t) s.moe_items);
+    b += k::gdp_chunk_ws_bytes(s.rows, s.gdp_rh, (k::GdpChunkTier) s.gdp_tier);
+    b += (size_t) s.rows * sizeof(int) + mqa_ws_bytes(s);
+    b += (size_t) s.rows * (size_t) s.mm_out * sizeof(float);   // matmul_multi's staging
+#if NEMOCHONK_MMQ
+    if (s.rows >= kMmqMinRows && s.mm_in % 256 == 0)
+        b += maya::prefill::mmq::q8_bytes(s.rows, s.mm_in) + (size_t) (s.rows + maya::prefill::mmq::IDS_PAD) * 4 + 16;
+#endif
+    return b;
+}
+
+bool kernel_scratch_reserve(int dev, const KernelScratchShape& s) {
+    if (dev < 0 || dev >= kMaxCards) return false;
+    dev::OnDevice on(dev);
+    bool ok = k::mm_scratch_reserve((size_t) s.rows * (size_t) s.mm_in);
+    ok = moe::moe_gpu_scratch_reserve((size_t) s.rows * (size_t) s.moe_in, (size_t) s.moe_items) && ok;
+    if (s.gdp_rh > 0) k::gdp_chunk_ws_reserve(s.rows, s.gdp_rh, (k::GdpChunkTier) s.gdp_tier);   // refused: step loop
+    scratch(0).need((size_t) std::max<int64_t>(1, s.rows) * sizeof(int));
+    if (const size_t m = mqa_ws_bytes(s)) scratch(1).need(m);
+    dev::Buf& t = multi_stage[dev];
+    const size_t ms = (size_t) s.rows * (size_t) s.mm_out * 4;
+    if (t.size() < ms) t = dev::Buf(ms);
+#if NEMOCHONK_MMQ
+    if (s.rows >= kMmqMinRows && s.mm_in % 256 == 0) {
+        MmqDev& M = mmq_dev_[dev];
+        if (M.rows < s.rows || M.cols < s.mm_in) {
+            M.rows = std::max(M.rows, s.rows), M.cols = std::max(M.cols, s.mm_in);
+            M.xq = dev::Buf(maya::prefill::mmq::q8_bytes(M.rows, M.cols));
+            M.ids = dev::Buf((size_t) (M.rows + maya::prefill::mmq::IDS_PAD) * 4);
+            M.b = dev::Buf(16);
+        }
+        if (!M.ctx) M.ctx = new maya::prefill::mmq::Context();
+    }
+#endif
+    return ok;
 }
 
 }  // namespace nemochonk::model::ops

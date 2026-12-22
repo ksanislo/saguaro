@@ -12,14 +12,14 @@
 
 namespace nemochonk::kernels {
 
-void gdp_chunk_prefill(float* state, const float* q, const float* k, const float* v, const float* decay,
+bool gdp_chunk_prefill(float* state, const float* q, const float* k, const float* v, const float* decay,
                        const float* beta, float* o, const GdpShapes& s, int64_t rows, int64_t T,
                        GdpChunkTier tier, void* stream) {
     (void) stream;
-    if (tier != GdpChunkTier::Fma) return;   // the CPU backend has the Fma tier only
-    if (rows <= 0 || T <= 0) return;
-    if (s.d <= 0 || s.h <= 0 || s.v <= 0 || s.r <= 0) return;
-    if (s.d > kGdpChunkD || s.r > kGdpChunkR) return;   // the column / delta arrays' bounds (gdp_chunk.hpp)
+    if (tier != GdpChunkTier::Fma) return false;   // the CPU backend has the Fma tier only
+    if (rows <= 0 || T <= 0) return false;
+    if (s.d <= 0 || s.h <= 0 || s.v <= 0 || s.r <= 0) return false;
+    if (s.d > kGdpChunkD || s.r > kGdpChunkR) return false;   // the column / delta arrays' bounds (gdp_chunk.hpp)
     const int64_t d = s.d, h = s.h, nv = s.v, r = s.r;   // nv: the parameter `v` is the value buffer
     const int64_t at = r * kGdpChunkCH;   // the uniform A / P tile row stride (the workspace's, per chunk)
     const float qdiv = (float) std::sqrt((double) d);
@@ -61,6 +61,7 @@ void gdp_chunk_prefill(float* state, const float* q, const float* k, const float
             }
         }
     }
+    return true;
 }
 
 GdpChunkTier gdp_chunk_path() { return GdpChunkTier::Fma; }

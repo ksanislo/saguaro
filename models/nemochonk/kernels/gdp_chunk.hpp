@@ -226,13 +226,19 @@ inline const GdpChunkShape& gdp_chunk_shape() {
 /// says what the build has; gdp_chunk_path() the best the current device takes).  Pointer space
 /// follows the backend: host pointers for the CPU backend, device pointers for the CUDA / HIP source
 /// (gdp.hpp's convention).  A geometry the tier's tiles are not made of, a tier the build lacks,
-/// rows / T <= 0: a no-op, the state untouched.
-void gdp_chunk_prefill(float* state, const float* q, const float* k, const float* v,
+/// rows / T <= 0: a no-op, the state untouched.  Returns false when it did not run (that no-op, or the
+/// workspace could not be allocated): the caller then takes the step loop - o and the state are not written.
+bool gdp_chunk_prefill(float* state, const float* q, const float* k, const float* v,
                        const float* decay, const float* beta, float* o, const GdpShapes& s, int64_t rows,
                        int64_t T, GdpChunkTier tier, void* stream);
 
 /// The best tier the current device takes (the dispatch gdp_chunk_prefill's tier parameter would use):
 /// per device, cached (a layer split runs on more than one card).  The CPU backend: Fma.
 GdpChunkTier gdp_chunk_path();
+
+/// The chunked scan's workspace on the current card (grow-only, per host thread) for reads of up to T tokens of
+/// rows_h = rows x heads: the bytes, and allocated now (false: refused - the reads then take the step loop).
+size_t gdp_chunk_ws_bytes(int64_t T, int64_t rows_h, GdpChunkTier tier);
+bool gdp_chunk_ws_reserve(int64_t T, int64_t rows_h, GdpChunkTier tier);
 
 }  // namespace nemochonk::kernels

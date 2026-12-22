@@ -345,6 +345,10 @@ sm::Status NcModel::bind(const BindInput& in) {
             hostvec(n);
             return put(W.host.back());
         };
+        auto mm_shape = [&](int st, const ops::Mat& m) {
+            ops::KernelScratchShape& k = stages_[(size_t) st].ks;
+            k.mm_in = std::max(k.mm_in, m.in), k.mm_out = std::max(k.mm_out, m.out);
+        };
         auto mat = [&](const std::string& n) -> ops::Mat {
             const maya::TensorInfo& t = info(n);
             ops::Mat m;
@@ -357,6 +361,7 @@ sm::Status NcModel::bind(const BindInput& in) {
             W.bufs.push_back(dev::upload(tdata(n), moe::row_bytes(t.type, (size_t) m.in) * (size_t) m.out));
             if (dev::on_device()) stages_[(size_t) up_stage].weights += W.bufs.back().size();
             m.w = W.bufs.back().get();
+            mm_shape(up_stage, m);
             return m;
         };
 
@@ -372,6 +377,7 @@ sm::Status NcModel::bind(const BindInput& in) {
                                          rb * (size_t) m.out));
             stages_[(size_t) stage].weights += W.bufs.back().size();
             m.w = W.bufs.back().get();
+            mm_shape(stage, m);
             return m;
         };
         // the pair partner of a stage: the other card of its P2P pair when that card is a stage too
@@ -476,6 +482,15 @@ sm::Status NcModel::bind(const BindInput& in) {
             dev::OnDevice on_blk(place_.dev_of_block(b.index));
             B.index = b.index;
             B.mixer = b.mixer;
+            {
+                ops::KernelScratchShape& ks = stages_[(size_t) up_stage].ks;
+                if (b.mixer == 'g' && opt_.gdp_chunk) {
+                    ks.gdp_rh = std::max<int64_t>(ks.gdp_rh, geo_.gs.h);
+                    ks.gdp_tier = opt_.gdp_tier >= 0 ? opt_.gdp_tier : (int) k::gdp_chunk_path();
+                }
+                if (b.mixer == 'd')
+                    ks.mqa_heads = geo_.nh, ks.mqa_dim = geo_.hd, ks.mqa_topk = geo_.topk;
+            }
             B.ffn = b.ffn;
             B.mtp = b.mtp;
             if (b.mtp) {
@@ -581,6 +596,14 @@ sm::Status NcModel::bind(const BindInput& in) {
             const bool res = (opt_.residency && !b.mtp) || !card_ok;
             if (res && !experts_) experts_ = std::make_unique<NcExperts>();
             B.moe = ops::moe_make(Lm, max_T, !res);
+            {
+                ops::KernelScratchShape mk;
+                mk.moe_in = std::max<int64_t>(geo_.E, (int64_t) mp.latent);
+                mk.moe_items = (int64_t) max_T * (int64_t) mp.top_k * (int64_t) mp.ffn;
+                stages_[(size_t) up_stage].ks.merge(mk);
+                const int fsm = far_stage(up_stage);   // EP: the partner computes picks of this layer too
+                if (fsm >= 0) stages_[(size_t) fsm].ks.merge(mk);
+            }
             stages_[(size_t) up_stage].weights += ops::moe_device_bytes(*B.moe);
             if (res) {
                 const maya::TensorInfo& tu = info(p + "ffn_up_exps.weight");
@@ -613,6 +636,12 @@ sm::Status NcModel::bind(const BindInput& in) {
             for (size_t si = 0; si < stages_.size(); ++si) stages_[si].weights += experts_->vram_bytes(stages_[si].dev);
         }
         if (mtp_on_) drafter_ = std::make_unique<NcDrafter>(*this);
+        for (size_t si = 0; si < stages_.size(); ++si) {   // the kernels' scratch, fixed from here on
+            StageRt& st = stages_[si];
+            st.ks.rows = (int64_t) max_T;
+            st.kscratch = ops::nc_kernel_scratch_bytes(st.dev, st.ks);
+        }
+        reserve_kernel_scratch();
         bound_ = true;
         return {};
     } catch (const std::exception& e) {
@@ -778,10 +807,13 @@ void NcModel::gdp_layer(int blk, int gi, const float* cur, float* y, std::vector
 
     float* o = f(G_O, (size_t) T * hv);
     const bool chunk_shape = d == k::kGdpChunkD && v == k::kGdpChunkV && r == k::kGdpChunkR;
-    if (!window && R == 1 && T > 1 && opt_.gdp_chunk && chunk_shape) {
-        k::gdp_chunk_prefill(bstate, q, kk, vv, gg, beta, o, s, 1, T,
-                             opt_.gdp_tier >= 0 ? (k::GdpChunkTier) opt_.gdp_tier : k::gdp_chunk_path(), nullptr);
-    } else {
+    // the chunked scan when it runs; it declines (shape, tier, no workspace) without writing o or the state
+    const bool chunked = !window && R == 1 && T > 1 && opt_.gdp_chunk && chunk_shape &&
+                         k::gdp_chunk_prefill(bstate, q, kk, vv, gg, beta, o, s, 1, T,
+                                              opt_.gdp_tier >= 0 ? (k::GdpChunkTier) opt_.gdp_tier
+                                                                 : k::gdp_chunk_path(),
+                                              nullptr);
+    if (!chunked) {
         for (int j = 0; j < w; ++j) {
             const size_t b0 = (size_t) j * R;
             k::gdp_step(bstate, q + b0 * hd, kk + b0 * rhd, vv + b0 * rhv, gg + b0 * h, beta + b0 * r * h,
@@ -1337,8 +1369,25 @@ void NcModel::moe_finish(int blk, const float* fin, int T, float* y, MoeJob& j) 
     ops::moe_back(*B.moe, fin, (size_t) T, y);
 }
 
+namespace {
+std::atomic<uint64_t> g_kscratch_gen{0};
+thread_local uint64_t t_kscratch_gen = ~0ull;   // the bind this thread last reserved for
+}  // namespace
+
+void NcModel::reserve_kernel_scratch() {
+    if (!dev::on_device()) return;
+    if (!kscratch_gen_) kscratch_gen_ = ++g_kscratch_gen;
+    if (t_kscratch_gen == kscratch_gen_) return;
+    for (const StageRt& st : stages_)
+        if (!ops::kernel_scratch_reserve(st.dev, st.ks))
+            throw std::runtime_error("nemochonk: the kernels' scratch (" + std::to_string(st.kscratch >> 20) +
+                                     " MiB) does not fit on card " + std::to_string(st.dev));
+    t_kscratch_gen = kscratch_gen_;
+}
+
 void NcModel::pass(std::vector<Row>& rows, const int32_t* tokens, int T, bool window, float*, bool,
                    float* mtp_logits) {
+    reserve_kernel_scratch();
     const int64_t E = geo_.E, S = geo_.S;
     const double eps = geo_.eps;
     const Weights& W = *w_;
@@ -1497,6 +1546,7 @@ void NcModel::head_into(const float* h, float* out, int n) {
     const int od = dev::ptr_device(out), sd = stages_[(size_t) cur_].dev;
     if (od < 0 || od == sd) {   // (the split head's parts scatter on this card: a window elsewhere goes the copy way)
         head_mm(h, out, n);
+        if (od < 0 && dev::on_device()) dev::sync();   // a host window (tests, the run tool): the rows are read next
         return;
     }
     // the window is on another card (a layer split ends on the last stage's): the head on this card would write

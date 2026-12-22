@@ -1452,4 +1452,11 @@ void moe_gpu_run(const Buffers& B, const Layer& L, size_t T, cudaStream_t s) {
     moe_gpu_back(B, L, T, s);
 }
 
+size_t moe_gpu_scratch_bytes(size_t n_in, size_t n_items) {
+    return n_in + n_in / 32 * sizeof(float) + n_items + n_items / 32 * sizeof(float);
+}
+bool moe_gpu_scratch_reserve(size_t n_in, size_t n_items) {
+    return (n_in == 0 || quant_scratch(n_in)) && (n_items == 0 || quant_scratch2(n_items));
+}
+
 }  // namespace nemochonk::moe
