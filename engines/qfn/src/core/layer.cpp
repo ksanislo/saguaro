@@ -747,6 +747,7 @@ bool g_host_slot = false;   // qsa_set_host_elastic_slots: the --serve --batch s
                             // (P124e manager card test: the slots and their drafters must pin the small start at
                             // load and grow with their conversations, whatever the VRAM ring does)
 bool g_host_prefix = false;   // host_elastic_on's decision: prefix mode instead of pieces (see above)
+bool g_host_prefix_forced = false;   // SAGUARO_KV_HOST_PREFIX=1 (#31): prefix mode on any card, every remap a moved alias
 std::atomic<bool> g_host_failed{false};   // qsa_host_pin_failed: the last qsa_host_grow ran out of RAM
 // Does registering one step's piece answer cudaHostGetDevicePointer with the piece's own address?  That is what the
 // kernels' one-pointer-per-array arithmetic needs; the attribute is a promise, this is the proof (HIP: unsupported
@@ -772,6 +773,16 @@ bool host_elastic_on() {
         if (v != nullptr && v[0] == '0') return false;
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) { (void) cudaGetLastError(); return false; }
+        // #31 repro switch: the prefix mode a card that cannot use a registered page's host address takes (the Windows
+        // P40), on a card that can; its re-registrations come back at the same address here, so each one is counted as
+        // a moved alias (the epoch bumps and every graph that baked a base must re-capture, as on that card).  It
+        // cannot reproduce the P40's fault (the old address stays valid here): the re-capture's log lines show the fix
+        if (const char* f = std::getenv("SAGUARO_KV_HOST_PREFIX"); f != nullptr && f[0] == '1') {
+            std::fprintf(stderr, "saguaro: KV streaming: SAGUARO_KV_HOST_PREFIX=1: the host copies grow as one registered "
+                                 "prefix per array (P124e), every re-registration counted as a moved alias\n");
+            g_host_prefix = g_host_prefix_forced = true;
+            return true;
+        }
         bool same = true;
         for (int d = 0; d < n && same; ++d) {
             int attr = 0;
@@ -1029,7 +1040,7 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
     };
     const uint64_t old_fold = fold_of(p.d);
     auto done = [&](bool whole_now) {
-        if (alias_changed != nullptr) *alias_changed = old_fold != fold_of(p.d);
+        if (alias_changed != nullptr) *alias_changed = old_fold != fold_of(p.d) || (g_host_prefix_forced && old_backed > 0);
         (void) whole_now;
     };
     const uint64_t had = host_prefix_bytes(p, old_backed);
