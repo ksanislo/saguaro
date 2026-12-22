@@ -406,3 +406,16 @@ class ModelHostEngine:
                 self.proc.wait(timeout=10)
             except Exception:
                 pass
+        if self.proc and self.proc.poll() is not None and self.proc.stdin:
+            try:
+                self.proc.stdin.close()
+            except OSError:
+                pass
+            rd = getattr(getattr(self, "client", None), "reader", None)
+            if rd is not None:
+                rd.join(timeout=2)                     # (its stdout is the reader's until EOF ends it)
+            if rd is None or not rd.is_alive():
+                try:
+                    self.proc.stdout.close()
+                except OSError:
+                    pass

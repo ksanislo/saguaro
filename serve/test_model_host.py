@@ -285,8 +285,9 @@ class HostServerTest(unittest.TestCase):
         (cls.dir / "cfg.json").write_text(json.dumps(cfg))
         cls.port = free_port()
         env = dict(os.environ, SAGUARO_SERVER_LOG="0")
+        cls.log_f = open(cls.dir / "server.log", "wb")
         cls.proc = subprocess.Popen([sys.executable, str(ROOT / "serve/server.py"), "--config", str(cls.dir / "cfg.json"),
-                                     "--port", str(cls.port)], stdout=open(cls.dir / "server.log", "wb"),
+                                     "--port", str(cls.port)], stdout=cls.log_f,
                                     stderr=subprocess.STDOUT, env=env, cwd=str(ROOT))
         end = time.time() + 60
         while time.time() < end:
@@ -312,6 +313,7 @@ class HostServerTest(unittest.TestCase):
                 cls.proc.wait(30)
             except subprocess.TimeoutExpired:
                 cls.proc.kill()
+        cls.log_f.close()
 
     def test_pack_without_tokenizer_refused(self):
         # F16: a host config that does not say "tokenizer": "bytes" needs the pack's tokenizer (vocab.json) - never
