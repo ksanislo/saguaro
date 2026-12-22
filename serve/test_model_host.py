@@ -861,6 +861,27 @@ class HostGlimmerConfigTest(unittest.TestCase):
         self.assertEqual(got["named"][0], 2, "the config's second file is the drafter")
         self.assertEqual(got["named"][1], got["alone"][1], "drafting answers as the plain decode does")
 
+    def test_the_setup_s_host_config_loads(self):
+        # (review F6) the config the setup writes (tools/glimmer/setup.py host_config) for the tiny pack + its
+        # drafter: the host plans it, loads it with the drafter as its second file, and answers
+        from tools.glimmer import setup as GL
+        d = Path(tempfile.mkdtemp())
+        shutil.copy(GLM_PACK, d / "tiny-glimmer.gguf")
+        shutil.copy(Path(GLM_PACK).with_name("tiny-dflash.gguf"), d / "tiny-dflash.gguf")
+        cfg = GL.host_config(d, GLM_BIN, files={"model": "tiny-glimmer.gguf", "drafter": "tiny-dflash.gguf"},
+                             parallel=1, max_context=2048)
+        self.assertTrue(model_host.is_model_host(cfg))
+        plan = subprocess.run([a for a in model_host.host_args(cfg) if a != "--serve"] + ["--plan"],
+                              capture_output=True, text=True, timeout=300)
+        self.assertEqual(plan.returncode, 0, plan.stderr[-2000:])
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(d / "host.log"))
+        try:
+            self.assertEqual(e.info.get("family"), "glimmer", e.info)
+            self.assertGreater(e.info.get("draft") or 0, 0, "the setup's second file is the drafter")
+            self.assertEqual(len(run(e, self.P, 8)), 8)
+        finally:
+            e.close()
+
     @unittest.skipUnless(HAVE_SERVER, "this Python has no jinja2")
     def test_the_server_on_a_glimmer_config(self):
         d = Path(tempfile.mkdtemp())

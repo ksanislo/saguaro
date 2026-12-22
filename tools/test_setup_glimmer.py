@@ -337,15 +337,17 @@ class TestHostConfig(unittest.TestCase):
         self.assertTrue(c["pack"].endswith("/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"))
         self.assertTrue(c["mtp_pack"].endswith("/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"))
         self.assertEqual((c["devices"], c["max_context"], c["parallel"]), ([0, 1, 2, 3], 1048576, 2))
+        self.assertEqual(c["draft"], GL.DRAFT)                # (the host's --draft defaults to 0)
         args = model_host.host_args(c)
         self.assertEqual(args[:2], ["/opt/llm/saguaro/build/saguaro-model", "--serve"])
         for flag, val in (("--family", "glimmer"), ("--mtp", c["mtp_pack"]), ("--devices", "0,1,2,3"),
-                          ("--max-context", "1048576"), ("--parallel", "2")):
+                          ("--max-context", "1048576"), ("--parallel", "2"), ("--draft", str(GL.DRAFT))):
             self.assertEqual(args[args.index(flag) + 1], val, flag)
         self.assertNotIn("--kv-window", args)                 # (the host's own window)
         self.assertNotIn("devices", GL.host_config("/m", "/x/saguaro-model"))   # (absent: every visible card)
         solo = GL.host_config("/m", "/x/saguaro-model", files={"model": "a.gguf"})
         self.assertNotIn("mtp_pack", solo)
+        self.assertNotIn("draft", solo)
         import maya_quants as Q
         self.assertEqual(Q.family_of(c), "glimmer")
 

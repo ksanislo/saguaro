@@ -47,6 +47,7 @@ MMPROI_GIB = 1.55            # the mmproj, streamed per encode on every host, ne
 KV_GIB_PER_M = 4.06          # a conversation's global K/V at 1M tokens, INT4 g32 as trained (Q3)
 LOCAL_RING_MB = 82           # the 39 local layers' fixed ring a conversation holds (FP16, window 2048 + 16)
 CONTEXT_MAX = 1048576        # the trained context (1,048,576)
+DRAFT = 15                   # the host's --draft with the drafter: its block less one (dflash.block_size 16)
 PACK_ROLES = ("model", "drafter", "mmproj")          # the Q5 default pack's parts, in order
 
 
@@ -219,14 +220,15 @@ def host_config(model_dir, exe, devices=None, *, parallel: int = 2, max_context:
     separate GGUF), the tokenizer and chat template read from the pack's own GGUF, the cards (absent: every
     visible one, the family's placement over them), the context and the conversations at once.  The K/V window
     is the host's own (absent: every cell in VRAM while that plan holds, else the window the cards fit).  `files`:
-    {role: file name} (default: the Q5 default pack's).  The mmproj is not served yet (the tower is GL1.5's)."""
+    {role: file name} (default: the Q5 default pack's); with a drafter the draft width is DRAFT.  The mmproj is not served yet (the tower is GL1.5's)."""
     names = files or {r: e["name"] for r, e in (catalog()["default"]["files"]).items()}
     d = Path(model_dir)
     cfg = {"engine": "model-host", "exe": str(exe), "family": FAMILY, "model_name": NAME,
            "pack": str(d / names["model"]), "tokenizer": "gguf", "parallel": int(parallel),
            "max_context": int(max_context), "installer": {"family": FAMILY}}
-    if names.get("drafter"):
+    if names.get("drafter"):            # (the host's --draft defaults to 0: without the width the drafter is idle)
         cfg["mtp_pack"] = str(d / names["drafter"])
+        cfg["draft"] = DRAFT
     if devices is not None:
         cfg["devices"] = [int(x) for x in (devices if isinstance(devices, (list, tuple)) else [devices])]
     return cfg
