@@ -210,6 +210,63 @@ def pid_alive(pid) -> bool:
     return True
 
 
+def proc_start(pid) -> str | None:
+    """Process `pid`'s start time as a stable word (review M2: the hold stores it, so a pid the system gave to
+    another process after the holder died is not the holder): Linux /proc/<pid>/stat's starttime, Windows
+    GetProcessTimes' creation time, macOS ps's lstart.  None when it cannot be told (the pid check alone then)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32                          # type: ignore[attr-defined]
+            h = k32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return None
+            try:
+                t = [wintypes.FILETIME() for _ in range(4)]
+                if not k32.GetProcessTimes(h, *[ctypes.byref(x) for x in t]):
+                    return None
+                return str((t[0].dwHighDateTime << 32) | t[0].dwLowDateTime)
+            finally:
+                k32.CloseHandle(h)
+        stat = Path(f"/proc/{pid}/stat")
+        if stat.exists():
+            return stat.read_text().rsplit(")", 1)[1].split()[19]
+        if sys.platform == "darwin":
+            import subprocess
+            out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                                 timeout=5).stdout.strip()
+            return " ".join(out.split()) or None
+    except (OSError, IndexError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def _zombie(pid: int) -> bool:
+    """A child that ended but was not reaped still answers os.kill(pid, 0): it is no holder (Linux)."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] in ("Z", "X")
+    except (OSError, IndexError):
+        return False
+
+
+def holder_alive(hold: dict) -> bool:
+    """Does the process the hold names still run, and is it the one that took it (its start time)?"""
+    pid = hold.get("pid")
+    if not pid_alive(pid) or _zombie(int(pid)):
+        return False
+    want = hold.get("pid_start")
+    if want:
+        now = proc_start(pid)
+        if now is not None and str(now) != str(want):
+            return False
+    return True
+
+
 # ------------------------------------------------------------------------------------------- reading
 def read_one(path: Path, now: dt.datetime | None = None) -> tuple[dict | None, str | None]:
     """One hold file -> (the live hold, None) or (None, why it is not one: expired, its process gone, garbage) or
@@ -235,7 +292,7 @@ def read_one(path: Path, now: dt.datetime | None = None) -> tuple[dict | None, s
         return None, f"the card hold by {who} expired at {clock_words(until)} - ignored"
     pid = hold.get("pid")
     if pid not in (None, "") and str(hold.get("host") or socket.gethostname()) == socket.gethostname() \
-            and not pid_alive(pid):
+            and not holder_alive(hold):
         return None, f"the card hold by {who} is over: its process {pid} has ended - ignored"
     hold["_path"] = str(path)
     return hold, None
@@ -353,7 +410,8 @@ def take(reason: str, *, who: str | None = None, cards="all", until: dt.datetime
         raise ValueError(f"the hold token {token!r}: letters, digits, - and _ only (it names the hold's file)")
     hold = {"who": who or default_who(), "reason": str(reason or "").strip() or "(no reason given)",
             "cards": cards, "set_at": _iso(now), "until": _iso(until), "token": token,
-            "pid": int(pid) if pid else None, "host": socket.gethostname()}
+            "pid": int(pid) if pid else None, "pid_start": proc_start(pid) if pid else None,
+            "host": socket.gethostname()}
     errs = []
     for d in hold_dirs(env):
         p = Path(d) / f"{token}.json"

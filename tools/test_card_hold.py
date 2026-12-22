@@ -101,6 +101,26 @@ class Logic(Base):
         self.write(pid=os.getpid())                   # this process runs: the hold holds
         self.assertIsNotNone(CH.check_start([0], env=self.env, now=at(19))[0])
 
+    def test_a_reused_pid_or_a_zombie_is_no_holder(self):
+        """Review M2: the hold stores its process's start time - the same pid on another process (reused after the
+        holder died) or an unreaped child (os.kill(pid, 0) still answers) does not keep it live."""
+        h = CH.take("mine", who="me", pid=os.getpid(), for_s=600, env=self.env)
+        self.assertTrue(h["pid_start"])
+        self.assertIsNotNone(CH.check_start([0], env=self.env)[0])
+        CH.release(h["token"], env=self.env)
+        self.write(pid=os.getpid(), host=socket.gethostname(), pid_start="1")     # another process's start
+        why, notes = CH.check_start([0], env=self.env, now=at(19))
+        self.assertIsNone(why)
+        self.assertIn("has ended", notes[0])
+        if sys.platform.startswith("linux"):
+            p = subprocess.Popen([sys.executable, "-c", "pass"])
+            deadline = time.time() + 20
+            while not CH._zombie(p.pid) and time.time() < deadline:
+                time.sleep(0.05)
+            self.write(pid=p.pid, host=socket.gethostname())
+            self.assertIsNone(CH.check_start([0], env=self.env, now=at(19))[0])
+            p.wait()
+
     def test_parse_for_and_until(self):
         self.assertEqual(CH.parse_for("2h"), 7200)
         self.assertEqual(CH.parse_for("90m"), 5400)
