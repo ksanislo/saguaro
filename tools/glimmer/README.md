@@ -6,7 +6,8 @@ normalized).  The GGUFs (meta-models/Muse-Glimmer-1.5-30B-GGUF, rev `916bf4e6737
 in their metadata - checked byte for byte.  `generation_config.json` is the same repo's at the same revision:
 do_sample, temperature 1.0, top_p 0.95, top_k 64, eos 200001 / 200008.
 
-A tokenizer folder for `saguaro-glimmer` takes this template:
+A tokenizer folder for the model host (`saguaro-model`; its config's `"tokenizer": "gguf"` extracts the same
+folder from the pack itself) takes this template:
 
     python tools/strata_tokenizer.py --gguf <first shard> --out <folder> --chat-template tools/glimmer/chat_template.jinja
 

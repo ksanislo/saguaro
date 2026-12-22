@@ -11827,6 +11827,18 @@ def chat_template_path(tpath) -> Path:
     return tpl
 
 
+# A model-host config's "family" -> its MODEL_DEFAULTS row (review F5): one explicit map, no other family's
+# row by fallback.  NemoChonk's row is "mistral5"; a family absent here, or a row absent there, has none.
+HOST_DEFAULTS_KEY = {"glimmer": "glimmer", "nemochonk": "mistral5"}
+
+
+def host_sampling_defaults(cfg: dict) -> dict:
+    """The sampling defaults of the family a model-host config serves ({} when it has none)."""
+    key = HOST_DEFAULTS_KEY.get(maya_quants.host_family(cfg))
+    row = maya_quants.MODEL_DEFAULTS.get(key) if key else None
+    return dict(row[0]) if row else {}
+
+
 def sampling_defaults_from_config(cfg: dict) -> dict:
     """The run config's optional `sampling` block: defaults for the sampling fields a request leaves out, so
     a plain client gets configured sampling instead of greedy.  Supported: temperature, top_p, top_k, min_p,
@@ -12966,6 +12978,10 @@ def main() -> int:
         elif kind == "host":
             vision = None
             sampling_defaults = sampling_defaults_from_config(cfg) if "sampling" in cfg else {}
+            if "sampling" not in cfg and host_sampling_defaults(cfg):
+                sampling_defaults = host_sampling_defaults(cfg)   # (the family's own: Glimmer's generation_config)
+                print("[saguaro] sampling defaults from the model: " +
+                      ", ".join(f"{k}={v}" for k, v in sampling_defaults.items()), flush=True)
             # the stops: the pack tokenizer's own end ids (a GGUF-built one names them by their GGUF keys - NemoChonk's
             # </s>, Glimmer's <|end_of_text|> / <|eot|>), and <|im_end|> / <|endoftext|> where each is one token of
             # the vocabulary (a text spelling of several tokens is no stop)

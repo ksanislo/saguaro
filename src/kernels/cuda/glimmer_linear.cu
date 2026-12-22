@@ -23,6 +23,9 @@
 
 #include <cuda_runtime.h>
 
+#include "maya/kernels/dp4a.hpp"   // sm_60: __dp4a -> the vmad fallback (the plan keeps sm_60 on q8_1, but the
+                                   // source still compiles for it; sm_61+ and HIP take nothing from it)
+
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -74,6 +77,45 @@ void require(int type, int64_t n_in) {
         throw std::runtime_error("maya::kernels: n_in " + std::to_string(n_in) + " is not a multiple of 32");
 }
 
+// The per-token INT8 activation's dot (GL0.10), the CPU backend's two paths.  The integer types walk the
+// weight blocks with the body's act_dot_block - the exact int32 code products and dp4a_mmq.hpp's fmaf
+// combine per sub-block - in the same ascending order, so the sum is the CPU's bit for bit (the code
+// products are order-free exact ints; the combine's order is the body's).  The other types dequantise the
+// weight chunk and expand the activation (code * scale) into a 256-element scratch, accumulating in double
+// in ascending element order - the CPU's dequant path, chunked so the order is unchanged.
+__device__ float dot_act_i8(int type, const uint8_t* w, int64_t n_in, const uint8_t* xq_row) {
+    const int8_t* aq = (const int8_t*) xq_row;
+    const float d_row = detail::act_i8_read_scale(xq_row + n_in);
+    if (act_int8_types(type)) {
+        const int64_t be = detail::block_elems(type), bb = detail::block_bytes(type);
+        float acc = 0.0f;
+        for (int64_t k = 0; k < n_in; k += be)
+            detail::act_dot_block(type, w + (k / be) * (size_t) bb, aq + k, d_row, acc);
+        return acc;
+    }
+    double s = 0.0;
+    float sc[256], xa[256];
+    if (type == 0 || type == 1) {
+        for (int64_t k = 0; k < n_in; k += 256) {
+            const int64_t m = n_in - k < 256 ? n_in - k : 256;
+            if (type == 0)
+                detail::dequant_f32(w + 4 * k, sc, m);
+            else
+                detail::dequant_f16(w + 2 * k, sc, m);
+            detail::act_i8_expand(aq + k, d_row, xa, m);
+            for (int64_t j = 0; j < m; ++j) s += (double) sc[j] * (double) xa[j];
+        }
+        return (float) s;
+    }
+    const int64_t be = detail::block_elems(type), bb = detail::block_bytes(type);
+    for (int64_t k = 0; k < n_in; k += be) {
+        detail::dequant_block(type, w + (k / be) * (size_t) bb, sc);
+        detail::act_i8_expand(aq + k, d_row, xa, be);
+        for (int64_t j = 0; j < be; ++j) s += (double) sc[j] * (double) xa[j];
+    }
+    return (float) s;
+}
+
 // ---- the kernels.  The dots are the body's (glimmer_linear_body.inc's dot_f32_act / dot_q81_act,
 // moved there in GL0.5 so the head's kernel runs the very same one): one weight row against one
 // activation row, the CPU backend's accumulation order.
@@ -109,6 +151,50 @@ __global__ void gemv_q_kernel(int type, const uint8_t* w, const uint8_t* xq, flo
     const double s = detail::dot_q81_act(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
                                          xq + (size_t) r * (size_t) xq_row_bytes);
     y[(size_t) r * (size_t) n_out + (size_t) o] = (float) s;
+}
+
+/// One warp per row: the per-token INT8 quantise (GL0.10).  The amax reduces by a shuffle tree - max is
+/// exact and order-free, so the warp's amax is the CPU serial loop's bit for bit - then every lane quantises
+/// its strided values with the body's per-element rule (the f32 scale amax / 127, the codes dividing it in
+/// double, rint-even, clamped), and lane 0 writes the row's scale.  The all-zero row's scale is 0 and its
+/// codes 0, as on the CPU.
+__global__ void quantize_act_i8_kernel(const float* x, uint8_t* xq, int64_t n_in, int64_t rows) {
+    const int64_t row = blockIdx.x;
+    if (row >= rows) return;
+    const float* src = x + (size_t) row * (size_t) n_in;
+    uint8_t* dst = xq + (size_t) row * (size_t) act_i8_row_bytes(n_in);
+    int8_t* codes = (int8_t*) dst;
+    float amax = 0.0f;
+    for (int64_t i = threadIdx.x; i < n_in; i += 32) amax = fmaxf(amax, fabsf(src[i]));
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    const float d32 = detail::act_i8_scale(amax);
+    if (d32 == 0.0f) {
+        for (int64_t i = threadIdx.x; i < n_in; i += 32) codes[i] = 0;
+    } else {
+        for (int64_t i = threadIdx.x; i < n_in; i += 32) {
+            int q = detail::rint_even_i((double) src[i] / (double) d32);
+            if (q > 127) q = 127;
+            if (q < -128) q = -128;
+            codes[i] = (int8_t) q;
+        }
+    }
+    if (threadIdx.x == 0) detail::act_i8_write_scale(dst + n_in, d32);
+}
+
+/// One thread per (row, output): the per-token INT8 activation's dot (dot_act_i8), the whole weight row in
+/// this thread's order.  This is the bit-exact MMQ the plan's GEMV / MMQ variants rest on: gemv_q_i8 (the
+/// decode reads) and mmq_i8 (the batch reads) both run it, the row tiling being the launch's.  The
+/// tensor-core forms the plan names for the wider reads - sm_75 IMMA, HIP iu8 WMMA - are the accelerated
+/// variants a card check must validate before the engine selects them; this is the path they must agree with.
+__global__ void mmv_q_i8_kernel(int type, const uint8_t* w, const uint8_t* xq, float* y, int64_t n_in,
+                                int64_t n_out, int64_t rows, int64_t wrow_bytes,
+                                int64_t xq_row_bytes) {
+    const int64_t gid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= rows * n_out) return;
+    const int64_t r = gid / n_out, o = gid % n_out;
+    const float v = dot_act_i8(type, w + (size_t) o * (size_t) wrow_bytes, n_in,
+                               xq + (size_t) r * (size_t) xq_row_bytes);
+    y[(size_t) r * (size_t) n_out + (size_t) o] = v;
 }
 
 /// One warp per row: the double sum of f32 squares by a shuffle tree, then the scale and (x * scale) * w -
@@ -296,6 +382,69 @@ void embd_norm(int type, const void* w, const std::int32_t* tokens, float eps, i
         float* o = out + (size_t) t * (size_t) n_embd;
         for (int64_t i = 0; i < n_embd; ++i) o[i] = detail::rms_elem(row[i], scale, 1.0f);
     }
+}
+
+// ---- GL0.10: the per-token INT8 activation entries.  The quantise is the warp kernel above (bit-exact to
+// the CPU's rows); gemv_q_i8 / mmq_i8 run mmv_q_i8_kernel (the bit-exact dot, dot_act_i8); the three fused
+// entries are the compositions - as gl0-4's qkv_gate / swiglu / sandwich are - over those two, so a fused
+// result is bit for bit the composition's.
+
+void quantize_act_i8(const float* x, void* xq, int64_t n_in, int64_t rows, void* stream) {
+    if (rows <= 0 || n_in <= 0 || n_in % 32 != 0) return;
+    quantize_act_i8_kernel<<<(unsigned) rows, 32, 0, (cudaStream_t) stream>>>(x, (uint8_t*) xq, n_in, rows);
+    check("maya::kernels::quantize_act_i8");
+    sync("maya::kernels::quantize_act_i8", stream);
+}
+
+void gemv_q_i8(int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out,
+               int64_t rows, void* stream) {
+    require(type, n_in);
+    if (rows <= 0) return;
+    const int64_t wr = (int64_t) weight_bytes(type, n_in, 1);
+    const int64_t xr = (int64_t) act_i8_row_bytes(n_in);
+    for (int64_t r0 = 0; r0 < rows; r0 += row_chunk(rows)) {
+        const int64_t rc = rows - r0 < row_chunk(rows) ? rows - r0 : row_chunk(rows);
+        const int64_t n = rc * n_out;
+        const int blocks = (int) ((n + kThreads - 1) / kThreads);
+        mmv_q_i8_kernel<<<blocks, (int) kThreads, 0, (cudaStream_t) stream>>>(
+            type, (const uint8_t*) w, (const uint8_t*) xq + (size_t) r0 * (size_t) xr,
+            y + (size_t) r0 * (size_t) n_out, n_in, n_out, rc, wr, xr);
+        check("maya::kernels::gemv_q_i8");
+        sync("maya::kernels::gemv_q_i8", stream);
+    }
+}
+
+void mmq_i8(int type, const void* w, const void* xq, float* y, int64_t n_in, int64_t n_out,
+            int64_t rows, void* stream) {
+    // The bit-exact form: the same kernel gemv_q_i8 runs (the CPU's mmq_i8 is gemv_q_i8's too).  The
+    // tensor-core accelerated MMQ for the wide reads slots in here once a card check has validated it.
+    gemv_q_i8(type, w, xq, y, n_in, n_out, rows, stream);
+}
+
+void qkv_gate_i8(int type, const void* wq, const void* w_gate, const void* wk, const void* wv,
+                 const float* x, void* xq, float* y_q, float* y_gate, float* y_k, float* y_v, int64_t n_in,
+                 int64_t n_q, int64_t n_gate, int64_t n_k, int64_t n_v, int64_t rows, void* stream) {
+    require(type, n_in);
+    quantize_act_i8(x, xq, n_in, rows, stream);
+    gemv_q_i8(type, wq, xq, y_q, n_in, n_q, rows, stream);
+    gemv_q_i8(type, w_gate, xq, y_gate, n_in, n_gate, rows, stream);
+    gemv_q_i8(type, wk, xq, y_k, n_in, n_k, rows, stream);
+    gemv_q_i8(type, wv, xq, y_v, n_in, n_v, rows, stream);
+}
+
+void swiglu_i8(const float* gate, const float* up, float* act, void* actq, int64_t n,
+               int64_t rows, void* stream) {
+    silu_mul(gate, up, act, rows * n, stream);
+    if (actq != nullptr) quantize_act_i8(act, actq, n, rows, stream);
+}
+
+void sandwich_i8(const float* y, const float* xin, const float* post_w, const float* pre_w, float eps_post,
+                 float eps, float* res_out, float* pre, void* preq, int64_t n, int64_t rows, void* stream) {
+    // gl0-4's sandwich for the norms and the residual (preq null: it computes pre, quantises nothing), then
+    // the per-token quantise of pre.  post_w / pre_w are the weighted norms' weights and are required - as
+    // gl0-4's sandwich_kernel has it, a null there is a device deref (the review's C1, the manager's to fix).
+    sandwich(y, xin, post_w, pre_w, eps_post, eps, res_out, pre, nullptr, n, rows, stream);
+    if (preq != nullptr) quantize_act_i8(pre, preq, n, rows, stream);
 }
 
 }  // namespace maya::kernels

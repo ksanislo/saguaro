@@ -361,9 +361,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     sm::ModelConfig cfg;
     cfg.pack = a.pack;
     // the release's separate MTP file (ModelConfig::mtp_pack): --mtp, else mtp-<the pack's file name> beside it
-    // when present (a family whose pack carries its MTP block ignores it)
+    // when present (a family whose pack carries its MTP block ignores it).  Glimmer's drafter has its own name
+    // rule (dflash-<pack> beside it, the family's load_pack): no mtp-<name> probe for it
     cfg.mtp_pack = a.mtp;
-    if (cfg.mtp_pack.empty()) {
+    if (cfg.mtp_pack.empty() && fam_name != "glimmer") {
         const std::filesystem::path pp(a.pack);
         const std::filesystem::path side = pp.parent_path() / ("mtp-" + pp.filename().string());
         std::error_code ec;

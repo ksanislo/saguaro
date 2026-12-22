@@ -19,6 +19,7 @@ import hashlib
 import json
 import threading
 import unittest
+from unittest import mock
 import urllib.request
 from pathlib import Path
 
@@ -526,6 +527,37 @@ class Family(unittest.TestCase):
         self.assertEqual(Q.family_of(cfg), "glimmer")
         self.assertEqual(Q.family_of({"installer": {"family": "glimmer"}}), "glimmer")
         self.assertEqual(Q.model_defaults(cfg), ({"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "xhigh"))
+
+    def test_maya_quants_on_the_model_host(self):
+        # Glimmer served by saguaro-model: the config's "family" names it (the host reads the pack's architecture
+        # when it is absent); the family's defaults come with it, other host families keep none of Glimmer's
+        Q = server.maya_quants
+        host = {"engine": "model-host", "exe": "/saguaro/bin/saguaro-model", "family": "glimmer",
+                "pack": "/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"}
+        self.assertEqual(Q.host_family(host), "glimmer")
+        self.assertEqual(Q.family_of(host), "glimmer")
+        self.assertEqual(Q.model_defaults(host)[0], {"temperature": 1.0, "top_p": 0.95, "top_k": 64})
+        self.assertEqual(Q.host_family({"exe": "/x/saguaro-model-fake", "family": "glimmer"}), "glimmer")
+        self.assertEqual(Q.host_family({"exe": "/x/saguaro-qfn", "family": "glimmer"}), "")
+        self.assertNotEqual(Q.family_of({**host, "family": "nemochonk"}), "glimmer")
+        self.assertNotIn("nemochonk", Q.MODEL_DEFAULTS)   # (the server's host start keeps NemoChonk's defaults empty)
+
+    def test_host_family_to_defaults_row(self):
+        # (review F5) one explicit map: glimmer -> its row, nemochonk -> "mistral5" (no row yet: none), any other
+        # family -> none - never another family's row by fallback (family_of's "glm")
+        host = {"engine": "model-host", "exe": "/saguaro/bin/saguaro-model", "pack": "/models/x.gguf"}
+        self.assertEqual(server.host_sampling_defaults({**host, "family": "glimmer"}),
+                         {"temperature": 1.0, "top_p": 0.95, "top_k": 64})
+        rows = dict(server.maya_quants.MODEL_DEFAULTS)
+        rows.pop("mistral5", None)
+        with mock.patch.dict(server.maya_quants.MODEL_DEFAULTS, rows, clear=True):
+            self.assertEqual(server.host_sampling_defaults({**host, "family": "nemochonk"}), {})
+            self.assertEqual(server.host_sampling_defaults({**host, "family": "mistral5"}), {})
+            self.assertEqual(server.host_sampling_defaults({**host, "family": "glm"}), {})
+            self.assertEqual(server.host_sampling_defaults(host), {})
+        with mock.patch.dict(server.maya_quants.MODEL_DEFAULTS, {"mistral5": ({"temperature": 0.15}, "high")}):
+            self.assertEqual(server.host_sampling_defaults({**host, "family": "nemochonk"}), {"temperature": 0.15})
+        self.assertEqual(server.host_sampling_defaults({"exe": "/x/saguaro-qfn", "family": "glimmer"}), {})
 
 
 if __name__ == "__main__":

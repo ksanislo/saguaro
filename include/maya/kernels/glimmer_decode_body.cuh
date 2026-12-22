@@ -172,8 +172,8 @@ __global__ void glm_decode_tc_kernel(const GlmKvView* views, const float* q, flo
     }
     __syncwarp();
 
-    if (c1 <= c0) {   // an empty range's partial: inert in the merge
-        if (lane < 16) {
+    if (c1 <= c0) {   // an empty range's partial: inert in the merge (the slot holds gqa rows, not 16)
+        if (lane < 16 && lane < gqa) {
             float* pr = part + lane * (2 + hd);
             pr[0] = -INFINITY;
             pr[1] = 0.0f;

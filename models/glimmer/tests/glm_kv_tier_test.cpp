@@ -246,6 +246,213 @@ int main() {
             }
         }
 
+        // ---- E. (review S3) a card that refuses a growth: the window stays where it is on EVERY part and slides
+        //      from then on - no throw, no part half grown, every position still where the layout puts it; a
+        //      host that refuses the tier's next cells is a refusal reserve() names, not an exception
+        {
+            const int64_t blocks = 2, rb = 8, maxc = 2048, cap_cells = 64;
+            std::vector<sg::GlmTierPart> parts(2);
+            for (int i = 0; i < 2; ++i) {
+                parts[(size_t) i].dev = 1 + i;
+                parts[(size_t) i].bytes_per_cell = (uint64_t) (blocks * rb);
+                parts[(size_t) i].blocks = blocks;
+            }
+            sg::GlmTierMem mem = fake_mem();
+            const size_t limit = (size_t) cap_cells * (size_t) (blocks * rb);
+            mem.dev_alloc = [limit](size_t b, int dev) -> void* {   // card 2 holds no region past 64 cells
+                if (dev == 2 && b > limit) return nullptr;
+                void* p = nullptr;
+                return fk::malloc_device(&p, b, dev) == fk::kSuccess ? p : nullptr;
+            };
+            sg::GlmTierConfig c;
+            c.max_context = maxc;
+            c.start_cells = 16;
+            c.window_cells = 512;
+            sg::GlmKvTier t(parts, c, mem);
+            auto at = [&](size_t part, int64_t b, int64_t pos) -> uint8_t* {
+                const sm::PartView& v = t.parts()[part];
+                if (pos < v.split) return (uint8_t*) v.host.base + (size_t) (b * v.host.cells + pos) * rb;
+                return (uint8_t*) v.vram.base + (size_t) (b * v.vram.cells + pos - v.split) * rb;
+            };
+            int64_t written = 0, bad = 0, uneven = 0;
+            std::string why;
+            while (written < maxc && why.empty()) {
+                const int64_t n = std::min<int64_t>(29, maxc - written);
+                why = t.reserve(written + n);
+                if (!why.empty()) break;
+                uneven += t.parts()[0].vram.cells != t.parts()[1].vram.cells || t.parts()[0].split != t.parts()[1].split;
+                for (size_t part = 0; part < 2; ++part)
+                    for (int64_t p = written; p < written + n; ++p)
+                        for (int64_t b = 0; b < blocks; ++b) at(part, b, p)[0] = (uint8_t) (p * 5 + b + 17 * part);
+                written += n;
+            }
+            for (size_t part = 0; part < 2; ++part)
+                for (int64_t p = 0; p < written; ++p)
+                    for (int64_t b = 0; b < blocks; ++b) bad += at(part, b, p)[0] != (uint8_t) (p * 5 + b + 17 * part);
+            CHECK(why.empty() && written == maxc, "a refused growth slides instead (%s)", why.c_str());
+            CHECK(uneven == 0, "every part's window the same size after each reserve (%lld uneven)", (long long) uneven);
+            CHECK(t.vram_cells() == cap_cells && t.window_limit() == cap_cells,
+                  "the window stays at the %lld cells the card holds: %lld", (long long) cap_cells, (long long) t.vram_cells());
+            CHECK(bad == 0 && t.spills() > 0, "every position reads back through the slides (%lld bad, %lld spills)",
+                  (long long) bad, (long long) t.spills());
+
+            sg::GlmTierMem nohost = fake_mem();
+            nohost.host_alloc = [](size_t) -> void* { return nullptr; };
+            sg::GlmTierConfig c2 = c;
+            c2.window_cells = 32;
+            sg::GlmKvTier t2(parts, c2, nohost);
+            CHECK(t2.reserve(32).empty(), "the window alone holds the first 32 positions");
+            const int64_t split0 = t2.split();
+            const std::string w2 = t2.reserve(64);
+            CHECK(!w2.empty() && t2.split() == split0 && t2.parts()[0].split == t2.parts()[1].split,
+                  "a host that refuses the tier: reserve names it, nothing moved (%s)", w2.c_str());
+            std::printf("E. a card refusing the growth: window %lld cells, %lld spills; a host refusing: %s\n",
+                        (long long) t.vram_cells(), (long long) t.spills(), w2.c_str());
+        }
+
+        // ---- F. (review F2) a window whose first cells a card refuses: every reserve names the refusal, none
+        //      spins; once the card has room the next reserve grows it
+        {
+            std::vector<sg::GlmTierPart> parts(2);
+            for (int i = 0; i < 2; ++i) {
+                parts[(size_t) i].dev = 1 + i;
+                parts[(size_t) i].bytes_per_cell = 16;
+                parts[(size_t) i].blocks = 2;
+            }
+            bool refuse = true;
+            sg::GlmTierMem mem = fake_mem();
+            mem.dev_alloc = [&refuse](size_t b, int dev) -> void* {   // card 2: no cells at all while refusing
+                if (refuse && dev == 2 && b > 1) return nullptr;
+                void* p = nullptr;
+                return fk::malloc_device(&p, b, dev) == fk::kSuccess ? p : nullptr;
+            };
+            sg::GlmTierConfig c;
+            c.max_context = 256;
+            c.start_cells = 0;
+            c.window_cells = 64;
+            sg::GlmKvTier t(parts, c, mem);
+            const std::string w1 = t.reserve(8);
+            const std::string w2 = t.reserve(8);
+            CHECK(!w1.empty() && !w2.empty() && t.vram_cells() == 0,
+                  "first cells refused: every reserve names it (%s / %s)", w1.c_str(), w2.c_str());
+            refuse = false;
+            CHECK(t.reserve(8).empty() && t.addressable() >= 8, "the card has room again: the window grows (%lld)",
+                  (long long) t.addressable());
+            std::printf("F. first cells refused: \"%s\", then grown to %lld cells\n", w2.c_str(), (long long) t.vram_cells());
+        }
+
+        // ---- G. (review F3) a refusal that passes: the window grows again after kRegrowSpills slides, and a
+        //      park / restore forgets the refusal - a transient refusal does not shrink a conversation for life
+        {
+            const int64_t blocks = 2, rb = 8, cap_cells = 64;
+            std::vector<sg::GlmTierPart> parts(2);
+            for (int i = 0; i < 2; ++i) {
+                parts[(size_t) i].dev = 1 + i;
+                parts[(size_t) i].bytes_per_cell = (uint64_t) (blocks * rb);
+                parts[(size_t) i].blocks = blocks;
+            }
+            bool refuse = true;
+            const size_t limit = (size_t) cap_cells * (size_t) (blocks * rb);
+            sg::GlmTierMem mem = fake_mem();
+            mem.dev_alloc = [&refuse, limit](size_t b, int dev) -> void* {
+                if (refuse && dev == 2 && b > limit) return nullptr;
+                void* p = nullptr;
+                return fk::malloc_device(&p, b, dev) == fk::kSuccess ? p : nullptr;
+            };
+            sg::GlmTierConfig c;
+            c.max_context = 4096;
+            c.start_cells = 16;
+            c.window_cells = 512;
+            c.chunk_cells = 32;
+            sg::GlmKvTier t(parts, c, mem);
+            auto at = [&](size_t part, int64_t b, int64_t pos) -> uint8_t* {
+                const sm::PartView& v = t.parts()[part];
+                if (pos < v.split) return (uint8_t*) v.host.base + (size_t) (b * v.host.cells + pos) * rb;
+                return (uint8_t*) v.vram.base + (size_t) (b * v.vram.cells + pos - v.split) * rb;
+            };
+            int64_t written = 0;
+            std::string why;
+            auto write_to = [&](int64_t upto) {
+                while (written < upto && why.empty()) {
+                    const int64_t n = std::min<int64_t>(29, upto - written);
+                    why = t.reserve(written + n);
+                    if (!why.empty()) break;
+                    for (size_t part = 0; part < 2; ++part)
+                        for (int64_t p = written; p < written + n; ++p)
+                            for (int64_t b = 0; b < blocks; ++b) at(part, b, p)[0] = (uint8_t) (p * 7 + b + 13 * part);
+                    written += n;
+                }
+            };
+            write_to(200);
+            const int64_t capped = t.window_limit();
+            refuse = false;
+            write_to(2048);
+            int64_t bad = 0;
+            for (size_t part = 0; part < 2; ++part)
+                for (int64_t p = 0; p < written; ++p)
+                    for (int64_t b = 0; b < blocks; ++b) bad += at(part, b, p)[0] != (uint8_t) (p * 7 + b + 13 * part);
+            CHECK(capped == cap_cells, "the refusal caps the window at %lld: %lld", (long long) cap_cells, (long long) capped);
+            CHECK(why.empty() && t.window_limit() == 512 && t.vram_cells() == 512,
+                  "the card has room again: the window grows to its most after the slides (%lld cells, %s)",
+                  (long long) t.vram_cells(), why.c_str());
+            CHECK(bad == 0, "every position reads back through the regrowth (%lld bad)", (long long) bad);
+
+            refuse = true;
+            sg::GlmKvTier t2(parts, c, mem);
+            CHECK(t2.reserve(100).empty() && t2.window_limit() == cap_cells, "a second conversation capped at %lld",
+                  (long long) cap_cells);
+            refuse = false;
+            t2.park();
+            t2.restore();
+            const int64_t vc0 = t2.vram_cells();
+            CHECK(t2.window_limit() == 512 && t2.reserve(t2.addressable() + 1).empty() && t2.vram_cells() > vc0,
+                  "park / restore forgets the refusal: the window grows at once (%lld -> %lld)", (long long) vc0,
+                  (long long) t2.vram_cells());
+            std::printf("G. a refusal that passes: capped %lld, regrown to %lld; after a park / restore %lld\n",
+                        (long long) capped, (long long) t.vram_cells(), (long long) t2.vram_cells());
+        }
+
+        // ---- H. (review F4) a restore a card refuses: nothing allocated is kept, the conversation stays parked
+        //      with its bytes, and a later restore brings them back
+        {
+            std::vector<sg::GlmTierPart> parts(2);
+            for (int i = 0; i < 2; ++i) {
+                parts[(size_t) i].dev = 1 + i;
+                parts[(size_t) i].bytes_per_cell = 16;
+                parts[(size_t) i].blocks = 2;
+            }
+            bool refuse = false;
+            sg::GlmTierMem mem = fake_mem();
+            mem.dev_alloc = [&refuse](size_t b, int dev) -> void* {
+                if (refuse && dev == 2) return nullptr;
+                void* p = nullptr;
+                return fk::malloc_device(&p, b, dev) == fk::kSuccess ? p : nullptr;
+            };
+            sg::GlmTierConfig c;
+            c.max_context = 256;
+            c.start_cells = 32;
+            sg::GlmKvTier t(parts, c, mem);
+            CHECK(t.reserve(40).empty(), "the window holds 40 positions");
+            for (const sm::PartView& v : t.parts())
+                for (uint64_t k = 0; k < v.vram.bytes; ++k) ((uint8_t*) v.vram.base)[k] = (uint8_t) (k * 3 + 1);
+            const auto before = snapshot(t);
+            t.park();
+            const size_t f1 = free_vram(1);
+            refuse = true;
+            bool threw = false;
+            try {
+                t.restore();
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            CHECK(threw && t.parked() && free_vram(1) == f1,
+                  "a refused restore throws, stays parked, keeps no VRAM (card 1 free %zu -> %zu)", f1, free_vram(1));
+            refuse = false;
+            t.restore();
+            CHECK(!t.parked() && snapshot(t) == before, "the next restore brings every byte back");
+            std::printf("H. a refused restore: %s, then restored bitwise\n", threw ? "thrown, still parked" : "NOT THROWN");
+        }
+
         // ---- C / D. the model across the window edge, park / restore
         {
             const Golden g(fixture("tiny-glimmer.full.gld"));

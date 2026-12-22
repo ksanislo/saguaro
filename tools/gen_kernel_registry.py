@@ -216,6 +216,16 @@ KERNEL_VARIANTS = (
               "quantize_q8_1: one 36-byte block per 32 values, the warp butterfly's add order "
               "reproduced) - the portable path on every backend; the trained per-token INT8 "
               "activation path is GL0.10's"),
+    dict(op="act_mmq_i8", quant="", needs=("dp4a",), exact_class="", backend="cuda", portable=False,
+         note="the per-token INT8 activation MMQ's int8 dp4a path (src/kernels/cuda/glimmer_linear.cu's "
+              "mmv_q_i8_kernel, __dp4a on sm_61+); the kernel is in the shared lane since gl0-4-shared, "
+              "and this entry is the selection table the GL0.10 "
+              "plan names for the 27B (the second family the design promotes a path for); the sm_75 IMMA "
+              "and the iu8 WMMA accelerated variants land with their kernels after a card check"),
+    dict(op="act_mmq_i8", quant="", needs=(), exact_class="", backend="", portable=True,
+         note="the q8_1 activation path (gl0-4's linear kernels) - the fallback a class declaring no "
+              "int8 dot gets (sm_60, Metal, and the HIP classes until the iu8 WMMA / dot4 variants "
+              "land), per the plan's sm_60 and Metal keep q8_1"),
 )
 
 # The ops the registry carries, in the table's order (the test pins every one answers a pick).

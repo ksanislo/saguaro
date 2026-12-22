@@ -138,8 +138,8 @@ void df2_widen_bf16_fp16(const uint16_t* src, uint16_t* dst, int64_t n);
 ///   out[r][c] = sum_{o < kernel, r - o >= 0} (base[o][c] + dyn[r][o * groups + c / group]) * x[r - o][c]
 ///
 /// (x is [rows][H]; the shift is WITHIN the block - row r - o of the same block, o past the block's
-/// front contributing zero - and `dyn` points at this convolution's side's [kernel][groups] slice
-/// of row 0: side s at dyn + s * kernel * groups, tap o at + o * groups.  `base` is this layer's
+/// front contributing zero - and `dyn` is the dynamic projection's buffer head, strided per row:
+/// row r's side-s slice at dyn + r * dyn_stride + s * kernel * groups, tap o at + o * groups.  `base` is this layer's
 /// [kernel][H] base of the side, at base + s * H * kernel, tap o at + o * H.  `resid` (optional,
 /// out may equal it) is the residual the finish convolution adds.)
 void df2_conv(const float* x, const float* dyn, int64_t dyn_stride, const float* base,

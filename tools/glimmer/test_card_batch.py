@@ -21,12 +21,12 @@ import tomllib
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))   # tools/: not tools/glimmer, whose gguf.py would shadow gguf-py
 sys.path.insert(0, str(HERE.parents[1]))
 
-import card_batch as CB  # noqa: E402
-import card_batch_mortar as MORTAR  # noqa: E402
-import card_batch_paul as PAUL  # noqa: E402
+from glimmer import card_batch as CB  # noqa: E402
+from glimmer import card_batch_mortar as MORTAR  # noqa: E402
+from glimmer import card_batch_paul as PAUL  # noqa: E402
 
 # (the discover run keeps this process: tools/glimmer on sys.path - this file's insert and the card_batch_* modules'
 #  own - puts the family helper gguf.py ahead of the real gguf package for every module imported afterwards
