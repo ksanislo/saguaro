@@ -91,6 +91,12 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   the accepted counts, the window shapes and with them the greedy answer changed from one fresh start to the
   next. The cells are now written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not
   affected.
+- **A picture question no longer waits for a running text answer.** With a long reply streaming, a picture sent
+  after it waited for the reply to end before its picture was even read - its first token came seconds after the
+  answer had finished, and the engine saw the request only then. The picture's encode now takes its own place in
+  the queue and runs beside the decoding slots, the way the batch engine already admits a text read beside a
+  running answer (and the way the elastic encoder's VLEND path already did); one picture is still read at a time,
+  and engines without that admission keep the old whole-engine turn.
 
 **Upgrading from 1.3.x** - the full list, with every old name and its new one, is
 [docs/UPGRADING-1.4.md](docs/UPGRADING-1.4.md):
