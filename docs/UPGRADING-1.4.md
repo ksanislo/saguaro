@@ -19,24 +19,18 @@ saved conversations - [Saved conversations](#saved-conversations), below.
 
 ## Saved conversations
 
-Back up the session folder before you update. The saved conversations live in the install's session folder
-(`var/models/<model>/sessions`, `--session-dir`), and a rollback to 1.3.x can leave it without them:
+Saved conversations are a cache. They live in the install's session folder (`var/models/<model>/sessions`,
+`--session-dir`), each bound to the model, the config and the build that wrote it:
 
-- **A config identity change keeps the saves that no longer match aside, not deleted.** Every save is bound to the
-  model and config that wrote it. When a 1.4.0 start's identity differs - dropping `--mtp`, changing the model or
-  the config, an older 1.4 build - those saves move to `<session-dir>/foreign/<identity>/` (a rename, no copy; one
-  line: "N saved conversations kept aside (identity changed: ...)"), and a later start with that identity again
-  moves them back and restores from them. The kept-aside area is capped by age (14 days by default) and size (the
-  folder's own cap by default), oldest first ([USING.md](USING.md#saved-conversations)).
+- **A change of that identity starts them fresh.** Another model or quant, a config change such as dropping
+  `--mtp`, another build - the update itself where it moved the identity, or a rollback - and the next start removes
+  the files that no longer match (its log names each with a "drop" line).
+  Copy the folder aside first if you want them back after a rollback.
 - **The Metal position fix retires the Mac's older saves.** Saves from a Mac build without the fix hold the wrong
   token positions (reply tokens were at the wrong positions with `--vision` and parallel chats, wrong since 1.3.4), so
-  1.4.0 leaves them where they are - not continued, not restored, not moved to `foreign/`, not counted toward the
-  folder's cap, one start line names them; the folder is safe to clear by hand (its newer saves go too). CUDA, HIP and
-  their saved conversations are unchanged.
-- **A rollback to 1.3.x costs the saves that do not match its identity.** 1.3.x removes at its next start the saves
-  it cannot match - on the Mac that is every save 1.4.0 wrote (the position fix's epoch is part of 1.4.0's
-  identity); 1.3.x has no kept-aside area, so it removes any save of another identity and never looks in
-  `foreign/`. This is why the session folder's backup comes first.
+  1.4.0's first start removes them, one line for the lot. CUDA, HIP and their saved conversations are unchanged.
+- **A rollback to 1.3.x does the same.** 1.3.x removes at its next start the saves it cannot match - on the Mac every
+  save 1.4.0 wrote (the position fix's epoch is part of 1.4.0's identity).
 
 ## What the update does
 

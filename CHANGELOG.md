@@ -99,16 +99,18 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   now written behind a barrier. With that and the position fix below, drafted text matched the undrafted text on 54 of
   54 checks, the same over 5 fresh starts (KL 0.015 -> 0.0048), so Qwen4's Mac setup drafts with the model file's MTP
   block (`--mtp`, one draft a step) as before, `--drafting measure` included (the Mac does not measure MTP drafting;
-  one line says so). `--drafting off` over a config that drafted keeps its `--mtp` with `--mtp-max-t 1` (drafts off),
-  so the install's saved conversations still match. Qwen3.8-Flash-Next's drafter and the main model were not affected.
+  one line says so). `--drafting off` leaves `--mtp` out. Qwen3.8-Flash-Next's drafter and the main model were not affected.
 - **Mac: reply tokens at the right positions with `--vision` and parallel chats** (wrong since 1.3.4). With `--vision`
   a batch window never wrote its rows' positions, so the last row of each window (every reply token with drafting off)
   was rotated as position 0; and a rejected draft past a block's end replaced a kept indexer key. Metal now uses the
   per-slot positions and the held-back indexer keys CUDA's windows use: a verify window's rows are the one-token
   calls' bits at every width, so drafted answers are repeatable and equal the undrafted ones on the prompts compared.
-  Conversations saved by a Mac build without this fix hold the wrong positions: they are not continued (left on disk,
-  not counted toward the folder's cap, one start line names them; the folder can be cleared by hand). CUDA, HIP and
-  their saved conversations are unchanged.
+  Conversations saved by a Mac build without this fix hold the wrong positions: they are not continued - the first
+  start removes them, one line for the lot. CUDA, HIP and their saved conversations are unchanged.
+- **Saved conversations are a cache.** A save is bound to the model, the config and the build that wrote it; a change
+  that changes that identity - another model or quant, a config change such as dropping `--mtp`, another build, a
+  rollback - starts the conversations fresh, and the old files are removed at the next start (one line per file). Back
+  the session folder up first if you want to keep them for that build.
 - **A picture question no longer waits for a running text answer.** With a long reply streaming, a picture sent
   after it waited for the reply to end before its picture was even read - its first token came seconds after the
   answer had finished, and the engine saw the request only then. The picture's encode now takes its own place in
@@ -202,6 +204,11 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
 
 The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answers. Test releases for the gates
 on every host, not release candidates.
+
+**Fixed since beta.15**
+- Saved conversations are a cache again: a save another model, config or build wrote is removed at the next start
+  (beta.15 kept such saves aside in `foreign/`); a Mac save from before the position fix is removed the same way.
+- Mac: `--drafting off` on a re-setup drops `--mtp` again (beta.15 kept it with `--mtp-max-t 1` to protect the saves).
 
 **Fixed since beta.14**
 - NemoChonk Nano and Glimmer run on the new model host (one host for every model family as they move over); NemoChonk keeps every expert in VRAM on 4 x T4 at 1M context, uses the model's own chat template, and its expert-parallel pairs stay correct when long conversations take memory back.
