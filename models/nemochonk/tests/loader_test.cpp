@@ -140,6 +140,23 @@ static void tiny_blk() {
     CHECK(ok.layout == "MXFP4+BF16", "matching overrides");
 }
 
+static void tiny_mixed() {
+    const Loaded L = load(fixture("tiny-mx-mixed.blk.gguf"), "", "", "");
+    CHECK(L.expert.name == "MXFP4" && L.dense.name == "BF16", "quant %s/%s", L.expert.name.c_str(),
+          L.dense.name.c_str());
+    const ExpertIndex ix = build_expert_index(L);
+    CHECK(ix.records.size() == 64, "index records %zu", ix.records.size());
+    for (const auto& r : ix.records) {
+        CHECK(r.up_bytes == 3264 && r.down_bytes == 12288, "slice bytes %ld %ld", (long)r.up_bytes,
+              (long)r.down_bytes);
+        CHECK(r.up_offset >= L.file->data_start() && r.up_offset + r.up_bytes <= L.file->file_size(),
+              "up slice in file");
+        CHECK(r.down_offset >= L.file->data_start() && r.down_offset + r.down_bytes <= L.file->file_size(),
+              "down slice in file");
+    }
+    expert_index_verify(ix, L);
+}
+
 static void tiny_orig() {
     const Loaded L = load(fixture("tiny-mx.orig.gguf"), "", "", "");
     CHECK(L.names_map == "orig", "names_map %s", L.names_map.c_str());
@@ -327,6 +344,7 @@ static void refusals() {
 
 int main() {
     tiny_blk();
+    tiny_mixed();
     tiny_orig();
     nano();
     refusals();

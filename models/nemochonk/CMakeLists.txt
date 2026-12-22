@@ -309,6 +309,21 @@ if(MAYA_BUILD_TESTS)
                                                                 maya_mem_planner maya_exec_choose maya_warnings)
   add_test(NAME nemochonk_model_state_fake_test COMMAND nemochonk_model_state_fake_test)
   set_tests_properties(nemochonk_model_state_fake_test PROPERTIES LABELS nemochonk)
+  # PLAN-nc-n0-fixes B1: the pick kernel at its REAL launch shape - topk_device's <<<T, kTopkBlock>>> (1024 threads
+  # a row) over the radix path - against the CPU core's select_picks.  tests/device's dsa test drives the same kernel
+  # one thread at a time, where a block's __shared__ and a local one are the same thing; this is the check that runs
+  # the block's real thread count, so it is the one that sees the radix state every thread reads each pass.  It needs
+  # a card: label nemochonk-device, the manager runs it (a CPU-only build never registers it).
+  if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
+    add_executable(nemochonk_dsa_topk_launch_test tests/dsa_topk_launch_test.cu)
+    target_link_libraries(nemochonk_dsa_topk_launch_test PRIVATE nemochonk_kernels ${_maya_gpu_runtime_target}
+                                                                  maya_warnings)
+    if(MAYA_ENABLE_HIP)   # (the root's HIP GLOB covers src/ bench/ tests/ only, not models/)
+      set_source_files_properties(tests/dsa_topk_launch_test.cu PROPERTIES LANGUAGE HIP)
+    endif()
+    add_test(NAME nemochonk_dsa_topk_launch_test COMMAND nemochonk_dsa_topk_launch_test)
+    set_tests_properties(nemochonk_dsa_topk_launch_test PROPERTIES LABELS nemochonk-device)
+  endif()
   # N0.5: the device kernels' bodies on the CPU (their own subdirectory: it compiles kernels/dsa.cu as C++)
   add_subdirectory(tests/device)
 endif()

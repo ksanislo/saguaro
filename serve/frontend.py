@@ -30,7 +30,7 @@ import jinja2
 import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-from serve import glimmer_encoding
+from serve import glimmer_encoding, mistral5_encoding
 from serve.response_schema import json_instruction, with_system_note
 
 
@@ -84,6 +84,12 @@ class ChatTemplate:
         # OutputParser reads); reasoning_effort low / medium / high / xhigh, the default xhigh and "thinking off"
         # low (Q13, llama.cpp #35191)
         self.glimmer = "<atem:function_calls>" in self.source and "reasoning_effort_map" in self.source
+        # NemoChonk (tools/mistral5/chat_template.jinja, Mistral's v15 template): the [SYSTEM_PROMPT] header,
+        # <|system|> / <|user|> / <|assistant|> / <|tool|> turns, the assistant's reasoning inside
+        # <|think> ... <|/think|>, tool calls as [TOOL_CALLS]name[ARGS]{json} lines (Mistral5Rewriter -
+        # serve/mistral5_encoding.py - turns them into what OutputParser reads, markers inside the arguments'
+        # JSON strings included); reasoning_effort low / high / max, the default high and "thinking off" low
+        self.mistral5 = "[TOOL_CALLS]" in self.source and "reasoning_effort_map" in self.source
         # CYBER-FROST-3.8-PS (a Qwen3.8 template that sets enable_thinking = true itself): it opens <think> whatever it
         # is told.  Thinking off (a client's, or a forced tool call's) closes the block the way its Qwen base's template
         # writes thinking off - <think>\n\n</think>\n\n - so the prompt and the server's parser agree
@@ -282,6 +288,20 @@ class ChatTemplate:
                 kwargs["reasoning_effort"] = glimmer_encoding.OFF_EFFORT
             elif level is not None:
                 kwargs["reasoning_effort"] = glimmer_encoding.effort_for(level)
+            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        **kwargs)
+        if self.mistral5:
+            # low / high / max by the template's own names; "thinking off" is low (there is no "off"), medium and
+            # xhigh reach it by the server's map (serve/mistral5_encoding.effort_for); nothing named sets
+            # nothing, and the template's own default (high) applies, as it does in the port
+            off = kwargs.pop("enable_thinking", True) is False
+            level = kwargs.pop("reasoning_effort", None)
+            level = name or level
+            kwargs.pop("thinking_mode", None)
+            if off:
+                kwargs["reasoning_effort"] = mistral5_encoding.OFF_EFFORT
+            elif level is not None:
+                kwargs["reasoning_effort"] = mistral5_encoding.effort_for(level)
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
         if self.qwen4:
@@ -670,10 +690,12 @@ def check_messages(req: dict, key: str = "messages") -> None:
 
 
 def openai_to_messages(req: dict, deepseek: bool = False,
-                       inkling: bool = False, glimmer: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+                       inkling: bool = False, glimmer: bool = False,
+                       mistral5: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  inkling (ChatTemplate.inkling):
     the tool call ids and a tool message's name do (its template names a tool result by them).  glimmer
-    (ChatTemplate.glimmer): the same - its template looks a result's tool up by the call's id when it has no name."""
+    (ChatTemplate.glimmer) / mistral5 (ChatTemplate.mistral5): the same - their templates look a result's tool
+    up by the call's id when it has no name."""
     check_messages(req)
     if deepseek:
         from serve.ds41_encoding import _tool_name_for_encoding, tools_from_openai_format
@@ -736,9 +758,9 @@ def openai_to_messages(req: dict, deepseek: bool = False,
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
-        if (inkling or glimmer) and role == "tool" and m.get("tool_call_id"):   # (the template names a result by it)
+        if (inkling or glimmer or mistral5) and role == "tool" and m.get("tool_call_id"):   # (the template names a result by it)
             out["tool_call_id"] = m["tool_call_id"]
-        if (inkling or glimmer) and role == "tool" and m.get("name"):   # a tool message's own name: the header it is written with
+        if (inkling or glimmer or mistral5) and role == "tool" and m.get("name"):   # a tool message's own name: the header it is written with
             out["name"] = m["name"]
         if m.get("tool_calls"):
             calls = []
@@ -748,7 +770,7 @@ def openai_to_messages(req: dict, deepseek: bool = False,
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
-                if (inkling or glimmer) and c.get("id"):
+                if (inkling or glimmer or mistral5) and c.get("id"):
                     calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
@@ -778,8 +800,9 @@ def openai_to_messages(req: dict, deepseek: bool = False,
 
 
 def anthropic_to_messages(req: dict, deepseek: bool = False,
-                          inkling: bool = False, glimmer: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
-    """Anthropic Messages -> (template messages, template tools, template kwargs).  inkling / glimmer: as
+                          inkling: bool = False, glimmer: bool = False,
+                          mistral5: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """Anthropic Messages -> (template messages, template tools, template kwargs).  inkling / glimmer / mistral5: as
     openai_to_messages (the ids and the result's name reach the template)."""
     check_messages(req)
     messages = []
@@ -812,12 +835,12 @@ def anthropic_to_messages(req: dict, deepseek: bool = False,
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
-                elif (inkling or glimmer) and block.get("id"):
+                elif (inkling or glimmer or mistral5) and block.get("id"):
                     call["id"] = block["id"]
                 calls.append(call)
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
-                if (inkling or glimmer) and block.get("tool_use_id"):
+                if (inkling or glimmer or mistral5) and block.get("tool_use_id"):
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning:
             out = {"role": m["role"], "content": ("\n\n" if deepseek else "").join(text)}
@@ -1898,7 +1921,7 @@ class OutputParser:
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, inkling: bool = False, ernie: bool = False,
                  inkling_note: bool = False, quoted_think_end: bool = False, reject_tool_protocol: bool = False,
-                 call_marks: bool = False, glimmer: bool = False):
+                 call_marks: bool = False, glimmer: bool = False, mistral5: bool = False):
         self.state = "reasoning" if thinking else "content"
         # call_marks (Qwen4): a call opens and closes only at the marks the server writes for the model's call tokens
         # (CALL_MARK) - a <tool_call> written as text, prose about tool calling, stays text
@@ -1919,14 +1942,17 @@ class OutputParser:
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
             InklingRewriter(thinking, note=inkling_note) if inkling else ErnieRewriter(tools) if ernie else \
-            glimmer_encoding.AtemRewriter(tools) if glimmer else None
+            glimmer_encoding.AtemRewriter(tools) if glimmer else mistral5_encoding.Mistral5Rewriter() if mistral5 \
+                else None
         # (Inkling 2: its typed segments, InklingRewriter - with its note segment when the template has one;
         #  ERNIE-5.5: its think tags and invoke blocks, ErnieRewriter;
-        #  Muse Glimmer: its ATEM turns and <atem:function_calls> blocks, AtemRewriter)
+        #  Muse Glimmer: its ATEM turns and <atem:function_calls> blocks, AtemRewriter;
+        #  NemoChonk: its <|think|> turns and [TOOL_CALLS]name[ARGS]{json} lines, Mistral5Rewriter)
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
-        self.schemas = {} if dsml or minimax or inkling or ernie or glimmer else {t.get("name"): t for t in tools or []}
+        self.schemas = {} if dsml or minimax or inkling or ernie or glimmer or mistral5 \
+            else {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees

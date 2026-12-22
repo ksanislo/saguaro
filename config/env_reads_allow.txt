@@ -2258,6 +2258,7 @@ tools/maya_bench.py	SAGUARO_BENCH_LOCK_OK
 tools/maya_bench.py	SAGUARO_GPU_LOCKS
 tools/maya_bench.py	SAGUARO_HOT_FLAG
 tools/names_scan.py	SAGUARO_X
+tools/nemochonk/nc_cards.py	SAGUARO_CLOCK_CMD
 tools/p3_exit.py	SAGUARO_CLOCK_CMD
 tools/qwen4_dayone.py	SAGUARO_MODELS_DIR
 tools/saguaro_top/fetch.py	SAGUARO_API_KEY

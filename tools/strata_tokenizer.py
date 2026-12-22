@@ -95,6 +95,24 @@ GLM_PATTERN = (
     r"|\s+"
 )
 
+# The `tekken` pre-tokenizer (NemoChonk's Tekken tokenizer, tiktoken-style): one Split regex before the
+# byte-level map - a contraction, then a word (an optional lead that is neither letter nor digit, then
+# letters and combining marks), digit runs of at most three, punctuation runs, newlines, trailing
+# whitespace, whitespace - and merges by rank (no ignore_merges, no normalizer).  The GPT-4 family's
+# shape; THIS is the fixture's pattern - the model's own tokenizer.json was not in this worktree when the
+# family was written (PLAN-nc-n1-5, N1.5 runs beside N0), and the release's file carries its own Split:
+# from_tekken reads the pattern the tekken.json file names, and this transcription is the GGUF path's
+# (tokenizer.ggml.pre = "tekken" carries no regex, as no GGUF does) until then.
+TEKKEN_PATTERN = (
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
+    r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
+    r"|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
 
 # `tekken-num3` (NemoChonk's GGUF: tokenizer.ggml.pre): Tekken's Split with numbers in right-aligned groups of three -
 # llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 (MIT; /data/llm/llama.cpp-qwen4 59b7165), written
@@ -208,6 +226,8 @@ def pre_pattern(pre: str) -> str:
         return BAILINGMOE2_PATTERN
     if pre in TEKKEN_PRE:
         return TEKKEN_NUM3_PATTERN
+    if pre == "tekken":   # (a tekken.json's own name: the fixture transcription, from_tekken's default)
+        return TEKKEN_PATTERN
     return QWEN35_PATTERN
 
 
@@ -229,15 +249,16 @@ def qwen_pre_of(tokenizer_json) -> str:
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None,
+                 pattern: str | None = None):
         self.tokens = tokens
         self.pre = pre
         # Each supported scheme names a transcription of the vendored llama.cpp reference; an
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
         if pre not in ("qwen35", "qwen4", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2",
-                       "ernie5") + O200K + TEKKEN_PRE:
+                       "ernie5", "tekken") + O200K + TEKKEN_PRE:
             raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, qwen4, glm4, glm5, deepseek3, "
-                             "minimax, hy_v4, ernie5, gpt-4o, inkling, inkling2, tekken-num3" % pre)
+                             "minimax, hy_v4, bailingmoe2, ernie5, tekken, gpt-4o, inkling, inkling2, tekken-num3" % pre)
         # glm4/glm5 set ignore_merges: an exact vocab hit emits the whole pre-token piece.  `gpt-4o` (Inkling 2's: its
         # tokenizer.json's one Split with GPT-4o's o200k regex - MINIMAX_PATTERN - and no normalizer, its BPE with
         # ignore_merges; also named "inkling": O200K) the same
@@ -260,10 +281,14 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = (_IsolatedSplits(PRE_ISOLATED[pre]) if pre in PRE_ISOLATED else
+        # (a file that carries its own Split - a tekken.json's `pattern`, tiktoken-style: the regex travels
+        # with the vocab - is read as it is written; the pre-tokenizer's transcription is the fallback)
+        self._re = (regex.compile(pattern) if pattern else
+                    _IsolatedSplits(PRE_ISOLATED[pre]) if pre in PRE_ISOLATED else
                     regex.compile(BAILINGMOE2_PATTERN) if pre == "bailingmoe2" else
                     regex.compile(MINIMAX_PATTERN) if pre in ("minimax",) + O200K else
                     regex.compile(pre_pattern(pre)))
+        self.pattern = pattern
         self._nfc = pre == "minimax"
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
@@ -392,6 +417,21 @@ class Tokenizer:
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
                    md.get("tokenizer.ggml.pre", "qwen35"), special)
+
+    @classmethod
+    def from_tekken(cls, path) -> "Tokenizer":
+        """A model folder's tekken.json - NemoChonk's Tekken tokenizer's published vocab file, tiktoken-style:
+        the Split regex travels with the vocab, so the reader ships what the file says.  The file mirrors
+        the GGUF's tokenizer header - `tokens` / `merges` as tokenizer.ggml.tokens / .merges, `token_type`
+        optional, `pre` naming the pre-tokenizer ("tekken" unless the file says otherwise), `pattern` its
+        Split (TEKKEN_PATTERN unless the file says otherwise) - plus `special_ids` ({"bos": .., "eos": ..},
+        as the header's bos / eos token ids)."""
+        tj = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+        tokens, merges = tj.get("tokens"), tj.get("merges")
+        if not isinstance(tokens, list) or not isinstance(merges, list):
+            raise ValueError("%s: tekken.json needs tokens and merges" % path)
+        return cls(tokens, merges, tj.get("token_type") or None, tj.get("pre") or "tekken",
+                   tj.get("special_ids") or None, pattern=tj.get("pattern"))
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
@@ -570,6 +610,8 @@ def extract(gguf_path, out_dir, chat_template=None) -> dict:
         "pre_pattern_source": ("GPT-4o's o200k Split, as the model's tokenizer.json gives it" if tk.pre in O200K else
                                "llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 (tokenizer.json form, "
                                "ignore_merges)" if tk.pre in TEKKEN_PRE else
+                               "the fixture's transcription of the GPT-4 family's Split, until the release's "
+                               "tokenizer.json lands" if tk.pre == "tekken" else
                                "llama.cpp PR 33626 src/llama-vocab.cpp (qwen4: LLAMA_VOCAB_PRE_TYPE_QWEN35 + "
                                "ignore_merges)" if tk.pre in QWEN4_PRE else
                                ".ref/llama.cpp src/llama-vocab.cpp L406 (LLAMA_VOCAB_PRE_TYPE_CHATGLM4; "

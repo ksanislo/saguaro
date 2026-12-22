@@ -155,6 +155,12 @@ int main() {
         decode(tiny, 1);
         decode(tiny, 8);   // splits past np: the empty partials' path
         std::printf("gather + decode (tiny geometry, 3 rows, np 1 / 5 / 8, splits 8): bitwise the host's\n");
+
+        const Case zero = make_case(rng, Config{4, 64, 0.125f, 8}, 3, 40, {0, 5, 8});
+        gather(zero);
+        decode(zero, 1);
+        decode(zero, 8);
+        std::printf("gather + decode (tiny geometry, 3 rows, np 0 / 5 / 8): the np=0 row is the host's zeros\n");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

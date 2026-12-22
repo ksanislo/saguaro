@@ -73,6 +73,22 @@
    "input": 0.28,
    "cached": 0.028,
    "output": 1.13
+  },
+  "nemochonk-nano": {
+   "api": "Mistral",
+   "openrouter": "mistralai/mistral-5-nano",
+   "match": "nemo[-_.]?chonk[-_.]?nano",
+   "input": 0.042,
+   "cached": 0.005,
+   "output": 0.12
+  },
+  "nemochonk-flash": {
+   "api": "Mistral",
+   "openrouter": "mistralai/mistral-5-flash",
+   "match": "nemo[-_.]?chonk[-_.]?flash",
+   "input": 0.084,
+   "cached": 0.01,
+   "output": 0.24
   }
  }
 }

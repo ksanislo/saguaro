@@ -15,18 +15,15 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
+#include <stdexcept>
+#include <string>
 
 namespace nemochonk::mtp {
 namespace {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
-    }
+    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 // the null stream orders every launch already; a host sync after each call is a debugging aid (NEMOCHONK_SYNC=1)
@@ -34,10 +31,7 @@ void sync(const char* what, void* stream) {
     static const bool dbg = std::getenv("NEMOCHONK_SYNC") != nullptr;
     if (stream == nullptr && dbg) {
         const cudaError_t e = cudaDeviceSynchronize();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-            std::exit(1);
-        }
+        if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
     }
 }
 

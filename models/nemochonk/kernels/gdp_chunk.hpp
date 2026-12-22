@@ -60,7 +60,6 @@
 #include "nemochonk/kernels/gdp.hpp"
 
 #include <cstdint>
-#include <cstring>
 #include <initializer_list>
 
 // The tile / workspace size helpers are read by the launch sites and the gate test (host) AND by the
@@ -188,7 +187,13 @@ inline constexpr GdpChunkTier gdp_chunk_path_of_hip(const char* gcn, int wmma_ok
     if (!wmma_ok || gcn == nullptr) return GdpChunkTier::Fma;
     for (const char* p : {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152",
                           "gfx1200", "gfx1201"}) {
-        if (std::strncmp(gcn, p, 7) == 0) return GdpChunkTier::HipWmma;
+        bool eq = true;
+        for (int i = 0; i < 7; ++i)
+            if (gcn[i] != p[i]) {
+                eq = false;
+                break;
+            }
+        if (eq) return GdpChunkTier::HipWmma;
     }
     return GdpChunkTier::Fma;
 }
