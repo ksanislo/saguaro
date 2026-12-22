@@ -107,12 +107,13 @@ inline sm::Placement placement_report(const NcPlacement& pl, const NcCosts& c, c
         const uint64_t carve =
             plan_scratch(g, stage_shape(g, st.b0, st.b1, last, (int) max_T, o.max_rows, ctx, o.score_budget)).total;
         const NcStageBuffers bufs = stage_buffers(pl, c, g, s, max_T, o.mqa_splits);
-        d.work_bytes = carve + bufs.total() + kc.stream;
-        d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack + kc.stream_slack;   // (the carve: one allocation)
+        d.work_bytes = carve + bufs.total();
+        d.slack_bytes = need.slack + upload_slack(carve) + bufs.slack;   // (the carve: one allocation)
+        d.cache_stream_bytes = kc.stream + kc.stream_slack;   // (only a card short of its experts streams)
         // the hand-off to the next stage across sockets bounces through pinned host slots (nc_comm.hpp's NcHandoff:
         // 2 x 8 MiB); a peer copy holds none
         if (!last && st.handoff == ex::CommKind::HostBounce) d.host_bytes = 2ull * (8ull << 20);
-        d.host_bytes += kc.pin;
+        d.host_bytes += kc.pin;   // (the pinned ring: host RAM, booked whether or not the card streams - 27 MB)
         r.devices.push_back(d);
     }
     r.logits_dev = pl.head_dev();

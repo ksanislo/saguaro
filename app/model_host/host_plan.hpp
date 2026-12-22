@@ -198,7 +198,7 @@ inline std::string card_lines(const mem::PlanResult& r, const std::vector<int>& 
 // entry (0 where the card reports no cache); `why` names the cards below their floor (the plan otherwise valid).
 struct CacheFit {
     std::vector<int64_t> slots, all, floor;
-    std::vector<uint64_t> slot_bytes;
+    std::vector<uint64_t> slot_bytes, stream;   // stream: the stage a short card holds beside its slots (0: none)
     bool any = false;
     std::string why;
 };
@@ -209,6 +209,8 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
     f.all.assign(devices.size(), 0);
     f.floor.assign(devices.size(), 0);
     f.slot_bytes.assign(devices.size(), 0);
+    f.stream.assign(devices.size(), 0);
+    std::vector<uint64_t> stream(devices.size(), 0);
     if (!s.placement) return f;
     for (const model::DevicePlace& dp : s.placement->devices) {
         const int i = index_of(devices, dp.dev);
@@ -217,10 +219,16 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
         f.all[(size_t) i] += dp.cache_slots;
         f.floor[(size_t) i] += dp.cache_min_slots;
         f.slot_bytes[(size_t) i] = std::max<uint64_t>(f.slot_bytes[(size_t) i], dp.cache_slot_bytes);
+        stream[(size_t) i] += dp.cache_stream_bytes;
     }
     for (size_t i = 0; i < devices.size() && i < r.devices.size(); ++i) {
         if (!f.slot_bytes[i]) continue;
-        f.slots[i] = std::min<int64_t>(f.all[i], (int64_t) (r.devices[i].expert_vram / f.slot_bytes[i]));
+        const uint64_t room = r.devices[i].capacity > r.devices[i].need ? r.devices[i].capacity - r.devices[i].need : 0;
+        f.slots[i] = std::min<int64_t>(f.all[i], (int64_t) (room / f.slot_bytes[i]));
+        if (f.slots[i] < f.all[i]) {   // short of its experts: the stream stage first, the slots in what is left
+            f.stream[i] = stream[i];
+            f.slots[i] = std::min<int64_t>(f.all[i], (int64_t) ((room > stream[i] ? room - stream[i] : 0) / f.slot_bytes[i]));
+        }
         if (r.valid && f.slots[i] < f.floor[i])
             f.why += std::string(f.why.empty() ? "" : "; ") + "card " + std::to_string(devices[i]) + " holds " +
                      std::to_string(f.slots[i]) + " expert slots past its need, its floor is " +
@@ -236,7 +244,9 @@ inline std::string cache_lines(const CacheFit& f, const std::vector<int>& device
         if (f.slot_bytes[i])
             o += "card " + std::to_string(devices[i]) + ": expert cache " + std::to_string(f.slots[i]) + " of " +
                  std::to_string(f.all[i]) + " slots (" + gib((uint64_t) f.slots[i] * f.slot_bytes[i]) + ", floor " +
-                 std::to_string(f.floor[i]) + "); the rest from host RAM\n";
+                 std::to_string(f.floor[i]) + ")" +
+                 (f.slots[i] < f.all[i] ? "; the rest from host RAM, a stream stage of " + gib(f.stream[i])
+                                        : "; every expert on the card") + "\n";
     return o;
 }
 
@@ -255,7 +265,7 @@ inline std::vector<uint64_t> cards_in_use(const std::vector<int>& devices, mem::
 
 inline std::vector<uint64_t> cache_bytes(const CacheFit& f) {
     std::vector<uint64_t> b(f.slots.size(), 0);
-    for (size_t i = 0; i < b.size(); ++i) b[i] = (uint64_t) f.slots[i] * f.slot_bytes[i];
+    for (size_t i = 0; i < b.size(); ++i) b[i] = (uint64_t) f.slots[i] * f.slot_bytes[i] + f.stream[i];
     return b;
 }
 

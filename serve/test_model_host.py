@@ -574,7 +574,8 @@ class HostFakeCardsTest(unittest.TestCase):
         t = max(range(2), key=lambda c: plan["devices"][c]["need_bytes"])   # (the cards are one size: the fuller one)
         def kib(frac):
             exp = cache[t]["cache_slots"] * cache[t]["cache_slot_bytes"]
-            return str((margin + plan["devices"][t]["need_bytes"] + int(exp * frac)) // 1024 + 1)
+            return str((margin + plan["devices"][t]["need_bytes"] + cache[t]["cache_stream_bytes"] + int(exp * frac))
+                       // 1024 + 1)   # (a short card books its stream stage first)
         _, err = self.fake_json("plan", 2, {"MODEL_HOST_TEST_FAKE_KIB": kib(0.5)})
         m = re.search(rf"card {t}: expert cache (\d+) of (\d+) slots", err)
         self.assertTrue(m, err)
@@ -598,6 +599,29 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertNotIn("PAST THE PLAN", log)
         _, err = self.fake_json("plan", 2, {"MODEL_HOST_TEST_FAKE_KIB": kib(0.02)})
         self.assertRegex(err, r"card \d holds \d+ expert slots past its need, its floor is \d+")
+
+    def test_stream_stage_only_on_a_short_card(self):
+        # a card that holds every one of its experts books no stream stage (the read's misses' stage + its pinned
+        # ring): its expert booking is its slots alone; a card short of its experts books the stage beside them
+        spec, _ = self.fake_json("describe", 2)
+        cache = {d["dev"]: d for d in spec["placement"]["devices"]}
+        self.assertTrue(all(d["cache_stream_bytes"] > 0 for d in cache.values()))
+        plan, err = self.fake_json("plan", 2)
+        for i, d in enumerate(plan["devices"]):
+            c = cache[i]
+            self.assertEqual(d["expert_vram_bytes"], c["cache_slots"] * c["cache_slot_bytes"], err)
+            self.assertRegex(err, rf"card {i}: expert cache .*every expert on the card")
+        margin = (1024 << 20) - plan["devices"][0]["have_bytes"]
+        t = max(range(2), key=lambda c: plan["devices"][c]["need_bytes"])
+        exp = cache[t]["cache_slots"] * cache[t]["cache_slot_bytes"]
+        kib = str((margin + plan["devices"][t]["need_bytes"] + cache[t]["cache_stream_bytes"] + exp // 2) // 1024 + 1)
+        plan, err = self.fake_json("plan", 2, {"MODEL_HOST_TEST_FAKE_KIB": kib})
+        m = re.search(rf"card {t}: expert cache (\d+) of (\d+) slots .*a stream stage of", err)
+        self.assertTrue(m, err)
+        booked = plan["devices"][t]["expert_vram_bytes"]
+        slots = int(m.group(1)) * cache[t]["cache_slot_bytes"]
+        self.assertGreaterEqual(booked, slots + cache[t]["cache_stream_bytes"], err)
+        self.assertLess(booked, slots + cache[t]["cache_stream_bytes"] + cache[t]["cache_slot_bytes"], err)
 
     def test_window_regenerate_and_edit_after_a_slide(self):
         # F1: a reply longer than half the window slides it past the reply-start checkpoint; a regenerate (the

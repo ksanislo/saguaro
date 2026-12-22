@@ -206,7 +206,8 @@ std::string spec_json(const sm::ModelSpec& s) {
               << ", \"work_bytes\": " << p.devices[i].work_bytes << ", \"slack_bytes\": " << p.devices[i].slack_bytes
               << ", \"host_bytes\": " << p.devices[i].host_bytes << ", \"cache_slot_bytes\": "
               << p.devices[i].cache_slot_bytes << ", \"cache_slots\": " << p.devices[i].cache_slots
-              << ", \"cache_min_slots\": " << p.devices[i].cache_min_slots << "}";
+              << ", \"cache_min_slots\": " << p.devices[i].cache_min_slots << ", \"cache_stream_bytes\": "
+              << p.devices[i].cache_stream_bytes << "}";
         o << "], \"notes\": [";
         for (size_t i = 0; i < p.notes.size(); ++i) o << (i ? ", " : "") << jstr(p.notes[i]);
         o << "]}";

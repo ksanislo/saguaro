@@ -444,7 +444,8 @@ inline NcStageCache stage_cache(const NcPlacement& p, const NcCosts& c, int s) {
     }
     if (!k.slots) return k;
     k.slot_bytes = (k.slot_bytes + 255) & ~(uint64_t) 255;
-    const uint64_t stage = (uint64_t) kStreamCap * k.slot_bytes, tab = 2ull * (uint64_t) k.max_n * sizeof(void*);
+    // (a step streams at most kStreamCap distinct misses of one layer, and never more than its experts)
+    const uint64_t stage = (uint64_t) std::min(kStreamCap, k.max_n) * k.slot_bytes, tab = 2ull * (uint64_t) k.max_n * sizeof(void*);
     k.stream = 2 * (stage + tab);
     k.stream_slack = 2 * (upload_slack(stage) + upload_slack(tab));
     k.pin = (uint64_t) kStreamPinSlots * k.slot_bytes;
