@@ -282,17 +282,14 @@ bool Store::slide(Record& r, int64_t need, std::string& err) {
             err = "conv: the slide of part " + p.name + " to the host failed";
             return false;
         }
-        if (mv < c) {   // the window's rest moves down (a fresh region: a device copy may not overlap itself)
-            void* b = dev_alloc(v.vram.dev, v.vram.bytes);
-            model::PartRegion fresh{b, v.vram.bytes, c, v.vram.dev};
-            if (!b || !copy_cells(mem_, p, fresh, 0, v.vram, mv, c - mv)) {
-                if (b) mem_.release(b, v.vram.dev);
-                err = "conv: no memory to slide part " + p.name + "'s window";
+        // the window's rest moves down in place, in pieces no longer than the shift (a device copy may not overlap
+        // itself; a piece's source starts past its destination's end) - no second window held (a slide has
+        // mv > c / 2, so it is one piece)
+        for (int64_t off = 0; off < c - mv; off += mv)
+            if (!copy_cells(mem_, p, v.vram, off, v.vram, off + mv, std::min(mv, c - mv - off))) {
+                err = "conv: the slide of part " + p.name + "'s window failed";
                 return false;
             }
-            mem_.release(v.vram.base, v.vram.dev);
-            v.vram = fresh;
-        }
         v.split = ns;
     }
     return true;

@@ -16,6 +16,7 @@
 
 #include "gpu_fake.hpp"
 
+#include <map>
 #include <cstdio>
 #include <set>
 #include <string>
@@ -366,10 +367,65 @@ void window_cases() {
     CHECK(!a.valid && b.valid, "window plan: 16M fits a 512 MiB card only with the window (%d, %d)", (int) a.valid,
           (int) b.valid);
 }
+// F6: a slide moves the window's kept half down in place - the card never holds a second window (the plan's
+// transient is half the largest part). A counting seat over the host one: the device bytes' peak through slides.
+struct CountingMemory final : mem::PartMemory {
+    std::unique_ptr<mem::PartMemory> m = mem::make_host_part_memory();
+    std::map<void*, size_t> live;
+    uint64_t now = 0, peak = 0;
+    void* alloc(int dev, size_t bytes) override {
+        void* p = m->alloc(dev, bytes);
+        if (p && dev >= 0) live[p] = bytes, now += bytes, peak = std::max(peak, now);
+        return p;
+    }
+    void release(void* p, int dev) override {
+        auto it = live.find(p);
+        if (it != live.end()) now -= it->second, live.erase(it);
+        m->release(p, dev);
+    }
+    void* alloc_pinned(size_t bytes) override { return m->alloc_pinned(bytes); }
+    void release_pinned(void* p) override { m->release_pinned(p); }
+    bool copy(void* d, int dd, const void* s, int sd, size_t n) override { return m->copy(d, dd, s, sd, n); }
+    bool device_backed() const override { return false; }
+    void mem_info(int dev, size_t* f, size_t* t) override { m->mem_info(dev, f, t); }
+    const char* name() const override { return "counting"; }
+};
+
+void slide_in_place() {
+    sm::ModelSpec s;
+    s.info.family = "window-test";
+    s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2}};
+    CountingMemory cm;
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = 4096;
+    sc.window_cells = 64;
+    sc.host_step_cells = 64;
+    sc.part_dev = {0};
+    conv::Store store(s, cm, sc);
+    std::string err;
+    conv::Record* r = store.create(1, err);
+    CHECK(r != nullptr, "slide: create");
+    if (!r) return;
+    bool ok = store.ensure_cells(*r, 60, err);
+    write_cells(s, *r, 0, 56);
+    const uint64_t full = cm.now, before = cm.peak;
+    int64_t pos = 56;
+    for (int64_t need : {int64_t(80), int64_t(120), int64_t(200), int64_t(400)}) {
+        ok &= store.ensure_cells(*r, need + 4, err);
+        write_cells(s, *r, pos, need);
+        pos = need;
+        ok &= bad_cells(s, *r, pos) == 0;
+    }
+    CHECK(ok && r->views[0].split > 0, "slide: the window slid, every byte kept (%s)", err.c_str());
+    CHECK(cm.peak == before && cm.now == full, "slide: in place - the device peak stays %llu (got %llu, now %llu)",
+          (unsigned long long) before, (unsigned long long) cm.peak, (unsigned long long) cm.now);
+}
 }  // namespace
 
 int main() {
     try {
+        slide_in_place();
         nemochonk_cases();
         glimmer_cases();
         toy_cases();
