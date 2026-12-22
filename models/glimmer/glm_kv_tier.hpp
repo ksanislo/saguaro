@@ -14,7 +14,10 @@
 // fit gave this conversation (glm_place.hpp's fit: the largest window every card holds at G conversations),
 // and past it the OLDEST cells move to the host region in whole chunks - split grows, the window slides.
 // The host region grows geometrically.  Growth happens in reserve(upto), called before a step, never
-// inside one (no allocation on the decode path between reserves; a step reads stable pointers).
+// inside one (no allocation on the decode path between reserves; a step reads stable pointers).  A growth
+// holds the old and the new window at once (the fit does not budget that transient): every part's new
+// region is allocated before any moves, and a card that refuses one keeps the window it has and slides it
+// from then on - the conversation degrades to a smaller window, it never stops or ends half grown.
 //
 // PARK / RESTORE (ARCH 5.8): park() copies every VRAM region (the rings, the window cells in use, the
 // drafter's ring) to host memory and frees the VRAM; restore() allocates it again and copies back - the
@@ -152,16 +155,21 @@ public:
             return "position " + std::to_string(upto) + " is past the context " + std::to_string(cfg_.max_context);
         while (first_global() && addressable() < upto) {
             const int64_t vc = vram_cells();
-            if (vc < cfg_.window_cells) {
+            if (vc < std::min(cfg_.window_cells, window_cap_)) {
                 // the window grows: double (to the window's most; at the context's end exactly what it needs)
-                int64_t want = std::min(cfg_.window_cells, std::max<int64_t>(2 * vc, 1));
+                int64_t want = std::min({cfg_.window_cells, window_cap_, std::max<int64_t>(2 * vc, 1)});
                 want = std::min(want, cfg_.max_context - split());
                 if (want <= vc) return "the VRAM window cannot grow";
-                for (size_t i = 0; i < parts_.size(); ++i)
-                    if (parts_[i].bytes_per_cell) grow_vram(i, want);
+                // (review S3) a growth holds the old and the new window at once; a card without room for that
+                // keeps the window it has and slides it instead - every part or none, never half grown
+                if (!grow_all(want)) {
+                    window_cap_ = vc;
+                    if (vc <= 0) return "the VRAM window's first cells were refused";
+                }
             } else {
                 // the window is full: the oldest chunk moves to the host, the window slides
                 const int64_t c = std::min(cfg_.chunk_cells, vc);
+                if (!host_room(c)) return "the host tier's next cells were refused";
                 for (size_t i = 0; i < parts_.size(); ++i)
                     if (parts_[i].bytes_per_cell) spill(i, c);
                 ++spills_;
@@ -169,6 +177,9 @@ public:
         }
         return {};
     }
+
+    // The window's most after a growth a card refused (the config's otherwise).
+    int64_t window_limit() const { return std::min(cfg_.window_cells, window_cap_); }
 
     // Every VRAM region to the host; the VRAM freed.  The host tier stays where it is.
     void park() {
@@ -219,11 +230,75 @@ private:
     }
     uint64_t row_bytes(size_t i) const { return parts_[i].bytes_per_cell / (uint64_t) parts_[i].blocks; }
 
-    // The VRAM window to `cells` (block-major: every block's cells in use move to its new place).
-    void grow_vram(size_t i, int64_t cells) {
+    // An allocation that may be refused: null (a refusal, or the allocator's throw) instead of an exception.
+    void* try_dev(size_t bytes, int dev) {
+        try {
+            return mem_.dev_alloc(std::max<size_t>(bytes, 1), dev);
+        } catch (const std::exception&) {
+            return nullptr;
+        }
+    }
+    void* try_host(size_t bytes) {
+        try {
+            return mem_.host_alloc(std::max<size_t>(bytes, 1));
+        } catch (const std::exception&) {
+            return nullptr;
+        }
+    }
+
+    // Every part's VRAM window to `cells`, transactionally: all the new regions first, then the moves.
+    // False (nothing changed) when a card refuses one.
+    bool grow_all(int64_t cells) {
+        std::vector<void*> fresh(parts_.size(), nullptr);
+        for (size_t i = 0; i < parts_.size(); ++i) {
+            if (!parts_[i].bytes_per_cell) continue;
+            fresh[i] = try_dev((size_t) cells * parts_[i].bytes_per_cell, parts_[i].dev);
+            if (!fresh[i]) {
+                for (size_t j = 0; j < i; ++j)
+                    if (fresh[j]) mem_.dev_free(fresh[j], parts_[j].dev);
+                return false;
+            }
+        }
+        for (size_t i = 0; i < parts_.size(); ++i)
+            if (fresh[i]) grow_vram(i, cells, fresh[i]);
+        return true;
+    }
+
+    // Every part's host region holds `c` more cells past split, transactionally (the regions that must grow
+    // all allocated before any moves).  False (nothing changed) when the host refuses one.
+    bool host_room(int64_t c) {
+        std::vector<void*> fresh(parts_.size(), nullptr);
+        std::vector<int64_t> caps(parts_.size(), 0);
+        for (size_t i = 0; i < parts_.size(); ++i) {
+            if (!parts_[i].bytes_per_cell) continue;
+            const PartView& v = views_[i];
+            const int64_t need = v.split + c;
+            if (need <= v.host.cells) continue;
+            caps[i] = std::min(cfg_.max_context, std::max<int64_t>(need, 2 * v.host.cells));
+            fresh[i] = try_host((size_t) caps[i] * parts_[i].bytes_per_cell);
+            if (!fresh[i]) {
+                for (size_t j = 0; j < i; ++j)
+                    if (fresh[j]) mem_.host_free(fresh[j]);
+                return false;
+            }
+        }
+        for (size_t i = 0; i < parts_.size(); ++i) {
+            if (!fresh[i]) continue;
+            PartView& v = views_[i];
+            const uint64_t rb = row_bytes(i);
+            for (int64_t b = 0; v.split > 0 && b < parts_[i].blocks; ++b)
+                mem_.copy((char*) fresh[i] + (size_t) b * (size_t) caps[i] * rb,
+                          (const char*) v.host.base + (size_t) b * (size_t) v.host.cells * rb, (size_t) v.split * rb, 0);
+            if (v.host.base) mem_.host_free(v.host.base);
+            v.host = PartRegion{fresh[i], (uint64_t) caps[i] * parts_[i].bytes_per_cell, caps[i], -1};
+        }
+        return true;
+    }
+
+    // The VRAM window to `cells` in the region `n` (block-major: every block's cells in use move to its new place).
+    void grow_vram(size_t i, int64_t cells, void* n) {
         PartView& v = views_[i];
         const uint64_t rb = row_bytes(i);
-        void* n = alloc((uint64_t) cells * parts_[i].bytes_per_cell, parts_[i].dev);
         for (int64_t b = 0; b < parts_[i].blocks; ++b)
             mem_.copy((char*) n + (size_t) b * (size_t) cells * rb, (const char*) v.vram.base + (size_t) b * (size_t) v.vram.cells * rb,
                       (size_t) v.vram.cells * rb, 3);
@@ -231,22 +306,11 @@ private:
         v.vram = PartRegion{n, (uint64_t) cells * parts_[i].bytes_per_cell, cells, parts_[i].dev};
     }
 
-    // The oldest `c` window cells to the host region at [split, split + c); the window's rest moves down.
+    // The oldest `c` window cells to the host region at [split, split + c) (host_room made the room); the
+    // window's rest moves down.  The host region grows geometrically: its block stride is its cells.
     void spill(size_t i, int64_t c) {
         PartView& v = views_[i];
         const uint64_t rb = row_bytes(i);
-        const int64_t need = v.split + c;
-        if (need > v.host.cells) {
-            // the host region grows geometrically (its block stride is its cells: every block moves)
-            const int64_t cap = std::min(cfg_.max_context, std::max<int64_t>(need, 2 * v.host.cells));
-            void* h = mem_.host_alloc((size_t) cap * parts_[i].bytes_per_cell);
-            if (!h) throw std::runtime_error("glimmer kv tier: the host tier's " + std::to_string(cap) + " cells refused");
-            for (int64_t b = 0; v.split > 0 && b < parts_[i].blocks; ++b)
-                mem_.copy((char*) h + (size_t) b * (size_t) cap * rb, (const char*) v.host.base + (size_t) b * (size_t) v.host.cells * rb,
-                          (size_t) v.split * rb, 0);
-            if (v.host.base) mem_.host_free(v.host.base);
-            v.host = PartRegion{h, (uint64_t) cap * parts_[i].bytes_per_cell, cap, -1};
-        }
         const int64_t vc = v.vram.cells;
         for (int64_t b = 0; b < parts_[i].blocks; ++b) {
             char* vb = (char*) v.vram.base + (size_t) b * (size_t) vc * rb;
@@ -267,6 +331,7 @@ private:
     std::vector<PartView> views_;
     std::vector<Parked> parked_;
     int64_t spills_ = 0;
+    int64_t window_cap_ = INT64_MAX;   // the window a card refused to grow past (review S3)
 };
 
 }  // namespace saguaro::model::glimmer
