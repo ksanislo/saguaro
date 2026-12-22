@@ -198,6 +198,7 @@ def _run_real_plain_bench(root, health=None, anyway=False, out_dir=None, starts=
     env = {k: v for k, v in os.environ.items() if k != "SAGUARO_BENCH_DIR"}
     if env_dir is not None:
         env["SAGUARO_BENCH_DIR"] = str(env_dir)
+    env.setdefault("SAGUARO_HOLD_DIR", str(root / "cards.hold.d"))   # (bench() takes a card hold: never the box's)
     with _no_subprocess(), \
             patch.dict(os.environ, env, clear=True), \
             patch.object(maya, "ROOT", root), \
