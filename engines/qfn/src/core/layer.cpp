@@ -1591,7 +1591,33 @@ bool qsa_host_write_covers(const QsaState& st, int64_t end_cell) {
                                         end_cell > 0 ? "host write past backed: suppressed" : "host write past backed");
     return false;
 }
+static bool qsa_host_grow_step(const QsaState& st, int64_t cells);
+// grow-524k (v1.4.0-beta.15, mortar's grow-ctx: "the K/V staging and the backed context hold 524288 cells, the
+// chunk reaches 540672"): a true grow means BACKED for `cells` - the request-start and admission fits back the
+// whole prompt with it and the read's loan is laid out from that backing (generate.cpp's solo read: "the fits at
+// the request's start backed the whole prompt"; the --batch admission: "the admission's fit backed it for the
+// whole prompt").  hang-2111 follow-up 2 bounded each pin to SAGUARO_KV_HOST_PIN_STEP_MIB but returned true after
+// ONE step, so a jump past one step's worth stayed short and prefill refused the chunk past it.  The bounded
+// steps now repeat until covered (kv_host_covering_grow_pages): each step is still one bounded pin, the pool lock
+// and the card's quiet dropped between steps (other threads' windows run there) and each step beats progress.
 bool qsa_host_grow(const QsaState& st, int64_t cells) {
+    if (st.host_elastic < 0) return true;
+    int64_t page_size = 1, max_pages = 1;
+    {
+        std::lock_guard<std::mutex> lk(g_host_mu);
+        const HostPool& p = *g_host_pools[(size_t) st.host_elastic];
+        page_size = std::max<int64_t>(p.page_size, 1);
+        max_pages = p.pages;
+    }
+    const int64_t need_pages = kv_host_pages_for(cells, page_size);
+    for (int64_t prev = -1;;) {
+        if (!qsa_host_grow_step(st, cells)) return false;
+        const int64_t now = qsa_host_backed_cells(st) / page_size;
+        if (kv_host_grow_covers(now, need_pages, max_pages) || now <= prev) return true;   // (no progress: as before)
+        prev = now;
+    }
+}
+static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {
     if (st.host_elastic < 0) return true;
     // prefix mode stops the card: the gap between two windows first, then the locks the serving thread wants too
     std::optional<strata::core::QuietDevice> quiet;

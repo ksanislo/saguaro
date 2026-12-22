@@ -79,6 +79,30 @@ inline int64_t kv_host_bounded_grow_pages(int64_t backed_pages, int64_t need_pag
     return std::min(bounded, max_pages);
 }
 
+/// grow-524k: is a grow asked for `need_pages` backed (the context's end caps the ask)?
+inline bool kv_host_grow_covers(int64_t backed_pages, int64_t need_pages, int64_t max_pages) {
+    return backed_pages >= std::min(std::max<int64_t>(need_pages, 1), max_pages);
+}
+
+/// grow-524k (v1.4.0-beta.15, mortar's grow-ctx refusal at 524288): what ONE qsa_host_grow backs - its bounded
+/// steps (kv_host_bounded_grow_pages) repeated until the ask is covered.  Every caller reads a true grow as
+/// "backed for `cells`" (the request-start and admission fits back the whole prompt and lay the read's loan
+/// out from that backing, generate.cpp's "the fits at the request's start backed the whole prompt"); a single
+/// bounded step left a conversation backed short of its read and prefill refused the chunk past it.  Each
+/// step is still one bounded pin with the locks dropped between steps.  `calls`: the steps taken.
+inline int64_t kv_host_covering_grow_pages(int64_t backed_pages, int64_t need_pages, int64_t max_pages,
+                                           int64_t unit, int64_t step_pages, int64_t* calls = nullptr) {
+    int64_t b = backed_pages, n = 0;
+    while (!kv_host_grow_covers(b, need_pages, max_pages)) {
+        const int64_t t = kv_host_bounded_grow_pages(b, need_pages, max_pages, unit, step_pages);
+        ++n;
+        if (t <= b) break;   // no progress: the step's own answer stands
+        b = t;
+    }
+    if (calls != nullptr) *calls = n;
+    return b;
+}
+
 /// hang-2111 follow-up 2: a trim that gives back at most `step_pages` pages in one call - the
 /// release half of the same bounded step (the give-back re-registers the prefix / unpins the pieces,
 /// and a whole conversation's worth at once stopped the card just the same).  The decision is

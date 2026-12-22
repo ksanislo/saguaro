@@ -3,6 +3,7 @@
 // one grow-ahead step, and a read's pieces stop at what is backed and staged - never touching a cell whose
 // host copy / follow state / RoPE rows are addresses without memory.  Pure arithmetic - no GPU, no allocation.
 #include "strata/core/read_backing.hpp"
+#include "strata/core/kv_host_growth.hpp"   // grow-524k: the host copy's bounded grow, as the fits back a read
 
 #include <cstdio>
 #include <cstdlib>
@@ -208,6 +209,51 @@ int main() {
     const int64_t loan_for_A = stage_cells_elastic(65537, 70000, CTX);   // the new sizing: A's state, the run's reach
     check(stage_loan_covers(loan_for_A, needA, CTX) && stage_loan_covers(loan_for_A, needB, CTX) && loan_for_A == needA,
           "P124q: sized from the largest need the one loan covers every held read's gate - nobody starves");
+
+    // ---- grow-524k (v1.4.0-beta.15 on mortar, 1M context, int8 K/V, the 256 MiB pin step): the needle turn's
+    // read was refused with "the K/V staging and the backed context hold 524288 cells, the chunk reaches 540672".
+    // The admission's fit backs the whole prompt with qsa_host_grow and the loan is laid out from that backing;
+    // the bounded grow (hang-2111 follow-up 2) answered true after ONE step.  Qwen4-35B-A3B's host copy of one
+    // state: 2 K/V heads x 256 x int8 K and V + their 64-group scales = 1056 bytes a cell, 4224 a 4-cell page.
+    {
+        constexpr int64_t PG = 4, UNIT_P = 32768 / PG, MAX_P = FULL / PG;
+        constexpr int64_t STEP_P = (int64_t) ((256ull << 20) / 4224ull);   // host_pin_step_pages at the default
+        const int64_t backed0 = 294912;                                    // the slot's backing before the turn
+        const int64_t chunk_end = 524288 + 16384;                          // the refused chunk's reach
+        const int64_t need = chunk_end + 1;                                // the read's fit asks past it
+        const int64_t need_p = kv_host_pages_for(need, PG);
+        // the beta.15 path: one bounded step, a true grow, backed short of the read
+        const int64_t one = kv_host_bounded_grow_pages(backed0 / PG, need_p, MAX_P, UNIT_P, STEP_P) * PG;
+        const int64_t lim_one = std::min(stage_cells_elastic(need, one, FULL), one);
+        check(one == 524288 && lim_one == 524288 && chunk_end > lim_one,
+              "grow-524k: one bounded step stops at 524288 and prefill's gate refuses the chunk to 540672 (mortar)");
+        // the fix: qsa_host_grow repeats its bounded steps until the ask is covered
+        int64_t calls = 0;
+        const int64_t cov = kv_host_covering_grow_pages(backed0 / PG, need_p, MAX_P, UNIT_P, STEP_P, &calls) * PG;
+        const int64_t loan = stage_cells_elastic(need, cov, FULL);
+        check(cov >= need && calls == 2, "grow-524k: the covering grow backs the read in two bounded steps");
+        check(std::min(loan, cov) >= chunk_end && stage_loan_covers(loan, stage_cells_elastic(need, cov, FULL), FULL),
+              "grow-524k: the loan laid out from that backing holds the chunk to 540672 - prefill's gate passes");
+        // every step stays bounded: at most one step's worth of NEW pages past a whole unit
+        for (int64_t b = backed0 / PG; !kv_host_grow_covers(b, need_p, MAX_P);) {
+            const int64_t t = kv_host_bounded_grow_pages(b, need_p, MAX_P, UNIT_P, STEP_P);
+            check(t > b && t - b <= std::max(STEP_P, UNIT_P), "grow-524k: each covering step is one bounded pin");
+            b = t;
+        }
+        // a fresh slot (one start step) asked for the whole 1M context: many steps, every cell backed
+        const int64_t full = kv_host_covering_grow_pages(UNIT_P, MAX_P, MAX_P, UNIT_P, STEP_P, &calls) * PG;
+        check(full == FULL && calls > 1, "grow-524k: a 1M ask from the start step is backed whole, in bounded steps");
+        check(std::min(stage_cells_elastic(FULL, full, FULL), full) == FULL, "grow-524k: and its loan reaches the end");
+        // the capacity-step boundary itself: backed at 524288 exactly, a 16K chunk past it
+        const int64_t at = kv_host_covering_grow_pages(524288 / PG, need_p, MAX_P, UNIT_P, STEP_P, &calls) * PG;
+        check(at >= need && calls == 1, "grow-524k: from 524288 one step covers the 16K chunk past the boundary");
+        // unbounded (SAGUARO_KV_HOST_PIN_STEP_MIB=0) and already-covered asks: the old single answer
+        check(kv_host_covering_grow_pages(backed0 / PG, need_p, MAX_P, UNIT_P, 0, &calls) ==
+                  kv_host_grow_pages(backed0 / PG, need_p, MAX_P, UNIT_P) && calls == 1,
+              "grow-524k: unbounded, one call - kv_host_grow_pages's answer");
+        check(kv_host_covering_grow_pages(MAX_P, need_p, MAX_P, UNIT_P, STEP_P, &calls) == MAX_P && calls == 0,
+              "grow-524k: a covered ask takes no step");
+    }
 
     std::printf("read_backing_test: %d checks OK\n", checks);
     return 0;
