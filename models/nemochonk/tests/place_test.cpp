@@ -341,15 +341,28 @@ static void split_prices() {
         groups = {{"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.attn_k.weight", "indexer.proj.weight"},
                   {"attn_output.weight"}};
     if (b0.ffn == 'd') groups.push_back({"ffn_up.weight"}), groups.push_back({"ffn_down.weight"});
-    uint64_t want = 0;
+    uint64_t want = 0, want_far_sl = 0;
+    int64_t want_own_sl = 0;
     for (const auto& gr : groups)
         for (const char* n : gr) {
             const maya::TensorInfo& t = *L.tensors.at(std::string("blk.0.") + n);
             const uint64_t in = t.shape[0], out = t.elements() / in;
-            want += nemochonk::moe::row_bytes(nemochonk::moe::kTypeQ8_0, (size_t) in) * (out - out / 2);
+            const uint64_t rb = nemochonk::moe::row_bytes(nemochonk::moe::kTypeQ8_0, (size_t) in);
+            want += rb * (out - out / 2);
+            want_own_sl += (int64_t) upload_slack(rb * (out / 2)) - (int64_t) upload_slack(rb * out);
+            want_far_sl += upload_slack(rb * (out - out / 2));
         }
     CHECK(want > 0 && b0.split_far == want, "block 0's far rows: %llu B, want %llu", (unsigned long long) b0.split_far,
           (unsigned long long) want);
+    // (R1) two uploads, two roundings: the own part's against the whole's on the block's card, the far part's on the partner
+    CHECK(want_far_sl > 0 && b0.split_far_slack == want_far_sl && b0.split_own_slack == want_own_sl,
+          "block 0's split rounding: own %lld far %llu, want %lld / %llu", (long long) b0.split_own_slack,
+          (unsigned long long) b0.split_far_slack, (long long) want_own_sl, (unsigned long long) want_far_sl);
+    {   // a >= 1 MiB weight cut in two: up to one more 2 MiB page
+        const uint64_t rb = 4400, out = 1000;   // (4.2 MiB whole: 3 pages; two 2.1 MiB halves: 2 pages each)
+        CHECK(upload_slack(rb * (out / 2)) + upload_slack(rb * (out - out / 2)) > upload_slack(rb * out),
+              "two halves round past the whole");
+    }
     CHECK(b0.sp_in > 0 && b0.sp_far_rows > 0 && b0.sp_own_rows > 0, "block 0's widest group");
     for (size_t i = 1; i < c.blocks.size(); ++i)
         CHECK(c.blocks[i].split_far == 0, "block %d (BF16 / MTP): whole on its card", c.blocks[i].block);
@@ -361,7 +374,8 @@ static void pair_split() {
     NcCosts c = nano();
     for (NcBlockCost& b : c.blocks)
         if (!b.mtp) b.split_far = (b.block % 3 + 1) * 10000000ull, b.sp_in = 3072, b.sp_far_rows = 4096 + b.block,
-                    b.sp_own_rows = 4096;
+                    b.sp_own_rows = 4096, b.split_own_slack = -(int64_t) (b.block % 2) * 1000000,
+                    b.split_far_slack = (b.block % 3 + 1) * 1000000ull;
     const ex::TopologyFacts t = mangonel();
     loader::Geometry g;
     g.dim = 3072;
@@ -376,10 +390,16 @@ static void pair_split() {
     CHECK(place(c, choose_plan(c, g, t), t, o, &p).empty() && p.n() == 4, "place");
     CHECK(pair_partner(p, 0) == 1 && pair_partner(p, 1) == 0 && pair_partner(p, 2) == 3 && pair_partner(p, 3) == 2,
           "the pairs: stages 0-1 and 2-3 over P2P");
-    std::vector<uint64_t> plain(4), own(4, 0);
-    for (int s = 0; s < 4; ++s) plain[(size_t) s] = stage_need(p, c, s).dense;
+    std::vector<uint64_t> plain(4), own(4, 0), plain_sl(4), far_sl(4, 0);
+    std::vector<int64_t> own_sl(4, 0);
+    for (int s = 0; s < 4; ++s) plain[(size_t) s] = stage_need(p, c, s).dense, plain_sl[(size_t) s] = stage_need(p, c, s).slack;
     for (const NcBlockCost& b : c.blocks)
-        if (!b.mtp) own[(size_t) p.stage_of_block(b.block)] += b.split_far;
+        if (!b.mtp) {
+            const size_t sb = (size_t) p.stage_of_block(b.block);
+            own[sb] += b.split_far;
+            own_sl[sb] += b.split_own_slack;
+            far_sl[sb] += b.split_far_slack;
+        }
     CHECK(own[0] != own[1] && own[2] != own[3], "an uneven split: %llu vs %llu", (unsigned long long) own[0],
           (unsigned long long) own[1]);
     CHECK(stage_split_pool_bytes(p, c, 0, 512) == 0 && stage_ep_bytes(p, c, g, 0, 512) == 0, "off: no staging booked");
@@ -388,6 +408,11 @@ static void pair_split() {
     for (int s = 0; s < 4; ++s) {
         const uint64_t d = stage_need(p, c, s).dense, want = plain[(size_t) s] - own[(size_t) s] + own[(size_t) pair_partner(p, s)];
         CHECK(d == want, "stage %d books %llu, bind holds %llu", s, (unsigned long long) d, (unsigned long long) want);
+        const uint64_t sl = stage_need(p, c, s).slack,
+                       want_sl = (uint64_t) ((int64_t) plain_sl[(size_t) s] + own_sl[(size_t) s]) +
+                                 far_sl[(size_t) pair_partner(p, s)];
+        CHECK(sl == want_sl, "stage %d books %llu B rounding, its two uploads a weight round %llu", s,
+              (unsigned long long) sl, (unsigned long long) want_sl);
         CHECK(stage_split_pool_bytes(p, c, s, 512) > 0 && stage_ep_bytes(p, c, g, s, 512) > 0, "stage %d: the staging booked", s);
         sum += d;
         sum_plain += plain[(size_t) s];
