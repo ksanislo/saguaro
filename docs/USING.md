@@ -84,10 +84,13 @@ end.
 `tools/card_hold.py guard`: it runs the command only when no hold covers its cards, and otherwise exits 75 with the
 hold's line:
 
-    /bin/sh -c "exec python3 /path/to/saguaro/tools/card_hold.py guard --cards 3 -- env CUDA_VISIBLE_DEVICES=3 llama-server ..."
+    /bin/sh -c "exec python3 /path/to/saguaro/tools/card_hold.py guard --cards 3 -- env CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=3 llama-server ..."
 
 `--cards` names the GPUs (nvidia-smi's numbers), `--config X` takes them from a Saguaro config, and with neither
-it reads `CUDA_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` (unset: all GPUs). `card_hold.py check` gives the same
+it reads `CUDA_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` (unset: all GPUs). CUDA numbers the GPUs fastest first
+unless `CUDA_DEVICE_ORDER=PCI_BUS_ID` is set, nvidia-smi by PCI bus: on a box with different GPUs set
+`CUDA_DEVICE_ORDER=PCI_BUS_ID` for the guarded command so the `--cards` and `CUDA_VISIBLE_DEVICES` numbers name the
+same cards (identical GPUs: the two orders agree). `card_hold.py check` gives the same
 answer as an exit code for a shell line - put it before anything that touches the cards, such as a clock lock:
 `python3 tools/card_hold.py check --config X || exit 75; <clock lock>; exec ./saguaro.sh --config X`.
 

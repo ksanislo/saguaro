@@ -326,6 +326,12 @@ class Docs(unittest.TestCase):
         self.assertIn("Restart=on-failure", unit)
         self.assertIn(f"RestartPreventExitStatus={CH.EXIT_HELD}", unit)
 
+    def test_the_guard_example_pins_the_device_order(self):
+        """Review R5: CUDA numbers GPUs fastest first, nvidia-smi by PCI bus - the guard example sets PCI_BUS_ID."""
+        using = (ROOT / "docs" / "USING.md").read_text(encoding="utf-8")
+        line = next(l for l in using.splitlines() if "card_hold.py guard --cards" in l)
+        self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=", line)
+
 
 class Tools(Base):
     def holder(self):
