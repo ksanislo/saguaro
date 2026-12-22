@@ -14,6 +14,7 @@ import json
 import os
 import socket
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -830,6 +831,78 @@ class HostGlimmerCardsTest(unittest.TestCase):
                 e.close()
             self.assertEqual(again, first, f"{devs}: the regenerate after the slide")
 
+
+
+# ---- Glimmer served through the model host as a config names it (CPU saguaro-model, the tiny pack): the drafter as
+# the config's second file ("mtp_pack" -> --mtp, as NemoChonk's MTP GGUF), and the server's start on that config -
+# the family's own sampling defaults (its generation_config), the host's line, an answer.
+@unittest.skipUnless(GLM_BIN and GLM_PACK and Path(GLM_BIN).exists(), "no CPU Glimmer run asked (MODEL_HOST_TEST_GLM_*)")
+class HostGlimmerConfigTest(unittest.TestCase):
+    P = [(i * 37 + 11) % 200 for i in range(40)]
+
+    def alone(self) -> Path:
+        d = Path(tempfile.mkdtemp())
+        shutil.copy(GLM_PACK, d / "tiny-glimmer.gguf")     # (no dflash-* beside it: only the config names one)
+        return d / "tiny-glimmer.gguf"
+
+    def test_the_drafter_as_the_second_file(self):
+        pack = self.alone()
+        drafter = str(Path(GLM_PACK).with_name("tiny-dflash.gguf"))
+        got = {}
+        for name, extra in (("alone", {}), ("named", {"mtp_pack": drafter})):
+            cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": str(pack), "family": "glimmer", "parallel": 1,
+                   "draft": 2, "max_context": 2048, **extra}
+            e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(Path(tempfile.mkdtemp()) / "host.log"))
+            try:
+                got[name] = (e.info.get("draft"), run(e, self.P, 16), e.last.get("drafts_accepted") or 0)
+            finally:
+                e.close()
+        self.assertEqual(got["alone"][0], 0, "the pack alone carries no drafter")
+        self.assertEqual(got["named"][0], 2, "the config's second file is the drafter")
+        self.assertEqual(got["named"][1], got["alone"][1], "drafting answers as the plain decode does")
+
+    @unittest.skipUnless(HAVE_SERVER, "this Python has no jinja2")
+    def test_the_server_on_a_glimmer_config(self):
+        d = Path(tempfile.mkdtemp())
+        cfg = {"engine": "model-host", "exe": GLM_BIN, "pack": GLM_PACK, "family": "glimmer", "parallel": 1,
+               "draft": 0, "max_context": 2048, "tokenizer": "bytes", "model_name": "glimmer-tiny",
+               "log": str(d / "engine.log")}
+        (d / "cfg.json").write_text(json.dumps(cfg))
+        port = free_port()
+        with open(d / "server.log", "wb") as lf:
+            proc = subprocess.Popen([sys.executable, str(ROOT / "serve/server.py"), "--config", str(d / "cfg.json"),
+                                     "--port", str(port)], stdout=lf, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, SAGUARO_SERVER_LOG="0"), cwd=str(ROOT))
+            try:
+                health = {}
+                end = time.time() + 120
+                while time.time() < end and health.get("status") not in ("ok", "failed"):
+                    try:
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                        c.request("GET", "/health")
+                        health = json.loads(c.getresponse().read() or b"{}")
+                    except (OSError, ValueError):
+                        pass
+                    time.sleep(0.3)
+                self.assertEqual(health.get("status"), "ok", (d / "server.log").read_text()[-3000:])
+                self.assertEqual({k: health["defaults"].get(k) for k in ("temperature", "top_p", "top_k")},
+                                 {"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "Glimmer's generation_config")
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+                body = {"model": "glimmer-tiny", "messages": [{"role": "user", "content": "hello"}],
+                        "max_tokens": 12, "temperature": 0}
+                c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+                r = c.getresponse()
+                self.assertEqual(r.status, 200)
+                self.assertGreater(json.loads(r.read())["usage"]["completion_tokens"], 0)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        log = (d / "server.log").read_text()
+        self.assertIn("model host: glimmer", log)
+        self.assertIn("sampling defaults from the model: temperature=1.0", log)
 
 if __name__ == "__main__":
     unittest.main()

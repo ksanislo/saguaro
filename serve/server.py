@@ -12867,6 +12867,10 @@ def main() -> int:
         elif kind == "host":
             vision = None
             sampling_defaults = sampling_defaults_from_config(cfg) if "sampling" in cfg else {}
+            if "sampling" not in cfg and maya_quants.host_family(cfg) in maya_quants.MODEL_DEFAULTS:
+                sampling_defaults = maya_quants.model_defaults(cfg)[0]   # (the family's own: Glimmer's generation_config)
+                print("[saguaro] sampling defaults from the model: " +
+                      ", ".join(f"{k}={v}" for k, v in sampling_defaults.items()), flush=True)
             # the stops: the pack tokenizer's own end ids (a GGUF-built one names them by their GGUF keys - NemoChonk's
             # </s>, Glimmer's <|end_of_text|> / <|eot|>), and <|im_end|> / <|endoftext|> where each is one token of
             # the vocabulary (a text spelling of several tokens is no stop)

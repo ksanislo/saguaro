@@ -467,6 +467,15 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     return None
 
 
+def host_family(cfg: dict) -> str:
+    """The family a model-host config serves ("engine": "model-host" or an exe named saguaro-model*): its
+    "family" key, "" when it names none (the host reads the pack's architecture) or for any other engine."""
+    exe = Path(str(cfg.get("exe", ""))).name.lower()
+    if cfg.get("engine") != "model-host" and not exe.startswith("saguaro-model"):
+        return ""
+    return str(cfg.get("family") or "")
+
+
 def family_of(cfg: dict) -> str:
     """"ik2" for an Inkling 2 config (saguaro-ik2: Inkling-2-Mini and Inkling-2-Small), "minimax" for a MiniMax-M3.1-Flash config (saguaro-mm3), "qfn" for
     Qwen3.8-Flash-Next on saguaro-qfn (CYBER-FROST's quant too), "deepseek" for a DeepSeek-V4.1-Flash config (the
@@ -488,6 +497,8 @@ def family_of(cfg: dict) -> str:
     if inst.get("family") == "minimax" or exe.startswith(("maya-mm3", "saguaro-mm3")):
         return "minimax"
     if inst.get("family") == "glimmer" or exe.startswith(("maya-glimmer", "saguaro-glimmer")):   # (Muse Glimmer)
+        return "glimmer"
+    if host_family(cfg) == "glimmer":                  # (Muse Glimmer on the model host: the config's "family")
         return "glimmer"
     if inst.get("family") in ("qfn", "qwen"):          # ("qwen": every config of the old path reads as QFN)
         return "qfn"

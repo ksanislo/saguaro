@@ -527,6 +527,20 @@ class Family(unittest.TestCase):
         self.assertEqual(Q.family_of({"installer": {"family": "glimmer"}}), "glimmer")
         self.assertEqual(Q.model_defaults(cfg), ({"temperature": 1.0, "top_p": 0.95, "top_k": 64}, "xhigh"))
 
+    def test_maya_quants_on_the_model_host(self):
+        # Glimmer served by saguaro-model: the config's "family" names it (the host reads the pack's architecture
+        # when it is absent); the family's defaults come with it, other host families keep none of Glimmer's
+        Q = server.maya_quants
+        host = {"engine": "model-host", "exe": "/saguaro/bin/saguaro-model", "family": "glimmer",
+                "pack": "/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"}
+        self.assertEqual(Q.host_family(host), "glimmer")
+        self.assertEqual(Q.family_of(host), "glimmer")
+        self.assertEqual(Q.model_defaults(host)[0], {"temperature": 1.0, "top_p": 0.95, "top_k": 64})
+        self.assertEqual(Q.host_family({"exe": "/x/saguaro-model-fake", "family": "glimmer"}), "glimmer")
+        self.assertEqual(Q.host_family({"exe": "/x/saguaro-qfn", "family": "glimmer"}), "")
+        self.assertNotEqual(Q.family_of({**host, "family": "nemochonk"}), "glimmer")
+        self.assertNotIn("nemochonk", Q.MODEL_DEFAULTS)   # (the server's host start keeps NemoChonk's defaults empty)
+
 
 if __name__ == "__main__":
     unittest.main()
