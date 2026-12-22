@@ -1764,9 +1764,25 @@ class StrataEngine:
                 print(f"[saguaro] the engine did not start (try {i + 1} of {tries}); again in "
                       f"{self.RESTART_RETRY_S:g} s", flush=True)
 
+            tried = [0]
+
+            def gated():
+                # review R3: a card hold taken between the tries (the 15 s waits) ends the ladder - the server's
+                # gate (Service._card_hold_gate) ran before the first try only
+                gate = getattr(self, "start_gate", None)
+                if tried[0] and callable(gate):
+                    try:
+                        gate()
+                    except RuntimeError as e:
+                        e.held = True
+                        raise
+                tried[0] += 1
+                start()
+
             try:
-                self._client().reconnect(start, tries=tries, retry_s=self.RESTART_RETRY_S, on_retry=again,
-                                         retryable=lambda e: not getattr(e, "stuck", False))
+                self._client().reconnect(gated, tries=tries, retry_s=self.RESTART_RETRY_S, on_retry=again,
+                                         retryable=lambda e: not getattr(e, "stuck", False)
+                                         and not getattr(e, "held", False))
             except RuntimeError as e:
                 if not getattr(e, "stuck", False) and ctx > 0:
                     self.max_context = ctx       # (F2: the last known context stands - a request sizes itself

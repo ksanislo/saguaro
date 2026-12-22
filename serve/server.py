@@ -13029,6 +13029,10 @@ def main() -> int:
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
     if kind != "mock":
         svc.card_hold_cfg = cfg                         # (PLAN card-hold: a start again checks the hold too)
+        try:
+            svc.engine.start_gate = svc._card_hold_gate  # (review R3: and before each retry of a restart)
+        except AttributeError:
+            pass
         svc.asker_pending = "the first request since the load"   # (the load's "who asked" line: on its first request)
     if svc.think_budget:
         print(f"[saguaro] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)

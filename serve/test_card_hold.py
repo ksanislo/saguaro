@@ -170,6 +170,31 @@ class ReloadAndAsker(unittest.TestCase):
             urllib.request.urlopen(req, timeout=30)
         self.assertEqual(cm.exception.code, 503, cm.exception.read())
 
+    def test_a_hold_taken_between_restart_tries_ends_the_ladder(self):
+        """Review R3: the restart's retry ladder (3 tries, 15 s apart) checked the hold before the first try only."""
+        import functools
+        from types import SimpleNamespace
+        from serve import qfn_engine as QE
+        from serve.engine_client import EngineClient
+        eng = object.__new__(QE.StrataEngine)
+        eng.spawn, eng.info, eng.max_context, eng.known_ctx = (), {}, 0, 0
+        eng.proc = mock.Mock(poll=lambda: 0, wait=lambda timeout=None: 0)
+        eng.close = lambda: None
+        eng._client = lambda: SimpleNamespace(reconnect=functools.partial(EngineClient.reconnect, None))
+        eng.RESTART_RETRY_S = 0
+        tries = []
+
+        def fail_start(*a):
+            tries.append(1)
+            raise RuntimeError("the card's memory is not back yet")
+        eng.start_gate = self.svc._card_hold_gate
+        CH.take("a test", who="manager", cards="0", for_s=600)
+        with mock.patch.object(QE.StrataEngine, "__init__", fail_start), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError) as cm:
+            eng.restart()
+        self.assertEqual(len(tries), 1)                  # the second try met the hold
+        self.assertIn("cards held for testing by manager", str(cm.exception))
+
     def test_no_check_without_a_production_config(self):
         self.svc.card_hold_cfg = None                   # (an in-process server - the tests')
         self.svc.unload()
