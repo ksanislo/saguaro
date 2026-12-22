@@ -4466,6 +4466,14 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return false;
         }
     }
+    // batch-slots-regrow (REVIEW-RESULT finding 1): a deferred window's commit inputs live in the batch
+    // arena (arena_holds_) and its commit graph reads the commit staging - and the re-call below replaces
+    // both.  With one pending, the attempt fails here instead (the book keeps the debt and retries at its
+    // own pace; a request is never refused for it, D-041/D-044) rather than free them under the window.
+    if (!dwin_.empty()) {
+        err = "verify: a deferred window's commit is still in flight - the batch buffers cannot be re-allocated";
+        return false;
+    }
     // batch-logit-bias: one bias per slot, none until set_slot_logit_bias (sized here, never resized while windows run).
     // batch-slots-regrow (PLAN-batch-slots-regrow): init_slots runs AGAIN when a late slot joins the batch -
     // the owed-slot book's placement re-inits the verifier with the grown session list - so the bias the
@@ -4475,8 +4483,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     // the slot's end line still says the rows its bias applied to.  Slots beyond the old count start with
     // none, as at the first init.  The re-call runs between windows on the serve thread (the book's pace):
     // no window of this verifier is in flight, and a pipelined stage's odd windows read their own buffers.
-    // (The commit staging and the batch arena are re-allocated here as at the first init; the old arena's
-    // bytes are not freed - the re-inits are bounded by the owed slots' count, the report says so.)
+    // (The commit staging and the batch arena are re-allocated here as at the first init; the re-call
+    // frees the OLD staging and arena and drops the batch graphs captured against them - the review's
+    // finding 1, below.)
     std::vector<std::vector<float>> kept_bias;
     std::vector<uint32_t> kept_bias_gen;
     kept_bias.swap(slot_bias_);
@@ -4501,6 +4510,36 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_bias_rows_n_ = slots.size();
     for (size_t i = 0; i < slots.size(); ++i)
         slot_bias_rows_[i].store(i < kept_rows.size() ? kept_rows[i] : 0, std::memory_order_relaxed);
+    // batch-slots-regrow (REVIEW-RESULT finding 1 + its nit): this is a RE-call - the late slot's
+    // placement re-inits after a first init_slots.  The staging and the arena below are re-allocated, so
+    // the graphs captured against the OLD buffers must not survive: their bkey (rows, S, hbase) is
+    // unchanged across a re-call, and a later window reusing a pre-regrow layout would replay a graph
+    // that reads the OLD m_commitb_/commitb_/tail_snap_b_ while the host writes the NEW h_commitb_
+    // (stage_batch) and spec_spans reads the NEW tail_snap_b_ - the slot's running state would take a
+    // stale or zero record, silently.  The single-window graphs bake the sessions' own host bases, which
+    // a re-call does not move, so they stay (host_epoch_ stays valid for them).  The OLD staging and the
+    // OLD arena are freed here too (the re-call used to leak both - the report's open question 5): the
+    // stream settles first - an async commit may still be queued on it - then the graph pairs go, then
+    // the buffers.  (A re-call after a release - the engine's fatal "restart" state - leaves the old
+    // buffers be: the process is ending.)
+    if (h_commitb_ != nullptr && !released_.load()) {
+        (void) cudaStreamSynchronize(cs_);   // never free a buffer a queued graph may still read (drop_host_graphs' own rule)
+        (void) cudaGetLastError();
+        for (auto& kv : exec_bm_)
+            if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+        for (auto& kv : commit_bm_)
+            if (kv.second != nullptr) cudaGraphExecDestroy(kv.second);
+        exec_bm_.clear();
+        commit_bm_.clear();
+        bm_used_.clear();
+        strata::core::host_free_guarded(h_commitb_);   // mapped() never freed a previous mapping; only ~Verifier did
+        h_commitb_ = nullptr;
+        m_commitb_ = nullptr;
+        if (arena_b_) cudaFree(arena_b_);
+        arena_b_ = nullptr;
+        commitb_ = nullptr;
+        tail_snap_b_ = nullptr;
+    }
 #if defined(SAGUARO_GPU_METAL)
     // the window keeps a slot per session (its own K/V and running state): no device staging here
     slots_ = slots;
