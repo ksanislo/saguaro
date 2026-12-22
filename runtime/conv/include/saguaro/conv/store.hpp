@@ -144,6 +144,9 @@ public:
     // resident window as a miss: engines/qfn/src/kernels/cuda/kv_stream.cu's resolve). In place: the window's
     // cells at or past `pos` are stale anyway.
     bool unslide(Record& r, int64_t pos, std::string& err);
+    // The record starts over at position 0 (G4: a read anew after a failed checkpoint restore or unslide): no
+    // tokens, no checkpoint, every windowed part's window back over cell 0 (nothing to copy back: no cell is kept).
+    void restart(Record& r);
     bool park(Record& r, std::string& err);   // device -> host
     // -> file (the record stays on its tier); a record whose file is current (not dirty) is not written again
     bool save(Record& r, std::string& err);

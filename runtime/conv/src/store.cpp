@@ -607,6 +607,17 @@ bool Store::unslide(Record& r, int64_t pos, std::string& err) {
     return true;
 }
 
+void Store::restart(Record& r) {
+    r.fed.clear();
+    r.ckpt_tokens.clear();
+    r.ckpt_fixed.clear();
+    if (r.tier != Tier::device) return;
+    bool moved = false;
+    for (size_t i = 0; i < r.views.size(); ++i)
+        if (windowed(i) && r.views[i].split > 0) r.views[i].split = 0, moved = true;
+    if (moved) recount(r), ++stats_.unslides;
+}
+
 bool Store::park(Record& r, std::string& err) {
     if (r.tier != Tier::device) return true;
     const auto t0 = std::chrono::steady_clock::now();

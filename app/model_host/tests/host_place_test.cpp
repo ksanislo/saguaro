@@ -335,6 +335,14 @@ void window_cases() {
         ok = store.ensure_cells(*r, pos + 24, err);
         write_cells(s, *r, pos, pos + 20);
         CHECK(ok && bad_cells(s, *r, pos + 20) == 0, "window %lld: decodes on after the restore", (long long) window);
+        // G4: a read anew on the slid record (the loop's reuse 0 after a failed restore): the window back over
+        // cell 0, and a read from 0 lands in it
+        store.restart(*r);
+        CHECK(r->fed.empty() && r->views[0].split == 0 && r->views[1].split == 0, "window %lld: restart at 0",
+              (long long) window);
+        ok = store.ensure_cells(*r, 44, err);
+        write_cells(s, *r, 0, 40);
+        CHECK(ok && bad_cells(s, *r, 40) == 0, "window %lld: a read from 0 after the restart", (long long) window);
     }
 
     // the plan: a windowed part's VRAM is the window, its K/V the host tier's; the VRAM-only part at the context

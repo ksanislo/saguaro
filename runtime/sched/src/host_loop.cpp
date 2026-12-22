@@ -246,11 +246,10 @@ void HostLoop::admit() {
         rec->busy = true;
         rec->hint = r.req.hint ? r.req.hint : rec->hint;
         store_.touch(*rec);
-        if (mt.reuse == 0) {   // pos 0: the model starts over (model.hpp's SeqView contract)
-            rec->fed.clear();
-            rec->ckpt_tokens.clear();   // (the read from 0 rewrites the cells the checkpoint stood on: it goes)
-            rec->ckpt_fixed.clear();
-        }
+        // pos 0: the model starts over (model.hpp's SeqView contract); the read from 0 rewrites the cells the
+        // checkpoint stood on (it goes), and a slid window comes back over cell 0 (G4: after a failed restore or
+        // unslide the record kept its split, and the write at 0 fell below it)
+        if (mt.reuse == 0) store_.restart(*rec);
         r.used = true;
         r.rec = rec;
         r.reused = (int64_t) rec->fed.size();
