@@ -211,6 +211,15 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
 The 1.4 prereleases: the 1.4 rework, with no intended change in how a model answers. Test releases for the gates
 on every host, not release candidates.
 
+**Fixed since beta.14**
+- NemoChonk Nano and Glimmer run on the new model host (one host for every model family as they move over); NemoChonk keeps every expert in VRAM on 4 x T4 at 1M context, uses the model's own chat template, and its expert-parallel pairs stay correct when long conversations take memory back.
+- Mac: drafting is on again by default - a reply's rows now rotate at their real positions with pictures and parallel chats (wrong since 1.3.4), the drafter's prompt pass waits for its inputs, and a K/V growth no longer copies cells the GPU is still writing (since beta.14). Conversations saved by an unfixed Mac build are not continued.
+- Saved conversations: a changed model or config keeps the old saves aside in the session folder's `foreign/` area instead of deleting them, and brings them back when the identity matches again.
+- A picture question sent while a text answer runs no longer waits for that answer to finish.
+- P40 (GitHub #32): `SAGUARO_BATCH_SELF_COMMIT` with `SAGUARO_BATCH_GDN_GROUPS` no longer gives wrong text. P40 (#30): the `-dlcm=ca` build flag is gone.
+- The card hold: a test can hold the cards so a production start waits instead of taking them (`./saguaro.sh --hold-cards`).
+- Batch slots grow back after a long conversation shrank them; Windows builds again (`far`/`small` names); `--plan` counts every block; release notes and upgrade notes for 1.4.0.
+
 **Fixed since beta.13**
 - Mac: decoding is back to full speed after macOS memory pressure. On beta.12 the expert arena stayed short after a pressure warning at load (35-43 tok/s against 46.6-47.0 before): queued gives now run as one give of their sum, a warning that outlasts macOS's lag gives again, and the arena's grow-back retries every 5 s until it is back.
 - Mac: the memory ledger's report runs on its own thread (it took 570-680 ms on the serve thread every 2 s), and a decoding conversation's K/V grows on the memory thread instead of stalling the step.
