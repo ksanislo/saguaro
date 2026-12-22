@@ -47,6 +47,7 @@ TOKEN_ENV = "SAGUARO_HOLD_TOKEN"   # the holder's own processes: their starts pa
 EXIT_HELD = 75                     # EX_TEMPFAIL: "try again later" - a supervisor reports it as a failed start
 MARGIN_S = 15 * 60                 # the tools' default expiry: their own timeout + this
 DEFAULT_FOR_S = 2 * 3600           # the CLI's expiry when neither --until nor --for is given
+MAX_HOLD_S = 24 * 3600             # no hold lasts longer (review L1): a typo'd --until never strands production
 
 
 class HeldError(RuntimeError):
@@ -288,6 +289,14 @@ def read_one(path: Path, now: dt.datetime | None = None) -> tuple[dict | None, s
     if until is None:
         return None, f"the card hold {path} names no valid 'until' - ignored (every hold must end); remove it"
     who = hold.get("who") or "?"
+    try:                                          # (the file's own time: a set_at written ahead does not stretch it)
+        written = dt.datetime.fromtimestamp(Path(path).stat().st_mtime).astimezone()
+    except OSError:
+        written = now
+    set_at = _parse_time(hold.get("set_at")) or written
+    if until > min(set_at, written) + dt.timedelta(seconds=MAX_HOLD_S):
+        return None, (f"the card hold by {who} would last past {MAX_HOLD_S // 3600} h (until {_iso(until)}) - "
+                      "ignored; a hold that long is a mistake")
     if now >= until:
         return None, f"the card hold by {who} expired at {clock_words(until)} - ignored"
     pid = hold.get("pid")
@@ -404,6 +413,9 @@ def take(reason: str, *, who: str | None = None, cards="all", until: dt.datetime
         until = now + dt.timedelta(seconds=DEFAULT_FOR_S if for_s is None else max(1.0, float(for_s)))
     if until <= now:
         raise ValueError(f"the hold would end at {clock_words(until)}, which is not in the future")
+    if until > now + dt.timedelta(seconds=MAX_HOLD_S):
+        raise ValueError(f"a card hold lasts at most {MAX_HOLD_S // 3600} h (this one would end {_iso(until)}); "
+                         "take a new one when it ends")
     cards = parse_cards(cards)
     token = token or secrets.token_hex(8)
     if not TOKEN_RE.fullmatch(token):
@@ -496,7 +508,8 @@ class ProcessHold:
                     if h.get("token") == mine:
                         self.hold, self.inherited = h, True     # (the parent run's hold covers this one)
                         return h
-            span = (self.timeout_s if self.timeout_s is not None else DEFAULT_FOR_S) + MARGIN_S
+            span = min((self.timeout_s if self.timeout_s is not None else DEFAULT_FOR_S) + MARGIN_S,
+                       MAX_HOLD_S - 60)                  # (the cap: a longer run renews nothing - 24 h is plenty)
             self.hold = take(self.reason, who=self.who, cards=self.cards, for_s=span, pid=os.getpid(),
                              env=self.env)
             self.env[TOKEN_ENV] = self.hold["token"]
@@ -514,7 +527,8 @@ class ProcessHold:
             if self.inherited or covers_all(h.get("cards", "all"), cards):
                 return h
             union = "all" if cards == "all" else sorted(set(h["cards"]) | set(cards))
-            span = (self.timeout_s if self.timeout_s is not None else DEFAULT_FOR_S) + MARGIN_S
+            span = min((self.timeout_s if self.timeout_s is not None else DEFAULT_FOR_S) + MARGIN_S,
+                       MAX_HOLD_S - 60)                  # (the cap: a longer run renews nothing - 24 h is plenty)
             self.hold = take(self.reason, who=self.who, cards=union, for_s=span, pid=os.getpid(),
                              token=h["token"], env=self.env)
             return self.hold

@@ -121,6 +121,17 @@ class Logic(Base):
             self.assertIsNone(CH.check_start([0], env=self.env, now=at(19))[0])
             p.wait()
 
+    def test_no_hold_lasts_past_24_hours(self):
+        """Review L1: a hold until 2099 (a typo, a script's bad sum) is ignored, and take refuses to write one."""
+        self.write(until="2099-01-01T00:00:00-08:00")
+        why, notes = CH.check_start([0], env=self.env, now=at(19))
+        self.assertIsNone(why)
+        self.assertIn("past 24 h", notes[0])
+        self.write(set_at="2099-01-01T00:00:00-08:00", until="2099-01-01T01:00:00-08:00")   # set_at ahead
+        self.assertIsNone(CH.check_start([0], env=self.env, now=at(19))[0])
+        with self.assertRaises(ValueError):
+            CH.take("long", who="me", for_s=25 * 3600, env=dict(self.env, **{CH.DIR_ENV: str(self.d / "x")}))
+
     def test_parse_for_and_until(self):
         self.assertEqual(CH.parse_for("2h"), 7200)
         self.assertEqual(CH.parse_for("90m"), 5400)
