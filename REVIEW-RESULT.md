@@ -1,171 +1,189 @@
-VERDICT: FIX-FIRST
+VERDICT: MERGE-WITH-NITS
 
-# REVIEW-RESULT - nc-n1-6-vision (NemoChonk N1.6 Pixtral vision tower), at 0c0618735
+# REVIEW-RESULT - nc-n1-6-vision (NemoChonk N1.6 Pixtral vision tower), at 05878ef1f
 
-Read-only review of `git diff c6823bbd2..HEAD` (three commits: the tower 50168650c - 9 files, +2857 - the
-stream-cast fix 7ab892218 (+26/-23 in pixtral.cu), the report 0c0618735) against PLAN-nc-n1-6-vision.md and
-REPORT-nc-n1-6-vision.md. 10 files, +3042: nine new files under models/nemochonk/{vision,tests}/**, a +29
-diff to models/nemochonk/CMakeLists.txt, and the report. Purely additive: nothing under src/, serve/,
-engines/ or include/ moves, nothing links libnemochonk_vision yet (verified by grep), so the feature-OFF
-path is byte-identical and serve/qfn_engine.py (generated) is untouched. All three commits authored by Ken
-Sanislo, no attribution trailers, clean tree, no push.
+Read-only review of `git diff c6823bbd2..HEAD` (13 commits: the tower 50168650c, the CUDA stream-cast fix
+7ab892218, the report 0c0618735, the previous review's FIX-FIRST result 27ab5bd5d, the eight fix commits
+c23ebbbde / 2c78f18b5 / c2704faaa / c513f10be / 1fe7d412b / 9ba082045 / f277f35d7 / f8a8079ae, and FIX-REPORT
+05878ef1f) against PLAN-nc-n1-6-vision.md, REPORT-nc-n1-6-vision.md and FIX-REPORT.md. 12 files: nine under
+models/nemochonk/{vision,tests}/**, a +29 additive diff to models/nemochonk/CMakeLists.txt, and the three job
+papers. Purely additive: nothing under src/, serve/, engines/ or include/ moves (verified by diff --name-only),
+nothing links libnemochonk_vision yet (verified by grep - the only references are its own CMake block), so the
+feature-OFF path is byte-identical; serve/qfn_engine.py (generated) untouched. All 13 commits authored by Ken
+Sanislo, no Co-Authored-By / Claude-Session / Assisted-by trailers (verified), no absolute paths or secrets in the
+committed code (grep clean), scratch/ gitignored, clean tree, no push.
 
-Why FIX-FIRST and not a merge verdict: one critical correctness bug in the shipped device backend (C1) -
-the attention kernel writes H*N*N floats into a staging region reserved for H*N, an out-of-bounds write by
-a factor of N for any image with more than one patch, ~9.4 GB against a 0.77 MB allocation at the public
-geometry's cap. It is statically verifiable, no check in the plan can catch it, and the file's own header
-claims a test harness that does not exist (I2) - which is precisely why a bug of this class shipped.
-Everything else is sound: the CPU reference is correct and well tested (an independent f64 transcription,
-159 checks re-run here), every runnable plan check passes first-hand, and the REPORT is honest about what
-has not been run.
+Why MERGE-WITH-NITS: every item the plan requires is done; all nine findings of the previous review
+(27ab5bd5d) are fixed and each fix verified first-hand below; every check the plan names passes re-run here on
+CPU-only (the plan's test 181/0, the CUDA build rc 0, the HIP check 102+82 clean). What remains is GPU work the
+plan itself scopes out ("No card") and owed to the manager, plus four nits on paths the shipped flow cannot reach
+and one record-keeping staleness - none blocking.
 
-## C1 (critical) - the attention `scores` staging is under-allocated by a factor of N
+## The previous review's nine findings - all fixed, each verified
 
-- models/nemochonk/vision/pixtral.cu:152 - `attn_kernel` runs one thread per (head, query)
-  (`gid < heads * n`, guard at :148) and gives job `gid` a private slot `float* sc = scores + gid * n;`,
-  writing `sc[0..n-1]` (:159). The highest index written is `heads*n*n - 1`: the kernel needs **H*N*N**
-  floats.
-- models/nemochonk/vision/pixtral.cu:335 - `room_for` reserves `fl(geo.n_head * n)` floats for scores:
-  **H*N**.
-- models/nemochonk/vision/pixtral.cu:402 - `encode_device` bumps `H * N * sizeof(float)`: **H*N**. The two
-  agree with each other, so the bump allocator does not overflow the block - the kernel's writes do. The
-  comment at pixtral.cu:142-144 states the wrong size ("heads * n floats"); the arithmetic error is in the
-  design note and both allocations follow it.
-- Consequence: any image with N > 1 patches writes past the staging region. Public geometry (16 heads,
-  1540x1540, patch 14 -> N = 12100): needs 16*12100*12100 = 2.34e9 floats (~9.4 GB); allocated 193,600
-  floats (0.77 MB). The regions after scores (merged/feat/mid, ~161 MB total at merge=2) absorb none of a
-  9.4 GB overflow - the kernel writes ~9.2 GB past the end of the `cudaMalloc` block (pixtral.cu:366). At
-  merge=1 only `mid` follows scores. Even the test's synthetic geometry (H=4, N=16) writes 1024 floats into
-  a 64-float (256 B) region - past the block for either merge value. Undefined behavior on the first device
-  encode of any real image.
-- The CPU backend is unaffected and correct: pixtral.cpp reuses one `std::vector<float> scores(N)`
-  sequentially per (head, query) - which is exactly why the 159-check CPU test passes with the device path
-  broken.
-- No check in the plan can catch this: the CPU test never runs device code, compile checks cannot see
-  buffer sizes, and the header's claimed guard does not exist (I2).
-- Fix note for the coder (the design is theirs): resizing the two allocations to H*N*N is the literal fix
-  but demands ~9.4 GB of scratch at the cap; per-head staging (n floats, heads serialized inside the kernel
-  or one launch per head) is the obvious alternative. Whichever way, the pixtral.cu:142-144 comment must
-  state the size the kernel actually indexes, and the manager's owed device-parity test must run before the
-  device backend is trusted.
+- **C1 (critical, the attention scores staging) - fixed, c23ebbbde.** `attn_kernel` (pixtral.cu:161-188) now
+  stages nothing: the score row's dots are recomputed per pass (max, the double denominator, the f32 weighted sum)
+  through one `attn_dot` helper (:149-153) - the same f32 dots in the same ascending order, the same `* scale`
+  product, the same `expf` argument, so every value the staged version produced is reproduced bit for bit
+  (deterministic f32 + expf; the store/load round-trip is bypassed, if anything more robust). The `scores`
+  parameter, `room_for`'s scores reservation and `encode_device`'s scores bump are gone (:347-348, :424-426 area);
+  the kernel indexes no score buffer. The comment states what the kernel does (:155-160). The fix's cost (three
+  dot passes instead of one) is the file's own correctness-first rule's price, named in FIX-REPORT with the
+  rejected alternatives' arithmetic - sound.
+- **I1 (mmproj.hpp compiled by nothing, tested by nothing) - fixed, f8a8079ae.** mmproj.hpp is now included by
+  vision_test.cpp:23 and exercised against a synthetic CLIP GGUF the test writes (MmWriter, vision_test.cpp:790-865,
+  in the shape maya's reader parses - magic 0x46554747 matches gguf_reader.hpp:435, the KV type ids match): the
+  geometry against what went in (:1004-1014), the BF16 patch convolution against the high-16-bits definition on
+  the in-memory originals (:1018-1026), exact F32 reads (:1027-1038), shapes and counts (:1030-1043), the whole
+  graph over the file's weights against the independent f64 transcription (:1046-1064), and six refusals by name
+  (:1084-1103: wrong architecture, a missing key, a 4-D patch_conv, a Q8_0 tensor, a flagged adapter bias absent,
+  a short w_in.bias - the N2 refusal). The dead `err` parameter of `mmproj_weights` is dropped and its one caller
+  updated (mmproj.hpp:199, :324; grep confirms no other caller).
+- **I2 (the header's false tests/device claim) - fixed by correction, 2c78f18b5.** pixtral.cu:3-8 and :46-49 now
+  state the truth: the blockDim-1 degeneracy is the design, the file has no tests/device arm and does not claim
+  one, and the arithmetic's check is the manager's owed device-parity test. Verified: tests/device/CMakeLists.txt
+  wires only dsa.cu and mqa.cu, and the reasons FIX-REPORT gives for not wiring an arm (anonymous-namespace
+  kernels, in-line launches, the stub carries no memory API) match the tree. The review offered "wire the arm or
+  correct the comment"; the comment is corrected and the arm is the manager's call to schedule with the parity
+  test - an accepted out, not a deferral of a runnable step.
+- **N1 (room_for's rotary constant) - fixed, c2704faaa.** room_for now sizes the tables with `hd = geo.d_head`
+  (pixtral.cu:331, :347): `fl(n * (hd / 2) * 2)` = the two bumps at :425-426 byte for byte.
+- **N2 (the adapter biases' element count) - fixed, 1fe7d412b.** Both biases are checked against `geo.n_out` at
+  read, throwing by name (mmproj.hpp:288-292, :296-300); the test's short-bias refusal (:1100-1103) covers it.
+- **N3 (encode_device's guards) - fixed, c513f10be.** encode_device refuses a geometry that is not `valid()`
+  (pixtral.cu:366-369, before `factor()` and the side checks) and a weights view with fewer layers than the
+  geometry indexes (:380-384, before the block loop) - the way Tower::load does.
+- **N4 (target_size above an inexact cap) - fixed, 9ba082045.** The ceiled sides now land on the largest multiple
+  the cap admits: `cap_mult = (max_side / factor) * factor`, `min` applied (vit_shared.hpp:250-252). Sound: the
+  guard at :239 already requires `max_side >= factor`, so `cap_mult >= factor` and the answers are never above the
+  cap nor below one block; for `max_side < factor` the function returns {0, 0}, which is the only correct answer
+  (no readable side exists) and `Geo::valid()` refuses such a geometry anyway (pixtral.hpp:77). Two new test
+  checks pin an over-cap and an under-cap picture under an inexact cap (vision_test.cpp:394-399; both figures
+  hand-verified).
+- **N5 (the WHAT-IS-NOT-HERE bullet) - fixed, f277f35d7.** The bullet (vit_shared.hpp:19-24) now says the area
+  resize IS here (section 5, Mistral's) and what is not here is any other filter. No contradiction left.
 
-## I1 - mmproj.hpp is compiled by nothing and tested by nothing
+## New findings this pass - nits only, none blocking
 
-The plan's core deliverable - "reads the published mmproj GGUF" - is
-models/nemochonk/vision/mmproj.hpp (315 lines), and no translation unit includes it: verified by grep (only
-self-references); libnemochonk_vision.a compiles pixtral.cpp only; the CUDA test binary compiles
-pixtral.cpp + pixtral.cu; vision_test.cpp includes img1/model_handoff/pixtral/vit_shared but not mmproj;
-tools/hip_syntax_check.py compiles .cu files only. A typo in the reader would fail no check in this plan.
-This review verified it at least compiles (scratch TU, `g++ -std=c++20 -I include -I models -fsyntax-only`,
-rc 0), and its GGUF API usage matches include/maya/artifact/gguf_reader.hpp (get/find/tensor_data,
-MetaValue::{s,u,num,items}, TensorInfo::{shape,elements,type_name}) - but it should be included by a TU (the
-vision test, or a small reader TU in the library) so builds guard it, and exercised against a synthetic GGUF
-or the real file on the card.
-
-## I2 - the header claims a test harness that does not exist
-
-models/nemochonk/vision/pixtral.cu:3-4: "tests/device compiles this file as C++ one thread at a time and
-gets pixtral.cpp's arithmetic bit for bit". models/nemochonk/tests/device/CMakeLists.txt wires only dsa.cu
-and mqa.cu - there is no pixtral arm. The claim is false today, and it is precisely the missing harness that
-would have caught C1-class bugs before any card. Either wire the arm (the family pattern exists) or correct
-the comment; as it stands the file advertises coverage it does not have.
-
-## Nits
-
-- N1 - pixtral.cu:318 + :334: `room_for` sizes the rotary table with `d = geo.n_embd` (2048) where the
-  tables need `hd/2` (64) per side: `fl(n * (d / 2) * 2)` reserves n*2048 floats against the n*128 actually
-  bumped (pixtral.cu:400-401). Safe (over-allocation, ~99 MB vs ~6 MB at the cap) but the wrong constant;
-  room_for and the bumps disagree by a factor of n_head.
-- N2 - mmproj.hpp:283-291: the two adapter biases are widened with no element-count check, while every norm
-  gets one (ln_pre :224, attn_norm :235, ffn_norm :241, pre_proj :262-265) and every matrix gets a shape
-  check (as_mat, :66-69). A short `w_in.bias`/`w_out.bias` is an OOB read in matmul (pixtral.cpp:68 reads
-  `bias[o]` for o < n_out; the device adapter gemv likewise). The :290 check covers the flag, not the
-  length.
-- N3 - pixtral.cu:356: `encode_device` guards `w.layers.empty() || w.patch_conv.nil()` but not
-  `w.layers.size() >= geo.n_layer` nor `geo.valid()` - a hand-built DevWeights with fewer layers than the
-  geometry indexes `w.layers[il]` out of bounds, and a zero factor divides by zero in rows(). Tower::load
-  enforces the counts, so dev_upload-from-Tower is safe; the new public entry point should guard itself the
-  way the CPU path does.
-- N4 - vit_shared.hpp:243-246: `target_size` ceils to a multiple of factor after capping at max_side, so a
-  geometry with `max_side % factor != 0` can return a side above max_side (e.g. 1550, factor 28 -> 1568)
-  and encode_chw then refuses an image that fits the cap. The public geometry is exact (1540 = 55*28), so
-  this bites nobody today; clamp, or document that max_side must be a multiple of factor.
-- N5 - vit_shared.hpp:19-22: the "WHAT IS *NOT* HERE" bullet lists "the resize policy" while the same
-  file's section 5 carries the whole area-resize machinery (round_half_even, target_size, build_area_axis,
-  resize_area_f32). The bullet's own "the area resize below" wording resolves the intent, but listing it
-  under NOT HERE reads as a contradiction; the REPORT's disclosure (the shared file carries the policy) is
-  the accurate one.
+- **N6 - room_for divides by the geometry's own fields with no valid() guard.** pixtral.cu:324-325: a
+  hand-built degenerate `Geo` (patch == 0 or merge == 0) makes `width % factor` and `height / ps` divisions by
+  zero - UB where a refusal was the point. Only reachable by a direct room_for caller (encode_device now guards
+  itself, N3; dev_upload-from-Tower is safe); the header documents no valid-geometry requirement. Same class as
+  the N3 just fixed - a one-line `!geo.valid() return 0` (or a documented requirement) would close it.
+- **N7 - encode_device runs merge > 1 silently merger-less.** With a hand-built `DevWeights` whose `merger` is
+  nil and a merge > 2 geometry, pixtral.cu:490 skips the merger and the adapter gemv (:496) reads the first Nm
+  rows of x - a silent wrong answer, where Tower::load refuses the combination (pixtral.cpp:107-111). Unreachable
+  from the shipped flow (mmproj_weights requires the merger tensor when merge > 1, mmproj.hpp:275-279; Tower::load
+  refuses), but the entry point guards layer count and patch_conv and not this.
+- **N8 - the "one per-backend difference" claim is one short.** pixtral.cu:20-22 says the rms norm's sum of
+  squares is the one per-backend difference; the softmax reciprocal is also computed differently - device
+  `1.0f / (float) sum` (pixtral.cu:179) vs CPU `(float)(1.0 / sum)` (pixtral.cpp:277) - up to 1 ulp between
+  backends. Pre-existing (the fix left the line untouched), far inside the family's bars, and the parity test is
+  the gate; the comment should say "the two" or fold it in.
+- **N9 - REPORT's summary is stale against HEAD, by design of the two-paper record.** REPORT-nc-n1-6-vision.md
+  says "9 files, +2883 lines; two commits" and "159 checks" - true at 0c0618735, superseded by the eight fix
+  commits and FIX-REPORT.md, which names every one and updates the figures (159 -> 181). The combined record is
+  complete and accurate; a reader taking REPORT alone would undercount. No action beyond the manager reading the
+  two together.
 
 ## Verified correct (spot-checked, no action)
 
-- 7ab892218's per-launch `(cudaStream_t) stream` casts follow the family pattern (mtp.cu:78,87;
-  kernels/gdp.cu:140-156).
-- The op-order-identity claim is true: vit_shared's rms norm matches moe.hpp:202-208 and mtp.hpp:167-170
-  (f64 sum of squares, f32 mean, one f32 reciprocal); NEMOCHONK_HD is kernels/dsa.hpp:29-34 as claimed.
-- IMG1 constants match serve/img1.py exactly (magic 0x31474d49, MAX_COUNT 4096, MAX_SIDE 8192,
-  MAX_PIXELS 4194304, RECORD 16, HEADER 8, `<qii` records); the C++ reader additionally rejects trailing
-  bytes - stricter than the writer, not weaker.
-- The CPU matmul/attention op order matches the device kernels step for step (f32 dots in ascending k,
-  two-pass softmax with a double denominator, f32 weighted sums); the device rms norm's tree reduction
-  differs from the CPU's sequential order as disclosed, absorbed by the test's tolerance.
-- cudaFree handling matches the family (gdp_chunk.cu:1279-1283); every launch-failure path frees the
-  scratch (pixtral.cu:431,479).
-- Commit hygiene: author Ken Sanislo only on all three, no Co-Authored-By / Claude-Session / Assisted-by,
-  no absolute paths or secrets in committed code (grep clean), scratch/ ignored, no tracked task papers at
-  the root. The REPORT's "+2883 lines; two commits" is the exact sum of the two code commits' insertions
-  (2857 + 26).
+- The C1 fix's bit-identity claim holds line by line: `attn_dot` is the staged kernel's inner loop verbatim;
+  pass 2's `expf(dot * scale - mx)` argument equals the staged `sc[ki] - mx`; pass 3's `p` equals the staged
+  `sc[ki] * inv`; `inv`'s formula is unchanged context.
+- room_for and encode_device's bumps now agree byte for byte on every region (patches, x, h, q, k, v, attn,
+  proj, gate, up, the two rope tables at hd/2 a side, merged, feat, mid) - walked region by region.
+- The CPU reference is unchanged and correct: the dangling-`feat` fix's comment (pixtral.cpp:316-318) names the
+  cause; the attention's op order matches the device kernel's (f32 dots ascending, two-pass softmax, double
+  denominator, f32 weighted sum); `std::sqrt(float)` / `sqrtf` agree on the attention scale (pixtral.cpp:239 vs
+  pixtral.cu:462).
+- The vit_shared rms norm's op-order identity with moe.hpp / mtp.hpp holds (f64 sum of squares, one f32
+  reciprocal, vit_shared.hpp:94-105), and its NEMOCHONK_HD guard matches kernels/dsa.hpp:29-34's macro.
+- The test's independent transcription (vision_test.cpp ref::encode) is a genuine re-derivation - its own patch
+  pack, its own rope split, its own softmax - not a call into the library; the 2e-5 relative bar and the four
+  merge 2/1 x F32/BF16 runs are as claimed. The mmproj section's GGUF writer matches maya's reader's own
+  conventions (magic, KV ids, 32-byte alignment).
+- IMG1's constants match serve/img1.py exactly (magic 0x31474d49, MAX_COUNT 4096, MAX_SIDE 8192, MAX_PIXELS
+  4194304, RECORD 16, HEADER 8, `<qii`; the C++ reader is stricter - it rejects trailing bytes).
+- The CMake block follows the family's nemochonk_mtp pattern exactly (host lib always, .cu with a backend, HIP
+  naming its own language, maya_hip_runtime); the vision test is registered with the `nemochonk` label.
+- Commit hygiene: Ken Sanislo only on all 13, no trailers, no secrets; the fix commits are one finding each with
+  the finding named in the subject; FIX-REPORT.md force-added past the shared exclude, the house pattern the
+  previous review's commit followed.
+- The diff touches no lock, no thread and no stdout in the library (single-threaded by design, disclosed); the
+  device code is one stream, launches checked (pixtral.cu:50-57), scratch freed on every path including the
+  rope-copy failure (:455) and after the launches (:503).
 
-## Checks re-run first-hand (CPU-only, nothing that touches a GPU)
+## Checks re-run first-hand (CPU-only; nothing that touches a GPU)
 
-- Fresh CPU configure + build: `cmake -S . -B scratch/review-build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release
-  -DMAYA_BUILD_TESTS=ON -DMAYA_NATIVE_EXPERTS=ON
-  -DMAYA_GGML_DIR=/data/llm/toolchains/llama.cpp-3cf03257`, rc 0.
-- The plan's named test: `scratch/review-build-cpu/models/nemochonk/tests/nemochonk_vision_test` ->
-  `ok (159 checks)`, rc 0 - matches the REPORT's figure to the digit.
-- All 25 `nemochonk_*` targets built rc 0 (the diff is additive and no existing test code moved, so the
-  rest of the family's compile surface is regression-free by construction).
-- CUDA: fresh configure with `-DCMAKE_CUDA_ARCHITECTURES=75` (nvcc 13.1.115), `nemochonk_vision` +
-  `nemochonk_vision_test` rc 0, 0 warnings; pixtral.cu.o built.
+- Fresh CPU configure + build: `cmake -S . -B scratch/review2-build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release
+  -DMAYA_BUILD_TESTS=ON -DMAYA_NATIVE_EXPERTS=ON -DMAYA_GGML_DIR=/data/llm/toolchains/llama.cpp-3cf03257`
+  (the venv's cmake / ninja), rc 0; the plan's test plus the family's compile surface (nemochonk_vision,
+  nemochonk_vision_test, nemochonk_kernels, nemochonk_moe, nemochonk_mtp, nemochonk_describe,
+  nemochonk_dsa_device_test, nemochonk_mqa_device_test) all rc 0, **0 warnings** - the FIX-REPORT's
+  warning-free claim holds.
+- The plan's named test: `nemochonk_vision_test` run from under scratch/ (the test's synthetic GGUFs written to
+  the working directory and removed by the test; none left behind) -> **`ok (181 checks)`, rc 0** - matches
+  FIX-REPORT's figure to the digit.
+- CUDA build (sm_75, compile-only - no binary run): fresh configure
+  `-DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`
+  (nvcc 13.1.115 identified), nemochonk_vision + nemochonk_vision_test rc 0, **0 warnings**; pixtral.cu.o built
+  through nvcc with `--generate-code=arch=compute_75,code=[compute_75,sm_75]` (verified in build.ninja).
 - HIP: the brief's exact command - `python3 tools/hip_syntax_check.py --rocm
   /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201 -j 16`
-  -> rc 0, `src/ 102 of 102, engines/qfn 82 of 82` clean for gfx1201 (102 = the base 101 + pixtral.cu),
-  matching the REPORT.
-- mmproj.hpp compile: scratch TU, `g++ -std=c++20 -I include -I models -fsyntax-only`, rc 0 (see I1 - no
-  build target does this).
-- Not re-run, per the brief's "run ONLY the test modules the plan names": the full `ctest -L nemochonk`
-  suite (the REPORT's 22/22 stands as the coder's record). The family-wide build above covers the compile
-  side; the diff touches no existing code.
+  -> rc 0, **"src/ 102 of 102, engines/qfn 82 of 82 HIP compiles clean for gfx1201"**, 0 FAIL (102 = the base
+  101 + pixtral.cu) - matching REPORT and FIX-REPORT, so the C1/N1/N3/I2 edits are clean for gfx1201.
+- Not run, per the brief's "run ONLY the test modules the plan names": the full `ctest -L nemochonk` suite (the
+  plan names the synthetic-tower test; the family-wide compile above covers the rest, and the diff moves no
+  existing test code) and every GPU test binary (owed below). The previous review's 22/22 suite record stands at
+  the pre-fix tip; the fixes touch no other module's code.
 
-## GPU work owed to the manager (the REPORT's list stands, with one condition)
+## GPU work owed to the manager (no card here; the plan scopes the job CPU-only)
 
-- Device-parity test (synthetic tower, device vs CPU within tolerance) - **must run only after C1 is
-  fixed**, and ideally through the tests/device arm I2 asks for.
-- Real-mmproj encode check against the published file (also the first exercise of mmproj.hpp, I1).
-- The external vision-process half, as the REPORT states.
+1. **The device-parity test** - `encode_device` (pixtral.cu) against `Tower::encode_chw` (pixtral.cpp) on the
+   same synthetic tower and picture at the family's bars. **C1 is fixed, so this is unblocked and is the device
+   backend's gate** - it should specifically cover a picture with more than one patch (where the old kernel wrote
+   OOB) and the new encode_device guards (N3), and it is where N8's 1-ulp-class differences get absorbed. The
+   device source compiles under both backends; it has never run.
+2. **A real-mmproj encode** - open the published mmproj with `mmproj_open`, load a Tower, encode a real picture,
+   check the rows against the reference (llama.cpp tools/mtmd or a Pixtral forward). This settles REPORT's open
+   questions 1 and 2 (the `patch_conv` shape, the two non-standard clip keys) against real bytes - the I1 test
+   proves the reader's logic on a synthetic file, not the file's keys.
+3. **The external vision process's half** (D-012): splicing the rows into the prompt at each picture's IMG1
+   `start`, or answering an SVE1 embeddings file plus the token count, is N1.1's / N1.5's work - the tower
+   answers rows; it does not place them.
+4. If the manager wants the tree-side tests/device arm I2 discusses, it is a restructuring of pixtral.cu
+   (launches split out as dsa_launch.cu does, kernels exposed by a device header, the stub's memory API
+   extended) - the manager's call to schedule with the parity test; the file no longer claims the arm.
 
 ## Plan conformance
 
+Every numbered item the PLAN requires (PLAN-nc-n1-6-vision.md, and ref/PLAN-nemochonk.md row N1.6 it names; no
+PLAN-UPDATE / RCA exists for this job), each done with its commit:
+
 | Item | Where | Status |
 |---|---|---|
-| Base c6823bbd2, additive diff, nothing under src/serve/engines/include | git diff --stat | done |
-| Tower geometry + weights (30 layers, patch 14, merge 2, both key schemes) | pixtral.hpp, mmproj.hpp | done (reader carries I1/N2) |
-| Preprocessing: Mistral area resize, cap, ceil to patch*merge, CHW normalize | vit_shared.hpp sec.5, pixtral.cpp | done (N4/N5 notes) |
-| mtmd/MIT provenance cited, written from scratch | pixtral.hpp:11-13 | done |
-| mmproj GGUF reader | mmproj.hpp | done (I1: compiled by nothing, untested) |
-| IMG1 reader matching serve/img1.py | img1.hpp | done |
-| Shared file with the other tower + report note | vit_shared.hpp, REPORT | done |
-| Model stub seam | model_handoff.hpp | done |
-| CPU synthetic-tower test | tests/vision_test.cpp | done (re-run: 159/0) |
-| CUDA build | CMakeLists.txt, pixtral.cu | done (re-run rc 0) |
-| No card / no GPU runs | - | honored |
-| Local commits, manager pushes | 3 commits on saguaro/q1-nc-n1-6-vision | done (no push) |
-| Device kernels single-source CUDA/HIP, correctness first | pixtral.cu | delivered; C1 + I2 block the merge |
+| Base saguaro/q1-int-nc0 (c6823bbd2), additive diff | git log / diff --stat | done (50168650c's parent is c6823bbd2) |
+| The Pixtral tower: 30 layers, patch 14, merge 2 (row N1.6's geometry) | pixtral.hpp Geo + mmproj.hpp read; test's check_geometry | done (50168650c) |
+| Its preprocessing in our external vision process, from llama.cpp tools/mtmd (MIT) | vit_shared.hpp sec.5, pixtral.cpp encode; provenance pixtral.hpp:11-13 | done (50168650c) |
+| Reads the published mmproj GGUF (as published: F32 / BF16, refusals by name) | mmproj.hpp; exercised by the synthetic-CLIP-GGUF test | done (50168650c; tested f8a8079ae) |
+| IMG1 | img1.hpp (constants match serve/img1.py); tested | done (50168650c) |
+| Shared file with gl1-5-vision, said so in the report for the integration | vit_shared.hpp + REPORT's "The shared file" section | done (50168650c; N5 wording fixed f277f35d7) |
+| Hand-off to the Model as a stub interface | model_handoff.hpp; check_handoff | done (50168650c) |
+| CPU tests on a synthetic tower | tests/vision_test.cpp, nemochonk_vision_test | done (50168650c; re-run 181/0; mmproj half f8a8079ae) |
+| CUDA build | CMakeLists.txt + pixtral.cu | done (50168650c; stream fix 7ab892218; re-run compile-only rc 0, 0 warnings, sm_75) |
+| HIP check (the brief's command) | pixtral.cu under the family's HIP naming | done (re-run: 102+82 clean for gfx1201) |
+| No card / no GPU runs | - | honored (all checks CPU-only, builds compile-only) |
+| Commits on the local branch (the manager pushes) | 13 commits on saguaro/q1-nc-n1-6-vision | done (no push by coder or reviewer) |
+| The previous review's FIX-FIRST findings (C1, I1, I2, N1-N5 - binding under the 12-15 rule) | the eight fix commits + FIX-REPORT.md | done (each verified above; C1 unblocks the parity test) |
 
 Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is absent from this worktree; the diff touches
-models/nemochonk/** only - no runtime, engine or spec surface).
+models/nemochonk/** and the job's papers only - no runtime, engine or spec surface).
 
 ---
-Read-only review: REVIEW-RESULT.md is the only file written; no code edited; no GPU, engine or nvidia-smi;
-relative paths only; build trees and the scratch TU under scratch/; no cd, no git stash, no pkill/pgrep -f;
+Read-only review: REVIEW-RESULT.md is the only file written; no code edited; no GPU, engine or nvidia-smi (the
+CUDA build was compile-only, the HIP check -fsyntax-only); relative paths only for the tree (the build inputs -
+the nvcc, the two toolchain paths, the venv's cmake / ninja - are the brief's own sanctioned commands); scratch
+under ./scratch/ (review2-* dirs and logs, TMPDIR under scratch/); no cd, no git stash, no pkill -f / pgrep -f;
 no sub-agents; no questions asked; git add by name, never -A; no Co-Authored-By / Claude-Session /
 Assisted-by lines; no push.
