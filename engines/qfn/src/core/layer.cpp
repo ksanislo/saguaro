@@ -1613,7 +1613,8 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
     for (int64_t prev = -1;;) {
         if (!qsa_host_grow_step(st, cells)) return false;
         const int64_t now = qsa_host_backed_cells(st) / page_size;
-        if (kv_host_grow_covers(now, need_pages, max_pages) || now <= prev) return true;   // (no progress: as before)
+        if (kv_host_grow_covers(now, need_pages, max_pages)) return true;
+        if (now <= prev) return false;   // no progress: not covered, never claim it
         prev = now;
     }
 }
