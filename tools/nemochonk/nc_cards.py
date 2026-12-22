@@ -138,9 +138,12 @@ def _wrap(host: str, a, kind: str = "full") -> str:
     restore = RG._restore_block(host)
     if kind == "claim":
         return claim + restore
-    return (claim + restore + RG._hold_block(host, a) + RG._stop_block(host, a)
-            + (RG._paul_recheck() if host == "paul" else "")
+    beta = shlex.quote(a.beta)   # (p3_exit._wrap's composition since the card hold + the cards-empty wait)
+    return (claim + restore + RG._hold_block(host, a) + RG._card_hold_block(host, a, "NemoChonk cards")
+            + RG._stop_block(host, a)
+            + (RG._paul_recheck(beta) if host == "paul" else "")
             + ('sudo -n llm-gpu-clocks lock >/dev/null 2>&1 || true\n' if host == "mangonel" else "")
+            + RG._cards_wait_block(host, beta)
             + RG._vram_block(host))
 
 

@@ -28,6 +28,12 @@ import card_batch as CB  # noqa: E402
 import card_batch_mortar as MORTAR  # noqa: E402
 import card_batch_paul as PAUL  # noqa: E402
 
+# (the discover run keeps this process: tools/glimmer on sys.path - this file's insert and the card_batch_* modules'
+#  own - puts the family helper gguf.py ahead of the real gguf package for every module imported afterwards
+#  (test_iq_pack, test_maya_own_quants); card_batch imports no sibling lazily, so the entry goes once they are in -
+#  tools/nemochonk/test_nc_cards.py's fix for its own folder)
+sys.path[:] = [p for p in sys.path if p != str(HERE)]
+
 ROOT = HERE.parents[1]
 SCRATCH = ROOT / "scratch" / "gl0-9" / "test_card_batch"
 
