@@ -180,6 +180,12 @@ static void round_trip() {
         st = bind_view(L, sm::KvView{p}, w);
         CHECK(!st.ok, "a device-side nc_meta accepted");
     }
+    {   // F7: the f32 reference K/V offers no part to the host's window (bind_view refuses a split on it)
+        const StateLayout F = make_layout(geometry(false), true, true, true, true, 4);
+        int both = 0;
+        for (const PartDesc& d : F.parts) both += d.per_cell > 0 && d.tier == sm::Tier::both;
+        CHECK(both == 0, "f32 K/V: %d per-cell parts the window would split", both);
+    }
     {   // the other store format's parts are refused
         const StateLayout F = make_layout(geometry(false), true, true, true, true, 4);
         PartArena c;

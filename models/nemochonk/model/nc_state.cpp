@@ -51,8 +51,10 @@ StateLayout make_layout(const loader::Geometry& g, bool f32_kv, bool f32_keys, b
     for (int a = 0; a < L.n_attn; ++a) {
         const int b = L.attn_blocks[(size_t) a];
         const std::string s = std::to_string(b);
-        add("kv." + s, PartKind::kv, b, a, L.kv_row(), 0, sm::Tier::both);
-        if (f32_kv) add("kv_v." + s, PartKind::kv_v, b, a, L.kv_row(), 0, sm::Tier::both);
+        // (the f32 reference K/V has no host tier - bind_view refuses a split on it: both its parts VRAM only, so
+        // the host's window leaves them whole)
+        add("kv." + s, PartKind::kv, b, a, L.kv_row(), 0, f32_kv ? sm::Tier::vram : sm::Tier::both);
+        if (f32_kv) add("kv_v." + s, PartKind::kv_v, b, a, L.kv_row(), 0, sm::Tier::vram);
         add("index_keys." + s, PartKind::index_keys, b, a, L.key_row(), 0, sm::Tier::vram);
         if (!f32_keys) add("index_scales." + s, PartKind::index_scales, b, a, 4, 0, sm::Tier::vram);
     }
