@@ -755,6 +755,7 @@ __global__ void __launch_bounds__(kTO) tile_kernel(const TileArgs a) {
     }
     const int o0 = (int) blockIdx.y * kTO, o = o0 + tid, nb = a.in / 32;
     const uint8_t* wsb = reinterpret_cast<const uint8_t*>(wsh);
+    const bool wal = (a.w_row & 3) == 0 && ((uintptr_t) wb & 3) == 0;
     for (int q0 = lo; q0 < hi; q0 += kIT) {
         const int nq = hi - q0 < kIT ? hi - q0 : kIT;
         float acc[kIT];
@@ -763,10 +764,25 @@ __global__ void __launch_bounds__(kTO) tile_kernel(const TileArgs a) {
         for (int b0 = 0; b0 < nb; b0 += kSB) {
             const int sb = nb - b0 < kSB ? nb - b0 : kSB, bytes = sb * BB;
             __syncthreads();
-            for (int e = tid; e < kTO * bytes; e += kTO) {
-                const int r = e / bytes, c = e % bytes;
-                reinterpret_cast<uint8_t*>(wsh)[r * RSW * 4 + c] =
-                    o0 + r < a.out ? wb[(size_t) (o0 + r) * a.w_row + (size_t) b0 * BB + c] : 0;
+            if (wal) {   // the rows' slabs in words (a slab starts 4-byte aligned: 8 blocks of 17 / 34 bytes)
+                const int wds = bytes / 4, rem = bytes & 3;
+                for (int e = tid; e < kTO * wds; e += kTO) {
+                    const int r = e / wds, c = e % wds;
+                    wsh[r * RSW + c] = o0 + r < a.out ? reinterpret_cast<const uint32_t*>(
+                                                            wb + (size_t) (o0 + r) * a.w_row + (size_t) b0 * BB)[c]
+                                                      : 0u;
+                }
+                for (int e = tid; e < kTO * rem; e += kTO) {
+                    const int r = e / rem, c = wds * 4 + e % rem;
+                    reinterpret_cast<uint8_t*>(wsh)[r * RSW * 4 + c] =
+                        o0 + r < a.out ? wb[(size_t) (o0 + r) * a.w_row + (size_t) b0 * BB + c] : 0;
+                }
+            } else {
+                for (int e = tid; e < kTO * bytes; e += kTO) {
+                    const int r = e / bytes, c = e % bytes;
+                    reinterpret_cast<uint8_t*>(wsh)[r * RSW * 4 + c] =
+                        o0 + r < a.out ? wb[(size_t) (o0 + r) * a.w_row + (size_t) b0 * BB + c] : 0;
+                }
             }
             for (int e = tid; e < nq * sb * 8; e += kTO) {
                 const int qq = e / (sb * 8), wd = e % (sb * 8), it = q0 + qq;

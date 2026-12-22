@@ -156,13 +156,28 @@ __global__ void __launch_bounds__(kQO) mm_q8_tiled_kernel(const uint8_t* W, cons
 #pragma unroll
     for (int r = 0; r < kQR; ++r) acc[r] = 0.0;
     const uint8_t* wsb = reinterpret_cast<const uint8_t*>(wsh);
+    const bool wal = (rb & 3) == 0 && ((uintptr_t) W & 3) == 0;
     for (int b0 = 0; b0 < nb; b0 += kQS) {
         const int sb = nb - b0 < kQS ? nb - b0 : kQS, bytes = sb * 34;
         __syncthreads();
-        for (int e = tid; e < kQO * bytes; e += kQO) {
-            const int r = e / bytes, c = e % bytes;
-            reinterpret_cast<uint8_t*>(wsh)[r * kQRSW * 4 + c] =
-                o0 + r < out_dim ? W[(o0 + r) * rb + (int64_t) b0 * 34 + c] : 0;
+        if (wal) {   // the slabs in words (8 blocks of 34 bytes keep a slab 4-byte aligned)
+            const int wds = bytes / 4, rem = bytes & 3;
+            for (int e = tid; e < kQO * wds; e += kQO) {
+                const int r = e / wds, c = e % wds;
+                wsh[r * kQRSW + c] =
+                    o0 + r < out_dim ? reinterpret_cast<const uint32_t*>(W + (o0 + r) * rb + (int64_t) b0 * 34)[c] : 0u;
+            }
+            for (int e = tid; e < kQO * rem; e += kQO) {
+                const int r = e / rem, c = wds * 4 + e % rem;
+                reinterpret_cast<uint8_t*>(wsh)[r * kQRSW * 4 + c] =
+                    o0 + r < out_dim ? W[(o0 + r) * rb + (int64_t) b0 * 34 + c] : 0;
+            }
+        } else {
+            for (int e = tid; e < kQO * bytes; e += kQO) {
+                const int r = e / bytes, c = e % bytes;
+                reinterpret_cast<uint8_t*>(wsh)[r * kQRSW * 4 + c] =
+                    o0 + r < out_dim ? W[(o0 + r) * rb + (int64_t) b0 * 34 + c] : 0;
+            }
         }
         for (int e = tid; e < nr * sb * 8; e += kQO) {
             const int rr = e / (sb * 8), wd = e % (sb * 8);
