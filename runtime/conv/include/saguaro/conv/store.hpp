@@ -14,11 +14,15 @@
 // match), over two histories per record, since the host keeps no per-position state of its own:
 //   fed     every token the state holds, in position order (the prompt, then each decoded token the model fed);
 //           a prompt that starts with all of it continues at pos = fed.size();
-//   ckpt    the reply-start checkpoint: the fixed parts' bytes at the end of the last read, at pos = the read's
-//           prompt length - QFN's held_prefix turn rule (conv_identity.hpp:189-202) and GLM's "state kept
-//           before the reply opening" in the generic form: a next turn whose re-rendered reply differs from what
-//           was decoded still reuses the whole previous prompt. A per-cell part needs no checkpoint: everything
-//           at or past a call's `pos` is the call's to overwrite (model.hpp's SeqView contract).
+//   ckpt    the reply-start checkpoint: the fixed parts' bytes at one point of the last read - before the prompt's
+//           last turn start (HostConfig::turn_token), as QFN's held_prefix (conv_identity.hpp:189-202): a next
+//           turn re-renders the history up to there but not the reply's header or the reply, so it still reuses
+//           all of it (thinking templates that add or strip <think>); with no turn token, one token before the
+//           prompt's end, so a regenerate (the same prompt again) reuses all but its last token. A per-cell part
+//           needs no checkpoint: the cells below the checkpoint are not rewritten by the reads and steps past it
+//           (model.hpp's SeqView contract; a family's own slot at pos - 1 is rewritten from its token each call).
+//           QFN's edited_prefix (an edit deep in the history going on from the slot's own state) is NOT ported:
+//           a recurrent state cannot roll back to an arbitrary position, so such an edit reads from 0.
 // Anything else reads from position 0 (the model's "pos 0 starts over").
 //
 // THE LAYOUT RULE the Store relies on (model.hpp's PartView): a per-cell region is position-major - position p's
@@ -31,6 +35,7 @@
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/model/model.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -65,6 +70,8 @@ struct Record {
     std::vector<model::PartView> views;            // device tier
     std::vector<std::vector<uint8_t>> parked;      // host tier: each part's bytes
     std::string file;                // file tier (and the last save's path)
+    bool dirty = false;              // the state changed since `file` was written (a save writes it anew)
+    std::chrono::steady_clock::time_point idle_at{};   // its last turn's end (the turn save's clock)
 };
 
 struct Match {
@@ -91,16 +98,18 @@ public:
     Match match(std::span<const int32_t> prompt, int64_t hint) const;
     // A new conversation on the device tier at the initial capacity; null with `err` when the memory is not there.
     Record* create(int64_t hint, std::string& err);
-    // Back onto the device tier (from host or file). False with `err` (the record is then dropped).
+    // Back onto the device tier (from host or file). False with `err`: a file that does not read is dropped; a
+    // memory shortage leaves the record on its tier.
     bool make_resident(Record& r, std::string& err);
     // Every per-cell part able to hold positions [0, need). False when need > max_cells or the memory is short.
     bool ensure_cells(Record& r, int64_t need, std::string& err);
-    // The reply-start checkpoint: the fixed parts' bytes now, at pos = prompt.size().
+    // The reply-start checkpoint: the fixed parts' bytes now, at pos = prompt.size() (the read's tokens so far).
     bool checkpoint(Record& r, std::span<const int32_t> prompt, std::string& err);
     // Roll the fixed parts back to the checkpoint (the caller then reads from ckpt_tokens.size()).
     bool restore_checkpoint(Record& r, std::string& err);
     bool park(Record& r, std::string& err);   // device -> host
-    bool save(Record& r, std::string& err);   // -> file (the record stays on its tier)
+    // -> file (the record stays on its tier); a record whose file is current (not dirty) is not written again
+    bool save(Record& r, std::string& err);
     void drop(Record& r);
     // After a turn: the LRU idle records past `resident` park, past `keep` are saved (with a dir) or dropped.
     void settle();
@@ -134,7 +143,8 @@ private:
     StoreStats stats_;
 };
 
-// The identity a session file carries: the family, the pack's name, every part's name and shape.
+// The identity a session file carries: the family, the pack's name and content sample (each file's size, first
+// and last MiB - QFN's session fingerprint), every part's name and shape.
 std::string spec_identity(const model::ModelSpec& spec, const std::string& pack);
 
 }  // namespace saguaro::conv

@@ -9,7 +9,8 @@ every request is a bgen the HOST places (D-003), answered by bplace with its slo
 bstop and drains to its bdone before the slot's queue is used again (QE's "STOP + drain to this slice's DONE").
 
 A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
-"numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep" become the host's flags.
+"numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay"
+become the host's flags.
 "tokenizer": "bytes" serves a pack without a tokenizer (the test packs): ByteIdTokenizer below.
 """
 from __future__ import annotations
@@ -21,6 +22,7 @@ import threading
 import time
 from pathlib import Path
 
+from serve import logit_bias as bias_api
 from serve.engine_client import EngineClient, _read_frame
 
 __all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host"]
@@ -51,7 +53,7 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--layout", str(cfg["layout"])]
     for key, flag in (("parallel", "--parallel"), ("max_context", "--max-context"), ("draft", "--draft"),
                       ("chunk", "--chunk"), ("cells", "--cells"), ("session_dir", "--session-dir"),
-                      ("resident", "--resident"), ("keep", "--keep")):
+                      ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay")):
         if cfg.get(key) is not None:
             args += [flag, str(cfg[key])]
     return args
@@ -125,6 +127,22 @@ def _sampling_kv(sampling: dict, stop_ids) -> dict:
     return kv
 
 
+def _identity_fields(sampling: dict) -> dict:
+    """The request's conversation key, its generation tail and its rank as the bgen's own fields (QE's
+    sampling_keys: _conv_id -> conv=, _gen_tail -> gt=, _rank -> rank=; absent = anonymous, rank 5)."""
+    out = {}
+    cid = sampling.get("_conv_id")
+    if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0:
+        out["conv"] = cid
+    gt = sampling.get("_gen_tail")
+    if isinstance(gt, int) and not isinstance(gt, bool) and gt > 0:
+        out["gt"] = gt
+    rk = sampling.get("_rank")
+    if isinstance(rk, int) and not isinstance(rk, bool) and 0 <= rk <= 9:
+        out["rank"] = rk
+    return out
+
+
 class ModelHostEngine:
     """One `saguaro-model` process, driven over wire 3."""
 
@@ -132,12 +150,29 @@ class ModelHostEngine:
     PLACE_S = 120.0        # the bplace answer's wait
     DRAIN_S = 60.0         # an early leave's drain to its bdone
 
-    def __init__(self, cfg: dict, stop_ids=(), log_path=None, env=None):
+    def __init__(self, cfg: dict, stop_ids=(), log_path=None, env=None, died=RuntimeError, overflow=ValueError,
+                 turn_token=None):
+        """`died` / `overflow`: the server's EngineDied / ContextOverflow (serve/server.py passes its own; the request
+        path catches them by name, as QFN's driver's deaths are re-cast there - _as_death).  `turn_token`: the
+        tokenizer's turn-start id (<|im_start|>): the host keeps a read's reply-start checkpoint before the prompt's
+        last one (QFN's held_prefix)."""
         self.args = host_args(cfg)
+        if isinstance(turn_token, int) and turn_token >= 0:
+            self.args += ["--turn-token", str(turn_token)]
         self.stop_ids = [int(s) for s in stop_ids]
-        log = open(log_path, "ab") if log_path else subprocess.DEVNULL
-        self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-                                     env=env, bufsize=0)
+        self.log_path, self.env = log_path, env
+        self.Died, self.Overflow = died, overflow
+        self.proc = None
+        self._start()
+
+    def _start(self):
+        log = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
+        try:
+            self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                                         env=self.env, bufsize=0)
+        finally:
+            if log is not subprocess.DEVNULL:
+                log.close()                            # (the child holds its own copy)
         self.client = EngineClient(self.proc, mode="frame")
         try:
             self.hello = self.client.handshake({})
@@ -165,33 +200,55 @@ class ModelHostEngine:
         self.multi = int(self.info.get("multi") or 1)
         self.family = self.info.get("family")
         self.control: queue.Queue = queue.Queue()
-        self.slots = [queue.Queue() for _ in range(MAX_SLOTS)]
         self._placed: queue.Queue = queue.Queue()
         self._intake = threading.Lock()
         self._tls = threading.local()
         self.client.ended = False                      # (the client starts ended: the stream is open from here)
-        self.client.open(lines=self.control, slot_queues=self.slots, on_message=self._on_message)
-        self._errs = threading.Thread(target=self._control_loop, daemon=True)
+        self.client.open(lines=self.control, slot_queues=[queue.Queue() for _ in range(MAX_SLOTS)],
+                         on_message=self._on_message)
+        self.slots = self.client.slot_queues           # (the reader's own list: a placement replaces its entry)
+        self._errs = threading.Thread(target=self._control_loop, args=(self.control,), daemon=True)
         self._errs.start()
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None and not self.client.ended
+
+    def exit_code(self):
+        return self.proc.poll() if self.proc is not None else None
+
+    def restart(self):
+        """The Service's restart of a dead host (ensure_engine): the same command line, a fresh stream."""
+        self.close()
+        self._start()
+
+    def _gone(self, what=None):
+        return self.Died(f"the model host {what or 'is gone'} ({self.client.last_err or 'its pipe closed'})")
 
     # ---- the stream
 
     def _on_message(self, name, fields):
+        """The reader thread, in frame order.  Each placement reads its own queue (QE's pump, qfn_engine.py:1552-1557):
+        the host may place a bgen on a handle the moment the previous request's bdone is out, before that consumer
+        read its tail - the frames before this bplace stay in the old queue, the rest are the new request's."""
         if name == "bplace":
-            self._placed.put(fields)
+            slot = fields.get("slot")
+            q = None
+            if isinstance(slot, int) and 0 <= slot < MAX_SLOTS:
+                q = self.slots[slot] = queue.Queue()
+            self._placed.put((fields, q))
             return True
         slot = fields.get("slot")
         if isinstance(slot, int) and 0 <= slot < MAX_SLOTS:
             self.slots[slot].put((name, fields))
             return True
         if name == "badm":
-            self._placed.put(fields)
+            self._placed.put((fields, None))
             return True
         return False
 
-    def _control_loop(self):
+    def _control_loop(self, control):
         while True:
-            item = self.control.get()
+            item = control.get()
             if item is None:
                 return
             name, fields = item
@@ -216,42 +273,60 @@ class ModelHostEngine:
     def reused(self, v):
         self._tls.reused = v
 
+    def _refusal(self, msg: str):
+        """A bre's text as the server's kind (QE: an engine ERR is the request's ValueError): the context (ERR-1,
+        ContextOverflow with OpenAI's wording), a failed model step (the engine's fault: EngineDied, the next request
+        restarts it), else the request's ValueError."""
+        if "does not fit the context" in msg or "positions, the context is" in msg:
+            return self.Overflow(f"maximum context length is {self.max_context} tokens; {msg}")
+        if msg.startswith(("prefill:", "decode:", "the device failed:")):
+            return self.Died(f"the model host failed a step: {msg}")
+        return ValueError(f"the model host refused the request: {msg}")
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         if embeddings is not None:
             raise ValueError("the model host serves no pictures yet")
         self.reused = None
         fields = {"max_new": int(max_new), "tokens": [int(t) for t in ids],
                   "sampling": _sampling_kv(sampling or {}, self.stop_ids)}
-        if self.client.ended:
-            raise RuntimeError(f"the model host is gone ({self.client.last_err or 'its pipe closed'})")
+        fields.update(_identity_fields(sampling or {}))
+        if sampling and bias_api.engine_key(sampling.get("logit_bias")):
+            # (the host's sampler takes no bias yet: a ban the client asked for is refused, never dropped - ERR-2)
+            raise ValueError("logit_bias is not supported by the model host yet")
+        if not self.alive():
+            raise self._gone()
         with self._intake:
             self.client.send_message("bgen", fields)
             try:
-                placed = self._placed.get(timeout=self.PLACE_S)
+                placed, q = self._placed.get(timeout=self.PLACE_S)
             except queue.Empty:
-                raise RuntimeError("the model host did not place the request") from None
+                # (F14: a late bplace would answer the NEXT request and every placement after it: the stream is out
+                #  of step for good - the host is ended, and the next request starts a fresh one)
+                self._kill()
+                raise self._gone("did not place the request in time") from None
         if placed.get("ok") is False:
-            raise RuntimeError(f"the model host refused the request ({placed.get('reason')})")
+            raise ValueError(f"the model host refused the request ({placed.get('reason')})")
+        if q is None:
+            raise self._gone("placed the request on a handle out of range")
         slot = int(placed["slot"])
-        q = self.slots[slot]
         done, err, stopped, produced = False, None, False, 0
         t0 = time.time()
         stats = {"prompt": len(ids), "mode": placed.get("mode")}
         try:
             while True:
                 if cancel.is_set() and not stopped:
-                    self.client.cancel_slot(slot)
+                    self._stop(slot, q)
                     stopped = True
                 try:
                     item = q.get(timeout=self.QUIET_S)
                 except queue.Empty:
-                    if self.client.ended:
-                        raise RuntimeError(f"the model host is gone ({self.client.last_err or 'its pipe closed'})")
+                    if not self.alive():
+                        raise self._gone() from None
                     if not stopped:
                         yield None                     # a heartbeat
                     continue
                 if item is None:
-                    raise RuntimeError(f"the model host is gone ({self.client.last_err or 'its pipe closed'})")
+                    raise self._gone()
                 name, f = item
                 if name == "batch_token":
                     for t in f.get("tokens") or ():
@@ -271,13 +346,13 @@ class ModelHostEngine:
                                      drafts_accepted=f.get("drafts_accepted"), drafts_offered=f.get("drafts_offered"),
                                      total_ms=(time.time() - t0) * 1000)
                     if f.get("finish") == "error":
-                        raise RuntimeError(f"the model host failed the request: {err or 'no reason given'}")
+                        raise self._refusal(err or "no reason given")
                     return
         finally:
             if not done:
                 if not stopped:
                     try:
-                        self.client.cancel_slot(slot)
+                        self._stop(slot, q)
                     except Exception:
                         pass
                 end = time.monotonic() + self.DRAIN_S
@@ -285,11 +360,19 @@ class ModelHostEngine:
                     try:
                         item = q.get(timeout=0.5)
                     except queue.Empty:
-                        if self.client.ended:
+                        if not self.alive():
                             break
                         continue
                     if item is None or item[0] == "bdone":
                         break
+
+    def _stop(self, slot: int, q):
+        """bstop, only while the handle is still this request's (QE's _release_slot_when_done, qfn_engine.py:2339):
+        placed again, this request has ended already (its bdone is in q), and a bstop would stop the request placed
+        there now.  The host hands handles out in turn (engine_server.cpp's take_slot), so a freed handle is not
+        placed again before every other one was - the window between this check and the host reading the bstop."""
+        if self.slots[slot] is q:
+            self.client.cancel_slot(slot)
 
     def close(self):
         try:

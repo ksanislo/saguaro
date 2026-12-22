@@ -14,7 +14,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -56,17 +59,39 @@ struct Rec : sched::Events {
         s[slot].offered = o;
     }
     void failed(int slot, const std::string& m) override { s[slot].error = m; }
+    std::string lost_msg;
+    void lost(const std::string& m) override { lost_msg = m; }
+};
+
+// The seat's memory with switches: `short_` refuses every allocation (a transient shortage), `bad_copies` fails
+// that many of the next copies.
+struct Gate final : mem::PartMemory {
+    std::unique_ptr<mem::PartMemory> m;
+    bool short_ = false;
+    int bad_copies = 0;
+    explicit Gate(std::unique_ptr<mem::PartMemory> x) : m(std::move(x)) {}
+    void* alloc(int dev, size_t bytes) override { return short_ ? nullptr : m->alloc(dev, bytes); }
+    void release(void* p, int dev) override { m->release(p, dev); }
+    bool copy(void* d, int dd, const void* s, int sd, size_t n) override {
+        if (bad_copies > 0) return --bad_copies, false;
+        if (toy::faults().lost) return false;   // (a sticky device error: nothing answers)
+        return m->copy(d, dd, s, sd, n);
+    }
+    bool device_backed() const override { return m->device_backed(); }
+    void mem_info(int dev, size_t* f, size_t* t) override { m->mem_info(dev, f, t); }
+    const char* name() const override { return m->name(); }
 };
 
 struct Rig {
-    std::unique_ptr<mem::PartMemory> mem;
+    std::unique_ptr<Gate> mem;
     sm::ModelSpec spec;
     std::unique_ptr<sm::Model> model;
     std::unique_ptr<conv::Store> store;
     Rec ev;
     std::unique_ptr<sched::HostLoop> loop;
-    Rig(bool device, int rows, int draft, int resident = 4, int keep = 64, std::string dir = "", int chunk = 7) {
-        mem = device ? mem::make_device_part_memory() : mem::make_host_part_memory();
+    Rig(bool device, int rows, int draft, int resident = 4, int keep = 64, std::string dir = "", int chunk = 7,
+        int32_t turn = -1) {
+        mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         sm::ModelConfig cfg;
         spec = toy::describe(cfg);
         model = toy::make(cfg);
@@ -85,6 +110,7 @@ struct Rig {
         hc.rows = rows;
         hc.max_draft = draft;
         hc.chunk = chunk;
+        hc.turn_token = turn;
         hc.head_dev = mem->device_backed() ? 0 : -1;
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
     }
@@ -179,9 +205,36 @@ void cases(bool device) {
         const auto t3 = cat(cat(t2, edited), prompt_of(5, 4));
         r.submit(2, t3, 12);
         r.run();
-        CHECK(r.ev.s[2].reused == (int64_t) t2.size());
+        CHECK(r.ev.s[2].reused == (int64_t) t2.size() - 1);   // the checkpoint: one before the prompt's end
         CHECK(r.ev.s[2].toks == toy::toy_greedy(t3, 12));
         CHECK(r.ev.s[2].error.empty());
+    }
+    {   // F5: the checkpoint before the prompt's last turn start - a next turn whose template re-renders the
+        // previous reply's header reuses the history up to it; a regenerate reuses all but the last token
+        const int32_t T = 250;
+        Rig r(device, 1, 3, 4, 64, "", 7, T);
+        const auto sys = prompt_of(20, 40), u1 = prompt_of(21, 9), u2 = prompt_of(22, 6);
+        const auto turn1 = cat(cat(cat(cat(sys, {T}), u1), {T, 65, 66}), {});   // ... <T> assistant <think>
+        r.submit(0, turn1, 10);
+        r.run();
+        const auto reply = r.ev.s[0].toks;
+        // the next request renders turn 1's reply without the <think> (66) its generation prompt had
+        const auto turn2 = cat(cat(cat(cat(cat(cat(sys, {T}), u1), {T, 65}), reply), cat({T}, u2)), {T, 65, 66});
+        r.submit(1, turn2, 8);
+        r.run();
+        CHECK(r.ev.s[1].reused == (int64_t) (sys.size() + 1 + u1.size()));   // up to turn 1's last <T>
+        CHECK(r.ev.s[1].toks == toy::toy_greedy(turn2, 8));
+        r.submit(2, turn2, 8);   // a regenerate: the same prompt again
+        r.run();
+        CHECK(r.ev.s[2].reused == (int64_t) turn2.size() - 3);   // up to its last <T>
+        CHECK(r.ev.s[2].toks == toy::toy_greedy(turn2, 8));
+        Rig q(device, 1, 3);   // no turn token: a regenerate reuses all but the prompt's last token
+        q.submit(0, p2, 6);
+        q.run();
+        q.submit(1, p2, 6, -1, 0.9, 7);
+        q.run();
+        CHECK(q.ev.s[1].reused == (int64_t) p2.size() - 1);
+        CHECK(q.ev.s[1].error.empty() && q.ev.s[1].toks.size() == 6);
     }
     {   // park + restore: resident 1, two conversations taking turns
         Rig r(device, 1, 2, /*resident=*/1);
@@ -224,6 +277,211 @@ void cases(bool device) {
         CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 10));
         CHECK(r.store->stats().loads == 1);
         std::filesystem::remove_all(dir);
+    }
+    {   // F3: the reply-start checkpoint survives a restart (an edited reply after it reuses the checkpoint)
+        const std::string dir = (std::filesystem::temp_directory_path() /
+                                 ("host_loop_test-ck-" + std::to_string(::getpid()) + (device ? "-d" : "-h"))).string();
+        std::filesystem::remove_all(dir);
+        std::vector<int32_t> reply;
+        {
+            Rig r(device, 1, 0, 4, 4, dir);
+            r.submit(0, p1, 8);
+            r.run();
+            reply = r.ev.s[0].toks;
+            r.store->save_all();
+        }
+        Rig r(device, 1, 0, 4, 4, dir);
+        reply[1] = (reply[1] + 3) % toy::kVocab;
+        const auto t2 = cat(cat(p1, reply), prompt_of(11, 3));
+        r.submit(0, t2, 6);
+        r.run();
+        CHECK(r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].reused == (int64_t) p1.size() - 1);
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(t2, 6));
+        std::filesystem::remove_all(dir);
+    }
+    {   // F6: a memory shortage while a saved conversation comes back keeps it (file and parked bytes)
+        const std::string dir = (std::filesystem::temp_directory_path() /
+                                 ("host_loop_test-sh-" + std::to_string(::getpid()) + (device ? "-d" : "-h"))).string();
+        std::filesystem::remove_all(dir);
+        std::vector<int32_t> next[2];
+        {
+            Rig r(device, 1, 0, 4, 4, dir);
+            r.submit(0, p1, 8);
+            r.run();
+            next[0] = cat(cat(p1, r.ev.s[0].toks), prompt_of(12, 3));
+            r.store->save_all();
+        }
+        {
+            Rig r(device, 1, 0, 4, 4, dir);   // the file tier
+            r.mem->short_ = true;
+            r.submit(0, next[0], 4);
+            r.run();
+            CHECK(r.ev.s[0].finish == "error");   // nothing allocates: the request fails, the conversation stays
+            r.mem->short_ = false;
+            CHECK(r.store->records().size() == 1 && r.store->records()[0]->tier == conv::Tier::file);
+            r.submit(1, next[0], 4);
+            r.run();
+            CHECK(r.ev.s[1].reused == (int64_t) next[0].size() - 3 - 1);
+            CHECK(r.ev.s[1].toks == toy::toy_greedy(next[0], 4));
+        }
+        {
+            Rig r(device, 1, 0, /*resident=*/1, 4, "");   // the host tier: a parked conversation
+            r.submit(0, p1, 8);
+            r.run();
+            next[0] = cat(cat(p1, r.ev.s[0].toks), prompt_of(13, 3));
+            r.submit(1, p2, 8);
+            r.run();
+            next[1] = cat(cat(p2, r.ev.s[1].toks), prompt_of(14, 3));
+            r.submit(2, next[1], 2);   // p2 resident, p1 parked
+            r.run();
+            r.mem->bad_copies = 1;     // p1's bytes do not go back: the record stays parked
+            r.submit(3, next[0], 4);
+            r.run();
+            CHECK(r.ev.s[3].reused == 0);
+            CHECK(r.store->records().size() == 3);   // p1's parked record stays beside the one read anew
+            bool kept = false;
+            for (conv::Record* x : r.store->records())
+                kept |= x->tier == conv::Tier::host && x->fed.size() == next[0].size() - 4;
+            CHECK(kept);
+        }
+        std::filesystem::remove_all(dir);
+    }
+    {   // F10: a corrupt session file (a huge blob length; a blob shorter than its part) is refused, never
+        // allocated or restored: the request reads anew
+        for (int how = 0; how < 2; ++how) {
+            const std::string dir = (std::filesystem::temp_directory_path() /
+                                     ("host_loop_test-bad-" + std::to_string(::getpid()) + (device ? "-d" : "-h"))).string();
+            std::filesystem::remove_all(dir);
+            std::vector<int32_t> next;
+            {
+                Rig r(device, 1, 0, 4, 4, dir);
+                r.submit(0, p1, 8);
+                r.run();
+                next = cat(cat(p1, r.ev.s[0].toks), prompt_of(15, 3));
+                r.store->save_all();
+            }
+            std::filesystem::path f;
+            for (const auto& e : std::filesystem::directory_iterator(dir)) f = e.path();
+            std::vector<char> b;
+            {
+                std::ifstream in(f, std::ios::binary);
+                b.assign(std::istreambuf_iterator<char>(in), {});
+            }
+            auto u64 = [&](size_t at) {
+                uint64_t v;
+                std::memcpy(&v, b.data() + at, 8);
+                return v;
+            };
+            size_t at = 8;
+            at += 8 + u64(at);              // identity
+            at += 8;                        // hint
+            at += 8 + 4 * u64(at);          // fed
+            at += 8 + 4 * u64(at);          // ckpt tokens
+            at += 8;                        // the parts' count; `at` is the first blob's length
+            if (how == 0) {
+                const uint64_t huge = 1ull << 62;
+                std::memcpy(b.data() + at, &huge, 8);
+            } else {
+                const uint64_t m = u64(at) - 4;
+                std::memcpy(b.data() + at, &m, 8);
+                b.erase(b.begin() + (std::ptrdiff_t) (at + 8 + m), b.begin() + (std::ptrdiff_t) (at + 8 + m + 4));
+            }
+            {
+                std::ofstream o(f, std::ios::binary | std::ios::trunc);
+                o.write(b.data(), (std::streamsize) b.size());
+            }
+            Rig r(device, 1, 0, 4, 4, dir);
+            r.submit(0, next, 5);
+            r.run();
+            CHECK(r.ev.s[0].error.empty());
+            CHECK(r.ev.s[0].reused == 0);
+            CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 5));
+            std::filesystem::remove_all(dir);
+        }
+    }
+    {   // F4: near the context's end drafting gives "length", never an error - a row near its end beside a long
+        // one (whose drafts widen the step), and a prompt one short of the context with drafting on
+        for (int L = 1005; L <= 1012; ++L) {
+            Rig r(device, 2, 3);
+            const auto far = prompt_of(16, 30), near = prompt_of(L, L);
+            r.submit(0, far, 900);
+            r.submit(1, near, 100);
+            r.run();
+            CHECK(r.ev.s[1].error.empty() && r.ev.s[1].finish == "length");
+            const auto ref = toy::toy_greedy(near, 100);
+            CHECK(!r.ev.s[1].toks.empty() && std::equal(r.ev.s[1].toks.begin(), r.ev.s[1].toks.end(), ref.begin()));
+            CHECK(r.ev.s[0].error.empty());
+        }
+        Rig r(device, 1, 3);
+        const auto edge = prompt_of(17, toy::kContext - 3);
+        r.submit(0, edge, 10);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].finish == "length");
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(edge, (int) r.ev.s[0].toks.size()));
+    }
+    {   // F9: the identity names the pack by content - the same name with other bytes is another identity
+        const std::filesystem::path f = std::filesystem::temp_directory_path() /
+                                        ("host_loop_test-pack-" + std::to_string(::getpid()) + ".gguf");
+        const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+        auto put = [&](char c) {
+            std::ofstream o(f, std::ios::binary | std::ios::trunc);
+            std::string body(3u << 20, 'x');
+            body[(3u << 20) - 7] = c;   // in the last MiB
+            o << body;
+        };
+        put('a');
+        const std::string a = conv::spec_identity(spec, f.string());
+        put('b');
+        const std::string b = conv::spec_identity(spec, f.string());
+        CHECK(a != b);
+        CHECK(a == conv::spec_identity(spec, (put('a'), f.string())));
+        std::filesystem::remove(f);
+    }
+    {   // F12: a failed step whose device still answers ends its rows only (D-054); one whose device does not
+        // (a sticky error) ends the session (lost -> fatal), every request with it
+        for (int sticky = 0; sticky < 2; ++sticky) {
+            toy::faults() = toy::Faults{3, sticky == 1, false};
+            Rig r(device, 2, 0);
+            r.submit(0, p1, 20);
+            r.submit(1, p2, 20);
+            r.submit(2, prompt_of(30, 5), 5);
+            r.run();
+            toy::faults() = toy::Faults{};
+            CHECK(r.ev.s[0].finish == "error" && r.ev.s[1].finish == "error");
+            if (sticky) {
+                CHECK(!r.ev.lost_msg.empty());
+                CHECK(r.ev.s[2].finish == "error");
+            } else {
+                CHECK(r.ev.lost_msg.empty());
+                CHECK(r.ev.s[2].finish == "length" && r.ev.s[2].toks == toy::toy_greedy(prompt_of(30, 5), 5));
+            }
+        }
+    }
+    {   // F13: no memory for the logits window: the loop says it is not ready and runs nothing
+        auto gm = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+        const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+        auto model = toy::make(sm::ModelConfig{});
+        model->bind({});
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = toy::kContext;
+        for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+        conv::Store store(spec, *gm, sc);
+        Rec ev;
+        sched::HostConfig hc;
+        hc.head_dev = gm->device_backed() ? 0 : -1;
+        gm->short_ = true;
+        sched::HostLoop loop(*model, spec, store, *gm, hc, ev);
+        gm->short_ = false;
+        CHECK(!loop.ready());
+        sched::Submit sub;
+        sub.slot = 0;
+        sub.prompt = p1;
+        sub.max_new = 4;
+        loop.submit(std::move(sub));
+        CHECK(!loop.step());
+        CHECK(ev.s[0].toks.empty());
     }
     {   // sampled, seeded: repeats; stop ends the reply; a bad prompt fails alone
         Rig a(device, 2, 3), b(device, 2, 3);

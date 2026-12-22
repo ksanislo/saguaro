@@ -49,8 +49,42 @@ bool get_u64(std::ifstream& in, uint64_t& v) { return (bool) in.read(reinterpret
 
 }  // namespace
 
+// A file's content sample (QFN's session_model_fingerprint, engines/qfn/src/core/conversation_file.cpp:1146):
+// its size, its first and its last MiB - a pack re-quantized or downloaded again under the same name differs.
+static std::string file_sample(const fs::path& f) {
+    std::error_code ec;
+    const uint64_t size = fs::file_size(f, ec);
+    if (ec) return "absent";
+    std::ifstream in(f, std::ios::binary);
+    std::vector<char> buf(1u << 20);
+    const uint64_t head = std::min<uint64_t>(size, buf.size());
+    uint64_t h = fnv(&size, 8);
+    if (!in.read(buf.data(), (std::streamsize) head)) return "unreadable";
+    h = fnv(buf.data(), (size_t) head, h);
+    if (size > buf.size()) {
+        const uint64_t tail = std::min<uint64_t>(size - head, buf.size());
+        in.seekg((std::streamoff) (size - tail));
+        if (!in.read(buf.data(), (std::streamsize) tail)) return "unreadable";
+        h = fnv(buf.data(), (size_t) tail, h);
+    }
+    char out[40];
+    std::snprintf(out, sizeof out, "%llu:%016llx", (unsigned long long) size, (unsigned long long) h);
+    return out;
+}
+
 std::string spec_identity(const model::ModelSpec& spec, const std::string& pack) {
     std::string s = spec.info.family + "|" + fs::path(pack).filename().string() + "|" + spec.info.name;
+    // the pack by content: the file, or a folder's files (name order)
+    std::error_code ec;
+    if (fs::is_directory(pack, ec)) {
+        std::vector<fs::path> files;
+        for (const auto& e : fs::directory_iterator(pack, ec))
+            if (e.is_regular_file(ec)) files.push_back(e.path());
+        std::sort(files.begin(), files.end());
+        for (const fs::path& f : files) s += "|" + f.filename().string() + "=" + file_sample(f);
+    } else {
+        s += "|=" + file_sample(pack);
+    }
     for (const model::StatePart& p : spec.state)
         s += "|" + p.name + ":" + std::to_string(p.bytes_per_cell) + ":" + std::to_string(p.fixed_bytes) + ":" +
              std::to_string((int) p.tiers);
@@ -293,30 +327,33 @@ bool Store::park(Record& r, std::string& err) {
 bool Store::make_resident(Record& r, std::string& err) {
     if (r.tier == Tier::device) return true;
     const auto t0 = std::chrono::steady_clock::now();
+    const Tier was = r.tier;
     std::vector<std::vector<uint8_t>> bytes;
-    if (r.tier == Tier::file) {
-        Record tmp;
-        if (!read_file(r.file, tmp, false, &bytes, err)) {
-            drop(r);
-            return false;
-        }
-        ++stats_.loads;
-        std::error_code ec;
-        fs::remove(r.file, ec);   // the conversation lives in memory again; the exit save writes it anew
-        r.file.clear();
-    } else {
-        bytes = std::move(r.parked);
-        r.parked.clear();
+    Record tmp;
+    if (was == Tier::file && !read_file(r.file, tmp, false, &bytes, err)) {
+        drop(r);   // a file that does not read is gone for good (D-013)
+        return false;
     }
+    const std::vector<std::vector<uint8_t>>& src = was == Tier::file ? bytes : r.parked;
     int64_t cells = cfg_.initial_cells;
     while (cells < (int64_t) r.fed.size() + 1 && cells < cfg_.max_cells) cells = std::min(cells * 2, cfg_.max_cells);
-    if (!alloc_views(r, cells, err) || !fill_views(r, bytes, err)) {
+    // the memory first: a shortage leaves the record on its tier (its file or its parked bytes kept) - the request
+    // reads anew, and the conversation is still there for the next one
+    if (!alloc_views(r, cells, err)) return false;
+    if (!fill_views(r, src, err)) {
         free_views(r);
-        drop(r);
+        r.tier = was;
         return false;
     }
     uint64_t n = 0;
-    for (const auto& x : bytes) n += x.size();
+    for (const auto& x : src) n += x.size();
+    if (was == Tier::file) {
+        ++stats_.loads;
+        r.ckpt_tokens = std::move(tmp.ckpt_tokens);   // the file's checkpoint comes back with it
+        r.ckpt_fixed = std::move(tmp.ckpt_fixed);
+        r.dirty = false;   // (the file stays until a save replaces it: a crash before then keeps this turn's start)
+    }
+    r.parked.clear();
     ++stats_.restores;
     stats_.restore_bytes += n;
     stats_.restore_ms += ms_since(t0);
@@ -338,6 +375,7 @@ bool Store::save(Record& r, std::string& err) {
         return true;
     }
     std::error_code ec;
+    if (!r.dirty && !r.file.empty() && fs::exists(r.file, ec)) return true;   // (its file is current)
     fs::create_directories(cfg_.dir, ec);
     char name[64];
     std::snprintf(name, sizeof name, "conv-%016llx.sgcv",
@@ -364,29 +402,42 @@ bool Store::save(Record& r, std::string& err) {
             put_u64(o, b.size());
             o.write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
         }
+        o.close();   // (the final flush's failure counts too)
         if (!o) {
             err = "conv: writing " + tmp + " failed";
+            fs::remove(tmp, ec);
             return false;
         }
     }
     fs::rename(tmp, path, ec);
     if (ec) {
         err = "conv: " + ec.message();
+        fs::remove(tmp, ec);
         return false;
     }
     if (!r.file.empty() && r.file != path) fs::remove(r.file, ec);
     r.file = path;
+    r.dirty = false;
     ++stats_.saves;
     return true;
 }
 
 bool Store::read_file(const std::string& path, Record& r, bool header_only, std::vector<std::vector<uint8_t>>* bytes,
                       std::string& err) const {
+    std::error_code ec;
+    const uint64_t size = fs::file_size(path, ec);
     std::ifstream in(path, std::ios::binary);
     char magic[8];
     uint64_t n = 0;
-    if (!in.read(magic, 8) || std::memcmp(magic, kMagic, 8) != 0 || !get_u64(in, n) || n > (1u << 20)) {
+    if (ec || !in.read(magic, 8) || std::memcmp(magic, kMagic, 8) != 0 || !get_u64(in, n) || n > (1u << 20)) {
         err = "conv: " + path + " is not a saved conversation of this version";
+        return false;
+    }
+    // every length the file names is bounded by what is left of it: a corrupt length fails here, never as an
+    // allocation of its size
+    auto left = [&] { return size - std::min<uint64_t>(size, (uint64_t) in.tellg()); };
+    if (n > left()) {
+        err = "conv: " + path + " is truncated";
         return false;
     }
     std::string ident(n, '\0');
@@ -400,29 +451,35 @@ bool Store::read_file(const std::string& path, Record& r, bool header_only, std:
     r.hint = (int64_t) hint;
     auto ints = [&](std::vector<int32_t>& v) {
         uint64_t k = 0;
-        if (!get_u64(in, k) || k > (1ull << 32)) return false;
+        if (!get_u64(in, k) || k > left() / 4 || (int64_t) k > cfg_.max_cells) return false;
         v.resize(k);
         return (bool) in.read(reinterpret_cast<char*>(v.data()), (std::streamsize) (k * 4));
     };
     if (!ints(r.fed) || !ints(r.ckpt_tokens)) {
-        err = "conv: " + path + " is truncated";
+        err = "conv: " + path + " is truncated or corrupt";
         return false;
     }
     if (header_only) return true;
-    auto blobs = [&](std::vector<std::vector<uint8_t>>& v) {
+    // the parts' blobs: as many as the spec declares, each the size the spec makes it (a per-cell part's
+    // used positions, a fixed part's bytes); the checkpoint's: none, or one per part (per-cell ones empty)
+    const size_t np = spec_.state.size();
+    auto blobs = [&](std::vector<std::vector<uint8_t>>& v, bool ckpt) {
         uint64_t k = 0;
-        if (!get_u64(in, k) || k > 1u << 16) return false;
+        if (!get_u64(in, k) || (k != np && !(ckpt && k == 0))) return false;
         v.resize(k);
-        for (auto& b : v) {
+        for (size_t i = 0; i < k; ++i) {
+            const model::StatePart& p = spec_.state[i];
+            const uint64_t want = ckpt ? (per_cell(p) ? 0 : (uint64_t) p.fixed_bytes) : part_bytes(i, (int64_t) r.fed.size());
             uint64_t m = 0;
-            if (!get_u64(in, m)) return false;
-            b.resize(m);
-            if (m && !in.read(reinterpret_cast<char*>(b.data()), (std::streamsize) m)) return false;
+            if (!get_u64(in, m) || m != want || m > left()) return false;
+            v[i].resize(m);
+            if (m && !in.read(reinterpret_cast<char*>(v[i].data()), (std::streamsize) m)) return false;
         }
         return true;
     };
-    if (!blobs(*bytes) || !blobs(r.ckpt_fixed)) {
-        err = "conv: " + path + " is truncated";
+    if (!blobs(*bytes, false) || !blobs(r.ckpt_fixed, true)) {
+        err = "conv: " + path + " is truncated or does not match the model's state parts";
+        r.ckpt_fixed.clear();
         return false;
     }
     return true;
@@ -433,7 +490,9 @@ int Store::load_dir() {
     std::error_code ec;
     if (!fs::is_directory(cfg_.dir, ec)) return 0;
     int n = 0;
+    std::vector<fs::path> stale;
     for (const auto& e : fs::directory_iterator(cfg_.dir, ec)) {
+        if (e.path().extension() == ".part" && e.path().stem().extension() == ".sgcv") stale.push_back(e.path());
         if (e.path().extension() != ".sgcv") continue;
         auto* r = new Record;
         std::string err;
@@ -450,6 +509,7 @@ int Store::load_dir() {
         recs_.push_back(r);
         ++n;
     }
+    for (const fs::path& f : stale) fs::remove(f, ec);   // a save that never finished
     return n;
 }
 

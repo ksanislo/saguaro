@@ -40,6 +40,10 @@ struct HostConfig {
     int chunk = 512;         // prompt tokens a prefill call
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9
+    double save_delay_s = 120;  // a conversation idle this long is saved to the session dir (QFN's turn-save
+                                // delay), while the loop has nothing else to do; < 0: only at exit
+    int32_t turn_token = -1; // the turn-start id (<|im_start|>): the reply-start checkpoint stands before the
+                             // prompt's last one (QFN's held_prefix); -1: one token before the prompt's end
 };
 
 // One request (the wire's bgen). `slot` is the request's handle on the wire (batch_token's flags), chosen by
@@ -67,6 +71,9 @@ public:
     virtual void done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted,
                       int64_t offered) = 0;                                                   // bdone
     virtual void failed(int slot, const std::string& msg) = 0;                                // bre
+    // The device is gone (a sticky error: every later call would fail too) - the session ends (fatal); the
+    // server starts a fresh engine (QFN's EngineFault: the engine ends after the failed step).
+    virtual void lost(const std::string& msg) = 0;                                           // fatal
 };
 
 struct LoopStats {
@@ -93,6 +100,7 @@ public:
     void run();                // until quit()
     bool step();               // one turn; false when there was nothing to do
     bool idle() const;         // no row, nothing queued
+    bool ready() const { return window_ != nullptr; }   // false: the logits window did not allocate (the load fails)
     const LoopStats& stats() const { return stats_; }
     int vocab() const { return vocab_; }
 
@@ -105,6 +113,7 @@ private:
         conv::Record* rec = nullptr;
         Phase phase = Phase::reading;
         int64_t reused = 0;
+        int64_t ckpt_at = -1;       // the read's checkpoint position (-1: none this read)
         int32_t pending = 0;        // the last sampled token, not yet in the state
         int64_t produced = 0;
         int64_t accepted = 0, offered = 0;
@@ -126,6 +135,10 @@ private:
     int effective_rank(const Pending& p, Clock::time_point now) const;
     bool emit(Row& r, int32_t tok);   // true when the reply ended at this token
     float* window_host(int rows, int width);
+    bool device_lost();   // after a failed model call: does the head's device still answer a copy?
+    void end_lost(const std::string& msg);
+    double save_idle();   // one due turn save (the session dir): 0 when one was written, else the seconds to the
+                          // next due one (< 0: none)
 
     model::Model& m_;
     model::ModelSpec spec_;

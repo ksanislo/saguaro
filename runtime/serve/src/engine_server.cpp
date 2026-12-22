@@ -141,11 +141,16 @@ int EngineServer::take_slot(std::optional<int32_t> asked) {
         live_.insert(*asked);
         return *asked;
     }
-    int s = 0;
-    while (live_.count(s)) ++s;
-    if (s > 65535) return -1;
-    live_.insert(s);
-    return s;
+    // in turn, not the lowest free: a freed handle is placed again only after every other one was, so a late
+    // bstop of its last request (sent before that consumer read its bdone) cannot reach the next request on it
+    for (int k = 0; k < kHandles; ++k) {
+        const int s = (next_ + k) % kHandles;
+        if (live_.count(s)) continue;
+        live_.insert(s);
+        next_ = (s + 1) % kHandles;
+        return s;
+    }
+    return -1;
 }
 
 void EngineServer::reader(sched::HostLoop& loop) {
@@ -199,7 +204,7 @@ std::string EngineServer::serve(sched::HostLoop& loop) {
     // the reader ends at EOF or quit; an EOF it is still waiting on comes when the server closes the pipe
     if (ended_) rd.join();
     else rd.detach();
-    return why_;
+    return lost_ ? std::string("the device failed") : why_;
 }
 
 // ---- the events (the sched thread)
@@ -243,11 +248,18 @@ void EngineServer::done(int slot, int64_t produced, const char* finish, double m
     m.ms = ms;
     m.drafts_accepted = accepted;
     m.drafts_offered = offered;
+    {
+        std::lock_guard lk(smu_);   // free before the bdone: a bgen naming this handle after it is honoured
+        live_.erase(slot);
+    }
     io_.write(wire::encode_bdone(m));
-    std::lock_guard lk(smu_);
-    live_.erase(slot);
 }
 
 void EngineServer::failed(int slot, const std::string& msg) { io_.write(wire::encode_bre(wire::Bre{slot, msg})); }
+
+void EngineServer::lost(const std::string& msg) {
+    lost_ = true;
+    fatal(msg);
+}
 
 }  // namespace saguaro::serve

@@ -70,16 +70,20 @@ public:
     void read_done(int slot, int64_t prompt, int64_t reused, double read_ms, double wait_ms) override;
     void token(int slot, int32_t tok) override;
     void done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted, int64_t offered) override;
+    void lost(const std::string& msg) override;
     void failed(int slot, const std::string& msg) override;
 
 private:
     void reader(sched::HostLoop& loop);
+    static constexpr int kHandles = 256;   // the handles the driver routes (serve/model_host.py MAX_SLOTS)
     int take_slot(std::optional<int32_t> asked);
 
     FrameIO& io_;
     std::mutex smu_;
     std::set<int> live_;          // the handles in flight (taken at intake, given back at bdone)
+    int next_ = 0;                // the next handle to hand out (in turn over kHandles)
     std::atomic<bool> ended_{false};
+    bool lost_ = false;           // the device failed (lost(): fatal sent)
     std::string why_ = "quit";
 };
 

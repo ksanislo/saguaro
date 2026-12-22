@@ -9,12 +9,15 @@
 #include "saguaro/model/model.hpp"
 #include "saguaro/sched/host_loop.hpp"
 #include "saguaro/serve/engine_server.hpp"
+#include "stop_signals.hpp"
 
 #include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -43,6 +46,8 @@ struct Args {
     bool p2p_given = false;
     int parallel = 2, chunk = 512, draft = 0, resident = 4, keep = 64;
     int64_t max_context = 0, cells = 0;
+    int turn_token = -1;
+    double save_delay = 120;
 };
 
 std::vector<int> ints(const std::string& s) {
@@ -95,6 +100,8 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--max-context") a.max_context = std::atoll(next().c_str());
         else if (k == "--chunk") a.chunk = std::atoi(next().c_str());
         else if (k == "--draft") a.draft = std::atoi(next().c_str());
+        else if (k == "--turn-token") a.turn_token = std::atoi(next().c_str());
+        else if (k == "--save-delay") a.save_delay = std::atof(next().c_str());
         else if (k == "--cells") a.cells = std::atoll(next().c_str());
         else if (k == "--session-dir") a.session_dir = next();
         else if (k == "--resident") a.resident = std::atoi(next().c_str());
@@ -276,6 +283,7 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     Args a;
     if (!parse(argc, argv, a)) return usage();
     if (a.mode == "serve") maya::platform::protocol_init();   // fd 1 for the frames only, before any thread
+    if (a.mode == "serve") block_stop_signals();   // (before any thread: the watcher alone takes them)
     std::string err;
     const std::string fam_name = family_of(a, err);
     const sm::Family* fam = fam_name.empty() ? nullptr : sm::find_family(fam_name);
@@ -396,10 +404,24 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     if (found) std::fprintf(stderr, "[host] %d saved conversations in %s\n", found, a.session_dir.c_str());
     sched::HostConfig hc;
     hc.rows = a.parallel;
+    hc.turn_token = a.turn_token;
+    hc.save_delay_s = a.save_delay;
     hc.max_draft = a.draft;
     hc.chunk = a.chunk;
     hc.head_dev = !memory->device_backed() ? -1 : spec.placement ? spec.placement->logits_dev : a.devices[0];
     sched::HostLoop loop(*model, spec, store, *memory, hc, es);
+    if (!loop.ready()) {
+        es.fatal("no memory for the logits window (" + std::to_string(a.parallel) + " rows x " +
+                 std::to_string(1 + a.draft) + " cells x " + std::to_string(spec.info.vocab) + " floats) after the load");
+        return 1;
+    }
+    // a service stop: the rows end, the exit save runs (the gate: no quit() once the loop is gone)
+    auto gate = std::make_shared<std::pair<std::mutex, sched::HostLoop*>>();
+    gate->second = &loop;
+    on_stop_signal([gate] {
+        std::lock_guard lk(gate->first);
+        if (gate->second) gate->second->quit();
+    });
     wire::Kv info;
     info["family"] = vstr(fam_name);
     info["model"] = vstr(spec.info.name);
@@ -411,6 +433,10 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory) {
     es.info(info);
     es.ready(ctx);
     const std::string why = es.serve(loop);
+    {
+        std::lock_guard lk(gate->first);
+        gate->second = nullptr;
+    }
     store.save_all();
     const sched::LoopStats& ls = loop.stats();
     const conv::StoreStats& ss = store.stats();

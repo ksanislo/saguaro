@@ -2,7 +2,9 @@
 #include "toy_family.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <thread>
 
 namespace toy {
 
@@ -69,7 +71,8 @@ private:
 
 class ToyModel final : public sm::Model {
 public:
-    explicit ToyModel(const sm::ModelConfig&) : drafter_(*this) {}
+    // pack "toy-slow": every decode step takes 3 ms (a row the tests can catch while it decodes)
+    explicit ToyModel(const sm::ModelConfig& cfg) : drafter_(*this), slow_(cfg.pack.find("slow") != std::string::npos) {}
     sm::Status bind(const BindInput&) override {
         bound_ = true;
         return {};
@@ -151,6 +154,11 @@ public:
         for (int i = 0; i < R; ++i)
             for (int j = i + 1; j < R; ++j)
                 if (s.rows[(size_t) i].conv == s.rows[(size_t) j].conv) return sm::Status::fail("toy: one conversation in two rows");
+        if (slow_) std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        if (faults().fail_at > 0 && ++calls_ == faults().fail_at) {
+            faults().lost = faults().lose;
+            return sm::Status::fail("toy: the injected failure");
+        }
         float* base = const_cast<float*>(out.logits.rows);
         for (int r = 0; r < R; ++r) {
             sm::Status st = run(s.rows[(size_t) r], s.tokens.subspan((size_t) r * W, (size_t) W),
@@ -168,6 +176,8 @@ public:
 
 private:
     ToyDrafter drafter_;
+    bool slow_ = false;
+    int calls_ = 0;
     bool bound_ = false;
 };
 
@@ -226,5 +236,10 @@ sm::ModelSpec describe(const sm::ModelConfig& cfg) {
 std::unique_ptr<sm::Model> make(const sm::ModelConfig& cfg) { return std::make_unique<ToyModel>(cfg); }
 
 void register_toy() { sm::register_family("toy", &describe, &make); }
+
+Faults& faults() {
+    static Faults f;
+    return f;
+}
 
 }  // namespace toy
