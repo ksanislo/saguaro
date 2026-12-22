@@ -1243,7 +1243,8 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
                 const std::vector<std::vector<SessionKvSource>>* stage_sources, const SessionFileIdentity& id,
                 size_t& bytes, std::string& error, const SessionWriteOptions& opt, SessionStatus& st) {
     st = {};
-    st.error = SessionError::invalid;   // refusals before any disk access
+    st.error = SessionError::invalid;   // refusals before any write
+    if (session_file_retired(path, id)) { error = "session file: " + path + " " + kRetiredRefusal; return false; }
     // a split image keeps each stage's checkpoint parts in its stage image (conversation_checkpoints_split)
     if (has_stage_parts(image)) { error = "session file: checkpoint stage parts must be split into the stage images"; return false; }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
@@ -1565,6 +1566,19 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
     return ok;
 }
 
+
+bool session_file_retired(const std::string& path, const SessionFileIdentity& id) {
+    if (id.retired == 0) return false;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t h[kHeader];
+    const bool whole = std::fread(h, 1, kHeader, f) == kHeader;
+    std::fclose(f);
+    if (!whole) return false;
+    uint64_t model = 0, config = 0, hh = 0;
+    std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&hh, h + 56, 8);
+    return hh == session_hash64(h, 56, 0) && model == id.model && config == id.retired;
+}
 
 bool session_file_peek(const std::string& path, const SessionFileIdentity& id, SessionPeek& out, std::string& error) {
     error.clear();

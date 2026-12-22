@@ -4,6 +4,7 @@
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/progress.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -293,6 +295,115 @@ int main() {
         SessionDir sd(opts(dir, {id.model ^ 1, id.config}));
         sd.open();
         check(sd.files() == 0 && session_files(dir) == 0, "foreign files are deleted");
+    }
+    // saves of a retired identity (Metal: before the position fix): kept on disk, never offered, never evicted, said
+    // once; a new save beside them works and a truly foreign file still goes
+    for (const bool append : {false, true}) {
+        if (append && !session_log_supported()) continue;
+        const fs::path dr = fs::temp_directory_path() / ("strata-sessiondir-retired-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(dr);
+        auto names = [&] {
+            std::set<std::string> n;
+            for (const auto& e : fs::directory_iterator(dr)) n.insert(e.path().filename().string());
+            return n;
+        };
+        const uint64_t yarn = 0x9e3779b97f4a7c15ull;
+        const auto old_ids = tokens(700000, 2000);
+        auto put = [&](const SessionFileIdentity& as, int32_t base, uint8_t level) {
+            SessionDir::Options o = opts(dr, as);
+            o.id_yarn = {as.model, as.config ^ yarn};
+            o.append = append;
+            SessionDir sd(o);
+            sd.open();
+            SavedConversation c = conv(tokens(base, 2000), 41);
+            c.live.rope_level = level;
+            for (auto& k : c.checkpoints) k.rope_level = level;
+            sd.write(std::make_shared<SavedConversation>(std::move(c)));
+            sd.flush();
+        };
+        put(id, 700000, 0);
+        put(id, 710000, 1);   // (the YaRN identity's retired save)
+        std::set<std::string> old = names();
+        check(old.size() == 2, "retired: two saves of the old identity");
+        for (const auto& n : old)   // far past the age limit
+            fs::last_write_time(dr / n, fs::file_time_type::clock::now() - std::chrono::hours(24 * 365));
+        const uint64_t old_bytes = folder_bytes(dr);
+        // a file of neither identity, written elsewhere (an open() of its own would delete the two)
+        const std::string foreign = "00000000000000ff.session";
+        size_t b = 0;
+        std::string err;
+        check(session_file_write((dr / foreign).string(), conv(tokens(720000, 500), 42), {id.model, 0x99}, b, err), "retired: a foreign file");
+
+        std::vector<std::string> said;
+        std::mutex said_mu;
+        SessionDir::Options o = opts(dr, {id.model, id.config ^ 0xf00d, id.config});
+        o.id_yarn = {id.model, o.id.config ^ yarn, id.config ^ yarn};
+        o.append = append;
+        o.log = [&](const std::string& m) { std::lock_guard<std::mutex> lk(said_mu); said.push_back(m); };
+        auto lines = [&] {
+            std::lock_guard<std::mutex> lk(said_mu);
+            size_t n = 0;
+            for (const auto& m : said) n += m.find("left alone: 2 conversation file(s)") == 0;
+            return n;
+        };
+        auto same = old_ids; same.push_back(1);
+        int64_t t = 0;
+        std::string first;
+        {
+            o.max_bytes = old_bytes;   // (the retired two alone would fill it)
+            SessionDir sd(o);
+            sd.open();
+            check(sd.files() == 0 && names() == old, "retired: kept, not indexed; the foreign file is deleted");
+            check(lines() == 1, "retired: one line for the lot");
+            check(!sd.fetch(same, {}, false, 0, t), "retired: not offered");
+            sd.write(std::make_shared<SavedConversation>(conv(old_ids, 43)));   // the same conversation, read again
+            sd.flush();
+            check(sd.files() == 1 && names().size() == 3, "retired: a new save of the conversation lands beside them under the cap");
+            const auto got = sd.fetch(same, {}, false, 0, t);
+            check(got && got->live.ids == old_ids && t == (int64_t) old_ids.size() && got->live.gdn == bytes_of(513, 43),
+                  "retired: the new save is the one restored");
+        }
+        const uint64_t one = folder_bytes(dr) - old_bytes;
+        o.max_bytes = one + one / 2;   // room for one new save
+        o.max_files = 1;
+        {
+            SessionDir sd(o);
+            sd.open();
+            check(sd.files() == 1 && lines() == 2, "retired: a restart finds the new save and says the line again");
+            sd.write(std::make_shared<SavedConversation>(conv(tokens(730000, 2000), 44)));
+            sd.flush();
+            auto now = names();
+            check(sd.files() == 1 && now.size() == 3 && std::includes(now.begin(), now.end(), old.begin(), old.end()),
+                  "retired: over the caps the new saves rotate, the retired ones stay");
+        }
+        // the disk's free space is real: with none above the reserve nothing new is written, and still nothing retired goes
+        {
+            SessionDir::Options full = o;
+            full.max_bytes = 0;
+            full.keep_free_bytes = 1ull << 30;
+            full.disk_space = [](uint64_t& f, uint64_t& total) { f = 1ull << 30; total = 1ull << 40; return true; };
+            SessionDir sd(full);
+            sd.open();
+            const uint64_t cap = sd.cap_bytes();
+            check(cap == folder_bytes(dr) - old_bytes, "retired: the disk cap counts no room for deleting them");
+        }
+        // a write aimed at one is refused, and the file stays as it was
+        for (const auto& n : old) {
+            const std::string p = (dr / n).string();
+            const auto size = fs::file_size(p);
+            const SessionFileIdentity& as = session_file_retired(p, o.id) ? o.id : o.id_yarn;
+            SessionLogStats ls;
+            check(session_file_retired(p, as), "retired: told by its header");
+            check(!session_file_write(p, conv(old_ids, 45), as, b, err) && err.find("earlier build") != std::string::npos,
+                  "retired: a session file write does not replace it");
+            if (append)
+                check(!session_log_save(p, conv(old_ids, 45), as, ls, err) && err.find("earlier build") != std::string::npos,
+                      "retired: a session log save does not extend or replace it");
+            SavedConversation x;
+            check(!session_file_read(p, as, x, b, err) && fs::file_size(p) == size, "retired: a direct read is refused, the file unchanged");
+        }
+        fs::remove_all(dr);
     }
     // a layer split: v2 files through the folder
     {

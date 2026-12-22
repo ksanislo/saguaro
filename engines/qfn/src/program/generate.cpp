@@ -13236,6 +13236,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
         // K/V format and the arithmetic switches.  Sampling, seeds, draft tuning and the expert tier are not in it.
         std::optional<uint64_t> model_fp, config_fp;
+        uint64_t retired_fp = 0;   // Metal: the config fingerprint of the saves before the position fix (0: none)
         auto session_identity = [&](strata::core::SessionFileIdentity& id, std::string& e,
                                     const std::function<void()>& next_file) -> bool {
             if (!model_fp) {
@@ -13310,9 +13311,17 @@ vs.d_skip_usage = gs.d_skip_usage;
                     c.switches.push_back({"loop_core_end", (int64_t) lad.core_end});
                 }
                 config_fp = strata::core::session_config_fingerprint(c);
+#if defined(SAGUARO_GPU_METAL)
+                // saves from before the position fix hold K/V with wrong rotations: this build's have their own
+                // identity, the old one is retired (left on disk, never continued)
+                retired_fp = *config_fp;
+                c.switches.push_back({"metal_rope_epoch", 1});
+                config_fp = strata::core::session_config_fingerprint(c);
+#endif
             }
             id.model = *model_fp;
             id.config = *config_fp;
+            id.retired = retired_fp;
             return true;
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
@@ -20811,6 +20820,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (why.empty() && yarn_rows) {   // SAGUARO_YARN_ELASTIC: a YaRN conversation's files under their own identity
                 so.id_yarn = so.id;
                 so.id_yarn.config ^= 0x9e3779b97f4a7c15ull;
+                if (so.id_yarn.retired != 0) so.id_yarn.retired ^= 0x9e3779b97f4a7c15ull;
             }
             // this runtime's bounds, as a parked image holds them: the draft K/V with the last stage (or the only one)
             const size_t n_st = stages.size();
