@@ -663,7 +663,7 @@ struct GlimmerModel::Impl {
     }
 
     sm::Status do_bind(const sm::Model::BindInput& in) {
-        pack = gl::load_pack(cfg.pack, "", "");
+        pack = gl::load_pack(cfg.pack, cfg.mtp_pack, "");   // (the drafter: the config's second file, else dflash-* beside the pack)
         const gl::Geometry& g = pack.geo;
         E = g.embd;
         V = g.vocab;

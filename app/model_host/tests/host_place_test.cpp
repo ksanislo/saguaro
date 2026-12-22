@@ -237,6 +237,26 @@ void glimmer_cases() {
     const std::string pack = glimmer::ref::fixture("tiny-glimmer.gguf");
     shape(4, 1ull << 30);
     auto m = mem::make_device_part_memory();
+    {
+        // the drafter as the config's second file (the host's --mtp, the config's "mtp_pack"), as NemoChonk's MTP
+        // GGUF is: a pack alone in its folder declares no drafter; with the drafter named it does; a named file that
+        // is not there is the empty spec (bind names the error)
+        const std::filesystem::path d = std::filesystem::temp_directory_path() /
+                                        ("glm-mtp-" + std::to_string((long) ::getpid()));
+        std::filesystem::create_directories(d);
+        std::filesystem::copy_file(pack, d / "tiny-glimmer.gguf", std::filesystem::copy_options::overwrite_existing);
+        sm::ModelConfig c = config((d / "tiny-glimmer.gguf").string(), {0}, *m);
+        const sm::ModelSpec alone = sm::glimmer::describe_config(c);
+        CHECK(alone.info.layers > 0 && alone.caps.drafts.empty(), "glimmer: the pack alone declares no drafter");
+        c.mtp_pack = glimmer::ref::fixture("tiny-dflash.gguf");
+        const sm::ModelSpec named = sm::glimmer::describe_config(c);
+        CHECK(named.caps.drafts.size() == 1 && named.caps.drafts[0] == sm::DraftKind::dflash &&
+                  named.state.size() > alone.state.size(),
+              "glimmer: the drafter named by the config's second file");
+        c.mtp_pack = (d / "missing-dflash.gguf").string();
+        CHECK(sm::glimmer::describe_config(c).info.layers == 0, "glimmer: a named drafter that is not there");
+        std::filesystem::remove_all(d);
+    }
     const sm::ModelSpec one = sm::glimmer::describe_config(config(pack, {0}, *m));
     CHECK(one.placement && one.placement->devices.size() == 1, "glimmer one card: one device");
     CHECK(one.state.size() >= 2 && one.state[0].name == "kv_global" && one.state[0].dev == 0, "glimmer one card: the kPart* order on card 0");
