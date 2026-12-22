@@ -10,6 +10,7 @@
 // functions, and a family's Model implementation is what the engine path calls into (ARCH 3's Model).
 #pragma once
 
+#include "saguaro/exec/facts.hpp"
 #include "saguaro/exec/plan.hpp"
 #include "saguaro/mem/planner.hpp"
 #include "saguaro/sample/types.hpp"
@@ -79,6 +80,11 @@ struct Caps {
 // One piece of a conversation's state (ARCH 3's StatePart; DRAFT-3: the drafter's parts included). A part
 // is fixed (bytes_per_cell 0) or per cell (fixed_bytes 0), never both - a family with both shapes declares
 // two parts. The runtime hands the allocated parts back to every call as SeqView::kv (PartView).
+// `dev` is the card the part's VRAM region lives on under the family's placement (ModelSpec::placement): >= 0 a
+// card of ModelConfig::devices, -1 host memory, kAnyDevice a family that places nothing (the host puts the part on
+// the first device of its set - the single-card families' shape before placements were reported).
+inline constexpr int kAnyDevice = -2;
+
 struct StatePart {
     std::string name;               // "kv", "index_keys", "drafter", ...
     Tier tiers = Tier::vram;        // the tiers it may live on
@@ -86,6 +92,30 @@ struct StatePart {
     uint64_t fixed_bytes = 0;       // per conversation (recurrent state)
     LayerRange layers;
     NumaAffinity numa;              // the host share's placement (CTX-3a)
+    int dev = kAnyDevice;           // the card its region is allocated on (the placement's; see above)
+};
+
+// ---- the family's placement report (ARCH 6: the family places its stages on the cards the host names, from
+// the facts the host learned - ModelConfig::devices + ::topology; the runtime's planner checks every card's line
+// from it, the conversation store allocates every part on its card, the logits window sits on the head's card).
+// QFN's shape: the layer split's stage per card, priced from the pack's own bytes before load (engines/qfn
+// src/exec/split_search.cpp), the K/V of a stage's layers on the stage's card, the head on the last stage's.
+
+// One card's share of the model at the planned shape.
+struct DevicePlace {
+    int dev = 0;                  // the card (ModelConfig::devices' index space)
+    int numa = -1;                // its NUMA node (the topology's; -1: not placed)
+    std::string role;             // "stage 1 blocks 7-14", "stage 0 tp 1/2", ... (the load line's words)
+    LayerRange layers;            // the layers it runs
+    uint64_t weight_bytes = 0;    // the weights the family uploads to it (dense + the routed experts kept there)
+    uint64_t work_bytes = 0;      // the family's own buffers on it at the planned shape (workspace, comm slots)
+};
+
+struct Placement {
+    std::string layout;               // "single", "layer-split", "tp-stages", ... (the family's row or exec's rule)
+    std::vector<DevicePlace> devices; // the cards it uses, stage order
+    int logits_dev = -1;              // the card the head writes the logits window on (-1: host memory)
+    std::vector<std::string> notes;   // why, in the load line's words
 };
 
 // The model's identity (ARCH 3's ModelInfo).
@@ -212,6 +242,8 @@ struct ModelSpec {
     std::optional<VisionSpec> vision;
     DeterminismClass det = DeterminismClass::E1;
     int64_t answer_reserve = 32768;   // compiled per family (D-001; the table's row is the source)
+    // the placement over ModelConfig::devices (absent: the family places nothing - one card, every part on it)
+    std::optional<Placement> placement;
 };
 
 // THE shared step (ARCH 3; SCHED-1: any number of rows, sched only). `tokens` is [rows x width], row
@@ -228,7 +260,8 @@ struct Step {
 
 // The step's answer: the runtime-owned logits window (ARCH 3.1; one definition - the sampler's type). The
 // model writes cell c of row r for every (r, c) of the step's shape (the window's `rows` pointer is the
-// runtime's buffer: const in the sampler's type, written by the model) and never allocates logits.
+// runtime's buffer: const in the sampler's type, written by the model) and never allocates logits. The window
+// lives on ModelSpec::placement's logits_dev (the first device without a placement; host memory on a host seat).
 struct StepOut {
     sample::LogitsWindow logits;
 };
@@ -315,6 +348,10 @@ struct ModelConfig {
     std::string pack;             // the model's pack (DS4: the <model>/maya-ds4 folder, or a GGUF)
     int64_t max_context = 0;      // 0: the family's trained context
     std::vector<int> devices;     // the card indices (empty: every visible)
+    // the facts the host learned about `devices` (exec's shapes: a DeviceFact per card - VRAM, NUMA node - and the
+    // P2P matrix); empty: the family knows only the indices (no NUMA, no P2P, equal cards)
+    exec::TopologyFacts topology;
+    std::string layout;           // the family's layout row, or "exec" (exec::choose); empty: the family's default
     int tp = 1;                   // the tensor-parallel width of a group
     int parallel = 1;             // the conversations held at once (G)
     bool drafter = true;          // the family's drafter on (DS4: the DSpark blocks)

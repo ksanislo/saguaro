@@ -6,8 +6,11 @@
 
 #include <cuda_runtime.h>
 
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace saguaro::mem {
 namespace {
@@ -55,6 +58,30 @@ public:
         be_->mem_get_info(dev, f, t);
     }
     const char* name() const override { return be_->name(); }
+    // the card's PCI bus id -> sysfs' numa_node (QFN's numa_node_of_pci, engines/qfn/src/platform/numa.cpp:51)
+    int numa_node(int dev) override {
+#if defined(__linux__)
+        char bus[64] = {0};
+        if (dev < 0 || cudaDeviceGetPCIBusId(bus, (int) sizeof bus, dev) != cudaSuccess) return -1;
+        std::string id;
+        for (const char* c = bus; *c; ++c) id += (char) std::tolower((unsigned char) *c);
+        const size_t colon = id.find(':');
+        if (colon != std::string::npos && colon > 4) id = id.substr(colon - 4);   // CUDA's 8-digit domain -> sysfs' 4
+        std::FILE* f = std::fopen(("/sys/bus/pci/devices/" + id + "/numa_node").c_str(), "r");
+        if (f == nullptr) return -1;
+        int node = -1;
+        if (std::fscanf(f, "%d", &node) != 1) node = -1;
+        std::fclose(f);
+        return node;
+#else
+        (void) dev;
+        return -1;
+#endif
+    }
+    bool can_access_peer(int a, int b) override {
+        int can = 0;
+        return a >= 0 && b >= 0 && a != b && cudaDeviceCanAccessPeer(&can, a, b) == cudaSuccess && can != 0;
+    }
 
 private:
     Backend* be_;

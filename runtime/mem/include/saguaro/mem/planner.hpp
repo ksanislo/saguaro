@@ -117,6 +117,13 @@ struct ModelDemand {
     uint64_t overhead_device_bytes = 0; // named overheads per card (constants: activations + reserve today)
     uint64_t overhead_host_bytes = 0;   // named overheads on the host (the server and its buffers)
     uint64_t vision_loan_bytes = 0;     // D-031: the tower's peak loan, counted inside the guarantee (0 until MEM-13)
+    // A family's own placement (include/saguaro/model/model.hpp's Placement), one entry per card in
+    // MachineFacts::devices' order. Empty: the even split above (a placement P2 does not model). Set, each card's
+    // line is its own: must = device_must_bytes[d] (its weights, its buffers, its fixed state for the guaranteed
+    // conversations), guarantee = slots x cells x device_kv_bytes_per_token[d] (its per-cell state, all of it in
+    // VRAM); kv_bytes_per_token then counts only the host tier's per-cell bytes (the pinned total).
+    std::vector<uint64_t> device_must_bytes;
+    std::vector<uint64_t> device_kv_bytes_per_token;
 };
 
 /// The config (ARCH 4's settings keys the planner reads; P2a's settings.toml validates them before this).
@@ -367,8 +374,12 @@ inline PlanResult core(const MachineFacts& facts, const ModelDemand& demand, con
     }
 
     // ---- the per-card lines: must = the weights' share (+ the vision loan on card 0, D-031), guar = the window
-    const auto must_split = planner_detail::even_split(demand.weights_must_bytes, n_devices);
-    const auto window_split = planner_detail::even_split(r.kv_window, n_devices);
+    auto must_split = planner_detail::even_split(demand.weights_must_bytes, n_devices);
+    auto window_split = planner_detail::even_split(r.kv_window, n_devices);
+    if (demand.device_must_bytes.size() == n_devices) must_split = demand.device_must_bytes;
+    if (demand.device_kv_bytes_per_token.size() == n_devices)
+        for (size_t d = 0; d < n_devices; ++d)
+            window_split[d] = r.kv_slots * r.kv_cells * demand.device_kv_bytes_per_token[d];
     const auto pinned_split = planner_detail::even_split(r.kv_pinned, n_devices);
     r.devices.resize(n_devices);
     bool ok = true;

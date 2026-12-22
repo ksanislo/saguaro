@@ -33,6 +33,10 @@ public:
     // Free and total bytes of `dev` (0, 0 when not known: the host seat).
     virtual void mem_info(int dev, size_t* free_bytes, size_t* total_bytes) = 0;
     virtual const char* name() const = 0;
+    // The load's topology probe (exec::TopologyFacts' figures for the host's device set): `dev`'s NUMA node (-1:
+    // not known) and whether `a` copies straight to `b` (peer access). The host seat knows neither.
+    virtual int numa_node(int /*dev*/) { return -1; }
+    virtual bool can_access_peer(int /*a*/, int /*b*/) { return false; }
 };
 
 std::unique_ptr<PartMemory> make_host_part_memory();
