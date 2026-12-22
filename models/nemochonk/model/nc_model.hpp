@@ -205,6 +205,9 @@ private:
 // The family's registry entries (register.cpp): describe() and the factory over the default options.
 sm::ModelSpec describe_config(const sm::ModelConfig& cfg);
 NcOptions options_of(const sm::ModelConfig& cfg);
+// The layer split's balance at the config's serving shape (state_balance: cfg.parallel rows at the context, the
+// host's auto K/V window of 32768 cells, the drafter's width); describe() and bind() cut with the same one
+std::vector<uint64_t> serving_balance(const sm::ModelConfig& cfg, const loader::Geometry& g);
 std::unique_ptr<sm::Model> make_model(const sm::ModelConfig& cfg);
 void register_nemochonk();
 

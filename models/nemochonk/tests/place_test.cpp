@@ -169,7 +169,7 @@ static void exec_rows() {
     {
         const ex::TopologyFacts t = mortar();
         NcPlacement p;
-        const std::string why = place(c, choose_plan(c, g, t), t, NcPlaceOpts{{}, {16}, {}}, &p);
+        const std::string why = place(c, choose_plan(c, g, t), t, NcPlaceOpts{{}, {16}, {}, {}, {}}, &p);
         CHECK(why.empty() && p.n() == 1 && p.layout == NcLayout::single && p.stages[0].b1 == 40, "mortar: %s", why.c_str());
         CHECK(p.lane.size() == 1 && p.lane[0].threads == 15, "mortar's lane");
         const NcStageNeed n = stage_need(p, c, 0);
@@ -230,10 +230,65 @@ static void exec_rows() {
     }
 }
 
+// the host's cut by whole need (cut_by_need): the attention blocks' state at the serving shape (every fifth
+// block's K/V) moves the cut where the bytes-only cut ignores it, and the cut found is the exact minimax one (a
+// brute force over every monotone 4-way cut agrees on the worst card's need)
+static void need_cut() {
+    const NcCosts c = nano();
+    std::vector<uint64_t> bal(41, 0);
+    for (int b = 0; b < 40; ++b)
+        if (b % 5 == 4) bal[(size_t) b] = b < 20 ? 3000000000ull : 0;   // (heavy state on the first half's attention)
+    const std::vector<uint64_t> rooms(4, 0);
+    const std::vector<int> by_bytes = cut_by_bytes(c, rooms), by_need = cut_by_need(c, rooms, bal);
+    CHECK(by_need.size() == 3, "the need cut has 3 points");
+    std::vector<double> w(40, 0);
+    for (const NcBlockCost& b : c.blocks)
+        if (!b.mtp) w[(size_t) b.block] = (double) (b.dense + b.experts + bal[(size_t) b.block]);
+    double tail = (double) c.head;
+    for (const NcBlockCost& b : c.blocks)
+        if (b.mtp) tail += (double) (b.dense + b.experts);
+    auto worst = [&](const std::vector<int>& cut) {
+        double m = 0;
+        int prev = 0;
+        for (int i = 0; i < 4; ++i) {
+            const int end = i < 3 ? cut[(size_t) i] : 40;
+            double need = i == 3 ? tail : 0.0;
+            for (int b = prev; b < end; ++b) need += w[(size_t) b];
+            m = std::max(m, need);
+            prev = end;
+        }
+        return m;
+    };
+    double best = 1e300;
+    for (int a = 1; a < 38; ++a)
+        for (int b = a + 1; b < 39; ++b)
+            for (int d = b + 1; d < 40; ++d) best = std::min(best, worst({a, b, d}));
+    CHECK(std::abs(worst(by_need) - best) < 2.0, "the need cut is the minimax one: %.0f vs %.0f", worst(by_need), best);
+    CHECK(worst(by_need) < worst(by_bytes) - 1e9, "the state moves the cut: worst %.2f GB vs the bytes cut's %.2f GB",
+          worst(by_need) / 1e9, worst(by_bytes) / 1e9);
+    CHECK(by_need != by_bytes, "the cut moved");
+    // through place(): the option takes the need cut, the cards and links unchanged
+    const ex::TopologyFacts t = mangonel();
+    NcPlaceOpts o;
+    o.balance = bal;
+    o.cpus_per_node = {20, 20};
+    NcPlacement p;
+    loader::Geometry g;
+    g.dim = 3072;
+    g.n_stream = 3;
+    g.n_experts = 512;
+    const std::string why = place(c, choose_plan(c, g, t), t, o, &p);
+    CHECK(why.empty() && p.n() == 4, "place with the balance: %s", why.c_str());
+    if (p.n() == 4)
+        for (int i = 0; i < 3; ++i)
+            CHECK(p.stages[(size_t) i].b1 == by_need[(size_t) i] && p.stages[(size_t) i].dev == i, "stage %d", i);
+}
+
 int main() {
     try {
         prices();
         exec_rows();
+        need_cut();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception %s\n", e.what());
         ++g_fail;

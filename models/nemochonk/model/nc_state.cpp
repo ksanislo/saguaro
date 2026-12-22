@@ -330,4 +330,18 @@ size_t PartArena::host_bytes_touched() const {
     return n;
 }
 
+std::vector<uint64_t> state_balance(const loader::Geometry& g, int64_t ctx, int rows, int64_t window, int max_window) {
+    const StateLayout L = make_layout(g, false, false, g.has_mtp, true, max_window);
+    const int nt = g.n_trunk();
+    std::vector<uint64_t> b((size_t) nt + 1, 0);
+    const uint64_t R = (uint64_t) std::max(1, rows);
+    for (const PartDesc& pd : L.parts) {
+        if (pd.tier == sm::Tier::host || pd.block < 0) continue;
+        const size_t i = pd.block < nt ? (size_t) pd.block : (size_t) nt;
+        const int64_t cells = pd.tier == sm::Tier::both && window > 0 ? std::min(ctx, window) : ctx;
+        b[i] += R * (pd.fixed + pd.per_cell * (uint64_t) std::max<int64_t>(0, cells));
+    }
+    return b;
+}
+
 }  // namespace nemochonk::model

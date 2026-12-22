@@ -244,7 +244,7 @@ int main() {
             loader::Geometry geo = L.geo;
             const ex::Plan plan = choose_plan(costs, geo, mangonel());
             NcPlacement p;
-            const std::string why = place(costs, plan, mangonel(), NcPlaceOpts{{}, {20, 20}, {}}, &p);
+            const std::string why = place(costs, plan, mangonel(), NcPlaceOpts{{}, {20, 20}, {}, {}, {}}, &p);
             CHECK(why.empty() && p.n() == 4, "4 stages: %s", why.c_str());
             std::printf("%s\n", to_string(p).c_str());
             NcModel m(cfg, NcOptions{}, &p);

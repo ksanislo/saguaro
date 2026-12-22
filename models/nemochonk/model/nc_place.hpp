@@ -224,6 +224,59 @@ inline std::vector<int> cut_by_bytes(const NcCosts& c, const std::vector<uint64_
     return cuts;
 }
 
+// The cut by each card's WHOLE need (the host's route: `balance` carries each block's state at the serving
+// shape): every block's weights + experts + state, the head and the MTP block (+ its state) on the last card,
+// `extra[i]` (card i's buffers and margins beside them) - the cut that makes the worst card's need past its room
+// smallest (equal rooms: the largest need smallest), ties to the smaller sum of squared overs. QFN's split search
+// (engines/qfn/src/exec/split_search.cpp) enumerates candidate ranges priced from the pack against each stage's
+// room the same way; this is the exact search for a monotone cut (a DP over prefix sums), the cards and their
+// order exec's. Returns the n - 1 interior cut points.
+inline std::vector<int> cut_by_need(const NcCosts& c, const std::vector<uint64_t>& rooms,
+                                    const std::vector<uint64_t>& balance, const std::vector<uint64_t>& extra = {}) {
+    const int n = (int) rooms.size(), nb = c.n_trunk;
+    std::vector<int> cuts;
+    if (n <= 1 || nb <= 0 || n > nb) return cuts;
+    auto bal = [&](int i) { return i >= 0 && (size_t) i < balance.size() ? (double) balance[(size_t) i] : 0.0; };
+    std::vector<double> pre((size_t) nb + 1, 0.0);
+    for (const NcBlockCost& b : c.blocks)
+        if (!b.mtp && b.block >= 0 && b.block < nb) pre[(size_t) b.block + 1] = (double) (b.dense + b.experts) + bal(b.block);
+    for (int i = 0; i < nb; ++i) pre[(size_t) i + 1] += pre[(size_t) i];
+    double tail = (double) (c.head + c.head_slack);
+    for (const NcBlockCost& b : c.blocks)
+        if (b.mtp) tail += (double) (b.dense + b.experts) + bal(nb);
+    bool any_room = false;
+    for (uint64_t r : rooms) any_room |= r > 0;
+    auto over = [&](int card, int b0, int b1) {
+        double need = pre[(size_t) b1] - pre[(size_t) b0] + (card == n - 1 ? tail : 0.0) +
+                      (card < (int) extra.size() ? (double) extra[(size_t) card] : 0.0);
+        return need - (any_room ? (double) rooms[(size_t) card] : 0.0);
+    };
+    struct Best { double worst, sq; int from; };
+    const double inf = 1e300;
+    // best[k][e]: cards 0..k-1 over blocks [0, e)
+    std::vector<std::vector<Best>> best((size_t) n + 1, std::vector<Best>((size_t) nb + 1, Best{inf, inf, -1}));
+    best[0][0] = Best{-inf, 0.0, -1};
+    for (int k = 1; k <= n; ++k)
+        for (int e = k; e <= nb - (n - k); ++e)
+            for (int f = k - 1; f < e; ++f) {
+                const Best& p = best[(size_t) k - 1][(size_t) f];
+                if (p.from < 0 && !(k == 1 && f == 0)) continue;
+                const double o = over(k - 1, f, e);
+                const double worst = std::max(p.worst, o);
+                const double sq = p.sq + (o > 0 ? o * o : 0.0);
+                Best& b = best[(size_t) k][(size_t) e];
+                if (worst < b.worst - 1.0 || (worst < b.worst + 1.0 && sq < b.sq)) b = Best{worst, sq, f};
+            }
+    if (best[(size_t) n][(size_t) nb].from < 0) return cuts;
+    cuts.assign((size_t) n - 1, 0);
+    int e = nb;
+    for (int k = n; k > 1; --k) {
+        e = best[(size_t) k][(size_t) e].from;
+        cuts[(size_t) k - 2] = e;
+    }
+    return cuts;
+}
+
 inline void lane_plan(NcPlacement& p, const std::vector<int>& cpus_per_node) {
     p.lane.clear();
     const int nodes = std::max<int>(1, (int) cpus_per_node.size());
@@ -248,6 +301,8 @@ struct NcPlaceOpts {
     std::vector<uint64_t> rooms;       // per card of the plan (exec's order), the bytes it may hold; empty: VRAM
     std::vector<int> cpus_per_node;    // the host's CPUs per NUMA node (empty: one node, one thread)
     std::vector<int> cuts;             // explicit interior cuts (the run tool's --split); empty: by bytes
+    std::vector<uint64_t> balance;     // each block's state at the serving shape: the cut by need (cut_by_need)
+    std::vector<uint64_t> extra;       // per card, its buffers beside the blocks (cut_by_need); empty: none
 };
 
 // The placement from an exec::Plan over the topology's facts.  Empty string on success, else the refusal's
@@ -293,7 +348,7 @@ inline std::string place(const NcCosts& c, const ex::Plan& plan, const ex::Topol
     if (cuts.empty()) {
         std::vector<uint64_t> rooms;
         for (const NcCard& cd : cards) rooms.push_back(cd.room);
-        cuts = cut_by_bytes(c, rooms);
+        cuts = o.balance.empty() ? cut_by_bytes(c, rooms) : cut_by_need(c, rooms, o.balance, o.extra);
     }
     if ((int) cuts.size() != n - 1) return "the cut has " + std::to_string(cuts.size()) + " points for " + std::to_string(n) + " cards";
     int prev = 0;
@@ -315,7 +370,10 @@ inline std::string place(const NcCosts& c, const ex::Plan& plan, const ex::Topol
     p.layout = n == 1 ? NcLayout::single : NcLayout::layer_split;
     lane_plan(p, o.cpus_per_node);
     for (const std::string& s : plan.notes) p.notes.push_back(s);
-    if (n > 1) p.notes.push_back("the cut priced by bytes (QFN's split search), the cards and links exec's");
+    if (n > 1)
+        p.notes.push_back(o.balance.empty() ? "the cut priced by bytes (QFN's split search), the cards and links exec's"
+                                            : "the cut by each card's whole need at the serving shape (weights, "
+                                              "experts, state; QFN's split search), the cards and links exec's");
     *out = std::move(p);
     return {};
 }
@@ -376,7 +434,7 @@ inline ex::TopologyFacts config_topology(const saguaro::model::ModelConfig& cfg)
 }
 
 inline std::string place_config(const saguaro::model::ModelConfig& cfg, const NcCosts& c, const loader::Geometry& g,
-                                NcPlacement* out) {
+                                NcPlacement* out, const std::vector<uint64_t>& balance = {}) {
     const ex::TopologyFacts topo = config_topology(cfg);
     std::vector<int> devs;
     for (const ex::DeviceFact& d : topo.devices) devs.push_back(d.id);
@@ -386,7 +444,9 @@ inline std::string place_config(const saguaro::model::ModelConfig& cfg, const Nc
     else if (lay == "layer-split") plan = row_plan(NcLayout::layer_split, devs);
     else if (lay == "exec") plan = choose_plan(c, g, topo);
     else return "no NemoChonk layout '" + lay + "' (single, layer-split, exec)";
-    return place(c, plan, topo, NcPlaceOpts{}, out);
+    NcPlaceOpts o;
+    o.balance = balance;
+    return place(c, plan, topo, o, out);
 }
 
 // ---- the per-card memory -------------------------------------------------------------------------------

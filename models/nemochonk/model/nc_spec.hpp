@@ -189,7 +189,7 @@ inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
         // cannot place on reports a placement with no card and the reason
         const NcCosts costs = price(L, M ? &*M : nullptr);
         NcPlacement pl;
-        const std::string why = place_config(cfg, costs, L.geo, &pl);
+        const std::string why = place_config(cfg, costs, L.geo, &pl, serving_balance(cfg, L.geo));
         sm::ModelSpec s = describe_loaded(L, cfg.drafter, cfg.drafter || cfg.lookup, why.empty() ? &pl : nullptr);
         if (!cfg.drafter) s.caps.drafts.clear();   // the drafter off: its parts left the layout above
         if (why.empty()) {

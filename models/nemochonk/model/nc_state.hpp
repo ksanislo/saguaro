@@ -80,6 +80,12 @@ struct StateLayout {
 StateLayout make_layout(const loader::Geometry& g, bool f32_kv, bool f32_keys, bool mtp, bool windows,
                         int max_window);
 
+// Each block's VRAM state at a serving shape, for the layer split's balance (nc_place.hpp cut_by_bytes): `rows`
+// conversations at `ctx` positions, a Tier::both per-cell part at min(ctx, window) cells (the host's K/V window;
+// window <= 0: all ctx), the fixed parts x rows. Index b: trunk block b; the MTP block's at n_trunk. The int8 layout
+// with the drafter's windows (the serving one), so describe() and bind() cut alike whatever their test options.
+std::vector<uint64_t> state_balance(const loader::Geometry& g, int64_t ctx, int rows, int64_t window, int max_window);
+
 // ---- nc_meta's 64 bytes
 struct Meta {
     uint32_t magic = 0, format = 0;   // format: StateLayout::format()

@@ -207,7 +207,7 @@ sm::Status NcModel::bind(const BindInput& in) {
                     for (int d : st.devs) topo.devices.push_back(ex::DeviceFact{d, "", 0, -1, 0, 0});
                 why = place(costs_, *in.exec, topo, NcPlaceOpts{}, &place_);
             } else {
-                why = place_config(cfg_, costs_, g, &place_);
+                why = place_config(cfg_, costs_, g, &place_, serving_balance(cfg_, g));
             }
             if (!why.empty()) return sm::Status::fail("nemochonk bind: " + why);
         }
@@ -1454,6 +1454,12 @@ NcOptions options_of(const sm::ModelConfig& cfg) {
         o.res.stream_cap = kStreamCap;
     }
     return o;
+}
+
+std::vector<uint64_t> serving_balance(const sm::ModelConfig& cfg, const loader::Geometry& g) {
+    if (cfg.devices.size() <= 1) return {};
+    const int64_t ctx = cfg.max_context > 0 ? cfg.max_context : g.context;
+    return state_balance(g, ctx, std::max(1, cfg.parallel), 32768, 1 + 3);   // (32768: host_main's kAutoWindow; 3: kMaxDraftDepth)
 }
 
 std::unique_ptr<sm::Model> make_model(const sm::ModelConfig& cfg) {
