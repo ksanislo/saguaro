@@ -17771,6 +17771,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             slot_used.resize((size_t) o.batch, 0);
             slot_skip_live.resize((size_t) o.batch, 0);
             turn_slot.resize((size_t) o.batch);
+            // batch-slots-regrow (REVIEW-RESULT finding 3): the folder's holds were wired once at setup
+            // (the loop over turn_slot where sdir is made), before this hook grew the table - the new
+            // slot's hold must be wired here too, or its queued write-behind turn save is dropped on a
+            // switch (TurnHold::reset lands it only with a dir; without one the save is lost - and the
+            // comment on TurnHold says those saves are the conversation's only copy).  sdir null (the
+            // folder off) leaves the hold's dir null, as at setup.
+            turn_slot[(size_t) slot].dir = sdir.get();
             slot_text.resize(slot_text.size() + 1,
                              strata::program::window_plan::SlotText(std::max(1, o.suffix_draft)));
             slot_text.back().drafter().set_burst_edit(burst_edit);
