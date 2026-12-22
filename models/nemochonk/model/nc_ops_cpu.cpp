@@ -68,28 +68,22 @@ void matmul(const Mat& m, const float* x, float* y, int64_t rows) {
 }
 
 
-namespace {
-dev::Buf multi_stage[16];
-}
-
-void release_scratch() {
-    for (dev::Buf& b : multi_stage) b = dev::Buf();
-}
+void release_scratch() {}
 
 void matmul_multi(const MatOut* outs, int n, const float* x, int64_t rows) {
     if (rows <= 0) return;
-    
     for (int i = 0; i < n; ++i) {
         const Mat& m = *outs[i].m;
         if (!outs[i].ldy || outs[i].ldy == m.out) {
             matmul(m, x, outs[i].y, rows);
             continue;
         }
-        dev::Buf* tb = multi_stage;   // a grow-only staging a card (the calls on one card are ordered)
-        dev::Buf& t = tb[std::max(0, std::min(15, dev::current_device()))];
-        if (t.size() < (size_t) rows * (size_t) m.out * 4) t = dev::Buf((size_t) rows * (size_t) m.out * 4);
-        matmul(m, x, t.as<float>(), rows);
-        dev::copy2d(outs[i].y, (size_t) outs[i].ldy * 4, t.get(), (size_t) m.out * 4, (size_t) m.out * 4, (size_t) rows);
+        // (a host staging, not a card buffer: the CPU build's "cards" count their allocations against the plan)
+        thread_local std::vector<float> t;
+        t.resize((size_t) rows * (size_t) m.out);
+        matmul(m, x, t.data(), rows);
+        for (int64_t r = 0; r < rows; ++r)
+            std::memcpy(outs[i].y + r * outs[i].ldy, t.data() + r * m.out, (size_t) m.out * 4);
     }
 }
 
@@ -283,9 +277,18 @@ void moe_experts(MoeLayer& M, size_t T, const uint8_t* const* up_tab, const uint
     }
 }
 
-void moe_experts_ep(MoeLayer&, size_t, const uint8_t* const*, const uint8_t* const*, int, int, const uint8_t* const*,
-                    const uint8_t* const*) {
-    throw std::runtime_error("nemochonk model: expert parallel is a card build's");
+void moe_experts_ep(MoeLayer& M, size_t T, const uint8_t* const* up_tab, const uint8_t* const* down_tab, int, int,
+                    const uint8_t* const* far_up, const uint8_t* const* far_down) {
+    // (host memory is every "card's": the pair's two tables merged, the owner's row where it has one - the card
+    // build's ep_merge order - so the fake-card host runs the same layout the cards do)
+    const size_t ne = M.L.p.experts;
+    std::vector<const uint8_t*> up(ne), dn(ne);
+    for (size_t e = 0; e < ne; ++e) {
+        const bool own = up_tab && up_tab[e] && down_tab && down_tab[e];
+        up[e] = own ? up_tab[e] : (far_up ? far_up[e] : nullptr);
+        dn[e] = own ? down_tab[e] : (far_down ? far_down[e] : nullptr);
+    }
+    moe_experts(M, T, up.data(), dn.data());
 }
 
 void moe_back(MoeLayer& M, const float* x, size_t T, float* y) {

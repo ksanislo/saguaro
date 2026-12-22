@@ -208,7 +208,12 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
             if (d >= 0 && std::find(devs.begin(), devs.end(), d) == devs.end()) devs.push_back(d);
     {   // EP only with every expert in VRAM (a miss's lane would not reach the far card's experts)
         bool fits = true;
-        for (int d : devs) fits &= o.vram_experts < 0 || o.vram_experts >= dev_total(d, nullptr);
+        for (int d : devs) {   // (the card's cap: the host's per-card cache size, else the one for all)
+            int64_t want = o.vram_experts;
+            for (const auto& [card, n] : o.vram_per_card)
+                if (card == d) want = n;
+            fits &= want < 0 || want >= dev_total(d, nullptr);
+        }
         if (!fits) {
             for (Layer& L : L_) L.far_dev = -1;
             assign_far();
