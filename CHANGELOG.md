@@ -93,15 +93,14 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   The prompt pass now captures them again after the copy moves. If the copy cannot be grown it skips drafting for
   those cells instead of failing the request. The drafter's prompt pass on CUDA also uses the YaRN position offset
   past 262K, so drafts accept as often as below it.
-- **Mac: MTP drafting is off by default until its determinism is verified.** Qwen4's Mac setup no longer writes
-  `--mtp` (the model file's MTP block, one draft a step) unless `--drafting on` asks for it (`--drafting measure` says
-  it stays off); the setup line and the Models page's Drafting row say so. A config an earlier setup wrote keeps
-  drafting until the setup runs again; the re-setup then keeps its `--mtp` with `--mtp-max-t 1` (drafts off) so the
-  saved conversations still match. CUDA, HIP and the PC configs draft as before. One cause is fixed in this release,
-  the default stays off until the rest is checked: the Metal drafter wrote its K/V cells for the prompt and a round's
-  catch-up rows while its K and V projections were still running (Qwen4-35B-A3B's NextN block only), so the drafts,
-  the window shapes and with them the greedy answer changed from one fresh start to the next; the cells are now
-  written behind a barrier. Qwen3.8-Flash-Next's drafter and the main model were not affected.
+- **Mac: MTP drafting is repeatable, and on by default.** The Metal drafter wrote its K/V cells for the prompt and a
+  round's catch-up rows while its K and V projections were still running (Qwen4-35B-A3B's NextN block only), so the
+  drafts, the window shapes and with them the greedy answer changed from one fresh start to the next; the cells are
+  now written behind a barrier. With that and the position fix below, drafted text matched the undrafted text on 54 of
+  54 checks, the same over 5 fresh starts (KL 0.015 -> 0.0048), so Qwen4's Mac setup drafts with the model file's MTP
+  block (`--mtp`, one draft a step) as before, `--drafting measure` included (the Mac does not measure MTP drafting;
+  one line says so). `--drafting off` over a config that drafted keeps its `--mtp` with `--mtp-max-t 1` (drafts off),
+  so the install's saved conversations still match. Qwen3.8-Flash-Next's drafter and the main model were not affected.
 - **Mac: reply tokens at the right positions with `--vision` and parallel chats** (wrong since 1.3.4). With `--vision`
   a batch window never wrote its rows' positions, so the last row of each window (every reply token with drafting off)
   was rotated as position 0; and a rejected draft past a block's end replaced a kept indexer key. Metal now uses the
@@ -175,12 +174,12 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
   settings conversion made dead (the eighteen 1.3.11 switches, plus the memory-runtime names 1.4 dropped)
   resolves to the store default: 1.3.13 honoured the name, 1.4 ignores it -
   `python3 tools/resolved_settings.py --arch sm_61 --config <cfg> --other <the 1.3 install>` names them.
-  **Mac (Metal):** 1.3.x's Mac setup wrote MTP drafting on by default; 1.4.0 defaults drafting off (the bullet
-  above), and 1.3.x's Metal drafter carried a NextN-path race - the K/V cells written while the K and V
+  **Mac (Metal):** 1.3.x's Metal drafter carried a NextN-path race - the K/V cells written while the K and V
   projections were still running (the same unguarded sequence is in 1.3.13's `window.cpp`; fixed here behind a
-  barrier) - that moved the drafts, the window shapes and the greedy answer from one fresh start to the next, so
-  1.3.x's Mac text for Qwen4-35B-A3B was not reproducible across fresh starts by itself; whether 1.4.0's
-  undrafted answer equals 1.3.x's drafted one is the pending Mac A/B. **T4 (sm_75) and RX 9070 XT (gfx1201):**
+  barrier) - that moved the drafts, the window shapes and the greedy answer from one fresh start to the next, and
+  with `--vision` its reply tokens sat at the wrong positions since 1.3.4 (fixed here too), so 1.3.x's Mac text for
+  Qwen4-35B-A3B was not reproducible and 1.4.0's answers differ from it by design; 1.4.0's drafted text equals its
+  undrafted text on the checks run (the bullets above). **T4 (sm_75) and RX 9070 XT (gfx1201):**
   no cause found in the tree - the per-arch default rows are pinned to v1.3.13's
   (`tools/test_resolved_settings.py`), the v1.3.13 -> 1.4 diffs found no unintended token-changing difference
   (REPORT-p40-beta-divergence in the branch's history), and the greedy sampler is byte-identical; a divergence

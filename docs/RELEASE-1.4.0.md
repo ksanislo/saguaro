@@ -29,11 +29,11 @@
   start that would use a held card refuses before it touches a GPU - one line on stderr, exit 75 - so behind
   llama-swap a load fails at once instead of filling cards another job is using. Each hold is its own file, no hold
   lasts past 24 h, and `tools/card_hold.py guard -- CMD` puts the same hold in front of non-Saguaro starts.
-- **The Mac: drafting off until its determinism is verified, and reply tokens at the right positions.** Qwen4's Mac
-  setup no longer writes `--mtp` unless `--drafting on` asks for it (`--drafting measure` says it stays off); CUDA,
-  HIP and the PC configs draft as before. And with `--vision` and parallel chats, reply tokens were at the wrong
-  positions since 1.3.4: Metal now uses the per-slot positions and the held-back indexer keys CUDA's windows use, so
-  drafted answers are repeatable and equal the undrafted ones on the prompts compared.
+- **The Mac: repeatable drafting, and reply tokens at the right positions.** With `--vision` and parallel chats, reply
+  tokens were at the wrong positions since 1.3.4, and the Metal drafter read its K and V mid-write: Metal now uses the
+  per-slot positions and the held-back indexer keys CUDA's windows use and writes the drafter's cells behind a
+  barrier, so drafted text matched the undrafted text on 54 of 54 checks over 5 fresh starts. MTP drafting stays on by
+  default on the Mac, as on CUDA and HIP.
 
 ## Before you update
 
@@ -48,16 +48,12 @@
    Mac engine writes a new identity: saves from a build without the fix hold the wrong positions, so 1.4.0 leaves
    them on disk - not continued, not counted toward the folder's cap, one start line names them; the folder is safe
    to clear by hand (its newer saves go too). CUDA, HIP and their saved conversations are unchanged.
-4. **Mac: MTP drafting is off by default.** Turn it back on with `--drafting on` (`--drafting measure` says it stays
-   off - the Mac does not measure MTP drafting until the determinism fix is checked). A config an earlier setup wrote
-   keeps drafting until the setup runs again; the re-setup then keeps its `--mtp` with `--mtp-max-t 1` (drafts off),
-   so the install's saved conversations still match.
-5. **Card holds need `/run/saguaro` on Linux, made once as root.** The holds live in `/run/saguaro/cards.hold.d`
+4. **Card holds need `/run/saguaro` on Linux, made once as root.** The holds live in `/run/saguaro/cards.hold.d`
    once root has made `/run/saguaro`; the setup does that when it runs as root, and otherwise prints the step - a
    line `d /run/saguaro 1777 root root -` in `/etc/tmpfiles.d/saguaro.conf`, then
    `sudo systemd-tmpfiles --create /etc/tmpfiles.d/saguaro.conf`. Until then they are in `/tmp/saguaro/cards.hold.d`,
    where only your own holds and root's count. ([docs/USING.md](USING.md#holding-your-gpus-for-other-work))
-6. **llama-swap users: guard the profiles that touch the cards.** `tools/card_hold.py guard` runs a command only
+5. **llama-swap users: guard the profiles that touch the cards.** `tools/card_hold.py guard` runs a command only
    when no hold covers its cards, and otherwise exits 75 with the hold's line. The profile's command becomes:
 
        /bin/sh -c "exec python3 /path/to/saguaro/tools/card_hold.py guard --cards 3 -- env CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=3 llama-server ..."
@@ -87,8 +83,9 @@ above). Back the session folder up before you update.
   runtime measures pressure and paces give-back differently from 1.3.13's path, so on a host with an expert RAM tier
   the experts' residency at answer time can settle differently - again rounding-level. **Mac (Metal):** 1.3.x wrote
   MTP drafting on by default and its Metal drafter carried a NextN-path race that moved the greedy answer from one
-  fresh start to the next; 1.4.0 defaults drafting off, and whether its undrafted answer equals 1.3.x's drafted one
-  is the pending Mac A/B. **T4 (sm_75) and RX 9070 XT (gfx1201):** no cause found in the tree - a divergence seen on
+  fresh start to the next, and with `--vision` its reply tokens sat at the wrong positions since 1.3.4; 1.4.0 fixes
+  both and still drafts by default, so its answers differ from 1.3.x's by design and its drafted text equals its
+  undrafted text on the checks run. **T4 (sm_75) and RX 9070 XT (gfx1201):** no cause found in the tree - a divergence seen on
   those hosts is unexplained and owed the card checks. And a config still setting one of the env names the settings
   conversion made dead (1.3.11's eighteen switches, plus the memory-runtime names 1.4 dropped) resolves to the store
   default: 1.3.13 honoured the name, 1.4 ignores it.

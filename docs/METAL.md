@@ -67,12 +67,13 @@ saves, with the 7 GiB for macOS on top: 13.4 GiB (14.4 GB) on a 32 GB Mac with p
 builds QFN's picture reader, `vision-qfn` (`engines/qfn/tools/vision` with ggml's Metal backend, in `build-vision-qfn`),
 and runs it resident on the GPU beside the engine (about 1.2 GB, up to 1024 picture tokens); the engine gets `--vision`.
 
-**Drafting (Qwen4):** MTP drafting is off by default on the Mac until a determinism fix lands (D-056): the setup
-writes no `--mtp`, and `--drafting on` at setup is the explicit ask that adds it back - `--mtp <shard 1>`: one
+**Drafting (Qwen4):** with every expert on the GPU, or with the experts streamed, the setup adds `--mtp <shard 1>`: one
 draft a step from the MTP block inside the model file (`blk.40`). On an M2 Max 32 GB, UD-IQ3_XXS: 54.5-62.4 tokens/s on
-prose, code and thinking against 54.6 undrafted; streamed with a 4 GB arena, 31.7 against 16.9. It runs only with
-every expert on the GPU, or with the experts streamed; a quant whose file has no MTP block (its own drafter file)
-stays undrafted.
+prose, code and thinking against 54.6 undrafted; streamed with a 4 GB arena, 31.7 against 16.9. Since 1.4.0's position
+and drafter-race fixes a verify window's rows are the one-token calls' bits at every width: drafted text matched the
+undrafted text on 54 of 54 checks, the same over 5 fresh starts. `--drafting off` at setup leaves the drafts out: over a config that drafted it keeps `--mtp` with
+`--mtp-max-t 1`, so the install's saved conversations still match. A quant whose file has no MTP block (its own
+drafter file) stays undrafted.
 
 **Answers at once (Qwen4):** the setup asks how many conversations decode together, 1 to 3 (default 2, or the value
 a config from before has; `--parallel N` answers it), and writes it as the config's `"parallel"` (the engine's `--batch N`). Each conversation beyond the first
