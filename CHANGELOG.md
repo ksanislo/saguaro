@@ -144,7 +144,30 @@ from 1.3.x. The full upgrade list - every old name and its new one - is
 
 **Known differences**:
 
-- Greedy text is not byte-identical to 1.3.x on every architecture. The cause is under investigation.
+- Greedy text is not byte-identical to 1.3.x on every architecture. Every cause found is rounding-level - the
+  class the release's accuracy gates carry (the G2 KL bar, the checkable-question set), not a quality change -
+  and they are, per architecture. **P40 (sm_61):** the grouped expert kernel (`SAGUARO_SM61_EXPERT_GRP`, on by
+  default on sm_61 since 1.3.10) answers in the per-entry kernels' own summation order now (row_dot's tree, the
+  P40 bullet above) where 1.3.x answered in the reporter's order; `p40_expert = true` restores the pre-1.4
+  values of the Q5_K / Q6_K gate/up and Q6_K down register-kernel calls, and no setting restores 1.3.x's
+  grouped bits of the other types (the old order's accuracy gate was the KL / checkable-question set, not
+  greedy equality). 1.4's memory runtime also measures pressure and paces give-back differently from 1.3.13's
+  RAM_PRESSURE / VRAM_GIVEWAY path (the PSI-share fix came after beta.10's P3 exit saw 2 of 5 fresh loads answer
+  the same greedy prompt differently), so on a host with an expert RAM tier the experts' residency at answer
+  time can settle differently from 1.3.x - again rounding-level. And a config setting one of the env names the
+  settings conversion made dead (the eighteen 1.3.11 switches, plus the memory-runtime names 1.4 dropped)
+  resolves to the store default: 1.3.13 honoured the name, 1.4 ignores it -
+  `python3 tools/resolved_settings.py --arch sm_61 --config <cfg> --other <the 1.3 install>` names them.
+  **Mac (Metal):** 1.3.x's Mac setup wrote MTP drafting on by default; 1.4.0 defaults drafting off (the bullet
+  above), and 1.3.x's Metal drafter carried a NextN-path race - the K/V cells written while the K and V
+  projections were still running (the same unguarded sequence is in 1.3.13's `window.cpp`; fixed here behind a
+  barrier) - that moved the drafts, the window shapes and the greedy answer from one fresh start to the next, so
+  1.3.x's Mac text for Qwen4-35B-A3B was not reproducible across fresh starts by itself; whether 1.4.0's
+  undrafted answer equals 1.3.x's drafted one is the pending Mac A/B. **T4 (sm_75) and RX 9070 XT (gfx1201):**
+  no cause found in the tree - the per-arch default rows are pinned to v1.3.13's
+  (`tools/test_resolved_settings.py`), the v1.3.13 -> 1.4 diffs found no unintended token-changing difference
+  (REPORT-p40-beta-divergence in the branch's history), and the greedy sampler is byte-identical; a divergence
+  seen on those hosts is unexplained and owed the card checks (REPORT-rel140-greedy-cause.md).
 - Turbo: 1.4 makes Turbo the one lossy mode, with declared options. The model config declares availability and
   level (`settings.turbo`: `available`, `level.drop` 0..9, `level.skip` `off`/`ssd`/`ram`); a chat opts in with
   the page's per-chat Turbo button (chats start off) or a request's own `turbo` field; the config's level is the
