@@ -2,7 +2,7 @@
 process gone, other cards, garbage, the holder's token), take / release, the CLI (./saguaro.sh --hold-cards /
 --release-cards / --hold-status and tools/card_hold.py's own), the start path's refusal in saguaro.py before any
 GPU work, and a tool's ProcessHold - released at exit, on SIGTERM, and ended at once by a killed run.  Every hold
-lives in a temporary file (SAGUARO_HOLD_FILE): the box's own is never touched.  No GPU.
+lives in a temporary folder (SAGUARO_HOLD_DIR): the box's own is never touched.  No GPU.
 
     python -m unittest tools.test_card_hold
 """
@@ -33,13 +33,23 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp(prefix="card-hold-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
-        self.file = self.d / "cards.hold"
-        self.env = {CH.FILE_ENV: str(self.file)}
+        self.hdir = self.d / "cards.hold.d"
+        self.env = {CH.DIR_ENV: str(self.hdir)}
+        self.file = self.hdir / "tok.json"           # (the hand-written hold of write() below)
+
+    def held(self) -> bool:
+        return bool(CH.hold_files(self.hdir))
+
+    def only(self) -> dict:
+        files = CH.hold_files(self.hdir)
+        self.assertEqual(len(files), 1, files)
+        return json.loads(files[0].read_text())
 
     def write(self, **h):
         hold = {"who": "tester", "reason": "a test", "cards": "all", "set_at": at(18).isoformat(),
                 "until": at(20).isoformat(), "token": "tok", "pid": None}
         hold.update(h)
+        self.hdir.mkdir(exist_ok=True)
         self.file.write_text(json.dumps(hold))
 
 
@@ -69,6 +79,7 @@ class Logic(Base):
 
     def test_garbage_is_ignored_and_said(self):
         for text in ("not json", "[1, 2]", json.dumps({"who": "x"}), json.dumps({"until": "soon"})):
+            self.hdir.mkdir(exist_ok=True)
             self.file.write_text(text)
             why, notes = CH.check_start([0], env=self.env, now=at(19))
             self.assertIsNone(why, text)
@@ -117,22 +128,38 @@ class Logic(Base):
 
     def test_take_release_and_a_second_holder(self):
         h = CH.take("first", who="a", cards="0", for_s=600, env=self.env)
-        self.assertEqual(json.loads(self.file.read_text())["cards"], [0])
+        self.assertEqual(self.only()["cards"], [0])
         with self.assertRaises(CH.HeldError) as cm:          # someone else, the same card
             CH.take("second", who="b", cards="0,1", env=self.env)
         self.assertIn("by a until", str(cm.exception))
         CH.take("renew", who="a", cards="0", token=h["token"], env=self.env)   # the same token renews
         self.assertEqual(CH.release("not-the-token", env=self.env), [])        # a tool never ends another's
-        self.assertTrue(self.file.exists())
+        self.assertTrue(self.held())
         self.assertEqual([g["who"] for g in CH.release(h["token"], env=self.env)], ["a"])
-        self.assertFalse(self.file.exists())
+        self.assertFalse(self.held())
+
+    def test_two_holds_on_disjoint_cards_stand_side_by_side(self):
+        """Review H1: mangonel's 2+2 - a second test's hold on 2,3 must not erase the first's on 0,1, and each test
+        ends only its own."""
+        a = CH.take("pair A", who="a", cards="0,1", for_s=600, env=self.env)
+        b = CH.take("pair B", who="b", cards="2,3", for_s=600, env=self.env)
+        self.assertIn("by a until", CH.check_start([0], env=self.env)[0])
+        self.assertIn("by b until", CH.check_start([3], env=self.env)[0])
+        self.assertEqual(len(CH.hold_files(self.hdir)), 2)
+        self.assertEqual([g["who"] for g in CH.release(a["token"], env=self.env)], ["a"])
+        self.assertIsNone(CH.check_start([0], env=self.env)[0])
+        self.assertIn("by b until", CH.check_start([2], env=self.env)[0])   # B's hold is still there
+        with self.assertRaises(CH.HeldError):                               # and still guards its cards
+            CH.take("C", who="c", cards="3", env=self.env)
+        CH.release(b["token"], env=self.env)
+        self.assertFalse(self.held())
 
     def test_the_default_paths(self):
         with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "linux"):
-            self.assertEqual(CH.hold_paths({}), [Path("/run/saguaro/cards.hold"), Path("/tmp/saguaro/cards.hold")])
+            self.assertEqual(CH.hold_dirs({}), [Path("/run/saguaro/cards.hold.d"), Path("/tmp/saguaro/cards.hold.d")])
         with mock.patch.object(CH.os, "name", "posix"), mock.patch.object(CH.sys, "platform", "darwin"):
-            self.assertEqual(CH.hold_paths({}), [Path("/tmp/saguaro/cards.hold")])
-        self.assertEqual(CH.hold_paths(self.env), [self.file])
+            self.assertEqual(CH.hold_dirs({}), [Path("/tmp/saguaro/cards.hold.d")])
+        self.assertEqual(CH.hold_dirs(self.env), [self.hdir])
 
     def test_asker_words(self):
         w = CH.asker_words({"User-Agent": "opencode/1.0", "X-Title": "my agent", "X-Forwarded-For": "10.0.0.5"},
@@ -174,7 +201,7 @@ class Tools(Base):
         p = self.holder()
         p.send_signal(signal.SIGTERM)
         p.wait(timeout=20)
-        self.assertFalse(self.file.exists())
+        self.assertFalse(self.held())
 
     def test_the_expiry_is_the_timeout_plus_15_minutes(self):
         with mock.patch.dict(os.environ, self.env):
@@ -189,9 +216,9 @@ class Tools(Base):
             inner = CH.ProcessHold("nested", "inner")                 # a nested tool uses the parent's hold
             self.assertEqual(inner.take()["token"], got["token"])
             inner.release()
-            self.assertTrue(self.file.exists())                       # ... and never releases it
+            self.assertTrue(self.held())                       # ... and never releases it
             h.release()
-            self.assertFalse(self.file.exists())
+            self.assertFalse(self.held())
 
     def test_cover_widens_the_runs_own_hold(self):
         with mock.patch.dict(os.environ, self.env):
@@ -200,9 +227,9 @@ class Tools(Base):
             self.addCleanup(h.release)
             h.take()
             h.cover([2])
-            self.assertEqual(json.loads(self.file.read_text())["cards"], [0, 2])
+            self.assertEqual(self.only()["cards"], [0, 2])
             h.cover(None)
-            self.assertEqual(json.loads(self.file.read_text())["cards"], "all")
+            self.assertEqual(self.only()["cards"], "all")
 
     def test_the_module_cli(self):
         env = dict(os.environ, **self.env)
@@ -212,13 +239,13 @@ class Tools(Base):
         r = run("take", "--reason", "shell test", "--who", "sh", "--cards", "1", "--for", "10m")
         self.assertEqual(r.returncode, 0, r.stderr)
         tok = r.stdout.strip()
-        self.assertEqual(json.loads(self.file.read_text())["token"], tok)
+        self.assertEqual(self.only()["token"], tok)
         r2 = run("take", "--reason", "another", "--who", "sh2")
         self.assertEqual(r2.returncode, 1)
         self.assertIn("could not hold the cards: cards held for testing by sh", r2.stderr)
         self.assertIn("cards held for testing by sh", run("status").stdout)
         run("release", "--token", tok)
-        self.assertFalse(self.file.exists())
+        self.assertFalse(self.held())
 
 
 class SaguaroCli(Base):
@@ -237,7 +264,7 @@ class SaguaroCli(Base):
         self.assertIn("cards held: GPUs 0,1 for manager until", r.stdout)
         tok = r.stdout.strip().splitlines()[-1]
         self.assertTrue(tok.startswith(CH.TOKEN_ENV + "="), tok)
-        h = json.loads(self.file.read_text())
+        h = self.only()
         self.assertEqual((h["who"], h["reason"], h["cards"]), ("manager", "Q6 A/B", [0, 1]))
         span = (CH._parse_time(h["until"]) - CH._parse_time(h["set_at"])).total_seconds()
         self.assertAlmostEqual(span, 7200, delta=5)
@@ -248,7 +275,7 @@ class SaguaroCli(Base):
         self.assertIn("cards held for testing by manager", again.stderr)
         rel = self.saguaro("--release-cards")
         self.assertIn("card hold ended: manager", rel.stdout)
-        self.assertFalse(self.file.exists())
+        self.assertFalse(self.held())
         self.assertIn("no card hold", self.saguaro("--hold-status").stdout)
 
     def test_bad_flags(self):
@@ -256,7 +283,7 @@ class SaguaroCli(Base):
         r = self.saguaro("--hold-cards", "x", "--until", "12:00", "--for", "1h")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("one or the other", r.stderr)
-        self.assertFalse(self.file.exists())
+        self.assertFalse(self.held())
 
     def test_a_held_production_start_refuses_before_any_gpu_work(self):
         cfg = self.d / "saguaro-test.json"

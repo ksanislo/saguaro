@@ -119,8 +119,8 @@ class HoldTest(unittest.TestCase):
         self.keyfile.write_text(KEY + "\n")
         self.logs = []
         # the card hold in this test's own file - never the box's (a live hold there would refuse production)
-        self.hold_file = WORK / "cards.hold"
-        env = mock.patch.dict(os.environ, {HU.CH.FILE_ENV: str(self.hold_file)})
+        self.hold_file = WORK / "cards.hold.d"
+        env = mock.patch.dict(os.environ, {HU.CH.DIR_ENV: str(self.hold_file)})
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop(HU.CH.TOKEN_ENV, None)
@@ -224,13 +224,13 @@ class HoldTest(unittest.TestCase):
         hold.start()
         self.assertEqual(hold.events[0]["action"], "card-hold")      # the hold first, then the unload
         self.assertEqual(hold.events[1]["action"], "unload[pre]")
-        prod = {HU.CH.FILE_ENV: str(self.hold_file)}                  # a production start: no token
+        prod = {HU.CH.DIR_ENV: str(self.hold_file)}                  # a production start: no token
         why, _ = HU.CH.check_start([1], env=prod)
         self.assertIn("cards held for testing by gate --hold-unloaded", why)
         self.assertIsNone(HU.CH.check_start([2], env=prod)[0])        # another card: not held
         self.assertIsNone(HU.CH.check_start([0], env=dict(os.environ))[0])   # the run's own servers pass
         hold.stop()
-        self.assertFalse(self.hold_file.exists())
+        self.assertFalse(HU.CH.hold_files(self.hold_file))
         self.assertIsNone(HU.CH.check_start([1], env=prod)[0])
         self.assertNotIn(HU.CH.TOKEN_ENV, os.environ)
 
@@ -291,7 +291,7 @@ class HoldTest(unittest.TestCase):
     def test_a_hold_someone_else_has_refuses_the_start(self):
         swap = FakeSwap()
         self.addCleanup(swap.stop)
-        HU.CH.take("another test", who="someone", pid=os.getpid(), env={HU.CH.FILE_ENV: str(self.hold_file)})
+        HU.CH.take("another test", who="someone", pid=os.getpid(), env={HU.CH.DIR_ENV: str(self.hold_file)})
         hold = self.make_hold(swap)
         with self.assertRaises(HU.CH.HeldError):
             hold.start()

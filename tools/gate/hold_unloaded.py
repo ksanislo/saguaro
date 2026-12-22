@@ -89,7 +89,7 @@ class UnloadHold:
     the pre-unload, the end's one read of the running list, and the event log the result JSON's "disturbed" flag
     reads.  `request` substitutes the transport (tests pass a fake); `clock` the time source; `log` a callable for
     the per-event line (the key is never in it); `env` the environment the card hold reads and puts its token in
-    (tests pass their own, with SAGUARO_HOLD_FILE).  Nothing is reloaded."""
+    (tests pass their own, with SAGUARO_HOLD_DIR).  Nothing is reloaded."""
 
     def __init__(self, spec: dict, *, interval: float = INTERVAL_DEFAULT, request=None, clock=time.time,
                  log=None, cards="all", env=None):

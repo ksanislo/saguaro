@@ -35,7 +35,7 @@ class StartRefusal(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp(prefix="card-hold-serve-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
-        self.hold = self.d / "cards.hold"
+        self.hold = self.d / "cards.hold.d"
         self.marker = self.d / "engine-ran"
         eng = self.d / "fake-engine.py"                 # the "engine": proof it ran, nothing else
         eng.write_text(f"#!{sys.executable}\nopen({str(self.marker)!r}, 'w').write('ran')\n")
@@ -46,7 +46,7 @@ class StartRefusal(unittest.TestCase):
                                         "log": str(self.log), "tokenizer": str(self.d / "no-tokenizer")}))
 
     def start(self, token=None):
-        env = dict(os.environ, **{CH.FILE_ENV: str(self.hold)})
+        env = dict(os.environ, **{CH.DIR_ENV: str(self.hold)})
         env.pop(CH.TOKEN_ENV, None)
         if token:
             env[CH.TOKEN_ENV] = token
@@ -54,7 +54,7 @@ class StartRefusal(unittest.TestCase):
                               cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120)
 
     def test_a_held_start_ends_at_once_before_the_engine(self):
-        CH.take("Q6 A/B", who="manager", cards="0,1", for_s=600, env={CH.FILE_ENV: str(self.hold)})
+        CH.take("Q6 A/B", who="manager", cards="0,1", for_s=600, env={CH.DIR_ENV: str(self.hold)})
         t0 = time.monotonic()
         r = self.start()
         self.assertEqual(r.returncode, CH.EXIT_HELD, r.stdout + r.stderr)
@@ -66,7 +66,7 @@ class StartRefusal(unittest.TestCase):
         self.assertNotIn("loading", r.stdout)           # nor did the load begin
 
     def test_the_holders_own_start_and_a_start_on_other_cards_go_past_it(self):
-        h = CH.take("test", who="manager", cards="1", for_s=600, env={CH.FILE_ENV: str(self.hold)})
+        h = CH.take("test", who="manager", cards="1", for_s=600, env={CH.DIR_ENV: str(self.hold)})
         for token, gpu in ((h["token"], 1), (None, 2)):
             cfg = json.loads(self.cfg.read_text())
             cfg["gpu"] = gpu
@@ -78,7 +78,8 @@ class StartRefusal(unittest.TestCase):
             self.assertIn("tokenizer is missing", r.stderr)
 
     def test_an_expired_hold_is_ignored_and_said(self):
-        self.hold.write_text(json.dumps({"who": "old test", "reason": "x", "cards": "all",
+        self.hold.mkdir()
+        (self.hold / "t.json").write_text(json.dumps({"who": "old test", "reason": "x", "cards": "all",
                                          "until": "2020-01-01T00:00:00+00:00", "token": "t"}))
         r = self.start()
         self.assertNotEqual(r.returncode, CH.EXIT_HELD)
@@ -89,7 +90,7 @@ class ReloadAndAsker(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp(prefix="card-hold-svc-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.d, ignore_errors=True))
-        env = mock.patch.dict(os.environ, {CH.FILE_ENV: str(self.d / "cards.hold")})
+        env = mock.patch.dict(os.environ, {CH.DIR_ENV: str(self.d / "cards.hold.d")})
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop(CH.TOKEN_ENV, None)

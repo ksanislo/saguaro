@@ -47,7 +47,7 @@ def venv_python() -> str:
 def run_suite() -> int:
     os.chdir(ROOT)                                    # (the suite runs from the checkout, as CI and the release check do)
     # the card hold (PLAN card-hold): the suite's starts read a file of its own, never the box's live hold
-    os.environ.setdefault("SAGUARO_HOLD_FILE", str(Path(tempfile.mkdtemp(prefix="saguaro-tests-hold-")) / "cards.hold"))
+    os.environ.setdefault("SAGUARO_HOLD_DIR", str(Path(tempfile.mkdtemp(prefix="saguaro-tests-hold-")) / "cards.hold.d"))
     os.environ.pop("SAGUARO_HOLD_TOKEN", None)
     suite = unittest.TestLoader().discover(str(ROOT / SUITE_DIR), pattern=PATTERN, top_level_dir=str(ROOT / SUITE_DIR))
     started = time.monotonic()

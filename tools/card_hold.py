@@ -1,7 +1,8 @@
 """tools/card_hold.py - a real card hold (PLAN card-hold, Ken 12-21): while a test has the GPUs, the production start
 path refuses to start, instead of loading into the test's cards.
 
-The hold is one small JSON file (HOLD_NAME in the platform's runtime folder, hold_paths()):
+A hold is one small JSON file, <token>.json in the platform's hold folder (HOLD_DIR_NAME, hold_dirs()) - one file
+per hold, so two tests on disjoint cards (mangonel's 2+2) hold side by side and each ends only its own:
 
     {"who": "release-gate", "reason": "the 1.4.0-rc1 gate", "cards": "all" | [0, 1],
      "set_at": "2026-12-21T18:30:00-08:00", "until": "2026-12-21T20:45:00-08:00",
@@ -38,8 +39,9 @@ import tempfile
 import threading
 from pathlib import Path
 
-HOLD_NAME = "cards.hold"
-FILE_ENV = "SAGUARO_HOLD_FILE"     # one path instead of the platform's folders (tests; an unusual box)
+HOLD_DIR_NAME = "cards.hold.d"
+DIR_ENV = "SAGUARO_HOLD_DIR"       # one folder instead of the platform's (tests; an unusual box)
+TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 TOKEN_ENV = "SAGUARO_HOLD_TOKEN"   # the holder's own processes: their starts pass the hold
 EXIT_HELD = 75                     # EX_TEMPFAIL: "try again later" - a supervisor reports it as a failed start
 MARGIN_S = 15 * 60                 # the tools' default expiry: their own timeout + this
@@ -51,20 +53,28 @@ class HeldError(RuntimeError):
 
 
 # ------------------------------------------------------------------------------------------- where the file is
-def hold_paths(env=None) -> list[Path]:
-    """Every place a hold can be, in the order a writer tries them.  SAGUARO_HOLD_FILE: that one only.  Linux:
-    /run/saguaro/cards.hold (tmpfs, gone at reboot; the folder needs root once - docs/RUNBOOK.md's tmpfiles line),
-    then /tmp/saguaro/cards.hold where /run/saguaro cannot be made.  macOS: /tmp/saguaro (the shared /private/tmp,
-    not the per-user $TMPDIR).  Windows: %ProgramData%\\Saguaro\\cards.hold (every account's)."""
+def hold_dirs(env=None) -> list[Path]:
+    """Every folder a hold can be in, in the order a writer tries them.  SAGUARO_HOLD_DIR: that one only.  Linux:
+    /run/saguaro/cards.hold.d (tmpfs, gone at reboot; /run/saguaro needs root once - the setup's tmpfiles.d line),
+    then /tmp/saguaro/cards.hold.d where /run/saguaro cannot be made.  macOS: /tmp/saguaro/cards.hold.d (the shared
+    /private/tmp, not the per-user $TMPDIR).  Windows: %ProgramData%\\Saguaro\\cards.hold.d (every account's)."""
     env = os.environ if env is None else env
-    if env.get("SAGUARO_HOLD_FILE"):                              # (FILE_ENV)
-        return [Path(env.get("SAGUARO_HOLD_FILE"))]
+    if env.get("SAGUARO_HOLD_DIR"):                               # (DIR_ENV)
+        return [Path(env.get("SAGUARO_HOLD_DIR"))]
     if os.name == "nt":
         base = Path(env.get("ProgramData") or env.get("ALLUSERSPROFILE") or r"C:\ProgramData")
-        return [base / "Saguaro" / HOLD_NAME]
+        return [base / "Saguaro" / HOLD_DIR_NAME]
     if sys.platform == "darwin":
-        return [Path("/tmp/saguaro") / HOLD_NAME]
-    return [Path("/run/saguaro") / HOLD_NAME, Path("/tmp/saguaro") / HOLD_NAME]
+        return [Path("/tmp/saguaro") / HOLD_DIR_NAME]
+    return [Path("/run/saguaro") / HOLD_DIR_NAME, Path("/tmp/saguaro") / HOLD_DIR_NAME]
+
+
+def hold_files(d: Path) -> list[Path]:
+    """The hold files in one folder (<token>.json; a writer's temporary files are not ones)."""
+    try:
+        return sorted(p for p in Path(d).iterdir() if p.suffix == ".json" and not p.name.startswith("."))
+    except OSError:
+        return []
 
 
 # ------------------------------------------------------------------------------------------- time words
@@ -231,14 +241,16 @@ def read_one(path: Path, now: dt.datetime | None = None) -> tuple[dict | None, s
 
 
 def live_holds(env=None, now=None) -> tuple[list[dict], list[str]]:
-    """Every live hold in hold_paths(), and the notes on the files that are not live ones."""
+    """Every live hold in hold_dirs() - all of them together: each test's own file - and the notes on the files
+    that are not live ones."""
     holds, notes = [], []
-    for p in hold_paths(env):
-        h, note = read_one(p, now)
-        if h is not None:
-            holds.append(h)
-        if note:
-            notes.append(note)
+    for d in hold_dirs(env):
+        for p in hold_files(d):
+            h, note = read_one(p, now)
+            if h is not None:
+                holds.append(h)
+            if note:
+                notes.append(note)
     return holds, notes
 
 
@@ -269,7 +281,7 @@ def check_start(cards, env=None, now=None) -> tuple[str | None, list[str]]:
 # ------------------------------------------------------------------------------------------- writing
 def _write(path: Path, hold: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".cards.hold.", dir=str(path.parent))
+    fd, tmp = tempfile.mkstemp(prefix=".tmp.", suffix=".part", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(hold, f, indent=1)
@@ -294,7 +306,7 @@ def take(reason: str, *, who: str | None = None, cards="all", until: dt.datetime
          now: dt.datetime | None = None) -> dict:
     """Write a hold and return it (its "token" is what the holder's own starts carry in SAGUARO_HOLD_TOKEN).
     A live hold by another token on overlapping cards -> HeldError with its words; the same token -> the hold
-    is renewed (a nested tool of the same run).  No folder of hold_paths() writable -> OSError with the fix."""
+    is renewed (a nested tool of the same run).  No folder of hold_dirs() writable -> OSError with the fix."""
     now = now or _now()
     if until is None:
         until = now + dt.timedelta(seconds=DEFAULT_FOR_S if for_s is None else max(1.0, float(for_s)))
@@ -302,6 +314,8 @@ def take(reason: str, *, who: str | None = None, cards="all", until: dt.datetime
         raise ValueError(f"the hold would end at {clock_words(until)}, which is not in the future")
     cards = parse_cards(cards)
     token = token or secrets.token_hex(8)
+    if not TOKEN_RE.fullmatch(token):
+        raise ValueError(f"the hold token {token!r}: letters, digits, - and _ only (it names the hold's file)")
     for h in live_holds(env, now)[0]:
         if h.get("token") != token and covers(h, None if cards == "all" else cards):
             raise HeldError(refusal_words(h))
@@ -309,24 +323,25 @@ def take(reason: str, *, who: str | None = None, cards="all", until: dt.datetime
             "cards": cards, "set_at": _iso(now), "until": _iso(until), "token": token,
             "pid": int(pid) if pid else None, "host": socket.gethostname()}
     errs = []
-    for p in hold_paths(env):
+    for d in hold_dirs(env):
+        p = Path(d) / f"{token}.json"
         try:
             _write(p, hold)
         except OSError as e:
-            errs.append(f"{p.parent}: {e.strerror or e}")
+            errs.append(f"{d}: {e.strerror or e}")
             continue
         hold["_path"] = str(p)
         return hold
     raise OSError("no folder for the card hold can be written (" + "; ".join(errs) + ") - fix: "
-                  "sudo install -d -m 1777 /run/saguaro (docs/RUNBOOK.md: the tmpfiles.d line keeps it), "
-                  f"or set {FILE_ENV} to a file every Saguaro start on this machine can read")
+                  "sudo install -d -m 1777 /run/saguaro (the setup's tmpfiles.d line keeps it), "
+                  f"or set {DIR_ENV} to a folder every Saguaro start on this machine can read")
 
 
 def release(token: str | None = None, env=None) -> list[dict]:
     """Remove the hold(s): with a token only the one carrying it (a tool never ends someone else's hold), without
     one every hold file (the CLI's --release-cards: a person's explicit act).  -> the holds removed."""
     gone = []
-    for p in hold_paths(env):
+    for p in [f for d in hold_dirs(env) for f in hold_files(d)]:
         try:
             text = p.read_text(encoding="utf-8")
         except OSError:
@@ -351,8 +366,8 @@ def status_lines(env=None, now=None) -> list[str]:
     """--hold-status: each live hold in words (with its token, for a hand-run test inside it), and the notes."""
     holds, notes = live_holds(env, now)
     if not holds:
-        lines = ["no card hold: production starts normally (looked at " +
-                 ", ".join(str(p) for p in hold_paths(env)) + ")"]
+        lines = ["no card hold: production starts normally (looked in " +
+                 ", ".join(str(p) for p in hold_dirs(env)) + ")"]
     else:
         lines = []
         for h in holds:

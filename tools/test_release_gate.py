@@ -625,14 +625,14 @@ class ProdClear(unittest.TestCase):
         (d / "beta" / "tools" / "card_hold.py").symlink_to(Path(RG.__file__).resolve().parent / "card_hold.py")
         a = knobs()
         a.beta = str(d / "beta")
-        hold = d / "cards.hold"
+        hold = d / "cards.hold.d"
         script = ("set -u\n" + RG._card_hold_block("mangonel", a, "served-smoke")
                   + 'echo "token=$SAGUARO_HOLD_TOKEN"\n'
-                  + 'echo "<<"; cat "$SAGUARO_HOLD_FILE"; echo; echo ">>"\n'
+                  + 'echo "<<"; cat "$SAGUARO_HOLD_DIR"/*.json; echo; echo ">>"\n'
                   + "gate_restore() {\n" + RG._card_hold_release() + "}\n"
                   + "gate_restore\n"
-                  + 'test -e "$SAGUARO_HOLD_FILE" && echo STILL || echo GONE\n')
-        env = dict(os.environ, SAGUARO_HOLD_FILE=str(hold))
+                  + 'ls "$SAGUARO_HOLD_DIR"/*.json >/dev/null 2>&1 && echo STILL || echo GONE\n')
+        env = dict(os.environ, SAGUARO_HOLD_DIR=str(hold))
         env.pop("SAGUARO_HOLD_TOKEN", None)
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -644,7 +644,7 @@ class ProdClear(unittest.TestCase):
         # someone else holds the cards: the step fails at the block, before production is touched
         sys.path.insert(0, str(Path(RG.__file__).resolve().parent))
         import card_hold as CH
-        CH.take("another test", who="someone", pid=os.getpid(), env={"SAGUARO_HOLD_FILE": str(hold)})
+        CH.take("another test", who="someone", pid=os.getpid(), env={"SAGUARO_HOLD_DIR": str(hold)})
         r = subprocess.run(["bash", "-c", "set -u\n" + RG._card_hold_block("mangonel", a) + "echo PAST\n"],
                            capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(r.returncode, 1)

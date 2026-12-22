@@ -885,8 +885,8 @@ class HoldWiring(unittest.TestCase):
         from test_hold_unloaded import KEY
         self.keyfile = WORK / "key"
         self.keyfile.write_text(KEY + "\n")         # the fake front's own key
-        self.hold_file = WORK / "cards.hold"        # (the card hold: this test's file, never the box's)
-        env = mock.patch.dict(os.environ, {HOLD.CH.FILE_ENV: str(self.hold_file)})
+        self.hold_file = WORK / "cards.hold.d"        # (the card hold: this test's file, never the box's)
+        env = mock.patch.dict(os.environ, {HOLD.CH.DIR_ENV: str(self.hold_file)})
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop(HOLD.CH.TOKEN_ENV, None)
@@ -928,7 +928,7 @@ class HoldWiring(unittest.TestCase):
 
         def reload_during():
             # mid-measurement: a production start refuses (the card hold), the measurement's own passes
-            held.append(HOLD.CH.check_start(None, env={HOLD.CH.FILE_ENV: str(self.hold_file)})[0])
+            held.append(HOLD.CH.check_start(None, env={HOLD.CH.DIR_ENV: str(self.hold_file)})[0])
             held.append(HOLD.CH.check_start(None)[0])
             swap.reload()                           # a production that does not read the hold came back
 
@@ -951,7 +951,7 @@ class HoldWiring(unittest.TestCase):
         self.assertFalse(swap.loaded)               # the end unloaded it; nothing reloaded it
         self.assertIn("cards held for testing by gate --hold-unloaded", held[0])
         self.assertIsNone(held[1])
-        self.assertFalse(self.hold_file.exists())   # released at the end
+        self.assertFalse(HOLD.CH.hold_files(self.hold_file))   # released at the end
 
     def test_a_quiet_g3_run_is_not_disturbed(self):
         from test_hold_unloaded import FakeSwap
@@ -996,7 +996,7 @@ class HoldWiring(unittest.TestCase):
         self.assertTrue(any("hold-unloaded" in ln for ln in lines))
         self.assertEqual(calls, [])
         self.assertEqual(swap.requests, [])            # no pre-unload: the hold runs only for real
-        self.assertFalse(self.hold_file.exists())      # and no card hold
+        self.assertFalse(HOLD.CH.hold_files(self.hold_file))      # and no card hold
         self.assertFalse((WORK / "out-dry").exists())
 
 
