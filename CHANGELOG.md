@@ -12,6 +12,7 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
 ### Saguaro 1.4.0
+<!-- TODO(rc cut): the release date goes in the heading above, "### Saguaro 1.4.0 (YYYY-MM-DD)" -->
 
 1.4 is the rework: a memory runtime that grows conversations instead of refusing them, one settings schema
 (`config/settings.toml`), and over-allocation reported as a warning instead of a refusal. The prerelease section

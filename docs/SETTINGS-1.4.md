@@ -10,7 +10,7 @@ Read it beside three other pages:
 - [SETTINGS.md](SETTINGS.md) - the complete generated reference: every setting and every `SAGUARO_*` switch,
   with its type, default, range and the old flag or key it replaces.
 - [SETTINGS-TOML.md](SETTINGS-TOML.md) - the short user page for `config/settings.toml` (where the file lives,
-  the 20 settings people change most, the over-allocation WARNING).
+  the settings people change most, the over-allocation WARNING).
 - [TUNING.md](TUNING.md) - the path through the tuning switches on your machine, in the order to try them.
 
 Back to the [README](../README.md).
@@ -40,7 +40,7 @@ the settings key that replaces it** (see section d). A new setting goes to the s
 (rule CFG-2): every entry in `settings.toml` says `env = false`, and no setting there comes from a `SAGUARO_*`
 environment variable.
 
-`force_config` is config-file only - never env, never the command line.
+`force_config` is withdrawn (D-041, [UPGRADING-1.4.md](UPGRADING-1.4.md)): a config naming it loads, the key ignored.
 
 ### Checking a config before a start
 

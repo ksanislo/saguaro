@@ -1,7 +1,7 @@
 # settings.toml: the user page
 
 `config/settings.toml` is the list of every setting Saguaro takes. This page tells you where the file lives, how your
-values are read, the 20 settings people change most, how to find any other one, and what the over-allocation WARNING
+values are read, the settings people change most, how to find any other one, and what the over-allocation WARNING
 means. The full table of every setting is generated from the schema and lives at the end of [SETTINGS.md](SETTINGS.md).
 
 ## Where the file lives
@@ -32,9 +32,9 @@ It prints every problem with the key's path and exits 0 when the config is clean
 - No setting in `settings.toml` comes from a `SAGUARO_*` environment variable. Every entry says `env = false`. The
   `SAGUARO_*` names are the engine's own older layer, documented in [SETTINGS.md](SETTINGS.md). A new setting goes to the
   schema, never to env.
-- `force_config` is config file only: never env, never the command line.
+- `force_config` is withdrawn (D-041): a config still naming it loads, the key is ignored with one warning.
 
-## The 20 settings people change most
+## The settings people change most
 
 - `max_context`: the context length in tokens. A request that fits is answered. Default 32768; the setup picks a per
   family value when you leave it out.
@@ -64,7 +64,6 @@ It prints every problem with the key's path and exits 0 when the config is clean
 - `turn_log`: `true` records every turn as one JSON line beside the engine log; a string is that path.
 - `aliases`: other names this model answers to.
 - `loop_guard`: the loop guard, on unless `false`.
-- `force_config`: `true` accepts a config the planner rejects. The load runs shared, labelled FORCED. Config file only.
 
 ## How to find any other setting
 
@@ -88,10 +87,8 @@ missing pieces until then.
   A config that fails stops the load with the numbers: need vs have per device and host, the largest term. It also
   gives a suggested valid config: a lower context, fewer guaranteed conversations, or both. The planner is not in the
   current build yet; the stop is owed when it lands.
-- `force_config: true` is the contract's way past. It is config file only. The load runs shared and is labelled FORCED
-  in the load line and in `/metrics`, with the guaranteed vs configured context and the shortfall. Within `max_context`
-  nothing is refused: a shortfall uses the pause and wait path and may stall. No runtime code acts on the key yet; the
-  release gate already refuses a `force_config` config.
+- There is no way past the check: `force_config` is withdrawn (D-041, [UPGRADING-1.4.md](UPGRADING-1.4.md)).
+  Over-allocation is reported, never forced; a config still naming the key loads with one warning and the key ignored.
 - While running, memory pressure never refuses a request. The model gives memory back in a fixed order, and a request
   waits with heartbeats. The one size refusal is ContextTooLong, when a prompt plus one token is past `max_context`,
   and that one exists today. The never-refuse rule (ERR-8) is the contract: the current engine still answers a VRAM or
