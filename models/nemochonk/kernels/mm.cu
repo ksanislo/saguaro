@@ -30,8 +30,10 @@ void check(const char* what) {
     }
 }
 
+// the null stream orders every launch already; a host sync after each call is a debugging aid (NEMOCHONK_SYNC=1)
 void sync(const char* what, void* stream) {
-    if (stream == nullptr) {
+    static const bool dbg = std::getenv("NEMOCHONK_SYNC") != nullptr;
+    if (stream == nullptr && dbg) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
             std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
@@ -147,14 +149,14 @@ __global__ void __launch_bounds__(kQO) mm_q8_tiled_kernel(const uint8_t* W, cons
                                                           int64_t rb) {
     __shared__ uint32_t wsh[kQO * kQRSW];
     __shared__ int32_t csh[kQR][kQS * 8];
-    __shared__ double dsh[kQR][kQS];   // the rows' scales as doubles (converted once a slab)
+    __shared__ float dsh[kQR][kQS];   // f32 sums (the G2 KL gate is this path's bar; FP64 is 1/32 rate on a T4)
     const int tid = threadIdx.x;
     const int64_t o0 = (int64_t) blockIdx.x * kQO, r0 = (int64_t) blockIdx.y * kQR, o = o0 + tid;
     const int nr = rows - r0 < kQR ? (int) (rows - r0) : kQR;
     const int nb = (int) (in_dim / 32);
-    double acc[kQR];
+    float acc[kQR];
 #pragma unroll
-    for (int r = 0; r < kQR; ++r) acc[r] = 0.0;
+    for (int r = 0; r < kQR; ++r) acc[r] = 0.0f;
     const uint8_t* wsb = reinterpret_cast<const uint8_t*>(wsh);
     const bool wal = (rb & 3) == 0 && ((uintptr_t) W & 3) == 0;
     for (int b0 = 0; b0 < nb; b0 += kQS) {
@@ -185,13 +187,13 @@ __global__ void __launch_bounds__(kQO) mm_q8_tiled_kernel(const uint8_t* W, cons
         }
         for (int e = tid; e < nr * sb; e += kQO) {
             const int rr = e / sb, bb = e % sb;
-            dsh[rr][bb] = (double) dh[(r0 + rr) * nb + b0 + bb];
+            dsh[rr][bb] = dh[(r0 + rr) * nb + b0 + bb];
         }
         __syncthreads();
         if (o < out_dim) {
             for (int bb = 0; bb < sb; ++bb) {
                 const uint8_t* bp = wsb + tid * kQRSW * 4 + bb * 34;
-                const double dw = (double) nc_f16_to_f32((uint16_t) (bp[0] | ((uint16_t) bp[1] << 8)));
+                const float dw = nc_f16_to_f32((uint16_t) (bp[0] | ((uint16_t) bp[1] << 8)));
                 int wv[8];
 #pragma unroll
                 for (int w = 0; w < 8; ++w)
@@ -203,7 +205,7 @@ __global__ void __launch_bounds__(kQO) mm_q8_tiled_kernel(const uint8_t* W, cons
                         int dot = 0;
 #pragma unroll
                         for (int w = 0; w < 8; ++w) dot = mm_dp4a(wv[w], csh[r][bb * 8 + w], dot);
-                        acc[r] += (double) dot * (dw * dsh[r][bb]);
+                        acc[r] += (float) dot * (dw * dsh[r][bb]);
                     }
                 }
             }
@@ -212,7 +214,49 @@ __global__ void __launch_bounds__(kQO) mm_q8_tiled_kernel(const uint8_t* W, cons
     if (o >= out_dim) return;
 #pragma unroll
     for (int r = 0; r < kQR; ++r)
-        if (r < nr) y[(r0 + r) * out_dim + o] = (float) acc[r];
+        if (r < nr) y[(r0 + r) * out_dim + o] = acc[r];
+}
+
+// the decode GEMV (QFN's MMVQ shape): a warp an output row, 4 lanes a 32-block, dp4a on the activations' Q8_0
+// codes, f32 sums (the G2 KL gate, not bit-exactness, is this path's bar)
+constexpr int kGvRows = 8, kGvWarps = 4;
+template <int R>
+__global__ void __launch_bounds__(32 * kGvWarps) mm_q8_gemv_kernel(const uint8_t* W, const int8_t* codes,
+                                                                   const float* dh, float* y, int rows, int out_dim,
+                                                                   int in_dim, int64_t rb) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int o = (int) blockIdx.x * kGvWarps + warp;
+    if (o >= out_dim) return;
+    const uint8_t* row = W + (int64_t) o * rb;
+    const int nb = in_dim / 32, sub = lane & 3;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int b = lane >> 2; b < nb; b += 8) {
+        const uint16_t* hp = reinterpret_cast<const uint16_t*>(row + (int64_t) b * 34);
+        const float ws = nc_f16_to_f32(hp[0]);
+        const uint16_t* qp = hp + 1 + 4 * sub;
+        const int w0 = (int) ((uint32_t) qp[0] | ((uint32_t) qp[1] << 16));
+        const int w1 = (int) ((uint32_t) qp[2] | ((uint32_t) qp[3] << 16));
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r >= rows) break;
+            const int2 c = *reinterpret_cast<const int2*>(codes + (int64_t) r * in_dim + (int64_t) b * 32 + 8 * sub);
+            const int dot = mm_dp4a(w1, c.y, mm_dp4a(w0, c.x, 0));
+            acc[r] += (float) dot * (ws * dh[(int64_t) r * nb + b]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        acc[r] = v;
+    }
+    if (lane != 0) return;
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+        if (r < rows) y[(int64_t) r * out_dim + o] = acc[r];
 }
 
 struct Q8Scratch {
@@ -330,6 +374,21 @@ void mm(const void* W, MmWeight w, const float* x, float* y, size_t rows, size_t
             const size_t nblocks = rows * in_dim / 32;
             cudaStream_t cs = (cudaStream_t) stream;
             mm_q8_codes_kernel<<<(unsigned) ((nblocks + 7) / 8), 256, 0, cs>>>(x, q->c, q->d, nblocks);
+            if (rows <= (size_t) kGvRows && (rb & 1) == 0 && ((uintptr_t) W & 1) == 0) {
+                const unsigned g = (unsigned) ((out_dim + kGvWarps - 1) / kGvWarps);
+                const uint8_t* Wb = (const uint8_t*) W;
+                if (rows == 1)
+                    mm_q8_gemv_kernel<1><<<g, 32 * kGvWarps, 0, cs>>>(Wb, q->c, q->d, y, 1, (int) out_dim, (int) in_dim, rb);
+                else if (rows <= 4)
+                    mm_q8_gemv_kernel<4><<<g, 32 * kGvWarps, 0, cs>>>(Wb, q->c, q->d, y, (int) rows, (int) out_dim,
+                                                                    (int) in_dim, rb);
+                else
+                    mm_q8_gemv_kernel<kGvRows><<<g, 32 * kGvWarps, 0, cs>>>(Wb, q->c, q->d, y, (int) rows,
+                                                                          (int) out_dim, (int) in_dim, rb);
+                check("mm");
+                sync("mm", stream);
+                return;
+            }
             mm_q8_tiled_kernel<<<dim3((unsigned) ((out_dim + kQO - 1) / kQO), (unsigned) ((rows + kQR - 1) / kQR)),
                                  kQO, 0, cs>>>((const uint8_t*) W, q->c, q->d, y, (int64_t) rows, (int64_t) out_dim,
                                                (int64_t) in_dim, rb);

@@ -883,6 +883,33 @@ QuantScratch* quant_scratch(size_t n) {
     return &q;
 }
 
+// a second grow-only scratch (the decode GEMVs keep the latent's codes and the picks' codes apart)
+constexpr size_t kGvItems = 64;
+QuantScratch* quant_scratch2(size_t n) {
+    static thread_local QuantScratch qs[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    QuantScratch& q = qs[dev];
+    if (q.n < n) {
+        if (q.codes) cudaFree(q.codes);
+        if (q.d) cudaFree(q.d);
+        q.codes = nullptr, q.d = nullptr, q.n = 0;
+        if (cudaMalloc(reinterpret_cast<void**>(&q.codes), n) != cudaSuccess ||
+            cudaMalloc(reinterpret_cast<void**>(&q.d), n / 32 * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            if (q.codes) cudaFree(q.codes);
+            q.codes = nullptr;
+            q.d = nullptr;
+            return nullptr;
+        }
+        q.n = n;
+    }
+    return &q;
+}
+
 // x (rows, in) quantised into the scratch; null when the scratch is refused (the caller keeps its old kernel)
 QuantScratch* quant_rows(const float* x, size_t rows, size_t in, cudaStream_t s) {
     QuantScratch* q = quant_scratch(rows * in);
@@ -892,33 +919,187 @@ QuantScratch* quant_rows(const float* x, size_t rows, size_t in, cudaStream_t s)
     return q;
 }
 
+// ---- the decode GEMVs (QFN's MMVQ shape, engines/qfn's mmvq / ggml mmvq.cu): a warp an output row, 4 lanes a
+// 32-block (8 values each), dp4a on the Q8_0 activation codes, f32 sums reduced by shuffles.  Item mode
+// (experts): blockIdx.y is the pick i = t k + j, its expert read from the device ids (no host round trip),
+// its rows from the residency's table (null: the lane's pick, skipped - its slot came from moe_put_slots).
+constexpr int kGvRows = 8;   // the most token rows the dense GEMV takes (a decode step's rows x width)
+constexpr int kGvWarps = 4;
+
+// llama.cpp's get_int_from_table_16 (ggml-cuda/vecdotq.cuh): 8 nibbles -> their table bytes, low nibbles in .x
+__device__ __forceinline__ int2 fp4_lut(uint32_t q4) {
+    constexpr uint32_t t0 = 0x03020100u, t1 = 0x0C080604u, t2 = 0xFDFEFF00u, t3 = 0xF4F8FAFCu;   // kvalues_fp4
+    uint32_t tmp[2];
+    const uint32_t sel = 0x32103210u | ((q4 & 0x88888888u) >> 1);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t sh = 16 * i;
+        const uint32_t lo = __byte_perm(t0, t1, q4 >> sh), hi = __byte_perm(t2, t3, q4 >> sh);
+        tmp[i] = __byte_perm(lo, hi, sel >> sh);
+    }
+    return make_int2((int) __byte_perm(tmp[0], tmp[1], 0x6420), (int) __byte_perm(tmp[0], tmp[1], 0x7531));
+}
+
+struct GemvArgs {
+    const uint8_t* w;
+    const uint8_t* const* tab;
+    size_t w_row, w_e;
+    int in, out;
+    const int8_t* codes;
+    const float* scales;
+    int mode;            // 0 dense (rows 0..T-1), 1 expert up (act row t), 2 expert down (act row i)
+    int T, k;
+    const int32_t* ids;  // modes 1 / 2: (T, k) picks
+    float* y;
+    const float* add;    // EPI 2
+    float clamp;
+};
+
+template <uint32_t WT, int EPI, int R>
+__global__ void __launch_bounds__(32 * kGvWarps) gemv_kernel(const GemvArgs a) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int o = (int) blockIdx.x * kGvWarps + warp;
+    if (o >= a.out) return;
+    const uint8_t* wb = a.w;
+    int r0 = 0, dst0 = 0;
+    if (a.mode != 0) {
+        const int i = (int) blockIdx.y, e = a.ids[i];
+        wb = a.tab ? a.tab[e] : a.w + (size_t) e * a.w_e;
+        if (!wb) return;
+        r0 = a.mode == 1 ? i / a.k : i;
+        dst0 = i;
+    }
+    const uint8_t* row = wb + (size_t) o * a.w_row;
+    const int nb = a.in / 32, sub = lane & 3;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    for (int b = lane >> 2; b < nb; b += 8) {
+        int w0, w1, ao0, ao1;
+        float ws;
+        if (WT == kTypeMXFP4) {
+            const uint8_t* bp = row + (size_t) b * 17;
+            ws = e8m0_half_d(bp[0]);
+            const uint32_t q4 = (uint32_t) bp[1 + 4 * sub] | ((uint32_t) bp[2 + 4 * sub] << 8) |
+                                ((uint32_t) bp[3 + 4 * sub] << 16) | ((uint32_t) bp[4 + 4 * sub] << 24);
+            const int2 v = fp4_lut(q4);
+            w0 = v.x, w1 = v.y;
+            ao0 = 4 * sub, ao1 = 16 + 4 * sub;
+        } else {
+            const uint8_t* bp = row + (size_t) b * 34;
+            const uint16_t* hp = reinterpret_cast<const uint16_t*>(bp);   // the blocks are 2-byte aligned
+            ws = f16_d(hp[0]);
+            const uint16_t* qp = hp + 1 + 4 * sub;
+            w0 = (int) ((uint32_t) qp[0] | ((uint32_t) qp[1] << 16));
+            w1 = (int) ((uint32_t) qp[2] | ((uint32_t) qp[3] << 16));
+            ao0 = 8 * sub, ao1 = 8 * sub + 4;
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (a.mode == 0 && r >= a.T) break;
+            const int ar = r0 + r;
+            const int8_t* cp = a.codes + (size_t) ar * a.in + (size_t) b * 32;
+            const int c0 = *reinterpret_cast<const int*>(cp + ao0), c1 = *reinterpret_cast<const int*>(cp + ao1);
+            const int dot = nc_dp4a(w1, c1, nc_dp4a(w0, c0, 0));
+            acc[r] += (float) dot * (ws * a.scales[(size_t) ar * nb + b]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        acc[r] = v;
+    }
+    if (lane != 0) return;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (a.mode == 0 && r >= a.T) break;
+        const int dst = dst0 + r;
+        float v = acc[r];
+        if (EPI == 1) v = relu2_d(v, a.clamp);
+        if (EPI == 2) v = a.add[(size_t) dst * a.out + o] + v;
+        a.y[(size_t) dst * a.out + o] = v;
+    }
+}
+
+template <uint32_t WT, int R>
+void launch_gemv_r(int epi, const GemvArgs& a, dim3 g, cudaStream_t s) {
+    if (epi == 0) gemv_kernel<WT, 0, R><<<g, 32 * kGvWarps, 0, s>>>(a);
+    else if (epi == 1) gemv_kernel<WT, 1, R><<<g, 32 * kGvWarps, 0, s>>>(a);
+    else gemv_kernel<WT, 2, R><<<g, 32 * kGvWarps, 0, s>>>(a);
+}
+template <uint32_t WT>
+void launch_gemv(int epi, const GemvArgs& a, unsigned items, cudaStream_t s) {
+    const dim3 g((unsigned) ((a.out + kGvWarps - 1) / kGvWarps), items);
+    if (a.mode != 0 || a.T <= 1) launch_gemv_r<WT, 1>(epi, a, g, s);
+    else if (a.T <= 2) launch_gemv_r<WT, 2>(epi, a, g, s);
+    else if (a.T <= 4) launch_gemv_r<WT, 4>(epi, a, g, s);
+    else launch_gemv_r<WT, kGvRows>(epi, a, g, s);
+}
+
+// the F32 rows (the router's gate) for a decode step: a warp a row, float4 loads, f32 sums
+template <int R>
+__global__ void __launch_bounds__(32 * kGvWarps) gemv_f32_kernel(const DenseArgs a, int T) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int o = (int) blockIdx.x * kGvWarps + warp;
+    if (o >= a.out) return;
+    const float* wr = reinterpret_cast<const float*>(a.w + (size_t) o * a.w_row);
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    const int n4 = a.in / 4;
+    for (int c = lane; c < n4; c += 32) {
+        const float4 w = reinterpret_cast<const float4*>(wr)[c];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r >= T) break;
+            const float4 x = reinterpret_cast<const float4*>(a.x + (size_t) r * a.in)[c];
+            acc[r] += w.x * x.x + w.y * x.y + w.z * x.z + w.w * x.w;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        acc[r] = v;
+    }
+    if (lane != 0) return;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r >= T) break;
+        a.y[(size_t) r * a.out + o] = acc[r];   // the router's gate is EPI 0
+    }
+}
+
 // the F32 dense rows (the router's gate) tiled: 128 outputs x 16 tokens a block, 32-wide k slabs of W and x in
 // shared, each thread one output's double sums in ascending k - dense_kernel<F32>'s order, the same bits
 template <int EPI, int TR>
 __global__ void __launch_bounds__(kTO) tile_f32_kernel(const DenseArgs a, int T) {
-    __shared__ double ws[kTO][33];   // staged as doubles: the inner loop is one double FMA a product
-    __shared__ double xs[TR][32];
+    __shared__ float ws[kTO][33];   // f32 (the G2 KL gate is the bar; FP64 is 1/32 rate on a T4)
+    __shared__ float xs[TR][32];
     const int tid = threadIdx.x;
     const int o0 = (int) blockIdx.x * kTO, t0 = (int) blockIdx.y * TR, o = o0 + tid;
-    double acc[TR];
+    float acc[TR];
 #pragma unroll
-    for (int r = 0; r < TR; ++r) acc[r] = 0.0;
+    for (int r = 0; r < TR; ++r) acc[r] = 0.0f;
     for (int k0 = 0; k0 < a.in; k0 += 32) {
         const int kn = a.in - k0 < 32 ? a.in - k0 : 32;
         __syncthreads();
         for (int e = tid; e < kTO * 32; e += kTO) {
             const int oo = e / 32, kk = e % 32;
             ws[oo][kk] = (o0 + oo < a.out && kk < kn)
-                             ? (double) reinterpret_cast<const float*>(a.w + (size_t) (o0 + oo) * a.w_row)[k0 + kk]
-                             : 0.0;
+                             ? reinterpret_cast<const float*>(a.w + (size_t) (o0 + oo) * a.w_row)[k0 + kk]
+                             : 0.0f;
         }
         for (int e = tid; e < TR * 32; e += kTO) {
             const int rr = e / 32, kk = e % 32;
-            xs[rr][kk] = (t0 + rr < T && kk < kn) ? (double) a.x[(size_t) (t0 + rr) * a.in + k0 + kk] : 0.0;
+            xs[rr][kk] = (t0 + rr < T && kk < kn) ? a.x[(size_t) (t0 + rr) * a.in + k0 + kk] : 0.0f;
         }
         __syncthreads();
         for (int kk = 0; kk < kn; ++kk) {
-            const double w = ws[tid][kk];
+            const float w = ws[tid][kk];
 #pragma unroll
             for (int r = 0; r < TR; ++r) acc[r] += w * xs[r][kk];
         }
@@ -942,6 +1123,22 @@ void launch_tile(int epi, const TileArgs& a, dim3 grid, cudaStream_t s) {
 }
 
 void launch_dense(uint32_t wt, int epi, const DenseArgs& a, size_t T, cudaStream_t s) {
+    if (wt == kTypeF32 && epi == 0 && T <= (size_t) kGvRows && a.in % 4 == 0 && a.w_row % 16 == 0 &&
+        ((uintptr_t) a.w & 15) == 0 && ((uintptr_t) a.x & 15) == 0) {
+        const dim3 g((unsigned) ((a.out + kGvWarps - 1) / kGvWarps));
+        if (T <= 1) gemv_f32_kernel<1><<<g, 32 * kGvWarps, 0, s>>>(a, (int) T);
+        else if (T <= 4) gemv_f32_kernel<4><<<g, 32 * kGvWarps, 0, s>>>(a, (int) T);
+        else gemv_f32_kernel<kGvRows><<<g, 32 * kGvWarps, 0, s>>>(a, (int) T);
+        return;
+    }
+    if (wt == kTypeQ8_0 && a.in % 32 == 0 && T <= (size_t) kGvRows && a.w_row % 2 == 0 && ((uintptr_t) a.w & 1) == 0) {
+        if (QuantScratch* q = quant_rows(a.x, T, (size_t) a.in, s)) {
+            const GemvArgs ga{a.w, nullptr, a.w_row, 0, a.in, a.out, q->codes, q->d, 0, (int) T, 0, nullptr,
+                              a.y, a.add, a.clamp};
+            launch_gemv<kTypeQ8_0>(epi, ga, 1u, s);
+            return;
+        }
+    }
     if (wt == kTypeF32) {
         const unsigned gx = (unsigned) ((a.out + kTO - 1) / kTO);
         if (T >= 16) {
@@ -1063,6 +1260,27 @@ void moe_gpu_experts(const Buffers& B, const Layer& L, size_t T, cudaStream_t s,
     // 5. the grouped experts: the tiled form for the MXFP4 / Q8_0 experts (the latent quantised once a token,
     // the up's activations once a pick), expert_kernel for the rest
     auto tiled = [](uint32_t t) { return t == kTypeMXFP4 || t == kTypeQ8_0; };
+    if (tiled(L.t_up) && tiled(L.t_down) && T * k <= kGvItems) {   // a decode step: the picks straight from ids
+        QuantScratch* ql = quant_rows(B.latent, T, lat, s);
+        QuantScratch* qa = ql ? quant_scratch2(T * k * fexp) : nullptr;
+        if (qa) {
+            const GemvArgs gu{B.up, up_tab, row_bytes(L.t_up, lat), (size_t) fexp * row_bytes(L.t_up, lat), (int) lat,
+                              (int) fexp, ql->codes, ql->d, 1, (int) T, (int) k, B.ids, B.a, nullptr, L.p.clamp};
+            if (L.t_up == kTypeMXFP4) launch_gemv<kTypeMXFP4>(1, gu, (unsigned) (T * k), s);
+            else launch_gemv<kTypeQ8_0>(1, gu, (unsigned) (T * k), s);
+            const size_t nblocks = T * k * fexp / 32;
+            quant_rows_kernel<<<(unsigned) ((nblocks + 7) / 8), 256, 0, s>>>(B.a, qa->codes, qa->d, nblocks);
+            const GemvArgs gd{B.down, down_tab, row_bytes(L.t_down, fexp), (size_t) lat * row_bytes(L.t_down, fexp),
+                              (int) fexp, (int) lat, qa->codes, qa->d, 2, (int) T, (int) k, B.ids, B.slots, nullptr,
+                              0.0f};
+            if (L.t_down == kTypeMXFP4) launch_gemv<kTypeMXFP4>(0, gd, (unsigned) (T * k), s);
+            else launch_gemv<kTypeQ8_0>(0, gd, (unsigned) (T * k), s);
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess)
+                throw std::runtime_error(std::string("nemochonk moe launch: ") + cudaGetErrorString(err));
+            return;
+        }
+    }
     if (tiled(L.t_up) && tiled(L.t_down)) {
         QuantScratch* ql = quant_rows(B.latent, T, lat, s);
         if (ql) {
