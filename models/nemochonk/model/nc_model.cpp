@@ -1273,7 +1273,8 @@ sm::Status NcModel::prefill(const sm::SeqView& row, std::span<const int32_t> chu
 }
 
 sm::Status NcModel::prefill_logits(const sm::SeqView& row, std::span<const int32_t> chunk,
-                                   std::vector<float>& logits, std::vector<float>* mtp_logits) {
+                                   std::vector<float>& logits, std::vector<float>* mtp_logits,
+                                   const std::vector<int64_t>* keep) {
     if (!bound_) return sm::Status::fail("nemochonk: prefill before bind");
     logits.clear();
     if (mtp_logits) mtp_logits->clear();
@@ -1294,12 +1295,27 @@ sm::Status NcModel::prefill_logits(const sm::SeqView& row, std::span<const int32
             const int lt = (int) stages_[(size_t) cur_].plan.cap[S_LOG] / (int) (V * 4);
             float* lg = f(S_LOG, (size_t) lt * V);
             const float* h = f(S_H, 0);
-            const size_t at = logits.size();
-            logits.resize(at + (size_t) n * V);
-            for (int i0 = 0; i0 < n; i0 += lt) {   // tiles of the planned logits rows
-                const int nn = std::min(lt, n - i0);
-                ops::matmul(w_->head, h + (size_t) i0 * geo_.E, lg, nn);
-                dev::d2h(logits.data() + at + (size_t) i0 * V, lg, (size_t) nn * V * 4);
+            if (!keep) {
+                const size_t at = logits.size();
+                logits.resize(at + (size_t) n * V);
+                for (int i0 = 0; i0 < n; i0 += lt) {   // tiles of the planned logits rows
+                    const int nn = std::min(lt, n - i0);
+                    ops::matmul(w_->head, h + (size_t) i0 * geo_.E, lg, nn);
+                    dev::d2h(logits.data() + at + (size_t) i0 * V, lg, (size_t) nn * V * 4);
+                }
+            } else {   // the kept rows of this pass: runs of consecutive positions, tiled like the full dump
+                const int64_t p0 = sv.pos;
+                auto it = std::lower_bound(keep->begin(), keep->end(), p0);
+                while (it != keep->end() && *it < p0 + n) {
+                    const int i0 = (int) (*it - p0);
+                    int nn = 1;
+                    while (nn < lt && it + nn != keep->end() && *(it + nn) == *it + nn && i0 + nn < n) ++nn;
+                    const size_t at = logits.size();
+                    logits.resize(at + (size_t) nn * V);
+                    ops::matmul(w_->head, h + (size_t) i0 * geo_.E, lg, nn);
+                    dev::d2h(logits.data() + at, lg, (size_t) nn * V * 4);
+                    it += nn;
+                }
             }
             if (!ml.empty()) {
                 // the entries this pass made: n, or n - 1 at the conversation's first position

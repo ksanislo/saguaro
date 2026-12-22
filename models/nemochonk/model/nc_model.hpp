@@ -111,8 +111,9 @@ public:
     // ---- the family's own entries
     // a read with every position's logits (n x vocab, host) - G2's entry: the KL run reads every prompt
     // position - and, with mtp_logits, the MTP head's logits of the entries the read made (host)
+    // keep (ascending absolute positions): only those rows' logits, in that order - the head runs on them alone
     sm::Status prefill_logits(const sm::SeqView& row, std::span<const int32_t> chunk, std::vector<float>& logits,
-                              std::vector<float>* mtp_logits = nullptr);
+                              std::vector<float>* mtp_logits = nullptr, const std::vector<int64_t>* keep = nullptr);
     // the drafter's chain for one row, greedy (the ModelDrafter's propose() runs this per request); logits,
     // when given, gets depth x vocab (host)
     sm::Status draft(const sm::SeqView& row, int32_t anchor, int depth, std::vector<int32_t>& tokens,

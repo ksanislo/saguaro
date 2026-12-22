@@ -7,6 +7,9 @@
 //
 //   --tokens    whitespace-separated token ids (the prompt)
 //   --logits    every prompt position's f32 logits, row-major (positions x vocab) - G2's KL input
+//   --dump-positions <file>  only the listed positions' rows (whitespace-separated, in the listed order) into the
+//               --logits / --dump-logits file, after an int32 vocab, int32 rows header (nc_g2.py's / p100_kl's bin);
+//               only those rows are held in memory and the head runs on them alone
 //   --decode    N greedy tokens after the prompt; --draft D drafts D tokens a step with the MTP head and verifies
 //               them in one decode step (greedy acceptance), printing the acceptance
 //   --f32-ref   the f32 reference store (tests only; never a serving format)
@@ -24,6 +27,7 @@
 //   --park                 park the conversation after the read and restore it into a fresh arena
 #include "nemochonk/model/nc_model.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <sstream>
@@ -50,7 +54,7 @@ static std::vector<int> ints(const std::string& s) {
 }
 
 int main(int argc, char** argv) {
-    std::string pack, tokens_path, logits_path, layout = "single", save_profile;
+    std::string pack, tokens_path, logits_path, layout = "single", save_profile, positions_path;
     int64_t cells = 0, kv_window = 0, max_context = 0, key_step = 4096;
     int decode_n = 0, draft = 0, refill = 0;
     bool park = false;
@@ -68,7 +72,8 @@ int main(int argc, char** argv) {
         };
         if (a == "--pack") pack = next();
         else if (a == "--tokens") tokens_path = next();
-        else if (a == "--logits") logits_path = next();
+        else if (a == "--logits" || a == "--dump-logits") logits_path = next();
+        else if (a == "--dump-positions") positions_path = next();
         else if (a == "--cells") cells = std::stoll(next());
         else if (a == "--chunk") opt.max_chunk = std::stoi(next());
         else if (a == "--decode") decode_n = std::stoi(next());
@@ -190,6 +195,28 @@ int main(int argc, char** argv) {
                                         : (int64_t) prompt.size();
     std::ofstream lout;
     if (!logits_path.empty()) lout.open(logits_path, std::ios::binary);
+    std::vector<int64_t> listed, keep;   // --dump-positions: the listed order; the kept rows ascending (+ the last)
+    std::vector<float> kept;             // the kept rows' logits, in keep's order
+    if (!positions_path.empty()) {
+        if (logits_path.empty()) {
+            std::fprintf(stderr, "--dump-positions needs --logits / --dump-logits <out>\n");
+            return 2;
+        }
+        std::ifstream in(positions_path);
+        long long v;
+        while (in >> v) {
+            if (v < 0 || v >= (long long) prompt.size()) {
+                std::fprintf(stderr, "--dump-positions: position %lld outside the %zu-token prompt\n", v,
+                             prompt.size());
+                return 2;
+            }
+            listed.push_back((int64_t) v);
+        }
+        keep = listed;
+        keep.push_back((int64_t) prompt.size() - 1);
+        std::sort(keep.begin(), keep.end());
+        keep.erase(std::unique(keep.begin(), keep.end()), keep.end());
+    }
     dev::Buf lb((size_t) V * 4);
     for (int64_t p0 = 0; p0 < (int64_t) prompt.size() && st.ok; p0 += piece) {
         const int64_t n = std::min<int64_t>(piece, (int64_t) prompt.size() - p0);
@@ -197,7 +224,13 @@ int main(int argc, char** argv) {
         sv.kv = arena->kv();
         sv.pos = p0;
         const std::span<const int32_t> ch(prompt.data() + p0, (size_t) n);
-        if (!logits_path.empty()) {
+        if (!keep.empty()) {
+            std::vector<float> lg;
+            st = m.prefill_logits(sv, ch, lg, nullptr, &keep);
+            if (st.ok) kept.insert(kept.end(), lg.begin(), lg.end());
+            if (st.ok && p0 + n == (int64_t) prompt.size())
+                std::memcpy(last.data(), kept.data() + kept.size() - (size_t) V, (size_t) V * 4);
+        } else if (!logits_path.empty()) {
             std::vector<float> lg;
             st = m.prefill_logits(sv, ch, lg);
             if (st.ok) {
@@ -214,6 +247,20 @@ int main(int argc, char** argv) {
             st = m.prefill(sv, ch, ctx);
             dev::d2h(last.data(), lb.get(), (size_t) V * 4);
         }
+    }
+    if (st.ok && !keep.empty()) {   // the listed rows in the listed order
+        if (kept.size() != keep.size() * (size_t) V) {
+            std::fprintf(stderr, "--dump-positions: %zu rows made, %zu kept\n", kept.size() / (size_t) V, keep.size());
+            return 1;
+        }
+        const int32_t hdr[2] = {(int32_t) V, (int32_t) listed.size()};
+        lout.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+        for (int64_t q : listed) {
+            const size_t r = (size_t) (std::lower_bound(keep.begin(), keep.end(), q) - keep.begin());
+            lout.write(reinterpret_cast<const char*>(kept.data() + r * (size_t) V), (std::streamsize) V * 4);
+        }
+        lout.close();
+        std::printf("dumped %zu listed positions' logits (%zu rows kept)\n", listed.size(), keep.size());
     }
     if (st.ok && park) {
         const double tp = now();
