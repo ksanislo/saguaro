@@ -2251,6 +2251,7 @@ tools/ik2/bench.py	SAGUARO_CLOCK_CMD
 tools/ik2/serve_check.py	SAGUARO_IK2_VISION_TREE
 tools/ik2/t4_check.py	SAGUARO_IK2_MODEL
 tools/maya_bench.py	SAGUARO_BENCH_ANYWAY
+tools/maya_bench.py	SAGUARO_BENCH_DIR
 tools/maya_bench.py	SAGUARO_BENCH_LOCK_OK
 tools/maya_bench.py	SAGUARO_GPU_LOCKS
 tools/maya_bench.py	SAGUARO_HOT_FLAG
