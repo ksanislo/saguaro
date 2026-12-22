@@ -323,16 +323,38 @@ class TestFit(unittest.TestCase):
                              if h == "mangonel" else [])
 
     def test_the_engine_is_named_and_is_the_planner(self):
-        self.assertEqual(GL.ENGINE, {"target": "saguaro-glimmer", "exe": "saguaro-glimmer", "planner": True})
+        self.assertEqual(GL.ENGINE, {"target": "saguaro-model", "exe": "saguaro-model", "planner": True})
         self.assertEqual(GL.FAMILY, "glimmer")
         self.assertEqual(GL.NAME, "Muse-Glimmer-1.5-30B")
+
+
+class TestHostConfig(unittest.TestCase):
+    def test_the_model_host_serves_it(self):
+        from serve import model_host
+        c = GL.host_config("/opt/llm/models/Muse-Glimmer-1.5-30B", "/opt/llm/saguaro/build/saguaro-model", [0, 1, 2, 3])
+        self.assertTrue(model_host.is_model_host(c))
+        self.assertEqual((c["family"], c["tokenizer"], c["model_name"]), ("glimmer", "gguf", "Muse-Glimmer-1.5-30B"))
+        self.assertTrue(c["pack"].endswith("/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"))
+        self.assertTrue(c["mtp_pack"].endswith("/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"))
+        self.assertEqual((c["devices"], c["max_context"], c["parallel"]), ([0, 1, 2, 3], 1048576, 2))
+        args = model_host.host_args(c)
+        self.assertEqual(args[:2], ["/opt/llm/saguaro/build/saguaro-model", "--serve"])
+        for flag, val in (("--family", "glimmer"), ("--mtp", c["mtp_pack"]), ("--devices", "0,1,2,3"),
+                          ("--max-context", "1048576"), ("--parallel", "2")):
+            self.assertEqual(args[args.index(flag) + 1], val, flag)
+        self.assertNotIn("--kv-window", args)                 # (the host's own window)
+        self.assertNotIn("devices", GL.host_config("/m", "/x/saguaro-model"))   # (absent: every visible card)
+        solo = GL.host_config("/m", "/x/saguaro-model", files={"model": "a.gguf"})
+        self.assertNotIn("mtp_pack", solo)
+        import maya_quants as Q
+        self.assertEqual(Q.family_of(c), "glimmer")
 
 
 class TestAbout(unittest.TestCase):
     def test_the_model_row_names_the_model_its_engine_and_its_place(self):
         a = GL.about()
         self.assertIn("Muse-Glimmer-1.5-30B", a)
-        self.assertIn("saguaro-glimmer", a)
+        self.assertIn("saguaro-model", a)
         self.assertIn("extra model", a)                       # (Q17)
         self.assertIn("Apache-2.0", a)
         self.assertIn("USAGE_POLICY.md", a)

@@ -2,10 +2,10 @@
 
 The family in the stock setup, written so it only needs the family's registered name (the brief's base note):
 the catalog (tools/glimmer/models.json) names the published files, the per-host offer, the fit figures and the
-download notice; this module reads them and gates them.  The engine is GL1.1's (saguaro-glimmer, the Model on
-the 1.4 runtime - not in this tree yet); the fit is the engine's `--plan --json` (the family's planner, as
-Qwen4's and QFN's are - ENGINE below), the figures here are the plan's pre-engine ones (ref/PLAN-glimmer.md
-§§3/6).  Until the family is registered (families/, the model question) nothing offers it - and by Q2 it is
+download notice; this module reads them and gates them.  The engine is the model host (saguaro-model: GL1.1's
+Model on the 1.4 runtime, the family registered in it as NemoChonk is) - host_config() below is the config it
+serves; the fit is the host's `--plan` (the family's placement, ENGINE below), the figures here are the plan's
+pre-engine ones (ref/PLAN-glimmer.md §§3/6).  Until the family is registered (families/, the model question) nothing offers it - and by Q2 it is
 served only once GL1 ships.
 
 The gate (Q5): every file offered for download is a published one, pinned by Hugging Face revision and sha256
@@ -31,9 +31,10 @@ CATALOG = Path(__file__).resolve().parent / "models.json"
 
 FAMILY = "glimmer"                                   # the family's registered name (the setup side needs nothing else)
 NAME = "Muse-Glimmer-1.5-30B"                        # the model's own name (meta-models/Muse-Glimmer-1.5-30B)
-ENGINE = {"target": "saguaro-glimmer", "exe": "saguaro-glimmer", "planner": True}
-# (the fit is the engine's --plan --json once GL1 ships - p3-plan-at-load, as saguaro-qfn's families are; the
-#  figures below and the catalog's hosts are the plan's pre-engine ones, ref/PLAN-glimmer.md §§3/6)
+ENGINE = {"target": "saguaro-model", "exe": "saguaro-model", "planner": True}
+# (the model host serves the family - "engine": "model-host" in its config, serve/model_host.py; the fit is the
+#  host's --plan over the family's placement; the figures below and the catalog's hosts are the plan's
+#  pre-engine ones, ref/PLAN-glimmer.md §§3/6)
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -211,11 +212,31 @@ def fit(host: str) -> dict:
             "said": h["said"], "planner": ENGINE["planner"]}
 
 
+def host_config(model_dir, exe, devices=None, *, parallel: int = 2, max_context: int = CONTEXT_MAX,
+                files: dict | None = None) -> dict:
+    """The config the model host serves Glimmer from (serve/model_host.py's keys, as a NemoChonk config's): the
+    trunk as the pack, the DFlash-2 drafter as its second file (the host's --mtp: the family's drafter is a
+    separate GGUF), the tokenizer and chat template read from the pack's own GGUF, the cards (absent: every
+    visible one, the family's placement over them), the context and the conversations at once.  The K/V window
+    is the host's own (absent: every cell in VRAM while that plan holds, else the window the cards fit).  `files`:
+    {role: file name} (default: the Q5 default pack's).  The mmproj is not served yet (the tower is GL1.5's)."""
+    names = files or {r: e["name"] for r, e in (catalog()["default"]["files"]).items()}
+    d = Path(model_dir)
+    cfg = {"engine": "model-host", "exe": str(exe), "family": FAMILY, "model_name": NAME,
+           "pack": str(d / names["model"]), "tokenizer": "gguf", "parallel": int(parallel),
+           "max_context": int(max_context), "installer": {"family": FAMILY}}
+    if names.get("drafter"):
+        cfg["mtp_pack"] = str(d / names["drafter"])
+    if devices is not None:
+        cfg["devices"] = [int(x) for x in (devices if isinstance(devices, (list, tuple)) else [devices])]
+    return cfg
+
+
 def about() -> str:
     """The setup's model row for Muse Glimmer (the family's line when GL1's engine ships and the family is
     registered; Q17: an extra model, never a host's, agent's or Hermes default)."""
-    return (f"Meta's {NAME} - a dense 27.8B text model with a 1.8B vision tower, up to a 1M context - on its own "
-            "engine, saguaro-glimmer: INT4 Q4_K (Meta's trained recipe) with its DFlash-2 drafter and the picture "
+    return (f"Meta's {NAME} - a dense 27.8B text model with a 1.8B vision tower, up to a 1M context - on "
+            "Saguaro's model host, saguaro-model: INT4 Q4_K (Meta's trained recipe) with its DFlash-2 drafter and the picture "
             "tower, about 19 GB of files; NVIDIA from Pascal 6.1 on (the Tesla P40 on its FP32 / DP4A kernels) and "
             "AMD, the Mac inside metal-unify; tool calls, its ATEM thinking (the default xhigh), pictures and video. "
             "An extra model: never a default (Q17). " + catalog()["license"] + " (LICENSE + USAGE_POLICY.md next to "

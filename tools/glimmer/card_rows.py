@@ -182,8 +182,8 @@ def _g2_rows(host: str):
                               f"activations against the saved llama.cpp CPU reference (the same "
                               f"{FILES['meta_q4_k']['file']}, FP16 K/V) at the {' / '.join(KL_PROMPTS)} "
                               f"prompts - every length judged, the worst is the row"),
-                    seam=("the engine's F32 logits dump for the arm (GL1.1's Model - owed: the "
-                          "saguaro-glimmer engine is not in this tree) read by "
+                    seam=("the engine's F32 logits dump for the arm (GL1.1's Model on saguaro-model - owed: "
+                          "the host has no logits dump yet) read by "
                           "tools/card_tests/p100_kl.py's compare (the --ref/--test/--floor dump "
                           "shape), judged by tools/gate/g2.py's pass_rule; the reference dump per "
                           "REFERENCE['seam']"),
