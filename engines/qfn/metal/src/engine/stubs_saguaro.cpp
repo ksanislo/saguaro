@@ -6,7 +6,7 @@
 //   * the router, QSA indexer and mapped-row copies gained Turbo / M-RoPE arguments; their Metal side was a stub before
 //     (stubs.cpp, the old signatures) and stays one;
 //   * SAGUARO_YARN_ELASTIC's re-rotation (yarn_step.hpp, rope.hpp's table builder): the Mac config must not set it;
-//   * M-RoPE scopes and per-slot rope tables: the window keeps its own rope table (setup_host.cpp's rope_table_set);
+//   * M-RoPE scopes: the window keeps its own rope table (setup_host.cpp's rope_table_set) and per-slot positions (window.cpp);
 //   * SAGUARO_MMQ_SWIGLU_Q8, SAGUARO_BF16_TC's range counters and the Turing Q8_0 report: CUDA / HIP only.
 
 #include <cstddef>
@@ -63,10 +63,6 @@ void rope_table_set(const float*, const float*, int, const RopeScaling&, int) {}
 void rope_table_force(bool) {}
 MropeScope::MropeScope(const int32_t*) {}
 MropeScope::~MropeScope() {}
-void slot_rope_enable(bool) {}
-bool slot_rope_enabled() { return false; }
-void slot_rope_set(int, std::shared_ptr<const SlotRope>) {}
-std::shared_ptr<const SlotRope> slot_rope_get(int) { return nullptr; }
 
 // ---- SAGUARO_YARN_ELASTIC's re-rotation: CUDA / HIP only
 void build_rope_table_range(int, const RopeScaling&, int, int, float*, float*) { missing("strata::kernels::build_rope_table_range"); }

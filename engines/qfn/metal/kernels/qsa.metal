@@ -5,7 +5,8 @@
 //   qsa_prep    per token t (cell pos0 + t): q heads rms_norm * q_norm, NEOX RoPE on 64 dims -> qcur;
 //               k rms_norm * k_norm, RoPE -> int8 KV append (fp16 scale per 64 = fp16(amax/127), rint, clamp);
 //               v -> int8 append; indexer q rms_norm * iq_norm, RoPE -> qidx.  The indexer KEYS (last
-//               threadgroup, all window tokens in order): raw tail [cell % 4]; on a block completion
+//               threadgroup, all window tokens in order): raw tail [cell % 4], or with `hold` (a window of more than
+//               one row) tail row 4 + t until the commit moves the kept rows (qsa_tail.hpp); on a block completion
 //               pooled[b] = rope(rms_norm(mean of the block's 4 raw keys) * ik_norm, pos of the block's first cell);
 //               cell 0 also sets dead = rms_norm(raw) * ik_norm (the tail block's key).
 //   qsa_score   per token, block b <= n_bid: sum over the 4 indexer heads of relu(qidx . key_b); key_b = pooled[b],
@@ -46,11 +47,13 @@ struct QsaArgs {
     uint n_tok;
     float eps;
     uint row0;        // qsa_merge: the first prepared row it writes (a batch window's slot group; 0 alone)
+    uint mrope0;      // qsa_prep: the cell of the M-RoPE table's first row
+    uint hold;        // qsa_prep: the rows' raw indexer keys go to tail rows 4 + t; the commit moves the kept ones
 };
 
 // cache layout per layer
 //   kq/vq [cell][kv head][256] int8, ks/vs [cell][kv head][4] half
-//   tail [4][128] f32 (slot = cell % 4), dead [128], pooled [max_cells / 4 + 1][128]
+//   tail [4][128] f32 (slot = cell % 4) and the window's held rows [8][128] behind it, dead [128], pooled [max_cells / 4 + 1][128]
 
 static inline float tg_sum256(float v, threadgroup float* part, ushort sg, ushort lane, ushort nsg) {
     v = simd_sum(v);
@@ -65,7 +68,7 @@ static inline float tg_sum256(float v, threadgroup float* part, ushort sg, ushor
 // one row (width w <= 256 = threads) : out = rope((rs * x) * g)  (RoPE on the first 64 dims, NEOX pairs i, i+32)
 static inline float norm_rope(float x, float xhi_unused, device const float* g, threadgroup float* row,
                               threadgroup float* part, ushort tid, ushort sg, ushort lane, int w, float eps,
-                              device const float2* cs, uint absp, bool rope, device const int* mtab) {
+                              device const float2* cs, uint absp, bool rope, device const int* mtab, uint mrope0) {
     const float ss = tg_sum256(tid < w ? x * x : 0.0f, part, sg, lane, 8);
     const float rs = rsqrt(ss / float(w) + eps);
     const float y = tid < w ? (rs * x) * g[tid] : 0.0f;
@@ -74,7 +77,7 @@ static inline float norm_rope(float x, float xhi_unused, device const float* g, 
     float o = y;
     if (rope && tid < QROT) {
         const int p = tid & 31;
-        const uint pp = qsa_mrope ? uint(mtab[absp * 3 + uint(p % 3)]) : absp;
+        const uint pp = qsa_mrope ? uint(mtab[(absp - mrope0) * 3 + uint(p % 3)]) : absp;
         const float2 c = cs[pp * 32 + p];
         const float a = row[p], b = row[p + 32];
         o = tid < 32 ? a * c.x - b * c.y : a * c.y + b * c.x;
@@ -108,17 +111,21 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         for (int t = 0; t < int(a.n_tok); ++t) {
             const uint cell = a.pos0 + uint(t);
             const float x = tid < ID ? ikraw[t * ID + tid] : 0.0f;
-            if (tid < ID) tail[(cell & 3) * ID + tid] = x;
+            if (tid < ID) tail[(a.hold != 0 ? 4 + uint(t) : (cell & 3)) * ID + tid] = x;
             threadgroup_barrier(mem_flags::mem_device);
             if (cell == 0) {
-                const float o = norm_rope(x, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, 0, false, mtab);
+                const float o = norm_rope(x, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, 0, false, mtab, a.mrope0);
                 if (tid < ID) dead[tid] = o;
             }
             if ((cell & 3) == 3) {
                 float m = 0.0f;
-                if (tid < ID) m = (((tail[tid] + tail[ID + tid]) + tail[2 * ID + tid]) + tail[3 * ID + tid]) * 0.25f;
+                // the block's cells: this window's from its own rows, the ones before it from the tail
+                float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (tid < ID)
+                    for (int i = 0; i < 4; ++i) v[i] = t >= 3 - i ? ikraw[(t - 3 + i) * ID + tid] : tail[i * ID + tid];
+                m = (((v[0] + v[1]) + v[2]) + v[3]) * 0.25f;
                 const uint b = cell >> 2;
-                const float o = norm_rope(m, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, a.pos_base + 4 * b, true, mtab);
+                const float o = norm_rope(m, 0.0f, ikn, row, part, tid, sg, lane, ID, a.eps, cs, a.pos_base + 4 * b, true, mtab, a.mrope0);
                 if (tid < ID) pooled[b * ID + tid] = o;
             }
             threadgroup_barrier(mem_flags::mem_device);
@@ -129,13 +136,13 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     const uint cell = a.pos0 + uint(t), absp = a.pos_base + cell;
     if (r < QH) {
         const float x = qfull[(t * QH + r) * 2 * QD + tid];
-        const float o = norm_rope(x, 0.0f, qn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mtab);
+        const float o = norm_rope(x, 0.0f, qn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mtab, a.mrope0);
         qcur[(t * QH + r) * QD + tid] = o;
     } else if (r < QH + 2 * QKV) {
         const bool isv = r >= QH + QKV;
         const int h = r - QH - (isv ? QKV : 0);
         float x = (isv ? vcur : kcur)[(t * QKV + h) * QD + tid];
-        if (!isv) x = norm_rope(x, 0.0f, kn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mtab);
+        if (!isv) x = norm_rope(x, 0.0f, kn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mtab, a.mrope0);
         // int8 with an fp16 scale per 64 values: groups = simdgroup pairs (64 threads)
         float m = simd_max(fabs(x));
         if (lane == 0) amax[sg] = m;
@@ -152,7 +159,7 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     } else {
         const int h = r - QH - 2 * QKV;
         const float x = tid < ID ? iqraw[(t * IH + h) * ID + tid] : 0.0f;
-        const float o = norm_rope(x, 0.0f, iqn, row, part, tid, sg, lane, ID, a.eps, cs, absp, true, mtab);
+        const float o = norm_rope(x, 0.0f, iqn, row, part, tid, sg, lane, ID, a.eps, cs, absp, true, mtab, a.mrope0);
         if (tid < ID) qidx[(t * IH + h) * ID + tid] = o;
     }
 }
