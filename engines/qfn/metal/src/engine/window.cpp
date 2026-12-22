@@ -2748,6 +2748,8 @@ bool Window::mtp_prefill(const strata::core::QsaState* kv, const int32_t* next_t
     Slot* was = s_;
     if (mi >= 0) s_ = slots_[(size_t) mi].get();
     kv_fit(std::min<int64_t>(max_cells_, cell0 + n + 1));
+    // the shared table, not the slot's own positions: this runs while the prompt is being read, and the host sets the
+    // slot's SlotRope only when that read ends - bix_of(s_) here would be the slot's previous conversation
     mrope_sync(cell0, n);
     // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
     if ((int64_t) mpemb_rows_ < n) {
