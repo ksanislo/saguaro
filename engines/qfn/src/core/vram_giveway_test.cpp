@@ -58,9 +58,9 @@ int main() {
               "with room left a deep theft still asks the step");
     }
     {   // a small band: the ask is the top-up, not the step (band_top - free under the step)
-        Limits small = l;
-        small.band_bytes = 128 * M;   // band top 640 MiB
-        check(vram_giveway::shrink_ask(500 * M, small, 8 * G) == 140 * M,
+        Limits narrow = l;
+        narrow.band_bytes = 128 * M;   // band top 640 MiB
+        check(vram_giveway::shrink_ask(500 * M, narrow, 8 * G) == 140 * M,
               "a 128 MiB band tops a 500 MiB card up to its 640 MiB top: 140 MiB, under the step");
     }
 

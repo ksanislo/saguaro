@@ -210,8 +210,8 @@ int main() {
     }
     {   // a delta that pushes the file past its limit rewrites it, copying what it did not capture from the old file
         const std::string path = track->path;
-        SessionLogOptions small;
-        small.garbage_min = 1;
+        SessionLogOptions opt;
+        opt.garbage_min = 1;
         SessionWriteOptions wo;
         wo.deepest_checkpoint_only = true;
         SessionLogStats st;
@@ -219,14 +219,14 @@ int main() {
         bool compacted = false;
         uint64_t base = 0;
         {   // (a whole save to know the commit)
-            check(session_log_save_turn(path, *live.capture(0), 0, id, st, e, wo, nullptr, small), "whole");
+            check(session_log_save_turn(path, *live.capture(0), 0, id, st, e, wo, nullptr, opt), "whole");
             base = st.commit;
         }
         for (int i = 0; i < 40 && !compacted; ++i) {
             const size_t n = live.s.live.ids.size();
             live.turn(n - 10, n + 50, uint8_t(20 + i));
             auto t = live.capture(n - 10, i % 2 == 1);   // (every other one as a verify claim)
-            check(session_log_save_turn(path, *t, base, id, st, e, wo, nullptr, small) && file_is(path, live.s), "a turn lands");
+            check(session_log_save_turn(path, *t, base, id, st, e, wo, nullptr, opt) && file_is(path, live.s), "a turn lands");
             check(st.verify_bad == 0, "a right claim stays silent, through a rewrite too");
             base = st.commit;
             compacted = st.compacted && t->delta();

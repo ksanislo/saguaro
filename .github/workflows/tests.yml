@@ -40,6 +40,10 @@ jobs:
       #  __nanosleep in saguaro-ik2 reaches a release - tools/check_pre75.py reads the sources instead)
       - name: The Pascal-tier engines guard every sm_70+ device intrinsic (CPU only)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_pre75.py'
+      # (#31: the Windows SDK's macros - far, small, pascal, ERROR ... - replace an identifier of that name in a Windows
+      #  build; no runner here compiles for Windows on every push, so tools/check_win_macros.py reads the sources)
+      - name: No Windows SDK macro word used as an identifier in the Windows-compiled sources (CPU only)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/check_win_macros.py'
       # (the tools discover below picks this up too; the own step so a docs gap names itself in the run log)
       - name: Every setting serve/ and saguaro.py reads is on docs/SETTINGS.md (CPU only)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/test_settings_doc.py'

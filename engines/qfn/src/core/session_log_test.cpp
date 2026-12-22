@@ -288,15 +288,15 @@ int main() {
         check(session_log_save(path("c"), other, id, st, err, wo, nullptr, lo) && reads_as(path("c"), other), "another conversation at the same path");
     }
     {   // the unnamed bytes are dropped by a whole rewrite once they pass the limit
-        SessionLogOptions small = lo;
-        small.garbage_min = 100000;
-        check(session_log_save(path("g"), conv(4000, 6), id, st, err, wo, nullptr, small), "written");
+        SessionLogOptions opt = lo;
+        opt.garbage_min = 100000;
+        check(session_log_save(path("g"), conv(4000, 6), id, st, err, wo, nullptr, opt), "written");
         const uint64_t whole = st.file_bytes;
         bool compacted = false;
         uint64_t biggest = 0;
         for (int turn = 0; turn < 60 && !compacted; ++turn) {
             const SavedConversation r = conv(4000, 6, 0, 3600 + 10 * (size_t) turn);   // rewinds: the tails replaced
-            check(session_log_save(path("g"), r, id, st, err, wo, nullptr, small) && reads_as(path("g"), r), "a rewind saved");
+            check(session_log_save(path("g"), r, id, st, err, wo, nullptr, opt) && reads_as(path("g"), r), "a rewind saved");
             compacted = st.compacted;
             if (!compacted) biggest = std::max(biggest, st.file_bytes);
         }

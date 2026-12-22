@@ -1301,12 +1301,12 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
     // The small tile decodes a weight chunk once per 128 token rows but hides the decode behind two blocks per
     // SM, which wins while the group's largest expert holds at most one chunk; past that the wide tile's half as
     // frequent weight decode pays for its single block.  Both tiles are exact: only the chunking differs.
-    const bool small = max_rows <= 2 * WG_BM && (dec == 2 || (dec == 0 && (ty == 18 || ty == 21 || ty == 22)));
-    const unsigned need = small ? (dec == 2 ? 32u : ty == 22 ? 128u : ty == 18 ? 64u : 16u)
+    const bool small_tile = max_rows <= 2 * WG_BM && (dec == 2 || (dec == 0 && (ty == 18 || ty == 21 || ty == 22)));
+    const unsigned need = small_tile ? (dec == 2 ? 32u : ty == 22 ? 128u : ty == 18 ? 64u : 16u)
                                 : dec == 0 ? 2u : dec == 1 ? 4u : 8u;
     if (!(caps & need)) return false;
     const size_t row_bytes = iq_row_bytes(ty, K);
-    const int mt = small || dec == 1 ? 2 : WG_MT;
+    const int mt = small_tile || dec == 1 ? 2 : WG_MT;
     const int chunks = (max_rows + mt * WG_BM - 1) / (mt * WG_BM);
     const dim3 grid((unsigned) (n_out / WG_BN), (unsigned) (n_experts * chunks));
     cudaStream_t s = (cudaStream_t) stream;
@@ -1314,13 +1314,13 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
     const __half* x = (const __half*) X;
     const int wsrc = indirect == nullptr ? 0 : (down ? 2 : 1);
     const GroupedWeightTable tbl = indirect != nullptr ? *indirect : GroupedWeightTable{};
-    if (dec == 0 && small && ty == 18)
+    if (dec == 0 && small_tile && ty == 18)
         gemm_iq_f16_grouped_kernel<128, 0, 18, 64, 2><<<grid, WG_THREADS, gemm_iq_f16_grouped_smem(128, 64), s>>>(
             ty, w, expert_bytes, row_bytes, K, x, ldx, bounds, ids, chunks, Y, ldy, wsrc, tbl);
-    else if (dec == 0 && small && ty == 21)
+    else if (dec == 0 && small_tile && ty == 21)
         gemm_iq_f16_grouped_kernel<128, 0, 21, 64, 2><<<grid, WG_THREADS, gemm_iq_f16_grouped_smem(128, 64), s>>>(
             ty, w, expert_bytes, row_bytes, K, x, ldx, bounds, ids, chunks, Y, ldy, wsrc, tbl);
-    else if (dec == 0 && small && ty == 22)
+    else if (dec == 0 && small_tile && ty == 22)
         gemm_iq_f16_grouped_kernel<128, 0, 22, 32, 2><<<grid, WG_THREADS, gemm_iq_f16_grouped_smem(128, 32), s>>>(
             ty, w, expert_bytes, row_bytes, K, x, ldx, bounds, ids, chunks, Y, ldy, wsrc, tbl);
     else if (dec == 0 && ty == 18)
@@ -1341,7 +1341,7 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
     else if (dec == 1)
         gemm_iq_f16_grouped_kernel<128, 1, 0, 64, 2><<<grid, WG_THREADS, gemm_iq_f16_grouped_smem(128, 64), s>>>(
             ty, w, expert_bytes, row_bytes, K, x, ldx, bounds, ids, chunks, Y, ldy, wsrc, tbl);
-    else if (small)
+    else if (small_tile)
         gemm_iq_f16_grouped_kernel<128, 2, 0, 64, 2><<<grid, WG_THREADS, gemm_iq_f16_grouped_smem(128, 64), s>>>(
             ty, w, expert_bytes, row_bytes, K, x, ldx, bounds, ids, chunks, Y, ldy, wsrc, tbl);
     else

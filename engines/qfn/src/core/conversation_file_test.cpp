@@ -835,9 +835,9 @@ int main() {
         opt.progress = [&](uint64_t d, uint64_t t) { seen.push_back({d, t}); };
         opt.phase = [&](const char* ph, uint64_t b) { phases.push_back(std::string(ph) + ":" + std::to_string(b)); };
         // a file below one block (the sample without its K/V layers) reports too: at the start and its one block
-        SavedConversation small = original;
-        small.kv.clear();
-        check(session_file_write(p.string(), small, id, written, error, opt), "progress: small write");
+        SavedConversation lean = original;
+        lean.kv.clear();
+        check(session_file_write(p.string(), lean, id, written, error, opt), "progress: small write");
         check(written > 0 && written < (16u << 20), "progress: the small file is below one block");
         check(seen.size() == 2 && seen[0] == std::make_pair(uint64_t(0), uint64_t(written)) &&
               seen[1] == std::make_pair(uint64_t(written), uint64_t(written)), "progress: start and the partial block");
@@ -845,7 +845,7 @@ int main() {
               phases[1] == "publish:" + std::to_string(written), "progress: flush and publish announced, in order");
         opt.durable = false;
         phases.clear();
-        check(session_file_write(p.string(), small, id, written, error, opt) && phases.size() == 1 &&
+        check(session_file_write(p.string(), lean, id, written, error, opt) && phases.size() == 1 &&
               phases[0].rfind("publish:", 0) == 0, "progress: no flush step announced without a flush");
         // a read reports every block, the first (the header's) included
         seen.clear();

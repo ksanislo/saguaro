@@ -396,7 +396,7 @@ attn_flash_rdna_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __
         __syncthreads();
         // does this warp's rows see any key of the tile, and is any distance within the bias's extent?
         const bool any = !(kt > qpos0 + wi + 15 || kt + kRfBN - 1 < qpos0 + wi - window + 1) && wi < Tq;
-        const bool near = qpos0 + wi - (kt + kRfBN - 1) < extent;
+        const bool in_extent = qpos0 + wi - (kt + kRfBN - 1) < extent;
         if (!any) continue;
         wmma_f8 s[kRfBN / 16];
 #pragma unroll
@@ -418,7 +418,7 @@ attn_flash_rdna_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __
             for (int j = 0; j < kRfBN / 16; ++j) {
                 const int kp = kt + 16 * j + ln, dist = qa - kp;
                 float v = s[j][i] * sc;
-                if (near && ia < Tq && dist >= 0 && dist < extent) v += brow[dist] * kLog2e;
+                if (in_extent && ia < Tq && dist >= 0 && dist < extent) v += brow[dist] * kLog2e;
                 v = (dist < 0 || kp < qa - window + 1 || ia >= Tq) ? -INFINITY : v;
                 s[j][i] = v;
                 mxi = fmaxf(mxi, v);
