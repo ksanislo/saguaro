@@ -121,10 +121,17 @@ inline sm::ModelSpec describe_loaded(const loader::Loaded& L, bool mtp_on = true
     return s;
 }
 
-// ARCH 3's describe(): the pack is the GGUF (a single shard; the loader names a split file's refusal).
+// ARCH 3's describe(): the pack is the GGUF (a single shard; the loader names a split file's refusal). The
+// two-file layout: a pack without the MTP block plus mtp_pack declares the MTP block too (the reader checks
+// the second file's tensors; the declaration counts them like the one file's).
 inline sm::ModelSpec describe(const sm::ModelConfig& cfg) {
     try {
-        const loader::Loaded L = loader::load(cfg.pack, "", "", "");
+        loader::Loaded L = loader::load(cfg.pack, "", "", "");
+        if (!L.geo.has_mtp && !cfg.mtp_pack.empty()) {
+            const loader::MtpLoaded M = loader::load_mtp(cfg.mtp_pack, L.geo);
+            L.geo = loader::with_mtp_block(L.geo);
+            for (const auto& kv : M.tensor_types) L.tensor_types[kv.first] = kv.second;
+        }
         sm::ModelSpec s = describe_loaded(L, cfg.drafter, cfg.drafter || cfg.lookup);
         if (!cfg.drafter) s.caps.drafts.clear();   // the drafter off: its parts left the layout above
         return s;

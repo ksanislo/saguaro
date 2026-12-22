@@ -2,10 +2,11 @@
 // entry (N1.1's owed G1 / G2 / 32K smoke; N1.8's harness grows from it).  Not an engine: no server, no runtime -
 // the parts live in nc_state.hpp's stand-in arena.
 //
-//   nemochonk_model_run --pack <gguf> --tokens <file> [--cells N] [--chunk N] [--logits <out.f32>]
+//   nemochonk_model_run --pack <gguf> --tokens <file> [--mtp <gguf>] [--cells N] [--chunk N] [--logits <out.f32>]
 //                       [--decode N] [--draft D] [--f32-ref]
 //
 //   --tokens    whitespace-separated token ids (the prompt)
+//   --mtp       the MTP block's own GGUF (the release's two-file layout), when the pack carries none
 //   --logits    every prompt position's f32 logits, row-major (positions x vocab) - G2's KL input
 //   --dump-positions <file>  only the listed positions' rows (whitespace-separated, in the listed order) into the
 //               --logits / --dump-logits file, after an int32 vocab, int32 rows header (nc_g2.py's / p100_kl's bin);
@@ -54,7 +55,7 @@ static std::vector<int> ints(const std::string& s) {
 }
 
 int main(int argc, char** argv) {
-    std::string pack, tokens_path, logits_path, layout = "single", save_profile, positions_path;
+    std::string pack, mtp_pack, tokens_path, logits_path, layout = "single", save_profile, positions_path;
     int64_t cells = 0, kv_window = 0, max_context = 0, key_step = 4096;
     int decode_n = 0, draft = 0, refill = 0;
     bool park = false;
@@ -71,6 +72,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--pack") pack = next();
+        else if (a == "--mtp") mtp_pack = next();
         else if (a == "--tokens") tokens_path = next();
         else if (a == "--logits" || a == "--dump-logits") logits_path = next();
         else if (a == "--dump-positions") positions_path = next();
@@ -104,8 +106,8 @@ int main(int argc, char** argv) {
         }
     }
     if (pack.empty() || tokens_path.empty()) {
-        std::fprintf(stderr, "usage: nemochonk_model_run --pack <gguf> --tokens <file> [--cells N] [--chunk N] "
-                             "[--logits <out.f32>] [--decode N] [--draft D] [--f32-ref]\n");
+        std::fprintf(stderr, "usage: nemochonk_model_run --pack <gguf> --tokens <file> [--mtp <gguf>] [--cells N] "
+                             "[--chunk N] [--logits <out.f32>] [--decode N] [--draft D] [--f32-ref]\n");
         return 2;
     }
     std::vector<int32_t> prompt;
@@ -121,6 +123,7 @@ int main(int argc, char** argv) {
     opt.max_width = 1 + std::max(draft, 3);
     sm::ModelConfig cfg;
     cfg.pack = pack;
+    cfg.mtp_pack = mtp_pack;
     cfg.drafter = true;
     // the placement: the facts from the flags and the cards' free VRAM (the rooms the cut prices against)
     namespace ex = saguaro::exec;
