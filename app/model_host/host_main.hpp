@@ -21,14 +21,22 @@
 
 #include "saguaro/mem/part_memory.hpp"
 
+#include <cstdint>
 #include <memory>
 
 namespace saguaro::app {
 
 using MemoryFactory = std::unique_ptr<mem::PartMemory> (*)();
 
+// The build's seat facts: `rocm` - DMA-pinned host memory is ROCm's (hipHostMalloc, at most TTM's pages_limit:
+// the planner's pinned total is checked against it, F11); `ttm_limit_bytes` - that limit, 0: the sysfs probe.
+struct HostSeat {
+    bool rocm = false;
+    uint64_t ttm_limit_bytes = 0;
+};
+
 // The program; `memory` builds the part memory the conversations live in (the device seat in a GPU build, the
 // host seat in a CPU build or a host-only family's test).
-int host_main(int argc, char** argv, MemoryFactory memory);
+int host_main(int argc, char** argv, MemoryFactory memory, const HostSeat& seat = {});
 
 }  // namespace saguaro::app

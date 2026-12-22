@@ -12,6 +12,7 @@
 #include "saguaro/exec/facts.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/mem/planner.hpp"
+#include "saguaro/mem/pressure.hpp"
 #include "saguaro/model/model.hpp"
 
 #include <algorithm>
@@ -20,6 +21,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 namespace saguaro::app {
 
@@ -160,9 +163,36 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
     return {};
 }
 
+// ROCm's TTM pages_limit in bytes (DMA-pinned host memory is at most it: /sys/module/ttm's parameter, else
+// amdgpu's; 0 = unknown, the term does not bind) - QFN's probe_ttm_pinned_limit, engines/qfn/src/program/generate.cpp.
+inline uint64_t probe_ttm_pinned_limit() {
+#if defined(__linux__)
+    for (const char* path : {"/sys/module/ttm/parameters/pages_limit", "/sys/module/amdgpu/parameters/pages_limit"}) {
+        std::FILE* f = std::fopen(path, "r");
+        if (!f) continue;
+        unsigned long long pages = 0;
+        const bool ok = std::fscanf(f, "%llu", &pages) == 1;
+        std::fclose(f);
+        if (!ok || pages == 0) continue;
+        const long page = sysconf(_SC_PAGE_SIZE);
+        return (uint64_t) pages * (uint64_t) (page > 0 ? page : 4096);
+    }
+#endif
+    return 0;
+}
+
+// The TTM term of the facts on a ROCm seat (F11): the limit, and the margin QFN's probe_host_facts keeps under it
+// for the desktop's own GTT (mem::ttm_margin_bytes, rocm-pressure-swap); the planner's capacity_pinned is then
+// min(host capacity, limit - margin) and a pinned total past it refuses (CTX-3a).
+inline void ttm_facts(mem::MachineFacts& f, uint64_t limit) {
+    f.ttm_pinned_limit_bytes = limit;
+    f.ttm_margin_bytes = limit ? mem::ttm_margin_bytes(limit) : 0;
+}
+
 // The machine's facts for the per-card check: each card's FREE bytes (what this process can still take - another
 // program's allocations included), the host's RAM.
-inline mem::MachineFacts card_facts(const std::vector<int>& devices, mem::PartMemory& memory, uint64_t ram_bytes) {
+inline mem::MachineFacts card_facts(const std::vector<int>& devices, mem::PartMemory& memory, uint64_t ram_bytes,
+                                    uint64_t ttm_limit = 0) {
     mem::MachineFacts f;
     for (int d : devices) {
         size_t fr = 0, tot = 0;
@@ -172,6 +202,7 @@ inline mem::MachineFacts card_facts(const std::vector<int>& devices, mem::PartMe
         f.devices.push_back(df);
     }
     f.ram_bytes = ram_bytes;
+    ttm_facts(f, ttm_limit);
     return f;
 }
 
@@ -355,13 +386,18 @@ inline std::string refusal(const mem::PlanResult& r, const std::vector<int>& dev
                " (weights + buffers + fixed state + slack " + gib(l.must) + ", per-cell state at the context " +
                gib(l.guarantee) + "), it has " + gib(l.have);
     }
+    if (r.pinned_need > r.host_pinned_capacity)   // (F11: on ROCm the pinned total is at most TTM's limit)
+        why += std::string(why.empty() ? "" : "; ") + "the conversations' host tier needs " + gib(r.pinned_need) +
+               " of pinned host memory, the pinned room is " + gib(r.host_pinned_capacity) +
+               (r.host_pinned_capacity < r.host_capacity ? " (ROCm's TTM pages_limit, less its margin)" : "") +
+               " - a smaller --max-context or --parallel, or a larger TTM pages_limit";
     if (why.empty()) why = "the plan is short on " + r.largest_term + " by " + gib(r.shortfall);
     if (r.suggestions.max_context > 0)
         why += "; at --parallel " + std::to_string(r.g) + " a --max-context up to " +
                std::to_string(r.suggestions.max_context) + " fits";
     if (r.suggestions.max_g > 0 && r.suggestions.max_g < r.g)
         why += "; at this context --parallel " + std::to_string(r.suggestions.max_g) + " fits";
-    if (r.suggestions.max_context == 0 && r.suggestions.max_g == 0)
+    if (r.suggestions.max_context == 0 && r.suggestions.max_g == 0 && r.pinned_need <= r.host_pinned_capacity)
         why += "; no context fits: the weights alone are past a card - more cards, or a smaller quant";
     return why;
 }

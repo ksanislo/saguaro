@@ -45,6 +45,7 @@ struct Args {
     std::vector<int> devices{0}, numa;
     std::vector<std::pair<int, int>> p2p;
     bool p2p_given = false;
+    uint64_t ttm_limit = 0;   // (not a flag: the seat's TTM limit, F11; 0 = none)
     int parallel = 2, chunk = 512, draft = 0, resident = 4, keep = 64;
     int64_t max_context = 0, cells = 0, kv_window = -1;   // -1: auto (resolve_window)
     int turn_token = -1;
@@ -236,7 +237,7 @@ mem::ModelDemand demand_of(const sm::ModelSpec& s, int rows, int width) {
     return d;
 }
 
-mem::MachineFacts facts_of(const std::vector<int>& devs, mem::PartMemory& memory) {
+mem::MachineFacts facts_of(const std::vector<int>& devs, mem::PartMemory& memory, uint64_t ttm_limit) {
     mem::MachineFacts f;
     for (int d : devs) {
         size_t fr = 0, tot = 0;
@@ -246,6 +247,7 @@ mem::MachineFacts facts_of(const std::vector<int>& devs, mem::PartMemory& memory
         f.devices.push_back(df);
     }
     f.ram_bytes = (uint64_t) sysconf(_SC_PHYS_PAGES) * (uint64_t) sysconf(_SC_PAGE_SIZE);
+    ttm_facts(f, ttm_limit);
     return f;
 }
 
@@ -287,7 +289,7 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
         if (!h.why.empty()) return h;
         h.per_card = true;
         const uint64_t ram = (uint64_t) sysconf(_SC_PHYS_PAGES) * (uint64_t) sysconf(_SC_PAGE_SIZE);
-        h.plan = mem::plan(card_facts(a.devices, memory, ram), d, pc);
+        h.plan = mem::plan(card_facts(a.devices, memory, ram, a.ttm_limit), d, pc);
         // book as used: the conversations start at the Store's first size (initial_cells) and grow; the cache at
         // load is sized past that, the floor checked at the full context
         const int64_t cells0 = a.cells > 0 ? a.cells : std::min<int64_t>(ctx, 4096);
@@ -299,7 +301,7 @@ HostPlan host_plan(const Args& a, const sm::ModelSpec& spec, int64_t ctx, mem::P
                 std::to_string(a.devices.size()) + ")";
         return h;
     }
-    h.plan = mem::plan(facts_of(a.devices, memory), demand_of(spec, a.parallel, 1 + a.draft), pc);
+    h.plan = mem::plan(facts_of(a.devices, memory, a.ttm_limit), demand_of(spec, a.parallel, 1 + a.draft), pc);
     return h;
 }
 
@@ -340,9 +342,10 @@ wire::Value vstr(const std::string& s) {
 
 }  // namespace
 
-int host_main(int argc, char** argv, MemoryFactory memory_factory) {
+int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSeat& seat) {
     Args a;
     if (!parse(argc, argv, a)) return usage();
+    if (seat.rocm) a.ttm_limit = seat.ttm_limit_bytes ? seat.ttm_limit_bytes : probe_ttm_pinned_limit();
     if (a.mode == "serve") maya::platform::protocol_init();   // fd 1 for the frames only, before any thread
     if (a.mode == "serve") block_stop_signals();   // (before any thread: the watcher alone takes them)
     std::string err;

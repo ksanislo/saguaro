@@ -746,6 +746,23 @@ class HostFakeCardsTest(unittest.TestCase):
         p.close()
         self.assertRegex(self.log.read_text(), r"[1-9]\d* parked, [1-9]\d* restored")
 
+    def test_rocm_pinned_host_tier_past_ttm_refuses(self):
+        # F11: on a ROCm seat the windowed conversations' host tier is DMA-pinned (hipHostMalloc), at most TTM's
+        # pages_limit: a plan past it refuses by name before any load; the same plan without the limit loads
+        cfg = dict(cards=2, kv_window=24, cells=8, max_context=262144)
+        os.environ["MODEL_HOST_TEST_FAKE_TTM_MIB"] = "1"
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                self.engine(**cfg)
+        finally:
+            del os.environ["MODEL_HOST_TEST_FAKE_TTM_MIB"]
+        msg = str(cm.exception)
+        self.assertIn("the cards do not hold the model", msg)
+        self.assertIn("pinned host memory", msg)
+        self.assertIn("TTM pages_limit", msg)
+        e = self.engine(**cfg)
+        self.assertEqual(len(run(e, self.P1, 4)), 4)
+
     def test_small_card_refuses(self):
         with self.assertRaises(RuntimeError) as cm:
             self.engine(cards=2, mib=40)
