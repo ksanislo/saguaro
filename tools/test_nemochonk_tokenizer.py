@@ -26,7 +26,8 @@ MARKS = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[T
 WORDS = ["Hello", "12", "123"]
 MERGES = ["H e", "He l", "Hel l", "Hell o", "1 2", "12 3"]
 CHAIN = ["He", "Hel", "Hell"]
-TEMPLATE = "{{- bos_token -}}{%- for m in messages -%}[INST]{{ m.content }}[/INST]{%- endfor -%}"
+TEMPLATE = ("{{- bos_token -}}{%- for m in messages -%}{%- if m.role == 'user' -%}[INST]{{ m.content }}[/INST]"
+            "{%- else -%}{{ m.content }}{{ eos_token }}{%- endif -%}{%- endfor -%}")
 
 
 def gguf(path) -> pathlib.Path:
@@ -80,6 +81,31 @@ class TekkenNum3(unittest.TestCase):
             self.assertEqual(model_host.gguf_tokenizer_dir(pack, var), tdir, "the second start reuses it")
             self.assertEqual((tdir / "vocab.json").stat().st_mtime_ns, stamp)
             self.assertEqual(len(list((var / "tokenizers").iterdir())), 1, "no temporary folder left")
+
+
+class ChatPath(unittest.TestCase):
+    def test_bos_and_eos_render(self):
+        # F3: the server renders a GGUF tokenizer's chat template with the pack's own bos_token / eos_token (the
+        # real NemoChonk template opens with {{- bos_token -}} and closes assistant turns with {{ eos_token }}); a
+        # rendered two-turn chat encodes to <s> first and </s> after the assistant's turn, as llama.cpp's does
+        from serve import model_host
+        from serve.frontend import ChatTemplate
+        with tempfile.TemporaryDirectory() as d:
+            pack = gguf(pathlib.Path(d) / "NemoChonk-tiny.gguf")
+            tdir = model_host.gguf_tokenizer_dir(pack, pathlib.Path(d) / "var")
+            tk = Tokenizer.from_dir(tdir)
+            chat = ChatTemplate(tdir / "chat_template.jinja")
+            msgs = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "123"},
+                    {"role": "user", "content": "Hello"}]
+            bare = chat.render(msgs, add_generation_prompt=True)
+            self.assertFalse(bare.startswith("<s>"))   # (unset: empty, as before the fix)
+            chat.set_special_tokens(tk)
+            text = chat.render(msgs, add_generation_prompt=True)
+            self.assertEqual(text, "<s>[INST]Hello[/INST]123</s>[INST]Hello[/INST]")
+            ids = tk.encode(text, parse_special=True)
+            self.assertEqual(ids[0], 1)
+            self.assertEqual(ids[ids.index(tk.ids["123"]) + 1], 2)
+            self.assertEqual(ids.count(1), 1)
 
 
 if __name__ == "__main__":

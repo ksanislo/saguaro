@@ -12917,7 +12917,10 @@ def main() -> int:
     # 137 -> 6 ms a render), so the server uses the copy shipped here (serve/glm5_chat_template.jinja) for a GLM-5
     # pack.  SAGUARO_PACK_TEMPLATE=1 keeps the pack's own.
     tpl = chat_template_path(tpath)
-    svc = Service(engine, tok, ChatTemplate(tpl),
+    chat = ChatTemplate(tpl)
+    if kind == "host":   # (the generic host: the pack's template gets its own <s> / </s> - frontend's set_special_tokens)
+        chat.set_special_tokens(tok)
+    svc = Service(engine, tok, chat,
                   model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)

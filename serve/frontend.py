@@ -111,6 +111,18 @@ class ChatTemplate:
         # (OutputParser(ernie=True)); reasoning_effort low / medium / high, thinking off its closed think block
         self.ernie = "<|ernie:im_start|>" in self.source and "<ernie:global_setting>" in self.source
 
+    def set_special_tokens(self, tokenizer) -> None:
+        """The template's bos_token / eos_token from a GGUF-built tokenizer's own ids (tokenizer.ggml.bos_token_id /
+        eos_token_id), as llama.cpp's chat path passes them (NemoChonk's template opens with {{- bos_token -}} and
+        ends each assistant turn with {{ eos_token }}; unset they render empty and the prompt loses <s> / </s>).
+        A template that names neither is unchanged; one that is told either explicitly keeps the caller's."""
+        sid = getattr(tokenizer, "special_ids", None) or {}
+        tokens = getattr(tokenizer, "tokens", None) or []
+        for key, name in (("tokenizer.ggml.bos_token_id", "bos_token"), ("tokenizer.ggml.eos_token_id", "eos_token")):
+            i = sid.get(key)
+            if isinstance(i, int) and 0 <= i < len(tokens):
+                self.template.globals[name] = tokens[i]
+
     def _compact_think(self) -> bool:
         try:
             out = self.template.render(messages=[{"role": "user", "content": "x"}], tools=None,
