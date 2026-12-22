@@ -972,6 +972,7 @@ serve/server.py	SAGUARO_LOOP_GUARD
 serve/server.py	SAGUARO_MAX_BODY_MIB
 serve/server.py	SAGUARO_MOCK_TOK_S
 serve/server.py	SAGUARO_MODEL_MANAGEMENT
+serve/server.py	SAGUARO_NOTES_DIR
 serve/server.py	SAGUARO_PACK_TEMPLATE
 serve/server.py	SAGUARO_PRIORITY_IDLE_S
 serve/server.py	SAGUARO_PRIORITY_READS
