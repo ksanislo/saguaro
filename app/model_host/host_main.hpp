@@ -52,4 +52,10 @@ struct HostSeat {
 // host seat in a CPU build or a host-only family's test).
 int host_main(int argc, char** argv, MemoryFactory memory, const HostSeat& seat = {});
 
+// The --devices refusal on a CPU-only build (the host seat): a card was named, the build has no card backend,
+// and the model's declared weights are past the test packs' allowance - the refusal, naming the backends
+// and how to build one, or "" to serve as before (no --devices, a device seat, or a toy / test pack).
+std::string cpu_only_devices_refusal(const std::vector<int>& devices, bool devices_given, uint64_t weights_bytes,
+                                     bool device_backed);
+
 }  // namespace saguaro::app
