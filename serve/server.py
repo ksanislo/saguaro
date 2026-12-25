@@ -4987,20 +4987,17 @@ class Service:
             raise ValueError(why)
         if "logit_bias" in req or ignore:
             req["logit_bias"] = bias
-        # logprobs need an engine that writes them (INFO logprobs=<n>: the DeepSeek and GLM engines); another would answer
-        # without them, which a client that asked could not tell from a bug
+        # logprobs need an engine that writes them (INFO logprobs=<n>: the DeepSeek and GLM engines).  An engine
+        # that reports none - or fewer alternatives than asked - is refused, naming the field: answering without
+        # them would be a client that asked could not tell from a bug (/health's capabilities say 0 instead).
         n = logprobs_of(req)
         if isinstance(req.get("top_logprobs"), str):
             req["top_logprobs"] = n
         top = (getattr(self.engine, "info", None) or {}).get("logprobs")
-        if n is not None and not (isinstance(top, int) and top >= n):
-            # (an engine without them - QFN's: the answer comes without logprobs, as Strata's server did; /health's
-            #  capabilities say so - a 400 would break clients that always ask)
-            req.pop("logprobs", None)
-            req.pop("top_logprobs", None)
-            if not getattr(self, "_lp_said", False):
-                self._lp_said = True
-                print("[saguaro] logprobs asked, but this engine does not report them: answered without", flush=True)
+        if n is not None and not isinstance(top, int):
+            raise ValueError("logprobs: this engine does not report logprobs")
+        if n is not None and top < n:
+            raise ValueError(f"top_logprobs: this engine reports at most {top} alternatives, not {n}")
 
     def _note_priority_cap(self, label, asked, cap, what="priority"):
         return auth.note_priority_cap(self, label, asked, cap, what)   # (serve/auth.py: the one line per key)
