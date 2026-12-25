@@ -171,8 +171,10 @@ Then, before any host - and so before any card step - is touched, the gate runs 
 the same checkout (PLAN-old-compiler-gate item 2): the tree built with the old PC's own toolchain - Ubuntu
 22.04's GCC 11, CUDA 12.0, sm_61 - in a docker container (1.4.0-rc1 did not compile there, and nothing noticed
 before the install on a PC with GCC 13).  A failed target refuses the deployment here; where docker does not
-exist the step is NOT-RUN (a plain line, the gate proceeds - the check needs a box with docker).  --dry-run
-never reaches it either.
+exist the step is NOT-RUN (a plain line, the gate proceeds - the check needs a box with docker).  Before
+building its ~11.4 GB image the check checks docker's data folder for 20 GB free and skips (SKIPPED, never a
+PASS) when it is short; --skip-old-compiler leaves the step out the same way.  --dry-run never reaches it
+either.
 
 The beta install is set up once with the stock commands (its model, its own port, beside production); the gate
 updates its code and runs the checks.  The served-smoke and restart-saves steps run the install's own run config
@@ -2864,8 +2866,12 @@ def main(argv=None) -> int:
                           "(PLAN-gate-tool-fixes-1311 item 1)")
     ap.add_argument("--keep-work", action="store_true",
                     help="keep the gate's own scratch dirs on the host (var/gate-work/, scratch/gate-out/, "
-                         "scratch/gate-soak/) and the steps' work folders after the run, for debugging "
-                         "(default: removed after the run - the plan tools-tmp-cleanup)")
+                          "scratch/gate-soak/) and the steps' work folders after the run, for debugging "
+                          "(default: removed after the run - the plan tools-tmp-cleanup)")
+    ap.add_argument("--skip-old-compiler", action="store_true",
+                    help="leave the old-compiler pre-check out (the local docker build of the tree with "
+                          "Ubuntu 22.04's GCC 11 / CUDA 12.0 / sm_61): shown as SKIPPED, never a PASS; the "
+                          "check also skips itself when docker's data folder has under 20 GB free")
     ap.add_argument("--jsonl", default=None, help=f"the gate's record (default {GATE_JSONL})")
     a = ap.parse_args(argv)
 
@@ -2959,26 +2965,43 @@ def main(argv=None) -> int:
               f"deploys {a.ref}")
         return 2
     # the old-compiler pre-check (PLAN-old-compiler-gate item 2, the module docstring): the same box, before any
-    # host - and so before any card step - is touched.  (NOT-RUN, exit 0 - where docker does not exist.)
-    if old_compiler_precheck() != 0:
+    # host - and so before any card step - is touched.  (NOT-RUN / SKIPPED, exit 0 - where docker does not
+    # exist or the data folder is short of 20 GB; --skip-old-compiler leaves it out the same way.)
+    if old_compiler_precheck(skip=getattr(a, "skip_old_compiler", False)) != 0:
         return 2
     return run_host(a.host, a.ref, a, path)
 
 
-def old_compiler_precheck(run=None) -> int:
+def old_compiler_precheck(run=None, skip=False) -> int:
     """The old-compiler step (PLAN-old-compiler-gate item 2): tools/old_compiler_check.py on this checkout,
     before any host - and so before any card step - is touched.  A tree that does not build on an old PC's own
     toolchain (Ubuntu 22.04's GCC 11, CUDA 12.0, sm_61 - the box 1.4.0-rc1's install broke on, with nothing
     noticing before the install) is not deployed to find that out on the host.  The check's own verdict is the
     step's: 0 pass, 1 a target failed (the gate refuses - 2), 3 no docker (NOT-RUN: a plain line, the gate
-    proceeds - the check needs a box with docker).  `run` is the command runner (tools/test_release_gate.py
-    fakes it); the check's own output streams to the gate's."""
+    proceeds - the check needs a box with docker), 4 SKIPPED (docker's data folder short of the 20 GB a
+    ~11.4 GB image build needs, or --skip-old-compiler: shown as SKIPPED, never a PASS, the gate proceeds),
+    5 disk full (the image build failed with no space left: named as disk full, not as a build failure on an
+    old PC).  `run` is the command runner (tools/test_release_gate.py fakes it); the check's own output
+    streams to the gate's."""
+    if skip:
+        print("SKIPPED: --skip-old-compiler - the old-compiler check was left out of this run; nothing was "
+              "built (not a PASS)")
+        return 0
     run = run or subprocess.run
     print("--- old compiler (local: tools/old_compiler_check.py on this checkout) ---", flush=True)
     rc = run([sys.executable, str(ROOT / "tools" / "old_compiler_check.py")]).returncode
     if rc == 3:
         print("NOT-RUN: no docker on this box - the old-compiler check could not run; the gate proceeds")
         return 0
+    if rc == 4:
+        print("SKIPPED: the old-compiler check was skipped (see above: docker's data folder is short of the "
+              "20 GB an image build needs, or the check was left out); the gate proceeds - not a PASS")
+        return 0
+    if rc == 5:
+        print("disk full: the old-compiler check could not build its docker image (see above: no space left "
+              "on docker's data folder) - free space there and re-run; this is not a build failure on an "
+              "old PC")
+        return 2
     if rc != 0:
         print(f"refused: the old-compiler check failed on this checkout - the tree does not build on an old "
               f"PC's toolchain (Ubuntu 22.04's GCC 11 / CUDA 12.0 / sm_61; 1.4.0-rc1 did not compile there and "

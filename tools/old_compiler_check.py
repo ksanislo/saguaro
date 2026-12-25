@@ -27,10 +27,14 @@ logs/).  Exit 0 all built, 1 a target failed or a configure stopped, 3 no docker
 it and nothing ran).  The container never gets a card: docker run carries no --gpus - the compile needs none,
 and the cards serve other work (the manager's rule).
 
-    python3 tools/old_compiler_check.py [-j N] [--arch 61] [--keep]
+    python3 tools/old_compiler_check.py [-j N] [--arch 61] [--keep] [--skip]
 
 The pure parts (the target list, the failure parsing) are pinned by tools/test_old_compiler_check.py against a
-fake docker - no docker is needed to test this tool.
+fake docker - no docker is needed to test this tool.  Before building a missing image, the free space of
+docker's data folder (docker info's DockerRootDir) is checked: 20 GB is needed for the ~11.4 GB image, and
+with less the step is SKIPPED (exit 4, a clear line, never a PASS) instead of filling the disk; --skip leaves
+the step out entirely (same exit).  An image build that fails with no space left is exit 5 (disk full), not
+a build failure on an old PC.
 """
 from __future__ import annotations
 
@@ -47,6 +51,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 import build_stamp as BS  # noqa: E402  (the engine target list: ENGINE_STAMP_INPUTS, not typed again)
 
 IMAGE = "saguaro-old-compiler-gate:cuda12.0.1-ubuntu22.04"
+IMAGE_MIN_FREE_GB = 20      # the image is ~11.4 GB; 20 GB free in docker's data folder before a build
+EXIT_SKIPPED = 4            # low room (or --skip): shown as skipped, never a PASS
+EXIT_DISK_FULL = 5          # the image build itself failed with no space left
 OUT = ROOT / "scratch" / "old-compiler-gate"          # the tool's own scratch: image/, build/, logs/, fetchcontent/
 DOCKERFILE = """# tools/old_compiler_check.py's image: ref/Dockerfile's base (Ubuntu 22.04, GCC 11, CUDA 12.0)
 # plus cmake / ninja from pip (the project needs cmake >= 3.24; Ubuntu 22.04's apt has 3.22) and git (the
@@ -119,11 +126,55 @@ def docker_state() -> tuple:
     return True, p.stdout.strip()
 
 
-def ensure_image(keep_logs) -> int:
+def disk_full_in(text: str) -> bool:
+    """A build log's no-space failure (the daemon's / the builder's wording), as opposed to a compile error."""
+    low = (text or "").lower()
+    return "no space left" in low or "enospc" in low or "disk full" in low
+
+
+def docker_root_dir(run=None) -> str | None:
+    """Docker's data folder (docker info's DockerRootDir), or None when docker does not say it."""
+    run = run or subprocess.run
+    try:
+        p = run(["docker", "info", "--format", "{{.DockerRootDir}}"], capture_output=True, text=True)
+    except Exception:   # noqa: BLE001 - no answer is no folder, and no build without a folder to check
+        return None
+    if p.returncode != 0:
+        return None
+    root = (p.stdout or "").strip()
+    return root or None
+
+
+def docker_data_room(run=None, usage=None) -> tuple:
+    """(ok, root, free_bytes, need_bytes): docker's data folder holds IMAGE_MIN_FREE_GB (20 GB for the
+    ~11.4 GB image).  An undeterminable folder is not ok - building blind is what filled a disk."""
+    usage = usage or shutil.disk_usage
+    need = IMAGE_MIN_FREE_GB * 1024 ** 3
+    root = docker_root_dir(run)
+    if not root:
+        return False, None, None, need
+    try:
+        free = usage(root).free
+    except OSError:
+        return False, root, None, need
+    return free >= need, root, free, need
+
+
+def ensure_image(keep_logs, room_check=None) -> int:
     """The image built when missing (0 built / already there, 1 the build itself failed - the tail of its log
-    is printed).  keep_logs is the image's build log path."""
+    is printed, EXIT_SKIPPED when docker's data folder is short of the 20 GB a build needs, EXIT_DISK_FULL
+    when the build itself fails with no space left).  keep_logs is the image's build log path; room_check
+    defaults to docker_data_room (tests inject a fake room)."""
     if subprocess.run(["docker", "image", "inspect", IMAGE], capture_output=True).returncode == 0:
         return 0
+    room_check = room_check or docker_data_room
+    ok, root, free, need = room_check()
+    if not ok:
+        free_s = f"{free // 1024 ** 3} GiB" if isinstance(free, int) else "an unknown amount"
+        print(f"old-compiler-check: SKIPPED - docker's data folder {root or '(undeterminable)'} has {free_s} "
+              f"free, {IMAGE_MIN_FREE_GB} GB is needed to build the ~11.4 GB image {IMAGE}; free space there "
+              f"or leave the step out with --skip - nothing was built", flush=True)
+        return EXIT_SKIPPED
     print(f"old-compiler-check: building the image {IMAGE} (Ubuntu 22.04, GCC 11, CUDA 12.0 - once)", flush=True)
     ctx = OUT / "image"
     ctx.mkdir(parents=True, exist_ok=True)
@@ -134,6 +185,12 @@ def ensure_image(keep_logs) -> int:
                             stderr=subprocess.STDOUT, cwd=str(ROOT)).returncode
     if rc != 0:
         text = keep_logs.read_text(encoding="utf-8", errors="replace")
+        if disk_full_in(text):
+            print(f"old-compiler-check: disk full at {root or 'docker data folder'} - the image build "
+                  f"failed with no space left (the tail of the log):")
+            for ln in text.splitlines()[-12:]:
+                print(f"  {ln}")
+            return EXIT_DISK_FULL
         print("old-compiler-check: the image build failed (the tail of the log):")
         for ln in text.splitlines()[-12:]:
             print(f"  {ln}")
@@ -234,9 +291,16 @@ def main(argv=None) -> int:
     ap.add_argument("--keep", action="store_true",
                     help="keep the build folders under scratch/old-compiler-gate/build after the run "
                          "(they are removed otherwise; the FetchContent clone under fetchcontent/ stays either way)")
+    ap.add_argument("--skip", action="store_true",
+                    help="leave the step out: print SKIPPED and exit 4 without docker, building or running "
+                         "anything (the release gate's --skip-old-compiler)")
     a = ap.parse_args(argv)
     if a.jobs < 1:
         ap.error("-j must be at least 1")
+    if a.skip:
+        print("old-compiler-check: SKIPPED - --skip: the old-compiler check was left out; nothing was "
+              "built or run", flush=True)
+        return EXIT_SKIPPED
 
     ok, detail = docker_state()
     if not ok:
@@ -244,8 +308,9 @@ def main(argv=None) -> int:
               f"compiles inside it with docker, and nothing was run")
         return 3
     OUT.mkdir(parents=True, exist_ok=True)
-    if ensure_image(OUT / "logs" / "image-build.log") != 0:
-        return 1
+    image_rc = ensure_image(OUT / "logs" / "image-build.log")
+    if image_rc != 0:
+        return image_rc   # (1 build failed, EXIT_SKIPPED low room, EXIT_DISK_FULL no space left)
     run_script(a.jobs, a.arch, a.keep)
     # the tree at /src inside the container: no card ever (no --gpus - the compile needs none, and the cards
     # serve other work).  The run's markers stream to the caller and are kept for the verdict below.

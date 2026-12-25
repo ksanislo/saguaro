@@ -2418,7 +2418,7 @@ class OldCompilerPrecheck(unittest.TestCase):
     checkout, run before any host - and so before any card step - is touched.  The check's own verdict is the
     step's (a failed target refuses the deployment), and no docker - its exit 3 - is NOT-RUN, never a refusal."""
 
-    def _run(self, rc):
+    def _run(self, rc, skip=False):
         calls = []
 
         def fake(cmd):
@@ -2427,7 +2427,7 @@ class OldCompilerPrecheck(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            verdict = RG.old_compiler_precheck(run=fake)
+            verdict = RG.old_compiler_precheck(run=fake, skip=skip)
         return verdict, out.getvalue(), calls
 
     def test_the_command_is_the_tool_with_this_python(self):
@@ -2450,6 +2450,25 @@ class OldCompilerPrecheck(unittest.TestCase):
         verdict, out, _ = self._run(3)
         self.assertEqual(verdict, 0)
         self.assertIn("NOT-RUN", out)
+
+    def test_skip_flag_runs_nothing_and_shows_skipped_not_pass(self):
+        verdict, out, calls = self._run(0, skip=True)
+        self.assertEqual(verdict, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("SKIPPED", out)
+        self.assertIn("not a PASS", out)   # (shown as skipped, never as a pass)
+
+    def test_low_room_skip_is_skipped_not_a_pass(self):
+        verdict, out, _ = self._run(4)
+        self.assertEqual(verdict, 0)
+        self.assertIn("SKIPPED", out)
+        self.assertIn("not a PASS", out)   # (shown as skipped, never as a pass)
+
+    def test_disk_full_is_named_as_disk_full_not_a_build_failure(self):
+        verdict, out, _ = self._run(5)
+        self.assertEqual(verdict, 2)
+        self.assertIn("disk full", out)
+        self.assertNotIn("does not build on an old PC", out)
 
 
 if __name__ == "__main__":
