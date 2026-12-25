@@ -14,7 +14,7 @@ the GM gate holds for every production engine, D-036) - the same lifecycle long_
 install's own server.py on a spare port, the config copied with only its port, log and the engine's saved-
 conversation folder moved - served_smoke's rule, never the install's production state).  The conversation:
 one grown in agent-style turns to --target tokens (the config's --max-context by default - the plan's 1M),
-the vault-code needle planted in the first turn and checked in the last (long_ctx_check's own growth and
+the reference-number needle planted in the first turn and checked in the last (long_ctx_check's own growth and
 verdicts), its turn save waited for in the engine's saved-conversation folder, and the artifact written:
 
     DIR/session.json   the manifest: format, version, family, config, exe, target, needle, the conversation's
