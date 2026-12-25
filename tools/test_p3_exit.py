@@ -262,6 +262,7 @@ class PressureCleanup(unittest.TestCase):
         for name, step in (("gm", "long-ctx"), ("g4-saves", "restart-saves"), ("g4-smoke", "served-smoke")):
             s = by[name]["script"]
             self.assertIn("REFUSED:", s, name)                       # the plan's pre-check refusal
+            self.assertIn("disk full at $GATE_SAVE_DIR", s, name)     # (point 3: disk full, with the path)
             self.assertIn("df -Pk", s, name)                         # ... reads the filesystem holding the saves
             self.assertIn(f"({RG.STEP_SAVE_MIB[step]} + {RG.SAVE_CHECK_MARGIN_GB} * 1024) * 1024", s, name)
             # the refusal comes before the card protocol's CLAIM line: nothing is claimed, stopped or loaded

@@ -659,9 +659,10 @@ def checks_for(host: str, a) -> list:
         script=_gate_script(host, a, "GS", "", "claim"))
     # PLAN-g4-pressure-cleanup: gm/g4-saves/g4-smoke run a saving step through _wrap, which carries no
     # _save_room_block (the release gate's own steps get one via _prod_wrap) - so the plan's disk-space
-    # pre-check is prepended HERE, before the wrap: it refuses with the numbers before anything is claimed,
-    # stopped or loaded when the install's filesystem cannot hold the step's saves plus the margin (12-22: a
-    # full disk failed g4-saves mid-run, "auto session cap 0 MiB").  The step's own saves are deleted when the
+    # pre-check is prepended HERE, before the wrap: it refuses as "disk full at <the install path>" with the
+    # numbers before anything is claimed, stopped or loaded when the install's filesystem cannot hold the
+    # step's saves plus the margin (12-22: a full disk failed g4-saves mid-run, "auto session cap 0 MiB").
+    # The step's own saves are deleted when the
     # step ends (the qwen4 tools' gate_work) unless --keep-work kept them.
     add("gm", wrap="full",
         script=(RG.save_room_precheck(RG.STEP_SAVE_MIB["long-ctx"], a.beta, "gm")

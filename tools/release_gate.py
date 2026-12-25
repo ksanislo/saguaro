@@ -377,6 +377,23 @@ def room_for_saves(free_kib: int, save_mib: int, keep_free_gb: int) -> tuple:
     return free_kib >= need_kib, free_kib, need_kib
 
 
+def disk_full_message(path: str, free_mib: int, need_mib: int | None = None) -> str:
+    """The one wording for a full disk, with the path (gates-small-141 point 3): a saving step on a full
+    disk says this - never "the cards are held" (a card_hold failure) or "does not build on an old PC"
+    (an old-compiler failure).  The generated blocks inline the same wording with $GATE_SAVE_DIR / the
+    df figure (shell, not this helper); this pins the shape the tests check."""
+    msg = f"disk full at {path}: {free_mib} MiB free"
+    if need_mib is not None:
+        msg += f" ({need_mib} MiB needed)"
+    return msg
+
+
+def disk_full_in(text: str) -> bool:
+    """A no-space failure in tool output (the daemon's / a write's wording), as opposed to a real failure."""
+    low = (text or "").lower()
+    return "no space left" in low or "enospc" in low or "disk full" in low
+
+
 # ------------------------------------------------- stopping the host's agents before the unload (plan gate-tool-fixes-1311 item 2)
 #
 # 12-17 mangonel: the gate unloaded production while the host's agents still had open sessions - their
@@ -620,18 +637,19 @@ def _prod_wrap(host: str, ref: str, a, name: str = "", scan: bool = False) -> st
     own AWAY), production is back and the claim is gone.  The first model step's block also scans /tmp for a
     previous gate's leftover session saves (scan, plan gate-tool-fixes item 1 - it frees room before the check
     below reads it), and a saving step (STEP_SAVE_MIB) checks the session folder's filesystem has room before
-    anything loads."""
+    anything loads - BEFORE the card hold, so a full disk is named "disk full at <path>" by that check and
+    never reaches _card_hold_block's "the cards are held" failure (gates-small-141 point 3)."""
     beta = shlex.quote(a.beta)
     return (_claim_block(ref)
             + _restore_block(host)
             + (_tmp_leftover_block() if scan else "")
+            + (_save_room_block(name, beta) if name in STEP_SAVE_MIB else "")
             + _hold_block(host, a)
             + _card_hold_block(host, a, name)
             + _stop_block(host, a)
             + (_paul_recheck(beta) if host == "paul" else "")
             + _cards_wait_block(host, beta)
-            + _vram_block(host)
-            + (_save_room_block(name, beta) if name in STEP_SAVE_MIB else ""))
+            + _vram_block(host))
 
 
 def _claim_block(ref: str) -> str:
@@ -830,7 +848,7 @@ def _save_room_block(name: str, beta: str = "/tmp") -> str:
             'case "$GATE_FREE_KB" in \'\'|*[!0-9]*) GATE_FREE_KB=0;; esac\n'
             f"GATE_NEED_KB=$(( ({save} + GATE_KEEP_FREE_GB * 1024) * 1024 ))\n"
             "if [ \"$GATE_FREE_KB\" -lt \"$GATE_NEED_KB\" ]; then\n"
-            "  echo \"FAIL: the session folder's filesystem ($GATE_SAVE_DIR) has $GATE_FREE_KB KiB free; the "
+            "  echo \"FAIL: disk full at $GATE_SAVE_DIR: $GATE_FREE_KB KiB free; the "
             f"{name} step needs {save} MiB for its largest save plus the engine's keep-free reserve "
             "($GATE_NEED_KB KiB) - the session saves would be refused\"\n"
             "  exit 1\n"
@@ -854,7 +872,7 @@ def save_room_precheck(save_mib: int, beta: str, what: str) -> str:
             'case "$GATE_FREE_KB" in \'\'|*[!0-9]*) GATE_FREE_KB=0;; esac\n'
             f"GATE_NEED_KB=$(( ({save_mib} + {SAVE_CHECK_MARGIN_GB} * 1024) * 1024 ))\n"
             "if [ \"$GATE_FREE_KB\" -lt \"$GATE_NEED_KB\" ]; then\n"
-            "  echo \"REFUSED: the filesystem holding $GATE_SAVE_DIR has $((GATE_FREE_KB / 1024)) MiB free; the "
+            "  echo \"REFUSED: disk full at $GATE_SAVE_DIR: $((GATE_FREE_KB / 1024)) MiB free; the "
             f"{what} check's step expects {save_mib} MiB of session saves plus the plan's {SAVE_CHECK_MARGIN_GB} "
             "GiB margin ($((GATE_NEED_KB / 1024)) MiB) - the session saves would refuse mid-run on a full disk "
             "(the 12-22 shape: 'auto session cap 0 MiB').  Fix: free space on that filesystem (a step's own "

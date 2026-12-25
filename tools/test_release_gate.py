@@ -1126,7 +1126,17 @@ class SaveRoom(unittest.TestCase):
             self.assertIn("SAGUARO_SESSION_KEEP_FREE_GB", s, name)
             self.assertIn(f"({save} + GATE_KEEP_FREE_GB * 1024) * 1024", s, name)
             self.assertIn("the session saves would be refused", s, name)
+            self.assertIn("disk full at $GATE_SAVE_DIR", s, name)   # (point 3: named as disk full, with the path)
             self.assertLess(s.index("GATE_FREE_KB"), s.index("tools/qwen4/"), name)
+            # the room check runs BEFORE the card hold, so a full disk never reaches its "cards are held"
+            self.assertLess(s.index("GATE_FREE_KB"), s.index("GATE_HOLD_TOKEN=$("), name)   # (the take, not the trap's release)
+
+    def test_disk_full_message_and_detection(self):
+        self.assertEqual(RG.disk_full_message("/beta", 12, 34), "disk full at /beta: 12 MiB free (34 MiB needed)")
+        self.assertEqual(RG.disk_full_message("/beta", 12), "disk full at /beta: 12 MiB free")
+        self.assertTrue(RG.disk_full_in("No space left on device"))
+        self.assertTrue(RG.disk_full_in("ENOSPC"))
+        self.assertFalse(RG.disk_full_in("the cards are held"))
 
     def test_the_steps_without_a_tmp_session_folder_do_not_check(self):
         for name in ("monitor", "page", "load", "soak"):
@@ -1163,6 +1173,7 @@ class SaveRoomPrecheck(unittest.TestCase):
         block = RG.save_room_precheck(512, "/opt/my install", "g4-smoke")
         self.assertIn("df -Pk", block)
         self.assertIn("REFUSED:", block)
+        self.assertIn("disk full at $GATE_SAVE_DIR", block)   # (point 3: disk full, with the path)
         self.assertIn("exit 1", block)
         self.assertIn("GATE_FREE_KB", block)
         self.assertIn("512 MiB", block)                        # (the expected saves)
@@ -1178,6 +1189,7 @@ class SaveRoomPrecheck(unittest.TestCase):
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("REFUSED:", r.stdout)
+        self.assertIn("disk full at /", r.stdout)   # (the path is printed, not just "full")
         self.assertIn("g4-saves", r.stdout)
         self.assertIn("MiB free", r.stdout)
         self.assertNotIn("PAST", r.stdout)
