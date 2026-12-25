@@ -53,9 +53,19 @@ class CleanStaleTmp(unittest.TestCase):
             freed = clean_stale_session_tmp(self.dir, started=time.time() - 60)
         self.assertEqual(freed, 5 * 1024 ** 3 // 2)
         self.assertEqual(len(said), 1)
-        self.assertIn("cleaned 1 old .tmp files a killed server left", said[0])
+        self.assertIn("cleaned 1 of 1 .tmp files older than this server's start", said[0])
         self.assertIn("GB freed", said[0])
         self.assertIn(str(self.dir), said[0])
+
+    def test_the_line_names_the_found_and_cleaned_counts(self):
+        self.plant(".old1.tmp")
+        self.plant(".old2.tmp")
+        self.plant(".new.tmp", age_s=5)
+        said = []
+        with mock.patch("builtins.print", side_effect=lambda *a, **k: said.append(" ".join(map(str, a)))):
+            clean_stale_session_tmp(self.dir, started=time.time() - 60)
+        self.assertEqual(len(said), 1)
+        self.assertIn("cleaned 2 of 3 .tmp files older than this server's start", said[0])
 
     def test_a_file_held_open_by_another_process_stays(self):
         held = self.plant(".held.tmp")

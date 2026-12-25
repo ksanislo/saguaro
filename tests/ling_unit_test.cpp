@@ -325,6 +325,8 @@ static void test_restore_dir_cap_eviction() {
         return sec ? 0 : n;
     };
     seams.disk_space = [](uint64_t& f, uint64_t& t) { f = 1ull << 40, t = 2ull << 40; return true; };
+    std::vector<std::string> cap_lines;
+    seams.log = [&cap_lines](const std::string& m) { cap_lines.push_back(m); };
 
     std::string err;
     EXPECT(ling::sys::save_restore_file(sp1, ex, td.string(), cap, err, seams), "save sp1: %s", err.c_str());
@@ -343,6 +345,11 @@ static void test_restore_dir_cap_eviction() {
     }
     EXPECT(count == 2 && total_b <= cap, "cap enforced: count=%zu total_b=%llu cap=%llu",
            count, (unsigned long long) total_b, (unsigned long long) cap);
+    bool named = false;
+    for (const std::string& m : cap_lines)
+        named |= m.find("size cap") != std::string::npos && m.find("GB at most") != std::string::npos &&
+                 m.find("GB in the folder") != std::string::npos && m.find("the 1 oldest go") != std::string::npos;
+    EXPECT(named, "the eviction line names the size cap with its value and the present figure");
 
     std::vector<ling::sys::RestoreSnapshotData> loaded;
     EXPECT(ling::sys::load_restore_dir(td.string(), ex, cap, loaded, nullptr, seams) == 2, "2 newest snapshots kept");

@@ -259,15 +259,25 @@ int main() {
                 (pk.live.ids[0] == 110000 || pk.live.ids[0] == 120000)) fs::remove(e.path());
         }
     }
-    // caps: the oldest file goes
+    // caps: the oldest file goes - and the line names the file-count limit, not the size cap
     {
+        std::vector<std::string> said;
+        std::mutex said_mu;
         SessionDir::Options o = opts(dir, id);
         o.max_files = 2;
+        o.log = [&](const std::string& m) { std::lock_guard<std::mutex> g(said_mu); said.push_back(m); };
         SessionDir sd(o);
         sd.open();
         sd.write(std::make_shared<SavedConversation>(conv(tokens(90000, 1000), 5)));
         sd.flush();
         check(sd.files() == 2 && session_files(dir) == 2, "max_files drops the least recently used");
+        {
+            std::lock_guard<std::mutex> g(said_mu);
+            bool named = false;
+            for (const std::string& m : said)
+                named |= m.find("file limit (1 removed: 2 files at most, 3 found: the 1 oldest go)") != std::string::npos;
+            check(named, "max_files: the drop line names the file-count limit with its value and the present count");
+        }
         int64_t t = 0;
         auto pb = b; pb.push_back(1);
         check(!sd.fetch(pb, {}, false, 0, t), "the dropped one was B: written after A, but A was RESUMED since");
@@ -593,11 +603,22 @@ int main() {
             if (newest.empty() || fs::last_write_time(e.path()) > fs::last_write_time(newest)) newest = e.path();
         fs::last_write_time(newest, fs::file_time_type::clock::now() - std::chrono::hours(24 * 8));
         const size_t n = session_files(dir);
+        std::vector<std::string> said;
+        std::mutex said_mu;
         SessionDir::Options aged = opts(dir, id);
         aged.max_age = std::chrono::hours(24 * 7);
+        aged.log = [&](const std::string& m) { std::lock_guard<std::mutex> g(said_mu); said.push_back(m); };
         SessionDir sd2(aged);
         sd2.open();
         check(session_files(dir) == n - 1 && !fs::exists(newest), "max_age: an 8-day-old file is deleted, the rest kept");
+        {
+            std::lock_guard<std::mutex> g(said_mu);
+            bool named = false;
+            for (const std::string& m : said)
+                named |= m.find("age limit (7.0 days at most, 8.") != std::string::npos &&
+                         m.find("days since last use") != std::string::npos;
+            check(named, "max_age: the drop line names the age limit with its value and the file's age");
+        }
     }
     // the server's notes: an event per write / read / deletion (with its reason) and the folder's state as JSON
     {
@@ -1058,6 +1079,7 @@ int main() {
             check(sd.cap_bytes() == four + four / 8 && folder_bytes(d7) <= sd.cap_bytes() && sd.files() == 4,
                   "floor: a full disk shrinks the cap; the least recently used goes for the new file");
             check(heard("(under --session-dir-gib)"), "floor: the moved cap is said");
+            check(heard("size cap (") && heard("GB at most"), "floor: the size drop names the size cap with its value");
         }
         {   // the 16 GB reserve: the disk has 2 GB free beside the folder - the saves give way to it
             SessionDir::Options keep = fo;
