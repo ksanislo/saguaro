@@ -1229,8 +1229,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         const size_t dropped = maya::session_cap::drop_all(plan, [&](size_t k) { slot_drop(at[k]); });
         if (dropped > 0)
-            note(std::to_string(dropped) + " least recently used conversation(s) removed to stay under the folder's cap (" +
-                 gb(plan.cap) + ")");
+            note(maya::session_cap::size_limit_line(plan, dropped));
         return true;
     };
     // the folder over its cap: its least recently used conversations go, never `keep` (bl11: only disk slots are
@@ -1674,7 +1673,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 fs::file_time_type t;
             };
             std::vector<Found> found;
-            size_t refused = 0;
+            size_t refused = 0, aged = 0;
+            double oldest_aged = 0;
             for (const auto& de : std::filesystem::directory_iterator(slot_dir, ec)) {   // a previous run's slots
                 const std::string fn = de.path().filename().string(), p = de.path().string();
                 if (fn.rfind("slot-", 0) != 0) continue;
@@ -1688,8 +1688,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const std::string bin = p.substr(0, p.size() - 5) + ".bin";
                 Found fd{bin, {}, 0, {}, {}, fs::last_write_time(de.path(), ec)};
                 const uint64_t have = fs::exists(bin, ec) ? (uint64_t) fs::file_size(bin, ec) : 0;
-                if (meta_read(p, fd.toks, fd.bytes, fd.cks, fd.pics) && have == fd.bytes && fd.bytes > 0 &&
-                    slot_age_days(p) <= slot_days)
+                const double age = slot_age_days(p);
+                if (age > slot_days) {   // (the age limit, named separately from foreign/incomplete below)
+                    ++aged;
+                    oldest_aged = std::max(oldest_aged, age);
+                    std::filesystem::remove(p, ec);
+                    std::filesystem::remove(bin, ec);
+                } else if (meta_read(p, fd.toks, fd.bytes, fd.cks, fd.pics) && have == fd.bytes && fd.bytes > 0)
                     found.push_back(std::move(fd));
                 else {
                     ++refused;
@@ -1719,6 +1724,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             std::string msg = "folder " + slot_dir.string() + ": " + std::to_string(slot_table.size()) +
                               " conversation(s) kept from earlier runs (" + gb(total) + ")";
+            if (aged) {
+                char age_b[128];
+                std::snprintf(age_b, sizeof age_b, ", %zu older than the age limit (%.1f days at most, %.1f days since last use) - removed",
+                              aged, slot_days, oldest_aged);
+                msg += age_b;
+            }
             if (refused) msg += ", " + std::to_string(refused) + " not this model's or incomplete - removed";
             note(msg);
             slot_trim("");   // (the folder over its cap: the least recently used conversations go first)

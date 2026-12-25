@@ -868,6 +868,13 @@ void Store::settle() {
             if (!r->busy && r->tier == t && (!v || r->stamp < v->stamp)) v = r;
         return v;
     };
+    {
+        int dev = 0;
+        for (Record* r : recs_) dev += r->tier == Tier::device;
+        if (dev > cfg_.resident)
+            std::fprintf(stderr, "[host] conv: %d device conversations, resident limit %d: parking the least recently used\n",
+                         dev, cfg_.resident);
+    }
     for (;;) {
         int dev = 0;
         for (Record* r : recs_) dev += r->tier == Tier::device;
@@ -881,6 +888,21 @@ void Store::settle() {
         }
     }
     // the conversations in memory (device + host) past `keep`: the LRU idle one goes to its file, or leaves
+    {
+        int held = 0;
+        uint64_t bytes = 0;
+        for (Record* r : recs_) {
+            if (r->tier == Tier::file) continue;
+            ++held;
+            bytes += host_held(*r);
+        }
+        if (held > cfg_.keep)
+            std::fprintf(stderr, "[host] conv: %d conversations in memory, keep limit %d: saving the least recently used\n",
+                         held, cfg_.keep);
+        else if (cfg_.keep_bytes && bytes > cfg_.keep_bytes)
+            std::fprintf(stderr, "[host] conv: %llu bytes in memory, keep_bytes limit %llu: saving the least recently used\n",
+                         (unsigned long long) bytes, (unsigned long long) cfg_.keep_bytes);
+    }
     for (;;) {
         int held = 0;
         uint64_t bytes = 0;
@@ -903,6 +925,13 @@ void Store::settle() {
         }
     }
     // the files past four times `keep`: the oldest leave (the cross-model LRU of ARCH 10 is the follow-up)
+    {
+        int files = 0;
+        for (Record* r : recs_) files += r->tier == Tier::file;
+        if (files > 4 * cfg_.keep)
+            std::fprintf(stderr, "[host] conv: %d saved files, file limit %d (four times keep %d): dropping the oldest\n",
+                         files, 4 * cfg_.keep, cfg_.keep);
+    }
     for (;;) {
         int files = 0;
         Record* v = nullptr;

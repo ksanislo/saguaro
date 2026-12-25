@@ -327,6 +327,8 @@ inline bool enforce_restore_dir_cap(const std::string& dir, uint64_t max_bytes, 
         std::error_code rec_ec;
         if (std::filesystem::remove(files[i][0], rec_ec) && !rec_ec) ++evicted;
     }
+    if (evicted > 0)
+        std::fprintf(stderr, "ling restore: %s\n", maya::session_cap::size_limit_line(plan, evicted).c_str());
     if (evicted_out) *evicted_out = evicted;
     return true;
 }
