@@ -672,6 +672,7 @@ class HostCopies:
         prompt, not_on, since = _ids(ids), None, time.monotonic()
         while True:
             self._tls.own_pp = self._tls.spill = self.reused = None
+            self._tls.poisoned = False
             took = yield from self._row(prompt, int(max_new), (sampling or {}).get("_rank"), cancel, not_on, since)
             if took is None:
                 self.last = {"prompt": len(ids), "prompt_tokens": len(ids), "generated": 0, "finish": "cancel"}
@@ -684,6 +685,10 @@ class HostCopies:
                 return
             except self.Died as e:
                 c = self._tls.died
+                if getattr(self._tls, "poisoned", False) and not begun:   # (copies-poison-prompt: a step failed and the
+                    raise ValueError(                                     #  copy goes on - the prompt ended its run
+                        f"the prompt failed a step on {c.name} ({e}); it is refused here and not tried on "
+                        f"another copy, which the same prompt would end too") from e
                 if begun or not_on is not None or cancel.is_set() or self._closed or \
                         not any(x.up() for x in self.copies if x is not c):
                     raise
@@ -726,8 +731,11 @@ class HostCopies:
                 ok = False
                 if isinstance(e, self.Died):
                     self._tls.died, lost = c, True
+                    # (a failed step while the copy stays up is the prompt's mark (copies-poison-prompt): a copy
+                    #  that ended, or a device failure, is a death and is retried once, as before)
+                    self._tls.poisoned = "failed a step" in str(e) and "the device failed" not in str(e) and c.up()
                     with self._lock:
-                        if "failed a step" not in str(e) or "the device failed" in str(e):
+                        if not self._tls.poisoned and ("failed a step" not in str(e) or "the device failed" in str(e)):
                             c.loaded = False          # (its process has ended, or is about to)
                         elif c.up() and chat.since > c.fault_at:   # (one step failed and it goes on: every chat in
                             c.fault_at = time.monotonic()          #  that step says so, it is one fault)

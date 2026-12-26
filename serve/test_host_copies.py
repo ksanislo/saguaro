@@ -266,16 +266,43 @@ class LifeTest(unittest.TestCase):
                 e.copies[1].chats.discard(x)
             e.copies[1].chats.add(x := hc._Chat(10, 10 ** 7))
             c.retry_at = 0.0
-            ts = [self.ask(e, 1, n=9 + k) for k in range(1, 7)]
+            ts = []
+            for k in range(1, 7):                      # (copies-poison-prompt: a failed step is refused, not retried)
+                out, cancel = [], threading.Event()
+                def go(out=out, cancel=cancel, k=k):
+                    try:
+                        out.append([t for t in e.generate([1] * (9 + k), 100, {}, cancel) if t is not None])
+                    except (Gone, ValueError) as exc:
+                        out.append(exc)
+                t = threading.Thread(target=go, daemon=True)
+                t.start()
+                t.out, t.cancel = out, cancel
+                ts.append(t)
             self.until(lambda: len(c.chats) == 6)
             a.fail.set()
             for t in ts:
                 t.join(10)
-                self.assertEqual(t.out, [[5, 6]])     # (each once more, on the other copy)
+                self.assertIsInstance(t.out[0], ValueError)
+                self.assertIn("not tried on another copy", str(t.out[0]))
+            self.assertEqual(b.ran, [])                # (none retried on the other copy)
             e.copies[1].chats.discard(x)
             self.assertEqual(len(c.falls), fault)
         self.assertTrue(c.up())
         self.assertFalse([h for h in c.held if h.serves(hc._ids([1] * 30))])   # the lost chat is not listed any more
+
+    def test_a_step_failure_is_refused_not_tried_on_the_next_copy(self):
+        e = self.copies()
+        a, b = (c.engine for c in e.copies)
+        a.fail = threading.Event()
+        a.fail.set()
+        b.go.set()
+        with self.assertRaisesRegex(ValueError, "failed a step.*not tried on another copy"):
+            list(e.generate([1] * 9, 9, {}, threading.Event()))
+        self.assertEqual(b.ran, [])                       # (the prompt that ended copy 0 is not tried on copy 1)
+        self.assertTrue(e.copies[0].up())                 # (the copy goes on: it was the prompt, not the copy)
+        a.fail.clear()
+        a.go.set()
+        self.assertEqual([t for t in e.generate([1] * 9, 9, {}, threading.Event()) if t is not None], [5, 6])
 
     def test_a_wait_ends_at_the_clients_deadline(self):
         class Late(RuntimeError):
