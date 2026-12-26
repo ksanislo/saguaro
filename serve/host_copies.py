@@ -685,8 +685,10 @@ class HostCopies:
                 return
             except self.Died as e:
                 c = self._tls.died
-                if getattr(self._tls, "poisoned", False) and not begun:   # (copies-poison-prompt: a step failed and the
-                    raise ValueError(                                     #  copy goes on - the prompt ended its run
+                if getattr(self._tls, "poisoned", False) and not begun:   # (copies-poison-prompt: a prefill failed and the
+                    #  copy goes on - the prompt ended its run; a prefill ends the row before its first token, so
+                    #  `begun` is not expected here, and a begun request still ends with the original error)
+                    raise ValueError(
                         f"the prompt failed a step on {c.name} ({e}); it is refused here and not tried on "
                         f"another copy, which the same prompt would end too") from e
                 if begun or not_on is not None or cancel.is_set() or self._closed or \
@@ -731,9 +733,10 @@ class HostCopies:
                 ok = False
                 if isinstance(e, self.Died):
                     self._tls.died, lost = c, True
-                    # (a failed step while the copy stays up is the prompt's mark (copies-poison-prompt): a copy
-                    #  that ended, or a device failure, is a death and is retried once, as before)
-                    self._tls.poisoned = "failed a step" in str(e) and "the device failed" not in str(e) and c.up()
+                    # (a failed prefill while the copy stays up is the prompt's mark (copies-poison-prompt): a
+                    #  prefill ends one row, a decode ends every live row, so only a prefill is refused here; a
+                    #  copy that ended, or a device failure, is a death and is retried once, as before)
+                    self._tls.poisoned = "failed a step: prefill:" in str(e) and c.up()
                     with self._lock:
                         if not self._tls.poisoned and ("failed a step" not in str(e) or "the device failed" in str(e)):
                             c.loaded = False          # (its process has ended, or is about to)

@@ -108,6 +108,7 @@ class Fake(NoEngine):
         super().__init__(cfg)
         self.Died, self.tls, self.started, self.load = died, tls, started, load
         self.fail = None                              # (an Event: set, the running requests' step fails)
+        self.fail_msg = "decode: no"                  # (the failed step's kind: `prefill:` ends one row, `decode:` every live one)
         self.go, self.dies, self.says, self.ran, self.closed, self.aborted = threading.Event(), False, 0, [], 0, False
         self._load()
 
@@ -148,7 +149,7 @@ class Fake(NoEngine):
             if not self.up:
                 raise self.Died("the model host is gone")
             if self.fail is not None and self.fail.is_set():
-                raise self.Died("the model host failed a step: decode: no")
+                raise self.Died(f"the model host failed a step: {self.fail_msg}")
             yield None
         yield 5
         yield 6
@@ -266,34 +267,21 @@ class LifeTest(unittest.TestCase):
                 e.copies[1].chats.discard(x)
             e.copies[1].chats.add(x := hc._Chat(10, 10 ** 7))
             c.retry_at = 0.0
-            ts = []
-            for k in range(1, 7):                      # (copies-poison-prompt: a failed step is refused, not retried)
-                out, cancel = [], threading.Event()
-                def go(out=out, cancel=cancel, k=k):
-                    try:
-                        out.append([t for t in e.generate([1] * (9 + k), 100, {}, cancel) if t is not None])
-                    except (Gone, ValueError) as exc:
-                        out.append(exc)
-                t = threading.Thread(target=go, daemon=True)
-                t.start()
-                t.out, t.cancel = out, cancel
-                ts.append(t)
-            self.until(lambda: len(c.chats) == 6)
+            ts = [self.ask(e, 1, n=9 + k) for k in range(1, 7)]   # (a decode failure ends every live row: a shared
+            self.until(lambda: len(c.chats) == 6)                  #  fault, so each runs once more on the other copy)
             a.fail.set()
             for t in ts:
                 t.join(10)
-                self.assertIsInstance(t.out[0], ValueError)
-                self.assertIn("not tried on another copy", str(t.out[0]))
-            self.assertEqual(b.ran, [])                # (none retried on the other copy)
+                self.assertEqual(t.out, [[5, 6]])
             e.copies[1].chats.discard(x)
             self.assertEqual(len(c.falls), fault)
         self.assertTrue(c.up())
         self.assertFalse([h for h in c.held if h.serves(hc._ids([1] * 30))])   # the lost chat is not listed any more
 
-    def test_a_step_failure_is_refused_not_tried_on_the_next_copy(self):
+    def test_a_prefill_failure_is_refused_not_tried_on_the_next_copy(self):
         e = self.copies()
         a, b = (c.engine for c in e.copies)
-        a.fail = threading.Event()
+        a.fail, a.fail_msg = threading.Event(), "prefill: no"   # (one row only: this prompt ended copy 0's run)
         a.fail.set()
         b.go.set()
         with self.assertRaisesRegex(ValueError, "failed a step.*not tried on another copy"):
@@ -303,6 +291,17 @@ class LifeTest(unittest.TestCase):
         a.fail.clear()
         a.go.set()
         self.assertEqual([t for t in e.generate([1] * 9, 9, {}, threading.Event()) if t is not None], [5, 6])
+
+    def test_a_decode_failure_is_tried_once_more_on_the_next_copy(self):
+        e = self.copies()
+        a, b = (c.engine for c in e.copies)
+        a.fail = threading.Event()                        # (the default fail_msg: decode, every live row)
+        a.fail.set()
+        b.go.set()
+        self.assertEqual([t for t in e.generate([1] * 9, 9, {}, threading.Event()) if t is not None], [5, 6])
+        self.assertEqual((a.ran, b.ran), ([1], [1]))       # (once on each, not refused)
+        self.assertTrue(e.copies[0].up())
+        self.assertEqual(len(e.copies[0].falls), 1)        # (one fault, as for many chats in one step)
 
     def test_a_wait_ends_at_the_clients_deadline(self):
         class Late(RuntimeError):
