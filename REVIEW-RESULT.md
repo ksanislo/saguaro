@@ -1,52 +1,107 @@
+# REVIEW-RESULT-plan-check-143
+
 MERGE-WITH-NITS
 
-Read-only re-review of `git diff d4bdf7d066b56dbd9b8c38fdcde7396418ec57a2..HEAD` (HEAD 9f29de6a99) against PLAN-merge-142c.md, REPORT-merge-142c.md and FIX-REPORT.md. This re-review follows the FIX-FIRST at 291a426332 (H1: relief-reader-fence-142 skipped on a false premise); the fix pass merged it (52fd149d19) and I verified the merge below. CPU/compile only: no GPU test binary, engine, or nvidia-smi was run; logs under scratch/.
+Reviewed `git diff f0959635efeb1d864c56d20c3069cdae64cb9e9d..HEAD` (one commit, 0fdef73ee7, Python only:
+saguaro.py, tools/test_setup_plan.py, tools/test_update_check.py) against PLAN-plan-check-143.md and
+REPORT-plan-check-143.md. Read-only review; nothing else edited.
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is absent from this tree, verified by ls; ref/RULES.md holds for the new host lines; D-069 checked per REVIEW-BRIEF.md - no card-product-name decision in added code)
+## What I verified myself (CPU only, no GPU run)
 
-## Plan conformance
-
-| Item | Status |
-|---|---|
-| 1. Merge in plan order, one `--no-ff` commit each; skip a branch already contained, not existing, or whose REVIEW-RESULT.md does not say MERGE / MERGE-WITH-NITS; conflicts keep both intents | done - seven merges in plan order: f08e80e4fa (host-logprobs), cb9aeb0f9d (gl-tool-name), acfaea9047 (glimmer-docs), a507f2c2b6 (shared-openings-gl), a917507f21 (nc-ram-experts), 4ed621612a (mac-both-review), 52fd149d19 (relief-reader-fence, the fix pass for the previous review's H1). `saguaro/q1-gate-disk-full-142` correctly skipped: its tip 49a8375b0b carries only REPORT-gate-disk-full-142.md, no REVIEW-RESULT.md (verified). The previous review's H1 is fixed: relief-reader-fence's tip 8a4b163a5e does say MERGE-WITH-NITS and is now merged (52fd149d19). Conflicts keep both intents: `Rig::submit` takes both `lp_top`/penalty and `root_doc` params (app/model_host/tests/host_loop_test.cpp:278-292) and `main()` calls both `lp_cases` and `root_doc_cases` (:2039); the `REVIEW-RESULT.md` add/add conflicts kept the incoming reviews (the six earlier merges' pattern). |
-| 2. After each merge build what it touches (CPU targets) and run the tests its report names; fix the merge, not the test | done - merge fixes c2137f0ac9 (switch-table evidence pins: drift from the nc-ram-experts insertion plus the pre-existing GLM_TP_FUSE pin) and 4be1763fc9 (`near` -> `lp_near` rename only, no assertion weakened); the branch-named tests re-run by me below all pass. |
-| 3. Unmeasured switches stay off; nothing of this list may change a default | done - `root_doc` defaults false (runtime/sched/include/saguaro/sched/host_loop.hpp:73, app/model_host/host_main.cpp:109; only `--root-doc` or the settings' `root_doc` sets it); `NEMOCHONK_LANE_SPLIT` is getenv-only, off when unset (models/nemochonk/model/nc_model.cpp:1808); `SAGUARO_METAL_UNIFIED_DRAIN` keeps its 1.4 default (engines/qfn/src/program/generate.cpp:16254). The removal of `SAGUARO_KV_RELIEF_GRACE_MS` (config/env_reads_allow.txt, config/names.csv) is the relief branch's own replacement of the guessed sleep with the reader-driven wait - its plan's item, not a default flip. Off-paths: with `lp_top == -1` `pick.logprobs` stays false and `emit` calls the plain `ev_.token` (runtime/sched/src/host_loop.cpp:899, 1333-1336); with `root_doc` off `open()` falls through to `root_scan` (runtime/sched/src/host_loop.cpp:619-624). |
-| 4. At the end the Python tests of serve/ and tools/ in parts and the CPU ctest set, compared with the base; remove the REPORT/REVIEW files from the root in one last commit; no push | done - cleanup commits bcb5e7d31f and b043e043f9 remove the merged branches' REPORT/REVIEW/FIX files; the root keeps REPORT-merge-142a/b/c.md, which the base itself already carried (142a, 142b at d4bdf7d066) and which the plan's closing instruction requires (item 5). My re-runs: full CPU ctest 245/245 (scratch/build-cpu, -j 6); the named Python modules below all OK. `tools.test_repo_tidy.test_no_task_files_tracked` fails at HEAD listing FIX-REPORT.md and the three merge REPORTs - the same class the base already had (its tree carries 142a/b's reports); disclosed in the report, not a regression. No push (the manager's job). |
-| 5. Finish with REPORT-merge-142c.md: a line per branch, test counts, and one list of every card check still owed | done - 6eb128b540 adds the relief-reader-fence-142 line, the re-run counts and the branch's card checks to the single manager list (REPORT-merge-142c.md:66-83, 134-143); every merged branch and the gate skip has a line. |
+- Step 1's proof test re-run (standalone g++, CPU): `engines/qfn/tests/core/qwen4_geometry_select_test.cpp`
+  — 4/4 checks pass, including "before selection the guard refuses the Qwen4 file on block_count" and
+  "after select_geometry_for_file the guard accepts the Qwen4 file". The fix is in the base as the report
+  says: `engines/qfn/src/program/generate.cpp:2626` calls `strata::core::select_geometry_for_file(...)`
+  in the `--plan` block before `geometry_from_gguf` reads `block_count` (the guard's refusal follows at
+  :2630-2633). Commit 4b90a0b1108d is indeed not an ancestor of this branch; the test file predates the
+  base (539d91149d, "Saguaro 1.4.0"), so no code or test change was needed — the plan's "prove it with a
+  test" branch.
+- Test modules named by the report, re-run one at a time with the venv python:
+  - `python -m unittest tools.test_setup_plan` — 61 tests OK (report: 61).
+  - `python -m unittest tools.test_update_check` — 14 tests OK (report: 14).
+  - `python -m unittest tools.test_gate_plan_precheck` — 13 tests OK (report: 13).
+- The report's engine-contract table checked against the code (its file:line cites are accurate):
+  - model host (nemochonk/glimmer): `app/model_host/host_main.cpp:789-791` (`hp.why` → one stderr line,
+    return 1, no JSON), `:818` (verdict JSON on stdout, return 0), `:133` (usage → return 2), `:775-778`
+    (no family → return 1).
+  - ik2: `src/ik2/ik2_main.cu:148-151` (`fatal_exit()` → `std::_Exit(1)`), `die()` at `:169-171` — exit 1,
+    no JSON, as the report says.
+  - maya: `src/program/generate.cpp:6199-6204` — unknown argument → `usage()`, return 2.
+  - planner flags: `families.planner` True for qfn/qwen4/nemochonk/glimmer, False for
+    glm/deepseek/minimax/hy4/ling/ik2/ernie (verified by running the module) — matches the report.
+- The diff touches no C++/CUDA/HIP file and not `serve/qfn_engine.py` (the generated file), so there is no
+  CUDA target to build and the changed files have no HIP part — no HIP syntax check applies (said, per the
+  brief). No new locks, threads, or stdout writes off the main thread; do_update's new crash/refusal/
+  missing-engine restore branch (saguaro.py:5679-5694) mirrors the existing CTX-8 cancel restore
+  (saguaro.py:5715-5730) call for call and runs on the update's main thread.
+- D-069: no decision by a card's product name added — the diff contains no card names at all.
+- No paths outside the repo and no secrets in the diff. The two bench outputs the plan named
+  (`bench/cb2-p3d/mangonel-update2.out`, `bench/gate-140b5/update-fix.out`) are genuinely absent from this
+  tree, as the report's open-questions note says; nothing in the change depends on them.
 
 ## Findings
 
-Medium (carried from the branch's accepted MERGE-WITH-NITS, not introduced by this merge):
+### Nits (non-blocking)
 
-- M1. `open_with_root`'s copy-failure path broadens the OFF path. runtime/sched/src/host_loop.cpp:775-779: on a `mount_root` failure the row now sets `root_tried`, clears `root_at` and reads anew - the old `store_.short_of_memory()` hold-and-retry is gone for system roots too, so this fires with `root_doc` OFF as well and the OFF behaviour is not byte-identical to the base. Answers are unchanged (host_loop_test passes on both seats including `wait_shortfall_cases`, re-run by me), and the branch's own review (4dc2d787e7, MERGE-WITH-NITS) accepted it with the suggested one-line gate (`cfg_.root_doc && r.req.root_doc >= 0`). Carried as the branch left it, per the plan's step 1 (merge branches whose verdict is MERGE / MERGE-WITH-NITS).
+1. saguaro.py:4912 — `_plan_crashed()`'s 128+signal list covers SIGILL/ABRT/FPE/KILL/BUS/SEGV
+   (132/134/136/137/138/139) but not 128+SIGTERM (143) or 128+SIGPIPE (141). A direct exec on POSIX
+   returns a negative rc (covered at saguaro.py:4906-4907), so this only bites an engine run through a
+   wrapper shell that is killed by SIGTERM/SIGPIPE: it would read as the ordinary no-planner and the
+   update would go on. Extend the tuple or say the boundary in the comment.
+2. tools/test_update_check.py — no update-level test for the `missing engine:` branch (restore + failed +
+   rc 1); its coverage is plan_verdict-level only (tools/test_setup_plan.py:249-253). The branch shares
+   the restore sequence with the tested crash/refusal paths, so the risk is low.
+3. tools/test_update_check.py:273 — the refusal update test patches `plan_verdict` instead of driving a
+   real refusing fake; justified in its docstring (the fake install's family glm is a non-planner, so a
+   real exit-1 fake would classify as no-planner) and the classification itself is pinned by
+   `PlanVerdictKinds` (tools/test_setup_plan.py:233-238). Acceptable as it stands.
 
-Low:
+### Checked and found correct
 
-- L1. The HIP check lists over-claim: REPORT-merge-142c.md:77-79 and FIX-REPORT.md name `remote_expert_opt.cu`, `src/core/glm_model.cu`, `src/hy4/hy4_model.cu` as checked, but none of the three is changed in `d4bdf7d..HEAD` (verified against the merge diff and the branch's own diff `4844f1ff..8a4b163a5e`, which touches only `src/mm3/mm3_model.cu` of those). Harmless over-reporting - my own `-fsyntax-only` of every actually-changed file passes (below).
-- L2. FIX-REPORT.md (9f29de6a99) re-enters the root after the cleanup commits; `tools.test_repo_tidy` lists it with the merge REPORTs. The merge reports are the plan's closing artefacts and match the base pattern; FIX-REPORT.md is the fix pass's record - the manager may drop it at push time.
-- L3. The disclosed `serve.test_stop` failures do not reproduce: run alone on HEAD it passes (21 tests OK, 1 skipped) and `serve/test_stop.py` is untouched by this diff (empty `git diff --stat`). The 6-part run's 15 failures look load-induced flakiness of a signal/timeout-sensitive module; the count is better than reported, not worse.
+- A crash is never read as "fits": `_plan_crashed` is checked before stdout is parsed
+  (saguaro.py:4976-4977), so a valid-looking JSON object from a killed process is never a verdict —
+  tested with a fake that prints `{"valid": true}` and then SEGVs itself
+  (tools/test_setup_plan.py:225-231, tools/test_update_check.py:257-271).
+- A verdict is read only from exit 0/1 (saguaro.py:4978-4979), matching the QFN and host contracts in
+  the report's table; an exit-2/usage answer stays the ordinary no-planner and the update goes on as
+  before — the feature-OFF path is byte-identical (the pre-existing no-planner tests pass unchanged).
+- The missing-engine pre-check (saguaro.py:4956-4957) and the `FileNotFoundError` between the check and
+  the run (:4972-4973) both surface as `missing engine:`; do_update restores and fails the config
+  (saguaro.py:5679-5694) and setup_plan_check fails (saguaro.py:5271-5276). This changes the old
+  "could not be run → goes on" behaviour for a missing engine — exactly what the plan required ("a
+  missing engine ... as what they are").
+- The `is_planner` fallback (saguaro.py:4960-4963) degrades to False when the family cannot be read, so
+  an unreadable config can never fabricate a refusal; the env path keeps the old "the config's cards
+  could not be read" answer (saguaro.py:4964-4967).
+- The crash/refusal restore in do_update writes no block note and does not roll the checkout back —
+  consistent with the report's design (the note is for configs that do not fit; the checkout rollback
+  belongs to the cancel path, which returns immediately, while this branch continues with the other
+  configs on the new checkout, as a failed build does).
 
-No FIX-FIRST ground remains: the previous review's H1 is merged and verified; every other required check was reachable in this worktree and done. No BLOCKED.md is written - nothing needed a manager action, a missing tool or file, or a scope decision.
+## Plan conformance
 
-## Checks re-run by me (this review)
+| # | PLAN item | Status |
+|---|---|---|
+| 1 | Find where `--plan` reads block_count and fix the check (or the table); a test with a 40-layer fake; first check whether the tree already does this — if so, prove it with a test and go on | done — the fix is already in the base (engines/qfn/src/program/generate.cpp:2626, before the guard reads block_count); the 40-layer fake test engines/qfn/tests/core/qwen4_geometry_select_test.cpp is in the tree (predates the base, 539d91149d) and passes 4/4 — re-run by this reviewer. No code change needed, per the plan's "prove it" branch |
+| 2 | Go through every engine and family the setup offers: the update plan check must understand its answer, a refusal, a crash and an engine that is not there each as what they are; a crash is never read as "fits" | done (commit 0fdef73ee7) — plan_verdict classifies the four kinds (saguaro.py:4931-4985), do_update restores the engine/reader and fails the config (saguaro.py:5679-5694), setup_plan_check fails (saguaro.py:5271-5276); 8 new tests, all pass; the audit table verified against the engine sources above |
+| 3 | Host-config-143 fixes the model host's card numbers: leave that part alone | done — the diff touches no host-config or card-number code |
+| 4 | Finish with REPORT-plan-check-143.md | done — the report is present; every claim spot-checked (engine contracts, test counts, the absent bench outputs) is accurate |
 
-CUDA, compile-only (nvcc 13.1, sm_75, `-j 6`, no binary run), with the changed objects force-deleted so every changed file really recompiled:
-- scratch/build-cuda: `saguaro_host` (host_main.cpp, host_loop.cpp, engine_server.cpp), `saguaro_wire` (wire_gen.cpp), `maya_engine` (expert_source.cpp, remote_experts.cpp), `nemochonk_model` (nc_model.cpp), `maya-mm3` (mm3_model.cu) - all rc 0.
-- scratch/build-qfn-cuda: `saguaro-qfn` (expert_source.cpp, peer_experts.cpp, remote_experts.cpp, prefill.cpp, generate.cpp) - rc 0, linked.
+No required item is missing or deferred; no test was weakened; nothing went from "answered" to
+"refused/fails" except the intended new behaviour (a crash/refusal/missing engine now stops the check
+instead of silently going on — the plan's own requirement).
 
-HIP `-fsyntax-only` through the coder's single configure (scratch/hip-syntax/configure/compile_commands.json, 676 entries, gfx1201, post-merge with no source change since; the full sweep was NOT run - integration runs it once): all 11 changed non-test files with an entry pass rc 0 - host_main.cpp, expert_source.cpp, peer_experts.cpp, remote_experts.cpp, prefill.cpp, generate.cpp, nc_model.cpp, host_loop.cpp, engine_server.cpp, wire_gen.cpp, mm3_model.cu. The other 12 changed files (the test sources and the Metal-only engines/qfn/metal/src/engine/window.cpp) have no HIP entry (MAYA_BUILD_TESTS=OFF in that configure; Metal sources are outside the HIP build) - no HIP check applies to them.
+Rules checked: CTX-8, D-033, D-041, D-069 (the rule ids the changed code's own docstrings name; plans/arch-next/SPEC-saguaro.md is not present in this tree, so there were no further SPEC rule ids to check against).
 
-CPU ctest (scratch/build-cpu, CUDA/HIP off): 245/245 passed (`ctest -j 6`, scratch/review-ctest.log).
+## CUDA / HIP
 
-Python (one module at a time, /opt/llm/saguaro/.venv/bin/python): serve.test_model_host + serve.test_logprobs + serve.test_glimmer_encoding + serve.test_mistral5_encoding - 151 OK (53 skipped); tools.test_models_doc + tools.test_docs_new_engines + tools.test_setup_quant_choices + tools.test_cfg7_completeness + tools.test_repeatable_switches + tools.test_check_env_ban + tools.test_check_win_macros - 70 OK; serve.test_legacy_env_warn + serve.test_dashboard - 127 OK; serve.test_wire_codec + serve.test_wire_replay + tools.test_wire_cpp_codec - 18 OK; serve.test_stop - 21 OK (1 skipped). The coder's full serve 6-part and tools-suite counts were not re-run wholesale; the failures they disclose are pre-existing or (L3) not reproducing.
+The change is Python only (saguaro.py and two test modules). No C++, CUDA or HIP file was touched: no
+CUDA target to build, and the changed files have no HIP part, so no HIP syntax check applies. No GPU
+test binary was built or run; everything above is CPU-only.
 
-Other brief checks:
-- Locks: no nested acquire of a non-reentrant lock in the diff - `reader_fence.hpp`'s `async_mu_` and `slot_mu_` are each taken alone (`wait_quiet` releases `async_mu_` before the slot scan, engines/qfn/include/saguaro_qfn/core/reader_fence.hpp:216-229); the `nc_model.cpp` `emu` lock_guards are short, unnested sections.
-- Threads / stdout: `EngineServer::token_lp` (runtime/serve/src/engine_server.cpp:332-335) writes the blp frame then the batch_token frame, each a whole `io_.write`; the host loop stays single-writer per row group as before.
-- Generated file: serve/qfn_engine.py is not in the diff (generator rule moot).
-- Tests exercise the change: relief_fence_test (held reader, storm, never-ending reader, the `copy_blob` storm), host_loop_test's `lp_cases`/`root_doc_cases`, sample_logprobs_test - all re-run or built and passing.
-- No paths outside the repo and no secrets in added code (absolute toolchain paths appear only in report prose); no D-069 product-name decision in added code (P40/9070/T4 appear only in the reports' card-check lists as measurement platforms and in pre-existing doc text).
+## GPU tests left to the manager
 
-## GPU tests left to the manager (none run here)
-
-The card-check list in REPORT-merge-142c.md:113-158 stands in full: the host-logprobs card run, the `--root-doc` A/B, the `NEMOCHONK_LANE_SPLIT` A/B (P40 / RX 9070 XT), mac-both-review's Metal and soak checks, the relief give-way-under-load checks, the 668-file HIP sweep and the full CUDA+HIP builds (integration), and the merge-142b carry-overs. I ran no CUDA/HIP binary, no engine, and no nvidia-smi; every GPU artefact above was compile-only.
+None specific to this change (Python only). The manager's GPU list is the one already in
+REPORT-plan-check-143.md ("Left for the manager (GPU)"): real `saguaro-qfn --plan` on a real 40-layer
+Qwen4 pack; real `saguaro-model --plan` on nemochonk and glimmer configs (valid, invalid, and the
+exit-1 refusal); an end-to-end `--update` with a crashing plan engine on a real install.
