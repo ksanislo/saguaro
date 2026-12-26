@@ -1,38 +1,37 @@
-# Review: gate-only-142
-
 MERGE-WITH-NITS
 
-Rules checked: none touched
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is not in this worktree; D-069 checked - no product-name decision added)
 
 ## Plan conformance
 
-- Plan item 1, `--only` / `--skip-steps` (names checked, gate order kept, `--only soak`/`load` on a non-rc ref): done, commit f4d37ccd16 (`tools/release_gate.py:563-634`, `tools/release_gate.py:657-661`, `tools/release_gate.py:2206-2209`).
-- Plan item 1, a `--only` run recorded partial and never release-ready by itself; passes of the same commit from several runs add up: done, commit f4d37ccd16 (`tools/release_gate.py:2625-2655`, `tools/release_gate.py:2736-2741`, `tools/release_gate.py:2789-2796`, `tools/release_gate.py:2884-2885`, `tools/release_gate.py:2954-2955`).
-- Plan item 2, step script removes `/tmp/<host>.hold` only when this run created it: done, commit d004bd79e1 (`tools/release_gate.py:826-850`, `tools/release_gate.py:799-819`).
-- Plan item 2, same for the P3 exit tool and Paul's hold: done, commit d004bd79e1 (`tools/release_gate.py:2892-2901`, `tools/p3_exit.py:1013-1022`, `tools/nemochonk/nc_cards.py:639-648`, shared helpers `tools/release_gate.py:320-334`); nc_cards/p3_exit inherit the mangonel/mortar fix via `RG._hold_block` / `RG._restore_block`.
-- Do not change what a step tests: done. Default (no `--only`/`--skip-steps`) step names are identical for every host/ref checked against the base commit, and the only script diffs are the mangonel/mortar hold blocks.
-- CPU tests that fail without the change: done (new `OnlySkipSteps` + hold tests; counts verified below).
-- Finish with `REPORT-gate-only-142.md` (20 lines): done, 17 lines, commit 18d2105921.
-- Push step: none in the plan; commits are on the local branch for the manager to push.
+| Plan item | Status |
+|---|---|
+| 1. Audit every error exit between capture begin and end in ling, file:line, which leave the stream capturing and what the next step does | done (8d6b52e837, REPORT-graphs-ling-capture-142.md:2-4; verified against base f396d453: BeginCapture src/ling/ling_model.cu:3936, EndCapture :3938, Instantiate :3939, Launch :3942, window :6262-6268) |
+| 2. Fix as the engine that already handles this does, end capture / drop half graph / rerun uncaptured / go on; CPU fake test that fails without the fix; check glm, hy4, ik2, mm3, fix there only if same few lines else list | done (8d6b52e837: src/ling/ling_capture.hpp, src/ling/ling_model.cu:3960-3975 and :6291-6306, tests/ling_capture_test.cpp; glm/mm3/hy4 checked, ik2 five sites listed at REPORT:17) |
+| Finish with REPORT-graphs-ling-capture-142.md, 20 lines, verdict first | done (f942b8f346, 20 lines) |
 
-## Verification run by the reviewer (CPU only, one module at a time)
+## Verification run by reviewer
 
-- `tools.test_release_gate`: 235 tests OK.
-- `tools.test_p3_exit`: 96 tests OK.
-- `tools/nemochonk/nc_cards.py`: `py_compile` only (its test module is not named by the plan).
-- Python-only change: no HIP/CUDA part, so no HIP syntax check or CUDA build applies.
-- No GPU tests run. Left to the manager: `--only soak` on a commit on a card host; a pre-existing `/tmp/<host>.hold` surviving a live step; the full gate after the change.
+- CPU test, one at a time: `c++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc/ling tests/ling_capture_test.cpp` and ran it - ALL ling_capture_test PASSED (success, body-throws, end-fails, instantiate-fails, begin-fails, direct-throws).
+- CUDA build, changed targets only, -j 6: forced rebuild of src/ling/ling_model.cu into scratch/cuda-build with `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=75`, targets saguaro-ling and ling_capture_test - exit 0, no warnings/errors.
+- HIP: configured once via tools/hip_syntax_check.py functions (--rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201), then -fsyntax-only from compile_commands.json for the only changed HIP file, src/ling/ling_model.cu - exit 0. Full sweep not run. src/ling/ling_capture.hpp and src/ling/ling_model.hpp are covered through that compile; tests/ling_capture_test.cpp, CMakeLists.txt and the workflow have no HIP part.
+- No GPU use: no GPU test binaries, engine, or nvidia-smi run.
 
 ## Findings
 
-- Minor (nit): the hold take is check-then-touch, not atomic — two runs starting together can both see the file absent, both set `GATE_HOLD_OWNED=1` / report `created`, and the first to finish removes the other's hold (`tools/release_gate.py:844-850`, `tools/release_gate.py:320-334`). This still fixes the reported single-run case; an atomic create (`noclobber` redirect) would close the race.
-- Minor (nit): `tools/nemochonk/nc_cards.py:641-648` Paul-hold change has no test exercising a pre-existing hold (the identical pattern is tested for `release_gate` and `p3_exit`); only `py_compile` was run there.
-- Minor (nit): a `--only` naming every step of a full gate is recorded `partial: True` on its row but `latest_by_host` clears it once the union covers a full gate (`tools/release_gate.py:2649-2651`). Safe — every step did run and pass — but it makes "a `--only` run never makes a version release-ready by itself" depend on the union, not the flag.
-- Minor (nit): stale dry-run wording still says Paul's hold is "touched and removed around each of them" (`tools/release_gate.py:3122-3124`).
-- No correctness bug, lock/threads/stdout, generated-file, secret, out-of-repo-path, or D-069 finding. Existing hold assertions were updated for the new script, not weakened.
+### Nits
 
-## GPU tests left to the manager
+- src/ling/ling_model.cu:3960-3975 - graph_ok is computed once before the GPU loop, so after a capture failure on gi 0 sets graphs_broken_, a later GPU in the same step still attempts a capture (then falls back). Harmless (broken is set, later steps go direct) but the second attempt is wasted work; recomputing graph_ok per GPU would avoid it.
+- src/ling/ling_model.cu:3972 and :6303 - a CK(cudaGraphLaunch) failure after a successful capture still throws with graph_ready true, so the next step retries launch only. Pre-existing behaviour, not a capture-mode leak, and the report states it (REPORT:3); leaving it is acceptable.
+- src/ling/ling_capture.hpp:29 - the State values passed in from the caller are ignored by capture_or_fallback (it uses locals). Harmless on first capture, where gs.graph/gs.graph_exec are null, but the unused input is slightly misleading.
+- REPORT-graphs-ling-capture-142.md:5-6 - the reference pattern is cited by file:line range (mm3 src/mm3/mm3_model.cu:4517-4532, glm src/core/glm_layer_graphs.hpp:85-88) but not quoted verbatim, as plan item 2 asked. The fix does follow the pattern (verified: EndCapture always, half graph destroyed, body(false) rerun, graph_on/graphs disabled); documentation nit only.
 
-- `--only soak` on a commit on a card host.
-- A pre-existing `/tmp/<host>.hold` surviving a live step.
-- The full gate after the change.
+### Checked, no finding
+
+- Correctness: helper always calls end_capture after a successful begin (src/ling/ling_capture.hpp:41), destroys a half graph on body/end/instantiate failure, clears the error, sets broken and runs the fallback once; a fallback throw propagates only after capture is closed. CaptureOps (src/ling/ling_model.cu:59-79) returns bool and never throws, so CK cannot strand a capture. Instantiate failure destroys both graph and any exec (src/ling/ling_capture.hpp:53-56).
+- Feature OFF unchanged: the graph_ok=false path, the pos==0 path and the replay path are byte-for-byte the old sequences; a successful capture is begin/body/end/instantiate/launch in the old order. graphs_broken_ only adds a gate in step() and step_window() (src/ling/ling_model.cu:3945, :6279).
+- Locks/threads/stdout: no locks, threads or output added; capture runs in the existing single-threaded step loop.
+- Generated file: serve/qfn_engine.py untouched.
+- Other engines: glm safe (src/core/glm_layer_graphs.hpp:85-88, src/core/glm_dflash.cu:1661-1700), mm3 safe (src/mm3/mm3_model.cu:4517-4532), hy4 has no BeginCapture/EndCapture; ik2 gap correctly listed, not fixed (src/ik2/ik2_main.cu:7686, 8595, 9032, 10049; src/ik2/ik2_draft.cu:1120).
+- No paths outside the repo and no secrets in code changes (only the toolchain paths already named in the plan's HIP command appear, in REPORT:15).
+- GPU tests (capture-failure injection and bit-identical replay) remain for the manager, as the plan is CPU-only.
