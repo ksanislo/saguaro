@@ -1,41 +1,41 @@
-MERGE
-
-# Review — nc-lane-vector-142 (diff cffda1104728706b68efd5270685da7674bfe411..HEAD, re-review after FIX-FIRST fixes)
+MERGE-WITH-NITS
 
 Rules checked: none touched
-D-069: no card product-name dispatch in the diff (checked separately; SPEC-saguaro.md is not present in this worktree, so no other SPEC rule ids are citable here).
+
+Review of `git diff 5c01fdd70afaad2246f61ed565cf73f5cacaefe7..HEAD` (6 commits, 8 files) against PLAN-nc-lane-fix-142.md, REPORT-nc-lane-fix-142.md and ref/SECOND-LOOKS-142F.md section 1. SPEC-saguaro.md is not present in this worktree, so no SPEC rule ids are citable; D-069 checked separately: no product-name dispatch in the diff (P40 appears only in comments/report quoting the measured 304 -> 162 ms claim, moe_cpu_lane.cpp:259-262).
 
 ## Plan conformance
 
 | # | Item | Status |
 |---|------|--------|
-| 1 | Reuse QFN vector rows, no second copy, repo-only code | done (df85651fe6) — `models/nemochonk/CMakeLists.txt:70-84` compiles QFN's `iq_avx2.cpp`/`iq_avx512.cpp`/`kq_avx2.cpp`/`kq_avx1.cpp`; `models/nemochonk/moe/moe_cpu_lane.cpp:219-223` includes the shared `iq_avx1_kern.inc` |
-| 2 | AVX1 / AVX2 / AVX-512 chosen at run time; scalar fallback | done (df85651fe6, gate fix 52b93fc4e3) — `vector_tier_for` at `models/nemochonk/moe/moe_cpu_lane.cpp:392-401` falls through tiers to the scalar row; `vec_*` gates at `:138-178` now require the full QFN ISA sets (Finding 1, verified below) |
-| 3 | Bit-for-bit where integer sums allow; float-order difference stated and bounded in a test | done — `q8k_close` at `models/nemochonk/tests/moe_cpu_lane_test.cpp:173-175`, headroom restated truthfully (fix 2ad98fe32d); AVX1 measured in the report, AVX2/AVX-512 re-measure noted as other-machine work, not a GPU item |
-| 4 | Tests: every type, odd lengths, unaligned rows, all levels this PC can run, vs scalar; small `nice`d timing per type as one measurement | done (fix 468477576c) — all 12 Q8_K types get `vs_core(..., 768, 256)` (`:482, 485, 498`) and `unaligned()` (`:503-505`); timing in `REPORT-nc-lane-vector-142.md:53-55` |
-| — | Finish with REPORT-nc-lane-vector-142.md | done (028ea61ba3, bound note corrected 2ad98fe32d) |
+| 1 | Production-width bound vs the double sum, both rows, every type, five seeds; improve the vector row first if it is worse | done (35085190ee) — `vs_double` at moe_cpu_lane_test.cpp:676-735, called for all 12 Q8_K types at up 768->4096, down 4096->768 on chained relu^2-clamped up outputs, and 1024->1024, five seeds, nt=2, both scalar and default-tier rows vs `double_ref` (double sum, 2e-5 x sum \|terms\|). Vector row measured worse at in <= 1024 (worst 4.1e-6 vs scalar 3.2e-7 of sum \|terms\|); no lane-level sum-order fix available (QFN kernels accumulate in eight float lanes + hsum, row stride tied to contraction) — stated at moe_cpu_lane_test.cpp:343-351, bound set at 5x the worst measured deviation. No better order was available without repacking weight rows, so the bound-first outcome stands. |
+| 2 | NEMOCHONK_LANE_VECTOR off until KL check passes; one log line when on; exact KL command named | done (0ccfaf663a) — moe_cpu_lane.cpp:271-279: unset/empty/0 -> scalar, nothing printed; on -> exactly one fprintf. KL command verbatim at moe_cpu_lane.cpp:259-269 (flags verified against models/nemochonk/model/run_main.cpp:82-103, 119). ctest sets `NEMOCHONK_LANE_VECTOR=1` (CMakeLists.txt:420) so the suite exercises the vector rows while the default stays off. |
+| 3 | Worker failing before the barrier: no hang, no terminate, error reaches caller with pool and without; allocation-failure test, both ways, time limit | done (c664a49265) — new moe_lane_split.hpp:51-74 allocates inside the try, arrives at the barrier on every path, skips down only when allocation failed, joins every spawned thread; split_dispatch used by the nc_model.cpp:1938 split arm. lane_split_test.cpp runs alloc-fail (hook + real bad_alloc), down-phase throw, no-failure, nw=1, and post-failure pool reuse, all under a 10 s watchdog. |
+| 4 | Nit: upbuf comment carries top_k | done (f09bc1906f, folded into df5c3b7acf) — nc_model.cpp:1932: T * top_k * fexp floats, 8 MiB at 64 rows/top_k 8/4096, 10 MiB at top_k 10 (arithmetic verified). |
+| 5 | Nit: lazy-init races on lane switches / pool creation | done (df5c3b7acf) — lane_split_on()/lane_pool_on() (nc_model.cpp:1807-1835) use std::call_once; first lane_pool_ creation guarded by a static mutex (nc_model.cpp:1891-1899), pooled computed before the lock, no nested acquire. |
+| — | Finish with REPORT-nc-lane-fix-142.md | done (2bc67b64ed) |
 
-## Previous FIX-FIRST findings — re-verified
+No required item missing or deferred; no test changed from answered to refused/fails and no assertion weakened (the old 2e-3-of-result comparison is superseded by the double-sum bound, which is checked for both rows). No push step required: commits on the local branch suffice (manager pushes).
 
-1. **AVX-512/AVX2 detection too weak** — fixed. `detect()` (`moe_cpu_lane.cpp:158-178`) now gates `vec_avx512` on F+BW+VL (EBX 31) + VNNI (ECX 11) + VBMI (ECX 1) + F16C + ZMM state, matching `engines/qfn/src/kernels/cpu/expert_layout.cpp:42-86`'s `cpu_avx512_ok()` plus F16C for `iq_avx512.cpp`'s `_mm_cvtph_ps`; `vec_avx2` requires AVX2+FMA+F16C, matching `cpu_avx2_ok()` (`expert_layout.cpp:111-130`). VL also covers the 256-bit popcount in `iq512x_rows`, which `iq512x_supported()` (`iq_avx512.cpp:581-583`) itself does not check. MXFP4 keeps its weaker `tier_ok()` gate; dispatch uses `vector_tier_ok()` (`:186-194`). Bit positions verified against CPUID leaf 7.
-2. **Plan item 4 missing for Q2_K/IQ3_S** — fixed: `vs_core(..., 768, ...)` and `unaligned(...)` added for both (`moe_cpu_lane_test.cpp:482, 485, 504-505`); all 12 types covered.
-3. **Bound headroom overstated** — fixed: comment at `moe_cpu_lane_test.cpp:163-172` now states ~1.8x (in 2048) / ~1.3x (in 512) and that AVX2/AVX-512 order is unmeasured; report updated the same way (`REPORT-nc-lane-vector-142.md:59-66`).
-4. **Relaxed assertion where scalar row runs** — fixed: `vector_tier_for(int, uint32_t, size_t)` is public (`moe_cpu_lane.hpp:42-48`, defined `:392-401`) and `vs_core` (`:237-238`), `tier_identity` (`:279, 296`) and `unaligned` (`:327`) gate `q8k_close` on the tier actually selected, per up/down contraction. Q3_K and fall-throughs stay bit-for-bit.
-5. **Duplicate-symbol hazard** — fixed: lane's `iq256_gather_setting` / `cpu_gather_fast_here` are weak (`moe_cpu_lane.cpp:66, 74`); `nm` on the built archive confirms both as `W` (and `ggml_table_f32_f16` as `V`). Semantics match `expert_layout.cpp:211-262` (conservative `false` for the gather probe).
-6. **`-ffp-contract=off` misattributed** — fixed: `models/nemochonk/CMakeLists.txt:63-70` now states it is the lane's own conservative choice, not QFN's; plain-form wording corrected at `:64-66` and `moe_cpu_lane.cpp:321`.
+## Findings
 
-## Checked, no finding
+Nits only:
 
-- Feature OFF: `vector_on()` (`moe_cpu_lane.cpp:259-268`) returns `kScalar` before any kernel; the scalar loop at `:359-367` is the base code unchanged. Ran the test binary with `NEMOCHONK_LANE_VECTOR=0`: 5738 checks, 0 failed.
-- No second copy of any kernel; `ggml_table_f32_f16` provision (`:47-55`) is weak and filled from `f16_to_f32` before `main`; `bsums` packing (`:307-311`) matches `moe.hpp`'s derivation.
-- No locks, threads, or stdout interleaving added; `vector_on()` is a thread-safe function-local static, one stderr line only when the env var is explicitly set. `serve/qfn_engine.py` untouched; no secrets; no paths outside the repo in the diff (CMake uses `PROJECT_SOURCE_DIR`).
+1. **Direct (non-ctest) run of the lane test does not exercise the vector row.** `vs_double` calls `down_tier(tier(), ...)` (moe_cpu_lane_test.cpp:713), and `vector_tier_for` returns kScalar when the switch is off (moe_cpu_lane.cpp:405), so with the env unset the "vector" row is a second scalar row and the 6098 checks pass vacuously for vector accuracy. The ctest entry sets `NEMOCHONK_LANE_VECTOR=1` (CMakeLists.txt:420), so the suite as wired does exercise it — I verified both runs (see below). The report's "unset run passes 6098" should not be read as vector coverage.
+2. **split_dispatch trusts pool size == nw** (moe_lane_split.hpp:45,75-76). If a pool were ever created with a different worker count than the `nw` passed in, the barrier deadlocks. In nc_model.cpp both come from `lane_threads()` (nc_model.cpp:1897,1930), and the tests use matching counts, so the invariant holds; a guard/assert would make it self-evident.
+3. **Thread-creation failure in the spawn arm can still hang at the barrier** (moe_lane_split.hpp:80-87): if `emplace_back` throws mid-loop, the `catch` records it and the join loop then waits on spawned threads blocked at `sync.arrive_and_wait()` for a caller that never runs. This is the pre-existing shape (old nc_model.cpp code) and is outside the plan's allocation-failure fault, but the header's "joins every thread it made, even when a dispatch throws" claim does not cover it.
 
-## Verification run (this worktree, CPU only, no GPU)
+Checked, no finding: OFF behaviour — vector default is now the scalar row (the old explicit `=0` path); split/pool switches are unchanged in semantics, only initialisation is synchronised. Locks: no nested acquire of a non-reentrant lock anywhere in the diff; `record()` takes `emu` briefly; the pool mutex is held only for creation. Threads/stdout: one stderr line per switch, via function-local static / call_once. `serve/qfn_engine.py` untouched (its generator is gone since 12-05, so no generated-file issue arises). No secrets; no runtime paths outside the repo (the KL comment names `scratch/` outputs and the repo's venv python, as instructed). `double_ref` is an independent reimplementation and passing for all 12 types also validates it against the scalar row.
 
-- `cmake --build scratch/build --target nemochonk_moe_cpu_lane_test --clean-first -j6` — clean (one benign `extern`+initializer warning at `moe_cpu_lane.cpp:47`, as before); direct run: **5738 checks, 0 failed** (tiers `scalar avx1`); `NEMOCHONK_LANE_VECTOR=0`: 5738 checks, 0 failed.
-- CUDA build of the changed target (build only, no GPU run): `cmake -B scratch/build-cuda -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75`, then `cmake --build scratch/build-cuda --target nemochonk_moe -j6` — built and linked.
-- HIP: no changed file has a HIP part (diff is `.cpp`/`.hpp`/`.txt`/reports only; `moe_gpu.cu` unchanged). Configured once via `tools/hip_syntax_check.py`'s own `prepare`/`run_configure` (`--rocm /data/llm/toolchains/rocm-7.1-syntax --ggml /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201`, 678-entry `compile_commands.json`) and ran `-fsyntax-only` with the recorded flags on the only changed-file entry, `models/nemochonk/moe/moe_cpu_lane.cpp` — exit 0. The full 668-file sweep was not run, per instructions.
+## Verification run (this worktree, CPU only, no GPU run)
 
-## Other-machine work left for the manager (not a card)
+- `nemochonk_lane_split_test` (prebuilt, scratch/build): 24 checks ok.
+- `nemochonk_moe_cpu_lane_test` with `NEMOCHONK_LANE_VECTOR=1`: 6098 checks, 0 failed, exactly one log line; with the env unset: 6098 checks, 0 failed, no log line (see nit 1).
+- `nemochonk_model_place_fake_test`: 811 checks, 0 failed (all variants).
+- CUDA build (nvcc 13.1, -j6, nice -n 10, scratch/build-cuda, forced recompilation of the touched TUs): `nemochonk_moe`, `nemochonk_model`, `nemochonk_moe_cpu_lane_test`, `nemochonk_lane_split_test` — rc=0.
+- HIP: changed files with a HIP part are `moe_cpu_lane.cpp` and `nc_model.cpp` only (the two headers have no HIP part of their own and are covered through those TUs; the test files and CMakeLists.txt are not in the HIP build). Ran `-fsyntax-only` with the recorded commands from the existing 678-entry `scratch/hip-syntax/configure/compile_commands.json` (configured once by the coder with the prescribed rocm/ggml/arch): both rc=0. Full sweep not run, per instructions.
 
-- Run `nemochonk_moe_cpu_lane_test` on AVX2 and AVX-512 CPUs (those TUs were compile/link-checked only here), and re-measure the `q8k_close` bound there first (~1.8x headroom on AVX1; AVX2/AVX-512 float order unmeasured).
+## Left to the manager (card work, not run here)
+
+1. The KL check (command at moe_cpu_lane.cpp:259-269) and the P40 304 -> 162 ms re-measure, as listed in REPORT-nc-lane-fix-142.md:69-79.
+2. Re-measure the 2e-5 bound constant on AVX2 / AVX-512 hardware (this box is AVX1 only).
