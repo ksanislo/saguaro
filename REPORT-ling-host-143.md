@@ -24,7 +24,7 @@ started: **whether Ling loads or answers through `saguaro-model` is not known ye
 | ROCm 7.1 clang `-fsyntax-only`, gfx1201, same two files | no errors; flags set by hand, NOT `tools/hip_syntax_check.py` |
 | Declaration over the header of the published IQ2_XXS file (no weights read) | 42 blocks, 8,064 B a position, 74.9 MiB fixed a chat, 20,480 experts of 1.45 MiB; 4 x T4 holds all of them |
 | `ling_spec_test` with address and undefined-behaviour sanitizers | 53 of 53, no finding |
-| `saguaro-model`, CPU-only build | NOT finished in the time (busy machine): no link and no `--plan` run yet |
+| `saguaro-model`, CPU-only build, on the published file | links; `--describe` and `--plan` recognise the family and print it. The plan's verdict is `valid: false`, as this build knows no card's memory: a real verdict needs the device build |
 | `saguaro-model` and `saguaro-ling`, CUDA build | NOT finished: the link of either program after the `ling_engine` split is unproven |
 
 Not run: `saguaro-ling` against its old build (the seam is off there, but it was edited), the other CUDA archs
