@@ -1,79 +1,85 @@
-# FIX-REPORT - relief-reader-fence-142 (review fixes)
+# FIX-REPORT - relief-reader-fence-142 (re-review fixes)
 
-Review: ./REVIEW-RESULT.md. Every FIX-FIRST finding and both cheap nits fixed; one commit per fix
-(e4071e2a7b, f59be41806, c21e049463), then this report. CPU only: no GPU, no engine, no nvidia-smi.
-Files with no HIP part (Python/config/test files) need no HIP check; every changed .cpp/.hpp was
-syntax-checked with hipcc -fsyntax-only (gfx1201, configure once, changed TUs only - no 668-file sweep).
+Review: ./REVIEW-RESULT.md (re-review after e4071e2a7b, f59be41806, c21e049463, afd4585d37).
+Every FIX-FIRST finding and both cheap nits fixed; one commit per fix (983a8b4bea, 88882b25d7,
+0f452e7e98, f98e555e0f), then this report. CPU only: no GPU, no engine, no nvidia-smi.
+This report supersedes the previous round's FIX-REPORT (afd4585d37), whose findings 1-5 all
+stood as fixed in this review and are not re-opened here.
 
 ## Findings
 
-1. **High - copy_blob marked after latching** (`engines/qfn/src/core/expert_source.cpp:3409-3415`)
-   - Changed: the mark now precedes `resident_blob(index)` (commit e4071e2a7b), per
-     reader_fence.hpp's publish-before-latch protocol. The batch pre-check in `copy_blobs` only
-     compares the pointer for null and re-latches through the fixed `copy_blob`.
-   - The storm test still drives `blob()` directly, not `copy_blob()` - noted, not changed (the
-     protocol fix is what closes the race; a copy_blob storm case would duplicate it).
+1. **High / FIX-FIRST - two async-fill reader classes still unfenced**
+   (`engines/qfn/src/core/expert_source.cpp:6126` `expert_hit_run`, `engines/qfn/src/program/generate.cpp:9463`
+   K/V evict/refill). Both latched a blob and issued `cudaMemcpyAsync` with no Mark/AsyncHold, so a
+   relief flipping the offset between latch and issue waited for nothing and discarded under the
+   pending DMA - the fault 1 shape the earlier fixes closed for foresight/adaptive/peer/remote.
 
-2. **High - step 1 inventory incomplete; unmarked long-lived holders** (finding 2 / conformance item 1)
-   - Changed (commit f59be41806): added `ReaderFence::AsyncHold` - an epoch-tagged,
-     thread-independent hold acquired before the latch and released once the device copy lands;
-     `wait_quiet` now waits on holds started before the epoch. `ExpertSource::mark_reads_async()`
-     is the virtual the `FileExpertSource` override rides. Marked:
-     - ForesightSwap (`engines/qfn/src/core/expert_source.cpp:7429`): hold acquired before
-       `blob()`, owned by the Slot, released when the slot's event is seen landed (take / reuse
-       scan), on copy failure after a stream drain, or at teardown after the streams sync.
-     - Adaptive tier (`engines/qfn/src/program/generate.cpp:13752`): hold acquired before
-       `resident_blob()`, owned by the ASwap, released when the home's event lands in `a_ready`
-       (plus safety-net releases at round commit / next pick).
-     - PeerExperts open/adapt (`engines/qfn/src/core/peer_experts.cpp:229,374`): holds released
-       at the refill-stream sync (open) or in `apply_pending` once the refill event lands (adapt);
-       `close()` drains the stream and drops pending holds.
-     - RemoteExperts open (`engines/qfn/src/core/remote_experts.cpp:197,205`): blocking fills and
-       verify held by an RAII hold across latch + fill.
-   - Not changed (documented, not proven): the relief handler's device sync
-     (`engines/qfn/src/program/generate.cpp:7171`) still refuses only on `cudaErrorNotReady`, and
-     other async fills that were not in the findings (`expert_hit_run`'s blob->fill_slot in
-     engines/qfn/src/core/expert_source.cpp:6126, evict fills) still rely on it. They were not
-     marked: their release site is a later stream event the caller owns, and marking only the
-     issue window would not fence the DMA. Listed under "For the manager" below.
-   - REPORT-relief-reader-fence-142.md step 1 corrected accordingly.
+   - `expert_hit_run` (983a8b4bea): an `AsyncHold` (`d.src->mark_reads_async()`) is acquired
+     BEFORE `d.src->blob()` and `fill_slot`. On a failed/null latch the hold drops with the local.
+     On success a fresh `cudaEvent_t` is recorded on the stream right after the fill and the
+     (epoch, event) pair is parked in `ExpertDispatch::hit_fill_holds`
+     (`engines/qfn/include/saguaro_qfn/core/expert_source.hpp`); `release_landed_hit_fills()`
+     polls the pending list at every `expert_hit_run` entry and releases a hold only once its
+     event queries `cudaSuccess` (on a non-NotReady stream error it drains the stream first, as
+     ForesightSwap's filler does). If event create/record fails, the stream is synchronised and
+     the hold released immediately instead - the copy has landed either way. A non-file source
+     returns an unheld hold, which is never parked (no epoch-0 release against another holder).
+   - K/V evict/refill `kvg_trim` (88882b25d7): one `AsyncHold` per refill, acquired via
+     `srcp->mark_reads_async()` BEFORE `srcp->blob_stable(l, e)`; all holds drop only after the
+     existing `device_sync()` (the sync release the review asked for). On sync failure a second
+     best-effort `device_sync()` drain is attempted before the holds drop at return. A null
+     `blob_stable` leaves its (copy-free) hold in the vector until the sync - conservative.
+   - Not changed: the relief handler's `device_sync` refusal at
+     `engines/qfn/src/program/generate.cpp:7171` (still `cudaErrorNotReady`-only) - it is no
+     longer load-bearing for these two paths; the holds are. No other `blob_stable` call site
+     was touched: the review named only these two async classes, and the rest are synchronous
+     CPU reads or already-marked paths.
 
-3. **Medium - `relief_gaveup_said_` plain bool raced in phase 2**
-   - Changed (commit e4071e2a7b): now `std::atomic<bool>`, claimed with `exchange()` on give-up
-     and stored false on success. Phase 2 still runs without `complement_mu_`, as before.
+2. **Nit - CPU tests only drove manual `mark_reads()`, not `copy_blob()`**
+   (`engines/qfn/tests/core/relief_fence_test.cpp:145,200`). Changed (0f452e7e98): added
+   `test_copy_blob_storm()` - a reader runs 200 `FileExpertSource::copy_blob()` calls while a
+   relief thread trims (`relieve_ram_floor`) and restores (`restore_resident`) beside it; every
+   destination is compared byte-for-byte against the synthetic `experts.bin`. A mark-ordering
+   regression in the production `copy_blob` (e.g. latch-before-mark) can now discard under a
+   memcpy and fail here, instead of only by inspection.
 
-4. **Nit - Mark::release() cleared the destroying thread's nesting**
-   - Changed (commit c21e049463): nesting is read off the slot's depth (overflow: the issuing
-     thread's overflow count, reached through the Mark's stored ThreadState pointer), so a Mark
-     moved across threads clears the issuing thread's state. No behaviour change for same-thread
-     use (the prefill call sites).
-
-5. **Nit - wait_quiet overflow counter epoch-blind**
-   - Changed (commit c21e049463): comment added - any non-zero overflow counter is busy
-     regardless of epoch; post-flip overflow readers needlessly stall the wait, conservatively
-     and correctly (the counter carries no epoch).
+3. **Nit - overflow Mark release dereferences `ts_`**
+   (`engines/qfn/include/saguaro_qfn/core/reader_fence.hpp:109`). Documented, not "guarded"
+   (f98e555e0f): an overflow Mark's release decrements the issuing thread's
+   `ThreadState::overflow_depth` (thread_local storage), so it MUST be released before its
+   issuing thread exits; moving it across threads is fine, outliving its thread is not. Slot
+   Marks never dereference `ts_` (they touch only the fence's slot table). A runtime guard
+   would itself have to dereference the (possibly destroyed) `ThreadState`, so documentation
+   is the honest fix; a heap-allocated `ThreadState` was rejected as disproportionate churn
+   for an unexercised path. No behaviour change.
 
 ## Checks run (CPU only, one module at a time)
 
-- `relief_fence_test` (scratch/ci_build, gpu::fake): PASS (0.53 s).
-- `relief_fence_test` under ThreadSanitizer (scratch/review-tsan): PASS (2.72 s).
-- `granule_arena_test` / `granule_arena_lock_test`: PASS.
-- `tools.test_repeatable_switches` 5 OK; `serve.test_legacy_env_warn` 18 OK;
-  `tools/names_check.py --check` OK; `tools/check_env_ban.py` OK (3167 reads).
-- HIP (hipcc -fsyntax-only, gfx1201, changed TUs only): expert_source.cpp, peer_experts.cpp,
-  remote_experts.cpp, generate.cpp - all OK.
-- CUDA: no .cu file was touched by these fixes (mm3_model.cu / glm_model.cu / hy4_model.cu are
-  unchanged since the reviewer's CUDA 13.1 build); the changed .cpp files are host-compiled
-  (expert_source.cpp rebuilt via relief_fence_test; the other three parsed by the HIP check).
-  No CUDA target build was run for these commits.
+- `ctest -R '^relief_fence_test$'` (scratch/ci_build, gpu::fake): PASS (0.66 s) - includes
+  the new `copy_blob` storm; the fake's events always query success, so the hit-fill poll is
+  exercised only for compile/safety here, not for DMA timing.
+- `relief_fence_test` under ThreadSanitizer (scratch/review-tsan): PASS (6.96 s).
+- HIP (hipcc -fsyntax-only, gfx1201, configure once via `tools/hip_syntax_check.py`'s
+  `prepare`/`run_configure`, changed TUs only - no 668-file sweep): `expert_source.cpp` OK,
+  `generate.cpp` OK. Files with no HIP part need no HIP check: `reader_fence.hpp` (covered
+  through both TUs above) and `relief_fence_test.cpp` (CPU fake test).
+- CUDA: no `.cu` file was touched. The changed `.cpp`/`.hpp` files are host-compiled;
+  `expert_source.cpp` was rebuilt in the fake build above and both TUs passed the HIP
+  syntax check. `scratch/cuda_build` builds the separate legacy `src/` tree, which this
+  branch's `engines/qfn/` change does not touch, so no CUDA target rebuild applies.
+- No other test modules run: the plan names only the relief fence CPU tests for this branch
+  (the prior round's `granule_arena_test`/`granule_arena_lock_test`, Python switch tests,
+  `names_check.py` and `check_env_ban.py` were re-run by the reviewer and are untouched by
+  these four commits).
 
 ## For the manager (GPU/card run, not run here)
 
 - Give-way under decode + prefill + card reads with the new holders: relief returns bytes,
-  trimmed experts read from files, take-back restores, no zeroed/wrong weights, no PROT_NONE
-  death (fault 1), including with the foresight swap space on and the adaptive tier swapping.
-- Fence cost on the hot path and give-up behaviour with a reader slower than 250 ms.
-- Faults 2/3 unreachable by construction on a live path; confirm honest figures do not misreport.
-- Residual (finding 2, not marked): `expert_hit_run`'s async fill and evict fills still rely on
-  the relief handler's device sync refusing only on `cudaErrorNotReady`; confirm on the card run
-  that no relief discards under an in-flight fill from those paths, or fence them the same way.
+  trimmed experts read from the files, take-back restores, no zeroed/wrong weights, no
+  PROT_NONE death - now including `expert_hit_run` fills and K/V evict/refill fills in
+  flight (the review's residual item, now fenced).
+- Fence cost on the hot path and give-up behaviour with a reader slower than the 250 ms cap,
+  including the per-fill event create/record/destroy in `expert_hit_run` (admit-only, not
+  per hit).
+- Faults 2/3 unreachable by construction on a live path; confirm the honest figures do not
+  misreport.
