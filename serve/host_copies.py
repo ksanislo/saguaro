@@ -38,6 +38,7 @@ import time
 from array import array
 from pathlib import Path
 
+from serve import mem_ledger
 from serve.model_host import ModelHostEngine
 
 __all__ = ["HostCopies", "copy_configs", "adopt_strays", "read_header"]
@@ -494,10 +495,33 @@ class HostCopies:
     def log_paths(self) -> list:
         return [c.cfg["log"] for c in self.copies if c.cfg.get("log")]
 
+    def copy_infos(self) -> list:
+        """Every copy's engine facts, in copy order ({} for a copy with no engine yet) - the per-copy source the
+        pages read where `info` below carries the totals."""
+        return [dict(c.engine.info) if c.engine is not None else {} for c in self.copies]
+
     @property
     def info(self) -> dict:
         e = self._one()
-        return dict(e.info, multi=self.multi, copies=len(self.copies)) if e is not None else {}
+        if e is None:
+            return {}
+        out = dict(e.info, multi=self.multi, copies=len(self.copies))
+        infos = self.copy_infos()
+        if len(infos) > 1:                        # (one copy: the facts as the engine reported them, untouched)
+            tables = [t for t in (mem_ledger.parse_report(i.get("mem")) for i in infos) if t]
+            if tables:                            # the memory section / saguaro_mem_bytes: the sum over copies
+                out["mem"] = mem_ledger.format_report(mem_ledger.sum_tables(tables))
+            for key in ("over_allocated", "pin_failed"):   # any copy's flag is the server's flag
+                if any(i.get(key) for i in infos):
+                    out[key] = 1
+            shortfalls = {}                       # the shortfalls sum per line, as the mem table sums
+            for i in infos:
+                for k, v in i.items():
+                    if k.startswith("overallocation_short_") and k.endswith("_bytes") and \
+                            isinstance(v, (int, float)) and not isinstance(v, bool):
+                        shortfalls[k] = shortfalls.get(k, 0) + v
+            out.update(shortfalls)
+        return out
 
     @property
     def family(self):
@@ -812,13 +836,15 @@ class HostCopies:
             for c in self.copies:
                 state = "ready" if c.up() else "starting" if c.start_lock.locked() else \
                     "unloaded" if self._closed else "down"
+                info = c.engine.info if c.engine is not None else {}
                 row = {"copy": c.k, "gpus": list(c.cards), "state": state,
                        "parallel": c.engine.multi if c.engine is not None else 0, "chats": len(c.chats),
                        "waiting": len(c.queue),
                        "answering": sum(x.answering for x in c.chats),
                        "unread_tokens": sum(x.unread for x in c.chats), "held": sum(not h.root for h in c.held),
                        "room_tokens": c.fact("conv_room_tokens", None), "requests": c.requests, "moved_in": c.moved_in,
-                       "read_tok_s": round(c.read_tok_s, 1) if c.read_tok_s else None, "starts": c.starts}
+                       "read_tok_s": round(c.read_tok_s, 1) if c.read_tok_s else None, "starts": c.starts,
+                       "mem": mem_ledger.parse_report(info.get("mem")), "over_allocated": bool(info.get("over_allocated"))}
                 if c.failed:
                     row["error"] = c.failed
                 out.append(row)

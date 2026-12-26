@@ -6878,6 +6878,11 @@ class Service:
             out += ("# HELP saguaro_mem_bytes Bytes the engine's memory ledger holds for an owner on a device "
                     "(the load line's table, in bytes)\n# TYPE saguaro_mem_bytes gauge\n")
             out += "".join(f"{sample} {value}\n" for sample, value in mem_rows)
+            if hasattr(self.engine, "copies_view"):      # (the unlabelled series above is the sum; each copy by itself)
+                view = self.engine.copies_view()
+                if len(view) > 1:
+                    out += "".join(f"{sample} {value}\n" for r in view
+                                   for sample, value in mem_ledger.prom_rows(r.get("mem"), copy=r["copy"]))
         # p3-force UPDATE 1 (Ken 12-17, D-041; OBS-3): the engine's over-allocation facts - an over-allocated
         # plan or a failed dedicated pin LOADS (the load line says OVER-ALLOCATED: / PIN FAILED: ... running
         # shared) and reports.  saguaro_overallocated 1, one sample per short line under
@@ -6890,15 +6895,28 @@ class Service:
             out += ("# HELP saguaro_overallocated 1 when the load ran an over-allocated plan (the configured "
                     "context does not fit the machine; the load warned with the numbers and went on)\n"
                     "# TYPE saguaro_overallocated gauge\nsaguaro_overallocated 1\n")
+            copy_infos = getattr(self.engine, "copy_infos", None)
+            infos = copy_infos() if callable(copy_infos) else []
+            if len(infos) > 1:                       # (each copy by itself; the unlabelled sample above is any copy)
+                out += "".join(f'saguaro_overallocated{{copy="{k}"}} {int(bool(i.get("over_allocated")))}\n'
+                               for k, i in enumerate(infos))
             out += ("# HELP saguaro_overallocation_shortfall_bytes The over-allocated plan's shortfall per "
                     "line (device, node, host, unified pool), in bytes\n"
                     "# TYPE saguaro_overallocation_shortfall_bytes gauge\n")
-            for k in sorted(einfo):
+            for k in sorted(einfo):                  # (the totals: the shortfalls summed over the copies)
                 if k.startswith("overallocation_short_") and k.endswith("_bytes"):
                     v = einfo[k]
                     if isinstance(v, (int, float)) and not isinstance(v, bool):
                         where = k[len("overallocation_short_"):-len("_bytes")]
                         out += f'saguaro_overallocation_shortfall_bytes{{where="{where}"}} {v}\n'
+            if len(infos) > 1:                       # (each copy's own shortfalls, copy-labelled)
+                for k, i in enumerate(infos):
+                    for key in sorted(i):
+                        if key.startswith("overallocation_short_") and key.endswith("_bytes"):
+                            v = i[key]
+                            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                                where = key[len("overallocation_short_"):-len("_bytes")]
+                                out += f'saguaro_overallocation_shortfall_bytes{{copy="{k}",where="{where}"}} {v}\n'
         if einfo.get("pin_failed"):
             out += ("# HELP saguaro_pin_failed 1 when a dedicated pin failed at load (the load continues "
                     "shared, never dedicated - D-020/D-041)\n"
