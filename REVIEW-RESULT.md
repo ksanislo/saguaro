@@ -1,35 +1,81 @@
-# Review: host-idle-order-142 (re-review after FIX-FIRST fixes)
-
 MERGE
 
-Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is not present in this worktree; no SPEC rule ids apply to the files changed)
+# Review — nc-read-ram-142 (diff 5c01fdd70afaad2246f61ed565cf73f5cacaefe7..HEAD)
 
-## Plan conformance (PLAN-host-idle-order-142.md, base cb7477162d)
+Rules checked: D-069; SPEC-saguaro.md is not present in this worktree, so no other SPEC rule ids are citable here.
 
-1. Chats idle longer than the recent time park before recent ones; oldest first inside each group; agent gaps 5–60 s not idle — done (2908230eb1): `runtime/conv/src/store.cpp:223-242` (`idle_device_pick`, strict `>` bar at `recent_s`, unstamped epoch = recent, `stamp` LRU inside each group), wired into `park_for_room` (`runtime/conv/src/store.cpp:245`) and `settle`'s `--resident` pass (`runtime/conv/src/store.cpp:1209`); switch `SAGUARO_HOST_RECENT_S` at `app/model_host/host_main.cpp:956-960`, default off, one load log line.
-2. A chat being saved, read or answered is never parked — done for the split-on park paths (`runtime/conv/src/store.cpp:238`: `busy` always, plus `save`/`fetch` when `recent_split` is on). The prior FIX-FIRST Major (save/fetch exclusion leaking into the off path) is fixed (0352687375) by gating on `recent_split`, restoring byte-identical off behaviour; the Minor log wording is fixed (f253ed991f, `runtime/conv/src/store.cpp:1211-1217`).
-3. Tests with stamped turn ends: order, exact limit, all recent, all old, switch off changes nothing — done (ee1b08b8c8 + fix 0352687375): 11 new blocks in `runtime/conv/tests/store_test.cpp:203-371` (default, order, all old, all recent, exact 120 s bar, off, off+saving, busy, saving, unstamped, shortfall path).
-4. Finish with REPORT-host-idle-order-142.md: what changed (file:line), tests with counts, what still needs a card — done (a31ca9c8c4, plus FIX-REPORT.md 3fdd1f2368). Card items are manager-only; none deferred here.
+## Plan conformance
+
+| # | Item | Status |
+|---|------|--------|
+| 1 | Per-chunk PCIe trace: which bytes cross, repeats, waits, bus vs actual | done (af79901b95) — `models/nemochonk/ref/read-ram-142.md:10-80` |
+| 2 | QFN comparison (staging, chunk size, copy/compute overlap, CPU share) | done (af79901b95) — `models/nemochonk/ref/read-ram-142.md:82-106` |
+| 3 | ONE change, behind a switch, OFF until measured | done (38acb51a51) — `NEMOCHONK_STREAM_PARTIAL`, default off, `models/nemochonk/model/nc_model.cpp:1818-1830` |
+| 4 | Fake-card tests: same logits bit for bit; copy counts before/after | done (38acb51a51) — `models/nemochonk/tests/model_place_fake_test.cpp:463-513`, new ctest arm `nemochonk_model_place_fake_test_stream_partial` |
+| 5 | The rest as an ordered list with estimates | done (c886f55178) — `REPORT-nc-read-ram-142.md:75-101` |
+| — | Finish with REPORT-nc-read-ram-142.md | done (c886f55178) |
+| — | Fix the prior FIX-FIRST (`j.err` race in partial streaming) | done (d960d23ec0) — see below |
+
+No required item missing or deferred by the coder; the GPU A/B items in the report are manager card runs, which the brief reserves to the manager.
 
 ## Findings
 
-None outstanding. The two findings from the previous FIX-FIRST review are verified fixed above.
+None.
 
-Checked, no finding:
+### Prior FIX-FIRST verified fixed
 
-- Picker ordering, strict `>` exact bar, unstamped = recent, `self` exclusion, inside-group `stamp` LRU: correct (`runtime/conv/src/store.cpp:225-233`).
-- `idle_at` stamped at turn end as claimed (`runtime/sched/src/host_loop.cpp:1521`, `:1562`); `config::kRecentS` (120 s) reused, not retyped (`runtime/conv/include/saguaro/conv/store.hpp:110`, `include/saguaro/config/tuning_table_generated.hpp:76`).
-- Off path: only the `cfg_.clock` read is added (empty in production, unused by the off branch); exclusion and ordering match the pre-change `lru_idle_device` / `settle` lambda. `fetch` can never fire for a device pick (`Store::fetch` only runs for `Tier::file`, `runtime/conv/src/store.cpp:854-855`); kept for symmetry inside the split-on branch only, as FIX-REPORT.md states.
-- No locks added, no nested acquire, no stdout/stderr interleaving change; `keep`/`keep_bytes` leave pass untouched (`runtime/conv/src/store.cpp:1225-1254`); give-way table untouched.
-- No generated file changed (`serve/qfn_engine.py` and `tuning_table_generated.hpp` untouched); no secrets, no paths outside the repo in added lines; no product-name decisions (D-069).
-- HIP/CUDA: no `.cu`/`.hip` file changed and no `.cu` file includes `saguaro/conv/store.hpp` (grep verified); `store.hpp`, `store.cpp`, `host_main.cpp` and the test are host C++ only, so no HIP syntax check and no CUDA build apply — verified by diff inspection, not deferred to a manager action.
+- The single `MoeJob::err` is now two slots, `lane_err` / `stream_err`
+  (`models/nemochonk/model/nc_model.cpp:112`), reset together in `moe_start`
+  (`nc_model.cpp:1880`). The lane work writes only `j.lane_err` (`nc_model.cpp:2069`);
+  the stream thread captures `&j.stream_err` (`nc_model.cpp:2123`) and writes only
+  through it (`nc_model.cpp:2151`). `moe_finish` joins both threads before
+  rethrowing either (`nc_model.cpp:2159-2162`), and the `pass()` `Join` guard
+  joins both on a mixer throw (`nc_model.cpp:2334-2339`). No other `j.err` use
+  remains (grep-checked). With only one side throwing the behaviour is unchanged;
+  with both throwing, both exceptions are preserved and the rethrow order is
+  deterministic.
 
-## Tests run by reviewer (CPU only, plan-named module only)
+### Checked, no finding
 
-- `cmake --build scratch/build --target store_test -j 6` — built clean; `ctest --test-dir scratch/build -R '^store_test$' --output-on-failure` — 1/1 passed (0.20 s).
-- `cmake --build scratch/build --target saguaro_host -j 6` — up to date / built clean (includes `app/model_host/host_main.cpp`); no binary run.
+- **Correctness of the split.** `stream_in` streams only the first `cap` distinct
+  misses and leaves the rest null in the table (`nc_model.cpp:2090-2092`,
+  `2125-2146`); the lane skips streamed experts (`nc_model.cpp:1923`);
+  `moe_finish`'s partial branch uploads lane slots then runs `moe_experts` over the
+  stream table (`nc_model.cpp:2191-2198`), and the expert kernels skip null-tab
+  experts, so each pick is written by exactly one side. Partial streaming is gated
+  on `!ops::moe_read_ready(...)` (`nc_model.cpp:1907-1908`), which is a pure
+  function of the switch, `T` and `L.grouped` (`models/nemochonk/model/nc_ops_gpu.cu:1084-1086`),
+  so the `moe_read_ready` branch at `nc_model.cpp:2173` cannot capture a partial
+  layer.
+- **OFF unchanged.** With the env unset, `partial_ok` is false and
+  `n_stream == order.size()` (`nc_model.cpp:2090-2092`); the only differences are
+  the thread handle name (`j.stream` vs `j.lane`, both joined in `moe_finish` and
+  the `pass()` guard) and which error slot a failure lands in.
+- **Concurrency.** `host_rows` reads the RAM tier under `mu_` (`models/nemochonk/model/nc_experts.cpp:386-396`)
+  and uses a caller-local `stage`, so concurrent lane/stream callers are safe;
+  `note_stream` runs only on the `moe_start` caller thread (`nc_model.cpp:2124`).
+  One cached stderr line when the switch is on (`nc_model.cpp:1826`).
+- **Generated files / secrets / paths / D-069.** `serve/qfn_engine.py` untouched;
+  no secrets; no paths outside the repo in the diff; no new product-name lines in
+  the diff, and no dispatch decision keyed on a card's product name.
 
-## Still needs a card (manager only)
+## Verification run (this worktree, CPU only, no GPU)
 
-- `SAGUARO_HOST_RECENT_S=1` with two chats in the agent-gap pattern (5–60 s gaps): recent chat stays, longer-idle chat parks, restore without penalty beyond usual park/restore.
-- The 120 s `recent_s` value itself (unmeasured; P0 agent-gap measurement).
+- CPU: rebuilt `nemochonk_model_place_fake_test` from current HEAD (deleted
+  `nc_model.cpp.o`, relinked clean), then, one at a time:
+  - `ctest -R '^nemochonk_model_place_fake_test$'` — passed.
+  - `ctest -R '^nemochonk_model_place_fake_test_stream_partial$'` — passed.
+  - `ctest -R '^nemochonk_model_place_fake_test_split_1$'` — passed.
+- CUDA: rebuilt the only target the change touches, `nemochonk_model`, in
+  `scratch/build-cuda` (`-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`,
+  `MAYA_ENABLE_CUDA=ON`, arch 75), deleting `nc_model.cpp.o` first — clean.
+- HIP: no changed file has a HIP part (diff is `.cpp`/`.hpp`/`.txt`/reports only;
+  no `.cu`/`.hip`/`.cuh`), so no HIP syntax check applies.
+- `python3 tools/review_lint.py REVIEW-RESULT.md` — OK (run after writing).
+
+## GPU work left for the manager (no GPU used here)
+
+- A/B `NEMOCHONK_STREAM_PARTIAL=1` vs off on the P40 and RX 9070 XT (gfx1201):
+  read wall time, `stream_copies`/`stream_partial`, logits unchanged; also with
+  `NEMOCHONK_LANE_SPLIT=1` and `NEMOCHONK_MOE_READ` on/off — as listed in
+  `REPORT-nc-read-ram-142.md:103-113`.
