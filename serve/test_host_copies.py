@@ -158,6 +158,59 @@ class Gone(RuntimeError):
     pass
 
 
+class FiguresTest(unittest.TestCase):
+    """copies-figures-141 step 1: the totals (HostCopies.info) sum the copies' ledgers and flags, and
+    copies_view keeps each copy's own ledger and flag; step 2's waiting sits beside them in copies_view."""
+
+    class PerCopy(NoEngine):
+        def __init__(self, cfg, *a, **kw):
+            super().__init__(cfg, *a, **kw)
+            if cfg["devices"] == [0]:      # (each copy numbers its own devices from 0)
+                self.info.update(mem="weights@0:100,kv@0:50", over_allocated=1, pin_failed=1,
+                                 overallocation_short_host_bytes=100)
+            else:
+                self.info.update(mem="weights@0:200,kv@0:30", overallocation_short_host_bytes=50)
+
+    def copies(self):
+        return hc.HostCopies({"copies": [[0], [1]], "parallel": 1}, make=self.PerCopy)
+
+    def test_info_sums_mem_and_shortfalls_and_takes_any_flag(self):
+        e = self.copies()
+        self.assertEqual(hc.mem_ledger.parse_report(e.info["mem"]),
+                         {"0": {"weights": 300, "kv": 80}})
+        self.assertEqual((e.info["over_allocated"], e.info["pin_failed"]), (1, 1))
+        self.assertEqual(e.info["overallocation_short_host_bytes"], 150)
+        self.assertEqual(e.info["copies"], 2)
+
+    def test_copy_infos_and_copies_view_keep_each_copy(self):
+        e = self.copies()
+        self.assertEqual([i.get("mem") for i in e.copy_infos()],
+                         ["weights@0:100,kv@0:50", "weights@0:200,kv@0:30"])
+        view = e.copies_view()
+        self.assertEqual([v["mem"] for v in view],
+                         [{"0": {"weights": 100, "kv": 50}}, {"0": {"weights": 200, "kv": 30}}])
+        self.assertEqual([v["over_allocated"] for v in view], [True, False])
+        self.assertEqual([v["waiting"] for v in view], [0, 0])
+        e.copies[1].queue.append(hc._Chat(10, 10))
+        self.assertEqual([v["waiting"] for v in e.copies_view()], [0, 1])
+
+    def test_one_copy_info_is_the_engine_facts_as_reported(self):
+        e = hc.HostCopies({"copies": [[0]], "parallel": 1}, make=self.PerCopy)
+        self.assertEqual(e.info["mem"], "weights@0:100,kv@0:50")
+        self.assertEqual(e.info["overallocation_short_host_bytes"], 100)
+
+    def test_the_copies_card_shows_each_copy_memory_and_over_allocation(self):
+        text = (ROOT / "serve" / "web" / "monitor.js").read_text(encoding="utf-8")
+        for needle in ("r.mem", "r.over_allocated", ">Memory<", ">Over-allocated<"):
+            self.assertIn(needle, text)
+
+    def test_the_copies_card_shows_waiting_per_copy(self):
+        # (step 2: waiting was /health and /metrics only)
+        text = (ROOT / "serve" / "web" / "monitor.js").read_text(encoding="utf-8")
+        self.assertIn(">Waiting<", text)
+        self.assertIn("${fmt(r.waiting)}", text)
+
+
 class LifeTest(unittest.TestCase):
     """Deaths, waiting and unloading over steered engines."""
 
