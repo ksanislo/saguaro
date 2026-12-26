@@ -32,7 +32,7 @@ Qwen4 on one card, all in VRAM, greedy-identical to today's engine (Unit 1).
 - This report.
 
 Commits: `82d36461c2` (steps 1-2), `4fcf8b2abb` (steps 3-5),
-`58f6327030` (five unit briefs), this report committed after. Named-path
+`58f6327030` (five unit briefs), this report `e43105a84a`. Named-path
 `git add` only; no attribution lines; nothing pushed.
 
 ## Tests run and their results
