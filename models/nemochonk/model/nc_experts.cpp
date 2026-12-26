@@ -202,23 +202,15 @@ void NcExperts::evict(int li, int e) {
 
 namespace {
 
-// DS4_EP's pool pick for one layer (nc_ep.hpp's ep_select_pool, src/ds4/ds4_ep.hpp:66-77's body): the
-// most-routed first (ties: the candidate order, stable), every one that fits in what is left takes its
-// room; one too big does not stop the scan.  The cap is the share of the layer's expert room
-// (ds4_model.cu:18537's figure, 256 B aligned): the pair's expert bytes for the layer x the share - DS4
-// reads the card's free VRAM on its box (ds4_model.cu:18533-18537), this prices the pair's room off card.
-// A share too small for one expert leaves the pool empty (the layer's experts all stay the owner's -
-// DS4 refuses a zero cap at load, ds4_model.cu:18538-18540; here the pairing stands and the pool fills
-// as the profile grows).
-void ep_assign_layer(const NcExperts::Layer& L, const std::vector<double>& use, double share,
-                     std::vector<char>& out) {
+// One layer's experts over the pair, by number: the partner's share of the bytes (256 B aligned).  Not by use as
+// DS4's pool: every expert is in VRAM on one of the two cards, and the hottest half would be one card's work.
+void ep_assign_layer(const NcExperts::Layer& L, double share, std::vector<char>& out) {
     out.assign(L.n, 0);
     if (L.n == 0) return;
     std::vector<EpCand> c(L.n);
     for (size_t e = 0; e < L.n; ++e) {
         c[e].layer = 0;
         c[e].e = (int) e;
-        c[e].share = use[e];
         c[e].bytes = L.up_e + L.down_e;
     }
     const size_t cap = (size_t) (share * (double) (L.n * (L.up_e + L.down_e))) & ~(size_t) 255;
@@ -268,8 +260,8 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
     // malformed value must not throw for a single / no-EP configuration that would never touch the share
     // (the review's nit); the refusal shape is ds4_model.cu:18531-18534's
     ep_share_ = 0.5;
-    // expert parallel (DS4_EP's scheme, nc_ep.hpp): each EP layer's experts into the far card's pool by the
-    // profile's routing share, the most-routed first while they fit the share's cap - both cards compute
+    // expert parallel (DS4_EP's scheme, nc_ep.hpp): each EP layer's experts into the far card's pool by number,
+    // up to the share's cap (ep_assign_layer) - both cards compute
     // their picks at once and the owner's slots take the far's rows where its own table has none
     // (ops::ep_merge, 845044096): the partial added exactly once (ep_swappable's rule)
     auto assign_far = [&] {
@@ -280,7 +272,7 @@ void NcExperts::build(const ResidencyOpts& o, const std::string& path) {
                 continue;
             }
             read_ep_share();
-            ep_assign_layer(L_[li], use_[li], ep_part_of(L_[li]), far_[li]);
+            ep_assign_layer(L_[li], ep_part_of(L_[li]), far_[li]);
         }
     };
     assign_far();
@@ -639,10 +631,10 @@ bool NcExperts::ep_on(int dev) {
         if (L_[li].ep_dev >= 0 && L_[li].far_dev < 0 && L_[li].cache && in(L_[li].dev) &&
             std::find(cand.begin(), cand.end(), li) == cand.end())
             cand.push_back(li);
-    // the assignment build() made: the share-capped pool pick (ep_assign_layer, DS4_EP's scheme)
+    // the assignment build() made: the share-capped pool pick (ep_assign_layer)
     read_ep_share();
     std::vector<std::vector<char>> nf(L_.size());
-    for (size_t li : cand) ep_assign_layer(L_[li], use_[li], ep_part_of(L_[li]), nf[li]);
+    for (size_t li : cand) ep_assign_layer(L_[li], ep_part_of(L_[li]), nf[li]);
     auto target = [&](size_t li, size_t e) {
         return !nf[li].empty() ? (nf[li][e] ? L_[li].ep_dev : L_[li].dev) : dev_of((int) li, (int) e);
     };

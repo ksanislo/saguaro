@@ -22,6 +22,9 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 - Qwen: when the picture in a chat was replaced by another of the same size, the chat with the old picture was not saved.
   It is now.
 - Qwen: near the end of its context, a chat could ask for more memory than its own limit. It no longer does.
+- NemoChonk on two or more GPUs: when a long chat took memory from the experts and gave it back, nearly all of the
+  experts' work ended up on one GPU of a pair. Both now share it as they did after loading. Measured on Tesla T4s: the
+  busier GPU does 54 % of that work again; it was 92 %.
 - A request for logprobs to a model that does not report them (Qwen, MiniMax, Glimmer, NemoChonk) is now refused with a
   message that names the field. Before, the answer came without them and did not say so. `/health` shows what a model
   reports (`capabilities.logprobs`).

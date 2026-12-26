@@ -547,6 +547,13 @@ int main() {
                   (long long) X.resident(1));
             CHECK(same(script(m, tok, "EP"), ref), "EP: the single-card logits");
             const uint64_t up0 = X.stats().uploads;
+            auto homes = [&] {
+                std::vector<int> v;
+                for (size_t li = 0; li < X.n_layers(); ++li)
+                    for (size_t e = 0; e < X.layer((int) li).n; ++e) v.push_back(X.dev_of((int) li, (int) e));
+                return v;
+            };
+            const std::vector<int> home = homes();
             const uint64_t gave = m.give_way(1, X.slot_bytes(1));
             CHECK(gave > 0, "card 1 gave a chunk");
             CHECK(X.stats().uploads == up0, "the give-way copies no expert (%llu uploads inside it)",
@@ -561,12 +568,13 @@ int main() {
             const uint64_t took = m.take_back(1, gave + (64ull << 20));
             for (int i = 0; i < 64 && m.refill_experts() > 0; ++i) {}
             CHECK(took > 0 && n_ep() > 0 && all_in(), "take_back: EP on again, every expert resident (%d EP layers)", n_ep());
+            CHECK(homes() == home, "take_back: the load's split, not one by the use counted meanwhile");
             CHECK(same(script(m, tok, "EP taken back"), ref), "after take_back: the single-card logits");
         }
 
         // ---- DS4_EP's share (PLAN-nc-speed-ep part 3): NEMOCHONK_EP_SHARE caps the partner's pool - at
-        // 0.25 the far card holds the quarter of each EP layer's experts the profile routes hottest (the
-        // pool's greedy pick, nc_ep.hpp's ep_select_pool), and the combine is still the single card's
+        // 0.25 the far card holds a quarter of each EP layer's experts, by number (nc_ep.hpp's
+        // ep_select_pool), and the combine is still the single card's
         // logits (the far's rows land where the owner's table has none, exactly once)
         {
 #if defined(_WIN32)
