@@ -58,8 +58,9 @@ Qwen4 cell in SPEEDS.md / BENCHMARKS.md is empty. The page names MODELS.md besid
    speeds come only from SPEEDS.md / BENCHMARKS.md, so the page quotes 72.3 / 1456; the two documents describe
    different two-card layouts and may want reconciling by whoever owns those files.
 6. **METAL.md anchors.** MODELS.md (and now these pages, following it) link METAL.md#qwen4 and METAL.md#inkling;
-   docs/METAL.md carries no such headings or anchor tags, so those anchors do not resolve. Pre-existing; METAL.md
-   is outside this job's scope.
+   docs/METAL.md carries both anchor tags (line 27 `<a id="qwen4"></a>`, line 115 `<a id="inkling"></a>`), so they
+   resolve. (This note first said they did not: a link/anchor check by script - every relative link and anchor on
+   the five pages against heading slugs and `<a id>` tags - resolves both METAL.md anchors.)
 7. **The QFN Turbo skip (MODELS.md:466).** MODELS.md's Qwen4 section says "no live Turbo (the engine skips no
    experts)". The code says otherwise: the QFN engine applies the live per-request Turbo's expert skip - its s1
    residency-table skip (engines/qfn/src/program/generate.cpp prints "INFO turbo_skip=1" at load, and
@@ -96,7 +97,5 @@ change**, it is five markdown files. The manager owes no card run for this branc
    "Not supported yet" item must be rewritten (and the download sizes added).
 2. The MODELS.md at-a-glance Inkling sizes (14.4 / 19.4) differ from the manifest (14.3 / 19.3) - MODELS.md is not
    this job's to touch; model-pages-link-142 or a docs fix should correct it.
-3. METAL.md#qwen4 / #inkling anchors do not resolve (see above) - someone owning METAL.md should add the headings
-   or anchor tags.
-4. The Inkling two-T4 layout name ("tensor parallel" in BENCHMARKS.md vs "the split" in INKLING2-MINI.md) - left
+3. The Inkling two-T4 layout name ("tensor parallel" in BENCHMARKS.md vs "the split" in INKLING2-MINI.md) - left
    as the sources say; not this job's to reconcile.
