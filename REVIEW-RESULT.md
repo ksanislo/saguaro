@@ -1,112 +1,124 @@
 # REVIEW-RESULT - nc-ram-experts-142
 
-Verdict: FIX-FIRST
+Verdict: MERGE-WITH-NITS
 
 Rules checked: none touched (no plans/arch-next/SPEC-saguaro.md in this worktree)
+
+Re-review of the FIX-FIRST in a580e036d0, against commits 9111c287e5, 65708785e7,
+f5bd22a2b2 and 1ba7093560 on top of cb7477162d7f8b39ad58bb5280c0c967d64b3317.
+No GPU was used: no CUDA/HIP test binary, engine, or nvidia-smi was run.
 
 ## Plan conformance (PLAN-nc-ram-experts-142.md)
 
 1. One-step / one-prompt-read trace with file:line + estimates - done, commit 3d45a842e7
-   (models/nemochonk/ref/ram-experts-trace-142.md). Line numbers are pre-step-3 (e.g. moe_start
-   cited at :1832, now :1854) - stale but traceable.
-2. QFN comparison - done, same commit, same file. One citation is wrong: run_split is declared at
-   engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:252-256 and called at
-   engines/qfn/src/core/expert_source.cpp:5528; the doc and nc_model.cpp:1803 cite
-   pool.hpp:5527, which does not exist there. Substance (bitwise-same row split) is right.
-3. First testable gain behind a switch, bit-identical - done, commit 9134af73d6
-   (models/nemochonk/model/nc_model.cpp:1906-1987, NEMOCHONK_LANE_SPLIT, default off).
-4. CPU tests: 1, 2 and many threads; no experts in RAM; all in RAM; nice'd timing - PARTLY DONE.
-   The split ctest arms pass (see below) and cover 1 / 2 / default worker counts over the
-   residency mixes. No run has all experts in RAM: the mixes are all-VRAM, 8 VRAM + RAM tier
-   (models/nemochonk/tests/model_place_fake_test.cpp:363-370), ram_experts=0 file tier, and
-   4 VRAM per card - no vram_experts=0 run exists in the test. The report's claim
-   ("all in RAM ... produce the single-card logits bit for bit under the split", REPORT:39-40)
-   overstates what the test does. The timing is a scratch-only micro-benchmark
-   (scratch/lane_timing.cpp, uncommitted), whole-expert vs split, not a committed before/after.
-5. The rest as a short ordered list with estimates - done, REPORT-nc-ram-experts-142.md:53-71.
-Finish / REPORT - done, commit cffda11047.
+   (models/nemochonk/ref/ram-experts-trace-142.md). The moe_start citation was
+   corrected to nc_model.cpp:1854 in f5bd22a2b2; a few pre-step-3 line numbers
+   elsewhere are stale but traceable (see nits).
+2. QFN comparison - done, same commit. The run_split citation now points at the
+   declaration, engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:252-256
+   (verified in the tree), in the trace, nc_model.cpp:1803 and REPORT:10.
+3. First testable gain behind a switch, bit-identical - done, commits 9134af73d6
+   and 9111c287e5 (nc_model.cpp:1906-2021, NEMOCHONK_LANE_SPLIT, default off).
+4. CPU tests: 1, 2 and many threads; no experts in RAM; all in RAM; nice'd timing -
+   done. The fake test's residency section runs under every ctest arm, and the
+   all-in-RAM case added in 65708785e7 (tests/model_place_fake_test.cpp:371-381,
+   vram_experts=0, default ram_experts=-1) asserts lane_ram > 0, lane_file == 0,
+   resident(0) == 0 and in_ram() == total. Verified directly under split/1:
+   "48 in the RAM tier ... lane RAM 644, lane file 0", 837 checks, 0 failed.
+   The timing is a scratch-only micro-benchmark, stated as one nice'd measurement
+   in REPORT-nc-ram-experts-142.md:45-51 (see nits).
+5. The rest as a short ordered list with estimates - done,
+   REPORT-nc-ram-experts-142.md:57-75.
+Finish / REPORT - done, commits cffda11047 and 1ba7093560 (plus FIX-REPORT.md).
 
-Per the brief, a required item missing is FIX-FIRST regardless of the reason given. Item 4's
-all-in-RAM case is missing, so this cannot be MERGE / MERGE-WITH-NITS. The code itself looks
-correct (below); the fix is a vram_experts=0 split run in the fake test plus a corrected
-report claim, not a code rewrite.
+No required item is missing or deferred; no test was weakened or changed from
+"answered" to "refused/fails". The plan's push step is satisfied by the local
+commits (manager pushes).
+
+## Fixes from the previous FIX-FIRST
+
+- All-in-RAM split case - fixed (65708785e7), see item 4 above.
+- Barrier skipped on a pre-try exception in split_worker - fixed (9111c287e5).
+  The worker body is now one outer try (nc_model.cpp:1946-2010): allocations sit
+  inside it, each phase has its own try/catch recording into werr, and the outer
+  catch arrives at any barrier not yet arrived at (arrived1/arrived2 set before
+  each arrive_and_wait, lines 1969 and 1980) before returning. A bad_alloc
+  therefore cannot wedge the pooled or spawned arms.
+- act_quant re-run per 256-row chunk - fixed (9111c287e5), by hoisting: the up
+  activation is quantised once per pick before dispatch (nc_model.cpp:1929-1934);
+  after the first barrier a distributed quant phase quantises each pick's up row
+  exactly once via next_q (nc_model.cpp:1971-1979), separated from the down
+  chunks by a second std::barrier (sync2, line 1939). Chunk loops now read the
+  shared quantisation only.
+- Nits from the previous review - fixed: upbuf comment corrected to "10 MiB a
+  64-row step at 4096 wide" (nc_model.cpp:1922); lane_split_on() and
+  lane_pool_on() use function-local statics (nc_model.cpp:1807, 1822), so the
+  once-only env read and log line are thread-safe; the NEMOCHONK_LANE_THREADS
+  effect on the split-off arm is stated in REPORT-nc-ram-experts-142.md:15-17.
 
 ## Findings
 
-### High
+### High / Medium
 
-- models/nemochonk/tests/model_place_fake_test.cpp - no all-in-RAM split case (plan item 4).
-  Add a res_run with vram_experts=0 (default ram_experts=-1 puts every non-VRAM expert in RAM)
-  under NEMOCHONK_LANE_SPLIT (at least the 1- and default-worker arms) and assert lane_ram > 0
-  and the same logits. Until then the report's "all in RAM" claim is untested.
-
-### Medium
-
-- models/nemochonk/model/nc_model.cpp:1927-1955,1956-1977 - allocations (stage, ac, ad) happen
-  before the try blocks in split_worker, but the std::barrier at :1955 is reached only from
-  inside/outside those trys. A bad_alloc before the try (or any exception escaping the
-  allocation lines) skips the barrier: in the pooled arm LanePool counts the worker back and
-  the other nw-1 workers hang at sync forever; in the spawned arm the exception terminates the
-  process. Move the allocations inside the try, or arrive at the barrier from a guard that
-  runs on every exit. The whole-expert arm has the same pre-try allocations but no barrier,
-  so this hang is new with the split.
-- models/nemochonk/model/nc_model.cpp:1935-1950,1957-1972 - act_quant is re-run for every
-  256-row chunk (16x for the up input, 3x for the down input), whereas QFN quantises the
-  activation once per batch (engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:48-55) and
-  the whole-expert arm quantises once per pick-group. Deterministic, so still bit-identical
-  (tests pass), but it is a deviation from the reference design and eats part of the
-  parallelism gain. Hoist the quantisation out of the chunk loop, or record the cost.
+None.
 
 ### Low / nits
 
-- models/nemochonk/model/nc_model.cpp:1921-1922 (comment) - upbuf is T*k*fexp floats, i.e.
-  10 MiB for T=64, k=10, ffn=4096, not "1 MiB a 64-row step".
-- models/nemochonk/model/nc_model.cpp:1806-1814 - g_lane_split (like the pre-existing
-  g_lane_pool) is initialised without synchronisation; two NcModels running concurrently
-  could race the first read. Pre-existing pattern, but the new flag inherits it.
-- models/nemochonk/model/nc_model.cpp:1803, REPORT:10 - the QFN run_split citation
-  pool.hpp:5527 is the expert_source.cpp call site; the declaration is pool.hpp:252-256.
-- models/nemochonk/model/nc_model.cpp:1789-1800 - NEMOCHONK_LANE_THREADS now also changes
-  the whole-expert (split-off) arm when set. That is the intended knob, but the report does
-  not state that the off-by-default path is unchanged only when the env var is unset.
+- models/nemochonk/ref/ram-experts-trace-142.md:18-31,44-50 - several
+  pre-step-3 line numbers (work(), stream_in, moe_finish) are stale by ~50-100
+  lines after the split block was inserted. Traceable, but worth a refresh if
+  the trace is cited again.
+- The step-4 timing harness lives only in scratch/lane_timing.cpp (uncommitted),
+  as the report states. Acceptable for a one-measurement A-B, but it cannot be
+  re-run from the branch.
+- nc_model.cpp:2001-2008 - if std::barrier::arrive_and_wait itself threw, the
+  arrived flags (already set) would suppress a second arrival. Not a realistic
+  path (barrier arrival does not fail in practice), and inner phase errors are
+  caught before the barrier, so no action is needed.
 
 ## What I checked
 
-- Feature OFF unchanged: with NEMOCHONK_LANE_SPLIT unset the code falls through to the
-  untouched whole-expert worker at nc_model.cpp:1989ff; lane_threads() defaults to the old
-  hardware_concurrency()/2 formula. serve/qfn_engine.py untouched; diff touches only
-  nc_model.cpp, CMakeLists.txt, and two .md files. No paths outside the repo, no secrets,
-  no product-name decision (P40 / gfx1201 appear only in docs and estimates).
-- Split correctness: rows write y[i][r-r0] offset by c.r0 (moe/moe_cpu_lane.cpp:162,188);
-  each (pick, row) is written by exactly one chunk; the std::barrier (nc_model.cpp:1926)
-  separates up and down phases with proper synchronisation. Barrier count matches the
-  invocation count: pooled dispatch runs the callable once per pool worker
-  (models/nemochonk/moe/moe_lane_pool.hpp:62,106), the spawned arm runs nw-1 threads plus
-  the calling thread. Worker-local stage/cached_e is safe: host_rows fills a worker-local
-  stage synchronously (models/nemochonk/model/nc_experts.cpp:384-408) and pointers are used
-  before the next host_rows call. Exception paths take emu before the barrier, so a throwing
-  chunk does not wedge the phase (except the allocation-before-try case above).
-- Locks / threads / stdout: no nested lock acquisition in the new code; the only new output
-  is one stderr log line at first enable (nc_model.cpp:1811), cached after that.
-- Generated file: serve/qfn_engine.py not touched.
+- Feature OFF unchanged: with NEMOCHONK_LANE_SPLIT unset, work() falls through
+  to the untouched whole-expert worker (nc_model.cpp:2022ff) - the only removals
+  in the diff are the lane_threads() default formula (preserved when the env var
+  is unset) and the g_lane_pool global, replaced by an equivalent static. The
+  non-rows lane_pick arm and the NEMOCHONK_LANE_POOL dispatch are unchanged.
+  serve/qfn_engine.py is untouched; the diff touches only nc_model.cpp,
+  CMakeLists.txt, model_place_fake_test.cpp and .md files.
+- Split correctness: each (pick, row) is written by exactly one chunk; up
+  chunks write upbuf[i][r0..r1] (nc_model.cpp:1962), down chunks read the whole
+  up row only after sync (line 1970) and write j.slots[i][r0..r1] (line 1994).
+  Row accumulation stays in block order inside lane::up/down, so results are
+  bit-identical - confirmed by the fake test's same(r, ref) checks under all
+  split arms. Worker-local stage/cached_e is safe: host_rows fills the
+  worker-local stage synchronously before the pointers are used.
+- Locks / threads / stdout: no nested lock acquisition; record() takes emu
+  briefly; barrier counts match both arms (spawned: nw-1 threads + the calling
+  thread; pooled: LanePool::dispatch runs the callable once per pool worker,
+  moe_lane_pool.hpp:62,106, and the pool is sized by the same lane_threads(),
+  nc_model.cpp:1888). The only new output is one stderr line at first enable
+  (nc_model.cpp:1810), printed once.
+- No paths outside the repo, no secrets, and no D-069 product-name decision in
+  code (P40 / gfx1201 appear only in docs and estimates).
 
 ## Verification run (CPU only, nice -n 10, scratch/build, CUDA/HIP off)
 
-- Built with cmake --build scratch/build -j6: nemochonk_moe_cpu_lane_test,
-  nemochonk_lane_pool_test, nemochonk_model_place_fake_test (all up to date).
+- Rebuilt nemochonk_model_place_fake_test from HEAD (forced recompile of
+  nc_model.cpp / model_place_fake_test.cpp); other targets were up to date.
 - nemochonk_moe_cpu_lane_test: 3986 checks, 0 failed.
 - nemochonk_lane_pool_test: 81 checks ok.
-- ctest, one at a time: nemochonk_model_place_fake_test (baseline), ..._split,
-  ..._split_1, ..._split_2, ..._split_pooled - all Passed.
+- ctest, one at a time: nemochonk_model_place_fake_test,
+  ..._split, ..._split_1, ..._split_2, ..._split_pooled - all Passed.
 
 CUDA / HIP: not run, correctly - the diff changes only host C++ (nc_model.cpp,
-CMakeLists.txt) and docs; no .cu / .hip / .cuh file changed, so there is no CUDA target
-and no HIP -fsyntax-only file set. The full hip_syntax_check.py sweep was not run.
+model_place_fake_test.cpp), CMakeLists.txt and docs; no .cu / .hip / .cuh file
+changed, so there is no CUDA target and no HIP -fsyntax-only file set. The
+full hip_syntax_check.py sweep was not run (integration's job).
 
 ## GPU tests for the manager (not run here)
 
-From REPORT-nc-ram-experts-142.md:73-81: A/B NEMOCHONK_LANE_SPLIT=1 vs off on the P40
-(UD-IQ2_XXS, 4,246 experts in RAM) for decode-step ms and a 2,000-token read with first-step
-logits unchanged; the same on the RX 9070 XT (gfx1201), single card then two chats; the
-same with NEMOCHONK_LANE_POOL=1 + split; and a NEMOCHONK_LANE_THREADS sweep (1, 2, 4, all)
-on the P40 host.
+From REPORT-nc-ram-experts-142.md:77-85: A/B NEMOCHONK_LANE_SPLIT=1 vs off on
+the P40 (UD-IQ2_XXS, 4,246 experts in RAM) for decode-step ms and a 2,000-token
+read with first-step logits unchanged; the same on the RX 9070 XT (gfx1201),
+single card then two chats; the same with NEMOCHONK_LANE_POOL=1 + split; and a
+NEMOCHONK_LANE_THREADS sweep (1, 2, 4, all) on the P40 host.
