@@ -202,10 +202,11 @@ class _Held:
 
 class _Chat:
     """A request on a copy."""
-    __slots__ = ("size", "unread", "answering", "since")
+    __slots__ = ("size", "unread", "answering", "since", "rank")
 
-    def __init__(self, size: int, unread: int):
+    def __init__(self, size: int, unread: int, rank=5):
         self.size, self.unread, self.answering, self.since = size, unread, False, time.monotonic()
+        self.rank = min(9, max(0, rank)) if isinstance(rank, int) and not isinstance(rank, bool) else 5
 
 
 class _Wait:
@@ -215,7 +216,7 @@ class _Wait:
 
     def __init__(self, prompt: bytes, max_new: int, rank, not_on=None, since=None):
         self.prompt, self.max_new, self.not_on = prompt, max_new, not_on
-        self.rank = rank if isinstance(rank, int) and not isinstance(rank, bool) else 5
+        self.rank = min(9, max(0, rank)) if isinstance(rank, int) and not isinstance(rank, bool) else 5
         self.since, self.got, self.placed = since or time.monotonic(), None, threading.Event()
 
     def turn(self, now: float):
@@ -612,8 +613,11 @@ class HostCopies:
             if got is None:
                 continue
             c, h, held, src = got
-            chat = _Chat(len(w.prompt) // 4, len(w.prompt) // 4 - held)
-            if len(c.chats) >= c.engine.multi:
+            chat = _Chat(len(w.prompt) // 4, len(w.prompt) // 4 - held, rank=w.rank)
+            # (copies-rank-room: a waiter of strictly higher base rank than a chat running on this copy is sent
+            # on anyway, as with one engine - the host's own queue then knows it and pauses lower ranks when it
+            # needs room (SCHED-9); a waiter no higher than every running chat waits here as before.)
+            if len(c.chats) >= c.engine.multi and not any(x.rank < w.rank for x in c.chats):
                 c.queue.append(chat)
                 continue
             if h is not None and not h.root:          # (a conversation is one request's at a time, as on its host)
@@ -692,6 +696,7 @@ class HostCopies:
         prompt, not_on, since = _ids(ids), None, time.monotonic()
         while True:
             self._tls.own_pp = self._tls.spill = self.reused = None
+            self._tls.poisoned = False
             took = yield from self._row(prompt, int(max_new), (sampling or {}).get("_rank"), cancel, not_on, since)
             if took is None:
                 self.last = {"prompt": len(ids), "prompt_tokens": len(ids), "generated": 0, "finish": "cancel"}
@@ -704,6 +709,12 @@ class HostCopies:
                 return
             except self.Died as e:
                 c = self._tls.died
+                if getattr(self._tls, "poisoned", False) and not begun:   # (copies-poison-prompt: a prefill failed and the
+                    #  copy goes on - the prompt ended its run; a prefill ends the row before its first token, so
+                    #  `begun` is not expected here, and a begun request still ends with the original error)
+                    raise ValueError(
+                        f"the prompt failed a step on {c.name} ({e}); it is refused here and not tried on "
+                        f"another copy, which the same prompt would end too") from e
                 if begun or not_on is not None or cancel.is_set() or self._closed or \
                         not any(x.up() for x in self.copies if x is not c):
                     raise
@@ -746,8 +757,12 @@ class HostCopies:
                 ok = False
                 if isinstance(e, self.Died):
                     self._tls.died, lost = c, True
+                    # (a failed prefill while the copy stays up is the prompt's mark (copies-poison-prompt): a
+                    #  prefill ends one row, a decode ends every live row, so only a prefill is refused here; a
+                    #  copy that ended, or a device failure, is a death and is retried once, as before)
+                    self._tls.poisoned = "failed a step: prefill:" in str(e) and c.up()
                     with self._lock:
-                        if "failed a step" not in str(e) or "the device failed" in str(e):
+                        if not self._tls.poisoned and ("failed a step" not in str(e) or "the device failed" in str(e)):
                             c.loaded = False          # (its process has ended, or is about to)
                         elif c.up() and chat.since > c.fault_at:   # (one step failed and it goes on: every chat in
                             c.fault_at = time.monotonic()          #  that step says so, it is one fault)

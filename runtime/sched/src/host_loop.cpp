@@ -725,8 +725,9 @@ bool HostLoop::read_ended(model::Status st) {
     ++stats_.prefill_calls;
     stats_.prefill_tokens += (uint64_t) n;
     if (!st.ok) {
-        fail(r, "prefill: " + st.message, true);
-        if (device_lost()) end_lost("prefill: " + st.message);
+        const bool lost = device_lost();
+        fail(r, (lost ? "the device failed: prefill: " : "prefill: ") + st.message, true);
+        if (lost) end_lost("prefill: " + st.message);
         return true;
     }
     r.rec->fed.insert(r.rec->fed.end(), r.req.prompt.begin() + pos, r.req.prompt.begin() + pos + n);

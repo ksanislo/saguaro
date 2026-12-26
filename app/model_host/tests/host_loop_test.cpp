@@ -1120,6 +1120,18 @@ void cases(bool device) {
             }
         }
     }
+    {   // a failed read: the prompt's own while the device answers ("prefill: ", which serve/host_copies.py refuses
+        // for good), the device's when it does not (tried again on another copy)
+        for (const bool sticky : {false, true}) {
+            toy::faults() = toy::Faults{0, sticky, false, true};
+            Rig r(device, 1, 0);
+            r.submit(0, p1, 5);
+            r.run();
+            toy::faults() = toy::Faults{};
+            CHECK(r.ev.s[0].finish == "error" && r.ev.lost_msg.empty() == !sticky);
+            CHECK(r.ev.s[0].error.rfind(sticky ? "the device failed: prefill: " : "prefill: ", 0) == 0);
+        }
+    }
     {   // F13: no memory for the logits window: the loop says it is not ready and runs nothing
         auto gm = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
         const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});

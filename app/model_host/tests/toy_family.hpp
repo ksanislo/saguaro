@@ -94,6 +94,7 @@ struct Faults {
     int fail_at = 0;
     bool lose = false;
     bool lost = false;
+    bool read = false;   // the next prefill fails instead
 };
 Faults& faults();
 

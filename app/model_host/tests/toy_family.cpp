@@ -243,6 +243,11 @@ public:
         if (!bound_) return sm::Status::fail("toy: not bound");
         float* out = ctx.logits ? const_cast<float*>(ctx.logits->rows) : nullptr;
         ++prefills;
+        if (faults().read) {
+            faults().read = false;
+            faults().lost = faults().lose;
+            return sm::Status::fail("toy: the injected failure");
+        }
         // (host-pictures-141: the read's pictures' rows, as the host handed them - the test checks the
         //  places, the counts and the bits; the toy's own math never reads them, exactly as a family's
         //  embedding lookup is the part the rows replace)
