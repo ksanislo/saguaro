@@ -27,9 +27,8 @@ Nothing here has run on a card. `saguaro-hy4` stays the engine that serves Hy4-F
   verdict there is "no card memory known"; the per-card verdict needs a GPU build. No real Hy4-Flash pack was read.
 - By mistake the CPU build's `saguaro-model --serve` was started once on that made-up pack with no input: it ended at the
   handshake, before any load. No GPU was used.
-- CUDA (sm_75): every source changed under `src/hy4` compiles (`hy4_model.cu`, `hy4_main.cpp` and the rest of the folder).
-  NOT linked: the box was busy and `src/hy4/ds4/ds4_iq.cu` (unchanged) had not finished compiling, so `maya-hy4`,
-  `hy4_host_check` and `saguaro-model` with `-DSAGUARO_HOST_HY4=ON` have never been linked with these changes.
+- CUDA (sm_75): `saguaro-hy4` and `hy4_host_check` (the family with the engine's objects, the Store, the device memory)
+  build and link. `saguaro-model` with `-DSAGUARO_HOST_HY4=ON` was not linked: my build of it was stopped for time.
 - HIP: `-fsyntax-only` (gfx1201) of the 6 changed C++ / CUDA sources that are not the CPU test: 6 of 6 clean.
 
 Not proven: any load, read, decode, speed or VRAM figure on a card. The card test below is written, not run.
