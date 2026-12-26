@@ -8,6 +8,7 @@
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "common.cuh"
 #include "mmq.cuh"
+#include "sm61_prompt_mmq.cuh"
 
 #include "saguaro_qfn/prefill/mmq_kq_abi.hpp"
 
@@ -55,6 +56,20 @@ STRATA_KQ_EXPORT int saguaro_kq_run(int device, int type, const void* args, void
         case GGML_TYPE_Q5_K: mul_mat_q_case<GGML_TYPE_Q5_K>(ctx, a, s); break;
         case GGML_TYPE_Q5_1: mul_mat_q_case<GGML_TYPE_Q5_1>(ctx, a, s); break;
         case GGML_TYPE_Q6_K: mul_mat_q_case<GGML_TYPE_Q6_K>(ctx, a, s); break;
+        default: return -1;
+    }
+    return (int) cudaGetLastError();
+}
+
+// One product of these types on the P40's own kernels (the setting sm61_prompt_mmq).  The codes of saguaro_kq_run
+STRATA_KQ_EXPORT int saguaro_kq_sm61_run(int device, const void* product, void* stream) {
+    namespace sm61 = strata::prefill::mmq::sm61;
+    const auto& p = *(const strata::prefill::mmq::Product*) product;
+    if (const cudaError_t e = cudaSetDevice(device); e != cudaSuccess) return (int) e;
+    switch (p.type) {
+        case sm61::kQ6_K: sm61::launch_k<sm61::kQ6_K>(p, stream); break;
+        case sm61::kQ5_K: sm61::launch_k<sm61::kQ5_K>(p, stream); break;
+        case sm61::kQ4_K: sm61::launch_k<sm61::kQ4_K>(p, stream); break;
         default: return -1;
     }
     return (int) cudaGetLastError();

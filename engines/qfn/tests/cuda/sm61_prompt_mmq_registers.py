@@ -4,8 +4,8 @@
     sm61_prompt_mmq_registers.py NVCC LIBRARY...
 
 Two blocks an SM, which the kernels' speed rests on, leave a thread 128 registers.  Past that the compiler does not
-fail, it spills to the stack, which lies in the card's memory: right results, slowly.  The kernels have no stack
-at all.
+fail, it spills to the stack, which lies in the card's memory: right results, slowly.  The kernels have no stack at
+all: one that reads its experts in place would have its table of addresses there, and read the weights slowly too.
 Exit 1: over a limit, or a kernel is missing.  Exit 77: a build without sm_61 code.
 """
 import os
@@ -14,7 +14,8 @@ import subprocess
 import sys
 
 REGISTERS = 128
-STACKS = {"sm61_prompt_mmq_q8_0": [0, 0]}   # 96 and 64 tokens wide
+STACKS = {"sm61_prompt_mmq_q8_0": [0, 0],                      # 96 and 64 tokens wide
+          "sm61_prompt_mmq_k": [0, 0, 0, 0, 0, 0]}             # Q6_K, Q5_K, Q4_K: gathered, in place
 
 
 def main(nvcc: str, libraries: list[str]) -> int:

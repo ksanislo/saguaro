@@ -103,7 +103,7 @@ inline constexpr const char* kSettingsKeys[] = {
     "sm61_batch_gdn",
     // several slots' sparse attention in one launch on Pascal (sm61_batch_attn.hpp): a settings key from the start, no env name
     "sm61_batch_attn",
-    // the prompt's Q8_0 products on a P40's own kernels (sm61_prompt_mmq.hpp): a settings key from the start, no env name
+    // the prompt's Q8_0 and K-quant products on a P40's own kernels (sm61_prompt_mmq.hpp): a settings key from the start, no env name
     "sm61_prompt_mmq",
 };
 
