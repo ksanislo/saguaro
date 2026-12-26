@@ -909,8 +909,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         sm::Model* mdl = model.get();
         budget->cards.give_way = [mdl](int dev, uint64_t b) { return mdl->give_way(dev, b); };
         budget->cards.take_back = [mdl](int dev, uint64_t b) { return mdl->take_back(dev, b); };
-        sc.make_room = [budget](int dev, size_t bytes, bool failed) {
-            if (budget->store) budget->cards.make_room(dev, budget->store->card_bytes(dev), bytes, failed);
+        sc.make_room = [budget](int dev, size_t bytes, bool failed, uint64_t conv) {
+            if (budget->store) budget->cards.make_room(dev, budget->store->card_bytes(dev), bytes, failed, conv);
         };
     }
     conv::Store store(spec, *memory, sc);

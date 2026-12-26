@@ -26,6 +26,7 @@
 #endif
 #include <filesystem>
 #include <cstdio>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -606,6 +607,89 @@ void budget_floor() {
     CHECK(u.make_room(3, 600, 900, false) == 900 && cache == 0 && !u.floor_hits, "past the load: and all of it comes back");
 }
 
+#if !defined(_WIN32)   // (stderr capture is pipe / dup2 - POSIX-only; the Windows build does not compile the tests)
+std::string capture_stderr(const std::function<void()>& run) {
+    std::string text;
+    std::fflush(stderr);
+    int fds[2] = {-1, -1};
+    const int saved = dup(STDERR_FILENO);
+    if (pipe(fds) == 0 && saved >= 0) {
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[1]);
+        run();
+        std::fflush(stderr);
+        dup2(saved, STDERR_FILENO);
+        char buf[4096];
+        ssize_t got;
+        while ((got = read(fds[0], buf, sizeof buf)) > 0) text.append(buf, (size_t) got);
+    }
+    if (saved >= 0) close(saved);
+    if (fds[0] >= 0) close(fds[0]);
+    return text;
+}
+#endif
+
+// host-wait-shortfall-142 step 9: one log line per give and per take-back, with the owner, the bytes and
+// the chat it was for (a take-back serves no single chat: for_conv=none).  Both family caches go through
+// CardBudget - NemoChonk's expert cache and Glimmer's host-held weights (load_units' name) - no behaviour
+// change: the same give / take-back amounts budget_floor pins.
+void budget_log_cases() {
+    app::CacheFit f;
+    f.slots = {10};
+    f.floor = {4};
+    f.slot_bytes = {100};
+    auto rig = [&](const char* name) {
+        app::CardBudget b;
+        uint64_t cache = 10 * 100;
+        f.name = name;
+        b.init({3}, {1000}, f);
+        b.give_way = [&](int, uint64_t want) {
+            const uint64_t n = std::min<uint64_t>(cache, (want + 99) / 100 * 100);
+            cache -= n;
+            return n;
+        };
+        b.take_back = [&](int, uint64_t want) {
+            const uint64_t n = std::min<uint64_t>(want / 100 * 100, 1000 - cache);
+            cache += n;
+            return n;
+        };
+        return std::make_pair(std::move(b), cache);
+    };
+    for (const auto [name, conv] : {std::pair<const char*, uint64_t>{"expert cache", 42},
+                                    std::pair<const char*, uint64_t>{"host-held weights:", 7}}) {
+        auto [b, cache] = rig(name);
+        uint64_t gave = 0;
+        std::string give_text;
+#if !defined(_WIN32)
+        give_text = capture_stderr([&] { gave = b.make_room(3, 1000, 250, false, conv); });
+#else
+        gave = b.make_room(3, 1000, 250, false, conv);
+#endif
+        CHECK(gave == 300, "give log: a growth gives way whole slots (%s)", name);
+        CHECK(b.quiet(3, 0) == 0, "give log: the quiet point right after a give takes nothing (%s)", name);
+        uint64_t took = 0;
+        std::string take_text;
+#if !defined(_WIN32)
+        take_text = capture_stderr([&] { took = b.quiet(3, 0); });
+#else
+        took = b.quiet(3, 0);
+#endif
+        CHECK(took > 0, "give log: the next quiet point takes back (%s)", name);
+#if !defined(_WIN32)
+        CHECK(give_text.find("mem.give") != std::string::npos &&
+                  give_text.find(std::string("owner=") + name) != std::string::npos &&
+                  give_text.find("bytes=300") != std::string::npos &&
+                  give_text.find("for_conv=" + std::to_string(conv)) != std::string::npos,
+              "give log: one mem.give line with owner, bytes and for_conv (%s)", name);
+        CHECK(take_text.find("mem.take_back") != std::string::npos &&
+                  take_text.find(std::string("owner=") + name) != std::string::npos &&
+                  take_text.find("bytes=" + std::to_string(took)) != std::string::npos &&
+                  take_text.find("for_conv=none") != std::string::npos,
+              "give log: one mem.take_back line with owner and bytes (%s)", name);
+#endif
+    }
+}
+
 // host-pictures-141 step 3: the vision loan is booked in the per-card demand too - a spec whose family
 // declares a tower carries its peak into the plan (D-031: the planner counts it into the first card's must
 // and the K/V guarantee yields to it); a spec without one books none
@@ -641,6 +725,7 @@ int main() {
     try {
         slide_in_place();
         budget_floor();
+        budget_log_cases();
         park_keeps_the_host_tier();
         nemochonk_cases();
         glimmer_cases();

@@ -435,8 +435,9 @@ struct CardBudget {
         return used + bytes > b ? used + bytes - b : 0;
     }
     // `bytes` more on `dev` beside `used`: the cache gives way what the budget is short (failed: the card refused
-    // it, `bytes` itself), at most down to its floor; the bytes it gave
-    uint64_t make_room(int dev, uint64_t used, uint64_t bytes, bool failed) {
+    // it, `bytes` itself), at most down to its floor; the bytes it gave.  `conv` is the conversation the
+    // allocation is for (0: none - the give still logs, with for_conv=0).
+    uint64_t make_room(int dev, uint64_t used, uint64_t bytes, bool failed, uint64_t conv = 0) {
         const int i = index(dev);
         if (i < 0 || !give_way) return 0;
         const size_t k = (size_t) i;
@@ -458,8 +459,10 @@ struct CardBudget {
         given[k] += got;
         if (got) gave[k] = 1;
         if (got || failed)
-            std::fprintf(stderr, "[host] card %d: the %s gave way %.2f MiB for a conversation's %.2f MiB%s\n",
-                         dev, name.c_str(), (double) got / (1 << 20), (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
+            std::fprintf(stderr, "[host] card %d: mem.give owner=%s bytes=%llu (%.2f MiB) for_conv=%llu for a "
+                                 "conversation's %.2f MiB%s\n",
+                         dev, name.c_str(), (unsigned long long) got, (double) got / (1 << 20),
+                         (unsigned long long) conv, (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
         return got;
     }
     // a quiet point: the budget the conversations no longer fill back to the cache; the bytes it took
@@ -475,7 +478,8 @@ struct CardBudget {
         given[k] -= std::min(given[k], got);
         if (got) {
             floor_said[k] = 0;
-            std::fprintf(stderr, "[host] card %d: the %s took back %.2f MiB\n", dev, name.c_str(), (double) got / (1 << 20));
+            std::fprintf(stderr, "[host] card %d: mem.take_back owner=%s bytes=%llu (%.2f MiB) for_conv=none\n",
+                         dev, name.c_str(), (unsigned long long) got, (double) got / (1 << 20));
         }
         return got;
     }

@@ -84,8 +84,8 @@ struct StoreConfig {
     int64_t host_step_cells = 32768;   // the host region's first size and its growth unit (kv_host_growth's step)
     // Book as used (the host's give-way, model::Model::give_way): called before every card allocation of `bytes`
     // on `dev` (failed false), and once more when one fails, before its retry (failed true) - the host makes the
-    // room (the family's expert cache gives way). Empty: none.
-    std::function<void(int dev, size_t bytes, bool failed)> make_room;
+    // room (the family's expert cache gives way).  `conv` is the allocating record's id (0: none). Empty: none.
+    std::function<void(int dev, size_t bytes, bool failed, uint64_t conv)> make_room;
     // The host's state budget per card (F5): how far `bytes` more on `dev` would run past what the plan left the
     // conversations there (0: within it). Past it the idle device conversations park first (least recent first),
     // then make_room. Empty: no budget (only a refused allocation parks).
