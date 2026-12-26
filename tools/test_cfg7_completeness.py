@@ -539,7 +539,7 @@ MECHANISM_SEEDS = {"memory_mode", "oom_priority", "ram_cap_mib", "vram_cap_mib",
                    # names stay accepted through the reader's legacy_env_settings shim
                    "dirty_cap_mb", "qsa_beside", "gdn_p40", "prefill_mmq_skip", "sm61_dense_mmq",
                    "sm61_dense_mmq_skip", "sm61_pattn_scores", "sm61_hc_fp32_rows", "sm61_batch_gdn",
-                   "sm61_batch_attn"}
+                   "sm61_batch_attn", "sm61_prompt_mmq"}
 
 
 # --------------------------------------------------------------------------------- the completeness functions

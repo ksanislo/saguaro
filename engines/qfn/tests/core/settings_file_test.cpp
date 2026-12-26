@@ -109,7 +109,7 @@ int main() {
                           "router_p40", "router_p40_dry", "scores_p40", "topk_p40",
                           "dirty_cap_mb", "qsa_beside", "gdn_p40", "prefill_mmq_skip", "sm61_dense_mmq",
                           "sm61_dense_mmq_skip", "sm61_pattn_scores", "sm61_hc_fp32_rows", "sm61_batch_gdn",
-                          "sm61_batch_attn"})
+                          "sm61_batch_attn", "sm61_prompt_mmq"})
         CHECK(settings_key_known(k));
     CHECK(!settings_key_known("force_config"));
     CHECK(!settings_key_known("force"));
@@ -157,7 +157,8 @@ int main() {
                 "sm61_pattn_scores": "dp2a",
                 "sm61_hc_fp32_rows": true,
                 "sm61_batch_gdn": true,
-                "sm61_batch_attn": true
+                "sm61_batch_attn": true,
+                "sm61_prompt_mmq": true
             }
         })", s);
         CHECK(s.memory_mode == "dedicated");
@@ -183,6 +184,7 @@ int main() {
         CHECK(s.switches.sm61_hc_fp32_rows);
         CHECK(s.switches.sm61_batch_gdn);
         CHECK(s.switches.sm61_batch_attn);
+        CHECK(s.switches.sm61_prompt_mmq);
     }
 
     // the defaults: no block at all (a 1.3.10 config), an empty block, a null block - and the sentinel's
@@ -208,6 +210,7 @@ int main() {
         CHECK(!s.switches.sm61_hc_fp32_rows);
         CHECK(!s.switches.sm61_batch_gdn);
         CHECK(!s.switches.sm61_batch_attn);
+        CHECK(!s.switches.sm61_prompt_mmq);
     }
 
     // the sentinel: "parallel" (explicit, or the key absent) resolves to the config's "parallel"; an
@@ -289,6 +292,7 @@ int main() {
     refuses(R"({"settings": {"sm61_hc_fp32_rows": "on"}})", "settings.sm61_hc_fp32_rows");
     refuses(R"({"settings": {"sm61_batch_gdn": "on"}})", "settings.sm61_batch_gdn");
     refuses(R"({"settings": {"sm61_batch_attn": "on"}})", "settings.sm61_batch_attn");
+    refuses(R"({"settings": {"sm61_prompt_mmq": "on"}})", "settings.sm61_prompt_mmq");
     refuses(R"({"settings": {"prefill_mmq_skip": 5}})", "settings.prefill_mmq_skip");
     refuses(R"({"settings": {"sm61_dense_mmq_skip": true}})", "settings.sm61_dense_mmq_skip");
     // sm61_pattn_scores (PR #53): the three choices and nothing else - a wrong choice or a wrong type stops

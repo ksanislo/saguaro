@@ -875,6 +875,16 @@ if(SAGUARO_BUILD_TESTS)
   target_compile_definitions(mmq_load_notes_test_mmq PRIVATE SAGUARO_PREFILL_MMQ=1 SAGUARO_PRE75_BUILD=1)
   target_compile_definitions(mmq_load_notes_test_hip PRIVATE SAGUARO_USE_HIP SAGUARO_PREFILL_MMQ=1)
 
+  # sm61_prompt_mmq (the P40's own prompt MMQ kernels): which cards and products it takes, and its arithmetic - every
+  # sum, and the order of the additions against a scalar mul_mat_q.  Header-only, no GPU
+  add_executable(sm61_prompt_mmq_gate_test tests/prefill/sm61_prompt_mmq_gate_test.cpp)
+  target_include_directories(sm61_prompt_mmq_gate_test PRIVATE include)
+  add_test(NAME sm61_prompt_mmq_gate_test COMMAND sm61_prompt_mmq_gate_test)
+  add_executable(sm61_prompt_mmq_exact_test tests/prefill/sm61_prompt_mmq_exact_test.cpp)
+  target_include_directories(sm61_prompt_mmq_exact_test PRIVATE include)
+  target_compile_options(sm61_prompt_mmq_exact_test PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
+  add_test(NAME sm61_prompt_mmq_exact_test COMMAND sm61_prompt_mmq_exact_test)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
@@ -3340,6 +3350,7 @@ if(SAGUARO_NATIVE_EXPERTS)
     # only: the HIP branch below keeps MMQ, and an sm_75 device or an sm_75-only build reports them unavailable)
     # SAGUARO_MMQ_DP4A=1: src/kernels/cuda/dp4a_mmq.cu, the sm_6x dp4a expert tiles (the P40 read path)
     add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/kernels/cuda/dp4a_mmq.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
+                src/prefill/sm61_prompt_mmq_q8_0.cu
                 src/prefill/mmq_nvfp4_w4a8.cu
                 src/prefill/ggml_cuda_host.cu ${_strata_quantize_cu})
     # q8_0: the drafter's matrices (E-9); SAGUARO_ORCA_Q4KS_MMQ adds q5_0 (#296, in _strata_mmq_types), and
@@ -3641,6 +3652,23 @@ if(SAGUARO_NATIVE_EXPERTS)
       # saguaro_kq_tab opens only with both switches (and saguaro_kq next to the test)
       set_tests_properties(prefill_mmq_tab_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900
                            ENVIRONMENT "SAGUARO_MMQ_KQ=1;SAGUARO_MMQ_DIRECT=1")
+    endif()
+    if(SAGUARO_BUILD_TESTS AND _strata_mmq_tab_on)
+      # sm61_prompt_mmq: its kernels against mul_mat_q, memcmp (exit 77 without a P40) ...
+      add_executable(sm61_prompt_mmq_test tests/cuda/sm61_prompt_mmq_test.cu)
+      target_link_libraries(sm61_prompt_mmq_test PRIVATE strata_mmq ggml-base ${_strata_gpu_runtime_target})
+      target_compile_options(sm61_prompt_mmq_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
+      add_test(NAME sm61_prompt_mmq_test COMMAND sm61_prompt_mmq_test)
+      set_tests_properties(sm61_prompt_mmq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
+                           ENVIRONMENT "SAGUARO_MMQ_DIRECT=1")
+      # ... and their registers and stack, read from the built code (no card; exit 77 in a build without sm_61)
+      find_package(Python3 COMPONENTS Interpreter QUIET)
+      if(Python3_FOUND)
+        add_test(NAME sm61_prompt_mmq_registers COMMAND ${Python3_EXECUTABLE}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/sm61_prompt_mmq_registers.py
+                 ${CMAKE_CUDA_COMPILER} $<TARGET_FILE:strata_mmq>)
+        set_tests_properties(sm61_prompt_mmq_registers PROPERTIES SKIP_RETURN_CODE 77)
+      endif()
     endif()
     if(SAGUARO_BUILD_TESTS AND SAGUARO_MMQ_KQUANTS)
       # the UD-Q4_K_XL expert formats through MMQ against ggml's dequantized weights (synthetic, a few seconds)
