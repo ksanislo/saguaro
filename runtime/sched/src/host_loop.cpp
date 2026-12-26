@@ -554,6 +554,7 @@ void HostLoop::hold(Row& r, const std::string& what) {
     }
     if (runs) return stuck_.reset();
     pause_newest();
+    if (cfg_.wait_on_shortfall) return;   // (no stuck-clock end behind the switch: the row holds and retries)
     uint64_t avail = 0;
     std::vector<int> devs(store_.config().part_dev);
     std::sort(devs.begin(), devs.end());

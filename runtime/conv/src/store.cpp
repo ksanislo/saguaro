@@ -253,10 +253,11 @@ void* Store::dev_alloc(int dev, size_t bytes, const Record* self, bool fixed) {
     if (cfg_.shortfall)
         while (ask() > 0 && cfg_.shortfall(dev, ask()) > 0 && park_for_room(self)) {
         }
-    if (cfg_.make_room && ask() > 0) cfg_.make_room(dev, ask(), false);
+    const uint64_t conv = self ? self->id : 0;
+    if (cfg_.make_room && ask() > 0) cfg_.make_room(dev, ask(), false, conv);
     if (void* b = card_take(dev, bytes)) return b;
     if (cfg_.make_room) {
-        cfg_.make_room(dev, bytes, true);
+        cfg_.make_room(dev, bytes, true, conv);
         if (void* b = card_take(dev, bytes)) return b;
     }
     while (park_for_room(self))

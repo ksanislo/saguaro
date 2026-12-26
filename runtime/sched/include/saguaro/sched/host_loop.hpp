@@ -70,6 +70,11 @@ struct HostConfig {
     int32_t root_token = -1; // the turn-start id the shared opening is found by (conv/root.hpp); -1: turn_token
     int64_t root_min = 2048; // a shorter opening is read again (QFN's --prompt-cache-root); 0: no roots
     int64_t retry_ms = grow_wait::kRetryMs, stuck_ms = grow_wait::kStuckMs;   // (tests shorten them)
+    // SAGUARO_HOST_WAIT_ON_SHORTFALL (host_main reads it; off by default): a memory shortfall holds the row and
+    // retries on the hold timer instead of ending one answer after stuck_ms.  Only a `length` end at max_cells,
+    // a cancel, or a failure that is not a memory shortage (a need past max_cells, a copy or prefill failure -
+    // the callers fail those, they never hold) ends it: there is no stuck-clock end behind the switch.
+    bool wait_on_shortfall = false;
     std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
 };
 
@@ -254,7 +259,8 @@ private:
     bool read_ended(model::Status st);   // the call that stood in reading_ is over: its row goes on
     bool reads_beside() const { return cfg_.decode_share > 0 && m_.reads_beside(); }
     bool open(Row& r);            // its conversation back, or a new one; false: it waits
-    /// Memory for `r` is short (or it is paused): it holds, or - nothing can help any more - one answer ends.
+    /// Memory for `r` is short (or it is paused): it holds, or - nothing can help any more and
+    /// wait_on_shortfall is off - one answer ends.
     void hold(Row& r, const std::string& what);
     bool resume(Row& r);          // a held row's conversation on the cards again; false: it holds on
     void pause_newest();          // every running row holds: the newest gives its card memory to the others

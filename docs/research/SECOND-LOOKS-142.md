@@ -2,7 +2,8 @@
 
 Settled when the branches were merged for 1.4.1-rc2: the DIVERGENCE.md entry (1), the copy constructors (2, fault 4),
 `other_conv` (3: it needed the fix, not a comment - the same tokens with another picture and a checkpoint before the
-picture left the old conversation unsaved), the MiB wording and the help text (5). Branch 4 is not in that merge.
+picture left the old conversation unsaved), the MiB wording and the help text (5). Branch 4 came after its
+fix: the tests read the new log lines, and docs/SETTINGS.md has the switch (4, F1 and F3).
 
 Read-only job (PLAN-second-looks-142.md): each branch's diff read as a new reviewer, base `057406de07` (B4's base is
 `b79ab97ab7`), against `saguaro/q1-int-141k`. No build, no test run, no card run (the plan's own rule); the branches'

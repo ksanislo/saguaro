@@ -983,8 +983,8 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
         sm::Model* mdl = model.get();
         budget->cards.give_way = [mdl](int dev, uint64_t b) { return mdl->give_way(dev, b); };
         budget->cards.take_back = [mdl](int dev, uint64_t b) { return mdl->take_back(dev, b); };
-        sc.make_room = [budget](int dev, size_t bytes, bool failed) {
-            if (budget->store) budget->cards.make_room(dev, budget->store->card_bytes(dev), bytes, failed);
+        sc.make_room = [budget](int dev, size_t bytes, bool failed, uint64_t conv) {
+            if (budget->store) budget->cards.make_room(dev, budget->store->card_bytes(dev), bytes, failed, conv);
         };
     }
     conv::Store store(spec, *memory, sc);
@@ -1002,6 +1002,11 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     hc.fixed_draft = a.draft_fixed || !(model->drafter() && model->drafter()->width_by_cost());
     const int best = model->read_chunk();   // known once the weights are bound
     if (const char* v = std::getenv("SAGUARO_STEP_LANES")) hc.lanes = std::atoi(v);   // 1: one step at a time (tests)
+    if (const char* v = std::getenv("SAGUARO_HOST_WAIT_ON_SHORTFALL"); v && v[0] == '1') {
+        hc.wait_on_shortfall = true;
+        std::fprintf(stderr, "[host] SAGUARO_HOST_WAIT_ON_SHORTFALL is on: a chat short of memory holds its row and "
+                             "retries instead of ending for memory\n");
+    }
     const int chunk = a.chunk > 0 ? a.chunk : best > 0 ? best : 512;
     hc.chunk = (int) std::min<int64_t>(chunk, chunk_max);
     if (hc.chunk < chunk)
