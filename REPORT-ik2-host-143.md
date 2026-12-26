@@ -25,7 +25,8 @@ produced a token yet**: the code compiles and its CPU tests pass; the card test 
 | `saguaro-model` built without CUDA: `--describe` and `--plan` on the real one-T4 pack | answers; see below |
 | HIP syntax (gfx1201): ik2_main.cu both ways, ik2_model, ik2_state, main.cpp, host_main.cpp | all rc 0 |
 | CUDA, sm_75: ik2_main.cu with SAGUARO_IK2_HOSTED | compiles |
-| CUDA: `ik2_engine`, `ik2_card_test`, `saguaro-model` linked | not finished in this run (the box was loaded by other builds) |
+| CUDA, sm_75: `ik2_engine` built; `ik2_card_test` linked against it (by hand, with CMake's link line) | links |
+| CUDA: `saguaro-model` linked | **not built in this run** (the box was loaded by other builds): build it before the card test |
 
 Not run: the full ctest suite, serve.test_model_host, the store round trip for this family's parts, any card.
 `--plan` in a build without CUDA knows no card's memory, so it prints the needs and calls the plan invalid.
@@ -43,7 +44,8 @@ figures are an estimate.
 
 ## Card test (first thing to run)
 
-Claim the cards and pin the clocks as usual. Build `saguaro-ik2 ik2_card_test saguaro-model`; B is the build folder.
+Claim the cards and pin the clocks as usual. Configure with `-DMAYA_ENABLE_CUDA=ON -DMAYA_BUILD_TESTS=ON`, build
+`saguaro-ik2 ik2_card_test saguaro-model`; B is the build folder.
 
     M=/opt/llm/models/Inkling-2-Mini-T4-NVFP4-IQ3_XXS/Inkling-2-Mini-T4-NVFP4-IQ3_XXS.gguf
     python3 -c "print(','.join(str(1000 + i * 7919 % 50000) for i in range(3000)))" > ids.txt
