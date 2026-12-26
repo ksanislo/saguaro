@@ -43,6 +43,24 @@ namespace saguaro::app {
 
 namespace sm = saguaro::model;
 
+// The test packs' allowance (toy: no weights; the tiny fixtures: a few MiB): a --devices start on a CPU-only
+// build serves them as before; a real model's declared weights are GiB, past this, and are refused.
+constexpr uint64_t kCpuTestPackBytes = 256ull << 20;
+
+std::string cpu_only_devices_refusal(const std::vector<int>& devices, bool devices_given, uint64_t weights_bytes,
+                                     bool device_backed) {
+    if (!devices_given || device_backed || weights_bytes <= kCpuTestPackBytes) return {};
+    std::string named;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        if (i) named += ",";
+        named += std::to_string(devices[i]);
+    }
+    return "--devices " + named + " names a card, but this build has no CUDA, HIP or Metal support (a CPU-only "
+           "build): it would serve the model on the CPU. Rebuild with a card backend: "
+           "cmake -S . -B build -DMAYA_ENABLE_CUDA=ON (NVIDIA) or -DMAYA_ENABLE_HIP=ON (AMD) or "
+           "-DMAYA_KERNELS_METAL=ON (Mac), then build again";
+}
+
 namespace {
 
 // A pack's general.architecture -> the family that serves it (the families' own spec headers name both).
@@ -73,6 +91,8 @@ struct Args {
     std::string family, pack, session_dir, mode = "serve", layout, mtp, mmproj;
     std::string settings_file;   // --settings-file <config>: the config's keys are the defaults (PLAN-model-host-plan-141)
     std::vector<int> devices{0}, numa;
+    bool devices_given = false;   // (--devices was named, on the command line or in --settings-file: the default
+                                  //  {0} is not a card the caller asked for)
     std::vector<std::pair<int, int>> p2p;
     bool p2p_given = false;
     uint64_t ttm_limit = 0;   // (not a flag: the seat's TTM limit, F11; 0 = none)
@@ -125,7 +145,7 @@ bool parse(int argc, char** argv, Args& a) {
         else if (k == "--pack") a.pack = next();
         else if (k == "--mtp") a.mtp = next();
         else if (k == "--mmproj") a.mmproj = next();
-        else if (k == "--devices") a.devices = ints(next());
+        else if (k == "--devices") { a.devices = ints(next()); a.devices_given = true; }
         else if (k == "--numa") a.numa = ints(next());
         else if (k == "--layout") a.layout = next();
         else if (k == "--p2p") {
@@ -294,6 +314,8 @@ std::string settings_seed(Args& a, const std::string& path) {
         return {};
     };
     err = ints("devices", a.devices);
+    if (const strata_fmt::JVal* dv = j.get("devices"))
+        if (dv->t != strata_fmt::JVal::NUL) a.devices_given = true;   // (a config's devices is --devices, host_args')
     if (err.empty()) err = ints("numa", a.numa);
     if (!err.empty()) return err;
     // p2p: a list of [a, b] pairs ([] = none, host_args' own mapping; absent or null: the host's probe)
@@ -816,6 +838,17 @@ int host_main(int argc, char** argv, MemoryFactory memory_factory, const HostSea
     if (const std::string invis = invisible_cards(a.devices, *memory); !invis.empty()) {
         es.fatal(invis);
         return 1;
+    }
+    // a CPU-only build with --devices named: stop at start, before any load - a 30B model would otherwise
+    // say "ready" and read its prompt for ever on one CPU core (toy / test packs stay exempt)
+    {
+        const mem::ModelDemand d = demand_of(spec, a.parallel, 1 + a.draft);
+        const std::string refusal = cpu_only_devices_refusal(a.devices, a.devices_given, d.weights_must_bytes + d.expert_bytes,
+                                                             memory->device_backed());
+        if (!refusal.empty()) {
+            es.fatal(refusal);
+            return 1;
+        }
     }
     const int64_t ctx = a.max_context > 0 ? a.max_context : spec.info.trained_context;
     std::fprintf(stderr, "[host] %s (%s): vocab %lld, context %lld, %zu state parts, %d rows, draft %d\n",
