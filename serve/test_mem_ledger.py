@@ -221,6 +221,24 @@ class MetricsSection(unittest.TestCase):
         text = self.service({"engine_kind": "qfn"}).prometheus()
         self.assertNotIn("saguaro_mem_bytes", text)
 
+    def test_without_copies_it_shows_and_exports_exactly_as_before(self):
+        # (copies-figures-141 point 5: no copies_view / copy_infos on the engine - no "copies" key, no
+        #  saguaro_copy_* series, no copy-labelled mem or over-allocation series, the totals as reported)
+        info = {"mem": REPORT, "over_allocated": 1, "overallocation_short_host_bytes": 42}
+        m = self.service(info).metrics()
+        json.dumps(m)
+        self.assertNotIn("copies", m)
+        self.assertEqual(m["mem"], {"0": {"weights": 6678575104, "kv": 665719603, "blas_ws": 536870912},
+                                    "1": {"weights": 6678575104},
+                                    "host0": {"kv": 1073741824}})
+        text = self.service(info).prometheus()
+        self.assertNotIn("saguaro_copy_", text)
+        self.assertNotIn('saguaro_mem_bytes{copy=', text)
+        self.assertNotIn("saguaro_overallocated{copy=", text)
+        self.assertIn('saguaro_mem_bytes{device="0",owner="weights"} 6678575104', text)
+        self.assertIn("saguaro_overallocated 1\n", text)
+        self.assertIn('saguaro_overallocation_shortfall_bytes{where="host"} 42', text)
+
 
 class LoadLine(unittest.TestCase):
     """The one load print, end to end: a fake engine behind the real QfnEngine (the test_qfn_batch_stats pattern)
