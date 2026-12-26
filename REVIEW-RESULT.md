@@ -1,41 +1,32 @@
-# Review - mmproj-reserve-142
+MERGE-WITH-NITS
 
-VERDICT: MERGE-WITH-NITS
-
-Rules checked: D-069 (no decision by card product name; the loan decision reads `VisionSpec::on_card` only, host_plan.hpp:227; SPEC-saguaro.md itself is not present in this worktree, no other SPEC rule ids touched)
+Review of `git diff f396d4532c2611f0bb9b10e2fb04e86094830ccb..HEAD` (9fcc49344c, cccb6e020a, 11005183c6, report 134565dbde) against PLAN-host-encode-stop-142.md and REPORT-host-encode-stop-142.md.
 
 ## Plan conformance
 
 | Item | Status |
 |---|---|
-| 1. No card room reserved for a CPU encoder; card-encoder code path kept, decided by where the encoder really is | done (7ab432a47a, pinning pre-existing ef849fadf6; host_place_test.cpp:649-663) |
-| 2. Picture encoding kept in host RAM, keyed by content hash and encoder file, small limit with oldest out, freed on unload | done (e0c79071f4: encode_cached, host_loop.cpp:940-1017; cap 64, host_loop.hpp:76; freed host_loop.cpp:229) |
-| 3a. CPU test: plan with and without an encoder on the card | done (7ab432a47a, host_place_test.cpp:649-663) |
-| 3b. CPU test: second turn encodes nothing | done (13d1668e76, host_pictures_test.cpp:530-537) |
-| 3c. CPU test: another picture is encoded | done (13d1668e76, host_pictures_test.cpp:538-540) |
-| 3d. CPU test: the limit holds (oldest out) | done (13d1668e76, host_pictures_test.cpp:543-565) |
-| 3e. Encoder kernels and stop/abandon path untouched | done (diff touches neither; pic_build host_loop.cpp:1078 unchanged) |
-| Finish with REPORT-mmproj-reserve-142.md (20 lines) | done (69322d9c2a, exactly 20 lines) |
+| 1. Stop / closed connection ends the encode within a second or two (abandon flag checked per block); row and temp file freed | done (9fcc49344c) |
+| 2. A row waiting for its encode does not count as running for the give-way and does not hold up other chats | done (cccb6e020a) |
+| 3. Encoder uses several threads (count the host already uses for CPU experts); same output as one thread | done (11005183c6) |
+| CPU tests for each, failing without the change; 1 thread vs N threads identical output | done (vision_test.cpp, host_pictures_test.cpp) |
+| Do not touch the card-room plan nor caching of encodings | done - neither touched |
+| Finish with REPORT-host-encode-stop-142.md (20 lines) | done, with nit - report is 21 lines |
 
-No required item is missing or deferred by the coder. No test changed from answered to refused/fails; no assertion weakened.
+Rules checked: none touched (plans/arch-next/SPEC-saguaro.md is not present in this worktree; no SPEC rule ids apply to the changed code)
 
-## Findings
+## Findings (nits)
 
-### Nits
+- `runtime/sched/src/host_loop.cpp:549-554` - `pic_waiting()` rows still enter the `held` list when they are also `hold.waiting` (e.g. `ensure_cells` short at host_loop.cpp:684 while an encode is in flight), so `stuck_victim` (host_loop.cpp:574) could still end such a row on the stuck clock. The plan's stated requirement - not counting as running - is met; the held-victim path is pre-existing and untested for this combination. Worth a follow-up test, not a blocker.
+- `models/nemochonk/vision/pixtral.cpp:284-287` - abandon is checked only at block boundaries, and the mid-encode test asserts < 5000 ms (models/nemochonk/tests/vision_test.cpp:1153), looser than the plan's "within a second or two". A very large single block could exceed that; not demonstrated with real weights here.
+- `models/glimmer/vision/glm_vision.cpp:343-431` - abandon is checked per layer / per picture, but no new test exercises it (glm_vision_test still passes with the default nullptr). Low risk: the answer file is written only at the end (line 430), so an abandoned encode leaves no usable file, and encode_loop removes it (runtime/sched/src/host_loop.cpp:865-869).
+- `models/nemochonk/vision/pixtral.cpp:45-62` - `parallel_for` has no try/catch around `std::thread` creation; a spawn failure would terminate via unjoined threads. No evidence it occurs; all splits are disjoint rows/ranges, so no data races found.
+- REPORT-host-encode-stop-142.md is 21 lines, not the plan's 20.
 
-- **Multi-picture merge is untested.** Every new cache case (host_pictures_test.cpp:515-583) uses single-picture blobs, so the filtered-blob encode, prompt-order merge, duplicate-in-one-blob dedup and partial-hit paths in encode_cached (host_loop.cpp:950-1004) are exercised only by inspection. The merge logic reads correct for those cases, and real towers (models/nemochonk/model/nc_vision.cpp:40-45, models/glimmer/vision/glm_vision.cpp:371-390) encode each picture independently of blob position; the toy tower's `which`-dependent rows (app/model_host/tests/toy_family.cpp:87) would mask a position-dependent bug, but it is not one in the real towers. Add a two-picture case (one cached, one new) if the next picture job touches this code.
-- **Encoder-file keying is untested (and redundant within a loop's life).** The unload case (host_pictures_test.cpp:567-583) changes both the loop and `vision_file`, so it proves per-loop freeing, not that the key includes the encoder file. `HostConfig::vision_file` is fixed for a loop's lifetime and the cache is per-loop, so the key part cannot be exercised through the public API; harmless as defence, but the comment in host_main.cpp:968 overstates what the test pins.
-- **The cache key is a 128-bit FNV fold, not a cryptographic hash.** host_loop.cpp:99-115 (seed `a` also drops a digit from the canonical FNV offset basis - the same pre-existing typo as toy_family.cpp:76, functionally harmless). The coder discloses this in REPORT-mmproj-reserve-142.md:16. Acceptable for the tree's no-SHA-256 constraint; a deliberate pixel forgery could collide.
-- **Batch eviction can drop an entry encoded in the same batch** when a blob's misses alone exceed the cap (host_loop.cpp:1012-1015, while-loop pops front per insertion). QFN protects in-use entries (serve/qfn_engine.py:4193-4198); here the merged file is already written before insertion, so the current request is unaffected - only cache completeness. Nit only.
+## Verified
 
-### Checked, no finding
-
-- Correctness of the merge, hit LRU move-to-back, miss dedup, `start` preservation in the filtered blob (host_loop.cpp:130-134), SVE1 header order (host_loop.cpp:151 vs img1.hpp:120-128), and the two abandoned checks mirroring the old encode_loop path (host_loop.cpp:975-978, 1007-1011).
-- Threads/locks: `pic_cache_` is touched only from the single encode thread and the destructor after `enc_th_.join()` (host_loop.cpp:228-229); no nested lock, no stdout added.
-- Feature OFF: `pic_cache_cap <= 0` bypasses encode_cached and takes the old direct `tower_->encode` path (host_loop.cpp:1056-1057). (No CLI switch sets it; the plan required no OFF switch.)
-- serve/qfn_engine.py untouched; no paths outside the repo, no secrets; `git diff --check` clean; D-069: no product-name decision anywhere in the diff.
-- CUDA/HIP: no .cu/.hip/.cuh file changed and model.hpp's change is comment-only, so no CUDA build or HIP syntax check applies (stated, not deferred). CPU build of host_pictures_test and host_place_test rebuilt and both pass (ctest, scratch/build-cpu).
-
-## Left for the manager (GPU)
-
-- GPU-side verification that a real mmproj run on the card still reserves its loan and that CPU towers see the same rows through the cache (as the coder's report lists); plus a real-tower multi-picture filtered-blob run, for the same reason as the first nit.
+- Feature-off / no-abandon path: `abandon == nullptr` preserves prior behaviour; pixtral's default thread count is `hardware_concurrency() / 2` (pixtral.cpp:66-70), matching `lane_threads()` (models/nemochonk/model/nc_model.cpp:1789-1792). NcTower passes through the flag (models/nemochonk/model/nc_vision.cpp:22-72) and removes partial files.
+- Locks/threads: `encode_loop` takes `enc_mu_` only to dequeue, then calls the tower unlocked (runtime/sched/src/host_loop.cpp:849-878); no nested acquire of a non-reentrant lock found. Attention scores are per-chunk scratch now (pixtral.cpp:313), not shared.
+- Generated file: `serve/qfn_engine.py` untouched; no file outside the repo and no secrets in the diff. No card-product-name decision added (D-069).
+- CUDA / HIP: no `.cu`, `.hip` or `.cuh` source changed (`pixtral.cu` untouched), so no CUDA build and no HIP syntax check were needed; none were run. GPU tests left for the manager: none - the changed code is CPU-only and the seat test runs on fixtures.
+- Tests rebuilt and run one at a time (CPU only, host_pictures_test's device seat is `gpu::fake`): `nemochonk_vision_test` ok (216 checks); `host_pictures_test` OK; `glm_vision_test` 232 checks, 0 failed; `nemochonk_vision_seat_test` passed via ctest.
