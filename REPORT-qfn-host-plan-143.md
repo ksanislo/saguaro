@@ -49,8 +49,9 @@ working tree clean). The ref/ reports consulted: `REPORT-p4-qfn-host-api.md`,
 
 Every unit's brief lists its card gates; the standing list, in order:
 
-1. **Unit 1**: G1 greedy-identical vs `LegacyDriver` (short, 32K, 120K, one
-   card, all VRAM); G4 save→restart→restore (hard gate); G3 one-chat decode
+1. **Units 1a-1e** (after 1e): G1 greedy-identical vs `LegacyDriver` (short
+   prompts only, one card, all VRAM — no prefill pipe yet; 32K/120K are
+   Unit 2's G1); G4 save→restart→restore (hard gate); G3 one-chat decode
    band on 1x P40 (sm_61) and 1x RX 9070 XT (gfx1201/HIP).
 2. **Unit 2**: G1 long prompts; read-beside decode band (one chat, two chats,
    prompt reads); keep-read resume.
