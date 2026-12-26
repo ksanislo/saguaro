@@ -11,6 +11,27 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
+### Saguaro 1.4.1-rc2 (prerelease)
+
+- Mac: with little memory free, a chat nobody is using is saved and gives up its memory while an answer runs, also when
+  macOS does not warn, and the model's experts then get back the room they had. Measured on an M2 Max with 32 GB: once
+  long chats were cleared, short answers came back to 87 to 99 % of their speed (1.4.0: about 50 %). While the long chats
+  stay open, short answers stay slower.
+- Glimmer: when a GPU ran out of memory while a chat grew, the next step could use memory that was already given back.
+  The old memory now stays until the new one is there.
+- Qwen: when the picture in a chat was replaced by another of the same size, the chat with the old picture was not saved.
+  It is now.
+- Qwen: near the end of its context, a chat could ask for more memory than its own limit. It no longer does.
+- A request for logprobs to a model that does not report them (Qwen, MiniMax, Glimmer, NemoChonk) is now refused with a
+  message that names the field. Before, the answer came without them and did not say so. `/health` shows what a model
+  reports (`capabilities.logprobs`).
+- Glimmer and NemoChonk: a build without GPU support stops at the start when the config names GPUs. Before, it loaded
+  the model and read the prompt on one CPU core.
+- Several copies of one model: the Monitor and `/metrics` show the memory and the waiting requests of each copy, and the
+  totals add them up. A request with a higher priority no longer waits because every copy is full, and a prompt that
+  makes a copy fail is not tried on the others.
+- When saved chats are deleted to make room, the log line says which limit was reached and its value.
+
 ### Saguaro 1.4.1-beta.1 (prerelease)
 
 - **Qwen on NVIDIA: a long prompt no longer stops the other answers where the experts are read from the model file.** On
