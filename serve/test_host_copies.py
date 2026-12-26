@@ -402,6 +402,8 @@ class LifeTest(unittest.TestCase):
         e._place()
         self.assertFalse(w2.placed.is_set())
         self.assertEqual(len(e.copies[0].chats), 1)
+        # (equal rank: queued on the copy `choose()` named - copy 0, not copy 1, which would pass the asserts above)
+        self.assertEqual((len(e.copies[0].queue), e.copies[1].queue), (1, []))
 
     def test_a_chat_waits_for_its_copy_only_so_long(self):
         e = self.copies()
