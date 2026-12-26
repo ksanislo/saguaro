@@ -34,8 +34,21 @@ before phase 1's flip and issues its async copy after it. Those holders now take
 lands: the foresight filler (engines/qfn/src/core/expert_source.cpp:7429, sl.src stored for a later worker copy),
 the adaptive tier (engines/qfn/src/program/generate.cpp:13752, resident_blob held to a_in_one's cudaMemcpyAsync),
 PeerExperts::open/adapt (engines/qfn/src/core/peer_experts.cpp:229,374) and RemoteExperts::open
-(engines/qfn/src/core/remote_experts.cpp:197). The remaining async H2D fills (expert_hit_run, the evict fills)
-still rely on the handler's sync; that residual is listed for the manager's card run.
+(engines/qfn/src/core/remote_experts.cpp:197).
+
+CORRECTED by PLAN-relief-fence-fix-142 step 3 (this branch): the sentence that used to end this paragraph - "the
+remaining async H2D fills (expert_hit_run, the evict fills) still rely on the handler's sync; that residual is
+listed for the manager's card run" - was WRONG, and contradicted FIX-REPORT.md finding 1. Both classes were
+fenced by the re-review fixes, before this branch: `expert_hit_run` (engines/qfn/src/core/expert_source.cpp:6121,
+commit 983a8b4bea) takes an `AsyncHold` before `d.src->blob()` / `fill_slot` and parks the (epoch, event) pair in
+`ExpertDispatch::hit_fill_holds`, released by `release_landed_hit_fills()` (engines/qfn/src/core/expert_source.cpp:6100)
+only once the recorded event queries `cudaSuccess`; the K/V evict/refill fills (`kvg_trim`,
+engines/qfn/src/program/generate.cpp:9444-9482, commit 88882b25d7) take one `AsyncHold` per refill via
+`srcp->mark_reads_async()` before `srcp->blob_stable()` and drop them only after the `device_sync()` that lands
+the copies. So there is no such residual left on the card lane, and nothing about it was left for a card run.
+What IS left unfenced on this lane is the separate set the re-review's finding F1 named - seven latch-and-copy
+sites the earlier rounds did not reach - which PLAN-relief-fence-fix-142 fences here (see
+REPORT-relief-fence-fix-142.md).
 
 Saves - not readers of these bytes: the QFN complement is never saved to disk (ref/SECOND-LOOKS-142B.md:55); the
 expert profile save writes routing profiles (metadata), not blob bytes. Exchange writes are serialised by
