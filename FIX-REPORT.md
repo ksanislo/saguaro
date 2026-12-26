@@ -1,80 +1,48 @@
-# FIX-REPORT - merge-142c fix pass
+# FIX-REPORT — nc-lane-vector-142 review fixes
 
-Review: ./REVIEW-RESULT.md (commit 291a426332, "Review merge-142c: FIX-FIRST - relief-reader-fence-142 eligible (MERGE-WITH-NITS) but skipped"). CPU/compile only: no GPU test binary, engine, or nvidia-smi was run; no sub-agents were used. Logs and build dirs under scratch/.
+Review: `REVIEW-RESULT.md` (diff `cffda11047..bdfe2566f7`, FIX-FIRST). Every finding
+fixed, one commit each; CPU-only work, no GPU used at any point (no engine, no
+CUDA/HIP test binary, no `nvidia-smi`).
 
-## Findings
+| # | Finding | What changed |
+|---|---------|--------------|
+| 1 (High) | AVX-512 detection too weak for the kernels now dispatched (F+BW only; `iq512x_rows`/`iq512_rows` need VBMI/VNNI/F16C, `iq512x_supported()` only checks VPOPCNTDQ); AVX2 path missing F16C | `models/nemochonk/moe/moe_cpu_lane.cpp:124-192` — split the gates: `Cpu` now carries `vec_avx1/vec_avx2/vec_avx512` alongside the MXFP4 `avx1/avx2/avx512`. `detect()` requires for the vector tiers: AVX1: SSSE3+SSE4.2; AVX2: AVX2+FMA+F16C (QFN `cpu_avx2_ok()`); AVX-512: F+BW+VL+ECX VNNI+VBMI+F16C+ZMM state (QFN `cpu_avx512_ok()` + `iq_avx512.cpp`'s F16C `h2f`). VPOPCNTDQ is deliberately not a gate — `iq512x_supported()` re-checks it and the non-x fallback needs no popcount. `vector_tier_for()` now uses the new `vector_tier_ok()` instead of `tier_ok()`, so an F+BW-only CPU falls through to AVX2/AVX1 instead of faulting. MXFP4 tiers keep their weaker, correct gate. Commit `52b93fc4e3`. |
+| 2 (High) | Plan item 4 unmet for Q2_K/IQ3_S (no `vs_core` at `in 768`, no `unaligned()`); report overstated coverage | `models/nemochonk/tests/moe_cpu_lane_test.cpp:482,485,504-505` — added `vs_core(Q2_K/IQ3_S, 768, 256)` and `unaligned(Q2_K)` / `unaligned(IQ3_S)`. All 12 Q8_K types now get `in 768` and `unaligned()`; the report's "all 12 / per type" claim is now true, so the report needed no correction on this point. Commit `468477576c`. |
+| 3 (Medium) | `q8k_close` headroom overstated ("about 10x the measured worst") | `models/nemochonk/tests/moe_cpu_lane_test.cpp:163-172` — restated with the measured numbers: ~1.8x headroom over the 1.1e-3 rel worst at `in 2048`, ~1.3x over the absolute floor at `in 512`; tight on AVX1 and unmeasured for AVX2/AVX-512, re-measure there before trusting it. The bound value (`2e-3 * max(1, \|want\|)`) is unchanged. Also added the re-measure note to `REPORT-nc-lane-vector-142.md:59-66`. Commit `2ad98fe32d`. |
+| 4 (Medium) | Relaxed assertion applied where the scalar row actually runs (Q3_K, fall-throughs) | Exposed the real dispatch: `vector_tier_for(int, uint32_t, size_t)` declared in `models/nemochonk/moe/moe_cpu_lane.hpp:42-48`, defined at lane scope in `models/nemochonk/moe/moe_cpu_lane.cpp:392-404` (was anonymous-namespace only). Tests now gate `q8k_close` on `vector_tier_for(...) != kScalar` — separately for up (`in`) and down (`out`) contractions in `vs_core`, and in `tier_identity` (loop and default-tier check) and `unaligned`. Scalar fall-throughs (Q3_K, `kq128` `in > 8192`, `NEMOCHONK_LANE_VECTOR=0`) are again bit-for-bit enforced. Verified with `NEMOCHONK_LANE_VECTOR=0`: 5738 checks, 0 failed. Commit `6da560191b`. |
+| 5 (Low) | Duplicate-symbol hazard: lane's `iq256_gather_setting` / `cpu_gather_fast_here` strong vs `expert_layout.cpp`'s | `models/nemochonk/moe/moe_cpu_lane.cpp:66,74` — both lane definitions are now `__attribute__((weak))`, so a link taking both `nemochonk_moe` and `strata_kernels_cpu` resolves to QFN's strong versions. Verified with `nm`: both symbols show as `W`. Commit `d40abaeb77`. |
+| 6 (Low) | Misattributed flag: `-ffp-contract=off` "as the root maya_kernels_cpu build does" (QFN's `strata_kernels_cpu` does not set it); "plain form: same bits" wording | `models/nemochonk/CMakeLists.txt:63-70` — flag kept (harmless/conservative, prevents mul+add contraction in that TU) but the comment now says it is the lane's own choice, not QFN's; the plain-form comment now says the plain form matches the plain (non-EX) `iq256_rows`, not ggml's order (`iq256x_rows`). Same loose "same bits" wording fixed at `models/nemochonk/moe/moe_cpu_lane.cpp:321`. Commit `5445ced73a`. |
 
-1. **High / FIX-FIRST - H1. Eligible branch skipped on a false premise**
-   (`saguaro/q1-relief-reader-fence-142`, tip `8a4b163a5e`). REPORT-merge-142c.md claimed
-   "No `REVIEW-RESULT.md` at the tip"; verified false: the tip's `REVIEW-RESULT.md` says
-   `MERGE-WITH-NITS`, and `git merge-base --is-ancestor` against HEAD was false, so the
-   reader fence (the fix for the silent-wrong-weights / process-kill fault in
-   `FileExpertSource::relieve_ram_floor`) was absent from HEAD.
+No finding was declined. No other nits were left open: the benign
+`extern`+initializer warning at `moe_cpu_lane.cpp:47` pre-dates this review and is
+unrelated to the findings (the `extern "C"` weak table must keep its initializer to
+be filled before `main`); left as-is.
 
-   **What changed:** merged with `git merge --no-ff` (52fd149d19). Only conflict was
-   `REVIEW-RESULT.md` add/add, resolved by keeping the incoming review (the pattern of
-   the six earlier merges); `CMakeLists.txt` and `engines/qfn/src/program/generate.cpp`
-   auto-merged cleanly, so both intents are kept. Build/test of what it touches (below)
-   all pass, and `REPORT-merge-142c.md` was updated with a per-branch line, the
-   re-run counts, and the branch's card checks added to the single manager list
-   (6eb128b540). The merged branch's root `REPORT-`/`REVIEW-`/`FIX-REPORT.md` files were
-   then removed in one cleanup commit, per plan step 4.
+## Verification (CPU only, this worktree)
 
-   **Checks run (CPU only, one module at a time):**
-   - `relief_fence_test` (scratch/build-cpu, gpu::fake): PASS 0.66 s, including the
-     `copy_blob` storm.
-   - `granule_arena_test` and `granule_arena_lock_test`: PASS.
-   - `tools.test_repeatable_switches` 5 OK; `serve.test_legacy_env_warn` 18 OK;
-     `tools.test_check_env_ban` 13 OK; `names_check.py --check` OK;
-     `check_env_ban.py` OK (3167 reads, all allowlisted).
-   - HIP: configured once via `tools/hip_syntax_check.py`'s `prepare`/`run_configure`
-     (--rocm /data/llm/toolchains/rocm-7.1-syntax --ggml
-     /data/llm/toolchains/llama.cpp-3cf03257 --arch gfx1201), then `-fsyntax-only`
-     through `compile_commands.json` only for the branch's changed files with an entry:
-     `engines/qfn/src/core/expert_source.cpp`, `peer_experts.cpp`,
-     `remote_experts.cpp`, `remote_expert_opt.cu`, `engines/qfn/src/prefill/prefill.cpp`,
-     `engines/qfn/src/program/generate.cpp`, `src/mm3/mm3_model.cu`,
-     `src/core/glm_model.cu`, `src/hy4/hy4_model.cu` - all rc 0. No HIP part: no entry
-     for the CPU test, and `reader_fence.hpp` is covered through the TUs above. Full
-     668-file sweep not run (integration runs it once).
-   - CUDA compile-only (nvcc 13.1, `-j 6`, no binary run): `maya-mm3` rc 0;
-     `saguaro-qfn` (qfn standalone) rc 0, including the branch's `expert_source.cpp`,
-     `peer_experts.cpp`, `remote_experts.cpp`, `remote_expert_opt.cu`, `prefill.cpp`
-     and `generate.cpp` objects.
-   - Full step-4 re-run after the merge: CPU ctest 245/245 (244 before, +1
-     `relief_fence_test`); `tools/run_tests.py` 5269 tests, 5170 ok, 94 skipped,
-     5 failed - the same totals and set as before the merge (`test_setup_preview` 2,
-     `test_repo_tidy` 1, `test_rename_upstream` 2; no relief-reader-fence file in the
-     rename failure output). The serve/ 6-part count (2923, 15 failed all in
-     `serve.test_stop`) predates this merge, which touched only
-     `serve/env_switches.py` (one removed switch line); its named module
-     `serve.test_legacy_env_warn` was re-run after the merge.
+- `cmake --build scratch/build --target nemochonk_moe_cpu_lane_test -j6` — clean
+  (pre-existing `ggml_table_f32_f16` warning only).
+- `nice -n 10 ctest --test-dir scratch/build -R "^nemochonk_moe_cpu_lane_test$"` —
+  **5738 checks, 0 failed** (was 5446; +292 from Finding 2), tiers `scalar avx1`
+  on this Xeon E5-2660 v2, both with vector rows on and with
+  `NEMOCHONK_LANE_VECTOR=0`.
+- CUDA (build only, no GPU run): `cmake -B scratch/build-cuda
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc -DMAYA_ENABLE_CUDA=ON
+  -DCMAKE_CUDA_ARCHITECTURES=75`, then `cmake --build scratch/build-cuda
+  --target nemochonk_moe -j6` — built and linked.
+- HIP: not run — no file changed by these fixes (or by the branch) has a HIP part
+  (`git diff --name-only bdfe2566f7..HEAD`: `REPORT-nc-lane-vector-142.md`,
+  `models/nemochonk/CMakeLists.txt`, `moe_cpu_lane.{cpp,hpp}`,
+  `tests/moe_cpu_lane_test.cpp` — no `.cu`/`.hip` file), so there is nothing to
+  syntax-check.
 
-2. **Low / nit - N1. REPORT-merge-142c.md discussed unlisted `saguaro/q1-shared-openings-142`.**
-   **What changed:** the bullet was removed from the Skipped section (6eb128b540); the
-   plan-named `saguaro/q1-shared-openings-gl-142` entry is unchanged.
+## Left for the manager (other machine, not a card)
 
-3. **Low / nit - N2. No nested non-reentrant lock, no generator/D-069/secret issues.**
-   **Not changed - nothing to fix:** confirmed by inspection of the merged diff (the
-   `std::lock_guard<std::mutex> g(emu)` sites in `nc_model.cpp` guard short sections,
-   not nested); `serve/qfn_engine.py` was not touched by this branch or the fix merge.
-   Recorded here for completeness only.
-
-No default was changed by the fix merge: `SAGUARO_KV_RELIEF_GRACE_MS` was removed by the
-branch itself (replaced by the reader-driven wait); `--root-doc`, `NEMOCHONK_LANE_SPLIT`
-and `SAGUARO_METAL_UNIFIED_DRAIN` remain as the earlier merges left them.
-
-## Card checks still owed (manager, not run here)
-
-All checks from REPORT-merge-142c.md's single list stand, now including
-relief-reader-fence-142's: give-way under decode + prefill + card reads with the new
-holders (`expert_hit_run` and K/V evict/refill fills in flight) - relief returns bytes,
-trimmed experts read from the files, take-back restores, no zeroed/wrong weights, no
-`PROT_NONE` death; fence hot-path cost and give-up behaviour past the 250 ms cap,
-including the per-fill event create/record/destroy in `expert_hit_run`; faults 2/3
-unreachable by construction - confirm only that the honest figures do not misreport;
-plus the five async latch sites the branch inventory omits, fenced only by serve-thread
-serialisation (`generate.cpp` `cp_src` batches / `fill_slot_queued`,
-`evict_experts.cpp` `cudaMemcpyAsync`, `remote_expert_opt.cu` fill+sync). No GPU work
-was deferred into this run that could be done CPU-side: TSan for `relief_fence_test`
-was run by the branch's own reviewer (PASS), not re-run here.
+- Run `nemochonk_moe_cpu_lane_test` on AVX2 and AVX-512 CPUs — the AVX2/AVX-512
+  rows are compile/link-checked only here (this PC has AVX only). Finding 1's
+  gate is right by inspection against QFN's `cpu_avx2_ok()` / `cpu_avx512_ok()`,
+  but it has not executed there; run it before trusting the dispatch, and
+  re-measure the `q8k_close` bound there first (Finding 3).
+- AVX-512 VPOPCNTDQ-only CPUs (no VL/VNNI/VBMI) will now fall through to AVX2
+  for IQ types by design, matching QFN's own gate — confirm that is acceptable
+  when the first AVX-512 run happens.
